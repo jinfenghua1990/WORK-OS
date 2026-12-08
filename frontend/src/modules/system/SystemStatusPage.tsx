@@ -1,25 +1,12 @@
 import { useQuery } from "@tanstack/react-query";
-import { Alert, Card, Col, Descriptions, Row, Table, Tag, Typography } from "antd";
-import type { ColumnsType } from "antd/es/table";
 
-import { systemApi, type RoadmapStage } from "@/shared/api/client";
+import { systemApi } from "@/shared/api/client";
 
-const STAGE_COLUMNS: ColumnsType<RoadmapStage> = [
-  { title: "阶段", dataIndex: "stage", width: 72, align: "center" },
-  { title: "所属层级", dataIndex: "layer", width: 100 },
-  { title: "建设任务", dataIndex: "title", width: 220 },
-  { title: "独立验收标准", dataIndex: "acceptance" },
-  {
-    title: "状态",
-    dataIndex: "status",
-    width: 110,
-    render: (status: RoadmapStage["status"]) => {
-      if (status === "done") return <Tag color="success">已验收</Tag>;
-      if (status === "active") return <Tag color="processing">进行中</Tag>;
-      return <Tag>待开发</Tag>;
-    },
-  },
-];
+const STATUS_LABEL: Record<string, string> = {
+  done: "已验收",
+  active: "进行中",
+  planned: "待开发",
+};
 
 export function SystemStatusPage() {
   const healthQuery = useQuery({
@@ -33,56 +20,103 @@ export function SystemStatusPage() {
   });
 
   const health = healthQuery.data;
+  const stages = roadmapQuery.data?.stages ?? [];
+
+  const handleRefresh = () => {
+    void healthQuery.refetch();
+    void roadmapQuery.refetch();
+  };
 
   return (
-    <Row gutter={[16, 16]}>
-      <Col span={24}>
-        <Alert
-          type="info"
-          showIcon
-          message="阶段 0 公共工程框架已就绪"
-          description="本工程运行于独立本机目录、独立 PostgreSQL 实例与抽象 StorageBackend，绝不连接旧 Work-OS 数据库或旧代码。"
-        />
-      </Col>
-
-      <Col span={24}>
-        <Card title="运行底座体检" loading={healthQuery.isLoading}>
-          {healthQuery.isError ? (
-            <Alert type="error" message={(healthQuery.error as Error).message} />
-          ) : (
-            <Descriptions bordered size="small" column={3}>
-              <Descriptions.Item label="应用版本">{health?.app_version ?? "-"}</Descriptions.Item>
-              <Descriptions.Item label="数据库代数">{health?.schema_epoch ?? "-"}</Descriptions.Item>
-              <Descriptions.Item label="Alembic 基线">{health?.alembic_revision ?? "-"}</Descriptions.Item>
-              <Descriptions.Item label="数据库状态">
-                <Tag color={health?.db_ok ? "success" : "error"}>
-                  {health?.db_ok ? "OK (PostgreSQL)" : "异常"}
-                </Tag>
-              </Descriptions.Item>
-              <Descriptions.Item label="对象存储后端">{health?.storage_backend ?? "-"}</Descriptions.Item>
-              <Descriptions.Item label="本位币 / 端口">
-                {health ? `${health.base_currency} / :${health.app_port}` : "-"}
-              </Descriptions.Item>
-            </Descriptions>
-          )}
-        </Card>
-      </Col>
-
-      <Col span={24}>
-        <Card
-          title="Work-OS 2.0 分阶段实施与验收路线（0～8）"
-          extra={<Typography.Text type="secondary">每阶段独立验收通过后进入下一阶段</Typography.Text>}
+    <>
+      <div className="wb-toolbar">
+        <div className="wb-toolbar-left">
+          <span className="wb-page-title">运行状态</span>
+          <span className="wb-code-meta">Core · S0</span>
+        </div>
+        <button
+          type="button"
+          className="wb-btn"
+          onClick={handleRefresh}
+          disabled={healthQuery.isFetching || roadmapQuery.isFetching}
         >
-          <Table<RoadmapStage>
-            rowKey="stage"
-            size="small"
-            pagination={false}
-            loading={roadmapQuery.isLoading}
-            columns={STAGE_COLUMNS}
-            dataSource={roadmapQuery.data?.stages ?? []}
-          />
-        </Card>
-      </Col>
-    </Row>
+          刷新
+        </button>
+      </div>
+
+      {healthQuery.isError ? (
+        <div className="wb-error-inline">
+          {(healthQuery.error as Error).message}
+        </div>
+      ) : null}
+
+      <div className="wb-stat-strip">
+        <div className="wb-stat-cell">
+          <span className="wb-stat-label">版本</span>
+          <span className="wb-stat-value">{health?.app_version ?? "-"}</span>
+        </div>
+        <div className="wb-stat-cell">
+          <span className="wb-stat-label">数据库</span>
+          <span className={`wb-stat-value ${health?.db_ok ? "ok" : "err"}`}>
+            {health ? (health.db_ok ? "PG OK" : "ERR") : "-"}
+          </span>
+        </div>
+        <div className="wb-stat-cell">
+          <span className="wb-stat-label">基线</span>
+          <span className="wb-stat-value">{health?.alembic_revision ?? "-"}</span>
+        </div>
+        <div className="wb-stat-cell">
+          <span className="wb-stat-label">存储</span>
+          <span className="wb-stat-value">{health?.storage_backend ?? "-"}</span>
+        </div>
+        <div className="wb-stat-cell">
+          <span className="wb-stat-label">本位币</span>
+          <span className="wb-stat-value">{health?.base_currency ?? "-"}</span>
+        </div>
+        <div className="wb-stat-cell">
+          <span className="wb-stat-label">端口</span>
+          <span className="wb-stat-value">
+            {health ? `:${health.app_port}` : "-"}
+          </span>
+        </div>
+      </div>
+
+      <div className="wb-table-wrap">
+        <table className="wb-table">
+          <thead>
+            <tr>
+              <th style={{ width: 64 }}>阶段</th>
+              <th style={{ width: 80 }}>层级</th>
+              <th style={{ width: 200 }}>模块</th>
+              <th>验收</th>
+              <th style={{ width: 96 }}>状态</th>
+            </tr>
+          </thead>
+          <tbody>
+            {stages.length === 0 ? (
+              <tr className="wb-empty-row">
+                <td colSpan={5}>
+                  {roadmapQuery.isLoading ? "加载中..." : "暂无数据"}
+                </td>
+              </tr>
+            ) : (
+              stages.map((row) => (
+                <tr key={row.stage}>
+                  <td className="wb-mono">S{row.stage}</td>
+                  <td className="wb-mono">{row.layer}</td>
+                  <td>{row.title}</td>
+                  <td>{row.acceptance}</td>
+                  <td>
+                    <span className={`wb-status-pill ${row.status}`}>
+                      {STATUS_LABEL[row.status] ?? row.status}
+                    </span>
+                  </td>
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
+    </>
   );
 }

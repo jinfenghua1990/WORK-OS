@@ -1,0 +1,358 @@
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: #ffffff;
+  color: #18181b;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-size: 12.5px;
+  line-height: 1.4;
+  -webkit-font-smoothing: antialiased;
+}
+
+.wb-shell {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+  background: #ffffff;
+}
+
+/* Top bar: 38px dark zinc */
+.wb-topbar {
+  height: 38px;
+  background: #18181b;
+  color: #f4f4f5;
+  display: flex;
+  align-items: center;
+  padding: 0 12px 0 0;
+  border-bottom: 1px solid #27272a;
+  flex-shrink: 0;
+}
+
+.wb-brand {
+  width: 156px;
+  padding: 0 12px;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: #ffffff;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.wb-top-nav {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+}
+
+.wb-top-tab {
+  height: 26px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: #a1a1aa;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.12s, color 0.12s;
+}
+
+.wb-top-tab:hover {
+  color: #ffffff;
+  background: #27272a;
+}
+
+.wb-top-tab.is-active {
+  color: #ffffff;
+  background: #3f3f46;
+}
+
+.wb-top-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  color: #a1a1aa;
+  white-space: nowrap;
+}
+
+.wb-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.wb-dot.ok {
+  background: #22c55e;
+}
+
+.wb-dot.err {
+  background: #ef4444;
+}
+
+/* Body area: narrow 156px left sidebar + full-bleed workspace */
+.wb-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.wb-sidebar {
+  width: 156px;
+  flex-shrink: 0;
+  background: #fafafa;
+  border-right: 1px solid #e4e4e7;
+  padding: 6px 0;
+  overflow-y: auto;
+}
+
+.wb-side-group {
+  margin-bottom: 6px;
+}
+
+.wb-side-group-title {
+  padding: 4px 12px 2px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #71717a;
+  letter-spacing: 0.03em;
+}
+
+.wb-side-item {
+  display: block;
+  width: 100%;
+  height: 28px;
+  padding: 0 12px;
+  border: 0;
+  border-left: 2px solid transparent;
+  background: transparent;
+  color: #3f3f46;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wb-side-item:hover {
+  background: #f4f4f5;
+  color: #18181b;
+}
+
+.wb-side-item.is-active {
+  background: #e4e4e7;
+  color: #09090b;
+  font-weight: 600;
+  border-left-color: #18181b;
+}
+
+/* Main workspace */
+.wb-main {
+  flex: 1;
+  min-width: 0;
+  background: #ffffff;
+  display: flex;
+  flex-direction: column;
+}
+
+.wb-toolbar {
+  height: 36px;
+  padding: 0 14px;
+  border-bottom: 1px solid #e4e4e7;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: #ffffff;
+  flex-shrink: 0;
+}
+
+.wb-toolbar-left {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.wb-page-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #18181b;
+}
+
+.wb-code-meta {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  color: #71717a;
+}
+
+.wb-btn {
+  height: 24px;
+  padding: 0 10px;
+  border: 1px solid #d4d4d8;
+  border-radius: 4px;
+  background: #ffffff;
+  color: #18181b;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.wb-btn:hover {
+  background: #f4f4f5;
+}
+
+.wb-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* Compact 1-line status strip */
+.wb-stat-strip {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  border-bottom: 1px solid #e4e4e7;
+  background: #fafafa;
+}
+
+.wb-stat-cell {
+  padding: 6px 12px;
+  border-right: 1px solid #e4e4e7;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.wb-stat-cell:last-child {
+  border-right: 0;
+}
+
+.wb-stat-label {
+  font-size: 11.5px;
+  color: #71717a;
+  white-space: nowrap;
+}
+
+.wb-stat-value {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  font-weight: 600;
+  color: #18181b;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wb-stat-value.ok {
+  color: #15803d;
+}
+
+.wb-stat-value.err {
+  color: #dc2626;
+}
+
+/* Dense spreadsheet-style table */
+.wb-table-wrap {
+  flex: 1;
+  overflow: auto;
+}
+
+.wb-table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: auto;
+  font-variant-numeric: tabular-nums;
+}
+
+.wb-table th {
+  position: sticky;
+  top: 0;
+  background: #f4f4f5;
+  color: #52525b;
+  font-size: 11.5px;
+  font-weight: 600;
+  text-align: left;
+  padding: 6px 12px;
+  border-bottom: 1px solid #e4e4e7;
+  border-right: 1px solid #ececef;
+  white-space: nowrap;
+}
+
+.wb-table th:last-child,
+.wb-table td:last-child {
+  border-right: 0;
+}
+
+.wb-table td {
+  padding: 5px 12px;
+  border-bottom: 1px solid #f0f0f2;
+  border-right: 1px solid #f4f4f5;
+  color: #18181b;
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+.wb-table tbody tr:hover td {
+  background: #fafafa;
+}
+
+.wb-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+}
+
+.wb-status-pill {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 3px;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.wb-status-pill.active {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.wb-status-pill.done {
+  background: #e4e4e7;
+  color: #18181b;
+}
+
+.wb-status-pill.planned {
+  background: #f4f4f5;
+  color: #71717a;
+}
+
+.wb-empty-row td {
+  padding: 20px 12px;
+  text-align: center;
+  color: #a1a1aa;
+  font-size: 12px;
+}
+
+.wb-error-inline {
+  padding: 10px 14px;
+  color: #dc2626;
+  background: #fef2f2;
+  border-bottom: 1px solid #fecaca;
+  font-size: 12px;
+}

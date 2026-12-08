@@ -14,7 +14,7 @@ Push-Location $BackendDir
 try {
     & $PythonExe -m alembic upgrade head
     if ($LASTEXITCODE -ne 0) { throw "Alembic upgrade failed" }
-    & $PythonExe -m uvicorn app.main:app --host 127.0.0.1 --port 8180 --reload
+    & $PythonExe -m uvicorn app.main:app --host 127.0.0.1 --port 8280 --reload
 } finally {
     Pop-Location
 }

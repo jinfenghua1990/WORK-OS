@@ -1,8 +1,8 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
-import "antd/dist/reset.css";
 
 import { App } from "@/app/App";
+import "@/styles/workbench.css";
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
