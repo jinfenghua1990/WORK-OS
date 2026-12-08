@@ -1,0 +1,58 @@
+from __future__ import annotations
+
+from fastapi.testclient import TestClient
+import pytest
+
+from app.core.config import Settings, get_settings
+from app.core.database import build_engine, build_session_factory, get_db
+from app.main import create_app
+
+
+def test_settings_rejects_sqlite() -> None:
+    with pytest.raises(ValueError):
+        Settings(
+            database_url="sqlite:///./legacy.db",
+            auth_secret_key="0123456789abcdef0123456789abcdef",
+        )
+
+
+def test_health_and_roadmap_against_postgres_test_db() -> None:
+    settings = get_settings()
+    test_db_url = settings.test_database_url or settings.database_url
+    assert "workos_v2_test" in test_db_url
+
+    test_engine = build_engine(test_db_url)
+    test_session_factory = build_session_factory(test_engine)
+
+    def override_get_db():
+        db = test_session_factory()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app = create_app(settings)
+    app.dependency_overrides[get_db] = override_get_db
+
+    try:
+        with TestClient(app) as client:
+            res = client.get("/api/v1/health")
+            assert res.status_code == 200
+            body = res.json()
+            assert body["status"] == "ok"
+            assert body["db_ok"] is True
+            assert body["alembic_revision"] == "0001_stage0_baseline"
+            assert body["storage_backend"] == "local"
+            assert body["base_currency"] == "CNY"
+            assert body["stage"] == 0
+
+            roadmap_res = client.get("/api/v1/meta/roadmap")
+            assert roadmap_res.status_code == 200
+            assert len(roadmap_res.json()["stages"]) == 9
+
+            for prefix in ("foundation", "evidence", "ledger", "treasury", "coffee", "projects", "analytics"):
+                mod_res = client.get(f"/api/v1/{prefix}/status")
+                assert mod_res.status_code == 200
+                assert mod_res.json()["module"] == prefix
+    finally:
+        test_engine.dispose()

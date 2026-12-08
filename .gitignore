@@ -1,0 +1,26 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Local runtime state (PG cluster, local storage, logs)
+.local/
+
+# Python
+backend/.venv/
+**/__pycache__/
+**/*.py[cod]
+.pytest_cache/
+*.egg-info/
+
+# Frontend / Node
+frontend/node_modules/
+frontend/dist/
+playwright-report/
+test-results/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

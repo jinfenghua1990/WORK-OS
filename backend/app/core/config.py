@@ -1,0 +1,83 @@
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+from typing import Literal
+
+from pydantic import Field, field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+DEFAULT_ENV_FILE = REPO_ROOT / ".env"
+
+
+class Settings(BaseSettings):
+    """Application settings loaded from environment or root .env file."""
+
+    model_config = SettingsConfigDict(
+        env_file=str(DEFAULT_ENV_FILE),
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    app_name: str = "Work-OS 2.0"
+    app_version: str = "2.0.0-stage0"
+    app_env: Literal["development", "test", "production"] = "development"
+    app_host: str = "127.0.0.1"
+    app_port: int = 8082
+
+    database_url: str = Field(...)
+    test_database_url: str | None = None
+
+    storage_backend: Literal["local", "r2"] = "local"
+    local_storage_root: Path = Path("./.local/storage")
+
+    r2_endpoint_url: str | None = None
+    r2_bucket: str | None = None
+    r2_access_key_id: str | None = None
+    r2_secret_access_key: str | None = None
+    r2_region: str = "auto"
+
+    base_currency: str = "CNY"
+    auth_secret_key: str = Field(min_length=16)
+
+    @field_validator("database_url", "test_database_url")
+    @classmethod
+    def reject_non_postgres(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip().lower()
+        if "sqlite" in normalized or not normalized.startswith("postgresql"):
+            raise ValueError("Work-OS 2.0 only supports PostgreSQL; SQLite and non-PostgreSQL URLs are prohibited.")
+        return value.strip()
+
+    @field_validator("base_currency")
+    @classmethod
+    def validate_currency(cls, value: str) -> str:
+        code = value.strip().upper()
+        if len(code) != 3 or not code.isalpha():
+            raise ValueError("base_currency must be a 3-letter ISO currency code")
+        return code
+
+    @model_validator(mode="after")
+    def validate_storage_config(self) -> "Settings":
+        if self.storage_backend == "r2":
+            missing = [
+                name
+                for name, val in (
+                    ("R2_ENDPOINT_URL", self.r2_endpoint_url),
+                    ("R2_BUCKET", self.r2_bucket),
+                    ("R2_ACCESS_KEY_ID", self.r2_access_key_id),
+                    ("R2_SECRET_ACCESS_KEY", self.r2_secret_access_key),
+                )
+                if not val or not val.strip()
+            ]
+            if missing:
+                raise ValueError(f"R2 storage backend requires: {', '.join(missing)}")
+        return self
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return cached application settings."""
+    return Settings()

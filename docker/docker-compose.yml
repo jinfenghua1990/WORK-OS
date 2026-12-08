@@ -1,0 +1,20 @@
+services:
+  workos-v2:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: workos-v2-app
+    restart: unless-stopped
+    env_file:
+      - ../.env
+    environment:
+      APP_HOST: "0.0.0.0"
+      APP_PORT: "8082"
+    ports:
+      - "8082:8082"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8082/api/v1/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
