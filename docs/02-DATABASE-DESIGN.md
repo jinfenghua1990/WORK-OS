@@ -48,7 +48,7 @@
 
 ### L3：财务业务层（阶段 3 建表）
 15. `bank_accounts` / `bank_statements` / `bank_transactions`：企业银行账户、月度对账单期初/期末余额、六列标准银行流水（原始字段不可变，财务加工维度单独保存且关账只读）。
-16. `invoices` / `invoice_lines` / `invoice_tax_events`：取得（`input`）与开具（`output`）方向强隔离；支持蓝票/红票关联、一票多税率明细行、`tax_status`（`pending/verified_deductible/non_deductible/void`）与税务认证依据留痕。
+16. `invoices` / `invoice_lines` / `invoice_tax_events`：取得（`input`）与开具（`output`）方向强隔离；支持蓝票/红票关联、一票多税率明细行、`tax_status`（`pending/verified_deductible/non_deductible/void`）与税务认证依据留痕；销项发票预留可选 `source_order_refs`（支持从导表/备注栏自动提取订单号，反查 `sales_order_ledger` 自动识别平台与店铺来源，不强制填店铺或订单号，并触发退货蓝票防漏红冲提醒）。
 17. `invoice_subledger_links`：发票与应收应付的多对多金额关联（发票关联 ≠ 付款 ≠ 抵扣）。
 18. `operating_expenses` / `expense_allocations`：经营费用与公共费用按主体下项目分批分摊/未关账撤回流水（调 L2 生成维度重分类凭证）。
 19. `personal_advances` / `personal_advance_items`：个人垫付台账（严格不混入公司银行流水），**强制“有发票方可报销”约束（明细项必须关联 `invoices` 进项发票，禁止无票建单且单票防重复绑定）**，支持费用报销及供应商应付债权转个人应付。
