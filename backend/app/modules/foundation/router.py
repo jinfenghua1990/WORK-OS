@@ -1,0 +1,285 @@
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends, Query, Request, Response
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.core.config import get_settings
+from app.core.database import get_db
+from app.core.security import SESSION_COOKIE_NAME, SESSION_TTL_HOURS
+from app.modules.evidence.models import EvidenceFile, ImportBatch
+from app.modules.foundation import service
+from app.modules.foundation.deps import CurrentUser, get_client_ip, get_current_user, require_roles
+from app.modules.foundation.models import AuditLog, BusinessLine, Currency, Entity, Party, Role, TaxRate, Uom, User
+from app.modules.foundation.schemas import (
+    AuditLogOut,
+    BusinessLineCreateRequest,
+    BusinessLineOut,
+    CurrencyCreateRequest,
+    CurrencyOut,
+    EntityCreateRequest,
+    EntityOut,
+    LoginRequest,
+    PartyCreateRequest,
+    PartyOut,
+    RoleOut,
+    TaxRateCreateRequest,
+    TaxRateOut,
+    UomCreateRequest,
+    UomOut,
+    UserCreateRequest,
+    UserOut,
+)
+
+router = APIRouter(prefix="/api/v1/foundation", tags=["foundation"])
+
+
+@router.get("/status")
+def foundation_status() -> dict[str, object]:
+    return {"module": "foundation", "layer": "L1", "stage": 1, "status": "ready"}
+
+
+@router.post("/auth/login", response_model=UserOut)
+def login(payload: LoginRequest, request: Request, response: Response, db: Session = Depends(get_db)) -> UserOut:
+    user, roles, raw_token = service.authenticate_user(
+        db,
+        username=payload.username,
+        password=payload.password,
+        ip_address=get_client_ip(request),
+        user_agent=request.headers.get("user-agent"),
+    )
+    settings = get_settings()
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=raw_token,
+        httponly=True,
+        samesite="lax",
+        secure=settings.app_env == "production",
+        max_age=SESSION_TTL_HOURS * 3600,
+        path="/",
+    )
+    return UserOut(
+        id=user.id,
+        username=user.username,
+        display_name=user.display_name,
+        email=user.email,
+        is_active=user.is_active,
+        roles=roles,
+        created_at=user.created_at,
+    )
+
+
+@router.post("/auth/logout")
+def logout(request: Request, response: Response, db: Session = Depends(get_db)) -> dict[str, str]:
+    raw_token = request.cookies.get(SESSION_COOKIE_NAME)
+    actor: CurrentUser | None = None
+    try:
+        actor = get_current_user(request, db)
+    except Exception:
+        actor = None
+    service.logout_session(db, raw_token=raw_token, actor=actor)
+    response.delete_cookie(SESSION_COOKIE_NAME, path="/")
+    return {"status": "logged_out"}
+
+
+@router.get("/auth/me", response_model=UserOut)
+def auth_me(current_user: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)) -> UserOut:
+    user = db.execute(select(User).where(User.id == current_user.id)).scalar_one()
+    return UserOut(
+        id=user.id,
+        username=user.username,
+        display_name=user.display_name,
+        email=user.email,
+        is_active=user.is_active,
+        roles=sorted(current_user.roles),
+        created_at=user.created_at,
+    )
+
+
+@router.get("/summary")
+def foundation_summary(
+    _: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, int]:
+    return {
+        "users": db.execute(select(func.count(User.id))).scalar_one(),
+        "entities": db.execute(select(func.count(Entity.id))).scalar_one(),
+        "business_lines": db.execute(select(func.count(BusinessLine.id))).scalar_one(),
+        "parties": db.execute(select(func.count(Party.id))).scalar_one(),
+        "evidence_files": db.execute(select(func.count(EvidenceFile.id))).scalar_one(),
+        "import_batches": db.execute(select(func.count(ImportBatch.id))).scalar_one(),
+        "audit_logs": db.execute(select(func.count(AuditLog.id))).scalar_one(),
+    }
+
+
+@router.get("/roles", response_model=list[RoleOut])
+def list_roles(_: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)) -> list[RoleOut]:
+    rows = db.execute(select(Role).order_by(Role.id)).scalars().all()
+    return [RoleOut.model_validate(r) for r in rows]
+
+
+@router.get("/users", response_model=list[UserOut])
+def list_users(_: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)) -> list[UserOut]:
+    users = db.execute(select(User).order_by(User.id)).scalars().all()
+    return [
+        UserOut(
+            id=u.id,
+            username=u.username,
+            display_name=u.display_name,
+            email=u.email,
+            is_active=u.is_active,
+            roles=service.get_user_roles(db, u.id),
+            created_at=u.created_at,
+        )
+        for u in users
+    ]
+
+
+@router.post("/users", response_model=UserOut, status_code=201)
+def create_user(
+    payload: UserCreateRequest,
+    actor: CurrentUser = Depends(require_roles("owner")),
+    db: Session = Depends(get_db),
+) -> UserOut:
+    u, roles = service.create_user(db, payload, actor)
+    return UserOut(
+        id=u.id,
+        username=u.username,
+        display_name=u.display_name,
+        email=u.email,
+        is_active=u.is_active,
+        roles=roles,
+        created_at=u.created_at,
+    )
+
+
+@router.get("/audit-logs", response_model=list[AuditLogOut])
+def list_audit_logs(
+    limit: int = Query(default=50, ge=1, le=200),
+    resource_type: str | None = None,
+    _: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[AuditLogOut]:
+    stmt = select(AuditLog).order_by(AuditLog.id.desc()).limit(limit)
+    if resource_type:
+        stmt = stmt.where(AuditLog.resource_type == resource_type)
+    rows = db.execute(stmt).scalars().all()
+    return [AuditLogOut.model_validate(r) for r in rows]
+
+
+@router.get("/entities", response_model=list[EntityOut])
+def list_entities(_: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)) -> list[EntityOut]:
+    rows = db.execute(select(Entity).order_by(Entity.id)).scalars().all()
+    return [EntityOut.model_validate(r) for r in rows]
+
+
+@router.post("/entities", response_model=EntityOut, status_code=201)
+def create_entity(
+    payload: EntityCreateRequest,
+    actor: CurrentUser = Depends(require_roles("owner", "finance_approver")),
+    db: Session = Depends(get_db),
+) -> EntityOut:
+    return EntityOut.model_validate(service.create_entity(db, payload, actor))
+
+
+@router.get("/business-lines", response_model=list[BusinessLineOut])
+def list_business_lines(_: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)) -> list[BusinessLineOut]:
+    rows = db.execute(select(BusinessLine).order_by(BusinessLine.id)).scalars().all()
+    return [BusinessLineOut.model_validate(r) for r in rows]
+
+
+@router.post("/business-lines", response_model=BusinessLineOut, status_code=201)
+def create_business_line(
+    payload: BusinessLineCreateRequest,
+    actor: CurrentUser = Depends(require_roles("owner", "finance_approver")),
+    db: Session = Depends(get_db),
+) -> BusinessLineOut:
+    return BusinessLineOut.model_validate(service.create_business_line(db, payload, actor))
+
+
+@router.get("/parties", response_model=list[PartyOut])
+def list_parties(
+    role: str | None = None,
+    _: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[PartyOut]:
+    rows = db.execute(select(Party).order_by(Party.id.desc())).scalars().all()
+    if role:
+        rows = [r for r in rows if role in (r.party_roles or [])]
+    return [PartyOut.model_validate(r) for r in rows]
+
+
+@router.post("/parties", response_model=PartyOut, status_code=201)
+def create_party(
+    payload: PartyCreateRequest,
+    actor: CurrentUser = Depends(require_roles("owner", "finance_approver", "finance_clerk", "ops_clerk")),
+    db: Session = Depends(get_db),
+) -> PartyOut:
+    return PartyOut.model_validate(service.create_party(db, payload, actor))
+
+
+@router.get("/currencies", response_model=list[CurrencyOut])
+def list_currencies(_: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)) -> list[CurrencyOut]:
+    rows = db.execute(select(Currency).order_by(Currency.code)).scalars().all()
+    return [CurrencyOut.model_validate(r) for r in rows]
+
+
+@router.post("/currencies", response_model=CurrencyOut, status_code=201)
+def create_currency(
+    payload: CurrencyCreateRequest,
+    actor: CurrentUser = Depends(require_roles("owner", "finance_approver")),
+    db: Session = Depends(get_db),
+) -> CurrencyOut:
+    return CurrencyOut.model_validate(service.create_currency(db, payload, actor))
+
+
+@router.get("/uoms", response_model=list[UomOut])
+def list_uoms(_: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)) -> list[UomOut]:
+    rows = db.execute(select(Uom).order_by(Uom.code)).scalars().all()
+    return [UomOut.model_validate(r) for r in rows]
+
+
+@router.post("/uoms", response_model=UomOut, status_code=201)
+def create_uom(
+    payload: UomCreateRequest,
+    actor: CurrentUser = Depends(require_roles("owner", "finance_approver")),
+    db: Session = Depends(get_db),
+) -> UomOut:
+    return UomOut.model_validate(service.create_uom(db, payload, actor))
+
+
+@router.get("/tax-rates", response_model=list[TaxRateOut])
+def list_tax_rates(_: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)) -> list[TaxRateOut]:
+    rows = db.execute(select(TaxRate).order_by(TaxRate.id)).scalars().all()
+    return [
+        TaxRateOut(
+            id=r.id,
+            code=r.code,
+            name=r.name,
+            rate=str(r.rate),
+            tax_basis=r.tax_basis,
+            effective_from=r.effective_from,
+            effective_to=r.effective_to,
+            is_active=r.is_active,
+        )
+        for r in rows
+    ]
+
+
+@router.post("/tax-rates", response_model=TaxRateOut, status_code=201)
+def create_tax_rate(
+    payload: TaxRateCreateRequest,
+    actor: CurrentUser = Depends(require_roles("owner", "finance_approver")),
+    db: Session = Depends(get_db),
+) -> TaxRateOut:
+    r = service.create_tax_rate(db, payload, actor)
+    return TaxRateOut(
+        id=r.id,
+        code=r.code,
+        name=r.name,
+        rate=str(r.rate),
+        tax_basis=r.tax_basis,
+        effective_from=r.effective_from,
+        effective_to=r.effective_to,
+        is_active=r.is_active,
+    )

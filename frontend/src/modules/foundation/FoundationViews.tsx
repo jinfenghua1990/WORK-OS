@@ -1,0 +1,677 @@
+import { PlusOutlined, ReloadOutlined, SafetyCertificateOutlined } from "@ant-design/icons";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
+import {
+  l1Api,
+  type AuditLogItem,
+  type BusinessLineItem,
+  type CurrencyItem,
+  type EntityItem,
+  type PartyItem,
+  type RoleItem,
+  type TaxRateItem,
+  type UomItem,
+  type UserProfile,
+} from "../../shared/api/l1";
+
+interface NotifyProps {
+  onNotify: (msg: string) => void;
+}
+
+export function MasterDataPage({ onNotify }: NotifyProps) {
+  const [tab, setTab] = useState<"entities" | "parties" | "lines">("entities");
+  const [entities, setEntities] = useState<EntityItem[]>([]);
+  const [parties, setParties] = useState<PartyItem[]>([]);
+  const [lines, setLines] = useState<BusinessLineItem[]>([]);
+  const [loading, setLoading] = useState(false);
+
+  const [entCode, setEntCode] = useState("");
+  const [entName, setEntName] = useState("");
+  const [entTaxId, setEntTaxId] = useState("");
+  const [entType, setEntType] = useState<"general" | "small_scale">("general");
+
+  const [partyCode, setPartyCode] = useState("");
+  const [partyName, setPartyName] = useState("");
+  const [partyRole, setPartyRole] = useState("supplier");
+  const [partyTaxId, setPartyTaxId] = useState("");
+
+  const loadAll = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [e, p, b] = await Promise.all([l1Api.entities(), l1Api.parties(), l1Api.businessLines()]);
+      setEntities(e);
+      setParties(p);
+      setLines(b);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "加载主数据失败");
+    } finally {
+      setLoading(false);
+    }
+  }, [onNotify]);
+
+  useEffect(() => {
+    void loadAll();
+  }, [loadAll]);
+
+  const handleCreateEntity = async (ev: FormEvent) => {
+    ev.preventDefault();
+    try {
+      await l1Api.createEntity({
+        code: entCode,
+        name: entName,
+        tax_id: entTaxId || undefined,
+        taxpayer_type: entType,
+        base_currency: "CNY",
+      });
+      setEntCode("");
+      setEntName("");
+      setEntTaxId("");
+      onNotify("已新建经营主体并写入只追加审计日志");
+      await loadAll();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "创建主体失败");
+    }
+  };
+
+  const handleCreateParty = async (ev: FormEvent) => {
+    ev.preventDefault();
+    try {
+      await l1Api.createParty({
+        code: partyCode,
+        name: partyName,
+        party_roles: [partyRole],
+        tax_id: partyTaxId || undefined,
+        default_currency: "CNY",
+      });
+      setPartyCode("");
+      setPartyName("");
+      setPartyTaxId("");
+      onNotify("已新建往来客商（税号自动归一化）并写入审计日志");
+      await loadAll();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "创建往来单位失败");
+    }
+  };
+
+  return (
+    <div>
+      <div className="wos-page-header">
+        <div>
+          <div className="wos-page-title-row">
+            <h1 className="wos-page-title">客商与主体主数据</h1>
+            <span className="pill pill-success">L1 真实 PostgreSQL</span>
+          </div>
+          <p className="wos-page-subtitle">
+            统一管理法人纳税主体、多业务线与客户/供应商/平台/员工客商主档，所有写操作受 RBAC 权限保护并记入审计日志
+          </p>
+        </div>
+        <button className="btn" onClick={() => void loadAll()} disabled={loading}>
+          <ReloadOutlined /> 刷新数据
+        </button>
+      </div>
+
+      <div className="kpi-grid-3">
+        <div className="card kpi-card">
+          <div className="kpi-top">
+            <span>经营主体 (entities)</span>
+            <span className="pill pill-info">实时</span>
+          </div>
+          <div className="kpi-value">{entities.length}</div>
+          <div className="kpi-foot">干净空库起步，按实际纳税主体建档</div>
+        </div>
+        <div className="card kpi-card">
+          <div className="kpi-top">
+            <span>往来客商 (parties)</span>
+            <span className="pill pill-info">实时</span>
+          </div>
+          <div className="kpi-value">{parties.length}</div>
+          <div className="kpi-foot">税号自动归一化去空格与符号</div>
+        </div>
+        <div className="card kpi-card">
+          <div className="kpi-top">
+            <span>启用业务线 (business_lines)</span>
+            <span className="pill pill-success">已初始化</span>
+          </div>
+          <div className="kpi-value">{lines.length}</div>
+          <div className="kpi-foot">咖啡 / 展会 / 自行车 / 公共分摊</div>
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="wos-toolbar">
+          <div className="segmented-group">
+            <button className={`segmented-btn ${tab === "entities" ? "active" : ""}`} onClick={() => setTab("entities")}>
+              经营主体 <span className="segmented-count">{entities.length}</span>
+            </button>
+            <button className={`segmented-btn ${tab === "parties" ? "active" : ""}`} onClick={() => setTab("parties")}>
+              往来客商 <span className="segmented-count">{parties.length}</span>
+            </button>
+            <button className={`segmented-btn ${tab === "lines" ? "active" : ""}`} onClick={() => setTab("lines")}>
+              业务线 <span className="segmented-count">{lines.length}</span>
+            </button>
+          </div>
+        </div>
+
+        {tab === "entities" && (
+          <div style={{ padding: 16 }}>
+            <form
+              onSubmit={handleCreateEntity}
+              style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 14, alignItems: "center" }}
+            >
+              <input
+                className="wos-input"
+                style={{ minWidth: 130 }}
+                placeholder="主体编码 (如 CBWL)"
+                value={entCode}
+                onChange={(e) => setEntCode(e.target.value)}
+                required
+              />
+              <input
+                className="wos-input"
+                style={{ minWidth: 220 }}
+                placeholder="主体名称 (如 浙江柴本网络科技)"
+                value={entName}
+                onChange={(e) => setEntName(e.target.value)}
+                required
+              />
+              <input
+                className="wos-input"
+                style={{ minWidth: 180 }}
+                placeholder="纳税人识别号（可选）"
+                value={entTaxId}
+                onChange={(e) => setEntTaxId(e.target.value)}
+              />
+              <select
+                className="wos-input"
+                style={{ minWidth: 130 }}
+                value={entType}
+                onChange={(e) => setEntType(e.target.value as "general" | "small_scale")}
+              >
+                <option value="general">一般纳税人 (13%)</option>
+                <option value="small_scale">小规模纳税人</option>
+              </select>
+              <button className="btn btn-primary" type="submit">
+                <PlusOutlined /> 新增主体
+              </button>
+            </form>
+
+            <div className="wos-table-wrap">
+              <table className="wos-table">
+                <thead>
+                  <tr>
+                    <th>编码</th>
+                    <th>经营主体名称</th>
+                    <th>纳税类型</th>
+                    <th>归一化税号</th>
+                    <th>本位币</th>
+                    <th>状态</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {entities.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} style={{ textAlign: "center", color: "var(--text-muted)", padding: 24 }}>
+                        当前为空库，请在上方表单新增您的真实法人主体（如：浙江柴本网络科技有限公司）
+                      </td>
+                    </tr>
+                  ) : (
+                    entities.map((e) => (
+                      <tr key={e.id}>
+                        <td className="mono cell-primary">{e.code}</td>
+                        <td className="cell-primary">{e.name}</td>
+                        <td>{e.taxpayer_type === "general" ? "一般纳税人" : "小规模纳税人"}</td>
+                        <td className="mono">{e.tax_id || "—"}</td>
+                        <td className="mono">{e.base_currency}</td>
+                        <td>
+                          <span className="pill pill-success">启用</span>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {tab === "parties" && (
+          <div style={{ padding: 16 }}>
+            <form
+              onSubmit={handleCreateParty}
+              style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 14, alignItems: "center" }}
+            >
+              <input
+                className="wos-input"
+                style={{ minWidth: 130 }}
+                placeholder="客商编码 (如 SUP001)"
+                value={partyCode}
+                onChange={(e) => setPartyCode(e.target.value)}
+                required
+              />
+              <input
+                className="wos-input"
+                style={{ minWidth: 220 }}
+                placeholder="客商全称"
+                value={partyName}
+                onChange={(e) => setPartyName(e.target.value)}
+                required
+              />
+              <select
+                className="wos-input"
+                style={{ minWidth: 120 }}
+                value={partyRole}
+                onChange={(e) => setPartyRole(e.target.value)}
+              >
+                <option value="supplier">供应商</option>
+                <option value="customer">客户</option>
+                <option value="platform">电商平台</option>
+                <option value="employee">员工</option>
+              </select>
+              <input
+                className="wos-input"
+                style={{ minWidth: 180 }}
+                placeholder="税号（自动归一化）"
+                value={partyTaxId}
+                onChange={(e) => setPartyTaxId(e.target.value)}
+              />
+              <button className="btn btn-primary" type="submit">
+                <PlusOutlined /> 新增客商
+              </button>
+            </form>
+
+            <div className="wos-table-wrap">
+              <table className="wos-table">
+                <thead>
+                  <tr>
+                    <th>编码</th>
+                    <th>客商名称</th>
+                    <th>角色标记</th>
+                    <th>归一化税号</th>
+                    <th>默认币种</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {parties.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} style={{ textAlign: "center", color: "var(--text-muted)", padding: 24 }}>
+                        暂无往来客商记录，可在上方新增供应商、客户、平台或员工档案
+                      </td>
+                    </tr>
+                  ) : (
+                    parties.map((p) => (
+                      <tr key={p.id}>
+                        <td className="mono cell-primary">{p.code}</td>
+                        <td className="cell-primary">{p.name}</td>
+                        <td>{p.party_roles.join(", ")}</td>
+                        <td className="mono">{p.normalized_tax_id || "—"}</td>
+                        <td className="mono">{p.default_currency}</td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {tab === "lines" && (
+          <div className="wos-table-wrap">
+            <table className="wos-table">
+              <thead>
+                <tr>
+                  <th>业务线编码</th>
+                  <th>业务线名称</th>
+                  <th>状态</th>
+                </tr>
+              </thead>
+              <tbody>
+                {lines.map((l) => (
+                  <tr key={l.id}>
+                    <td className="mono cell-primary">{l.code}</td>
+                    <td className="cell-primary">{l.name}</td>
+                    <td>
+                      <span className="pill pill-success">启用</span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export function DictionariesPage({ onNotify }: NotifyProps) {
+  const [currencies, setCurrencies] = useState<CurrencyItem[]>([]);
+  const [uoms, setUoms] = useState<UomItem[]>([]);
+  const [taxRates, setTaxRates] = useState<TaxRateItem[]>([]);
+
+  const [taxCode, setTaxCode] = useState("");
+  const [taxName, setTaxName] = useState("");
+  const [taxRateVal, setTaxRateVal] = useState("0.01");
+  const [taxBasis, setTaxBasis] = useState("财税政策依据");
+
+  const loadAll = useCallback(async () => {
+    try {
+      const [c, u, t] = await Promise.all([l1Api.currencies(), l1Api.uoms(), l1Api.taxRates()]);
+      setCurrencies(c);
+      setUoms(u);
+      setTaxRates(t);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "加载字典失败");
+    }
+  }, [onNotify]);
+
+  useEffect(() => {
+    void loadAll();
+  }, [loadAll]);
+
+  const handleAddTax = async (ev: FormEvent) => {
+    ev.preventDefault();
+    try {
+      await l1Api.createTaxRate({
+        code: taxCode,
+        name: taxName,
+        rate: taxRateVal,
+        tax_basis: taxBasis,
+        effective_from: "2026-01-01",
+      });
+      setTaxCode("");
+      setTaxName("");
+      onNotify("已新增高精度税率字典（NUMERIC(10,6)）");
+      await loadAll();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "新增税率失败");
+    }
+  };
+
+  return (
+    <div>
+      <div className="wos-page-header">
+        <div>
+          <div className="wos-page-title-row">
+            <h1 className="wos-page-title">币种、计量单位与税率精度字典</h1>
+            <span className="pill pill-success">Decimal 强精度引擎</span>
+          </div>
+          <p className="wos-page-subtitle">
+            金额 NUMERIC(20,4) 按币种 minor_unit 校验；单价 6 位、汇率 8 位；数量按 uom 整件 0 位 / 称重 2~4 位
+          </p>
+        </div>
+      </div>
+
+      <div className="cockpit-grid">
+        <div className="card">
+          <div className="section-card-head">
+            <div className="section-card-title">币种与辅币精度 (currencies)</div>
+          </div>
+          <div className="wos-table-wrap">
+            <table className="wos-table">
+              <thead>
+                <tr>
+                  <th>ISO 代码</th>
+                  <th>名称 / 符号</th>
+                  <th className="align-right">minor_unit</th>
+                </tr>
+              </thead>
+              <tbody>
+                {currencies.map((c) => (
+                  <tr key={c.code}>
+                    <td className="mono cell-primary">{c.code}</td>
+                    <td>
+                      {c.name} ({c.symbol})
+                    </td>
+                    <td className="align-right mono">{c.minor_unit} 位小数</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div className="card">
+          <div className="section-card-head">
+            <div className="section-card-title">计量单位小数位 (uoms)</div>
+          </div>
+          <div className="wos-table-wrap">
+            <table className="wos-table">
+              <thead>
+                <tr>
+                  <th>编码</th>
+                  <th>单位名称</th>
+                  <th className="align-right">decimal_places</th>
+                </tr>
+              </thead>
+              <tbody>
+                {uoms.map((u) => (
+                  <tr key={u.code}>
+                    <td className="mono cell-primary">{u.code}</td>
+                    <td>
+                      {u.name}（{u.category}）
+                    </td>
+                    <td className="align-right mono">{u.decimal_places} 位</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="section-card-head">
+          <div className="section-card-title">增值税与税率字典 (tax_rates · NUMERIC(10,6))</div>
+        </div>
+        <div style={{ padding: 16 }}>
+          <form onSubmit={handleAddTax} style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 14 }}>
+            <input
+              className="wos-input"
+              style={{ minWidth: 120 }}
+              placeholder="税率代码 (如 VAT_1)"
+              value={taxCode}
+              onChange={(e) => setTaxCode(e.target.value)}
+              required
+            />
+            <input
+              className="wos-input"
+              style={{ minWidth: 180 }}
+              placeholder="税率名称"
+              value={taxName}
+              onChange={(e) => setTaxName(e.target.value)}
+              required
+            />
+            <input
+              className="wos-input mono"
+              style={{ minWidth: 110 }}
+              placeholder="小数如 0.01"
+              value={taxRateVal}
+              onChange={(e) => setTaxRateVal(e.target.value)}
+              required
+            />
+            <input
+              className="wos-input"
+              style={{ minWidth: 180 }}
+              placeholder="税务依据"
+              value={taxBasis}
+              onChange={(e) => setTaxBasis(e.target.value)}
+            />
+            <button className="btn btn-primary" type="submit">
+              <PlusOutlined /> 新增税率
+            </button>
+          </form>
+
+          <div className="wos-table-wrap">
+            <table className="wos-table">
+              <thead>
+                <tr>
+                  <th>税率代码</th>
+                  <th>名称</th>
+                  <th className="align-right">库内小数 (6位)</th>
+                  <th>生效日期</th>
+                  <th>税务依据</th>
+                </tr>
+              </thead>
+              <tbody>
+                {taxRates.map((t) => (
+                  <tr key={t.id}>
+                    <td className="mono cell-primary">{t.code}</td>
+                    <td className="cell-primary">{t.name}</td>
+                    <td className="align-right mono">{t.rate}</td>
+                    <td className="mono">{t.effective_from}</td>
+                    <td>{t.tax_basis}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function RbacAuditPage({ onNotify }: NotifyProps) {
+  const [tab, setTab] = useState<"audit" | "users">("audit");
+  const [users, setUsers] = useState<UserProfile[]>([]);
+  const [roles, setRoles] = useState<RoleItem[]>([]);
+  const [logs, setLogs] = useState<AuditLogItem[]>([]);
+
+  const loadAll = useCallback(async () => {
+    try {
+      const [u, r, a] = await Promise.all([l1Api.users(), l1Api.roles(), l1Api.auditLogs(80)]);
+      setUsers(u);
+      setRoles(r);
+      setLogs(a);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "加载权限与审计日志失败");
+    }
+  }, [onNotify]);
+
+  useEffect(() => {
+    void loadAll();
+  }, [loadAll]);
+
+  return (
+    <div>
+      <div className="wos-page-header">
+        <div>
+          <div className="wos-page-title-row">
+            <h1 className="wos-page-title">角色权限与只追加审计日志</h1>
+            <span className="pill pill-success">
+              <SafetyCertificateOutlined /> DB 触发器硬防篡改
+            </span>
+          </div>
+          <p className="wos-page-subtitle">
+            PostgreSQL 层 `trg_audit_logs_immutable` 禁止对 `audit_logs` 执行任何 UPDATE / DELETE，全链路具名留痕
+          </p>
+        </div>
+        <button className="btn" onClick={() => void loadAll()}>
+          <ReloadOutlined /> 刷新日志
+        </button>
+      </div>
+
+      <div className="card">
+        <div className="wos-toolbar">
+          <div className="segmented-group">
+            <button className={`segmented-btn ${tab === "audit" ? "active" : ""}`} onClick={() => setTab("audit")}>
+              不可变审计流 <span className="segmented-count">{logs.length}</span>
+            </button>
+            <button className={`segmented-btn ${tab === "users" ? "active" : ""}`} onClick={() => setTab("users")}>
+              具名账号与 RBAC 角色 <span className="segmented-count">{users.length}</span>
+            </button>
+          </div>
+        </div>
+
+        {tab === "audit" ? (
+          <div className="wos-table-wrap">
+            <table className="wos-table">
+              <thead>
+                <tr>
+                  <th>ID / 时间</th>
+                  <th>具名操作人</th>
+                  <th>动作</th>
+                  <th>目标资源</th>
+                  <th>变更快照 (JSONB)</th>
+                </tr>
+              </thead>
+              <tbody>
+                {logs.map((log) => (
+                  <tr key={log.id}>
+                    <td className="mono">
+                      #{log.id} · {new Date(log.created_at).toLocaleString("zh-CN")}
+                    </td>
+                    <td className="cell-primary">{log.actor_username}</td>
+                    <td>
+                      <span className="pill pill-info mono">{log.action}</span>
+                    </td>
+                    <td className="mono">
+                      {log.resource_type}#{log.resource_id}
+                    </td>
+                    <td className="mono" style={{ maxWidth: 460, wordBreak: "break-all", color: "var(--text-muted)" }}>
+                      {JSON.stringify(log.after_snapshot || {})}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <div style={{ padding: 16 }}>
+            <div className="wos-table-wrap" style={{ marginBottom: 16 }}>
+              <table className="wos-table">
+                <thead>
+                  <tr>
+                    <th>用户名</th>
+                    <th>姓名</th>
+                    <th>RBAC 角色</th>
+                    <th>状态</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {users.map((u) => (
+                    <tr key={u.id}>
+                      <td className="mono cell-primary">{u.username}</td>
+                      <td className="cell-primary">{u.display_name}</td>
+                      <td>
+                        {u.roles.map((rc) => (
+                          <span key={rc} className="pill pill-info" style={{ marginRight: 6 }}>
+                            {rc}
+                          </span>
+                        ))}
+                      </td>
+                      <td>
+                        <span className="pill pill-success">{u.is_active ? "正常" : "停用"}</span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 8 }}>5 级标准 RBAC 角色矩阵</div>
+            <div className="wos-table-wrap">
+              <table className="wos-table">
+                <thead>
+                  <tr>
+                    <th>角色代码</th>
+                    <th>名称</th>
+                    <th>权限边界说明</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {roles.map((r) => (
+                    <tr key={r.id}>
+                      <td className="mono cell-primary">{r.code}</td>
+                      <td className="cell-primary">{r.name}</td>
+                      <td style={{ color: "var(--text-secondary)" }}>{r.description}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

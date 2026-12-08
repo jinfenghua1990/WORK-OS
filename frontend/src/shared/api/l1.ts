@@ -1,0 +1,296 @@
+export interface HealthResponse {
+  status: string;
+  app_name: string;
+  app_version: string;
+  schema_epoch: string;
+  db_ok: boolean;
+  alembic_revision: string | null;
+  storage_backend: string;
+  base_currency: string;
+  app_port: number;
+  stage: number;
+}
+
+export interface RoadmapStage {
+  stage: number;
+  layer: string;
+  title: string;
+  acceptance: string;
+  status: string;
+}
+
+export interface UserProfile {
+  id: number;
+  username: string;
+  display_name: string;
+  email: string | null;
+  is_active: boolean;
+  roles: string[];
+  created_at: string;
+}
+
+export interface RoleItem {
+  id: number;
+  code: string;
+  name: string;
+  description: string;
+}
+
+export interface AuditLogItem {
+  id: number;
+  actor_user_id: number | null;
+  actor_username: string;
+  action: string;
+  resource_type: string;
+  resource_id: string;
+  before_snapshot: Record<string, unknown> | null;
+  after_snapshot: Record<string, unknown> | null;
+  ip_address: string | null;
+  created_at: string;
+}
+
+export interface EntityItem {
+  id: number;
+  code: string;
+  name: string;
+  tax_id: string | null;
+  taxpayer_type: string;
+  base_currency: string;
+  is_active: boolean;
+  created_at: string;
+}
+
+export interface BusinessLineItem {
+  id: number;
+  code: string;
+  name: string;
+  is_active: boolean;
+}
+
+export interface PartyItem {
+  id: number;
+  entity_id: number | null;
+  code: string;
+  name: string;
+  party_roles: string[];
+  tax_id: string | null;
+  normalized_tax_id: string | null;
+  default_currency: string;
+  is_active: boolean;
+  created_at: string;
+}
+
+export interface CurrencyItem {
+  code: string;
+  name: string;
+  symbol: string;
+  minor_unit: number;
+  is_active: boolean;
+}
+
+export interface UomItem {
+  code: string;
+  name: string;
+  category: string;
+  decimal_places: number;
+  is_active: boolean;
+}
+
+export interface TaxRateItem {
+  id: number;
+  code: string;
+  name: string;
+  rate: string;
+  tax_basis: string;
+  effective_from: string;
+  effective_to: string | null;
+  is_active: boolean;
+}
+
+export interface SummaryCounts {
+  users: number;
+  entities: number;
+  business_lines: number;
+  parties: number;
+  evidence_files: number;
+  import_batches: number;
+  audit_logs: number;
+}
+
+export interface EvidenceFileItem {
+  id: number;
+  entity_id: number | null;
+  sha256: string;
+  storage_backend: string;
+  object_key: string;
+  original_filename: string;
+  content_type: string;
+  byte_size: number;
+  file_category: string;
+  uploaded_by: number;
+  verified_at: string | null;
+  created_at: string;
+}
+
+export interface ImportBatchItem {
+  id: number;
+  batch_code: string;
+  entity_id: number | null;
+  batch_type: string;
+  evidence_file_id: number;
+  template_id: number | null;
+  status: "uploaded" | "mapped" | "validated" | "confirmed" | "posted" | "rejected";
+  total_rows: number;
+  valid_rows: number;
+  error_rows: number;
+  summary_json: Record<string, unknown>;
+  created_by: number;
+  confirmed_by: number | null;
+  confirmed_at: string | null;
+  posted_by: number | null;
+  posted_at: string | null;
+  rejected_reason: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ImportStagedRowItem {
+  id: number;
+  raw_row_id: number;
+  row_number: number;
+  source_system: string;
+  source_key: string | null;
+  normalized_data: Record<string, unknown>;
+  validation_status: "pending" | "valid" | "warning" | "error";
+  validation_messages: string[];
+  user_acknowledged: boolean;
+}
+
+export interface ImportBatchDetail {
+  batch: ImportBatchItem;
+  evidence_file: EvidenceFileItem;
+  raw_rows: Array<{ id: number; row_number: number; raw_data: Record<string, unknown> }>;
+  staged_rows: ImportStagedRowItem[];
+}
+
+async function req<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    credentials: "include",
+    ...init,
+    headers:
+      init?.body instanceof FormData
+        ? init?.headers
+        : { "Content-Type": "application/json", ...(init?.headers || {}) },
+  });
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try {
+      const err = await res.json();
+      msg = err.message || err.detail || msg;
+    } catch {
+      // ignore non-json
+    }
+    throw new Error(msg);
+  }
+  return (await res.json()) as T;
+}
+
+export const l1Api = {
+  health: () => req<HealthResponse>("/api/v1/health"),
+  roadmap: () => req<{ current_stage: number; stages: RoadmapStage[] }>("/api/v1/meta/roadmap"),
+  me: () => req<UserProfile>("/api/v1/foundation/auth/me"),
+  login: (username: string, password: string) =>
+    req<UserProfile>("/api/v1/foundation/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ username, password }),
+    }),
+  logout: () => req<{ status: string }>("/api/v1/foundation/auth/logout", { method: "POST" }),
+  summary: () => req<SummaryCounts>("/api/v1/foundation/summary"),
+
+  entities: () => req<EntityItem[]>("/api/v1/foundation/entities"),
+  createEntity: (payload: {
+    code: string;
+    name: string;
+    tax_id?: string;
+    taxpayer_type: "general" | "small_scale";
+    base_currency: string;
+  }) => req<EntityItem>("/api/v1/foundation/entities", { method: "POST", body: JSON.stringify(payload) }),
+
+  businessLines: () => req<BusinessLineItem[]>("/api/v1/foundation/business-lines"),
+  parties: () => req<PartyItem[]>("/api/v1/foundation/parties"),
+  createParty: (payload: {
+    code: string;
+    name: string;
+    party_roles: string[];
+    tax_id?: string;
+    default_currency: string;
+  }) => req<PartyItem>("/api/v1/foundation/parties", { method: "POST", body: JSON.stringify(payload) }),
+
+  currencies: () => req<CurrencyItem[]>("/api/v1/foundation/currencies"),
+  uoms: () => req<UomItem[]>("/api/v1/foundation/uoms"),
+  taxRates: () => req<TaxRateItem[]>("/api/v1/foundation/tax-rates"),
+  createTaxRate: (payload: {
+    code: string;
+    name: string;
+    rate: string;
+    tax_basis: string;
+    effective_from: string;
+  }) => req<TaxRateItem>("/api/v1/foundation/tax-rates", { method: "POST", body: JSON.stringify(payload) }),
+
+  users: () => req<UserProfile[]>("/api/v1/foundation/users"),
+  createUser: (payload: {
+    username: string;
+    display_name: string;
+    email?: string;
+    password: string;
+    roles: string[];
+  }) => req<UserProfile>("/api/v1/foundation/users", { method: "POST", body: JSON.stringify(payload) }),
+  roles: () => req<RoleItem[]>("/api/v1/foundation/roles"),
+  auditLogs: (limit = 60) => req<AuditLogItem[]>(`/api/v1/foundation/audit-logs?limit=${limit}`),
+
+  evidenceFiles: () => req<EvidenceFileItem[]>("/api/v1/evidence/files"),
+  uploadEvidence: (file: File, fileCategory: string) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    fd.append("file_category", fileCategory);
+    return req<{ file: EvidenceFileItem; deduplicated: boolean }>("/api/v1/evidence/files/upload", {
+      method: "POST",
+      body: fd,
+    });
+  },
+  importBatches: () => req<ImportBatchItem[]>("/api/v1/evidence/import-batches"),
+  uploadImportBatch: (file: File, batchType: string) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    fd.append("batch_type", batchType);
+    return req<ImportBatchItem>("/api/v1/evidence/import-batches/upload", {
+      method: "POST",
+      body: fd,
+    });
+  },
+  importBatchDetail: (batchId: number) => req<ImportBatchDetail>(`/api/v1/evidence/import-batches/${batchId}`),
+  mapImportBatch: (batchId: number, sourceSystem: string) =>
+    req<ImportBatchItem>(`/api/v1/evidence/import-batches/${batchId}/map`, {
+      method: "POST",
+      body: JSON.stringify({ source_system: sourceSystem }),
+    }),
+  validateImportBatch: (batchId: number) =>
+    req<ImportBatchItem>(`/api/v1/evidence/import-batches/${batchId}/validate`, { method: "POST" }),
+  acknowledgeImportRow: (batchId: number, rowId: number) =>
+    req<ImportStagedRowItem>(`/api/v1/evidence/import-batches/${batchId}/rows/${rowId}/acknowledge`, {
+      method: "POST",
+      body: JSON.stringify({ acknowledged: true }),
+    }),
+  confirmImportBatch: (batchId: number, note: string) =>
+    req<ImportBatchItem>(`/api/v1/evidence/import-batches/${batchId}/confirm`, {
+      method: "POST",
+      body: JSON.stringify({ note }),
+    }),
+  postImportBatch: (batchId: number) =>
+    req<ImportBatchItem>(`/api/v1/evidence/import-batches/${batchId}/post`, { method: "POST" }),
+  rejectImportBatch: (batchId: number, reason: string) =>
+    req<ImportBatchItem>(`/api/v1/evidence/import-batches/${batchId}/reject`, {
+      method: "POST",
+      body: JSON.stringify({ reason }),
+    }),
+};

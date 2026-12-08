@@ -41,10 +41,10 @@ def test_health_and_roadmap_against_postgres_test_db() -> None:
             body = res.json()
             assert body["status"] == "ok"
             assert body["db_ok"] is True
-            assert body["alembic_revision"] == "0001_stage0_baseline"
+            assert body["alembic_revision"] == "0002_stage1_l1_foundation"
             assert body["storage_backend"] == "local"
             assert body["base_currency"] == "CNY"
-            assert body["stage"] == 0
+            assert body["stage"] == 1
 
             roadmap_res = client.get("/api/v1/meta/roadmap")
             assert roadmap_res.status_code == 200

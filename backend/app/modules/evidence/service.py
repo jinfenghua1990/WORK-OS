@@ -1,0 +1,643 @@
+from __future__ import annotations
+
+import csv
+import io
+import json
+import secrets
+from datetime import datetime, timezone
+from decimal import Decimal
+from typing import Any
+
+from openpyxl import load_workbook
+from sqlalchemy import delete, select
+from sqlalchemy.orm import Session
+
+from app.core.errors import AppError
+from app.core.precision import parse_decimal, quantize_money
+from app.core.storage import StorageBackend
+from app.modules.evidence.models import (
+    EvidenceFile,
+    EvidenceLink,
+    ImportBatch,
+    ImportMappingTemplate,
+    ImportRawRow,
+    ImportStagedRow,
+)
+from app.modules.foundation.deps import CurrentUser
+from app.modules.foundation.models import Currency
+from app.modules.foundation.service import write_audit_log
+
+AUTO_FIELD_CANDIDATES: dict[str, list[str]] = {
+    "biz_date": ["交易日期", "开票日期", "业务日期", "单据日期", "日期", "tx_date", "biz_date", "date"],
+    "counterparty": ["往来单位", "对手方", "销方名称", "购方名称", "客户名称", "供应商", "counterparty", "party"],
+    "summary": ["摘要", "商品名称", "货品名称", "备注", "summary", "memo"],
+    "direction": ["收支方向", "方向", "借贷方向", "direction", "type"],
+    "amount": ["金额", "价税合计", "实付金额", "含税金额", "amount", "total_amount"],
+    "tax_amount": ["税额", "tax_amount"],
+    "currency": ["币种", "currency"],
+    "account": ["账户", "银行账户", "account"],
+    "source_key": ["流水号", "银行流水号", "发票号码", "订单号", "网店订单号", "单据编号", "source_key", "id"],
+}
+
+
+def archive_evidence_file(
+    db: Session,
+    storage: StorageBackend,
+    *,
+    data: bytes,
+    filename: str,
+    content_type: str,
+    file_category: str,
+    entity_id: int | None,
+    actor: CurrentUser,
+) -> tuple[EvidenceFile, bool]:
+    if not data:
+        raise AppError("EMPTY_FILE", "禁止归档空文件", status_code=400)
+
+    stored = storage.put_bytes(data, content_type=content_type or "application/octet-stream")
+    existing = db.execute(select(EvidenceFile).where(EvidenceFile.sha256 == stored.sha256)).scalar_one_or_none()
+    if existing:
+        write_audit_log(
+            db,
+            actor_user_id=actor.id,
+            actor_username=actor.username,
+            action="evidence.upload_dedup",
+            resource_type="evidence_file",
+            resource_id=existing.id,
+            after_snapshot={"sha256": existing.sha256, "attempted_filename": filename},
+            ip_address=actor.ip_address,
+        )
+        db.commit()
+        return existing, True
+
+    row = EvidenceFile(
+        entity_id=entity_id,
+        sha256=stored.sha256,
+        storage_backend=stored.backend,
+        object_key=stored.object_key,
+        original_filename=filename[:255],
+        content_type=(content_type or "application/octet-stream")[:128],
+        byte_size=stored.byte_size,
+        file_category=file_category[:40],
+        uploaded_by=actor.id,
+        verified_at=datetime.now(timezone.utc),
+    )
+    db.add(row)
+    db.flush()
+    write_audit_log(
+        db,
+        actor_user_id=actor.id,
+        actor_username=actor.username,
+        action="evidence.upload",
+        resource_type="evidence_file",
+        resource_id=row.id,
+        after_snapshot={
+            "sha256": row.sha256,
+            "filename": row.original_filename,
+            "byte_size": row.byte_size,
+            "category": row.file_category,
+            "storage_backend": row.storage_backend,
+        },
+        ip_address=actor.ip_address,
+    )
+    db.commit()
+    db.refresh(row)
+    return row, False
+
+
+def download_evidence_bytes(db: Session, storage: StorageBackend, file_id: int) -> tuple[EvidenceFile, bytes]:
+    row = db.execute(select(EvidenceFile).where(EvidenceFile.id == file_id)).scalar_one_or_none()
+    if not row:
+        raise AppError("EVIDENCE_NOT_FOUND", f"原件 ID {file_id} 不存在", status_code=404)
+    try:
+        data = storage.get_bytes(row.object_key, expected_sha256=row.sha256)
+    except FileNotFoundError as exc:
+        raise AppError("STORAGE_OBJECT_MISSING", "存储对象文件缺失", status_code=404) from exc
+    return row, data
+
+
+def create_evidence_link(
+    db: Session,
+    *,
+    evidence_file_id: int,
+    target_type: str,
+    target_id: str,
+    relation_role: str,
+    actor: CurrentUser,
+) -> EvidenceLink:
+    if not db.execute(select(EvidenceFile).where(EvidenceFile.id == evidence_file_id)).scalar_one_or_none():
+        raise AppError("EVIDENCE_NOT_FOUND", f"原件 ID {evidence_file_id} 不存在", status_code=404)
+    existing = db.execute(
+        select(EvidenceLink).where(
+            EvidenceLink.evidence_file_id == evidence_file_id,
+            EvidenceLink.target_type == target_type,
+            EvidenceLink.target_id == target_id,
+            EvidenceLink.relation_role == relation_role,
+        )
+    ).scalar_one_or_none()
+    if existing:
+        return existing
+
+    link = EvidenceLink(
+        evidence_file_id=evidence_file_id,
+        target_type=target_type,
+        target_id=target_id,
+        relation_role=relation_role,
+        created_by=actor.id,
+    )
+    db.add(link)
+    db.flush()
+    write_audit_log(
+        db,
+        actor_user_id=actor.id,
+        actor_username=actor.username,
+        action="evidence.link",
+        resource_type="evidence_link",
+        resource_id=link.id,
+        after_snapshot={
+            "evidence_file_id": evidence_file_id,
+            "target_type": target_type,
+            "target_id": target_id,
+            "relation_role": relation_role,
+        },
+        ip_address=actor.ip_address,
+    )
+    db.commit()
+    db.refresh(link)
+    return link
+
+
+def _parse_tabular_rows(data: bytes, filename: str) -> list[dict[str, Any]]:
+    lower = filename.lower()
+    if lower.endswith(".json"):
+        parsed = json.loads(data.decode("utf-8-sig"))
+        if not isinstance(parsed, list) or not all(isinstance(r, dict) for r in parsed):
+            raise AppError("INVALID_JSON_IMPORT", "JSON 导入文件必须为对象数组", status_code=400)
+        return [{str(k): ("" if v is None else str(v)) for k, v in r.items()} for r in parsed]
+
+    if lower.endswith(".xlsx"):
+        wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+        ws = wb.active
+        if ws is None:
+            raise AppError("EMPTY_WORKBOOK", "Excel 文件无有效工作表", status_code=400)
+        rows_iter = ws.iter_rows(values_only=True)
+        headers: list[str] | None = None
+        result: list[dict[str, Any]] = []
+        for raw in rows_iter:
+            cells = ["" if c is None else str(c).strip() for c in raw]
+            if not any(cells):
+                continue
+            if headers is None:
+                headers = [c or f"col_{idx + 1}" for idx, c in enumerate(cells)]
+                continue
+            row_dict = {headers[idx]: (cells[idx] if idx < len(cells) else "") for idx in range(len(headers))}
+            if any(row_dict.values()):
+                result.append(row_dict)
+        wb.close()
+        return result
+
+    # Default: CSV with UTF-8-SIG / UTF-8 / GB18030 fallback
+    text: str | None = None
+    for enc in ("utf-8-sig", "utf-8", "gb18030"):
+        try:
+            text = data.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if text is None:
+        raise AppError("UNSUPPORTED_ENCODING", "无法识别 CSV 文件编码（支持 UTF-8 / GB18030）", status_code=400)
+
+    reader = csv.DictReader(io.StringIO(text))
+    if not reader.fieldnames:
+        raise AppError("EMPTY_CSV", "CSV 文件缺少表头行", status_code=400)
+    rows: list[dict[str, Any]] = []
+    for r in reader:
+        cleaned = {str(k).strip(): ("" if v is None else str(v).strip()) for k, v in r.items() if k is not None}
+        if any(cleaned.values()):
+            rows.append(cleaned)
+    return rows
+
+
+def create_import_batch_from_upload(
+    db: Session,
+    storage: StorageBackend,
+    *,
+    data: bytes,
+    filename: str,
+    content_type: str,
+    batch_type: str,
+    entity_id: int | None,
+    actor: CurrentUser,
+) -> tuple[ImportBatch, EvidenceFile, bool]:
+    """Stages 1 & 2: Archive original file (SHA-256) and store immutable raw rows (JSONB)."""
+    rows = _parse_tabular_rows(data, filename)
+    if not rows:
+        raise AppError("EMPTY_IMPORT_ROWS", "文件中未解析到任何有效数据行", status_code=400)
+
+    ef, deduplicated = archive_evidence_file(
+        db,
+        storage,
+        data=data,
+        filename=filename,
+        content_type=content_type,
+        file_category=f"import_{batch_type}",
+        entity_id=entity_id,
+        actor=actor,
+    )
+
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+    batch_code = f"IMP-{stamp}-{secrets.token_hex(2).upper()}"
+    batch = ImportBatch(
+        batch_code=batch_code,
+        entity_id=entity_id,
+        batch_type=batch_type,
+        evidence_file_id=ef.id,
+        status="uploaded",
+        total_rows=len(rows),
+        valid_rows=0,
+        error_rows=0,
+        summary_json={"headers": list(rows[0].keys()), "deduplicated_evidence": deduplicated},
+        created_by=actor.id,
+    )
+    db.add(batch)
+    db.flush()
+
+    db.add(
+        EvidenceLink(
+            evidence_file_id=ef.id,
+            target_type="import_batch",
+            target_id=str(batch.id),
+            relation_role="source_file",
+            created_by=actor.id,
+        )
+    )
+
+    for idx, raw_dict in enumerate(rows, start=1):
+        db.add(ImportRawRow(batch_id=batch.id, row_number=idx, raw_data=raw_dict))
+
+    write_audit_log(
+        db,
+        actor_user_id=actor.id,
+        actor_username=actor.username,
+        action="import_batch.upload",
+        resource_type="import_batch",
+        resource_id=batch.id,
+        after_snapshot={
+            "batch_code": batch.batch_code,
+            "batch_type": batch.batch_type,
+            "evidence_file_id": ef.id,
+            "total_rows": len(rows),
+        },
+        ip_address=actor.ip_address,
+    )
+    db.commit()
+    db.refresh(batch)
+    return batch, ef, deduplicated
+
+
+def _infer_mapping(headers: list[str]) -> dict[str, str]:
+    header_set = set(headers)
+    mapping: dict[str, str] = {}
+    for target_field, candidates in AUTO_FIELD_CANDIDATES.items():
+        for col in candidates:
+            if col in header_set:
+                mapping[target_field] = col
+                break
+    return mapping
+
+
+def map_import_batch(
+    db: Session,
+    *,
+    batch_id: int,
+    template_id: int | None,
+    column_mapping: dict[str, str] | None,
+    source_system: str,
+    actor: CurrentUser,
+) -> ImportBatch:
+    """Stage 3: Map immutable raw rows into staged rows according to template or auto-detected headers."""
+    batch = db.execute(select(ImportBatch).where(ImportBatch.id == batch_id)).scalar_one_or_none()
+    if not batch:
+        raise AppError("BATCH_NOT_FOUND", f"导入批次 {batch_id} 不存在", status_code=404)
+    if batch.status not in {"uploaded", "mapped", "validated"}:
+        raise AppError("INVALID_BATCH_STATE", f"当前批次状态为 {batch.status}，不允许重新映射", status_code=409)
+
+    raw_rows = db.execute(
+        select(ImportRawRow).where(ImportRawRow.batch_id == batch.id).order_by(ImportRawRow.row_number)
+    ).scalars().all()
+    if not raw_rows:
+        raise AppError("NO_RAW_ROWS", "该批次无原始行数据", status_code=400)
+
+    resolved_mapping: dict[str, str] = {}
+    if template_id is not None:
+        tpl = db.execute(select(ImportMappingTemplate).where(ImportMappingTemplate.id == template_id)).scalar_one_or_none()
+        if not tpl:
+            raise AppError("TEMPLATE_NOT_FOUND", f"映射模板 {template_id} 不存在", status_code=404)
+        resolved_mapping.update({str(k): str(v) for k, v in (tpl.column_mapping or {}).items()})
+        batch.template_id = tpl.id
+
+    if column_mapping:
+        resolved_mapping.update(column_mapping)
+
+    if not resolved_mapping:
+        resolved_mapping = _infer_mapping(list(raw_rows[0].raw_data.keys()))
+
+    db.execute(delete(ImportStagedRow).where(ImportStagedRow.batch_id == batch.id))
+
+    for rr in raw_rows:
+        norm: dict[str, Any] = {}
+        for target_field, src_col in resolved_mapping.items():
+            norm[target_field] = rr.raw_data.get(src_col, "")
+        src_key = str(norm.get("source_key", "")).strip() or None
+        db.add(
+            ImportStagedRow(
+                batch_id=batch.id,
+                raw_row_id=rr.id,
+                row_number=rr.row_number,
+                source_system=source_system,
+                source_key=src_key,
+                normalized_data=norm,
+                validation_status="pending",
+                validation_messages=[],
+                user_acknowledged=False,
+            )
+        )
+
+    before = {"status": batch.status}
+    batch.status = "mapped"
+    batch.summary_json = {**(batch.summary_json or {}), "column_mapping": resolved_mapping}
+    write_audit_log(
+        db,
+        actor_user_id=actor.id,
+        actor_username=actor.username,
+        action="import_batch.map",
+        resource_type="import_batch",
+        resource_id=batch.id,
+        before_snapshot=before,
+        after_snapshot={"status": batch.status, "column_mapping": resolved_mapping},
+        ip_address=actor.ip_address,
+    )
+    db.commit()
+    db.refresh(batch)
+    return batch
+
+
+def validate_import_batch(db: Session, *, batch_id: int, actor: CurrentUser) -> ImportBatch:
+    """Stage 4: Run Decimal precision, currency minor_unit, direction isolation, and idempotency validation."""
+    batch = db.execute(select(ImportBatch).where(ImportBatch.id == batch_id)).scalar_one_or_none()
+    if not batch:
+        raise AppError("BATCH_NOT_FOUND", f"导入批次 {batch_id} 不存在", status_code=404)
+    if batch.status not in {"mapped", "validated"}:
+        raise AppError("INVALID_BATCH_STATE", f"请先完成第 3 步字段映射（当前状态：{batch.status}）", status_code=409)
+
+    currencies = {c.code: c.minor_unit for c in db.execute(select(Currency)).scalars().all()}
+    staged_rows = db.execute(
+        select(ImportStagedRow).where(ImportStagedRow.batch_id == batch.id).order_by(ImportStagedRow.row_number)
+    ).scalars().all()
+
+    # Existing posted source keys for cross-batch idempotency protection
+    posted_keys = set(
+        db.execute(
+            select(ImportStagedRow.source_system, ImportStagedRow.source_key)
+            .join(ImportBatch, ImportBatch.id == ImportStagedRow.batch_id)
+            .where(ImportBatch.status == "posted", ImportStagedRow.source_key.is_not(None))
+        ).all()
+    )
+
+    seen_in_batch: set[tuple[str, str]] = set()
+    valid_count = 0
+    warning_count = 0
+    error_count = 0
+    total_amount = Decimal("0")
+
+    for row in staged_rows:
+        msgs: list[str] = []
+        status = "valid"
+        norm = dict(row.normalized_data or {})
+
+        # Currency validation
+        curr = str(norm.get("currency") or "CNY").strip().upper() or "CNY"
+        norm["currency"] = curr
+        if curr not in currencies:
+            status = "error"
+            msgs.append(f"未知币种代码: {curr}")
+            minor_unit = 2
+        else:
+            minor_unit = currencies[curr]
+
+        # Strict Decimal money validation
+        raw_amt = str(norm.get("amount", "")).replace(",", "").strip()
+        if not raw_amt:
+            status = "error"
+            msgs.append("金额字段为空")
+        else:
+            try:
+                parsed_amt = parse_decimal(raw_amt, field_name="amount")
+                quantized_amt = quantize_money(parsed_amt, minor_unit=minor_unit, field_name="amount")
+                norm["amount_normalized"] = str(quantized_amt)
+                total_amount += quantized_amt
+                if parsed_amt != quantized_amt and status != "error":
+                    status = "warning"
+                    msgs.append(f"金额尾差自动按 {curr}({minor_unit}位) 舍入：{raw_amt} → {quantized_amt}，需人工确认")
+            except ValueError as exc:
+                status = "error"
+                msgs.append(f"非法数值格式: {exc}")
+
+        # Direction isolation check
+        direction = str(norm.get("direction", "")).strip().lower()
+        if batch.batch_type == "invoice_input" and direction in {"sales", "output", "销项"}:
+            status = "error"
+            msgs.append("方向隔离拦截：进项发票批次禁止混入销项方向记录")
+        elif batch.batch_type == "invoice_output" and direction in {"purchase", "input", "进项"}:
+            status = "error"
+            msgs.append("方向隔离拦截：销项发票批次禁止混入进项方向记录")
+
+        # Idempotency check on (source_system, source_key)
+        if row.source_key:
+            key_pair = (row.source_system, row.source_key)
+            if key_pair in seen_in_batch:
+                status = "error"
+                msgs.append(f"批次内来源键重复: {row.source_key}")
+            elif key_pair in posted_keys:
+                status = "error"
+                msgs.append(f"已正式入库防重拦截: {row.source_key} 已存在于历史已过账批次")
+            seen_in_batch.add(key_pair)
+        elif status != "error":
+            status = "warning"
+            msgs.append("缺少唯一来源键(source_key)，建议人工核对防重后勾选确认")
+
+        row.normalized_data = norm
+        row.validation_status = status
+        row.validation_messages = msgs
+        if status == "valid":
+            valid_count += 1
+        elif status == "warning":
+            warning_count += 1
+        else:
+            error_count += 1
+
+    before = {"status": batch.status}
+    batch.status = "validated"
+    batch.valid_rows = valid_count
+    batch.error_rows = error_count
+    batch.summary_json = {
+        **(batch.summary_json or {}),
+        "warning_rows": warning_count,
+        "total_amount": str(total_amount),
+    }
+    write_audit_log(
+        db,
+        actor_user_id=actor.id,
+        actor_username=actor.username,
+        action="import_batch.validate",
+        resource_type="import_batch",
+        resource_id=batch.id,
+        before_snapshot=before,
+        after_snapshot={
+            "status": batch.status,
+            "valid_rows": valid_count,
+            "warning_rows": warning_count,
+            "error_rows": error_count,
+            "total_amount": str(total_amount),
+        },
+        ip_address=actor.ip_address,
+    )
+    db.commit()
+    db.refresh(batch)
+    return batch
+
+
+def acknowledge_staged_row(
+    db: Session,
+    *,
+    batch_id: int,
+    row_id: int,
+    acknowledged: bool,
+    actor: CurrentUser,
+) -> ImportStagedRow:
+    batch = db.execute(select(ImportBatch).where(ImportBatch.id == batch_id)).scalar_one_or_none()
+    if not batch or batch.status != "validated":
+        raise AppError("INVALID_BATCH_STATE", "仅已校验(validated)批次允许逐行人工确认", status_code=409)
+    row = db.execute(
+        select(ImportStagedRow).where(ImportStagedRow.id == row_id, ImportStagedRow.batch_id == batch_id)
+    ).scalar_one_or_none()
+    if not row:
+        raise AppError("STAGED_ROW_NOT_FOUND", "待确认行不存在", status_code=404)
+    row.user_acknowledged = acknowledged
+    write_audit_log(
+        db,
+        actor_user_id=actor.id,
+        actor_username=actor.username,
+        action="import_row.acknowledge",
+        resource_type="import_staged_row",
+        resource_id=row.id,
+        after_snapshot={"batch_id": batch_id, "row_number": row.row_number, "acknowledged": acknowledged},
+        ip_address=actor.ip_address,
+    )
+    db.commit()
+    db.refresh(row)
+    return row
+
+
+def confirm_import_batch(db: Session, *, batch_id: int, note: str | None, actor: CurrentUser) -> ImportBatch:
+    """Stage 5: Mandatory human confirmation gate before any batch can be posted."""
+    batch = db.execute(select(ImportBatch).where(ImportBatch.id == batch_id)).scalar_one_or_none()
+    if not batch:
+        raise AppError("BATCH_NOT_FOUND", f"导入批次 {batch_id} 不存在", status_code=404)
+    if batch.status != "validated":
+        raise AppError("INVALID_BATCH_STATE", f"仅已校验(validated)批次允许人工确认（当前：{batch.status}）", status_code=409)
+    if batch.error_rows > 0:
+        raise AppError("IMPORT_HAS_ERRORS", f"存在 {batch.error_rows} 条错误行，禁止确认入库", status_code=409)
+
+    unacked = db.execute(
+        select(ImportStagedRow).where(
+            ImportStagedRow.batch_id == batch.id,
+            ImportStagedRow.validation_status == "warning",
+            ImportStagedRow.user_acknowledged.is_(False),
+        )
+    ).scalars().all()
+    if unacked:
+        raise AppError(
+            "UNACKNOWLEDGED_WARNINGS",
+            f"尚有 {len(unacked)} 条预警差异行未逐行人工勾选确认，禁止确认批次",
+            status_code=409,
+        )
+
+    before = {"status": batch.status}
+    batch.status = "confirmed"
+    batch.confirmed_by = actor.id
+    batch.confirmed_at = datetime.now(timezone.utc)
+    if note:
+        batch.summary_json = {**(batch.summary_json or {}), "confirm_note": note}
+    write_audit_log(
+        db,
+        actor_user_id=actor.id,
+        actor_username=actor.username,
+        action="import_batch.confirm",
+        resource_type="import_batch",
+        resource_id=batch.id,
+        before_snapshot=before,
+        after_snapshot={"status": "confirmed", "confirmed_by": actor.username, "note": note},
+        ip_address=actor.ip_address,
+    )
+    db.commit()
+    db.refresh(batch)
+    return batch
+
+
+def post_import_batch(db: Session, *, batch_id: int, actor: CurrentUser) -> ImportBatch:
+    """Stage 6: Final formal commit (hard-blocked unless Stage 5 human confirmation completed)."""
+    batch = db.execute(select(ImportBatch).where(ImportBatch.id == batch_id)).scalar_one_or_none()
+    if not batch:
+        raise AppError("BATCH_NOT_FOUND", f"导入批次 {batch_id} 不存在", status_code=404)
+    if batch.status != "confirmed" or batch.confirmed_by is None or batch.confirmed_at is None:
+        raise AppError(
+            "CONFIRMATION_REQUIRED",
+            f"禁止跳过第 5 步人工确认直接入库（当前状态：{batch.status}）",
+            status_code=409,
+        )
+
+    before = {"status": batch.status}
+    batch.status = "posted"
+    batch.posted_by = actor.id
+    batch.posted_at = datetime.now(timezone.utc)
+    write_audit_log(
+        db,
+        actor_user_id=actor.id,
+        actor_username=actor.username,
+        action="import_batch.post",
+        resource_type="import_batch",
+        resource_id=batch.id,
+        before_snapshot=before,
+        after_snapshot={"status": "posted", "posted_by": actor.username},
+        ip_address=actor.ip_address,
+    )
+    db.commit()
+    db.refresh(batch)
+    return batch
+
+
+def reject_import_batch(db: Session, *, batch_id: int, reason: str, actor: CurrentUser) -> ImportBatch:
+    batch = db.execute(select(ImportBatch).where(ImportBatch.id == batch_id)).scalar_one_or_none()
+    if not batch:
+        raise AppError("BATCH_NOT_FOUND", f"导入批次 {batch_id} 不存在", status_code=404)
+    if batch.status == "posted":
+        raise AppError("ALREADY_POSTED", "已正式入库的批次不可驳回，请通过后续红冲流程处理", status_code=409)
+
+    before = {"status": batch.status}
+    batch.status = "rejected"
+    batch.rejected_reason = reason.strip()
+    write_audit_log(
+        db,
+        actor_user_id=actor.id,
+        actor_username=actor.username,
+        action="import_batch.reject",
+        resource_type="import_batch",
+        resource_id=batch.id,
+        before_snapshot=before,
+        after_snapshot={"status": "rejected", "reason": batch.rejected_reason},
+        ip_address=actor.ip_address,
+    )
+    db.commit()
+    db.refresh(batch)
+    return batch

@@ -1,0 +1,244 @@
+from __future__ import annotations
+
+import secrets
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+import pytest
+from sqlalchemy import text
+
+from app.core.config import get_settings
+from app.core.database import build_engine, build_session_factory, get_db
+from app.core.storage import LocalStorageBackend
+from app.main import create_app
+from app.modules.evidence.router import get_storage
+
+
+@pytest.fixture()
+def stage1_client(tmp_path: Path):
+    settings = get_settings()
+    test_db_url = settings.test_database_url or settings.database_url
+    assert "workos_v2_test" in test_db_url
+
+    test_engine = build_engine(test_db_url)
+    test_session_factory = build_session_factory(test_engine)
+    storage = LocalStorageBackend(tmp_path / "storage")
+
+    def override_get_db():
+        db = test_session_factory()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app = create_app(settings)
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_storage] = lambda: storage
+
+    try:
+        with TestClient(app) as client:
+            yield client, test_session_factory
+    finally:
+        test_engine.dispose()
+
+
+def _login(client: TestClient, username: str, password: str = "WorkOS2026!") -> dict:
+    res = client.post("/api/v1/foundation/auth/login", json={"username": username, "password": password})
+    assert res.status_code == 200, res.text
+    return res.json()
+
+
+def test_rbac_auth_master_data_and_immutable_audit(stage1_client) -> None:
+    client, session_factory = stage1_client
+    suffix = secrets.token_hex(3).upper()
+
+    # 1. Unauthenticated access must fail with 401
+    assert client.get("/api/v1/foundation/entities").status_code == 401
+
+    # 2. Viewer role can read, but write endpoints must return 403
+    me = _login(client, "shenji")
+    assert "viewer" in me["roles"]
+    assert client.get("/api/v1/foundation/currencies").status_code == 200
+    deny_ent = client.post(
+        "/api/v1/foundation/entities",
+        json={"code": f"ENT{suffix}", "name": "无权创建主体", "taxpayer_type": "general", "base_currency": "CNY"},
+    )
+    assert deny_ent.status_code == 403
+    deny_upload = client.post(
+        "/api/v1/evidence/files/upload",
+        files={"file": ("test.txt", b"viewer cannot upload", "text/plain")},
+    )
+    assert deny_upload.status_code == 403
+
+    # 3. Owner role can create entities, parties, tax rates; binary floats are rejected
+    _login(client, "jinfenghua")
+    ent_res = client.post(
+        "/api/v1/foundation/entities",
+        json={
+            "code": f"ENT{suffix}",
+            "name": f"测试咖啡主体-{suffix}",
+            "tax_id": "9133-0100-MA2K88991X",
+            "taxpayer_type": "general",
+            "base_currency": "CNY",
+        },
+    )
+    assert ent_res.status_code == 201, ent_res.text
+    entity_id = ent_res.json()["id"]
+
+    party_res = client.post(
+        "/api/v1/foundation/parties",
+        json={
+            "entity_id": entity_id,
+            "code": f"SUP{suffix}",
+            "name": "云南保山测试庄园",
+            "party_roles": ["supplier"],
+            "tax_id": "9153 0502 ma6n88",
+            "default_currency": "CNY",
+        },
+    )
+    assert party_res.status_code == 201, party_res.text
+    assert party_res.json()["normalized_tax_id"] == "91530502MA6N88"
+
+    # Binary float rejected on tax_rate
+    bad_tax = client.post(
+        "/api/v1/foundation/tax-rates",
+        json={"code": f"FLOAT{suffix}", "name": "bad", "rate": 0.13, "effective_from": "2026-01-01"},
+    )
+    assert bad_tax.status_code == 422
+
+    ok_tax = client.post(
+        "/api/v1/foundation/tax-rates",
+        json={"code": f"VAT3_{suffix}", "name": "测试3%", "rate": "0.03", "effective_from": "2026-01-01"},
+    )
+    assert ok_tax.status_code == 201, ok_tax.text
+    assert ok_tax.json()["rate"] == "0.030000"
+
+    # 4. Audit logs captured actions AND database trigger blocks UPDATE/DELETE
+    logs = client.get("/api/v1/foundation/audit-logs?limit=20").json()
+    actions = {item["action"] for item in logs}
+    assert {"auth.login", "entity.create", "party.create", "tax_rate.create"}.issubset(actions)
+    first_log_id = logs[0]["id"]
+
+    with session_factory() as db:
+        with pytest.raises(Exception, match="append-only"):
+            db.execute(text("UPDATE audit_logs SET action = 'tampered' WHERE id = :i"), {"i": first_log_id})
+            db.commit()
+        db.rollback()
+        with pytest.raises(Exception, match="append-only"):
+            db.execute(text("DELETE FROM audit_logs WHERE id = :i"), {"i": first_log_id})
+            db.commit()
+        db.rollback()
+
+
+def test_evidence_sha256_dedup_and_six_stage_import_state_machine(stage1_client) -> None:
+    client, _ = stage1_client
+    suffix = secrets.token_hex(3).upper()
+    _login(client, "chenhang")  # finance_clerk
+
+    # 1. Evidence upload + SHA-256 deduplication + verified download
+    payload_bytes = f"Work-OS 2.0 real bank receipt content {suffix}".encode("utf-8")
+    r1 = client.post(
+        "/api/v1/evidence/files/upload",
+        data={"file_category": "bank_receipt"},
+        files={"file": ("receipt.txt", payload_bytes, "text/plain")},
+    )
+    assert r1.status_code == 201, r1.text
+    f1 = r1.json()
+    assert f1["deduplicated"] is False
+
+    r2 = client.post(
+        "/api/v1/evidence/files/upload",
+        data={"file_category": "bank_receipt"},
+        files={"file": ("receipt_copy.txt", payload_bytes, "text/plain")},
+    )
+    assert r2.status_code == 201, r2.text
+    f2 = r2.json()
+    assert f2["deduplicated"] is True
+    assert f2["file"]["id"] == f1["file"]["id"]
+    assert f2["file"]["sha256"] == f1["file"]["sha256"]
+
+    dl = client.get(f"/api/v1/evidence/files/{f1['file']['id']}/download")
+    assert dl.status_code == 200
+    assert dl.content == payload_bytes
+    assert dl.headers["x-evidence-sha256"] == f1["file"]["sha256"]
+
+    # 2. Six-stage import using real Desktop\数据 standard CSV column headers
+    csv_text = (
+        "交易日期,收支方向,金额,账户,流水号,币种,摘要\n"
+        f"2026-12-08,收入,10000.00,1394,BK_{suffix}_01,CNY,天猫结算回款\n"
+        f"2026-12-08,支出,1700.236,1394,BK_{suffix}_02,CNY,尾差预警测试\n"
+    ).encode("utf-8-sig")
+
+    up = client.post(
+        "/api/v1/evidence/import-batches/upload",
+        data={"batch_type": "bank_statement"},
+        files={"file": ("bank_2026.csv", csv_text, "text/csv")},
+    )
+    assert up.status_code == 201, up.text
+    batch_id = up.json()["id"]
+    assert up.json()["status"] == "uploaded"
+    assert up.json()["total_rows"] == 2
+
+    # Skipping human confirmation to post directly MUST be blocked (409)
+    skip_post = client.post(f"/api/v1/evidence/import-batches/{batch_id}/post")
+    assert skip_post.status_code == 409
+
+    # Stage 3: Map (auto-maps real Chinese headers)
+    mapped = client.post(
+        f"/api/v1/evidence/import-batches/{batch_id}/map",
+        json={"source_system": f"bank_{suffix}"},
+    )
+    assert mapped.status_code == 200, mapped.text
+    assert mapped.json()["status"] == "mapped"
+
+    # Stage 4: Validate -> row 2 has 3-decimal CNY amount, triggers warning
+    validated = client.post(f"/api/v1/evidence/import-batches/{batch_id}/validate")
+    assert validated.status_code == 200, validated.text
+    assert validated.json()["status"] == "validated"
+    assert validated.json()["valid_rows"] == 1
+    assert validated.json()["error_rows"] == 0
+
+    # Stage 5 confirm MUST fail while warning row is unacknowledged
+    blocked_confirm = client.post(f"/api/v1/evidence/import-batches/{batch_id}/confirm", json={})
+    assert blocked_confirm.status_code == 409
+
+    # Acknowledge warning row explicitly
+    detail = client.get(f"/api/v1/evidence/import-batches/{batch_id}").json()
+    warn_rows = [r for r in detail["staged_rows"] if r["validation_status"] == "warning"]
+    assert len(warn_rows) == 1
+    ack = client.post(
+        f"/api/v1/evidence/import-batches/{batch_id}/rows/{warn_rows[0]['id']}/acknowledge",
+        json={"acknowledged": True},
+    )
+    assert ack.status_code == 200, ack.text
+
+    # Stage 5: Confirm succeeds and records confirmed_by + confirmed_at
+    confirmed = client.post(
+        f"/api/v1/evidence/import-batches/{batch_id}/confirm",
+        json={"note": "人工核对尾差 1700.24 通过"},
+    )
+    assert confirmed.status_code == 200, confirmed.text
+    assert confirmed.json()["status"] == "confirmed"
+    assert confirmed.json()["confirmed_by"] is not None
+    assert confirmed.json()["confirmed_at"] is not None
+
+    # Stage 6: Post succeeds after confirmation
+    posted = client.post(f"/api/v1/evidence/import-batches/{batch_id}/post")
+    assert posted.status_code == 200, posted.text
+    assert posted.json()["status"] == "posted"
+
+    # 3. Direction isolation check: sales row inside invoice_input batch MUST produce error
+    bad_inv_csv = (
+        "发票号码,方向,往来单位,开票日期,价税合计,税额,币种,汇率,汇率日期\n"
+        f"INV_{suffix}_BAD,sales,误传销项票,2026-12-08,100.00,11.50,CNY,1,2026-12-08\n"
+    ).encode("utf-8-sig")
+    bad_up = client.post(
+        "/api/v1/evidence/import-batches/upload",
+        data={"batch_type": "invoice_input"},
+        files={"file": ("bad_in.csv", bad_inv_csv, "text/csv")},
+    )
+    bad_id = bad_up.json()["id"]
+    client.post(f"/api/v1/evidence/import-batches/{bad_id}/map", json={"source_system": f"inv_{suffix}"})
+    bad_val = client.post(f"/api/v1/evidence/import-batches/{bad_id}/validate")
+    assert bad_val.json()["error_rows"] == 1
+    assert client.post(f"/api/v1/evidence/import-batches/{bad_id}/confirm", json={}).status_code == 409

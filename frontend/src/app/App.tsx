@@ -1,48 +1,357 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
+import { CheckCircleOutlined, CloseOutlined, LogoutOutlined, SearchOutlined } from "@ant-design/icons";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { BrowserRouter, useLocation, useNavigate } from "react-router-dom";
+import { ALL_NAV_ITEMS, findDomainByPath, findNavItem, NAV_DOMAINS } from "./navigation";
+import { EvidenceCenterPage, SixStageImportPage } from "../modules/evidence/EvidenceViews";
+import { DictionariesPage, MasterDataPage, RbacAuditPage } from "../modules/foundation/FoundationViews";
+import { LoginView } from "../modules/foundation/LoginView";
+import { CockpitPage, PlannedStagePage } from "../modules/overview/OverviewAndPlannedViews";
+import { l1Api, type UserProfile } from "../shared/api/l1";
 
-import { LayoutShell } from "@/app/LayoutShell";
-import { ALL_NAV_ITEMS } from "@/app/navigation";
-import { StagePlaceholderPage } from "@/modules/system/StagePlaceholderPage";
-import { SystemStatusPage } from "@/modules/system/SystemStatusPage";
+function CommandPalette({
+  open,
+  onClose,
+  onNavigate,
+}: {
+  open: boolean;
+  onClose: () => void;
+  onNavigate: (path: string) => void;
+}) {
+  const [query, setQuery] = useState("");
+  useEffect(() => {
+    if (open) setQuery("");
+  }, [open]);
 
-const queryClient = new QueryClient({
-  defaultOptions: {
-    queries: {
-      retry: 1,
-      refetchOnWindowFocus: false,
-    },
-  },
-});
+  const matches = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return ALL_NAV_ITEMS;
+    return ALL_NAV_ITEMS.filter(
+      (i) =>
+        i.label.toLowerCase().includes(q) ||
+        i.subtitle.toLowerCase().includes(q) ||
+        i.domainLabel.toLowerCase().includes(q),
+    );
+  }, [query]);
 
-export function App() {
+  if (!open) return null;
   return (
-    <QueryClientProvider client={queryClient}>
-      <BrowserRouter>
-        <Routes>
-          <Route element={<LayoutShell />}>
-            {ALL_NAV_ITEMS.map((item) => (
-              <Route
-                key={item.path}
-                path={item.path}
-                element={
-                  item.isSystemHome ? (
-                    <SystemStatusPage />
-                  ) : (
-                    <StagePlaceholderPage
-                      label={item.label}
-                      layer={item.layer}
-                      stageCode={item.stageCode}
-                      columns={item.columns}
-                    />
-                  )
-                }
-              />
+    <div className="cmd-backdrop" onClick={onClose}>
+      <div className="cmd-modal" onClick={(e) => e.stopPropagation()}>
+        <div className="cmd-input-wrap">
+          <SearchOutlined style={{ color: "var(--text-muted)", fontSize: 16 }} />
+          <input
+            autoFocus
+            className="cmd-input"
+            placeholder="快速跳转模块（原件、六段式导入、主数据、审计、币种税率...）"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") onClose();
+              if (e.key === "Enter" && matches[0]) {
+                onNavigate(matches[0].path);
+                onClose();
+              }
+            }}
+          />
+          <span className="wos-kbd" style={{ background: "#f1f5f9", color: "#475569" }}>
+            ESC
+          </span>
+        </div>
+        <div className="cmd-list">
+          {matches.map((item) => (
+            <button
+              key={item.path}
+              className="cmd-item"
+              onClick={() => {
+                onNavigate(item.path);
+                onClose();
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <span style={{ fontSize: 15, opacity: 0.85 }}>{item.icon}</span>
+                <div>
+                  <div style={{ fontWeight: 600 }}>{item.label}</div>
+                  <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>{item.subtitle}</div>
+                </div>
+              </div>
+              <span className="pill pill-neutral">{item.domainLabel}</span>
+            </button>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function AuthenticatedWorkbench({
+  user,
+  onLogout,
+}: {
+  user: UserProfile;
+  onLogout: () => void;
+}) {
+  const location = useLocation();
+  const navigate = useNavigate();
+
+  const [cmdOpen, setCmdOpen] = useState(false);
+  const [openTabs, setOpenTabs] = useState<string[]>(["/"]);
+  const [toast, setToast] = useState<string | null>(null);
+
+  const showToast = useCallback((msg: string) => setToast(msg), []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const t = window.setTimeout(() => setToast(null), 3600);
+    return () => window.clearTimeout(t);
+  }, [toast]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCmdOpen((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  const currentItem = useMemo(() => findNavItem(location.pathname), [location.pathname]);
+  const currentDomain = useMemo(() => findDomainByPath(location.pathname), [location.pathname]);
+
+  useEffect(() => {
+    setOpenTabs((prev) =>
+      prev.includes(currentItem.path) ? prev : [...prev, currentItem.path].slice(-8),
+    );
+  }, [currentItem.path]);
+
+  const goPath = useCallback(
+    (path: string) => {
+      setOpenTabs((prev) => (prev.includes(path) ? prev : [...prev, path].slice(-8)));
+      navigate(path);
+    },
+    [navigate],
+  );
+
+  const closeTab = (path: string) => {
+    if (path === "/") return;
+    setOpenTabs((prev) => {
+      const next = prev.filter((p) => p !== path);
+      if (location.pathname === path) {
+        navigate(next[next.length - 1] || "/");
+      }
+      return next.length > 0 ? next : ["/"];
+    });
+  };
+
+  const renderPage = () => {
+    switch (currentItem.path) {
+      case "/":
+        return <CockpitPage onNavigate={goPath} />;
+      case "/foundation/master-data":
+        return <MasterDataPage onNotify={showToast} />;
+      case "/foundation/dictionaries":
+        return <DictionariesPage onNotify={showToast} />;
+      case "/foundation/rbac":
+        return <RbacAuditPage onNotify={showToast} />;
+      case "/evidence/files":
+        return <EvidenceCenterPage onNotify={showToast} />;
+      case "/evidence/imports":
+        return <SixStageImportPage onNotify={showToast} />;
+      default:
+        return <PlannedStagePage navItem={currentItem} onNavigate={goPath} />;
+    }
+  };
+
+  const handleLogoutClick = async () => {
+    try {
+      await l1Api.logout();
+    } finally {
+      onLogout();
+    }
+  };
+
+  return (
+    <div className="wos-shell">
+      <header className="wos-topbar">
+        <div className="wos-brand-area">
+          <div className="wos-brand" onClick={() => goPath("/")}>
+            <div className="wos-logo-mark">W</div>
+            <div className="wos-brand-text">
+              <div className="wos-brand-title">
+                Work-OS <span className="wos-brand-ver">2.0</span>
+              </div>
+              <div className="wos-brand-sub">阶段 1 · 真实数据库运行中</div>
+            </div>
+          </div>
+
+          <nav className="wos-l1-nav" aria-label="一级导航">
+            {NAV_DOMAINS.map((d) => {
+              const active = d.key === currentDomain.key;
+              return (
+                <button
+                  key={d.key}
+                  className={`wos-l1-item ${active ? "active" : ""}`}
+                  onClick={() => goPath(d.defaultPath)}
+                >
+                  {d.icon}
+                  <span>{d.label}</span>
+                </button>
+              );
+            })}
+          </nav>
+        </div>
+
+        <div className="wos-top-controls">
+          <button className="wos-search-trigger" onClick={() => setCmdOpen(true)}>
+            <SearchOutlined />
+            <span>搜索</span>
+            <span className="wos-kbd">Ctrl K</span>
+          </button>
+
+          <span className="wos-role-pill" title={`角色: ${user.roles.join(", ")}`}>
+            <span className="wos-role-dot" />
+            {user.display_name} · {user.roles[0] ?? "user"}
+          </span>
+
+          <button
+            className="wos-search-trigger"
+            onClick={() => void handleLogoutClick()}
+            title="退出当前具名会话"
+          >
+            <LogoutOutlined />
+            <span>退出</span>
+          </button>
+        </div>
+      </header>
+
+      <div className="wos-body">
+        <aside className="wos-sidebar">
+          <div>
+            <div className="wos-side-group-header">
+              <div className="wos-side-domain-title">
+                {currentDomain.icon}
+                <span>{currentDomain.label}</span>
+              </div>
+              <span className="wos-side-domain-tag">{currentDomain.tag}</span>
+            </div>
+
+            {currentDomain.sections.map((sec, idx) => (
+              <div key={sec.title || idx} className="wos-side-section">
+                {sec.title && <div className="wos-side-section-label">{sec.title}</div>}
+                {sec.items.map((item) => {
+                  const active = item.path === currentItem.path;
+                  return (
+                    <button
+                      key={item.path}
+                      className={`wos-l2-item ${active ? "active" : ""}`}
+                      onClick={() => goPath(item.path)}
+                    >
+                      <span className="wos-l2-left">
+                        <span className="wos-l2-icon">{item.icon}</span>
+                        <span>{item.label}</span>
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
             ))}
-            <Route path="*" element={<Navigate to="/" replace />} />
-          </Route>
-        </Routes>
-      </BrowserRouter>
-    </QueryClientProvider>
+          </div>
+
+          <div className="wos-sidebar-footer">
+            <div className="wos-sidebar-footer-row">
+              <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>当前实施阶段</span>
+              <span className="mono" style={{ fontWeight: 700, color: "var(--brand-primary)" }}>
+                Stage 1
+              </span>
+            </div>
+            <div className="wos-sidebar-footer-row">
+              <span>主线服务端口</span>
+              <span className="mono" style={{ color: "#059669", fontWeight: 600 }}>
+                :8280
+              </span>
+            </div>
+          </div>
+        </aside>
+
+        <div className="wos-workspace-col">
+          <div className="wos-tabbar">
+            <div className="wos-tabs-scroll">
+              {openTabs.map((path) => {
+                const item = findNavItem(path);
+                const active = path === currentItem.path;
+                return (
+                  <div
+                    key={path}
+                    className={`wos-tab-chip ${active ? "active" : ""}`}
+                    onClick={() => navigate(path)}
+                  >
+                    <span>{item.label}</span>
+                    {path !== "/" && (
+                      <span
+                        className="wos-tab-close"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          closeTab(path);
+                        }}
+                      >
+                        <CloseOutlined />
+                      </span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+            <div className="wos-preview-notice">
+              <span>Work-OS 2.0 主线（PostgreSQL 实库）</span>
+            </div>
+          </div>
+
+          <main className="wos-main">
+            <div className="wos-page-container">{renderPage()}</div>
+          </main>
+        </div>
+      </div>
+
+      <CommandPalette open={cmdOpen} onClose={() => setCmdOpen(false)} onNavigate={goPath} />
+
+      {toast && (
+        <div className="wos-toast">
+          <CheckCircleOutlined style={{ color: "#34d399", fontSize: 15 }} />
+          <span>{toast}</span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default function App() {
+  const [user, setUser] = useState<UserProfile | null>(null);
+  const [checking, setChecking] = useState(true);
+
+  useEffect(() => {
+    l1Api
+      .me()
+      .then((u) => setUser(u))
+      .catch(() => setUser(null))
+      .finally(() => setChecking(false));
+  }, []);
+
+  if (checking) {
+    return (
+      <div style={{ display: "flex", height: "100vh", alignItems: "center", justifyContent: "center", color: "#64748b" }}>
+        正在校验 Work-OS 2.0 服务端会话...
+      </div>
+    );
+  }
+
+  if (!user) {
+    return <LoginView onLoggedIn={(u) => setUser(u)} />;
+  }
+
+  return (
+    <BrowserRouter>
+      <AuthenticatedWorkbench user={user} onLogout={() => setUser(null)} />
+    </BrowserRouter>
   );
 }
