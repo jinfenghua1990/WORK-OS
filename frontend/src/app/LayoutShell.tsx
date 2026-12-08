@@ -3,6 +3,7 @@ import { Outlet, useLocation, useNavigate } from "react-router-dom";
 
 import { findActiveNavGroup, NAV_GROUPS } from "@/app/navigation";
 import { systemApi } from "@/shared/api/client";
+import { BrandMarkIcon } from "@/shared/components/Icons";
 
 export function LayoutShell() {
   const location = useLocation();
@@ -22,7 +23,9 @@ export function LayoutShell() {
     <div className="wb-shell">
       <header className="wb-topbar">
         <div className="wb-brand" onClick={() => navigate("/")}>
-          Work-OS
+          <BrandMarkIcon />
+          <span className="wb-brand-name">Work-OS</span>
+          <span className="wb-brand-ver">2.0</span>
         </div>
 
         <nav className="wb-top-nav" aria-label="一级菜单">
@@ -33,18 +36,21 @@ export function LayoutShell() {
               className={`wb-top-tab${activeGroup.key === group.key ? " is-active" : ""}`}
               onClick={() => navigate(group.defaultPath)}
             >
-              {group.label}
+              {group.icon}
+              <span>{group.label}</span>
             </button>
           ))}
         </nav>
 
-        <div className="wb-top-status">
-          <span className={`wb-dot ${health?.db_ok ? "ok" : "err"}`} />
-          <span>
-            {health
-              ? `PG · ${health.base_currency} · :${health.app_port}`
-              : "PG · ..."}
-          </span>
+        <div className="wb-top-right">
+          <div className="wb-top-status">
+            <span className={`wb-dot ${health?.db_ok ? "ok" : "err"}`} />
+            <span>
+              {health
+                ? `PG · ${health.base_currency} · :${health.app_port}`
+                : "PG · ..."}
+            </span>
+          </div>
         </div>
       </header>
 
@@ -62,7 +68,8 @@ export function LayoutShell() {
                   className={`wb-side-item${location.pathname === item.path ? " is-active" : ""}`}
                   onClick={() => navigate(item.path)}
                 >
-                  {item.label}
+                  {item.icon}
+                  <span>{item.label}</span>
                 </button>
               ))}
             </div>
