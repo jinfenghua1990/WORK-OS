@@ -19,7 +19,7 @@ import {
 } from "../modules/treasury/TreasuryViews";
 import { InvoiceRegisterPage } from "../modules/treasury/InvoiceRegisterPage";
 import { CoffeeInventoryPage, CoffeeItemsAndBomPage, CoffeeProcurementPage, CoffeeSalesPage } from "../modules/coffee/CoffeeViews";
-import { BusinessScopeAdmin, FinanceAssignmentPage, ProjectInvoiceInbox } from "../modules/business_bridge/BusinessBridgePages";
+import { BusinessScopeAdmin, FinanceAssignmentPage, ProjectInvoiceInbox, SharedInvoicePage } from "../modules/business_bridge/BusinessBridgePages";
 import { CockpitPage, PlannedStagePage } from "../modules/overview/OverviewAndPlannedViews";
 import { WorkbenchPage } from "../modules/overview/WorkbenchPage";
 import { l1Api, type UserProfile } from "../shared/api/l1";
@@ -207,8 +207,7 @@ function AuthenticatedWorkbench({
       case "/treasury/invoices-assignment":
         return <FinanceAssignmentPage currentUser={user} />;
       case "/shared/invoices":
-        return <FinanceAssignmentPage currentUser={user} presetBusinessCode="shared" heading="公共分摊发票"
-          note="公共分摊发票由财务统一归属，用于房租、物流、推广等共同费用；不会进入项目领取池，后续按分摊规则计入各业务线。" />;
+        return <SharedInvoicePage currentUser={user} onNavigate={goPath} />;
       case "/coffee/invoices":
         return <ProjectInvoiceInbox businessCode="coffee" currentUser={user} />;
       case "/projects/exhibitions/invoices":

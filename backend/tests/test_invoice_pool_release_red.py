@@ -317,3 +317,34 @@ def test_shared_allocation_never_asks_a_project_to_claim(stage2_client):
     assert r.status_code == 200, r.text
     assert c.get(BASE + f"/finance/invoices/{iid}").json()["claim_status"] == "available"
     assert token + "SH" not in {x["invoice_no"] for x in c.get(BASE + "/finance/invoices", params=params).json()}
+
+
+def test_paged_finance_list_supports_shared_scope_search_and_pages(stage2_client):
+    c, _ = stage2_client
+    _login(c, "jinfenghua")
+    token = secrets.token_hex(4)
+    eid, lines, users = _setup(c, token)
+    shared = lines["shared"]
+    nos = [token + "P1", token + "P2", token + "P3"]
+    for i, no in enumerate(nos):
+        iid = _invoice(c, eid, no, str(100 + i), "13")
+        _allocate(c, iid, [{"business_line_id": shared, "net": str(100 + i), "tax": "13"}])
+    # 未归属公共的发票不会出现在公共分摊页。
+    _invoice(c, eid, token + "X9", "90", "11.7")
+
+    url = BASE + "/finance/invoices/page"
+    q = {"direction": "input", "entity_id": eid, "business_line_id": shared, "page": 1, "page_size": 2}
+    first = c.get(url, params=q)
+    assert first.status_code == 200, first.text
+    body = first.json()
+    assert body["total"] == 3 and body["page"] == 1 and len(body["items"]) == 2
+    second = c.get(url, params={**q, "page": 2}).json()
+    assert len(second["items"]) == 1
+    assert {x["invoice_no"] for x in body["items"]} | {x["invoice_no"] for x in second["items"]} == set(nos)
+
+    # 关键词与年份过滤沿用台账口径。
+    hit = c.get(url, params={**q, "search": token + "P2"}).json()
+    assert hit["total"] == 1 and hit["items"][0]["invoice_no"] == token + "P2"
+    assert c.get(url, params={**q, "year": 2026}).json()["total"] == 3
+    assert c.get(url, params={**q, "year": 2025}).json()["total"] == 0
+    assert c.get(url, params={**q, "assignment": "assigned"}).json()["total"] == 3

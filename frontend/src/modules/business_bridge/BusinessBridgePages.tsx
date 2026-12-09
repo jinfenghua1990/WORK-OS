@@ -2,6 +2,8 @@ import { useCallback, useEffect, useState } from "react";
 import { Alert, Button, Input, Modal, Select, Space, Table, Tabs, Tag } from "antd";
 import { apiFetch } from "../../shared/api/client";
 import { l1Api, type UserProfile } from "../../shared/api/l1";
+import { l3Api, type InvoicePreviewDTO } from "../../shared/api/l3";
+import { InvoicePreview } from "../treasury/InvoicePreview";
 
 const base="/api/v1/business-bridge";
 const get=<T,>(path:string)=>apiFetch<T>(base+path);
@@ -46,9 +48,7 @@ function SplitEditor({title,initial,options,save,close}:{title:string;initial:Ed
         <Input.TextArea style={{marginTop:12}} placeholder="分配、修改或撤回原因（必填）" value={reason} onChange={e=>setReason(e.target.value)}/>
     </Modal>
 }
-export function FinanceAssignmentPage({currentUser,direction:fixedDirection,presetBusinessCode,heading,note}:
-    {currentUser:UserProfile;direction?:"input"|"output";presetBusinessCode?:string;heading?:string;note?:string}){
-    const sharedOnly=presetBusinessCode==="shared";
+export function FinanceAssignmentPage({currentUser,direction:fixedDirection}:{currentUser:UserProfile;direction?:"input"|"output"}){
     const [direction,setDirection]=useState(fixedDirection??"input");
     const [items,setItems]=useState<Invoice[]>([]);
     const [lines,setLines]=useState<{value:number;label:string}[]>([]);
@@ -61,33 +61,28 @@ export function FinanceAssignmentPage({currentUser,direction:fixedDirection,pres
     const [edit,setEdit]=useState<Invoice|null>(null);
     const [failure,setFailure]=useState("");
     const [busy,setBusy]=useState(false);
-    // 预置业务线的页面必须等业务线取回后再查，否则会先闪一次全量数据。
-    const presetReady=!presetBusinessCode||lineFilter!==undefined;
     const reload=useCallback(async()=>{
-        if(!presetReady)return;
         setBusy(true);setFailure("");setItems([]);
         try{const q=new URLSearchParams({direction,assignment:filter,after_id:String(cursor),limit:"100"});if(entity)q.set("entity_id",String(entity));
             if(lineFilter)q.set("business_line_id",String(lineFilter));if(claimFilter!=="all")q.set("claim_status",claimFilter);
             setItems(await get<Invoice[]>("/finance/invoices?"+q.toString()));
         }catch(e){setFailure(err(e))}finally{setBusy(false)}
-    },[direction,entity,cursor,filter,lineFilter,claimFilter,presetReady]);
+    },[direction,entity,cursor,filter,lineFilter,claimFilter]);
     useEffect(()=>{void reload()},[reload]);
     useEffect(()=>{Promise.all([l1Api.entities(),l1Api.businessLines()]).then(([es,ls])=>{
-        const allowed=ls.filter(l=>l.is_active&&["coffee","exhibition","alsvid","shared"].includes(l.code));
         setEntities(es.filter(e=>e.is_active).map(e=>({value:e.id,label:e.name})));
-        setLines(allowed.map(l=>({value:l.id,label:l.name})));
-        if(presetBusinessCode){const hit=allowed.find(l=>l.code===presetBusinessCode);if(hit)setLineFilter(hit.id)}
-    }).catch(e=>setFailure(err(e)))},[presetBusinessCode]);
+        setLines(ls.filter(l=>l.is_active&&["coffee","exhibition","alsvid","shared"].includes(l.code)).map(l=>({value:l.id,label:l.name})))
+    }).catch(e=>setFailure(err(e)))},[]);
     return <section>
-        <h2>{heading??"发票业务归属"}</h2><Alert message={note??"一级归属仅由财务维护；项目内部分类由项目自己完成。不生成会计凭证。"} type="info"/>
+        <h2>发票业务归属</h2><Alert message="一级归属仅由财务维护；项目内部分类由项目自己完成。不生成会计凭证。" type="info"/>
         {failure&&<Alert type="error" message={failure}/>}
         <Space wrap style={{margin:"12px 0"}}>
         {!fixedDirection&&<Select value={direction} onChange={v=>{setDirection(v);setCursor(0)}} options={[{value:"input",label:"取得发票"},{value:"output",label:"开具发票"}]}/>}
         <Select allowClear placeholder="经营主体" style={{width:200}} options={entities} value={entity} onChange={v=>{setEntity(v);setCursor(0)}}/>
-        {!presetBusinessCode&&<Select allowClear placeholder="业务线" style={{width:160}} options={lines} value={lineFilter} onChange={v=>{setLineFilter(v);setCursor(0)}}/>}
+        <Select allowClear placeholder="业务线" style={{width:160}} options={lines} value={lineFilter} onChange={v=>{setLineFilter(v);setCursor(0)}}/>
         <Select value={filter} style={{width:130}} onChange={v=>{setFilter(v);setCursor(0)}} options={[{value:"all",label:"全部归属"},...Object.entries(status).map(([value,label])=>({value,label}))]}/>
-        {!sharedOnly&&<Select value={claimFilter} style={{width:160}} onChange={v=>{setClaimFilter(v);setCursor(0)}}
-          options={[{value:"all",label:"全部领取状态"},...Object.entries(claimLabel).map(([value,label])=>({value,label}))]}/>}
+        <Select value={claimFilter} style={{width:160}} onChange={v=>{setClaimFilter(v);setCursor(0)}}
+          options={[{value:"all",label:"全部领取状态"},...Object.entries(claimLabel).map(([value,label])=>({value,label}))]}/>
         <Button onClick={()=>void reload()}>刷新</Button><Button disabled={cursor===0} onClick={()=>setCursor(0)}>首页</Button>
         <Button disabled={items.length!==100} onClick={()=>setCursor(items[items.length-1].id)}>下一批</Button>
         </Space>
@@ -96,12 +91,12 @@ export function FinanceAssignmentPage({currentUser,direction:fixedDirection,pres
             {title:"币种",dataIndex:"currency",width:64},{title:"含税金额",dataIndex:"total",align:"right"},{title:"待分未税",dataIndex:"remaining_net",align:"right"},{title:"待分税额",dataIndex:"remaining_tax",align:"right"},
             {title:"归属",width:110,render:(_,r)=><Space size={4}><Tag color={r.assignment_status==="unassigned"?"red":r.assignment_status==="partial"?"orange":"green"}>{status[r.assignment_status]}</Tag>{r.legacy_business_line_id&&!r.allocations.length?<Tag>旧字段</Tag>:null}</Space>},
             {title:"所属业务线",width:150,render:(_,r)=>r.business_line_name?<Space size={4} wrap>{r.business_line_name.split("/").map((n,i)=><Tag key={i}>{n}</Tag>)}</Space>:<span className="muted">—</span>},
-            ...(sharedOnly?[]:[{title:"项目领取",width:180,render:(_:unknown,r:Invoice)=>{
+            {title:"项目领取",width:180,render:(_,r)=>{
               const map:Record<string,{color:string;text:string}>={unassigned_business:{color:"red",text:"待分配业务"},available:{color:"orange",text:"待项目领取"},claimed:{color:"green",text:"已领取"},blocked_red:{color:"volcano",text:"待关联原蓝票"},not_required:{color:"default",text:"无需领取"}};
               const s=map[r.claim_status??""]??{color:"default",text:"—"};
               return <Space size={4} wrap><Tag color={s.color}>{s.text}</Tag>
                 {r.claimed_project_code&&<Tag color="blue">{r.claimed_project_code}</Tag>}
-                {r.claimed_at&&<span className="muted">{r.claimed_at.slice(0,10)}</span>}</Space>}}]),
+                {r.claimed_at&&<span className="muted">{r.claimed_at.slice(0,10)}</span>}</Space>}},
             {title:"操作",width:110,render:(_,r)=><Button size="small" disabled={!canFinance(currentUser)} onClick={()=>setEdit(r)}>分配 / 撤回</Button>}
         ]}/>
         {edit&&<SplitEditor key={edit.id} title={"财务归属："+edit.invoice_no+"（未税 "+edit.net+" / 税 "+edit.tax+"）"} options={lines}
@@ -109,6 +104,127 @@ export function FinanceAssignmentPage({currentUser,direction:fixedDirection,pres
           close={()=>setEdit(null)} save={async(rs,reason)=>{await put("/finance/invoices/"+edit.id+"/allocations",{version:edit.version,reason,splits:rs.map(r=>({business_line_id:r.target,net:r.net,tax:r.tax}))});await reload()}}/>}
     </section>
 }
+type PagedInvoices={items:Invoice[];total:number;scope_total:number;page:number;page_size:number};
+
+/** 公共分摊发票：排版与「进项-取得发票」一致（页头 + 单卡片工具栏 + 分页表格 + 双击票据预览）。 */
+export function SharedInvoicePage({currentUser,onNavigate}:{currentUser:UserProfile;onNavigate:(path:string)=>void}){
+    const [entities,setEntities]=useState<{value:number;label:string}[]>([]);
+    const [lines,setLines]=useState<{value:number;label:string}[]>([]);
+    const [sharedId,setSharedId]=useState<number>();
+    const [entity,setEntity]=useState<number>();
+    const [year,setYear]=useState<number>();
+    const [assignment,setAssignment]=useState("all");
+    const [keyword,setKeyword]=useState("");
+    const [search,setSearch]=useState("");
+    const [page,setPage]=useState(1);
+    const [pageSize,setPageSize]=useState(20);
+    const [data,setData]=useState<PagedInvoices>({items:[],total:0,scope_total:0,page:1,page_size:20});
+    const [loading,setLoading]=useState(false);
+    const [failure,setFailure]=useState("");
+    const [edit,setEdit]=useState<Invoice|null>(null);
+    const [face,setFace]=useState<{row:Invoice;data:InvoicePreviewDTO|null;loading:boolean;error:string}|null>(null);
+
+    useEffect(()=>{Promise.all([l1Api.entities(),l1Api.businessLines()]).then(([es,ls])=>{
+        setEntities(es.filter(e=>e.is_active).map(e=>({value:e.id,label:e.name})));
+        const allowed=ls.filter(l=>l.is_active&&["coffee","exhibition","alsvid","shared"].includes(l.code));
+        setLines(allowed.map(l=>({value:l.id,label:l.name})));
+        setSharedId(allowed.find(l=>l.code==="shared")?.id);
+    }).catch(e=>setFailure(err(e)))},[]);
+
+    const reload=useCallback(async()=>{
+        if(!sharedId)return;
+        setLoading(true);setFailure("");
+        try{
+            const q=new URLSearchParams({direction:"input",business_line_id:String(sharedId),
+                page:String(page),page_size:String(pageSize)});
+            if(entity)q.set("entity_id",String(entity));
+            if(year)q.set("year",String(year));
+            if(assignment!=="all")q.set("assignment",assignment);
+            if(search)q.set("search",search);
+            setData(await get<PagedInvoices>("/finance/invoices/page?"+q.toString()));
+        }catch(e){setFailure(err(e))}finally{setLoading(false)}
+    },[sharedId,entity,year,assignment,search,page,pageSize]);
+    useEffect(()=>{void reload()},[reload]);
+
+    const entityName=(id:number)=>entities.find(e=>e.value===id)?.label??`主体 #${id}`;
+    const lineName=(id:number)=>lines.find(l=>l.value===id)?.label??`业务 #${id}`;
+
+    async function openFace(row:Invoice){
+        setFace({row,data:null,loading:true,error:""});
+        try{setFace({row,data:await l3Api.invoiceFacePreview(row.id),loading:false,error:""})}
+        catch(e){setFace({row,data:null,loading:false,error:e instanceof Error?e.message:"无法读取发票原件"})}
+    }
+
+    return <div>
+        <div className="wos-page-header">
+            <div className="wos-page-title-row" style={{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap"}}>
+                <h1 className="wos-page-title" style={{margin:0}}>公共分摊发票</h1>
+                {!loading&&!failure&&<Space size={4} wrap>
+                    <Tag color="blue" style={{marginInlineEnd:0}}>共 {data.total}</Tag>
+                    <Tag color="green" style={{marginInlineEnd:0}}>无需项目领取</Tag>
+                </Space>}
+            </div>
+            <div className="wos-header-actions">
+                <Button onClick={()=>void reload()}>刷新</Button>
+                <Button onClick={()=>onNavigate("/treasury/invoices-assignment")}>多项目拆分归属</Button>
+                <Button onClick={()=>onNavigate("/treasury/invoices-in")}>进项-取得发票</Button>
+            </div>
+        </div>
+        <div className="card" style={{padding:"8px 12px",marginTop:10}}>
+            <Space size={[6,6]} wrap align="center">
+                <Select placeholder="全部主体" allowClear style={{width:155}} value={entity} options={entities}
+                    onChange={v=>{setEntity(v);setPage(1)}}/>
+                <Select placeholder="年份" allowClear style={{width:100}} value={year}
+                    options={Array.from({length:10},(_,i)=>new Date().getFullYear()+1-i).map(y=>({value:y,label:`${y} 年`}))}
+                    onChange={v=>{setYear(v);setPage(1)}}/>
+                <Select style={{width:120}} value={assignment} onChange={v=>{setAssignment(v);setPage(1)}}
+                    options={[{value:"all",label:"全部归属"},{value:"assigned",label:"已归属"},{value:"partial",label:"部分归属"},{value:"unassigned",label:"未归属"}]}/>
+                <Input.Search allowClear value={keyword} placeholder="关键词：号码/单位/开票内容" style={{width:240}}
+                    onChange={e=>{const v=e.target.value;setKeyword(v);if(!v){setSearch("");setPage(1)}}}
+                    onSearch={v=>{setSearch(v.trim());setPage(1)}}/>
+                <span className="muted">房租、物流、推广等共同费用统一归到公共分摊，不进入项目领取池。</span>
+            </Space>
+            {failure&&<Alert style={{marginTop:10}} showIcon type="error" message="发票加载失败" description={failure}
+                action={<Button size="small" onClick={()=>void reload()}>重试</Button>}/>}
+            <Table rowKey="id" size="small" loading={loading} dataSource={data.items} style={{marginTop:10}} scroll={{x:1500}}
+                pagination={{current:page,pageSize,total:data.total,showSizeChanger:true,pageSizeOptions:["20","50","100"],
+                    showTotal:n=>`共 ${n} 张`}}
+                onChange={p=>{setPage(p.current??1);setPageSize(p.pageSize??20)}}
+                locale={{emptyText:failure?"读取失败":loading?"正在读取":"当前范围暂无公共分摊发票"}}
+                onRow={r=>({onDoubleClick:()=>void openFace(r)})}
+                columns={[
+                    {title:"归属状态",width:110,fixed:"left",render:(_,r)=><Tag color={r.assignment_status==="unassigned"?"red":r.assignment_status==="partial"?"orange":"green"}>{status[r.assignment_status]??r.assignment_status}</Tag>},
+                    {title:"经营主体",width:170,ellipsis:true,render:(_,r)=>entityName(r.entity_id)},
+                    {title:"发票号码",dataIndex:"invoice_no",width:180,ellipsis:true},
+                    {title:"开票日期",dataIndex:"issue_date",width:110},
+                    {title:"往来单位",dataIndex:"counterparty_name",width:180,ellipsis:true},
+                    {title:"开票内容",dataIndex:"item_summary",width:240,ellipsis:true},
+                    {title:"含税金额",dataIndex:"total",width:120,align:"right"},
+                    {title:"未税",dataIndex:"net",width:110,align:"right"},
+                    {title:"税额",dataIndex:"tax",width:100,align:"right"},
+                    {title:"公共分摊归属",width:220,render:(_,r)=>{
+                        const own=r.allocations.filter(a=>a.business_line_code==="shared");
+                        if(!own.length)return <span className="muted">—</span>;
+                        return <Space size={4} wrap>{r.allocations.map(a=><Tag key={a.id} color={a.business_line_code==="shared"?"blue":undefined}>
+                            {lineName(a.business_line_id)} {a.net}+{a.tax}</Tag>)}</Space>}},
+                    {title:"领取",width:110,render:(_,r)=>r.claim_status==="not_required"?<Tag>无需领取</Tag>:<Tag color="orange">含项目部分</Tag>},
+                    {title:"操作",width:140,fixed:"right",render:(_,r)=><Space size={0}>
+                        <Button size="small" type="link" disabled={!canFinance(currentUser)} onClick={()=>setEdit(r)}>分配/撤回</Button>
+                        <Button size="small" type="link" onClick={()=>void openFace(r)}>详情</Button>
+                    </Space>},
+                ]}/>
+        </div>
+        {edit&&<SplitEditor key={edit.id} title={"财务归属："+edit.invoice_no+"（未税 "+edit.net+" / 税 "+edit.tax+"）"} options={lines}
+            initial={edit.allocations.length?edit.allocations.map(a=>({target:a.business_line_id,net:a.net,tax:a.tax})):[{target:undefined,net:edit.net,tax:edit.tax}]}
+            close={()=>setEdit(null)} save={async(rs,reason)=>{
+                await put("/finance/invoices/"+edit.id+"/allocations",{version:edit.version,reason,splits:rs.map(r=>({business_line_id:r.target,net:r.net,tax:r.tax}))});
+                await reload()}}/>}
+        {face&&<InvoicePreview data={face.data} loading={face.loading} error={face.error} close={()=>setFace(null)}
+            project={"公共分摊 · 未税 "+face.row.net+" / 税 "+face.row.tax}
+            actions={<Button size="small" type="primary" onClick={()=>setFace(null)}>关闭</Button>}/>}
+    </div>;
+}
+
 export function ProjectInvoiceInbox({businessCode,currentUser}:{businessCode:"coffee"|"exhibition"|"alsvid";currentUser:UserProfile}){
     const [scopes,setScopes]=useState<Scope[]>([]);
     const [entity,setEntity]=useState<number>();

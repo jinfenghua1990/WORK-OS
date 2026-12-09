@@ -1,7 +1,7 @@
 from decimal import Decimal
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import select, insert, update, delete, and_, func, literal
+from sqlalchemy import select, insert, update, delete, and_, or_, func, literal
 from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.errors import AppError
@@ -188,6 +188,44 @@ def inherit_red_claims(db,inv,u):
             created.append({"target_id":c["target_id"],"net":str(-c["net"]),"tax":str(-c["tax"])})
     return created
 
+def finance_conditions(direction,entity_id=None,assignment="all",business_line_id=None,
+        claim_status=None,target_id=None,search="",year=None):
+    conds=[Invoice.direction==direction]
+    if entity_id is not None:conds.append(Invoice.entity_id==entity_id)
+    if year is not None:conds.append(Invoice.period_ym.like(f"{year}-%"))
+    if search.strip():
+        term=search.strip()
+        escaped=term.replace("\\","\\\\").replace("%","\\%").replace("_","\\_")
+        pat=f"%{escaped}%"
+        line_match=select(InvoiceLine.invoice_id).where(InvoiceLine.item_name.ilike(pat,escape="\\"))
+        conds.append(or_(Invoice.invoice_no.ilike(pat,escape="\\"),Invoice.counterparty_name.ilike(pat,escape="\\"),
+            Invoice.remark.ilike(pat,escape="\\"),Invoice.id.in_(line_match)))
+    active=select(alloc.c.id).where(alloc.c.invoice_id==Invoice.id,alloc.c.active.is_(True)).exists()
+    sums=lambda col: select(func.coalesce(func.sum(col),0)).where(alloc.c.invoice_id==Invoice.id,alloc.c.active.is_(True)).scalar_subquery()
+    complete=and_(sums(alloc.c.net)==Invoice.amount_excl_tax,sums(alloc.c.tax)==Invoice.tax_amount)
+    if assignment=="unassigned":conds.append(~active)
+    elif assignment=="partial":conds.append(active);conds.append(~complete)
+    elif assignment=="assigned":conds.append(active);conds.append(complete)
+    if business_line_id is not None:
+        conds.append(select(alloc.c.id).where(alloc.c.invoice_id==Invoice.id,alloc.c.active.is_(True),
+            alloc.c.business_line_id==business_line_id).exists())
+    if target_id is not None:
+        conds.append(select(classify.c.id).select_from(classify).join(alloc,classify.c.allocation_id==alloc.c.id).where(
+            alloc.c.invoice_id==Invoice.id,alloc.c.active.is_(True),classify.c.active.is_(True),
+            classify.c.target_id==target_id).exists())
+    blocked=and_(Invoice.is_red.is_(True),Invoice.original_invoice_id.is_(None))
+    shared_lines=select(BusinessLine.id).where(BusinessLine.code=="shared")
+    if claim_status=="unassigned_business":conds.append(~active)
+    elif claim_status=="available":conds.append(active);conds.append(~claimed_exists());conds.append(~blocked)
+    elif claim_status=="claimed":conds.append(claimed_exists())
+    elif claim_status=="blocked_red":conds.append(blocked)
+    elif claim_status=="not_required":
+        # Every active allocation sits on the shared line: no project will ever claim it.
+        other_line=select(alloc.c.id).where(alloc.c.invoice_id==Invoice.id,alloc.c.active.is_(True),
+            alloc.c.business_line_id.notin_(shared_lines)).exists()
+        conds.append(active);conds.append(~other_line)
+    return conds
+
 @router.get("/finance/invoices")
 def finance_list(direction:str=Query(pattern="^(input|output)$"),entity_id:int|None=None,
         assignment:str=Query("all",pattern="^(all|unassigned|partial|assigned)$"),
@@ -195,33 +233,24 @@ def finance_list(direction:str=Query(pattern="^(input|output)$"),entity_id:int|N
         claim_status:str|None=Query(None,pattern="^(unassigned_business|available|claimed|blocked_red|not_required)$"),
         target_id:int|None=None,
         after_id:int=0,limit:int=Query(100,ge=1,le=200),db:Session=Depends(get_db),u:CurrentUser=Depends(require_roles(*READ))):
-    q=select(Invoice).where(Invoice.direction==direction,Invoice.id>after_id)
-    if entity_id is not None:q=q.where(Invoice.entity_id==entity_id)
-    active=select(alloc.c.id).where(alloc.c.invoice_id==Invoice.id,alloc.c.active.is_(True)).exists()
-    sums=lambda col: select(func.coalesce(func.sum(col),0)).where(alloc.c.invoice_id==Invoice.id,alloc.c.active.is_(True)).scalar_subquery()
-    complete=and_(sums(alloc.c.net)==Invoice.amount_excl_tax,sums(alloc.c.tax)==Invoice.tax_amount)
-    if assignment=="unassigned":q=q.where(~active)
-    elif assignment=="partial":q=q.where(active,~complete)
-    elif assignment=="assigned":q=q.where(active,complete)
-    if business_line_id is not None:
-        q=q.where(select(alloc.c.id).where(alloc.c.invoice_id==Invoice.id,alloc.c.active.is_(True),
-            alloc.c.business_line_id==business_line_id).exists())
-    if target_id is not None:
-        q=q.where(select(classify.c.id).select_from(classify).join(alloc,classify.c.allocation_id==alloc.c.id).where(
-            alloc.c.invoice_id==Invoice.id,alloc.c.active.is_(True),classify.c.active.is_(True),
-            classify.c.target_id==target_id).exists())
-    blocked=and_(Invoice.is_red.is_(True),Invoice.original_invoice_id.is_(None))
-    shared_lines=select(BusinessLine.id).where(BusinessLine.code=="shared")
-    if claim_status=="unassigned_business":q=q.where(~active)
-    elif claim_status=="available":q=q.where(active,~claimed_exists(),~blocked)
-    elif claim_status=="claimed":q=q.where(claimed_exists())
-    elif claim_status=="blocked_red":q=q.where(blocked)
-    elif claim_status=="not_required":
-        # Every active allocation sits on the shared line: no project will ever claim it.
-        other_line=select(alloc.c.id).where(alloc.c.invoice_id==Invoice.id,alloc.c.active.is_(True),
-            alloc.c.business_line_id.notin_(shared_lines)).exists()
-        q=q.where(active,~other_line)
+    conds=finance_conditions(direction,entity_id,assignment,business_line_id,claim_status,target_id)
+    q=select(Invoice).where(*conds,Invoice.id>after_id)
     return [finance_view(db,i) for i in db.execute(q.order_by(Invoice.id).limit(limit)).scalars()]
+
+@router.get("/finance/invoices/page")
+def finance_page(direction:str=Query(pattern="^(input|output)$"),entity_id:int|None=None,
+        assignment:str=Query("all",pattern="^(all|unassigned|partial|assigned)$"),
+        business_line_id:int|None=None,
+        claim_status:str|None=Query(None,pattern="^(unassigned_business|available|claimed|blocked_red|not_required)$"),
+        search:str=Query("",max_length=120),year:int|None=Query(None,ge=1900,le=9999),
+        page:int=Query(1,ge=1),page_size:int=Query(20,ge=1,le=100),
+        db:Session=Depends(get_db),u:CurrentUser=Depends(require_roles(*READ))):
+    conds=finance_conditions(direction,entity_id,assignment,business_line_id,claim_status,None,search,year)
+    total=db.execute(select(func.count(Invoice.id)).where(*conds)).scalar_one()
+    rows=db.execute(select(Invoice).where(*conds).order_by(Invoice.issue_date.desc(),Invoice.id.desc())
+        .offset((page-1)*page_size).limit(page_size)).scalars()
+    return {"items":[finance_view(db,i) for i in rows],"total":total,"scope_total":total,
+        "page":page,"page_size":page_size}
 
 @router.get("/finance/invoices/{invoice_id}")
 def finance_detail(invoice_id:int,db:Session=Depends(get_db),u:CurrentUser=Depends(require_roles(*READ))):
