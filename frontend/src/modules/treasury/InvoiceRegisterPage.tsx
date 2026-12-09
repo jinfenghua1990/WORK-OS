@@ -359,6 +359,9 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
             <Button size="small" type="link" onClick={()=>void openFace(r)}>详情</Button>
           </Space>},
           {title:"红蓝字 / 对冲",width:150,ellipsis:{showTitle:false},render:(_,r)=>{
+            if(r.tax_status==="void"){
+              return <Tooltip title="发票已作废"><Tag color="default">已作废</Tag></Tooltip>;
+            }
             if(r.is_red){
               return <Tooltip title={r.original_invoice_no?`对冲蓝票：${r.original_invoice_no}`:"红字冲销"}><Tag color="red">红字冲销</Tag></Tooltip>;
             }
@@ -370,7 +373,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
             }
             return <Tag color="blue">蓝字</Tag>;
           }},
-          ...(direction==="output"?[{title:"票据状态",width:90,render:(_:unknown,r:InvoiceDTO)=>r.tax_status==="void"?"作废":"已登记"}]:[]),
+
           {title:"经营主体",width:180,ellipsis:{showTitle:false},render:(_,r)=>{const n=entityName(r.entity_id);return <Tooltip title={n}><span>{n}</span></Tooltip>}},
           {title:"发票号码",dataIndex:"invoice_no",width:190,ellipsis:true,render:(v:string,r)=>strike(r,v)},
           {title:"开票日期",dataIndex:"issue_date",width:110},
