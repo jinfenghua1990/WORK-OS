@@ -48,6 +48,8 @@ export interface NavItem {
 
 export interface NavSection {
   title?: string;
+  /** 可点击展开/收起的二级分组（如咖啡项目下的「采购」） */
+  collapsible?: boolean;
   items: NavItem[];
 }
 
@@ -135,6 +137,7 @@ export const NAV_DOMAINS: NavDomain[] = [
     sections: [
       {
         title: "采购",
+        collapsible: true,
         items: [
           {
             path: "/coffee/purchase/finished",
@@ -155,8 +158,25 @@ export const NAV_DOMAINS: NavDomain[] = [
         ],
       },
       {
-        title: "批次、销售与档案",
+        title: "库存",
+        collapsible: true,
         items: [
+          {
+            path: "/coffee/inventory/finished",
+            label: "正品库存",
+            subtitle: "咖啡正品按仓库 × SKU 实时结存、负库存出库与盘点",
+            icon: ic(CoffeeOutlined),
+            domainKey: "coffee",
+            domainLabel: "咖啡项目",
+          },
+          {
+            path: "/coffee/inventory/consumable",
+            label: "耗材库存",
+            subtitle: "包材耗材按仓库 × SKU 实时结存、负库存出库与盘点",
+            icon: ic(InboxOutlined),
+            domainKey: "coffee",
+            domainLabel: "咖啡项目",
+          },
           {
             path: "/coffee/inventory",
             label: "FIFO 库存批次",
@@ -165,6 +185,11 @@ export const NAV_DOMAINS: NavDomain[] = [
             domainKey: "coffee",
             domainLabel: "咖啡项目",
           },
+        ],
+      },
+      {
+        title: "销售与档案",
+        items: [
           {
             path: "/coffee/sales",
             label: "31列销售明细账",

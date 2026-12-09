@@ -748,9 +748,15 @@ export function CoffeeProcurementPage({
 }
 
 // ============================================================================
-// 3. FIFO 库存、负库存出库 (-库存出库) 与盘点 (/coffee/inventory)
+// 3. 正品/耗材库存、负库存出库 (-库存出库) 与盘点
+//    (/coffee/inventory/finished | /coffee/inventory/consumable | /coffee/inventory)
 // ============================================================================
-export function CoffeeInventoryPage({ onNotify }: CoffeePageProps) {
+export function CoffeeInventoryPage({
+  onNotify,
+  inventoryType,
+}: CoffeePageProps & { inventoryType?: "finished" | "consumable" }) {
+  const typeLabel = inventoryType === "finished" ? "正品" : inventoryType === "consumable" ? "耗材" : "";
+  const pageTitle = inventoryType ? `${typeLabel}库存` : "FIFO 库存批次、负库存出库与盘点";
   const [entityId, setEntityId] = useState<number | undefined>(undefined);
   const [warehouses, setWarehouses] = useState<WarehouseDTO[]>([]);
   const [items, setItems] = useState<CoffeeItemDTO[]>([]);
@@ -779,7 +785,7 @@ export function CoffeeInventoryPage({ onNotify }: CoffeePageProps) {
       const [ents, whs, its, sum, lts, mvs, sts] = await Promise.all([
         l1Api.entities(),
         coffeeApi.warehouses(entityId),
-        coffeeApi.items(entityId),
+        coffeeApi.items(entityId, inventoryType),
         coffeeApi.stockSummary(entityId),
         coffeeApi.lots(entityId),
         coffeeApi.movements(entityId),
@@ -803,7 +809,7 @@ export function CoffeeInventoryPage({ onNotify }: CoffeePageProps) {
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "加载库存数据失败");
     }
-  }, [entityId, outWhId, outItemId, onNotify]);
+  }, [entityId, outWhId, outItemId, onNotify, inventoryType]);
 
   useEffect(() => {
     void loadAll();
@@ -873,7 +879,26 @@ export function CoffeeInventoryPage({ onNotify }: CoffeePageProps) {
     }
   };
 
-  const negCount = useMemo(() => summary.filter((s) => s.is_negative).length, [summary]);
+  // 按库存类型过滤：正品页只看正品，耗材页只看耗材
+  const scopedSummary = useMemo(
+    () => (inventoryType ? summary.filter((r) => r.item_type === inventoryType) : summary),
+    [summary, inventoryType],
+  );
+  const scopedLots = useMemo(
+    () => (inventoryType ? lots.filter((l) => l.item_type === inventoryType) : lots),
+    [lots, inventoryType],
+  );
+  const scopedItemIds = useMemo(() => new Set(items.map((it) => it.id)), [items]);
+  const scopedMovements = useMemo(
+    () => (inventoryType ? movements.filter((m) => scopedItemIds.has(m.item_id)) : movements),
+    [movements, scopedItemIds, inventoryType],
+  );
+  const scopedStocktakes = useMemo(
+    () => (inventoryType ? stocktakes.filter((s) => s.lines.some((ln) => scopedItemIds.has(ln.item_id))) : stocktakes),
+    [stocktakes, scopedItemIds, inventoryType],
+  );
+
+  const negCount = useMemo(() => scopedSummary.filter((s) => s.is_negative).length, [scopedSummary]);
 
   return (
     <div>
@@ -881,10 +906,12 @@ export function CoffeeInventoryPage({ onNotify }: CoffeePageProps) {
         <div>
           <div className="wos-page-title-row">
             <ContainerOutlined style={{ fontSize: 18, color: "var(--brand-primary)" }} />
-            <h1 className="wos-page-title">FIFO 库存批次、负库存出库与盘点</h1>
+            <h1 className="wos-page-title">{pageTitle}</h1>
           </div>
           <p className="wos-page-subtitle">
-            成本严格来自采购单；当前支持负库存出库（-库存出库），正库存优先按 FIFO 扣减，缺口按采购单最新单价暂估并标红提示。
+            {inventoryType
+              ? `${typeLabel}库存：按仓库 × SKU 实时结存；成本来自采购单，支持负库存出库（-库存出库）与仓库盘点。`
+              : "成本严格来自采购单；当前支持负库存出库（-库存出库），正库存优先按 FIFO 扣减，缺口按采购单最新单价暂估并标红提示。"}
           </p>
         </div>
         <div className="wos-header-actions">
@@ -897,7 +924,7 @@ export function CoffeeInventoryPage({ onNotify }: CoffeePageProps) {
       <div className="kpi-grid-4">
         <div className="card kpi-card">
           <div className="kpi-top"><span>在库 SKU 行数</span></div>
-          <div className="kpi-value">{summary.length}</div>
+          <div className="kpi-value">{scopedSummary.length}</div>
           <div className="kpi-foot">按仓库 × SKU 实时聚合</div>
         </div>
         <div className="card kpi-card">
@@ -907,19 +934,21 @@ export function CoffeeInventoryPage({ onNotify }: CoffeePageProps) {
         </div>
         <div className="card kpi-card">
           <div className="kpi-top"><span>FIFO 成本批次</span></div>
-          <div className="kpi-value">{lots.length}</div>
+          <div className="kpi-value">{scopedLots.length}</div>
           <div className="kpi-foot">6 位小数单价不可变批次</div>
         </div>
         <div className="card kpi-card">
           <div className="kpi-top"><span>出入库流水</span></div>
-          <div className="kpi-value">{movements.length}</div>
+          <div className="kpi-value">{scopedMovements.length}</div>
           <div className="kpi-foot">全部流水可追溯至 L2 凭证</div>
         </div>
       </div>
 
       <div className="card" style={{ marginBottom: 16 }}>
         <div className="section-card-head">
-          <div className="section-card-title">快速出库（支持负库存出库 / -库存出库）</div>
+          <div className="section-card-title">
+            {inventoryType ? `${typeLabel}快速出库（支持负库存出库）` : "快速出库（支持负库存出库 / -库存出库）"}
+          </div>
         </div>
         <div className="section-card-body">
           <form onSubmit={(e) => void handleOutbound(e)} style={{ display: "grid", gridTemplateColumns: "160px 1fr 140px 110px 150px 1fr auto", gap: 8, alignItems: "center" }}>
@@ -945,10 +974,10 @@ export function CoffeeInventoryPage({ onNotify }: CoffeePageProps) {
         <div className="wos-toolbar">
           <div className="segmented-group">
             {[
-              ["summary", `当前库存 (${summary.length})`],
-              ["movements", `出入库流水 (${movements.length})`],
-              ["lots", `FIFO 批次 (${lots.length})`],
-              ["stocktakes", `仓库盘点 (${stocktakes.length})`],
+              ["summary", `当前库存 (${scopedSummary.length})`],
+              ["movements", `出入库流水 (${scopedMovements.length})`],
+              ["lots", `FIFO 批次 (${scopedLots.length})`],
+              ["stocktakes", `仓库盘点 (${scopedStocktakes.length})`],
             ].map(([k, lbl]) => (
               <button
                 key={k}
@@ -964,9 +993,9 @@ export function CoffeeInventoryPage({ onNotify }: CoffeePageProps) {
         {tab === "summary" && (
           <ConfigurableTable
             tableKey="coffee_stock_summary"
-            rows={summary}
+            rows={scopedSummary}
             rowKey={(r) => `${r.warehouse_id}-${r.item_id}`}
-            emptyText="暂无库存记录"
+            emptyText={`暂无${typeLabel}库存记录`}
             columns={[
               { key: "warehouse", label: "仓库", render: (r) => r.warehouse_name },
               { key: "sku", label: "SKU", render: (r) => <span className="mono cell-primary">{r.sku_code}</span> },
@@ -1002,7 +1031,7 @@ export function CoffeeInventoryPage({ onNotify }: CoffeePageProps) {
         {tab === "movements" && (
           <ConfigurableTable
             tableKey="coffee_movements"
-            rows={movements}
+            rows={scopedMovements}
             rowKey={(m) => m.id}
             emptyText="暂无出入库流水"
             columns={[
@@ -1040,7 +1069,7 @@ export function CoffeeInventoryPage({ onNotify }: CoffeePageProps) {
         {tab === "lots" && (
           <ConfigurableTable
             tableKey="coffee_lots"
-            rows={lots}
+            rows={scopedLots}
             rowKey={(l) => l.id}
             emptyText="暂无 FIFO 批次"
             columns={[
@@ -1071,7 +1100,7 @@ export function CoffeeInventoryPage({ onNotify }: CoffeePageProps) {
             </div>
             <ConfigurableTable
               tableKey="coffee_stocktakes"
-              rows={stocktakes}
+              rows={scopedStocktakes}
               rowKey={(s) => s.id}
               emptyText="暂无盘点单"
               columns={[

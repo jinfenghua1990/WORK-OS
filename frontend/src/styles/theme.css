@@ -377,6 +377,30 @@ body,
   letter-spacing: 0.03em;
 }
 
+.wos-side-section-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  background: transparent;
+  border: none;
+  border-radius: 6px;
+  cursor: pointer;
+  font-family: inherit;
+  text-align: left;
+}
+
+.wos-side-section-toggle:hover {
+  background: #eef2f6;
+  color: var(--text-secondary);
+}
+
+.wos-side-section-toggle .anticon {
+  font-size: 10px;
+  opacity: 0.65;
+}
+
 .wos-l2-item {
   width: 100%;
   display: flex;

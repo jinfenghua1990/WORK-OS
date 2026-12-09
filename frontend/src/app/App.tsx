@@ -1,4 +1,4 @@
-import { CheckCircleOutlined, CloseOutlined, LogoutOutlined, SearchOutlined } from "@ant-design/icons";
+import { CheckCircleOutlined, CloseOutlined, DownOutlined, LogoutOutlined, RightOutlined, SearchOutlined } from "@ant-design/icons";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { BrowserRouter, useLocation, useNavigate } from "react-router-dom";
 import { ALL_NAV_ITEMS, findDomainByPath, findNavItem, NAV_DOMAINS } from "./navigation";
@@ -112,6 +112,8 @@ function AuthenticatedWorkbench({
   const [cmdOpen, setCmdOpen] = useState(false);
   const [openTabs, setOpenTabs] = useState<string[]>(["/"]);
   const [toast, setToast] = useState<string | null>(null);
+  // 可折叠二级分组：key = domain:sectionTitle，缺省为展开
+  const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({});
 
   const showToast = useCallback((msg: string) => setToast(msg), []);
 
@@ -139,6 +141,17 @@ function AuthenticatedWorkbench({
     setOpenTabs((prev) =>
       prev.includes(currentItem.path) ? prev : [...prev, currentItem.path].slice(-8),
     );
+  }, [currentItem.path]);
+
+  // 导航到折叠分组内的页面时自动展开（如标签页/搜索直达采购正品）
+  useEffect(() => {
+    const domain = NAV_DOMAINS.find((d) => d.sections.some((s) => s.items.some((i) => i.path === currentItem.path)));
+    if (!domain) return;
+    const idx = domain.sections.findIndex((s) => s.items.some((i) => i.path === currentItem.path));
+    const sec = domain.sections[idx];
+    if (!sec?.collapsible) return;
+    const key = `${domain.key}:${sec.title ?? idx}`;
+    setCollapsedSections((prev) => (prev[key] ? { ...prev, [key]: false } : prev));
   }, [currentItem.path]);
 
   const goPath = useCallback(
@@ -222,6 +235,10 @@ function AuthenticatedWorkbench({
         return <CoffeeProcurementPage currentUser={user} onNotify={showToast} onNavigate={goPath} purchaseType="consumable" />;
       case "/coffee/inventory":
         return <CoffeeInventoryPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
+      case "/coffee/inventory/finished":
+        return <CoffeeInventoryPage currentUser={user} onNotify={showToast} onNavigate={goPath} inventoryType="finished" />;
+      case "/coffee/inventory/consumable":
+        return <CoffeeInventoryPage currentUser={user} onNotify={showToast} onNavigate={goPath} inventoryType="consumable" />;
       case "/coffee/sales":
         return <CoffeeSalesPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       case "/treasury/tax-recon":
@@ -304,26 +321,46 @@ function AuthenticatedWorkbench({
               <span className="wos-side-domain-tag">{currentDomain.tag}</span>
             </div>
 
-            {currentDomain.sections.map((sec, idx) => (
-              <div key={sec.title || idx} className="wos-side-section">
-                {sec.title && <div className="wos-side-section-label">{sec.title}</div>}
-                {sec.items.map((item) => {
-                  const active = item.path === currentItem.path;
-                  return (
-                    <button
-                      key={item.path}
-                      className={`wos-l2-item ${active ? "active" : ""}`}
-                      onClick={() => goPath(item.path)}
-                    >
-                      <span className="wos-l2-left">
-                        <span className="wos-l2-icon">{item.icon}</span>
-                        <span>{item.label}</span>
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            ))}
+            {currentDomain.sections.map((sec, idx) => {
+              const secKey = `${currentDomain.key}:${sec.title ?? idx}`;
+              const collapsible = Boolean(sec.collapsible && sec.title);
+              const collapsed = collapsible && Boolean(collapsedSections[secKey]);
+              return (
+                <div key={sec.title || idx} className="wos-side-section">
+                  {sec.title &&
+                    (collapsible ? (
+                      <button
+                        type="button"
+                        className="wos-side-section-label wos-side-section-toggle"
+                        aria-expanded={!collapsed}
+                        title={collapsed ? `展开「${sec.title}」` : `收起「${sec.title}」`}
+                        onClick={() => setCollapsedSections((prev) => ({ ...prev, [secKey]: !prev[secKey] }))}
+                      >
+                        <span>{sec.title}</span>
+                        {collapsed ? <RightOutlined /> : <DownOutlined />}
+                      </button>
+                    ) : (
+                      <div className="wos-side-section-label">{sec.title}</div>
+                    ))}
+                  {!collapsed &&
+                    sec.items.map((item) => {
+                      const active = item.path === currentItem.path;
+                      return (
+                        <button
+                          key={item.path}
+                          className={`wos-l2-item ${active ? "active" : ""}`}
+                          onClick={() => goPath(item.path)}
+                        >
+                          <span className="wos-l2-left">
+                            <span className="wos-l2-icon">{item.icon}</span>
+                            <span>{item.label}</span>
+                          </span>
+                        </button>
+                      );
+                    })}
+                </div>
+              );
+            })}
           </div>
 
           <div className="wos-sidebar-footer">
