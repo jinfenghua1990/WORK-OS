@@ -189,9 +189,20 @@ class BankTransactionOut(StrictDecimalModel):
 
 class InvoiceLineIn(StrictDecimalModel):
     item_name: str = Field(default="默认应税明细", max_length=255)
+    spec: str | None = Field(default=None, max_length=120)
+    unit: str | None = Field(default=None, max_length=30)
+    quantity: Decimal | str | None = None
+    unit_price: Decimal | str | None = None
     tax_rate: Decimal | str = Decimal("0.130000")
     amount_excl_tax: Decimal | str
     tax_amount: Decimal | str
+
+    @field_validator("quantity", "unit_price", mode="before")
+    @classmethod
+    def _v_opt_dec(cls, v: object) -> Decimal | None:
+        if v is None or (isinstance(v, str) and not v.strip()):
+            return None
+        return parse_decimal(v, field_name="invoice_line_optional_decimal")
 
     @field_validator("tax_rate", "amount_excl_tax", "tax_amount", mode="before")
     @classmethod

@@ -31,6 +31,15 @@ def _money(value: object) -> str:
         return txt(value)
 
 
+def _plain(value: object) -> str:
+    if value is None or value == "":
+        return ""
+    try:
+        return format(Decimal(str(value)).normalize(), "f")
+    except (InvalidOperation, ValueError):
+        return txt(value)
+
+
 def _rate_text(value: object) -> str:
     raw = txt(value)
     if not raw:
@@ -123,10 +132,10 @@ def build(db: Session, storage: StorageBackend, invoice: Invoice, entity: Entity
         lines = [
             {
                 "name": line.item_name,
-                "spec": "",
-                "unit": "",
-                "quantity": "",
-                "price": "",
+                "spec": line.spec or "",
+                "unit": line.unit or "",
+                "quantity": _plain(line.quantity),
+                "price": _plain(line.unit_price),
                 "amount": _money(line.amount_excl_tax),
                 "rate": _rate_text(line.tax_rate),
                 "tax": _money(line.tax_amount),

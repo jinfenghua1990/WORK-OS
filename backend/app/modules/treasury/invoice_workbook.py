@@ -46,6 +46,14 @@ def amount(value, field):
         raise ValueError(f"{field}金额范围或分位精度异常")
     return n
 
+def optional_decimal(value, scale="0.000001"):
+    s=txt(value).replace(",","")
+    if not s or s in PLACEHOLDERS: return None
+    try: n=Decimal(s)
+    except Exception: return None
+    if not n.is_finite() or abs(n)>=Decimal("10000000000000000"): return None
+    return n.quantize(Decimal(scale))
+
 def tax_rate(value,tax):
     s=txt(value)
     if s in ("免税","不征税","零税率","0%","0.00%"):
@@ -127,7 +135,10 @@ def parse_workbook(data:bytes,direction:str,entity_name:str,entity_tax_id:str|No
                 if not name: raise ValueError(f"明细{j}缺少货物或服务名称")
                 if pick(d,"价税合计") and n+t!=amount(d.get("价税合计"),f"明细{j}价税合计"): raise ValueError(f"明细{j}价税不平")
                 rate=tax_rate(d.get("税率"),t)
-                raw_lines.append({"item_name":name[:255],"tax_rate":str(rate),"amount_excl_tax":str(n),"tax_amount":str(t)})
+                raw_lines.append({"item_name":name[:255],"tax_rate":str(rate),"amount_excl_tax":str(n),"tax_amount":str(t),
+                                  "spec":(pick(d,"规格型号") or None) if pick(d,"规格型号") not in PLACEHOLDERS else None,
+                                  "unit":(pick(d,"单位") or None) if pick(d,"单位") not in PLACEHOLDERS else None,
+                                  "quantity":optional_decimal(d.get("数量")),"unit_price":optional_decimal(d.get("单价"))})
             def _sum(rows,field): return sum(Decimal(x[field]) for x in rows)
             if raw_lines and _sum(raw_lines,"amount_excl_tax")==net and _sum(raw_lines,"tax_amount")==tax:
                 lines=raw_lines

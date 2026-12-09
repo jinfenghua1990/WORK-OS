@@ -1247,6 +1247,10 @@ def create_invoice(
             InvoiceLine(
                 line_no=idx,
                 item_name=ln.item_name.strip() or "默认应税明细",
+                spec=(ln.spec or None),
+                unit=(ln.unit or None),
+                quantity=ln.quantity,
+                unit_price=ln.unit_price,
                 tax_rate=tr,
                 amount_excl_tax=excl,
                 tax_amount=tax,
