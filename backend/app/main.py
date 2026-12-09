@@ -13,6 +13,7 @@ from app.core.database import check_db_health, get_db
 from app.core.errors import register_exception_handlers
 from app.core.system_models import SystemMeta
 from app.modules import analytics, coffee, evidence, foundation, ledger, projects, treasury
+from app.modules.business_bridge.router import router as business_bridge_router
 
 ROADMAP_STAGES = [
     {"stage": 0, "layer": "Core", "title": "全新工程及公共框架", "acceptance": "能稳定运行", "status": "done"},
@@ -71,6 +72,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         coffee.router,
         projects.router,
         analytics.router,
+        business_bridge_router,
     ):
         app.include_router(module_router)
 

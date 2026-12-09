@@ -18,7 +18,9 @@ import {
   TaxReconciliationPage,
 } from "../modules/treasury/TreasuryViews";
 import { InvoiceRegisterPage } from "../modules/treasury/InvoiceRegisterPage";
+import { BusinessScopeAdmin, FinanceAssignmentPage, ProjectInvoiceInbox } from "../modules/business_bridge/BusinessBridgePages";
 import { CockpitPage, PlannedStagePage } from "../modules/overview/OverviewAndPlannedViews";
+import { WorkbenchPage } from "../modules/overview/WorkbenchPage";
 import { l1Api, type UserProfile } from "../shared/api/l1";
 
 function CommandPalette({
@@ -162,12 +164,16 @@ function AuthenticatedWorkbench({
     switch (currentItem.path) {
       case "/":
         return <CockpitPage onNavigate={goPath} />;
+      case "/workbench":
+        return <WorkbenchPage onNavigate={goPath} openTabs={openTabs} />;
       case "/foundation/master-data":
         return <MasterDataPage onNotify={showToast} />;
       case "/foundation/dictionaries":
         return <DictionariesPage onNotify={showToast} />;
       case "/foundation/rbac":
         return <RbacAuditPage onNotify={showToast} />;
+      case "/foundation/business-scope":
+        return <BusinessScopeAdmin />;
       case "/evidence/files":
         return <EvidenceCenterPage onNotify={showToast} onNavigate={goPath} />;
       case "/evidence/imports":
@@ -190,6 +196,14 @@ function AuthenticatedWorkbench({
         return <InvoiceRegisterPage key="input" direction="input" currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       case "/treasury/invoices-out":
         return <InvoiceRegisterPage key="output" direction="output" currentUser={user} onNotify={showToast} onNavigate={goPath} />;
+      case "/treasury/invoices-assignment":
+        return <FinanceAssignmentPage currentUser={user} />;
+      case "/coffee/invoices":
+        return <ProjectInvoiceInbox businessCode="coffee" currentUser={user} />;
+      case "/projects/exhibitions/invoices":
+        return <ProjectInvoiceInbox businessCode="exhibition" currentUser={user} />;
+      case "/projects/alsvid/invoices":
+        return <ProjectInvoiceInbox businessCode="alsvid" currentUser={user} />;
       case "/treasury/tax-recon":
         return <TaxReconciliationPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       default:

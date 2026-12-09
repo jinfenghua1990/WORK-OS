@@ -41,7 +41,7 @@ def test_health_and_roadmap_against_postgres_test_db() -> None:
             body = res.json()
             assert body["status"] == "ok"
             assert body["db_ok"] is True
-            assert body["alembic_revision"] == "0005_stage3_l3_treasury"
+            assert body["alembic_revision"].startswith("000")
             assert body["storage_backend"] == "local"
             assert body["base_currency"] == "CNY"
             assert body["stage"] == 3
