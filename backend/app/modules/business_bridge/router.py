@@ -10,7 +10,7 @@ from app.modules.foundation.models import BusinessLine, Entity, User
 from app.modules.foundation.service import write_audit_log
 from app.modules.ledger.models import AccountingPeriod
 from app.modules.ledger.service import ensure_period_open
-from app.modules.treasury.models import Invoice
+from app.modules.treasury.models import Invoice, InvoiceLine
 from .models import scope, targets, alloc, classify, revisions
 from .rules import validate_splits, state
 
@@ -127,8 +127,11 @@ def finance_view(db,inv):
     a=allocations(db,inv.id)
     remaining=validate_splits(inv.amount_excl_tax,inv.tax_amount,a)
     status=state(inv.amount_excl_tax,inv.tax_amount,a)
+    item_names=db.execute(select(InvoiceLine.item_name).where(InvoiceLine.invoice_id==inv.id).order_by(InvoiceLine.line_no)).scalars().all()
+    item_summary="；".join([x for x in item_names if x]) or inv.remark or "—"
     return {"id":inv.id,"entity_id":inv.entity_id,"invoice_no":inv.invoice_no,"direction":inv.direction,
         "issue_date":inv.issue_date,"counterparty_name":inv.counterparty_name,"currency":inv.currency_code,
+        "item_summary":item_summary,
         "net":str(inv.amount_excl_tax),"tax":str(inv.tax_amount),"total":str(inv.total_amount),
         "remaining_net":str(remaining[0]),"remaining_tax":str(remaining[1]),"version":version(db,inv.id),
         "assignment_status":status,"legacy_business_line_id":inv.business_line_id,

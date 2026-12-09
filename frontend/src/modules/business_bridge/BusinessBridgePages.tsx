@@ -13,7 +13,7 @@ const err=(e:unknown)=>e instanceof Error?e.message:"请求失败";
 type Money={net:string;tax:string};
 type Classification=Money&{target_id:number};
 type Allocation=Money&{id:number;business_line_id:number;classification_status:string;classifications:Classification[]};
-type Invoice=Money&{id:number;entity_id:number;invoice_no:string;direction:string;issue_date:string;counterparty_name:string;currency:string;total:string;remaining_net:string;remaining_tax:string;version:number;assignment_status:string;legacy_business_line_id:number|null;allocations:Allocation[]};
+type Invoice=Money&{id:number;entity_id:number;invoice_no:string;direction:string;issue_date:string;counterparty_name:string;currency:string;item_summary?:string;total:string;remaining_net:string;remaining_tax:string;version:number;assignment_status:string;legacy_business_line_id:number|null;allocations:Allocation[]};
 type InboxRow=Allocation&{invoice_no:string;direction:string;issue_date:string;counterparty_name:string;currency:string;version:number};
 type Scope={entity_id:number;entity_name:string;business_line_id:number;business_line_code:string;business_line_name:string;can_classify:boolean};
 type Target={id:number;code:string;name:string;kind:string};
@@ -75,7 +75,7 @@ export function FinanceAssignmentPage({currentUser,direction:fixedDirection}:{cu
         <Button disabled={items.length!==100} onClick={()=>setCursor(items[items.length-1].id)}>下一批</Button>
         </Space>
         <Table rowKey="id" size="small" loading={busy} pagination={false} dataSource={items} columns={[
-            {title:"发票号码",dataIndex:"invoice_no"},{title:"开票日期",dataIndex:"issue_date"},{title:"往来单位",dataIndex:"counterparty_name"},
+            {title:"发票号码",dataIndex:"invoice_no"},{title:"开票日期",dataIndex:"issue_date"},{title:"往来单位",dataIndex:"counterparty_name"},{title:"开票内容",dataIndex:"item_summary",ellipsis:true},
             {title:"币种",dataIndex:"currency"},{title:"含税金额",dataIndex:"total"},{title:"待分未税",dataIndex:"remaining_net"},{title:"待分税额",dataIndex:"remaining_tax"},
             {title:"归属",render:(_,r)=><Space><Tag color={r.assignment_status==="unassigned"?"red":r.assignment_status==="partial"?"orange":"green"}>{status[r.assignment_status]}</Tag>{r.legacy_business_line_id&&!r.allocations.length?<Tag>旧字段待复核</Tag>:null}</Space>},
             {title:"项目",render:(_,r)=>r.allocations.map(a=><Tag key={a.id}>{lines.find(l=>l.value===a.business_line_id)?.label??a.business_line_id}: {a.net} + {a.tax}</Tag>)},
