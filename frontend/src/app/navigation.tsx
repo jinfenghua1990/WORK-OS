@@ -133,8 +133,30 @@ export const NAV_DOMAINS: NavDomain[] = [
     label: "咖啡项目",
     tag: "L4 供应链",
     icon: ic(CoffeeOutlined),
-    defaultPath: "/coffee/inventory",
+    defaultPath: "/coffee/items",
     sections: [
+      {
+        title: "档案",
+        collapsible: true,
+        items: [
+          {
+            path: "/coffee/items",
+            label: "货品档案",
+            subtitle: "咖啡成品、包材耗材与仓库主档（包装配方已独立成页）",
+            icon: ic(CoffeeOutlined),
+            domainKey: "coffee",
+            domainLabel: "咖啡项目",
+          },
+          {
+            path: "/coffee/recipes",
+            label: "预包装配方",
+            subtitle: "成品 × 耗材 × 单件用量，成品入库时据此自动扣减包材",
+            icon: ic(ContainerOutlined),
+            domainKey: "coffee",
+            domainLabel: "咖啡项目",
+          },
+        ],
+      },
       {
         title: "采购",
         collapsible: true,
@@ -188,21 +210,13 @@ export const NAV_DOMAINS: NavDomain[] = [
         ],
       },
       {
-        title: "销售与档案",
+        title: "销售",
         items: [
           {
             path: "/coffee/sales",
             label: "31列销售明细账",
             subtitle: "仅提供订单事实与有效出库数（屏蔽原表自带成本），联动FIFO结转",
             icon: ic(ShopOutlined),
-            domainKey: "coffee",
-            domainLabel: "咖啡项目",
-          },
-          {
-            path: "/coffee/items",
-            label: "货品与包装配方",
-            subtitle: "主货品/耗材档案、外部SKU映射及成品入库耗材配方（支持mode=none）",
-            icon: ic(CoffeeOutlined),
             domainKey: "coffee",
             domainLabel: "咖啡项目",
           },

@@ -18,7 +18,7 @@ import {
   TaxReconciliationPage,
 } from "../modules/treasury/TreasuryViews";
 import { InvoiceRegisterPage } from "../modules/treasury/InvoiceRegisterPage";
-import { CoffeeInventoryPage, CoffeeItemsAndBomPage, CoffeeProcurementPage, CoffeeSalesPage } from "../modules/coffee/CoffeeViews";
+import { CoffeeInventoryPage, CoffeeItemArchivePage, CoffeePackagingRecipePage, CoffeeProcurementPage, CoffeeSalesPage } from "../modules/coffee/CoffeeViews";
 import { BusinessScopeAdmin, FinanceAssignmentPage, ProjectInvoiceInbox, SharedInvoicePage } from "../modules/business_bridge/BusinessBridgePages";
 import { CockpitPage, PlannedStagePage } from "../modules/overview/OverviewAndPlannedViews";
 import { WorkbenchPage } from "../modules/overview/WorkbenchPage";
@@ -228,7 +228,9 @@ function AuthenticatedWorkbench({
       case "/projects/alsvid/invoices":
         return <ProjectInvoiceInbox businessCode="alsvid" currentUser={user} />;
       case "/coffee/items":
-        return <CoffeeItemsAndBomPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
+        return <CoffeeItemArchivePage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
+      case "/coffee/recipes":
+        return <CoffeePackagingRecipePage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       case "/coffee/purchase/finished":
         return <CoffeeProcurementPage currentUser={user} onNotify={showToast} onNavigate={goPath} purchaseType="finished" />;
       case "/coffee/purchase/consumable":

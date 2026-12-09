@@ -34,15 +34,15 @@ interface CoffeePageProps {
 }
 
 // ============================================================================
-// 1. 货品、耗材、仓库与包装配方 (/coffee/items)
+// 1. 货品档案 (/coffee/items)
 // ============================================================================
-export function CoffeeItemsAndBomPage({ onNotify }: CoffeePageProps) {
+export function CoffeeItemArchivePage({ onNotify, onNavigate }: CoffeePageProps) {
   const [entityId, setEntityId] = useState<number | undefined>(undefined);
   const [uoms, setUoms] = useState<UomItem[]>([]);
   const [warehouses, setWarehouses] = useState<WarehouseDTO[]>([]);
   const [items, setItems] = useState<CoffeeItemDTO[]>([]);
-  const [boms, setBoms] = useState<PackagingBomDTO[]>([]);
-  const [tab, setTab] = useState<"items" | "warehouses" | "boms">("items");
+  const [bomCount, setBomCount] = useState(0);
+  const [tab, setTab] = useState<"items" | "warehouses">("items");
   const [busy, setBusy] = useState(false);
 
   // Item form
@@ -59,11 +59,6 @@ export function CoffeeItemsAndBomPage({ onNotify }: CoffeePageProps) {
   const [whName, setWhName] = useState("");
   const [whType, setWhType] = useState<WarehouseDTO["warehouse_type"]>("owned");
 
-  // BOM form
-  const [finId, setFinId] = useState("");
-  const [conId, setConId] = useState("");
-  const [bomQty, setBomQty] = useState("1");
-
   const loadAll = useCallback(async () => {
     try {
       const [ents, uList, whs, its, bm] = await Promise.all([
@@ -77,7 +72,7 @@ export function CoffeeItemsAndBomPage({ onNotify }: CoffeePageProps) {
       setUoms(uList);
       setWarehouses(whs);
       setItems(its);
-      setBoms(bm);
+      setBomCount(bm.length);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "加载咖啡基础资料失败");
     }
@@ -136,26 +131,6 @@ export function CoffeeItemsAndBomPage({ onNotify }: CoffeePageProps) {
     }
   };
 
-  const handleCreateBom = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!entityId || !finId || !conId) return;
-    setBusy(true);
-    try {
-      await coffeeApi.createBom({
-        entity_id: entityId,
-        finished_item_id: Number(finId),
-        consumable_item_id: Number(conId),
-        qty_per_unit: bomQty,
-      });
-      onNotify("已保存包装耗材配方");
-      await loadAll();
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : "保存配方失败");
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const finishedItems = useMemo(() => items.filter((i) => i.item_type === "finished"), [items]);
   const consumableItems = useMemo(() => items.filter((i) => i.item_type === "consumable"), [items]);
 
@@ -165,25 +140,23 @@ export function CoffeeItemsAndBomPage({ onNotify }: CoffeePageProps) {
         <div>
           <div className="wos-page-title-row">
             <CoffeeOutlined style={{ fontSize: 18, color: "var(--brand-primary)" }} />
-            <h1 className="wos-page-title">货品、耗材、仓库与包装配方</h1>
+            <h1 className="wos-page-title">货品档案</h1>
           </div>
           <p className="wos-page-subtitle">
-            CoffeeBear 纯 V2 重构基础表：咖啡成品 (finished)、包材耗材 (consumable)、仓库主档及成品入库包装 BOM（支持 mode=none 不重复扣盒）。
+            咖啡成品 (finished)、包材耗材 (consumable) 与仓库主档；成品入库时的耗材扣减规则已独立到「预包装配方」。
           </p>
         </div>
         <div className="wos-header-actions">
+          <button className="btn" onClick={() => onNavigate?.("/coffee/recipes")}>
+            预包装配方 ({bomCount})
+          </button>
           <button className="btn" onClick={() => void loadAll()}>
             <ReloadOutlined /> 刷新
           </button>
         </div>
       </div>
 
-      <div className="kpi-grid-4">
-        <div className="card kpi-card">
-          <div className="kpi-top"><span>仓库数</span></div>
-          <div className="kpi-value">{warehouses.length}</div>
-          <div className="kpi-foot">自有仓 / 工厂代管 / B2C 仓</div>
-        </div>
+      <div className="kpi-grid-3">
         <div className="card kpi-card">
           <div className="kpi-top"><span>咖啡成品 SKU</span></div>
           <div className="kpi-value" style={{ color: "var(--brand-primary)" }}>{finishedItems.length}</div>
@@ -192,12 +165,12 @@ export function CoffeeItemsAndBomPage({ onNotify }: CoffeePageProps) {
         <div className="card kpi-card">
           <div className="kpi-top"><span>包材耗材 SKU</span></div>
           <div className="kpi-value" style={{ color: "var(--emerald-text)" }}>{consumableItems.length}</div>
-          <div className="kpi-foot">支持 BOM 自动领用</div>
+          <div className="kpi-foot">作为预包装配方的消耗项</div>
         </div>
         <div className="card kpi-card">
-          <div className="kpi-top"><span>包装 BOM 配方</span></div>
-          <div className="kpi-value">{boms.length}</div>
-          <div className="kpi-foot">成品到货触发耗材扣减</div>
+          <div className="kpi-top"><span>仓库数</span></div>
+          <div className="kpi-value">{warehouses.length}</div>
+          <div className="kpi-foot">自有仓 / 工厂代管 / B2C 仓</div>
         </div>
       </div>
 
@@ -207,12 +180,11 @@ export function CoffeeItemsAndBomPage({ onNotify }: CoffeePageProps) {
             {[
               ["items", `货品与耗材 (${items.length})`],
               ["warehouses", `仓库主档 (${warehouses.length})`],
-              ["boms", `包装配方 (${boms.length})`],
             ].map(([k, lbl]) => (
               <button
                 key={k}
                 className={`segmented-btn ${tab === k ? "active" : ""}`}
-                onClick={() => setTab(k as "items" | "warehouses" | "boms")}
+                onClick={() => setTab(k as "items" | "warehouses")}
               >
                 {lbl}
               </button>
@@ -300,35 +272,279 @@ export function CoffeeItemsAndBomPage({ onNotify }: CoffeePageProps) {
             />
           </>
         )}
+      </div>
+    </div>
+  );
+}
 
-        {tab === "boms" && (
-          <>
-            <div className="section-card-body" style={{ borderBottom: "1px solid var(--border-hairline)" }}>
-              <form onSubmit={(e) => void handleCreateBom(e)} style={{ display: "grid", gridTemplateColumns: "1fr 1fr 140px auto", gap: 8 }}>
-                <select className="wos-input" style={{ minWidth: 0 }} required value={finId} onChange={(e) => setFinId(e.target.value)}>
-                  <option value="">选择咖啡成品...</option>
-                  {finishedItems.map((i) => <option key={i.id} value={i.id}>{i.sku_code} · {i.name}</option>)}
-                </select>
-                <select className="wos-input" style={{ minWidth: 0 }} required value={conId} onChange={(e) => setConId(e.target.value)}>
-                  <option value="">选择消耗包材...</option>
-                  {consumableItems.map((i) => <option key={i.id} value={i.id}>{i.sku_code} · {i.name}</option>)}
-                </select>
-                <input className="wos-input" style={{ minWidth: 0 }} required placeholder="单件用量" value={bomQty} onChange={(e) => setBomQty(e.target.value)} />
-                <button type="submit" className="btn btn-primary" disabled={busy}><PlusOutlined /> 绑定配方</button>
-              </form>
+// ============================================================================
+// 2. 预包装配方 (/coffee/recipes)
+// ============================================================================
+type RecipeSummaryRow = CoffeeItemDTO & { recipeCount: number; parts: string; bound: boolean };
+
+export function CoffeePackagingRecipePage({ onNotify, onNavigate }: CoffeePageProps) {
+  const [entityId, setEntityId] = useState<number | undefined>(undefined);
+  const [items, setItems] = useState<CoffeeItemDTO[]>([]);
+  const [boms, setBoms] = useState<PackagingBomDTO[]>([]);
+  const [view, setView] = useState<"detail" | "byFinished">("byFinished");
+  const [finishedFilter, setFinishedFilter] = useState<number | "all">("all");
+  const [search, setSearch] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const [finId, setFinId] = useState("");
+  const [conId, setConId] = useState("");
+  const [bomQty, setBomQty] = useState("1");
+
+  const loadAll = useCallback(async () => {
+    try {
+      const [ents, its, bm] = await Promise.all([
+        l1Api.entities(),
+        coffeeApi.items(entityId),
+        coffeeApi.boms(entityId),
+      ]);
+      if (entityId === undefined && ents.length > 0) setEntityId(ents[0].id);
+      setItems(its);
+      setBoms(bm);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "加载预包装配方失败");
+    }
+  }, [entityId, onNotify]);
+
+  useEffect(() => {
+    void loadAll();
+  }, [loadAll]);
+
+  const finishedItems = useMemo(() => items.filter((i) => i.item_type === "finished"), [items]);
+  const consumableItems = useMemo(() => items.filter((i) => i.item_type === "consumable"), [items]);
+
+  const bomByFinished = useMemo(() => {
+    const map = new Map<number, PackagingBomDTO[]>();
+    for (const b of boms) {
+      const list = map.get(b.finished_item_id);
+      if (list) list.push(b);
+      else map.set(b.finished_item_id, [b]);
+    }
+    return map;
+  }, [boms]);
+
+  const summaryRows = useMemo<RecipeSummaryRow[]>(() => {
+    const kw = search.trim().toLowerCase();
+    return finishedItems
+      .map((f) => {
+        const list = bomByFinished.get(f.id) ?? [];
+        return {
+          ...f,
+          recipeCount: list.length,
+          parts: list.map((b) => `${b.consumable_name ?? b.consumable_sku_code ?? "-"} × ${b.qty_per_unit}`).join("、"),
+          bound: list.length > 0,
+        };
+      })
+      .filter((r) => (finishedFilter === "all" ? true : r.id === finishedFilter))
+      .filter((r) => (kw ? `${r.sku_code} ${r.name} ${r.parts}`.toLowerCase().includes(kw) : true));
+  }, [finishedItems, bomByFinished, finishedFilter, search]);
+
+  const detailRows = useMemo(() => {
+    const kw = search.trim().toLowerCase();
+    return boms
+      .filter((b) => (finishedFilter === "all" ? true : b.finished_item_id === finishedFilter))
+      .filter((b) =>
+        kw
+          ? `${b.finished_sku_code ?? ""} ${b.finished_name ?? ""} ${b.consumable_sku_code ?? ""} ${b.consumable_name ?? ""}`
+              .toLowerCase()
+              .includes(kw)
+          : true,
+      );
+  }, [boms, finishedFilter, search]);
+
+  const coveredCount = useMemo(
+    () => finishedItems.filter((f) => f.packaging_mode === "bom" && (bomByFinished.get(f.id) ?? []).length > 0).length,
+    [finishedItems, bomByFinished],
+  );
+  const pendingCount = useMemo(
+    () => finishedItems.filter((f) => f.packaging_mode === "bom" && (bomByFinished.get(f.id) ?? []).length === 0).length,
+    [finishedItems, bomByFinished],
+  );
+  const noneCount = useMemo(() => finishedItems.filter((f) => f.packaging_mode === "none").length, [finishedItems]);
+
+  const handleCreateBom = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!entityId || !finId || !conId) return;
+    setBusy(true);
+    try {
+      await coffeeApi.createBom({
+        entity_id: entityId,
+        finished_item_id: Number(finId),
+        consumable_item_id: Number(conId),
+        qty_per_unit: bomQty,
+      });
+      onNotify("已保存预包装配方");
+      await loadAll();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "保存配方失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div>
+      <div className="wos-page-header">
+        <div>
+          <div className="wos-page-title-row">
+            <ContainerOutlined style={{ fontSize: 18, color: "var(--brand-primary)" }} />
+            <h1 className="wos-page-title">预包装配方</h1>
+          </div>
+          <p className="wos-page-subtitle">
+            定义「一单位成品消耗多少包材耗材」，成品到货入库时按此配方自动扣减；包装模式为 mode=none 的成品不参与扣减。
+          </p>
+        </div>
+        <div className="wos-header-actions">
+          <button className="btn" onClick={() => onNavigate?.("/coffee/items")}>
+            货品档案
+          </button>
+          <button className="btn" onClick={() => void loadAll()}>
+            <ReloadOutlined /> 刷新
+          </button>
+        </div>
+      </div>
+
+      <div className="kpi-grid-3">
+        <div className="card kpi-card">
+          <div className="kpi-top"><span>配方条目</span></div>
+          <div className="kpi-value">{boms.length}</div>
+          <div className="kpi-foot">成品 × 耗材 的绑定关系</div>
+        </div>
+        <div className="card kpi-card">
+          <div className="kpi-top"><span>已配成品</span></div>
+          <div className="kpi-value" style={{ color: "var(--emerald-text)" }}>{coveredCount}</div>
+          <div className="kpi-foot">仅统计 BOM 模式且已绑耗材的成品</div>
+        </div>
+        <div className="card kpi-card">
+          <div className="kpi-top"><span>待配成品</span></div>
+          <div className="kpi-value" style={{ color: pendingCount > 0 ? "var(--warning-text, #d46b08)" : undefined }}>{pendingCount}</div>
+          <div className="kpi-foot">{noneCount > 0 ? `另有 ${noneCount} 个 mode=none 无需配方` : "BOM 模式下尚未绑定耗材"}</div>
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="wos-toolbar" style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <div className="segmented-group">
+            {[
+              ["byFinished", `按成品 (${summaryRows.length})`],
+              ["detail", `配方明细 (${detailRows.length})`],
+            ].map(([k, lbl]) => (
+              <button
+                key={k}
+                className={`segmented-btn ${view === k ? "active" : ""}`}
+                onClick={() => setView(k as "detail" | "byFinished")}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+          <select
+            className="wos-input"
+            style={{ width: 260 }}
+            value={finishedFilter}
+            onChange={(e) => setFinishedFilter(e.target.value === "all" ? "all" : Number(e.target.value))}
+          >
+            <option value="all">全部成品</option>
+            {finishedItems.map((f) => (
+              <option key={f.id} value={f.id}>
+                {f.sku_code} · {f.name}
+                {(bomByFinished.get(f.id) ?? []).length === 0 ? "（未绑配方）" : ""}
+              </option>
+            ))}
+          </select>
+          <input
+            className="wos-input"
+            style={{ width: 240 }}
+            placeholder="搜索 SKU / 名称 / 耗材"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+          />
+        </div>
+
+        <div className="section-card-body" style={{ borderBottom: "1px solid var(--border-hairline)" }}>
+          {consumableItems.length === 0 && (
+            <div style={{ marginBottom: 8, color: "var(--text-muted)", fontSize: 12.5 }}>
+              尚无包材耗材档案，请先到「货品档案」新增包材耗材（类型选「包材耗材」）再绑定配方。
             </div>
-            <ConfigurableTable
-              tableKey="coffee_boms"
-              rows={boms}
-              rowKey={(b) => b.id}
-              emptyText="暂无包装配方"
-              columns={[
-                { key: "finished", label: "成品 SKU", render: (b) => <span className="mono">{b.finished_sku_code} · {b.finished_name}</span> },
-                { key: "consumable", label: "消耗耗材 SKU", render: (b) => <span className="mono">{b.consumable_sku_code} · {b.consumable_name}</span> },
-                { key: "qty_per_unit", label: "单件耗用量", align: "right", render: (b) => <span className="mono-num">{b.qty_per_unit}</span> },
-              ]}
-            />
-          </>
+          )}
+          <form onSubmit={(e) => void handleCreateBom(e)} style={{ display: "grid", gridTemplateColumns: "1fr 1fr 140px auto", gap: 8 }}>
+            <select className="wos-input" style={{ minWidth: 0 }} required value={finId} onChange={(e) => setFinId(e.target.value)}>
+              <option value="">选择咖啡成品...</option>
+              {finishedItems.map((i) => (
+                <option key={i.id} value={i.id}>
+                  {i.sku_code} · {i.name}
+                  {i.packaging_mode === "none" ? "（mode=none 不扣减）" : ""}
+                </option>
+              ))}
+            </select>
+            <select className="wos-input" style={{ minWidth: 0 }} required value={conId} onChange={(e) => setConId(e.target.value)}>
+              <option value="">选择消耗包材...</option>
+              {consumableItems.map((i) => <option key={i.id} value={i.id}>{i.sku_code} · {i.name}</option>)}
+            </select>
+            <input className="wos-input" style={{ minWidth: 0 }} required placeholder="单件用量" value={bomQty} onChange={(e) => setBomQty(e.target.value)} />
+            <button type="submit" className="btn btn-primary" disabled={busy}><PlusOutlined /> 绑定配方</button>
+          </form>
+        </div>
+
+        {view === "byFinished" ? (
+          <ConfigurableTable
+            tableKey="coffee_recipe_by_finished"
+            rows={summaryRows}
+            rowKey={(r) => r.id}
+            emptyText="暂无符合筛选条件的成品"
+            columns={[
+              { key: "sku_code", label: "成品 SKU", render: (r) => <span className="mono cell-primary">{r.sku_code}</span> },
+              { key: "name", label: "成品名称", render: (r) => r.name },
+              { key: "packaging_mode", label: "包装模式", render: (r) => <span className="mono">{r.packaging_mode}</span> },
+              { key: "recipe_count", label: "耗材种类", align: "right", render: (r) => <span className="mono-num">{r.recipeCount}</span> },
+              {
+                key: "parts",
+                label: "单件耗材清单",
+                render: (r) =>
+                  r.parts ? (
+                    r.parts
+                  ) : (
+                    <span style={{ color: "var(--text-muted)" }}>{r.packaging_mode === "none" ? "—" : "未绑定"}</span>
+                  ),
+              },
+              {
+                key: "status",
+                label: "状态",
+                render: (r) => {
+                  if (r.packaging_mode === "none") {
+                    return (
+                      <span className="pill pill-neutral" title="包装模式为 mode=none，成品入库时不按配方扣减耗材">
+                        <span className="pill-dot" />
+                        mode=none 不扣减
+                      </span>
+                    );
+                  }
+                  return (
+                    <span className={`pill ${r.bound ? "pill-success" : "pill-warning"}`}>
+                      <span className="pill-dot" />
+                      {r.bound ? "已配" : "待配"}
+                    </span>
+                  );
+                },
+              },
+            ]}
+          />
+        ) : (
+          <ConfigurableTable
+            tableKey="coffee_boms"
+            rows={detailRows}
+            rowKey={(b) => b.id}
+            emptyText="暂无预包装配方，先在上方绑定成品与耗材"
+            columns={[
+              { key: "finished", label: "成品 SKU", render: (b) => <span className="mono">{b.finished_sku_code} · {b.finished_name}</span> },
+              { key: "consumable", label: "消耗耗材 SKU", render: (b) => <span className="mono">{b.consumable_sku_code} · {b.consumable_name}</span> },
+              { key: "qty_per_unit", label: "单件耗用量", align: "right", render: (b) => <span className="mono-num">{b.qty_per_unit}</span> },
+            ]}
+          />
         )}
       </div>
     </div>
