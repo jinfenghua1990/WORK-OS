@@ -111,6 +111,13 @@ def guard(db,inv,expected):
     if inv.journal_entry_id is not None:
         fail("POSTED","已生成凭证的发票须走财务调整流程，不在这里改归属")
 
+def guard_reimbursement(db, inv):
+    from app.modules.treasury.models import PersonalAdvanceItem
+    if db.execute(select(PersonalAdvanceItem.id).where(PersonalAdvanceItem.invoice_id==inv.id,
+            PersonalAdvanceItem.is_active_binding.is_(True))).first():
+        fail("INVOICE_BOUND_TO_ADVANCE","该发票已经关联报销单；先由财务处理报销更正，不可改项目归属")
+
+
 def bump(db,id,v):
     if v==0: db.execute(insert(revisions).values(invoice_id=id,version=1))
     else:db.execute(update(revisions).where(revisions.c.invoice_id==id).values(version=v+1))
@@ -329,6 +336,7 @@ def replace_allocations(db, inv, p, u):
     mirror = data[0]["business_line_id"] if len(data)==1 and remaining==(Decimal(0),Decimal(0)) else None
     if before==after and inv.business_line_id==mirror:
         return
+    guard_reimbursement(db,inv)
     # Do not erase a project's work silently. Finance must first ask that project to revoke its own classifications.
     if any(classifications(db,a["id"]) for a in old):fail("CLASSIFIED","已有项目分类，请先由项目撤回内部分类")
     db.execute(update(alloc).where(alloc.c.invoice_id==inv.id,alloc.c.active.is_(True)).values(active=False))
@@ -491,6 +499,7 @@ def claim_batch(p:Claim,db:Session=Depends(get_db),u:CurrentUser=Depends(get_cur
             others=db.execute(select(targets.c.code).where(targets.c.id.in_([x["target_id"] for x in existing]))).scalars().all()
             fail("ALREADY_CLAIMED","发票 "+inv.invoice_no+" 已被 "+"/".join([x for x in others if x] or ["其它会议"])+" 领取，不能重复领取",409)
         guard(db,inv,version(db,inv.id))
+        guard_reimbursement(db,inv)
         if not (a["net"] or 0) and not (a["tax"] or 0):
             fail("ZERO","发票 "+inv.invoice_no+" 分配金额为零，无法领取",422)
         db.execute(insert(classify).values(allocation_id=a["id"],target_id=p.target_id,
@@ -527,6 +536,7 @@ def release_claim(allocation_id:int,p:Release,db:Session=Depends(get_db),u:Curre
     a=db.execute(select(alloc).where(alloc.c.id==allocation_id,alloc.c.active.is_(True)).with_for_update()).mappings().first()
     if not a:fail("NOT_FOUND","分配已撤回",404)
     guard(db,inv,version(db,inv.id))
+    guard_reimbursement(db,inv)
     if inv.entity_id!=p.entity_id or a["business_line_id"]!=p.business_line_id:
         fail("SCOPE_MISMATCH","该发票不属于当前主体和业务线",409)
     if not set(u.roles)&set(FINANCE):check_scope(db,u,inv.entity_id,a["business_line_id"],True)

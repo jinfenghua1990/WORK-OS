@@ -2005,6 +2005,9 @@ def create_personal_advance(
     built_items: list[PersonalAdvanceItem] = []
     total_amt = quantize_money("0", minor_unit=minor)
 
+    # Serialize with project invoice allocation/claim/release operations.
+    from app.modules.business_bridge.router import lock_invoice_families
+    lock_invoice_families(db,[it.invoice_id for it in payload.items if it.invoice_id is not None])
     for idx, it in enumerate(payload.items, start=1):
         if it.invoice_id is None:
             raise AppError(
@@ -2027,6 +2030,27 @@ def create_personal_advance(
             )
         if inv.is_red or inv.tax_status == "void":
             raise AppError("INVALID_INVOICE_FOR_ADVANCE", f"发票 {inv.invoice_no} 为红票或已作废，不可用于个人报销", status_code=409)
+
+        # Exhibition claim is the authoritative meeting ownership; financial reimbursement
+        # cannot override it or a split allocation. Other business lines keep existing behavior.
+        from app.modules.business_bridge.models import alloc as biz_alloc, classify as biz_classify
+        from app.modules.projects.models import ExhibitionTargetLink
+        ex_line=db.execute(select(BusinessLine.id).where(BusinessLine.code=="exhibition")).scalar_one_or_none()
+        selected_line=it.business_line_id or inv.business_line_id
+        ex_alloc=db.execute(select(biz_alloc).where(biz_alloc.c.invoice_id==inv.id,
+            biz_alloc.c.active.is_(True),biz_alloc.c.business_line_id==ex_line)).mappings().first() if ex_line else None
+        if ex_line is not None and (selected_line==ex_line or ex_alloc):
+            if selected_line!=ex_line or not ex_alloc:
+                raise AppError("ADVANCE_EXHIBITION_SCOPE","先确认发票展会业务归属，禁止跨业务报销",status_code=409)
+            project_claims=db.execute(select(ExhibitionTargetLink.project_id).select_from(biz_classify)
+                .join(ExhibitionTargetLink,ExhibitionTargetLink.target_id==biz_classify.c.target_id)
+                .where(biz_classify.c.allocation_id==ex_alloc["id"],biz_classify.c.active.is_(True))).scalars().all()
+            project_id=it.project_id or inv.project_id
+            if (project_claims and (len(project_claims)!=1 or project_claims[0]!=project_id)) or (not project_claims and project_id is not None):
+                raise AppError("ADVANCE_EXHIBITION_PROJECT","报销所属会议必须与已领取的发票一致",status_code=409)
+            requested_amt=Decimal(str(it.amount if it.amount is not None else inv.total_amount))
+            if requested_amt>ex_alloc["net"]+ex_alloc["tax"]:
+                raise AppError("ADVANCE_EXHIBITION_AMOUNT","报销金额不得超过展会发票已分配金额",status_code=409)
 
         already_bound = db.execute(
             select(PersonalAdvanceItem).where(

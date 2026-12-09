@@ -17,6 +17,8 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Identity,
+    Index,
+    text,
     Numeric,
     String,
     Text,
@@ -315,3 +317,32 @@ class ExhibitionInvoiceLink(Base):
     note: Mapped[str] = mapped_column(Text, default="", nullable=False)
     created_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class ExhibitionFinanceLink(Base):
+    """References central finance facts; never stores a second financial amount."""
+    __tablename__ = "exhibition_finance_links"
+    __table_args__ = (
+        *[Index("uq_ex_fin_link_active_" + key, key, unique=True,
+                postgresql_where=text("released_at IS NULL AND " + key + " IS NOT NULL"))
+          for key in ("bank_tx_id", "advance_item_id", "payment_id", "expense_id")],
+        Index("ix_ex_fin_link_funding", "funding_id"),
+        CheckConstraint(
+            "(bank_tx_id IS NOT NULL AND advance_item_id IS NULL AND expense_id IS NULL "
+            "AND ((funding_id IS NOT NULL AND payment_id IS NULL) OR (funding_id IS NULL AND payment_id IS NOT NULL))) "
+            "OR (bank_tx_id IS NULL AND advance_item_id IS NOT NULL AND expense_id IS NOT NULL "
+            "AND funding_id IS NULL AND payment_id IS NULL)", name="ck_exhibition_finance_link_target"
+        ),
+    )
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    funding_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("exhibition_fundings.id"), nullable=True)
+    payment_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("exhibition_payments.id"), nullable=True)
+    expense_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("exhibition_expenses.id"), nullable=True)
+    bank_tx_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("bank_transactions.id"), nullable=True)
+    advance_item_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("personal_advance_items.id"), nullable=True)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    created_by: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    released_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    released_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=True)
+    release_reason: Mapped[str | None] = mapped_column(Text, nullable=True)

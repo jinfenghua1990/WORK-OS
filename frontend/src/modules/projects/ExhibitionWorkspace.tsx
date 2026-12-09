@@ -1,6 +1,7 @@
 import { Alert, Button, Form, Input, Modal, Select, Space, Table, Tabs, Tag } from "antd";
 import { useCallback, useEffect, useState } from "react";
 import { apiFetch } from "../../shared/api/client";
+import { FinanceLinkCell, type FinanceKind } from "./FinanceLinkCell";
 import type { UserProfile } from "../../shared/api/l1";
 
 const base="/api/v1/projects/exhibitions";
@@ -15,7 +16,7 @@ const statuses:Record<string,string>={preparing:"筹备",executing:"执行中",c
 const cats=[["venue","场地"],["booth","展位/搭建"],["equipment","设备"],["travel","差旅"],["logistics","物流"],["materials","物料"],["catering","餐饮"],["personnel","人员"],["other","其他"]].map(([value,label])=>({value,label}));
 const msg=(e:unknown)=>e instanceof Error?e.message:String(e);
 const payer=[{value:"company",label:"公司支付"},{value:"project_fund",label:"项目资金支付"},{value:"employee",label:"个人垫付"},{value:"other",label:"其他"}];
-const reimburse=[{value:"none",label:"无需报销"},{value:"pending",label:"待报销"},{value:"reimbursed",label:"已报销（业务登记）"},{value:"self_paid",label:"个人承担、不报销"}];
+const reimburse=[{value:"none",label:"无需报销"},{value:"pending",label:"待报销"},{value:"self_paid",label:"个人承担、不报销"}];
 const options=(xs:Record<string,string>)=>Object.entries(xs).map(([value,label])=>({value,label}));
 const columns=(fields:[string,string][])=>fields.map(([dataIndex,title])=>({dataIndex,title,render:(v:unknown)=>v==null?"—":String(v)}));
 
@@ -37,6 +38,7 @@ export function ExhibitionWorkspace({currentUser,team=false}:{currentUser:UserPr
   const [form]=Form.useForm();
   const [contracts,setContracts]=useState<Row[]>([]);
   const owner=currentUser.roles.includes("owner");
+  const canFinance=currentUser.roles.some(r=>["owner","finance_approver","finance_clerk"].includes(r));
   const canCreate=owner||currentUser.roles.includes("ops_clerk");
   const closed=detail&&["settled","archived","cancelled"].includes(detail.status);
   const allowed=(area:string)=>!!detail?.permissions?.[area]&&!closed;
@@ -58,8 +60,10 @@ export function ExhibitionWorkspace({currentUser,team=false}:{currentUser:UserPr
       if(!detail)return;
       const path=base+"/projects/"+detail.id;
       setData(await read<Row[]>(tab==="expenses"?base+"/expenses?project_id="+detail.id:path+"/"+tab));
-      if(tab==="invoices"){
+      if(tab==="invoices"||tab==="payments"){
         setContracts(await read<Row[]>(path+"/contracts"));
+      }
+      if(tab==="invoices"){
         if(allowedForPool(detail)){
           const q="entity_id="+detail.entity_id+"&business_line_id="+detail.business_line_id+"&claim=unclaimed&after_id="+cursor;
           setPool(await read<Pool[]>(bridge+"/project/inbox?"+q));
@@ -87,6 +91,8 @@ export function ExhibitionWorkspace({currentUser,team=false}:{currentUser:UserPr
         await write(base+"/expenses",{...rest,entity_id:team?entity:detail?.entity_id,project_id:team?null:detail?.id,payer_user_id:payer_user_id?Number(payer_user_id):null});
       }else if(detail&&modal==="contract"){
         await write(base+"/projects/"+detail.id+"/contracts",v);
+      }else if(detail&&modal==="payment"){
+        await write(base+"/projects/"+detail.id+"/payments",v);
       }else if(detail&&modal==="funding"){
         await write(base+"/projects/"+detail.id+"/fundings",{...v,receipts:[]});
       }else if(detail&&modal==="task"){
@@ -101,12 +107,18 @@ export function ExhibitionWorkspace({currentUser,team=false}:{currentUser:UserPr
   const fields:Record<string,[string,string][]>={
     contracts:[["contract_no","合同编号"],["name","合同名称"],["direction","方向"],["gross_amount","合同金额"],["status","状态"]],
     budgets:[["category","费用类别"],["budget_total","预算"],["committed_amount","合同承诺"],["actual_amount","已登记费用"],["remaining","余额"]],
-    fundings:[["investor_name","出资人"],["committed_amount","承诺投入"],["received_amount","实收登记"],["share_note","分配约定"]],
+    fundings:[["investor_name","出资人"],["committed_amount","承诺投入"],["received_amount","历史手工到账登记"],["verified_amount","真实流水已核对"],["verified_outstanding","未核对投入"],["share_note","分配约定"]],
     payments:[["paid_on","日期"],["direction","收付方向"],["amount","金额"],["counterparty","往来单位"],["payer_type","付款来源"]],
-    expenses:[["incurred_on","日期"],["description","用途"],["category","费用类别"],["amount","金额"],["payer_type","付款来源"],["payer_user_name","垫付人"],["reimbursement_status","报销状态"]],
+    expenses:[["incurred_on","日期"],["description","用途"],["category","费用类别"],["amount","金额"],["payer_type","付款来源"],["payer_user_name","垫付人"],["reimbursement_status","原业务报销登记"]],
     tasks:[["title","任务"],["due_on","期限"],["status","状态"]],
     members:[["display_name","成员"],["role","角色"]],
   };
+  function financeColumns(kind:FinanceKind){
+    return [...columns(fields[kind==="expense"?"expenses":kind==="funding"?"fundings":"payments"]),
+      {title:"财务核对",render:(_:unknown,r:Row)=><FinanceLinkCell kind={kind} id={Number(r.id)}
+        links={(r.finance_links??[]) as Parameters<typeof FinanceLinkCell>[0]["links"]}
+        state={String(r.finance_state??"unmatched")} canWrite={canFinance&&!closed&&(kind!=="expense"||r.payer_type==="employee"&&r.reimbursement_status!=="self_paid")} onUpdated={()=>void reload()}/> }];
+  }
   const label=team?"展会团队费用":"展会项目工作台";
   return <section><h2>{label}</h2>
     <Alert showIcon type="info" message={team?"团队公共费用与具体会议分开；个人垫付不等于已报销，以下为业务登记，正式凭证仍由财务处理。":"财务只分配业务线。进入具体会议后从展会发票池领取，合同关联在会议内部完成；领取不产生会计凭证。"} />
@@ -116,7 +128,7 @@ export function ExhibitionWorkspace({currentUser,team=false}:{currentUser:UserPr
       <Table<Project> size="small" rowKey="id" dataSource={projects} pagination={{pageSize:8}} columns={[
         {title:"项目编号",dataIndex:"project_no",render:(v:string,r)=><Button type="link" onClick={()=>setSelected(r.id)}>{v}</Button>},{title:"名称",dataIndex:"name"},{title:"状态",dataIndex:"status",render:(v:string)=><Tag>{statuses[v]??v}</Tag>},{title:"城市",dataIndex:"city"},{title:"日期",render:(_,r)=>[r.starts_on,r.ends_on].filter(Boolean).join(" ~ ")},{title:"操作",render:(_,r)=><Button onClick={()=>setSelected(r.id)}>进入项目</Button>}]} />
     </>}
-    {team?<Table rowKey="id" size="small" loading={busy} dataSource={data} columns={columns(fields.expenses)}/>:detail&&<>
+    {team?<Table rowKey="id" size="small" loading={busy} dataSource={data} columns={financeColumns("expense")}/>:detail&&<>
       <h3>{detail.project_no} · {detail.name}</h3>
       <Tabs activeKey={tab} onChange={v=>{setTab(v);setCursor(0)}} items={[["invoices","发票档案"],["contracts","合同"],["budgets","预算执行"],["fundings","投入资金"],["payments","收付款"],["expenses","项目费用"],["tasks","任务"],["members","成员"]].map(([key,label])=>({key,label}))}/>
       {tab==="invoices"?<>
@@ -127,21 +139,23 @@ export function ExhibitionWorkspace({currentUser,team=false}:{currentUser:UserPr
       </>:<>
         <Space style={{marginBottom:8}}><Button onClick={()=>void reload()}>刷新</Button>
         {tab==="contracts"&&allowed("contract")&&<Button type="primary" onClick={()=>open("contract",{direction:"expense",status:"draft",budget_category:"other"})}>新建合同</Button>}
+        {tab==="payments"&&allowed("payment")&&<Button type="primary" onClick={()=>open("payment",{direction:"out",payer_type:"company"})}>登记待核对收付款</Button>}
         {tab==="fundings"&&allowed("funding")&&<Button type="primary" onClick={()=>open("funding")}>登记认缴投入</Button>}
         {tab==="expenses"&&allowed("expense")&&<Button type="primary" onClick={()=>open("expense",{payer_type:"company",reimbursement_status:"none",category:"other"})}>登记项目费用</Button>}
         {tab==="tasks"&&allowed("task")&&<Button type="primary" onClick={()=>open("task",{status:"todo"})}>新建任务</Button>}</Space>
-        {["fundings","payments","expenses","budgets"].includes(tab)&&<Alert type="warning" message="业务登记口径，尚未与银行流水、报销和总账核对，不代表已到账、已支付或实际利润。"/>}
-        <Table rowKey={r=>String(r.id??r.category??r.user_id)} size="small" loading={busy} dataSource={data} columns={columns(fields[tab]??[])}/>
+        {["fundings","payments","expenses","budgets"].includes(tab)&&<Alert type="warning" message="业务登记与财务事实分列；只有有效过账的匹配流水和实际报销核销才进入核对状态，预算与费用登记不代表会计利润。"/>}
+        <Table rowKey={r=>String(r.id??r.category??r.user_id)} size="small" loading={busy} dataSource={data} columns={tab==="fundings"?financeColumns("funding"):tab==="payments"?financeColumns("payment"):tab==="expenses"?financeColumns("expense"):columns(fields[tab]??[])}/>
       </>}
     </>}
-    <Modal open={modal!==null} destroyOnClose title={({project:"新建真实展会项目",claim:"确认领取",release:"撤回领取",link:"项目内归入合同",expense:"费用登记",contract:"新建合同",funding:"登记认缴投入",task:"新建任务"} as Record<string,string>)[modal??""]} onCancel={()=>{if(!busy)setModal(null)}} onOk={()=>void save()} confirmLoading={busy} okButtonProps={{disabled:modal==="claim"&&!claimReason.trim()}}>
+    <Modal open={modal!==null} destroyOnClose title={({project:"新建真实展会项目",claim:"确认领取",release:"撤回领取",link:"项目内归入合同",expense:"费用登记",contract:"新建合同",funding:"登记认缴投入",payment:"登记待核对收付款",task:"新建任务"} as Record<string,string>)[modal??""]} onCancel={()=>{if(!busy)setModal(null)}} onOk={()=>void save()} confirmLoading={busy} okButtonProps={{disabled:modal==="claim"&&!claimReason.trim()}}>
       {failure&&<Alert type="error" message={failure}/>}
       <Form form={form} layout="vertical">
         {modal==="project"&&<><Form.Item name="entity_id" label="经营主体" rules={[{required:true}]}><Select options={scopes.filter(s=>owner||s.can_classify).map(s=>({value:s.entity_id,label:s.entity_name}))}/></Form.Item><Form.Item name="name" label="项目名称" rules={[{required:true}]}><Input/></Form.Item><Form.Item name="project_no" label="项目编号（留空自动生成）"><Input/></Form.Item><Form.Item name="project_type" label="类型"><Select options={options({meeting:"会议",exhibition:"展会",activity:"活动"})}/></Form.Item><Form.Item name="city" label="城市"><Input/></Form.Item></>}
         {(modal==="claim"||modal==="release")&&<><Form.Item name="allocation_id" hidden><Input/></Form.Item><Form.Item name="reason" label="原因" rules={[{required:true}]}><Input.TextArea onChange={e=>setClaimReason(e.target.value)}/></Form.Item></>}
         {modal==="link"&&<><Form.Item name="claim_id" hidden><Input/></Form.Item><Form.Item name="contract_id" label="本项目合同（可不选）"><Select allowClear options={contracts.map(c=>({value:Number(c.id),label:String(c.name)}))}/></Form.Item><Form.Item name="note" label="说明"><Input.TextArea/></Form.Item></>}
         {modal==="contract"&&<><Form.Item name="name" label="合同名称" rules={[{required:true}]}><Input/></Form.Item><Form.Item name="direction" label="方向" rules={[{required:true}]}><Select options={options({income:"收入",expense:"支出"})}/></Form.Item><Form.Item name="gross_amount" label="合同含税金额" rules={[{required:true}]}><Input/></Form.Item><Form.Item name="budget_category" label="费用分类"><Select options={cats}/></Form.Item><Form.Item name="status" label="状态"><Select options={options({draft:"草稿",signed:"已签订",performing:"履行中",completed:"完成",terminated:"终止"})}/></Form.Item></>}
-        {modal==="funding"&&<><Alert type="info" message="认缴不代表收入或实际到账；实际资金需后续和银行流水核对。"/><Form.Item name="investor_name" label="出资人" rules={[{required:true}]}><Input/></Form.Item><Form.Item name="committed_amount" label="承诺金额" rules={[{required:true}]}><Input/></Form.Item><Form.Item name="share_note" label="投资协议 / 分配约定"><Input.TextArea/></Form.Item></>}
+        {modal==="funding"&&<><Alert type="info" message="认缴不代表收入或实际到账；登记后由财务匹配已审核过账银行流水。"/><Form.Item name="investor_name" label="出资人" rules={[{required:true}]}><Input/></Form.Item><Form.Item name="committed_amount" label="承诺金额" rules={[{required:true}]}><Input/></Form.Item><Form.Item name="share_note" label="投资协议 / 分配约定"><Input.TextArea/></Form.Item></>}
+        {modal==="payment"&&<><Alert type="info" message="此处登记业务收付，不生成凭证。财务确认银行流水后再匹配。"/><Form.Item name="direction" label="方向" rules={[{required:true}]}><Select options={options({in:"收款",out:"付款"})}/></Form.Item><Form.Item name="amount" label="金额" rules={[{required:true}]}><Input/></Form.Item><Form.Item name="contract_id" label="本项目合同（可选）"><Select allowClear options={contracts.map(c=>({value:Number(c.id),label:String(c.name)}))}/></Form.Item><Form.Item name="paid_on" label="业务日期" rules={[{required:true}]}><Input type="date"/></Form.Item><Form.Item name="payer_type" label="资金来源"><Select options={payer.filter(p=>p.value!=="employee")}/></Form.Item><Form.Item name="counterparty" label="往来单位"><Input/></Form.Item><Form.Item name="note" label="用途说明"><Input.TextArea/></Form.Item></>}
         {modal==="expense"&&<><Form.Item name="description" label="费用用途" rules={[{required:true}]}><Input/></Form.Item><Form.Item name="category" label="类别"><Select options={cats}/></Form.Item><Form.Item name="amount" label="金额" rules={[{required:true}]}><Input/></Form.Item><Form.Item name="incurred_on" label="发生日期" rules={[{required:true}]}><Input type="date"/></Form.Item><Form.Item name="payer_type" label="付款来源"><Select options={payer}/></Form.Item><Form.Item noStyle shouldUpdate>{({getFieldValue})=>getFieldValue("payer_type")==="employee"?<Form.Item name="payer_user_id" label="垫付用户 ID" rules={[{required:true}]}><Input type="number"/></Form.Item>:null}</Form.Item><Form.Item name="reimbursement_status" label="报销状态"><Select options={reimburse}/></Form.Item></>}
         {modal==="task"&&<><Form.Item name="title" label="任务名称" rules={[{required:true}]}><Input/></Form.Item><Form.Item name="due_on" label="期限"><Input type="date"/></Form.Item><Form.Item name="status" label="状态"><Select options={options({todo:"待处理",doing:"执行中",done:"完成",blocked:"阻塞"})}/></Form.Item></>}
       </Form>

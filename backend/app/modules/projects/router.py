@@ -29,6 +29,7 @@ from app.modules.foundation.deps import CurrentUser, get_current_user
 from app.modules.foundation.models import BusinessLine, Entity, Party, User
 from app.modules.foundation.service import write_audit_log
 from app.modules.treasury.models import Invoice
+from . import finance_links as fin
 from .models import (
     BUDGET_CATEGORIES,
     ExhibitionBudgetLine,
@@ -467,6 +468,9 @@ def aggregate(db: Session, project_ids: list[int]) -> dict[int, dict]:
             "payments_out": "0.0000",
             "funding_committed": "0.0000",
             "funding_received": "0.0000",
+            "verified_funding_received": "0.0000",
+            "verified_payments_in": "0.0000",
+            "verified_payments_out": "0.0000",
             "invoice_count": 0,
             "invoice_net": "0.0000",
             "invoice_tax": "0.0000",
@@ -550,6 +554,16 @@ def aggregate(db: Session, project_ids: list[int]) -> dict[int, dict]:
         result[pid]["invoice_count"] = int(count)
         result[pid]["invoice_net"] = str(net)
         result[pid]["invoice_tax"] = str(tax)
+    # Derive cash confirmation from live effective links, never from manual receipt rows.
+    projects_by_id={p.id:p for p in db.execute(select(ExhibitionProject).where(ExhibitionProject.id.in_(project_ids))).scalars()}
+    for kind, model in (("funding", ExhibitionFunding), ("payment", ExhibitionPayment)):
+        linked=db.execute(select(model,fin.Link).join(fin.Link,fin.target_column(kind)==model.id)
+            .where(model.project_id.in_(project_ids),fin.Link.released_at.is_(None))).all()
+        for item,link in linked:
+            v=fin.link_view(db,link,kind,item,projects_by_id[item.project_id])
+            if v["state"]!="verified":continue
+            key="verified_funding_received" if kind=="funding" else "verified_payments_"+item.direction
+            result[item.project_id][key]=str(Decimal(result[item.project_id][key])+Decimal(v["amount"]))
     return result
 
 
@@ -698,6 +712,10 @@ def update_project(
     ensure_edit(db, user, project)
     before = as_dict(project)
     changes = payload.model_dump(exclude_unset=True)
+    if "budget_currency" in changes and changes["budget_currency"] != project.budget_currency:
+        for model in (ExhibitionFunding,ExhibitionPayment,ExhibitionExpense,ExhibitionBudgetLine,ExhibitionContract):
+            if db.execute(select(model.id).where(model.project_id==project.id).limit(1)).first():
+                fail("PROJECT_CURRENCY_LOCKED","项目已有金额记录，不可直接更改币种",409)
     for field, value in changes.items():
         setattr(project, field, value)
     if project.starts_on and project.ends_on and project.ends_on < project.starts_on:
@@ -1146,7 +1164,7 @@ def funding_rows(db: Session, project_id: int) -> list[dict]:
         data["received_amount"] = str(sum(Decimal(item["amount"]) for item in data["receipts"]))
         data["outstanding"] = str(funding.committed_amount - Decimal(data["received_amount"]))
         data["investor_party_name"] = parties.get(funding.investor_party_id) if funding.investor_party_id else None
-        result.append(data)
+        result.append(fin.enrich(db,"funding",funding,db.get(ExhibitionProject,project_id),data))
     return result
 
 
@@ -1165,6 +1183,7 @@ def create_funding(
     user: CurrentUser = Depends(get_current_user),
 ):
     project = get_project(db, project_id)
+    fin.guard_project(project)
     ensure_edit(db, user, project, "funding")
     committed = to_money(payload.committed_amount, "约定投入")
     receipts_total = sum((to_money(item.amount, "到账金额") for item in payload.receipts), Decimal("0"))
@@ -1206,11 +1225,13 @@ def update_funding(
     db: Session = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ):
-    funding = db.get(ExhibitionFunding, funding_id)
+    funding = db.execute(select(ExhibitionFunding).where(ExhibitionFunding.id==funding_id).with_for_update()).scalar_one_or_none()
     if not funding:
         fail("FUNDING_NOT_FOUND", "投入资金记录不存在", 404)
     project = get_project(db, funding.project_id)
+    fin.guard_project(project)
     ensure_edit(db, user, project, "funding")
+    fin.assert_editable(db,"funding",funding_id,deletion=False)
     before = as_dict(funding)
     changes = payload.model_dump(exclude_unset=True, exclude={"receipts"})
     if "committed_amount" in changes:
@@ -1243,11 +1264,13 @@ def update_funding(
 
 @router.delete("/fundings/{funding_id}")
 def delete_funding(funding_id: int, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
-    funding = db.get(ExhibitionFunding, funding_id)
+    funding = db.execute(select(ExhibitionFunding).where(ExhibitionFunding.id==funding_id).with_for_update()).scalar_one_or_none()
     if not funding:
         fail("FUNDING_NOT_FOUND", "投入资金记录不存在", 404)
     project = get_project(db, funding.project_id)
+    fin.guard_project(project)
     ensure_edit(db, user, project, "funding")
+    fin.assert_editable(db,"funding",funding_id,deletion=True)
     before = as_dict(funding)
     db.delete(funding)
     audit(db, user, "exhibition.funding.delete", "exhibition_funding", funding_id, before=before)
@@ -1269,7 +1292,7 @@ def payment_rows(db: Session, project_id: int) -> list[dict]:
         data = as_dict(payment)
         data["contract_no"] = contract_no
         data["contract_name"] = contract_name
-        result.append(data)
+        result.append(fin.enrich(db,"payment",payment,db.get(ExhibitionProject,project_id),data))
     return result
 
 
@@ -1299,6 +1322,7 @@ def create_payment(
     user: CurrentUser = Depends(get_current_user),
 ):
     project = get_project(db, project_id)
+    fin.guard_project(project)
     ensure_edit(db, user, project, "payment")
     check_contract_direction(db, project.id, payload.contract_id, payload.direction)
     amount = to_money(payload.amount, "收付款金额")
@@ -1331,11 +1355,13 @@ def update_payment(
     db: Session = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ):
-    payment = db.get(ExhibitionPayment, payment_id)
+    payment = db.execute(select(ExhibitionPayment).where(ExhibitionPayment.id==payment_id).with_for_update()).scalar_one_or_none()
     if not payment:
         fail("PAYMENT_NOT_FOUND", "收付款记录不存在", 404)
     project = get_project(db, payment.project_id)
+    fin.guard_project(project)
     ensure_edit(db, user, project, "payment")
+    fin.assert_editable(db,"payment",payment_id,deletion=False)
     before = as_dict(payment)
     changes = payload.model_dump(exclude_unset=True)
     if "amount" in changes:
@@ -1356,11 +1382,13 @@ def update_payment(
 
 @router.delete("/payments/{payment_id}")
 def delete_payment(payment_id: int, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
-    payment = db.get(ExhibitionPayment, payment_id)
+    payment = db.execute(select(ExhibitionPayment).where(ExhibitionPayment.id==payment_id).with_for_update()).scalar_one_or_none()
     if not payment:
         fail("PAYMENT_NOT_FOUND", "收付款记录不存在", 404)
     project = get_project(db, payment.project_id)
+    fin.guard_project(project)
     ensure_edit(db, user, project, "payment")
+    fin.assert_editable(db,"payment",payment_id,deletion=True)
     before = as_dict(payment)
     db.delete(payment)
     audit(db, user, "exhibition.payment.delete", "exhibition_payment", payment_id, before=before)
@@ -1387,7 +1415,7 @@ def expense_rows(db: Session, project_id: int | None, entity_id: int | None = No
     for row in rows:
         data = as_dict(row)
         data["payer_user_name"] = users.get(row.payer_user_id) if row.payer_user_id else None
-        result.append(data)
+        result.append(fin.enrich(db,"expense",row,db.get(ExhibitionProject,row.project_id) if row.project_id else None,data))
     return result
 
 
@@ -1432,7 +1460,9 @@ def list_expenses(
 def create_expense(payload: ExpenseIn, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
     entity_id, line_id = resolve_expense_scope(db, payload.project_id, payload.entity_id)
     if payload.project_id is not None:
-        ensure_edit(db, user, get_project(db, payload.project_id), "expense")
+        project=get_project(db,payload.project_id)
+        fin.guard_project(project)
+        ensure_edit(db,user,project,"expense")
     else:
         ensure_team_edit(db, user, entity_id, line_id)
     if payload.category not in BUDGET_CATEGORIES:
@@ -1440,6 +1470,7 @@ def create_expense(payload: ExpenseIn, db: Session = Depends(get_db), user: Curr
     if payload.payer_type == "employee" and not payload.payer_user_id:
         fail("PAYER_REQUIRED", "员工垫付必须选择垫付人")
     status = payload.reimbursement_status
+    if status=="reimbursed":fail("USE_FINANCE_SETTLEMENT","已报销必须由财务核销事实确认",409)
     if payload.payer_type == "employee" and status == "none":
         status = "pending"
     expense = ExhibitionExpense(
@@ -1471,15 +1502,19 @@ def update_expense(
     db: Session = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ):
-    expense = db.get(ExhibitionExpense, expense_id)
+    expense = db.execute(select(ExhibitionExpense).where(ExhibitionExpense.id==expense_id).with_for_update()).scalar_one_or_none()
     if not expense:
         fail("EXPENSE_NOT_FOUND", "费用记录不存在", 404)
     if expense.project_id is not None:
-        ensure_edit(db, user, get_project(db, expense.project_id), "expense")
+        project=get_project(db,expense.project_id)
+        fin.guard_project(project)
+        ensure_edit(db,user,project,"expense")
     else:
         ensure_team_edit(db, user, expense.entity_id, expense.business_line_id)
+    fin.assert_editable(db,"expense",expense_id,deletion=False)
     before = as_dict(expense)
     changes = payload.model_dump(exclude_unset=True)
+    if changes.get("reimbursement_status")=="reimbursed":fail("USE_FINANCE_SETTLEMENT","已报销必须由财务核销事实确认",409)
     if "category" in changes and changes["category"] not in BUDGET_CATEGORIES:
         fail("BUDGET_CATEGORY_INVALID", "费用分类无效")
     if "amount" in changes:
@@ -1499,13 +1534,16 @@ def update_expense(
 
 @router.delete("/expenses/{expense_id}")
 def delete_expense(expense_id: int, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
-    expense = db.get(ExhibitionExpense, expense_id)
+    expense = db.execute(select(ExhibitionExpense).where(ExhibitionExpense.id==expense_id).with_for_update()).scalar_one_or_none()
     if not expense:
         fail("EXPENSE_NOT_FOUND", "费用记录不存在", 404)
     if expense.project_id is not None:
-        ensure_edit(db, user, get_project(db, expense.project_id), "expense")
+        project=get_project(db,expense.project_id)
+        fin.guard_project(project)
+        ensure_edit(db,user,project,"expense")
     else:
         ensure_team_edit(db, user, expense.entity_id, expense.business_line_id)
+    fin.assert_editable(db,"expense",expense_id,deletion=True)
     before = as_dict(expense)
     db.delete(expense)
     audit(db, user, "exhibition.expense.delete", "exhibition_expense", expense_id, before=before)
@@ -1779,3 +1817,20 @@ def profit(db: Session = Depends(get_db), user: CurrentUser = Depends(get_curren
         "rows": rows,
         "basis": "业务口径：合同收入 − 已登记实际费用；未接入总账确认收入与成本，不代表会计报表利润。",
     }
+
+
+@router.get("/finance-links/candidates")
+def finance_link_candidates(kind: fin.Kind, target_id: int, after_id: int = Query(0,ge=0),
+        db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    return fin.candidates(db,kind,target_id,after_id,user)
+
+
+@router.post("/finance-links")
+def create_finance_link(payload: fin.LinkIn, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    return fin.create_link(db,payload,user)
+
+
+@router.post("/finance-links/{link_id}/release")
+def release_finance_link(link_id: int, payload: fin.ReleaseIn,
+        db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    return fin.release_link(db,link_id,payload,user)
