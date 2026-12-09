@@ -141,6 +141,9 @@ export interface InvoiceDTO {
   evidence_file_id: number | null;
   linked_subledger_total: string;
   bound_to_advance: boolean;
+  red_offset_status?: "none" | "partial" | "full" | "red";
+  red_flushed_amount?: string;
+  red_offset_invoice_nos?: string[];
   lines: InvoiceLineDTO[];
   created_at: string;
 }

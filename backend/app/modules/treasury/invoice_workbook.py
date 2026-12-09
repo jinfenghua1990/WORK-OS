@@ -141,7 +141,7 @@ def parse_workbook(data:bytes,direction:str,entity_name:str,entity_tax_id:str|No
             remark=pick(r,"备注")
             original=pick(r,"原蓝字发票号码","被红冲蓝字发票号码","被红冲蓝字数电发票号码")
             if not original and red:
-                m=re.search(r"被红冲蓝字(?:数电)?发票号码[：:\s]*([0-9A-Za-z-]+)",remark)
+                m=re.search(r"(?:被红冲蓝字(?:数电)?发?票号码|对应正数发票[^号码]*号码)[：:\s]*([0-9A-Za-z-]+)",remark)
                 original=m.group(1) if m else ""
             if original: original=identifier(original)
             invoices.append({"row":i,"invoice_no":no,"invoice_code":code,"invoice_type":pick(r,"发票票种","票种","发票类型") or "数电发票",

@@ -286,6 +286,9 @@ class InvoiceOut(StrictDecimalModel):
     evidence_file_id: int | None
     linked_subledger_total: str = "0.00"
     bound_to_advance: bool = False
+    red_offset_status: str = "none"
+    red_flushed_amount: str = "0.00"
+    red_offset_invoice_nos: list[str] = Field(default_factory=list)
     lines: list[InvoiceLineOut] = Field(default_factory=list)
     created_at: datetime
 

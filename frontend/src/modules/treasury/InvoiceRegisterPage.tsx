@@ -122,9 +122,14 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
 
   const entityName=(id:number)=>entities.find(e=>e.id===id)?.name??`主体 #${id}`;
   const businessName=(id:number|null)=>id===null?"—":lines.find(b=>b.id===id)?.name??`业务 #${id}`;
-  const ownership=(r:InvoiceDTO)=>r.business_line_id===null
-    ? <Tag color="red">未归属</Tag>
-    : <Tag color="orange">已有业务字段 · 待核验</Tag>;
+  const isOffsetRow=(r:InvoiceDTO)=>r.red_offset_status==="full"||r.red_offset_status==="red";
+  const strike=(r:InvoiceDTO,text:string)=><span className={isOffsetRow(r)?"wos-strike":undefined}>{text}</span>;
+  const ownership=(r:InvoiceDTO)=>{
+    if(r.red_offset_status==="full")return <Tag color="default">已红冲对冲</Tag>;
+    if(r.red_offset_status==="red")return <Tag color="default">红字冲销票</Tag>;
+    if(r.business_line_id===null)return <Tag color="red">未归属</Tag>;
+    return <Tag color="orange">已有业务字段 · 待核验</Tag>;
+  };
 
   if(!canRead) return <Alert type="warning" showIcon message="当前账号无权读取完整财务发票清单" description="后续业务负责人通过本项目财务单据入口查看自己的分配记录。"/>;
   return <div>
@@ -156,7 +161,9 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
         pagination={{current:page,pageSize,total:data.total,showSizeChanger:true,pageSizeOptions:[20,50,100],showTotal:n=>`共 ${n} 张`}}
         onChange={p=>{setPage(p.pageSize!==pageSize?1:p.current??1);setPageSize(p.pageSize??50)}}
         locale={{emptyText:failure?"读取失败":loading?"正在读取":"当前范围暂无发票台账数据"}}
-        onRow={r=>({onDoubleClick:()=>void openFace(r)})} columns={[
+        onRow={r=>({onDoubleClick:()=>void openFace(r)})}
+        rowClassName={r=>isOffsetRow(r)?"wos-row-red-offset":r.red_offset_status==="partial"?"wos-row-red-partial":""}
+        columns={[
           {title:"归属状态",width:165,fixed:"left",render:(_,r)=>ownership(r)},
           {title:"所属业务（可调整）",width:180,render:(_,r)=>canWrite&&r.tax_status!=="void"?(
             <Select
@@ -171,14 +178,25 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
             />
           ):businessName(r.business_line_id)},
           {title:"经营主体",width:180,render:(_,r)=>entityName(r.entity_id)},
-          {title:"发票号码",dataIndex:"invoice_no",width:190},
+          {title:"发票号码",dataIndex:"invoice_no",width:190,render:(v:string,r)=>strike(r,v)},
           {title:"开票日期",dataIndex:"issue_date",width:115},
           {title:direction==="input"?"销售方":"购买方",dataIndex:"counterparty_name",width:220},
           {title:"币种",dataIndex:"currency_code",width:65},
-          {title:"未税金额",dataIndex:"amount_excl_tax",align:"right",width:110},
-          {title:"税额",dataIndex:"tax_amount",align:"right",width:100},
-          {title:"价税合计",dataIndex:"total_amount",align:"right",width:120},
-          {title:"红蓝字",width:85,render:(_,r)=><Tag color={r.is_red?"red":"blue"}>{r.is_red?"红字":"蓝字"}</Tag>},
+          {title:"未税金额",dataIndex:"amount_excl_tax",align:"right",width:110,render:(v:string,r)=>strike(r,v)},
+          {title:"税额",dataIndex:"tax_amount",align:"right",width:100,render:(v:string,r)=>strike(r,v)},
+          {title:"价税合计",dataIndex:"total_amount",align:"right",width:120,render:(v:string,r)=>strike(r,v)},
+          {title:"红蓝字 / 对冲",width:170,render:(_,r)=>{
+            if(r.is_red){
+              return <div><Tag color="red">红字冲销</Tag>{r.original_invoice_no&&<div style={{fontSize:11,color:"#8c8c8c"}}>对冲蓝票 {r.original_invoice_no}</div>}</div>;
+            }
+            if(r.red_offset_status==="full"){
+              return <div><Tag color="default">蓝字·已全额红冲</Tag>{!!r.red_offset_invoice_nos?.length&&<div style={{fontSize:11,color:"#8c8c8c"}}>红票 {r.red_offset_invoice_nos.join(", ")}</div>}</div>;
+            }
+            if(r.red_offset_status==="partial"){
+              return <div><Tag color="orange">蓝字·部分红冲 (-{r.red_flushed_amount})</Tag>{!!r.red_offset_invoice_nos?.length&&<div style={{fontSize:11,color:"#8c8c8c"}}>红票 {r.red_offset_invoice_nos.join(", ")}</div>}</div>;
+            }
+            return <Tag color="blue">蓝字</Tag>;
+          }},
           ...(direction==="input"?[{title:"认证状态",width:125,render:(_:unknown,r:InvoiceDTO)=>taxLabels[r.tax_status]??r.tax_status}]:[{title:"票据状态",width:90,render:(_:unknown,r:InvoiceDTO)=>r.tax_status==="void"?"作废":"已登记"}]),
           {title:"操作",width:75,fixed:"right",render:(_,r)=><Button size="small" type="link" onClick={()=>void openFace(r)}>详情</Button>},
         ]}/>
@@ -219,6 +237,9 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
         <p>发票号码：{preview.invoice_no}　开票日期：{preview.issue_date}　发票代码：{preview.invoice_code||"—"}</p>
         <p>{direction==="input"?"销售方":"购买方"}：{preview.counterparty_name||"—"}　币种：{preview.currency_code}　所属业务：{businessName(preview.business_line_id)}</p>
         {preview.is_red&&<p>原蓝字发票：{preview.original_invoice_no||"待关联核验"}</p>}
+        {!preview.is_red&&(preview.red_offset_status==="full"||preview.red_offset_status==="partial")&&(
+          <p style={{color:"#cf1322"}}>红冲状态：{preview.red_offset_status==="full"?"已全额红冲对冲":"部分红冲"}（已冲减 {preview.red_flushed_amount}，关联红票：{preview.red_offset_invoice_nos?.join(", ")||"—"}）</p>
+        )}
         <Table<InvoiceLineDTO> size="small" rowKey="id" pagination={false} dataSource={preview.lines} columns={[
           {title:"行号",dataIndex:"line_no",width:65},{title:"货物或服务",dataIndex:"item_name"},{title:"税率（小数）",dataIndex:"tax_rate",width:125},{title:"未税金额",dataIndex:"amount_excl_tax",align:"right"},{title:"税额",dataIndex:"tax_amount",align:"right"},{title:"价税合计",dataIndex:"total_amount",align:"right"},
         ]}/>

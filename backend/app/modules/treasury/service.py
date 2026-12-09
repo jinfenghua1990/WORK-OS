@@ -71,7 +71,7 @@ from app.modules.treasury.schemas import (
     TaxUnbilledOffsetOut,
 )
 
-RED_BLUE_NO_RE = re.compile(r"被红冲蓝字(?:数电)?发票号码[：:\s]*([0-9A-Za-z-]+)")
+RED_BLUE_NO_RE = re.compile(r"(?:被红冲蓝字(?:数电)?发?票号码|对应正数发票[^号码]*号码)[：:\s]*([0-9A-Za-z-]+)")
 ORDER_REF_RE = re.compile(r"(?:订单号|单号|Order)[：:\s#]*([A-Za-z0-9_-]{6,32})", re.IGNORECASE)
 STANDARD_TAX_RATES = [
     Decimal("0.000000"),
@@ -2862,10 +2862,39 @@ def serialize_invoices(db: Session, rows: list[Invoice]) -> list[InvoiceOut]:
             )
         ).scalars().all()
     )
+    blue_ids = [r.id for r in rows if not r.is_red]
+    red_refs_map: dict[int, list[str]] = {}
+    red_sum_map: dict[int, Decimal] = {}
+    if blue_ids:
+        red_rows = db.execute(
+            select(Invoice.original_invoice_id, Invoice.invoice_no, Invoice.total_amount).where(
+                Invoice.original_invoice_id.in_(blue_ids),
+                Invoice.is_red.is_(True),
+                Invoice.tax_status != "void",
+            )
+        ).all()
+        for orig_id, red_no, red_amt in red_rows:
+            if orig_id is None:
+                continue
+            red_refs_map.setdefault(orig_id, []).append(red_no)
+            red_sum_map[orig_id] = red_sum_map.get(orig_id, Decimal("0")) + abs(Decimal(red_amt))
 
     out: list[InvoiceOut] = []
     for r in rows:
         m = inv_curr.get(r.id, 2)
+        if r.is_red:
+            red_offset_status = "red"
+            red_flushed_amt = abs(Decimal(r.total_amount))
+            red_offset_nos = [r.original_invoice_no] if r.original_invoice_no else []
+        else:
+            red_flushed_amt = red_sum_map.get(r.id, Decimal("0"))
+            if red_flushed_amt <= Decimal("0"):
+                red_offset_status = "none"
+            elif red_flushed_amt >= Decimal(r.total_amount):
+                red_offset_status = "full"
+            else:
+                red_offset_status = "partial"
+            red_offset_nos = red_refs_map.get(r.id, [])
         out.append(
             InvoiceOut(
                 id=r.id,
@@ -2900,6 +2929,9 @@ def serialize_invoices(db: Session, rows: list[Invoice]) -> list[InvoiceOut]:
                 evidence_file_id=r.evidence_file_id,
                 linked_subledger_total=str(quantize_money(link_sums.get(r.id, Decimal("0")), minor_unit=m)),
                 bound_to_advance=r.id in bound_ids,
+                red_offset_status=red_offset_status,
+                red_flushed_amount=str(quantize_money(red_flushed_amt, minor_unit=m)),
+                red_offset_invoice_nos=red_offset_nos,
                 lines=lines_map.get(r.id, []),
                 created_at=r.created_at,
             )
