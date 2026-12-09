@@ -142,13 +142,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
           splits:rows.map(r=>({business_line_id:r.target,net:r.net.trim(),tax:r.tax.trim()})),
         }),
       });
-      const nextLineId=rows.length?rows[0].target??null:null;
-      const updated=await l3Api.updateInvoiceBusinessLine(row.id,nextLineId);
-      setData(prev=>({
-        ...prev,
-        unassigned: prev.unassigned + (row.business_line_id===null?0:1) - (updated.business_line_id===null?0:1),
-        items: prev.items.map(it=>it.id===row.id?updated:it),
-      }));
+      setReload(n=>n+1);
       onNotify(rows.length?`发票 ${row.invoice_no} 归属分配已更新`:"发票归属已撤回");
       setSplitModal(null);
     }catch(e){
@@ -161,11 +155,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
     setSavingId(row.id);
     try{
       const updated=await l3Api.updateInvoiceBusinessLine(row.id, businessLineId ?? null);
-      setData(prev=>({
-        ...prev,
-        unassigned: prev.unassigned + (row.business_line_id===null?0:1) - (updated.business_line_id===null?0:1),
-        items: prev.items.map(it=>it.id===row.id?updated:it),
-      }));
+      setReload(n=>n+1);
       onNotify(`发票 ${row.invoice_no} 归属已更新为「${businessName(updated.business_line_id)}」`);
     }catch(e){
       onNotify(e instanceof Error?e.message:"更新归属失败");
@@ -266,7 +256,11 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
   const ownership=(r:InvoiceDTO)=>{
     if(r.red_offset_status==="full")return <Tag color="default">已红冲对冲</Tag>;
     if(r.red_offset_status==="red")return <Tag color="default">红字冲销票</Tag>;
-    if(r.business_line_id===null)return <Tag color="red">未归属</Tag>;
+    if(r.allocation_status==="invalid")return <Tag color="red">归属异常待核对</Tag>;
+    if(r.legacy_only)return <Tag color="orange">旧归属待确认</Tag>;
+    if(r.allocation_status==="partial")return <Tag color="orange">部分归属</Tag>;
+    if((r.allocation_count??0)>1)return <Tag color="blue">拆分归属</Tag>;
+    if(r.allocation_status==="unassigned"||r.business_line_id===null)return <Tag color="red">未归属</Tag>;
     return <Tag color="green">已归属</Tag>;
   };
 
@@ -348,14 +342,14 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
         rowClassName={r=>isOffsetRow(r)?"wos-row-red-offset":r.red_offset_status==="partial"?"wos-row-red-partial":""}
         columns={[
           {title:"归属状态",width:165,fixed:"left",render:(_,r)=>ownership(r)},
-          {title:"所属业务（可调整）",width:180,render:(_,r)=>canWrite&&r.tax_status!=="void"?(
+          {title:"所属业务（可调整）",width:180,render:(_,r)=>canWrite&&r.tax_status!=="void"&&(r.allocation_count??0)<2&&r.allocation_status!=="partial"&&r.allocation_status!=="invalid"?(
             <Select
               size="small"
               allowClear
               placeholder="未归属 · 点击选择"
               style={{width:"100%"}}
               loading={savingId===r.id}
-              value={r.business_line_id??undefined}
+              value={r.legacy_only?undefined:r.business_line_id??undefined}
               options={activeLines.map(l=>({value:l.id,label:l.name}))}
               onChange={v=>void changeBusinessLine(r,v)}
             />
@@ -481,7 +475,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
       <div style={{marginTop:12,fontSize:13,color:"#595959"}}>
         <div>· 每张发票写入一条审计日志，整批在同一个事务内提交，失败则全部不生效。</div>
         <div>· 作废发票会被跳过并在完成后列出。</div>
-        <div>· 这里只改台账归属，不产生分配、过账或核销。</div>
+        <div>· 此操作同步业务发票池，不产生过账或核销。</div>
       </div>
       {batchError&&<Alert style={{marginTop:12}} type="error" showIcon message={batchError}/>}
     </Modal>

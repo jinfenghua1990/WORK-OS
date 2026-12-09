@@ -716,6 +716,7 @@ def delete_project(project_id: int, db: Session = Depends(get_db), user: Current
     if not (can_manage_line(db, user, project) or member_role(db, project.id, user.id) == "lead"):
         fail("FORBIDDEN", "仅负责人或项目负责人可删除项目", 403)
     for model, label in (
+        (ExhibitionBudgetLine, "预算"),
         (ExhibitionContract, "合同"),
         (ExhibitionFunding, "投入资金"),
         (ExhibitionPayment, "收付款"),
@@ -728,6 +729,8 @@ def delete_project(project_id: int, db: Session = Depends(get_db), user: Current
             fail("PROJECT_IN_USE", f"项目已有{label}记录，不能删除，可改为归档")
     links = db.execute(select(ExhibitionTargetLink).where(ExhibitionTargetLink.project_id == project.id)).scalars().all()
     for link in links:
+        if db.execute(select(biz_classify.c.id).where(biz_classify.c.target_id==link.target_id)).first():
+            fail("PROJECT_IN_USE","项目存在历史发票领取记录，不能删除，可改为归档",409)
         db.execute(biz_targets.update().where(biz_targets.c.id == link.target_id).values(active=False))
         db.delete(link)
     before = as_dict(project)
@@ -1367,10 +1370,10 @@ def delete_payment(payment_id: int, db: Session = Depends(get_db), user: Current
 
 # ---------------------------------------------------------------- expenses
 
-def expense_rows(db: Session, project_id: int | None) -> list[dict]:
+def expense_rows(db: Session, project_id: int | None, entity_id: int | None = None) -> list[dict]:
     query = select(ExhibitionExpense).order_by(ExhibitionExpense.incurred_on.desc(), ExhibitionExpense.id.desc())
     if project_id is None:
-        query = query.where(ExhibitionExpense.project_id.is_(None))
+        query = query.where(ExhibitionExpense.project_id.is_(None), ExhibitionExpense.entity_id == entity_id)
     else:
         query = query.where(ExhibitionExpense.project_id == project_id)
     rows = db.execute(query).scalars().all()
@@ -1417,7 +1420,7 @@ def list_expenses(
             or ("ops_clerk" in user.roles and (entity, line) in line_grants(db, user.id))
         ):
             fail("FORBIDDEN", "无权查看展会团队公共费用", 403)
-        return expense_rows(db, None)
+        return expense_rows(db, None, entity)
     if project_id is None:
         fail("PROJECT_REQUIRED", "请选择展会项目")
     project = get_project(db, project_id)
@@ -1458,7 +1461,7 @@ def create_expense(payload: ExpenseIn, db: Session = Depends(get_db), user: Curr
     db.flush()
     audit(db, user, "exhibition.expense.create", "exhibition_expense", expense.id, after=as_dict(expense))
     db.commit()
-    return expense_rows(db, payload.project_id)
+    return expense_rows(db, payload.project_id, entity_id)
 
 
 @router.put("/expenses/{expense_id}")
@@ -1491,7 +1494,7 @@ def update_expense(
         expense.reimbursement_status = "pending"
     audit(db, user, "exhibition.expense.update", "exhibition_expense", expense.id, before=before, after=as_dict(expense))
     db.commit()
-    return expense_rows(db, expense.project_id)
+    return expense_rows(db, expense.project_id, expense.entity_id)
 
 
 @router.delete("/expenses/{expense_id}")
@@ -1604,7 +1607,8 @@ def invoice_rows(db: Session, project_id: int) -> list[dict]:
             Invoice.counterparty_name,
             Invoice.currency_code.label("currency"),
             Invoice.direction,
-            Invoice.total_amount.label("total"),
+            (biz_classify.c.net + biz_classify.c.tax).label("total"),
+            biz_alloc.c.id.label("allocation_id"),
             biz_targets.c.code.label("target_code"),
             biz_targets.c.name.label("target_name"),
             ExhibitionInvoiceLink.contract_id,
@@ -1619,7 +1623,7 @@ def invoice_rows(db: Session, project_id: int) -> list[dict]:
             ExhibitionInvoiceLink,
             and_(ExhibitionInvoiceLink.claim_id == biz_classify.c.id, ExhibitionInvoiceLink.project_id == project_id),
         )
-        .where(ExhibitionTargetLink.project_id == project_id, biz_classify.c.active.is_(True))
+        .where(ExhibitionTargetLink.project_id == project_id, biz_classify.c.active.is_(True), biz_alloc.c.active.is_(True))
         .order_by(biz_classify.c.id.desc())
     )
     return [{key: plain(value) for key, value in row.items()} for row in db.execute(statement).mappings().all()]

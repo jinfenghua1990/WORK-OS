@@ -129,6 +129,9 @@ export interface InvoiceLineDTO {
 }
 
 export interface InvoiceDTO {
+  allocation_status?: "unassigned" | "partial" | "assigned" | "invalid";
+  allocation_count?: number;
+  legacy_only?: boolean;
   id: number;
   entity_id: number;
   direction: "input" | "output";

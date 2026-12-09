@@ -1574,28 +1574,9 @@ def update_invoice_business_line(
     business_line_id: int | None,
     actor: CurrentUser,
 ) -> Invoice:
-    inv = db.execute(select(Invoice).where(Invoice.id == invoice_id)).scalar_one_or_none()
-    if not inv:
-        raise AppError("INVOICE_NOT_FOUND", f"发票 ID {invoice_id} 不存在", status_code=404)
-    if inv.tax_status == "void":
-        raise AppError("VOID_INVOICE", "作废发票不可调整归属", status_code=409)
-    if business_line_id is not None:
-        bl = db.execute(select(BusinessLine).where(BusinessLine.id == business_line_id)).scalar_one_or_none()
-        if not bl or not bl.is_active:
-            raise AppError("INVALID_BUSINESS_LINE", f"业务线 ID {business_line_id} 无效", status_code=400)
-    before_bl = inv.business_line_id
-    inv.business_line_id = business_line_id
-    write_audit_log(
-        db,
-        actor_user_id=actor.id,
-        actor_username=actor.username,
-        action="invoice.update_business_line",
-        resource_type="invoice",
-        resource_id=inv.id,
-        before_snapshot={"business_line_id": before_bl},
-        after_snapshot={"business_line_id": business_line_id},
-        ip_address=actor.ip_address,
-    )
+    from app.modules.business_bridge.router import assign_whole_invoice, invoice
+    inv = invoice(db,invoice_id,True)
+    assign_whole_invoice(db,inv,business_line_id,actor)
     db.commit()
     db.refresh(inv)
     return inv
@@ -1635,7 +1616,9 @@ def batch_update_invoice_business_line(
         if not bl or not bl.is_active:
             raise AppError("INVALID_BUSINESS_LINE", f"业务线 ID {business_line_id} 无效", status_code=400)
 
-    rows = db.execute(select(Invoice).where(Invoice.id.in_(ids))).scalars().all()
+    from app.modules.business_bridge.router import lock_invoice_families, assign_whole_invoice
+    lock_invoice_families(db,ids)
+    rows = db.execute(select(Invoice).where(Invoice.id.in_(ids)).order_by(Invoice.id).with_for_update()).scalars().all()
     found = {inv.id: inv for inv in rows}
     missing = [i for i in ids if i not in found]
     if missing:
@@ -1651,19 +1634,7 @@ def batch_update_invoice_business_line(
         if inv.tax_status == "void":
             skipped.append({"id": inv.id, "invoice_no": inv.invoice_no, "reason": "VOID_INVOICE"})
             continue
-        before_bl = inv.business_line_id
-        inv.business_line_id = business_line_id
-        write_audit_log(
-            db,
-            actor_user_id=actor.id,
-            actor_username=actor.username,
-            action="invoice.update_business_line",
-            resource_type="invoice",
-            resource_id=inv.id,
-            before_snapshot={"business_line_id": before_bl},
-            after_snapshot={"business_line_id": business_line_id, "batch": True},
-            ip_address=actor.ip_address,
-        )
+        assign_whole_invoice(db,inv,business_line_id,actor)
         updated.append(inv)
 
     db.commit()

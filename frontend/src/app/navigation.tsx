@@ -254,8 +254,16 @@ export const NAV_DOMAINS: NavDomain[] = [
         items: [
           {
             path: "/projects/exhibitions",
-            label: "展会预算与执行",
-            subtitle: "展位费、搭建、差旅、物流预算控制线与超支实时预警",
+            label: "展会项目工作台",
+            subtitle: "真实会议项目、合同、资金、预算、费用与发票领取",
+            icon: ic(ProjectOutlined),
+            domainKey: "projects",
+            domainLabel: "展会项目",
+          },
+          {
+            path: "/projects/exhibitions/team",
+            label: "展会团队费用",
+            subtitle: "不归具体会议的团队公共费用和个人垫付",
             icon: ic(ProjectOutlined),
             domainKey: "projects",
             domainLabel: "展会项目",

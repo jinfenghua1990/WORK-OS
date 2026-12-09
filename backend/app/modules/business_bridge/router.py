@@ -81,9 +81,20 @@ def check_scope(db,u,entity,line,write=False):
     if not membership or (write and (not membership["can_classify"] or "ops_clerk" not in u.roles)):
         fail("FORBIDDEN","无该经营主体和业务线权限",403)
 
+def lock_invoice_families(db, ids):
+    # PostgreSQL advisory locks serialize blue/red operations for the same family,
+    # without locking unrelated invoice rows. Always acquire families in ID order.
+    family_ids=db.execute(select(func.coalesce(Invoice.original_invoice_id,Invoice.id))
+        .where(Invoice.id.in_(ids)).distinct()).scalars().all()
+    for family in sorted(family_ids):
+        db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended("workos:invoice-ownership:"+str(family),0))))
+
+
 def invoice(db,id,lock=False):
     q=select(Invoice).where(Invoice.id==id)
-    if lock:q=q.with_for_update()
+    if lock:
+        lock_invoice_families(db,[id])
+        q=q.with_for_update()
     inv=db.execute(q).scalar_one_or_none()
     if not inv:fail("NOT_FOUND","发票不存在",404)
     return inv
@@ -120,7 +131,10 @@ def money_dict(r):
 def allocation_view(db,a,blocked=False):
     children=classifications(db,a["id"])
     line=db.get(BusinessLine,a["business_line_id"])
-    status="assigned" if line.code=="shared" else state(a["net"],a["tax"],children)
+    try:
+        status="assigned" if line.code=="shared" else state(a["net"],a["tax"],children)
+    except ValueError:
+        status="invalid"
     claimed=[]
     for child in children:
         t=db.execute(select(targets.c.id,targets.c.code,targets.c.name,targets.c.kind).where(targets.c.id==child["target_id"])).mappings().first()
@@ -141,17 +155,22 @@ def red_blocked(inv):
 
 def finance_view(db,inv):
     a=allocations(db,inv.id)
-    remaining=validate_splits(inv.amount_excl_tax,inv.tax_amount,a)
-    status=state(inv.amount_excl_tax,inv.tax_amount,a)
+    try:
+        remaining=validate_splits(inv.amount_excl_tax,inv.tax_amount,a)
+        status=state(inv.amount_excl_tax,inv.tax_amount,a)
+    except ValueError:
+        remaining=(inv.amount_excl_tax-sum((x["net"] for x in a),Decimal(0)),inv.tax_amount-sum((x["tax"] for x in a),Decimal(0)))
+        status="invalid"
     item_names=db.execute(select(InvoiceLine.item_name).where(InvoiceLine.invoice_id==inv.id).order_by(InvoiceLine.line_no)).scalars().all()
     item_summary="；".join([x for x in item_names if x]) or inv.remark or "—"
     views=[allocation_view(db,x,red_blocked(inv)) for x in a]
     claims=[t for v in views for t in v["claim_targets"]]
     shared_only=bool(views) and all(v["business_line_code"]=="shared" for v in views)
-    if red_blocked(inv): claim_status="blocked_red"
+    if inv.direction=="output": claim_status="not_required"
+    elif red_blocked(inv): claim_status="blocked_red"
     elif not views: claim_status="unassigned_business"
     elif shared_only: claim_status="not_required"
-    elif all(v["claim_targets"] for v in views): claim_status="claimed"
+    elif status=="assigned" and all(v["claim_targets"] or v["business_line_code"]=="shared" for v in views): claim_status="claimed"
     else: claim_status="available"
     first=claims[0] if claims else None
     return {"id":inv.id,"entity_id":inv.entity_id,"invoice_no":inv.invoice_no,"direction":inv.direction,
@@ -160,6 +179,7 @@ def finance_view(db,inv):
         "net":str(inv.amount_excl_tax),"tax":str(inv.tax_amount),"total":str(inv.total_amount),
         "remaining_net":str(remaining[0]),"remaining_tax":str(remaining[1]),"version":version(db,inv.id),
         "assignment_status":status,"legacy_business_line_id":inv.business_line_id,
+        "legacy_only":not a and inv.business_line_id is not None,
         "business_line_name":"/".join(dict.fromkeys([v["business_line_name"] for v in views])) or None,
         "claim_status":claim_status,
         "claimed_project_id":first["target_id"] if first else None,
@@ -173,20 +193,44 @@ def claimed_exists():
     return select(classify.c.id).select_from(classify).join(alloc,classify.c.allocation_id==alloc.c.id).where(
         alloc.c.invoice_id==Invoice.id,alloc.c.active.is_(True),classify.c.active.is_(True)).exists()
 
-def inherit_red_claims(db,inv,u):
-    """Mirror the blue invoice's project claims onto its red invoice; no ledger effect."""
-    if not (inv.is_red and inv.original_invoice_id is not None):return []
-    created=[]
-    for red in allocations(db,inv.id):
-        source=next((o for o in allocations(db,inv.original_invoice_id) if o["business_line_id"]==red["business_line_id"]),None)
-        if not source:continue
-        have={c["target_id"] for c in classifications(db,red["id"])}
-        for c in classifications(db,source["id"]):
-            if c["target_id"] in have:continue
-            db.execute(insert(classify).values(allocation_id=red["id"],target_id=c["target_id"],
-                net=-c["net"],tax=-c["tax"],reason="红票继承原蓝票领取",created_by=u.id))
-            created.append({"target_id":c["target_id"],"net":str(-c["net"]),"tax":str(-c["tax"])})
+def blue_claim(db, inv, line_id):
+    if not inv.is_red or not inv.original_invoice_id:
+        return None
+    blue = invoice(db, inv.original_invoice_id)
+    if blue.is_red or blue.entity_id != inv.entity_id or blue.direction != inv.direction:
+        fail("RED_ORIGINAL_INVALID", "原蓝票主体或方向不匹配")
+    source = next((a for a in allocations(db, blue.id) if a["business_line_id"] == line_id), None)
+    claims = classifications(db, source["id"]) if source else []
+    if len(claims) != 1:
+        return None
+    return claims[0]
+
+
+def validate_red_claim(db, inv, a, source):
+    others=rows(db,select(classify.c.net,classify.c.tax).join(alloc,alloc.c.id==classify.c.allocation_id)
+        .join(Invoice,Invoice.id==alloc.c.invoice_id)
+        .where(Invoice.original_invoice_id==inv.original_invoice_id,Invoice.id!=inv.id,
+        alloc.c.business_line_id==a["business_line_id"],alloc.c.active.is_(True),classify.c.active.is_(True)))
+    validate_splits(-source["net"],-source["tax"],[*others,a])
+
+
+def inherit_red_claims(db, inv, u):
+    """Use the RED allocation's own signed amount, not the full blue amount."""
+    if inv.direction != "input" or not inv.is_red or not inv.original_invoice_id:
+        return []
+    created = []
+    for red in allocations(db, inv.id):
+        source = blue_claim(db, inv, red["business_line_id"])
+        if not source or classifications(db, red["id"]):
+            continue
+        if (abs(red["net"])>abs(source["net"]) or abs(red["tax"])>abs(source["tax"])):
+            fail("RED_ALLOCATION_OVER_BLUE","红票分配金额超过同业务线蓝票领取金额")
+        validate_red_claim(db,inv,red,source)
+        db.execute(insert(classify).values(allocation_id=red["id"], target_id=source["target_id"],
+            net=red["net"], tax=red["tax"], reason="红票继承原蓝票领取", created_by=u.id))
+        created.append({"target_id":source["target_id"], "net":str(red["net"]), "tax":str(red["tax"])})
     return created
+
 
 def finance_conditions(direction,entity_id=None,assignment="all",business_line_id=None,
         claim_status=None,target_id=None,search="",year=None):
@@ -215,15 +259,16 @@ def finance_conditions(direction,entity_id=None,assignment="all",business_line_i
             classify.c.target_id==target_id).exists())
     blocked=and_(Invoice.is_red.is_(True),Invoice.original_invoice_id.is_(None))
     shared_lines=select(BusinessLine.id).where(BusinessLine.code=="shared")
-    if claim_status=="unassigned_business":conds.append(~active)
-    elif claim_status=="available":conds.append(active);conds.append(~claimed_exists());conds.append(~blocked)
-    elif claim_status=="claimed":conds.append(claimed_exists())
-    elif claim_status=="blocked_red":conds.append(blocked)
-    elif claim_status=="not_required":
-        # Every active allocation sits on the shared line: no project will ever claim it.
-        other_line=select(alloc.c.id).where(alloc.c.invoice_id==Invoice.id,alloc.c.active.is_(True),
-            alloc.c.business_line_id.notin_(shared_lines)).exists()
-        conds.append(active);conds.append(~other_line)
+    nonshared=select(alloc.c.id).where(alloc.c.invoice_id==Invoice.id,alloc.c.active.is_(True),
+        alloc.c.business_line_id.notin_(shared_lines)).exists()
+    unclaimed_nonshared=select(alloc.c.id).where(alloc.c.invoice_id==Invoice.id,alloc.c.active.is_(True),
+        alloc.c.business_line_id.notin_(shared_lines),
+        ~select(classify.c.id).where(classify.c.allocation_id==alloc.c.id,classify.c.active.is_(True)).exists()).exists()
+    if claim_status=="unassigned_business":conds.extend([Invoice.direction=="input",~active,~blocked])
+    elif claim_status=="available":conds.extend([Invoice.direction=="input",active,nonshared,or_(unclaimed_nonshared,~complete),~blocked])
+    elif claim_status=="claimed":conds.extend([Invoice.direction=="input",nonshared,~unclaimed_nonshared,complete,~blocked])
+    elif claim_status=="blocked_red":conds.extend([Invoice.direction=="input",blocked])
+    elif claim_status=="not_required":conds.append(or_(Invoice.direction=="output",and_(active,~nonshared,~blocked)))
     return conds
 
 @router.get("/finance/invoices")
@@ -259,6 +304,14 @@ def finance_detail(invoice_id:int,db:Session=Depends(get_db),u:CurrentUser=Depen
 @router.put("/finance/invoices/{invoice_id}/allocations")
 def assign(invoice_id:int,p:Assign,db:Session=Depends(get_db),u:CurrentUser=Depends(require_roles(*FINANCE))):
     inv=invoice(db,invoice_id,True)
+    replace_allocations(db, inv, p, u)
+    result=finance_view(db,inv)
+    db.commit()
+    return result
+
+
+def replace_allocations(db, inv, p, u):
+    """All finance ownership entrypoints call this in their ONE transaction."""
     guard(db,inv,p.version)
     if not p.reason.strip():fail("REASON","请填写变更原因",422)
     data=[x.model_dump() for x in p.splits]
@@ -270,17 +323,31 @@ def assign(invoice_id:int,p:Assign,db:Session=Depends(get_db),u:CurrentUser=Depe
         if origin and any(x["business_line_id"] not in origin for x in data):
             fail("RED_LINE_INHERIT","红票必须跟随原蓝票的业务线，不能单独改到其他业务线",409)
     old=allocations(db,inv.id)
+    before = sorted((x["business_line_id"], x["net"], x["tax"]) for x in old)
+    after = sorted((x["business_line_id"], x["net"], x["tax"]) for x in data)
+    remaining = validate_splits(inv.amount_excl_tax, inv.tax_amount, data)
+    mirror = data[0]["business_line_id"] if len(data)==1 and remaining==(Decimal(0),Decimal(0)) else None
+    if before==after and inv.business_line_id==mirror:
+        return
     # Do not erase a project's work silently. Finance must first ask that project to revoke its own classifications.
     if any(classifications(db,a["id"]) for a in old):fail("CLASSIFIED","已有项目分类，请先由项目撤回内部分类")
     db.execute(update(alloc).where(alloc.c.invoice_id==inv.id,alloc.c.active.is_(True)).values(active=False))
     for x in data:db.execute(insert(alloc).values(invoice_id=inv.id,**x,reason=p.reason,created_by=u.id))
+    inv.business_line_id=mirror
+    db.flush()
     inherited=inherit_red_claims(db,inv,u)
     bump(db,inv.id,p.version)
     audit(db,u,"invoice.allocate",inv.id,{"allocations":old},
         {"allocations":data,"reason":p.reason,"red_inherited_claims":inherited})
-    result=finance_view(db,inv)
-    db.commit()
-    return result
+
+
+def assign_whole_invoice(db, inv, line_id, u):
+    old=allocations(db,inv.id)
+    # A shortcut must never flatten an existing split/partial allocation.
+    if len(old)>1 or (old and state(inv.amount_excl_tax,inv.tax_amount,old)!="assigned"):
+        fail("USE_SPLIT_EDITOR","已有拆分或部分归属，请使用分配/撤回明细")
+    splits=[] if line_id is None else [Split(business_line_id=line_id,net=inv.amount_excl_tax,tax=inv.tax_amount)]
+    replace_allocations(db,inv,Assign(version=version(db,inv.id),reason="财务台账归属调整",splits=splits),u)
 
 @router.get("/project/inbox")
 def inbox(entity_id:int,business_line_id:int,claim:str=Query("all",pattern="^(all|claimed|unclaimed|blocked_red)$"),
@@ -320,6 +387,12 @@ def list_targets(entity_id:int,business_line_id:int,db:Session=Depends(get_db),u
 def create_target(p:Target,db:Session=Depends(get_db),u:CurrentUser=Depends(get_current_user)):
     check_scope(db,u,p.entity_id,p.business_line_id,True)
     if not db.get(Entity,p.entity_id):fail("ENTITY","主体不存在",404)
+    if active_line(db,p.business_line_id).code=="exhibition":
+        if p.kind!="meeting":
+            fail("EXHIBITION_REAL_PROJECT_REQUIRED","展会合同只能在真实会议项目内建立，不能成为独立发票领取目标",422)
+        from app.modules.projects.router import create_project, ProjectIn
+        result=create_project(ProjectIn(entity_id=p.entity_id, project_no=p.code, name=p.name,project_type="meeting"),db,u)
+        return dict(db.execute(select(targets).where(targets.c.id==result["target_id"])).mappings().one())
     data=p.model_dump()
     data["code"]=p.code.strip(); data["name"]=p.name.strip()
     if not data["code"] or not data["name"]:fail("TARGET","编号和名称不能为空",422)
@@ -341,23 +414,19 @@ def classify_invoice(allocation_id:int,p:Classify,db:Session=Depends(get_db),u:C
     guard(db,inv,p.version)
     a=db.execute(select(alloc).where(alloc.c.id==allocation_id,alloc.c.active.is_(True))).mappings().first()
     if not a:fail("REVOKED","分配已撤回")
-    if active_line(db,a["business_line_id"]).code=="shared":fail("SHARED","公司公共不需要内部归类")
-    if not p.reason.strip():fail("REASON","请填写变更原因",422)
-    if len(p.splits)>1:fail("SPLIT_NOT_SUPPORTED","一张发票本期只能领取到一个会议，不支持拆分",422)
-    data=[x.model_dump() for x in p.splits]
-    validate_splits(a["net"],a["tax"],data)
-    if len({x.target_id for x in p.splits})!=len(p.splits):fail("DUPLICATE","归类目标重复",422)
-    for x in p.splits:
-        t=db.execute(select(targets).where(targets.c.id==x.target_id,targets.c.entity_id==inv.entity_id,targets.c.business_line_id==a["business_line_id"],targets.c.active.is_(True))).first()
-        if not t:fail("TARGET_SCOPE","归类目标不属于该项目或主体",422)
-    old=classifications(db,allocation_id)
-    db.execute(update(classify).where(classify.c.allocation_id==allocation_id,classify.c.active.is_(True)).values(active=False))
-    for x in data:db.execute(insert(classify).values(allocation_id=allocation_id,**x,reason=p.reason,created_by=u.id))
-    bump(db,inv.id,p.version)
-    audit(db,u,"invoice.classify",allocation_id,{"classifications":old},{"classifications":data,"reason":p.reason})
-    result=allocation_view(db,dict(a));result["version"]=p.version+1
-    db.commit()
+    if inv.direction!="input": fail("NOT_INPUT_INVOICE","开具发票不进入领取池",422)
+    if not p.reason.strip(): fail("REASON","请填写变更原因",422)
+    if len(p.splits)>1: fail("SPLIT_NOT_SUPPORTED","一笔分配只能领取到一个项目",422)
+    if not p.splits:
+        return release_claim(allocation_id,Release(entity_id=inv.entity_id,business_line_id=a["business_line_id"],reason=p.reason),db,u)
+    x=p.splits[0]
+    if x.net!=a["net"] or x.tax!=a["tax"]:
+        fail("WHOLE_ALLOCATION_REQUIRED","必须完整领取本笔分配金额",422)
+    claim_batch(Claim(entity_id=inv.entity_id,business_line_id=a["business_line_id"],
+        target_id=x.target_id,allocation_ids=[allocation_id],reason=p.reason),db,u)
+    result=allocation_view(db,dict(a)); result["version"]=version(db,inv.id)
     return result
+
 
 class Claim(BaseModel):
     entity_id: int
@@ -383,8 +452,20 @@ def claim_batch(p:Claim,db:Session=Depends(get_db),u:CurrentUser=Depends(get_cur
     if not p.reason.strip(): fail("REASON","请填写领取原因",422)
 
     ids=list(dict.fromkeys(p.allocation_ids))
-    # Lock the pool rows first so two projects cannot claim the same invoice concurrently.
-    locked=rows(db,select(alloc).where(alloc.c.id.in_(ids),alloc.c.active.is_(True)).with_for_update())
+    # Match finance allocation lock order: invoice first, then allocation.
+    invoice_ids=db.execute(select(alloc.c.invoice_id).where(alloc.c.id.in_(ids)).distinct()).scalars().all()
+    lock_invoice_families(db,invoice_ids)
+    for iid in sorted(invoice_ids): invoice(db,iid,True)
+    if line.code=="exhibition":
+        from app.modules.projects.models import ExhibitionTargetLink, ExhibitionProject
+        from app.modules.projects.router import ensure_edit
+        link=db.execute(select(ExhibitionTargetLink).where(ExhibitionTargetLink.target_id==p.target_id,ExhibitionTargetLink.contract_id.is_(None))).scalar_one_or_none()
+        if not link:fail("LEGACY_TARGET","旧目标尚未绑定真实展会项目，请先人工核验",409)
+        project=db.execute(select(ExhibitionProject).where(ExhibitionProject.id==link.project_id).with_for_update()).scalar_one()
+        ensure_edit(db,u,project,"invoice")
+        if project.status in {"archived","settled","cancelled"}:
+            fail("PROJECT_CLOSED","已结清、归档或取消的项目不能领取发票")
+    locked=rows(db,select(alloc).where(alloc.c.id.in_(ids),alloc.c.active.is_(True)).order_by(alloc.c.id).with_for_update())
     found={a["id"] for a in locked}
     missing=[i for i in ids if i not in found]
     if missing: fail("ALLOC_NOT_FOUND","以下分配不存在或已撤回："+",".join(map(str,missing)),404)
@@ -399,9 +480,10 @@ def claim_batch(p:Claim,db:Session=Depends(get_db),u:CurrentUser=Depends(get_cur
         if inv.is_red:
             if inv.original_invoice_id is None:
                 fail("RED_NOT_LINKED","红票 "+inv.invoice_no+" 尚未关联原蓝票，不能领取",422)
-            origin={c["target_id"] for o in allocations(db,inv.original_invoice_id) for c in classifications(db,o["id"])}
-            if origin and p.target_id not in origin:
+            origin=blue_claim(db,inv,a["business_line_id"])
+            if not origin or p.target_id!=origin["target_id"]:
                 fail("RED_INHERIT_MISMATCH","红票 "+inv.invoice_no+" 须跟随原蓝票的领取项目，不能领取到其他会议",409)
+            validate_red_claim(db,inv,a,origin)
         existing=classifications(db,a["id"])
         if existing:
             if all(x["target_id"]==p.target_id for x in existing):
@@ -439,9 +521,12 @@ def release_claim(allocation_id:int,p:Release,db:Session=Depends(get_db),u:Curre
     Release only clears the business link: no ledger entry, no change to invoice
     amounts, tax status, evidence or certification.
     """
-    a=db.execute(select(alloc).where(alloc.c.id==allocation_id).with_for_update()).mappings().first()
-    if not a or not a["active"]:fail("NOT_FOUND","分配不存在或已撤回",404)
+    a=db.execute(select(alloc).where(alloc.c.id==allocation_id)).mappings().first()
+    if not a:fail("NOT_FOUND","分配不存在",404)
     inv=invoice(db,a["invoice_id"],True)
+    a=db.execute(select(alloc).where(alloc.c.id==allocation_id,alloc.c.active.is_(True)).with_for_update()).mappings().first()
+    if not a:fail("NOT_FOUND","分配已撤回",404)
+    guard(db,inv,version(db,inv.id))
     if inv.entity_id!=p.entity_id or a["business_line_id"]!=p.business_line_id:
         fail("SCOPE_MISMATCH","该发票不属于当前主体和业务线",409)
     if not set(u.roles)&set(FINANCE):check_scope(db,u,inv.entity_id,a["business_line_id"],True)
@@ -450,6 +535,21 @@ def release_claim(allocation_id:int,p:Release,db:Session=Depends(get_db),u:Curre
     if p.target_id is not None:q=q.where(classify.c.target_id==p.target_id)
     old=rows(db,q.order_by(classify.c.id))
     if not old:fail("NOT_CLAIMED","该发票当前没有被领取，无需撤回",409)
+    if active_line(db,p.business_line_id).code=="exhibition" and not set(u.roles)&set(FINANCE):
+        from app.modules.projects.models import ExhibitionTargetLink, ExhibitionProject
+        from app.modules.projects.router import ensure_edit
+        for c in old:
+            link=db.execute(select(ExhibitionTargetLink).where(ExhibitionTargetLink.target_id==c["target_id"])).scalar_one_or_none()
+            if link:
+                project=db.get(ExhibitionProject,link.project_id)
+                ensure_edit(db,u,project,"invoice")
+                if project.status in {"archived","settled","cancelled"}:
+                    fail("PROJECT_CLOSED","已结清、归档或取消的项目须走财务调整")
+    if not inv.is_red:
+        linked=db.execute(select(classify.c.id).join(alloc,alloc.c.id==classify.c.allocation_id)
+            .join(Invoice,Invoice.id==alloc.c.invoice_id).where(Invoice.original_invoice_id==inv.id,
+            alloc.c.active.is_(True),classify.c.active.is_(True),alloc.c.business_line_id==a["business_line_id"])).first()
+        if linked:fail("RED_CLAIM_EXISTS","存在关联红票领取，请先按红冲调整流程处理")
     db.execute(update(classify).where(classify.c.id.in_([r["id"] for r in old]))
         .values(active=False,released_at=func.now(),released_by=u.id,release_reason=p.reason))
     bump(db,inv.id,version(db,inv.id))

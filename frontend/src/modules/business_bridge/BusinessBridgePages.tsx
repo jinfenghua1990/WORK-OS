@@ -243,7 +243,7 @@ export function ProjectInvoiceInbox({businessCode,currentUser}:{businessCode:"co
     const line=selected?.business_line_id;
     const query="entity_id="+entity+"&business_line_id="+line;
     const canWrite=currentUser.roles.includes("owner")||(currentUser.roles.includes("ops_clerk")&&selected?.can_classify===true);
-    const meetings=targets.filter(t=>t.kind!=="contract");
+    const meetings=targets.filter(t=>businessCode==="exhibition"?t.kind==="meeting":t.kind!=="contract");
     const contracts=targets.filter(t=>t.kind==="contract");
     useEffect(()=>{setEntity(undefined);setScopes([]);get<Scope[]>("/project/scopes").then(s=>setScopes(s.filter(x=>x.business_line_code===businessCode))).catch(e=>setFailure(err(e)))},[businessCode]);
     const reload=useCallback(async()=>{
@@ -356,8 +356,8 @@ export function ProjectInvoiceInbox({businessCode,currentUser}:{businessCode:"co
                   :<span className="muted">—</span>},
               ]}/>
             </>}
-            {!targetId&&<Alert type="warning" showIcon message="请先选择一个会议；没有会议时可先在下方新建。"/>}
-            <div style={{marginTop:18}}>
+            {!targetId&&<Alert type="warning" showIcon message="请先选择一个会议；展会会议通过展会项目工作台建立。"/>}
+            {businessCode!=="exhibition"&&<div style={{marginTop:18}}>
               <h4 style={{margin:"0 0 8px"}}>合同管理</h4>
               {canWrite&&<Space wrap style={{marginBottom:10}}>
                 <Input placeholder="内部编号，如 ZH-20261208-01" style={{width:230}} value={code} onChange={e=>setCode(e.target.value)}/>
@@ -372,7 +372,7 @@ export function ProjectInvoiceInbox({businessCode,currentUser}:{businessCode:"co
                 {title:"已领取未税",dataIndex:"claimed_net",align:"right"},
                 {title:"已领取税额",dataIndex:"claimed_tax",align:"right"},
               ]}/>
-            </div>
+            </div>}
         </>},
       ]}/>
       <Modal open={claimOpen} title={"领取发票到 "+(targets.find(t=>t.id===targetId)?.code??"")+" "+(targets.find(t=>t.id===targetId)?.name??"")}

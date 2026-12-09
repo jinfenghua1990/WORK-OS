@@ -305,16 +305,29 @@ def invoice_register(
                 Invoice.id.in_(line_match),
             )
         )
-    unassigned = db.execute(select(func.count(Invoice.id)).where(*filters, Invoice.business_line_id.is_(None))).scalar_one()
+    from app.modules.business_bridge.models import alloc
+    from app.modules.business_bridge.router import allocations
+    from app.modules.business_bridge.rules import state
+    active = select(alloc.c.id).where(alloc.c.invoice_id==Invoice.id,alloc.c.active.is_(True)).exists()
+    unassigned = db.execute(select(func.count(Invoice.id)).where(*filters, ~active)).scalar_one()
     scope_total = db.execute(select(func.count(Invoice.id)).where(*filters)).scalar_one()
     if assignment == "unassigned":
-        filters.append(Invoice.business_line_id.is_(None))
+        filters.append(~active)
     elif assignment == "recorded":
-        filters.append(Invoice.business_line_id.is_not(None))
+        filters.append(active)
     total = db.execute(select(func.count(Invoice.id)).where(*filters)).scalar_one()
     rows = db.execute(select(Invoice).where(*filters).order_by(Invoice.issue_date.desc(), Invoice.id.desc())
                       .offset((page - 1) * page_size).limit(page_size)).scalars().all()
-    return {"items": service.serialize_invoices(db, list(rows)), "total": total,
+    items=[]
+    for inv, dto in zip(rows,service.serialize_invoices(db,list(rows))):
+        a=allocations(db,inv.id)
+        try:
+            status=state(inv.amount_excl_tax,inv.tax_amount,a)
+        except ValueError:
+            status="invalid"
+        items.append({**dto.model_dump(),"allocation_status":status,
+            "allocation_count":len(a),"legacy_only":not a and inv.business_line_id is not None})
+    return {"items": items, "total": total,
             "scope_total": scope_total, "unassigned": unassigned, "page": page, "page_size": page_size}
 
 

@@ -223,3 +223,54 @@ def test_finance_list_exposes_claim_status(stage2_client):
     alloc_row = detail["allocations"][0]
     assert alloc_row["claim_status"] == "claimed"
     assert alloc_row["claim_targets"][0]["code"] == "ZH-" + token
+
+
+def test_treasury_shortcuts_share_authoritative_pool(stage2_client):
+    c, _ = stage2_client
+    _login(c, "jinfenghua")
+    token = secrets.token_hex(4)
+    eid, lines, _ = _setup(c, token)
+    ex, coffee = lines["exhibition"], lines["coffee"]
+    iid = _invoice(c, eid, token + "W")
+    q = {"entity_id": eid, "business_line_id": ex, "claim": "unclaimed"}
+    r = c.patch(f"/api/v1/treasury/invoices/{iid}/business-line", json={"business_line_id": ex})
+    assert r.status_code == 200, r.text
+    pool = c.get(BASE + "/project/inbox", params=q).json()
+    assert len(pool) == 1 and pool[0]["invoice_id"] == iid
+    f = c.get(BASE + f"/finance/invoices/{iid}").json()
+    assert f["assignment_status"] == "assigned"
+    assert f["legacy_business_line_id"] == ex
+    r = c.post("/api/v1/treasury/invoices/business-line/batch", json={
+        "invoice_ids":[iid], "business_line_id": coffee})
+    assert r.status_code == 200, r.text
+    assert c.get(BASE + "/project/inbox", params=q).json() == []
+    assert len(c.get(BASE + "/project/inbox", params={**q, "business_line_id":coffee}).json()) == 1
+    r = c.patch(f"/api/v1/treasury/invoices/{iid}/business-line", json={"business_line_id":None})
+    assert r.status_code == 200, r.text
+    assert c.get(BASE + f"/finance/invoices/{iid}").json()["assignment_status"] == "unassigned"
+
+
+def test_shortcut_cannot_flatten_split(stage2_client):
+    c, _ = stage2_client
+    _login(c,"jinfenghua")
+    token = secrets.token_hex(4)
+    eid, lines, _ = _setup(c,token)
+    iid = _invoice(c,eid,token+"S")
+    _allocate(c,iid,[
+        {"business_line_id":lines["exhibition"],"net":"60","tax":"8"},
+        {"business_line_id":lines["coffee"],"net":"40","tax":"5"}])
+    r=c.patch(f"/api/v1/treasury/invoices/{iid}/business-line",json={"business_line_id":lines["coffee"]})
+    assert r.status_code==409,r.text
+    f=c.get(BASE+f"/finance/invoices/{iid}").json()
+    assert len(f["allocations"])==2
+    assert f["legacy_business_line_id"] is None
+
+
+def test_exhibition_contract_cannot_be_independent_target(stage2_client):
+    c, _ = stage2_client
+    _login(c,"jinfenghua")
+    token=secrets.token_hex(4)
+    eid,lines,_=_setup(c,token)
+    r=c.post(BASE+"/project/targets",json={"entity_id":eid,"business_line_id":lines["exhibition"],
+        "code":"CT-"+token,"name":"独立合同","kind":"contract"})
+    assert r.status_code==422,r.text
