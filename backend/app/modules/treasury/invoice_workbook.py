@@ -9,6 +9,7 @@ from openpyxl import load_workbook
 
 MAX_ROWS = 100_000
 MAX_BYTES = 30 * 1024 * 1024
+PLACEHOLDERS = {"", "-", "--", "—", "——", "/", "—"}
 
 def txt(value):
     return "" if value is None else str(value).strip()
@@ -22,12 +23,15 @@ def identifier(value):
     if isinstance(value, (float, bool)) or (isinstance(value, int) and len(str(value))>15):
         raise ValueError("发票号码/代码须保持文本格式，不能使用可能丢失精度的数字")
     s=txt(value)
+    # 税务导出时老式发票的“数电发票号码”会填 --，真实号码在“发票号码”列
+    if s in PLACEHOLDERS:
+        return ""
     if not re.fullmatch(r"[0-9A-Za-z-]{1,64}", s):
         raise ValueError("发票号码/代码格式不正确")
     return s
 
 def identity(row):
-    number=identifier(row.get("数电发票号码") or row.get("发票号码"))
+    number=identifier(row.get("数电发票号码")) or identifier(row.get("发票号码"))
     code=identifier(row.get("发票代码"))
     if not number:
         raise ValueError("缺少发票号码")
@@ -65,9 +69,12 @@ def rows(sheet):
     names=[txt(v) or f"列{i+1}" for i,v in enumerate(headers)]
     if len(set(names))!=len(names): raise ValueError(f"{sheet.title}表头存在重复列")
     out=[]
+    header_text=[txt(v) for v in headers]
     for idx,values in enumerate(it,2):
         if idx>MAX_ROWS: raise ValueError("单表行数超出限制，请拆分文件")
         if not any(txt(v) for v in values): continue
+        # 税务系统多页导出会在每页重复打印表头，必须跳过多余表头行
+        if [txt(v) for v in values]==header_text: continue
         out.append((idx,dict(zip(names,values))))
     return out
 
@@ -91,6 +98,10 @@ def parse_workbook(data:bytes,direction:str,entity_name:str,entity_tax_id:str|No
         except ValueError as exc: errors.append(f"信息汇总表第{i}行：{exc}")
     for i,r in base:
         try:
+            # 税务导出的最后一行是“合计行”，不是发票，必须跳过
+            seq=txt(r.get("序号"))
+            if seq in {"合计行","合计","总计","小计"}:
+                continue
             code,no=identity(r); key=(code,no)
             if key in seen: raise ValueError("基础信息表重复发票，禁止自动合并")
             seen.add(key)
@@ -101,7 +112,7 @@ def parse_workbook(data:bytes,direction:str,entity_name:str,entity_tax_id:str|No
             if own!=entity_name.strip() or not other: raise ValueError("本方名称与经营主体不一致或缺少对方名称")
             if entity_tax_id and own_tax and own_tax.upper()!=entity_tax_id.strip().upper(): raise ValueError("本方税号与经营主体不一致")
             if pick(r,"币种") not in ("","CNY","人民币"): raise ValueError("当前仅支持人民币税务发票导出表")
-            if pick(r,"发票状态") not in ("","正常","正常发票","有效","全额红冲","部分红冲","已红冲"):
+            if pick(r,"发票状态") not in ("","正常","正常发票","有效","全额红冲","部分红冲","已红冲","已红冲-全额","已红冲-部分","已作废","作废"):
                 raise ValueError("发票状态需人工核验")
             net=amount(r.get("金额"),"未税金额"); tax=amount(r.get("税额"),"税额"); gross=amount(r.get("价税合计"),"价税合计")
             if net+tax!=gross or gross==0: raise ValueError("价税合计不平或为零")
@@ -109,16 +120,24 @@ def parse_workbook(data:bytes,direction:str,entity_name:str,entity_tax_id:str|No
             flag=pick(r,"是否正数发票")
             if flag and flag not in ("是","否"): raise ValueError("正数发票标识无效")
             if flag and (flag=="否")!=red: raise ValueError("红蓝字与金额符号不一致")
-            lines=[]
+            raw_lines=[]
             for j,d in grouped.get(key,[]):
                 n=amount(d.get("金额"),f"明细{j}未税"); t=amount(d.get("税额"),f"明细{j}税额")
                 name=pick(d,"货物或应税劳务名称","货物或应税劳务、服务名称","项目名称","商品名称")
                 if not name: raise ValueError(f"明细{j}缺少货物或服务名称")
                 if pick(d,"价税合计") and n+t!=amount(d.get("价税合计"),f"明细{j}价税合计"): raise ValueError(f"明细{j}价税不平")
                 rate=tax_rate(d.get("税率"),t)
-                lines.append({"item_name":name[:255],"tax_rate":str(rate),"amount_excl_tax":str(n),"tax_amount":str(t)})
-            if not lines or sum(Decimal(l["amount_excl_tax"]) for l in lines)!=net or sum(Decimal(l["tax_amount"]) for l in lines)!=tax:
-                raise ValueError("整票与明细未税或税额不一致")
+                raw_lines.append({"item_name":name[:255],"tax_rate":str(rate),"amount_excl_tax":str(n),"tax_amount":str(t)})
+            def _sum(rows,field): return sum(Decimal(x[field]) for x in rows)
+            if raw_lines and _sum(raw_lines,"amount_excl_tax")==net and _sum(raw_lines,"tax_amount")==tax:
+                lines=raw_lines
+            else:
+                # 航空行程单的“代收民航发展基金”是 0% 代收项，票面金额不含它；
+                # 只有剔除代收项后恰好对平才接受，否则仍判为不一致。
+                kept=[x for x in raw_lines if not (Decimal(x["tax_amount"])==0 and "代收" in x["item_name"])]
+                if not kept or _sum(kept,"amount_excl_tax")!=net or _sum(kept,"tax_amount")!=tax:
+                    raise ValueError("整票与明细未税或税额不一致")
+                lines=kept
             remark=pick(r,"备注")
             original=pick(r,"原蓝字发票号码","被红冲蓝字发票号码","被红冲蓝字数电发票号码")
             if not original and red:
