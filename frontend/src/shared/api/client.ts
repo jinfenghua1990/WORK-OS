@@ -50,10 +50,13 @@ export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
 
   if (!response.ok) {
     const code = typeof payload.code === "string" ? payload.code : `HTTP_${response.status}`;
+    const detail = Array.isArray(payload.detail) ? (payload.detail[0] as { msg?: string } | undefined) : undefined;
     const message =
       typeof payload.message === "string"
         ? payload.message
-        : `请求失败 (${response.status})`;
+        : response.status === 422
+          ? `请求参数校验失败${detail?.msg ? `：${detail.msg}` : ""}（如刚更新过代码，请确认后端服务已重启）`
+          : `请求失败 (${response.status})`;
     throw new ApiError(response.status, code, message);
   }
 
