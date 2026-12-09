@@ -162,8 +162,12 @@ body,
     display: none;
   }
   .wos-l1-item {
-    padding: 0 9px;
-    font-size: 12.5px;
+    padding: 0 5px;
+    gap: 3px;
+    font-size: 12px;
+  }
+  .wos-l1-item .anticon {
+    display: none;
   }
 }
 
@@ -171,8 +175,8 @@ body,
 .wos-l1-nav {
   display: flex;
   align-items: center;
-  gap: 2px;
-  margin-left: 4px;
+  gap: 1px;
+  margin-left: 2px;
   overflow-x: auto;
   scrollbar-width: none;
 }
@@ -183,9 +187,9 @@ body,
 .wos-l1-item {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   height: 34px;
-  padding: 0 9px;
+  padding: 0 7px;
   border-radius: 8px;
   border: 1px solid transparent;
   background: transparent;

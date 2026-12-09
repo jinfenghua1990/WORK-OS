@@ -199,6 +199,9 @@ function AuthenticatedWorkbench({
         return <InvoiceRegisterPage key="output" direction="output" currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       case "/treasury/invoices-assignment":
         return <FinanceAssignmentPage currentUser={user} />;
+      case "/shared/invoices":
+        return <FinanceAssignmentPage currentUser={user} presetBusinessCode="shared" heading="公共分摊发票"
+          note="公共分摊发票由财务统一归属，用于房租、物流、推广等共同费用；不会进入项目领取池，后续按分摊规则计入各业务线。" />;
       case "/coffee/invoices":
         return <ProjectInvoiceInbox businessCode="coffee" currentUser={user} />;
       case "/projects/exhibitions/invoices":

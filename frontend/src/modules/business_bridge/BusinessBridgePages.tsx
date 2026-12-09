@@ -8,13 +8,13 @@ const get=<T,>(path:string)=>apiFetch<T>(base+path);
 const put=<T,>(path:string,data:unknown)=>apiFetch<T>(base+path,{method:"PUT",body:JSON.stringify(data)});
 const post=<T,>(path:string,data:unknown)=>apiFetch<T>(base+path,{method:"POST",body:JSON.stringify(data)});
 const status:Record<string,string>={unassigned:"未归属",partial:"部分归属",assigned:"已归属"};
-const claimLabel:Record<string,string>={unassigned_business:"待分配业务",available:"待项目领取",claimed:"已领取",blocked_red:"待关联原蓝票"};
+const claimLabel:Record<string,string>={unassigned_business:"待分配业务",available:"待项目领取",claimed:"已领取",blocked_red:"待关联原蓝票",not_required:"无需领取"};
 const canFinance=(u:UserProfile)=>u.roles.some(r=>["owner","finance_approver","finance_clerk"].includes(r));
 const err=(e:unknown)=>e instanceof Error?e.message:"请求失败";
 type Money={net:string;tax:string};
 type Classification=Money&{target_id:number};
 type Allocation=Money&{id:number;business_line_id:number;business_line_code?:string;business_line_name?:string;classification_status:string;classifications:Classification[];claim_status?:"claimed"|"unclaimed"|"blocked_red";claim_targets?:ClaimTarget[]};
-type Invoice=Money&{id:number;entity_id:number;invoice_no:string;direction:string;issue_date:string;counterparty_name:string;currency:string;item_summary?:string;total:string;remaining_net:string;remaining_tax:string;version:number;assignment_status:string;legacy_business_line_id:number|null;allocations:Allocation[];is_red?:boolean;original_invoice_no?:string|null;business_line_name?:string|null;claim_status?:"unassigned_business"|"available"|"claimed"|"blocked_red";claimed_project_code?:string|null;claimed_project_name?:string|null;claimed_at?:string|null;claimed_by_name?:string|null};
+type Invoice=Money&{id:number;entity_id:number;invoice_no:string;direction:string;issue_date:string;counterparty_name:string;currency:string;item_summary?:string;total:string;remaining_net:string;remaining_tax:string;version:number;assignment_status:string;legacy_business_line_id:number|null;allocations:Allocation[];is_red?:boolean;original_invoice_no?:string|null;business_line_name?:string|null;claim_status?:"unassigned_business"|"available"|"claimed"|"blocked_red"|"not_required";claimed_project_code?:string|null;claimed_project_name?:string|null;claimed_at?:string|null;claimed_by_name?:string|null};
 type ClaimTarget={claim_id?:number;target_id:number;code:string|null;name:string|null;kind:string|null;net:string;tax:string;claimed_at?:string|null;claimed_by_name?:string|null};
 type InboxRow=Allocation&{invoice_no:string;direction:string;issue_date:string;counterparty_name:string;currency:string;version:number;claim_status:"claimed"|"unclaimed"|"blocked_red";claim_targets:ClaimTarget[];is_red?:boolean;original_invoice_no?:string|null};
 type Scope={entity_id:number;entity_name:string;business_line_id:number;business_line_code:string;business_line_name:string;can_classify:boolean};
@@ -46,7 +46,9 @@ function SplitEditor({title,initial,options,save,close}:{title:string;initial:Ed
         <Input.TextArea style={{marginTop:12}} placeholder="分配、修改或撤回原因（必填）" value={reason} onChange={e=>setReason(e.target.value)}/>
     </Modal>
 }
-export function FinanceAssignmentPage({currentUser,direction:fixedDirection}:{currentUser:UserProfile;direction?:"input"|"output"}){
+export function FinanceAssignmentPage({currentUser,direction:fixedDirection,presetBusinessCode,heading,note}:
+    {currentUser:UserProfile;direction?:"input"|"output";presetBusinessCode?:string;heading?:string;note?:string}){
+    const sharedOnly=presetBusinessCode==="shared";
     const [direction,setDirection]=useState(fixedDirection??"input");
     const [items,setItems]=useState<Invoice[]>([]);
     const [lines,setLines]=useState<{value:number;label:string}[]>([]);
@@ -59,28 +61,33 @@ export function FinanceAssignmentPage({currentUser,direction:fixedDirection}:{cu
     const [edit,setEdit]=useState<Invoice|null>(null);
     const [failure,setFailure]=useState("");
     const [busy,setBusy]=useState(false);
+    // 预置业务线的页面必须等业务线取回后再查，否则会先闪一次全量数据。
+    const presetReady=!presetBusinessCode||lineFilter!==undefined;
     const reload=useCallback(async()=>{
+        if(!presetReady)return;
         setBusy(true);setFailure("");setItems([]);
         try{const q=new URLSearchParams({direction,assignment:filter,after_id:String(cursor),limit:"100"});if(entity)q.set("entity_id",String(entity));
             if(lineFilter)q.set("business_line_id",String(lineFilter));if(claimFilter!=="all")q.set("claim_status",claimFilter);
             setItems(await get<Invoice[]>("/finance/invoices?"+q.toString()));
         }catch(e){setFailure(err(e))}finally{setBusy(false)}
-    },[direction,entity,cursor,filter,lineFilter,claimFilter]);
+    },[direction,entity,cursor,filter,lineFilter,claimFilter,presetReady]);
     useEffect(()=>{void reload()},[reload]);
     useEffect(()=>{Promise.all([l1Api.entities(),l1Api.businessLines()]).then(([es,ls])=>{
+        const allowed=ls.filter(l=>l.is_active&&["coffee","exhibition","alsvid","shared"].includes(l.code));
         setEntities(es.filter(e=>e.is_active).map(e=>({value:e.id,label:e.name})));
-        setLines(ls.filter(l=>l.is_active&&["coffee","exhibition","alsvid","shared"].includes(l.code)).map(l=>({value:l.id,label:l.name})))
-    }).catch(e=>setFailure(err(e)))},[]);
+        setLines(allowed.map(l=>({value:l.id,label:l.name})));
+        if(presetBusinessCode){const hit=allowed.find(l=>l.code===presetBusinessCode);if(hit)setLineFilter(hit.id)}
+    }).catch(e=>setFailure(err(e)))},[presetBusinessCode]);
     return <section>
-        <h2>发票业务归属</h2><Alert message="一级归属仅由财务维护；项目内部分类由项目自己完成。不生成会计凭证。" type="info"/>
+        <h2>{heading??"发票业务归属"}</h2><Alert message={note??"一级归属仅由财务维护；项目内部分类由项目自己完成。不生成会计凭证。"} type="info"/>
         {failure&&<Alert type="error" message={failure}/>}
         <Space wrap style={{margin:"12px 0"}}>
         {!fixedDirection&&<Select value={direction} onChange={v=>{setDirection(v);setCursor(0)}} options={[{value:"input",label:"取得发票"},{value:"output",label:"开具发票"}]}/>}
         <Select allowClear placeholder="经营主体" style={{width:200}} options={entities} value={entity} onChange={v=>{setEntity(v);setCursor(0)}}/>
-        <Select allowClear placeholder="业务线" style={{width:160}} options={lines} value={lineFilter} onChange={v=>{setLineFilter(v);setCursor(0)}}/>
+        {!presetBusinessCode&&<Select allowClear placeholder="业务线" style={{width:160}} options={lines} value={lineFilter} onChange={v=>{setLineFilter(v);setCursor(0)}}/>}
         <Select value={filter} style={{width:130}} onChange={v=>{setFilter(v);setCursor(0)}} options={[{value:"all",label:"全部归属"},...Object.entries(status).map(([value,label])=>({value,label}))]}/>
-        <Select value={claimFilter} style={{width:160}} onChange={v=>{setClaimFilter(v);setCursor(0)}}
-          options={[{value:"all",label:"全部领取状态"},...Object.entries(claimLabel).map(([value,label])=>({value,label}))]}/>
+        {!sharedOnly&&<Select value={claimFilter} style={{width:160}} onChange={v=>{setClaimFilter(v);setCursor(0)}}
+          options={[{value:"all",label:"全部领取状态"},...Object.entries(claimLabel).map(([value,label])=>({value,label}))]}/>}
         <Button onClick={()=>void reload()}>刷新</Button><Button disabled={cursor===0} onClick={()=>setCursor(0)}>首页</Button>
         <Button disabled={items.length!==100} onClick={()=>setCursor(items[items.length-1].id)}>下一批</Button>
         </Space>
@@ -89,12 +96,12 @@ export function FinanceAssignmentPage({currentUser,direction:fixedDirection}:{cu
             {title:"币种",dataIndex:"currency",width:64},{title:"含税金额",dataIndex:"total",align:"right"},{title:"待分未税",dataIndex:"remaining_net",align:"right"},{title:"待分税额",dataIndex:"remaining_tax",align:"right"},
             {title:"归属",width:110,render:(_,r)=><Space size={4}><Tag color={r.assignment_status==="unassigned"?"red":r.assignment_status==="partial"?"orange":"green"}>{status[r.assignment_status]}</Tag>{r.legacy_business_line_id&&!r.allocations.length?<Tag>旧字段</Tag>:null}</Space>},
             {title:"所属业务线",width:150,render:(_,r)=>r.business_line_name?<Space size={4} wrap>{r.business_line_name.split("/").map((n,i)=><Tag key={i}>{n}</Tag>)}</Space>:<span className="muted">—</span>},
-            {title:"项目领取",width:180,render:(_,r)=>{
-              const map:Record<string,{color:string;text:string}>={unassigned_business:{color:"red",text:"待分配业务"},available:{color:"orange",text:"待项目领取"},claimed:{color:"green",text:"已领取"},blocked_red:{color:"volcano",text:"待关联原蓝票"}};
+            ...(sharedOnly?[]:[{title:"项目领取",width:180,render:(_:unknown,r:Invoice)=>{
+              const map:Record<string,{color:string;text:string}>={unassigned_business:{color:"red",text:"待分配业务"},available:{color:"orange",text:"待项目领取"},claimed:{color:"green",text:"已领取"},blocked_red:{color:"volcano",text:"待关联原蓝票"},not_required:{color:"default",text:"无需领取"}};
               const s=map[r.claim_status??""]??{color:"default",text:"—"};
               return <Space size={4} wrap><Tag color={s.color}>{s.text}</Tag>
                 {r.claimed_project_code&&<Tag color="blue">{r.claimed_project_code}</Tag>}
-                {r.claimed_at&&<span className="muted">{r.claimed_at.slice(0,10)}</span>}</Space>}},
+                {r.claimed_at&&<span className="muted">{r.claimed_at.slice(0,10)}</span>}</Space>}}]),
             {title:"操作",width:110,render:(_,r)=><Button size="small" disabled={!canFinance(currentUser)} onClick={()=>setEdit(r)}>分配 / 撤回</Button>}
         ]}/>
         {edit&&<SplitEditor key={edit.id} title={"财务归属："+edit.invoice_no+"（未税 "+edit.net+" / 税 "+edit.tax+"）"} options={lines}

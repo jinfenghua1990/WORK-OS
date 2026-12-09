@@ -147,8 +147,10 @@ def finance_view(db,inv):
     item_summary="；".join([x for x in item_names if x]) or inv.remark or "—"
     views=[allocation_view(db,x,red_blocked(inv)) for x in a]
     claims=[t for v in views for t in v["claim_targets"]]
+    shared_only=bool(views) and all(v["business_line_code"]=="shared" for v in views)
     if red_blocked(inv): claim_status="blocked_red"
     elif not views: claim_status="unassigned_business"
+    elif shared_only: claim_status="not_required"
     elif all(v["claim_targets"] for v in views): claim_status="claimed"
     else: claim_status="available"
     first=claims[0] if claims else None
@@ -190,7 +192,7 @@ def inherit_red_claims(db,inv,u):
 def finance_list(direction:str=Query(pattern="^(input|output)$"),entity_id:int|None=None,
         assignment:str=Query("all",pattern="^(all|unassigned|partial|assigned)$"),
         business_line_id:int|None=None,
-        claim_status:str|None=Query(None,pattern="^(unassigned_business|available|claimed|blocked_red)$"),
+        claim_status:str|None=Query(None,pattern="^(unassigned_business|available|claimed|blocked_red|not_required)$"),
         target_id:int|None=None,
         after_id:int=0,limit:int=Query(100,ge=1,le=200),db:Session=Depends(get_db),u:CurrentUser=Depends(require_roles(*READ))):
     q=select(Invoice).where(Invoice.direction==direction,Invoice.id>after_id)
@@ -209,10 +211,16 @@ def finance_list(direction:str=Query(pattern="^(input|output)$"),entity_id:int|N
             alloc.c.invoice_id==Invoice.id,alloc.c.active.is_(True),classify.c.active.is_(True),
             classify.c.target_id==target_id).exists())
     blocked=and_(Invoice.is_red.is_(True),Invoice.original_invoice_id.is_(None))
+    shared_lines=select(BusinessLine.id).where(BusinessLine.code=="shared")
     if claim_status=="unassigned_business":q=q.where(~active)
     elif claim_status=="available":q=q.where(active,~claimed_exists(),~blocked)
     elif claim_status=="claimed":q=q.where(claimed_exists())
     elif claim_status=="blocked_red":q=q.where(blocked)
+    elif claim_status=="not_required":
+        # Every active allocation sits on the shared line: no project will ever claim it.
+        other_line=select(alloc.c.id).where(alloc.c.invoice_id==Invoice.id,alloc.c.active.is_(True),
+            alloc.c.business_line_id.notin_(shared_lines)).exists()
+        q=q.where(active,~other_line)
     return [finance_view(db,i) for i in db.execute(q.order_by(Invoice.id).limit(limit)).scalars()]
 
 @router.get("/finance/invoices/{invoice_id}")
@@ -249,6 +257,8 @@ def assign(invoice_id:int,p:Assign,db:Session=Depends(get_db),u:CurrentUser=Depe
 def inbox(entity_id:int,business_line_id:int,claim:str=Query("all",pattern="^(all|claimed|unclaimed|blocked_red)$"),
         after_id:int=0,limit:int=Query(100,ge=1,le=200),db:Session=Depends(get_db),u:CurrentUser=Depends(get_current_user)):
     check_scope(db,u,entity_id,business_line_id)
+    # 公共分摊由财务直接归属，不进入任何项目的发票池。
+    if active_line(db,business_line_id).code=="shared":return []
     q=select(alloc).join(Invoice,Invoice.id==alloc.c.invoice_id).where(Invoice.entity_id==entity_id,
       Invoice.direction=="input",
       alloc.c.business_line_id==business_line_id,alloc.c.active.is_(True),alloc.c.id>after_id)

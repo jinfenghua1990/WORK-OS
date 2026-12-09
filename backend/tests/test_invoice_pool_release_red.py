@@ -291,3 +291,29 @@ def test_output_invoice_never_enters_the_project_pool(stage2_client):
     tid = _target(c, q, "ZH-" + token)
     claim = c.post(BASE + "/project/claims", json={**q, "target_id": tid, "allocation_ids": [aid], "reason": "越界"})
     assert claim.status_code == 422 and claim.json()["code"] == "NOT_INPUT_INVOICE"
+
+
+def test_shared_allocation_never_asks_a_project_to_claim(stage2_client):
+    c, _ = stage2_client
+    _login(c, "jinfenghua")
+    token = secrets.token_hex(4)
+    eid, lines, users = _setup(c, token)
+    shared, ex = lines["shared"], lines["exhibition"]
+    iid = _invoice(c, eid, token + "SH", "500", "65")
+    _allocate(c, iid, [{"business_line_id": shared, "net": "500", "tax": "65"}])
+
+    # 全部落在公共分摊：不需要任何项目领取，也不出现在待领取筛选里。
+    detail = c.get(BASE + f"/finance/invoices/{iid}").json()
+    assert detail["claim_status"] == "not_required"
+    assert detail["business_line_name"] == "公共分摊"
+    params = {"direction": "input", "business_line_id": shared, "claim_status": "not_required"}
+    assert token + "SH" in {x["invoice_no"] for x in c.get(BASE + "/finance/invoices", params=params).json()}
+    assert _pool(c, {"entity_id": eid, "business_line_id": shared}) == []
+
+    # 一部分公共、一部分项目：项目那部分仍需领取。
+    r = c.put(BASE + f"/finance/invoices/{iid}/allocations", json={"version": 1, "reason": "拆分公共与项目", "splits": [
+        {"business_line_id": shared, "net": "300", "tax": "39"},
+        {"business_line_id": ex, "net": "200", "tax": "26"}]})
+    assert r.status_code == 200, r.text
+    assert c.get(BASE + f"/finance/invoices/{iid}").json()["claim_status"] == "available"
+    assert token + "SH" not in {x["invoice_no"] for x in c.get(BASE + "/finance/invoices", params=params).json()}
