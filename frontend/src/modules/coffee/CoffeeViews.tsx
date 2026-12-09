@@ -1,0 +1,1003 @@
+import {
+  CheckCircleOutlined,
+  CoffeeOutlined,
+  ContainerOutlined,
+  PlusOutlined,
+  ReloadOutlined,
+  ShoppingCartOutlined,
+} from "@ant-design/icons";
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { l1Api, type PartyItem, type UomItem, type UserProfile } from "../../shared/api/l1";
+import {
+  coffeeApi,
+  type CoffeeItemDTO,
+  type GoodsReceiptDTO,
+  type InventoryLotDTO,
+  type InventoryMovementDTO,
+  type PackagingBomDTO,
+  type PurchaseOrderDTO,
+  type StockSummaryRowDTO,
+  type StocktakeDTO,
+  type WarehouseDTO,
+} from "../../shared/api/coffee";
+import { ConfigurableTable } from "../../shared/components/ConfigurableTable";
+
+interface CoffeePageProps {
+  currentUser: UserProfile;
+  onNotify: (msg: string) => void;
+  onNavigate?: (path: string) => void;
+}
+
+// ============================================================================
+// 1. 货品、耗材、仓库与包装配方 (/coffee/items)
+// ============================================================================
+export function CoffeeItemsAndBomPage({ onNotify }: CoffeePageProps) {
+  const [entityId, setEntityId] = useState<number | undefined>(undefined);
+  const [uoms, setUoms] = useState<UomItem[]>([]);
+  const [warehouses, setWarehouses] = useState<WarehouseDTO[]>([]);
+  const [items, setItems] = useState<CoffeeItemDTO[]>([]);
+  const [boms, setBoms] = useState<PackagingBomDTO[]>([]);
+  const [tab, setTab] = useState<"items" | "warehouses" | "boms">("items");
+  const [busy, setBusy] = useState(false);
+
+  // Item form
+  const [sku, setSku] = useState("");
+  const [name, setName] = useState("");
+  const [itemType, setItemType] = useState<"finished" | "consumable">("finished");
+  const [uomCode, setUomCode] = useState("pcs");
+  const [pkgMode, setPkgMode] = useState<"bom" | "none">("bom");
+  const [refCost, setRefCost] = useState("0");
+  const [safetyQty, setSafetyQty] = useState("10");
+
+  // Warehouse form
+  const [whCode, setWhCode] = useState("");
+  const [whName, setWhName] = useState("");
+  const [whType, setWhType] = useState<WarehouseDTO["warehouse_type"]>("owned");
+
+  // BOM form
+  const [finId, setFinId] = useState("");
+  const [conId, setConId] = useState("");
+  const [bomQty, setBomQty] = useState("1");
+
+  const loadAll = useCallback(async () => {
+    try {
+      const [ents, uList, whs, its, bm] = await Promise.all([
+        l1Api.entities(),
+        l1Api.uoms(),
+        coffeeApi.warehouses(entityId),
+        coffeeApi.items(entityId),
+        coffeeApi.boms(entityId),
+      ]);
+      if (entityId === undefined && ents.length > 0) setEntityId(ents[0].id);
+      setUoms(uList);
+      setWarehouses(whs);
+      setItems(its);
+      setBoms(bm);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "加载咖啡基础资料失败");
+    }
+  }, [entityId, onNotify]);
+
+  useEffect(() => {
+    void loadAll();
+  }, [loadAll]);
+
+  const handleCreateItem = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!entityId) return;
+    setBusy(true);
+    try {
+      await coffeeApi.createItem({
+        entity_id: entityId,
+        sku_code: sku,
+        name,
+        item_type: itemType,
+        uom_code: uomCode,
+        packaging_mode: itemType === "finished" ? pkgMode : "none",
+        latest_purchase_unit_cost: refCost,
+        safety_stock_qty: safetyQty,
+      });
+      onNotify(`已新建${itemType === "finished" ? "咖啡成品" : "包材耗材"} ${sku}`);
+      setSku("");
+      setName("");
+      await loadAll();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "新建货品失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCreateWarehouse = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!entityId) return;
+    setBusy(true);
+    try {
+      await coffeeApi.createWarehouse({
+        entity_id: entityId,
+        code: whCode,
+        name: whName,
+        warehouse_type: whType,
+        is_sellable: whType !== "factory",
+      });
+      onNotify(`已创建仓库 ${whName}`);
+      setWhCode("");
+      setWhName("");
+      await loadAll();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "创建仓库失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCreateBom = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!entityId || !finId || !conId) return;
+    setBusy(true);
+    try {
+      await coffeeApi.createBom({
+        entity_id: entityId,
+        finished_item_id: Number(finId),
+        consumable_item_id: Number(conId),
+        qty_per_unit: bomQty,
+      });
+      onNotify("已保存包装耗材配方");
+      await loadAll();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "保存配方失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const finishedItems = useMemo(() => items.filter((i) => i.item_type === "finished"), [items]);
+  const consumableItems = useMemo(() => items.filter((i) => i.item_type === "consumable"), [items]);
+
+  return (
+    <div>
+      <div className="wos-page-header">
+        <div>
+          <div className="wos-page-title-row">
+            <CoffeeOutlined style={{ fontSize: 18, color: "var(--brand-primary)" }} />
+            <h1 className="wos-page-title">货品、耗材、仓库与包装配方</h1>
+          </div>
+          <p className="wos-page-subtitle">
+            CoffeeBear 纯 V2 重构基础表：咖啡成品 (finished)、包材耗材 (consumable)、仓库主档及成品入库包装 BOM（支持 mode=none 不重复扣盒）。
+          </p>
+        </div>
+        <div className="wos-header-actions">
+          <button className="btn" onClick={() => void loadAll()}>
+            <ReloadOutlined /> 刷新
+          </button>
+        </div>
+      </div>
+
+      <div className="kpi-grid-4">
+        <div className="card kpi-card">
+          <div className="kpi-top"><span>仓库数</span></div>
+          <div className="kpi-value">{warehouses.length}</div>
+          <div className="kpi-foot">自有仓 / 工厂代管 / B2C 仓</div>
+        </div>
+        <div className="card kpi-card">
+          <div className="kpi-top"><span>咖啡成品 SKU</span></div>
+          <div className="kpi-value" style={{ color: "var(--brand-primary)" }}>{finishedItems.length}</div>
+          <div className="kpi-foot">6 位小数采购单价口径</div>
+        </div>
+        <div className="card kpi-card">
+          <div className="kpi-top"><span>包材耗材 SKU</span></div>
+          <div className="kpi-value" style={{ color: "var(--emerald-text)" }}>{consumableItems.length}</div>
+          <div className="kpi-foot">支持 BOM 自动领用</div>
+        </div>
+        <div className="card kpi-card">
+          <div className="kpi-top"><span>包装 BOM 配方</span></div>
+          <div className="kpi-value">{boms.length}</div>
+          <div className="kpi-foot">成品到货触发耗材扣减</div>
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="wos-toolbar">
+          <div className="segmented-group">
+            {[
+              ["items", `货品与耗材 (${items.length})`],
+              ["warehouses", `仓库主档 (${warehouses.length})`],
+              ["boms", `包装配方 (${boms.length})`],
+            ].map(([k, lbl]) => (
+              <button
+                key={k}
+                className={`segmented-btn ${tab === k ? "active" : ""}`}
+                onClick={() => setTab(k as "items" | "warehouses" | "boms")}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {tab === "items" && (
+          <>
+            <div className="section-card-body" style={{ borderBottom: "1px solid var(--border-hairline)" }}>
+              <form onSubmit={(e) => void handleCreateItem(e)} style={{ display: "grid", gridTemplateColumns: "140px 1fr 120px 110px 120px 130px 110px auto", gap: 8 }}>
+                <input className="wos-input" style={{ minWidth: 0 }} required placeholder="SKU 编码" value={sku} onChange={(e) => setSku(e.target.value)} />
+                <input className="wos-input" style={{ minWidth: 0 }} required placeholder="货品/耗材名称" value={name} onChange={(e) => setName(e.target.value)} />
+                <select className="wos-input" style={{ minWidth: 0 }} value={itemType} onChange={(e) => setItemType(e.target.value as "finished" | "consumable")}>
+                  <option value="finished">咖啡成品</option>
+                  <option value="consumable">包材耗材</option>
+                </select>
+                <select className="wos-input" style={{ minWidth: 0 }} value={uomCode} onChange={(e) => setUomCode(e.target.value)}>
+                  {uoms.map((u) => (
+                    <option key={u.code} value={u.code}>{u.code} ({u.name})</option>
+                  ))}
+                </select>
+                <select className="wos-input" style={{ minWidth: 0 }} value={pkgMode} onChange={(e) => setPkgMode(e.target.value as "bom" | "none")} disabled={itemType === "consumable"}>
+                  <option value="bom">BOM 扣耗材</option>
+                  <option value="none">mode=none</option>
+                </select>
+                <input className="wos-input" style={{ minWidth: 0 }} placeholder="参考采购单价" value={refCost} onChange={(e) => setRefCost(e.target.value)} />
+                <input className="wos-input" style={{ minWidth: 0 }} placeholder="安全库存" value={safetyQty} onChange={(e) => setSafetyQty(e.target.value)} />
+                <button type="submit" className="btn btn-primary" disabled={busy}><PlusOutlined /> 新增</button>
+              </form>
+            </div>
+            <ConfigurableTable
+              tableKey="coffee_items"
+              rows={items}
+              rowKey={(i) => i.id}
+              emptyText="暂无货品或耗材"
+              columns={[
+                { key: "sku_code", label: "SKU 编码", render: (i) => <span className="mono cell-primary">{i.sku_code}</span> },
+                { key: "name", label: "名称", render: (i) => i.name },
+                {
+                  key: "item_type",
+                  label: "类型",
+                  render: (i) => (
+                    <span className={`pill ${i.item_type === "finished" ? "pill-info" : "pill-success"}`}>
+                      <span className="pill-dot" />
+                      {i.item_type === "finished" ? "咖啡成品" : "包材耗材"}
+                    </span>
+                  ),
+                },
+                { key: "uom_code", label: "单位", render: (i) => <span className="mono">{i.uom_code}</span> },
+                { key: "packaging_mode", label: "包装模式", render: (i) => <span className="mono">{i.packaging_mode}</span> },
+                { key: "latest_cost", label: "最新采购单价 (6位)", align: "right", render: (i) => <span className="mono-num">{i.latest_purchase_unit_cost}</span> },
+                { key: "safety_stock_qty", label: "安全库存", align: "right", render: (i) => <span className="mono-num">{i.safety_stock_qty}</span> },
+              ]}
+            />
+          </>
+        )}
+
+        {tab === "warehouses" && (
+          <>
+            <div className="section-card-body" style={{ borderBottom: "1px solid var(--border-hairline)" }}>
+              <form onSubmit={(e) => void handleCreateWarehouse(e)} style={{ display: "grid", gridTemplateColumns: "150px 1fr 160px auto", gap: 8 }}>
+                <input className="wos-input" style={{ minWidth: 0 }} required placeholder="仓库编码 如 WH-HZ" value={whCode} onChange={(e) => setWhCode(e.target.value)} />
+                <input className="wos-input" style={{ minWidth: 0 }} required placeholder="仓库名称 如 杭州自有总仓" value={whName} onChange={(e) => setWhName(e.target.value)} />
+                <select className="wos-input" style={{ minWidth: 0 }} value={whType} onChange={(e) => setWhType(e.target.value as WarehouseDTO["warehouse_type"])}>
+                  <option value="owned">自有仓 (owned)</option>
+                  <option value="b2c">B2C 电商仓 (b2c)</option>
+                  <option value="factory">工厂代管仓 (factory)</option>
+                  <option value="consignment">寄售仓 (consignment)</option>
+                </select>
+                <button type="submit" className="btn btn-primary" disabled={busy}><PlusOutlined /> 创建仓库</button>
+              </form>
+            </div>
+            <ConfigurableTable
+              tableKey="coffee_warehouses"
+              rows={warehouses}
+              rowKey={(w) => w.id}
+              emptyText="暂无仓库"
+              columns={[
+                { key: "code", label: "仓库编码", render: (w) => <span className="mono cell-primary">{w.code}</span> },
+                { key: "name", label: "仓库名称", render: (w) => w.name },
+                { key: "warehouse_type", label: "类型", render: (w) => <span className="mono">{w.warehouse_type}</span> },
+                { key: "is_sellable", label: "可售口径", render: (w) => (w.is_sellable ? "参与可售" : "非可售") },
+              ]}
+            />
+          </>
+        )}
+
+        {tab === "boms" && (
+          <>
+            <div className="section-card-body" style={{ borderBottom: "1px solid var(--border-hairline)" }}>
+              <form onSubmit={(e) => void handleCreateBom(e)} style={{ display: "grid", gridTemplateColumns: "1fr 1fr 140px auto", gap: 8 }}>
+                <select className="wos-input" style={{ minWidth: 0 }} required value={finId} onChange={(e) => setFinId(e.target.value)}>
+                  <option value="">选择咖啡成品...</option>
+                  {finishedItems.map((i) => <option key={i.id} value={i.id}>{i.sku_code} · {i.name}</option>)}
+                </select>
+                <select className="wos-input" style={{ minWidth: 0 }} required value={conId} onChange={(e) => setConId(e.target.value)}>
+                  <option value="">选择消耗包材...</option>
+                  {consumableItems.map((i) => <option key={i.id} value={i.id}>{i.sku_code} · {i.name}</option>)}
+                </select>
+                <input className="wos-input" style={{ minWidth: 0 }} required placeholder="单件用量" value={bomQty} onChange={(e) => setBomQty(e.target.value)} />
+                <button type="submit" className="btn btn-primary" disabled={busy}><PlusOutlined /> 绑定配方</button>
+              </form>
+            </div>
+            <ConfigurableTable
+              tableKey="coffee_boms"
+              rows={boms}
+              rowKey={(b) => b.id}
+              emptyText="暂无包装配方"
+              columns={[
+                { key: "finished", label: "成品 SKU", render: (b) => <span className="mono">{b.finished_sku_code} · {b.finished_name}</span> },
+                { key: "consumable", label: "消耗耗材 SKU", render: (b) => <span className="mono">{b.consumable_sku_code} · {b.consumable_name}</span> },
+                { key: "qty_per_unit", label: "单件耗用量", align: "right", render: (b) => <span className="mono-num">{b.qty_per_unit}</span> },
+              ]}
+            />
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ============================================================================
+// 2. 采购单、费用分摊与到货入库 (/coffee/procurement)
+// ============================================================================
+export function CoffeeProcurementPage({ onNotify }: CoffeePageProps) {
+  const [entityId, setEntityId] = useState<number | undefined>(undefined);
+  const [parties, setParties] = useState<PartyItem[]>([]);
+  const [items, setItems] = useState<CoffeeItemDTO[]>([]);
+  const [warehouses, setWarehouses] = useState<WarehouseDTO[]>([]);
+  const [pos, setPos] = useState<PurchaseOrderDTO[]>([]);
+  const [receipts, setReceipts] = useState<GoodsReceiptDTO[]>([]);
+  const [busy, setBusy] = useState(false);
+
+  // PO form
+  const [supplierId, setSupplierId] = useState("");
+  const [orderDate, setOrderDate] = useState(new Date().toISOString().slice(0, 10));
+  const [poItemId, setPoItemId] = useState("");
+  const [poQty, setPoQty] = useState("100");
+  const [poPrice, setPoPrice] = useState("25.500000");
+
+  // Receipt modal
+  const [receivingPo, setReceivingPo] = useState<PurchaseOrderDTO | null>(null);
+  const [recWhId, setRecWhId] = useState("");
+  const [recDate, setRecDate] = useState(new Date().toISOString().slice(0, 10));
+
+  // Cost alloc modal
+  const [allocPo, setAllocPo] = useState<PurchaseOrderDTO | null>(null);
+  const [allocAmt, setAllocAmt] = useState("");
+
+  const loadAll = useCallback(async () => {
+    try {
+      const [ents, ptys, its, whs, pList, grList] = await Promise.all([
+        l1Api.entities(),
+        l1Api.parties(),
+        coffeeApi.items(entityId),
+        coffeeApi.warehouses(entityId),
+        coffeeApi.purchaseOrders(entityId),
+        coffeeApi.goodsReceipts(entityId),
+      ]);
+      if (entityId === undefined && ents.length > 0) setEntityId(ents[0].id);
+      setParties(ptys);
+      setItems(its);
+      setWarehouses(whs);
+      setPos(pList);
+      setReceipts(grList);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "加载采购与到货数据失败");
+    }
+  }, [entityId, onNotify]);
+
+  useEffect(() => {
+    void loadAll();
+  }, [loadAll]);
+
+  const handleCreatePo = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!entityId || !supplierId || !poItemId) return;
+    setBusy(true);
+    try {
+      await coffeeApi.createPurchaseOrder({
+        entity_id: entityId,
+        supplier_party_id: Number(supplierId),
+        order_date: orderDate,
+        currency_code: "CNY",
+        lines: [{ item_id: Number(poItemId), qty_ordered: poQty, unit_price_excl_tax: poPrice, tax_rate: "0.130000" }],
+      });
+      onNotify("采购单已创建并更新货品采购成本口径");
+      await loadAll();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "创建采购单失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAllocateCost = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!allocPo) return;
+    setBusy(true);
+    try {
+      await coffeeApi.allocatePurchaseCost(allocPo.id, {
+        cost_type: "freight",
+        amount: allocAmt,
+        allocation_method: "by_amount",
+        note: "采购运费分摊资本化",
+      });
+      onNotify("附加运费已分摊至采购单行并重算 6 位有效单价");
+      setAllocPo(null);
+      setAllocAmt("");
+      await loadAll();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "费用分摊失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleReceive = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!entityId || !receivingPo || !recWhId) return;
+    setBusy(true);
+    try {
+      const remLines = receivingPo.lines
+        .map((ln) => ({
+          po_line_id: ln.id,
+          qty_received: String(Number(ln.qty_ordered) - Number(ln.qty_received)),
+        }))
+        .filter((x) => Number(x.qty_received) > 0);
+      await coffeeApi.createGoodsReceipt({
+        entity_id: entityId,
+        po_id: receivingPo.id,
+        warehouse_id: Number(recWhId),
+        receipt_date: recDate,
+        note: `按采购单 ${receivingPo.po_no} 到货入库`,
+        lines: remLines,
+      });
+      onNotify("到货入库成功：已按采购单成本建 FIFO 批次、生成应付账款与耗材领用凭证");
+      setReceivingPo(null);
+      await loadAll();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "到货入库失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div>
+      <div className="wos-page-header">
+        <div>
+          <div className="wos-page-title-row">
+            <ShoppingCartOutlined style={{ fontSize: 18, color: "var(--brand-primary)" }} />
+            <h1 className="wos-page-title">采购单、费用分摊与到货入库</h1>
+          </div>
+          <p className="wos-page-subtitle">
+            成本根据采购单（含运费/关税分摊）确定；到货入库自动按采购单有效单价建 FIFO 批次、生成 L2 应付账款并按 BOM 扣减耗材。
+          </p>
+        </div>
+        <div className="wos-header-actions">
+          <button className="btn" onClick={() => void loadAll()}>
+            <ReloadOutlined /> 刷新
+          </button>
+        </div>
+      </div>
+
+      <div className="card" style={{ marginBottom: 16 }}>
+        <div className="section-card-head">
+          <div className="section-card-title">新建咖啡/耗材采购单（确定采购成本单价）</div>
+        </div>
+        <div className="section-card-body">
+          <form onSubmit={(e) => void handleCreatePo(e)} style={{ display: "grid", gridTemplateColumns: "180px 140px 1fr 110px 140px auto", gap: 8 }}>
+            <select className="wos-input" style={{ minWidth: 0 }} required value={supplierId} onChange={(e) => setSupplierId(e.target.value)}>
+              <option value="">选择供应商...</option>
+              {parties.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+            </select>
+            <input className="wos-input" style={{ minWidth: 0 }} type="date" required value={orderDate} onChange={(e) => setOrderDate(e.target.value)} />
+            <select className="wos-input" style={{ minWidth: 0 }} required value={poItemId} onChange={(e) => setPoItemId(e.target.value)}>
+              <option value="">选择采购货品/耗材...</option>
+              {items.map((it) => <option key={it.id} value={it.id}>{it.sku_code} · {it.name}</option>)}
+            </select>
+            <input className="wos-input" style={{ minWidth: 0 }} required placeholder="数量" value={poQty} onChange={(e) => setPoQty(e.target.value)} />
+            <input className="wos-input" style={{ minWidth: 0 }} required placeholder="未税单价(6位)" value={poPrice} onChange={(e) => setPoPrice(e.target.value)} />
+            <button type="submit" className="btn btn-primary" disabled={busy}><PlusOutlined /> 下达采购单</button>
+          </form>
+        </div>
+      </div>
+
+      <div className="card" style={{ marginBottom: 16 }}>
+        <div className="section-card-head">
+          <div className="section-card-title">采购订单台账 ({pos.length})</div>
+        </div>
+        <ConfigurableTable
+          tableKey="coffee_purchase_orders"
+          rows={pos}
+          rowKey={(p) => p.id}
+          emptyText="暂无采购订单"
+          columns={[
+            { key: "po_no", label: "采购单号", render: (p) => <span className="mono cell-primary">{p.po_no}</span> },
+            { key: "order_date", label: "下单日期", render: (p) => <span className="mono">{p.order_date}</span> },
+            { key: "supplier", label: "供应商", render: (p) => p.supplier_name ?? `#${p.supplier_party_id}` },
+            {
+              key: "lines",
+              label: "采购明细与有效单价",
+              render: (p) =>
+                p.lines.map((ln) => (
+                  <div key={ln.id} className="cell-sub" style={{ marginTop: 0 }}>
+                    {ln.sku_code} · 订 {ln.qty_ordered} / 收 {ln.qty_received} · 单价 <strong>{ln.effective_unit_cost}</strong>
+                  </div>
+                )),
+            },
+            { key: "total_goods", label: "货款总额", align: "right", render: (p) => <span className="mono-num">{p.total_goods_amount}</span> },
+            { key: "total_extra", label: "分摊运费", align: "right", render: (p) => <span className="mono-num">{p.total_extra_cost}</span> },
+            { key: "status", label: "状态", render: (p) => <span className="pill pill-info">{p.status}</span> },
+            {
+              key: "actions",
+              label: "操作",
+              align: "right",
+              locked: true,
+              render: (p) =>
+                p.status !== "received" ? (
+                  <div style={{ display: "inline-flex", gap: 4 }}>
+                    <button className="btn btn-sm" onClick={() => setAllocPo(p)}>分摊运费</button>
+                    <button
+                      className="btn btn-primary btn-sm"
+                      onClick={() => {
+                        setReceivingPo(p);
+                        setRecWhId(warehouses[0] ? String(warehouses[0].id) : "");
+                      }}
+                    >
+                      到货入库
+                    </button>
+                  </div>
+                ) : null,
+            },
+          ]}
+        />
+      </div>
+
+      <div className="card">
+        <div className="section-card-head">
+          <div className="section-card-title">到货入库单与凭证联查 ({receipts.length})</div>
+        </div>
+        <ConfigurableTable
+          tableKey="coffee_goods_receipts"
+          rows={receipts}
+          rowKey={(g) => g.id}
+          emptyText="暂无到货入库单"
+          columns={[
+            { key: "receipt_no", label: "入库单号", render: (g) => <span className="mono cell-primary">{g.receipt_no}</span> },
+            { key: "receipt_date", label: "到货日期", render: (g) => <span className="mono">{g.receipt_date}</span> },
+            { key: "po_no", label: "关联采购单", render: (g) => <span className="mono">{g.po_no}</span> },
+            { key: "warehouse_name", label: "入库仓库", render: (g) => g.warehouse_name ?? `#${g.warehouse_id}` },
+            {
+              key: "refs",
+              label: "L2 凭证 / 应付子账",
+              render: (g) => (
+                <span className="mono">
+                  {g.journal_entry_id ? `JE#${g.journal_entry_id}` : "—"}
+                  {g.subledger_item_id ? ` / AP#${g.subledger_item_id}` : ""}
+                  {g.packaging_journal_entry_id ? ` / PKG-JE#${g.packaging_journal_entry_id}` : ""}
+                </span>
+              ),
+            },
+          ]}
+        />
+      </div>
+
+      {allocPo && (
+        <div className="cmd-backdrop" onClick={() => setAllocPo(null)}>
+          <div className="cmd-modal" style={{ width: 420 }} onClick={(e) => e.stopPropagation()}>
+            <div className="drawer-header">
+              <div className="cell-primary">分摊附加运费 · {allocPo.po_no}</div>
+              <button className="btn btn-sm" onClick={() => setAllocPo(null)}>关闭</button>
+            </div>
+            <form onSubmit={(e) => void handleAllocateCost(e)}>
+              <div className="drawer-body">
+                <div className="kv-label">可资本化运费/关税金额 (CNY)</div>
+                <input className="wos-input" style={{ width: "100%" }} required placeholder="如 200.00" value={allocAmt} onChange={(e) => setAllocAmt(e.target.value)} />
+              </div>
+              <div className="drawer-footer" style={{ justifyContent: "flex-end" }}>
+                <button type="button" className="btn" onClick={() => setAllocPo(null)}>取消</button>
+                <button type="submit" className="btn btn-primary" disabled={busy}>确认分摊</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {receivingPo && (
+        <div className="cmd-backdrop" onClick={() => setReceivingPo(null)}>
+          <div className="cmd-modal" style={{ width: 440 }} onClick={(e) => e.stopPropagation()}>
+            <div className="drawer-header">
+              <div className="cell-primary">采购到货入库 · {receivingPo.po_no}</div>
+              <button className="btn btn-sm" onClick={() => setReceivingPo(null)}>关闭</button>
+            </div>
+            <form onSubmit={(e) => void handleReceive(e)}>
+              <div className="drawer-body" style={{ gap: 10 }}>
+                <div>
+                  <div className="kv-label" style={{ marginBottom: 4 }}>入库仓库</div>
+                  <select className="wos-input" style={{ width: "100%" }} required value={recWhId} onChange={(e) => setRecWhId(e.target.value)}>
+                    {warehouses.map((w) => <option key={w.id} value={w.id}>{w.code} · {w.name}</option>)}
+                  </select>
+                </div>
+                <div>
+                  <div className="kv-label" style={{ marginBottom: 4 }}>实际到货日期</div>
+                  <input className="wos-input" style={{ width: "100%" }} type="date" required value={recDate} onChange={(e) => setRecDate(e.target.value)} />
+                </div>
+              </div>
+              <div className="drawer-footer" style={{ justifyContent: "flex-end" }}>
+                <button type="button" className="btn" onClick={() => setReceivingPo(null)}>取消</button>
+                <button type="submit" className="btn btn-primary" disabled={busy}>确认全部入库</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ============================================================================
+// 3. FIFO 库存、负库存出库 (-库存出库) 与盘点 (/coffee/inventory)
+// ============================================================================
+export function CoffeeInventoryPage({ onNotify }: CoffeePageProps) {
+  const [entityId, setEntityId] = useState<number | undefined>(undefined);
+  const [warehouses, setWarehouses] = useState<WarehouseDTO[]>([]);
+  const [items, setItems] = useState<CoffeeItemDTO[]>([]);
+  const [summary, setSummary] = useState<StockSummaryRowDTO[]>([]);
+  const [lots, setLots] = useState<InventoryLotDTO[]>([]);
+  const [movements, setMovements] = useState<InventoryMovementDTO[]>([]);
+  const [stocktakes, setStocktakes] = useState<StocktakeDTO[]>([]);
+  const [tab, setTab] = useState<"summary" | "movements" | "lots" | "stocktakes">("summary");
+  const [busy, setBusy] = useState(false);
+
+  // Outbound form (supports negative stock!)
+  const [outWhId, setOutWhId] = useState("");
+  const [outItemId, setOutItemId] = useState("");
+  const [outDate, setOutDate] = useState(new Date().toISOString().slice(0, 10));
+  const [outQty, setOutQty] = useState("");
+  const [allowNeg, setAllowNeg] = useState(true);
+  const [outNote, setOutNote] = useState("");
+
+  // Stocktake quick form
+  const [stWhId, setStWhId] = useState("");
+  const [stItemId, setStItemId] = useState("");
+  const [stActual, setStActual] = useState("");
+
+  const loadAll = useCallback(async () => {
+    try {
+      const [ents, whs, its, sum, lts, mvs, sts] = await Promise.all([
+        l1Api.entities(),
+        coffeeApi.warehouses(entityId),
+        coffeeApi.items(entityId),
+        coffeeApi.stockSummary(entityId),
+        coffeeApi.lots(entityId),
+        coffeeApi.movements(entityId),
+        coffeeApi.stocktakes(entityId),
+      ]);
+      if (entityId === undefined && ents.length > 0) setEntityId(ents[0].id);
+      setWarehouses(whs);
+      if (!outWhId && whs.length > 0) {
+        setOutWhId(String(whs[0].id));
+        setStWhId(String(whs[0].id));
+      }
+      setItems(its);
+      if (!outItemId && its.length > 0) {
+        setOutItemId(String(its[0].id));
+        setStItemId(String(its[0].id));
+      }
+      setSummary(sum);
+      setLots(lts);
+      setMovements(mvs);
+      setStocktakes(sts);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "加载库存数据失败");
+    }
+  }, [entityId, outWhId, outItemId, onNotify]);
+
+  useEffect(() => {
+    void loadAll();
+  }, [loadAll]);
+
+  const handleOutbound = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!entityId || !outWhId || !outItemId) return;
+    setBusy(true);
+    try {
+      const mv = await coffeeApi.outbound({
+        entity_id: entityId,
+        warehouse_id: Number(outWhId),
+        item_id: Number(outItemId),
+        movement_date: outDate,
+        qty: outQty,
+        allow_negative: allowNeg,
+        post_gl_cogs: true,
+        note: outNote,
+      });
+      onNotify(
+        mv.is_negative_stock
+          ? `负库存出库完成 (${mv.movement_no})：缺口 ${mv.shortage_qty}，已按采购单成本暂估 ${mv.total_cost}`
+          : `FIFO 出库完成 (${mv.movement_no})：结转成本 ${mv.total_cost}`,
+      );
+      setOutQty("");
+      setOutNote("");
+      await loadAll();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "出库失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCreateStocktake = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!entityId || !stWhId || !stItemId) return;
+    setBusy(true);
+    try {
+      await coffeeApi.createStocktake({
+        entity_id: entityId,
+        warehouse_id: Number(stWhId),
+        stocktake_date: outDate,
+        lines: [{ item_id: Number(stItemId), actual_qty: stActual, reason: "日常仓库盘点" }],
+      });
+      onNotify("已生成盘点草稿，请核对差异后点击确认过账");
+      setStActual("");
+      await loadAll();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "创建盘点失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleConfirmStocktake = async (id: number) => {
+    setBusy(true);
+    try {
+      await coffeeApi.confirmStocktake(id);
+      onNotify("盘点确认完成，盈亏已同步库存并过账 L2 凭证");
+      await loadAll();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "确认盘点失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const negCount = useMemo(() => summary.filter((s) => s.is_negative).length, [summary]);
+
+  return (
+    <div>
+      <div className="wos-page-header">
+        <div>
+          <div className="wos-page-title-row">
+            <ContainerOutlined style={{ fontSize: 18, color: "var(--brand-primary)" }} />
+            <h1 className="wos-page-title">FIFO 库存批次、负库存出库与盘点</h1>
+          </div>
+          <p className="wos-page-subtitle">
+            成本严格来自采购单；当前支持负库存出库（-库存出库），正库存优先按 FIFO 扣减，缺口按采购单最新单价暂估并标红提示。
+          </p>
+        </div>
+        <div className="wos-header-actions">
+          <button className="btn" onClick={() => void loadAll()}>
+            <ReloadOutlined /> 刷新
+          </button>
+        </div>
+      </div>
+
+      <div className="kpi-grid-4">
+        <div className="card kpi-card">
+          <div className="kpi-top"><span>在库 SKU 行数</span></div>
+          <div className="kpi-value">{summary.length}</div>
+          <div className="kpi-foot">按仓库 × SKU 实时聚合</div>
+        </div>
+        <div className="card kpi-card">
+          <div className="kpi-top"><span>负库存待补货项</span></div>
+          <div className="kpi-value" style={{ color: negCount > 0 ? "var(--rose-text)" : "var(--emerald-text)" }}>{negCount}</div>
+          <div className="kpi-foot">允许先出库后补采购入库</div>
+        </div>
+        <div className="card kpi-card">
+          <div className="kpi-top"><span>FIFO 成本批次</span></div>
+          <div className="kpi-value">{lots.length}</div>
+          <div className="kpi-foot">6 位小数单价不可变批次</div>
+        </div>
+        <div className="card kpi-card">
+          <div className="kpi-top"><span>出入库流水</span></div>
+          <div className="kpi-value">{movements.length}</div>
+          <div className="kpi-foot">全部流水可追溯至 L2 凭证</div>
+        </div>
+      </div>
+
+      <div className="card" style={{ marginBottom: 16 }}>
+        <div className="section-card-head">
+          <div className="section-card-title">快速出库（支持负库存出库 / -库存出库）</div>
+        </div>
+        <div className="section-card-body">
+          <form onSubmit={(e) => void handleOutbound(e)} style={{ display: "grid", gridTemplateColumns: "160px 1fr 140px 110px 150px 1fr auto", gap: 8, alignItems: "center" }}>
+            <select className="wos-input" style={{ minWidth: 0 }} required value={outWhId} onChange={(e) => setOutWhId(e.target.value)}>
+              {warehouses.map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}
+            </select>
+            <select className="wos-input" style={{ minWidth: 0 }} required value={outItemId} onChange={(e) => setOutItemId(e.target.value)}>
+              {items.map((it) => <option key={it.id} value={it.id}>{it.sku_code} · {it.name}</option>)}
+            </select>
+            <input className="wos-input" style={{ minWidth: 0 }} type="date" required value={outDate} onChange={(e) => setOutDate(e.target.value)} />
+            <input className="wos-input" style={{ minWidth: 0 }} required placeholder="出库数量" value={outQty} onChange={(e) => setOutQty(e.target.value)} />
+            <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5 }}>
+              <input type="checkbox" checked={allowNeg} onChange={(e) => setAllowNeg(e.target.checked)} />
+              允许负库存出库
+            </label>
+            <input className="wos-input" style={{ minWidth: 0 }} placeholder="出库说明" value={outNote} onChange={(e) => setOutNote(e.target.value)} />
+            <button type="submit" className="btn btn-primary" disabled={busy}>确认出库</button>
+          </form>
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="wos-toolbar">
+          <div className="segmented-group">
+            {[
+              ["summary", `当前库存 (${summary.length})`],
+              ["movements", `出入库流水 (${movements.length})`],
+              ["lots", `FIFO 批次 (${lots.length})`],
+              ["stocktakes", `仓库盘点 (${stocktakes.length})`],
+            ].map(([k, lbl]) => (
+              <button
+                key={k}
+                className={`segmented-btn ${tab === k ? "active" : ""}`}
+                onClick={() => setTab(k as "summary" | "movements" | "lots" | "stocktakes")}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {tab === "summary" && (
+          <ConfigurableTable
+            tableKey="coffee_stock_summary"
+            rows={summary}
+            rowKey={(r) => `${r.warehouse_id}-${r.item_id}`}
+            emptyText="暂无库存记录"
+            columns={[
+              { key: "warehouse", label: "仓库", render: (r) => r.warehouse_name },
+              { key: "sku", label: "SKU", render: (r) => <span className="mono cell-primary">{r.sku_code}</span> },
+              { key: "name", label: "货品/耗材名称", render: (r) => r.item_name },
+              { key: "uom", label: "单位", render: (r) => <span className="mono">{r.uom_code}</span> },
+              {
+                key: "on_hand",
+                label: "当前结存数量",
+                align: "right",
+                render: (r) => (
+                  <span className="mono-num" style={{ fontWeight: 700, color: r.is_negative ? "var(--rose-text)" : "var(--text-primary)" }}>
+                    {r.on_hand_qty}
+                  </span>
+                ),
+              },
+              { key: "cost", label: "采购成本单价", align: "right", render: (r) => <span className="mono-num">{r.latest_purchase_unit_cost}</span> },
+              {
+                key: "alert",
+                label: "库存状态",
+                render: (r) =>
+                  r.is_negative ? (
+                    <span className="pill pill-danger"><span className="pill-dot" />负库存待补</span>
+                  ) : r.below_safety ? (
+                    <span className="pill pill-warning"><span className="pill-dot" />低于安全库存</span>
+                  ) : (
+                    <span className="pill pill-success"><span className="pill-dot" />正常</span>
+                  ),
+              },
+            ]}
+          />
+        )}
+
+        {tab === "movements" && (
+          <ConfigurableTable
+            tableKey="coffee_movements"
+            rows={movements}
+            rowKey={(m) => m.id}
+            emptyText="暂无出入库流水"
+            columns={[
+              { key: "movement_no", label: "流水号", render: (m) => <span className="mono">{m.movement_no}</span> },
+              { key: "movement_date", label: "日期", render: (m) => <span className="mono">{m.movement_date}</span> },
+              { key: "warehouse", label: "仓库", render: (m) => m.warehouse_name ?? `#${m.warehouse_id}` },
+              { key: "item", label: "SKU / 名称", render: (m) => `${m.sku_code ?? ""} · ${m.item_name ?? ""}` },
+              { key: "type", label: "类型", render: (m) => <span className="mono">{m.movement_type}</span> },
+              {
+                key: "qty_delta",
+                label: "数量变动",
+                align: "right",
+                render: (m) => (
+                  <span className="mono-num" style={{ fontWeight: 600, color: Number(m.qty_delta) < 0 ? "var(--rose-text)" : "var(--emerald-text)" }}>
+                    {m.qty_delta}
+                  </span>
+                ),
+              },
+              { key: "total_cost", label: "成本金额", align: "right", render: (m) => <span className="mono-num">{m.total_cost}</span> },
+              {
+                key: "neg",
+                label: "负库存缺口",
+                render: (m) =>
+                  m.is_negative_stock ? (
+                    <span className="pill pill-danger">缺口 {m.shortage_qty}</span>
+                  ) : (
+                    <span className="cell-sub" style={{ marginTop: 0 }}>—</span>
+                  ),
+              },
+              { key: "note", label: "说明", render: (m) => m.note || "—" },
+            ]}
+          />
+        )}
+
+        {tab === "lots" && (
+          <ConfigurableTable
+            tableKey="coffee_lots"
+            rows={lots}
+            rowKey={(l) => l.id}
+            emptyText="暂无 FIFO 批次"
+            columns={[
+              { key: "lot_no", label: "批次号", render: (l) => <span className="mono">{l.lot_no}</span> },
+              { key: "receipt_date", label: "入库日期", render: (l) => <span className="mono">{l.receipt_date}</span> },
+              { key: "warehouse", label: "仓库", render: (l) => l.warehouse_name ?? `#${l.warehouse_id}` },
+              { key: "item", label: "SKU / 名称", render: (l) => `${l.sku_code ?? ""} · ${l.item_name ?? ""}` },
+              { key: "unit_cost", label: "批次单价 (6位)", align: "right", render: (l) => <span className="mono-num">{l.unit_cost}</span> },
+              { key: "original_qty", label: "原始数量", align: "right", render: (l) => <span className="mono-num">{l.original_qty}</span> },
+              { key: "remaining_qty", label: "剩余可用", align: "right", render: (l) => <span className="mono-num" style={{ fontWeight: 600 }}>{l.remaining_qty}</span> },
+            ]}
+          />
+        )}
+
+        {tab === "stocktakes" && (
+          <>
+            <div className="section-card-body" style={{ borderBottom: "1px solid var(--border-hairline)" }}>
+              <form onSubmit={(e) => void handleCreateStocktake(e)} style={{ display: "grid", gridTemplateColumns: "180px 1fr 140px auto", gap: 8 }}>
+                <select className="wos-input" style={{ minWidth: 0 }} required value={stWhId} onChange={(e) => setStWhId(e.target.value)}>
+                  {warehouses.map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}
+                </select>
+                <select className="wos-input" style={{ minWidth: 0 }} required value={stItemId} onChange={(e) => setStItemId(e.target.value)}>
+                  {items.map((it) => <option key={it.id} value={it.id}>{it.sku_code} · {it.name}</option>)}
+                </select>
+                <input className="wos-input" style={{ minWidth: 0 }} required placeholder="实盘数量" value={stActual} onChange={(e) => setStActual(e.target.value)} />
+                <button type="submit" className="btn btn-primary" disabled={busy}><PlusOutlined /> 生成盘点单</button>
+              </form>
+            </div>
+            <ConfigurableTable
+              tableKey="coffee_stocktakes"
+              rows={stocktakes}
+              rowKey={(s) => s.id}
+              emptyText="暂无盘点单"
+              columns={[
+                { key: "stocktake_no", label: "盘点单号", render: (s) => <span className="mono">{s.stocktake_no}</span> },
+                { key: "date", label: "盘点日期", render: (s) => <span className="mono">{s.stocktake_date}</span> },
+                { key: "warehouse", label: "仓库", render: (s) => s.warehouse_name ?? `#${s.warehouse_id}` },
+                {
+                  key: "lines",
+                  label: "盘点差异",
+                  render: (s) =>
+                    s.lines.map((ln) => (
+                      <div key={ln.id} className="cell-sub" style={{ marginTop: 0 }}>
+                        {ln.sku_code}: 账 {ln.book_qty} / 实 {ln.actual_qty} / <strong>差 {ln.diff_qty}</strong>
+                      </div>
+                    )),
+                },
+                {
+                  key: "status",
+                  label: "状态",
+                  render: (s) => (
+                    <span className={`pill ${s.status === "confirmed" ? "pill-success" : "pill-warning"}`}>
+                      {s.status === "confirmed" ? "已确认过账" : "草稿"}
+                    </span>
+                  ),
+                },
+                {
+                  key: "actions",
+                  label: "操作",
+                  align: "right",
+                  locked: true,
+                  render: (s) =>
+                    s.status === "draft" ? (
+                      <button className="btn btn-primary btn-sm" disabled={busy} onClick={() => void handleConfirmStocktake(s.id)}>
+                        <CheckCircleOutlined /> 确认过账
+                      </button>
+                    ) : (
+                      <span className="mono">{s.journal_entry_id ? `JE#${s.journal_entry_id}` : "已确认"}</span>
+                    ),
+                },
+              ]}
+            />
+          </>
+        )}
+      </div>
+    </div>
+  );
+}

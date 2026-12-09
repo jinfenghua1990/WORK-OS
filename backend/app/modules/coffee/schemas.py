@@ -1,0 +1,373 @@
+from __future__ import annotations
+
+from datetime import date, datetime
+from decimal import Decimal
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from app.core.precision import parse_decimal
+
+
+class StrictDecimalModel(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+
+# ---------------------------------------------------------------------------
+# Warehouses, Items, External Mappings & Packaging BOMs
+# ---------------------------------------------------------------------------
+
+class WarehouseCreateRequest(StrictDecimalModel):
+    entity_id: int
+    code: str = Field(min_length=1, max_length=48)
+    name: str = Field(min_length=1, max_length=128)
+    warehouse_type: Literal["owned", "factory", "consignment", "b2c"] = "owned"
+    is_sellable: bool = True
+    note: str = Field(default="", max_length=500)
+
+
+class WarehouseOut(StrictDecimalModel):
+    id: int
+    entity_id: int
+    code: str
+    name: str
+    warehouse_type: str
+    is_sellable: bool
+    is_active: bool
+    note: str
+    created_at: datetime
+
+
+class ItemCreateRequest(StrictDecimalModel):
+    entity_id: int
+    sku_code: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=255)
+    item_type: Literal["finished", "consumable"]
+    category: str = Field(default="", max_length=64)
+    uom_code: str = Field(default="PCS", min_length=1, max_length=16)
+    barcode: str = Field(default="", max_length=64)
+    packaging_mode: Literal["bom", "none"] = "bom"
+    latest_purchase_unit_cost: Decimal | str = Decimal("0")
+    safety_stock_qty: Decimal | str = Decimal("0")
+    note: str = Field(default="", max_length=500)
+
+    @field_validator("latest_purchase_unit_cost", "safety_stock_qty", mode="before")
+    @classmethod
+    def _v_dec(cls, v: object) -> Decimal:
+        return parse_decimal(v, field_name="item_decimal")
+
+
+class ItemOut(StrictDecimalModel):
+    id: int
+    entity_id: int
+    sku_code: str
+    name: str
+    item_type: str
+    category: str
+    uom_code: str
+    barcode: str
+    packaging_mode: str
+    latest_purchase_unit_cost: str
+    safety_stock_qty: str
+    is_active: bool
+    note: str
+    created_at: datetime
+
+
+class ItemExternalMappingCreateRequest(StrictDecimalModel):
+    entity_id: int
+    item_id: int
+    external_system: str = Field(min_length=1, max_length=40)
+    external_sku: str = Field(min_length=1, max_length=128)
+    external_name: str = Field(default="", max_length=255)
+
+
+class ItemExternalMappingOut(StrictDecimalModel):
+    id: int
+    entity_id: int
+    item_id: int
+    sku_code: str | None = None
+    item_name: str | None = None
+    external_system: str
+    external_sku: str
+    external_name: str
+    created_at: datetime
+
+
+class PackagingBomCreateRequest(StrictDecimalModel):
+    entity_id: int
+    finished_item_id: int
+    consumable_item_id: int
+    qty_per_unit: Decimal | str = Decimal("1")
+    note: str = Field(default="", max_length=300)
+
+    @field_validator("qty_per_unit", mode="before")
+    @classmethod
+    def _v_qty(cls, v: object) -> Decimal:
+        return parse_decimal(v, field_name="qty_per_unit")
+
+
+class PackagingBomOut(StrictDecimalModel):
+    id: int
+    entity_id: int
+    finished_item_id: int
+    finished_sku_code: str | None = None
+    finished_name: str | None = None
+    consumable_item_id: int
+    consumable_sku_code: str | None = None
+    consumable_name: str | None = None
+    qty_per_unit: str
+    is_active: bool
+    note: str
+
+
+# ---------------------------------------------------------------------------
+# Purchase Orders, Cost Allocations & Goods Receipts
+# ---------------------------------------------------------------------------
+
+class PurchaseOrderLineIn(StrictDecimalModel):
+    item_id: int
+    qty_ordered: Decimal | str
+    unit_price_excl_tax: Decimal | str
+    tax_rate: Decimal | str = Decimal("0.130000")
+
+    @field_validator("qty_ordered", "unit_price_excl_tax", "tax_rate", mode="before")
+    @classmethod
+    def _v_dec(cls, v: object) -> Decimal:
+        return parse_decimal(v, field_name="po_line_decimal")
+
+
+class PurchaseOrderCreateRequest(StrictDecimalModel):
+    entity_id: int
+    supplier_party_id: int
+    order_date: date
+    expected_date: date | None = None
+    currency_code: str = Field(default="CNY", min_length=3, max_length=3)
+    exchange_rate: Decimal | str = Decimal("1.00000000")
+    note: str = Field(default="", max_length=500)
+    lines: list[PurchaseOrderLineIn] = Field(min_length=1)
+
+    @field_validator("exchange_rate", mode="before")
+    @classmethod
+    def _v_rate(cls, v: object) -> Decimal:
+        return parse_decimal(v, field_name="exchange_rate")
+
+
+class PurchaseOrderLineOut(StrictDecimalModel):
+    id: int
+    line_no: int
+    item_id: int
+    sku_code: str | None = None
+    item_name: str | None = None
+    item_type: str | None = None
+    qty_ordered: str
+    qty_received: str
+    unit_price_excl_tax: str
+    tax_rate: str
+    allocated_extra_cost: str
+    effective_unit_cost: str
+    line_amount_excl_tax: str
+
+
+class PurchaseOrderOut(StrictDecimalModel):
+    id: int
+    po_no: str
+    entity_id: int
+    supplier_party_id: int
+    supplier_name: str | None = None
+    order_date: date
+    expected_date: date | None
+    currency_code: str
+    exchange_rate: str
+    total_goods_amount: str
+    total_extra_cost: str
+    status: str
+    note: str
+    lines: list[PurchaseOrderLineOut] = Field(default_factory=list)
+    created_at: datetime
+
+
+class PurchaseCostAllocateRequest(StrictDecimalModel):
+    cost_type: str = Field(default="freight", max_length=32)
+    amount: Decimal | str
+    allocation_method: Literal["by_amount", "by_qty"] = "by_amount"
+    note: str = Field(default="", max_length=300)
+
+    @field_validator("amount", mode="before")
+    @classmethod
+    def _v_amt(cls, v: object) -> Decimal:
+        return parse_decimal(v, field_name="amount")
+
+
+class GoodsReceiptLineIn(StrictDecimalModel):
+    po_line_id: int
+    qty_received: Decimal | str
+
+    @field_validator("qty_received", mode="before")
+    @classmethod
+    def _v_qty(cls, v: object) -> Decimal:
+        return parse_decimal(v, field_name="qty_received")
+
+
+class GoodsReceiptCreateRequest(StrictDecimalModel):
+    entity_id: int
+    po_id: int
+    warehouse_id: int
+    receipt_date: date
+    evidence_file_id: int | None = None
+    note: str = Field(default="", max_length=500)
+    lines: list[GoodsReceiptLineIn] = Field(min_length=1)
+
+
+class GoodsReceiptLineOut(StrictDecimalModel):
+    id: int
+    line_no: int
+    po_line_id: int
+    item_id: int
+    sku_code: str | None = None
+    item_name: str | None = None
+    qty_received: str
+    unit_cost: str
+    line_cost_total: str
+
+
+class GoodsReceiptOut(StrictDecimalModel):
+    id: int
+    receipt_no: str
+    entity_id: int
+    po_id: int
+    po_no: str | None = None
+    warehouse_id: int
+    warehouse_name: str | None = None
+    receipt_date: date
+    period_ym: str
+    status: str
+    subledger_item_id: int | None
+    journal_entry_id: int | None
+    packaging_journal_entry_id: int | None
+    note: str
+    lines: list[GoodsReceiptLineOut] = Field(default_factory=list)
+    created_at: datetime
+
+
+# ---------------------------------------------------------------------------
+# FIFO Lots, Outbound (Negative Stock Allowed) & Stocktakes
+# ---------------------------------------------------------------------------
+
+class InventoryOutboundRequest(StrictDecimalModel):
+    entity_id: int
+    warehouse_id: int
+    item_id: int
+    movement_date: date
+    qty: Decimal | str
+    allow_negative: bool = True
+    post_gl_cogs: bool = True
+    note: str = Field(default="", max_length=500)
+
+    @field_validator("qty", mode="before")
+    @classmethod
+    def _v_qty(cls, v: object) -> Decimal:
+        return parse_decimal(v, field_name="qty")
+
+
+class InventoryLotOut(StrictDecimalModel):
+    id: int
+    lot_no: str
+    entity_id: int
+    warehouse_id: int
+    warehouse_name: str | None = None
+    item_id: int
+    sku_code: str | None = None
+    item_name: str | None = None
+    item_type: str | None = None
+    receipt_date: date
+    source_type: str
+    unit_cost: str
+    original_qty: str
+    remaining_qty: str
+    created_at: datetime
+
+
+class InventoryMovementOut(StrictDecimalModel):
+    id: int
+    movement_no: str
+    entity_id: int
+    warehouse_id: int
+    warehouse_name: str | None = None
+    item_id: int
+    sku_code: str | None = None
+    item_name: str | None = None
+    movement_date: date
+    movement_type: str
+    qty_delta: str
+    unit_cost: str
+    total_cost: str
+    shortage_qty: str
+    is_negative_stock: bool
+    source_type: str | None
+    source_id: str | None
+    journal_entry_id: int | None
+    note: str
+    created_at: datetime
+
+
+class StockSummaryRowOut(StrictDecimalModel):
+    entity_id: int
+    warehouse_id: int
+    warehouse_name: str
+    item_id: int
+    sku_code: str
+    item_name: str
+    item_type: str
+    uom_code: str
+    on_hand_qty: str
+    latest_purchase_unit_cost: str
+    safety_stock_qty: str
+    is_negative: bool
+    below_safety: bool
+
+
+class StocktakeLineIn(StrictDecimalModel):
+    item_id: int
+    actual_qty: Decimal | str
+    reason: str = Field(default="", max_length=300)
+
+    @field_validator("actual_qty", mode="before")
+    @classmethod
+    def _v_qty(cls, v: object) -> Decimal:
+        return parse_decimal(v, field_name="actual_qty")
+
+
+class StocktakeCreateRequest(StrictDecimalModel):
+    entity_id: int
+    warehouse_id: int
+    stocktake_date: date
+    note: str = Field(default="", max_length=500)
+    lines: list[StocktakeLineIn] = Field(min_length=1)
+
+
+class StocktakeLineOut(StrictDecimalModel):
+    id: int
+    item_id: int
+    sku_code: str | None = None
+    item_name: str | None = None
+    book_qty: str
+    actual_qty: str
+    diff_qty: str
+    unit_cost: str
+    diff_cost: str
+    reason: str
+
+
+class StocktakeOut(StrictDecimalModel):
+    id: int
+    stocktake_no: str
+    entity_id: int
+    warehouse_id: int
+    warehouse_name: str | None = None
+    stocktake_date: date
+    status: str
+    journal_entry_id: int | None
+    note: str
+    lines: list[StocktakeLineOut] = Field(default_factory=list)
+    created_at: datetime

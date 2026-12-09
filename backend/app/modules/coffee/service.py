@@ -1,0 +1,1420 @@
+from __future__ import annotations
+
+import secrets
+from datetime import date, datetime, timezone
+from decimal import Decimal
+from typing import Any
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.core.errors import AppError
+from app.core.precision import quantize_money, quantize_price, quantize_qty, quantize_rate, quantize_tax_rate
+from app.modules.coffee.models import (
+    FifoConsumption,
+    GoodsReceipt,
+    GoodsReceiptLine,
+    InventoryLot,
+    InventoryMovement,
+    Item,
+    ItemExternalMapping,
+    PackagingBom,
+    PurchaseCostAllocation,
+    PurchaseOrder,
+    PurchaseOrderLine,
+    Stocktake,
+    StocktakeLine,
+    Warehouse,
+)
+from app.modules.coffee.schemas import (
+    GoodsReceiptCreateRequest,
+    GoodsReceiptLineOut,
+    GoodsReceiptOut,
+    InventoryLotOut,
+    InventoryMovementOut,
+    InventoryOutboundRequest,
+    ItemCreateRequest,
+    ItemExternalMappingCreateRequest,
+    ItemExternalMappingOut,
+    ItemOut,
+    PackagingBomCreateRequest,
+    PackagingBomOut,
+    PurchaseCostAllocateRequest,
+    PurchaseOrderCreateRequest,
+    PurchaseOrderLineOut,
+    PurchaseOrderOut,
+    StockSummaryRowOut,
+    StocktakeCreateRequest,
+    StocktakeLineOut,
+    StocktakeOut,
+    WarehouseCreateRequest,
+    WarehouseOut,
+)
+from app.modules.foundation.deps import CurrentUser
+from app.modules.foundation.models import Currency, Entity, Party, Uom
+from app.modules.foundation.service import write_audit_log
+from app.modules.ledger import service as ledger_service
+from app.modules.ledger.schemas import JournalEntryCreateRequest, JournalLineIn, SubledgerItemCreateRequest
+
+
+def _gen_no(prefix: str, ref_date: date | None = None) -> str:
+    d = ref_date or datetime.now(timezone.utc).date()
+    return f"{prefix}-{d.strftime('%Y%m')}-{secrets.token_hex(3).upper()}"
+
+
+def _get_entity_and_minor(db: Session, entity_id: int) -> tuple[Entity, int]:
+    entity = db.execute(select(Entity).where(Entity.id == entity_id)).scalar_one_or_none()
+    if not entity:
+        raise AppError("ENTITY_NOT_FOUND", f"主体 ID {entity_id} 不存在", status_code=404)
+    curr = db.execute(select(Currency).where(Currency.code == entity.base_currency)).scalar_one_or_none()
+    return entity, (curr.minor_unit if curr else 2)
+
+
+def _get_uom_decimals(db: Session, uom_code: str) -> int:
+    u = db.execute(select(Uom).where(Uom.code == uom_code)).scalar_one_or_none()
+    if not u:
+        raise AppError("INVALID_UOM", f"计量单位 {uom_code} 不存在", status_code=400)
+    return u.decimal_places
+
+
+def _get_uom_map(db: Session) -> dict[str, int]:
+    return {u.code: u.decimal_places for u in db.execute(select(Uom)).scalars().all()}
+
+
+# ---------------------------------------------------------------------------
+# Warehouses, Items, External Mappings & Packaging BOMs
+# ---------------------------------------------------------------------------
+
+def create_warehouse(db: Session, payload: WarehouseCreateRequest, actor: CurrentUser) -> Warehouse:
+    _get_entity_and_minor(db, payload.entity_id)
+    code = payload.code.strip().upper()
+    dup = db.execute(
+        select(Warehouse).where(Warehouse.entity_id == payload.entity_id, Warehouse.code == code)
+    ).scalar_one_or_none()
+    if dup:
+        raise AppError("DUPLICATE_WAREHOUSE_CODE", f"仓库编码 {code} 已存在", status_code=409)
+    wh = Warehouse(
+        entity_id=payload.entity_id,
+        code=code,
+        name=payload.name.strip(),
+        warehouse_type=payload.warehouse_type,
+        is_sellable=payload.is_sellable,
+        is_active=True,
+        note=payload.note.strip(),
+        created_by=actor.id,
+    )
+    db.add(wh)
+    db.flush()
+    write_audit_log(
+        db,
+        actor_user_id=actor.id,
+        actor_username=actor.username,
+        action="coffee.warehouse.create",
+        resource_type="warehouse",
+        resource_id=wh.id,
+        after_snapshot={"code": wh.code, "name": wh.name, "warehouse_type": wh.warehouse_type},
+        ip_address=actor.ip_address,
+    )
+    db.commit()
+    db.refresh(wh)
+    return wh
+
+
+def create_item(db: Session, payload: ItemCreateRequest, actor: CurrentUser) -> Item:
+    _get_entity_and_minor(db, payload.entity_id)
+    raw_uom = payload.uom_code.strip()
+    uom_map = _get_uom_map(db)
+    uom_code = raw_uom if raw_uom in uom_map else raw_uom.lower()
+    dec_places = _get_uom_decimals(db, uom_code)
+    sku = payload.sku_code.strip()
+    dup = db.execute(select(Item).where(Item.entity_id == payload.entity_id, Item.sku_code == sku)).scalar_one_or_none()
+    if dup:
+        raise AppError("DUPLICATE_SKU_CODE", f"货品/耗材编码 {sku} 已存在", status_code=409)
+
+    cost = quantize_price(payload.latest_purchase_unit_cost, field_name="latest_purchase_unit_cost")
+    if cost < Decimal("0"):
+        raise AppError("INVALID_COST", "采购单价不可为负", status_code=400)
+    safety = quantize_qty(payload.safety_stock_qty, decimal_places=dec_places, field_name="safety_stock_qty")
+
+    item = Item(
+        entity_id=payload.entity_id,
+        sku_code=sku,
+        name=payload.name.strip(),
+        item_type=payload.item_type,
+        category=payload.category.strip(),
+        uom_code=uom_code,
+        barcode=payload.barcode.strip(),
+        packaging_mode=payload.packaging_mode if payload.item_type == "finished" else "none",
+        latest_purchase_unit_cost=cost,
+        safety_stock_qty=safety,
+        is_active=True,
+        note=payload.note.strip(),
+        created_by=actor.id,
+    )
+    db.add(item)
+    db.flush()
+    write_audit_log(
+        db,
+        actor_user_id=actor.id,
+        actor_username=actor.username,
+        action="coffee.item.create",
+        resource_type="item",
+        resource_id=item.id,
+        after_snapshot={"sku_code": item.sku_code, "item_type": item.item_type, "uom_code": item.uom_code},
+        ip_address=actor.ip_address,
+    )
+    db.commit()
+    db.refresh(item)
+    return item
+
+
+def create_item_external_mapping(
+    db: Session, payload: ItemExternalMappingCreateRequest, actor: CurrentUser
+) -> ItemExternalMapping:
+    item = db.execute(select(Item).where(Item.id == payload.item_id)).scalar_one_or_none()
+    if not item or item.entity_id != payload.entity_id:
+        raise AppError("ITEM_NOT_FOUND", "货品不存在或不属于当前主体", status_code=404)
+    ext_sys = payload.external_system.strip().lower()
+    ext_sku = payload.external_sku.strip()
+    dup = db.execute(
+        select(ItemExternalMapping).where(
+            ItemExternalMapping.entity_id == payload.entity_id,
+            ItemExternalMapping.external_system == ext_sys,
+            ItemExternalMapping.external_sku == ext_sku,
+        )
+    ).scalar_one_or_none()
+    if dup:
+        raise AppError("DUPLICATE_EXT_SKU", f"外部系统 {ext_sys} 的 SKU {ext_sku} 已绑定", status_code=409)
+    m = ItemExternalMapping(
+        entity_id=payload.entity_id,
+        item_id=item.id,
+        external_system=ext_sys,
+        external_sku=ext_sku,
+        external_name=payload.external_name.strip(),
+        created_by=actor.id,
+    )
+    db.add(m)
+    db.commit()
+    db.refresh(m)
+    return m
+
+
+def create_packaging_bom(db: Session, payload: PackagingBomCreateRequest, actor: CurrentUser) -> PackagingBom:
+    fin = db.execute(select(Item).where(Item.id == payload.finished_item_id)).scalar_one_or_none()
+    con = db.execute(select(Item).where(Item.id == payload.consumable_item_id)).scalar_one_or_none()
+    if not fin or fin.entity_id != payload.entity_id or fin.item_type != "finished":
+        raise AppError("INVALID_FINISHED_ITEM", "成品档案无效或不属于成品类型(finished)", status_code=400)
+    if not con or con.entity_id != payload.entity_id or con.item_type != "consumable":
+        raise AppError("INVALID_CONSUMABLE_ITEM", "耗材档案无效或不属于耗材类型(consumable)", status_code=400)
+
+    con_dec = _get_uom_decimals(db, con.uom_code)
+    qty = quantize_qty(payload.qty_per_unit, decimal_places=con_dec, field_name="qty_per_unit")
+    if qty <= Decimal("0"):
+        raise AppError("INVALID_BOM_QTY", "单件包装耗用数量必须大于 0", status_code=400)
+
+    dup = db.execute(
+        select(PackagingBom).where(
+            PackagingBom.finished_item_id == fin.id,
+            PackagingBom.consumable_item_id == con.id,
+        )
+    ).scalar_one_or_none()
+    if dup:
+        raise AppError("DUPLICATE_PACKAGING_BOM", "该成品与耗材的包装配方已存在", status_code=409)
+
+    bom = PackagingBom(
+        entity_id=payload.entity_id,
+        finished_item_id=fin.id,
+        consumable_item_id=con.id,
+        qty_per_unit=qty,
+        is_active=True,
+        note=payload.note.strip(),
+        created_by=actor.id,
+    )
+    db.add(bom)
+    db.commit()
+    db.refresh(bom)
+    return bom
+
+
+# ---------------------------------------------------------------------------
+# Purchase Orders & Capitalizable Cost Allocation (Cost Source of Truth)
+# ---------------------------------------------------------------------------
+
+def create_purchase_order(db: Session, payload: PurchaseOrderCreateRequest, actor: CurrentUser) -> PurchaseOrder:
+    entity, base_minor = _get_entity_and_minor(db, payload.entity_id)
+    party = db.execute(select(Party).where(Party.id == payload.supplier_party_id)).scalar_one_or_none()
+    if not party:
+        raise AppError("PARTY_NOT_FOUND", f"供应商 ID {payload.supplier_party_id} 不存在", status_code=404)
+
+    curr = payload.currency_code.strip().upper()
+    rate = quantize_rate(payload.exchange_rate, field_name="exchange_rate")
+    if curr == entity.base_currency and rate != Decimal("1.00000000"):
+        raise AppError("BASE_CURRENCY_RATE_INVALID", f"本位币({curr})汇率必须为 1.00000000", status_code=400)
+
+    uom_map = _get_uom_map(db)
+    item_ids = {ln.item_id for ln in payload.lines}
+    items = {it.id: it for it in db.execute(select(Item).where(Item.id.in_(item_ids))).scalars().all()}
+    if len(items) != len(item_ids):
+        raise AppError("ITEM_NOT_FOUND", "采购明细中包含无效货品/耗材 ID", status_code=404)
+
+    po = PurchaseOrder(
+        po_no=_gen_no("PO", payload.order_date),
+        entity_id=entity.id,
+        supplier_party_id=party.id,
+        order_date=payload.order_date,
+        expected_date=payload.expected_date,
+        currency_code=curr,
+        exchange_rate=rate,
+        total_goods_amount=Decimal("0"),
+        total_extra_cost=Decimal("0"),
+        status="confirmed",
+        note=payload.note.strip(),
+        created_by=actor.id,
+    )
+    db.add(po)
+    db.flush()
+
+    total_goods = quantize_money("0", minor_unit=base_minor)
+    for idx, ln in enumerate(payload.lines, start=1):
+        it = items[ln.item_id]
+        if it.entity_id != entity.id:
+            raise AppError("ITEM_ENTITY_MISMATCH", f"货品 {it.sku_code} 不属于当前主体", status_code=409)
+        qty = quantize_qty(ln.qty_ordered, decimal_places=uom_map.get(it.uom_code, 0), field_name="qty_ordered")
+        if qty <= Decimal("0"):
+            raise AppError("INVALID_QTY", f"第 {idx} 行采购数量必须大于 0", status_code=400)
+        unit_price = quantize_price(ln.unit_price_excl_tax, field_name="unit_price_excl_tax")
+        if unit_price < Decimal("0"):
+            raise AppError("INVALID_PRICE", f"第 {idx} 行采购单价不能为负", status_code=400)
+        eff_cost = quantize_price(unit_price * rate)
+        line_amt = quantize_money(qty * eff_cost, minor_unit=base_minor)
+        total_goods += line_amt
+
+        db.add(
+            PurchaseOrderLine(
+                po_id=po.id,
+                line_no=idx,
+                item_id=it.id,
+                qty_ordered=qty,
+                qty_received=Decimal("0"),
+                unit_price_excl_tax=unit_price,
+                tax_rate=quantize_tax_rate(ln.tax_rate),
+                allocated_extra_cost=Decimal("0"),
+                effective_unit_cost=eff_cost,
+                line_amount_excl_tax=line_amt,
+            )
+        )
+        # Cost comes from purchase order: keep item's latest purchase unit cost updated
+        it.latest_purchase_unit_cost = eff_cost
+
+    po.total_goods_amount = quantize_money(total_goods, minor_unit=base_minor)
+    db.flush()
+    write_audit_log(
+        db,
+        actor_user_id=actor.id,
+        actor_username=actor.username,
+        action="coffee.po.create",
+        resource_type="purchase_order",
+        resource_id=po.id,
+        after_snapshot={"po_no": po.po_no, "total_goods_amount": str(po.total_goods_amount)},
+        ip_address=actor.ip_address,
+    )
+    db.commit()
+    db.refresh(po)
+    return po
+
+
+def allocate_purchase_cost(
+    db: Session,
+    po_id: int,
+    payload: PurchaseCostAllocateRequest,
+    actor: CurrentUser,
+) -> PurchaseOrder:
+    """Capitalize freight/customs onto PO lines and update effective_unit_cost (6 decimals)."""
+    po = db.execute(select(PurchaseOrder).where(PurchaseOrder.id == po_id)).scalar_one_or_none()
+    if not po:
+        raise AppError("PO_NOT_FOUND", f"采购单 ID {po_id} 不存在", status_code=404)
+    if po.status in {"received", "cancelled"}:
+        raise AppError("PO_CLOSED_FOR_COST_ALLOC", f"采购单 {po.po_no} 当前状态({po.status})不可再分摊附加成本", status_code=409)
+
+    _, base_minor = _get_entity_and_minor(db, po.entity_id)
+    extra_amt = quantize_money(payload.amount, minor_unit=base_minor, field_name="amount")
+    if extra_amt <= Decimal("0"):
+        raise AppError("INVALID_AMOUNT", "分摊费用金额必须大于 0", status_code=400)
+
+    lines = db.execute(
+        select(PurchaseOrderLine).where(PurchaseOrderLine.po_id == po.id).order_by(PurchaseOrderLine.line_no)
+    ).scalars().all()
+    if not lines:
+        raise AppError("EMPTY_PO_LINES", "采购单无明细行", status_code=400)
+
+    weights = [
+        ln.line_amount_excl_tax if payload.allocation_method == "by_amount" else ln.qty_ordered
+        for ln in lines
+    ]
+    total_weight = sum(weights, Decimal("0"))
+    if total_weight <= Decimal("0"):
+        weights = [ln.qty_ordered for ln in lines]
+        total_weight = sum(weights, Decimal("0"))
+
+    allocated_running = Decimal("0")
+    item_ids = [ln.item_id for ln in lines]
+    items = {it.id: it for it in db.execute(select(Item).where(Item.id.in_(item_ids))).scalars().all()}
+
+    for idx, ln in enumerate(lines):
+        if idx == len(lines) - 1:
+            share = quantize_money(extra_amt - allocated_running, minor_unit=base_minor)
+        else:
+            share = quantize_money(extra_amt * weights[idx] / total_weight, minor_unit=base_minor)
+            allocated_running += share
+        ln.allocated_extra_cost = quantize_money(ln.allocated_extra_cost + share, minor_unit=base_minor)
+        total_line_cost = ln.line_amount_excl_tax + ln.allocated_extra_cost
+        ln.effective_unit_cost = quantize_price(total_line_cost / ln.qty_ordered)
+        if ln.item_id in items:
+            items[ln.item_id].latest_purchase_unit_cost = ln.effective_unit_cost
+
+    po.total_extra_cost = quantize_money(po.total_extra_cost + extra_amt, minor_unit=base_minor)
+    db.add(
+        PurchaseCostAllocation(
+            po_id=po.id,
+            entity_id=po.entity_id,
+            cost_type=payload.cost_type.strip(),
+            amount=extra_amt,
+            allocation_method=payload.allocation_method,
+            note=payload.note.strip(),
+            created_by=actor.id,
+        )
+    )
+    write_audit_log(
+        db,
+        actor_user_id=actor.id,
+        actor_username=actor.username,
+        action="coffee.po.allocate_cost",
+        resource_type="purchase_order",
+        resource_id=po.id,
+        after_snapshot={"cost_type": payload.cost_type, "amount": str(extra_amt), "total_extra_cost": str(po.total_extra_cost)},
+        ip_address=actor.ip_address,
+    )
+    db.commit()
+    db.refresh(po)
+    return po
+
+
+# ---------------------------------------------------------------------------
+# Internal FIFO Outbound Engine (Supports Negative Stock Outbound!)
+# ---------------------------------------------------------------------------
+
+def _execute_outbound_fifo(
+    db: Session,
+    *,
+    entity_id: int,
+    warehouse_id: int,
+    item: Item,
+    movement_date: date,
+    qty: Decimal,
+    movement_type: str,
+    allow_negative: bool,
+    source_type: str | None,
+    source_id: str | None,
+    note: str,
+    actor: CurrentUser,
+    base_minor: int,
+) -> tuple[InventoryMovement, Decimal]:
+    """Consume FIFO lots; if allow_negative=True and stock is short, record negative stock outbound using PO latest cost."""
+    lots = db.execute(
+        select(InventoryLot)
+        .where(
+            InventoryLot.entity_id == entity_id,
+            InventoryLot.warehouse_id == warehouse_id,
+            InventoryLot.item_id == item.id,
+            InventoryLot.remaining_qty > 0,
+        )
+        .order_by(InventoryLot.receipt_date.asc(), InventoryLot.id.asc())
+    ).scalars().all()
+
+    total_avail = sum((lt.remaining_qty for lt in lots), Decimal("0"))
+    if (not allow_negative) and qty > total_avail:
+        raise AppError(
+            "INSUFFICIENT_STOCK",
+            f"库存不足拦截：{item.sku_code} 当前可用 {total_avail}，需求 {qty}",
+            status_code=409,
+        )
+
+    rem_need = qty
+    total_cost = quantize_money("0", minor_unit=base_minor)
+    consumed_pairs: list[tuple[InventoryLot, Decimal, Decimal]] = []
+
+    for lot in lots:
+        if rem_need <= Decimal("0"):
+            break
+        take = min(lot.remaining_qty, rem_need)
+        lot_cost = quantize_money(take * lot.unit_cost, minor_unit=base_minor)
+        lot.remaining_qty = lot.remaining_qty - take
+        rem_need = rem_need - take
+        total_cost += lot_cost
+        consumed_pairs.append((lot, take, lot_cost))
+
+    shortage_qty = rem_need if rem_need > Decimal("0") else Decimal("0")
+    is_neg = shortage_qty > Decimal("0")
+    if is_neg:
+        # Use purchase order's latest unit cost for the negative-stock portion
+        est_cost = quantize_money(shortage_qty * item.latest_purchase_unit_cost, minor_unit=base_minor)
+        total_cost += est_cost
+
+    avg_unit_cost = quantize_price(total_cost / qty) if qty > Decimal("0") else item.latest_purchase_unit_cost
+
+    mv = InventoryMovement(
+        movement_no=_gen_no("MV", movement_date),
+        entity_id=entity_id,
+        warehouse_id=warehouse_id,
+        item_id=item.id,
+        movement_date=movement_date,
+        movement_type=movement_type,
+        qty_delta=-qty,
+        unit_cost=avg_unit_cost,
+        total_cost=quantize_money(total_cost, minor_unit=base_minor),
+        shortage_qty=shortage_qty,
+        is_negative_stock=is_neg,
+        source_type=source_type,
+        source_id=source_id,
+        note=note.strip(),
+        created_by=actor.id,
+    )
+    db.add(mv)
+    db.flush()
+
+    for lot, take, lot_cost in consumed_pairs:
+        db.add(
+            FifoConsumption(
+                movement_id=mv.id,
+                lot_id=lot.id,
+                qty_consumed=take,
+                unit_cost=lot.unit_cost,
+                cost_total=lot_cost,
+            )
+        )
+
+    return mv, quantize_money(total_cost, minor_unit=base_minor)
+
+
+def outbound_inventory(db: Session, payload: InventoryOutboundRequest, actor: CurrentUser) -> InventoryMovement:
+    entity, base_minor = _get_entity_and_minor(db, payload.entity_id)
+    if payload.post_gl_cogs:
+        ledger_service.ensure_period_open(db, entity.id, payload.movement_date)
+
+    wh = db.execute(select(Warehouse).where(Warehouse.id == payload.warehouse_id)).scalar_one_or_none()
+    if not wh or wh.entity_id != entity.id:
+        raise AppError("WAREHOUSE_NOT_FOUND", "仓库不存在或不属于当前主体", status_code=404)
+    item = db.execute(select(Item).where(Item.id == payload.item_id)).scalar_one_or_none()
+    if not item or item.entity_id != entity.id:
+        raise AppError("ITEM_NOT_FOUND", "货品不存在或不属于当前主体", status_code=404)
+
+    dec_places = _get_uom_decimals(db, item.uom_code)
+    qty = quantize_qty(payload.qty, decimal_places=dec_places, field_name="qty")
+    if qty <= Decimal("0"):
+        raise AppError("INVALID_QTY", "出库数量必须大于 0", status_code=400)
+
+    mv, cost_total = _execute_outbound_fifo(
+        db,
+        entity_id=entity.id,
+        warehouse_id=wh.id,
+        item=item,
+        movement_date=payload.movement_date,
+        qty=qty,
+        movement_type="outbound",
+        allow_negative=payload.allow_negative,
+        source_type="manual_outbound",
+        source_id=None,
+        note=payload.note or f"手工/销售出库 {item.sku_code}",
+        actor=actor,
+        base_minor=base_minor,
+    )
+
+    if payload.post_gl_cogs and cost_total > Decimal("0"):
+        cogs_acc = ledger_service.get_account_by_code(db, "6401")
+        inv_acc = ledger_service.get_account_by_code(db, "1405" if item.item_type == "finished" else "1403")
+        je = ledger_service.create_journal_entry(
+            db,
+            JournalEntryCreateRequest(
+                entity_id=entity.id,
+                entry_date=payload.movement_date,
+                entry_type="auto",
+                description=f"咖啡库存出库成本结转 {mv.movement_no} ({item.sku_code} x {qty})",
+                source_type="inventory_outbound",
+                source_id=str(mv.id),
+                idempotency_key=f"inv_out:{mv.id}",
+                lines=[
+                    JournalLineIn(
+                        account_id=cogs_acc.id,
+                        memo=f"结转成本 {item.name}",
+                        currency_code=entity.base_currency,
+                        orig_debit=cost_total,
+                        orig_credit=Decimal("0"),
+                        exchange_rate=Decimal("1.00000000"),
+                    ),
+                    JournalLineIn(
+                        account_id=inv_acc.id,
+                        memo=f"库存出库 {item.name}",
+                        currency_code=entity.base_currency,
+                        orig_debit=Decimal("0"),
+                        orig_credit=cost_total,
+                        exchange_rate=Decimal("1.00000000"),
+                    ),
+                ],
+            ),
+            actor,
+            auto_post=True,
+            commit=False,
+        )
+        mv.journal_entry_id = je.id
+
+    write_audit_log(
+        db,
+        actor_user_id=actor.id,
+        actor_username=actor.username,
+        action="coffee.inventory.outbound",
+        resource_type="inventory_movement",
+        resource_id=mv.id,
+        after_snapshot={
+            "movement_no": mv.movement_no,
+            "sku_code": item.sku_code,
+            "qty_delta": str(mv.qty_delta),
+            "is_negative_stock": mv.is_negative_stock,
+            "shortage_qty": str(mv.shortage_qty),
+            "total_cost": str(mv.total_cost),
+        },
+        ip_address=actor.ip_address,
+    )
+    db.commit()
+    db.refresh(mv)
+    return mv
+
+
+# ---------------------------------------------------------------------------
+# Goods Receipts (From PO Cost -> FIFO Lots + AP Subledger + Packaging BOM)
+# ---------------------------------------------------------------------------
+
+def create_goods_receipt(db: Session, payload: GoodsReceiptCreateRequest, actor: CurrentUser) -> GoodsReceipt:
+    entity, base_minor = _get_entity_and_minor(db, payload.entity_id)
+    ledger_service.ensure_period_open(db, entity.id, payload.receipt_date)
+
+    po = db.execute(select(PurchaseOrder).where(PurchaseOrder.id == payload.po_id)).scalar_one_or_none()
+    if not po or po.entity_id != entity.id:
+        raise AppError("PO_NOT_FOUND", "采购单不存在或不属于当前主体", status_code=404)
+    if po.status in {"received", "cancelled"}:
+        raise AppError("PO_NOT_RECEIVABLE", f"采购单 {po.po_no} 当前状态({po.status})不可收货", status_code=409)
+
+    wh = db.execute(select(Warehouse).where(Warehouse.id == payload.warehouse_id)).scalar_one_or_none()
+    if not wh or wh.entity_id != entity.id:
+        raise AppError("WAREHOUSE_NOT_FOUND", "入库仓库不存在或不属于当前主体", status_code=404)
+
+    po_lines = {
+        ln.id: ln
+        for ln in db.execute(select(PurchaseOrderLine).where(PurchaseOrderLine.po_id == po.id)).scalars().all()
+    }
+    uom_map = _get_uom_map(db)
+    item_ids = {ln.item_id for ln in po_lines.values()}
+    items = {it.id: it for it in db.execute(select(Item).where(Item.id.in_(item_ids))).scalars().all()}
+
+    gr = GoodsReceipt(
+        receipt_no=_gen_no("GR", payload.receipt_date),
+        entity_id=entity.id,
+        po_id=po.id,
+        warehouse_id=wh.id,
+        receipt_date=payload.receipt_date,
+        period_ym=payload.receipt_date.strftime("%Y-%m"),
+        status="posted",
+        evidence_file_id=payload.evidence_file_id,
+        note=payload.note.strip(),
+        created_by=actor.id,
+    )
+    db.add(gr)
+    db.flush()
+
+    finished_cost_sum = quantize_money("0", minor_unit=base_minor)
+    consumable_cost_sum = quantize_money("0", minor_unit=base_minor)
+    pkg_cost_sum = quantize_money("0", minor_unit=base_minor)
+
+    for idx, ln_in in enumerate(payload.lines, start=1):
+        po_ln = po_lines.get(ln_in.po_line_id)
+        if not po_ln:
+            raise AppError("PO_LINE_NOT_FOUND", f"采购明细行 ID {ln_in.po_line_id} 不存在", status_code=404)
+        it = items[po_ln.item_id]
+        qty_rec = quantize_qty(ln_in.qty_received, decimal_places=uom_map.get(it.uom_code, 0), field_name="qty_received")
+        if qty_rec <= Decimal("0"):
+            raise AppError("INVALID_QTY", f"第 {idx} 行到货数量必须大于 0", status_code=400)
+        rem_po = po_ln.qty_ordered - po_ln.qty_received
+        if qty_rec > rem_po:
+            raise AppError(
+                "OVER_RECEIPT_BLOCKED",
+                f"超额到货拦截：{it.sku_code} 采购待收 {rem_po}，本次到货 {qty_rec}",
+                status_code=409,
+            )
+
+        # Cost strictly comes from Purchase Order effective_unit_cost (incl. freight/customs allocation)
+        unit_cost = quantize_price(po_ln.effective_unit_cost)
+        line_cost = quantize_money(qty_rec * unit_cost, minor_unit=base_minor)
+        po_ln.qty_received += qty_rec
+
+        if it.item_type == "finished":
+            finished_cost_sum += line_cost
+        else:
+            consumable_cost_sum += line_cost
+
+        db.add(
+            GoodsReceiptLine(
+                receipt_id=gr.id,
+                line_no=idx,
+                po_line_id=po_ln.id,
+                item_id=it.id,
+                qty_received=qty_rec,
+                unit_cost=unit_cost,
+                line_cost_total=line_cost,
+            )
+        )
+        db.add(
+            InventoryLot(
+                lot_no=_gen_no("LOT", payload.receipt_date),
+                entity_id=entity.id,
+                warehouse_id=wh.id,
+                item_id=it.id,
+                receipt_date=payload.receipt_date,
+                source_type="goods_receipt",
+                source_id=str(gr.id),
+                unit_cost=unit_cost,
+                original_qty=qty_rec,
+                remaining_qty=qty_rec,
+                created_by=actor.id,
+            )
+        )
+        db.add(
+            InventoryMovement(
+                movement_no=_gen_no("MV", payload.receipt_date),
+                entity_id=entity.id,
+                warehouse_id=wh.id,
+                item_id=it.id,
+                movement_date=payload.receipt_date,
+                movement_type="purchase_in",
+                qty_delta=qty_rec,
+                unit_cost=unit_cost,
+                total_cost=line_cost,
+                shortage_qty=Decimal("0"),
+                is_negative_stock=False,
+                source_type="goods_receipt",
+                source_id=str(gr.id),
+                note=f"采购到货入库 {po.po_no}",
+                created_by=actor.id,
+            )
+        )
+
+        # Packaging BOM deduction on receipt date (unless packaging_mode == 'none')
+        if it.item_type == "finished" and it.packaging_mode == "bom":
+            boms = db.execute(
+                select(PackagingBom).where(PackagingBom.finished_item_id == it.id, PackagingBom.is_active.is_(True))
+            ).scalars().all()
+            for bom in boms:
+                con_item = db.execute(select(Item).where(Item.id == bom.consumable_item_id)).scalar_one()
+                con_dec = uom_map.get(con_item.uom_code, 0)
+                need_pkg = quantize_qty(qty_rec * bom.qty_per_unit, decimal_places=con_dec)
+                if need_pkg > Decimal("0"):
+                    _, pkg_c = _execute_outbound_fifo(
+                        db,
+                        entity_id=entity.id,
+                        warehouse_id=wh.id,
+                        item=con_item,
+                        movement_date=payload.receipt_date,
+                        qty=need_pkg,
+                        movement_type="packaging_use",
+                        allow_negative=True,
+                        source_type="goods_receipt",
+                        source_id=str(gr.id),
+                        note=f"成品 {it.sku_code} 入库触发耗材领用",
+                        actor=actor,
+                        base_minor=base_minor,
+                    )
+                    pkg_cost_sum += pkg_c
+
+    # Update PO status
+    all_done = all(ln.qty_received >= ln.qty_ordered for ln in po_lines.values())
+    po.status = "received" if all_done else "partial_received"
+
+    # Post L2 AP Subledger + Inventory Receipt JE
+    total_rec_cost = quantize_money(finished_cost_sum + consumable_cost_sum, minor_unit=base_minor)
+    if total_rec_cost > Decimal("0"):
+        ap_acc = ledger_service.get_account_by_code(db, "2202")
+        je_lines: list[JournalLineIn] = []
+        if finished_cost_sum > Decimal("0"):
+            fin_acc = ledger_service.get_account_by_code(db, "1405")
+            je_lines.append(
+                JournalLineIn(
+                    account_id=fin_acc.id,
+                    party_id=po.supplier_party_id,
+                    memo=f"咖啡成品入库 {gr.receipt_no}",
+                    currency_code=entity.base_currency,
+                    orig_debit=finished_cost_sum,
+                    orig_credit=Decimal("0"),
+                    exchange_rate=Decimal("1.00000000"),
+                )
+            )
+        if consumable_cost_sum > Decimal("0"):
+            con_acc = ledger_service.get_account_by_code(db, "1403")
+            je_lines.append(
+                JournalLineIn(
+                    account_id=con_acc.id,
+                    party_id=po.supplier_party_id,
+                    memo=f"包材耗材入库 {gr.receipt_no}",
+                    currency_code=entity.base_currency,
+                    orig_debit=consumable_cost_sum,
+                    orig_credit=Decimal("0"),
+                    exchange_rate=Decimal("1.00000000"),
+                )
+            )
+        je_lines.append(
+            JournalLineIn(
+                account_id=ap_acc.id,
+                party_id=po.supplier_party_id,
+                memo=f"采购应付挂账 {po.po_no} / {gr.receipt_no}",
+                currency_code=entity.base_currency,
+                orig_debit=Decimal("0"),
+                orig_credit=total_rec_cost,
+                exchange_rate=Decimal("1.00000000"),
+            )
+        )
+        je = ledger_service.create_journal_entry(
+            db,
+            JournalEntryCreateRequest(
+                entity_id=entity.id,
+                entry_date=payload.receipt_date,
+                entry_type="auto",
+                description=f"咖啡采购到货入库 {gr.receipt_no} (PO: {po.po_no})",
+                source_type="goods_receipt",
+                source_id=str(gr.id),
+                idempotency_key=f"gr:{gr.id}",
+                evidence_file_id=payload.evidence_file_id,
+                lines=je_lines,
+            ),
+            actor,
+            auto_post=True,
+            commit=False,
+        )
+        gr.journal_entry_id = je.id
+
+        sl = ledger_service.create_subledger_item(
+            db,
+            SubledgerItemCreateRequest(
+                item_type="ap",
+                entity_id=entity.id,
+                party_id=po.supplier_party_id,
+                account_id=ap_acc.id,
+                doc_date=payload.receipt_date,
+                currency_code=entity.base_currency,
+                orig_amount=total_rec_cost,
+                exchange_rate=Decimal("1.00000000"),
+                source_type="goods_receipt",
+                source_id=str(gr.id),
+                idempotency_key=f"gr_ap:{gr.id}",
+                memo=f"采购到货应付 {po.po_no} / {gr.receipt_no}",
+                auto_post_journal=False,
+            ),
+            actor,
+            commit=False,
+        )
+        sl.journal_entry_id = je.id
+        gr.subledger_item_id = sl.id
+
+    if pkg_cost_sum > Decimal("0"):
+        pkg_exp_acc = ledger_service.get_account_by_code(db, "660101")
+        raw_acc = ledger_service.get_account_by_code(db, "1403")
+        pkg_je = ledger_service.create_journal_entry(
+            db,
+            JournalEntryCreateRequest(
+                entity_id=entity.id,
+                entry_date=payload.receipt_date,
+                entry_type="auto",
+                description=f"成品入库耗材领用结转 {gr.receipt_no}",
+                source_type="goods_receipt_packaging",
+                source_id=str(gr.id),
+                idempotency_key=f"gr_pkg:{gr.id}",
+                lines=[
+                    JournalLineIn(
+                        account_id=pkg_exp_acc.id,
+                        memo=f"包装耗材费 {gr.receipt_no}",
+                        currency_code=entity.base_currency,
+                        orig_debit=pkg_cost_sum,
+                        orig_credit=Decimal("0"),
+                        exchange_rate=Decimal("1.00000000"),
+                    ),
+                    JournalLineIn(
+                        account_id=raw_acc.id,
+                        memo=f"耗材出库 {gr.receipt_no}",
+                        currency_code=entity.base_currency,
+                        orig_debit=Decimal("0"),
+                        orig_credit=pkg_cost_sum,
+                        exchange_rate=Decimal("1.00000000"),
+                    ),
+                ],
+            ),
+            actor,
+            auto_post=True,
+            commit=False,
+        )
+        gr.packaging_journal_entry_id = pkg_je.id
+
+    write_audit_log(
+        db,
+        actor_user_id=actor.id,
+        actor_username=actor.username,
+        action="coffee.goods_receipt.create",
+        resource_type="goods_receipt",
+        resource_id=gr.id,
+        after_snapshot={"receipt_no": gr.receipt_no, "po_no": po.po_no, "total_cost": str(total_rec_cost)},
+        ip_address=actor.ip_address,
+    )
+    db.commit()
+    db.refresh(gr)
+    return gr
+
+
+# ---------------------------------------------------------------------------
+# Stocktakes (Physical Count & Gain/Loss Posting)
+# ---------------------------------------------------------------------------
+
+def create_stocktake(db: Session, payload: StocktakeCreateRequest, actor: CurrentUser) -> Stocktake:
+    entity, base_minor = _get_entity_and_minor(db, payload.entity_id)
+    wh = db.execute(select(Warehouse).where(Warehouse.id == payload.warehouse_id)).scalar_one_or_none()
+    if not wh or wh.entity_id != entity.id:
+        raise AppError("WAREHOUSE_NOT_FOUND", "仓库不存在或不属于当前主体", status_code=404)
+
+    uom_map = _get_uom_map(db)
+    item_ids = {ln.item_id for ln in payload.lines}
+    items = {it.id: it for it in db.execute(select(Item).where(Item.id.in_(item_ids))).scalars().all()}
+    if len(items) != len(item_ids):
+        raise AppError("ITEM_NOT_FOUND", "盘点明细中包含无效货品 ID", status_code=404)
+
+    book_rows = dict(
+        db.execute(
+            select(InventoryMovement.item_id, func.coalesce(func.sum(InventoryMovement.qty_delta), 0))
+            .where(InventoryMovement.warehouse_id == wh.id, InventoryMovement.item_id.in_(item_ids))
+            .group_by(InventoryMovement.item_id)
+        ).all()
+    )
+
+    st = Stocktake(
+        stocktake_no=_gen_no("ST", payload.stocktake_date),
+        entity_id=entity.id,
+        warehouse_id=wh.id,
+        stocktake_date=payload.stocktake_date,
+        status="draft",
+        note=payload.note.strip(),
+        created_by=actor.id,
+    )
+    db.add(st)
+    db.flush()
+
+    for ln in payload.lines:
+        it = items[ln.item_id]
+        dec_p = uom_map.get(it.uom_code, 0)
+        book_qty = quantize_qty(book_rows.get(it.id, Decimal("0")), decimal_places=dec_p)
+        actual_qty = quantize_qty(ln.actual_qty, decimal_places=dec_p)
+        diff_qty = quantize_qty(actual_qty - book_qty, decimal_places=dec_p)
+        unit_cost = it.latest_purchase_unit_cost
+        diff_cost = quantize_money(diff_qty * unit_cost, minor_unit=base_minor)
+        db.add(
+            StocktakeLine(
+                stocktake_id=st.id,
+                item_id=it.id,
+                book_qty=book_qty,
+                actual_qty=actual_qty,
+                diff_qty=diff_qty,
+                unit_cost=unit_cost,
+                diff_cost=diff_cost,
+                reason=ln.reason.strip(),
+            )
+        )
+
+    db.commit()
+    db.refresh(st)
+    return st
+
+
+def confirm_stocktake(db: Session, stocktake_id: int, actor: CurrentUser) -> Stocktake:
+    st = db.execute(select(Stocktake).where(Stocktake.id == stocktake_id)).scalar_one_or_none()
+    if not st:
+        raise AppError("STOCKTAKE_NOT_FOUND", f"盘点单 ID {stocktake_id} 不存在", status_code=404)
+    if st.status != "draft":
+        raise AppError("STOCKTAKE_ALREADY_CONFIRMED", "盘点单已确认", status_code=409)
+
+    entity, base_minor = _get_entity_and_minor(db, st.entity_id)
+    ledger_service.ensure_period_open(db, entity.id, st.stocktake_date)
+
+    lines = db.execute(select(StocktakeLine).where(StocktakeLine.stocktake_id == st.id)).scalars().all()
+    items = {it.id: it for it in db.execute(select(Item).where(Item.id.in_([l.item_id for l in lines]))).scalars().all()}
+
+    je_lines: list[JournalLineIn] = []
+    mgmt_acc = ledger_service.get_account_by_code(db, "6602")
+
+    for ln in lines:
+        if ln.diff_qty == Decimal("0"):
+            continue
+        it = items[ln.item_id]
+        inv_acc = ledger_service.get_account_by_code(db, "1405" if it.item_type == "finished" else "1403")
+        if ln.diff_qty > Decimal("0"):
+            cost_val = quantize_money(ln.diff_qty * ln.unit_cost, minor_unit=base_minor)
+            db.add(
+                InventoryLot(
+                    lot_no=_gen_no("LOT", st.stocktake_date),
+                    entity_id=entity.id,
+                    warehouse_id=st.warehouse_id,
+                    item_id=it.id,
+                    receipt_date=st.stocktake_date,
+                    source_type="stocktake_gain",
+                    source_id=str(st.id),
+                    unit_cost=ln.unit_cost,
+                    original_qty=ln.diff_qty,
+                    remaining_qty=ln.diff_qty,
+                    created_by=actor.id,
+                )
+            )
+            db.add(
+                InventoryMovement(
+                    movement_no=_gen_no("MV", st.stocktake_date),
+                    entity_id=entity.id,
+                    warehouse_id=st.warehouse_id,
+                    item_id=it.id,
+                    movement_date=st.stocktake_date,
+                    movement_type="stocktake_gain",
+                    qty_delta=ln.diff_qty,
+                    unit_cost=ln.unit_cost,
+                    total_cost=cost_val,
+                    source_type="stocktake",
+                    source_id=str(st.id),
+                    note=f"盘盈入库 {st.stocktake_no}",
+                    created_by=actor.id,
+                )
+            )
+            if cost_val > Decimal("0"):
+                je_lines.append(
+                    JournalLineIn(
+                        account_id=inv_acc.id,
+                        memo=f"盘盈 {it.sku_code}",
+                        currency_code=entity.base_currency,
+                        orig_debit=cost_val,
+                        orig_credit=Decimal("0"),
+                        exchange_rate=Decimal("1.00000000"),
+                    )
+                )
+                je_lines.append(
+                    JournalLineIn(
+                        account_id=mgmt_acc.id,
+                        memo=f"盘盈冲减管理费 {it.sku_code}",
+                        currency_code=entity.base_currency,
+                        orig_debit=Decimal("0"),
+                        orig_credit=cost_val,
+                        exchange_rate=Decimal("1.00000000"),
+                    )
+                )
+        else:
+            loss_qty = abs(ln.diff_qty)
+            _, loss_cost = _execute_outbound_fifo(
+                db,
+                entity_id=entity.id,
+                warehouse_id=st.warehouse_id,
+                item=it,
+                movement_date=st.stocktake_date,
+                qty=loss_qty,
+                movement_type="stocktake_loss",
+                allow_negative=True,
+                source_type="stocktake",
+                source_id=str(st.id),
+                note=f"盘亏出库 {st.stocktake_no}",
+                actor=actor,
+                base_minor=base_minor,
+            )
+            if loss_cost > Decimal("0"):
+                je_lines.append(
+                    JournalLineIn(
+                        account_id=mgmt_acc.id,
+                        memo=f"盘亏损失 {it.sku_code}",
+                        currency_code=entity.base_currency,
+                        orig_debit=loss_cost,
+                        orig_credit=Decimal("0"),
+                        exchange_rate=Decimal("1.00000000"),
+                    )
+                )
+                je_lines.append(
+                    JournalLineIn(
+                        account_id=inv_acc.id,
+                        memo=f"盘亏核减库存 {it.sku_code}",
+                        currency_code=entity.base_currency,
+                        orig_debit=Decimal("0"),
+                        orig_credit=loss_cost,
+                        exchange_rate=Decimal("1.00000000"),
+                    )
+                )
+
+    if je_lines:
+        je = ledger_service.create_journal_entry(
+            db,
+            JournalEntryCreateRequest(
+                entity_id=entity.id,
+                entry_date=st.stocktake_date,
+                entry_type="auto",
+                description=f"咖啡仓库盘点盈亏调整 {st.stocktake_no}",
+                source_type="stocktake",
+                source_id=str(st.id),
+                idempotency_key=f"st:{st.id}",
+                lines=je_lines,
+            ),
+            actor,
+            auto_post=True,
+            commit=False,
+        )
+        st.journal_entry_id = je.id
+
+    st.status = "confirmed"
+    st.confirmed_by = actor.id
+    st.confirmed_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(st)
+    return st
+
+
+# ---------------------------------------------------------------------------
+# Stock Summary & Serializers
+# ---------------------------------------------------------------------------
+
+def get_stock_summary(db: Session, entity_id: int | None = None) -> list[StockSummaryRowOut]:
+    uom_map = _get_uom_map(db)
+    stmt = (
+        select(
+            Warehouse.entity_id,
+            Warehouse.id,
+            Warehouse.name,
+            Item.id,
+            Item.sku_code,
+            Item.name,
+            Item.item_type,
+            Item.uom_code,
+            Item.latest_purchase_unit_cost,
+            Item.safety_stock_qty,
+            func.coalesce(func.sum(InventoryMovement.qty_delta), 0).label("on_hand"),
+        )
+        .select_from(InventoryMovement)
+        .join(Warehouse, Warehouse.id == InventoryMovement.warehouse_id)
+        .join(Item, Item.id == InventoryMovement.item_id)
+        .group_by(
+            Warehouse.entity_id,
+            Warehouse.id,
+            Warehouse.name,
+            Item.id,
+            Item.sku_code,
+            Item.name,
+            Item.item_type,
+            Item.uom_code,
+            Item.latest_purchase_unit_cost,
+            Item.safety_stock_qty,
+        )
+        .order_by(Warehouse.id, Item.sku_code)
+    )
+    if entity_id is not None:
+        stmt = stmt.where(Warehouse.entity_id == entity_id)
+    rows = db.execute(stmt).all()
+    out: list[StockSummaryRowOut] = []
+    for eid, wid, wname, iid, sku, iname, itype, ucode, cost, safety, on_hand in rows:
+        dp = uom_map.get(ucode, 0)
+        oh = quantize_qty(on_hand, decimal_places=dp)
+        sf = quantize_qty(safety, decimal_places=dp)
+        out.append(
+            StockSummaryRowOut(
+                entity_id=eid,
+                warehouse_id=wid,
+                warehouse_name=wname,
+                item_id=iid,
+                sku_code=sku,
+                item_name=iname,
+                item_type=itype,
+                uom_code=ucode,
+                on_hand_qty=str(oh),
+                latest_purchase_unit_cost=str(quantize_price(cost)),
+                safety_stock_qty=str(sf),
+                is_negative=oh < Decimal("0"),
+                below_safety=oh < sf,
+            )
+        )
+    return out
+
+
+def serialize_items(db: Session, rows: list[Item]) -> list[ItemOut]:
+    uom_map = _get_uom_map(db)
+    return [
+        ItemOut(
+            id=r.id,
+            entity_id=r.entity_id,
+            sku_code=r.sku_code,
+            name=r.name,
+            item_type=r.item_type,
+            category=r.category,
+            uom_code=r.uom_code,
+            barcode=r.barcode,
+            packaging_mode=r.packaging_mode,
+            latest_purchase_unit_cost=str(quantize_price(r.latest_purchase_unit_cost)),
+            safety_stock_qty=str(quantize_qty(r.safety_stock_qty, decimal_places=uom_map.get(r.uom_code, 0))),
+            is_active=r.is_active,
+            note=r.note,
+            created_at=r.created_at,
+        )
+        for r in rows
+    ]
+
+
+def serialize_packaging_boms(db: Session, rows: list[PackagingBom]) -> list[PackagingBomOut]:
+    if not rows:
+        return []
+    ids = {r.finished_item_id for r in rows} | {r.consumable_item_id for r in rows}
+    items = {it.id: it for it in db.execute(select(Item).where(Item.id.in_(ids))).scalars().all()}
+    uom_map = _get_uom_map(db)
+    return [
+        PackagingBomOut(
+            id=r.id,
+            entity_id=r.entity_id,
+            finished_item_id=r.finished_item_id,
+            finished_sku_code=items[r.finished_item_id].sku_code if r.finished_item_id in items else None,
+            finished_name=items[r.finished_item_id].name if r.finished_item_id in items else None,
+            consumable_item_id=r.consumable_item_id,
+            consumable_sku_code=items[r.consumable_item_id].sku_code if r.consumable_item_id in items else None,
+            consumable_name=items[r.consumable_item_id].name if r.consumable_item_id in items else None,
+            qty_per_unit=str(
+                quantize_qty(
+                    r.qty_per_unit,
+                    decimal_places=uom_map.get(items[r.consumable_item_id].uom_code, 0) if r.consumable_item_id in items else 0,
+                )
+            ),
+            is_active=r.is_active,
+            note=r.note,
+        )
+        for r in rows
+    ]
+
+
+def serialize_purchase_orders(db: Session, rows: list[PurchaseOrder]) -> list[PurchaseOrderOut]:
+    if not rows:
+        return []
+    po_ids = [r.id for r in rows]
+    lines = db.execute(
+        select(PurchaseOrderLine).where(PurchaseOrderLine.po_id.in_(po_ids)).order_by(PurchaseOrderLine.po_id, PurchaseOrderLine.line_no)
+    ).scalars().all()
+    item_ids = {ln.item_id for ln in lines}
+    party_ids = {r.supplier_party_id for r in rows}
+    items = {it.id: it for it in db.execute(select(Item).where(Item.id.in_(item_ids))).scalars().all()} if item_ids else {}
+    parties = {p.id: p for p in db.execute(select(Party).where(Party.id.in_(party_ids))).scalars().all()}
+    uom_map = _get_uom_map(db)
+
+    lines_map: dict[int, list[PurchaseOrderLineOut]] = {}
+    for ln in lines:
+        it = items.get(ln.item_id)
+        dp = uom_map.get(it.uom_code, 0) if it else 0
+        lines_map.setdefault(ln.po_id, []).append(
+            PurchaseOrderLineOut(
+                id=ln.id,
+                line_no=ln.line_no,
+                item_id=ln.item_id,
+                sku_code=it.sku_code if it else None,
+                item_name=it.name if it else None,
+                item_type=it.item_type if it else None,
+                qty_ordered=str(quantize_qty(ln.qty_ordered, decimal_places=dp)),
+                qty_received=str(quantize_qty(ln.qty_received, decimal_places=dp)),
+                unit_price_excl_tax=str(quantize_price(ln.unit_price_excl_tax)),
+                tax_rate=str(quantize_tax_rate(ln.tax_rate)),
+                allocated_extra_cost=str(quantize_money(ln.allocated_extra_cost, minor_unit=2)),
+                effective_unit_cost=str(quantize_price(ln.effective_unit_cost)),
+                line_amount_excl_tax=str(quantize_money(ln.line_amount_excl_tax, minor_unit=2)),
+            )
+        )
+
+    return [
+        PurchaseOrderOut(
+            id=r.id,
+            po_no=r.po_no,
+            entity_id=r.entity_id,
+            supplier_party_id=r.supplier_party_id,
+            supplier_name=parties[r.supplier_party_id].name if r.supplier_party_id in parties else None,
+            order_date=r.order_date,
+            expected_date=r.expected_date,
+            currency_code=r.currency_code,
+            exchange_rate=str(quantize_rate(r.exchange_rate)),
+            total_goods_amount=str(quantize_money(r.total_goods_amount, minor_unit=2)),
+            total_extra_cost=str(quantize_money(r.total_extra_cost, minor_unit=2)),
+            status=r.status,
+            note=r.note,
+            lines=lines_map.get(r.id, []),
+            created_at=r.created_at,
+        )
+        for r in rows
+    ]
+
+
+def serialize_goods_receipts(db: Session, rows: list[GoodsReceipt]) -> list[GoodsReceiptOut]:
+    if not rows:
+        return []
+    gr_ids = [r.id for r in rows]
+    po_ids = {r.po_id for r in rows}
+    wh_ids = {r.warehouse_id for r in rows}
+    lines = db.execute(
+        select(GoodsReceiptLine).where(GoodsReceiptLine.receipt_id.in_(gr_ids)).order_by(GoodsReceiptLine.line_no)
+    ).scalars().all()
+    item_ids = {ln.item_id for ln in lines}
+    pos = {p.id: p for p in db.execute(select(PurchaseOrder).where(PurchaseOrder.id.in_(po_ids))).scalars().all()}
+    whs = {w.id: w for w in db.execute(select(Warehouse).where(Warehouse.id.in_(wh_ids))).scalars().all()}
+    items = {it.id: it for it in db.execute(select(Item).where(Item.id.in_(item_ids))).scalars().all()} if item_ids else {}
+    uom_map = _get_uom_map(db)
+
+    lines_map: dict[int, list[GoodsReceiptLineOut]] = {}
+    for ln in lines:
+        it = items.get(ln.item_id)
+        dp = uom_map.get(it.uom_code, 0) if it else 0
+        lines_map.setdefault(ln.receipt_id, []).append(
+            GoodsReceiptLineOut(
+                id=ln.id,
+                line_no=ln.line_no,
+                po_line_id=ln.po_line_id,
+                item_id=ln.item_id,
+                sku_code=it.sku_code if it else None,
+                item_name=it.name if it else None,
+                qty_received=str(quantize_qty(ln.qty_received, decimal_places=dp)),
+                unit_cost=str(quantize_price(ln.unit_cost)),
+                line_cost_total=str(quantize_money(ln.line_cost_total, minor_unit=2)),
+            )
+        )
+
+    return [
+        GoodsReceiptOut(
+            id=r.id,
+            receipt_no=r.receipt_no,
+            entity_id=r.entity_id,
+            po_id=r.po_id,
+            po_no=pos[r.po_id].po_no if r.po_id in pos else None,
+            warehouse_id=r.warehouse_id,
+            warehouse_name=whs[r.warehouse_id].name if r.warehouse_id in whs else None,
+            receipt_date=r.receipt_date,
+            period_ym=r.period_ym,
+            status=r.status,
+            subledger_item_id=r.subledger_item_id,
+            journal_entry_id=r.journal_entry_id,
+            packaging_journal_entry_id=r.packaging_journal_entry_id,
+            note=r.note,
+            lines=lines_map.get(r.id, []),
+            created_at=r.created_at,
+        )
+        for r in rows
+    ]
+
+
+def serialize_lots(db: Session, rows: list[InventoryLot]) -> list[InventoryLotOut]:
+    if not rows:
+        return []
+    wh_ids = {r.warehouse_id for r in rows}
+    item_ids = {r.item_id for r in rows}
+    whs = {w.id: w for w in db.execute(select(Warehouse).where(Warehouse.id.in_(wh_ids))).scalars().all()}
+    items = {it.id: it for it in db.execute(select(Item).where(Item.id.in_(item_ids))).scalars().all()}
+    uom_map = _get_uom_map(db)
+    return [
+        InventoryLotOut(
+            id=r.id,
+            lot_no=r.lot_no,
+            entity_id=r.entity_id,
+            warehouse_id=r.warehouse_id,
+            warehouse_name=whs[r.warehouse_id].name if r.warehouse_id in whs else None,
+            item_id=r.item_id,
+            sku_code=items[r.item_id].sku_code if r.item_id in items else None,
+            item_name=items[r.item_id].name if r.item_id in items else None,
+            item_type=items[r.item_id].item_type if r.item_id in items else None,
+            receipt_date=r.receipt_date,
+            source_type=r.source_type,
+            unit_cost=str(quantize_price(r.unit_cost)),
+            original_qty=str(quantize_qty(r.original_qty, decimal_places=uom_map.get(items[r.item_id].uom_code, 0) if r.item_id in items else 0)),
+            remaining_qty=str(quantize_qty(r.remaining_qty, decimal_places=uom_map.get(items[r.item_id].uom_code, 0) if r.item_id in items else 0)),
+            created_at=r.created_at,
+        )
+        for r in rows
+    ]
+
+
+def serialize_movements(db: Session, rows: list[InventoryMovement]) -> list[InventoryMovementOut]:
+    if not rows:
+        return []
+    wh_ids = {r.warehouse_id for r in rows}
+    item_ids = {r.item_id for r in rows}
+    whs = {w.id: w for w in db.execute(select(Warehouse).where(Warehouse.id.in_(wh_ids))).scalars().all()}
+    items = {it.id: it for it in db.execute(select(Item).where(Item.id.in_(item_ids))).scalars().all()}
+    uom_map = _get_uom_map(db)
+    return [
+        InventoryMovementOut(
+            id=r.id,
+            movement_no=r.movement_no,
+            entity_id=r.entity_id,
+            warehouse_id=r.warehouse_id,
+            warehouse_name=whs[r.warehouse_id].name if r.warehouse_id in whs else None,
+            item_id=r.item_id,
+            sku_code=items[r.item_id].sku_code if r.item_id in items else None,
+            item_name=items[r.item_id].name if r.item_id in items else None,
+            movement_date=r.movement_date,
+            movement_type=r.movement_type,
+            qty_delta=str(quantize_qty(r.qty_delta, decimal_places=uom_map.get(items[r.item_id].uom_code, 0) if r.item_id in items else 0)),
+            unit_cost=str(quantize_price(r.unit_cost)),
+            total_cost=str(quantize_money(r.total_cost, minor_unit=2)),
+            shortage_qty=str(quantize_qty(r.shortage_qty, decimal_places=uom_map.get(items[r.item_id].uom_code, 0) if r.item_id in items else 0)),
+            is_negative_stock=r.is_negative_stock,
+            source_type=r.source_type,
+            source_id=r.source_id,
+            journal_entry_id=r.journal_entry_id,
+            note=r.note,
+            created_at=r.created_at,
+        )
+        for r in rows
+    ]
+
+
+def serialize_stocktakes(db: Session, rows: list[Stocktake]) -> list[StocktakeOut]:
+    if not rows:
+        return []
+    st_ids = [r.id for r in rows]
+    wh_ids = {r.warehouse_id for r in rows}
+    lines = db.execute(select(StocktakeLine).where(StocktakeLine.stocktake_id.in_(st_ids)).order_by(StocktakeLine.id)).scalars().all()
+    item_ids = {ln.item_id for ln in lines}
+    whs = {w.id: w for w in db.execute(select(Warehouse).where(Warehouse.id.in_(wh_ids))).scalars().all()}
+    items = {it.id: it for it in db.execute(select(Item).where(Item.id.in_(item_ids))).scalars().all()} if item_ids else {}
+    uom_map = _get_uom_map(db)
+
+    lines_map: dict[int, list[StocktakeLineOut]] = {}
+    for ln in lines:
+        it = items.get(ln.item_id)
+        dp = uom_map.get(it.uom_code, 0) if it else 0
+        lines_map.setdefault(ln.stocktake_id, []).append(
+            StocktakeLineOut(
+                id=ln.id,
+                item_id=ln.item_id,
+                sku_code=it.sku_code if it else None,
+                item_name=it.name if it else None,
+                book_qty=str(quantize_qty(ln.book_qty, decimal_places=dp)),
+                actual_qty=str(quantize_qty(ln.actual_qty, decimal_places=dp)),
+                diff_qty=str(quantize_qty(ln.diff_qty, decimal_places=dp)),
+                unit_cost=str(quantize_price(ln.unit_cost)),
+                diff_cost=str(quantize_money(ln.diff_cost, minor_unit=2)),
+                reason=ln.reason,
+            )
+        )
+    return [
+        StocktakeOut(
+            id=r.id,
+            stocktake_no=r.stocktake_no,
+            entity_id=r.entity_id,
+            warehouse_id=r.warehouse_id,
+            warehouse_name=whs[r.warehouse_id].name if r.warehouse_id in whs else None,
+            stocktake_date=r.stocktake_date,
+            status=r.status,
+            journal_entry_id=r.journal_entry_id,
+            note=r.note,
+            lines=lines_map.get(r.id, []),
+            created_at=r.created_at,
+        )
+        for r in rows
+    ]

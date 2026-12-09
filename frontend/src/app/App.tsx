@@ -18,6 +18,7 @@ import {
   TaxReconciliationPage,
 } from "../modules/treasury/TreasuryViews";
 import { InvoiceRegisterPage } from "../modules/treasury/InvoiceRegisterPage";
+import { CoffeeInventoryPage, CoffeeItemsAndBomPage, CoffeeProcurementPage } from "../modules/coffee/CoffeeViews";
 import { BusinessScopeAdmin, FinanceAssignmentPage, ProjectInvoiceInbox } from "../modules/business_bridge/BusinessBridgePages";
 import { CockpitPage, PlannedStagePage } from "../modules/overview/OverviewAndPlannedViews";
 import { WorkbenchPage } from "../modules/overview/WorkbenchPage";
@@ -204,6 +205,12 @@ function AuthenticatedWorkbench({
         return <ProjectInvoiceInbox businessCode="exhibition" currentUser={user} />;
       case "/projects/alsvid/invoices":
         return <ProjectInvoiceInbox businessCode="alsvid" currentUser={user} />;
+      case "/coffee/items":
+        return <CoffeeItemsAndBomPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
+      case "/coffee/procurement":
+        return <CoffeeProcurementPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
+      case "/coffee/inventory":
+        return <CoffeeInventoryPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       case "/treasury/tax-recon":
         return <TaxReconciliationPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       default:
@@ -229,7 +236,7 @@ function AuthenticatedWorkbench({
               <div className="wos-brand-title">
                 Work-OS <span className="wos-brand-ver">2.0</span>
               </div>
-              <div className="wos-brand-sub">阶段 3 · L3 财务业务运行中</div>
+              <div className="wos-brand-sub">阶段 4 · L4 咖啡采购与库存运行中</div>
             </div>
           </div>
 
@@ -310,7 +317,7 @@ function AuthenticatedWorkbench({
             <div className="wos-sidebar-footer-row">
               <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>当前实施阶段</span>
               <span className="mono" style={{ fontWeight: 700, color: "var(--brand-primary)" }}>
-                Stage 3
+                Stage 4
               </span>
             </div>
             <div className="wos-sidebar-footer-row">
