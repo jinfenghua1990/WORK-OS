@@ -18,6 +18,7 @@ from sqlalchemy import (
     UniqueConstraint,
     func,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
@@ -317,3 +318,80 @@ class StocktakeLine(Base):
     unit_cost: Mapped[Decimal] = mapped_column(Numeric(20, 6), default=Decimal("0"), nullable=False)
     diff_cost: Mapped[Decimal] = mapped_column(Numeric(20, 4), default=Decimal("0"), nullable=False)
     reason: Mapped[str] = mapped_column(Text, default="", nullable=False)
+
+
+class SalesOrderLedger(Base):
+    """31-column Sales Order Ledger (order facts & outbound qty only; external cost ignored)."""
+
+    __tablename__ = "sales_order_ledger"
+    __table_args__ = (
+        UniqueConstraint("entity_id", "order_no", name="uq_sales_ledger_entity_order_no"),
+        UniqueConstraint("entity_id", "source_system", "source_key", name="uq_sales_ledger_source_key"),
+        CheckConstraint(
+            "dispatch_status IN ('pending', 'dispatched', 'skipped_cancelled', 'error')",
+            name="ck_sales_ledger_dispatch_status",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    entity_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("entities.id"), nullable=False)
+    order_no: Mapped[str] = mapped_column(String(64), nullable=False)
+    platform: Mapped[str] = mapped_column(String(48), default="", nullable=False)
+    shop_name: Mapped[str] = mapped_column(String(128), default="", nullable=False)
+    order_status: Mapped[str] = mapped_column(String(48), default="", nullable=False)
+    order_date: Mapped[date] = mapped_column(Date, nullable=False)
+    pay_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    ship_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    currency_code: Mapped[str] = mapped_column(String(3), ForeignKey("currencies.code"), default="CNY", nullable=False)
+    total_sales_amount: Mapped[Decimal] = mapped_column(Numeric(20, 4), default=Decimal("0"), nullable=False)
+    total_paid_amount: Mapped[Decimal] = mapped_column(Numeric(20, 4), default=Decimal("0"), nullable=False)
+    dispatch_status: Mapped[str] = mapped_column(String(24), default="pending", nullable=False, index=True)
+    import_batch_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("import_batches.id"), nullable=True)
+    source_system: Mapped[str] = mapped_column(String(40), default="sales_ledger_31", nullable=False)
+    source_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    raw_31_json: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+    created_by: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
+class SalesOrderLedgerLine(Base):
+    __tablename__ = "sales_order_ledger_lines"
+    __table_args__ = (
+        UniqueConstraint("sales_order_id", "line_no", name="uq_sales_ledger_lines_no"),
+        CheckConstraint("qty > 0", name="ck_sales_ledger_lines_qty_pos"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    sales_order_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("sales_order_ledger.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    line_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    sku_code: Mapped[str] = mapped_column(String(128), nullable=False)
+    goods_name: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    item_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("items.id"), nullable=True)
+    qty: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
+    unit_price: Mapped[Decimal] = mapped_column(Numeric(20, 6), default=Decimal("0"), nullable=False)
+    line_amount: Mapped[Decimal] = mapped_column(Numeric(20, 4), default=Decimal("0"), nullable=False)
+
+
+class SalesDispatch(Base):
+    __tablename__ = "sales_dispatches"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    dispatch_no: Mapped[str] = mapped_column(String(48), unique=True, nullable=False)
+    entity_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("entities.id"), nullable=False)
+    sales_order_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("sales_order_ledger.id"), nullable=False, unique=True
+    )
+    warehouse_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("warehouses.id"), nullable=False)
+    dispatch_date: Mapped[date] = mapped_column(Date, nullable=False)
+    total_qty: Mapped[Decimal] = mapped_column(Numeric(18, 4), default=Decimal("0"), nullable=False)
+    total_cogs_cost: Mapped[Decimal] = mapped_column(Numeric(20, 4), default=Decimal("0"), nullable=False)
+    has_negative_stock: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    journal_entry_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("journal_entries.id"), nullable=True)
+    note: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    created_by: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)

@@ -371,3 +371,116 @@ class StocktakeOut(StrictDecimalModel):
     note: str
     lines: list[StocktakeLineOut] = Field(default_factory=list)
     created_at: datetime
+
+
+# ---------------------------------------------------------------------------
+# Stage 5: 31-Column Sales Order Ledger & FIFO Sales Dispatches
+# ---------------------------------------------------------------------------
+
+class SalesOrderLineIn(StrictDecimalModel):
+    sku_code: str = Field(min_length=1, max_length=128)
+    goods_name: str = Field(default="", max_length=255)
+    qty: Decimal | str
+    unit_price: Decimal | str = Decimal("0")
+    line_amount: Decimal | str = Decimal("0")
+
+    @field_validator("qty", "unit_price", "line_amount", mode="before")
+    @classmethod
+    def _v_dec(cls, v: object) -> Decimal:
+        return parse_decimal(v, field_name="sales_line_decimal")
+
+
+class SalesOrderCreateRequest(StrictDecimalModel):
+    entity_id: int
+    order_no: str = Field(min_length=1, max_length=64)
+    platform: str = Field(default="", max_length=48)
+    shop_name: str = Field(default="", max_length=128)
+    order_status: str = Field(default="已完成", max_length=48)
+    order_date: date
+    pay_date: date | None = None
+    ship_date: date | None = None
+    currency_code: str = Field(default="CNY", min_length=3, max_length=3)
+    total_paid_amount: Decimal | str | None = None
+    lines: list[SalesOrderLineIn] = Field(min_length=1)
+
+    @field_validator("total_paid_amount", mode="before")
+    @classmethod
+    def _v_opt(cls, v: object) -> Decimal | None:
+        if v is None or v == "":
+            return None
+        return parse_decimal(v, field_name="total_paid_amount")
+
+
+class SalesOrderLineOut(StrictDecimalModel):
+    id: int
+    line_no: int
+    sku_code: str
+    goods_name: str
+    item_id: int | None
+    matched_sku_code: str | None = None
+    qty: str
+    unit_price: str
+    line_amount: str
+
+
+class SalesDispatchOut(StrictDecimalModel):
+    id: int
+    dispatch_no: str
+    entity_id: int
+    sales_order_id: int
+    order_no: str | None = None
+    warehouse_id: int
+    warehouse_name: str | None = None
+    dispatch_date: date
+    total_qty: str
+    total_cogs_cost: str
+    has_negative_stock: bool
+    journal_entry_id: int | None
+    note: str
+    created_at: datetime
+
+
+class SalesOrderLedgerOut(StrictDecimalModel):
+    id: int
+    entity_id: int
+    order_no: str
+    platform: str
+    shop_name: str
+    order_status: str
+    order_date: date
+    pay_date: date | None
+    ship_date: date | None
+    currency_code: str
+    total_sales_amount: str
+    total_paid_amount: str
+    dispatch_status: str
+    import_batch_id: int | None
+    dispatch: SalesDispatchOut | None = None
+    lines: list[SalesOrderLineOut] = Field(default_factory=list)
+    created_at: datetime
+
+
+class SalesDispatchBatchRequest(StrictDecimalModel):
+    entity_id: int
+    warehouse_id: int
+    dispatch_date: date | None = None
+    sales_order_ids: list[int] = Field(default_factory=list)
+    allow_negative: bool = True
+    note: str = Field(default="", max_length=500)
+
+
+class SalesSyncResultOut(StrictDecimalModel):
+    batches_scanned: int
+    orders_created: int
+    orders_skipped_duplicate: int
+    orders_skipped_cancelled: int
+    lines_created: int
+    unmatched_skus: list[str] = Field(default_factory=list)
+
+
+class SalesDispatchBatchResultOut(StrictDecimalModel):
+    dispatched_count: int
+    skipped_count: int
+    total_cogs_cost: str
+    negative_stock_orders: int
+    dispatches: list[SalesDispatchOut] = Field(default_factory=list)

@@ -14,6 +14,8 @@ from app.modules.coffee.models import (
     ItemExternalMapping,
     PackagingBom,
     PurchaseOrder,
+    SalesDispatch,
+    SalesOrderLedger,
     Stocktake,
     Warehouse,
 )
@@ -32,6 +34,12 @@ from app.modules.coffee.schemas import (
     PurchaseCostAllocateRequest,
     PurchaseOrderCreateRequest,
     PurchaseOrderOut,
+    SalesDispatchBatchRequest,
+    SalesDispatchBatchResultOut,
+    SalesDispatchOut,
+    SalesOrderCreateRequest,
+    SalesOrderLedgerOut,
+    SalesSyncResultOut,
     StockSummaryRowOut,
     StocktakeCreateRequest,
     StocktakeOut,
@@ -325,3 +333,68 @@ def confirm_stocktake(
 ) -> StocktakeOut:
     st = service.confirm_stocktake(db, stocktake_id, actor)
     return service.serialize_stocktakes(db, [st])[0]
+
+
+# ---------------------------------------------------------------------------
+# Stage 5: 31-Column Sales Order Ledger & FIFO Dispatches
+# ---------------------------------------------------------------------------
+
+@router.get("/sales-orders", response_model=list[SalesOrderLedgerOut])
+def list_sales_orders(
+    entity_id: int | None = None,
+    dispatch_status: str | None = None,
+    limit: int = Query(default=200, ge=1, le=1000),
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(get_current_user),
+) -> list[SalesOrderLedgerOut]:
+    stmt = (
+        select(SalesOrderLedger)
+        .order_by(SalesOrderLedger.order_date.desc(), SalesOrderLedger.id.desc())
+        .limit(limit)
+    )
+    if entity_id is not None:
+        stmt = stmt.where(SalesOrderLedger.entity_id == entity_id)
+    if dispatch_status:
+        stmt = stmt.where(SalesOrderLedger.dispatch_status == dispatch_status)
+    return service.serialize_sales_orders(db, list(db.execute(stmt).scalars().all()))
+
+
+@router.post("/sales-orders", response_model=SalesOrderLedgerOut)
+def create_sales_order(
+    payload: SalesOrderCreateRequest,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES)),
+) -> SalesOrderLedgerOut:
+    so = service.create_sales_order_ledger(db, payload, actor)
+    return service.serialize_sales_orders(db, [so])[0]
+
+
+@router.post("/sales-orders/sync-from-imports", response_model=SalesSyncResultOut)
+def sync_sales_orders_from_imports(
+    entity_id: int | None = None,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES)),
+) -> SalesSyncResultOut:
+    return service.sync_sales_ledger_from_imports(db, entity_id=entity_id, actor=actor)
+
+
+@router.post("/sales-orders/dispatch", response_model=SalesDispatchBatchResultOut)
+def dispatch_sales_orders(
+    payload: SalesDispatchBatchRequest,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES)),
+) -> SalesDispatchBatchResultOut:
+    return service.dispatch_sales_orders(db, payload, actor)
+
+
+@router.get("/sales-dispatches", response_model=list[SalesDispatchOut])
+def list_sales_dispatches(
+    entity_id: int | None = None,
+    limit: int = Query(default=200, ge=1, le=1000),
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(get_current_user),
+) -> list[SalesDispatchOut]:
+    stmt = select(SalesDispatch).order_by(SalesDispatch.dispatch_date.desc(), SalesDispatch.id.desc()).limit(limit)
+    if entity_id is not None:
+        stmt = stmt.where(SalesDispatch.entity_id == entity_id)
+    return service.serialize_sales_dispatches(db, list(db.execute(stmt).scalars().all()))

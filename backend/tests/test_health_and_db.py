@@ -44,7 +44,7 @@ def test_health_and_roadmap_against_postgres_test_db() -> None:
             assert body["alembic_revision"].startswith("000")
             assert body["storage_backend"] == "local"
             assert body["base_currency"] == "CNY"
-            assert body["stage"] == 4
+            assert body["stage"] == 5
 
             roadmap_res = client.get("/api/v1/meta/roadmap")
             assert roadmap_res.status_code == 200

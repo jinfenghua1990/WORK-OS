@@ -18,7 +18,7 @@ import {
   TaxReconciliationPage,
 } from "../modules/treasury/TreasuryViews";
 import { InvoiceRegisterPage } from "../modules/treasury/InvoiceRegisterPage";
-import { CoffeeInventoryPage, CoffeeItemsAndBomPage, CoffeeProcurementPage } from "../modules/coffee/CoffeeViews";
+import { CoffeeInventoryPage, CoffeeItemsAndBomPage, CoffeeProcurementPage, CoffeeSalesPage } from "../modules/coffee/CoffeeViews";
 import { BusinessScopeAdmin, FinanceAssignmentPage, ProjectInvoiceInbox } from "../modules/business_bridge/BusinessBridgePages";
 import { CockpitPage, PlannedStagePage } from "../modules/overview/OverviewAndPlannedViews";
 import { WorkbenchPage } from "../modules/overview/WorkbenchPage";
@@ -211,6 +211,8 @@ function AuthenticatedWorkbench({
         return <CoffeeProcurementPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       case "/coffee/inventory":
         return <CoffeeInventoryPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
+      case "/coffee/sales":
+        return <CoffeeSalesPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       case "/treasury/tax-recon":
         return <TaxReconciliationPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       default:
@@ -236,7 +238,7 @@ function AuthenticatedWorkbench({
               <div className="wos-brand-title">
                 Work-OS <span className="wos-brand-ver">2.0</span>
               </div>
-              <div className="wos-brand-sub">阶段 4 · L4 咖啡采购与库存运行中</div>
+              <div className="wos-brand-sub">阶段 5 · L4 咖啡销售与出库运行中</div>
             </div>
           </div>
 
@@ -317,7 +319,7 @@ function AuthenticatedWorkbench({
             <div className="wos-sidebar-footer-row">
               <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>当前实施阶段</span>
               <span className="mono" style={{ fontWeight: 700, color: "var(--brand-primary)" }}>
-                Stage 4
+                Stage 5
               </span>
             </div>
             <div className="wos-sidebar-footer-row">

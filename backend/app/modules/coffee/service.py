@@ -9,7 +9,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.errors import AppError
-from app.core.precision import quantize_money, quantize_price, quantize_qty, quantize_rate, quantize_tax_rate
+from app.core.precision import parse_decimal, quantize_money, quantize_price, quantize_qty, quantize_rate, quantize_tax_rate
 from app.modules.coffee.models import (
     FifoConsumption,
     GoodsReceipt,
@@ -22,6 +22,9 @@ from app.modules.coffee.models import (
     PurchaseCostAllocation,
     PurchaseOrder,
     PurchaseOrderLine,
+    SalesDispatch,
+    SalesOrderLedger,
+    SalesOrderLedgerLine,
     Stocktake,
     StocktakeLine,
     Warehouse,
@@ -43,6 +46,13 @@ from app.modules.coffee.schemas import (
     PurchaseOrderCreateRequest,
     PurchaseOrderLineOut,
     PurchaseOrderOut,
+    SalesDispatchBatchRequest,
+    SalesDispatchBatchResultOut,
+    SalesDispatchOut,
+    SalesOrderCreateRequest,
+    SalesOrderLedgerOut,
+    SalesOrderLineOut,
+    SalesSyncResultOut,
     StockSummaryRowOut,
     StocktakeCreateRequest,
     StocktakeLineOut,
@@ -50,6 +60,7 @@ from app.modules.coffee.schemas import (
     WarehouseCreateRequest,
     WarehouseOut,
 )
+from app.modules.evidence.models import ImportBatch, ImportRawRow, ImportStagedRow
 from app.modules.foundation.deps import CurrentUser
 from app.modules.foundation.models import Currency, Entity, Party, Uom
 from app.modules.foundation.service import write_audit_log
@@ -1413,6 +1424,531 @@ def serialize_stocktakes(db: Session, rows: list[Stocktake]) -> list[StocktakeOu
             status=r.status,
             journal_entry_id=r.journal_entry_id,
             note=r.note,
+            lines=lines_map.get(r.id, []),
+            created_at=r.created_at,
+        )
+        for r in rows
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Stage 5: 31-Column Sales Order Ledger & FIFO Sales Dispatches
+# ---------------------------------------------------------------------------
+
+CANCELLED_ORDER_STATUSES = {"已取消", "取消", "已关闭", "交易关闭", "退款关闭", "cancelled", "canceled", "closed"}
+VALID_DISPATCH_STATUSES = {"已完成", "发货在途", "已发货", "交易成功", "completed", "shipped", "in_transit"}
+
+
+def _classify_order_dispatch_status(raw_status: str) -> str:
+    s = (raw_status or "").strip().lower()
+    if any(k in s for k in CANCELLED_ORDER_STATUSES):
+        return "skipped_cancelled"
+    if not s or any(k in s for k in VALID_DISPATCH_STATUSES):
+        return "pending"
+    return "skipped_cancelled"
+
+
+def _resolve_item_by_sku(db: Session, entity_id: int, sku_code: str) -> Item | None:
+    sku = (sku_code or "").strip()
+    if not sku:
+        return None
+    it = db.execute(select(Item).where(Item.entity_id == entity_id, Item.sku_code == sku)).scalar_one_or_none()
+    if it:
+        return it
+    mapping = db.execute(
+        select(ItemExternalMapping).where(
+            ItemExternalMapping.entity_id == entity_id,
+            ItemExternalMapping.external_sku == sku,
+        )
+    ).scalar_one_or_none()
+    if mapping:
+        return db.execute(select(Item).where(Item.id == mapping.item_id)).scalar_one_or_none()
+    return None
+
+
+def _parse_iso_date(val: str | None) -> date | None:
+    if not val:
+        return None
+    s = str(val).strip().replace("/", "-").replace(".", "-")
+    if len(s) >= 10:
+        s = s[:10]
+    try:
+        return date.fromisoformat(s)
+    except ValueError:
+        return None
+
+
+def create_sales_order_ledger(
+    db: Session,
+    payload: SalesOrderCreateRequest,
+    actor: CurrentUser,
+) -> SalesOrderLedger:
+    entity, base_minor = _get_entity_and_minor(db, payload.entity_id)
+    order_no = payload.order_no.strip()
+    dup = db.execute(
+        select(SalesOrderLedger).where(SalesOrderLedger.entity_id == entity.id, SalesOrderLedger.order_no == order_no)
+    ).scalar_one_or_none()
+    if dup:
+        raise AppError("DUPLICATE_SALES_ORDER", f"销售单号 {order_no} 已存在，防重拦截", status_code=409)
+
+    dispatch_status = _classify_order_dispatch_status(payload.order_status)
+    uom_map = _get_uom_map(db)
+    tot_sales = quantize_money("0", minor_unit=base_minor)
+    built_lines: list[SalesOrderLedgerLine] = []
+
+    for idx, ln in enumerate(payload.lines, start=1):
+        it = _resolve_item_by_sku(db, entity.id, ln.sku_code)
+        dp = uom_map.get(it.uom_code, 0) if it else 0
+        qty = quantize_qty(ln.qty, decimal_places=dp, field_name="qty")
+        if qty <= Decimal("0"):
+            raise AppError("INVALID_QTY", f"第 {idx} 行销售数量必须大于 0", status_code=400)
+        up = quantize_price(ln.unit_price)
+        la = quantize_money(ln.line_amount if ln.line_amount > Decimal("0") else qty * up, minor_unit=base_minor)
+        tot_sales += la
+        built_lines.append(
+            SalesOrderLedgerLine(
+                line_no=idx,
+                sku_code=ln.sku_code.strip(),
+                goods_name=(ln.goods_name or (it.name if it else "")).strip(),
+                item_id=it.id if it else None,
+                qty=qty,
+                unit_price=up,
+                line_amount=la,
+            )
+        )
+
+    paid = (
+        quantize_money(payload.total_paid_amount, minor_unit=base_minor)
+        if payload.total_paid_amount is not None
+        else tot_sales
+    )
+    so = SalesOrderLedger(
+        entity_id=entity.id,
+        order_no=order_no,
+        platform=payload.platform.strip(),
+        shop_name=payload.shop_name.strip(),
+        order_status=payload.order_status.strip(),
+        order_date=payload.order_date,
+        pay_date=payload.pay_date,
+        ship_date=payload.ship_date,
+        currency_code=payload.currency_code.strip().upper(),
+        total_sales_amount=quantize_money(tot_sales, minor_unit=base_minor),
+        total_paid_amount=paid,
+        dispatch_status=dispatch_status,
+        source_system="manual",
+        source_key=order_no,
+        raw_31_json={},
+        created_by=actor.id,
+    )
+    db.add(so)
+    db.flush()
+    for bl in built_lines:
+        bl.sales_order_id = so.id
+        db.add(bl)
+    db.commit()
+    db.refresh(so)
+    return so
+
+
+def sync_sales_ledger_from_imports(
+    db: Session,
+    *,
+    entity_id: int | None,
+    actor: CurrentUser,
+) -> SalesSyncResultOut:
+    """Materialize confirmed/posted 31-col sales_ledger batches into sales_order_ledger.
+    Strictly ignores any external 'cost' columns from the spreadsheet; only extracts order facts & qty.
+    """
+    default_entity = (
+        db.execute(select(Entity).where(Entity.id == entity_id)).scalar_one_or_none()
+        if entity_id
+        else db.execute(select(Entity).order_by(Entity.id)).scalars().first()
+    )
+    if not default_entity:
+        raise AppError("ENTITY_NOT_FOUND", "未找到可用经营主体", status_code=404)
+
+    _, base_minor = _get_entity_and_minor(db, default_entity.id)
+    uom_map = _get_uom_map(db)
+
+    stmt = select(ImportBatch).where(
+        ImportBatch.status == "posted",
+        ImportBatch.batch_type == "sales_ledger",
+    ).order_by(ImportBatch.id)
+    if entity_id:
+        stmt = stmt.where(ImportBatch.entity_id == entity_id)
+    batches = db.execute(stmt).scalars().all()
+
+    orders_created = 0
+    orders_dup = 0
+    orders_cancelled = 0
+    lines_created = 0
+    unmatched_skus: set[str] = set()
+
+    for batch in batches:
+        eff_entity_id = batch.entity_id or default_entity.id
+        staged_rows = db.execute(
+            select(ImportStagedRow, ImportRawRow)
+            .join(ImportRawRow, ImportRawRow.id == ImportStagedRow.raw_row_id)
+            .where(
+                ImportStagedRow.batch_id == batch.id,
+                ImportStagedRow.validation_status.in_(("valid", "warning")),
+            )
+            .order_by(ImportStagedRow.row_number)
+        ).all()
+
+        # Group multi-line rows by order_no inside this batch
+        grouped: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = {}
+        for staged, raw in staged_rows:
+            norm = staged.normalized_data or {}
+            raw_d = raw.raw_data or {}
+            order_no = (
+                staged.source_key
+                or norm.get("source_key")
+                or raw_d.get("订单号")
+                or raw_d.get("网店订单号")
+                or raw_d.get("单据编号")
+                or ""
+            ).strip()
+            if not order_no:
+                continue
+            grouped.setdefault(order_no, []).append((norm, raw_d))
+
+        for order_no, items_list in grouped.items():
+            dup = db.execute(
+                select(SalesOrderLedger.id).where(
+                    SalesOrderLedger.entity_id == eff_entity_id,
+                    SalesOrderLedger.order_no == order_no,
+                )
+            ).scalar_one_or_none()
+            if dup:
+                orders_dup += 1
+                continue
+
+            first_norm, first_raw = items_list[0]
+            raw_status = (first_raw.get("订单状态") or first_raw.get("状态") or first_norm.get("status") or "已完成").strip()
+            disp_status = _classify_order_dispatch_status(raw_status)
+            order_date = (
+                _parse_iso_date(first_norm.get("biz_date") or first_raw.get("下单时间") or first_raw.get("订单日期"))
+                or datetime.now(timezone.utc).date()
+            )
+            platform = (first_raw.get("平台") or first_raw.get("渠道") or "").strip()
+            shop_name = (first_raw.get("店铺") or first_raw.get("店铺名称") or "").strip()
+
+            # Strip out any external cost columns from raw_31_json snapshot to guarantee zero cost leakage
+            sanitized_raw = {k: v for k, v in first_raw.items() if "成本" not in str(k)}
+
+            tot_sales = quantize_money("0", minor_unit=base_minor)
+            line_models: list[SalesOrderLedgerLine] = []
+            for idx, (norm, raw_d) in enumerate(items_list, start=1):
+                sku = (raw_d.get("货品编码") or raw_d.get("SKU") or raw_d.get("商家编码") or raw_d.get("sku_code") or "").strip()
+                goods_name = (raw_d.get("货品名称") or raw_d.get("商品名称") or norm.get("summary") or "").strip()
+                qty_raw = parse_decimal(raw_d.get("数量") or raw_d.get("发货数量") or "1")
+                if qty_raw <= Decimal("0"):
+                    continue
+                it = _resolve_item_by_sku(db, eff_entity_id, sku) if disp_status != "skipped_cancelled" else None
+                if disp_status != "skipped_cancelled" and sku and not it:
+                    unmatched_skus.add(sku)
+                dp = uom_map.get(it.uom_code, 0) if it else 0
+                qty = quantize_qty(qty_raw, decimal_places=dp)
+                amt = quantize_money(
+                    parse_decimal(norm.get("amount_normalized") or norm.get("amount") or raw_d.get("实付金额") or raw_d.get("金额") or "0"),
+                    minor_unit=base_minor,
+                )
+                up = quantize_price(amt / qty) if qty > Decimal("0") else Decimal("0")
+                tot_sales += amt
+                line_models.append(
+                    SalesOrderLedgerLine(
+                        line_no=idx,
+                        sku_code=sku or "UNKNOWN",
+                        goods_name=goods_name[:255],
+                        item_id=it.id if it else None,
+                        qty=qty,
+                        unit_price=up,
+                        line_amount=amt,
+                    )
+                )
+
+            if not line_models:
+                continue
+
+            so = SalesOrderLedger(
+                entity_id=eff_entity_id,
+                order_no=order_no[:64],
+                platform=platform[:48],
+                shop_name=shop_name[:128],
+                order_status=raw_status[:48],
+                order_date=order_date,
+                currency_code="CNY",
+                total_sales_amount=tot_sales,
+                total_paid_amount=tot_sales,
+                dispatch_status=disp_status,
+                import_batch_id=batch.id,
+                source_system="sales_ledger_31",
+                source_key=order_no[:128],
+                raw_31_json=sanitized_raw,
+                created_by=actor.id,
+            )
+            db.add(so)
+            db.flush()
+            for lm in line_models:
+                lm.sales_order_id = so.id
+                db.add(lm)
+                lines_created += 1
+
+            orders_created += 1
+            if disp_status == "skipped_cancelled":
+                orders_cancelled += 1
+
+    db.commit()
+    return SalesSyncResultOut(
+        batches_scanned=len(batches),
+        orders_created=orders_created,
+        orders_skipped_duplicate=orders_dup,
+        orders_skipped_cancelled=orders_cancelled,
+        lines_created=lines_created,
+        unmatched_skus=sorted(unmatched_skus),
+    )
+
+
+def dispatch_sales_orders(
+    db: Session,
+    payload: SalesDispatchBatchRequest,
+    actor: CurrentUser,
+) -> SalesDispatchBatchResultOut:
+    """Execute FIFO/PO-cost outbound for valid sales orders (supports negative stock outbound; skips cancelled)."""
+    entity, base_minor = _get_entity_and_minor(db, payload.entity_id)
+    wh = db.execute(select(Warehouse).where(Warehouse.id == payload.warehouse_id)).scalar_one_or_none()
+    if not wh or wh.entity_id != entity.id:
+        raise AppError("WAREHOUSE_NOT_FOUND", "出库仓库不存在或不属于当前主体", status_code=404)
+
+    stmt = select(SalesOrderLedger).where(SalesOrderLedger.entity_id == entity.id).order_by(SalesOrderLedger.order_date.asc(), SalesOrderLedger.id.asc())
+    if payload.sales_order_ids:
+        stmt = stmt.where(SalesOrderLedger.id.in_(payload.sales_order_ids))
+    else:
+        stmt = stmt.where(SalesOrderLedger.dispatch_status == "pending")
+
+    orders = db.execute(stmt).scalars().all()
+    cogs_acc = ledger_service.get_account_by_code(db, "6401")
+    inv_acc = ledger_service.get_account_by_code(db, "1405")
+
+    dispatched: list[SalesDispatch] = []
+    skipped_cnt = 0
+    neg_orders = 0
+    grand_cogs = quantize_money("0", minor_unit=base_minor)
+
+    for so in orders:
+        if so.dispatch_status != "pending":
+            skipped_cnt += 1
+            continue
+
+        disp_date = payload.dispatch_date or so.ship_date or so.order_date
+        ledger_service.ensure_period_open(db, entity.id, disp_date)
+
+        lines = db.execute(
+            select(SalesOrderLedgerLine).where(SalesOrderLedgerLine.sales_order_id == so.id).order_by(SalesOrderLedgerLine.line_no)
+        ).scalars().all()
+        if not lines:
+            skipped_cnt += 1
+            continue
+
+        order_qty = Decimal("0")
+        order_cost = quantize_money("0", minor_unit=base_minor)
+        has_neg = False
+
+        for ln in lines:
+            it = db.execute(select(Item).where(Item.id == ln.item_id)).scalar_one_or_none() if ln.item_id else _resolve_item_by_sku(db, entity.id, ln.sku_code)
+            if not it:
+                raise AppError(
+                    "UNMATCHED_SALES_SKU",
+                    f"销售单 {so.order_no} 中 SKU '{ln.sku_code}' 尚未在咖啡货品档案或外部映射中登记",
+                    status_code=409,
+                )
+            ln.item_id = it.id
+            mv, line_cost = _execute_outbound_fifo(
+                db,
+                entity_id=entity.id,
+                warehouse_id=wh.id,
+                item=it,
+                movement_date=disp_date,
+                qty=ln.qty,
+                movement_type="outbound",
+                allow_negative=payload.allow_negative,
+                source_type="sales_order",
+                source_id=str(so.id),
+                note=f"销售出库 {so.order_no}",
+                actor=actor,
+                base_minor=base_minor,
+            )
+            order_qty += ln.qty
+            order_cost += line_cost
+            if mv.is_negative_stock:
+                has_neg = True
+
+        je_id: int | None = None
+        if order_cost > Decimal("0"):
+            je = ledger_service.create_journal_entry(
+                db,
+                JournalEntryCreateRequest(
+                    entity_id=entity.id,
+                    entry_date=disp_date,
+                    entry_type="auto",
+                    description=f"咖啡销售出库结转成本 {so.order_no}",
+                    source_type="sales_dispatch",
+                    source_id=str(so.id),
+                    idempotency_key=f"sd_cogs:{so.id}",
+                    lines=[
+                        JournalLineIn(
+                            account_id=cogs_acc.id,
+                            memo=f"主营业务成本 {so.order_no}",
+                            currency_code=entity.base_currency,
+                            orig_debit=order_cost,
+                            orig_credit=Decimal("0"),
+                            exchange_rate=Decimal("1.00000000"),
+                        ),
+                        JournalLineIn(
+                            account_id=inv_acc.id,
+                            memo=f"销售出库库存 {so.order_no}",
+                            currency_code=entity.base_currency,
+                            orig_debit=Decimal("0"),
+                            orig_credit=order_cost,
+                            exchange_rate=Decimal("1.00000000"),
+                        ),
+                    ],
+                ),
+                actor,
+                auto_post=True,
+                commit=False,
+            )
+            je_id = je.id
+
+        sd = SalesDispatch(
+            dispatch_no=_gen_no("SD", disp_date),
+            entity_id=entity.id,
+            sales_order_id=so.id,
+            warehouse_id=wh.id,
+            dispatch_date=disp_date,
+            total_qty=order_qty,
+            total_cogs_cost=quantize_money(order_cost, minor_unit=base_minor),
+            has_negative_stock=has_neg,
+            journal_entry_id=je_id,
+            note=payload.note.strip() or f"销售出库 {so.order_no}",
+            created_by=actor.id,
+        )
+        db.add(sd)
+        so.dispatch_status = "dispatched"
+        dispatched.append(sd)
+        grand_cogs += order_cost
+        if has_neg:
+            neg_orders += 1
+
+    db.flush()
+    write_audit_log(
+        db,
+        actor_user_id=actor.id,
+        actor_username=actor.username,
+        action="coffee.sales.dispatch",
+        resource_type="sales_dispatch",
+        resource_id=entity.id,
+        after_snapshot={
+            "dispatched_count": len(dispatched),
+            "skipped_count": skipped_cnt,
+            "total_cogs_cost": str(grand_cogs),
+            "negative_stock_orders": neg_orders,
+        },
+        ip_address=actor.ip_address,
+    )
+    db.commit()
+    for d in dispatched:
+        db.refresh(d)
+
+    return SalesDispatchBatchResultOut(
+        dispatched_count=len(dispatched),
+        skipped_count=skipped_cnt,
+        total_cogs_cost=str(quantize_money(grand_cogs, minor_unit=base_minor)),
+        negative_stock_orders=neg_orders,
+        dispatches=serialize_sales_dispatches(db, dispatched),
+    )
+
+
+def serialize_sales_dispatches(db: Session, rows: list[SalesDispatch]) -> list[SalesDispatchOut]:
+    if not rows:
+        return []
+    so_ids = {r.sales_order_id for r in rows}
+    wh_ids = {r.warehouse_id for r in rows}
+    sos = {s.id: s for s in db.execute(select(SalesOrderLedger).where(SalesOrderLedger.id.in_(so_ids))).scalars().all()}
+    whs = {w.id: w for w in db.execute(select(Warehouse).where(Warehouse.id.in_(wh_ids))).scalars().all()}
+    return [
+        SalesDispatchOut(
+            id=r.id,
+            dispatch_no=r.dispatch_no,
+            entity_id=r.entity_id,
+            sales_order_id=r.sales_order_id,
+            order_no=sos[r.sales_order_id].order_no if r.sales_order_id in sos else None,
+            warehouse_id=r.warehouse_id,
+            warehouse_name=whs[r.warehouse_id].name if r.warehouse_id in whs else None,
+            dispatch_date=r.dispatch_date,
+            total_qty=str(quantize_qty(r.total_qty, decimal_places=0)),
+            total_cogs_cost=str(quantize_money(r.total_cogs_cost, minor_unit=2)),
+            has_negative_stock=r.has_negative_stock,
+            journal_entry_id=r.journal_entry_id,
+            note=r.note,
+            created_at=r.created_at,
+        )
+        for r in rows
+    ]
+
+
+def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[SalesOrderLedgerOut]:
+    if not rows:
+        return []
+    so_ids = [r.id for r in rows]
+    lines = db.execute(
+        select(SalesOrderLedgerLine)
+        .where(SalesOrderLedgerLine.sales_order_id.in_(so_ids))
+        .order_by(SalesOrderLedgerLine.sales_order_id, SalesOrderLedgerLine.line_no)
+    ).scalars().all()
+    dispatches = db.execute(select(SalesDispatch).where(SalesDispatch.sales_order_id.in_(so_ids))).scalars().all()
+    disp_map = {d.sales_order_id: sd for d, sd in zip(dispatches, serialize_sales_dispatches(db, list(dispatches)))}
+
+    item_ids = {ln.item_id for ln in lines if ln.item_id}
+    items = {it.id: it for it in db.execute(select(Item).where(Item.id.in_(item_ids))).scalars().all()} if item_ids else {}
+    uom_map = _get_uom_map(db)
+
+    lines_map: dict[int, list[SalesOrderLineOut]] = {}
+    for ln in lines:
+        it = items.get(ln.item_id) if ln.item_id else None
+        dp = uom_map.get(it.uom_code, 0) if it else 0
+        lines_map.setdefault(ln.sales_order_id, []).append(
+            SalesOrderLineOut(
+                id=ln.id,
+                line_no=ln.line_no,
+                sku_code=ln.sku_code,
+                goods_name=ln.goods_name,
+                item_id=ln.item_id,
+                matched_sku_code=it.sku_code if it else None,
+                qty=str(quantize_qty(ln.qty, decimal_places=dp)),
+                unit_price=str(quantize_price(ln.unit_price)),
+                line_amount=str(quantize_money(ln.line_amount, minor_unit=2)),
+            )
+        )
+
+    return [
+        SalesOrderLedgerOut(
+            id=r.id,
+            entity_id=r.entity_id,
+            order_no=r.order_no,
+            platform=r.platform,
+            shop_name=r.shop_name,
+            order_status=r.order_status,
+            order_date=r.order_date,
+            pay_date=r.pay_date,
+            ship_date=r.ship_date,
+            currency_code=r.currency_code,
+            total_sales_amount=str(quantize_money(r.total_sales_amount, minor_unit=2)),
+            total_paid_amount=str(quantize_money(r.total_paid_amount, minor_unit=2)),
+            dispatch_status=r.dispatch_status,
+            import_batch_id=r.import_batch_id,
+            dispatch=disp_map.get(r.id),
             lines=lines_map.get(r.id, []),
             created_at=r.created_at,
         )

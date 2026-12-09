@@ -1,9 +1,12 @@
-import {
+﻿import {
   CheckCircleOutlined,
+  CloudSyncOutlined,
   CoffeeOutlined,
   ContainerOutlined,
   PlusOutlined,
   ReloadOutlined,
+  SendOutlined,
+  ShopOutlined,
   ShoppingCartOutlined,
 } from "@ant-design/icons";
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
@@ -16,6 +19,8 @@ import {
   type InventoryMovementDTO,
   type PackagingBomDTO,
   type PurchaseOrderDTO,
+  type SalesDispatchDTO,
+  type SalesOrderLedgerDTO,
   type StockSummaryRowDTO,
   type StocktakeDTO,
   type WarehouseDTO,
@@ -996,6 +1001,315 @@ export function CoffeeInventoryPage({ onNotify }: CoffeePageProps) {
               ]}
             />
           </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ============================================================================
+// 4. 31列销售单明细账与销售出库联动 (/coffee/sales)
+// ============================================================================
+export function CoffeeSalesPage({ onNotify }: CoffeePageProps) {
+  const [entityId, setEntityId] = useState<number | undefined>(undefined);
+  const [warehouses, setWarehouses] = useState<WarehouseDTO[]>([]);
+  const [items, setItems] = useState<CoffeeItemDTO[]>([]);
+  const [orders, setOrders] = useState<SalesOrderLedgerDTO[]>([]);
+  const [dispatches, setDispatches] = useState<SalesDispatchDTO[]>([]);
+  const [statusFilter, setStatusFilter] = useState<string>("");
+  const [tab, setTab] = useState<"orders" | "dispatches">("orders");
+  const [whId, setWhId] = useState("");
+  const [allowNeg, setAllowNeg] = useState(true);
+  const [busy, setBusy] = useState(false);
+
+  // Quick manual order form
+  const [orderNo, setOrderNo] = useState("");
+  const [platform, setPlatform] = useState("天猫");
+  const [orderStatus, setOrderStatus] = useState("已完成");
+  const [orderDate, setOrderDate] = useState(new Date().toISOString().slice(0, 10));
+  const [skuCode, setSkuCode] = useState("");
+  const [qty, setQty] = useState("1");
+  const [amount, setAmount] = useState("99.00");
+
+  const loadAll = useCallback(async () => {
+    try {
+      const [ents, whs, its, sos, sds] = await Promise.all([
+        l1Api.entities(),
+        coffeeApi.warehouses(entityId),
+        coffeeApi.items(entityId, "finished"),
+        coffeeApi.salesOrders(entityId, statusFilter || undefined),
+        coffeeApi.salesDispatches(entityId),
+      ]);
+      if (entityId === undefined && ents.length > 0) setEntityId(ents[0].id);
+      setWarehouses(whs);
+      if (!whId && whs.length > 0) setWhId(String(whs[0].id));
+      setItems(its);
+      if (!skuCode && its.length > 0) setSkuCode(its[0].sku_code);
+      setOrders(sos);
+      setDispatches(sds);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "加载销售明细账失败");
+    }
+  }, [entityId, statusFilter, whId, skuCode, onNotify]);
+
+  useEffect(() => {
+    void loadAll();
+  }, [loadAll]);
+
+  const handleSync = async () => {
+    setBusy(true);
+    try {
+      const r = await coffeeApi.syncSalesFromImports(entityId);
+      onNotify(
+        `同步完成：扫描 ${r.batches_scanned} 批次，新增销售单 ${r.orders_created} 单（重复跳过 ${r.orders_skipped_duplicate}，已取消跳过 ${r.orders_skipped_cancelled}）`,
+      );
+      await loadAll();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "同步失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCreateOrder = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!entityId || !skuCode) return;
+    setBusy(true);
+    try {
+      await coffeeApi.createSalesOrder({
+        entity_id: entityId,
+        order_no: orderNo,
+        platform,
+        order_status: orderStatus,
+        order_date: orderDate,
+        lines: [{ sku_code: skuCode, qty, unit_price: "0", line_amount: amount }],
+      });
+      onNotify(`已登记销售单 ${orderNo}`);
+      setOrderNo("");
+      await loadAll();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "登记销售单失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDispatch = async (orderIds?: number[]) => {
+    if (!entityId || !whId) {
+      onNotify("请先选择出库仓库");
+      return;
+    }
+    setBusy(true);
+    try {
+      const r = await coffeeApi.dispatchSalesOrders({
+        entity_id: entityId,
+        warehouse_id: Number(whId),
+        sales_order_ids: orderIds || [],
+        allow_negative: allowNeg,
+      });
+      onNotify(
+        `销售出库完成：成功出库 ${r.dispatched_count} 单，结转成本 ¥${r.total_cogs_cost}${r.negative_stock_orders > 0 ? `（含负库存出库 ${r.negative_stock_orders} 单）` : ""}`,
+      );
+      await loadAll();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "销售出库失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const pendingCount = useMemo(() => orders.filter((o) => o.dispatch_status === "pending").length, [orders]);
+  const dispatchedCount = useMemo(() => orders.filter((o) => o.dispatch_status === "dispatched").length, [orders]);
+  const cancelledCount = useMemo(() => orders.filter((o) => o.dispatch_status === "skipped_cancelled").length, [orders]);
+
+  return (
+    <div>
+      <div className="wos-page-header">
+        <div>
+          <div className="wos-page-title-row">
+            <ShopOutlined style={{ fontSize: 18, color: "var(--brand-primary)" }} />
+            <h1 className="wos-page-title">31列销售单明细账 & 销售出库联动</h1>
+          </div>
+          <p className="wos-page-subtitle">
+            严格屏蔽原表自带成本；仅「已完成」「发货在途」出库，「已取消」不出库不计成本；出库成本取自采购单 FIFO 批次（支持负库存出库），自动结转 6401 主营业务成本。
+          </p>
+        </div>
+        <div className="wos-header-actions">
+          <button className="btn" disabled={busy} onClick={() => void handleSync()}>
+            <CloudSyncOutlined /> 同步已导入销售批次
+          </button>
+          <button className="btn" onClick={() => void loadAll()}>
+            <ReloadOutlined /> 刷新
+          </button>
+        </div>
+      </div>
+
+      <div className="kpi-grid-4">
+        <div className="card kpi-card">
+          <div className="kpi-top"><span>销售单总计</span></div>
+          <div className="kpi-value">{orders.length}</div>
+          <div className="kpi-foot">按订单号幂等防重</div>
+        </div>
+        <div className="card kpi-card">
+          <div className="kpi-top"><span>待出库有效订单</span></div>
+          <div className="kpi-value" style={{ color: pendingCount > 0 ? "var(--amber-text)" : "var(--emerald-text)" }}>{pendingCount}</div>
+          <div className="kpi-foot">已完成 / 发货在途</div>
+        </div>
+        <div className="card kpi-card">
+          <div className="kpi-top"><span>已出库并结转成本</span></div>
+          <div className="kpi-value" style={{ color: "var(--emerald-text)" }}>{dispatchedCount}</div>
+          <div className="kpi-foot">已生成 6401 成本凭证</div>
+        </div>
+        <div className="card kpi-card">
+          <div className="kpi-top"><span>已取消跳过</span></div>
+          <div className="kpi-value" style={{ color: "var(--text-muted)" }}>{cancelledCount}</div>
+          <div className="kpi-foot">不出库、不建档、不计成本</div>
+        </div>
+      </div>
+
+      <div className="card" style={{ marginBottom: 16 }}>
+        <div className="section-card-head">
+          <div className="section-card-title">快速登记销售单（或通过「财务原始凭证」导入 31 列销售明细账）</div>
+        </div>
+        <div className="section-card-body">
+          <form onSubmit={(e) => void handleCreateOrder(e)} style={{ display: "grid", gridTemplateColumns: "160px 100px 120px 140px 1fr 90px 110px auto", gap: 8 }}>
+            <input className="wos-input" style={{ minWidth: 0 }} required placeholder="订单号" value={orderNo} onChange={(e) => setOrderNo(e.target.value)} />
+            <input className="wos-input" style={{ minWidth: 0 }} value={platform} onChange={(e) => setPlatform(e.target.value)} placeholder="平台" />
+            <select className="wos-input" style={{ minWidth: 0 }} value={orderStatus} onChange={(e) => setOrderStatus(e.target.value)}>
+              <option value="已完成">已完成</option>
+              <option value="发货在途">发货在途</option>
+              <option value="已取消">已取消</option>
+            </select>
+            <input className="wos-input" style={{ minWidth: 0 }} type="date" required value={orderDate} onChange={(e) => setOrderDate(e.target.value)} />
+            <select className="wos-input" style={{ minWidth: 0 }} required value={skuCode} onChange={(e) => setSkuCode(e.target.value)}>
+              <option value="">选择 SKU...</option>
+              {items.map((it) => <option key={it.id} value={it.sku_code}>{it.sku_code} · {it.name}</option>)}
+            </select>
+            <input className="wos-input" style={{ minWidth: 0 }} required placeholder="数量" value={qty} onChange={(e) => setQty(e.target.value)} />
+            <input className="wos-input" style={{ minWidth: 0 }} required placeholder="成交金额" value={amount} onChange={(e) => setAmount(e.target.value)} />
+            <button type="submit" className="btn btn-primary" disabled={busy}><PlusOutlined /> 录入</button>
+          </form>
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="wos-toolbar">
+          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+            <div className="segmented-group">
+              <button className={`segmented-btn ${tab === "orders" ? "active" : ""}`} onClick={() => setTab("orders")}>
+                销售订单 ({orders.length})
+              </button>
+              <button className={`segmented-btn ${tab === "dispatches" ? "active" : ""}`} onClick={() => setTab("dispatches")}>
+                销售出库单 ({dispatches.length})
+              </button>
+            </div>
+            {tab === "orders" && (
+              <select className="wos-input" style={{ minWidth: 130 }} value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
+                <option value="">全部出库状态</option>
+                <option value="pending">待出库</option>
+                <option value="dispatched">已出库</option>
+                <option value="skipped_cancelled">已取消跳过</option>
+              </select>
+            )}
+          </div>
+          <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+            <select className="wos-input" style={{ minWidth: 160 }} value={whId} onChange={(e) => setWhId(e.target.value)}>
+              {warehouses.map((w) => <option key={w.id} value={w.id}>出库仓：{w.name}</option>)}
+            </select>
+            <label style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 12.5 }}>
+              <input type="checkbox" checked={allowNeg} onChange={(e) => setAllowNeg(e.target.checked)} />
+              允许负库存出库
+            </label>
+            <button className="btn btn-primary" disabled={busy || pendingCount === 0} onClick={() => void handleDispatch()}>
+              <SendOutlined /> 一键出库全部待出库 ({pendingCount})
+            </button>
+          </div>
+        </div>
+
+        {tab === "orders" ? (
+          <ConfigurableTable
+            tableKey="coffee_sales_orders"
+            rows={orders}
+            rowKey={(o) => o.id}
+            emptyText="暂无销售订单记录"
+            columns={[
+              { key: "order_no", label: "订单号", render: (o) => <span className="mono cell-primary">{o.order_no}</span> },
+              { key: "order_date", label: "下单日期", render: (o) => <span className="mono">{o.order_date}</span> },
+              { key: "platform", label: "平台 / 店铺", render: (o) => `${o.platform || "—"} ${o.shop_name}` },
+              { key: "order_status", label: "订单状态", render: (o) => <span className="pill pill-info">{o.order_status}</span> },
+              {
+                key: "lines",
+                label: "SKU 与出库数量",
+                render: (o) =>
+                  o.lines.map((ln) => (
+                    <div key={ln.id} className="cell-sub" style={{ marginTop: 0 }}>
+                      {ln.sku_code} x <strong>{ln.qty}</strong> ({ln.line_amount})
+                    </div>
+                  )),
+              },
+              { key: "amount", label: "成交金额", align: "right", render: (o) => <span className="mono-num">{o.total_sales_amount}</span> },
+              {
+                key: "dispatch_status",
+                label: "出库状态",
+                render: (o) => (
+                  <span
+                    className={`pill ${
+                      o.dispatch_status === "dispatched"
+                        ? "pill-success"
+                        : o.dispatch_status === "pending"
+                          ? "pill-warning"
+                          : "pill-neutral"
+                    }`}
+                  >
+                    <span className="pill-dot" />
+                    {o.dispatch_status === "dispatched"
+                      ? `已出库 (${o.dispatch?.total_cogs_cost ?? "0"})`
+                      : o.dispatch_status === "pending"
+                        ? "待出库"
+                        : "已取消跳过"}
+                  </span>
+                ),
+              },
+              {
+                key: "actions",
+                label: "操作",
+                align: "right",
+                locked: true,
+                render: (o) =>
+                  o.dispatch_status === "pending" ? (
+                    <button className="btn btn-primary btn-sm" disabled={busy} onClick={() => void handleDispatch([o.id])}>
+                      出库
+                    </button>
+                  ) : o.dispatch?.journal_entry_id ? (
+                    <span className="mono">JE#{o.dispatch.journal_entry_id}</span>
+                  ) : (
+                    <span className="cell-sub" style={{ marginTop: 0 }}>—</span>
+                  ),
+              },
+            ]}
+          />
+        ) : (
+          <ConfigurableTable
+            tableKey="coffee_sales_dispatches"
+            rows={dispatches}
+            rowKey={(d) => d.id}
+            emptyText="暂无销售出库单"
+            columns={[
+              { key: "dispatch_no", label: "出库单号", render: (d) => <span className="mono cell-primary">{d.dispatch_no}</span> },
+              { key: "dispatch_date", label: "出库日期", render: (d) => <span className="mono">{d.dispatch_date}</span> },
+              { key: "order_no", label: "关联订单号", render: (d) => <span className="mono">{d.order_no}</span> },
+              { key: "warehouse", label: "出库仓库", render: (d) => d.warehouse_name ?? `#${d.warehouse_id}` },
+              { key: "total_qty", label: "出库数量", align: "right", render: (d) => <span className="mono-num">{d.total_qty}</span> },
+              { key: "cogs", label: "FIFO 结转成本", align: "right", render: (d) => <span className="mono-num" style={{ fontWeight: 600 }}>{d.total_cogs_cost}</span> },
+              {
+                key: "neg",
+                label: "负库存出库",
+                render: (d) =>
+                  d.has_negative_stock ? <span className="pill pill-danger">含负库存</span> : <span className="pill pill-success">正库存足额</span>,
+              },
+              { key: "je", label: "L2 成本凭证", render: (d) => <span className="mono">{d.journal_entry_id ? `JE#${d.journal_entry_id}` : "—"}</span> },
+            ]}
+          />
         )}
       </div>
     </div>

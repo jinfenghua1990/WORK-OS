@@ -287,4 +287,99 @@ export const coffeeApi = {
   }) => req<StocktakeDTO>("/api/v1/coffee/stocktakes", { method: "POST", body: JSON.stringify(payload) }),
   confirmStocktake: (id: number) =>
     req<StocktakeDTO>(`/api/v1/coffee/stocktakes/${id}/confirm`, { method: "POST" }),
+
+  salesOrders: (entityId?: number, dispatchStatus?: string) => {
+    const qs = new URLSearchParams();
+    if (entityId) qs.set("entity_id", String(entityId));
+    if (dispatchStatus) qs.set("dispatch_status", dispatchStatus);
+    const q = qs.toString();
+    return req<SalesOrderLedgerDTO[]>(q ? `/api/v1/coffee/sales-orders?${q}` : "/api/v1/coffee/sales-orders");
+  },
+  createSalesOrder: (payload: {
+    entity_id: number;
+    order_no: string;
+    platform?: string;
+    shop_name?: string;
+    order_status: string;
+    order_date: string;
+    lines: Array<{ sku_code: string; goods_name?: string; qty: string; unit_price: string; line_amount: string }>;
+  }) => req<SalesOrderLedgerDTO>("/api/v1/coffee/sales-orders", { method: "POST", body: JSON.stringify(payload) }),
+  syncSalesFromImports: (entityId?: number) =>
+    req<SalesSyncResultDTO>(
+      entityId ? `/api/v1/coffee/sales-orders/sync-from-imports?entity_id=${entityId}` : "/api/v1/coffee/sales-orders/sync-from-imports",
+      { method: "POST" },
+    ),
+  dispatchSalesOrders: (payload: {
+    entity_id: number;
+    warehouse_id: number;
+    sales_order_ids?: number[];
+    allow_negative: boolean;
+    note?: string;
+  }) => req<SalesDispatchBatchResultDTO>("/api/v1/coffee/sales-orders/dispatch", { method: "POST", body: JSON.stringify(payload) }),
+  salesDispatches: (entityId?: number) =>
+    req<SalesDispatchDTO[]>(entityId ? `/api/v1/coffee/sales-dispatches?entity_id=${entityId}` : "/api/v1/coffee/sales-dispatches"),
 };
+
+export interface SalesOrderLineDTO {
+  id: number;
+  line_no: number;
+  sku_code: string;
+  goods_name: string;
+  item_id: number | null;
+  matched_sku_code: string | null;
+  qty: string;
+  unit_price: string;
+  line_amount: string;
+}
+
+export interface SalesDispatchDTO {
+  id: number;
+  dispatch_no: string;
+  entity_id: number;
+  sales_order_id: number;
+  order_no: string | null;
+  warehouse_id: number;
+  warehouse_name: string | null;
+  dispatch_date: string;
+  total_qty: string;
+  total_cogs_cost: string;
+  has_negative_stock: boolean;
+  journal_entry_id: number | null;
+  note: string;
+  created_at: string;
+}
+
+export interface SalesOrderLedgerDTO {
+  id: number;
+  entity_id: number;
+  order_no: string;
+  platform: string;
+  shop_name: string;
+  order_status: string;
+  order_date: string;
+  currency_code: string;
+  total_sales_amount: string;
+  total_paid_amount: string;
+  dispatch_status: "pending" | "dispatched" | "skipped_cancelled" | "error";
+  import_batch_id: number | null;
+  dispatch: SalesDispatchDTO | null;
+  lines: SalesOrderLineDTO[];
+  created_at: string;
+}
+
+export interface SalesSyncResultDTO {
+  batches_scanned: number;
+  orders_created: number;
+  orders_skipped_duplicate: number;
+  orders_skipped_cancelled: number;
+  lines_created: number;
+  unmatched_skus: string[];
+}
+
+export interface SalesDispatchBatchResultDTO {
+  dispatched_count: number;
+  skipped_count: number;
+  total_cogs_cost: string;
+  negative_stock_orders: number;
+  dispatches: SalesDispatchDTO[];
+}

@@ -20,8 +20,8 @@ ROADMAP_STAGES = [
     {"stage": 1, "layer": "L1", "title": "主数据、权限、原件中心", "acceptance": "数据隔离和审计通过", "status": "done"},
     {"stage": 2, "layer": "L2", "title": "财务核算引擎", "acceptance": "借贷平衡、核销正确", "status": "done"},
     {"stage": 3, "layer": "L3", "title": "银行、发票、报销", "acceptance": "实际文件导入正确", "status": "done"},
-    {"stage": 4, "layer": "L4", "title": "咖啡采购与库存", "acceptance": "FIFO、耗材扣减正确", "status": "active"},
-    {"stage": 5, "layer": "L4", "title": "咖啡销售", "acceptance": "销售导入、防重、成本正确", "status": "planned"},
+    {"stage": 4, "layer": "L4", "title": "咖啡采购与库存", "acceptance": "FIFO、耗材扣减正确", "status": "done"},
+    {"stage": 5, "layer": "L4", "title": "咖啡销售", "acceptance": "销售导入、防重、成本正确", "status": "active"},
     {"stage": 6, "layer": "L5", "title": "展会项目", "acceptance": "预算、费用、利润正确", "status": "planned"},
     {"stage": 7, "layer": "L5", "title": "ALSVID 对接", "acceptance": "接口及财务关联正确", "status": "planned"},
     {"stage": 8, "layer": "L6", "title": "经营分析", "acceptance": "各模块数据汇总核平", "status": "planned"},
@@ -53,13 +53,13 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             "storage_backend": settings.storage_backend,
             "base_currency": meta.base_currency if meta else settings.base_currency,
             "app_port": settings.app_port,
-            "stage": 4,
+            "stage": 5,
         }
 
     @app.get("/api/v1/meta/roadmap", tags=["system"])
     def roadmap() -> dict[str, object]:
         return {
-            "current_stage": 4,
+            "current_stage": 5,
             "stages": ROADMAP_STAGES,
             "layers": ["L1 系统基础", "L2 财务引擎", "L3 财务业务", "L4 咖啡业务", "L5 项目及外部", "L6 经营分析"],
         }
