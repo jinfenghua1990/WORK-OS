@@ -267,3 +267,27 @@ def test_claim_never_touches_invoice_or_ledger(stage2_client):
                           {"i": iid}).one() == ("pending", None, None)
         assert db.execute(text("select count(*) from journal_entries")).scalar_one() == entries
         assert db.execute(text("select count(*) from journal_lines")).scalar_one() == journal_lines
+
+
+def test_output_invoice_never_enters_the_project_pool(stage2_client):
+    c, _ = stage2_client
+    _login(c, "jinfenghua")
+    token = secrets.token_hex(4)
+    eid, lines, users = _setup(c, token)
+    ex = lines["exhibition"]
+    q = {"entity_id": eid, "business_line_id": ex}
+
+    r = c.post("/api/v1/treasury/invoices/output", json={
+        "entity_id": eid, "invoice_no": token + "OUT", "issue_date": "2026-12-08",
+        "counterparty_name": "样例客户",
+        "lines": [{"item_name": "服务费", "amount_excl_tax": "300", "tax_amount": "18", "tax_rate": "0.06"}]})
+    assert r.status_code in (200, 201), r.text
+    oid = r.json()["id"]
+    _allocate(c, oid, [{"business_line_id": ex, "net": "300", "tax": "18"}])
+
+    # 销项发票保留自己的台账，不进入取得发票的项目领取池。
+    assert _pool(c, q) == []
+    aid = c.get(BASE + f"/finance/invoices/{oid}").json()["allocations"][0]["id"]
+    tid = _target(c, q, "ZH-" + token)
+    claim = c.post(BASE + "/project/claims", json={**q, "target_id": tid, "allocation_ids": [aid], "reason": "越界"})
+    assert claim.status_code == 422 and claim.json()["code"] == "NOT_INPUT_INVOICE"

@@ -34,6 +34,14 @@ def test_two_level_assignment_and_scope(stage2_client):
         q={"entity_id":eid,"business_line_id":lines["exhibition"]}
         inbox=c.get(BASE+"/project/inbox",params=q)
         assert inbox.status_code==200,inbox.text
+        if direction=="output":
+            # 开具发票保留自己的台账，不进入取得发票的项目领取池。
+            assert all(x["invoice_id"]!=iid for x in inbox.json())
+            _login(c,"jinfenghua")
+            revoked=c.put(edit,json={"version":1,"reason":"撤回财务归属","splits":[]})
+            assert revoked.status_code==200,revoked.text
+            assert revoked.json()["assignment_status"]=="unassigned"
+            continue
         a=next(x for x in inbox.json() if x["invoice_id"]==iid)
         assert a["net"]=="60.0000" and "total" not in a
         assert c.get(BASE+"/project/inbox",params={**q,"business_line_id":lines["coffee"]}).status_code==403

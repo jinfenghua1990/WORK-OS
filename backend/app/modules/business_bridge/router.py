@@ -250,6 +250,7 @@ def inbox(entity_id:int,business_line_id:int,claim:str=Query("all",pattern="^(al
         after_id:int=0,limit:int=Query(100,ge=1,le=200),db:Session=Depends(get_db),u:CurrentUser=Depends(get_current_user)):
     check_scope(db,u,entity_id,business_line_id)
     q=select(alloc).join(Invoice,Invoice.id==alloc.c.invoice_id).where(Invoice.entity_id==entity_id,
+      Invoice.direction=="input",
       alloc.c.business_line_id==business_line_id,alloc.c.active.is_(True),alloc.c.id>after_id)
     taken=select(classify.c.id).where(classify.c.allocation_id==alloc.c.id,classify.c.active.is_(True)).exists()
     blocked=and_(Invoice.is_red.is_(True),Invoice.original_invoice_id.is_(None))
@@ -354,6 +355,8 @@ def claim_batch(p:Claim,db:Session=Depends(get_db),u:CurrentUser=Depends(get_cur
         inv=invoice(db,a["invoice_id"],True)
         if inv.entity_id!=p.entity_id or a["business_line_id"]!=p.business_line_id:
             fail("SCOPE_MISMATCH","发票 "+inv.invoice_no+" 不属于该主体和业务线",409)
+        if inv.direction!="input":
+            fail("NOT_INPUT_INVOICE","开具发票不进入项目领取池",422)
         if inv.is_red:
             if inv.original_invoice_id is None:
                 fail("RED_NOT_LINKED","红票 "+inv.invoice_no+" 尚未关联原蓝票，不能领取",422)
