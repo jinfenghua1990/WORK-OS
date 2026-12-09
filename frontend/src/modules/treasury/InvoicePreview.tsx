@@ -4,6 +4,16 @@ import "./invoice-preview.css";
 
 const show = (value?: string | null) => (value && String(value).trim() ? String(value) : "—");
 
+const RATE_COLORS: Record<string, string> = { "13": "blue", "9": "cyan", "6": "purple", "3": "orange", "1": "gold", "0": "default" };
+
+function rateTag(rate?: string | null) {
+  const text = (rate || "").trim();
+  if (!text) return "—";
+  if (/免税|不征税/.test(text)) return <Tag>免税</Tag>;
+  const key = text.replace("%", "").replace(/\.0+$/, "").trim();
+  return <Tag color={RATE_COLORS[key] ?? "default"}>{text}</Tag>;
+}
+
 const toNumber = (value?: string | null): number | null => {
   if (value === null || value === undefined || !String(value).trim()) return null;
   const parsed = Number(value);
@@ -124,7 +134,7 @@ export function InvoicePreview({
                             {resolved.priceText}
                           </td>
                           <td>{show(line.amount)}</td>
-                          <td>{show(line.rate)}</td>
+                          <td>{rateTag(line.rate)}</td>
                           <td>{show(line.tax)}</td>
                         </tr>
                       );

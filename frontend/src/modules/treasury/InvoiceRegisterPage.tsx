@@ -20,6 +20,12 @@ const taxLabels: Record<string, string> = {
   non_deductible: "不可抵扣", void: "作废",
 };
 const empty: InvoiceRegisterDTO = {items:[],total:0,scope_total:0,unassigned:0,page:1,page_size:50};
+const RATE_COLORS: Record<string,string> = {"13":"blue","9":"cyan","6":"purple","3":"orange","1":"gold","0":"default"};
+const rateText=(value:string)=>{
+  const n=Number(value);
+  if(!Number.isFinite(n)) return value;
+  return n<=1?`${Math.round(n*100)}%`:`${n}%`;
+};
 
 export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}: Props) {
   const title = direction === "input" ? "取得发票" : "开具发票";
@@ -379,7 +385,11 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
           {title:"开票日期",dataIndex:"issue_date",width:110},
           {title:direction==="input"?"销售方":"购买方",dataIndex:"counterparty_name",width:210,ellipsis:{showTitle:false},render:(v:string)=><Tooltip title={v}><span>{v||"—"}</span></Tooltip>},
           {title:"开票内容",width:240,ellipsis:{showTitle:false},render:(_,r)=>{const s=itemSummary(r);return <Tooltip title={s}><span className={isOffsetRow(r)?"wos-strike":undefined}>{s}</span></Tooltip>}},
-          {title:"币种",dataIndex:"currency_code",width:65},
+          {title:"税率",width:120,render:(_,r)=>{
+            const rates=[...new Set(r.lines.map(l=>l.tax_rate).filter(Boolean))];
+            if(!rates.length) return "—";
+            return <Space size={4} wrap>{rates.map(v=><Tag key={v} color={RATE_COLORS[rateText(v).replace("%","")]??"default"}>{rateText(v)}</Tag>)}</Space>;
+          }},
           {title:"未税金额",dataIndex:"amount_excl_tax",align:"right",width:110,render:(v:string,r)=>strike(r,v)},
           {title:"税额",dataIndex:"tax_amount",align:"right",width:100,render:(v:string,r)=>strike(r,v)},
           {title:"价税合计",dataIndex:"total_amount",align:"right",width:120,render:(v:string,r)=>strike(r,v)},
