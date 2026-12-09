@@ -1,0 +1,424 @@
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends, Query
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.core.database import get_db
+from app.modules.foundation.deps import CurrentUser, get_current_user, require_roles
+from app.modules.ledger import service as ledger_service
+from app.modules.ledger.schemas import ApprovalRequestOut
+from app.modules.treasury import service
+from app.modules.treasury.models import (
+    BankAccount,
+    BankStatement,
+    BankTransaction,
+    Invoice,
+    OperatingExpense,
+    PersonalAdvance,
+    TaxReconciliationPeriod,
+    TaxUnbilledCohort,
+)
+from app.modules.treasury.schemas import (
+    BankAccountCreateRequest,
+    BankAccountOut,
+    BankStatementCreateRequest,
+    BankStatementOut,
+    BankTransactionOut,
+    BankTxClaimRequest,
+    BankTxDimensionsUpdateRequest,
+    ExpenseAllocateRequest,
+    ExpenseAllocationOut,
+    ExpenseRecallRequest,
+    ImportSyncResultOut,
+    InvoiceCreateRequest,
+    InvoiceOut,
+    InvoiceSubledgerLinkRequest,
+    InvoiceTaxCertChangeRequest,
+    OperatingExpenseCreateRequest,
+    OperatingExpenseOut,
+    PersonalAdvanceCreateRequest,
+    PersonalAdvanceOut,
+    TaxReconConfirmRequest,
+    TaxReconCreateRequest,
+    TaxReconPeriodOut,
+    TaxUnbilledCohortOut,
+)
+
+router = APIRouter(prefix="/api/v1/treasury", tags=["treasury"])
+
+FINANCE_WRITE_ROLES = ("owner", "finance_approver", "finance_clerk")
+
+
+@router.get("/status")
+def treasury_status(db: Session = Depends(get_db)) -> dict[str, object]:
+    return {
+        "module": "treasury",
+        "layer": "L3",
+        "stage": 3,
+        "status": "active",
+        "summary": "银行账户与六列流水、进销项发票隔离、经营费用分摊、个人垫付见票报销与电商税务未开票池 FIFO",
+        "counts": {
+            "bank_accounts": db.execute(select(func.count(BankAccount.id))).scalar_one(),
+            "bank_transactions": db.execute(select(func.count(BankTransaction.id))).scalar_one(),
+            "unclaimed_bank_transactions": db.execute(
+                select(func.count(BankTransaction.id)).where(BankTransaction.claim_status == "unclaimed")
+            ).scalar_one(),
+            "input_invoices": db.execute(select(func.count(Invoice.id)).where(Invoice.direction == "input")).scalar_one(),
+            "output_invoices": db.execute(select(func.count(Invoice.id)).where(Invoice.direction == "output")).scalar_one(),
+            "operating_expenses": db.execute(select(func.count(OperatingExpense.id))).scalar_one(),
+            "personal_advances": db.execute(select(func.count(PersonalAdvance.id))).scalar_one(),
+            "tax_reconciliations": db.execute(select(func.count(TaxReconciliationPeriod.id))).scalar_one(),
+        },
+    }
+
+
+@router.post("/sync-from-imports", response_model=ImportSyncResultOut)
+def sync_from_imports(
+    entity_id: int | None = None,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES)),
+) -> ImportSyncResultOut:
+    return service.sync_from_posted_imports(db, entity_id=entity_id, actor=actor)
+
+
+# ---------------------------------------------------------------------------
+# Bank Accounts, Statements & Transactions
+# ---------------------------------------------------------------------------
+
+@router.get("/bank-accounts", response_model=list[BankAccountOut])
+def list_bank_accounts(
+    entity_id: int | None = None,
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(get_current_user),
+) -> list[BankAccountOut]:
+    stmt = select(BankAccount).order_by(BankAccount.entity_id, BankAccount.account_code)
+    if entity_id is not None:
+        stmt = stmt.where(BankAccount.entity_id == entity_id)
+    return service.serialize_bank_accounts(db, list(db.execute(stmt).scalars().all()))
+
+
+@router.post("/bank-accounts", response_model=BankAccountOut)
+def create_bank_account(
+    payload: BankAccountCreateRequest,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES)),
+) -> BankAccountOut:
+    ba = service.create_bank_account(db, payload, actor)
+    return service.serialize_bank_accounts(db, [ba])[0]
+
+
+@router.get("/bank-statements", response_model=list[BankStatementOut])
+def list_bank_statements(
+    entity_id: int | None = None,
+    bank_account_id: int | None = None,
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(get_current_user),
+) -> list[BankStatementOut]:
+    stmt = select(BankStatement).order_by(BankStatement.period_ym.desc(), BankStatement.id.desc())
+    if entity_id is not None:
+        stmt = stmt.where(BankStatement.entity_id == entity_id)
+    if bank_account_id is not None:
+        stmt = stmt.where(BankStatement.bank_account_id == bank_account_id)
+    return service.serialize_bank_statements(db, list(db.execute(stmt).scalars().all()))
+
+
+@router.post("/bank-statements", response_model=BankStatementOut)
+def create_bank_statement(
+    payload: BankStatementCreateRequest,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES)),
+) -> BankStatementOut:
+    st = service.create_bank_statement(db, payload, actor)
+    return service.serialize_bank_statements(db, [st])[0]
+
+
+@router.get("/bank-transactions", response_model=list[BankTransactionOut])
+def list_bank_transactions(
+    entity_id: int | None = None,
+    bank_account_id: int | None = None,
+    period_ym: str | None = None,
+    claim_status: str | None = None,
+    direction: str | None = None,
+    limit: int = Query(default=200, ge=1, le=1000),
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(get_current_user),
+) -> list[BankTransactionOut]:
+    stmt = select(BankTransaction).order_by(BankTransaction.tx_date.desc(), BankTransaction.id.desc()).limit(limit)
+    if entity_id is not None:
+        stmt = stmt.where(BankTransaction.entity_id == entity_id)
+    if bank_account_id is not None:
+        stmt = stmt.where(BankTransaction.bank_account_id == bank_account_id)
+    if period_ym:
+        stmt = stmt.where(BankTransaction.period_ym == period_ym)
+    if claim_status:
+        stmt = stmt.where(BankTransaction.claim_status == claim_status)
+    if direction:
+        stmt = stmt.where(BankTransaction.direction == direction)
+    return service.serialize_bank_transactions(db, list(db.execute(stmt).scalars().all()))
+
+
+@router.patch("/bank-transactions/{tx_id}/dimensions", response_model=BankTransactionOut)
+def update_bank_tx_dimensions(
+    tx_id: int,
+    payload: BankTxDimensionsUpdateRequest,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES)),
+) -> BankTransactionOut:
+    tx = service.update_bank_tx_dimensions(db, tx_id, payload, actor)
+    return service.serialize_bank_transactions(db, [tx])[0]
+
+
+@router.post("/bank-transactions/{tx_id}/claim")
+def claim_bank_transaction(
+    tx_id: int,
+    payload: BankTxClaimRequest,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES)),
+) -> dict[str, object]:
+    return service.claim_bank_transaction(db, tx_id, payload, actor)
+
+
+# ---------------------------------------------------------------------------
+# Input & Output Invoices (Strict Direction Isolation Endpoints)
+# ---------------------------------------------------------------------------
+
+@router.get("/invoices/input", response_model=list[InvoiceOut])
+def list_input_invoices(
+    entity_id: int | None = None,
+    period_ym: str | None = None,
+    tax_status: str | None = None,
+    only_available_for_advance: bool = False,
+    limit: int = Query(default=200, ge=1, le=1000),
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(get_current_user),
+) -> list[InvoiceOut]:
+    stmt = (
+        select(Invoice)
+        .where(Invoice.direction == "input")
+        .order_by(Invoice.issue_date.desc(), Invoice.id.desc())
+        .limit(limit)
+    )
+    if entity_id is not None:
+        stmt = stmt.where(Invoice.entity_id == entity_id)
+    if period_ym:
+        stmt = stmt.where(Invoice.period_ym == period_ym)
+    if tax_status:
+        stmt = stmt.where(Invoice.tax_status == tax_status)
+    rows = service.serialize_invoices(db, list(db.execute(stmt).scalars().all()))
+    if only_available_for_advance:
+        rows = [r for r in rows if (not r.is_red) and r.tax_status != "void" and (not r.bound_to_advance)]
+    return rows
+
+
+@router.post("/invoices/input", response_model=InvoiceOut)
+def create_input_invoice(
+    payload: InvoiceCreateRequest,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES)),
+) -> InvoiceOut:
+    inv = service.create_invoice(db, direction="input", payload=payload, actor=actor)
+    return service.serialize_invoices(db, [inv])[0]
+
+
+@router.get("/invoices/output", response_model=list[InvoiceOut])
+def list_output_invoices(
+    entity_id: int | None = None,
+    period_ym: str | None = None,
+    tax_status: str | None = None,
+    limit: int = Query(default=200, ge=1, le=1000),
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(get_current_user),
+) -> list[InvoiceOut]:
+    stmt = (
+        select(Invoice)
+        .where(Invoice.direction == "output")
+        .order_by(Invoice.issue_date.desc(), Invoice.id.desc())
+        .limit(limit)
+    )
+    if entity_id is not None:
+        stmt = stmt.where(Invoice.entity_id == entity_id)
+    if period_ym:
+        stmt = stmt.where(Invoice.period_ym == period_ym)
+    if tax_status:
+        stmt = stmt.where(Invoice.tax_status == tax_status)
+    return service.serialize_invoices(db, list(db.execute(stmt).scalars().all()))
+
+
+@router.post("/invoices/output", response_model=InvoiceOut)
+def create_output_invoice(
+    payload: InvoiceCreateRequest,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES)),
+) -> InvoiceOut:
+    inv = service.create_invoice(db, direction="output", payload=payload, actor=actor)
+    return service.serialize_invoices(db, [inv])[0]
+
+
+@router.post("/invoices/{invoice_id}/tax-cert-change", response_model=ApprovalRequestOut)
+def submit_invoice_tax_cert_change(
+    invoice_id: int,
+    payload: InvoiceTaxCertChangeRequest,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES)),
+) -> ApprovalRequestOut:
+    req = service.submit_invoice_tax_cert_change(db, invoice_id, payload, actor)
+    return ledger_service.serialize_approval_requests(db, [req])[0]
+
+
+@router.post("/invoices/{invoice_id}/link-subledger")
+def link_invoice_subledger(
+    invoice_id: int,
+    payload: InvoiceSubledgerLinkRequest,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES)),
+) -> dict[str, object]:
+    link = service.link_invoice_to_subledger(db, invoice_id, payload, actor)
+    return {
+        "id": link.id,
+        "invoice_id": link.invoice_id,
+        "subledger_item_id": link.subledger_item_id,
+        "linked_amount": str(link.linked_amount),
+        "memo": link.memo,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Operating Expenses & Allocations
+# ---------------------------------------------------------------------------
+
+@router.get("/expenses", response_model=list[OperatingExpenseOut])
+def list_expenses(
+    entity_id: int | None = None,
+    period_ym: str | None = None,
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(get_current_user),
+) -> list[OperatingExpenseOut]:
+    stmt = select(OperatingExpense).order_by(OperatingExpense.expense_date.desc(), OperatingExpense.id.desc())
+    if entity_id is not None:
+        stmt = stmt.where(OperatingExpense.entity_id == entity_id)
+    if period_ym:
+        stmt = stmt.where(OperatingExpense.period_ym == period_ym)
+    return service.serialize_operating_expenses(db, list(db.execute(stmt).scalars().all()))
+
+
+@router.post("/expenses", response_model=OperatingExpenseOut)
+def create_expense(
+    payload: OperatingExpenseCreateRequest,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES)),
+) -> OperatingExpenseOut:
+    exp = service.create_operating_expense(db, payload, actor)
+    return service.serialize_operating_expenses(db, [exp])[0]
+
+
+@router.post("/expenses/{expense_id}/allocate", response_model=list[ExpenseAllocationOut])
+def allocate_expense(
+    expense_id: int,
+    payload: ExpenseAllocateRequest,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES)),
+) -> list[ExpenseAllocationOut]:
+    service.allocate_operating_expense(db, expense_id, payload, actor)
+    exp = db.execute(select(OperatingExpense).where(OperatingExpense.id == expense_id)).scalar_one()
+    return service.serialize_operating_expenses(db, [exp])[0].allocations
+
+
+@router.post("/expense-allocations/{allocation_id}/recall")
+def recall_expense_allocation(
+    allocation_id: int,
+    payload: ExpenseRecallRequest,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES)),
+) -> dict[str, object]:
+    alloc = service.recall_expense_allocation(db, allocation_id, payload, actor)
+    return {
+        "id": alloc.id,
+        "allocation_no": alloc.allocation_no,
+        "status": alloc.status,
+        "recall_journal_entry_id": alloc.recall_journal_entry_id,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Personal Advances (Hard Rule: Invoice Required)
+# ---------------------------------------------------------------------------
+
+@router.get("/personal-advances", response_model=list[PersonalAdvanceOut])
+def list_personal_advances(
+    entity_id: int | None = None,
+    status: str | None = None,
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(get_current_user),
+) -> list[PersonalAdvanceOut]:
+    stmt = select(PersonalAdvance).order_by(PersonalAdvance.claim_date.desc(), PersonalAdvance.id.desc())
+    if entity_id is not None:
+        stmt = stmt.where(PersonalAdvance.entity_id == entity_id)
+    if status:
+        stmt = stmt.where(PersonalAdvance.status == status)
+    return service.serialize_personal_advances(db, list(db.execute(stmt).scalars().all()))
+
+
+@router.post("/personal-advances")
+def create_personal_advance(
+    payload: PersonalAdvanceCreateRequest,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES)),
+) -> dict[str, object]:
+    adv, req = service.create_personal_advance(db, payload, actor)
+    return {
+        "advance": service.serialize_personal_advances(db, [adv])[0],
+        "approval_request": ledger_service.serialize_approval_requests(db, [req])[0],
+    }
+
+
+# ---------------------------------------------------------------------------
+# E-Commerce Tax Reconciliation & Unbilled Pool FIFO
+# ---------------------------------------------------------------------------
+
+@router.get("/tax-reconciliations", response_model=list[TaxReconPeriodOut])
+def list_tax_reconciliations(
+    entity_id: int | None = None,
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(get_current_user),
+) -> list[TaxReconPeriodOut]:
+    stmt = select(TaxReconciliationPeriod).order_by(TaxReconciliationPeriod.period_ym.desc(), TaxReconciliationPeriod.id.desc())
+    if entity_id is not None:
+        stmt = stmt.where(TaxReconciliationPeriod.entity_id == entity_id)
+    return service.serialize_tax_reconciliations(db, list(db.execute(stmt).scalars().all()))
+
+
+@router.post("/tax-reconciliations", response_model=TaxReconPeriodOut)
+def create_tax_reconciliation(
+    payload: TaxReconCreateRequest,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES)),
+) -> TaxReconPeriodOut:
+    recon = service.create_tax_reconciliation(db, payload, actor)
+    return service.serialize_tax_reconciliations(db, [recon])[0]
+
+
+@router.post("/tax-reconciliations/{recon_id}/confirm", response_model=TaxReconPeriodOut)
+def confirm_tax_reconciliation(
+    recon_id: int,
+    payload: TaxReconConfirmRequest,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES)),
+) -> TaxReconPeriodOut:
+    recon = service.confirm_tax_reconciliation(db, recon_id, payload, actor)
+    return service.serialize_tax_reconciliations(db, [recon])[0]
+
+
+@router.get("/tax-unbilled-cohorts", response_model=list[TaxUnbilledCohortOut])
+def list_tax_unbilled_cohorts(
+    entity_id: int | None = None,
+    only_open: bool = False,
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(get_current_user),
+) -> list[TaxUnbilledCohortOut]:
+    stmt = select(TaxUnbilledCohort).order_by(TaxUnbilledCohort.source_period_ym.asc(), TaxUnbilledCohort.id.asc())
+    if entity_id is not None:
+        stmt = stmt.where(TaxUnbilledCohort.entity_id == entity_id)
+    if only_open:
+        stmt = stmt.where(TaxUnbilledCohort.remaining_amount > 0)
+    return service.serialize_tax_cohorts(list(db.execute(stmt).scalars().all()))

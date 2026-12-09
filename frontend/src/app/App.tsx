@@ -11,6 +11,14 @@ import {
   JournalsPage,
   SubledgerPage,
 } from "../modules/ledger/LedgerViews";
+import {
+  BankTransactionsPage,
+  InputInvoicesPage,
+  OperatingExpensesPage,
+  OutputInvoicesPage,
+  PersonalAdvancesPage,
+  TaxReconciliationPage,
+} from "../modules/treasury/TreasuryViews";
 import { CockpitPage, PlannedStagePage } from "../modules/overview/OverviewAndPlannedViews";
 import { l1Api, type UserProfile } from "../shared/api/l1";
 
@@ -173,6 +181,18 @@ function AuthenticatedWorkbench({
         return <SubledgerPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       case "/ledger/accounts":
         return <AccountsAndPeriodsPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
+      case "/treasury/bank":
+        return <BankTransactionsPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
+      case "/treasury/expenses":
+        return <OperatingExpensesPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
+      case "/treasury/advances":
+        return <PersonalAdvancesPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
+      case "/treasury/invoices-in":
+        return <InputInvoicesPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
+      case "/treasury/invoices-out":
+        return <OutputInvoicesPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
+      case "/treasury/tax-recon":
+        return <TaxReconciliationPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       default:
         return <PlannedStagePage navItem={currentItem} onNavigate={goPath} />;
     }
@@ -196,7 +216,7 @@ function AuthenticatedWorkbench({
               <div className="wos-brand-title">
                 Work-OS <span className="wos-brand-ver">2.0</span>
               </div>
-              <div className="wos-brand-sub">阶段 2 · L2 财务引擎运行中</div>
+              <div className="wos-brand-sub">阶段 3 · L3 财务业务运行中</div>
             </div>
           </div>
 
@@ -277,7 +297,7 @@ function AuthenticatedWorkbench({
             <div className="wos-sidebar-footer-row">
               <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>当前实施阶段</span>
               <span className="mono" style={{ fontWeight: 700, color: "var(--brand-primary)" }}>
-                Stage 2
+                Stage 3
               </span>
             </div>
             <div className="wos-sidebar-footer-row">

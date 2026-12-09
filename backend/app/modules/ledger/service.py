@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import secrets
+from collections.abc import Callable
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any
@@ -49,6 +50,89 @@ DEFAULT_CONTROL_ACCOUNT_CODE = {
 }
 
 DEBIT_NORMAL_SUBLEDGER = {"ar", "advance_out"}
+
+ApprovalHook = Callable[[Session, ApprovalRequest, CurrentUser], None]
+_APPROVAL_APPROVE_HANDLERS: dict[str, ApprovalHook] = {}
+_APPROVAL_REJECT_HANDLERS: dict[str, ApprovalHook] = {}
+
+
+def register_approval_handler(
+    approval_type: str,
+    *,
+    on_approve: ApprovalHook,
+    on_reject: ApprovalHook | None = None,
+) -> None:
+    """Allow higher layers (L3/L4/L5) to register atomic dual-approval callbacks without L2 importing them."""
+    _APPROVAL_APPROVE_HANDLERS[approval_type] = on_approve
+    if on_reject is not None:
+        _APPROVAL_REJECT_HANDLERS[approval_type] = on_reject
+
+
+def create_approval_request(
+    db: Session,
+    *,
+    entity_id: int | None,
+    approval_type: str,
+    target_type: str,
+    target_id: str,
+    request_note: str,
+    payload_json: dict[str, Any],
+    actor: CurrentUser,
+    commit: bool = True,
+) -> ApprovalRequest:
+    existing_pending = db.execute(
+        select(ApprovalRequest).where(
+            ApprovalRequest.approval_type == approval_type,
+            ApprovalRequest.target_type == target_type,
+            ApprovalRequest.target_id == str(target_id),
+            ApprovalRequest.status == "pending",
+        )
+    ).scalar_one_or_none()
+    if existing_pending:
+        raise AppError(
+            "APPROVAL_ALREADY_PENDING",
+            f"目标单据已存在待审申请 {existing_pending.request_no}，请勿重复提交",
+            status_code=409,
+        )
+    req = ApprovalRequest(
+        request_no=_gen_no("APR"),
+        entity_id=entity_id,
+        approval_type=approval_type,
+        target_type=target_type,
+        target_id=str(target_id),
+        status="pending",
+        requested_by=actor.id,
+        request_note=request_note.strip(),
+        payload_json=payload_json,
+    )
+    db.add(req)
+    db.flush()
+    write_audit_log(
+        db,
+        actor_user_id=actor.id,
+        actor_username=actor.username,
+        action="approval.submit",
+        resource_type="approval_request",
+        resource_id=req.id,
+        after_snapshot={
+            "request_no": req.request_no,
+            "approval_type": approval_type,
+            "target_type": target_type,
+            "target_id": str(target_id),
+        },
+        ip_address=actor.ip_address,
+    )
+    if commit:
+        db.commit()
+        db.refresh(req)
+    return req
+
+
+def get_account_by_code(db: Session, code: str) -> Account:
+    acc = db.execute(select(Account).where(Account.code == code)).scalar_one_or_none()
+    if not acc:
+        raise AppError("ACCOUNT_NOT_FOUND", f"会计科目 {code} 不存在", status_code=404)
+    return acc
 
 
 def _gen_no(prefix: str, ref_date: date | None = None) -> str:
@@ -399,6 +483,7 @@ def create_journal_entry(
     actor: CurrentUser,
     *,
     auto_post: bool = False,
+    commit: bool = True,
 ) -> JournalEntry:
     entity, base_minor = _get_entity_and_base_minor(db, payload.entity_id)
     ensure_period_open(db, entity.id, payload.entry_date)
@@ -496,8 +581,9 @@ def create_journal_entry(
         },
         ip_address=actor.ip_address,
     )
-    db.commit()
-    db.refresh(entry)
+    if commit:
+        db.commit()
+        db.refresh(entry)
     return entry
 
 
@@ -652,8 +738,9 @@ def post_journal_entry_direct(db: Session, entry_id: int, actor: CurrentUser) ->
             status_code=409,
         )
     _post_journal_entry_internal(db, entry, actor)
-    db.commit()
-    db.refresh(entry)
+    if commit:
+        db.commit()
+        db.refresh(entry)
     return entry
 
 
@@ -664,6 +751,7 @@ def reverse_journal_entry(
     reversal_date: date,
     reason: str,
     actor: CurrentUser,
+    commit: bool = True,
 ) -> JournalEntry:
     orig = db.execute(select(JournalEntry).where(JournalEntry.id == entry_id)).scalar_one_or_none()
     if not orig:
@@ -734,8 +822,9 @@ def reverse_journal_entry(
         after_snapshot={"status": "reversed", "reversed_by_entry_id": rev.id, "reversal_no": rev.entry_no, "reason": reason},
         ip_address=actor.ip_address,
     )
-    db.commit()
-    db.refresh(rev)
+    if commit:
+        db.commit()
+        db.refresh(rev)
     return rev
 
 
@@ -786,6 +875,8 @@ def approve_request(db: Session, request_id: int, note: str, actor: CurrentUser)
             after_snapshot={"status": "closed", "period_ym": period.period_ym, "locked_by": actor.username},
             ip_address=actor.ip_address,
         )
+    elif req.approval_type in _APPROVAL_APPROVE_HANDLERS:
+        _APPROVAL_APPROVE_HANDLERS[req.approval_type](db, req, actor)
 
     req.status = "approved"
     req.approved_by = actor.id
@@ -827,6 +918,8 @@ def reject_request(db: Session, request_id: int, note: str, actor: CurrentUser) 
         period = db.execute(select(AccountingPeriod).where(AccountingPeriod.id == int(req.target_id))).scalar_one_or_none()
         if period and period.status == "closing_pending":
             period.status = "open"
+    elif req.approval_type in _APPROVAL_REJECT_HANDLERS:
+        _APPROVAL_REJECT_HANDLERS[req.approval_type](db, req, actor)
 
     req.status = "rejected"
     req.approved_by = actor.id
@@ -864,7 +957,13 @@ def _resolve_account_by_id_or_code(db: Session, account_id: int | None, default_
     return acc
 
 
-def create_subledger_item(db: Session, payload: SubledgerItemCreateRequest, actor: CurrentUser) -> SubledgerItem:
+def create_subledger_item(
+    db: Session,
+    payload: SubledgerItemCreateRequest,
+    actor: CurrentUser,
+    *,
+    commit: bool = True,
+) -> SubledgerItem:
     entity, base_minor = _get_entity_and_base_minor(db, payload.entity_id)
     ensure_period_open(db, entity.id, payload.doc_date)
 
@@ -930,6 +1029,7 @@ def create_subledger_item(db: Session, payload: SubledgerItemCreateRequest, acto
             ),
             actor,
             auto_post=True,
+            commit=False,
         )
         journal_id = je.id
 
@@ -976,8 +1076,9 @@ def create_subledger_item(db: Session, payload: SubledgerItemCreateRequest, acto
         },
         ip_address=actor.ip_address,
     )
-    db.commit()
-    db.refresh(item)
+    if commit:
+        db.commit()
+        db.refresh(item)
     return item
 
 
@@ -987,6 +1088,7 @@ def settle_subledger_item(
     item_id: int,
     payload: SubledgerSettleRequest,
     actor: CurrentUser,
+    commit: bool = True,
 ) -> SubledgerSettlement:
     """Settle AR/AP item (full or partial), compute exact realized FX gain/loss, and post balanced JE."""
     item = db.execute(select(SubledgerItem).where(SubledgerItem.id == item_id)).scalar_one_or_none()
@@ -1199,8 +1301,9 @@ def settle_subledger_item(
         },
         ip_address=actor.ip_address,
     )
-    db.commit()
-    db.refresh(settlement)
+    if commit:
+        db.commit()
+        db.refresh(settlement)
     return settlement
 
 
