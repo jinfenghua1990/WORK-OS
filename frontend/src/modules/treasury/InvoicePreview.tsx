@@ -1,8 +1,42 @@
 import { Button, Modal, Space, Tag } from "antd";
-import type { InvoicePreviewDTO } from "../../shared/api/l3";
+import type { InvoicePreviewDTO, InvoicePreviewLineDTO } from "../../shared/api/l3";
 import "./invoice-preview.css";
 
 const show = (value?: string | null) => (value && String(value).trim() ? String(value) : "—");
+
+const toNumber = (value?: string | null): number | null => {
+  if (value === null || value === undefined || !String(value).trim()) return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+};
+
+const formatNumber = (value: number): string => {
+  const rounded = Math.round(value * 1e6) / 1e6;
+  return String(rounded);
+};
+
+/**
+ * 原件汇总表常常只有金额，没有数量与单价（如铁路票只有票价）。
+ * 这里按金额推定 数量=1、单价=金额，并在界面上明确标注为推定值，避免看起来"缺列"。
+ */
+function resolveLine(line: InvoicePreviewLineDTO) {
+  const quantity = toNumber(line.quantity);
+  const price = toNumber(line.price);
+  const amount = toNumber(line.amount);
+
+  const derivedQuantity = quantity === null && amount !== null;
+  const quantityShown = derivedQuantity ? 1 : quantity;
+
+  const derivedPrice = price === null && amount !== null && quantityShown !== null && quantityShown !== 0;
+  const priceShown = derivedPrice ? (amount as number) / (quantityShown as number) : price;
+
+  return {
+    quantityText: quantityShown === null ? "—" : formatNumber(quantityShown),
+    priceText: priceShown === null ? "—" : formatNumber(priceShown),
+    derivedQuantity,
+    derivedPrice,
+  };
+}
 
 export function InvoicePreview({
   data,
@@ -74,18 +108,27 @@ export function InvoicePreview({
                 </thead>
                 <tbody>
                   {data.lines.length ? (
-                    data.lines.map((line, index) => (
-                      <tr key={index}>
-                        <td>{show(line.name)}</td>
-                        <td>{show(line.spec)}</td>
-                        <td>{show(line.unit)}</td>
-                        <td>{show(line.quantity)}</td>
-                        <td>{show(line.price)}</td>
-                        <td>{show(line.amount)}</td>
-                        <td>{show(line.rate)}</td>
-                        <td>{show(line.tax)}</td>
-                      </tr>
-                    ))
+                    data.lines.map((line, index) => {
+                      const resolved = resolveLine(line);
+                      return (
+                        <tr key={index}>
+                          <td>{show(line.name)}</td>
+                          <td>{show(line.spec)}</td>
+                          <td>{show(line.unit)}</td>
+                          <td className={resolved.derivedQuantity ? "invoice-derived" : undefined}
+                              title={resolved.derivedQuantity ? "原件未提供数量，按 1 推定" : undefined}>
+                            {resolved.quantityText}
+                          </td>
+                          <td className={resolved.derivedPrice ? "invoice-derived" : undefined}
+                              title={resolved.derivedPrice ? "原件未提供单价，按 金额÷数量 推定" : undefined}>
+                            {resolved.priceText}
+                          </td>
+                          <td>{show(line.amount)}</td>
+                          <td>{show(line.rate)}</td>
+                          <td>{show(line.tax)}</td>
+                        </tr>
+                      );
+                    })
                   ) : (
                     <tr><td colSpan={8} className="invoice-no-lines">原始汇总表中未找到对应明细</td></tr>
                   )}
@@ -110,6 +153,14 @@ export function InvoicePreview({
               </div>
               <div className="invoice-paper-bottom">开票人：{show(data.extra.issuer)}</div>
             </article>
+            {data.lines.some((line) => {
+              const resolved = resolveLine(line);
+              return resolved.derivedQuantity || resolved.derivedPrice;
+            }) && (
+              <div className="invoice-derived-note">
+                标注为浅色的数量 / 单价为按金额推定的参考值（原件汇总表未提供），金额、税率、税额均为原件数据。
+              </div>
+            )}
           </div>
           <div className="preview-processing">
             <Tag color={data.record.is_red ? "red" : "blue"}>{data.record.is_red ? "红字发票" : "财务加工"}</Tag>

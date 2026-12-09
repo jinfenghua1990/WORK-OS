@@ -171,6 +171,21 @@
   text-align: center !important;
   color: #7d7774;
 }
+.invoice-derived {
+  color: #a89f9b;
+  font-style: italic;
+  cursor: help;
+}
+.invoice-derived-note {
+  margin-top: 8px;
+  padding: 6px 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #8a817d;
+  border: 1px solid var(--invoice-ink);
+  border-radius: 3px;
+  background: #fdfaf8;
+}
 .invoice-grand-total {
   display: flex;
   align-items: center;
