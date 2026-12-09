@@ -370,7 +370,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
             }
             return <Tag color="blue">蓝字</Tag>;
           }},
-          ...(direction==="input"?[{title:"认证状态",width:125,render:(_:unknown,r:InvoiceDTO)=>taxLabels[r.tax_status]??r.tax_status}]:[{title:"票据状态",width:90,render:(_:unknown,r:InvoiceDTO)=>r.tax_status==="void"?"作废":"已登记"}]),
+          ...(direction==="output"?[{title:"票据状态",width:90,render:(_:unknown,r:InvoiceDTO)=>r.tax_status==="void"?"作废":"已登记"}]:[]),
           {title:"经营主体",width:180,ellipsis:{showTitle:false},render:(_,r)=>{const n=entityName(r.entity_id);return <Tooltip title={n}><span>{n}</span></Tooltip>}},
           {title:"发票号码",dataIndex:"invoice_no",width:190,ellipsis:true,render:(v:string,r)=>strike(r,v)},
           {title:"开票日期",dataIndex:"issue_date",width:110},
