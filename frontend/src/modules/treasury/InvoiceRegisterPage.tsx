@@ -313,24 +313,24 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
               onChange={v=>void changeBusinessLine(r,v)}
             />
           ):businessName(r.business_line_id)},
-          {title:"经营主体",width:180,render:(_,r)=>entityName(r.entity_id)},
-          {title:"发票号码",dataIndex:"invoice_no",width:190,render:(v:string,r)=>strike(r,v)},
-          {title:"开票日期",dataIndex:"issue_date",width:115},
-          {title:direction==="input"?"销售方":"购买方",dataIndex:"counterparty_name",width:210},
+          {title:"经营主体",width:180,ellipsis:{showTitle:false},render:(_,r)=>{const n=entityName(r.entity_id);return <Tooltip title={n}><span>{n}</span></Tooltip>}},
+          {title:"发票号码",dataIndex:"invoice_no",width:190,ellipsis:true,render:(v:string,r)=>strike(r,v)},
+          {title:"开票日期",dataIndex:"issue_date",width:110},
+          {title:direction==="input"?"销售方":"购买方",dataIndex:"counterparty_name",width:210,ellipsis:{showTitle:false},render:(v:string)=><Tooltip title={v}><span>{v||"—"}</span></Tooltip>},
           {title:"开票内容",width:240,ellipsis:{showTitle:false},render:(_,r)=>{const s=itemSummary(r);return <Tooltip title={s}><span className={isOffsetRow(r)?"wos-strike":undefined}>{s}</span></Tooltip>}},
           {title:"币种",dataIndex:"currency_code",width:65},
           {title:"未税金额",dataIndex:"amount_excl_tax",align:"right",width:110,render:(v:string,r)=>strike(r,v)},
           {title:"税额",dataIndex:"tax_amount",align:"right",width:100,render:(v:string,r)=>strike(r,v)},
           {title:"价税合计",dataIndex:"total_amount",align:"right",width:120,render:(v:string,r)=>strike(r,v)},
-          {title:"红蓝字 / 对冲",width:170,render:(_,r)=>{
+          {title:"红蓝字 / 对冲",width:150,ellipsis:{showTitle:false},render:(_,r)=>{
             if(r.is_red){
-              return <div><Tag color="red">红字冲销</Tag>{r.original_invoice_no&&<div style={{fontSize:11,color:"#8c8c8c"}}>对冲蓝票 {r.original_invoice_no}</div>}</div>;
+              return <Tooltip title={r.original_invoice_no?`对冲蓝票：${r.original_invoice_no}`:"红字冲销"}><Tag color="red">红字冲销</Tag></Tooltip>;
             }
             if(r.red_offset_status==="full"){
-              return <div><Tag color="default">蓝字·已全额红冲</Tag>{!!r.red_offset_invoice_nos?.length&&<div style={{fontSize:11,color:"#8c8c8c"}}>红票 {r.red_offset_invoice_nos.join(", ")}</div>}</div>;
+              return <Tooltip title={r.red_offset_invoice_nos?.length?`红票：${r.red_offset_invoice_nos.join(", ")}`:"已全额红冲"}><Tag color="default">蓝字·已全额红冲</Tag></Tooltip>;
             }
             if(r.red_offset_status==="partial"){
-              return <div><Tag color="orange">蓝字·部分红冲 (-{r.red_flushed_amount})</Tag>{!!r.red_offset_invoice_nos?.length&&<div style={{fontSize:11,color:"#8c8c8c"}}>红票 {r.red_offset_invoice_nos.join(", ")}</div>}</div>;
+              return <Tooltip title={r.red_offset_invoice_nos?.length?`红票：${r.red_offset_invoice_nos.join(", ")}`:"部分红冲"}><Tag color="orange">蓝字·部分红冲 (-{r.red_flushed_amount})</Tag></Tooltip>;
             }
             return <Tag color="blue">蓝字</Tag>;
           }},
