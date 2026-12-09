@@ -159,10 +159,7 @@ export function SharedInvoicePage({currentUser,onNavigate}:{currentUser:UserProf
         <div className="wos-page-header">
             <div className="wos-page-title-row" style={{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap"}}>
                 <h1 className="wos-page-title" style={{margin:0}}>公共分摊发票</h1>
-                {!loading&&!failure&&<Space size={4} wrap>
-                    <Tag color="blue" style={{marginInlineEnd:0}}>共 {data.total}</Tag>
-                    <Tag color="green" style={{marginInlineEnd:0}}>无需项目领取</Tag>
-                </Space>}
+                {!loading&&!failure&&<Tag color="blue" style={{marginInlineEnd:0}}>共 {data.total}</Tag>}
             </div>
             <div className="wos-header-actions">
                 <Button onClick={()=>void reload()}>刷新</Button>
@@ -182,11 +179,10 @@ export function SharedInvoicePage({currentUser,onNavigate}:{currentUser:UserProf
                 <Input.Search allowClear value={keyword} placeholder="关键词：号码/单位/开票内容" style={{width:240}}
                     onChange={e=>{const v=e.target.value;setKeyword(v);if(!v){setSearch("");setPage(1)}}}
                     onSearch={v=>{setSearch(v.trim());setPage(1)}}/>
-                <span className="muted">房租、物流、推广等共同费用统一归到公共分摊，不进入项目领取池。</span>
             </Space>
             {failure&&<Alert style={{marginTop:10}} showIcon type="error" message="发票加载失败" description={failure}
                 action={<Button size="small" onClick={()=>void reload()}>重试</Button>}/>}
-            <Table rowKey="id" size="small" loading={loading} dataSource={data.items} style={{marginTop:10}} scroll={{x:1500}}
+            <Table rowKey="id" size="small" loading={loading} dataSource={data.items} style={{marginTop:10}} scroll={{x:1640}}
                 pagination={{current:page,pageSize,total:data.total,showSizeChanger:true,pageSizeOptions:["20","50","100"],
                     showTotal:n=>`共 ${n} 张`}}
                 onChange={p=>{setPage(p.current??1);setPageSize(p.pageSize??20)}}
@@ -194,15 +190,15 @@ export function SharedInvoicePage({currentUser,onNavigate}:{currentUser:UserProf
                 onRow={r=>({onDoubleClick:()=>void openFace(r)})}
                 columns={[
                     {title:"归属状态",width:110,fixed:"left",render:(_,r)=><Tag color={r.assignment_status==="unassigned"?"red":r.assignment_status==="partial"?"orange":"green"}>{status[r.assignment_status]??r.assignment_status}</Tag>},
-                    {title:"经营主体",width:170,ellipsis:true,render:(_,r)=>entityName(r.entity_id)},
-                    {title:"发票号码",dataIndex:"invoice_no",width:180,ellipsis:true},
+                    {title:"发票号码",dataIndex:"invoice_no",width:170,ellipsis:true},
                     {title:"开票日期",dataIndex:"issue_date",width:110},
-                    {title:"往来单位",dataIndex:"counterparty_name",width:180,ellipsis:true},
-                    {title:"开票内容",dataIndex:"item_summary",width:240,ellipsis:true},
                     {title:"含税金额",dataIndex:"total",width:120,align:"right"},
                     {title:"未税",dataIndex:"net",width:110,align:"right"},
                     {title:"税额",dataIndex:"tax",width:100,align:"right"},
-                    {title:"公共分摊归属",width:220,render:(_,r)=>{
+                    {title:"经营主体",width:150,ellipsis:true,render:(_,r)=>entityName(r.entity_id)},
+                    {title:"往来单位",dataIndex:"counterparty_name",width:160,ellipsis:true},
+                    {title:"开票内容",dataIndex:"item_summary",width:200,ellipsis:true},
+                    {title:"公共分摊归属",width:200,render:(_,r)=>{
                         const own=r.allocations.filter(a=>a.business_line_code==="shared");
                         if(!own.length)return <span className="muted">—</span>;
                         return <Space size={4} wrap>{r.allocations.map(a=><Tag key={a.id} color={a.business_line_code==="shared"?"blue":undefined}>
