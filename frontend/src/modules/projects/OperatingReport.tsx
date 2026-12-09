@@ -1,11 +1,11 @@
-import { Alert, Button, Card, Input, Space, Table, Tag } from "antd";
+import { Alert, Button, Card, Input, Select, Space, Table, Tag } from "antd";
 import { useEffect, useState } from "react";
 import { apiFetch } from "../../shared/api/client";
 
 type Row=Record<string,string|number|null>;
 type Report={
   accounting:{period:string|null;currency:string;revenue:string|null;expense:string|null;profit:string|null;line_count:number;accounts:Row[]};
-  reconciliation:{currency:string;contracts:Row[];invoices:Row[];expense_invoices?:Row[];unmatched_verified_payments:{in:string;out:string};issues:Record<string,number>};
+  reconciliation:{currency:string;contracts:Row[];invoices:Row[];expense_invoices?:Row[];unmatched_verified_payments:{in:string;out:string};issues:Record<string,number>;contract_totals?:Record<string,Row>;issue_details?:Row[]};
 };
 const fields=(pairs:[string,string][])=>pairs.map(([dataIndex,title])=>({dataIndex,title,render:(v:unknown)=>v===null||v===undefined?"—":String(v)}));
 const status:Record<string,string>={draft:"草稿",signed:"已签订",performing:"履行中",completed:"已完成",terminated:"已终止"};
@@ -18,6 +18,7 @@ export function OperatingReport({projectId}:{projectId:number}){
   const [report,setReport]=useState<Report|null>(null);
   const [error,setError]=useState("");
   const [loading,setLoading]=useState(false);
+  const [issueFilter,setIssueFilter]=useState<string>();
   useEffect(()=>{
     const controller=new AbortController();
     setReport(null);setError("");setLoading(true);
@@ -41,6 +42,11 @@ export function OperatingReport({projectId}:{projectId:number}){
     {r&&<>
       <Card title={"合同累计执行核对（"+r.currency+"）"} size="small">
         <Alert type="info" message="合同金额为业务含税约定；只统计有效财务关联的实际收付款及已领取并归入合同的同币种发票。差额不是会计应收应付余额，负值表示超额。草稿/终止合同不计算差额。"/>
+        {r.contract_totals&&<Table size="small" pagination={false} rowKey="direction" scroll={{x:1000}}
+          dataSource={Object.entries(r.contract_totals).map(([key,value])=>({...value,direction:key}))}
+          columns={[{title:"合同方向",dataIndex:"direction",render:v=>v==="income"?"收入合同":"支出合同"},
+            ...fields([["count","有效合同数"],["contract_amount","合同金额"],["invoice_amount","已归合同票额"],["verified_payment","已核对收付"],["payment_remaining","待收 / 待付"],["payment_excess","超收 / 超付"],["invoice_remaining","待开 / 待取得"],["invoice_excess","超额票面"]])]} />}
+        <p>汇总仅含已签订、履行中、已完成合同；逐合同累计待收、待付和超额，互不抵消。</p>
         <Table size="small" rowKey="id" scroll={{x:1200}} dataSource={r.contracts} columns={[...fields([["contract_no","合同编号"],["name","合同名称"]]),{title:"合同类型",dataIndex:"contract_role_label"},{title:"补充协议归属",dataIndex:"parent_contract_no"},{title:"方向",dataIndex:"direction",render:v=>v==="income"?"收入":"支出"},{title:"状态",dataIndex:"status",render:v=><Tag>{status[String(v)]??String(v)}</Tag>},...fields([["gross_amount","合同金额"],["invoice_gross","已归合同含税票额"],["verified_payment","已核对收付"],["contract_invoice_gap","合同开票差额"],["contract_payment_gap","合同收付差额"]])]} />
       </Card>
       <Card title="项目累计发票与待核对事项" size="small">
@@ -48,7 +54,19 @@ export function OperatingReport({projectId}:{projectId:number}){
         {r.expense_invoices?.length? <><h4>已关联费用事项的取得发票</h4><Table size="small" rowKey="expense_id" dataSource={r.expense_invoices} columns={fields([["description","费用事项"],["count","发票张数"],["net","未税"],["tax","税额"],["gross","含税"]])}/></>:null}
         <p>未归合同或方向不符的已核对收款：{r.unmatched_verified_payments.in} {r.currency}；付款：{r.unmatched_verified_payments.out} {r.currency}</p>
         <Space wrap>{Object.entries(r.issues).map(([key,value])=><Tag key={key} color={value?"orange":"default"}>{labels[key]??key}：{value}</Tag>)}</Space>
+        {r.issue_details&&<>
+          <Space wrap style={{margin:"12px 0"}}><strong>待核对明细</strong><Select allowClear placeholder="全部异常类型" value={issueFilter}
+            style={{minWidth:260}} onChange={setIssueFilter} options={Object.entries(labels).map(([value,label])=>({value,label}))}/></Space>
+          <Table size="small" rowKey={v=>String(v.kind)+":"+String(v.record_id)} scroll={{x:1000}}
+            dataSource={r.issue_details.filter(v=>!issueFilter||v.kind===issueFilter)} pagination={{pageSize:10}}
+            columns={[{title:"异常类型",dataIndex:"kind",render:v=><Tag color="orange">{labels[String(v)]??String(v)}</Tag>},
+              ...fields([["record_id","记录 ID"],["reference","票号 / 往来单位"],["date","业务日期"]]),
+              {title:"方向",dataIndex:"direction",render:v=>({in:"收款",out:"付款",input:"取得",output:"开具"} as Record<string,string>)[String(v)]??String(v)},
+              ...fields([["amount","金额"],["currency","币种"],["contract_id","合同 ID"]]),
+              {title:"处理位置",render:(_,v)=>v.record_type==="payment"?"会议管理 / 收付款":"会议管理 / 发票档案"}]}/>
+        </>}
       </Card>
     </>}
   </Space>
 }
+

@@ -25,6 +25,15 @@ def test_operating_report_uses_only_scoped_posted_profit(stage2_client):
     assert report["accounting"]["profit"] is None
     assert Decimal(report["reconciliation"]["contracts"][0]["contract_payment_gap"]) == 1000
     assert report["reconciliation"]["issues"]["unverified_payment"] == 1
+    summary = report["reconciliation"]["contract_totals"]["income"]
+    assert Decimal(summary["contract_amount"]) == 1000
+    assert Decimal(summary["verified_payment"]) == 0
+    assert Decimal(summary["payment_remaining"]) == 1000
+    detail = report["reconciliation"]["issue_details"]
+    assert len(detail) == 1
+    assert detail[0]["kind"] == "unverified_payment"
+    assert detail[0]["contract_id"] == cid
+    assert Decimal(detail[0]["amount"]) == 200
     assert client.get(url, params={"period": "2026-13"}).status_code == 422
 
     period = client.post("/api/v1/ledger/periods", json={"entity_id": entity, "period_ym": "2027-01"})
