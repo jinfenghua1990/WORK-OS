@@ -131,7 +131,7 @@ def member_role(db: Session, project_id: int, user_id: int) -> str | None:
 def get_project(db: Session, project_id: int) -> ExhibitionProject:
     project = db.get(ExhibitionProject, project_id)
     if not project:
-        fail("PROJECT_NOT_FOUND", "展会项目不存在", 404)
+        fail("PROJECT_NOT_FOUND", "会务项目不存在", 404)
     return project
 
 
@@ -154,7 +154,7 @@ def can_view(db: Session, user: CurrentUser, project: ExhibitionProject) -> bool
 
 def ensure_view(db: Session, user: CurrentUser, project: ExhibitionProject) -> None:
     if not can_view(db, user, project):
-        fail("FORBIDDEN", "无权查看该展会项目", 403)
+        fail("FORBIDDEN", "无权查看该会务项目", 403)
 
 
 def can_manage_line(db: Session, user: CurrentUser, project: ExhibitionProject) -> bool:
@@ -173,7 +173,7 @@ def ensure_edit(db: Session, user: CurrentUser, project: ExhibitionProject, area
         return
     if role == "staff" and area in {"contract", "task", "expense"}:
         return
-    fail("FORBIDDEN", "无权修改该展会项目的业务数据", 403)
+    fail("FORBIDDEN", "无权修改该会务项目的业务数据", 403)
 
 
 def ensure_member_admin(db: Session, user: CurrentUser, project: ExhibitionProject) -> None:
@@ -208,7 +208,7 @@ def ensure_team_edit(db: Session, user: CurrentUser, entity_id: int, business_li
         return
     if "ops_clerk" in user.roles and (entity_id, business_line_id) in line_grants(db, user.id):
         return
-    fail("FORBIDDEN", "无权维护展会团队公共费用", 403)
+    fail("FORBIDDEN", "无权维护会务团队公共费用", 403)
 
 
 def audit(db: Session, user: CurrentUser, action: str, resource: str, resource_id, before=None, after=None):
@@ -280,7 +280,7 @@ class ProjectIn(BaseModel):
     business_line_id: int | None = None
     project_no: str | None = Field(default=None, max_length=32)
     name: str = Field(min_length=1, max_length=200)
-    project_type: Literal["exhibition", "meeting", "activity"] = "exhibition"
+    project_type: Literal["exhibition", "meeting", "activity"] = "meeting"
     organizer_party_id: int | None = None
     owner_user_id: int | None = None
     starts_on: date | None = None
@@ -654,9 +654,9 @@ def create_project(payload: ProjectIn, db: Session = Depends(get_db), user: Curr
         fail("ENTITY_INVALID", "经营主体无效", 422)
     line = find_line(db, "exhibition")
     if payload.business_line_id is not None and payload.business_line_id != line.id:
-        fail("BUSINESS_LINE_INVALID", "展会项目只能归属展会业务线", 422)
+        fail("BUSINESS_LINE_INVALID", "会务项目只能归属会务业务线", 422)
     if "owner" not in user.roles and not ("ops_clerk" in user.roles and (entity.id, line.id) in line_grants(db, user.id)):
-        fail("FORBIDDEN", "仅负责人或已授权展会业务岗可新建项目", 403)
+        fail("FORBIDDEN", "仅负责人或已授权会务业务岗可新建项目", 403)
     if payload.starts_on and payload.ends_on and payload.ends_on < payload.starts_on:
         fail("DATE_RANGE_INVALID", "结束日期不能早于开始日期")
     no = (payload.project_no or "").strip()
@@ -1450,10 +1450,10 @@ def list_expenses(
             or user.roles & (FINANCE_ROLES | AUDIT_ROLES)
             or ("ops_clerk" in user.roles and (entity, line) in line_grants(db, user.id))
         ):
-            fail("FORBIDDEN", "无权查看展会团队公共费用", 403)
+            fail("FORBIDDEN", "无权查看会务团队公共费用", 403)
         return expense_rows(db, None, entity)
     if project_id is None:
-        fail("PROJECT_REQUIRED", "请选择展会项目")
+        fail("PROJECT_REQUIRED", "请选择会务项目")
     project = get_project(db, project_id)
     ensure_view(db, user, project)
     return expense_rows(db, project.id)
@@ -1744,6 +1744,42 @@ def unlink_project_invoice(
 
 
 # ---------------------------------------------------------------- settlement
+
+@router.get("/operating-overview")
+def meeting_operating_overview(
+    period: str | None = Query(None, pattern=r"^[0-9]{4}-(0[1-9]|1[0-2])$"),
+    db: Session = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+):
+    query = select(ExhibitionProject).order_by(ExhibitionProject.entity_id, ExhibitionProject.id)
+    condition = visible_filter(db, user)
+    if condition is not None:
+        query = query.where(condition)
+    rows = []
+    totals = {}
+    for project in db.execute(query).scalars():
+        entity = db.get(Entity, project.entity_id)
+        result = operating_report.accounting(db, project, period)
+        row = {
+            "id": project.id, "entity_id": entity.id, "entity_name": entity.name,
+            "project_no": project.project_no, "name": project.name, "status": project.status,
+            "currency": result["currency"], "revenue": result["revenue"],
+            "expense": result["expense"], "profit": result["profit"], "line_count": result["line_count"],
+        }
+        rows.append(row)
+        key = (entity.id, result["currency"])
+        total = totals.setdefault(key, {"entity_id": entity.id, "entity_name": entity.name,
+            "currency": result["currency"], "project_count": 0, "booked_project_count": 0,
+            "revenue": Decimal("0"), "expense": Decimal("0"), "profit": Decimal("0")})
+        total["project_count"] += 1
+        if result["line_count"]:
+            total["booked_project_count"] += 1
+            for col in ("revenue", "expense", "profit"):
+                total[col] += Decimal(result[col])
+    return {"period": period, "projects": rows, "totals": [
+        {k: (str(v) if t["booked_project_count"] else None) if isinstance(v, Decimal) else v
+         for k, v in t.items()} for t in totals.values()]}
+
 
 @router.get("/projects/{project_id}/operating-report")
 def project_operating_report(

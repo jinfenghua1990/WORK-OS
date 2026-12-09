@@ -407,7 +407,7 @@ def create_target(p:Target,db:Session=Depends(get_db),u:CurrentUser=Depends(get_
     if active_line(db,p.business_line_id).code=="exhibition":
         if p.code.strip().upper().startswith("EX-COST-"):fail("RESERVED_CODE","该编号为系统费用归属保留编号",422)
         if p.kind!="meeting":
-            fail("EXHIBITION_REAL_PROJECT_REQUIRED","展会合同只能在真实会议项目内建立，不能成为独立发票领取目标",422)
+            fail("EXHIBITION_REAL_PROJECT_REQUIRED","会务合同只能在真实会议项目内建立，不能成为独立发票领取目标",422)
         from app.modules.projects.router import create_project, ProjectIn
         result=create_project(ProjectIn(entity_id=p.entity_id, project_no=p.code, name=p.name,project_type="meeting"),db,u)
         return dict(db.execute(select(targets).where(targets.c.id==result["target_id"])).mappings().one())
@@ -488,7 +488,7 @@ def claim_batch_impl(p:Claim,db:Session,u:CurrentUser,*,cost_claim=False,commit=
         else:
             if cost_claim:fail("COST_TARGET_INVALID","非团队/个人费用归属",422)
             link=db.execute(select(ExhibitionTargetLink).where(ExhibitionTargetLink.target_id==p.target_id,ExhibitionTargetLink.contract_id.is_(None))).scalar_one_or_none()
-            if not link:fail("LEGACY_TARGET","旧目标尚未绑定真实展会项目，请先人工核验",409)
+            if not link:fail("LEGACY_TARGET","旧目标尚未绑定真实会务项目，请先人工核验",409)
             project=db.execute(select(ExhibitionProject).where(ExhibitionProject.id==link.project_id).with_for_update()).scalar_one()
             ensure_edit(db,u,project,"invoice")
             if project.status in {"archived","settled","cancelled"}:

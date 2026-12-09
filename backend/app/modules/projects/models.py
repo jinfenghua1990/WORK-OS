@@ -42,6 +42,7 @@ TASK_STATUSES = ("todo", "doing", "done", "blocked")
 
 BUDGET_CATEGORIES = (
     "venue",
+    "accommodation",
     "booth",
     "equipment",
     "travel",
@@ -49,6 +50,7 @@ BUDGET_CATEGORIES = (
     "materials",
     "catering",
     "personnel",
+    "photography",
     "other",
 )
 
@@ -71,7 +73,7 @@ class ExhibitionProject(Base):
     business_line_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("business_lines.id"), nullable=False)
     project_no: Mapped[str] = mapped_column(String(32), nullable=False)
     name: Mapped[str] = mapped_column(String(200), nullable=False)
-    project_type: Mapped[str] = mapped_column(String(16), default="exhibition", nullable=False)
+    project_type: Mapped[str] = mapped_column(String(16), default="meeting", nullable=False)
     organizer_party_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("parties.id"), nullable=True)
     owner_user_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=True)
     starts_on: Mapped[date | None] = mapped_column(Date, nullable=True)

@@ -146,15 +146,15 @@ const GROUPS: { key: string; label: string; rows: WorkbenchEntry[] }[] = [
     rows: [
       {
         path: "/projects/exhibitions",
-        label: "展会预算与执行",
-        detail: "预算控制线与超支预警",
+        label: "会议管理",
+        detail: "酒店会务、预算及执行",
         icon: <ProjectOutlined />,
       },
       {
-        path: "/projects/samples",
-        label: "展会样品追踪",
-        detail: "样品领用与处置",
-        icon: <DeploymentUnitOutlined />,
+        path: "/projects/meetings/overview",
+        label: "会务经营总览",
+        detail: "按主体核对各会议已归属损益",
+        icon: <ProjectOutlined />,
       },
       {
         path: "/projects/alsvid",

@@ -70,7 +70,7 @@ export function CostClaimsPanel({entity,line,canWrite,user}:{entity:number;line:
   }
   const common=[{title:"发票号码",dataIndex:"invoice_no"},{title:"日期",dataIndex:"issue_date"},{title:"往来单位",dataIndex:"counterparty_name"},{title:"币种",dataIndex:"currency"},{title:"未税",dataIndex:"net"},{title:"税额",dataIndex:"tax"}];
   return <section>
-    <Alert type="info" showIcon message="会议、团队公共和个人归属共用展会发票池，同一分配只能领取一次。个人归属与付款人独立；领取仅登记业务用途，不生成会计凭证或费用账。"/>
+    <Alert type="info" showIcon message="会议、团队公共和个人归属共用会务发票池，同一分配只能领取一次。个人归属与付款人独立；领取仅登记业务用途，不生成会计凭证或费用账。"/>
     <Tabs activeKey={kind} onChange={k=>{setKind(k as Kind);setCursor(0);setArchiveCursor(0)}} items={[{key:"team",label:"团队公共发票"},{key:"personal",label:"个人发票档案"}]}/>
     {error&&<Alert type="error" message={error} closable onClose={()=>setError("")}/>}
     <Space style={{margin:"8px 0"}} wrap>
@@ -86,11 +86,11 @@ export function CostClaimsPanel({entity,line,canWrite,user}:{entity:number;line:
       {title:"财务实际状态",render:(_,r)=><><Tag color={r.reimbursement_state==="reimbursed"?"green":r.reimbursement_state==="invalid"?"red":"default"}>{stateNames[r.reimbursement_state]??r.reimbursement_state}</Tag>{r.reimbursement_amount&&<span>{r.reimbursement_amount}</span>}</>},
       {title:"操作",render:(_,r)=>canReceive||finance?<Button size="small" onClick={()=>{setRelease(r);setReleaseReason("");setError("")}}>撤回领取</Button>:null}
     ]}/>
-    {canReceive&&<><h4>展会待领取发票池</h4>
+    {canReceive&&<><h4>会务待领取发票池</h4>
       <Space style={{marginBottom:8}}><Button type="primary" disabled={!pick.length||busy} onClick={()=>{form.resetFields();form.setFieldsValue({payer_type:"company",reimbursement_intent:"none"});setClaimOpen(true)}}>领取选中 {pick.length} 张</Button><Button disabled={!cursor||busy} onClick={()=>setCursor(0)}>首页</Button><Button disabled={pool.length<100||busy} onClick={()=>setCursor(pool[pool.length-1].id)}>下一批</Button></Space>
       <Table<Pool> rowKey="id" size="small" loading={busy} dataSource={pool} rowSelection={{selectedRowKeys:pick,onChange:keys=>setPick(keys.map(Number))}} columns={[...common,{title:"票据类型",render:(_,r)=>r.is_red?<Tag color="red">红冲</Tag>:"蓝票"}]}/>
     </>}
-    <Modal open={claimOpen} title={kind==="team"?"领取至展会团队公共费用":"领取至个人费用档案"} onCancel={()=>{if(!saving)setClaimOpen(false)}} onOk={()=>void claim()} confirmLoading={saving} destroyOnClose>
+    <Modal open={claimOpen} title={kind==="team"?"领取至会务团队公共费用":"领取至个人费用档案"} onCancel={()=>{if(!saving)setClaimOpen(false)}} onOk={()=>void claim()} confirmLoading={saving} destroyOnClose>
       <Alert type="info" message="本批发票使用同一付款信息；红票继承原蓝票用途，不允许另设归属。"/>
       {error&&<Alert type="error" message={error}/>}
       <Form form={form} layout="vertical">
@@ -104,7 +104,7 @@ export function CostClaimsPanel({entity,line,canWrite,user}:{entity:number;line:
       </Form>
     </Modal>
     <Modal open={!!release} title="撤回发票领取" onCancel={()=>{if(!saving)setRelease(null)}} onOk={()=>void releaseClaim()} confirmLoading={saving} okButtonProps={{disabled:!releaseReason.trim()}}>
-      <Alert type="warning" message="发票回到展会待领取池，历史保留；已报销或已关账票据不得直接撤回。"/>
+      <Alert type="warning" message="发票回到会务待领取池，历史保留；已报销或已关账票据不得直接撤回。"/>
       {error&&<Alert type="error" message={error}/>}<Input.TextArea value={releaseReason} onChange={e=>setReleaseReason(e.target.value)} placeholder="撤回原因" maxLength={500}/>
     </Modal>
   </section>

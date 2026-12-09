@@ -168,8 +168,7 @@ const PATH_STAGE_MAP: Record<string, string> = {
   "/coffee/items": "阶段 4（L4 货品档案：成品 / 耗材 / 仓库主档）",
   "/coffee/recipes": "阶段 4（L4 预包装配方：成品入库耗材扣减）",
   "/coffee/sales": "阶段 5（L4 31 列销售明细账与 FIFO 结转）",
-  "/projects/exhibitions": "阶段 6（L5 展会预算与执行）",
-  "/projects/samples": "阶段 6（L5 展会样品盘点耗用）",
+  "/projects/exhibitions": "阶段 6（L5 会务预算与执行）",
   "/projects/alsvid": "阶段 7（L5 ALSVID 幂等 API 契约对接）",
   "/external/boundaries": "阶段 7（L5 外部系统隔离边界）",
 };

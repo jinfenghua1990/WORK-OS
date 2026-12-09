@@ -59,7 +59,7 @@ def ensure_recipient(db,u,entity_id,line_id,uid):
         fail("PERSON_INVALID","归属人员无效",422)
     if uid!=u.id and not db.execute(select(scope.c.user_id).where(scope.c.user_id==uid,
         scope.c.entity_id==entity_id,scope.c.business_line_id==line_id)).first():
-        fail("PERSON_SCOPE","归属人员未授权该展会主体",422)
+        fail("PERSON_SCOPE","归属人员未授权该会务主体",422)
     return person
 
 
@@ -98,7 +98,7 @@ def target_for_claim(db,u,p,line_id):
     old=db.execute(q).scalar_one_or_none()
     if old:return old
     code="EX-COST-TEAM" if p.kind=="team" else f"EX-COST-PERSON-{uid}"
-    name="展会团队公共费用" if p.kind=="team" else "展会个人 · "+person.display_name
+    name="会务团队公共费用" if p.kind=="team" else "会务个人 · "+person.display_name
     if db.execute(select(targets.c.id).where(targets.c.entity_id==p.entity_id,targets.c.business_line_id==line_id,targets.c.code==code)).first():
         fail("COST_TARGET_CONFLICT","费用目标编号已存在，请人工核验")
     tid=db.execute(insert(targets).values(entity_id=p.entity_id,business_line_id=line_id,code=code,name=name,kind="expense",active=True).returning(targets.c.id)).scalar_one()
@@ -118,7 +118,7 @@ def validate_metadata(db,u,p,line_id):
             fail("PAYER_INVALID","付款人无效",422)
         if payer.id!=u.id and not db.execute(select(scope.c.user_id).where(scope.c.user_id==payer.id,
             scope.c.entity_id==p.entity_id,scope.c.business_line_id==line_id)).first():
-            fail("PAYER_SCOPE","付款人未授权该经营主体展会业务",422)
+            fail("PAYER_SCOPE","付款人未授权该经营主体会务业务",422)
     elif p.payer_user_id is not None or p.reimbursement_intent!="none":
         fail("PAYER_INTENT","非个人付款不能设置个人报销",422)
 

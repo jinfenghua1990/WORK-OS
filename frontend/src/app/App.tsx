@@ -19,6 +19,7 @@ import {
   PersonalAdvancesPage,
   TaxReconciliationPage,
 } from "../modules/treasury/TreasuryViews";
+import { MeetingsOverview } from "../modules/projects/MeetingsOverview";
 import { ExhibitionWorkspace } from "../modules/projects/ExhibitionWorkspace";
 import { InvoiceRegisterPage } from "../modules/treasury/InvoiceRegisterPage";
 import { CoffeeInventoryPage, CoffeeItemArchivePage, CoffeePackagingRecipePage, CoffeeProcurementPage, CoffeeSalesPage } from "../modules/coffee/CoffeeViews";
@@ -226,8 +227,14 @@ function AuthenticatedWorkbench({
         return <SharedInvoicePage currentUser={user} onNavigate={goPath} />;
       case "/coffee/invoices":
         return <ProjectInvoiceInbox businessCode="coffee" currentUser={user} />;
+      case "/projects/meetings/overview":
+        return <MeetingsOverview />;
       case "/projects/exhibitions":
-        return <ExhibitionWorkspace currentUser={user} />;
+        return <ExhibitionWorkspace key="meetings" currentUser={user} />;
+      case "/projects/meetings/funding":
+        return <ExhibitionWorkspace key="meeting-funding" currentUser={user} mode="funding" />;
+      case "/projects/meetings/settlement":
+        return <ExhibitionWorkspace key="meeting-settlement" currentUser={user} mode="settlement" />;
       case "/projects/exhibitions/team":
         return <ExhibitionWorkspace key="team" currentUser={user} team />;
       case "/projects/exhibitions/invoices":

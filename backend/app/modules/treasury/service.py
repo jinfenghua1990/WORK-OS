@@ -2041,7 +2041,7 @@ def create_personal_advance(
             biz_alloc.c.active.is_(True),biz_alloc.c.business_line_id==ex_line)).mappings().first() if ex_line else None
         if ex_line is not None and (selected_line==ex_line or ex_alloc):
             if selected_line!=ex_line or not ex_alloc:
-                raise AppError("ADVANCE_EXHIBITION_SCOPE","先确认发票展会业务归属，禁止跨业务报销",status_code=409)
+                raise AppError("ADVANCE_EXHIBITION_SCOPE","先确认发票会务业务归属，禁止跨业务报销",status_code=409)
             project_claims=db.execute(select(ExhibitionTargetLink.project_id).select_from(biz_classify)
                 .join(ExhibitionTargetLink,ExhibitionTargetLink.target_id==biz_classify.c.target_id)
                 .where(biz_classify.c.allocation_id==ex_alloc["id"],biz_classify.c.active.is_(True))).scalars().all()
@@ -2053,7 +2053,7 @@ def create_personal_advance(
                 .where(biz_classify.c.allocation_id==ex_alloc["id"],biz_classify.c.active.is_(True))).first()
             if not project_claims:
                 if not cost_dest:
-                    raise AppError("ADVANCE_EXHIBITION_UNCLAIMED","请先在展会项目或团队/个人费用档案领取发票",status_code=409)
+                    raise AppError("ADVANCE_EXHIBITION_UNCLAIMED","请先在会务项目或团队/个人费用档案领取发票",status_code=409)
                 meta,_target=cost_dest
                 if meta.reimbursement_intent!="pending" or meta.payer_type!="employee" or not meta.payer_user_id:
                     raise AppError("ADVANCE_EXHIBITION_NOT_REIMBURSABLE","该发票未登记为个人垫付待报销",status_code=409)
@@ -2061,7 +2061,7 @@ def create_personal_advance(
                 raise AppError("ADVANCE_EXHIBITION_PROJECT","报销所属会议必须与已领取的发票一致",status_code=409)
             requested_amt=Decimal(str(it.amount if it.amount is not None else inv.total_amount))
             if requested_amt>ex_alloc["net"]+ex_alloc["tax"]:
-                raise AppError("ADVANCE_EXHIBITION_AMOUNT","报销金额不得超过展会发票已分配金额",status_code=409)
+                raise AppError("ADVANCE_EXHIBITION_AMOUNT","报销金额不得超过会务发票已分配金额",status_code=409)
 
         already_bound = db.execute(
             select(PersonalAdvanceItem).where(

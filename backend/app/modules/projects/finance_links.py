@@ -56,12 +56,12 @@ def target_record(db, kind, target_id, lock=False):
         q = q.with_for_update()
     target = db.execute(q).scalar_one_or_none()
     if not target:
-        fail("TARGET_NOT_FOUND", "展会业务记录不存在", 404)
+        fail("TARGET_NOT_FOUND", "会务业务记录不存在", 404)
     project = db.execute(select(ExhibitionProject).where(ExhibitionProject.id==target.project_id)
         .with_for_update()).scalar_one_or_none() if lock and target.project_id else (
         db.get(ExhibitionProject,target.project_id) if target.project_id else None)
     if kind != "expense" and not project:
-        fail("PROJECT_NOT_FOUND", "展会项目不存在", 404)
+        fail("PROJECT_NOT_FOUND", "会务项目不存在", 404)
     return target, project
 
 
@@ -170,7 +170,7 @@ def advance_check(db, target, project, item, advance):
         legacy_unclaimed=~select(classify.c.id).where(classify.c.allocation_id==alloc.c.id,classify.c.active.is_(True)).exists()
         aq = aq.where(or_(eligible_cost,legacy_unclaimed))
     if not db.execute(aq.limit(1)).first():
-        fail("ADVANCE_INVOICE_SCOPE", "发票未分配或未领取至对应展会项目")
+        fail("ADVANCE_INVOICE_SCOPE", "发票未分配或未领取至对应会务项目")
     party = db.get(Party,advance.employee_party_id)
     if not party or not party.is_active or party.entity_id not in (None,entity) or "employee" not in party.party_roles:
         fail("ADVANCE_EMPLOYEE_INVALID", "报销往来单位不是本主体有效员工")

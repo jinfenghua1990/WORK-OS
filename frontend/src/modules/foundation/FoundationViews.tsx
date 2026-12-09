@@ -132,7 +132,7 @@ export function MasterDataPage({ onNotify }: NotifyProps) {
             <span className="pill pill-success">已初始化</span>
           </div>
           <div className="kpi-value">{lines.length}</div>
-          <div className="kpi-foot">咖啡 / 展会 / 自行车 / 公共分摊</div>
+          <div className="kpi-foot">咖啡 / 会务 / 自行车 / 公共分摊</div>
         </div>
       </div>
 
