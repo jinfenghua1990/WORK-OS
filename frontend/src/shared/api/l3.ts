@@ -362,6 +362,11 @@ export const l3Api = {
     return req<InvoiceRegisterDTO>(`/api/v1/treasury/invoice-register/${direction}?${query}`);
   },
   invoiceFacePreview: (id: number) => req<InvoicePreviewDTO>(`/api/v1/treasury/invoices/${id}/preview`),
+  updateInvoiceBusinessLine: (id: number, business_line_id: number | null) =>
+    req<InvoiceDTO>(`/api/v1/treasury/invoices/${id}/business-line`, {
+      method: "PATCH",
+      body: JSON.stringify({ business_line_id }),
+    }),
   syncFromImports: (entityId?: number) =>
     req<ImportSyncResultDTO>(
       entityId ? `/api/v1/treasury/sync-from-imports?entity_id=${entityId}` : "/api/v1/treasury/sync-from-imports",

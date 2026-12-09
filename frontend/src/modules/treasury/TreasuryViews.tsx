@@ -125,6 +125,7 @@ export function BankTransactionsPage({ onNotify, onNavigate }: TreasuryPageProps
   const [batchMode, setBatchMode] = useState<"suspense" | "direct">("suspense");
   const [batchAccountId, setBatchAccountId] = useState<string>("");
   const [batchNote, setBatchNote] = useState<string>("");
+  const [batchConfirmOpen, setBatchConfirmOpen] = useState(false);
 
   const [dialog, setDialog] = useState<ClaimDialogState | null>(null);
 
@@ -328,10 +329,19 @@ export function BankTransactionsPage({ onNotify, onNavigate }: TreasuryPageProps
       onNotify("请先勾选至少一条银行流水");
       return;
     }
-    if (action === "claim" && batchMode === "direct" && !batchAccountId) {
-      onNotify("批量直接科目记账必须选择一个会计科目");
+    if (action === "claim" && batchMode === "direct") {
+      if (!batchAccountId) {
+        onNotify("批量直接科目记账必须选择一个会计科目");
+        return;
+      }
+      setBatchConfirmOpen(true);
       return;
     }
+    await runBatchAction(action);
+  };
+
+  const runBatchAction = async (action: "business_line" | "claim") => {
+    setBatchConfirmOpen(false);
     setBusy(true);
     let ok = 0;
     let fail = 0;
@@ -790,13 +800,40 @@ export function BankTransactionsPage({ onNotify, onNavigate }: TreasuryPageProps
         </div>
 
         <ConfigurableTable
-          tableKey="treasury_bank_transactions"
+          tableKey="treasury_bank_transactions_v2"
           columns={bankColumns}
           rows={filteredTxs}
           rowKey={(tx) => tx.id}
           emptyText="暂无匹配的银行流水。可点击右上角「从已确认导入批次同步」将已入库数据物化至本池。"
         />
       </div>
+
+      <Modal
+        open={batchConfirmOpen}
+        title="确认批量直接科目记账"
+        onCancel={() => setBatchConfirmOpen(false)}
+        onOk={() => void runBatchAction("claim")}
+        okText="确认生成草稿凭证"
+        cancelText="取消"
+        confirmLoading={busy}
+        width={520}
+      >
+        <div style={{ fontSize: 13, lineHeight: 1.7 }}>
+          <div>
+            将对已勾选的 <b>{selectedIds.length}</b> 条流水按<b>全额单科目</b>记账：
+          </div>
+          <div className="mono" style={{ margin: "6px 0" }}>
+            {postable.find((a) => String(a.id) === batchAccountId)?.code}{" "}
+            {postable.find((a) => String(a.id) === batchAccountId)?.name}
+          </div>
+          <div>
+            会生成 <b>{selectedIds.length}</b> 张草稿凭证并全部进入双人审批队列，复核通过后才过账。已核销、审批中或已暂挂的流水会被后端拒绝。
+          </div>
+          <div style={{ color: "var(--rose-text)", marginTop: 6 }}>
+            该操作不可批量撤销，请确认科目无误。
+          </div>
+        </div>
+      </Modal>
 
       <Modal
         open={dialog !== null}

@@ -46,6 +46,25 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
   const [batches,setBatches]=useState<InvoiceImportBatch[]>([]);
   const [historyOpen,setHistoryOpen]=useState(false);
   const [importError,setImportError]=useState("");
+  const [savingId,setSavingId]=useState<number|null>(null);
+
+  async function changeBusinessLine(row:InvoiceDTO, businessLineId:number|undefined){
+    if(!canWrite)return;
+    setSavingId(row.id);
+    try{
+      const updated=await l3Api.updateInvoiceBusinessLine(row.id, businessLineId ?? null);
+      setData(prev=>({
+        ...prev,
+        unassigned: prev.unassigned + (row.business_line_id===null?0:1) - (updated.business_line_id===null?0:1),
+        items: prev.items.map(it=>it.id===row.id?updated:it),
+      }));
+      onNotify(`发票 ${row.invoice_no} 归属已更新为「${businessName(updated.business_line_id)}」`);
+    }catch(e){
+      onNotify(e instanceof Error?e.message:"更新归属失败");
+    }finally{
+      setSavingId(null);
+    }
+  }
   async function history(){
     try{setBatches(await l3Api.invoiceImportBatches(direction));setHistoryOpen(true)}
     catch(e){onNotify(e instanceof Error?e.message:"读取批次失败")}
@@ -116,6 +135,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
       </div>
       <div className="wos-header-actions">
         <Button onClick={()=>setReload(n=>n+1)}>刷新</Button>
+        <Button onClick={()=>onNavigate("/treasury/invoices-assignment")}>多项目拆分归属</Button>
         <Button onClick={()=>void history()}>导入批次</Button><Button onClick={()=>onNavigate("/evidence/files")}>原件中心</Button>
         {canWrite&&<Button type="primary" onClick={()=>{setFile(null);setUploadEntity(entities.some(e=>e.id===entityId&&e.is_active)?entityId:undefined);setUploadOpen(true)}}>导入{title}</Button>}
       </div>
@@ -137,8 +157,19 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
         onChange={p=>{setPage(p.pageSize!==pageSize?1:p.current??1);setPageSize(p.pageSize??50)}}
         locale={{emptyText:failure?"读取失败":loading?"正在读取":"当前范围暂无发票台账数据"}}
         onRow={r=>({onDoubleClick:()=>void openFace(r)})} columns={[
-          {title:"归属状态",width:180,fixed:"left",render:(_,r)=>ownership(r)},
-          {title:"所属业务",width:150,render:(_,r)=>businessName(r.business_line_id)},
+          {title:"归属状态",width:165,fixed:"left",render:(_,r)=>ownership(r)},
+          {title:"所属业务（可调整）",width:180,render:(_,r)=>canWrite&&r.tax_status!=="void"?(
+            <Select
+              size="small"
+              allowClear
+              placeholder="未归属 · 点击选择"
+              style={{width:"100%"}}
+              loading={savingId===r.id}
+              value={r.business_line_id??undefined}
+              options={lines.filter(l=>l.is_active).map(l=>({value:l.id,label:l.name}))}
+              onChange={v=>void changeBusinessLine(r,v)}
+            />
+          ):businessName(r.business_line_id)},
           {title:"经营主体",width:180,render:(_,r)=>entityName(r.entity_id)},
           {title:"发票号码",dataIndex:"invoice_no",width:190},
           {title:"开票日期",dataIndex:"issue_date",width:115},
