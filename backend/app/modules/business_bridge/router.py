@@ -366,6 +366,12 @@ def inbox(entity_id:int,business_line_id:int,claim:str=Query("all",pattern="^(al
     q=select(alloc).join(Invoice,Invoice.id==alloc.c.invoice_id).where(Invoice.entity_id==entity_id,
       Invoice.direction=="input",
       alloc.c.business_line_id==business_line_id,alloc.c.active.is_(True),alloc.c.id>after_id)
+    if active_line(db,business_line_id).code=="exhibition" and not set(u.roles)&set(FINANCE):
+        from app.modules.projects.models import ExhibitionCostTarget
+        private=select(classify.c.id).join(ExhibitionCostTarget,ExhibitionCostTarget.target_id==classify.c.target_id).where(
+            classify.c.allocation_id==alloc.c.id,classify.c.active.is_(True),
+            ExhibitionCostTarget.kind=="personal",ExhibitionCostTarget.person_user_id!=u.id).exists()
+        q=q.where(~private)
     taken=select(classify.c.id).where(classify.c.allocation_id==alloc.c.id,classify.c.active.is_(True)).exists()
     blocked=and_(Invoice.is_red.is_(True),Invoice.original_invoice_id.is_(None))
     if claim=="claimed": q=q.where(taken,~blocked)
@@ -384,6 +390,9 @@ def inbox(entity_id:int,business_line_id:int,claim:str=Query("all",pattern="^(al
 def list_targets(entity_id:int,business_line_id:int,db:Session=Depends(get_db),u:CurrentUser=Depends(get_current_user)):
     check_scope(db,u,entity_id,business_line_id)
     result=rows(db,select(targets).where(targets.c.entity_id==entity_id,targets.c.business_line_id==business_line_id,targets.c.active.is_(True)).order_by(targets.c.code))
+    if active_line(db,business_line_id).code=="exhibition":
+        from app.modules.projects.models import ExhibitionCostTarget
+        result=[t for t in result if not db.get(ExhibitionCostTarget,t["id"])]
     # Meeting archive totals come from claimed allocations only; no ledger side effects.
     for t in result:
         agg=db.execute(select(func.count(classify.c.id),func.coalesce(func.sum(classify.c.net),0),func.coalesce(func.sum(classify.c.tax),0))
@@ -396,6 +405,7 @@ def create_target(p:Target,db:Session=Depends(get_db),u:CurrentUser=Depends(get_
     check_scope(db,u,p.entity_id,p.business_line_id,True)
     if not db.get(Entity,p.entity_id):fail("ENTITY","主体不存在",404)
     if active_line(db,p.business_line_id).code=="exhibition":
+        if p.code.strip().upper().startswith("EX-COST-"):fail("RESERVED_CODE","该编号为系统费用归属保留编号",422)
         if p.kind!="meeting":
             fail("EXHIBITION_REAL_PROJECT_REQUIRED","展会合同只能在真实会议项目内建立，不能成为独立发票领取目标",422)
         from app.modules.projects.router import create_project, ProjectIn
@@ -446,7 +456,11 @@ class Claim(BaseModel):
 
 @router.post("/project/claims")
 def claim_batch(p:Claim,db:Session=Depends(get_db),u:CurrentUser=Depends(get_current_user)):
-    """Project claims N pool invoices into one meeting in a single transaction.
+    return claim_batch_impl(p,db,u)
+
+
+def claim_batch_impl(p:Claim,db:Session,u:CurrentUser,*,cost_claim=False,commit=True):
+    """Project claims N pool invoices into one destination in a single transaction.
 
     A claimed invoice can never be claimed again by another meeting: rule 4 of the
     design (one invoice, one archive). Re-claiming to the same meeting is a no-op.
@@ -467,12 +481,18 @@ def claim_batch(p:Claim,db:Session=Depends(get_db),u:CurrentUser=Depends(get_cur
     if line.code=="exhibition":
         from app.modules.projects.models import ExhibitionTargetLink, ExhibitionProject
         from app.modules.projects.router import ensure_edit
-        link=db.execute(select(ExhibitionTargetLink).where(ExhibitionTargetLink.target_id==p.target_id,ExhibitionTargetLink.contract_id.is_(None))).scalar_one_or_none()
-        if not link:fail("LEGACY_TARGET","旧目标尚未绑定真实展会项目，请先人工核验",409)
-        project=db.execute(select(ExhibitionProject).where(ExhibitionProject.id==link.project_id).with_for_update()).scalar_one()
-        ensure_edit(db,u,project,"invoice")
-        if project.status in {"archived","settled","cancelled"}:
-            fail("PROJECT_CLOSED","已结清、归档或取消的项目不能领取发票")
+        from app.modules.projects.cost_claims import check_target_access
+        cost=check_target_access(db,u,p.target_id)
+        if cost:
+            if not cost_claim:fail("USE_COST_CLAIM","团队/个人发票须通过费用档案领取并登记付款用途",422)
+        else:
+            if cost_claim:fail("COST_TARGET_INVALID","非团队/个人费用归属",422)
+            link=db.execute(select(ExhibitionTargetLink).where(ExhibitionTargetLink.target_id==p.target_id,ExhibitionTargetLink.contract_id.is_(None))).scalar_one_or_none()
+            if not link:fail("LEGACY_TARGET","旧目标尚未绑定真实展会项目，请先人工核验",409)
+            project=db.execute(select(ExhibitionProject).where(ExhibitionProject.id==link.project_id).with_for_update()).scalar_one()
+            ensure_edit(db,u,project,"invoice")
+            if project.status in {"archived","settled","cancelled"}:
+                fail("PROJECT_CLOSED","已结清、归档或取消的项目不能领取发票")
     locked=rows(db,select(alloc).where(alloc.c.id.in_(ids),alloc.c.active.is_(True)).order_by(alloc.c.id).with_for_update())
     found={a["id"] for a in locked}
     missing=[i for i in ids if i not in found]
@@ -496,20 +516,19 @@ def claim_batch(p:Claim,db:Session=Depends(get_db),u:CurrentUser=Depends(get_cur
         if existing:
             if all(x["target_id"]==p.target_id for x in existing):
                 skipped+=1; continue
-            others=db.execute(select(targets.c.code).where(targets.c.id.in_([x["target_id"] for x in existing]))).scalars().all()
-            fail("ALREADY_CLAIMED","发票 "+inv.invoice_no+" 已被 "+"/".join([x for x in others if x] or ["其它会议"])+" 领取，不能重复领取",409)
+            fail("ALREADY_CLAIMED","发票 "+inv.invoice_no+" 已被其他归属领取，不能重复领取",409)
         guard(db,inv,version(db,inv.id))
         guard_reimbursement(db,inv)
         if not (a["net"] or 0) and not (a["tax"] or 0):
             fail("ZERO","发票 "+inv.invoice_no+" 分配金额为零，无法领取",422)
-        db.execute(insert(classify).values(allocation_id=a["id"],target_id=p.target_id,
-            net=a["net"],tax=a["tax"],reason=p.reason,created_by=u.id))
+        claim_id=db.execute(insert(classify).values(allocation_id=a["id"],target_id=p.target_id,
+            net=a["net"],tax=a["tax"],reason=p.reason,created_by=u.id).returning(classify.c.id)).scalar_one()
         bumped=version(db,inv.id); bump(db,inv.id,bumped)
         audit(db,u,"invoice.claim",inv.id,{"target_id":None},
             {"target_id":p.target_id,"target_code":tgt["code"],"allocation_id":a["id"],
              "net":str(a["net"]),"tax":str(a["tax"]),"reason":p.reason})
-        claimed.append({"invoice_no":inv.invoice_no,"allocation_id":a["id"],"net":str(a["net"]),"tax":str(a["tax"])})
-    db.commit()
+        claimed.append({"invoice_no":inv.invoice_no,"allocation_id":a["id"],"net":str(a["net"]),"tax":str(a["tax"]),"claim_id":claim_id,"is_red":inv.is_red})
+    if commit:db.commit()
     return {"target":{"id":tgt["id"],"code":tgt["code"],"name":tgt["name"]},"claimed":len(claimed),
         "skipped":skipped,"invoices":claimed,
         "claimed_net":str(sum((Decimal(x["net"]) for x in claimed),Decimal("0"))),
@@ -545,6 +564,9 @@ def release_claim(allocation_id:int,p:Release,db:Session=Depends(get_db),u:Curre
     if p.target_id is not None:q=q.where(classify.c.target_id==p.target_id)
     old=rows(db,q.order_by(classify.c.id))
     if not old:fail("NOT_CLAIMED","该发票当前没有被领取，无需撤回",409)
+    if active_line(db,p.business_line_id).code=="exhibition":
+        from app.modules.projects.cost_claims import check_target_access
+        for c in old:check_target_access(db,u,c["target_id"])
     if active_line(db,p.business_line_id).code=="exhibition" and not set(u.roles)&set(FINANCE):
         from app.modules.projects.models import ExhibitionTargetLink, ExhibitionProject
         from app.modules.projects.router import ensure_edit
@@ -581,6 +603,8 @@ def claim_history(allocation_id:int,db:Session=Depends(get_db),u:CurrentUser=Dep
     if not set(u.roles)&set(FINANCE):check_scope(db,u,inv.entity_id,a["business_line_id"])
     items=[]
     for c in rows(db,select(classify).where(classify.c.allocation_id==allocation_id).order_by(classify.c.id.desc())):
+        from app.modules.projects.cost_claims import check_target_access
+        check_target_access(db,u,c["target_id"])
         t=db.execute(select(targets.c.code,targets.c.name).where(targets.c.id==c["target_id"])).mappings().first()
         owner=db.get(User,c["created_by"]) if c["created_by"] else None
         releaser=db.get(User,c["released_by"]) if c["released_by"] else None
@@ -594,6 +618,8 @@ def claim_history(allocation_id:int,db:Session=Depends(get_db),u:CurrentUser=Dep
 def project_archive(entity_id:int,business_line_id:int,target_id:int,db:Session=Depends(get_db),u:CurrentUser=Depends(get_current_user)):
     """Meeting financial archive: only claimed amounts, never the whole invoice."""
     check_scope(db,u,entity_id,business_line_id)
+    from app.modules.projects.cost_claims import check_target_access
+    check_target_access(db,u,target_id)
     tgt=db.execute(select(targets).where(targets.c.id==target_id,targets.c.entity_id==entity_id,
         targets.c.business_line_id==business_line_id)).mappings().first()
     if not tgt: fail("NOT_FOUND","会议不存在",404)

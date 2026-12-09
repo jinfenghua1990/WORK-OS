@@ -262,8 +262,8 @@ export const NAV_DOMAINS: NavDomain[] = [
           },
           {
             path: "/projects/exhibitions/team",
-            label: "展会团队费用",
-            subtitle: "不归具体会议的团队公共费用和个人垫付",
+            label: "展会团队与个人费用",
+            subtitle: "同一发票池领取至团队公共或个人，独立登记垫付与报销",
             icon: ic(ProjectOutlined),
             domainKey: "projects",
             domainLabel: "展会项目",

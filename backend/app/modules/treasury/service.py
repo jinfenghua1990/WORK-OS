@@ -2046,6 +2046,17 @@ def create_personal_advance(
                 .join(ExhibitionTargetLink,ExhibitionTargetLink.target_id==biz_classify.c.target_id)
                 .where(biz_classify.c.allocation_id==ex_alloc["id"],biz_classify.c.active.is_(True))).scalars().all()
             project_id=it.project_id or inv.project_id
+            from app.modules.projects.models import ExhibitionCostTarget, ExhibitionCostClaim
+            cost_dest=db.execute(select(ExhibitionCostClaim,ExhibitionCostTarget).select_from(biz_classify)
+                .join(ExhibitionCostTarget,ExhibitionCostTarget.target_id==biz_classify.c.target_id)
+                .join(ExhibitionCostClaim,ExhibitionCostClaim.claim_id==biz_classify.c.id)
+                .where(biz_classify.c.allocation_id==ex_alloc["id"],biz_classify.c.active.is_(True))).first()
+            if not project_claims:
+                if not cost_dest:
+                    raise AppError("ADVANCE_EXHIBITION_UNCLAIMED","请先在展会项目或团队/个人费用档案领取发票",status_code=409)
+                meta,_target=cost_dest
+                if meta.reimbursement_intent!="pending" or meta.payer_type!="employee" or not meta.payer_user_id:
+                    raise AppError("ADVANCE_EXHIBITION_NOT_REIMBURSABLE","该发票未登记为个人垫付待报销",status_code=409)
             if (project_claims and (len(project_claims)!=1 or project_claims[0]!=project_id)) or (not project_claims and project_id is not None):
                 raise AppError("ADVANCE_EXHIBITION_PROJECT","报销所属会议必须与已领取的发票一致",status_code=409)
             requested_amt=Decimal(str(it.amount if it.amount is not None else inv.total_amount))

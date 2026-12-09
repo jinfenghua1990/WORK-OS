@@ -159,8 +159,16 @@ def advance_check(db, target, project, item, advance):
             classify.c.active.is_(True),ExhibitionTargetLink.project_id==pid,
             classify.c.net+classify.c.tax>=item.amount)
     else:
-        aq = aq.where(~select(classify.c.id).where(classify.c.allocation_id==alloc.c.id,
-            classify.c.active.is_(True)).exists())
+        from .models import ExhibitionCostTarget, ExhibitionCostClaim
+        eligible_cost=select(classify.c.id).join(ExhibitionCostTarget,ExhibitionCostTarget.target_id==classify.c.target_id).join(
+            ExhibitionCostClaim,ExhibitionCostClaim.claim_id==classify.c.id).where(
+            classify.c.allocation_id==alloc.c.id,classify.c.active.is_(True),
+            ExhibitionCostTarget.entity_id==entity,ExhibitionCostTarget.business_line_id==line,
+            ExhibitionCostClaim.payer_user_id==target.payer_user_id,
+            ExhibitionCostClaim.reimbursement_intent=="pending",
+            classify.c.net+classify.c.tax>=item.amount).exists()
+        legacy_unclaimed=~select(classify.c.id).where(classify.c.allocation_id==alloc.c.id,classify.c.active.is_(True)).exists()
+        aq = aq.where(or_(eligible_cost,legacy_unclaimed))
     if not db.execute(aq.limit(1)).first():
         fail("ADVANCE_INVOICE_SCOPE", "发票未分配或未领取至对应展会项目")
     party = db.get(Party,advance.employee_party_id)

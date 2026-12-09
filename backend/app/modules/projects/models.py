@@ -346,3 +346,32 @@ class ExhibitionFinanceLink(Base):
     released_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     released_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=True)
     release_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class ExhibitionCostTarget(Base):
+    """Stable team/person destination in the existing business-bridge targets."""
+    __tablename__ = "exhibition_cost_targets"
+    __table_args__ = (
+        CheckConstraint("(kind='team' AND person_user_id IS NULL) OR (kind='personal' AND person_user_id IS NOT NULL)", name="ck_ex_cost_target_kind"),
+        Index("uq_ex_cost_team", "entity_id", "business_line_id", unique=True, postgresql_where=text("kind='team'")),
+        Index("uq_ex_cost_person", "entity_id", "business_line_id", "person_user_id", unique=True, postgresql_where=text("kind='personal'")),
+    )
+    target_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("biz_classification_targets.id"), primary_key=True)
+    entity_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("entities.id"), nullable=False)
+    business_line_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("business_lines.id"), nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    person_user_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=True)
+
+
+class ExhibitionCostClaim(Base):
+    """Only purpose and payment intent. Signed amounts stay on bridge claims."""
+    __tablename__ = "exhibition_cost_claims"
+    __table_args__ = (
+        CheckConstraint("payer_type IN ('company','project_fund','employee','other')", name="ck_ex_cost_claim_payer"),
+        CheckConstraint("(payer_type='employee' AND payer_user_id IS NOT NULL AND reimbursement_intent IN ('pending','self_paid')) OR (payer_type<>'employee' AND payer_user_id IS NULL AND reimbursement_intent='none')", name="ck_ex_cost_claim_intent"),
+    )
+    claim_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("biz_invoice_classifications.id"), primary_key=True)
+    purpose: Mapped[str] = mapped_column(String(300), nullable=False)
+    payer_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    payer_user_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=True)
+    reimbursement_intent: Mapped[str] = mapped_column(String(16), nullable=False)

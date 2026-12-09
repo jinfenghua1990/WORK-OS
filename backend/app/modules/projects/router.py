@@ -30,6 +30,7 @@ from app.modules.foundation.models import BusinessLine, Entity, Party, User
 from app.modules.foundation.service import write_audit_log
 from app.modules.treasury.models import Invoice
 from . import finance_links as fin
+from . import cost_claims as costs
 from .models import (
     BUDGET_CATEGORIES,
     ExhibitionBudgetLine,
@@ -658,6 +659,7 @@ def create_project(payload: ProjectIn, db: Session = Depends(get_db), user: Curr
     if payload.starts_on and payload.ends_on and payload.ends_on < payload.starts_on:
         fail("DATE_RANGE_INVALID", "结束日期不能早于开始日期")
     no = (payload.project_no or "").strip()
+    if no.upper().startswith("EX-COST-"):fail("RESERVED_CODE","该编号为系统费用归属保留编号",422)
     if no:
         exists = db.execute(
             select(ExhibitionProject.id).where(ExhibitionProject.entity_id == entity.id, ExhibitionProject.project_no == no)
@@ -1834,3 +1836,19 @@ def create_finance_link(payload: fin.LinkIn, db: Session = Depends(get_db), user
 def release_finance_link(link_id: int, payload: fin.ReleaseIn,
         db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
     return fin.release_link(db,link_id,payload,user)
+
+@router.get("/cost-claims/people")
+def cost_claim_people(entity_id:int,db:Session=Depends(get_db),user:CurrentUser=Depends(get_current_user)):
+    return costs.people(db,user,entity_id)
+
+
+@router.get("/cost-claims")
+def list_cost_claims(entity_id:int,kind:costs.Kind,person_user_id:int|None=None,
+        after_id:int=Query(0,ge=0),limit:int=Query(100,ge=1,le=200),
+        db:Session=Depends(get_db),user:CurrentUser=Depends(get_current_user)):
+    return costs.archive(db,user,entity_id,kind,person_user_id,after_id,limit)
+
+
+@router.post("/cost-claims")
+def claim_cost_invoices(payload:costs.CostClaimIn,db:Session=Depends(get_db),user:CurrentUser=Depends(get_current_user)):
+    return costs.claim_cost(db,user,payload)

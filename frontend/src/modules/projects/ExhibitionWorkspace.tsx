@@ -1,6 +1,7 @@
 import { Alert, Button, Form, Input, Modal, Select, Space, Table, Tabs, Tag } from "antd";
 import { useCallback, useEffect, useState } from "react";
 import { apiFetch } from "../../shared/api/client";
+import { CostClaimsPanel } from "./CostClaimsPanel";
 import { FinanceLinkCell, type FinanceKind } from "./FinanceLinkCell";
 import type { UserProfile } from "../../shared/api/l1";
 
@@ -27,6 +28,7 @@ export function ExhibitionWorkspace({currentUser,team=false}:{currentUser:UserPr
   const [entity,setEntity]=useState<number>();
   const [detail,setDetail]=useState<Project|null>(null);
   const [tab,setTab]=useState("invoices");
+  const [teamTab,setTeamTab]=useState("claims");
   const [data,setData]=useState<Row[]>([]);
   const [pool,setPool]=useState<Pool[]>([]);
   const [pick,setPick]=useState<number[]>([]);
@@ -119,16 +121,19 @@ export function ExhibitionWorkspace({currentUser,team=false}:{currentUser:UserPr
         links={(r.finance_links??[]) as Parameters<typeof FinanceLinkCell>[0]["links"]}
         state={String(r.finance_state??"unmatched")} canWrite={canFinance&&!closed&&(kind!=="expense"||r.payer_type==="employee"&&r.reimbursement_status!=="self_paid")} onUpdated={()=>void reload()}/> }];
   }
-  const label=team?"展会团队费用":"展会项目工作台";
+  const label=team?"展会团队与个人费用":"展会项目工作台";
   return <section><h2>{label}</h2>
     <Alert showIcon type="info" message={team?"团队公共费用与具体会议分开；个人垫付不等于已报销，以下为业务登记，正式凭证仍由财务处理。":"财务只分配业务线。进入具体会议后从展会发票池领取，合同关联在会议内部完成；领取不产生会计凭证。"} />
     {failure&&<Alert style={{marginTop:8}} type="error" showIcon closable onClose={()=>setFailure("")} message={failure}/>}
-    {team?<Space style={{margin:"12px 0"}}><Select style={{width:280}} placeholder="选择经营主体" value={entity} onChange={setEntity} options={scopes.map(s=>({value:s.entity_id,label:s.entity_name}))}/><Button onClick={()=>void reload()}>刷新</Button>{entity&&(owner||scopes.some(s=>s.entity_id===entity&&s.can_classify))&&<Button type="primary" onClick={()=>open("expense",{payer_type:"company",reimbursement_status:"none",category:"other"})}>登记团队费用</Button>}</Space>:<>
+    {team?<Space style={{margin:"12px 0"}}><Select style={{width:280}} placeholder="选择经营主体" value={entity} onChange={setEntity} options={scopes.map(s=>({value:s.entity_id,label:s.entity_name}))}/><Button onClick={()=>void reload()}>刷新</Button>{entity&&teamTab==="expenses"&&(owner||scopes.some(s=>s.entity_id===entity&&s.can_classify))&&<Button type="primary" onClick={()=>open("expense",{payer_type:"company",reimbursement_status:"none",category:"other"})}>登记团队费用</Button>}</Space>:<>
       <Space style={{margin:"12px 0"}}>{canCreate&&<Button type="primary" onClick={()=>open("project",{project_type:"meeting"})}>新建会议 / 展会</Button>}<Button onClick={()=>void loadProjects()}>刷新项目</Button></Space>
       <Table<Project> size="small" rowKey="id" dataSource={projects} pagination={{pageSize:8}} columns={[
         {title:"项目编号",dataIndex:"project_no",render:(v:string,r)=><Button type="link" onClick={()=>setSelected(r.id)}>{v}</Button>},{title:"名称",dataIndex:"name"},{title:"状态",dataIndex:"status",render:(v:string)=><Tag>{statuses[v]??v}</Tag>},{title:"城市",dataIndex:"city"},{title:"日期",render:(_,r)=>[r.starts_on,r.ends_on].filter(Boolean).join(" ~ ")},{title:"操作",render:(_,r)=><Button onClick={()=>setSelected(r.id)}>进入项目</Button>}]} />
     </>}
-    {team?<Table rowKey="id" size="small" loading={busy} dataSource={data} columns={financeColumns("expense")}/>:detail&&<>
+    {team?<><Tabs activeKey={teamTab} onChange={setTeamTab} items={[{key:"claims",label:"团队 / 个人发票领取"},{key:"expenses",label:"团队费用登记与报销核对"}]}/>
+      {teamTab==="claims"?entity&&scopes.find(s=>s.entity_id===entity)&&<CostClaimsPanel key={entity} entity={entity}
+        line={scopes.find(s=>s.entity_id===entity)!.business_line_id} canWrite={owner||scopes.some(s=>s.entity_id===entity&&s.can_classify&&currentUser.roles.includes("ops_clerk"))} user={currentUser}/>
+        :<Table rowKey="id" size="small" loading={busy} dataSource={data} columns={financeColumns("expense")}/>}</>:detail&&<>
       <h3>{detail.project_no} · {detail.name}</h3>
       <Tabs activeKey={tab} onChange={v=>{setTab(v);setCursor(0)}} items={[["invoices","发票档案"],["contracts","合同"],["budgets","预算执行"],["fundings","投入资金"],["payments","收付款"],["expenses","项目费用"],["tasks","任务"],["members","成员"]].map(([key,label])=>({key,label}))}/>
       {tab==="invoices"?<>
