@@ -27,7 +27,7 @@ Work-OS 2.0 是集团级多业务财务与经营管理模块化单体平台：
 | 数据库 | PostgreSQL 18 | 本机使用独立便携 PG 17.4（`127.0.0.1:5439`）空库过渡，严禁 SQLite |
 | 对象存储 | Cloudflare R2 | 通过 `StorageBackend` 抽象：本机开发走 `local` 目录，上线仅切换 `.env` 至 `r2` |
 | 自动化测试 | Pytest + Playwright | 隔离测试库 `workos_v2_test` |
-| 容器部署 | Docker（单端口统一对外 `8082`） | 本机并行开发临时使用 `8380`，避免与占用 `8082` 的旧系统冲突 |
+| 容器部署 | Docker（单端口统一对外 `8380`） | 本机开发与正式上线统一使用 `8380`（彻底隔离旧系统 `8082`） |
 
 ---
 
@@ -63,4 +63,4 @@ L1 系统基础层 (foundation + evidence) ──▶ 认证 / RBAC / 审计 / �
 1. 在 Neon 新建独立 Project（PostgreSQL 18）与 `prod`/`dev` 分支，**保持空库起账**，不连接任何旧 Schema 68 库。
 2. 在 Cloudflare R2 新建独立 Bucket（如 `work-os-v2`）并配置最小权限 Token。
 3. 新建独立 GitHub 私有仓库推送本地 `main`，启用 GitHub Actions（Pytest + PG18 迁移测试 + Playwright + Docker 镜像构建）。
-4. 修改目标环境 `.env`（`APP_PORT=8082`、`DATABASE_URL`、`STORAGE_BACKEND=r2`、`R2_*`），执行 `alembic upgrade head` 后即可通过 `docker/docker-compose.yml` 部署。**零业务代码改动。**
+4. 修改目标环境 `.env`（`APP_PORT=8380`、`DATABASE_URL`、`STORAGE_BACKEND=r2`、`R2_*`），执行 `alembic upgrade head` 后即可通过 `docker/docker-compose.yml` 部署。**零业务代码改动。**

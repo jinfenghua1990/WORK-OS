@@ -24,7 +24,7 @@ class Settings(BaseSettings):
     app_version: str = "2.0.0-stage0"
     app_env: Literal["development", "test", "production"] = "development"
     app_host: str = "127.0.0.1"
-    app_port: int = 8082
+    app_port: int = 8380
 
     database_url: str = Field(...)
     test_database_url: str | None = None
