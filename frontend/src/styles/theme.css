@@ -871,19 +871,25 @@ body,
   box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.12);
 }
 
-/* Data Tables */
+/* Data Tables: Freeze thead and scroll table body independently */
 .wos-table-wrap {
   width: 100%;
+  max-height: calc(100vh - 330px);
   overflow-x: auto;
+  overflow-y: auto;
 }
 
 .wos-table {
   width: 100%;
-  border-collapse: collapse;
+  border-collapse: separate;
+  border-spacing: 0;
   font-size: 13px;
 }
 
 .wos-table th {
+  position: sticky;
+  top: 0;
+  z-index: 6;
   background: #f8fafc;
   color: var(--text-muted);
   font-weight: 600;
