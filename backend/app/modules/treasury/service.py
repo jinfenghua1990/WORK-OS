@@ -1561,6 +1561,39 @@ def link_invoice_to_subledger(
     return link
 
 
+def update_invoice_business_line(
+    db: Session,
+    invoice_id: int,
+    business_line_id: int | None,
+    actor: CurrentUser,
+) -> Invoice:
+    inv = db.execute(select(Invoice).where(Invoice.id == invoice_id)).scalar_one_or_none()
+    if not inv:
+        raise AppError("INVOICE_NOT_FOUND", f"发票 ID {invoice_id} 不存在", status_code=404)
+    if inv.tax_status == "void":
+        raise AppError("VOID_INVOICE", "作废发票不可调整归属", status_code=409)
+    if business_line_id is not None:
+        bl = db.execute(select(BusinessLine).where(BusinessLine.id == business_line_id)).scalar_one_or_none()
+        if not bl or not bl.is_active:
+            raise AppError("INVALID_BUSINESS_LINE", f"业务线 ID {business_line_id} 无效", status_code=400)
+    before_bl = inv.business_line_id
+    inv.business_line_id = business_line_id
+    write_audit_log(
+        db,
+        actor_user_id=actor.id,
+        actor_username=actor.username,
+        action="invoice.update_business_line",
+        resource_type="invoice",
+        resource_id=inv.id,
+        before_snapshot={"business_line_id": before_bl},
+        after_snapshot={"business_line_id": business_line_id},
+        ip_address=actor.ip_address,
+    )
+    db.commit()
+    db.refresh(inv)
+    return inv
+
+
 # ---------------------------------------------------------------------------
 # Operating Expenses & Open-Period Allocations / Recall
 # ---------------------------------------------------------------------------

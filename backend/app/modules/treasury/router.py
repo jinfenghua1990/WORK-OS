@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Literal
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from pydantic import BaseModel
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
@@ -293,6 +294,21 @@ def invoice_face_preview(
         raise HTTPException(status_code=404, detail="发票不存在")
     entity = db.get(Entity, invoice.entity_id)
     return invoice_preview.build(db, storage, invoice, entity)
+
+
+class InvoiceBusinessLineUpdate(BaseModel):
+    business_line_id: int | None = None
+
+
+@router.patch("/invoices/{invoice_id}/business-line", response_model=InvoiceOut)
+def update_invoice_business_line(
+    invoice_id: int,
+    payload: InvoiceBusinessLineUpdate,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES)),
+) -> InvoiceOut:
+    inv = service.update_invoice_business_line(db, invoice_id, payload.business_line_id, actor)
+    return service.serialize_invoices(db, [inv])[0]
 
 
 @router.get("/invoices/input", response_model=list[InvoiceOut])
