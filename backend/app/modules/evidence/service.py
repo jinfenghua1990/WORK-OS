@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import re
 import secrets
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -28,15 +29,15 @@ from app.modules.foundation.models import Currency
 from app.modules.foundation.service import write_audit_log
 
 AUTO_FIELD_CANDIDATES: dict[str, list[str]] = {
-    "biz_date": ["交易日期", "开票日期", "业务日期", "单据日期", "日期", "tx_date", "biz_date", "date"],
+    "biz_date": ["交易日期", "开票日期", "业务日期", "单据日期", "下单时间", "日期", "tx_date", "biz_date", "date"],
     "counterparty": ["往来单位", "对手方", "销方名称", "购方名称", "客户名称", "供应商", "counterparty", "party"],
     "summary": ["摘要", "商品名称", "货品名称", "备注", "summary", "memo"],
     "direction": ["收支方向", "方向", "借贷方向", "direction", "type"],
-    "amount": ["金额", "价税合计", "实付金额", "含税金额", "amount", "total_amount"],
+    "amount": ["金额", "价税合计", "实付金额", "含税金额", "应收金额", "小计", "amount", "total_amount"],
     "tax_amount": ["税额", "tax_amount"],
     "currency": ["币种", "currency"],
     "account": ["账户", "银行账户", "account"],
-    "source_key": ["流水号", "银行流水号", "发票号码", "订单号", "网店订单号", "单据编号", "source_key", "id"],
+    "source_key": ["流水号", "银行流水号", "发票号码", "订单号", "订单编号", "网店订单号", "单据编号", "source_key", "id"],
 }
 
 
@@ -383,37 +384,53 @@ def map_import_batch(
 
 
 def validate_import_batch(db: Session, *, batch_id: int, actor: CurrentUser) -> ImportBatch:
-    """Stage 4: Run Decimal precision, currency minor_unit, direction isolation, and idempotency validation."""
+    """Stage 4: Run Decimal precision, currency minor_unit, direction isolation, warnings & auto-dedup."""
     batch = db.execute(select(ImportBatch).where(ImportBatch.id == batch_id)).scalar_one_or_none()
     if not batch:
         raise AppError("BATCH_NOT_FOUND", f"导入批次 {batch_id} 不存在", status_code=404)
     if batch.status not in {"mapped", "validated"}:
         raise AppError("INVALID_BATCH_STATE", f"请先完成第 3 步字段映射（当前状态：{batch.status}）", status_code=409)
 
+    ef = db.execute(select(EvidenceFile).where(EvidenceFile.id == batch.evidence_file_id)).scalar_one_or_none()
+    file_year: str | None = None
+    if ef and ef.original_filename:
+        ym = re.search(r"(20\d{2})", ef.original_filename)
+        if ym:
+            file_year = ym.group(1)
+
     currencies = {c.code: c.minor_unit for c in db.execute(select(Currency)).scalars().all()}
     staged_rows = db.execute(
         select(ImportStagedRow).where(ImportStagedRow.batch_id == batch.id).order_by(ImportStagedRow.row_number)
     ).scalars().all()
 
-    # Existing posted source keys for cross-batch idempotency protection
-    posted_keys = set(
-        db.execute(
-            select(ImportStagedRow.source_system, ImportStagedRow.source_key)
-            .join(ImportBatch, ImportBatch.id == ImportStagedRow.batch_id)
-            .where(ImportBatch.status == "posted", ImportStagedRow.source_key.is_not(None))
-        ).all()
-    )
+    # Existing posted source keys of the same batch_type for cross-batch automatic deduplication
+    posted_rows = db.execute(
+        select(ImportStagedRow.source_key, ImportStagedRow.normalized_data)
+        .join(ImportBatch, ImportBatch.id == ImportStagedRow.batch_id)
+        .where(
+            ImportBatch.status == "posted",
+            ImportBatch.batch_type == batch.batch_type,
+            ImportBatch.id != batch.id,
+            ImportStagedRow.source_key.is_not(None),
+        )
+    ).all()
+    posted_keys = {
+        sk for sk, nd in posted_rows if sk and not bool((nd or {}).get("dedup_skipped"))
+    }
 
-    seen_in_batch: set[tuple[str, str]] = set()
+    seen_in_batch: set[str] = set()
     valid_count = 0
     warning_count = 0
     error_count = 0
-    total_amount = Decimal("0")
+    dedup_skipped_count = 0
+    effective_total_amount = Decimal("0")
+    raw_total_amount = Decimal("0")
 
     for row in staged_rows:
         msgs: list[str] = []
         status = "valid"
         norm = dict(row.normalized_data or {})
+        norm.pop("dedup_skipped", None)
 
         # Currency validation
         curr = str(norm.get("currency") or "CNY").strip().upper() or "CNY"
@@ -425,7 +442,8 @@ def validate_import_batch(db: Session, *, batch_id: int, actor: CurrentUser) -> 
         else:
             minor_unit = currencies[curr]
 
-        # Strict Decimal money validation
+        # Strict Decimal money validation & negative/red-offset warning
+        quantized_amt: Decimal | None = None
         raw_amt = str(norm.get("amount", "")).replace(",", "").strip()
         if not raw_amt:
             status = "error"
@@ -435,13 +453,25 @@ def validate_import_batch(db: Session, *, batch_id: int, actor: CurrentUser) -> 
                 parsed_amt = parse_decimal(raw_amt, field_name="amount")
                 quantized_amt = quantize_money(parsed_amt, minor_unit=minor_unit, field_name="amount")
                 norm["amount_normalized"] = str(quantized_amt)
-                total_amount += quantized_amt
+                raw_total_amount += quantized_amt
                 if parsed_amt != quantized_amt and status != "error":
                     status = "warning"
                     msgs.append(f"金额尾差自动按 {curr}({minor_unit}位) 舍入：{raw_amt} → {quantized_amt}，需人工确认")
+                if quantized_amt < Decimal("0") and status != "error":
+                    status = "warning"
+                    msgs.append(f"红冲/负数金额 ({quantized_amt})，请确认已关联蓝字原单")
             except ValueError as exc:
                 status = "error"
                 msgs.append(f"非法数值格式: {exc}")
+
+        # Filename year vs document date cross-year warning
+        biz_date = str(norm.get("biz_date", "")).strip()
+        if file_year and biz_date:
+            dm = re.match(r"^(20\d{2})", biz_date)
+            if dm and dm.group(1) != file_year:
+                if status != "error":
+                    status = "warning"
+                msgs.append(f"文件名年份({file_year})与单据日期({biz_date})跨年不一致，请核实归属期间")
 
         # Direction isolation check
         direction = str(norm.get("direction", "")).strip().lower()
@@ -452,23 +482,28 @@ def validate_import_batch(db: Session, *, batch_id: int, actor: CurrentUser) -> 
             status = "error"
             msgs.append("方向隔离拦截：销项发票批次禁止混入进项方向记录")
 
-        # Idempotency check on (source_system, source_key)
+        # Automatic deduplication on source_key (within batch or against posted batches)
+        is_dedup = False
         if row.source_key:
-            key_pair = (row.source_system, row.source_key)
-            if key_pair in seen_in_batch:
-                status = "error"
-                msgs.append(f"批次内来源键重复: {row.source_key}")
-            elif key_pair in posted_keys:
-                status = "error"
-                msgs.append(f"已正式入库防重拦截: {row.source_key} 已存在于历史已过账批次")
-            seen_in_batch.add(key_pair)
+            if row.source_key in seen_in_batch or row.source_key in posted_keys:
+                is_dedup = True
+                norm["dedup_skipped"] = True
+                dedup_skipped_count += 1
+                if status != "error":
+                    status = "warning"
+                msgs.append(f"自动去重跳过：来源键 {row.source_key} 已存在，正式入库时不会重复记账")
+            seen_in_batch.add(row.source_key)
         elif status != "error":
             status = "warning"
             msgs.append("缺少唯一来源键(source_key)，建议人工核对防重后勾选确认")
 
+        if quantized_amt is not None and not is_dedup:
+            effective_total_amount += quantized_amt
+
         row.normalized_data = norm
         row.validation_status = status
         row.validation_messages = msgs
+        row.user_acknowledged = False
         if status == "valid":
             valid_count += 1
         elif status == "warning":
@@ -483,7 +518,9 @@ def validate_import_batch(db: Session, *, batch_id: int, actor: CurrentUser) -> 
     batch.summary_json = {
         **(batch.summary_json or {}),
         "warning_rows": warning_count,
-        "total_amount": str(total_amount),
+        "dedup_skipped_rows": dedup_skipped_count,
+        "total_amount": str(effective_total_amount),
+        "raw_total_amount": str(raw_total_amount),
     }
     write_audit_log(
         db,
@@ -497,8 +534,9 @@ def validate_import_batch(db: Session, *, batch_id: int, actor: CurrentUser) -> 
             "status": batch.status,
             "valid_rows": valid_count,
             "warning_rows": warning_count,
+            "dedup_skipped_rows": dedup_skipped_count,
             "error_rows": error_count,
-            "total_amount": str(total_amount),
+            "total_amount": str(effective_total_amount),
         },
         ip_address=actor.ip_address,
     )
@@ -537,6 +575,35 @@ def acknowledge_staged_row(
     db.commit()
     db.refresh(row)
     return row
+
+
+def acknowledge_all_warnings(db: Session, *, batch_id: int, actor: CurrentUser) -> ImportBatch:
+    """Batch-acknowledge all warning rows after operator reviews summary & deduplication counts."""
+    batch = db.execute(select(ImportBatch).where(ImportBatch.id == batch_id)).scalar_one_or_none()
+    if not batch or batch.status != "validated":
+        raise AppError("INVALID_BATCH_STATE", "仅已校验(validated)批次允许批量确认预警", status_code=409)
+    warn_rows = db.execute(
+        select(ImportStagedRow).where(
+            ImportStagedRow.batch_id == batch.id,
+            ImportStagedRow.validation_status == "warning",
+            ImportStagedRow.user_acknowledged.is_(False),
+        )
+    ).scalars().all()
+    for r in warn_rows:
+        r.user_acknowledged = True
+    write_audit_log(
+        db,
+        actor_user_id=actor.id,
+        actor_username=actor.username,
+        action="import_batch.acknowledge_all",
+        resource_type="import_batch",
+        resource_id=batch.id,
+        after_snapshot={"acknowledged_warnings": len(warn_rows)},
+        ip_address=actor.ip_address,
+    )
+    db.commit()
+    db.refresh(batch)
+    return batch
 
 
 def confirm_import_batch(db: Session, *, batch_id: int, note: str | None, actor: CurrentUser) -> ImportBatch:

@@ -344,7 +344,9 @@ export function SixStageImportPage({ onNotify }: NotifyProps) {
                 <div>
                   <span className="cell-primary mono">{currentBatch.batch_code}</span>
                   <span style={{ marginLeft: 10, fontSize: 12, color: "var(--text-muted)" }}>
-                    原件：{detail.evidence_file.original_filename} · 共 {currentBatch.total_rows} 行（通过 {currentBatch.valid_rows} / 错误 {currentBatch.error_rows}）
+                    原件：{detail.evidence_file.original_filename} · 共 {currentBatch.total_rows} 行（通过{" "}
+                    {currentBatch.valid_rows} / 预警 {String(currentBatch.summary_json?.warning_rows ?? 0)} / 自动去重{" "}
+                    {String(currentBatch.summary_json?.dedup_skipped_rows ?? 0)} / 错误 {currentBatch.error_rows}）
                   </span>
                 </div>
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
@@ -366,12 +368,27 @@ export function SixStageImportPage({ onNotify }: NotifyProps) {
                     onClick={() =>
                       void runAction(
                         () => l1Api.validateImportBatch(currentBatch.id),
-                        "第 4 段：已完成 Decimal 精度、方向隔离与防重校验",
+                        "第 4 段：已完成 Decimal 精度、方向隔离与自动去重校验",
                       )
                     }
                   >
                     4. 精度防重校验
                   </button>
+                  {currentBatch.status === "validated" &&
+                    Number(currentBatch.summary_json?.warning_rows ?? 0) > 0 && (
+                      <button
+                        className="btn btn-sm"
+                        disabled={busy}
+                        onClick={() =>
+                          void runAction(
+                            () => l1Api.acknowledgeAllWarnings(currentBatch.id),
+                            "已一键确认本批次全部预警与自动去重跳过行",
+                          )
+                        }
+                      >
+                        一键确认全部预警
+                      </button>
+                    )}
                   <button
                     className="btn btn-sm btn-primary"
                     disabled={busy || currentBatch.status !== "validated"}
@@ -443,7 +460,7 @@ export function SixStageImportPage({ onNotify }: NotifyProps) {
                                       : "pill-neutral"
                               }`}
                             >
-                              {sr.validation_status}
+                              {Boolean(sr.normalized_data?.dedup_skipped) ? "自动去重跳过" : sr.validation_status}
                             </span>
                             {sr.validation_messages.length > 0 && (
                               <div className="cell-sub">{sr.validation_messages.join("；")}</div>

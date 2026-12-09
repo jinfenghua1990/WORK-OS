@@ -281,6 +281,10 @@ export const l1Api = {
       method: "POST",
       body: JSON.stringify({ acknowledged: true }),
     }),
+  acknowledgeAllWarnings: (batchId: number) =>
+    req<ImportBatchItem>(`/api/v1/evidence/import-batches/${batchId}/acknowledge-all`, {
+      method: "POST",
+    }),
   confirmImportBatch: (batchId: number, note: string) =>
     req<ImportBatchItem>(`/api/v1/evidence/import-batches/${batchId}/confirm`, {
       method: "POST",

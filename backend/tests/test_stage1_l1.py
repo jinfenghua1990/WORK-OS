@@ -227,6 +227,34 @@ def test_evidence_sha256_dedup_and_six_stage_import_state_machine(stage1_client)
     assert posted.status_code == 200, posted.text
     assert posted.json()["status"] == "posted"
 
+    # 2b. Re-uploading duplicate source_key + filename year mismatch triggers auto-dedup & cross-year warning
+    dup_csv = (
+        "交易日期,收支方向,金额,账户,流水号,币种,摘要\n"
+        f"2026-12-08,收入,10000.00,1394,BK_{suffix}_01,CNY,重复回款自动去重\n"
+        f"2026-12-08,支出,-50.00,1394,BK_{suffix}_NEW,CNY,新负数红冲测试\n"
+    ).encode("utf-8-sig")
+    dup_up = client.post(
+        "/api/v1/evidence/import-batches/upload",
+        data={"batch_type": "bank_statement"},
+        files={"file": ("bank_2022_dup.csv", dup_csv, "text/csv")},
+    )
+    assert dup_up.status_code == 201, dup_up.text
+    dup_id = dup_up.json()["id"]
+    client.post(f"/api/v1/evidence/import-batches/{dup_id}/map", json={"source_system": f"bank_{suffix}_b2"})
+    dup_val = client.post(f"/api/v1/evidence/import-batches/{dup_id}/validate")
+    assert dup_val.status_code == 200, dup_val.text
+    dup_body = dup_val.json()
+    assert dup_body["error_rows"] == 0
+    assert dup_body["summary_json"]["dedup_skipped_rows"] == 1
+    assert dup_body["summary_json"]["warning_rows"] == 2
+    assert dup_body["summary_json"]["total_amount"] == "-50.00"
+
+    # Acknowledge all warnings in one click, then confirm & post
+    ack_all = client.post(f"/api/v1/evidence/import-batches/{dup_id}/acknowledge-all")
+    assert ack_all.status_code == 200, ack_all.text
+    assert client.post(f"/api/v1/evidence/import-batches/{dup_id}/confirm", json={"note": "已复核去重与跨年预警"}).status_code == 200
+    assert client.post(f"/api/v1/evidence/import-batches/{dup_id}/post").status_code == 200
+
     # 3. Direction isolation check: sales row inside invoice_input batch MUST produce error
     bad_inv_csv = (
         "发票号码,方向,往来单位,开票日期,价税合计,税额,币种,汇率,汇率日期\n"

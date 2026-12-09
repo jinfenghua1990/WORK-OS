@@ -253,6 +253,17 @@ def acknowledge_import_row(
     return ImportStagedRowOut.model_validate(row)
 
 
+@router.post("/import-batches/{batch_id}/acknowledge-all", response_model=ImportBatchOut)
+def acknowledge_all_warnings(
+    batch_id: int,
+    actor: CurrentUser = Depends(require_roles(*CONFIRM_ROLES)),
+    db: Session = Depends(get_db),
+) -> ImportBatchOut:
+    return ImportBatchOut.model_validate(
+        service.acknowledge_all_warnings(db, batch_id=batch_id, actor=actor)
+    )
+
+
 @router.post("/import-batches/{batch_id}/confirm", response_model=ImportBatchOut)
 def confirm_import_batch(
     batch_id: int,
