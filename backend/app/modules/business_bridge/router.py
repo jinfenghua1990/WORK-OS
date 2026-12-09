@@ -121,7 +121,14 @@ def allocation_view(db,a):
     children=classifications(db,a["id"])
     line=db.get(BusinessLine,a["business_line_id"])
     status="assigned" if line.code=="shared" else state(a["net"],a["tax"],children)
-    return {**money_dict(a),"classification_status":status,"classifications":[money_dict(x) for x in children]}
+    claimed=[]
+    for child in children:
+        t=db.execute(select(targets.c.id,targets.c.code,targets.c.name,targets.c.kind).where(targets.c.id==child["target_id"])).mappings().first()
+        claimed.append({"target_id":child["target_id"],"code":t["code"] if t else None,
+            "name":t["name"] if t else None,"kind":t["kind"] if t else None,
+            "net":str(child["net"]),"tax":str(child["tax"])})
+    return {**money_dict(a),"classification_status":status,"classifications":[money_dict(x) for x in children],
+        "claim_status":"claimed" if children else "unclaimed","claim_targets":claimed}
 
 def finance_view(db,inv):
     a=allocations(db,inv.id)
@@ -175,10 +182,14 @@ def assign(invoice_id:int,p:Assign,db:Session=Depends(get_db),u:CurrentUser=Depe
     return result
 
 @router.get("/project/inbox")
-def inbox(entity_id:int,business_line_id:int,after_id:int=0,limit:int=Query(100,ge=1,le=200),db:Session=Depends(get_db),u:CurrentUser=Depends(get_current_user)):
+def inbox(entity_id:int,business_line_id:int,claim:str=Query("all",pattern="^(all|claimed|unclaimed)$"),
+        after_id:int=0,limit:int=Query(100,ge=1,le=200),db:Session=Depends(get_db),u:CurrentUser=Depends(get_current_user)):
     check_scope(db,u,entity_id,business_line_id)
     q=select(alloc).join(Invoice,Invoice.id==alloc.c.invoice_id).where(Invoice.entity_id==entity_id,
       alloc.c.business_line_id==business_line_id,alloc.c.active.is_(True),alloc.c.id>after_id)
+    taken=select(classify.c.id).where(classify.c.allocation_id==alloc.c.id,classify.c.active.is_(True)).exists()
+    if claim=="claimed": q=q.where(taken)
+    elif claim=="unclaimed": q=q.where(~taken)
     result=[]
     for a in rows(db,q.order_by(alloc.c.id).limit(limit)):
         i=invoice(db,a["invoice_id"])
@@ -190,7 +201,13 @@ def inbox(entity_id:int,business_line_id:int,after_id:int=0,limit:int=Query(100,
 @router.get("/project/targets")
 def list_targets(entity_id:int,business_line_id:int,db:Session=Depends(get_db),u:CurrentUser=Depends(get_current_user)):
     check_scope(db,u,entity_id,business_line_id)
-    return rows(db,select(targets).where(targets.c.entity_id==entity_id,targets.c.business_line_id==business_line_id,targets.c.active.is_(True)).order_by(targets.c.code))
+    result=rows(db,select(targets).where(targets.c.entity_id==entity_id,targets.c.business_line_id==business_line_id,targets.c.active.is_(True)).order_by(targets.c.code))
+    # Meeting archive totals come from claimed allocations only; no ledger side effects.
+    for t in result:
+        agg=db.execute(select(func.count(classify.c.id),func.coalesce(func.sum(classify.c.net),0),func.coalesce(func.sum(classify.c.tax),0))
+            .where(classify.c.target_id==t["id"],classify.c.active.is_(True))).one()
+        t["claimed_count"]=int(agg[0]); t["claimed_net"]=str(agg[1]); t["claimed_tax"]=str(agg[2])
+    return result
 
 @router.post("/project/targets",status_code=201)
 def create_target(p:Target,db:Session=Depends(get_db),u:CurrentUser=Depends(get_current_user)):
@@ -233,6 +250,86 @@ def classify_invoice(allocation_id:int,p:Classify,db:Session=Depends(get_db),u:C
     result=allocation_view(db,dict(a));result["version"]=p.version+1
     db.commit()
     return result
+
+class Claim(BaseModel):
+    entity_id: int
+    business_line_id: int
+    target_id: int
+    allocation_ids: list[int] = Field(min_length=1,max_length=200)
+    reason: str = Field(min_length=1,max_length=500)
+
+
+@router.post("/project/claims")
+def claim_batch(p:Claim,db:Session=Depends(get_db),u:CurrentUser=Depends(get_current_user)):
+    """Project claims N pool invoices into one meeting in a single transaction.
+
+    A claimed invoice can never be claimed again by another meeting: rule 4 of the
+    design (one invoice, one archive). Re-claiming to the same meeting is a no-op.
+    """
+    check_scope(db,u,p.entity_id,p.business_line_id,True)
+    tgt=db.execute(select(targets).where(targets.c.id==p.target_id,targets.c.entity_id==p.entity_id,
+        targets.c.business_line_id==p.business_line_id,targets.c.active.is_(True))).mappings().first()
+    if not tgt: fail("TARGET_SCOPE","领取目标不属于该项目或主体",422)
+    line=active_line(db,p.business_line_id)
+    if line.code=="shared": fail("SHARED","公司公共不需要项目领取",422)
+    if not p.reason.strip(): fail("REASON","请填写领取原因",422)
+
+    ids=list(dict.fromkeys(p.allocation_ids))
+    # Lock the pool rows first so two projects cannot claim the same invoice concurrently.
+    locked=rows(db,select(alloc).where(alloc.c.id.in_(ids),alloc.c.active.is_(True)).with_for_update())
+    found={a["id"] for a in locked}
+    missing=[i for i in ids if i not in found]
+    if missing: fail("ALLOC_NOT_FOUND","以下分配不存在或已撤回："+",".join(map(str,missing)),404)
+
+    claimed=[]; skipped=0; posted=[]
+    for a in locked:
+        inv=invoice(db,a["invoice_id"],True)
+        if inv.entity_id!=p.entity_id or a["business_line_id"]!=p.business_line_id:
+            fail("SCOPE_MISMATCH","发票 "+inv.invoice_no+" 不属于该主体和业务线",409)
+        existing=classifications(db,a["id"])
+        if existing:
+            if all(x["target_id"]==p.target_id for x in existing):
+                skipped+=1; continue
+            others=db.execute(select(targets.c.code).where(targets.c.id.in_([x["target_id"] for x in existing]))).scalars().all()
+            fail("ALREADY_CLAIMED","发票 "+inv.invoice_no+" 已被 "+"/".join([x for x in others if x] or ["其它会议"])+" 领取，不能重复领取",409)
+        guard(db,inv,version(db,inv.id))
+        if not (a["net"] or 0) and not (a["tax"] or 0):
+            fail("ZERO","发票 "+inv.invoice_no+" 分配金额为零，无法领取",422)
+        db.execute(insert(classify).values(allocation_id=a["id"],target_id=p.target_id,
+            net=a["net"],tax=a["tax"],reason=p.reason,created_by=u.id))
+        bumped=version(db,inv.id); bump(db,inv.id,bumped)
+        audit(db,u,"invoice.claim",inv.id,{"target_id":None},
+            {"target_id":p.target_id,"target_code":tgt["code"],"allocation_id":a["id"],
+             "net":str(a["net"]),"tax":str(a["tax"]),"reason":p.reason})
+        claimed.append({"invoice_no":inv.invoice_no,"allocation_id":a["id"],"net":str(a["net"]),"tax":str(a["tax"])})
+    db.commit()
+    return {"target":{"id":tgt["id"],"code":tgt["code"],"name":tgt["name"]},"claimed":len(claimed),
+        "skipped":skipped,"invoices":claimed,
+        "claimed_net":str(sum((Decimal(x["net"]) for x in claimed),Decimal("0"))),
+        "claimed_tax":str(sum((Decimal(x["tax"]) for x in claimed),Decimal("0")))}
+
+
+@router.get("/project/archive")
+def project_archive(entity_id:int,business_line_id:int,target_id:int,db:Session=Depends(get_db),u:CurrentUser=Depends(get_current_user)):
+    """Meeting financial archive: only claimed amounts, never the whole invoice."""
+    check_scope(db,u,entity_id,business_line_id)
+    tgt=db.execute(select(targets).where(targets.c.id==target_id,targets.c.entity_id==entity_id,
+        targets.c.business_line_id==business_line_id)).mappings().first()
+    if not tgt: fail("NOT_FOUND","会议不存在",404)
+    q=select(classify).where(classify.c.target_id==target_id,classify.c.active.is_(True)).order_by(classify.c.id)
+    items=[]
+    for c in rows(db,q):
+        a=db.execute(select(alloc).where(alloc.c.id==c["allocation_id"])).mappings().first()
+        if not a or not a["active"]: continue
+        inv=invoice(db,a["invoice_id"])
+        items.append({"allocation_id":a["id"],"invoice_id":inv.id,"invoice_no":inv.invoice_no,
+            "direction":inv.direction,"issue_date":inv.issue_date,"counterparty_name":inv.counterparty_name,
+            "currency":inv.currency_code,"net":str(c["net"]),"tax":str(c["tax"]),
+            "claimed_at":c["created_at"].isoformat() if c["created_at"] else None,"reason":c["reason"]})
+    return {"target":dict(tgt),"items":items,"count":len(items),
+        "total_net":str(sum((Decimal(x["net"]) for x in items),Decimal("0"))),
+        "total_tax":str(sum((Decimal(x["tax"]) for x in items),Decimal("0")))}
+
 
 @router.get("/admin/memberships")
 def memberships(db:Session=Depends(get_db),u:CurrentUser=Depends(require_roles("owner"))):

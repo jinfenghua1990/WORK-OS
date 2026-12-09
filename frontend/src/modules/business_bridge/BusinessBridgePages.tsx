@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Alert, Button, Input, Modal, Select, Space, Table, Tag } from "antd";
+import { Alert, Button, Input, Modal, Select, Space, Table, Tabs, Tag } from "antd";
 import { apiFetch } from "../../shared/api/client";
 import { l1Api, type UserProfile } from "../../shared/api/l1";
 
@@ -14,9 +14,12 @@ type Money={net:string;tax:string};
 type Classification=Money&{target_id:number};
 type Allocation=Money&{id:number;business_line_id:number;classification_status:string;classifications:Classification[]};
 type Invoice=Money&{id:number;entity_id:number;invoice_no:string;direction:string;issue_date:string;counterparty_name:string;currency:string;item_summary?:string;total:string;remaining_net:string;remaining_tax:string;version:number;assignment_status:string;legacy_business_line_id:number|null;allocations:Allocation[]};
-type InboxRow=Allocation&{invoice_no:string;direction:string;issue_date:string;counterparty_name:string;currency:string;version:number};
+type ClaimTarget={target_id:number;code:string|null;name:string|null;kind:string|null;net:string;tax:string};
+type InboxRow=Allocation&{invoice_no:string;direction:string;issue_date:string;counterparty_name:string;currency:string;version:number;claim_status:"claimed"|"unclaimed";claim_targets:ClaimTarget[]};
 type Scope={entity_id:number;entity_name:string;business_line_id:number;business_line_code:string;business_line_name:string;can_classify:boolean};
-type Target={id:number;code:string;name:string;kind:string};
+type Target={id:number;code:string;name:string;kind:string;claimed_count:number;claimed_net:string;claimed_tax:string};
+type ArchiveItem={allocation_id:number;invoice_id:number;invoice_no:string;direction:string;issue_date:string;counterparty_name:string;currency:string;net:string;tax:string;claimed_at:string|null;reason:string};
+type Archive={target:Target;items:ArchiveItem[];count:number;total_net:string;total_tax:string};
 type EditRow=Money&{target:number|undefined};
 
 function SplitEditor({title,initial,options,save,close}:{title:string;initial:EditRow[];options:{value:number;label:string}[];save:(rows:EditRow[],reason:string)=>Promise<void>;close:()=>void}){
@@ -89,40 +92,161 @@ export function FinanceAssignmentPage({currentUser,direction:fixedDirection}:{cu
 export function ProjectInvoiceInbox({businessCode,currentUser}:{businessCode:"coffee"|"exhibition"|"alsvid";currentUser:UserProfile}){
     const [scopes,setScopes]=useState<Scope[]>([]);
     const [entity,setEntity]=useState<number>();
+    const [tab,setTab]=useState<"pool"|"archive">("pool");
+    const [claimFilter,setClaimFilter]=useState<"unclaimed"|"claimed"|"all">("unclaimed");
     const [items,setItems]=useState<InboxRow[]>([]);
     const [targets,setTargets]=useState<Target[]>([]);
-    const [edit,setEdit]=useState<InboxRow|null>(null);
-    const [code,setCode]=useState("");const [name,setName]=useState("");const [kind,setKind]=useState("other");
-    const [failure,setFailure]=useState("");const [busy,setBusy]=useState(false);
+    const [targetId,setTargetId]=useState<number>();
+    const [archive,setArchive]=useState<Archive|null>(null);
+    const [claimOpen,setClaimOpen]=useState(false);
+    const [claimRows,setClaimRows]=useState<InboxRow[]>([]);
+    const [claimPick,setClaimPick]=useState<number[]>([]);
+    const [claimReason,setClaimReason]=useState("");
+    const [code,setCode]=useState("");const [name,setName]=useState("");const [kind,setKind]=useState("meeting");
+    const [failure,setFailure]=useState("");const [busy,setBusy]=useState(false);const [notice,setNotice]=useState("");
     const [cursor,setCursor]=useState(0);
     const selected=scopes.find(s=>s.entity_id===entity&&s.business_line_code===businessCode);
     const line=selected?.business_line_id;
     const query="entity_id="+entity+"&business_line_id="+line;
     const canWrite=currentUser.roles.includes("owner")||(currentUser.roles.includes("ops_clerk")&&selected?.can_classify===true);
+    const meetings=targets.filter(t=>t.kind!=="contract");
+    const contracts=targets.filter(t=>t.kind==="contract");
     useEffect(()=>{setEntity(undefined);setScopes([]);get<Scope[]>("/project/scopes").then(s=>setScopes(s.filter(x=>x.business_line_code===businessCode))).catch(e=>setFailure(err(e)))},[businessCode]);
     const reload=useCallback(async()=>{
         setItems([]);setTargets([]);if(!entity||!line)return;
         setBusy(true);setFailure("");
-        try{const [a,b]=await Promise.all([get<InboxRow[]>("/project/inbox?"+query+"&after_id="+cursor),get<Target[]>("/project/targets?"+query)]);setItems(a);setTargets(b)}
+        try{const [a,b]=await Promise.all([get<InboxRow[]>("/project/inbox?"+query+"&claim="+(tab==="pool"?claimFilter:"all")+"&after_id="+cursor),get<Target[]>("/project/targets?"+query)]);setItems(a);setTargets(b)}
         catch(e){setFailure(err(e))}finally{setBusy(false)}
-    },[entity,line,query,cursor]);
+    },[entity,line,query,cursor,tab,claimFilter]);
     useEffect(()=>{void reload()},[reload]);
-    async function add(){try{await post("/project/targets",{entity_id:entity,business_line_id:line,code,name,kind});setCode("");setName("");await reload()}catch(e){setFailure(err(e))}}
-    return <section><h2>项目发票收件箱</h2><Alert type="info" message="仅显示当前主体、当前项目获分配的金额；内部归类不会再次入账。"/>
-      {failure&&<Alert type="error" message={failure}/>}
-      <Space style={{margin:"12px 0"}} wrap><Select style={{width:260}} placeholder="选择已授权主体" value={entity} options={scopes.map(s=>({value:s.entity_id,label:s.entity_name}))} onChange={v=>{setEntity(v);setCursor(0)}}/>
-      <Button onClick={()=>void reload()}>刷新</Button><Button disabled={cursor===0} onClick={()=>setCursor(0)}>首页</Button><Button disabled={items.length!==100} onClick={()=>setCursor(items[items.length-1].id)}>下一批</Button></Space>
-      {entity&&canWrite&&<Space wrap style={{marginBottom:12}}><Input placeholder="内部编号，如 ZH-20261208-01" value={code} onChange={e=>setCode(e.target.value)}/><Input placeholder="分类名称 / 合同名称" value={name} onChange={e=>setName(e.target.value)}/>
-      <Select value={kind} onChange={setKind} options={[["meeting","会议"],["contract","合同"],["procurement","采购"],["sales","销售"],["expense","费用"],["other","其他"]].map(([value,label])=>({value,label}))}/><Button disabled={!code.trim()||!name.trim()} onClick={()=>void add()}>新建内部分类</Button></Space>}
-      <Table rowKey="id" size="small" loading={busy} pagination={false} dataSource={items} columns={[
-      {title:"方向",render:(_,r)=>r.direction==="input"?"取得":"开具"},{title:"号码",dataIndex:"invoice_no"},{title:"往来单位",dataIndex:"counterparty_name"},{title:"币种",dataIndex:"currency"},{title:"分配未税金额",dataIndex:"net"},{title:"分配税额",dataIndex:"tax"},
-      {title:"内部归类",render:(_,r)=><Tag color={r.classification_status==="assigned"?"green":"orange"}>{r.classification_status==="unassigned"?"待项目确认":status[r.classification_status]}</Tag>},
-      {title:"分类",render:(_,r)=>r.classifications.map(c=><Tag key={c.target_id}>{targets.find(t=>t.id===c.target_id)?.name??c.target_id}：{c.net} + {c.tax}</Tag>)},
-      {title:"操作",render:(_,r)=><Button size="small" disabled={!canWrite} onClick={()=>setEdit(r)}>内部归类</Button>}
+    const reloadArchive=useCallback(async()=>{
+        setArchive(null);if(!entity||!line||!targetId)return;
+        try{setArchive(await get<Archive>("/project/archive?"+query+"&target_id="+targetId))}catch(e){setFailure(err(e))}
+    },[entity,line,query,targetId]);
+    useEffect(()=>{void reloadArchive()},[reloadArchive]);
+    async function addTarget(){try{
+        await post("/project/targets",{entity_id:entity,business_line_id:line,code:code.trim(),name:name.trim(),kind});
+        setCode("");setName("");setNotice("已新建：" + name.trim());await reload();
+    }catch(e){setFailure(err(e))}}
+    async function openClaim(){
+        if(!targetId){setFailure("请先选择要领取到的会议");return}
+        setClaimReason("");setClaimPick([]);setClaimOpen(true);
+        try{setClaimRows(await get<InboxRow[]>("/project/inbox?"+query+"&claim=unclaimed"))}catch(e){setFailure(err(e))}
+    }
+    async function submitClaim(){
+        if(!claimPick.length){setFailure("请勾选至少一张发票");return}
+        if(!claimReason.trim()){setFailure("请填写领取原因");return}
+        setBusy(true);setFailure("");
+        try{
+            const r=await post<{claimed:number;skipped:number;claimed_net:string;claimed_tax:string}>("/project/claims",
+                {entity_id:entity,business_line_id:line,target_id:targetId,allocation_ids:claimPick,reason:claimReason.trim()});
+            setClaimOpen(false);
+            setNotice(`已领取 ${r.claimed} 张，未税 ${r.claimed_net} / 税额 ${r.claimed_tax}`+(r.skipped?`，${r.skipped} 张此前已在本会议`:""));
+            await reload();await reloadArchive();
+        }catch(e){setFailure(err(e))}finally{setBusy(false)}
+    }
+    const claimedNet=items.filter(r=>r.claim_status==="claimed").reduce((s,r)=>s+Number(r.net),0);
+    return <section>
+      <h2>项目发票池</h2>
+      <Alert type="info" showIcon message="财务分配业务线后发票进入本业务发票池；项目领取只建立业务归属，不代表已会计记账。未领取的发票始终留在池中。"/>
+      {failure&&<Alert style={{marginTop:8}} closable onClose={()=>setFailure("")} type="error" message={failure}/>}
+      {notice&&<Alert style={{marginTop:8}} closable onClose={()=>setNotice("")} type="success" message={notice}/>}
+      <Space style={{margin:"12px 0"}} wrap>
+        <Select style={{width:260}} placeholder="选择已授权主体" value={entity} options={scopes.map(s=>({value:s.entity_id,label:s.entity_name}))} onChange={v=>{setEntity(v);setCursor(0);setTargetId(undefined)}}/>
+        <Button onClick={()=>void reload()}>刷新</Button>
+        <Button disabled={cursor===0} onClick={()=>setCursor(0)}>首页</Button>
+        <Button disabled={items.length!==100} onClick={()=>setCursor(items[items.length-1].id)}>下一批</Button>
+      </Space>
+      <Tabs activeKey={tab} onChange={k=>setTab(k as "pool"|"archive")} items={[
+        {key:"pool",label:"发票池",children:<>
+            <Space style={{marginBottom:10}} wrap>
+              <Select value={claimFilter} style={{width:150}} onChange={v=>{setClaimFilter(v);setCursor(0)}}
+                options={[{value:"unclaimed",label:"待领取"},{value:"claimed",label:"已领取"},{value:"all",label:"全部"}]}/>
+              <Tag color="orange">待领取 {items.filter(r=>r.claim_status!=="claimed").length}</Tag>
+              <Tag color="green">已领取 {items.filter(r=>r.claim_status==="claimed").length}</Tag>
+              {claimFilter==="claimed"&&<span className="muted">已领取未税合计 {claimedNet.toFixed(2)}</span>}
+            </Space>
+            <Table rowKey="id" size="small" loading={busy} pagination={false} dataSource={items} columns={[
+              {title:"方向",render:(_,r)=>r.direction==="input"?"取得":"开具"},
+              {title:"发票号码",dataIndex:"invoice_no"},
+              {title:"开票日期",dataIndex:"issue_date"},
+              {title:"往来单位",dataIndex:"counterparty_name",ellipsis:true},
+              {title:"币种",dataIndex:"currency",width:70},
+              {title:"分配未税",dataIndex:"net",align:"right"},
+              {title:"分配税额",dataIndex:"tax",align:"right"},
+              {title:"领取状态",width:100,render:(_,r)=>r.claim_status==="claimed"?<Tag color="green">已领取</Tag>:<Tag color="orange">待领取</Tag>},
+              {title:"领取到",render:(_,r)=>r.claim_targets.length
+                ?r.claim_targets.map(c=><Tag key={c.target_id} color="blue">{c.code} {c.name}</Tag>)
+                :<span className="muted">—</span>},
+            ]}/>
+        </>},
+        {key:"archive",label:"会议财务档案",children:<>
+            <Space style={{marginBottom:10}} wrap>
+              <Select style={{width:320}} placeholder="选择会议 / 项目事项" value={targetId} onChange={setTargetId}
+                options={meetings.map(t=>({value:t.id,label:t.code+" "+t.name}))}/>
+              {targetId&&canWrite&&<Button type="primary" disabled={!canWrite} onClick={()=>void openClaim()}>勾选领取发票</Button>}
+            </Space>
+            {archive&&<>
+              <Space size={24} style={{margin:"10px 0"}} wrap>
+                <span>已领取 <b>{archive.count}</b> 张</span>
+                <span>未税合计 <b>{Number(archive.total_net).toFixed(2)}</b></span>
+                <span>税额合计 <b>{Number(archive.total_tax).toFixed(2)}</b></span>
+                <Tag color="blue">{archive.target.code} {archive.target.name}</Tag>
+              </Space>
+              <Table rowKey="allocation_id" size="small" pagination={false} dataSource={archive.items}
+                locale={{emptyText:"该会议尚未领取发票，点击上方「勾选领取发票」从本业务发票池中领取"}} columns={[
+                {title:"方向",render:(_,r)=>r.direction==="input"?"取得":"开具"},
+                {title:"发票号码",dataIndex:"invoice_no"},
+                {title:"开票日期",dataIndex:"issue_date"},
+                {title:"往来单位",dataIndex:"counterparty_name",ellipsis:true},
+                {title:"领取未税",dataIndex:"net",align:"right"},
+                {title:"领取税额",dataIndex:"tax",align:"right"},
+                {title:"领取时间",dataIndex:"claimed_at",render:(v:string)=>v?v.slice(0,19).replace("T"," "):"—"},
+              ]}/>
+            </>}
+            {!targetId&&<Alert type="warning" showIcon message="请先选择一个会议；没有会议时可先在下方新建。"/>}
+            <div style={{marginTop:18}}>
+              <h4 style={{margin:"0 0 8px"}}>合同管理</h4>
+              {canWrite&&<Space wrap style={{marginBottom:10}}>
+                <Input placeholder="内部编号，如 ZH-20261208-01" style={{width:230}} value={code} onChange={e=>setCode(e.target.value)}/>
+                <Input placeholder="会议 / 合同名称" style={{width:250}} value={name} onChange={e=>setName(e.target.value)}/>
+                <Select value={kind} style={{width:130}} onChange={setKind} options={[["meeting","会议"],["contract","合同"],["procurement","采购"],["sales","销售"],["expense","费用"],["other","其他"]].map(([value,label])=>({value,label}))}/>
+                <Button disabled={!code.trim()||!name.trim()} onClick={()=>void addTarget()}>新建</Button>
+              </Space>}
+              <Table rowKey="id" size="small" pagination={false} dataSource={contracts}
+                locale={{emptyText:"暂无合同。可在上方选择「合同」类型新建后，把发票领取到该合同。"}} columns={[
+                {title:"编号",dataIndex:"code"},{title:"名称",dataIndex:"name"},
+                {title:"已领取张数",dataIndex:"claimed_count",width:120},
+                {title:"已领取未税",dataIndex:"claimed_net",align:"right"},
+                {title:"已领取税额",dataIndex:"claimed_tax",align:"right"},
+              ]}/>
+            </div>
+        </>},
       ]}/>
-      {edit&&<SplitEditor key={edit.id} title={"归类 "+edit.invoice_no+"（未税 "+edit.net+" / 税 "+edit.tax+"）"} initial={edit.classifications.length?edit.classifications.map(c=>({target:c.target_id,net:c.net,tax:c.tax})):[{target:undefined,net:edit.net,tax:edit.tax}]} options={targets.map(t=>({value:t.id,label:t.code+" "+t.name}))} close={()=>setEdit(null)} save={async(rs,reason)=>{await put("/project/allocations/"+edit.id+"/classifications",{version:edit.version,reason,splits:rs.map(r=>({target_id:r.target,net:r.net,tax:r.tax}))});await reload()}}/>}
+      <Modal open={claimOpen} title={"领取发票到 "+(targets.find(t=>t.id===targetId)?.code??"")+" "+(targets.find(t=>t.id===targetId)?.name??"")}
+        width={980} onCancel={()=>setClaimOpen(false)} onOk={()=>void submitClaim()} okText="确认领取" cancelText="取消"
+        confirmLoading={busy} okButtonProps={{disabled:!claimPick.length||!claimReason.trim()}} destroyOnClose>
+        <Alert type="info" showIcon style={{marginBottom:10}}
+          message="只列出本业务池中尚未领取的发票。一张发票只能被一个会议领取；领取后仍可从财务中心追溯原始发票，且不会生成会计凭证。"/>
+        {failure&&<Alert type="error" showIcon message={failure} style={{marginBottom:10}}/>}
+        <Table rowKey="id" size="small" pagination={false} dataSource={claimRows} scroll={{y:360}}
+          locale={{emptyText:"本业务池已无待领取发票"}}
+          rowSelection={{selectedRowKeys:claimPick,preserveSelectedRowKeys:true,onChange:k=>setClaimPick(k as number[])}}
+          columns={[
+            {title:"发票号码",dataIndex:"invoice_no"},{title:"开票日期",dataIndex:"issue_date"},
+            {title:"往来单位",dataIndex:"counterparty_name",ellipsis:true},
+            {title:"分配未税",dataIndex:"net",align:"right"},{title:"分配税额",dataIndex:"tax",align:"right"},
+          ]}/>
+        <div style={{margin:"10px 0"}}>
+          已选 <b>{claimPick.length}</b> 张，未税合计{" "}
+          <b>{claimRows.filter(r=>claimPick.includes(r.id)).reduce((s,r)=>s+Number(r.net),0).toFixed(2)}</b>
+        </div>
+        <Input.TextArea placeholder="领取原因（必填，例如：ZH-20261208-01 公立医院高质量发展会议费用归集）"
+          value={claimReason} onChange={e=>setClaimReason(e.target.value)}/>
+      </Modal>
     </section>
 }
+
 type Membership={user_id:number;entity_id:number;business_line_id:number;can_classify:boolean};
 export function BusinessScopeAdmin(){
     const [data,setData]=useState<Membership[]>([]);

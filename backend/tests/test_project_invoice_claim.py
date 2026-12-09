@@ -1,0 +1,225 @@
+"""Finance allocates a business line, the project claims pool invoices into a meeting.
+
+Covers the agreed rules: one invoice one archive, unclaimed invoices stay in the pool,
+claiming is a business link only and never posts to the ledger.
+"""
+import secrets
+from test_stage2_l2 import stage2_client, _login
+
+BASE = "/api/v1/business-bridge"
+
+
+def _setup(c, token):
+    e = c.post("/api/v1/foundation/entities", json={
+        "code": "CL" + token, "name": "领取测试" + token,
+        "taxpayer_type": "general", "base_currency": "CNY"})
+    assert e.status_code == 201, e.text
+    eid = e.json()["id"]
+    p = c.post("/api/v1/ledger/periods", json={"entity_id": eid, "period_ym": "2026-12", "is_opening": True})
+    assert p.status_code == 201, p.text
+    lines = {x["code"]: x["id"] for x in c.get("/api/v1/foundation/business-lines").json()}
+    users = {x["username"]: x["id"] for x in c.get("/api/v1/foundation/users").json()}
+    return eid, lines, users
+
+
+def _invoice(c, eid, no, net="100", tax="13"):
+    r = c.post("/api/v1/treasury/invoices/input", json={
+        "entity_id": eid, "invoice_no": no, "issue_date": "2026-12-08",
+        "counterparty_name": "样例往来",
+        "lines": [{"item_name": "样例", "amount_excl_tax": net, "tax_amount": tax, "tax_rate": "0.13"}]})
+    assert r.status_code in (200, 201), r.text
+    return r.json()["id"]
+
+
+def _allocate(c, iid, splits, reason="财务分配"):
+    r = c.put(BASE + f"/finance/invoices/{iid}/allocations", json={"version": 0, "reason": reason, "splits": splits})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_claim_flow(stage2_client):
+    c, _ = stage2_client
+    _login(c, "jinfenghua")
+    token = secrets.token_hex(4)
+    eid, lines, users = _setup(c, token)
+    ex = lines["exhibition"]
+
+    a = _invoice(c, eid, token + "A", "100", "13")
+    b = _invoice(c, eid, token + "B", "200", "26")
+    _allocate(c, a, [{"business_line_id": ex, "net": "100", "tax": "13"}])
+    _allocate(c, b, [{"business_line_id": ex, "net": "200", "tax": "26"}])
+
+    m = c.put(BASE + "/admin/memberships", json={
+        "user_id": users["linyue"], "entity_id": eid, "business_line_id": ex, "can_classify": True})
+    assert m.status_code == 200, m.text
+    _login(c, "linyue")
+    q = {"entity_id": eid, "business_line_id": ex}
+
+    pool = c.get(BASE + "/project/inbox", params={**q, "claim": "unclaimed"})
+    assert pool.status_code == 200, pool.text
+    rows = pool.json()
+    assert len(rows) == 2
+    assert all(r["claim_status"] == "unclaimed" and r["claim_targets"] == [] for r in rows)
+    assert not any("total" in r for r in rows), "项目侧不得看到整票金额"
+    picked = [r["id"] for r in rows]
+
+    t = c.post(BASE + "/project/targets", json={
+        **q, "code": "ZH-" + token, "name": "公立医院高质量发展", "kind": "meeting"})
+    assert t.status_code == 201, t.text
+    tid = t.json()["id"]
+
+    claim = c.post(BASE + "/project/claims", json={
+        **q, "target_id": tid, "allocation_ids": picked, "reason": "会议归集"})
+    assert claim.status_code == 200, claim.text
+    body = claim.json()
+    assert body["claimed"] == 2 and body["skipped"] == 0
+    assert body["claimed_net"] == "300.0000" and body["claimed_tax"] == "39.0000"
+
+    # The pool no longer offers them, and the meeting archive holds exactly the claimed amounts.
+    assert c.get(BASE + "/project/inbox", params={**q, "claim": "unclaimed"}).json() == []
+    claimed_pool = c.get(BASE + "/project/inbox", params={**q, "claim": "claimed"}).json()
+    assert len(claimed_pool) == 2
+    assert all(r["claim_status"] == "claimed" and r["claim_targets"][0]["code"] == "ZH-" + token for r in claimed_pool)
+
+    arch = c.get(BASE + "/project/archive", params={**q, "target_id": tid})
+    assert arch.status_code == 200, arch.text
+    assert arch.json()["count"] == 2
+    assert arch.json()["total_net"] == "300.0000" and arch.json()["total_tax"] == "39.0000"
+
+    listed = c.get(BASE + "/project/targets", params=q).json()
+    me = next(x for x in listed if x["id"] == tid)
+    assert me["claimed_count"] == 2 and me["claimed_net"] == "300.0000"
+
+
+def test_claim_is_idempotent_and_exclusive(stage2_client):
+    c, _ = stage2_client
+    _login(c, "jinfenghua")
+    token = secrets.token_hex(4)
+    eid, lines, users = _setup(c, token)
+    ex = lines["exhibition"]
+
+    iid = _invoice(c, eid, token + "X")
+    _allocate(c, iid, [{"business_line_id": ex, "net": "100", "tax": "13"}])
+    _login(c, "jinfenghua")
+    q = {"entity_id": eid, "business_line_id": ex}
+    rows = c.get(BASE + "/project/inbox", params=q).json()
+    aid = rows[0]["id"]
+
+    t1 = c.post(BASE + "/project/targets", json={**q, "code": "ZH-" + token + "-1", "name": "会议一", "kind": "meeting"}).json()["id"]
+    t2 = c.post(BASE + "/project/targets", json={**q, "code": "ZH-" + token + "-2", "name": "会议二", "kind": "meeting"}).json()["id"]
+
+    first = c.post(BASE + "/project/claims", json={**q, "target_id": t1, "allocation_ids": [aid], "reason": "归集"})
+    assert first.status_code == 200, first.text
+
+    # Same meeting again: a no-op, not an error.
+    again = c.post(BASE + "/project/claims", json={**q, "target_id": t1, "allocation_ids": [aid], "reason": "重复提交"})
+    assert again.status_code == 200, again.text
+    assert again.json()["claimed"] == 0 and again.json()["skipped"] == 1
+
+    # Another meeting: hard refusal, rule 4 (one invoice, one archive).
+    other = c.post(BASE + "/project/claims", json={**q, "target_id": t2, "allocation_ids": [aid], "reason": "抢占"})
+    assert other.status_code == 409, other.text
+    assert other.json()["code"] == "ALREADY_CLAIMED"
+    assert c.get(BASE + "/project/archive", params={**q, "target_id": t2}).json()["count"] == 0
+
+
+def test_claim_rejects_cross_scope_and_unknown(stage2_client):
+    c, _ = stage2_client
+    _login(c, "jinfenghua")
+    token = secrets.token_hex(4)
+    eid, lines, users = _setup(c, token)
+    ex, cof = lines["exhibition"], lines["coffee"]
+
+    iid = _invoice(c, eid, token + "S")
+    _allocate(c, iid, [{"business_line_id": cof, "net": "100", "tax": "13"}])
+    q = {"entity_id": eid, "business_line_id": ex}
+    cof_rows = c.get(BASE + "/project/inbox", params={"entity_id": eid, "business_line_id": cof}).json()
+    aid = cof_rows[0]["id"]
+
+    tid = c.post(BASE + "/project/targets", json={**q, "code": "ZH-" + token, "name": "会议", "kind": "meeting"}).json()["id"]
+    # A coffee allocation must not be claimable by the exhibition pool.
+    r = c.post(BASE + "/project/claims", json={**q, "target_id": tid, "allocation_ids": [aid], "reason": "越界"})
+    assert r.status_code in (404, 409), r.text
+
+    # Unknown allocation ids fail loudly instead of silently dropping.
+    r = c.post(BASE + "/project/claims", json={**q, "target_id": tid, "allocation_ids": [999999999], "reason": "无效"})
+    assert r.status_code == 404, r.text
+    assert r.json()["code"] == "ALLOC_NOT_FOUND"
+
+    # A target that belongs to another business line is refused.
+    other = c.post(BASE + "/project/targets", json={"entity_id": eid, "business_line_id": cof, "code": "ZH-" + token + "-C", "name": "咖啡会议", "kind": "meeting"}).json()["id"]
+    pick = c.get(BASE + "/project/inbox", params={**q, "claim": "unclaimed"}).json()
+    if pick:
+        r = c.post(BASE + "/project/claims", json={**q, "target_id": other, "allocation_ids": [pick[0]["id"]], "reason": "错目标"})
+        assert r.status_code == 422 and r.json()["code"] == "TARGET_SCOPE"
+
+
+def test_scope_permission_required_for_claim(stage2_client):
+    c, _ = stage2_client
+    _login(c, "jinfenghua")
+    token = secrets.token_hex(4)
+    eid, lines, users = _setup(c, token)
+    ex = lines["exhibition"]
+    iid = _invoice(c, eid, token + "P")
+    _allocate(c, iid, [{"business_line_id": ex, "net": "100", "tax": "13"}])
+    q = {"entity_id": eid, "business_line_id": ex}
+    api = {"entity_id": eid, "business_line_id": ex}
+    aid = c.get(BASE + "/project/inbox", params=api).json()[0]["id"]
+    tid = c.post(BASE + "/project/targets", json={**q, "code": "ZH-" + token, "name": "会议", "kind": "meeting"}).json()["id"]
+
+    # linyue has no membership yet: the pool itself is closed to her.
+    _login(c, "linyue")
+    assert c.get(BASE + "/project/inbox", params=api).status_code == 403
+    r = c.post(BASE + "/project/claims", json={**api, "target_id": tid, "allocation_ids": [aid], "reason": "越权"})
+    assert r.status_code == 403, r.text
+
+    # Read-only membership can see the pool but must not claim.
+    _login(c, "jinfenghua")
+    c.put(BASE + "/admin/memberships", json={"user_id": users["linyue"], "entity_id": eid, "business_line_id": ex, "can_classify": False})
+    _login(c, "linyue")
+    assert c.get(BASE + "/project/inbox", params=api).status_code == 200
+    r = c.post(BASE + "/project/claims", json={**api, "target_id": tid, "allocation_ids": [aid], "reason": "只读"})
+    assert r.status_code == 403, r.text
+
+
+def test_finance_cannot_rewrite_a_claimed_allocation(stage2_client):
+    c, _ = stage2_client
+    _login(c, "jinfenghua")
+    token = secrets.token_hex(4)
+    eid, lines, users = _setup(c, token)
+    ex, cof = lines["exhibition"], lines["coffee"]
+    iid = _invoice(c, eid, token + "F")
+    view = _allocate(c, iid, [{"business_line_id": ex, "net": "100", "tax": "13"}])
+    q = {"entity_id": eid, "business_line_id": ex}
+    aid = c.get(BASE + "/project/inbox", params=q).json()[0]["id"]
+    tid = c.post(BASE + "/project/targets", json={**q, "code": "ZH-" + token, "name": "会议", "kind": "meeting"}).json()["id"]
+    assert c.post(BASE + "/project/claims", json={**q, "target_id": tid, "allocation_ids": [aid], "reason": "归集"}).status_code == 200
+
+    # Finance must ask the project to revoke first; allocation is now protected.
+    version = c.get(BASE + f"/finance/invoices/{iid}").json()["version"]
+    r = c.put(BASE + f"/finance/invoices/{iid}/allocations", json={
+        "version": version, "reason": "改派", "splits": [{"business_line_id": cof, "net": "100", "tax": "13"}]})
+    assert r.status_code == 409, r.text
+    assert r.json()["code"] == "CLASSIFIED"
+
+
+def test_finance_list_exposes_claim_status(stage2_client):
+    c, _ = stage2_client
+    _login(c, "jinfenghua")
+    token = secrets.token_hex(4)
+    eid, lines, users = _setup(c, token)
+    ex = lines["exhibition"]
+    iid = _invoice(c, eid, token + "L")
+    _allocate(c, iid, [{"business_line_id": ex, "net": "100", "tax": "13"}])
+
+    detail = c.get(BASE + f"/finance/invoices/{iid}").json()
+    assert detail["allocations"][0]["claim_status"] == "unclaimed"
+    q = {"entity_id": eid, "business_line_id": ex}
+    aid = c.get(BASE + "/project/inbox", params=q).json()[0]["id"]
+    tid = c.post(BASE + "/project/targets", json={**q, "code": "ZH-" + token, "name": "会议", "kind": "meeting"}).json()["id"]
+    c.post(BASE + "/project/claims", json={**q, "target_id": tid, "allocation_ids": [aid], "reason": "归集"})
+
+    detail = c.get(BASE + f"/finance/invoices/{iid}").json()
+    alloc_row = detail["allocations"][0]
+    assert alloc_row["claim_status"] == "claimed"
+    assert alloc_row["claim_targets"][0]["code"] == "ZH-" + token
