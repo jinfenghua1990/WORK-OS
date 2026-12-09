@@ -1801,7 +1801,7 @@ def sync_from_posted_imports(
         select(ImportBatch)
         .where(
             ImportBatch.status == "posted",
-            ImportBatch.batch_type.in_(("bank_statement", "invoice_input", "invoice_output")),
+            ImportBatch.batch_type == "bank_statement",
         )
         .order_by(ImportBatch.id)
     )
@@ -1810,7 +1810,6 @@ def sync_from_posted_imports(
     batches = db.execute(stmt).scalars().all()
 
     seen_bank_keys: set[tuple[int, str]] = set()
-    seen_invoice_keys: set[tuple[int, str, str]] = set()
 
     bank_accounts_created = 0
     bank_tx_created = 0
@@ -1924,144 +1923,11 @@ def sync_from_posted_imports(
                 seen_bank_keys.add((eff_entity_id, source_key))
                 bank_tx_created += 1
 
-        elif batch.batch_type in {"invoice_input", "invoice_output"}:
-            inv_dir = "input" if batch.batch_type == "invoice_input" else "output"
-            party_type = "supplier" if inv_dir == "input" else "customer"
-            for staged, raw in staged_rows:
-                norm = staged.normalized_data or {}
-                raw_d = raw.raw_data or {}
-                inv_no = (staged.source_key or norm.get("source_key") or raw_d.get("发票号码") or "").strip()[:64]
-                if not inv_no:
-                    invoices_skipped += 1
-                    continue
-                if (eff_entity_id, inv_dir, inv_no) in seen_invoice_keys:
-                    invoices_skipped += 1
-                    continue
-
-                dup = db.execute(
-                    select(Invoice.id).where(
-                        Invoice.entity_id == eff_entity_id,
-                        Invoice.direction == inv_dir,
-                        Invoice.invoice_no == inv_no,
-                    )
-                ).scalar_one_or_none()
-                if dup:
-                    seen_invoice_keys.add((eff_entity_id, inv_dir, inv_no))
-                    invoices_skipped += 1
-                    continue
-
-                issue_date = _parse_iso_date(norm.get("biz_date") or raw_d.get("开票日期"))
-                if not issue_date:
-                    invoices_skipped += 1
-                    continue
-
-                curr = (norm.get("currency") or raw_d.get("币种") or "CNY").strip().upper()
-                if curr not in currencies:
-                    curr = "CNY"
-                orig_minor = currencies[curr]
-
-                total_val = parse_decimal(norm.get("amount_normalized") or norm.get("amount") or raw_d.get("价税合计") or "0")
-                if total_val == Decimal("0"):
-                    invoices_skipped += 1
-                    continue
-                tax_val = parse_decimal(norm.get("tax_amount") or raw_d.get("税额") or "0")
-                tot_amt = quantize_money(total_val, minor_unit=orig_minor)
-                tax_amt = quantize_money(tax_val, minor_unit=orig_minor)
-                excl_amt = quantize_money(tot_amt - tax_amt, minor_unit=orig_minor)
-
-                is_red = tot_amt < Decimal("0") or str(raw_d.get("是否正数发票") or "").strip() == "否"
-                if is_red and tot_amt > Decimal("0"):
-                    tot_amt = -tot_amt
-                    tax_amt = -abs(tax_amt)
-                    excl_amt = quantize_money(tot_amt - tax_amt, minor_unit=orig_minor)
-
-                rate = quantize_rate(raw_d.get("汇率") or "1")
-                if curr == default_entity.base_currency:
-                    rate = Decimal("1.00000000")
-
-                base_excl = quantize_money(excl_amt * rate, minor_unit=base_minor)
-                base_tax = quantize_money(tax_amt * rate, minor_unit=base_minor)
-                base_tot = quantize_money(base_excl + base_tax, minor_unit=base_minor)
-
-                cp_name = (norm.get("counterparty") or raw_d.get("往来单位") or raw_d.get("销方名称") or raw_d.get("购方名称") or "").strip()
-                party, p_created = _get_or_create_party(db, eff_entity_id, cp_name, party_type, actor)
-                if p_created:
-                    parties_created += 1
-
-                remark = (norm.get("summary") or raw_d.get("备注") or "").strip()
-                orig_no_match = RED_BLUE_NO_RE.search(remark) if is_red else None
-                orig_inv_no = orig_no_match.group(1) if orig_no_match else None
-                order_refs = _extract_order_refs(remark) if inv_dir == "output" else []
-
-                inv = Invoice(
-                    entity_id=eff_entity_id,
-                    direction=inv_dir,
-                    invoice_no=inv_no[:64],
-                    invoice_code=str(raw_d.get("发票代码") or "").strip()[:64],
-                    invoice_type=str(raw_d.get("票种") or "数电普通发票").strip()[:64],
-                    is_red=is_red,
-                    original_invoice_no=orig_inv_no,
-                    issue_date=issue_date,
-                    period_ym=issue_date.strftime("%Y-%m"),
-                    party_id=party.id if party else None,
-                    counterparty_name=cp_name[:255],
-                    currency_code=curr,
-                    exchange_rate=rate,
-                    amount_excl_tax=excl_amt,
-                    tax_amount=tax_amt,
-                    total_amount=tot_amt,
-                    base_amount_excl_tax=base_excl,
-                    base_tax_amount=base_tax,
-                    base_total_amount=base_tot,
-                    tax_status="pending",
-                    source_order_refs=order_refs,
-                    remark=remark,
-                    import_batch_id=batch.id,
-                    evidence_file_id=batch.evidence_file_id,
-                    source_system="import",
-                    source_key=f"{inv_dir}:{inv_no}"[:128],
-                    created_by=actor.id,
-                )
-                db.add(inv)
-                db.flush()
-
-                inferred_rate = _infer_tax_rate(excl_amt, tax_amt)
-                db.add(
-                    InvoiceLine(
-                        invoice_id=inv.id,
-                        line_no=1,
-                        item_name="导入汇总明细",
-                        tax_rate=inferred_rate,
-                        amount_excl_tax=excl_amt,
-                        tax_amount=tax_amt,
-                        total_amount=tot_amt,
-                    )
-                )
-                seen_invoice_keys.add((eff_entity_id, inv_dir, inv_no))
-                invoices_created += 1
 
     db.flush()
 
-    # Second pass: link any red invoices that have original_invoice_no to their matching blue invoice
-    unlinked_reds = db.execute(
-        select(Invoice).where(
-            Invoice.is_red.is_(True),
-            Invoice.original_invoice_id.is_(None),
-            Invoice.original_invoice_no.is_not(None),
-        )
-    ).scalars().all()
-    for red_inv in unlinked_reds:
-        blue = db.execute(
-            select(Invoice).where(
-                Invoice.entity_id == red_inv.entity_id,
-                Invoice.direction == red_inv.direction,
-                Invoice.invoice_no == red_inv.original_invoice_no,
-                Invoice.is_red.is_(False),
-            )
-        ).scalar_one_or_none()
-        if blue:
-            red_inv.original_invoice_id = blue.id
-            red_linked += 1
+    # Invoices are materialized only by the dedicated two-sheet preview/confirm flow.
+    # Do not infer tax, counterparty, subject or red invoice links from generic rows.
 
     write_audit_log(
         db,

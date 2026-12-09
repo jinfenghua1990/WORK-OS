@@ -241,7 +241,43 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
   return (await res.json()) as T;
 }
 
+export interface InvoiceRegisterDTO {
+  items: InvoiceDTO[];
+  total: number;
+  scope_total: number;
+  unassigned: number;
+  page: number;
+  page_size: number;
+}
+
+export interface InvoiceImportRecord {
+  row:number; invoice_no:string; invoice_code:string; issue_date:string; counterparty_name:string;
+  net:string; tax:string; gross:string; status:"new"|"duplicate"|"conflict"; is_red:boolean; original_invoice_no:string|null;
+}
+export interface InvoiceImportPreview {
+  batch_id:number; filename:string; direction:"input"|"output"; entity_id:number; status:string;
+  invoices:InvoiceImportRecord[]; errors:string[]; new_count:number; duplicate_count:number;
+}
+export interface InvoiceImportBatch {
+  batch_id:number; filename:string; entity_id:number; status:string; total:number; error_count:number;
+}
 export const l3Api = {
+  previewInvoiceImport: async (direction:"input"|"output",file:File,entityId:number) => {
+    const fd=new FormData(); fd.append("file",file); fd.append("entity_id",String(entityId));
+    const res=await fetch(`/api/v1/treasury/invoice-import/${direction}/preview`,{method:"POST",credentials:"include",body:fd});
+    const result=await res.json();
+    if(!res.ok)throw new Error(result.message||"导入预览失败");
+    return result as InvoiceImportPreview;
+  },
+  invoiceImportBatches: (direction:"input"|"output")=>req<InvoiceImportBatch[]>(`/api/v1/treasury/invoice-import/${direction}/batches`),
+  invoiceImportBatch: (id:number)=>req<InvoiceImportPreview>(`/api/v1/treasury/invoice-import/batch/${id}`),
+  confirmInvoiceImport: (id:number)=>req<{created:number;duplicates:number;already_confirmed:boolean}>(`/api/v1/treasury/invoice-import/${id}/confirm`,{method:"POST"}),
+
+  invoiceRegister: (direction: "input" | "output", params: {entity_id?:number; year?:number; assignment:string; search:string; page:number; page_size:number}) => {
+    const query = new URLSearchParams();
+    for (const [key,value] of Object.entries(params)) if (value !== undefined && value !== "") query.set(key, String(value));
+    return req<InvoiceRegisterDTO>(`/api/v1/treasury/invoice-register/${direction}?${query}`);
+  },
   syncFromImports: (entityId?: number) =>
     req<ImportSyncResultDTO>(
       entityId ? `/api/v1/treasury/sync-from-imports?entity_id=${entityId}` : "/api/v1/treasury/sync-from-imports",

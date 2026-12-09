@@ -1,0 +1,193 @@
+import { Alert, Button, Input, Modal, Select, Space, Table, Tag } from "antd";
+import { useEffect, useState } from "react";
+import { l1Api, type BusinessLineItem, type EntityItem, type UserProfile } from "../../shared/api/l1";
+import { l3Api, type InvoiceDTO, type InvoiceLineDTO, type InvoiceRegisterDTO, type InvoiceImportPreview, type InvoiceImportBatch, type InvoiceImportRecord } from "../../shared/api/l3";
+
+type Props = {
+  direction: "input" | "output";
+  currentUser: UserProfile;
+  onNotify: (message: string) => void;
+  onNavigate: (path: string) => void;
+};
+
+const readRoles = ["owner","finance_approver","finance_clerk","viewer"];
+const writeRoles = ["owner","finance_approver","finance_clerk"];
+const taxLabels: Record<string, string> = {
+  pending: "待认证", verified_deductible: "已认证可抵扣",
+  non_deductible: "不可抵扣", void: "作废",
+};
+const empty: InvoiceRegisterDTO = {items:[],total:0,scope_total:0,unassigned:0,page:1,page_size:50};
+
+export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}: Props) {
+  const title = direction === "input" ? "取得发票" : "开具发票";
+  const canRead = currentUser.roles.some(r=>readRoles.includes(r));
+  const canWrite = currentUser.roles.some(r=>writeRoles.includes(r));
+  const [entities,setEntities] = useState<EntityItem[]>([]);
+  const [lines,setLines] = useState<BusinessLineItem[]>([]);
+  const [entityId,setEntityId] = useState<number>();
+  const [year,setYear] = useState<number>();
+  const [assignment,setAssignment] = useState("all");
+  const [keyword,setKeyword] = useState("");
+  const [search,setSearch] = useState("");
+  const [page,setPage] = useState(1);
+  const [pageSize,setPageSize] = useState(50);
+  const [data,setData] = useState<InvoiceRegisterDTO>(empty);
+  const [reload,setReload] = useState(0);
+  const [loading,setLoading] = useState(true);
+  const [failure,setFailure] = useState("");
+  const [preview,setPreview] = useState<InvoiceDTO|null>(null);
+  const [uploading,setUploading] = useState(false);
+  const [uploadOpen,setUploadOpen] = useState(false);
+  const [uploadEntity,setUploadEntity] = useState<number>();
+  const [file,setFile] = useState<File|null>(null);
+  const [importPreview,setImportPreview]=useState<InvoiceImportPreview|null>(null);
+  const [batches,setBatches]=useState<InvoiceImportBatch[]>([]);
+  const [historyOpen,setHistoryOpen]=useState(false);
+  const [importError,setImportError]=useState("");
+  async function history(){
+    try{setBatches(await l3Api.invoiceImportBatches(direction));setHistoryOpen(true)}
+    catch(e){onNotify(e instanceof Error?e.message:"读取批次失败")}
+  }
+  async function reopen(id:number){
+    try{setImportPreview(await l3Api.invoiceImportBatch(id));setImportError("");setHistoryOpen(false)}
+    catch(e){onNotify(e instanceof Error?e.message:"读取批次失败")}
+  }
+  async function commitImport(){
+    if(!importPreview||!canWrite)return;
+    setUploading(true);setImportError("");
+    try{
+      const result=await l3Api.confirmInvoiceImport(importPreview.batch_id);
+      onNotify(result.already_confirmed?"批次已确认，无重复登记":`登记 ${result.created} 张，跳过重复 ${result.duplicates} 张`);
+      setImportPreview(null);setReload(n=>n+1);
+    }catch(e){setImportError(e instanceof Error?e.message:"确认失败")}
+    finally{setUploading(false)}
+  }
+
+  useEffect(()=>{
+    if (!canRead) return;
+    let active=true;
+    Promise.all([l1Api.entities(),l1Api.businessLines()]).then(([e,b])=>{
+      if(active){setEntities(e);setLines(b)}
+    }).catch(e=>{if(active)onNotify(e instanceof Error?e.message:"档案读取失败")});
+    return ()=>{active=false};
+  },[canRead,onNotify,reload]);
+  useEffect(()=>{
+    if(!canRead)return;
+    let active=true;
+    setLoading(true);setFailure("");setData(empty);
+    l3Api.invoiceRegister(direction,{entity_id:entityId,year,assignment,search,page,page_size:pageSize})
+      .then(result=>{if(active)setData(result)})
+      .catch(e=>{if(active)setFailure(e instanceof Error?e.message:"发票加载失败")})
+      .finally(()=>{if(active)setLoading(false)});
+    return ()=>{active=false};
+  },[canRead,direction,entityId,year,assignment,search,page,pageSize,reload]);
+
+  async function upload(){
+    if (!file||!uploadEntity||!canWrite) return;
+    setUploading(true);
+    try{
+      const result=await l3Api.previewInvoiceImport(direction,file,uploadEntity);
+      setImportPreview(result);setImportError("");
+      setUploadOpen(false);setFile(null);
+    }catch(e){onNotify(e instanceof Error?e.message:"导入失败")}
+    finally{setUploading(false)}
+  }
+
+  const entityName=(id:number)=>entities.find(e=>e.id===id)?.name??`主体 #${id}`;
+  const businessName=(id:number|null)=>id===null?"—":lines.find(b=>b.id===id)?.name??`业务 #${id}`;
+  const ownership=(r:InvoiceDTO)=>r.business_line_id===null
+    ? <Tag color="red">未归属</Tag>
+    : <Tag color="orange">已有业务字段 · 待核验</Tag>;
+
+  if(!canRead) return <Alert type="warning" showIcon message="当前账号无权读取完整财务发票清单" description="后续业务负责人通过本项目财务单据入口查看自己的分配记录。"/>;
+  return <div>
+    <div className="wos-page-header">
+      <div>
+        <div className="wos-page-title-row"><h1 className="wos-page-title">{title}</h1></div>
+        <p className="wos-page-subtitle">财务中心 · 原件归档、方向隔离、整票及明细查看</p>
+      </div>
+      <div className="wos-header-actions">
+        <Button onClick={()=>setReload(n=>n+1)}>刷新</Button>
+        <Button onClick={()=>void history()}>导入批次</Button><Button onClick={()=>onNavigate("/evidence/files")}>原件中心</Button>
+        {canWrite&&<Button type="primary" onClick={()=>{setFile(null);setUploadEntity(entities.some(e=>e.id===entityId&&e.is_active)?entityId:undefined);setUploadOpen(true)}}>导入{title}</Button>}
+      </div>
+    </div>
+    <Alert type="info" showIcon message="支持税务双表 Excel：原件归档 → 整票与明细金额校验 → 人工确认登记。登记发票不等于会计过账。"/>
+    <div className="card" style={{padding:12, marginTop:12}}>
+      <Space wrap>
+        <Select placeholder="全部经营主体" allowClear style={{width:210}} value={entityId} options={entities.map(e=>({value:e.id,label:e.name}))} onChange={v=>{setEntityId(v);setPage(1)}}/>
+        <Select placeholder="全部开票年份" allowClear style={{width:145}} value={year} options={Array.from({length:30},(_,i)=>new Date().getFullYear()+1-i).map(y=>({value:y,label:`${y} 年`}))} onChange={v=>{setYear(v);setPage(1)}}/>
+        <Select style={{width:180}} value={assignment} options={[{value:"all",label:"全部归属状态"},{value:"unassigned",label:"未归属"},{value:"recorded",label:"已有业务字段（待核验）"}]} onChange={v=>{setAssignment(v);setPage(1)}}/>
+        <Input.Search allowClear value={keyword} placeholder="发票号码 / 往来单位" style={{width:250}} onChange={e=>setKeyword(e.target.value)} onSearch={v=>{setSearch(v.trim());setPage(1)}}/>
+        {!loading&&!failure&&<><Tag color="blue">范围内 {data.scope_total} 张</Tag><Tag color={data.unassigned?"red":"green"}>未归属 {data.unassigned} 张</Tag><Tag color="orange">待核验 {data.scope_total-data.unassigned} 张</Tag></>}
+      </Space>
+    </div>
+    {failure&&<Alert style={{marginTop:12}} showIcon type="error" message="发票加载失败" description={failure} action={<Button size="small" onClick={()=>setReload(n=>n+1)}>重试</Button>}/>}
+    <div className="card" style={{marginTop:12}}>
+      <Table<InvoiceDTO> size="small" rowKey="id" loading={loading} dataSource={data.items} scroll={{x:1550}}
+        pagination={{current:page,pageSize,total:data.total,showSizeChanger:true,pageSizeOptions:[20,50,100],showTotal:n=>`共 ${n} 张`}}
+        onChange={p=>{setPage(p.pageSize!==pageSize?1:p.current??1);setPageSize(p.pageSize??50)}}
+        locale={{emptyText:failure?"读取失败":loading?"正在读取":"当前范围暂无发票台账数据"}}
+        onRow={r=>({onDoubleClick:()=>setPreview(r)})} columns={[
+          {title:"归属状态",width:180,fixed:"left",render:(_,r)=>ownership(r)},
+          {title:"所属业务",width:150,render:(_,r)=>businessName(r.business_line_id)},
+          {title:"经营主体",width:180,render:(_,r)=>entityName(r.entity_id)},
+          {title:"发票号码",dataIndex:"invoice_no",width:190},
+          {title:"开票日期",dataIndex:"issue_date",width:115},
+          {title:direction==="input"?"销售方":"购买方",dataIndex:"counterparty_name",width:220},
+          {title:"币种",dataIndex:"currency_code",width:65},
+          {title:"未税金额",dataIndex:"amount_excl_tax",align:"right",width:110},
+          {title:"税额",dataIndex:"tax_amount",align:"right",width:100},
+          {title:"价税合计",dataIndex:"total_amount",align:"right",width:120},
+          {title:"红蓝字",width:85,render:(_,r)=><Tag color={r.is_red?"red":"blue"}>{r.is_red?"红字":"蓝字"}</Tag>},
+          ...(direction==="input"?[{title:"认证状态",width:125,render:(_:unknown,r:InvoiceDTO)=>taxLabels[r.tax_status]??r.tax_status}]:[{title:"票据状态",width:90,render:(_:unknown,r:InvoiceDTO)=>r.tax_status==="void"?"作废":"已登记"}]),
+          {title:"操作",width:75,fixed:"right",render:(_,r)=><Button size="small" type="link" onClick={()=>setPreview(r)}>详情</Button>},
+        ]}/>
+    </div>
+    <Modal open={uploadOpen} title={`导入${title}原件`} onCancel={()=>{if(!uploading)setUploadOpen(false)}} onOk={()=>void upload()} okText="归档并预览" cancelText="取消" confirmLoading={uploading} okButtonProps={{disabled:!file||!uploadEntity}} maskClosable={!uploading} closable={!uploading}>
+      <Alert type="warning" showIcon message={`请核实原表确属${title}，并选择票面本方经营主体。不会自动记账。`}/>
+      <div style={{margin:"16px 0"}}>经营主体</div>
+      <Select placeholder="必须选择经营主体" value={uploadEntity} onChange={setUploadEntity} style={{width:"100%"}} options={entities.filter(e=>e.is_active).map(e=>({value:e.id,label:e.name}))}/>
+      <div style={{marginTop:16}}><input type="file" accept=".xlsx" onChange={e=>setFile(e.target.files?.[0]??null)} disabled={uploading}/></div>
+    </Modal>
+    <Modal open={historyOpen} title={`${title}导入批次（最近100批）`} onCancel={()=>setHistoryOpen(false)} footer={null} width={850}>
+      <Table<InvoiceImportBatch> size="small" rowKey="batch_id" dataSource={batches} columns={[
+        {title:"原件",dataIndex:"filename"},{title:"主体",render:(_,r)=>entityName(r.entity_id)},
+        {title:"状态",render:(_,r)=>r.status==="posted"?"已登记":r.error_count?"异常待核验":"待确认"},
+        {title:"发票数",dataIndex:"total"},{title:"操作",render:(_,r)=><Button type="link" onClick={()=>void reopen(r.batch_id)}>查看</Button>}
+      ]}/>
+    </Modal>
+    <Modal open={!!importPreview} title={`${title} · 导入复核`} width={1100} maskClosable={!uploading} closable={!uploading} onCancel={()=>{if(!uploading)setImportPreview(null)}} footer={<Space>
+      <Button disabled={uploading} onClick={()=>setImportPreview(null)}>关闭</Button>
+      {canWrite&&importPreview?.status!=="posted"&&<Button type="primary" loading={uploading} disabled={importPreview?.status!=="validated"||!!importPreview?.errors.length} onClick={()=>void commitImport()}>确认登记发票（不记账）</Button>}
+    </Space>}>
+      {importPreview&&<>
+        <Space wrap><Tag>{importPreview.filename}</Tag><Tag>{entityName(importPreview.entity_id)}</Tag><Tag color="blue">{importPreview.status==="posted"?"预览新增":"待登记"} {importPreview.new_count} 张</Tag><Tag>重复 {importPreview.duplicate_count} 张</Tag></Space>
+        {!!importPreview?.errors.length&&<Alert style={{margin:"12px 0"}} type="error" showIcon message="发现异常，禁止确认" description={<div style={{maxHeight:180,overflow:"auto"}}>{importPreview.errors.map((e,i)=><div key={i}>{e}</div>)}</div>}/>}
+        {importError&&<Alert type="error" showIcon message={importError}/>}
+        <Table<InvoiceImportRecord> size="small" rowKey="row" dataSource={importPreview.invoices} scroll={{x:950}} pagination={{pageSize:20}} columns={[
+          {title:"状态",render:(_,r)=><Tag color={r.status==="new"?"green":r.status==="duplicate"?"default":"red"}>{r.status==="new"?(importPreview.status==="posted"?"已确认批次":"待登记"):r.status==="duplicate"?"重复":"冲突"}</Tag>},
+          {title:"发票号",dataIndex:"invoice_no",width:195},{title:"日期",dataIndex:"issue_date",width:110},{title:"往来单位",dataIndex:"counterparty_name"},
+          {title:"未税金额",dataIndex:"net",align:"right"},{title:"税额",dataIndex:"tax",align:"right"},{title:"价税合计",dataIndex:"gross",align:"right"},
+          {title:"红冲原票",render:(_,r)=>r.is_red?r.original_invoice_no||"待关联":"—"},
+        ]}/>
+        <Alert type="info" message="确认后仅登记真实发票，未指定业务的记录标记为未归属；未关联蓝票的红票必须后续核验。"/>
+      </>}
+    </Modal>
+    <Modal open={!!preview} onCancel={()=>setPreview(null)} footer={<Button onClick={()=>setPreview(null)}>关闭</Button>} width={960} title={`${title} · 台账明细预览（非税务原件）`}>
+      {preview&&<>
+        <Space wrap>{ownership(preview)}<Tag>{entityName(preview.entity_id)}</Tag><Tag>{preview.invoice_type}</Tag><Tag color={preview.is_red?"red":"blue"}>{preview.is_red?"红字":"蓝字"}</Tag>{preview.evidence_file_id&&<a href={`/api/v1/evidence/files/${preview.evidence_file_id}/download`} target="_blank" rel="noreferrer">下载归档原件</a>}{preview.import_batch_id&&<Button type="link" onClick={()=>onNavigate(`/evidence/imports?batch=${preview.import_batch_id}`)}>导入批次</Button>}</Space>
+        <p>发票号码：{preview.invoice_no}　开票日期：{preview.issue_date}　发票代码：{preview.invoice_code||"—"}</p>
+        <p>{direction==="input"?"销售方":"购买方"}：{preview.counterparty_name||"—"}　币种：{preview.currency_code}　所属业务：{businessName(preview.business_line_id)}</p>
+        {preview.is_red&&<p>原蓝字发票：{preview.original_invoice_no||"待关联核验"}</p>}
+        <Table<InvoiceLineDTO> size="small" rowKey="id" pagination={false} dataSource={preview.lines} columns={[
+          {title:"行号",dataIndex:"line_no",width:65},{title:"货物或服务",dataIndex:"item_name"},{title:"税率（小数）",dataIndex:"tax_rate",width:125},{title:"未税金额",dataIndex:"amount_excl_tax",align:"right"},{title:"税额",dataIndex:"tax_amount",align:"right"},{title:"价税合计",dataIndex:"total_amount",align:"right"},
+        ]}/>
+        <p style={{textAlign:"right"}}>未税合计：{preview.amount_excl_tax}　税额：{preview.tax_amount}　<strong>价税合计：{preview.total_amount}</strong></p>
+        <p>备注：{preview.remark||"—"}　账务关联金额：{preview.linked_subledger_total}（不等于实际付款）</p>
+        {direction==="input"&&<p>认证状态：{taxLabels[preview.tax_status]??preview.tax_status}</p>}
+        <Alert type="info" showIcon message="业务归属确认及项目内部归纳将在下一增量实现，此处不产生分配、过账或核销。"/>
+      </>}
+    </Modal>
+  </div>;
+}

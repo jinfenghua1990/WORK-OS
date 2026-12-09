@@ -13,12 +13,11 @@ import {
 } from "../modules/ledger/LedgerViews";
 import {
   BankTransactionsPage,
-  InputInvoicesPage,
   OperatingExpensesPage,
-  OutputInvoicesPage,
   PersonalAdvancesPage,
   TaxReconciliationPage,
 } from "../modules/treasury/TreasuryViews";
+import { InvoiceRegisterPage } from "../modules/treasury/InvoiceRegisterPage";
 import { CockpitPage, PlannedStagePage } from "../modules/overview/OverviewAndPlannedViews";
 import { l1Api, type UserProfile } from "../shared/api/l1";
 
@@ -188,9 +187,9 @@ function AuthenticatedWorkbench({
       case "/treasury/advances":
         return <PersonalAdvancesPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       case "/treasury/invoices-in":
-        return <InputInvoicesPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
+        return <InvoiceRegisterPage key="input" direction="input" currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       case "/treasury/invoices-out":
-        return <OutputInvoicesPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
+        return <InvoiceRegisterPage key="output" direction="output" currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       case "/treasury/tax-recon":
         return <TaxReconciliationPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       default:

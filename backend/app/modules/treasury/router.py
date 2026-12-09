@@ -1,14 +1,18 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Query
-from sqlalchemy import func, select
+from typing import Literal
+
+from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.modules.foundation.deps import CurrentUser, get_current_user, require_roles
 from app.modules.ledger import service as ledger_service
 from app.modules.ledger.schemas import ApprovalRequestOut
-from app.modules.treasury import service
+from app.modules.treasury import service, invoice_import as invoice_import_service
+from app.modules.evidence.router import get_storage
+from app.core.storage import StorageBackend
 from app.modules.treasury.models import (
     BankAccount,
     BankStatement,
@@ -48,6 +52,7 @@ from app.modules.treasury.schemas import (
 router = APIRouter(prefix="/api/v1/treasury", tags=["treasury"])
 
 FINANCE_WRITE_ROLES = ("owner", "finance_approver", "finance_clerk")
+FINANCE_READ_ROLES = (*FINANCE_WRITE_ROLES, "viewer")
 
 
 @router.get("/status")
@@ -183,6 +188,76 @@ def claim_bank_transaction(
 # Input & Output Invoices (Strict Direction Isolation Endpoints)
 # ---------------------------------------------------------------------------
 
+@router.post("/invoice-import/{direction}/preview")
+async def invoice_import_preview(
+    direction: Literal["input","output"],
+    file: UploadFile = File(...),
+    entity_id: int = Form(...),
+    db: Session = Depends(get_db),
+    storage: StorageBackend = Depends(get_storage),
+    actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES)),
+):
+    data=await file.read(invoice_import_service.MAX_BYTES+1)
+    return invoice_import_service.preview_upload(db,storage,data,file.filename or "",file.content_type or "",entity_id,direction,actor)
+
+
+@router.get("/invoice-import/{direction}/batches")
+def invoice_import_batches(direction: Literal["input","output"], db: Session = Depends(get_db),
+                           _: CurrentUser = Depends(require_roles(*FINANCE_READ_ROLES))):
+    return invoice_import_service.list_batches(db,direction)
+
+
+@router.get("/invoice-import/batch/{batch_id}")
+def invoice_import_batch(batch_id: int, db: Session = Depends(get_db),
+                         _: CurrentUser = Depends(require_roles(*FINANCE_READ_ROLES))):
+    return invoice_import_service.read_preview(db,batch_id)
+
+
+@router.post("/invoice-import/{batch_id}/confirm")
+def invoice_import_confirm(
+    batch_id: int,
+    db: Session = Depends(get_db),
+    storage: StorageBackend = Depends(get_storage),
+    actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES)),
+):
+    return invoice_import_service.confirm(db,storage,batch_id,actor)
+
+
+@router.get("/invoice-register/{direction}")
+def invoice_register(
+    direction: Literal["input", "output"],
+    entity_id: int | None = None,
+    year: int | None = Query(default=None, ge=1900, le=9999),
+    assignment: Literal["all", "unassigned", "recorded"] = "all",
+    search: str = Query(default="", max_length=120),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=100),
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(require_roles(*FINANCE_READ_ROLES)),
+) -> dict[str, object]:
+    # A populated legacy dimension is NOT equivalent to a confirmed allocation.
+    filters = [Invoice.direction == direction]
+    if entity_id is not None:
+        filters.append(Invoice.entity_id == entity_id)
+    if year is not None:
+        filters.append(Invoice.period_ym.like(f"{year}-%"))
+    if search.strip():
+        term = search.strip()
+        filters.append(or_(Invoice.invoice_no.contains(term, autoescape=True),
+                           Invoice.counterparty_name.contains(term, autoescape=True)))
+    unassigned = db.execute(select(func.count(Invoice.id)).where(*filters, Invoice.business_line_id.is_(None))).scalar_one()
+    scope_total = db.execute(select(func.count(Invoice.id)).where(*filters)).scalar_one()
+    if assignment == "unassigned":
+        filters.append(Invoice.business_line_id.is_(None))
+    elif assignment == "recorded":
+        filters.append(Invoice.business_line_id.is_not(None))
+    total = db.execute(select(func.count(Invoice.id)).where(*filters)).scalar_one()
+    rows = db.execute(select(Invoice).where(*filters).order_by(Invoice.issue_date.desc(), Invoice.id.desc())
+                      .offset((page - 1) * page_size).limit(page_size)).scalars().all()
+    return {"items": service.serialize_invoices(db, list(rows)), "total": total,
+            "scope_total": scope_total, "unassigned": unassigned, "page": page, "page_size": page_size}
+
+
 @router.get("/invoices/input", response_model=list[InvoiceOut])
 def list_input_invoices(
     entity_id: int | None = None,
@@ -191,7 +266,7 @@ def list_input_invoices(
     only_available_for_advance: bool = False,
     limit: int = Query(default=200, ge=1, le=1000),
     db: Session = Depends(get_db),
-    _: CurrentUser = Depends(get_current_user),
+    _: CurrentUser = Depends(require_roles(*FINANCE_READ_ROLES)),
 ) -> list[InvoiceOut]:
     stmt = (
         select(Invoice)
@@ -228,7 +303,7 @@ def list_output_invoices(
     tax_status: str | None = None,
     limit: int = Query(default=200, ge=1, le=1000),
     db: Session = Depends(get_db),
-    _: CurrentUser = Depends(get_current_user),
+    _: CurrentUser = Depends(require_roles(*FINANCE_READ_ROLES)),
 ) -> list[InvoiceOut]:
     stmt = (
         select(Invoice)

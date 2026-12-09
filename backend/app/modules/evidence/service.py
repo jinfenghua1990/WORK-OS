@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import io
+from hashlib import sha256
 import json
 import re
 import secrets
@@ -25,7 +26,7 @@ from app.modules.evidence.models import (
     ImportStagedRow,
 )
 from app.modules.foundation.deps import CurrentUser
-from app.modules.foundation.models import Currency
+from app.modules.foundation.models import Currency, Entity
 from app.modules.foundation.service import write_audit_log
 
 AUTO_FIELD_CANDIDATES: dict[str, list[str]] = {
@@ -264,6 +265,9 @@ def process_archived_evidence_file(
     auto_process: bool = True,
 ) -> ImportBatch:
     """Create a processing batch directly on top of an immutable archived evidence file."""
+    archived_type = infer_batch_type(evidence_file.file_category, "")
+    if archived_type in {"invoice_input", "invoice_output"} and batch_type != archived_type:
+        raise AppError("EVIDENCE_DIRECTION_CONFLICT", "取得和开具发票原件不得跨方向加工", status_code=409)
     data = raw_bytes
     if data is None:
         _, data = download_evidence_bytes(db, storage, evidence_file.id)
@@ -358,6 +362,18 @@ def create_import_batch_from_upload(
     if not rows:
         raise AppError("EMPTY_IMPORT_ROWS", "文件中未解析到任何有效数据行", status_code=400)
 
+    # A re-upload must never silently inherit a different entity or invoice direction
+    # from the SHA-deduplicated evidence record.
+    if batch_type in {"invoice_input", "invoice_output"} and entity_id is not None:
+        entity = db.get(Entity, entity_id)
+        if not entity or not entity.is_active:
+            raise AppError("INVALID_ENTITY", "请选择有效经营主体", status_code=400)
+        existing = db.execute(select(EvidenceFile).where(EvidenceFile.sha256 == sha256(data).hexdigest())).scalar_one_or_none()
+        if existing and existing.entity_id != entity_id:
+            raise AppError("EVIDENCE_ENTITY_CONFLICT", "此原件已归档至不同或未确认主体，请先人工核对原归档", status_code=409)
+        if existing and infer_batch_type(existing.file_category, "") not in (None, batch_type):
+            raise AppError("EVIDENCE_DIRECTION_CONFLICT", "此原件已按其他业务方向归档，请先人工核对", status_code=409)
+
     ef, deduplicated = archive_evidence_file(
         db,
         storage,
@@ -368,6 +384,8 @@ def create_import_batch_from_upload(
         entity_id=entity_id,
         actor=actor,
     )
+    if batch_type in {"invoice_input", "invoice_output"} and entity_id is not None and ef.entity_id != entity_id:
+        raise AppError("EVIDENCE_ENTITY_CONFLICT", "同一原件不得自动变更经营主体", status_code=409)
     batch = process_archived_evidence_file(
         db,
         storage,
@@ -407,6 +425,8 @@ def map_import_batch(
     batch = db.execute(select(ImportBatch).where(ImportBatch.id == batch_id)).scalar_one_or_none()
     if not batch:
         raise AppError("BATCH_NOT_FOUND", f"导入批次 {batch_id} 不存在", status_code=404)
+    if batch.batch_type.startswith("invoice_register_"):
+        raise AppError("INVOICE_DEDICATED_WORKFLOW", "发票专用批次必须在发票税务页面确认，不能使用通用加工", status_code=409)
     if batch.status not in {"uploaded", "mapped", "validated"}:
         raise AppError("INVALID_BATCH_STATE", f"当前批次状态为 {batch.status}，不允许重新映射", status_code=409)
 
@@ -475,6 +495,8 @@ def validate_import_batch(db: Session, *, batch_id: int, actor: CurrentUser) -> 
     batch = db.execute(select(ImportBatch).where(ImportBatch.id == batch_id)).scalar_one_or_none()
     if not batch:
         raise AppError("BATCH_NOT_FOUND", f"导入批次 {batch_id} 不存在", status_code=404)
+    if batch.batch_type.startswith("invoice_register_"):
+        raise AppError("INVOICE_DEDICATED_WORKFLOW", "发票专用批次必须在发票税务页面确认，不能使用通用加工", status_code=409)
     if batch.status not in {"mapped", "validated", "dedup_archived"}:
         raise AppError("INVALID_BATCH_STATE", f"请先完成第 3 步字段映射（当前状态：{batch.status}）", status_code=409)
 
@@ -492,6 +514,9 @@ def validate_import_batch(db: Session, *, batch_id: int, actor: CurrentUser) -> 
     ).scalars().all()
 
     # Existing posted source keys of the same batch_type for cross-batch automatic deduplication
+    entity_filter = []
+    if batch.batch_type in {"invoice_input", "invoice_output"}:
+        entity_filter.append(ImportBatch.entity_id == batch.entity_id)
     posted_rows = db.execute(
         select(ImportStagedRow.source_key, ImportStagedRow.normalized_data)
         .join(ImportBatch, ImportBatch.id == ImportStagedRow.batch_id)
@@ -500,6 +525,7 @@ def validate_import_batch(db: Session, *, batch_id: int, actor: CurrentUser) -> 
             ImportBatch.batch_type == batch.batch_type,
             ImportBatch.id != batch.id,
             ImportStagedRow.source_key.is_not(None),
+            *entity_filter,
         )
     ).all()
     posted_keys = {
@@ -788,6 +814,8 @@ def confirm_import_batch(db: Session, *, batch_id: int, note: str | None, actor:
     batch = db.execute(select(ImportBatch).where(ImportBatch.id == batch_id)).scalar_one_or_none()
     if not batch:
         raise AppError("BATCH_NOT_FOUND", f"导入批次 {batch_id} 不存在", status_code=404)
+    if batch.batch_type.startswith("invoice_register_"):
+        raise AppError("INVOICE_DEDICATED_WORKFLOW", "发票专用批次必须在发票税务页面确认，不能使用通用加工", status_code=409)
     if batch.status != "validated":
         raise AppError("INVALID_BATCH_STATE", f"仅已校验(validated)批次允许人工确认（当前：{batch.status}）", status_code=409)
     if batch.error_rows > 0:
@@ -834,6 +862,8 @@ def post_import_batch(db: Session, *, batch_id: int, actor: CurrentUser) -> Impo
     batch = db.execute(select(ImportBatch).where(ImportBatch.id == batch_id)).scalar_one_or_none()
     if not batch:
         raise AppError("BATCH_NOT_FOUND", f"导入批次 {batch_id} 不存在", status_code=404)
+    if batch.batch_type.startswith("invoice_register_"):
+        raise AppError("INVOICE_DEDICATED_WORKFLOW", "发票专用批次必须在发票税务页面确认，不能使用通用加工", status_code=409)
     if batch.status != "confirmed" or batch.confirmed_by is None or batch.confirmed_at is None:
         raise AppError(
             "CONFIRMATION_REQUIRED",
