@@ -28,6 +28,7 @@ import {
   SafetyCertificateOutlined,
   ShopOutlined,
   ShoppingCartOutlined,
+  ShoppingOutlined,
   SplitCellsOutlined,
   SwapOutlined,
   UserSwitchOutlined,
@@ -133,7 +134,28 @@ export const NAV_DOMAINS: NavDomain[] = [
     defaultPath: "/coffee/inventory",
     sections: [
       {
-        title: "采购、批次与销售结转",
+        title: "采购",
+        items: [
+          {
+            path: "/coffee/purchase/finished",
+            label: "采购正品",
+            subtitle: "正品/成品采购建单、运费关税分摊与到货建 FIFO 批次",
+            icon: ic(ShoppingCartOutlined),
+            domainKey: "coffee",
+            domainLabel: "咖啡项目",
+          },
+          {
+            path: "/coffee/purchase/consumable",
+            label: "采购耗材",
+            subtitle: "纸箱、袋、贴纸等包材耗材采购建单与到货入库",
+            icon: ic(ShoppingOutlined),
+            domainKey: "coffee",
+            domainLabel: "咖啡项目",
+          },
+        ],
+      },
+      {
+        title: "批次、销售与档案",
         items: [
           {
             path: "/coffee/inventory",
@@ -148,14 +170,6 @@ export const NAV_DOMAINS: NavDomain[] = [
             label: "31列销售明细账",
             subtitle: "仅提供订单事实与有效出库数（屏蔽原表自带成本），联动FIFO结转",
             icon: ic(ShopOutlined),
-            domainKey: "coffee",
-            domainLabel: "咖啡项目",
-          },
-          {
-            path: "/coffee/procurement",
-            label: "采购到货与分摊",
-            subtitle: "V2唯一成本来源：实际到货建批、运费关税资本化与进项税分离",
-            icon: ic(ShoppingCartOutlined),
             domainKey: "coffee",
             domainLabel: "咖啡项目",
           },

@@ -150,6 +150,13 @@ function AuthenticatedWorkbench({
     [navigate],
   );
 
+  // 旧采购页地址兼容：统一跳转到「采购正品」
+  useEffect(() => {
+    if (location.pathname === "/coffee/procurement") {
+      navigate("/coffee/purchase/finished", { replace: true });
+    }
+  }, [location.pathname, navigate]);
+
   const closeTab = (path: string) => {
     if (path === "/") return;
     setOpenTabs((prev) => {
@@ -210,8 +217,10 @@ function AuthenticatedWorkbench({
         return <ProjectInvoiceInbox businessCode="alsvid" currentUser={user} />;
       case "/coffee/items":
         return <CoffeeItemsAndBomPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
-      case "/coffee/procurement":
-        return <CoffeeProcurementPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
+      case "/coffee/purchase/finished":
+        return <CoffeeProcurementPage currentUser={user} onNotify={showToast} onNavigate={goPath} purchaseType="finished" />;
+      case "/coffee/purchase/consumable":
+        return <CoffeeProcurementPage currentUser={user} onNotify={showToast} onNavigate={goPath} purchaseType="consumable" />;
       case "/coffee/inventory":
         return <CoffeeInventoryPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       case "/coffee/sales":

@@ -103,9 +103,15 @@ const GROUPS: { key: string; label: string; rows: WorkbenchEntry[] }[] = [
     label: "采购与销售",
     rows: [
       {
-        path: "/coffee/procurement",
-        label: "采购到货与分摊",
-        detail: "到货建批与运费资本化",
+        path: "/coffee/purchase/finished",
+        label: "采购正品",
+        detail: "成品采购、到货建批与运费资本化",
+        icon: <ShoppingCartOutlined />,
+      },
+      {
+        path: "/coffee/purchase/consumable",
+        label: "采购耗材",
+        detail: "包材耗材采购与到货入库",
         icon: <ShoppingCartOutlined />,
       },
       {

@@ -336,9 +336,22 @@ export function CoffeeItemsAndBomPage({ onNotify }: CoffeePageProps) {
 }
 
 // ============================================================================
-// 2. 采购单、费用分摊与到货入库 (/coffee/procurement)
+// 2. 采购正品 / 采购耗材 (/coffee/purchase/finished | /coffee/purchase/consumable)
 // ============================================================================
-export function CoffeeProcurementPage({ onNotify }: CoffeePageProps) {
+const PO_STATUS_META: Record<string, { label: string; pill: string }> = {
+  draft: { label: "草稿", pill: "pill-neutral" },
+  confirmed: { label: "已确认", pill: "pill-info" },
+  partial_received: { label: "部分入库", pill: "pill-warning" },
+  received: { label: "已入库", pill: "pill-success" },
+  cancelled: { label: "已取消", pill: "pill-neutral" },
+};
+
+export function CoffeeProcurementPage({
+  onNotify,
+  purchaseType = "finished",
+}: CoffeePageProps & { purchaseType?: "finished" | "consumable" }) {
+  const typeLabel = purchaseType === "finished" ? "正品" : "耗材";
+  const pageTitle = purchaseType === "finished" ? "采购正品" : "采购耗材";
   const [entityId, setEntityId] = useState<number | undefined>(undefined);
   const [parties, setParties] = useState<PartyItem[]>([]);
   const [items, setItems] = useState<CoffeeItemDTO[]>([]);
@@ -363,12 +376,44 @@ export function CoffeeProcurementPage({ onNotify }: CoffeePageProps) {
   const [allocPo, setAllocPo] = useState<PurchaseOrderDTO | null>(null);
   const [allocAmt, setAllocAmt] = useState("");
 
+  // 台账筛选：单号/货品关键字、供应商、状态
+  const [kw, setKw] = useState("");
+  const [supplierFilter, setSupplierFilter] = useState("");
+  const [statusFilter, setStatusFilter] = useState("");
+
+  // 按采购类型过滤：正品单 / 耗材单互不混显
+  const visiblePos = useMemo(
+    () => pos.filter((p) => p.lines.some((ln) => ln.item_type === purchaseType)),
+    [pos, purchaseType],
+  );
+  const supplierOptions = useMemo(() => {
+    const map = new Map<number, string>();
+    visiblePos.forEach((p) => map.set(p.supplier_party_id, p.supplier_name ?? `#${p.supplier_party_id}`));
+    return [...map.entries()];
+  }, [visiblePos]);
+  const filteredPos = useMemo(() => {
+    const q = kw.trim().toLowerCase();
+    return visiblePos.filter((p) => {
+      if (supplierFilter && String(p.supplier_party_id) !== supplierFilter) return false;
+      if (statusFilter && p.status !== statusFilter) return false;
+      if (!q) return true;
+      const hay = [p.po_no, p.supplier_name ?? "", ...p.lines.map((ln) => `${ln.sku_code ?? ""} ${ln.item_name ?? ""}`)]
+        .join(" ")
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }, [visiblePos, supplierFilter, statusFilter, kw]);
+  const visibleReceipts = useMemo(
+    () => receipts.filter((g) => filteredPos.some((p) => p.id === g.po_id)),
+    [receipts, filteredPos],
+  );
+
   const loadAll = useCallback(async () => {
     try {
       const [ents, ptys, its, whs, pList, grList] = await Promise.all([
         l1Api.entities(),
         l1Api.parties(),
-        coffeeApi.items(entityId),
+        coffeeApi.items(entityId, purchaseType),
         coffeeApi.warehouses(entityId),
         coffeeApi.purchaseOrders(entityId),
         coffeeApi.goodsReceipts(entityId),
@@ -382,7 +427,7 @@ export function CoffeeProcurementPage({ onNotify }: CoffeePageProps) {
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "加载采购与到货数据失败");
     }
-  }, [entityId, onNotify]);
+  }, [entityId, onNotify, purchaseType]);
 
   useEffect(() => {
     void loadAll();
@@ -466,10 +511,12 @@ export function CoffeeProcurementPage({ onNotify }: CoffeePageProps) {
         <div>
           <div className="wos-page-title-row">
             <ShoppingCartOutlined style={{ fontSize: 18, color: "var(--brand-primary)" }} />
-            <h1 className="wos-page-title">采购单、费用分摊与到货入库</h1>
+            <h1 className="wos-page-title">{pageTitle}</h1>
           </div>
           <p className="wos-page-subtitle">
-            成本根据采购单（含运费/关税分摊）确定；到货入库自动按采购单有效单价建 FIFO 批次、生成 L2 应付账款并按 BOM 扣减耗材。
+            {purchaseType === "finished"
+              ? "正品/成品采购：运费关税分摊计入成本，到货入库按有效单价建 FIFO 批次，并按 BOM 自动扣减包材耗材。"
+              : "包材耗材采购：纸箱、袋、贴纸等单独建单，到货入库按有效单价建批次并计入耗材库存成本。"}
           </p>
         </div>
         <div className="wos-header-actions">
@@ -481,7 +528,7 @@ export function CoffeeProcurementPage({ onNotify }: CoffeePageProps) {
 
       <div className="card" style={{ marginBottom: 16 }}>
         <div className="section-card-head">
-          <div className="section-card-title">新建咖啡/耗材采购单（确定采购成本单价）</div>
+          <div className="section-card-title">新建{typeLabel}采购单（确定采购成本单价）</div>
         </div>
         <div className="section-card-body">
           <form onSubmit={(e) => void handleCreatePo(e)} style={{ display: "grid", gridTemplateColumns: "180px 140px 1fr 110px 140px auto", gap: 8 }}>
@@ -491,7 +538,8 @@ export function CoffeeProcurementPage({ onNotify }: CoffeePageProps) {
             </select>
             <input className="wos-input" style={{ minWidth: 0 }} type="date" required value={orderDate} onChange={(e) => setOrderDate(e.target.value)} />
             <select className="wos-input" style={{ minWidth: 0 }} required value={poItemId} onChange={(e) => setPoItemId(e.target.value)}>
-              <option value="">选择采购货品/耗材...</option>
+              <option value="">选择采购{typeLabel}...</option>
+              {items.length === 0 && <option value="" disabled>暂无{typeLabel}档案，请先到「货品与包装配方」创建</option>}
               {items.map((it) => <option key={it.id} value={it.id}>{it.sku_code} · {it.name}</option>)}
             </select>
             <input className="wos-input" style={{ minWidth: 0 }} required placeholder="数量" value={poQty} onChange={(e) => setPoQty(e.target.value)} />
@@ -503,11 +551,44 @@ export function CoffeeProcurementPage({ onNotify }: CoffeePageProps) {
 
       <div className="card" style={{ marginBottom: 16 }}>
         <div className="section-card-head">
-          <div className="section-card-title">采购订单台账 ({pos.length})</div>
+          <div className="section-card-title">
+            采购订单台账 ({filteredPos.length}
+            {filteredPos.length !== visiblePos.length ? ` / ${visiblePos.length}` : ""})
+          </div>
+        </div>
+        <div style={{ display: "flex", gap: 8, padding: "8px 14px", borderBottom: "1px solid var(--border-hairline)", flexWrap: "wrap", alignItems: "center" }}>
+          <input
+            className="wos-input"
+            style={{ width: 220 }}
+            placeholder="搜索采购单号 / 货品 SKU / 名称"
+            value={kw}
+            onChange={(e) => setKw(e.target.value)}
+          />
+          <select className="wos-input" style={{ width: 200 }} value={supplierFilter} onChange={(e) => setSupplierFilter(e.target.value)}>
+            <option value="">全部供应商</option>
+            {supplierOptions.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+          </select>
+          <select className="wos-input" style={{ width: 130 }} value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
+            <option value="">全部状态</option>
+            {Object.entries(PO_STATUS_META).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}
+          </select>
+          {(kw || supplierFilter || statusFilter) && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => {
+                setKw("");
+                setSupplierFilter("");
+                setStatusFilter("");
+              }}
+            >
+              清空筛选
+            </button>
+          )}
         </div>
         <ConfigurableTable
           tableKey="coffee_purchase_orders"
-          rows={pos}
+          rows={filteredPos}
           rowKey={(p) => p.id}
           emptyText="暂无采购订单"
           columns={[
@@ -517,23 +598,55 @@ export function CoffeeProcurementPage({ onNotify }: CoffeePageProps) {
             {
               key: "lines",
               label: "采购明细与有效单价",
-              render: (p) =>
-                p.lines.map((ln) => (
-                  <div key={ln.id} className="cell-sub" style={{ marginTop: 0 }}>
-                    {ln.sku_code} · 订 {ln.qty_ordered} / 收 {ln.qty_received} · 单价 <strong>{ln.effective_unit_cost}</strong>
-                  </div>
-                )),
+              render: (p) => (
+                <div style={{ maxHeight: 88, overflowY: "auto", paddingRight: 4 }}>
+                  {p.lines.map((ln) => (
+                    <div key={ln.id} className="cell-sub" style={{ marginTop: 0 }}>
+                      {ln.sku_code} · 订 {ln.qty_ordered} / 收 {ln.qty_received} ·{" "}
+                      {Number(ln.effective_unit_cost) === 0 ? (
+                        <span className="pill pill-warning">未定价</span>
+                      ) : (
+                        <>单价 <strong>{ln.effective_unit_cost}</strong></>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              ),
             },
-            { key: "total_goods", label: "货款总额", align: "right", render: (p) => <span className="mono-num">{p.total_goods_amount}</span> },
+            {
+              key: "total_goods",
+              label: "货款总额",
+              align: "right",
+              render: (p) =>
+                Number(p.total_goods_amount) === 0 ? (
+                  <span className="pill pill-warning">未定价</span>
+                ) : (
+                  <span className="mono-num">{p.total_goods_amount}</span>
+                ),
+            },
             { key: "total_extra", label: "分摊运费", align: "right", render: (p) => <span className="mono-num">{p.total_extra_cost}</span> },
-            { key: "status", label: "状态", render: (p) => <span className="pill pill-info">{p.status}</span> },
+            {
+              key: "status",
+              label: "状态",
+              render: (p) => {
+                const meta = PO_STATUS_META[p.status] ?? { label: p.status, pill: "pill-neutral" };
+                return (
+                  <span className={`pill ${meta.pill}`}>
+                    <span className="pill-dot" />
+                    {meta.label}
+                  </span>
+                );
+              },
+            },
             {
               key: "actions",
               label: "操作",
               align: "right",
               locked: true,
               render: (p) =>
-                p.status !== "received" ? (
+                p.status === "received" ? (
+                  <span style={{ color: "var(--text-muted)", fontSize: 12 }}>已入库</span>
+                ) : (
                   <div style={{ display: "inline-flex", gap: 4 }}>
                     <button className="btn btn-sm" onClick={() => setAllocPo(p)}>分摊运费</button>
                     <button
@@ -546,7 +659,7 @@ export function CoffeeProcurementPage({ onNotify }: CoffeePageProps) {
                       到货入库
                     </button>
                   </div>
-                ) : null,
+                ),
             },
           ]}
         />
@@ -554,11 +667,11 @@ export function CoffeeProcurementPage({ onNotify }: CoffeePageProps) {
 
       <div className="card">
         <div className="section-card-head">
-          <div className="section-card-title">到货入库单与凭证联查 ({receipts.length})</div>
+          <div className="section-card-title">到货入库单与凭证联查 ({visibleReceipts.length})</div>
         </div>
         <ConfigurableTable
           tableKey="coffee_goods_receipts"
-          rows={receipts}
+          rows={visibleReceipts}
           rowKey={(g) => g.id}
           emptyText="暂无到货入库单"
           columns={[
