@@ -1,6 +1,6 @@
 import { Alert, Button, Input, Modal, Select, Space, Table, Tag, Tooltip } from "antd";
 import { InfoCircleOutlined } from "@ant-design/icons";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { apiFetch } from "../../shared/api/client";
 import { l1Api, type BusinessLineItem, type EntityItem, type UserProfile } from "../../shared/api/l1";
 import { l3Api, type InvoiceDTO, type InvoiceLineDTO, type InvoiceRegisterDTO, type InvoiceImportPreview, type InvoiceImportBatch, type InvoiceImportRecord, type InvoicePreviewDTO } from "../../shared/api/l3";
@@ -34,6 +34,11 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
   const [search,setSearch] = useState("");
   const [page,setPage] = useState(1);
   const [pageSize,setPageSize] = useState(20);
+  // 用户手动选过每页条数后不再自动改写；否则按屏幕可用高度自适应。
+  const [sizePinned,setSizePinned] = useState(false);
+  const [autoRows,setAutoRows] = useState(20);
+  const [wrapWidth,setWrapWidth] = useState(0);
+  const tableWrapRef = useRef<HTMLDivElement>(null);
   const [data,setData] = useState<InvoiceRegisterDTO>(empty);
   const [reload,setReload] = useState(0);
   const [loading,setLoading] = useState(true);
@@ -207,6 +212,34 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
   },[canRead,direction,entityId,year,assignment,search,page,pageSize,reload]);
   // A selection made under one filter must not silently survive a different scope.
   useEffect(()=>{setSelectedIds([])},[direction,entityId,year,assignment,search]);
+  // 不同显示器自适应：按表格上方剩余高度算每页行数，宽度够宽时不留空白、不够时才横向滚动。
+  const recomputeRef = useRef<()=>void>(()=>{});
+  useEffect(()=>{
+    const el=tableWrapRef.current;
+    if(!el)return;
+    let raf=0;
+    const recompute=()=>{
+      cancelAnimationFrame(raf);
+      raf=requestAnimationFrame(()=>{
+        const box=el.getBoundingClientRect();
+        if(box.width>0)setWrapWidth(Math.floor(box.width));
+        const avail=window.innerHeight-box.top-16;
+        setAutoRows(Math.max(5,Math.min(100,Math.floor((avail-40-56)/39))));
+      });
+    };
+    recomputeRef.current=recompute;
+    recompute();
+    window.addEventListener("resize",recompute);
+    const ro=new ResizeObserver(recompute);
+    ro.observe(document.body);
+    return ()=>{cancelAnimationFrame(raf);window.removeEventListener("resize",recompute);ro.disconnect()};
+  },[]);
+  useEffect(()=>{if(!loading)recomputeRef.current()},[loading,data.items.length,batchResult,failure]);
+  useEffect(()=>{
+    if(sizePinned)return;
+    setPageSize(autoRows);
+    setPage(1);
+  },[autoRows,sizePinned]);
 
   async function upload(){
     if (!file||!uploadEntity||!canWrite) return;
@@ -230,6 +263,11 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
     if(r.business_line_id===null)return <Tag color="red">未归属</Tag>;
     return <Tag color="green">已归属</Tag>;
   };
+
+  const pageSizeOptions = useMemo(
+    ()=>Array.from(new Set([autoRows,20,50,100])).sort((a,b)=>a-b).map(String),
+    [autoRows],
+  );
 
   if(!canRead) return <Alert type="warning" showIcon message="当前账号无权读取完整财务发票清单" description="后续业务负责人通过本项目财务单据入口查看自己的分配记录。"/>;
   return <div>
@@ -284,15 +322,21 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
       </Space>
       {failure&&<Alert style={{marginTop:10}} showIcon type="error" message="发票加载失败" description={failure} action={<Button size="small" onClick={()=>setReload(n=>n+1)}>重试</Button>}/>}
       {batchResult&&(batchResult.skipped.length>0)&&<Alert style={{marginTop:10}} closable onClose={()=>setBatchResult(null)} showIcon type="warning" message={`批量归属完成：成功 ${batchResult.updated} 张，跳过 ${batchResult.skipped.length} 张`} description={<div style={{maxHeight:120,overflow:"auto"}}>{batchResult.skipped.map(s=><div key={s.id}>发票 {s.invoice_no}：{s.reason==="VOID_INVOICE"?"作废发票不可调整归属":s.reason}</div>)}</div>}/>}
-      <Table<InvoiceDTO> size="small" rowKey="id" loading={loading} dataSource={data.items} scroll={{x:1850}} style={{marginTop:10}}
+      <div ref={tableWrapRef} style={{marginTop:10}}>
+      <Table<InvoiceDTO> size="small" rowKey="id" loading={loading} dataSource={data.items} scroll={{x:Math.max(1850,wrapWidth||0)}}
         rowSelection={canWrite?{
           selectedRowKeys:selectedIds,
           preserveSelectedRowKeys:true,
           onChange:keys=>setSelectedIds(keys as number[]),
           getCheckboxProps:r=>({disabled:r.tax_status==="void",name:r.invoice_no}),
         }:undefined}
-        pagination={{current:page,pageSize,total:data.total,showSizeChanger:true,pageSizeOptions:[20,50,100],showTotal:n=>`共 ${n} 张`}}
-        onChange={p=>{setPage(p.pageSize!==pageSize?1:p.current??1);setPageSize(p.pageSize??50)}}
+        pagination={{current:page,pageSize,total:data.total,showSizeChanger:true,pageSizeOptions:pageSizeOptions,showTotal:n=>`共 ${n} 张`}}
+        onChange={p=>{
+          const nextSize=p.pageSize??pageSize;
+          if(nextSize!==pageSize)setSizePinned(true);
+          setPage(nextSize!==pageSize?1:p.current??1);
+          setPageSize(nextSize);
+        }}
         locale={{emptyText:failure?"读取失败":loading?"正在读取":"当前范围暂无发票台账数据"}}
         onRow={r=>({onDoubleClick:()=>void openFace(r)})}
         rowClassName={r=>isOffsetRow(r)?"wos-row-red-offset":r.red_offset_status==="partial"?"wos-row-red-partial":""}
@@ -337,6 +381,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
             <Button size="small" type="link" onClick={()=>void openFace(r)}>详情</Button>
           </Space>},
         ]}/>
+      </div>
     </div>
     <Modal open={uploadOpen} title={`导入${title}原件`} onCancel={()=>{if(!uploading)setUploadOpen(false)}} onOk={()=>void upload()} okText="归档并预览" cancelText="取消" confirmLoading={uploading} okButtonProps={{disabled:!file||!uploadEntity}} maskClosable={!uploading} closable={!uploading}>
       <Alert type="warning" showIcon message={`请核实原表确属${title}，并选择票面本方经营主体。不会自动记账。`}/>
