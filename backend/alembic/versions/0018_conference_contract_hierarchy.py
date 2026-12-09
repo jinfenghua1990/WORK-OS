@@ -11,6 +11,9 @@ branch_labels = None
 depends_on = None
 
 def upgrade() -> None:
+    # This published revision ID exceeds Alembic's default VARCHAR(32).
+    # Widen metadata only, without changing revision identity or business data.
+    op.execute(sa.text("ALTER TABLE alembic_version ALTER COLUMN version_num TYPE VARCHAR(128)"))
     op.add_column("exhibition_contracts", sa.Column("contract_role", sa.String(24), nullable=False, server_default="expense"))
     op.add_column("exhibition_contracts", sa.Column("parent_contract_id", sa.BigInteger(), nullable=True))
     op.execute(sa.text("""
@@ -67,3 +70,4 @@ def downgrade() -> None:
     op.drop_constraint("uq_exhibition_contract_project_id_id", "exhibition_contracts", type_="unique")
     op.drop_column("exhibition_contracts", "parent_contract_id")
     op.drop_column("exhibition_contracts", "contract_role")
+

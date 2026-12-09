@@ -57,13 +57,13 @@ export function OperatingReport({projectId}:{projectId:number}){
         {r.issue_details&&<>
           <Space wrap style={{margin:"12px 0"}}><strong>待核对明细</strong><Select allowClear placeholder="全部异常类型" value={issueFilter}
             style={{minWidth:260}} onChange={setIssueFilter} options={Object.entries(labels).map(([value,label])=>({value,label}))}/></Space>
-          <Table size="small" rowKey={v=>String(v.kind)+":"+String(v.record_id)} scroll={{x:1000}}
+          <Table size="small" rowKey={v=>String(v.kind)+":"+String(v.record_type)+":"+String(v.record_id)} scroll={{x:1000}}
             dataSource={r.issue_details.filter(v=>!issueFilter||v.kind===issueFilter)} pagination={{pageSize:10}}
             columns={[{title:"异常类型",dataIndex:"kind",render:v=><Tag color="orange">{labels[String(v)]??String(v)}</Tag>},
               ...fields([["record_id","记录 ID"],["reference","票号 / 往来单位"],["date","业务日期"]]),
               {title:"方向",dataIndex:"direction",render:v=>({in:"收款",out:"付款",input:"取得",output:"开具"} as Record<string,string>)[String(v)]??String(v)},
               ...fields([["amount","金额"],["currency","币种"],["contract_id","合同 ID"]]),
-              {title:"处理位置",render:(_,v)=>v.record_type==="payment"?"会议管理 / 收付款":"会议管理 / 发票档案"}]}/>
+              {title:"处理位置",render:(_,v)=>v.record_type==="payment"?"会议管理 / 收付款":v.record_type==="expense"?"会议管理 / 项目费用":"会议管理 / 发票档案"}]}/>
         </>}
       </Card>
     </>}

@@ -126,6 +126,22 @@ def reconciliations(db: Session, project: ExhibitionProject):
         else:
             paid[contract.id] += verified
 
+    direct_expenses=db.execute(select(ExhibitionExpense,fin.Link).join(fin.Link,fin.Link.expense_id==ExhibitionExpense.id)
+        .where(ExhibitionExpense.project_id==project.id,fin.Link.released_at.is_(None),
+            fin.Link.bank_tx_id.is_not(None))).all()
+    for expense,link in direct_expenses:
+        view=fin.link_view(db,link,"expense",expense,project)
+        detail={"record_type":"expense","record_id":expense.id,"reference":expense.description,
+                "date":expense.incurred_on.isoformat(),"direction":"out","amount":str(expense.amount),
+                "currency":project.budget_currency,"contract_id":expense.contract_id,"finance_state":view["state"]}
+        if view["state"]!="verified":
+            issue("unverified_payment",**detail)
+        elif expense.contract_id in contracts and contracts[expense.contract_id].direction=="expense":
+            paid[expense.contract_id]+=Decimal(view["amount"])
+        else:
+            other_payments["out"]+=Decimal(view["amount"])
+            issue("unmatched_payment",**detail)
+
     invoices = db.execute(
         select(classify.c.id, Invoice.invoice_no, Invoice.issue_date, Invoice.direction, Invoice.currency_code, Invoice.tax_status,
                classify.c.net, classify.c.tax, ExhibitionInvoiceLink.contract_id, ExhibitionInvoiceLink.expense_id)
@@ -173,6 +189,12 @@ def reconciliations(db: Session, project: ExhibitionProject):
             row["net"] += net
             row["tax"] += tax
             row["gross"] += net + tax
+            if expense.contract_id is not None:
+                contract=contracts.get(expense.contract_id)
+                if contract and contract.direction=="expense":
+                    billed[contract.id]+=net+tax
+                else:
+                    issue("unmatched_invoice",**detail)
         else:
             issue("unmatched_invoice", **detail)
 

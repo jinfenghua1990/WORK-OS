@@ -565,6 +565,12 @@ def release_claim(allocation_id:int,p:Release,db:Session=Depends(get_db),u:Curre
     old=rows(db,q.order_by(classify.c.id))
     if not old:fail("NOT_CLAIMED","该发票当前没有被领取，无需撤回",409)
     if active_line(db,p.business_line_id).code=="exhibition":
+        from app.modules.projects.models import ExhibitionInvoiceLink
+        if db.execute(select(ExhibitionInvoiceLink.id).where(
+            ExhibitionInvoiceLink.claim_id.in_([r["id"] for r in old]),
+            ExhibitionInvoiceLink.expense_id.is_not(None))).first():
+            fail("EXPENSE_REFERENCE_IN_USE","该发票已关联支出明细，请先在支出明细解除关联")
+    if active_line(db,p.business_line_id).code=="exhibition":
         from app.modules.projects.cost_claims import check_target_access
         for c in old:check_target_access(db,u,c["target_id"])
     if active_line(db,p.business_line_id).code=="exhibition" and not set(u.roles)&set(FINANCE):

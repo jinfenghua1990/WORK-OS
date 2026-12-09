@@ -112,6 +112,8 @@ def bank_check(db, kind, target, project, tx):
         fail("FUNDING_BANK_INVALID", "项目投入仅可关联已过账的直接科目收款")
     if kind == "payment" and (tx.direction != target.direction or tx.amount != target.amount or target.payer_type == "employee"):
         fail("PAYMENT_BANK_MISMATCH", "银行流水方向、金额或付款人不符；个人垫付请走报销")
+    if kind == "expense" and (target.payer_type == "employee" or tx.direction != "out" or tx.amount != target.amount):
+        fail("EXPENSE_BANK_MISMATCH", "仅非个人垫付支出可整笔匹配等额付款流水")
     accounts = []
     if tx.accounting_mode == "direct":
         rows = db.execute(select(BankTxAllocation, Account)
@@ -153,17 +155,16 @@ def advance_check(db, target, project, item, advance):
     # The actual invoice allocation must match the line; meeting costs require a claim to this meeting.
     aq = select(alloc.c.id).where(alloc.c.invoice_id==inv.id,alloc.c.active.is_(True),
          alloc.c.business_line_id==line,alloc.c.net+alloc.c.tax>=item.amount)
+    from .models import ExhibitionInvoiceLink
+    linked_claim=select(ExhibitionInvoiceLink.claim_id).where(ExhibitionInvoiceLink.expense_id==target.id)
+    if db.execute(linked_claim.limit(1)).first():
+        aq=aq.where(select(classify.c.id).where(classify.c.id.in_(linked_claim),
+            classify.c.active.is_(True),classify.c.allocation_id==alloc.c.id).correlate(alloc).exists())
     if pid:
-        # If an expense has specific invoice claims, require this exact invoice to be among them.
-        from .models import ExhibitionInvoiceLink
-        linked_claim = select(ExhibitionInvoiceLink.claim_id).where(ExhibitionInvoiceLink.expense_id==target.id)
-        has_explicit_claim = db.execute(linked_claim.limit(1)).first() is not None
         aq = aq.join(classify,classify.c.allocation_id==alloc.c.id).join(
             ExhibitionTargetLink,ExhibitionTargetLink.target_id==classify.c.target_id).where(
             classify.c.active.is_(True),ExhibitionTargetLink.project_id==pid,
             classify.c.net+classify.c.tax>=item.amount)
-        if has_explicit_claim:
-            aq = aq.where(classify.c.id.in_(linked_claim))
     else:
         from .models import ExhibitionCostTarget, ExhibitionCostClaim
         eligible_cost=select(classify.c.id).join(ExhibitionCostTarget,ExhibitionCostTarget.target_id==classify.c.target_id).join(
@@ -206,9 +207,9 @@ def link_view(db, link, kind, target, project):
     out={"id":link.id,"reason":link.reason,"source_id":link.bank_tx_id or link.advance_item_id,
          "state":"invalid","amount":"0","accounts":[]}
     try:
-        if kind!="expense":
+        if link.bank_tx_id is not None:
             tx=db.get(BankTransaction,link.bank_tx_id)
-            out.update(reference=tx.source_key,amount=str(tx.amount),currency=tx.currency_code,date=tx.tx_date.isoformat())
+            out.update(bank_tx_id=tx.id,reference=tx.source_key,amount=str(tx.amount),currency=tx.currency_code,date=tx.tx_date.isoformat())
             accounts=bank_check(db,kind,target,project,tx)
             out.update(accounts=accounts,state="verified")
         else:
@@ -217,6 +218,19 @@ def link_view(db, link, kind, target, project):
             out.update(reference=adv.advance_no,amount=str(item.amount),currency=adv.currency_code,date=adv.claim_date.isoformat())
             inv,party=advance_check(db,target,project,item,adv)
             out.update(invoice_no=inv.invoice_no,employee_name=party.name,state=reimbursement_state(db,adv))
+            # A batch/partial reimbursement can involve multiple invoices. Only a
+            # one-item reimbursement paid by a single exact bank settlement is a 1:1 bank reference.
+            bank_rows=db.execute(select(BankTransaction).join(SubledgerSettlement,
+                SubledgerSettlement.id==BankTransaction.subledger_settlement_id).where(
+                SubledgerSettlement.subledger_item_id==adv.employee_subledger_item_id,
+                BankTransaction.entity_id==adv.entity_id,BankTransaction.direction=="out",
+                BankTransaction.currency_code==adv.currency_code,
+                BankTransaction.claim_status=="claimed_subledger")).scalars().all() if adv.employee_subledger_item_id else []
+            valid=[tx for tx in bank_rows if posted(db,tx.journal_entry_id)]
+            if out["state"]=="reimbursed" and adv.total_amount==item.amount and len(valid)==1 and valid[0].amount==item.amount:
+                out.update(bank_tx_id=valid[0].id,bank_reference=valid[0].source_key)
+            elif valid:
+                out["bank_batch"]=True
     except AppError:
         # Reversed or changed finance facts are flagged instead of counted as verified.
         pass
@@ -229,8 +243,19 @@ def enrich(db, kind, target, project, data):
     data["verified_amount"]=str(sum((Decimal(x["amount"]) for x in links if x["state"] in {"verified","reimbursed"}),ZERO))
     data["finance_state"]=links[0]["state"] if kind!="funding" and links else ("verified" if links and all(x["state"]=="verified" for x in links) else "needs_review" if links else "unmatched")
     if kind=="expense" and not links:
-        if target.payer_type!="employee":
-            data["finance_state"]="not_requested"
+        if target.payment_id is not None:
+            payment=db.get(ExhibitionPayment,target.payment_id)
+            payment_links=active_links(db,"payment",payment.id) if payment else []
+            if (payment and payment.project_id==target.project_id and payment.direction=="out" and
+                    payment.amount==target.amount and payment.contract_id==target.contract_id and target.payer_type!="employee" and payment_links):
+                inherited=link_view(db,payment_links[0],"payment",payment,project)
+                data["finance_links"]=[{**inherited,"inherited_payment":True}]
+                data["finance_state"]=inherited["state"]
+                data["verified_amount"]=inherited["amount"] if inherited["state"]=="verified" else "0"
+            else:
+                data["finance_state"]="unmatched"
+        elif target.payer_type!="employee":
+            data["finance_state"]="unmatched"
         elif target.reimbursement_status=="self_paid":
             data["finance_state"]="self_paid"
         else:
@@ -246,7 +271,9 @@ def candidates(db, kind, target_id, after_id, u):
     guard_project(project)
     entity,line,pid,currency=scope_values(target,project)
     result=[]
-    if kind=="expense":
+    if kind=="expense" and target.payment_id is not None:
+        return {"items":[],"next_after_id":None}
+    if kind=="expense" and target.payer_type=="employee":
         q=select(PersonalAdvanceItem,PersonalAdvance).join(PersonalAdvance,PersonalAdvance.id==PersonalAdvanceItem.advance_id).where(
             PersonalAdvance.entity_id==entity,PersonalAdvance.currency_code==currency,
             PersonalAdvanceItem.business_line_id==line, PersonalAdvanceItem.project_id==pid,
@@ -268,8 +295,8 @@ def candidates(db, kind, target_id, after_id, u):
         BankTransaction.claim_status.in_(["claimed_direct","claimed_subledger"]),
         or_(BankTransaction.project_id==pid,BankTransaction.project_id.is_(None)),
         ~select(Link.id).where(Link.bank_tx_id==BankTransaction.id,Link.released_at.is_(None)).exists())
-    q=q.where(BankTransaction.direction==("in" if kind=="funding" else target.direction))
-    if kind=="payment":
+    q=q.where(BankTransaction.direction==("in" if kind=="funding" else "out" if kind=="expense" else target.direction))
+    if kind in {"payment","expense"}:
         q=q.where(BankTransaction.amount==target.amount)
     raw=db.execute(q.order_by(BankTransaction.id).limit(100)).scalars().all()
     for tx in raw:
@@ -291,7 +318,9 @@ def create_link(db, p, u):
     if p.kind!="funding" and existing:
         fail("FINANCE_LINK_EXISTS","本业务记录已有关联")
     kwargs={p.kind+"_id":target.id,"reason":p.reason.strip(),"created_by":u.id}
-    if p.kind=="expense":
+    if p.kind=="expense" and target.payment_id is not None:
+        fail("EXPENSE_PAYMENT_EXISTS","已引用项目付款，请先解除付款引用")
+    if p.kind=="expense" and target.payer_type=="employee":
         item=db.execute(select(PersonalAdvanceItem).where(PersonalAdvanceItem.id==p.source_id).with_for_update()).scalar_one_or_none()
         if not item:fail("SOURCE_NOT_FOUND","报销明细不存在",404)
         adv=db.get(PersonalAdvance,item.advance_id)

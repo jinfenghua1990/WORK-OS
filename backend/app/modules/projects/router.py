@@ -33,6 +33,7 @@ from . import finance_links as fin
 from . import cost_claims as costs
 from . import operating_report
 from . import contract_attachments as attachments
+from . import expense_references as refs
 from app.modules.evidence.router import get_storage
 from app.core.storage import StorageBackend
 from .models import (
@@ -574,6 +575,14 @@ def aggregate(db: Session, project_ids: list[int]) -> dict[int, dict]:
             if v["state"]!="verified":continue
             key="verified_funding_received" if kind=="funding" else "verified_payments_"+item.direction
             result[item.project_id][key]=str(Decimal(result[item.project_id][key])+Decimal(v["amount"]))
+    direct_expenses=db.execute(select(ExhibitionExpense,fin.Link).join(fin.Link,fin.Link.expense_id==ExhibitionExpense.id)
+        .where(ExhibitionExpense.project_id.in_(project_ids),fin.Link.released_at.is_(None),
+               fin.Link.bank_tx_id.is_not(None))).all()
+    for item,link in direct_expenses:
+        v=fin.link_view(db,link,"expense",item,projects_by_id[item.project_id])
+        if v["state"]=="verified":
+            key="verified_payments_out"
+            result[item.project_id][key]=str(Decimal(result[item.project_id][key])+Decimal(v["amount"]))
     return result
 
 
@@ -1047,7 +1056,8 @@ def update_contract(contract_id: int, payload: ContractPatch, db: Session = Depe
         payments = db.execute(select(func.count(ExhibitionPayment.id)).where(ExhibitionPayment.contract_id == contract.id)).scalar_one()
         invoices = db.execute(select(func.count(ExhibitionInvoiceLink.id)).where(ExhibitionInvoiceLink.contract_id == contract.id)).scalar_one()
         children = db.execute(select(func.count(ExhibitionContract.id)).where(ExhibitionContract.parent_contract_id == contract.id)).scalar_one()
-        if payments or invoices or children:
+        expenses=db.execute(select(func.count(ExhibitionExpense.id)).where(ExhibitionExpense.contract_id==contract.id)).scalar_one()
+        if payments or invoices or children or expenses:
             fail("CONTRACT_ROLE_IN_USE", "合同已有收付款、发票或补充协议关联，不能变更合同类型", 409)
     direction, role, parent_id = validate_contract_role(db, project.id, direction, role, parent_id, exclude_contract_id=contract.id)
     if "budget_category" in changes and changes["budget_category"] not in BUDGET_CATEGORIES:
@@ -1113,6 +1123,8 @@ def delete_contract(contract_id: int, db: Session = Depends(get_db), user: Curre
         fail("CONTRACT_HAS_AMENDMENTS", "上游收入主合同仍有关联补充协议，不能删除")
     if contract.evidence_file_id is not None or attachments.files(db, contract, project):
         fail("CONTRACT_ATTACHMENT_RETAINED", "合同已有原件，请保留合同并调整状态，不可删除", 409)
+    if db.execute(select(ExhibitionExpense.id).where(ExhibitionExpense.contract_id==contract.id)).first():
+        fail("CONTRACT_IN_USE","合同已关联支出明细，不能删除",409)
     before = as_dict(contract)
     db.delete(contract)
     audit(db, user, "exhibition.contract.delete", "exhibition_contract", contract_id, before=before)
@@ -1447,6 +1459,8 @@ def update_payment(
     project = get_project(db, payment.project_id)
     fin.guard_project(project)
     ensure_edit(db, user, project, "payment")
+    if db.execute(select(ExhibitionExpense.id).where(ExhibitionExpense.payment_id==payment.id)).first():
+        fail("PAYMENT_IN_USE","付款已关联支出明细，请先解除支出引用",409)
     fin.assert_editable(db,"payment",payment_id,deletion=False)
     before = as_dict(payment)
     changes = payload.model_dump(exclude_unset=True)
@@ -1474,6 +1488,8 @@ def delete_payment(payment_id: int, db: Session = Depends(get_db), user: Current
     project = get_project(db, payment.project_id)
     fin.guard_project(project)
     ensure_edit(db, user, project, "payment")
+    if db.execute(select(ExhibitionExpense.id).where(ExhibitionExpense.payment_id==payment.id)).first():
+        fail("PAYMENT_IN_USE","付款已关联支出明细，请先解除支出引用",409)
     fin.assert_editable(db,"payment",payment_id,deletion=True)
     before = as_dict(payment)
     db.delete(payment)
@@ -1501,7 +1517,8 @@ def expense_rows(db: Session, project_id: int | None, entity_id: int | None = No
     for row in rows:
         data = as_dict(row)
         data["payer_user_name"] = users.get(row.payer_user_id) if row.payer_user_id else None
-        result.append(fin.enrich(db,"expense",row,db.get(ExhibitionProject,row.project_id) if row.project_id else None,data))
+        project=db.get(ExhibitionProject,row.project_id) if row.project_id else None
+        result.append(refs.decorate(db,row,project,fin.enrich(db,"expense",row,project,data)))
     return result
 
 
@@ -1611,6 +1628,16 @@ def create_expense(payload: ExpenseIn, db: Session = Depends(get_db), user: Curr
     return expense_rows(db, payload.project_id, entity_id)
 
 
+@router.get("/expenses/{expense_id}/reference-candidates")
+def expense_reference_candidates(expense_id:int,db:Session=Depends(get_db),user:CurrentUser=Depends(get_current_user)):
+    return refs.candidates(db,user,expense_id)
+
+
+@router.put("/expenses/{expense_id}/references")
+def save_expense_references(expense_id:int,payload:refs.ReferencesIn,db:Session=Depends(get_db),user:CurrentUser=Depends(get_current_user)):
+    return refs.save(db,user,expense_id,payload)
+
+
 @router.put("/expenses/{expense_id}")
 def update_expense(
     expense_id: int,
@@ -1631,6 +1658,10 @@ def update_expense(
     before = as_dict(expense)
     changes = payload.model_dump(exclude_unset=True)
     if changes.get("reimbursement_status")=="reimbursed":fail("USE_FINANCE_SETTLEMENT","已报销必须由财务核销事实确认",409)
+    if expense.payment_id is not None or db.execute(select(ExhibitionInvoiceLink.id).where(
+            ExhibitionInvoiceLink.expense_id==expense.id).limit(1)).first():
+        if any(k in changes and changes[k]!=getattr(expense,k) for k in ("amount","payer_type","payer_user_id","reimbursement_status")):
+            fail("EXPENSE_REFERENCE_IN_USE","费用已关联发票或付款，请先核对解除关联后再修改金额或付款性质",409)
     if "category" in changes and changes["category"] not in BUDGET_CATEGORIES:
         fail("BUDGET_CATEGORY_INVALID", "费用分类无效")
     if "amount" in changes:
@@ -1659,6 +1690,9 @@ def delete_expense(expense_id: int, db: Session = Depends(get_db), user: Current
     else:
         ensure_team_edit(db, user, expense.entity_id, expense.business_line_id)
     fin.assert_editable(db,"expense",expense_id,deletion=True)
+    if expense.payment_id is not None or db.execute(select(ExhibitionInvoiceLink.id).where(
+            ExhibitionInvoiceLink.expense_id==expense.id).limit(1)).first():
+        fail("EXPENSE_REFERENCE_IN_USE","已有发票或付款关联，请先解除关联",409)
     before = as_dict(expense)
     db.delete(expense)
     audit(db, user, "exhibition.expense.delete", "exhibition_expense", expense_id, before=before)
@@ -1764,7 +1798,7 @@ def invoice_rows(db: Session, project_id: int) -> list[dict]:
             biz_alloc.c.id.label("allocation_id"),
             biz_targets.c.code.label("target_code"),
             biz_targets.c.name.label("target_name"),
-            ExhibitionInvoiceLink.contract_id,
+            func.coalesce(ExhibitionInvoiceLink.contract_id,ExhibitionExpense.contract_id).label("contract_id"),
             ExhibitionInvoiceLink.expense_id,
             ExhibitionInvoiceLink.note.label("link_note"),
         )
@@ -1777,6 +1811,7 @@ def invoice_rows(db: Session, project_id: int) -> list[dict]:
             ExhibitionInvoiceLink,
             and_(ExhibitionInvoiceLink.claim_id == biz_classify.c.id, ExhibitionInvoiceLink.project_id == project_id),
         )
+        .outerjoin(ExhibitionExpense,ExhibitionExpense.id==ExhibitionInvoiceLink.expense_id)
         .where(ExhibitionTargetLink.project_id == project_id, biz_classify.c.active.is_(True), biz_alloc.c.active.is_(True))
         .order_by(biz_classify.c.id.desc())
     )
@@ -1824,16 +1859,28 @@ def link_project_invoice(project_id: int, claim_id: int, payload: InvoiceLinkIn,
         if invoice.direction != expected:
             fail("INVOICE_CONTRACT_DIRECTION", "开具发票只能关联收入合同，取得发票只能关联支出合同", 422)
     if payload.expense_id is not None:
-        expense = db.get(ExhibitionExpense, payload.expense_id)
-        if not expense or expense.project_id != project_id:
-            fail("EXPENSE_NOT_FOUND", "费用事项不属于该项目", 404)
-        if invoice.direction != "input":
-            fail("INVOICE_EXPENSE_DIRECTION", "只有取得发票可以关联项目支出事项", 422)
+        expense=db.execute(select(ExhibitionExpense).where(ExhibitionExpense.id==payload.expense_id).with_for_update()).scalar_one_or_none()
+        if not expense or expense.project_id!=project_id:
+            fail("EXPENSE_NOT_FOUND","费用事项不属于该项目",404)
+        existing=db.execute(select(ExhibitionInvoiceLink).where(ExhibitionInvoiceLink.expense_id==expense.id)).scalars().all()
+        if any(item.claim_id!=claim_id for item in existing):
+            fail("EXPENSE_INVOICE_USED","该支出已关联其他发票，请在支出明细中更正",409)
+        refs.set_invoice(db,user,expense,project,claim_id,expense.contract_id)
+        audit(db,user,"exhibition.invoice.link","exhibition_invoice",claim_id,after=payload.model_dump())
+        db.commit()
+        return invoice_rows(db,project_id)
+    from app.modules.business_bridge.router import lock_invoice_families
+    lock_invoice_families(db,[invoice.id])
+    if not db.execute(select(biz_classify.c.id).join(biz_alloc,biz_alloc.c.id==biz_classify.c.allocation_id).where(
+        biz_classify.c.id==claim_id,biz_classify.c.active.is_(True),biz_alloc.c.active.is_(True))).first():
+        fail("CLAIM_NOT_FOUND","发票领取记录已变化，请重新核对",409)
     link = db.execute(select(ExhibitionInvoiceLink).where(
         ExhibitionInvoiceLink.claim_id == claim_id
     )).scalar_one_or_none()
     if link and link.project_id != project_id:
         fail("CLAIM_LINK_CONFLICT", "该发票已关联其他项目", 409)
+    if link and link.expense_id is not None:
+        fail("EXPENSE_REFERENCE_IN_USE","请从支出明细更正发票关联",409)
     if link:
         link.contract_id, link.expense_id, link.note = payload.contract_id, payload.expense_id, payload.note
     else:
@@ -1859,6 +1906,8 @@ def unlink_project_invoice(
     ).scalar_one_or_none()
     if not link:
         fail("LINK_NOT_FOUND", "发票关联不存在", 404)
+    if link.expense_id is not None:
+        fail("EXPENSE_REFERENCE_IN_USE","请从支出明细解除发票关联",409)
     db.delete(link)
     audit(db, user, "exhibition.invoice.unlink", "exhibition_invoice", claim_id)
     db.commit()

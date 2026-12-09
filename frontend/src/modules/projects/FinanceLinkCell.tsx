@@ -5,12 +5,13 @@ import { apiFetch } from "../../shared/api/client";
 const base="/api/v1/projects/exhibitions/finance-links";
 export type FinanceKind="funding"|"payment"|"expense";
 type Account={code:string;name:string};
-type Link={id:number;source_id:number;state:string;reference?:string;date?:string;amount:string;currency?:string;accounts?:Account[];invoice_no?:string;employee_name?:string};
+type Link={id:number;source_id:number;state:string;reference?:string;date?:string;amount:string;currency?:string;accounts?:Account[];invoice_no?:string;employee_name?:string;inherited_payment?:boolean;bank_tx_id?:number;bank_reference?:string;bank_batch?:boolean};
 type Candidate={id:number;reference:string;date:string;amount:string;currency:string;counterparty:string;accounts?:Account[];invoice_no?:string;state?:string};
 const label:Record<string,string>={verified:"银行已核对",unmatched:"待财务核对",not_requested:"无需报销",awaiting_submission:"待提交财务",needs_review:"需复核",invalid:"来源失效，待复核",pending_approval:"报销待审核",awaiting_payment:"已过账待支付",partial_settlement:"整单部分核销",reimbursed:"已核销报销",self_paid:"个人承担、不报销"};
 const color=(state:string)=>["verified","reimbursed"].includes(state)?"green":state==="invalid"?"red":["not_requested","self_paid"].includes(state)?"default":"orange";
 const accounts=(items?:Account[])=>items?.map(a=>a.code+" "+a.name).join(" / ")||"—";
-export function FinanceLinkCell({kind,id,links,state,canWrite,onUpdated}:{kind:FinanceKind;id:number;links:Link[];state:string;canWrite:boolean;onUpdated:()=>void}){
+export function FinanceLinkCell({kind,id,links,state,canWrite,onUpdated,bankExpense=false}:{kind:FinanceKind;id:number;links:Link[];state:string;canWrite:boolean;onUpdated:()=>void;bankExpense?:boolean}){
+  const expenseAdvance=kind==="expense"&&!bankExpense;
   const [open,setOpen]=useState(false);
   const [release,setRelease]=useState<Link|null>(null);
   const [rows,setRows]=useState<Candidate[]>([]);
@@ -43,20 +44,21 @@ export function FinanceLinkCell({kind,id,links,state,canWrite,onUpdated}:{kind:F
         <Tag color={color(l.state)}>{label[l.state]??l.state}</Tag>
         {l.accounts?.length?<div>{accounts(l.accounts)}</div>:null}
         {l.invoice_no&&<div>取得发票 {l.invoice_no} · {l.employee_name}</div>}
-        {canWrite&&<Button type="link" size="small" onClick={()=>{setRelease(l);setReason("");setError("");setOpen(true)}}>解除关联</Button>}
+        {l.bank_reference&&<div>付款流水 {l.bank_reference}</div>}{l.bank_batch&&<Tag>批量或分次报销</Tag>}{l.inherited_payment&&<Tag>复用项目付款</Tag>}
+        {canWrite&&!l.inherited_payment&&<Button type="link" size="small" onClick={()=>{setRelease(l);setReason("");setError("");setOpen(true)}}>解除关联</Button>}
       </div>)}
-      {canWrite&&(kind==="funding"||!links.length)&&<Button size="small" onClick={()=>{setRelease(null);setReason("");setOpen(true);void load()}}>匹配{kind==="expense"?"财务报销明细":"银行流水"}</Button>}
+      {canWrite&&(kind==="funding"||!links.length)&&<Button size="small" onClick={()=>{setRelease(null);setReason("");setOpen(true);void load()}}>匹配{expenseAdvance?"财务报销明细":"银行流水"}</Button>}
     </Space>
     <Modal open={open} width={900} title={release?"解除财务关联":"匹配真实财务记录"} onCancel={()=>{if(!busy)setOpen(false)}} onOk={()=>void save()} confirmLoading={busy} okButtonProps={{disabled:!reason.trim()||(!release&&!selected)}} destroyOnClose>
-      <Alert type="info" showIcon message={release?"仅解除业务关联，不撤销原银行流水、报销单或会计凭证。":kind==="expense"?"确认实际垫付人与员工往来单位、取得发票及金额一致；整单未结清不能认定本明细已报销。":"仅选择已经财务审核并有效过账的匹配流水。该操作不生成第二张凭证。"} />
+      <Alert type="info" showIcon message={release?"仅解除业务关联，不撤销原银行流水、报销单或会计凭证。":expenseAdvance?"确认实际垫付人与员工往来单位、取得发票及金额一致；整单未结清不能认定本明细已报销。":"仅选择已经财务审核并有效过账的匹配流水。该操作不生成第二张凭证。"} />
       {error&&<Alert type="error" message={error} style={{marginTop:8}}/>}
       {!release&&<><Space style={{margin:"10px 0"}}><Button disabled={!cursor||busy} onClick={()=>void load(0)}>首页</Button><Button disabled={next===null||busy} onClick={()=>void load(next??0)}>下一批</Button></Space>
         <Table<Candidate> rowKey="id" size="small" loading={busy} dataSource={rows} locale={{emptyText:"本批次无满足主体、业务、项目、金额和核算条件的财务记录"}} columns={[
           {title:"选择",width:65,render:(_,r)=><Radio checked={selected===r.id} onChange={()=>setSelected(r.id)}/>},
           {title:"原始引用",dataIndex:"reference"},{title:"日期",dataIndex:"date"},{title:"往来方",dataIndex:"counterparty"},{title:"金额",render:(_,r)=>r.amount+" "+r.currency},
-          {title:kind==="expense"?"发票号码 / 状态":"实际会计科目",render:(_,r)=>kind==="expense"?(r.invoice_no??"")+" / "+(label[r.state??""]??r.state??""):accounts(r.accounts)}
+          {title:expenseAdvance?"发票号码 / 状态":"实际会计科目",render:(_,r)=>expenseAdvance?(r.invoice_no??"")+" / "+(label[r.state??""]??r.state??""):accounts(r.accounts)}
         ]}/></>}
-      <Input.TextArea rows={3} value={reason} onChange={e=>setReason(e.target.value)} placeholder={kind==="expense"?"填写核对依据，包括垫付人与员工往来单位身份确认":"填写核对依据、合同或投资协议对应关系"} maxLength={500}/>
+      <Input.TextArea rows={3} value={reason} onChange={e=>setReason(e.target.value)} placeholder={expenseAdvance?"填写核对依据，包括垫付人与员工往来单位身份确认":"填写核对依据、合同或投资协议对应关系"} maxLength={500}/>
     </Modal>
   </>
 }

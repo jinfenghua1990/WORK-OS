@@ -1,6 +1,7 @@
 import { Alert, Button, Form, Input, Modal, Select, Space, Table, Tabs, Tag } from "antd";
 import { useCallback, useEffect, useState } from "react";
 import { apiFetch } from "../../shared/api/client";
+import { ExpenseReferences } from "./ExpenseReferences";
 import { ContractAttachments } from "./ContractAttachments";
 import { OperatingReport } from "./OperatingReport";
 import { CostClaimsPanel } from "./CostClaimsPanel";
@@ -42,6 +43,7 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management"}:{
   const [form]=Form.useForm();
   const [contracts,setContracts]=useState<Row[]>([]);
   const [attachment,setAttachment]=useState<Row|null>(null);
+  const [expenseReference,setExpenseReference]=useState<Row|null>(null);
   const [expenses,setExpenses]=useState<Row[]>([]);
   const [expensePayers,setExpensePayers]=useState<{id:number;name:string}[]>([]);
   const owner=currentUser.roles.includes("owner");
@@ -53,7 +55,7 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management"}:{
     try {setProjects(await read<Project[]>(base+"/projects"));}catch(e){setFailure(msg(e))}
   },[]);
   useEffect(()=>{void loadProjects();read<Scope[]>(bridge+"/project/scopes").then(s=>setScopes(s.filter(x=>x.business_line_code==="exhibition"))).catch(e=>setFailure(msg(e)))},[loadProjects]);
-  useEffect(()=>{setDetail(null);setAttachment(null);setData([]);setPool([]);setPick([]);setCursor(0);
+  useEffect(()=>{setDetail(null);setAttachment(null);setExpenseReference(null);setData([]);setPool([]);setPick([]);setCursor(0);
     if(!selected)return;
     let active=true; read<Project>(base+"/projects/"+selected).then(d=>{if(active)setDetail(d)}).catch(e=>{if(active)setFailure(msg(e))});return()=>{active=false};
   },[selected]);
@@ -119,13 +121,14 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management"}:{
       setModal(null);setClaimReason("");await reload();await loadProjects();
     }catch(e){setFailure(msg(e))}finally{setBusy(false)}
   }
+  const expenseCanWrite=team?(owner||canFinance||scopes.some(s=>s.entity_id===entity&&s.can_classify)):allowed("expense");
   const invoiceCols=[...columns([["claim_id","领取 ID"],["invoice_no","发票号"],["direction","发票方向"],["issue_date","开票日"],["counterparty_name","往来单位"],["net","领取未税"],["tax","税额"],["currency","币种"]]),
     {title:"项目内归属",render:(_:unknown,r:Row)=>{
       const contract=contracts.find(c=>Number(c.id)===Number(r.contract_id));
       const expense=expenses.find(e=>Number(e.id)===Number(r.expense_id));
-      return contract?String(contract.name):expense?String(expense.description):"待归纳";
+      return [contract&&String(contract.name),expense&&String(expense.description)].filter(Boolean).join(" / ")||"待归纳";
     }},
-    {title:"操作",render:(_:unknown,r:Row)=>allowed("invoice")?<Space><Button size="small" onClick={()=>open("link",{claim_id:r.claim_id,invoice_direction:r.direction,contract_id:r.contract_id,expense_id:r.expense_id,note:r.link_note})}>归入合同 / 费用</Button><Button size="small" onClick={()=>open("release",{allocation_id:r.allocation_id})}>撤回领取</Button></Space>:null}];
+    {title:"操作",render:(_:unknown,r:Row)=>allowed("invoice")?<Space>{r.expense_id!=null?<Tag>支出明细内维护</Tag>:<Button size="small" onClick={()=>open("link",{claim_id:r.claim_id,invoice_direction:r.direction,contract_id:r.contract_id,expense_id:r.expense_id,note:r.link_note})}>归入合同 / 费用</Button>}<Button size="small" onClick={()=>open("release",{allocation_id:r.allocation_id})}>撤回领取</Button></Space>:null}];
   const fields:Record<string,[string,string][]>={
     contracts:[["contract_no","合同编号"],["name","合同名称"],["contract_role_label","合同类型"],["parent_contract_no","所属主合同"],["gross_amount","合同金额"],["status","状态"]],
     budgets:[["category","费用类别"],["budget_total","预算"],["committed_amount","合同承诺"],["actual_amount","已登记费用"],["remaining","余额"]],
@@ -137,9 +140,16 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management"}:{
   };
   function financeColumns(kind:FinanceKind){
     return [...columns(fields[kind==="expense"?"expenses":kind==="funding"?"fundings":"payments"]),
+      ...(kind==="expense"?[
+        {title:"取得发票",render:(_:unknown,r:Row)=>{const list=(r.invoice_references??[]) as Row[];return <>{list.map(i=><div key={String(i.claim_id)}>{String(i.invoice_no)} · {String(i.total)}</div>)}<Tag color={r.invoice_state==="matched"?"green":"orange"}>{r.invoice_state==="matched"?"已关联":r.invoice_state==="review"?"需复核":"待到票"}</Tag></>}},
+        {title:"合同（选填）",render:(_:unknown,r:Row)=>String(r.contract_no??"—")},
+        {title:"付款流水",render:(_:unknown,r:Row)=>r.bank_reference?<>{String(r.bank_reference)} <span>#{String(r.bank_tx_id)}</span></>:r.reference_state==="batch_review"?<Tag>批量核销</Tag>:<Tag>待匹配</Tag>},
+        {title:"核对状态",render:(_:unknown,r:Row)=><Tag color={r.reference_state==="complete"?"green":"orange"}>{({complete:"已核对",pending:"待完善",review:"需复核",batch_review:"批量核销，待逐笔核验",self_paid:"个人承担"} as Record<string,string>)[String(r.reference_state)]??"待完善"}</Tag>},
+        {title:"支出归集",render:(_:unknown,r:Row)=>expenseCanWrite?<Button size="small" onClick={()=>setExpenseReference(r)}>关联发票 / 合同 / 付款</Button>:null}
+      ]:[]),
       {title:"财务核对",render:(_:unknown,r:Row)=><FinanceLinkCell kind={kind} id={Number(r.id)}
         links={(r.finance_links??[]) as Parameters<typeof FinanceLinkCell>[0]["links"]}
-        state={String(r.finance_state??"unmatched")} canWrite={canFinance&&!closed&&(kind!=="expense"||r.payer_type==="employee"&&r.reimbursement_status!=="self_paid")} onUpdated={()=>void reload()}/> }];
+        state={String(r.finance_state??"unmatched")} bankExpense={kind==="expense"&&r.payer_type!=="employee"} canWrite={canFinance&&!closed&&(kind!=="expense"||(r.payment_id==null&&r.reimbursement_status!=="self_paid"))} onUpdated={()=>void reload()}/> }];
   }
   const label=team?"团队与个人费用":mode==="funding"?"合作资金":mode==="settlement"?"项目结算":"会议管理";
   return <section><h2>{label}</h2>
@@ -172,6 +182,7 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management"}:{
         <Table rowKey={r=>String(r.id??r.category??r.user_id)} size="small" loading={busy} dataSource={data} columns={tab==="fundings"?financeColumns("funding"):tab==="payments"?financeColumns("payment"):tab==="expenses"?financeColumns("expense"):tab==="contracts"?[...columns(fields.contracts),{title:"合同附件",render:(_:unknown,r:Row)=><Button size="small" onClick={()=>setAttachment(r)}>附件 / 预览</Button>}]:columns(fields[tab]??[])}/>
       </>}
     </>}
+    {expenseReference&&<ExpenseReferences key={Number(expenseReference.id)} row={expenseReference} finance={canFinance} team={team} onClose={()=>setExpenseReference(null)} onSaved={()=>void reload()}/>}
     {attachment&&detail&&<ContractAttachments key={Number(attachment.id)} contractId={Number(attachment.id)} name={String(attachment.name)} canWrite={allowed("contract")} onClose={()=>setAttachment(null)}/>}
     <Modal open={modal!==null} destroyOnClose title={({project:"新建会议项目",claim:"确认领取",release:"撤回领取",link:"项目内归入合同",expense:"费用登记",contract:"新建合同",funding:"登记认缴投入",payment:"登记待核对收付款",task:"新建任务"} as Record<string,string>)[modal??""]} onCancel={()=>{if(!busy)setModal(null)}} onOk={()=>void save()} confirmLoading={busy} okButtonProps={{disabled:modal==="claim"&&!claimReason.trim()}}>
       {failure&&<Alert type="error" message={failure}/>}

@@ -230,6 +230,7 @@ class ExhibitionFundingReceipt(Base):
 class ExhibitionPayment(Base):
     __tablename__ = "exhibition_payments"
     __table_args__ = (
+        UniqueConstraint("project_id", "id", name="uq_ex_payment_project_id"),
         _in("direction", PAYMENT_DIRECTIONS, "ck_exhibition_payment_direction"),
         _in("payer_type", PAYER_TYPES, "ck_exhibition_payment_payer"),
     )
@@ -259,6 +260,12 @@ class ExhibitionExpense(Base):
     __tablename__ = "exhibition_expenses"
     __table_args__ = (
         UniqueConstraint("project_id", "id", name="uq_exhibition_expense_project_id_id"),
+        UniqueConstraint("payment_id", name="uq_ex_expense_payment"),
+        ForeignKeyConstraint(["project_id","contract_id"], ["exhibition_contracts.project_id","exhibition_contracts.id"],
+                             name="fk_ex_expense_contract_project", ondelete="RESTRICT"),
+        ForeignKeyConstraint(["project_id","payment_id"], ["exhibition_payments.project_id","exhibition_payments.id"],
+                             name="fk_ex_expense_payment_project", ondelete="RESTRICT"),
+        CheckConstraint("project_id IS NOT NULL OR (contract_id IS NULL AND payment_id IS NULL)", name="ck_ex_expense_reference_scope"),
         _in("payer_type", PAYER_TYPES, "ck_exhibition_expense_payer"),
         _in("reimbursement_status", REIMBURSEMENT_STATUSES, "ck_exhibition_expense_reimbursement"),
     )
@@ -269,6 +276,8 @@ class ExhibitionExpense(Base):
     project_id: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("exhibition_projects.id", ondelete="CASCADE"), nullable=True, index=True
     )
+    contract_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    payment_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     category: Mapped[str] = mapped_column(String(32), default="other", nullable=False)
     amount: Mapped[Decimal] = mapped_column(Numeric(20, 4), nullable=False)
     incurred_on: Mapped[date] = mapped_column(Date, nullable=False)
@@ -343,12 +352,14 @@ class ExhibitionInvoiceLink(Base):
             ondelete="RESTRICT",
             name="fk_exhibition_invoice_link_expense_same_project",
         ),
+        CheckConstraint("project_id IS NOT NULL OR (expense_id IS NOT NULL AND contract_id IS NULL)",
+                        name="ck_ex_invoice_link_team_scope"),
         CheckConstraint("contract_id IS NULL OR expense_id IS NULL", name="ck_exhibition_invoice_link_one_target"),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
-    project_id: Mapped[int] = mapped_column(
-        BigInteger, ForeignKey("exhibition_projects.id", ondelete="CASCADE"), nullable=False, index=True
+    project_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("exhibition_projects.id", ondelete="CASCADE"), nullable=True, index=True
     )
     claim_id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("biz_invoice_classifications.id"), nullable=False, index=True
@@ -376,7 +387,8 @@ class ExhibitionFinanceLink(Base):
             "(bank_tx_id IS NOT NULL AND advance_item_id IS NULL AND expense_id IS NULL "
             "AND ((funding_id IS NOT NULL AND payment_id IS NULL) OR (funding_id IS NULL AND payment_id IS NOT NULL))) "
             "OR (bank_tx_id IS NULL AND advance_item_id IS NOT NULL AND expense_id IS NOT NULL "
-            "AND funding_id IS NULL AND payment_id IS NULL)", name="ck_exhibition_finance_link_target"
+            "AND funding_id IS NULL AND payment_id IS NULL) "
+            "OR (bank_tx_id IS NOT NULL AND advance_item_id IS NULL AND expense_id IS NOT NULL AND funding_id IS NULL AND payment_id IS NULL)", name="ck_exhibition_finance_link_target"
         ),
     )
     id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
@@ -420,3 +432,4 @@ class ExhibitionCostClaim(Base):
     payer_type: Mapped[str] = mapped_column(String(16), nullable=False)
     payer_user_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=True)
     reimbursement_intent: Mapped[str] = mapped_column(String(16), nullable=False)
+
