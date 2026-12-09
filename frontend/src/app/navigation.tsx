@@ -422,13 +422,15 @@ export const ALL_NAV_ITEMS: NavItem[] = NAV_DOMAINS.flatMap((d) =>
 );
 
 export function findNavItem(pathname: string): NavItem {
-  return ALL_NAV_ITEMS.find((item) => item.path === pathname) ?? ALL_NAV_ITEMS[0];
+  const clean = pathname.split("?")[0];
+  return ALL_NAV_ITEMS.find((item) => item.path === clean) ?? ALL_NAV_ITEMS[0];
 }
 
 export function findDomainByPath(pathname: string): NavDomain {
+  const clean = pathname.split("?")[0];
   return (
     NAV_DOMAINS.find((d) =>
-      d.sections.some((s) => s.items.some((i) => i.path === pathname)),
+      d.sections.some((s) => s.items.some((i) => i.path === clean)),
     ) ?? NAV_DOMAINS[0]
   );
 }

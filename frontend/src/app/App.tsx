@@ -127,7 +127,8 @@ function AuthenticatedWorkbench({
 
   const goPath = useCallback(
     (path: string) => {
-      setOpenTabs((prev) => (prev.includes(path) ? prev : [...prev, path].slice(-8)));
+      const cleanPath = path.split("?")[0];
+      setOpenTabs((prev) => (prev.includes(cleanPath) ? prev : [...prev, cleanPath].slice(-8)));
       navigate(path);
     },
     [navigate],

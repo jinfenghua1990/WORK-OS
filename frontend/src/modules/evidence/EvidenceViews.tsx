@@ -776,7 +776,7 @@ export function SixStageImportPage({ onNotify, onNavigate }: EvidencePageProps) 
                           <tr key={sr.id} style={isDedup ? { opacity: 0.72 } : undefined}>
                             <td className="mono">#{sr.row_number}</td>
                             <td className="mono">{sr.source_key || "—"}</td>
-                            <td className="mono" style={{ fontSize: 11.5 }}>
+                            <td className="mono" style={{ fontSize: 11.5, maxWidth: 420, wordBreak: "break-all" }}>
                               {JSON.stringify(sr.normalized_data)}
                             </td>
                             <td>
