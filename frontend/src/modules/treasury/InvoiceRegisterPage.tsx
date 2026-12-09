@@ -284,7 +284,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
     {failure&&<Alert style={{marginTop:12}} showIcon type="error" message="发票加载失败" description={failure} action={<Button size="small" onClick={()=>setReload(n=>n+1)}>重试</Button>}/>}
     {batchResult&&(batchResult.skipped.length>0)&&<Alert style={{marginTop:12}} closable onClose={()=>setBatchResult(null)} showIcon type="warning" message={`批量归属完成：成功 ${batchResult.updated} 张，跳过 ${batchResult.skipped.length} 张`} description={<div style={{maxHeight:120,overflow:"auto"}}>{batchResult.skipped.map(s=><div key={s.id}>发票 {s.invoice_no}：{s.reason==="VOID_INVOICE"?"作废发票不可调整归属":s.reason}</div>)}</div>}/>}
     <div className="card" style={{marginTop:12}}>
-      <Table<InvoiceDTO> size="small" rowKey="id" loading={loading} dataSource={data.items} scroll={{x:1850}}
+      <Table<InvoiceDTO> size="small" rowKey="id" loading={loading} dataSource={data.items} scroll={{x:1850,y:"calc(100vh - 320px)"}}
         rowSelection={canWrite?{
           selectedRowKeys:selectedIds,
           preserveSelectedRowKeys:true,
