@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
@@ -10,9 +10,10 @@ from app.core.database import get_db
 from app.modules.foundation.deps import CurrentUser, get_current_user, require_roles
 from app.modules.ledger import service as ledger_service
 from app.modules.ledger.schemas import ApprovalRequestOut
-from app.modules.treasury import service, invoice_import as invoice_import_service
+from app.modules.treasury import service, invoice_import as invoice_import_service, invoice_preview
 from app.modules.evidence.router import get_storage
 from app.core.storage import StorageBackend
+from app.modules.foundation.models import Entity
 from app.modules.treasury.models import (
     BankAccount,
     BankStatement,
@@ -277,6 +278,21 @@ def invoice_register(
                       .offset((page - 1) * page_size).limit(page_size)).scalars().all()
     return {"items": service.serialize_invoices(db, list(rows)), "total": total,
             "scope_total": scope_total, "unassigned": unassigned, "page": page, "page_size": page_size}
+
+
+@router.get("/invoices/{invoice_id}/preview")
+def invoice_face_preview(
+    invoice_id: int,
+    db: Session = Depends(get_db),
+    storage: StorageBackend = Depends(get_storage),
+    _: CurrentUser = Depends(require_roles(*FINANCE_READ_ROLES)),
+) -> dict[str, object]:
+    """Simulated invoice face rebuilt from the archived Excel original. Read-only."""
+    invoice = db.get(Invoice, invoice_id)
+    if invoice is None:
+        raise HTTPException(status_code=404, detail="发票不存在")
+    entity = db.get(Entity, invoice.entity_id)
+    return invoice_preview.build(db, storage, invoice, entity)
 
 
 @router.get("/invoices/input", response_model=list[InvoiceOut])

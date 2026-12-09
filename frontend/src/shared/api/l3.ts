@@ -145,6 +145,37 @@ export interface InvoiceDTO {
   created_at: string;
 }
 
+export interface InvoicePreviewLineDTO {
+  name: string;
+  spec: string;
+  unit: string;
+  quantity: string;
+  price: string;
+  amount: string;
+  rate: string;
+  tax: string;
+}
+
+export interface InvoicePreviewDTO {
+  record: {
+    number: string;
+    code: string;
+    date: string;
+    seller: string;
+    buyer: string;
+    net: string;
+    tax: string;
+    total: string;
+    type: string;
+    invoice_status: string;
+    is_red: boolean;
+  };
+  lines: InvoicePreviewLineDTO[];
+  source: string;
+  restored: boolean;
+  extra: { buyer_tax_id: string; seller_tax_id: string; issuer: string; remark: string };
+}
+
 export interface ExpenseAllocationDTO {
   id: number;
   allocation_no: string;
@@ -330,6 +361,7 @@ export const l3Api = {
     for (const [key,value] of Object.entries(params)) if (value !== undefined && value !== "") query.set(key, String(value));
     return req<InvoiceRegisterDTO>(`/api/v1/treasury/invoice-register/${direction}?${query}`);
   },
+  invoiceFacePreview: (id: number) => req<InvoicePreviewDTO>(`/api/v1/treasury/invoices/${id}/preview`),
   syncFromImports: (entityId?: number) =>
     req<ImportSyncResultDTO>(
       entityId ? `/api/v1/treasury/sync-from-imports?entity_id=${entityId}` : "/api/v1/treasury/sync-from-imports",

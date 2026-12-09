@@ -1,7 +1,8 @@
 import { Alert, Button, Input, Modal, Select, Space, Table, Tag } from "antd";
 import { useEffect, useState } from "react";
 import { l1Api, type BusinessLineItem, type EntityItem, type UserProfile } from "../../shared/api/l1";
-import { l3Api, type InvoiceDTO, type InvoiceLineDTO, type InvoiceRegisterDTO, type InvoiceImportPreview, type InvoiceImportBatch, type InvoiceImportRecord } from "../../shared/api/l3";
+import { l3Api, type InvoiceDTO, type InvoiceLineDTO, type InvoiceRegisterDTO, type InvoiceImportPreview, type InvoiceImportBatch, type InvoiceImportRecord, type InvoicePreviewDTO } from "../../shared/api/l3";
+import { InvoicePreview } from "./InvoicePreview";
 
 type Props = {
   direction: "input" | "output";
@@ -36,6 +37,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
   const [loading,setLoading] = useState(true);
   const [failure,setFailure] = useState("");
   const [preview,setPreview] = useState<InvoiceDTO|null>(null);
+  const [face,setFace] = useState<{row:InvoiceDTO;data:InvoicePreviewDTO|null;loading:boolean;error:string}|null>(null);
   const [uploading,setUploading] = useState(false);
   const [uploadOpen,setUploadOpen] = useState(false);
   const [uploadEntity,setUploadEntity] = useState<number>();
@@ -61,6 +63,12 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
       setImportPreview(null);setReload(n=>n+1);
     }catch(e){setImportError(e instanceof Error?e.message:"确认失败")}
     finally{setUploading(false)}
+  }
+
+  async function openFace(row:InvoiceDTO){
+    setFace({row,data:null,loading:true,error:""});
+    try{setFace({row,data:await l3Api.invoiceFacePreview(row.id),loading:false,error:""})}
+    catch(e){setFace({row,data:null,loading:false,error:e instanceof Error?e.message:"无法读取发票原件"})}
   }
 
   useEffect(()=>{
@@ -128,7 +136,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
         pagination={{current:page,pageSize,total:data.total,showSizeChanger:true,pageSizeOptions:[20,50,100],showTotal:n=>`共 ${n} 张`}}
         onChange={p=>{setPage(p.pageSize!==pageSize?1:p.current??1);setPageSize(p.pageSize??50)}}
         locale={{emptyText:failure?"读取失败":loading?"正在读取":"当前范围暂无发票台账数据"}}
-        onRow={r=>({onDoubleClick:()=>setPreview(r)})} columns={[
+        onRow={r=>({onDoubleClick:()=>void openFace(r)})} columns={[
           {title:"归属状态",width:180,fixed:"left",render:(_,r)=>ownership(r)},
           {title:"所属业务",width:150,render:(_,r)=>businessName(r.business_line_id)},
           {title:"经营主体",width:180,render:(_,r)=>entityName(r.entity_id)},
@@ -141,7 +149,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
           {title:"价税合计",dataIndex:"total_amount",align:"right",width:120},
           {title:"红蓝字",width:85,render:(_,r)=><Tag color={r.is_red?"red":"blue"}>{r.is_red?"红字":"蓝字"}</Tag>},
           ...(direction==="input"?[{title:"认证状态",width:125,render:(_:unknown,r:InvoiceDTO)=>taxLabels[r.tax_status]??r.tax_status}]:[{title:"票据状态",width:90,render:(_:unknown,r:InvoiceDTO)=>r.tax_status==="void"?"作废":"已登记"}]),
-          {title:"操作",width:75,fixed:"right",render:(_,r)=><Button size="small" type="link" onClick={()=>setPreview(r)}>详情</Button>},
+          {title:"操作",width:75,fixed:"right",render:(_,r)=><Button size="small" type="link" onClick={()=>void openFace(r)}>详情</Button>},
         ]}/>
     </div>
     <Modal open={uploadOpen} title={`导入${title}原件`} onCancel={()=>{if(!uploading)setUploadOpen(false)}} onOk={()=>void upload()} okText="归档并预览" cancelText="取消" confirmLoading={uploading} okButtonProps={{disabled:!file||!uploadEntity}} maskClosable={!uploading} closable={!uploading}>
@@ -189,5 +197,13 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
         <Alert type="info" showIcon message="业务归属确认及项目内部归纳将在下一增量实现，此处不产生分配、过账或核销。"/>
       </>}
     </Modal>
+    {face&&<InvoicePreview data={face.data} loading={face.loading} error={face.error} close={()=>setFace(null)}
+      project={businessName(face.row.business_line_id)}
+      actions={<>
+        {face.row.evidence_file_id&&<a href={`/api/v1/evidence/files/${face.row.evidence_file_id}/download`} target="_blank" rel="noreferrer">下载归档原件</a>}
+        {face.row.import_batch_id&&<Button size="small" onClick={()=>onNavigate(`/evidence/imports?batch=${face.row.import_batch_id}`)}>导入批次</Button>}
+        <Button size="small" onClick={()=>setPreview(face.row)}>台账明细</Button>
+        <Button size="small" type="primary" onClick={()=>setFace(null)}>关闭</Button>
+      </>}/>}
   </div>;
 }
