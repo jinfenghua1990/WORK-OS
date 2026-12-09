@@ -20,6 +20,7 @@ from app.modules.treasury.models import (
     BankStatement,
     BankTransaction,
     Invoice,
+    InvoiceLine,
     OperatingExpense,
     PersonalAdvance,
     TaxReconciliationPeriod,
@@ -266,8 +267,17 @@ def invoice_register(
         filters.append(Invoice.period_ym.like(f"{year}-%"))
     if search.strip():
         term = search.strip()
-        filters.append(or_(Invoice.invoice_no.contains(term, autoescape=True),
-                           Invoice.counterparty_name.contains(term, autoescape=True)))
+        escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pat = f"%{escaped}%"
+        line_match = select(InvoiceLine.invoice_id).where(InvoiceLine.item_name.ilike(pat, escape="\\"))
+        filters.append(
+            or_(
+                Invoice.invoice_no.ilike(pat, escape="\\"),
+                Invoice.counterparty_name.ilike(pat, escape="\\"),
+                Invoice.remark.ilike(pat, escape="\\"),
+                Invoice.id.in_(line_match),
+            )
+        )
     unassigned = db.execute(select(func.count(Invoice.id)).where(*filters, Invoice.business_line_id.is_(None))).scalar_one()
     scope_total = db.execute(select(func.count(Invoice.id)).where(*filters)).scalar_one()
     if assignment == "unassigned":

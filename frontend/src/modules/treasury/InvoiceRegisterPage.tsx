@@ -1,4 +1,5 @@
 import { Alert, Button, Input, Modal, Select, Space, Table, Tag, Tooltip } from "antd";
+import { InfoCircleOutlined } from "@ant-design/icons";
 import { useEffect, useState } from "react";
 import { apiFetch } from "../../shared/api/client";
 import { l1Api, type BusinessLineItem, type EntityItem, type UserProfile } from "../../shared/api/l1";
@@ -87,8 +88,9 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
     }
   }
 
-  function selectUnassignedOnPage(){
-    setSelectedIds(data.items.filter(r=>r.business_line_id===null&&r.tax_status!=="void").map(r=>r.id));
+  function selectPageRows(){
+    const pageIds=data.items.filter(r=>r.tax_status!=="void").map(r=>r.id);
+    setSelectedIds(prev=>Array.from(new Set([...prev,...pageIds])));
   }
 
   async function openSplit(row:InvoiceDTO){
@@ -244,33 +246,40 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
       </div>
     </div>
     <Alert type="info" showIcon message="支持税务双表 Excel：原件归档 → 整票与明细金额校验 → 人工确认登记。登记发票不等于会计过账。"/>
-    <div className="card" style={{padding:12, marginTop:12}}>
-      <Space wrap>
-        <Select placeholder="全部经营主体" allowClear style={{width:210}} value={entityId} options={entities.map(e=>({value:e.id,label:e.name}))} onChange={v=>{setEntityId(v);setPage(1)}}/>
-        <Select placeholder="全部开票年份" allowClear style={{width:145}} value={year} options={Array.from({length:30},(_,i)=>new Date().getFullYear()+1-i).map(y=>({value:y,label:`${y} 年`}))} onChange={v=>{setYear(v);setPage(1)}}/>
-        <Select style={{width:150}} value={assignment} options={[{value:"all",label:"全部归属状态"},{value:"unassigned",label:"未归属"},{value:"recorded",label:"已归属"}]} onChange={v=>{setAssignment(v);setPage(1)}}/>
-        <Input.Search allowClear value={keyword} placeholder="发票号码 / 往来单位" style={{width:250}} onChange={e=>setKeyword(e.target.value)} onSearch={v=>{setSearch(v.trim());setPage(1)}}/>
-        {!loading&&!failure&&<><Tag color="blue">范围内 {data.scope_total} 张</Tag><Tag color={data.unassigned?"red":"green"}>未归属 {data.unassigned} 张</Tag><Tag color="green">已归属 {data.scope_total-data.unassigned} 张</Tag></>}
-      </Space>
-      {canWrite&&<div style={{marginTop:8,paddingTop:8,borderTop:"1px solid #f0f0f0"}}>
-        <Space wrap>
-          <Tag color={selectedIds.length?"blue":"default"}>已选 {selectedIds.length} 张</Tag>
+    <div className="card" style={{padding:"8px 12px", marginTop:12}}>
+      <Space size={[6,6]} wrap align="center">
+        <Select placeholder="全部主体" allowClear style={{width:155}} value={entityId} options={entities.map(e=>({value:e.id,label:e.name}))} onChange={v=>{setEntityId(v);setPage(1)}}/>
+        <Select placeholder="年份" allowClear style={{width:95}} value={year} options={Array.from({length:30},(_,i)=>new Date().getFullYear()+1-i).map(y=>({value:y,label:`${y} 年`}))} onChange={v=>{setYear(v);setPage(1)}}/>
+        <Select style={{width:110}} value={assignment} options={[{value:"all",label:"全部归属"},{value:"unassigned",label:"未归属"},{value:"recorded",label:"已归属"}]} onChange={v=>{setAssignment(v);setPage(1)}}/>
+        <Input.Search
+          allowClear
+          value={keyword}
+          placeholder="关键词：号码/单位/开票内容"
+          style={{width:220}}
+          onChange={e=>{const v=e.target.value;setKeyword(v);if(!v){setSearch("");setPage(1)}}}
+          onSearch={v=>{setSearch(v.trim());setPage(1)}}
+        />
+        {!loading&&!failure&&<><Tag color="blue" style={{marginInlineEnd:0}}>共 {data.scope_total}</Tag><Tag color={data.unassigned?"red":"green"} style={{marginInlineEnd:0}}>未 {data.unassigned}</Tag><Tag color="green" style={{marginInlineEnd:0}}>已 {data.scope_total-data.unassigned}</Tag></>}
+        {canWrite&&<>
+          <Tag color={selectedIds.length?"blue":"default"} style={{marginInlineEnd:0}}>选 {selectedIds.length}</Tag>
           <Select
-            style={{width:220}}
-            placeholder="批量归属到业务线"
+            style={{width:150}}
+            placeholder="批量归属到..."
             allowClear
             value={batchLineId}
             disabled={batchClear}
             options={activeLines.map(l=>({value:l.id,label:l.name}))}
             onChange={v=>{setBatchLineId(v);setBatchClear(false)}}
           />
-          <Button type="primary" disabled={selectedIds.length===0||batchClear||!batchLineId} onClick={()=>{setBatchError("");setBatchOpen(true)}}>批量设置归属</Button>
-          <Button danger disabled={selectedIds.length===0} onClick={()=>{setBatchClear(true);setBatchLineId(undefined);setBatchError("");setBatchOpen(true)}}>批量清除归属</Button>
-          <Button disabled={selectedIds.length===0} onClick={()=>setSelectedIds([])}>取消选择</Button>
-          <Button onClick={selectUnassignedOnPage} disabled={!data.items.some(r=>r.business_line_id===null&&r.tax_status!=="void")}>选中本页未归属</Button>
-          <span style={{color:"#8c8c8c",fontSize:12}}>勾选跨页保留；单次最多 500 张；作废发票会被跳过并提示。</span>
-        </Space>
-      </div>}
+          <Button type="primary" disabled={selectedIds.length===0||batchClear||!batchLineId} onClick={()=>{setBatchError("");setBatchOpen(true)}}>批量归属</Button>
+          <Button danger disabled={selectedIds.length===0} onClick={()=>{setBatchClear(true);setBatchLineId(undefined);setBatchError("");setBatchOpen(true)}}>清除</Button>
+          <Button onClick={selectPageRows} disabled={!data.items.some(r=>r.tax_status!=="void")}>全选本页</Button>
+          {selectedIds.length>0&&<Button onClick={()=>setSelectedIds([])}>取消</Button>}
+          <Tooltip title="可先按关键词筛选（支持发票号码、往来单位、开票内容/备注），再点「全选本页」批量归属；勾选跨页保留，单次最多 500 张。">
+            <InfoCircleOutlined style={{color:"#8c8c8c"}}/>
+          </Tooltip>
+        </>}
+      </Space>
     </div>
     {failure&&<Alert style={{marginTop:12}} showIcon type="error" message="发票加载失败" description={failure} action={<Button size="small" onClick={()=>setReload(n=>n+1)}>重试</Button>}/>}
     {batchResult&&(batchResult.skipped.length>0)&&<Alert style={{marginTop:12}} closable onClose={()=>setBatchResult(null)} showIcon type="warning" message={`批量归属完成：成功 ${batchResult.updated} 张，跳过 ${batchResult.skipped.length} 张`} description={<div style={{maxHeight:120,overflow:"auto"}}>{batchResult.skipped.map(s=><div key={s.id}>发票 {s.invoice_no}：{s.reason==="VOID_INVOICE"?"作废发票不可调整归属":s.reason}</div>)}</div>}/>}
