@@ -40,16 +40,16 @@ interface TreasuryPageProps {
 }
 
 const CLAIM_STATUS_LABELS: Record<string, { label: string; cls: string }> = {
-  unclaimed: { label: "待认领", cls: "pill-warn" },
+  unclaimed: { label: "待认领", cls: "pill-warning" },
   pending_approval: { label: "审批中", cls: "pill-info" },
-  claimed_subledger: { label: "已核销往来", cls: "pill-ok" },
+  claimed_subledger: { label: "已核销往来", cls: "pill-success" },
   claimed_suspense: { label: "已挂暂估(1999)", cls: "pill-neutral" },
   ignored: { label: "已忽略", cls: "pill-neutral" },
 };
 
 const TAX_STATUS_LABELS: Record<string, { label: string; cls: string }> = {
-  pending: { label: "待认证", cls: "pill-warn" },
-  verified_deductible: { label: "已认证可抵扣", cls: "pill-ok" },
+  pending: { label: "待认证", cls: "pill-warning" },
+  verified_deductible: { label: "已认证可抵扣", cls: "pill-success" },
   non_deductible: { label: "不可抵扣/已转出", cls: "pill-danger" },
   void: { label: "已作废", cls: "pill-neutral" },
 };
@@ -57,10 +57,19 @@ const TAX_STATUS_LABELS: Record<string, { label: string; cls: string }> = {
 const ADVANCE_STATUS_LABELS: Record<string, { label: string; cls: string }> = {
   draft: { label: "草稿", cls: "pill-neutral" },
   pending_approval: { label: "待双人审批", cls: "pill-info" },
-  posted: { label: "已过账(生成员工应付)", cls: "pill-ok" },
-  settled: { label: "已付款结清", cls: "pill-ok" },
+  posted: { label: "已过账(生成员工应付)", cls: "pill-success" },
+  settled: { label: "已付款结清", cls: "pill-success" },
   rejected: { label: "已驳回(已释放发票)", cls: "pill-danger" },
 };
+
+function StatusPill({ cls, label }: { cls: string; label: string }) {
+  return (
+    <span className={`pill ${cls}`}>
+      <span className="pill-dot" />
+      {label}
+    </span>
+  );
+}
 
 // ============================================================================
 // 1. 银行流水认领 (/treasury/bank)
@@ -73,9 +82,9 @@ export function BankTransactionsPage({ onNotify, onNavigate }: TreasuryPageProps
   const [subledgers, setSubledgers] = useState<SubledgerItemDTO[]>([]);
   const [statusFilter, setStatusFilter] = useState<string>("");
   const [dirFilter, setDirFilter] = useState<string>("");
+  const [searchText, setSearchText] = useState<string>("");
   const [busy, setBusy] = useState(false);
 
-  // Claim modal state
   const [claimingTx, setClaimingTx] = useState<BankTransactionDTO | null>(null);
   const [claimMode, setClaimMode] = useState<"subledger" | "suspense">("subledger");
   const [subledgerId, setSubledgerId] = useState<string>("");
@@ -149,6 +158,17 @@ export function BankTransactionsPage({ onNotify, onNavigate }: TreasuryPageProps
     }
   };
 
+  const filteredTxs = useMemo(() => {
+    const q = searchText.trim().toLowerCase();
+    if (!q) return txs;
+    return txs.filter(
+      (t) =>
+        t.source_key.toLowerCase().includes(q) ||
+        t.raw_summary.toLowerCase().includes(q) ||
+        (t.counterparty_raw || "").toLowerCase().includes(q),
+    );
+  }, [txs, searchText]);
+
   const unclaimedCount = useMemo(() => txs.filter((t) => t.claim_status === "unclaimed").length, [txs]);
   const pendingCount = useMemo(() => txs.filter((t) => t.claim_status === "pending_approval").length, [txs]);
 
@@ -159,18 +179,23 @@ export function BankTransactionsPage({ onNotify, onNavigate }: TreasuryPageProps
   }, [claimingTx, subledgers]);
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      <div className="page-header">
+    <div>
+      <div className="wos-page-header">
         <div>
-          <h1 className="page-title">
-            <BankOutlined style={{ marginRight: 8, color: "var(--brand-primary)" }} />
-            银行流水认领（L3 资金流）
-          </h1>
-          <div className="page-subtitle">
-            三流分离铁律：银行流水认领仅可核销应收/应付子账（需双人审批）或暂挂 1999 待分类科目，严禁直接确认收入或费用；原始六列字段库级只读。
+          <div className="wos-page-title-row">
+            <BankOutlined style={{ fontSize: 18, color: "var(--brand-primary)" }} />
+            <h1 className="wos-page-title">银行流水认领（L3 资金流）</h1>
           </div>
+          <p className="wos-page-subtitle">
+            三流分离铁律：银行流水认领仅可核销应收/应付子账（需双人审批）或暂挂 1999 待分类科目，严禁直接确认收入或费用；原始六列字段库级只读。
+          </p>
         </div>
-        <div style={{ display: "flex", gap: 8 }}>
+        <div className="wos-header-actions">
+          {onNavigate && (
+            <button className="btn" onClick={() => onNavigate("/ledger/approvals")}>
+              <SafetyCertificateOutlined /> 双人审批队列
+            </button>
+          )}
           <button className="btn btn-primary" disabled={busy} onClick={() => void handleSync()}>
             <CloudSyncOutlined /> 从已确认导入批次同步
           </button>
@@ -180,99 +205,132 @@ export function BankTransactionsPage({ onNotify, onNavigate }: TreasuryPageProps
         </div>
       </div>
 
-      <div className="kpi-grid">
-        <div className="kpi-card">
-          <div className="kpi-label">公户银行账户</div>
-          <div className="kpi-value mono">{accounts.length}</div>
+      <div className="kpi-grid-4">
+        <div className="card kpi-card">
+          <div className="kpi-top">
+            <span>公户银行账户</span>
+            <BankOutlined style={{ color: "var(--brand-primary)" }} />
+          </div>
+          <div className="kpi-value">{accounts.length}</div>
+          <div className="kpi-foot">已关联 1002 银行存款总账科目</div>
         </div>
-        <div className="kpi-card">
-          <div className="kpi-label">已入池流水（当前筛选）</div>
-          <div className="kpi-value mono">{txs.length}</div>
+        <div className="card kpi-card">
+          <div className="kpi-top">
+            <span>已入池流水（当前筛选）</span>
+          </div>
+          <div className="kpi-value">{filteredTxs.length}</div>
+          <div className="kpi-foot">原始六列字段触发器防篡改锁定</div>
         </div>
-        <div className="kpi-card">
-          <div className="kpi-label">待认领流水</div>
-          <div className="kpi-value mono" style={{ color: unclaimedCount > 0 ? "#d97706" : "#059669" }}>
+        <div className="card kpi-card">
+          <div className="kpi-top">
+            <span>待认领流水</span>
+          </div>
+          <div className="kpi-value" style={{ color: unclaimedCount > 0 ? "var(--amber-text)" : "var(--emerald-text)" }}>
             {unclaimedCount}
           </div>
+          <div className="kpi-foot">可认领核销 AR/AP 或暂挂 1999</div>
         </div>
-        <div className="kpi-card">
-          <div className="kpi-label">核销双人审批中</div>
-          <div className="kpi-value mono" style={{ color: "#2563eb" }}>
+        <div className="card kpi-card">
+          <div className="kpi-top">
+            <span>核销双人审批中</span>
+          </div>
+          <div className="kpi-value" style={{ color: "var(--brand-primary)" }}>
             {pendingCount}
           </div>
+          <div className="kpi-foot">须由第二位复核人批准过账</div>
         </div>
       </div>
 
       <div className="card">
-        <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center", marginBottom: 12 }}>
-          <select className="input" style={{ width: 220 }} value={entityId ?? ""} onChange={(e) => setEntityId(Number(e.target.value))}>
-            {entities.map((en) => (
-              <option key={en.id} value={en.id}>
-                {en.name}
-              </option>
-            ))}
-          </select>
-          <select className="input" style={{ width: 150 }} value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
-            <option value="">全部认领状态</option>
-            <option value="unclaimed">待认领</option>
-            <option value="pending_approval">审批中</option>
-            <option value="claimed_subledger">已核销往来</option>
-            <option value="claimed_suspense">已挂暂估(1999)</option>
-          </select>
-          <select className="input" style={{ width: 120 }} value={dirFilter} onChange={(e) => setDirFilter(e.target.value)}>
-            <option value="">全部方向</option>
-            <option value="in">收入 (+)</option>
-            <option value="out">支出 (-)</option>
-          </select>
-          {onNavigate && (
-            <button className="btn" style={{ marginLeft: "auto" }} onClick={() => onNavigate("/ledger/approvals")}>
-              前往双人审批队列 →
-            </button>
-          )}
+        <div className="wos-toolbar">
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+            <select
+              className="wos-input"
+              style={{ minWidth: 210 }}
+              value={entityId ?? ""}
+              onChange={(e) => setEntityId(Number(e.target.value))}
+            >
+              {entities.map((en) => (
+                <option key={en.id} value={en.id}>
+                  {en.name}
+                </option>
+              ))}
+            </select>
+            <div className="segmented-group">
+              {[
+                ["", "全部状态"],
+                ["unclaimed", "待认领"],
+                ["pending_approval", "审批中"],
+                ["claimed_subledger", "已核销"],
+                ["claimed_suspense", "已暂挂"],
+              ].map(([val, label]) => (
+                <button
+                  key={val}
+                  className={`segmented-btn ${statusFilter === val ? "active" : ""}`}
+                  onClick={() => setStatusFilter(val)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <select
+              className="wos-input"
+              style={{ minWidth: 110 }}
+              value={dirFilter}
+              onChange={(e) => setDirFilter(e.target.value)}
+            >
+              <option value="">全部方向</option>
+              <option value="in">收入 (+)</option>
+              <option value="out">支出 (-)</option>
+            </select>
+          </div>
+          <input
+            className="wos-input"
+            placeholder="搜索流水号 / 摘要..."
+            value={searchText}
+            onChange={(e) => setSearchText(e.target.value)}
+          />
         </div>
 
-        <div className="table-wrap">
-          <table className="data-table">
+        <div className="wos-table-wrap">
+          <table className="wos-table">
             <thead>
               <tr>
                 <th>交易日期</th>
                 <th>账户</th>
-                <th>流水号(只读)</th>
+                <th>流水号 (只读)</th>
                 <th>方向</th>
-                <th style={{ textAlign: "right" }}>金额</th>
-                <th>原始摘要(不可变)</th>
+                <th className="align-right">金额</th>
+                <th>原始摘要 (不可变)</th>
                 <th>认领状态</th>
-                <th>操作</th>
+                <th className="align-right">操作</th>
               </tr>
             </thead>
             <tbody>
-              {txs.map((tx) => {
+              {filteredTxs.map((tx) => {
                 const st = CLAIM_STATUS_LABELS[tx.claim_status] ?? { label: tx.claim_status, cls: "pill-neutral" };
                 return (
                   <tr key={tx.id}>
                     <td className="mono">{tx.tx_date}</td>
                     <td>{tx.bank_account_code ?? tx.raw_account_ref}</td>
-                    <td className="mono" style={{ fontSize: 12 }}>{tx.source_key}</td>
+                    <td className="mono">{tx.source_key}</td>
                     <td>
-                      <span className={`pill ${tx.direction === "in" ? "pill-ok" : "pill-danger"}`}>
-                        {tx.direction === "in" ? "收入" : "支出"}
-                      </span>
+                      <StatusPill cls={tx.direction === "in" ? "pill-success" : "pill-danger"} label={tx.direction === "in" ? "收入" : "支出"} />
                     </td>
-                    <td className="mono" style={{ textAlign: "right", fontWeight: 600 }}>
+                    <td className="align-right mono-num" style={{ fontWeight: 600, color: tx.direction === "in" ? "var(--emerald-text)" : "var(--rose-text)" }}>
                       {tx.direction === "in" ? "+" : "-"}
                       {tx.amount} {tx.currency_code}
                     </td>
-                    <td style={{ maxWidth: 280, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={tx.raw_summary}>
-                      {tx.raw_summary || "-"}
+                    <td style={{ maxWidth: 320, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={tx.raw_summary}>
+                      {tx.raw_summary || "—"}
                     </td>
                     <td>
-                      <span className={`pill ${st.cls}`}>{st.label}</span>
+                      <StatusPill cls={st.cls} label={st.label} />
                     </td>
-                    <td>
+                    <td className="align-right">
                       {tx.claim_status === "unclaimed" ? (
                         <button
-                          className="btn btn-primary"
-                          style={{ padding: "3px 10px", fontSize: 12 }}
+                          className="btn btn-primary btn-sm"
                           onClick={() => {
                             setClaimingTx(tx);
                             setClaimMode("subledger");
@@ -283,7 +341,7 @@ export function BankTransactionsPage({ onNotify, onNavigate }: TreasuryPageProps
                           认领
                         </button>
                       ) : (
-                        <span className="mono" style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                        <span className="mono" style={{ color: "var(--text-muted)" }}>
                           {tx.journal_entry_id ? `JE#${tx.journal_entry_id}` : "审批中"}
                         </span>
                       )}
@@ -291,10 +349,10 @@ export function BankTransactionsPage({ onNotify, onNavigate }: TreasuryPageProps
                   </tr>
                 );
               })}
-              {txs.length === 0 && (
+              {filteredTxs.length === 0 && (
                 <tr>
-                  <td colSpan={8} style={{ textAlign: "center", padding: 28, color: "var(--text-muted)" }}>
-                    暂无银行流水。点击右上角「从已确认导入批次同步」将已入库的真实银行流水物化至本池。
+                  <td colSpan={8} style={{ textAlign: "center", padding: 32, color: "var(--text-muted)" }}>
+                    暂无匹配的银行流水。可点击右上角「从已确认导入批次同步」将已入库数据物化至本池。
                   </td>
                 </tr>
               )}
@@ -305,38 +363,84 @@ export function BankTransactionsPage({ onNotify, onNavigate }: TreasuryPageProps
 
       {claimingTx && (
         <div className="cmd-backdrop" onClick={() => setClaimingTx(null)}>
-          <div className="card" style={{ width: 520, maxWidth: "92vw" }} onClick={(e) => e.stopPropagation()}>
-            <h3 style={{ marginTop: 0 }}>认领银行流水 · {claimingTx.source_key}</h3>
-            <p style={{ fontSize: 13, color: "var(--text-muted)" }}>
-              {claimingTx.tx_date} · {claimingTx.direction === "in" ? "收入" : "支出"} {claimingTx.amount} {claimingTx.currency_code} · {claimingTx.raw_summary}
-            </p>
-            <form onSubmit={(e) => void handleSubmitClaim(e)} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-              <label style={{ fontSize: 13, fontWeight: 600 }}>认领方式（严禁直接确认收入/费用）</label>
-              <select className="input" value={claimMode} onChange={(e) => setClaimMode(e.target.value as "subledger" | "suspense")}>
-                <option value="subledger">核销应收/应付子账（提交双人审批）</option>
-                <option value="suspense">暂挂 1999 待分类资金往来科目</option>
-              </select>
+          <div className="cmd-modal" style={{ width: 520 }} onClick={(e) => e.stopPropagation()}>
+            <div className="drawer-header">
+              <div>
+                <div className="cell-primary" style={{ fontSize: 15 }}>
+                  认领银行流水 · <span className="mono">{claimingTx.source_key}</span>
+                </div>
+                <div className="cell-sub">
+                  {claimingTx.tx_date} · {claimingTx.direction === "in" ? "收入" : "支出"} {claimingTx.amount} {claimingTx.currency_code}
+                </div>
+              </div>
+              <button className="btn btn-sm" onClick={() => setClaimingTx(null)}>
+                关闭
+              </button>
+            </div>
+            <form onSubmit={(e) => void handleSubmitClaim(e)}>
+              <div className="drawer-body" style={{ gap: 14 }}>
+                <div className="detail-box">
+                  <div className="kv-label">原始摘要（库级不可变）</div>
+                  <div style={{ marginTop: 4, fontSize: 13 }}>{claimingTx.raw_summary || "—"}</div>
+                </div>
 
-              {claimMode === "subledger" && (
-                <>
-                  <label style={{ fontSize: 13, fontWeight: 600 }}>选择待核销往来子账</label>
-                  <select className="input" required value={subledgerId} onChange={(e) => setSubledgerId(e.target.value)}>
-                    <option value="">请选择匹配的未结清往来项...</option>
-                    {compatibleSubledgers.map((s) => (
-                      <option key={s.id} value={s.id}>
-                        {s.item_no} | {s.party_name} | 余 {s.remaining_orig_amount} {s.currency_code}
-                      </option>
-                    ))}
+                <div>
+                  <div className="kv-label" style={{ marginBottom: 6, fontWeight: 600 }}>
+                    认领方式（严禁直接确认收入/费用）
+                  </div>
+                  <select
+                    className="wos-input"
+                    style={{ width: "100%" }}
+                    value={claimMode}
+                    onChange={(e) => setClaimMode(e.target.value as "subledger" | "suspense")}
+                  >
+                    <option value="subledger">核销应收/应付子账（提交双人审批）</option>
+                    <option value="suspense">暂挂 1999 待分类资金往来科目</option>
                   </select>
-                </>
-              )}
+                </div>
 
-              <label style={{ fontSize: 13, fontWeight: 600 }}>认领备注</label>
-              <input className="input" value={claimNote} onChange={(e) => setClaimNote(e.target.value)} placeholder="填写核销说明或暂挂原因" />
+                {claimMode === "subledger" && (
+                  <div>
+                    <div className="kv-label" style={{ marginBottom: 6, fontWeight: 600 }}>
+                      选择待核销往来子账
+                    </div>
+                    <select
+                      className="wos-input"
+                      style={{ width: "100%" }}
+                      required
+                      value={subledgerId}
+                      onChange={(e) => setSubledgerId(e.target.value)}
+                    >
+                      <option value="">请选择匹配的未结清往来项（{compatibleSubledgers.length} 项可用）...</option>
+                      {compatibleSubledgers.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.item_no} | {s.party_name} | 余额 {s.remaining_orig_amount} {s.currency_code}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
 
-              <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 8 }}>
-                <button type="button" className="btn" onClick={() => setClaimingTx(null)}>取消</button>
-                <button type="submit" className="btn btn-primary" disabled={busy}>确认提交</button>
+                <div>
+                  <div className="kv-label" style={{ marginBottom: 6, fontWeight: 600 }}>
+                    认领备注
+                  </div>
+                  <input
+                    className="wos-input"
+                    style={{ width: "100%" }}
+                    value={claimNote}
+                    onChange={(e) => setClaimNote(e.target.value)}
+                    placeholder="填写核销说明或暂挂原因"
+                  />
+                </div>
+              </div>
+              <div className="drawer-footer" style={{ justifyContent: "flex-end" }}>
+                <button type="button" className="btn" onClick={() => setClaimingTx(null)}>
+                  取消
+                </button>
+                <button type="submit" className="btn btn-primary" disabled={busy}>
+                  确认提交
+                </button>
               </div>
             </form>
           </div>
@@ -359,10 +463,11 @@ function InvoicePoolBase({
   const isInput = direction === "input";
   const [entityId, setEntityId] = useState<number | undefined>(undefined);
   const [invoices, setInvoices] = useState<InvoiceDTO[]>([]);
+  const [searchText, setSearchText] = useState("");
+  const [redFilter, setRedFilter] = useState<"all" | "blue" | "red">("all");
   const [busy, setBusy] = useState(false);
   const [showCreate, setShowCreate] = useState(false);
 
-  // Create form state
   const [invoiceNo, setInvoiceNo] = useState("");
   const [issueDate, setIssueDate] = useState(new Date().toISOString().slice(0, 10));
   const [counterparty, setCounterparty] = useState("");
@@ -454,28 +559,38 @@ function InvoicePoolBase({
     }
   };
 
+  const filteredInvoices = useMemo(() => {
+    return invoices.filter((inv) => {
+      if (redFilter === "blue" && inv.is_red) return false;
+      if (redFilter === "red" && !inv.is_red) return false;
+      const q = searchText.trim().toLowerCase();
+      if (!q) return true;
+      return inv.invoice_no.toLowerCase().includes(q) || inv.counterparty_name.toLowerCase().includes(q);
+    });
+  }, [invoices, redFilter, searchText]);
+
   const blueCount = useMemo(() => invoices.filter((i) => !i.is_red).length, [invoices]);
   const redCount = useMemo(() => invoices.filter((i) => i.is_red).length, [invoices]);
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      <div className="page-header">
+    <div>
+      <div className="wos-page-header">
         <div>
-          <h1 className="page-title">
+          <div className="wos-page-title-row">
             {isInput ? (
-              <FileDoneOutlined style={{ marginRight: 8, color: "var(--brand-primary)" }} />
+              <FileDoneOutlined style={{ fontSize: 18, color: "var(--brand-primary)" }} />
             ) : (
-              <FileTextOutlined style={{ marginRight: 8, color: "var(--brand-primary)" }} />
+              <FileTextOutlined style={{ fontSize: 18, color: "var(--brand-primary)" }} />
             )}
-            {isInput ? "进项发票池（取得发票强隔离）" : "销项开票台账（开具发票强隔离）"}
-          </h1>
-          <div className="page-subtitle">
+            <h1 className="wos-page-title">{isInput ? "进项发票池（取得发票强隔离）" : "销项开票台账（开具发票强隔离）"}</h1>
+          </div>
+          <p className="wos-page-subtitle">
             {isInput
               ? "进销项严格物理与接口隔离：支持一票多税率、红票防超额红冲、认证变更双人审批与个人垫付报销防重复绑定。"
-              : "销项台账与进项严格隔离：支持从备注自动提取可选订单号(source_order_refs)、红冲关联追踪，驱动一般纳税人未开票池核算。"}
-          </div>
+              : "销项台账与进项严格隔离：支持从备注自动提取可选订单号 (source_order_refs)、红冲关联追踪，驱动一般纳税人未开票池核算。"}
+          </p>
         </div>
-        <div style={{ display: "flex", gap: 8 }}>
+        <div className="wos-header-actions">
           <button className="btn btn-primary" onClick={() => setShowCreate(true)}>
             <PlusOutlined /> 手工登记{isInput ? "进项" : "销项"}票
           </button>
@@ -485,72 +600,112 @@ function InvoicePoolBase({
         </div>
       </div>
 
-      <div className="kpi-grid">
-        <div className="kpi-card">
-          <div className="kpi-label">已入池总票数</div>
-          <div className="kpi-value mono">{invoices.length}</div>
+      <div className="kpi-grid-4">
+        <div className="card kpi-card">
+          <div className="kpi-top">
+            <span>已入池总票数</span>
+          </div>
+          <div className="kpi-value">{invoices.length}</div>
+          <div className="kpi-foot">{isInput ? "独立进项池" : "独立销项台账"}</div>
         </div>
-        <div className="kpi-card">
-          <div className="kpi-label">蓝字正数发票</div>
-          <div className="kpi-value mono" style={{ color: "#2563eb" }}>{blueCount}</div>
+        <div className="card kpi-card">
+          <div className="kpi-top">
+            <span>蓝字正数发票</span>
+          </div>
+          <div className="kpi-value" style={{ color: "var(--brand-primary)" }}>
+            {blueCount}
+          </div>
+          <div className="kpi-foot">合规正数税票</div>
         </div>
-        <div className="kpi-card">
-          <div className="kpi-label">红字冲销发票</div>
-          <div className="kpi-value mono" style={{ color: "#dc2626" }}>{redCount}</div>
+        <div className="card kpi-card">
+          <div className="kpi-top">
+            <span>红字冲销发票</span>
+          </div>
+          <div className="kpi-value" style={{ color: "var(--rose-text)" }}>
+            {redCount}
+          </div>
+          <div className="kpi-foot">防跨向/防超额红冲校验</div>
         </div>
-        <div className="kpi-card">
-          <div className="kpi-label">{isInput ? "已被垫付报销绑定" : "含提取订单号票据"}</div>
-          <div className="kpi-value mono">
+        <div className="card kpi-card">
+          <div className="kpi-top">
+            <span>{isInput ? "已被垫付报销绑定" : "含提取订单号票据"}</span>
+          </div>
+          <div className="kpi-value" style={{ color: "var(--emerald-text)" }}>
             {isInput ? invoices.filter((i) => i.bound_to_advance).length : invoices.filter((i) => i.source_order_refs.length > 0).length}
           </div>
+          <div className="kpi-foot">{isInput ? "唯一索引防重复报销" : "自动反查销售台账"}</div>
         </div>
       </div>
 
       <div className="card">
-        <div className="table-wrap">
-          <table className="data-table">
+        <div className="wos-toolbar">
+          <div className="segmented-group">
+            {[
+              ["all", "全部票据", invoices.length],
+              ["blue", "蓝字正数", blueCount],
+              ["red", "红字冲销", redCount],
+            ].map(([k, label, cnt]) => (
+              <button
+                key={String(k)}
+                className={`segmented-btn ${redFilter === k ? "active" : ""}`}
+                onClick={() => setRedFilter(k as "all" | "blue" | "red")}
+              >
+                {label}
+                <span className="segmented-count">{cnt}</span>
+              </button>
+            ))}
+          </div>
+          <input
+            className="wos-input"
+            placeholder="搜索发票号码 / 往来单位..."
+            value={searchText}
+            onChange={(e) => setSearchText(e.target.value)}
+          />
+        </div>
+
+        <div className="wos-table-wrap">
+          <table className="wos-table">
             <thead>
               <tr>
                 <th>开票日期</th>
                 <th>发票号码</th>
                 <th>蓝/红</th>
                 <th>往来单位</th>
-                <th style={{ textAlign: "right" }}>不含税金额</th>
-                <th style={{ textAlign: "right" }}>税额</th>
-                <th style={{ textAlign: "right" }}>价税合计</th>
+                <th className="align-right">不含税金额</th>
+                <th className="align-right">税额</th>
+                <th className="align-right">价税合计</th>
                 <th>税务状态</th>
                 <th>{isInput ? "报销绑定 / 认证" : "关联原蓝票 / 订单号"}</th>
               </tr>
             </thead>
             <tbody>
-              {invoices.map((inv) => {
+              {filteredInvoices.map((inv) => {
                 const ts = TAX_STATUS_LABELS[inv.tax_status] ?? { label: inv.tax_status, cls: "pill-neutral" };
                 return (
                   <tr key={inv.id}>
                     <td className="mono">{inv.issue_date}</td>
-                    <td className="mono" style={{ fontSize: 12 }}>{inv.invoice_no}</td>
+                    <td className="mono">{inv.invoice_no}</td>
                     <td>
-                      <span className={`pill ${inv.is_red ? "pill-danger" : "pill-info"}`}>
-                        {inv.is_red ? "红票" : "蓝票"}
-                      </span>
+                      <StatusPill cls={inv.is_red ? "pill-danger" : "pill-info"} label={inv.is_red ? "红票" : "蓝票"} />
                     </td>
-                    <td style={{ maxWidth: 200, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {inv.counterparty_name || "-"}
+                    <td style={{ maxWidth: 220, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {inv.counterparty_name || "—"}
                     </td>
-                    <td className="mono" style={{ textAlign: "right" }}>{inv.amount_excl_tax}</td>
-                    <td className="mono" style={{ textAlign: "right" }}>{inv.tax_amount}</td>
-                    <td className="mono" style={{ textAlign: "right", fontWeight: 600 }}>{inv.total_amount}</td>
+                    <td className="align-right mono-num">{inv.amount_excl_tax}</td>
+                    <td className="align-right mono-num">{inv.tax_amount}</td>
+                    <td className="align-right mono-num" style={{ fontWeight: 600 }}>
+                      {inv.total_amount}
+                    </td>
                     <td>
-                      <span className={`pill ${ts.cls}`}>{ts.label}</span>
+                      <StatusPill cls={ts.cls} label={ts.label} />
                     </td>
                     <td>
                       {isInput ? (
                         <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-                          {inv.bound_to_advance && <span className="pill pill-ok">已报销绑定</span>}
+                          {inv.bound_to_advance && <StatusPill cls="pill-success" label="已报销绑定" />}
                           {inv.tax_status === "pending" && !inv.is_red && (
                             <button
-                              className="btn"
-                              style={{ padding: "2px 8px", fontSize: 11.5 }}
+                              className="btn btn-sm"
                               disabled={busy}
                               onClick={() => void handleSubmitTaxCert(inv, "verified_deductible")}
                             >
@@ -559,8 +714,7 @@ function InvoicePoolBase({
                           )}
                           {inv.tax_status === "verified_deductible" && (
                             <button
-                              className="btn"
-                              style={{ padding: "2px 8px", fontSize: 11.5 }}
+                              className="btn btn-sm"
                               disabled={busy}
                               onClick={() => void handleSubmitTaxCert(inv, "non_deductible")}
                             >
@@ -569,20 +723,20 @@ function InvoicePoolBase({
                           )}
                         </div>
                       ) : (
-                        <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                        <div className="cell-sub" style={{ marginTop: 0 }}>
                           {inv.original_invoice_no ? `冲:${inv.original_invoice_no}` : ""}
                           {inv.source_order_refs.length > 0 ? ` 订单:${inv.source_order_refs.join(",")}` : ""}
-                          {!inv.original_invoice_no && inv.source_order_refs.length === 0 ? "-" : ""}
+                          {!inv.original_invoice_no && inv.source_order_refs.length === 0 ? "—" : ""}
                         </div>
                       )}
                     </td>
                   </tr>
                 );
               })}
-              {invoices.length === 0 && (
+              {filteredInvoices.length === 0 && (
                 <tr>
-                  <td colSpan={9} style={{ textAlign: "center", padding: 28, color: "var(--text-muted)" }}>
-                    暂无{isInput ? "进项" : "销项"}发票。点击「同步导入批次」导入真实发票数据。
+                  <td colSpan={9} style={{ textAlign: "center", padding: 32, color: "var(--text-muted)" }}>
+                    暂无匹配的{isInput ? "进项" : "销项"}发票。
                   </td>
                 </tr>
               )}
@@ -593,39 +747,73 @@ function InvoicePoolBase({
 
       {showCreate && (
         <div className="cmd-backdrop" onClick={() => setShowCreate(false)}>
-          <div className="card" style={{ width: 520, maxWidth: "92vw" }} onClick={(e) => e.stopPropagation()}>
-            <h3 style={{ marginTop: 0 }}>登记{isInput ? "进项" : "销项"}发票</h3>
-            <form onSubmit={(e) => void handleCreate(e)} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-              <input className="input" required placeholder="发票号码" value={invoiceNo} onChange={(e) => setInvoiceNo(e.target.value)} />
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-                <input className="input" type="date" required value={issueDate} onChange={(e) => setIssueDate(e.target.value)} />
-                <input className="input" required placeholder="往来单位名称" value={counterparty} onChange={(e) => setCounterparty(e.target.value)} />
+          <div className="cmd-modal" style={{ width: 540 }} onClick={(e) => e.stopPropagation()}>
+            <div className="drawer-header">
+              <div className="cell-primary" style={{ fontSize: 15 }}>
+                登记{isInput ? "进项" : "销项"}发票
               </div>
-              <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
-                <input type="checkbox" checked={isRed} onChange={(e) => setIsRed(e.target.checked)} />
-                红字冲销发票（金额填负数）
-              </label>
-              {isRed && (
-                <select className="input" value={origId} onChange={(e) => setOrigId(e.target.value)}>
-                  <option value="">关联被红冲蓝字发票（可选）</option>
-                  {invoices
-                    .filter((i) => !i.is_red)
-                    .map((b) => (
-                      <option key={b.id} value={b.id}>
-                        {b.invoice_no} ({b.total_amount})
-                      </option>
-                    ))}
-                </select>
-              )}
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8 }}>
-                <input className="input" required placeholder="税率 如 0.130000" value={taxRate} onChange={(e) => setTaxRate(e.target.value)} />
-                <input className="input" required placeholder="不含税金额" value={exclAmt} onChange={(e) => setExclAmt(e.target.value)} />
-                <input className="input" required placeholder="税额" value={taxAmt} onChange={(e) => setTaxAmt(e.target.value)} />
+              <button className="btn btn-sm" onClick={() => setShowCreate(false)}>
+                关闭
+              </button>
+            </div>
+            <form onSubmit={(e) => void handleCreate(e)}>
+              <div className="drawer-body" style={{ gap: 12 }}>
+                <div>
+                  <div className="kv-label" style={{ marginBottom: 4 }}>发票号码</div>
+                  <input className="wos-input" style={{ width: "100%" }} required placeholder="如 26332000001234567890" value={invoiceNo} onChange={(e) => setInvoiceNo(e.target.value)} />
+                </div>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                  <div>
+                    <div className="kv-label" style={{ marginBottom: 4 }}>开票日期</div>
+                    <input className="wos-input" style={{ width: "100%", minWidth: 0 }} type="date" required value={issueDate} onChange={(e) => setIssueDate(e.target.value)} />
+                  </div>
+                  <div>
+                    <div className="kv-label" style={{ marginBottom: 4 }}>往来单位名称</div>
+                    <input className="wos-input" style={{ width: "100%", minWidth: 0 }} required placeholder="客户/供应商名称" value={counterparty} onChange={(e) => setCounterparty(e.target.value)} />
+                  </div>
+                </div>
+                <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
+                  <input type="checkbox" checked={isRed} onChange={(e) => setIsRed(e.target.checked)} />
+                  红字冲销发票（金额填负数）
+                </label>
+                {isRed && (
+                  <select className="wos-input" style={{ width: "100%" }} value={origId} onChange={(e) => setOrigId(e.target.value)}>
+                    <option value="">关联被红冲蓝字发票（可选）</option>
+                    {invoices
+                      .filter((i) => !i.is_red)
+                      .map((b) => (
+                        <option key={b.id} value={b.id}>
+                          {b.invoice_no} ({b.total_amount})
+                        </option>
+                      ))}
+                  </select>
+                )}
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 10 }}>
+                  <div>
+                    <div className="kv-label" style={{ marginBottom: 4 }}>税率</div>
+                    <input className="wos-input" style={{ width: "100%", minWidth: 0 }} required value={taxRate} onChange={(e) => setTaxRate(e.target.value)} />
+                  </div>
+                  <div>
+                    <div className="kv-label" style={{ marginBottom: 4 }}>不含税金额</div>
+                    <input className="wos-input" style={{ width: "100%", minWidth: 0 }} required placeholder="1000.00" value={exclAmt} onChange={(e) => setExclAmt(e.target.value)} />
+                  </div>
+                  <div>
+                    <div className="kv-label" style={{ marginBottom: 4 }}>税额</div>
+                    <input className="wos-input" style={{ width: "100%", minWidth: 0 }} required placeholder="130.00" value={taxAmt} onChange={(e) => setTaxAmt(e.target.value)} />
+                  </div>
+                </div>
+                <div>
+                  <div className="kv-label" style={{ marginBottom: 4 }}>备注</div>
+                  <input className="wos-input" style={{ width: "100%" }} placeholder="销项可含订单号自动提取" value={remark} onChange={(e) => setRemark(e.target.value)} />
+                </div>
               </div>
-              <input className="input" placeholder="备注（销项可含订单号自动提取）" value={remark} onChange={(e) => setRemark(e.target.value)} />
-              <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 8 }}>
-                <button type="button" className="btn" onClick={() => setShowCreate(false)}>取消</button>
-                <button type="submit" className="btn btn-primary" disabled={busy}>保存入池</button>
+              <div className="drawer-footer" style={{ justifyContent: "flex-end" }}>
+                <button type="button" className="btn" onClick={() => setShowCreate(false)}>
+                  取消
+                </button>
+                <button type="submit" className="btn btn-primary" disabled={busy}>
+                  保存入池
+                </button>
               </div>
             </form>
           </div>
@@ -653,13 +841,11 @@ export function OperatingExpensesPage({ onNotify }: TreasuryPageProps) {
   const [expenses, setExpenses] = useState<OperatingExpenseDTO[]>([]);
   const [busy, setBusy] = useState(false);
 
-  // New expense form
   const [expDate, setExpDate] = useState(new Date().toISOString().slice(0, 10));
   const [accId, setAccId] = useState("");
   const [amt, setAmt] = useState("");
   const [desc, setDesc] = useState("");
 
-  // Allocate modal
   const [allocExp, setAllocExp] = useState<OperatingExpenseDTO | null>(null);
   const [targetBlId, setTargetBlId] = useState("");
   const [allocAmt, setAllocAmt] = useState("");
@@ -743,51 +929,60 @@ export function OperatingExpensesPage({ onNotify }: TreasuryPageProps) {
   };
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      <div className="page-header">
+    <div>
+      <div className="wos-page-header">
         <div>
-          <h1 className="page-title">
-            <WalletOutlined style={{ marginRight: 8, color: "var(--brand-primary)" }} />
-            经营费用归集与分摊
-          </h1>
-          <div className="page-subtitle">
-            公共房租、物流、推广费在未关账期间按业务线/项目分批分摊或撤回，调用 L2 生成维度重分类凭证，公司合并费用总额严格守恒。
+          <div className="wos-page-title-row">
+            <WalletOutlined style={{ fontSize: 18, color: "var(--brand-primary)" }} />
+            <h1 className="wos-page-title">经营费用归集与分摊</h1>
           </div>
+          <p className="wos-page-subtitle">
+            公共房租、物流、推广费在未关账期间按业务线/项目分批分摊或撤回，调用 L2 生成维度重分类凭证，公司合并费用总额严格守恒。
+          </p>
+        </div>
+        <div className="wos-header-actions">
+          <button className="btn" onClick={() => void loadAll()}>
+            <ReloadOutlined /> 刷新
+          </button>
+        </div>
+      </div>
+
+      <div className="card" style={{ marginBottom: 16 }}>
+        <div className="section-card-head">
+          <div className="section-card-title">登记经营费用</div>
+        </div>
+        <div className="section-card-body">
+          <form onSubmit={(e) => void handleCreate(e)} style={{ display: "grid", gridTemplateColumns: "150px 230px 140px 1fr auto", gap: 10 }}>
+            <input className="wos-input" style={{ minWidth: 0 }} type="date" required value={expDate} onChange={(e) => setExpDate(e.target.value)} />
+            <select className="wos-input" style={{ minWidth: 0 }} required value={accId} onChange={(e) => setAccId(e.target.value)}>
+              {expenseAccounts.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.code} {a.name}
+                </option>
+              ))}
+            </select>
+            <input className="wos-input" style={{ minWidth: 0 }} required placeholder="金额 (CNY)" value={amt} onChange={(e) => setAmt(e.target.value)} />
+            <input className="wos-input" style={{ minWidth: 0 }} required placeholder="费用摘要（如 2026-01 仓库公共房租）" value={desc} onChange={(e) => setDesc(e.target.value)} />
+            <button type="submit" className="btn btn-primary" disabled={busy}>
+              <PlusOutlined /> 入账
+            </button>
+          </form>
         </div>
       </div>
 
       <div className="card">
-        <h3 style={{ marginTop: 0, fontSize: 14 }}>登记经营费用</h3>
-        <form onSubmit={(e) => void handleCreate(e)} style={{ display: "grid", gridTemplateColumns: "150px 220px 140px 1fr auto", gap: 8 }}>
-          <input className="input" type="date" required value={expDate} onChange={(e) => setExpDate(e.target.value)} />
-          <select className="input" required value={accId} onChange={(e) => setAccId(e.target.value)}>
-            {expenseAccounts.map((a) => (
-              <option key={a.id} value={a.id}>
-                {a.code} {a.name}
-              </option>
-            ))}
-          </select>
-          <input className="input" required placeholder="金额 (CNY)" value={amt} onChange={(e) => setAmt(e.target.value)} />
-          <input className="input" required placeholder="费用摘要（如 2026-01 仓库公共房租）" value={desc} onChange={(e) => setDesc(e.target.value)} />
-          <button type="submit" className="btn btn-primary" disabled={busy}>
-            <PlusOutlined /> 入账
-          </button>
-        </form>
-      </div>
-
-      <div className="card">
-        <div className="table-wrap">
-          <table className="data-table">
+        <div className="wos-table-wrap">
+          <table className="wos-table">
             <thead>
               <tr>
                 <th>费用单号</th>
                 <th>日期</th>
                 <th>科目</th>
                 <th>摘要</th>
-                <th style={{ textAlign: "right" }}>总额</th>
-                <th style={{ textAlign: "right" }}>已分摊 / 剩余</th>
+                <th className="align-right">总额</th>
+                <th className="align-right">已分摊 / 剩余</th>
                 <th>分摊明细</th>
-                <th>操作</th>
+                <th className="align-right">操作</th>
               </tr>
             </thead>
             <tbody>
@@ -795,34 +990,43 @@ export function OperatingExpensesPage({ onNotify }: TreasuryPageProps) {
                 <tr key={ex.id}>
                   <td className="mono">{ex.expense_no}</td>
                   <td className="mono">{ex.expense_date}</td>
-                  <td>{ex.account_code} {ex.account_name}</td>
-                  <td>{ex.description}</td>
-                  <td className="mono" style={{ textAlign: "right", fontWeight: 600 }}>{ex.amount}</td>
-                  <td className="mono" style={{ textAlign: "right" }}>{ex.allocated_amount} / {ex.remaining_amount}</td>
                   <td>
-                    {ex.allocations.map((a) => (
-                      <div key={a.id} style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, marginBottom: 4 }}>
-                        <span className={`pill ${a.status === "active" ? "pill-ok" : "pill-neutral"}`}>
-                          {a.target_business_line_name ?? `项目#${a.target_project_id}`}: {a.allocated_amount}
-                        </span>
-                        {a.status === "active" && (
-                          <button
-                            className="btn"
-                            style={{ padding: "1px 6px", fontSize: 11 }}
-                            disabled={busy}
-                            onClick={() => void handleRecall(a.id, a.allocation_date)}
-                          >
-                            <RollbackOutlined /> 撤回
-                          </button>
-                        )}
-                      </div>
-                    ))}
+                    {ex.account_code} {ex.account_name}
+                  </td>
+                  <td>{ex.description}</td>
+                  <td className="align-right mono-num" style={{ fontWeight: 600 }}>
+                    {ex.amount}
+                  </td>
+                  <td className="align-right mono-num">
+                    {ex.allocated_amount} / {ex.remaining_amount}
                   </td>
                   <td>
+                    {ex.allocations.length === 0 ? (
+                      <span className="cell-sub" style={{ marginTop: 0 }}>未分摊</span>
+                    ) : (
+                      ex.allocations.map((a) => (
+                        <div key={a.id} style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 4 }}>
+                          <StatusPill
+                            cls={a.status === "active" ? "pill-success" : "pill-neutral"}
+                            label={`${a.target_business_line_name ?? `项目#${a.target_project_id}`}: ${a.allocated_amount}`}
+                          />
+                          {a.status === "active" && (
+                            <button
+                              className="btn btn-sm"
+                              disabled={busy}
+                              onClick={() => void handleRecall(a.id, a.allocation_date)}
+                            >
+                              <RollbackOutlined /> 撤回
+                            </button>
+                          )}
+                        </div>
+                      ))
+                    )}
+                  </td>
+                  <td className="align-right">
                     {ex.allocation_status !== "allocated" && (
                       <button
-                        className="btn btn-primary"
-                        style={{ padding: "3px 10px", fontSize: 12 }}
+                        className="btn btn-primary btn-sm"
                         onClick={() => {
                           setAllocExp(ex);
                           setAllocAmt(ex.remaining_amount);
@@ -837,7 +1041,7 @@ export function OperatingExpensesPage({ onNotify }: TreasuryPageProps) {
               ))}
               {expenses.length === 0 && (
                 <tr>
-                  <td colSpan={8} style={{ textAlign: "center", padding: 24, color: "var(--text-muted)" }}>
+                  <td colSpan={8} style={{ textAlign: "center", padding: 32, color: "var(--text-muted)" }}>
                     暂无经营费用记录
                   </td>
                 </tr>
@@ -849,22 +1053,39 @@ export function OperatingExpensesPage({ onNotify }: TreasuryPageProps) {
 
       {allocExp && (
         <div className="cmd-backdrop" onClick={() => setAllocExp(null)}>
-          <div className="card" style={{ width: 460 }} onClick={(e) => e.stopPropagation()}>
-            <h3 style={{ marginTop: 0 }}>分摊公共费用 · {allocExp.expense_no}</h3>
-            <form onSubmit={(e) => void handleAllocate(e)} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-              <label style={{ fontSize: 13, fontWeight: 600 }}>目标业务线</label>
-              <select className="input" required value={targetBlId} onChange={(e) => setTargetBlId(e.target.value)}>
-                {businessLines.map((b) => (
-                  <option key={b.id} value={b.id}>
-                    {b.name} ({b.code})
-                  </option>
-                ))}
-              </select>
-              <label style={{ fontSize: 13, fontWeight: 600 }}>本次分摊金额（剩余 {allocExp.remaining_amount}）</label>
-              <input className="input" required value={allocAmt} onChange={(e) => setAllocAmt(e.target.value)} />
-              <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 8 }}>
-                <button type="button" className="btn" onClick={() => setAllocExp(null)}>取消</button>
-                <button type="submit" className="btn btn-primary" disabled={busy}>确认分摊</button>
+          <div className="cmd-modal" style={{ width: 460 }} onClick={(e) => e.stopPropagation()}>
+            <div className="drawer-header">
+              <div className="cell-primary" style={{ fontSize: 15 }}>
+                分摊公共费用 · <span className="mono">{allocExp.expense_no}</span>
+              </div>
+              <button className="btn btn-sm" onClick={() => setAllocExp(null)}>
+                关闭
+              </button>
+            </div>
+            <form onSubmit={(e) => void handleAllocate(e)}>
+              <div className="drawer-body" style={{ gap: 12 }}>
+                <div>
+                  <div className="kv-label" style={{ marginBottom: 4 }}>目标业务线</div>
+                  <select className="wos-input" style={{ width: "100%" }} required value={targetBlId} onChange={(e) => setTargetBlId(e.target.value)}>
+                    {businessLines.map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.name} ({b.code})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <div className="kv-label" style={{ marginBottom: 4 }}>本次分摊金额（剩余 {allocExp.remaining_amount}）</div>
+                  <input className="wos-input" style={{ width: "100%" }} required value={allocAmt} onChange={(e) => setAllocAmt(e.target.value)} />
+                </div>
+              </div>
+              <div className="drawer-footer" style={{ justifyContent: "flex-end" }}>
+                <button type="button" className="btn" onClick={() => setAllocExp(null)}>
+                  取消
+                </button>
+                <button type="submit" className="btn btn-primary" disabled={busy}>
+                  确认分摊
+                </button>
               </div>
             </form>
           </div>
@@ -886,7 +1107,6 @@ export function PersonalAdvancesPage({ onNotify, onNavigate }: TreasuryPageProps
   const [advances, setAdvances] = useState<PersonalAdvanceDTO[]>([]);
   const [busy, setBusy] = useState(false);
 
-  // Create form
   const [employeeId, setEmployeeId] = useState("");
   const [claimDate, setClaimDate] = useState(new Date().toISOString().slice(0, 10));
   const [selectedInvId, setSelectedInvId] = useState("");
@@ -963,82 +1183,89 @@ export function PersonalAdvancesPage({ onNotify, onNavigate }: TreasuryPageProps
   };
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      <div className="page-header">
+    <div>
+      <div className="wos-page-header">
         <div>
-          <h1 className="page-title">
-            <UserSwitchOutlined style={{ marginRight: 8, color: "var(--brand-primary)" }} />
-            个人垫付报销（见票报销 · 无票禁建）
-          </h1>
-          <div className="page-subtitle">
-            强内控红线：个人垫付严禁混入公户银行流水池；每条明细必须勾选进项发票池内未绑定的合规蓝字发票，支持费用报销与供应商应付债权转移，并强制双人审批过账。
+          <div className="wos-page-title-row">
+            <UserSwitchOutlined style={{ fontSize: 18, color: "var(--brand-primary)" }} />
+            <h1 className="wos-page-title">个人垫付报销（见票报销 · 无票禁建）</h1>
           </div>
+          <p className="wos-page-subtitle">
+            强内控红线：个人垫付严禁混入公户银行流水池；每条明细必须勾选进项发票池内未绑定的合规蓝字发票，支持费用报销与供应商应付债权转移，并强制双人审批过账。
+          </p>
         </div>
-        {onNavigate && (
-          <button className="btn" onClick={() => onNavigate("/ledger/approvals")}>
-            <SafetyCertificateOutlined /> 前往审批队列
-          </button>
-        )}
-      </div>
-
-      <div className="card">
-        <h3 style={{ marginTop: 0, fontSize: 14 }}>勾选进项发票新建个人报销单（无可用发票不可提交）</h3>
-        <form onSubmit={(e) => void handleSubmit(e)} style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 10 }}>
-          <select className="input" required value={employeeId} onChange={(e) => setEmployeeId(e.target.value)}>
-            <option value="">选择垫付员工/往来主体...</option>
-            {parties.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name} ({(p.party_roles || []).join("/") || "往来"})
-              </option>
-            ))}
-          </select>
-          <input className="input" type="date" required value={claimDate} onChange={(e) => setClaimDate(e.target.value)} />
-          <select className="input" required value={selectedInvId} onChange={(e) => setSelectedInvId(e.target.value)}>
-            <option value="">必选：勾选进项蓝字发票 ({availInvoices.length}张可用)</option>
-            {availInvoices.map((inv) => (
-              <option key={inv.id} value={inv.id}>
-                {inv.invoice_no} | {inv.counterparty_name} | {inv.total_amount}
-              </option>
-            ))}
-          </select>
-          <select className="input" value={claimMode} onChange={(e) => setClaimMode(e.target.value as "expense" | "ap_transfer")}>
-            <option value="expense">费用报销（借费用 / 贷2241员工应付）</option>
-            <option value="ap_transfer">债权转移（借2202供应商应付 / 贷2241员工应付）</option>
-          </select>
-          {claimMode === "expense" ? (
-            <select className="input" value={expAccId} onChange={(e) => setExpAccId(e.target.value)}>
-              {expenseAccounts.map((a) => (
-                <option key={a.id} value={a.id}>
-                  {a.code} {a.name}
-                </option>
-              ))}
-            </select>
-          ) : (
-            <select className="input" required value={targetApId} onChange={(e) => setTargetApId(e.target.value)}>
-              <option value="">选择被代付的供应商应付子账...</option>
-              {openAps.map((ap) => (
-                <option key={ap.id} value={ap.id}>
-                  {ap.item_no} | {ap.party_name} | 余 {ap.remaining_orig_amount}
-                </option>
-              ))}
-            </select>
+        <div className="wos-header-actions">
+          {onNavigate && (
+            <button className="btn" onClick={() => onNavigate("/ledger/approvals")}>
+              <SafetyCertificateOutlined /> 前往审批队列
+            </button>
           )}
-          <input className="input" placeholder="报销事由说明" value={memo} onChange={(e) => setMemo(e.target.value)} />
-          <button type="submit" className="btn btn-primary" disabled={busy || !selectedInvId}>
-            <PlusOutlined /> 提交双人审批
-          </button>
-        </form>
+        </div>
+      </div>
+
+      <div className="card" style={{ marginBottom: 16 }}>
+        <div className="section-card-head">
+          <div className="section-card-title">勾选进项发票新建个人报销单（无可用发票不可提交）</div>
+          <StatusPill cls="pill-info" label={`可选未绑定蓝票：${availInvoices.length} 张`} />
+        </div>
+        <div className="section-card-body">
+          <form onSubmit={(e) => void handleSubmit(e)} style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))", gap: 10 }}>
+            <select className="wos-input" style={{ minWidth: 0 }} required value={employeeId} onChange={(e) => setEmployeeId(e.target.value)}>
+              <option value="">选择垫付员工/往来主体...</option>
+              {parties.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name} ({(p.party_roles || []).join("/") || "往来"})
+                </option>
+              ))}
+            </select>
+            <input className="wos-input" style={{ minWidth: 0 }} type="date" required value={claimDate} onChange={(e) => setClaimDate(e.target.value)} />
+            <select className="wos-input" style={{ minWidth: 0 }} required value={selectedInvId} onChange={(e) => setSelectedInvId(e.target.value)}>
+              <option value="">必选：勾选进项蓝字发票 ({availInvoices.length}张可用)</option>
+              {availInvoices.map((inv) => (
+                <option key={inv.id} value={inv.id}>
+                  {inv.invoice_no} | {inv.counterparty_name} | {inv.total_amount}
+                </option>
+              ))}
+            </select>
+            <select className="wos-input" style={{ minWidth: 0 }} value={claimMode} onChange={(e) => setClaimMode(e.target.value as "expense" | "ap_transfer")}>
+              <option value="expense">费用报销（借费用 / 贷2241员工应付）</option>
+              <option value="ap_transfer">债权转移（借2202供应商应付 / 贷2241员工应付）</option>
+            </select>
+            {claimMode === "expense" ? (
+              <select className="wos-input" style={{ minWidth: 0 }} value={expAccId} onChange={(e) => setExpAccId(e.target.value)}>
+                {expenseAccounts.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.code} {a.name}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <select className="wos-input" style={{ minWidth: 0 }} required value={targetApId} onChange={(e) => setTargetApId(e.target.value)}>
+                <option value="">选择被代付的供应商应付子账...</option>
+                {openAps.map((ap) => (
+                  <option key={ap.id} value={ap.id}>
+                    {ap.item_no} | {ap.party_name} | 余 {ap.remaining_orig_amount}
+                  </option>
+                ))}
+              </select>
+            )}
+            <input className="wos-input" style={{ minWidth: 0 }} placeholder="报销事由说明" value={memo} onChange={(e) => setMemo(e.target.value)} />
+            <button type="submit" className="btn btn-primary" disabled={busy || !selectedInvId}>
+              <PlusOutlined /> 提交双人审批
+            </button>
+          </form>
+        </div>
       </div>
 
       <div className="card">
-        <div className="table-wrap">
-          <table className="data-table">
+        <div className="wos-table-wrap">
+          <table className="wos-table">
             <thead>
               <tr>
                 <th>报销单号</th>
                 <th>日期</th>
                 <th>垫付人</th>
-                <th style={{ textAlign: "right" }}>报销总额</th>
+                <th className="align-right">报销总额</th>
                 <th>绑定进项发票明细</th>
                 <th>状态</th>
                 <th>凭证 / 子账</th>
@@ -1052,22 +1279,22 @@ export function PersonalAdvancesPage({ onNotify, onNavigate }: TreasuryPageProps
                     <td className="mono">{adv.advance_no}</td>
                     <td className="mono">{adv.claim_date}</td>
                     <td>{adv.employee_name ?? `#${adv.employee_party_id}`}</td>
-                    <td className="mono" style={{ textAlign: "right", fontWeight: 600 }}>
+                    <td className="align-right mono-num" style={{ fontWeight: 600 }}>
                       {adv.total_amount} {adv.currency_code}
                     </td>
                     <td>
                       {adv.items.map((it) => (
-                        <div key={it.id} style={{ fontSize: 12 }}>
+                        <div key={it.id} className="cell-sub" style={{ marginTop: 0 }}>
                           <span className="mono">{it.invoice_no}</span> · {it.claim_mode === "ap_transfer" ? "债权转移" : it.expense_account_code} ·{" "}
                           <strong>{it.amount}</strong>
                         </div>
                       ))}
                     </td>
                     <td>
-                      <span className={`pill ${st.cls}`}>{st.label}</span>
+                      <StatusPill cls={st.cls} label={st.label} />
                     </td>
-                    <td className="mono" style={{ fontSize: 12 }}>
-                      {adv.journal_entry_id ? `JE#${adv.journal_entry_id}` : "-"}
+                    <td className="mono">
+                      {adv.journal_entry_id ? `JE#${adv.journal_entry_id}` : "—"}
                       {adv.employee_subledger_item_id ? ` / SL#${adv.employee_subledger_item_id}` : ""}
                     </td>
                   </tr>
@@ -1075,7 +1302,7 @@ export function PersonalAdvancesPage({ onNotify, onNavigate }: TreasuryPageProps
               })}
               {advances.length === 0 && (
                 <tr>
-                  <td colSpan={7} style={{ textAlign: "center", padding: 24, color: "var(--text-muted)" }}>
+                  <td colSpan={7} style={{ textAlign: "center", padding: 32, color: "var(--text-muted)" }}>
                     暂无个人垫付报销单
                   </td>
                 </tr>
@@ -1173,71 +1400,88 @@ export function TaxReconciliationPage({ onNotify }: TreasuryPageProps) {
   );
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      <div className="page-header">
+    <div>
+      <div className="wos-page-header">
         <div>
-          <h1 className="page-title">
-            <ReconciliationOutlined style={{ marginRight: 8, color: "var(--brand-primary)" }} />
-            未开票与税务对账（一般纳税人 13% FIFO 滚存池）
-          </h1>
-          <div className="page-subtitle">
-            公式：当期未开票调整 = 当期应税未税销售额 - (当期蓝字未税额 - 当期红字未税额)。正数入池，负数按最早批次 FIFO 冲减，超额冲减硬阻断。
+          <div className="wos-page-title-row">
+            <ReconciliationOutlined style={{ fontSize: 18, color: "var(--brand-primary)" }} />
+            <h1 className="wos-page-title">未开票与税务对账（一般纳税人 13% FIFO 滚存池）</h1>
           </div>
+          <p className="wos-page-subtitle">
+            公式：当期未开票调整 = 当期应税未税销售额 - (当期蓝字未税额 - 当期红字未税额)。正数入池，负数按最早批次 FIFO 冲减，超额冲减硬阻断。
+          </p>
         </div>
       </div>
 
-      <div className="kpi-grid">
-        <div className="kpi-card">
-          <div className="kpi-label">当前未开票余额池总额</div>
-          <div className="kpi-value mono" style={{ color: "#2563eb" }}>¥ {totalOpenPool}</div>
+      <div className="kpi-grid-3">
+        <div className="card kpi-card">
+          <div className="kpi-top">
+            <span>当前未开票余额池总额</span>
+          </div>
+          <div className="kpi-value" style={{ color: "var(--brand-primary)" }}>
+            ¥ {totalOpenPool}
+          </div>
+          <div className="kpi-foot">按纳税主体 + 税率总池轧差</div>
         </div>
-        <div className="kpi-card">
-          <div className="kpi-label">活跃 FIFO 批次数</div>
-          <div className="kpi-value mono">{cohorts.filter((c) => Number(c.remaining_amount) > 0).length}</div>
+        <div className="card kpi-card">
+          <div className="kpi-top">
+            <span>活跃 FIFO 批次数</span>
+          </div>
+          <div className="kpi-value">{cohorts.filter((c) => Number(c.remaining_amount) > 0).length}</div>
+          <div className="kpi-foot">按最早所属期顺序冲减</div>
         </div>
-        <div className="kpi-card">
-          <div className="kpi-label">已确认申报期间</div>
-          <div className="kpi-value mono" style={{ color: "#059669" }}>
+        <div className="card kpi-card">
+          <div className="kpi-top">
+            <span>已确认申报期间</span>
+          </div>
+          <div className="kpi-value" style={{ color: "var(--emerald-text)" }}>
             {recons.filter((r) => r.status === "confirmed").length}
           </div>
+          <div className="kpi-foot">已归档申报原件并过账 L2 凭证</div>
         </div>
       </div>
 
-      <div className="card">
-        <h3 style={{ marginTop: 0, fontSize: 14 }}>新建申报期税务对账（自动按主体+税率汇总当期销项发票）</h3>
-        <form onSubmit={(e) => void handleCreate(e)} style={{ display: "grid", gridTemplateColumns: "130px 130px 180px 240px 1fr auto", gap: 8 }}>
-          <input className="input" required pattern="\d{4}-(0[1-9]|1[0-2])" value={periodYm} onChange={(e) => setPeriodYm(e.target.value)} placeholder="YYYY-MM" />
-          <input className="input" required value={taxRate} onChange={(e) => setTaxRate(e.target.value)} placeholder="0.130000" />
-          <input className="input" required value={taxableSales} onChange={(e) => setTaxableSales(e.target.value)} placeholder="当期应税未税销售额" />
-          <select className="input" value={evidenceId} onChange={(e) => setEvidenceId(e.target.value)}>
-            <option value="">挂接申报表原件（确认必选）</option>
-            {evidences.map((ev) => (
-              <option key={ev.id} value={ev.id}>
-                #{ev.id} {ev.original_filename}
-              </option>
-            ))}
-          </select>
-          <input className="input" value={note} onChange={(e) => setNote(e.target.value)} placeholder="备注" />
-          <button type="submit" className="btn btn-primary" disabled={busy}>
-            <PlusOutlined /> 生成对账
-          </button>
-        </form>
+      <div className="card" style={{ marginBottom: 16 }}>
+        <div className="section-card-head">
+          <div className="section-card-title">新建申报期税务对账（自动汇总当期销项发票）</div>
+        </div>
+        <div className="section-card-body">
+          <form onSubmit={(e) => void handleCreate(e)} style={{ display: "grid", gridTemplateColumns: "120px 120px 180px 240px 1fr auto", gap: 10 }}>
+            <input className="wos-input" style={{ minWidth: 0 }} required pattern="\d{4}-(0[1-9]|1[0-2])" value={periodYm} onChange={(e) => setPeriodYm(e.target.value)} placeholder="YYYY-MM" />
+            <input className="wos-input" style={{ minWidth: 0 }} required value={taxRate} onChange={(e) => setTaxRate(e.target.value)} placeholder="0.130000" />
+            <input className="wos-input" style={{ minWidth: 0 }} required value={taxableSales} onChange={(e) => setTaxableSales(e.target.value)} placeholder="当期应税未税销售额" />
+            <select className="wos-input" style={{ minWidth: 0 }} value={evidenceId} onChange={(e) => setEvidenceId(e.target.value)}>
+              <option value="">挂接申报表原件（确认必选）</option>
+              {evidences.map((ev) => (
+                <option key={ev.id} value={ev.id}>
+                  #{ev.id} {ev.original_filename}
+                </option>
+              ))}
+            </select>
+            <input className="wos-input" style={{ minWidth: 0 }} value={note} onChange={(e) => setNote(e.target.value)} placeholder="备注" />
+            <button type="submit" className="btn btn-primary" disabled={busy}>
+              <PlusOutlined /> 生成对账
+            </button>
+          </form>
+        </div>
       </div>
 
-      <div className="card">
-        <h3 style={{ marginTop: 0, fontSize: 14 }}>申报期对账与 FIFO 冲减记录</h3>
-        <div className="table-wrap">
-          <table className="data-table">
+      <div className="card" style={{ marginBottom: 16 }}>
+        <div className="section-card-head">
+          <div className="section-card-title">申报期对账与 FIFO 冲减记录</div>
+        </div>
+        <div className="wos-table-wrap">
+          <table className="wos-table">
             <thead>
               <tr>
                 <th>期间</th>
                 <th>税率</th>
-                <th style={{ textAlign: "right" }}>应税未税销售</th>
-                <th style={{ textAlign: "right" }}>蓝票 / 红票 / 净开票</th>
-                <th style={{ textAlign: "right" }}>本期未开票调整</th>
-                <th style={{ textAlign: "right" }}>期末余额池</th>
+                <th className="align-right">应税未税销售</th>
+                <th className="align-right">蓝票 - 红票 = 净开票</th>
+                <th className="align-right">本期未开票调整</th>
+                <th className="align-right">期末余额池</th>
                 <th>状态 / FIFO 冲减</th>
-                <th>操作</th>
+                <th className="align-right">操作</th>
               </tr>
             </thead>
             <tbody>
@@ -1245,31 +1489,29 @@ export function TaxReconciliationPage({ onNotify }: TreasuryPageProps) {
                 <tr key={r.id}>
                   <td className="mono">{r.period_ym}</td>
                   <td className="mono">{r.tax_rate}</td>
-                  <td className="mono" style={{ textAlign: "right" }}>{r.taxable_sales_excl_tax}</td>
-                  <td className="mono" style={{ textAlign: "right", fontSize: 12 }}>
+                  <td className="align-right mono-num">{r.taxable_sales_excl_tax}</td>
+                  <td className="align-right mono-num">
                     {r.blue_output_excl_tax} - {r.red_output_excl_tax} = <strong>{r.net_invoiced_excl_tax}</strong>
                   </td>
-                  <td className="mono" style={{ textAlign: "right", fontWeight: 600, color: Number(r.unbilled_adjustment) < 0 ? "#dc2626" : "#059669" }}>
+                  <td className="align-right mono-num" style={{ fontWeight: 600, color: Number(r.unbilled_adjustment) < 0 ? "var(--rose-text)" : "var(--emerald-text)" }}>
                     {r.unbilled_adjustment}
                   </td>
-                  <td className="mono" style={{ textAlign: "right" }}>{r.closing_unbilled_pool}</td>
+                  <td className="align-right mono-num">{r.closing_unbilled_pool}</td>
                   <td>
-                    <span className={`pill ${r.status === "confirmed" ? "pill-ok" : "pill-warn"}`}>
-                      {r.status === "confirmed" ? "已确认滚存" : "草稿"}
-                    </span>
+                    <StatusPill cls={r.status === "confirmed" ? "pill-success" : "pill-warning"} label={r.status === "confirmed" ? "已确认滚存" : "草稿"} />
                     {r.offsets.map((o) => (
-                      <div key={o.id} style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                      <div key={o.id} className="cell-sub">
                         冲减 {o.cohort_source_period_ym} 批次: {o.offset_amount}
                       </div>
                     ))}
                   </td>
-                  <td>
+                  <td className="align-right">
                     {r.status === "draft" ? (
-                      <button className="btn btn-primary" style={{ padding: "3px 10px", fontSize: 12 }} disabled={busy} onClick={() => void handleConfirm(r)}>
+                      <button className="btn btn-primary btn-sm" disabled={busy} onClick={() => void handleConfirm(r)}>
                         <CheckCircleOutlined /> 确认滚存
                       </button>
                     ) : (
-                      <span className="mono" style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                      <span className="mono" style={{ color: "var(--text-muted)" }}>
                         {r.journal_entry_id ? `JE#${r.journal_entry_id}` : "已确认"}
                       </span>
                     )}
@@ -1278,7 +1520,7 @@ export function TaxReconciliationPage({ onNotify }: TreasuryPageProps) {
               ))}
               {recons.length === 0 && (
                 <tr>
-                  <td colSpan={8} style={{ textAlign: "center", padding: 24, color: "var(--text-muted)" }}>
+                  <td colSpan={8} style={{ textAlign: "center", padding: 28, color: "var(--text-muted)" }}>
                     暂无税务对账期间
                   </td>
                 </tr>
@@ -1289,16 +1531,18 @@ export function TaxReconciliationPage({ onNotify }: TreasuryPageProps) {
       </div>
 
       <div className="card">
-        <h3 style={{ marginTop: 0, fontSize: 14 }}>未开票余额 FIFO 批次明细</h3>
-        <div className="table-wrap">
-          <table className="data-table">
+        <div className="section-card-head">
+          <div className="section-card-title">未开票余额 FIFO 批次明细</div>
+        </div>
+        <div className="wos-table-wrap">
+          <table className="wos-table">
             <thead>
               <tr>
                 <th>批次 ID</th>
                 <th>来源期间</th>
                 <th>税率</th>
-                <th style={{ textAlign: "right" }}>原始入池金额</th>
-                <th style={{ textAlign: "right" }}>当前剩余可冲减余额</th>
+                <th className="align-right">原始入池金额</th>
+                <th className="align-right">当前剩余可冲减余额</th>
                 <th>备注</th>
               </tr>
             </thead>
@@ -1308,14 +1552,16 @@ export function TaxReconciliationPage({ onNotify }: TreasuryPageProps) {
                   <td className="mono">#{c.id}</td>
                   <td className="mono">{c.source_period_ym}</td>
                   <td className="mono">{c.tax_rate}</td>
-                  <td className="mono" style={{ textAlign: "right" }}>{c.original_amount}</td>
-                  <td className="mono" style={{ textAlign: "right", fontWeight: 600 }}>{c.remaining_amount}</td>
-                  <td>{c.note || "-"}</td>
+                  <td className="align-right mono-num">{c.original_amount}</td>
+                  <td className="align-right mono-num" style={{ fontWeight: 600 }}>
+                    {c.remaining_amount}
+                  </td>
+                  <td>{c.note || "—"}</td>
                 </tr>
               ))}
               {cohorts.length === 0 && (
                 <tr>
-                  <td colSpan={6} style={{ textAlign: "center", padding: 20, color: "var(--text-muted)" }}>
+                  <td colSpan={6} style={{ textAlign: "center", padding: 24, color: "var(--text-muted)" }}>
                     暂无 FIFO 未开票批次
                   </td>
                 </tr>
