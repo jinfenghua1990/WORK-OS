@@ -31,9 +31,8 @@ export function InvoicePreview({
         <div className="invoice-preview">
           <div className="preview-notice">
             <strong>模拟票面 · 非税务原件</strong>
-            <span>{data.source ? `根据原始 Excel 数据还原，原始文件：${data.source}` : "原始文件不可读，按台账数据还原"}</span>
+            <span>{data.restored ? `根据原始 Excel 数据还原，原始文件：${data.source}` : "根据发票台账明细还原"}</span>
           </div>
-          {!data.restored && <div className="preview-partial">未找到可读的原始 Excel，规格型号、单位、数量、单价等列可能为空。</div>}
           <div className="invoice-paper-scroll">
             <article className="invoice-paper" aria-label="发票模拟票面">
               <div className="invoice-paper-heading">
