@@ -184,6 +184,27 @@ body,
   display: none;
 }
 
+/* 板块分隔：总览 / 业务项目 / 财务 / 系统 */
+.wos-l1-divider {
+  flex: 0 0 auto;
+  width: 1px;
+  height: 20px;
+  margin: 0 10px;
+  background: linear-gradient(
+    180deg,
+    rgba(226, 232, 240, 0) 0%,
+    rgba(226, 232, 240, 0.42) 50%,
+    rgba(226, 232, 240, 0) 100%
+  );
+}
+
+@media (max-width: 1380px) {
+  .wos-l1-divider {
+    margin: 0 4px;
+    height: 16px;
+  }
+}
+
 .wos-l1-item {
   display: inline-flex;
   align-items: center;

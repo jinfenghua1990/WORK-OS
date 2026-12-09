@@ -1,5 +1,5 @@
 import { CheckCircleOutlined, CloseOutlined, DownOutlined, LogoutOutlined, RightOutlined, SearchOutlined } from "@ant-design/icons";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import { BrowserRouter, useLocation, useNavigate } from "react-router-dom";
 import { ALL_NAV_ITEMS, findDomainByPath, findNavItem, NAV_DOMAINS } from "./navigation";
 import { EvidenceCenterPage, SixStageImportPage } from "../modules/evidence/EvidenceViews";
@@ -273,17 +273,21 @@ function AuthenticatedWorkbench({
           </div>
 
           <nav className="wos-l1-nav" aria-label="一级导航">
-            {NAV_DOMAINS.map((d) => {
+            {NAV_DOMAINS.map((d, i) => {
               const active = d.key === currentDomain.key;
+              const prev = NAV_DOMAINS[i - 1];
+              const newGroup = prev && prev.group !== d.group;
               return (
-                <button
-                  key={d.key}
-                  className={`wos-l1-item ${active ? "active" : ""}`}
-                  onClick={() => goPath(d.defaultPath)}
-                >
-                  {d.icon}
-                  <span>{d.label}</span>
-                </button>
+                <Fragment key={d.key}>
+                  {newGroup && <span className="wos-l1-divider" aria-hidden="true" />}
+                  <button
+                    className={`wos-l1-item ${active ? "active" : ""}`}
+                    onClick={() => goPath(d.defaultPath)}
+                  >
+                    {d.icon}
+                    <span>{d.label}</span>
+                  </button>
+                </Fragment>
               );
             })}
           </nav>

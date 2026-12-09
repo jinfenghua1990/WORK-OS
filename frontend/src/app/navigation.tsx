@@ -53,6 +53,12 @@ export interface NavSection {
   items: NavItem[];
 }
 
+/**
+ * 一级导航的板块分组：用于在顶栏用分隔线把「总览 / 业务项目 / 财务 / 系统」区隔开，
+ * 避免业务线入口与财务模块入口挤在一起难以辨认。
+ */
+export type NavGroup = "overview" | "business" | "finance" | "system";
+
 export interface NavDomain {
   key: string;
   label: string;
@@ -60,6 +66,7 @@ export interface NavDomain {
   icon: ReactNode;
   defaultPath: string;
   badge?: number;
+  group: NavGroup;
   sections: NavSection[];
 }
 
@@ -72,6 +79,7 @@ export const NAV_DOMAINS: NavDomain[] = [
     tag: "L6 决策层",
     icon: ic(CompassOutlined),
     defaultPath: "/workbench",
+    group: "overview",
     sections: [
       {
         title: "决策与驾驶舱",
@@ -134,6 +142,7 @@ export const NAV_DOMAINS: NavDomain[] = [
     tag: "L4 供应链",
     icon: ic(CoffeeOutlined),
     defaultPath: "/coffee/items",
+    group: "business",
     sections: [
       {
         title: "档案",
@@ -238,6 +247,7 @@ export const NAV_DOMAINS: NavDomain[] = [
     tag: "L5 展会",
     icon: ic(ProjectOutlined),
     defaultPath: "/projects/exhibitions",
+    group: "business",
     sections: [
       {
         title: "展会专项管理",
@@ -276,6 +286,7 @@ export const NAV_DOMAINS: NavDomain[] = [
     tag: "L5 ALSVID",
     icon: ic(ClusterOutlined),
     defaultPath: "/projects/alsvid",
+    group: "business",
     sections: [
       {
         title: "ALSVID 业务与财务对接",
@@ -314,6 +325,7 @@ export const NAV_DOMAINS: NavDomain[] = [
     tag: "L3 公共费用",
     icon: ic(SplitCellsOutlined),
     defaultPath: "/shared/invoices",
+    group: "business",
     sections: [
       {
         title: "公共费用与共同成本",
@@ -344,6 +356,7 @@ export const NAV_DOMAINS: NavDomain[] = [
     tag: "L3 资金流",
     icon: ic(BankOutlined),
     defaultPath: "/treasury/bank",
+    group: "finance",
     badge: 3,
     sections: [
       {
@@ -376,6 +389,7 @@ export const NAV_DOMAINS: NavDomain[] = [
     tag: "L3 票据流",
     icon: ic(FileDoneOutlined),
     defaultPath: "/treasury/invoices-in",
+    group: "finance",
     sections: [
       {
         title: "进销项发票与税务调节",
@@ -422,6 +436,7 @@ export const NAV_DOMAINS: NavDomain[] = [
     tag: "L2 账务引擎",
     icon: ic(AuditOutlined),
     defaultPath: "/ledger/approvals",
+    group: "finance",
     badge: 2,
     sections: [
       {
@@ -470,6 +485,7 @@ export const NAV_DOMAINS: NavDomain[] = [
     tag: "L1 凭证池",
     icon: ic(FileProtectOutlined),
     defaultPath: "/evidence/files",
+    group: "finance",
     sections: [
       {
         title: "原始凭证归档与自动加工",
@@ -500,6 +516,7 @@ export const NAV_DOMAINS: NavDomain[] = [
     tag: "L1 底座",
     icon: ic(DatabaseOutlined),
     defaultPath: "/foundation/master-data",
+    group: "system",
     sections: [
       {
         title: "主数据与权限内控",
