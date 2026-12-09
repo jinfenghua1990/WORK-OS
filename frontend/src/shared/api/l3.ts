@@ -312,11 +312,25 @@ export const l3Api = {
       subledger_item_id?: number | null;
       settlement_rate?: string;
       business_line_id?: number | null;
+      party_id?: number | null;
       note?: string;
     },
   ) =>
     req<Record<string, unknown>>(`/api/v1/treasury/bank-transactions/${txId}/claim`, {
       method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateBankTxDimensions: (
+    txId: number,
+    payload: {
+      business_line_id?: number | null;
+      project_id?: number | null;
+      party_id?: number | null;
+      processing_memo?: string;
+    },
+  ) =>
+    req<BankTransactionDTO>(`/api/v1/treasury/bank-transactions/${txId}/dimensions`, {
+      method: "PATCH",
       body: JSON.stringify(payload),
     }),
 
