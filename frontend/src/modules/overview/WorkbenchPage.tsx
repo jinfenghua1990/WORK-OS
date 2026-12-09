@@ -62,13 +62,13 @@ const GROUPS: { key: string; label: string; rows: WorkbenchEntry[] }[] = [
       },
       {
         path: "/treasury/invoices-in",
-        label: "进项发票池",
+        label: "进项-取得发票",
         detail: "查验取得发票",
         icon: <FileDoneOutlined />,
       },
       {
         path: "/treasury/invoices-out",
-        label: "销项开票台账",
+        label: "销项-开具发票",
         detail: "开具并交付发票",
         icon: <FileTextOutlined />,
       },

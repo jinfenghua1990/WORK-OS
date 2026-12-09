@@ -285,7 +285,7 @@ export const NAV_DOMAINS: NavDomain[] = [
           {
             path: "/treasury/advances",
             label: "个人垫付报销",
-            subtitle: "强内控「见票报销」：必须从进项发票池勾选已到位发票建单，无票禁建",
+            subtitle: "强内控「见票报销」：必须从进项-取得发票勾选已到位发票建单，无票禁建",
             icon: ic(UserSwitchOutlined),
             domainKey: "treasury",
             domainLabel: "资金费用",
@@ -306,7 +306,7 @@ export const NAV_DOMAINS: NavDomain[] = [
         items: [
           {
             path: "/treasury/invoices-in",
-            label: "进项发票池",
+            label: "进项-取得发票",
             subtitle: "全集团取得发票统一收口：认证勾选、项目归属、三单匹配与进项税转出",
             icon: ic(FileDoneOutlined),
             domainKey: "tax",
@@ -314,7 +314,7 @@ export const NAV_DOMAINS: NavDomain[] = [
           },
           {
             path: "/treasury/invoices-out",
-            label: "销项开票台账",
+            label: "销项-开具发票",
             subtitle: "全集团开具发票统一收口：B端/电商开票登记、红冲追踪与价税分离",
             icon: ic(FileTextOutlined),
             domainKey: "tax",
