@@ -12,7 +12,7 @@ from datetime import date
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Literal
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, File, Query, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy import and_, func, insert, or_, select
 from sqlalchemy.orm import Session
@@ -32,6 +32,9 @@ from app.modules.treasury.models import Invoice
 from . import finance_links as fin
 from . import cost_claims as costs
 from . import operating_report
+from . import contract_attachments as attachments
+from app.modules.evidence.router import get_storage
+from app.core.storage import StorageBackend
 from .models import (
     BUDGET_CATEGORIES,
     ExhibitionBudgetLine,
@@ -1010,6 +1013,7 @@ def create_contract(project_id: int, payload: ContractIn, db: Session = Depends(
         )).scalar_one_or_none()
         if exists:
             fail("CONTRACT_NO_DUPLICATE", "合同编号已存在", 409)
+    attachments.validate_primary(db, project, payload.evidence_file_id)
     contract = ExhibitionContract(
         project_id=project.id, contract_no=no, name=payload.name.strip(), party_id=payload.party_id,
         direction=direction, contract_role=role, parent_contract_id=parent_id,
@@ -1057,6 +1061,10 @@ def update_contract(contract_id: int, payload: ContractPatch, db: Session = Depe
         )).scalar_one_or_none()
         if duplicate:
             fail("CONTRACT_NO_DUPLICATE", "合同编号已存在", 409)
+    if "evidence_file_id" in changes and changes["evidence_file_id"] != contract.evidence_file_id:
+        if attachments.files(db, contract, project):
+            fail("CONTRACT_ATTACHMENT_RETAINED", "已有合同原件，不允许覆盖主附件；请追加附件", 409)
+        attachments.validate_primary(db, project, changes["evidence_file_id"])
     contract.direction, contract.contract_role, contract.parent_contract_id = direction, role, parent_id
     for field, value in changes.items():
         setattr(contract, field, value)
@@ -1066,6 +1074,27 @@ def update_contract(contract_id: int, payload: ContractPatch, db: Session = Depe
     audit(db, user, "exhibition.contract.update", "exhibition_contract", contract.id, before=before, after=as_dict(contract))
     db.commit()
     return contract_rows(db, project.id)
+
+
+@router.get("/contracts/{contract_id}/attachments")
+def list_contract_attachments(contract_id: int, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    return attachments.list_files(db, user, contract_id)
+
+
+@router.post("/contracts/{contract_id}/attachments", status_code=201)
+async def upload_contract_attachment(contract_id: int, file: UploadFile = File(...),
+    db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user),
+    storage: StorageBackend = Depends(get_storage)):
+    attachments.contract_context(db, user, contract_id, write=True)
+    data = await file.read(attachments.MAX_BYTES + 1)
+    return attachments.upload(db, storage, user, contract_id, data, file.filename or "attachment")
+
+
+@router.get("/contracts/{contract_id}/attachments/{file_id}")
+def download_contract_attachment(contract_id: int, file_id: int, preview: bool = False,
+    db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user),
+    storage: StorageBackend = Depends(get_storage)):
+    return attachments.download(db, storage, user, contract_id, file_id, preview)
 
 
 @router.delete("/contracts/{contract_id}")
@@ -1082,6 +1111,8 @@ def delete_contract(contract_id: int, db: Session = Depends(get_db), user: Curre
         fail("CONTRACT_IN_USE", "合同已关联发票，不能删除")
     if db.execute(select(func.count(ExhibitionContract.id)).where(ExhibitionContract.parent_contract_id == contract.id)).scalar_one():
         fail("CONTRACT_HAS_AMENDMENTS", "上游收入主合同仍有关联补充协议，不能删除")
+    if contract.evidence_file_id is not None or attachments.files(db, contract, project):
+        fail("CONTRACT_ATTACHMENT_RETAINED", "合同已有原件，请保留合同并调整状态，不可删除", 409)
     before = as_dict(contract)
     db.delete(contract)
     audit(db, user, "exhibition.contract.delete", "exhibition_contract", contract_id, before=before)
@@ -1487,6 +1518,40 @@ def resolve_expense_scope(db: Session, project_id: int | None, entity_id: int | 
     return entity.id, line.id
 
 
+def expense_payers(db, user, entity_id, line_id, project_id=None):
+    allowed = set(db.execute(select(biz_scope.c.user_id).where(
+        biz_scope.c.entity_id==entity_id,biz_scope.c.business_line_id==line_id)).scalars())
+    if project_id is not None:
+        allowed.update(db.execute(select(ExhibitionProjectMember.user_id).where(
+            ExhibitionProjectMember.project_id==project_id)).scalars())
+    allowed.add(user.id)
+    return db.execute(select(User).where(User.id.in_(allowed),User.is_active.is_(True))
+        .order_by(User.display_name,User.id)).scalars().all()
+
+
+@router.get("/projects/{project_id}/expense-payers")
+def list_expense_payers(project_id: int, db: Session=Depends(get_db), user: CurrentUser=Depends(get_current_user)):
+    project=get_project(db,project_id)
+    ensure_edit(db,user,project,"expense")
+    return [{"id":p.id,"name":p.display_name} for p in expense_payers(db,user,project.entity_id,project.business_line_id,project.id)]
+
+
+def expense_payment_intent(db,user,entity_id,line_id,project_id,payer_type,payer_user_id,status):
+    if payer_type not in {"company","project_fund","employee","other"} or status not in {"none","pending","self_paid","reimbursed"}:
+        fail("PAYER_INTENT","请选择有效付款来源和报销要求")
+    if status=="reimbursed":
+        fail("USE_FINANCE_SETTLEMENT","已报销必须由财务核销事实确认",409)
+    if payer_type=="employee":
+        if not payer_user_id:
+            fail("PAYER_REQUIRED","员工垫付必须选择垫付人")
+        if not any(p.id==payer_user_id for p in expense_payers(db,user,entity_id,line_id,project_id)):
+            fail("PAYER_SCOPE","请选择已授权本业务或项目的有效垫付人员")
+        return "pending" if status=="none" else status
+    if payer_user_id is not None or status!="none":
+        fail("PAYER_INTENT","非个人付款无需报销，不能指定个人垫付人")
+    return "none"
+
+
 @router.get("/expenses")
 def list_expenses(
     project_id: int | None = None,
@@ -1522,12 +1587,8 @@ def create_expense(payload: ExpenseIn, db: Session = Depends(get_db), user: Curr
         ensure_team_edit(db, user, entity_id, line_id)
     if payload.category not in BUDGET_CATEGORIES:
         fail("BUDGET_CATEGORY_INVALID", "费用分类无效")
-    if payload.payer_type == "employee" and not payload.payer_user_id:
-        fail("PAYER_REQUIRED", "员工垫付必须选择垫付人")
-    status = payload.reimbursement_status
-    if status=="reimbursed":fail("USE_FINANCE_SETTLEMENT","已报销必须由财务核销事实确认",409)
-    if payload.payer_type == "employee" and status == "none":
-        status = "pending"
+    status = expense_payment_intent(db,user,entity_id,line_id,payload.project_id,payload.payer_type,
+        payload.payer_user_id,payload.reimbursement_status)
     expense = ExhibitionExpense(
         entity_id=entity_id,
         business_line_id=line_id,
@@ -1576,12 +1637,11 @@ def update_expense(
         changes["amount"] = to_money(changes["amount"], "费用金额")
     payer_type = changes.get("payer_type", expense.payer_type)
     payer_user_id = changes.get("payer_user_id", expense.payer_user_id)
-    if payer_type == "employee" and not payer_user_id:
-        fail("PAYER_REQUIRED", "员工垫付必须选择垫付人")
+    if any(k in changes for k in ("payer_type","payer_user_id","reimbursement_status")):
+        changes["reimbursement_status"]=expense_payment_intent(db,user,expense.entity_id,expense.business_line_id,
+            expense.project_id,payer_type,payer_user_id,changes.get("reimbursement_status",expense.reimbursement_status))
     for field, value in changes.items():
         setattr(expense, field, value)
-    if expense.payer_type == "employee" and expense.reimbursement_status == "none":
-        expense.reimbursement_status = "pending"
     audit(db, user, "exhibition.expense.update", "exhibition_expense", expense.id, before=before, after=as_dict(expense))
     db.commit()
     return expense_rows(db, expense.project_id, expense.entity_id)
@@ -1963,3 +2023,4 @@ def list_cost_claims(entity_id:int,kind:costs.Kind,person_user_id:int|None=None,
 @router.post("/cost-claims")
 def claim_cost_invoices(payload:costs.CostClaimIn,db:Session=Depends(get_db),user:CurrentUser=Depends(get_current_user)):
     return costs.claim_cost(db,user,payload)
+

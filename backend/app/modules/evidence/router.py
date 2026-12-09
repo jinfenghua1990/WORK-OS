@@ -43,6 +43,8 @@ router = APIRouter(prefix="/api/v1/evidence", tags=["evidence"])
 
 WRITE_ROLES = ("owner", "finance_approver", "finance_clerk", "ops_clerk")
 CONFIRM_ROLES = ("owner", "finance_approver", "finance_clerk")
+CONTRACT_CATEGORY = "conference_contract"
+CONTRACT_TARGET = "conference_contract_attachment"
 
 
 def get_storage() -> StorageBackend:
@@ -88,6 +90,8 @@ def list_evidence_files(
     stmt = select(EvidenceFile).order_by(EvidenceFile.id.desc()).limit(limit)
     if category:
         stmt = stmt.where(EvidenceFile.file_category == category)
+    if not _.roles.intersection(CONFIRM_ROLES):
+        stmt = stmt.where(EvidenceFile.file_category != CONTRACT_CATEGORY)
     rows = db.execute(stmt).scalars().all()
     if not rows:
         return []
@@ -123,6 +127,8 @@ async def upload_evidence_file(
     db: Session = Depends(get_db),
     storage: StorageBackend = Depends(get_storage),
 ) -> EvidenceUploadResponse:
+    if file_category == CONTRACT_CATEGORY:
+        raise AppError("CONTRACT_ATTACHMENT_ROUTE", "请从具体会议合同上传附件", status_code=422)
     data = await file.read()
     filename = file.filename or "unnamed.bin"
     ef, deduplicated = service.archive_evidence_file(
@@ -173,6 +179,8 @@ def process_evidence_file(
     ef = db.execute(select(EvidenceFile).where(EvidenceFile.id == file_id)).scalar_one_or_none()
     if not ef:
         raise AppError("EVIDENCE_NOT_FOUND", f"原件 ID {file_id} 不存在", status_code=404)
+    if ef.file_category == CONTRACT_CATEGORY:
+        raise AppError("CONTRACT_ATTACHMENT_ROUTE", "合同附件仅归档，不进入财务导入加工", status_code=422)
     if not service.is_tabular_filename(ef.original_filename):
         raise AppError("NON_TABULAR_EVIDENCE", "仅 .csv / .xlsx / .json 表格类原始凭证支持自动加工", status_code=400)
     resolved_type = payload.batch_type or service.infer_batch_type(ef.file_category, ef.original_filename)
@@ -197,6 +205,9 @@ def download_evidence_file(
     db: Session = Depends(get_db),
     storage: StorageBackend = Depends(get_storage),
 ) -> Response:
+    file = db.get(EvidenceFile, file_id)
+    if file and file.file_category == CONTRACT_CATEGORY and not _.roles.intersection(CONFIRM_ROLES):
+        raise AppError("FORBIDDEN", "请在有权限的会议合同中查看附件", status_code=403)
     ef, data = service.download_evidence_bytes(db, storage, file_id)
     encoded_name = quote(ef.original_filename)
     return Response(
@@ -219,6 +230,8 @@ def list_evidence_links(
     stmt = select(EvidenceLink).order_by(EvidenceLink.id.desc()).limit(200)
     if target_type:
         stmt = stmt.where(EvidenceLink.target_type == target_type)
+    if not _.roles.intersection(CONFIRM_ROLES):
+        stmt = stmt.where(EvidenceLink.target_type != CONTRACT_TARGET)
     if target_id:
         stmt = stmt.where(EvidenceLink.target_id == target_id)
     return [EvidenceLinkOut.model_validate(r) for r in db.execute(stmt).scalars().all()]
@@ -230,6 +243,8 @@ def create_evidence_link(
     actor: CurrentUser = Depends(require_roles(*WRITE_ROLES)),
     db: Session = Depends(get_db),
 ) -> EvidenceLinkOut:
+    if payload.target_type == CONTRACT_TARGET:
+        raise AppError("CONTRACT_ATTACHMENT_ROUTE", "请从具体会议合同关联附件", status_code=422)
     link = service.create_evidence_link(
         db,
         evidence_file_id=payload.evidence_file_id,
@@ -417,3 +432,4 @@ def reject_import_batch(
     return ImportBatchOut.model_validate(
         service.reject_import_batch(db, batch_id=batch_id, reason=payload.reason, actor=actor)
     )
+

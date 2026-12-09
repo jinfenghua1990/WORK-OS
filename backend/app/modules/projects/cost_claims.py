@@ -7,7 +7,8 @@ from app.core.errors import AppError
 from app.modules.foundation.models import Entity, User
 from app.modules.business_bridge.models import alloc, classify, scope, targets
 from app.modules.treasury.models import Invoice, PersonalAdvanceItem, PersonalAdvance
-from .models import ExhibitionCostTarget as CostTarget, ExhibitionCostClaim as CostClaim
+from .models import (ExhibitionCostTarget as CostTarget, ExhibitionCostClaim as CostClaim,
+                     ExhibitionFinanceLink, ExhibitionExpense)
 
 FINANCE = {"owner","finance_approver","finance_clerk"}
 Kind = Literal["team","personal"]
@@ -181,17 +182,38 @@ def archive(db,u,entity_id,kind,person_user_id,after_id,limit):
             "purpose":meta.purpose if meta else None,"payer_type":meta.payer_type if meta else None,
             "payer_user_name":payer.display_name if payer else None,"reimbursement_intent":meta.reimbursement_intent if meta else None,
             "reimbursement_state":"not_requested"}
+        if meta and meta.reimbursement_intent=="self_paid":
+            out["reimbursement_state"]="self_paid"
         if meta and meta.reimbursement_intent=="pending" and not inv.is_red:
-            from .finance_links import reimbursement_state
+            from .finance_links import link_view
+            # An employee user and a treasury employee Party are separate identities.
+            # A bare invoice match is not proof that the same payer was reimbursed.
             bound=db.execute(select(PersonalAdvance,PersonalAdvanceItem).join(PersonalAdvanceItem,PersonalAdvanceItem.advance_id==PersonalAdvance.id)
                 .where(PersonalAdvanceItem.invoice_id==inv.id,PersonalAdvanceItem.is_active_binding.is_(True))).first()
-            if bound:
+            if not bound:
+                out["reimbursement_state"]="awaiting_submission"
+            else:
                 advance,item=bound
-                out["reimbursement_state"]=reimbursement_state(db,advance)
-                out["reimbursement_amount"]=str(item.amount)
-                if out["reimbursement_state"]=="reimbursed" and item.amount<net+tax:
-                    out["reimbursement_state"]="partial_invoice"
-            else:out["reimbursement_state"]="awaiting_submission"
+                if (advance.entity_id!=entity_id or advance.currency_code!=inv.currency_code or
+                        item.business_line_id!=line_id or item.project_id is not None or item.amount>net+tax or
+                        inv.tax_status=="void"):
+                    out["reimbursement_state"]="invalid"
+                else:
+                    out["reimbursement_state"]="needs_payer_review"
+                    out["advance_no"]=advance.advance_no
+                    # Reuse the existing explicitly confirmed finance link, not a second settlement.
+                    match=db.execute(select(ExhibitionFinanceLink,ExhibitionExpense)
+                        .join(ExhibitionExpense,ExhibitionExpense.id==ExhibitionFinanceLink.expense_id)
+                        .where(ExhibitionFinanceLink.advance_item_id==item.id,ExhibitionFinanceLink.released_at.is_(None),
+                               ExhibitionExpense.entity_id==entity_id,ExhibitionExpense.business_line_id==line_id,
+                               ExhibitionExpense.project_id.is_(None),ExhibitionExpense.payer_user_id==meta.payer_user_id)).first()
+                    if match:
+                        link,expense=match
+                        verified=link_view(db,link,"expense",expense,None)
+                        out["reimbursement_state"]=verified["state"]
+                        out["reimbursement_amount"]=verified["amount"]
+                        if verified["state"]=="reimbursed" and item.amount<net+tax:
+                            out["reimbursement_state"]="partial_invoice"
         if inv.is_red:out["reimbursement_state"]="red_offset"
         result.append(out)
     return result

@@ -7,8 +7,8 @@ export type FinanceKind="funding"|"payment"|"expense";
 type Account={code:string;name:string};
 type Link={id:number;source_id:number;state:string;reference?:string;date?:string;amount:string;currency?:string;accounts?:Account[];invoice_no?:string;employee_name?:string};
 type Candidate={id:number;reference:string;date:string;amount:string;currency:string;counterparty:string;accounts?:Account[];invoice_no?:string;state?:string};
-const label:Record<string,string>={verified:"银行已核对",unmatched:"待财务核对",needs_review:"需复核",invalid:"来源失效，待复核",pending_approval:"报销待审核",awaiting_payment:"已过账待支付",partial_settlement:"整单部分核销",reimbursed:"已核销报销",self_paid:"个人承担、不报销"};
-const color=(state:string)=>["verified","reimbursed"].includes(state)?"green":state==="invalid"?"red":"orange";
+const label:Record<string,string>={verified:"银行已核对",unmatched:"待财务核对",not_requested:"无需报销",awaiting_submission:"待提交财务",needs_review:"需复核",invalid:"来源失效，待复核",pending_approval:"报销待审核",awaiting_payment:"已过账待支付",partial_settlement:"整单部分核销",reimbursed:"已核销报销",self_paid:"个人承担、不报销"};
+const color=(state:string)=>["verified","reimbursed"].includes(state)?"green":state==="invalid"?"red":["not_requested","self_paid"].includes(state)?"default":"orange";
 const accounts=(items?:Account[])=>items?.map(a=>a.code+" "+a.name).join(" / ")||"—";
 export function FinanceLinkCell({kind,id,links,state,canWrite,onUpdated}:{kind:FinanceKind;id:number;links:Link[];state:string;canWrite:boolean;onUpdated:()=>void}){
   const [open,setOpen]=useState(false);

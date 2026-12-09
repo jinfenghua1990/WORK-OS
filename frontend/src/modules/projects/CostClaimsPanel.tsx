@@ -8,11 +8,11 @@ const bridge="/api/v1/business-bridge";
 type Kind="team"|"personal";
 type Person={id:number;name:string;can_receive:boolean};
 type Pool={id:number;invoice_no:string;issue_date:string;counterparty_name:string;net:string;tax:string;currency:string;is_red:boolean};
-type Claimed={claim_id:number;allocation_id:number;target_id:number;invoice_no:string;issue_date:string;counterparty_name:string;net:string;tax:string;total:string;currency:string;purpose:string|null;payer_type:string|null;payer_user_name:string|null;reimbursement_intent:string|null;reimbursement_state:string;reimbursement_amount?:string;is_red:boolean};
+type Claimed={claim_id:number;allocation_id:number;target_id:number;invoice_no:string;issue_date:string;counterparty_name:string;net:string;tax:string;total:string;currency:string;purpose:string|null;payer_type:string|null;payer_user_name:string|null;reimbursement_intent:string|null;reimbursement_state:string;reimbursement_amount?:string;advance_no?:string;is_red:boolean};
 const message=(e:unknown)=>e instanceof Error?e.message:String(e);
 const payerNames:Record<string,string>={company:"公司支付",project_fund:"项目资金支付",employee:"个人垫付",other:"其他支付"};
 const intentNames:Record<string,string>={none:"无需报销",pending:"待报销",self_paid:"个人承担、不报销"};
-const stateNames:Record<string,string>={not_requested:"未申请报销",awaiting_submission:"待提交财务",pending_approval:"财务待审核",awaiting_payment:"已过账待支付",partial_settlement:"整单部分核销",partial_invoice:"发票部分金额已报销",reimbursed:"已核销报销",invalid:"来源异常，待核验",red_offset:"红字冲减"};
+const stateNames:Record<string,string>={not_requested:"无需报销",self_paid:"个人承担、不报销",needs_payer_review:"待财务确认垫付人",awaiting_submission:"待提交财务",pending_approval:"财务待审核",awaiting_payment:"已过账待支付",partial_settlement:"整单部分核销",partial_invoice:"发票部分金额已报销",reimbursed:"已核销报销",invalid:"来源异常，待核验",red_offset:"红字冲减"};
 const opts=(r:Record<string,string>)=>Object.entries(r).map(([value,label])=>({value,label}));
 
 export function CostClaimsPanel({entity,line,canWrite,user}:{entity:number;line:number;canWrite:boolean;user:UserProfile}){
@@ -79,11 +79,12 @@ export function CostClaimsPanel({entity,line,canWrite,user}:{entity:number;line:
       <Button disabled={!archiveCursor||busy} onClick={()=>setArchiveCursor(0)}>档案首页</Button>
       <Button disabled={records.length<100||busy} onClick={()=>setArchiveCursor(records[records.length-1].claim_id)}>下一批档案</Button>
     </Space>
+    <Alert type="info" message="个人垫付需报销的发票，财务在资金费用中办理个人预支报销，并在团队费用登记中核对垫付人与报销明细；仅有同票报销单不自动认定该人员已报销。" style={{marginBottom:8}}/>
     <Table<Claimed> rowKey="claim_id" size="small" loading={busy} dataSource={records} columns={[
       ...common,{title:"含税领取",dataIndex:"total"},{title:"费用用途",dataIndex:"purpose"},
       {title:"付款来源",render:(_,r)=>payerNames[r.payer_type??""]??"待核验"},{title:"付款人",dataIndex:"payer_user_name"},
       {title:"是否报销",render:(_,r)=>intentNames[r.reimbursement_intent??""]??"待核验"},
-      {title:"财务实际状态",render:(_,r)=><><Tag color={r.reimbursement_state==="reimbursed"?"green":r.reimbursement_state==="invalid"?"red":"default"}>{stateNames[r.reimbursement_state]??r.reimbursement_state}</Tag>{r.reimbursement_amount&&<span>{r.reimbursement_amount}</span>}</>},
+      {title:"财务实际状态",render:(_,r)=><><Tag color={r.reimbursement_state==="reimbursed"?"green":r.reimbursement_state==="invalid"?"red":"default"}>{stateNames[r.reimbursement_state]??r.reimbursement_state}</Tag>{r.reimbursement_amount&&<span>{r.reimbursement_amount} {r.currency}</span>}{r.advance_no&&<div>报销单 {r.advance_no}</div>}</>},
       {title:"操作",render:(_,r)=>canReceive||finance?<Button size="small" onClick={()=>{setRelease(r);setReleaseReason("");setError("")}}>撤回领取</Button>:null}
     ]}/>
     {canReceive&&<><h4>会务待领取发票池</h4>

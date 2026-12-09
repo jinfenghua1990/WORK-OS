@@ -154,10 +154,16 @@ def advance_check(db, target, project, item, advance):
     aq = select(alloc.c.id).where(alloc.c.invoice_id==inv.id,alloc.c.active.is_(True),
          alloc.c.business_line_id==line,alloc.c.net+alloc.c.tax>=item.amount)
     if pid:
+        # If an expense has specific invoice claims, require this exact invoice to be among them.
+        from .models import ExhibitionInvoiceLink
+        linked_claim = select(ExhibitionInvoiceLink.claim_id).where(ExhibitionInvoiceLink.expense_id==target.id)
+        has_explicit_claim = db.execute(linked_claim.limit(1)).first() is not None
         aq = aq.join(classify,classify.c.allocation_id==alloc.c.id).join(
             ExhibitionTargetLink,ExhibitionTargetLink.target_id==classify.c.target_id).where(
             classify.c.active.is_(True),ExhibitionTargetLink.project_id==pid,
             classify.c.net+classify.c.tax>=item.amount)
+        if has_explicit_claim:
+            aq = aq.where(classify.c.id.in_(linked_claim))
     else:
         from .models import ExhibitionCostTarget, ExhibitionCostClaim
         eligible_cost=select(classify.c.id).join(ExhibitionCostTarget,ExhibitionCostTarget.target_id==classify.c.target_id).join(
@@ -222,8 +228,13 @@ def enrich(db, kind, target, project, data):
     data["finance_links"]=links
     data["verified_amount"]=str(sum((Decimal(x["amount"]) for x in links if x["state"] in {"verified","reimbursed"}),ZERO))
     data["finance_state"]=links[0]["state"] if kind!="funding" and links else ("verified" if links and all(x["state"]=="verified" for x in links) else "needs_review" if links else "unmatched")
-    if kind=="expense" and target.reimbursement_status=="self_paid" and not links:
-        data["finance_state"]="self_paid"
+    if kind=="expense" and not links:
+        if target.payer_type!="employee":
+            data["finance_state"]="not_requested"
+        elif target.reimbursement_status=="self_paid":
+            data["finance_state"]="self_paid"
+        else:
+            data["finance_state"]="awaiting_submission"
     if kind=="funding":
         data["verified_outstanding"]=str(target.committed_amount-Decimal(data["verified_amount"]))
     return data

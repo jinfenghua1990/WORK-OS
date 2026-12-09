@@ -59,6 +59,7 @@ def test_personal_archive_scope_and_reimbursement_intent(stage2_client):
     archive=c.get(COST,params={"entity_id":eid,"kind":"personal","person_user_id":owner}).json()
     assert archive[0]["reimbursement_intent"]=="self_paid"
     assert archive[0]["payer_type"]=="employee"
+    assert archive[0]["reimbursement_state"]=="self_paid"
     _login(c,"linyue")
     assert c.get(COST,params={"entity_id":eid,"kind":"personal","person_user_id":owner}).status_code==403
     assert c.get(BASE+"/project/archive",params={**q,"target_id":tid}).status_code==403

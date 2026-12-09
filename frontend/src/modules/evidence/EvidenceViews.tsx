@@ -40,6 +40,7 @@ const CATEGORY_LABELS: Record<string, string> = {
   import_sales_ledger: "销售明细原表",
   bank_receipt: "银行回单",
   tax_return: "税务申报回执",
+  conference_contract: "会务合同附件",
   general: "其他原始凭证",
 };
 
