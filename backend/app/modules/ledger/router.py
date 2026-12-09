@@ -1,0 +1,305 @@
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends, Query
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core.database import get_db
+from app.modules.foundation.deps import CurrentUser, get_current_user, require_roles
+from app.modules.ledger import service
+from app.modules.ledger.models import (
+    Account,
+    AccountingPeriod,
+    ApprovalRequest,
+    JournalEntry,
+    SubledgerItem,
+    SubledgerSettlement,
+)
+from app.modules.ledger.schemas import (
+    AccountCreateRequest,
+    AccountOut,
+    ApprovalDecisionRequest,
+    ApprovalRequestOut,
+    JournalEntryCreateRequest,
+    JournalEntryOut,
+    JournalReverseRequest,
+    JournalSubmitApprovalRequest,
+    PeriodCloseCheckOut,
+    PeriodCloseRequestIn,
+    PeriodCreateRequest,
+    PeriodOut,
+    SubledgerItemCreateRequest,
+    SubledgerItemOut,
+    SubledgerSettlementOut,
+    SubledgerSettleRequest,
+    TrialBalanceOut,
+)
+
+router = APIRouter(prefix="/api/v1/ledger", tags=["ledger"])
+
+FINANCE_WRITE_ROLES = ("owner", "finance_approver", "finance_clerk")
+APPROVER_ROLES = ("owner", "finance_approver")
+
+
+@router.get("/status")
+def ledger_status() -> dict[str, object]:
+    return {"module": "ledger", "layer": "L2", "stage": 2, "status": "ready"}
+
+
+# ---- Chart of Accounts ----
+
+@router.get("/accounts", response_model=list[AccountOut])
+def list_accounts(
+    category: str | None = None,
+    _: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[AccountOut]:
+    stmt = select(Account).order_by(Account.code)
+    if category:
+        stmt = stmt.where(Account.category == category)
+    return [AccountOut.model_validate(a) for a in db.execute(stmt).scalars().all()]
+
+
+@router.post("/accounts", response_model=AccountOut, status_code=201)
+def create_account(
+    payload: AccountCreateRequest,
+    actor: CurrentUser = Depends(require_roles(*APPROVER_ROLES)),
+    db: Session = Depends(get_db),
+) -> AccountOut:
+    return AccountOut.model_validate(service.create_account(db, payload, actor))
+
+
+# ---- Accounting Periods & Hard Close ----
+
+@router.get("/periods", response_model=list[PeriodOut])
+def list_periods(
+    entity_id: int | None = None,
+    _: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[PeriodOut]:
+    stmt = select(AccountingPeriod).order_by(AccountingPeriod.period_ym.desc(), AccountingPeriod.id.desc())
+    if entity_id is not None:
+        stmt = stmt.where(AccountingPeriod.entity_id == entity_id)
+    return [PeriodOut.model_validate(p) for p in db.execute(stmt).scalars().all()]
+
+
+@router.post("/periods", response_model=PeriodOut, status_code=201)
+def create_period(
+    payload: PeriodCreateRequest,
+    actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES)),
+    db: Session = Depends(get_db),
+) -> PeriodOut:
+    return PeriodOut.model_validate(service.create_period(db, payload, actor))
+
+
+@router.get("/periods/{period_id}/close-check", response_model=PeriodCloseCheckOut)
+def get_period_close_check(
+    period_id: int,
+    _: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> PeriodCloseCheckOut:
+    return service.evaluate_period_close_checks(db, period_id)
+
+
+@router.post("/periods/{period_id}/request-close", response_model=ApprovalRequestOut, status_code=201)
+def request_period_close(
+    period_id: int,
+    payload: PeriodCloseRequestIn,
+    actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES)),
+    db: Session = Depends(get_db),
+) -> ApprovalRequestOut:
+    req = service.request_period_close(db, period_id, payload.note, actor)
+    return service.serialize_approval_requests(db, [req])[0]
+
+
+# ---- Journal Entries ----
+
+@router.get("/journals", response_model=list[JournalEntryOut])
+def list_journals(
+    entity_id: int | None = None,
+    period_ym: str | None = None,
+    status: str | None = None,
+    limit: int = Query(default=100, ge=1, le=500),
+    _: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[JournalEntryOut]:
+    stmt = select(JournalEntry).order_by(JournalEntry.entry_date.desc(), JournalEntry.id.desc()).limit(limit)
+    if entity_id is not None:
+        stmt = stmt.where(JournalEntry.entity_id == entity_id)
+    if period_ym:
+        stmt = stmt.where(JournalEntry.period_ym == period_ym)
+    if status:
+        stmt = stmt.where(JournalEntry.status == status)
+    entries = db.execute(stmt).scalars().all()
+    return service.serialize_journal_entries(db, entries)
+
+
+@router.post("/journals", response_model=JournalEntryOut, status_code=201)
+def create_journal_entry(
+    payload: JournalEntryCreateRequest,
+    actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES)),
+    db: Session = Depends(get_db),
+) -> JournalEntryOut:
+    entry = service.create_journal_entry(db, payload, actor, auto_post=False)
+    return service.serialize_journal_entries(db, [entry])[0]
+
+
+@router.delete("/journals/{entry_id}")
+def delete_draft_journal_entry(
+    entry_id: int,
+    actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES)),
+    db: Session = Depends(get_db),
+) -> dict[str, str]:
+    service.delete_draft_journal_entry(db, entry_id, actor)
+    return {"status": "deleted"}
+
+
+@router.post("/journals/{entry_id}/submit-approval", response_model=ApprovalRequestOut, status_code=201)
+def submit_journal_approval(
+    entry_id: int,
+    payload: JournalSubmitApprovalRequest,
+    actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES)),
+    db: Session = Depends(get_db),
+) -> ApprovalRequestOut:
+    req = service.submit_journal_for_approval(db, entry_id, payload.note, actor)
+    return service.serialize_approval_requests(db, [req])[0]
+
+
+@router.post("/journals/{entry_id}/post", response_model=JournalEntryOut)
+def post_journal_entry(
+    entry_id: int,
+    actor: CurrentUser = Depends(require_roles(*APPROVER_ROLES)),
+    db: Session = Depends(get_db),
+) -> JournalEntryOut:
+    entry = service.post_journal_entry_direct(db, entry_id, actor)
+    return service.serialize_journal_entries(db, [entry])[0]
+
+
+@router.post("/journals/{entry_id}/reverse", response_model=JournalEntryOut, status_code=201)
+def reverse_journal_entry(
+    entry_id: int,
+    payload: JournalReverseRequest,
+    actor: CurrentUser = Depends(require_roles(*APPROVER_ROLES)),
+    db: Session = Depends(get_db),
+) -> JournalEntryOut:
+    rev = service.reverse_journal_entry(
+        db,
+        entry_id=entry_id,
+        reversal_date=payload.reversal_date,
+        reason=payload.reason,
+        actor=actor,
+    )
+    return service.serialize_journal_entries(db, [rev])[0]
+
+
+# ---- Subledger AR / AP & FX Settlements ----
+
+@router.get("/subledger-items", response_model=list[SubledgerItemOut])
+def list_subledger_items(
+    entity_id: int | None = None,
+    item_type: str | None = None,
+    status: str | None = None,
+    limit: int = Query(default=100, ge=1, le=500),
+    _: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[SubledgerItemOut]:
+    stmt = select(SubledgerItem).order_by(SubledgerItem.doc_date.desc(), SubledgerItem.id.desc()).limit(limit)
+    if entity_id is not None:
+        stmt = stmt.where(SubledgerItem.entity_id == entity_id)
+    if item_type:
+        stmt = stmt.where(SubledgerItem.item_type == item_type)
+    if status:
+        stmt = stmt.where(SubledgerItem.status == status)
+    items = db.execute(stmt).scalars().all()
+    return service.serialize_subledger_items(db, items)
+
+
+@router.post("/subledger-items", response_model=SubledgerItemOut, status_code=201)
+def create_subledger_item(
+    payload: SubledgerItemCreateRequest,
+    actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES)),
+    db: Session = Depends(get_db),
+) -> SubledgerItemOut:
+    item = service.create_subledger_item(db, payload, actor)
+    return service.serialize_subledger_items(db, [item])[0]
+
+
+@router.post("/subledger-items/{item_id}/settle", response_model=SubledgerSettlementOut, status_code=201)
+def settle_subledger_item(
+    item_id: int,
+    payload: SubledgerSettleRequest,
+    actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES)),
+    db: Session = Depends(get_db),
+) -> SubledgerSettlementOut:
+    stl = service.settle_subledger_item(db, item_id=item_id, payload=payload, actor=actor)
+    return SubledgerSettlementOut(**service.serialize_settlements(db, [stl])[0])
+
+
+@router.get("/settlements", response_model=list[SubledgerSettlementOut])
+def list_settlements(
+    entity_id: int | None = None,
+    subledger_item_id: int | None = None,
+    limit: int = Query(default=100, ge=1, le=500),
+    _: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[SubledgerSettlementOut]:
+    stmt = select(SubledgerSettlement).order_by(SubledgerSettlement.id.desc()).limit(limit)
+    if entity_id is not None:
+        stmt = stmt.where(SubledgerSettlement.entity_id == entity_id)
+    if subledger_item_id is not None:
+        stmt = stmt.where(SubledgerSettlement.subledger_item_id == subledger_item_id)
+    rows = db.execute(stmt).scalars().all()
+    return [SubledgerSettlementOut(**d) for d in service.serialize_settlements(db, rows)]
+
+
+# ---- Dual-Person Approval Queue ----
+
+@router.get("/approvals", response_model=list[ApprovalRequestOut])
+def list_approvals(
+    status: str | None = None,
+    entity_id: int | None = None,
+    limit: int = Query(default=100, ge=1, le=500),
+    _: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[ApprovalRequestOut]:
+    stmt = select(ApprovalRequest).order_by(ApprovalRequest.id.desc()).limit(limit)
+    if status:
+        stmt = stmt.where(ApprovalRequest.status == status)
+    if entity_id is not None:
+        stmt = stmt.where(ApprovalRequest.entity_id == entity_id)
+    reqs = db.execute(stmt).scalars().all()
+    return service.serialize_approval_requests(db, reqs)
+
+
+@router.post("/approvals/{request_id}/approve", response_model=ApprovalRequestOut)
+def approve_request(
+    request_id: int,
+    payload: ApprovalDecisionRequest,
+    actor: CurrentUser = Depends(require_roles(*APPROVER_ROLES)),
+    db: Session = Depends(get_db),
+) -> ApprovalRequestOut:
+    req = service.approve_request(db, request_id, payload.note, actor)
+    return service.serialize_approval_requests(db, [req])[0]
+
+
+@router.post("/approvals/{request_id}/reject", response_model=ApprovalRequestOut)
+def reject_request(
+    request_id: int,
+    payload: ApprovalDecisionRequest,
+    actor: CurrentUser = Depends(require_roles(*APPROVER_ROLES)),
+    db: Session = Depends(get_db),
+) -> ApprovalRequestOut:
+    req = service.reject_request(db, request_id, payload.note, actor)
+    return service.serialize_approval_requests(db, [req])[0]
+
+
+# ---- Trial Balance ----
+
+@router.get("/trial-balance", response_model=TrialBalanceOut)
+def get_trial_balance(
+    entity_id: int,
+    period_ym: str | None = None,
+    _: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> TrialBalanceOut:
+    return service.compute_trial_balance(db, entity_id=entity_id, period_ym=period_ym)

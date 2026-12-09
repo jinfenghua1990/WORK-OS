@@ -5,6 +5,12 @@ import { ALL_NAV_ITEMS, findDomainByPath, findNavItem, NAV_DOMAINS } from "./nav
 import { EvidenceCenterPage, SixStageImportPage } from "../modules/evidence/EvidenceViews";
 import { DictionariesPage, MasterDataPage, RbacAuditPage } from "../modules/foundation/FoundationViews";
 import { LoginView } from "../modules/foundation/LoginView";
+import {
+  AccountsAndPeriodsPage,
+  ApprovalsAndClosePage,
+  JournalsPage,
+  SubledgerPage,
+} from "../modules/ledger/LedgerViews";
 import { CockpitPage, PlannedStagePage } from "../modules/overview/OverviewAndPlannedViews";
 import { l1Api, type UserProfile } from "../shared/api/l1";
 
@@ -159,6 +165,14 @@ function AuthenticatedWorkbench({
         return <EvidenceCenterPage onNotify={showToast} onNavigate={goPath} />;
       case "/evidence/imports":
         return <SixStageImportPage onNotify={showToast} onNavigate={goPath} />;
+      case "/ledger/approvals":
+        return <ApprovalsAndClosePage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
+      case "/ledger/journals":
+        return <JournalsPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
+      case "/ledger/subledger":
+        return <SubledgerPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
+      case "/ledger/accounts":
+        return <AccountsAndPeriodsPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       default:
         return <PlannedStagePage navItem={currentItem} onNavigate={goPath} />;
     }
@@ -182,7 +196,7 @@ function AuthenticatedWorkbench({
               <div className="wos-brand-title">
                 Work-OS <span className="wos-brand-ver">2.0</span>
               </div>
-              <div className="wos-brand-sub">阶段 1 · 真实数据库运行中</div>
+              <div className="wos-brand-sub">阶段 2 · L2 财务引擎运行中</div>
             </div>
           </div>
 
@@ -263,7 +277,7 @@ function AuthenticatedWorkbench({
             <div className="wos-sidebar-footer-row">
               <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>当前实施阶段</span>
               <span className="mono" style={{ fontWeight: 700, color: "var(--brand-primary)" }}>
-                Stage 1
+                Stage 2
               </span>
             </div>
             <div className="wos-sidebar-footer-row">
