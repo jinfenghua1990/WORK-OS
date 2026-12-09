@@ -117,18 +117,27 @@ def classifications(db,id):
 def money_dict(r):
     return {k:(str(v) if isinstance(v,Decimal) else v) for k,v in r.items()}
 
-def allocation_view(db,a):
+def allocation_view(db,a,blocked=False):
     children=classifications(db,a["id"])
     line=db.get(BusinessLine,a["business_line_id"])
     status="assigned" if line.code=="shared" else state(a["net"],a["tax"],children)
     claimed=[]
     for child in children:
         t=db.execute(select(targets.c.id,targets.c.code,targets.c.name,targets.c.kind).where(targets.c.id==child["target_id"])).mappings().first()
-        claimed.append({"target_id":child["target_id"],"code":t["code"] if t else None,
+        owner=db.get(User,child["created_by"]) if child["created_by"] else None
+        claimed.append({"claim_id":child["id"],"target_id":child["target_id"],"code":t["code"] if t else None,
             "name":t["name"] if t else None,"kind":t["kind"] if t else None,
-            "net":str(child["net"]),"tax":str(child["tax"])})
-    return {**money_dict(a),"classification_status":status,"classifications":[money_dict(x) for x in children],
-        "claim_status":"claimed" if children else "unclaimed","claim_targets":claimed}
+            "net":str(child["net"]),"tax":str(child["tax"]),"reason":child["reason"],
+            "claimed_at":child["created_at"].isoformat() if child["created_at"] else None,
+            "claimed_by_name":getattr(owner,"display_name",None) if owner else None})
+    claim_status="blocked_red" if blocked else ("claimed" if children else "unclaimed")
+    return {**money_dict(a),"business_line_code":line.code,"business_line_name":line.name,
+        "classification_status":status,"classifications":[money_dict(x) for x in children],
+        "claim_status":claim_status,"claim_targets":claimed}
+
+def red_blocked(inv):
+    """A red invoice without its blue invoice cannot enter a project archive."""
+    return bool(inv.is_red and inv.original_invoice_id is None)
 
 def finance_view(db,inv):
     a=allocations(db,inv.id)
@@ -136,17 +145,54 @@ def finance_view(db,inv):
     status=state(inv.amount_excl_tax,inv.tax_amount,a)
     item_names=db.execute(select(InvoiceLine.item_name).where(InvoiceLine.invoice_id==inv.id).order_by(InvoiceLine.line_no)).scalars().all()
     item_summary="；".join([x for x in item_names if x]) or inv.remark or "—"
+    views=[allocation_view(db,x,red_blocked(inv)) for x in a]
+    claims=[t for v in views for t in v["claim_targets"]]
+    if red_blocked(inv): claim_status="blocked_red"
+    elif not views: claim_status="unassigned_business"
+    elif all(v["claim_targets"] for v in views): claim_status="claimed"
+    else: claim_status="available"
+    first=claims[0] if claims else None
     return {"id":inv.id,"entity_id":inv.entity_id,"invoice_no":inv.invoice_no,"direction":inv.direction,
         "issue_date":inv.issue_date,"counterparty_name":inv.counterparty_name,"currency":inv.currency_code,
-        "item_summary":item_summary,
+        "item_summary":item_summary,"is_red":inv.is_red,"original_invoice_no":inv.original_invoice_no,
         "net":str(inv.amount_excl_tax),"tax":str(inv.tax_amount),"total":str(inv.total_amount),
         "remaining_net":str(remaining[0]),"remaining_tax":str(remaining[1]),"version":version(db,inv.id),
         "assignment_status":status,"legacy_business_line_id":inv.business_line_id,
-        "allocations":[allocation_view(db,x) for x in a]}
+        "business_line_name":"/".join(dict.fromkeys([v["business_line_name"] for v in views])) or None,
+        "claim_status":claim_status,
+        "claimed_project_id":first["target_id"] if first else None,
+        "claimed_project_code":first["code"] if first else None,
+        "claimed_project_name":first["name"] if first else None,
+        "claimed_at":first["claimed_at"] if first else None,
+        "claimed_by_name":first["claimed_by_name"] if first else None,
+        "allocations":views}
+
+def claimed_exists():
+    return select(classify.c.id).select_from(classify).join(alloc,classify.c.allocation_id==alloc.c.id).where(
+        alloc.c.invoice_id==Invoice.id,alloc.c.active.is_(True),classify.c.active.is_(True)).exists()
+
+def inherit_red_claims(db,inv,u):
+    """Mirror the blue invoice's project claims onto its red invoice; no ledger effect."""
+    if not (inv.is_red and inv.original_invoice_id is not None):return []
+    created=[]
+    for red in allocations(db,inv.id):
+        source=next((o for o in allocations(db,inv.original_invoice_id) if o["business_line_id"]==red["business_line_id"]),None)
+        if not source:continue
+        have={c["target_id"] for c in classifications(db,red["id"])}
+        for c in classifications(db,source["id"]):
+            if c["target_id"] in have:continue
+            db.execute(insert(classify).values(allocation_id=red["id"],target_id=c["target_id"],
+                net=-c["net"],tax=-c["tax"],reason="红票继承原蓝票领取",created_by=u.id))
+            created.append({"target_id":c["target_id"],"net":str(-c["net"]),"tax":str(-c["tax"])})
+    return created
 
 @router.get("/finance/invoices")
 def finance_list(direction:str=Query(pattern="^(input|output)$"),entity_id:int|None=None,
-        assignment:str=Query("all",pattern="^(all|unassigned|partial|assigned)$"), after_id:int=0,limit:int=Query(100,ge=1,le=200),db:Session=Depends(get_db),u:CurrentUser=Depends(require_roles(*READ))):
+        assignment:str=Query("all",pattern="^(all|unassigned|partial|assigned)$"),
+        business_line_id:int|None=None,
+        claim_status:str|None=Query(None,pattern="^(unassigned_business|available|claimed|blocked_red)$"),
+        target_id:int|None=None,
+        after_id:int=0,limit:int=Query(100,ge=1,le=200),db:Session=Depends(get_db),u:CurrentUser=Depends(require_roles(*READ))):
     q=select(Invoice).where(Invoice.direction==direction,Invoice.id>after_id)
     if entity_id is not None:q=q.where(Invoice.entity_id==entity_id)
     active=select(alloc.c.id).where(alloc.c.invoice_id==Invoice.id,alloc.c.active.is_(True)).exists()
@@ -155,6 +201,18 @@ def finance_list(direction:str=Query(pattern="^(input|output)$"),entity_id:int|N
     if assignment=="unassigned":q=q.where(~active)
     elif assignment=="partial":q=q.where(active,~complete)
     elif assignment=="assigned":q=q.where(active,complete)
+    if business_line_id is not None:
+        q=q.where(select(alloc.c.id).where(alloc.c.invoice_id==Invoice.id,alloc.c.active.is_(True),
+            alloc.c.business_line_id==business_line_id).exists())
+    if target_id is not None:
+        q=q.where(select(classify.c.id).select_from(classify).join(alloc,classify.c.allocation_id==alloc.c.id).where(
+            alloc.c.invoice_id==Invoice.id,alloc.c.active.is_(True),classify.c.active.is_(True),
+            classify.c.target_id==target_id).exists())
+    blocked=and_(Invoice.is_red.is_(True),Invoice.original_invoice_id.is_(None))
+    if claim_status=="unassigned_business":q=q.where(~active)
+    elif claim_status=="available":q=q.where(active,~claimed_exists(),~blocked)
+    elif claim_status=="claimed":q=q.where(claimed_exists())
+    elif claim_status=="blocked_red":q=q.where(blocked)
     return [finance_view(db,i) for i in db.execute(q.order_by(Invoice.id).limit(limit)).scalars()]
 
 @router.get("/finance/invoices/{invoice_id}")
@@ -170,32 +228,41 @@ def assign(invoice_id:int,p:Assign,db:Session=Depends(get_db),u:CurrentUser=Depe
     if len({x.business_line_id for x in p.splits})!=len(p.splits):fail("DUPLICATE","每个业务线只能有一条分配",422)
     validate_splits(inv.amount_excl_tax,inv.tax_amount,data)
     for x in p.splits:active_line(db,x.business_line_id)
+    if inv.is_red and inv.original_invoice_id is not None:
+        origin={o["business_line_id"] for o in allocations(db,inv.original_invoice_id)}
+        if origin and any(x["business_line_id"] not in origin for x in data):
+            fail("RED_LINE_INHERIT","红票必须跟随原蓝票的业务线，不能单独改到其他业务线",409)
     old=allocations(db,inv.id)
     # Do not erase a project's work silently. Finance must first ask that project to revoke its own classifications.
     if any(classifications(db,a["id"]) for a in old):fail("CLASSIFIED","已有项目分类，请先由项目撤回内部分类")
     db.execute(update(alloc).where(alloc.c.invoice_id==inv.id,alloc.c.active.is_(True)).values(active=False))
     for x in data:db.execute(insert(alloc).values(invoice_id=inv.id,**x,reason=p.reason,created_by=u.id))
+    inherited=inherit_red_claims(db,inv,u)
     bump(db,inv.id,p.version)
-    audit(db,u,"invoice.allocate",inv.id,{"allocations":old},{"allocations":data,"reason":p.reason})
+    audit(db,u,"invoice.allocate",inv.id,{"allocations":old},
+        {"allocations":data,"reason":p.reason,"red_inherited_claims":inherited})
     result=finance_view(db,inv)
     db.commit()
     return result
 
 @router.get("/project/inbox")
-def inbox(entity_id:int,business_line_id:int,claim:str=Query("all",pattern="^(all|claimed|unclaimed)$"),
+def inbox(entity_id:int,business_line_id:int,claim:str=Query("all",pattern="^(all|claimed|unclaimed|blocked_red)$"),
         after_id:int=0,limit:int=Query(100,ge=1,le=200),db:Session=Depends(get_db),u:CurrentUser=Depends(get_current_user)):
     check_scope(db,u,entity_id,business_line_id)
     q=select(alloc).join(Invoice,Invoice.id==alloc.c.invoice_id).where(Invoice.entity_id==entity_id,
       alloc.c.business_line_id==business_line_id,alloc.c.active.is_(True),alloc.c.id>after_id)
     taken=select(classify.c.id).where(classify.c.allocation_id==alloc.c.id,classify.c.active.is_(True)).exists()
-    if claim=="claimed": q=q.where(taken)
-    elif claim=="unclaimed": q=q.where(~taken)
+    blocked=and_(Invoice.is_red.is_(True),Invoice.original_invoice_id.is_(None))
+    if claim=="claimed": q=q.where(taken,~blocked)
+    elif claim=="unclaimed": q=q.where(~taken,~blocked)
+    elif claim=="blocked_red": q=q.where(blocked)
     result=[]
     for a in rows(db,q.order_by(alloc.c.id).limit(limit)):
         i=invoice(db,a["invoice_id"])
         # No full invoice amount, other projects, or whole-file download link.
-        result.append({**allocation_view(db,a),"invoice_no":i.invoice_no,"direction":i.direction,
-            "issue_date":i.issue_date,"counterparty_name":i.counterparty_name,"currency":i.currency_code,"version":version(db,i.id)})
+        result.append({**allocation_view(db,a,red_blocked(i)),"invoice_no":i.invoice_no,"direction":i.direction,
+            "issue_date":i.issue_date,"counterparty_name":i.counterparty_name,"currency":i.currency_code,
+            "is_red":i.is_red,"original_invoice_no":i.original_invoice_no,"version":version(db,i.id)})
     return result
 
 @router.get("/project/targets")
@@ -236,6 +303,7 @@ def classify_invoice(allocation_id:int,p:Classify,db:Session=Depends(get_db),u:C
     if not a:fail("REVOKED","分配已撤回")
     if active_line(db,a["business_line_id"]).code=="shared":fail("SHARED","公司公共不需要内部归类")
     if not p.reason.strip():fail("REASON","请填写变更原因",422)
+    if len(p.splits)>1:fail("SPLIT_NOT_SUPPORTED","一张发票本期只能领取到一个会议，不支持拆分",422)
     data=[x.model_dump() for x in p.splits]
     validate_splits(a["net"],a["tax"],data)
     if len({x.target_id for x in p.splits})!=len(p.splits):fail("DUPLICATE","归类目标重复",422)
@@ -286,6 +354,12 @@ def claim_batch(p:Claim,db:Session=Depends(get_db),u:CurrentUser=Depends(get_cur
         inv=invoice(db,a["invoice_id"],True)
         if inv.entity_id!=p.entity_id or a["business_line_id"]!=p.business_line_id:
             fail("SCOPE_MISMATCH","发票 "+inv.invoice_no+" 不属于该主体和业务线",409)
+        if inv.is_red:
+            if inv.original_invoice_id is None:
+                fail("RED_NOT_LINKED","红票 "+inv.invoice_no+" 尚未关联原蓝票，不能领取",422)
+            origin={c["target_id"] for o in allocations(db,inv.original_invoice_id) for c in classifications(db,o["id"])}
+            if origin and p.target_id not in origin:
+                fail("RED_INHERIT_MISMATCH","红票 "+inv.invoice_no+" 须跟随原蓝票的领取项目，不能领取到其他会议",409)
         existing=classifications(db,a["id"])
         if existing:
             if all(x["target_id"]==p.target_id for x in existing):
@@ -307,6 +381,61 @@ def claim_batch(p:Claim,db:Session=Depends(get_db),u:CurrentUser=Depends(get_cur
         "skipped":skipped,"invoices":claimed,
         "claimed_net":str(sum((Decimal(x["net"]) for x in claimed),Decimal("0"))),
         "claimed_tax":str(sum((Decimal(x["tax"]) for x in claimed),Decimal("0")))}
+
+
+class Release(BaseModel):
+    entity_id: int
+    business_line_id: int
+    target_id: int | None = None
+    reason: str = Field(min_length=1,max_length=500)
+
+
+@router.post("/project/allocations/{allocation_id}/release")
+def release_claim(allocation_id:int,p:Release,db:Session=Depends(get_db),u:CurrentUser=Depends(get_current_user)):
+    """Return a claimed invoice to the business pool without deleting the claim record.
+
+    Release only clears the business link: no ledger entry, no change to invoice
+    amounts, tax status, evidence or certification.
+    """
+    a=db.execute(select(alloc).where(alloc.c.id==allocation_id).with_for_update()).mappings().first()
+    if not a or not a["active"]:fail("NOT_FOUND","分配不存在或已撤回",404)
+    inv=invoice(db,a["invoice_id"],True)
+    if inv.entity_id!=p.entity_id or a["business_line_id"]!=p.business_line_id:
+        fail("SCOPE_MISMATCH","该发票不属于当前主体和业务线",409)
+    if not set(u.roles)&set(FINANCE):check_scope(db,u,inv.entity_id,a["business_line_id"],True)
+    if not p.reason.strip():fail("REASON","请填写撤回原因",422)
+    q=select(classify).where(classify.c.allocation_id==allocation_id,classify.c.active.is_(True))
+    if p.target_id is not None:q=q.where(classify.c.target_id==p.target_id)
+    old=rows(db,q.order_by(classify.c.id))
+    if not old:fail("NOT_CLAIMED","该发票当前没有被领取，无需撤回",409)
+    db.execute(update(classify).where(classify.c.id.in_([r["id"] for r in old]))
+        .values(active=False,released_at=func.now(),released_by=u.id,release_reason=p.reason))
+    bump(db,inv.id,version(db,inv.id))
+    audit(db,u,"invoice.project.release",allocation_id,{"claims":old},
+        {"reason":p.reason,"target_id":p.target_id,"invoice_no":inv.invoice_no,
+         "released_net":str(sum((r["net"] for r in old),Decimal("0"))),
+         "released_tax":str(sum((r["tax"] for r in old),Decimal("0")))})
+    result=allocation_view(db,dict(a));result["released"]=len(old);result["version"]=version(db,inv.id)
+    db.commit()
+    return result
+
+
+@router.get("/project/claims/history")
+def claim_history(allocation_id:int,db:Session=Depends(get_db),u:CurrentUser=Depends(get_current_user)):
+    """Full claim trail for one allocation: active and released rows are both kept."""
+    a=db.execute(select(alloc).where(alloc.c.id==allocation_id)).mappings().first()
+    if not a:fail("NOT_FOUND","分配不存在",404)
+    inv=invoice(db,a["invoice_id"])
+    if not set(u.roles)&set(FINANCE):check_scope(db,u,inv.entity_id,a["business_line_id"])
+    items=[]
+    for c in rows(db,select(classify).where(classify.c.allocation_id==allocation_id).order_by(classify.c.id.desc())):
+        t=db.execute(select(targets.c.code,targets.c.name).where(targets.c.id==c["target_id"])).mappings().first()
+        owner=db.get(User,c["created_by"]) if c["created_by"] else None
+        releaser=db.get(User,c["released_by"]) if c["released_by"] else None
+        items.append({**money_dict(c),"target_code":t["code"] if t else None,"target_name":t["name"] if t else None,
+            "claimed_by_name":getattr(owner,"display_name",None) if owner else None,
+            "released_by_name":getattr(releaser,"display_name",None) if releaser else None})
+    return {"allocation_id":allocation_id,"invoice_no":inv.invoice_no,"items":items}
 
 
 @router.get("/project/archive")

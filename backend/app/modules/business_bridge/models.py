@@ -35,7 +35,10 @@ classify = Table("biz_invoice_classifications", m,
     Column("active", Boolean, nullable=False, server_default="true"),
     Column("reason", Text, nullable=False),
     Column("created_by", BigInteger, ForeignKey("users.id"), nullable=False),
-    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()))
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    Column("released_at", DateTime(timezone=True), nullable=True),
+    Column("released_by", BigInteger, ForeignKey("users.id"), nullable=True),
+    Column("release_reason", Text, nullable=True))
 revisions = Table("biz_invoice_revisions", m,
     Column("invoice_id", BigInteger, ForeignKey("invoices.id"), primary_key=True),
     Column("version", Integer, nullable=False))
