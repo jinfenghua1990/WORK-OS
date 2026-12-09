@@ -1,6 +1,7 @@
-import { LockOutlined, SafetyCertificateOutlined, UserOutlined } from "@ant-design/icons";
+import { ArrowRightOutlined, LockOutlined, UserOutlined } from "@ant-design/icons";
 import { useState, type FormEvent } from "react";
 import { l1Api, type UserProfile } from "../../shared/api/l1";
+import "./login-studio.css";
 
 const DEV_ACCOUNTS = [
   { username: "jinfenghua", label: "金丰华 · 所有者(owner)" },
@@ -9,6 +10,25 @@ const DEV_ACCOUNTS = [
   { username: "linyue", label: "林悦 · 业务运营岗(ops_clerk)" },
   { username: "shenji", label: "审计只读 · 只读(viewer)" },
 ];
+
+function PaperStack() {
+  return (
+    <div className="paper-stack" aria-hidden="true">
+      <i className="file-back" />
+      <i className="paper far" />
+      <i className="paper near">
+        <b />
+        <b />
+        <b />
+      </i>
+      <i className="file-front">
+        <b />
+        <b />
+      </i>
+      <i className="file-clip" />
+    </div>
+  );
+}
 
 export function LoginView({ onLoggedIn }: { onLoggedIn: (user: UserProfile) => void }) {
   const [username, setUsername] = useState("jinfenghua");
@@ -31,95 +51,86 @@ export function LoginView({ onLoggedIn }: { onLoggedIn: (user: UserProfile) => v
   };
 
   return (
-    <div
-      style={{
-        minHeight: "100vh",
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
-        background: "linear-gradient(135deg, #0f172a 0%, #1e293b 50%, #0f172a 100%)",
-        padding: 20,
-      }}
-    >
-      <div className="card" style={{ width: 440, maxWidth: "100%", padding: 28, borderRadius: 16 }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 20 }}>
-          <div className="wos-logo-mark" style={{ width: 40, height: 40, fontSize: 18 }}>
-            W
+    <main className="studio-login">
+      <section className="login-brand" aria-label="Work-OS">
+        <div className="login-brand-inner">
+          <div className="login-wordmark">
+            <span className="brand-mark" aria-hidden>
+              W
+            </span>
+            Work-OS
           </div>
-          <div>
-            <div style={{ fontSize: 18, fontWeight: 700, color: "var(--text-primary)" }}>
-              Work-OS 2.0 · 具名认证登录
-            </div>
-            <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
-              阶段 1 真实数据库会话 · RBAC 权限隔离 · 只追加不可变审计
-            </div>
+          <PaperStack />
+          <div className="login-intro">
+            <p>经营与财务工作台</p>
           </div>
         </div>
+      </section>
 
-        <form onSubmit={handleSubmit} style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-          <div>
-            <div className="kv-label" style={{ marginBottom: 5 }}>
-              <UserOutlined style={{ marginRight: 5 }} />
+      <section className="login-side">
+        <div className="login-box">
+          <h1>进入工作台</h1>
+          <p className="login-hint">使用具名账号登录，权限按岗位隔离。</p>
+
+          <form onSubmit={handleSubmit} className="login-fields">
+            <label htmlFor="studio-username">
+              <UserOutlined />
               具名账号
-            </div>
+            </label>
             <input
-              className="wos-input"
-              style={{ width: "100%", height: 38 }}
+              id="studio-username"
+              className="studio-input"
               value={username}
               onChange={(e) => setUsername(e.target.value)}
               placeholder="输入用户名"
+              autoComplete="username"
               required
             />
-          </div>
-          <div>
-            <div className="kv-label" style={{ marginBottom: 5 }}>
-              <LockOutlined style={{ marginRight: 5 }} />
+
+            <label htmlFor="studio-password">
+              <LockOutlined />
               登录密码
-            </div>
+            </label>
             <input
-              className="wos-input"
-              style={{ width: "100%", height: 38 }}
+              id="studio-password"
+              className="studio-input"
               type="password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="输入密码"
+              autoComplete="current-password"
               required
             />
-          </div>
 
-          {error && (
-            <div className="pill pill-danger" style={{ borderRadius: 8, padding: "8px 12px", whiteSpace: "normal" }}>
-              {error}
+            {error && <div className="login-error">{error}</div>}
+
+            <button className="enter-button" type="submit" disabled={loading}>
+              {loading ? "正在验证会话..." : "进入工作台"}
+              <ArrowRightOutlined />
+            </button>
+          </form>
+
+          <div className="login-dev">
+            <div className="login-dev-title">
+              本机开发初始化具名账号（默认密码 <code>WorkOS2026!</code>，点击快填测试不同 RBAC 权限）：
             </div>
-          )}
-
-          <button className="btn btn-primary" style={{ height: 40, fontSize: 14 }} type="submit" disabled={loading}>
-            <SafetyCertificateOutlined /> {loading ? "正在验证会话..." : "登录 Work-OS 2.0"}
-          </button>
-        </form>
-
-        <div style={{ marginTop: 18, paddingTop: 14, borderTop: "1px solid var(--border-hairline)" }}>
-          <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginBottom: 8 }}>
-            本机开发初始化具名账号（默认密码 <code className="mono">WorkOS2026!</code>，点击快填测试不同 RBAC 权限）：
-          </div>
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-            {DEV_ACCOUNTS.map((acc) => (
-              <button
-                key={acc.username}
-                type="button"
-                className="btn btn-sm"
-                style={{ fontSize: 11.5 }}
-                onClick={() => {
-                  setUsername(acc.username);
-                  setPassword("WorkOS2026!");
-                }}
-              >
-                {acc.label}
-              </button>
-            ))}
+            <div className="login-dev-chips">
+              {DEV_ACCOUNTS.map((acc) => (
+                <button
+                  key={acc.username}
+                  type="button"
+                  onClick={() => {
+                    setUsername(acc.username);
+                    setPassword("WorkOS2026!");
+                  }}
+                >
+                  {acc.label}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
-      </div>
-    </div>
+      </section>
+    </main>
   );
 }
