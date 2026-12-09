@@ -5,7 +5,7 @@ import { apiFetch } from "../../shared/api/client";
 type Row=Record<string,string|number|null>;
 type Report={
   accounting:{period:string|null;currency:string;revenue:string|null;expense:string|null;profit:string|null;line_count:number;accounts:Row[]};
-  reconciliation:{currency:string;contracts:Row[];invoices:Row[];unmatched_verified_payments:{in:string;out:string};issues:Record<string,number>};
+  reconciliation:{currency:string;contracts:Row[];invoices:Row[];expense_invoices?:Row[];unmatched_verified_payments:{in:string;out:string};issues:Record<string,number>};
 };
 const fields=(pairs:[string,string][])=>pairs.map(([dataIndex,title])=>({dataIndex,title,render:(v:unknown)=>v===null||v===undefined?"—":String(v)}));
 const status:Record<string,string>={draft:"草稿",signed:"已签订",performing:"履行中",completed:"已完成",terminated:"已终止"};
@@ -41,10 +41,11 @@ export function OperatingReport({projectId}:{projectId:number}){
     {r&&<>
       <Card title={"合同累计执行核对（"+r.currency+"）"} size="small">
         <Alert type="info" message="合同金额为业务含税约定；只统计有效财务关联的实际收付款及已领取并归入合同的同币种发票。差额不是会计应收应付余额，负值表示超额。草稿/终止合同不计算差额。"/>
-        <Table size="small" rowKey="id" scroll={{x:1000}} dataSource={r.contracts} columns={[...fields([["contract_no","合同编号"],["name","合同名称"]]),{title:"方向",dataIndex:"direction",render:v=>v==="income"?"收入":"支出"},{title:"状态",dataIndex:"status",render:v=><Tag>{status[String(v)]??String(v)}</Tag>},...fields([["gross_amount","合同金额"],["invoice_gross","已归合同含税票额"],["verified_payment","已核对收付"],["contract_invoice_gap","合同开票差额"],["contract_payment_gap","合同收付差额"]])]} />
+        <Table size="small" rowKey="id" scroll={{x:1200}} dataSource={r.contracts} columns={[...fields([["contract_no","合同编号"],["name","合同名称"]]),{title:"合同类型",dataIndex:"contract_role_label"},{title:"补充协议归属",dataIndex:"parent_contract_no"},{title:"方向",dataIndex:"direction",render:v=>v==="income"?"收入":"支出"},{title:"状态",dataIndex:"status",render:v=><Tag>{status[String(v)]??String(v)}</Tag>},...fields([["gross_amount","合同金额"],["invoice_gross","已归合同含税票额"],["verified_payment","已核对收付"],["contract_invoice_gap","合同开票差额"],["contract_payment_gap","合同收付差额"]])]} />
       </Card>
       <Card title="项目累计发票与待核对事项" size="small">
         <Table size="small" rowKey={v=>String(v.direction)+String(v.currency)} dataSource={r.invoices} pagination={false} columns={[{title:"发票方向",dataIndex:"direction",render:v=>v==="input"?"取得":"开具"},...fields([["currency","币种"],["count","领取笔数"],["net","未税净额"],["tax","税额"],["gross","含税净额"]])]} />
+        {r.expense_invoices?.length? <><h4>已关联费用事项的取得发票</h4><Table size="small" rowKey="expense_id" dataSource={r.expense_invoices} columns={fields([["description","费用事项"],["count","发票张数"],["net","未税"],["tax","税额"],["gross","含税"]])}/></>:null}
         <p>未归合同或方向不符的已核对收款：{r.unmatched_verified_payments.in} {r.currency}；付款：{r.unmatched_verified_payments.out} {r.currency}</p>
         <Space wrap>{Object.entries(r.issues).map(([key,value])=><Tag key={key} color={value?"orange":"default"}>{labels[key]??key}：{value}</Tag>)}</Space>
       </Card>

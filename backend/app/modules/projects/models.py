@@ -16,6 +16,7 @@ from sqlalchemy import (
     Date,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
     Identity,
     Index,
     text,
@@ -33,6 +34,7 @@ PROJECT_TYPES = ("exhibition", "meeting", "activity")
 PROJECT_STATUSES = ("preparing", "executing", "closing", "settled", "archived", "cancelled")
 MEMBER_ROLES = ("lead", "manager", "finance", "staff", "viewer")
 CONTRACT_DIRECTIONS = ("income", "expense")
+CONTRACT_ROLES = ("income_main", "income_amendment", "expense")
 CONTRACT_STATUSES = ("draft", "signed", "performing", "completed", "terminated")
 MILESTONE_STATUSES = ("pending", "partial", "done")
 PAYMENT_DIRECTIONS = ("in", "out")
@@ -111,7 +113,27 @@ class ExhibitionContract(Base):
     __tablename__ = "exhibition_contracts"
     __table_args__ = (
         UniqueConstraint("project_id", "contract_no", name="uq_exhibition_contract_no"),
+        UniqueConstraint("project_id", "id", name="uq_exhibition_contract_project_id_id"),
+        ForeignKeyConstraint(
+            ["project_id", "parent_contract_id"],
+            ["exhibition_contracts.project_id", "exhibition_contracts.id"],
+            ondelete="RESTRICT",
+            name="fk_exhibition_contract_parent_same_project",
+        ),
+        Index(
+            "uq_exhibition_income_main_per_project",
+            "project_id",
+            unique=True,
+            postgresql_where=text("contract_role = 'income_main'"),
+        ),
         _in("direction", CONTRACT_DIRECTIONS, "ck_exhibition_contract_direction"),
+        _in("contract_role", CONTRACT_ROLES, "ck_exhibition_contract_role"),
+        CheckConstraint(
+            "(contract_role = 'expense' AND direction = 'expense' AND parent_contract_id IS NULL) OR "
+            "(contract_role = 'income_main' AND direction = 'income' AND parent_contract_id IS NULL) OR "
+            "(contract_role = 'income_amendment' AND direction = 'income' AND parent_contract_id IS NOT NULL)",
+            name="ck_exhibition_contract_role_direction_parent",
+        ),
         _in("status", CONTRACT_STATUSES, "ck_exhibition_contract_status"),
     )
 
@@ -123,6 +145,8 @@ class ExhibitionContract(Base):
     name: Mapped[str] = mapped_column(String(200), nullable=False)
     party_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("parties.id"), nullable=True)
     direction: Mapped[str] = mapped_column(String(8), nullable=False)
+    contract_role: Mapped[str] = mapped_column(String(24), default="expense", nullable=False)
+    parent_contract_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     budget_category: Mapped[str] = mapped_column(String(32), default="other", nullable=False)
     signed_on: Mapped[date | None] = mapped_column(Date, nullable=True)
     gross_amount: Mapped[Decimal] = mapped_column(Numeric(20, 4), default=Decimal("0"), nullable=False)
@@ -234,6 +258,7 @@ class ExhibitionExpense(Base):
 
     __tablename__ = "exhibition_expenses"
     __table_args__ = (
+        UniqueConstraint("project_id", "id", name="uq_exhibition_expense_project_id_id"),
         _in("payer_type", PAYER_TYPES, "ck_exhibition_expense_payer"),
         _in("reimbursement_status", REIMBURSEMENT_STATUSES, "ck_exhibition_expense_reimbursement"),
     )
@@ -304,7 +329,22 @@ class ExhibitionInvoiceLink(Base):
     """Project-side association of a claimed invoice to a contract or expense."""
 
     __tablename__ = "exhibition_invoice_links"
-    __table_args__ = (UniqueConstraint("claim_id", name="uq_exhibition_invoice_link_claim"),)
+    __table_args__ = (
+        UniqueConstraint("claim_id", name="uq_exhibition_invoice_link_claim"),
+        ForeignKeyConstraint(
+            ["project_id", "contract_id"],
+            ["exhibition_contracts.project_id", "exhibition_contracts.id"],
+            ondelete="RESTRICT",
+            name="fk_exhibition_invoice_link_contract_same_project",
+        ),
+        ForeignKeyConstraint(
+            ["project_id", "expense_id"],
+            ["exhibition_expenses.project_id", "exhibition_expenses.id"],
+            ondelete="RESTRICT",
+            name="fk_exhibition_invoice_link_expense_same_project",
+        ),
+        CheckConstraint("contract_id IS NULL OR expense_id IS NULL", name="ck_exhibition_invoice_link_one_target"),
+    )
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
     project_id: Mapped[int] = mapped_column(
@@ -315,6 +355,9 @@ class ExhibitionInvoiceLink(Base):
     )
     contract_id: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("exhibition_contracts.id"), nullable=True
+    )
+    expense_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("exhibition_expenses.id"), nullable=True
     )
     note: Mapped[str] = mapped_column(Text, default="", nullable=False)
     created_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=True)

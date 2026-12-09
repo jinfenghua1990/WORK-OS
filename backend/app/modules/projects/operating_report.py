@@ -12,7 +12,7 @@ from app.modules.ledger.models import Account, JournalEntry, JournalLine
 from app.modules.treasury.models import Invoice
 from app.modules.business_bridge.models import alloc, classify
 from . import finance_links as fin
-from .models import ExhibitionContract, ExhibitionInvoiceLink, ExhibitionPayment, ExhibitionProject, ExhibitionTargetLink
+from .models import ExhibitionContract, ExhibitionExpense, ExhibitionInvoiceLink, ExhibitionPayment, ExhibitionProject, ExhibitionTargetLink
 
 ZERO = Decimal("0")
 ACTIVE_CONTRACTS = {"signed", "performing", "completed"}
@@ -58,13 +58,15 @@ def accounting(db: Session, project: ExhibitionProject, period: str | None):
     return result
 
 
-def contract_row(contract, verified, invoiced):
+def contract_row(contract, verified, invoiced, parent_contract_no=None):
     active = contract.status in ACTIVE_CONTRACTS
+    role_labels = {"income_main": "上游收入主合同", "income_amendment": "收入补充协议", "expense": "支出合同"}
     return {"id": contract.id, "contract_no": contract.contract_no, "name": contract.name,
-            "direction": contract.direction, "status": contract.status,
+            "direction": contract.direction, "contract_role": contract.contract_role,
+            "contract_role_label": role_labels.get(contract.contract_role, contract.contract_role),
+            "parent_contract_no": parent_contract_no, "status": contract.status,
             "gross_amount": str(contract.gross_amount), "verified_payment": str(verified),
             "invoice_gross": str(invoiced),
-            # Signed difference; excess payment is visible, never clamped.
             "contract_payment_gap": str(contract.gross_amount - verified) if active else None,
             "contract_invoice_gap": str(contract.gross_amount - invoiced) if active else None}
 
@@ -93,7 +95,7 @@ def reconciliations(db: Session, project: ExhibitionProject):
 
     invoices = db.execute(
         select(Invoice.direction, Invoice.currency_code, Invoice.tax_status,
-               classify.c.net, classify.c.tax, ExhibitionInvoiceLink.contract_id)
+               classify.c.net, classify.c.tax, ExhibitionInvoiceLink.contract_id, ExhibitionInvoiceLink.expense_id)
         .select_from(classify).join(alloc, alloc.c.id == classify.c.allocation_id)
         .join(Invoice, Invoice.id == alloc.c.invoice_id)
         .join(ExhibitionTargetLink, ExhibitionTargetLink.target_id == classify.c.target_id)
@@ -103,7 +105,8 @@ def reconciliations(db: Session, project: ExhibitionProject):
                alloc.c.active.is_(True), alloc.c.business_line_id == project.business_line_id,
                Invoice.entity_id == project.entity_id)).all()
     totals = {}
-    for direction, currency, tax_status, net, tax, contract_id in invoices:
+    expense_invoice_totals = {}
+    for direction, currency, tax_status, net, tax, contract_id, expense_id in invoices:
         if tax_status == "void":
             issue_counts["void_claim"] += 1
             continue
@@ -114,18 +117,38 @@ def reconciliations(db: Session, project: ExhibitionProject):
         row["tax"] += tax
         row["gross"] += net + tax
         contract = contracts.get(contract_id)
-        if (not contract or currency != project.budget_currency or
-                direction != ("output" if contract.direction == "income" else "input")):
+        if contract_id is not None:
+            if (not contract or currency != project.budget_currency or
+                    direction != ("output" if contract.direction == "income" else "input")):
+                issue_counts["unmatched_invoice"] += 1
+                continue
+            billed[contract.id] += net + tax
+        elif expense_id is not None:
+            expense = db.get(ExhibitionExpense, expense_id)
+            if not expense or expense.project_id != project.id or currency != project.budget_currency or direction != "input":
+                issue_counts["unmatched_invoice"] += 1
+                continue
+            row = expense_invoice_totals.setdefault(expense.id, {
+                "expense_id": expense.id, "description": expense.description, "currency": currency,
+                "count": 0, "net": ZERO, "tax": ZERO, "gross": ZERO,
+            })
+            row["count"] += 1
+            row["net"] += net
+            row["tax"] += tax
+            row["gross"] += net + tax
+        else:
             issue_counts["unmatched_invoice"] += 1
-            continue
-        billed[contract.id] += net + tax
 
     return {
         "currency": project.budget_currency,
-        "contracts": [contract_row(c, paid[c.id], billed[c.id]) for c in contracts.values()],
+        "contracts": [contract_row(c, paid[c.id], billed[c.id],
+            contracts[c.parent_contract_id].contract_no if c.parent_contract_id in contracts else None)
+            for c in contracts.values()],
         "invoices": [{"direction": k[0], "currency": k[1],
                       **{key: str(value) if isinstance(value, Decimal) else value for key, value in v.items()}}
                      for k, v in sorted(totals.items())],
+        "expense_invoices": [{key: str(value) if isinstance(value, Decimal) else value for key, value in row.items()}
+                             for row in expense_invoice_totals.values()],
         "unmatched_verified_payments": {k: str(v) for k, v in other_payments.items()},
         "issues": issue_counts,
     }

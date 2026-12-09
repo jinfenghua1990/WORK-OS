@@ -324,6 +324,8 @@ class ContractIn(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     party_id: int | None = None
     direction: Literal["income", "expense"]
+    contract_role: Literal["income_main", "income_amendment", "expense"] | None = None
+    parent_contract_id: int | None = None
     budget_category: str = "other"
     signed_on: date | None = None
     gross_amount: Decimal
@@ -338,6 +340,8 @@ class ContractPatch(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=200)
     party_id: int | None = None
     direction: Literal["income", "expense"] | None = None
+    contract_role: Literal["income_main", "income_amendment", "expense"] | None = None
+    parent_contract_id: int | None = None
     budget_category: str | None = None
     signed_on: date | None = None
     gross_amount: Decimal | None = None
@@ -454,6 +458,7 @@ class TaskPatch(BaseModel):
 
 class InvoiceLinkIn(BaseModel):
     contract_id: int | None = None
+    expense_id: int | None = None
     note: str = ""
 
 
@@ -715,6 +720,13 @@ def update_project(
     ensure_edit(db, user, project)
     before = as_dict(project)
     changes = payload.model_dump(exclude_unset=True)
+    if changes.get("status") == "settled":
+        main_contract = db.execute(select(ExhibitionContract.id).where(
+            ExhibitionContract.project_id == project.id,
+            ExhibitionContract.contract_role == "income_main",
+        ).limit(1)).scalar_one_or_none()
+        if not main_contract:
+            fail("PROJECT_MAIN_INCOME_REQUIRED", "项目结清前必须先建立上游收入主合同", 409)
     if "budget_currency" in changes and changes["budget_currency"] != project.budget_currency:
         for model in (ExhibitionFunding,ExhibitionPayment,ExhibitionExpense,ExhibitionBudgetLine,ExhibitionContract):
             if db.execute(select(model.id).where(model.project_id==project.id).limit(1)).first():
@@ -891,12 +903,47 @@ def replace_milestones(db: Session, contract: ExhibitionContract, payload: list[
         )
 
 
+def validate_contract_role(
+    db: Session, project_id: int, direction: str, role: str, parent_contract_id: int | None,
+    *, exclude_contract_id: int | None = None,
+) -> tuple[str, str, int | None]:
+    expected_direction = "expense" if role == "expense" else "income"
+    if direction != expected_direction:
+        fail("CONTRACT_ROLE_DIRECTION", "合同类型与收支方向不一致")
+    if role == "expense":
+        if parent_contract_id is not None:
+            fail("CONTRACT_PARENT_INVALID", "支出合同不能设置上游收入主合同")
+        return direction, role, None
+    if role == "income_main":
+        if parent_contract_id is not None:
+            fail("CONTRACT_PARENT_INVALID", "上游收入主合同不能设置上级合同")
+        query = select(ExhibitionContract.id).where(
+            ExhibitionContract.project_id == project_id,
+            ExhibitionContract.contract_role == "income_main",
+        )
+        if exclude_contract_id is not None:
+            query = query.where(ExhibitionContract.id != exclude_contract_id)
+        if db.execute(query.limit(1)).scalar_one_or_none():
+            fail("INCOME_MAIN_EXISTS", "一个会议项目只能有一份上游收入主合同；收入变化请登记补充协议", 409)
+        return direction, role, None
+    if role == "income_amendment":
+        if parent_contract_id is None:
+            fail("CONTRACT_PARENT_REQUIRED", "收入补充协议必须关联本项目的上游收入主合同")
+        parent = db.get(ExhibitionContract, parent_contract_id)
+        if not parent or parent.project_id != project_id or parent.contract_role != "income_main":
+            fail("CONTRACT_PARENT_INVALID", "补充协议只能关联当前项目的上游收入主合同")
+        return direction, role, parent.id
+    fail("CONTRACT_ROLE_INVALID", "合同类型无效")
+
+
 def contract_rows(db: Session, project_id: int) -> list[dict]:
     contracts = db.execute(
         select(ExhibitionContract)
         .where(ExhibitionContract.project_id == project_id)
-        .order_by(ExhibitionContract.direction, ExhibitionContract.id)
+        .order_by(ExhibitionContract.id)
     ).scalars().all()
+    contracts.sort(key=lambda item: {"income_main": 0, "income_amendment": 1, "expense": 2}.get(item.contract_role, 3))
+    contract_by_id = {item.id: item for item in contracts}
     milestones = milestone_rows(db, [c.id for c in contracts])
     paid = {
         contract_id: total
@@ -915,6 +962,13 @@ def contract_rows(db: Session, project_id: int) -> list[dict]:
         data = as_dict(contract)
         data["milestones"] = milestones.get(contract.id, [])
         data["party_name"] = parties.get(contract.party_id) if contract.party_id else None
+        parent = contract_by_id.get(contract.parent_contract_id)
+        data["parent_contract_no"] = parent.contract_no if parent else None
+        data["contract_role_label"] = {
+            "income_main": "上游收入主合同",
+            "income_amendment": "收入补充协议",
+            "expense": "支出合同",
+        }.get(contract.contract_role, contract.contract_role)
         data["paid_amount"] = str(paid.get(contract.id, Decimal("0")))
         rows.append(data)
     return rows
@@ -928,48 +982,37 @@ def list_contracts(project_id: int, db: Session = Depends(get_db), user: Current
 
 
 @router.post("/projects/{project_id}/contracts")
-def create_contract(
-    project_id: int,
-    payload: ContractIn,
-    db: Session = Depends(get_db),
-    user: CurrentUser = Depends(get_current_user),
-):
-    project = get_project(db, project_id)
+def create_contract(project_id: int, payload: ContractIn, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    project = db.execute(select(ExhibitionProject).where(ExhibitionProject.id == project_id).with_for_update()).scalar_one_or_none()
+    if not project:
+        fail("PROJECT_NOT_FOUND", "会议项目不存在", 404)
+    fin.guard_project(project)
     ensure_edit(db, user, project, "contract")
     if payload.budget_category not in BUDGET_CATEGORIES:
         fail("BUDGET_CATEGORY_INVALID", "预算分类无效")
+    role = payload.contract_role or ("expense" if payload.direction == "expense" else "income_main")
+    direction, role, parent_id = validate_contract_role(db, project.id, payload.direction, role, payload.parent_contract_id)
     gross = to_money(payload.gross_amount, "合同金额")
     validate_milestones(payload.milestones, gross)
     no = (payload.contract_no or "").strip()
     if not no:
         prefix = f"{project.project_no}-HT"
-        existing = db.execute(
-            select(ExhibitionContract.contract_no).where(
-                ExhibitionContract.project_id == project.id, ExhibitionContract.contract_no.like(prefix + "%")
-            )
-        ).scalars().all()
+        existing = db.execute(select(ExhibitionContract.contract_no).where(
+            ExhibitionContract.project_id == project.id,
+            ExhibitionContract.contract_no.like(prefix + "%"),
+        )).scalars().all()
         no = next_no(prefix, list(existing))
     else:
-        exists = db.execute(
-            select(ExhibitionContract.id).where(
-                ExhibitionContract.project_id == project.id, ExhibitionContract.contract_no == no
-            )
-        ).scalar_one_or_none()
+        exists = db.execute(select(ExhibitionContract.id).where(
+            ExhibitionContract.project_id == project.id, ExhibitionContract.contract_no == no
+        )).scalar_one_or_none()
         if exists:
             fail("CONTRACT_NO_DUPLICATE", "合同编号已存在", 409)
     contract = ExhibitionContract(
-        project_id=project.id,
-        contract_no=no,
-        name=payload.name.strip(),
-        party_id=payload.party_id,
-        direction=payload.direction,
-        budget_category=payload.budget_category,
-        signed_on=payload.signed_on,
-        gross_amount=gross,
-        status=payload.status,
-        evidence_file_id=payload.evidence_file_id,
-        note=payload.note,
-        created_by=user.id,
+        project_id=project.id, contract_no=no, name=payload.name.strip(), party_id=payload.party_id,
+        direction=direction, contract_role=role, parent_contract_id=parent_id,
+        budget_category=payload.budget_category, signed_on=payload.signed_on, gross_amount=gross,
+        status=payload.status, evidence_file_id=payload.evidence_file_id, note=payload.note, created_by=user.id,
     )
     db.add(contract)
     db.flush()
@@ -980,33 +1023,39 @@ def create_contract(
 
 
 @router.put("/contracts/{contract_id}")
-def update_contract(
-    contract_id: int,
-    payload: ContractPatch,
-    db: Session = Depends(get_db),
-    user: CurrentUser = Depends(get_current_user),
-):
-    contract = db.get(ExhibitionContract, contract_id)
+def update_contract(contract_id: int, payload: ContractPatch, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    contract = db.execute(select(ExhibitionContract).where(ExhibitionContract.id == contract_id).with_for_update()).scalar_one_or_none()
     if not contract:
         fail("CONTRACT_NOT_FOUND", "合同不存在", 404)
     project = get_project(db, contract.project_id)
+    fin.guard_project(project)
     ensure_edit(db, user, project, "contract")
     before = as_dict(contract)
-    changes = payload.model_dump(exclude_unset=True, exclude={"milestones"})
+    changes = payload.model_dump(exclude_unset=True, exclude={"milestones", "contract_role", "parent_contract_id", "direction"})
+    direction = payload.direction if payload.direction is not None else contract.direction
+    role = payload.contract_role or contract.contract_role
+    if payload.contract_role is None and payload.direction is not None and payload.direction != contract.direction:
+        role = "expense" if payload.direction == "expense" else "income_main"
+    parent_id = payload.parent_contract_id if "parent_contract_id" in payload.model_fields_set else contract.parent_contract_id
+    if role != contract.contract_role or parent_id != contract.parent_contract_id:
+        payments = db.execute(select(func.count(ExhibitionPayment.id)).where(ExhibitionPayment.contract_id == contract.id)).scalar_one()
+        invoices = db.execute(select(func.count(ExhibitionInvoiceLink.id)).where(ExhibitionInvoiceLink.contract_id == contract.id)).scalar_one()
+        children = db.execute(select(func.count(ExhibitionContract.id)).where(ExhibitionContract.parent_contract_id == contract.id)).scalar_one()
+        if payments or invoices or children:
+            fail("CONTRACT_ROLE_IN_USE", "合同已有收付款、发票或补充协议关联，不能变更合同类型", 409)
+    direction, role, parent_id = validate_contract_role(db, project.id, direction, role, parent_id, exclude_contract_id=contract.id)
     if "budget_category" in changes and changes["budget_category"] not in BUDGET_CATEGORIES:
         fail("BUDGET_CATEGORY_INVALID", "预算分类无效")
     if "gross_amount" in changes:
         changes["gross_amount"] = to_money(changes["gross_amount"], "合同金额")
-    if "contract_no" in changes and changes["contract_no"]:
-        duplicate = db.execute(
-            select(ExhibitionContract.id).where(
-                ExhibitionContract.project_id == project.id,
-                ExhibitionContract.contract_no == changes["contract_no"],
-                ExhibitionContract.id != contract.id,
-            )
-        ).scalar_one_or_none()
+    if changes.get("contract_no"):
+        duplicate = db.execute(select(ExhibitionContract.id).where(
+            ExhibitionContract.project_id == project.id, ExhibitionContract.contract_no == changes["contract_no"],
+            ExhibitionContract.id != contract.id,
+        )).scalar_one_or_none()
         if duplicate:
             fail("CONTRACT_NO_DUPLICATE", "合同编号已存在", 409)
+    contract.direction, contract.contract_role, contract.parent_contract_id = direction, role, parent_id
     for field, value in changes.items():
         setattr(contract, field, value)
     if payload.milestones is not None:
@@ -1019,17 +1068,18 @@ def update_contract(
 
 @router.delete("/contracts/{contract_id}")
 def delete_contract(contract_id: int, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
-    contract = db.get(ExhibitionContract, contract_id)
+    contract = db.execute(select(ExhibitionContract).where(ExhibitionContract.id == contract_id).with_for_update()).scalar_one_or_none()
     if not contract:
         fail("CONTRACT_NOT_FOUND", "合同不存在", 404)
     project = get_project(db, contract.project_id)
+    fin.guard_project(project)
     ensure_edit(db, user, project, "contract")
     if db.execute(select(func.count(ExhibitionPayment.id)).where(ExhibitionPayment.contract_id == contract.id)).scalar_one():
         fail("CONTRACT_IN_USE", "合同已有收付款记录，不能删除")
-    if db.execute(
-        select(func.count(ExhibitionInvoiceLink.id)).where(ExhibitionInvoiceLink.contract_id == contract.id)
-    ).scalar_one():
+    if db.execute(select(func.count(ExhibitionInvoiceLink.id)).where(ExhibitionInvoiceLink.contract_id == contract.id)).scalar_one():
         fail("CONTRACT_IN_USE", "合同已关联发票，不能删除")
+    if db.execute(select(func.count(ExhibitionContract.id)).where(ExhibitionContract.parent_contract_id == contract.id)).scalar_one():
+        fail("CONTRACT_HAS_AMENDMENTS", "上游收入主合同仍有关联补充协议，不能删除")
     before = as_dict(contract)
     db.delete(contract)
     audit(db, user, "exhibition.contract.delete", "exhibition_contract", contract_id, before=before)
@@ -1037,7 +1087,7 @@ def delete_contract(contract_id: int, db: Session = Depends(get_db), user: Curre
     return {"deleted": True}
 
 
-# ---------------------------------------------------------------- budget
+# ---------------------------------------------------------------- budget# ---------------------------------------------------------------- budget
 
 @router.get("/projects/{project_id}/budgets")
 def get_budgets(project_id: int, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
@@ -1653,6 +1703,7 @@ def invoice_rows(db: Session, project_id: int) -> list[dict]:
             biz_targets.c.code.label("target_code"),
             biz_targets.c.name.label("target_name"),
             ExhibitionInvoiceLink.contract_id,
+            ExhibitionInvoiceLink.expense_id,
             ExhibitionInvoiceLink.note.label("link_note"),
         )
         .select_from(biz_classify)
@@ -1678,47 +1729,55 @@ def list_project_invoices(project_id: int, db: Session = Depends(get_db), user: 
 
 
 @router.put("/projects/{project_id}/invoices/{claim_id}")
-def link_project_invoice(
-    project_id: int,
-    claim_id: int,
-    payload: InvoiceLinkIn,
-    db: Session = Depends(get_db),
-    user: CurrentUser = Depends(get_current_user),
-):
+def link_project_invoice(project_id: int, claim_id: int, payload: InvoiceLinkIn,
+    db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
     project = get_project(db, project_id)
+    fin.guard_project(project)
     ensure_edit(db, user, project, "invoice")
-    claim = db.execute(
-        select(biz_classify).where(biz_classify.c.id == claim_id, biz_classify.c.active.is_(True))
-    ).mappings().first()
+    if payload.contract_id is not None and payload.expense_id is not None:
+        fail("INVOICE_LINK_TARGET_CONFLICT", "一张发票只能关联一个本项目合同或一条费用事项")
+    claim = db.execute(select(biz_classify).where(
+        biz_classify.c.id == claim_id, biz_classify.c.active.is_(True)
+    )).mappings().first()
     if not claim:
         fail("CLAIM_NOT_FOUND", "发票领取记录不存在或已撤回", 404)
-    linked = db.execute(
-        select(ExhibitionTargetLink).where(
-            ExhibitionTargetLink.target_id == claim["target_id"], ExhibitionTargetLink.project_id == project_id
-        )
-    ).scalar_one_or_none()
-    if not linked:
+    target = db.execute(select(ExhibitionTargetLink).where(
+        ExhibitionTargetLink.target_id == claim["target_id"], ExhibitionTargetLink.project_id == project_id
+    )).scalar_one_or_none()
+    if not target:
         fail("CLAIM_NOT_IN_PROJECT", "该发票不属于当前项目", 403)
+    invoice = db.execute(
+        select(Invoice).select_from(biz_classify)
+        .join(biz_alloc, biz_alloc.c.id == biz_classify.c.allocation_id)
+        .join(Invoice, Invoice.id == biz_alloc.c.invoice_id)
+        .where(biz_classify.c.id == claim_id, biz_classify.c.active.is_(True), biz_alloc.c.active.is_(True))
+    ).scalar_one_or_none()
+    if not invoice:
+        fail("INVOICE_NOT_FOUND", "原始发票不存在或已失效", 404)
     if payload.contract_id is not None:
         contract = db.get(ExhibitionContract, payload.contract_id)
         if not contract or contract.project_id != project_id:
             fail("CONTRACT_NOT_FOUND", "合同不属于该项目", 404)
-    link = db.execute(select(ExhibitionInvoiceLink).where(ExhibitionInvoiceLink.claim_id == claim_id)).scalar_one_or_none()
+        expected = "output" if contract.direction == "income" else "input"
+        if invoice.direction != expected:
+            fail("INVOICE_CONTRACT_DIRECTION", "开具发票只能关联收入合同，取得发票只能关联支出合同", 422)
+    if payload.expense_id is not None:
+        expense = db.get(ExhibitionExpense, payload.expense_id)
+        if not expense or expense.project_id != project_id:
+            fail("EXPENSE_NOT_FOUND", "费用事项不属于该项目", 404)
+        if invoice.direction != "input":
+            fail("INVOICE_EXPENSE_DIRECTION", "只有取得发票可以关联项目支出事项", 422)
+    link = db.execute(select(ExhibitionInvoiceLink).where(
+        ExhibitionInvoiceLink.claim_id == claim_id
+    )).scalar_one_or_none()
     if link and link.project_id != project_id:
         fail("CLAIM_LINK_CONFLICT", "该发票已关联其他项目", 409)
     if link:
-        link.contract_id = payload.contract_id
-        link.note = payload.note
+        link.contract_id, link.expense_id, link.note = payload.contract_id, payload.expense_id, payload.note
     else:
-        db.add(
-            ExhibitionInvoiceLink(
-                project_id=project_id,
-                claim_id=claim_id,
-                contract_id=payload.contract_id,
-                note=payload.note,
-                created_by=user.id,
-            )
-        )
+        db.add(ExhibitionInvoiceLink(project_id=project_id, claim_id=claim_id,
+            contract_id=payload.contract_id, expense_id=payload.expense_id,
+            note=payload.note, created_by=user.id))
     audit(db, user, "exhibition.invoice.link", "exhibition_invoice", claim_id, after=payload.model_dump())
     db.commit()
     return invoice_rows(db, project_id)
@@ -1729,6 +1788,7 @@ def unlink_project_invoice(
     project_id: int, claim_id: int, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)
 ):
     project = get_project(db, project_id)
+    fin.guard_project(project)
     ensure_edit(db, user, project, "invoice")
     link = db.execute(
         select(ExhibitionInvoiceLink).where(
