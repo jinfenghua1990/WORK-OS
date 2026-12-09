@@ -35,9 +35,18 @@ def test_expense_invoice_and_optional_contract(stage2_client):
     contract_id=contracts.json()[0]["id"]
     invoice_id=_invoice(c,eid,token+"INV")
     aid=_allocate(c,invoice_id,[{"business_line_id":line,"net":"100","tax":"13"}])["allocations"][0]["id"]
+    pool_preview=c.get(BASE+f"/invoice-pool/{aid}/preview")
+    assert pool_preview.status_code==200,pool_preview.text
+    assert pool_preview.json()["scope_only"] is False
     claim=c.post(BRIDGE+"/project/claims",json={"entity_id":eid,"business_line_id":line,"target_id":target,"allocation_ids":[aid],"reason":"会议领票"})
     assert claim.status_code==200,claim.text
     claim_id=claim.json()["invoices"][0]["claim_id"]
+    assert c.get(BASE+f"/invoice-pool/{aid}/preview").status_code==404
+    preview=c.get(BASE+f"/projects/{pid}/invoice-preview/{claim_id}")
+    assert preview.status_code==200,preview.text
+    assert preview.json()["preview"]["record"]["number"]==token+"INV"
+    other_project=c.post(BASE+"/projects",json={"entity_id":eid,"name":"另一会议 "+token}).json()["id"]
+    assert c.get(BASE+f"/projects/{other_project}/invoice-preview/{claim_id}").status_code==404
     def expense(description,amount="113"):
         result=c.post(BASE+"/expenses",json={"project_id":pid,"amount":amount,"incurred_on":"2026-12-09","description":description})
         assert result.status_code==200,result.text
@@ -53,6 +62,11 @@ def test_expense_invoice_and_optional_contract(stage2_client):
     assert r.json()["invoice_state"]=="matched" and r.json()["reference_state"]=="pending"
     assert r.json()["contract_id"]==contract_id
     assert link(other,claim_id=claim_id).status_code==409
+    assert c.get(BASE+f"/expenses/{other}/invoice-preview/{claim_id}").status_code==404
+    detail=c.get(BASE+f"/expenses/{one}/detail")
+    assert detail.status_code==200 and detail.json()["invoice_state"]=="matched"
+    assert c.get(BASE+f"/expenses/{one}/invoice-preview/{claim_id}").status_code==200
+    assert c.get(BASE+f"/contracts/{contract_id}/detail").json()["id"]==contract_id
     assert c.post(BRIDGE+f"/project/allocations/{aid}/release",json={"entity_id":eid,"business_line_id":line,"target_id":target,"reason":"误撤回"}).status_code==409
     invoice=c.get(BASE+f"/projects/{pid}/invoices").json()[0]
     assert invoice["expense_id"]==one and invoice["contract_id"]==contract_id
@@ -107,6 +121,30 @@ def test_expense_bank_reuse_and_direct_link(bank_client):
     assert refs(b,contract_id=contract).status_code==200
     assert bank("expense",b,ids[0]).status_code==409
     assert bank("expense",b,ids[1]).status_code==200
+    preview=c.get(BASE+f"/details/expense/{a}/bank-preview/{ids[0]}")
+    assert preview.status_code==200,preview.text
+    assert preview.json()["id"]==ids[0]
+    assert "evidence_file_id" not in preview.json() and "import_batch_id" not in preview.json()
+    assert c.get(BASE+f"/details/expense/{a}/bank-preview/{ids[1]}").status_code==404
+    assert c.get(BASE+f"/payments/{payment_id}/detail").status_code==200
     report=c.get(BASE+f"/projects/{pid}/operating-report").json()
     assert Decimal(report["reconciliation"]["contracts"][0]["verified_payment"])==200
     assert Decimal(report["reconciliation"]["contracts"][0]["contract_payment_gap"])==0
+
+def test_partial_pool_preview_does_not_expose_whole_invoice(stage2_client):
+    c,_=stage2_client
+    _login(c,"jinfenghua")
+    token=secrets.token_hex(4)
+    eid,lines,_=claim_setup(c,token)
+    inv=_invoice(c,eid,token+"PART")
+    allocations=_allocate(c,inv,[
+        {"business_line_id":lines["exhibition"],"net":"40","tax":"5.20"},
+        {"business_line_id":lines["coffee"],"net":"60","tax":"7.80"}])["allocations"]
+    aid=next(a["id"] for a in allocations if a["business_line_id"]==lines["exhibition"])
+    r=c.get(BASE+f"/invoice-pool/{aid}/preview")
+    assert r.status_code==200,r.text
+    body=r.json()
+    assert body["scope_only"] is True and "preview" not in body
+    assert Decimal(body["total"])==Decimal("45.20")
+    other=next(a["id"] for a in allocations if a["business_line_id"]==lines["coffee"])
+    assert c.get(BASE+f"/invoice-pool/{other}/preview").status_code==404

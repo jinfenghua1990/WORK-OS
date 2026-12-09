@@ -1,5 +1,6 @@
 import { Alert, Button, Input, Modal, Radio, Space, Table, Tag } from "antd";
 import { useState } from "react";
+import { detailRow, projectBase, ScopedBankPreview } from "./DetailPreviews";
 import { apiFetch } from "../../shared/api/client";
 
 const base="/api/v1/projects/exhibitions/finance-links";
@@ -13,6 +14,7 @@ const accounts=(items?:Account[])=>items?.map(a=>a.code+" "+a.name).join(" / ")|
 export function FinanceLinkCell({kind,id,links,state,canWrite,onUpdated,bankExpense=false}:{kind:FinanceKind;id:number;links:Link[];state:string;canWrite:boolean;onUpdated:()=>void;bankExpense?:boolean}){
   const expenseAdvance=kind==="expense"&&!bankExpense;
   const [open,setOpen]=useState(false);
+  const [bank,setBank]=useState<number|null>(null);
   const [release,setRelease]=useState<Link|null>(null);
   const [rows,setRows]=useState<Candidate[]>([]);
   const [next,setNext]=useState<number|null>(null);
@@ -39,16 +41,18 @@ export function FinanceLinkCell({kind,id,links,state,canWrite,onUpdated,bankExpe
   return <>
     <Space direction="vertical" size={2}>
       <Tag color={color(state)}>{label[state]??state}</Tag>
-      {links.map(l=><div key={l.id}>
+      {links.map(l=><div key={l.id} {...(l.bank_tx_id&&["verified","reimbursed"].includes(l.state)?detailRow(()=>setBank(l.bank_tx_id!)):{})}>
         <span>{l.reference??"来源 #"+l.source_id} · {l.amount} {l.currency}</span>
         <Tag color={color(l.state)}>{label[l.state]??l.state}</Tag>
         {l.accounts?.length?<div>{accounts(l.accounts)}</div>:null}
         {l.invoice_no&&<div>取得发票 {l.invoice_no} · {l.employee_name}</div>}
         {l.bank_reference&&<div>付款流水 {l.bank_reference}</div>}{l.bank_batch&&<Tag>批量或分次报销</Tag>}{l.inherited_payment&&<Tag>复用项目付款</Tag>}
+        {l.bank_tx_id&&["verified","reimbursed"].includes(l.state)&&<Button type="link" size="small" onClick={()=>setBank(l.bank_tx_id!)}>查看流水</Button>}
         {canWrite&&!l.inherited_payment&&<Button type="link" size="small" onClick={()=>{setRelease(l);setReason("");setError("");setOpen(true)}}>解除关联</Button>}
       </div>)}
       {canWrite&&(kind==="funding"||!links.length)&&<Button size="small" onClick={()=>{setRelease(null);setReason("");setOpen(true);void load()}}>匹配{expenseAdvance?"财务报销明细":"银行流水"}</Button>}
     </Space>
+    {bank!==null&&<ScopedBankPreview path={projectBase+"/details/"+kind+"/"+id+"/bank-preview/"+bank} close={()=>setBank(null)}/>}
     <Modal open={open} width={900} title={release?"解除财务关联":"匹配真实财务记录"} onCancel={()=>{if(!busy)setOpen(false)}} onOk={()=>void save()} confirmLoading={busy} okButtonProps={{disabled:!reason.trim()||(!release&&!selected)}} destroyOnClose>
       <Alert type="info" showIcon message={release?"仅解除业务关联，不撤销原银行流水、报销单或会计凭证。":expenseAdvance?"确认实际垫付人与员工往来单位、取得发票及金额一致；整单未结清不能认定本明细已报销。":"仅选择已经财务审核并有效过账的匹配流水。该操作不生成第二张凭证。"} />
       {error&&<Alert type="error" message={error} style={{marginTop:8}}/>}

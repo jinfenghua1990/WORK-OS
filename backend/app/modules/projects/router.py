@@ -34,6 +34,7 @@ from . import cost_claims as costs
 from . import operating_report
 from . import contract_attachments as attachments
 from . import expense_references as refs
+from . import detail_previews as previews
 from app.modules.evidence.router import get_storage
 from app.core.storage import StorageBackend
 from .models import (
@@ -2073,3 +2074,58 @@ def list_cost_claims(entity_id:int,kind:costs.Kind,person_user_id:int|None=None,
 def claim_cost_invoices(payload:costs.CostClaimIn,db:Session=Depends(get_db),user:CurrentUser=Depends(get_current_user)):
     return costs.claim_cost(db,user,payload)
 
+
+
+# Scoped read-only dialogs; source facts remain in the finance modules.
+@router.get("/projects/{project_id}/invoice-preview/{claim_id}")
+def meeting_invoice_preview(project_id:int,claim_id:int,db:Session=Depends(get_db),user:CurrentUser=Depends(get_current_user),storage:StorageBackend=Depends(get_storage)):
+    return previews.project_invoice(db,storage,user,project_id,claim_id)
+
+
+@router.get("/cost-claims/{claim_id}/preview")
+def cost_invoice_preview(claim_id:int,db:Session=Depends(get_db),user:CurrentUser=Depends(get_current_user),storage:StorageBackend=Depends(get_storage)):
+    return previews.cost_invoice(db,storage,user,claim_id)
+
+
+@router.get("/invoice-pool/{allocation_id}/preview")
+def pool_invoice_preview(allocation_id:int,db:Session=Depends(get_db),user:CurrentUser=Depends(get_current_user),storage:StorageBackend=Depends(get_storage)):
+    return previews.pool_invoice(db,storage,user,allocation_id)
+
+
+@router.get("/expenses/{expense_id}/invoice-preview/{claim_id}")
+def expense_invoice_preview(expense_id:int,claim_id:int,db:Session=Depends(get_db),user:CurrentUser=Depends(get_current_user),storage:StorageBackend=Depends(get_storage)):
+    return previews.expense_invoice(db,storage,user,expense_id,claim_id)
+
+
+@router.get("/details/{kind}/{target_id}/bank-preview/{bank_id}")
+def business_bank_preview(kind:fin.Kind,target_id:int,bank_id:int,db:Session=Depends(get_db),user:CurrentUser=Depends(get_current_user)):
+    return previews.bank(db,user,kind,target_id,bank_id)
+
+
+@router.get("/expenses/{expense_id}/detail")
+def expense_detail(expense_id:int,db:Session=Depends(get_db),user:CurrentUser=Depends(get_current_user)):
+    expense,project=refs.scope(db,user,expense_id)
+    data=as_dict(expense)
+    payer=db.get(User,expense.payer_user_id) if expense.payer_user_id else None
+    data["payer_user_name"]=payer.display_name if payer else None
+    return refs.decorate(db,expense,project,fin.enrich(db,"expense",expense,project,data))
+
+
+@router.get("/contracts/{contract_id}/detail")
+def contract_detail(contract_id:int,db:Session=Depends(get_db),user:CurrentUser=Depends(get_current_user)):
+    contract,project=attachments.contract_context(db,user,contract_id)
+    return next(r for r in contract_rows(db,project.id) if r["id"]==contract.id)
+
+
+@router.get("/fundings/{funding_id}/detail")
+def funding_detail(funding_id:int,db:Session=Depends(get_db),user:CurrentUser=Depends(get_current_user)):
+    funding,project=fin.target_record(db,"funding",funding_id)
+    ensure_view(db,user,project)
+    return next(r for r in funding_rows(db,project.id) if r["id"]==funding.id)
+
+
+@router.get("/payments/{payment_id}/detail")
+def payment_detail(payment_id:int,db:Session=Depends(get_db),user:CurrentUser=Depends(get_current_user)):
+    payment,project=fin.target_record(db,"payment",payment_id)
+    ensure_view(db,user,project)
+    return next(r for r in payment_rows(db,project.id) if r["id"]==payment.id)

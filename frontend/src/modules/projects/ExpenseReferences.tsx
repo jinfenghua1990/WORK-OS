@@ -1,5 +1,8 @@
-import { Alert, Form, Modal, Select, Space, Tag } from "antd";
+import { Alert, Button, Card, Form, Modal, Select, Space, Tag, Table } from "antd";
 import { useEffect, useState } from "react";
+import { Details, detailRow, ScopedInvoicePreview, projectBase } from "./DetailPreviews";
+import { FinanceLinkCell } from "./FinanceLinkCell";
+import { ContractAttachments } from "./ContractAttachments";
 import { apiFetch } from "../../shared/api/client";
 
 type Row=Record<string,unknown>;
@@ -10,7 +13,10 @@ type Candidates={invoices:Invoice[];contracts:Contract[];payments:Payment[]};
 const root="/api/v1/projects/exhibitions/expenses/";
 const text=(e:unknown)=>e instanceof Error?e.message:String(e);
 
-export function ExpenseReferences({row,finance,team,onClose,onSaved}:{row:Row;finance:boolean;team:boolean;onClose:()=>void;onSaved:()=>void}){
+export function ExpenseReferences({row:initial,finance,team,canWrite,canFinance,onClose,onSaved}:{row:Row;finance:boolean;team:boolean;canWrite:boolean;canFinance:boolean;onClose:()=>void;onSaved:(row:Row)=>void}){
+  const [row,setRow]=useState(initial);
+  const [preview,setPreview]=useState<number|null>(null);
+  const [contractOpen,setContractOpen]=useState(false);
   const [form]=Form.useForm();
   const [data,setData]=useState<Candidates>({invoices:[],contracts:[],payments:[]});
   const [changed,setChanged]=useState<Record<string,unknown>>({});
@@ -21,7 +27,7 @@ export function ExpenseReferences({row,finance,team,onClose,onSaved}:{row:Row;fi
     const controller=new AbortController();
     form.setFieldsValue({claim_id:invoiceRefs.length===1?invoiceRefs[0].claim_id:undefined,
       contract_id:row.contract_id??undefined,payment_id:row.payment_id??undefined});
-    apiFetch<Candidates>(root+row.id+"/reference-candidates",{signal:controller.signal})
+    (canWrite?apiFetch<Candidates>(root+row.id+"/reference-candidates",{signal:controller.signal}):Promise.resolve({invoices:[],contracts:[],payments:[]}))
       .then(setData).catch(e=>{if(!controller.signal.aborted)setError(text(e))})
       .finally(()=>{if(!controller.signal.aborted)setLoading(false)});
     return()=>controller.abort();
@@ -29,24 +35,37 @@ export function ExpenseReferences({row,finance,team,onClose,onSaved}:{row:Row;fi
   function choose(name:string,value:unknown){
     setChanged(old=>({...old,[name]:value??null}));
   }
+  async function refresh(){
+    try{const next=await apiFetch<Row>(root+row.id+"/detail");setRow(next);onSaved(next)}catch(e){setError(text(e))}
+  }
   async function save(){
     if(!Object.keys(changed).length){onClose();return}
     setLoading(true);setError("");
     try{
       await apiFetch(root+row.id+"/references",{method:"PUT",body:JSON.stringify(changed)});
-      onSaved();onClose();
+      setChanged({});await refresh();
     }catch(e){setError(text(e))}finally{setLoading(false)}
   }
   const contract=Form.useWatch("contract_id",form);
   const directFinance=(row.finance_links as Row[]|undefined)?.some(x=>!x.inherited_payment);
   const noEmployee=row.payer_type!=="employee";
-  return <Modal open title={"支出明细关联 · "+String(row.description??"")} width={760}
-    onCancel={onClose} onOk={()=>void save()} confirmLoading={loading}>
+  return <><Modal open title={"支出明细 · "+String(row.description??"")} width={1080}
+    onCancel={onClose} footer={<Space><Button onClick={onClose}>关闭</Button>{canWrite&&<Button type="primary" loading={loading} disabled={!Object.keys(changed).length} onClick={()=>void save()}>保存关联</Button>}</Space>}>
     <Alert type="info" showIcon message="一条支出只关联一张有效取得发票、一笔等额付款流水，合同选填。发票来自已领取档案；银行流水只引用财务真实记录，不生成第二笔流水。"/>
     {row.invoice_state==="review"&&<Alert type="warning" message="存在历史多票、失效或不等额关联，请人工选择一张正确发票；已核对款项需先解除财务关联。"/>}
     {error&&<Alert type="error" message={error}/>}
     <Space style={{margin:"12px 0"}}><Tag>支出金额 {String(row.amount)}</Tag>{row.bank_reference!=null&&<Tag color="green">{String(row.bank_reference)}</Tag>}</Space>
-    <Form form={form} layout="vertical">
+    <Details row={{...row,payer_type:({company:"公司支付",project_fund:"项目资金",employee:"个人垫付",other:"其他"} as Record<string,string>)[String(row.payer_type)]??row.payer_type}} fields={[["description","支出用途"],["amount","支出金额"],["incurred_on","发生日期"],["payer_type","付款来源"],["payer_user_name","实际垫付人"],["verified_amount","实际核销金额"]]}/>
+    <Card size="small" title="取得发票" style={{marginTop:12}}>
+      <Table<Invoice> size="small" rowKey="claim_id" pagination={false} dataSource={invoiceRefs} locale={{emptyText:"待关联发票"}} onRow={r=>detailRow(()=>setPreview(r.claim_id))} columns={[{title:"发票号码",dataIndex:"invoice_no"},{title:"开票日期",dataIndex:"issue_date"},{title:"往来单位",dataIndex:"counterparty_name"},{title:"含税金额",dataIndex:"total"},{title:"操作",render:(_,r)=><Button size="small" onClick={()=>setPreview(r.claim_id)}>预览</Button>}]}/>
+    </Card>
+    <Card size="small" title="银行付款 / 报销核对" style={{marginTop:12}}>
+      <FinanceLinkCell kind="expense" id={Number(row.id)} links={(row.finance_links??[]) as Parameters<typeof FinanceLinkCell>[0]["links"]} state={String(row.finance_state??"unmatched")} bankExpense={noEmployee} canWrite={canFinance&&row.payment_id==null&&row.reimbursement_status!=="self_paid"} onUpdated={()=>void refresh()}/>
+    </Card>
+    {!team&&<Card size="small" title="合同（选填）" style={{marginTop:12}}>
+      {row.contract_id!=null?<Space><span>{String(row.contract_no??"")} · {String(row.contract_name??"")}</span><Button size="small" onClick={()=>setContractOpen(true)}>详情 / 附件预览</Button></Space>:"未关联合同"}
+    </Card>}
+    {canWrite&&<Card size="small" title="维护支出归集关系" style={{marginTop:12}}><Form form={form} layout="vertical">
       {!team&&<Form.Item name="contract_id" label="所属支出合同（选填）"><Select showSearch optionFilterProp="label" allowClear disabled={loading}
         options={data.contracts.map(c=>({value:c.id,label:c.contract_no+" · "+c.name}))} onChange={v=>choose("contract_id",v)}/></Form.Item>}
       <Form.Item name="claim_id" label="取得发票（同主体、同归属、等额）"><Select allowClear showSearch optionFilterProp="label" disabled={loading}
@@ -61,7 +80,10 @@ export function ExpenseReferences({row,finance,team,onClose,onSaved}:{row:Row;fi
           options={data.payments.filter(p=>(p.contract_id??null)===(contract??null)).map(p=>({value:p.id,label:p.date+" · "+p.counterparty+" · "+p.bank_reference}))}
           onChange={v=>choose("payment_id",v)}/>
       </Form.Item>}
-    </Form>
+    </Form></Card>}
     <Alert type="info" message={noEmployee?"尚未登记项目付款时，在支出明细的「财务核对」中直接匹配银行流水。":"个人垫付请关联财务报销明细；批量报销不能强行认定为单笔支出的独立银行流水。"} />
   </Modal>
+    {preview!==null&&<ScopedInvoicePreview path={projectBase+"/expenses/"+row.id+"/invoice-preview/"+preview} close={()=>setPreview(null)}/>}
+    {contractOpen&&row.contract_id!=null&&<ContractAttachments contractId={Number(row.contract_id)} name={String(row.contract_name??row.contract_no??"")} canWrite={false} onClose={()=>setContractOpen(false)}/>}
+  </>
 }

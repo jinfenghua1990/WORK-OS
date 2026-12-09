@@ -1,5 +1,6 @@
 import { Alert, Button, Form, Input, Modal, Select, Space, Table, Tag, Tabs } from "antd";
 import { useEffect, useState } from "react";
+import { detailRow, projectBase, ScopedInvoicePreview } from "./DetailPreviews";
 import { apiFetch } from "../../shared/api/client";
 import type { UserProfile } from "../../shared/api/l1";
 
@@ -28,6 +29,7 @@ export function CostClaimsPanel({entity,line,canWrite,user}:{entity:number;line:
   const [busy,setBusy]=useState(false);
   const [saving,setSaving]=useState(false);
   const [error,setError]=useState("");
+  const [preview,setPreview]=useState<string|null>(null);
   const [claimOpen,setClaimOpen]=useState(false);
   const [release,setRelease]=useState<Claimed|null>(null);
   const [releaseReason,setReleaseReason]=useState("");
@@ -68,6 +70,8 @@ export function CostClaimsPanel({entity,line,canWrite,user}:{entity:number;line:
       setRelease(null);refresh();
     }catch(e){setError(message(e))}finally{setSaving(false)}
   }
+  const archivePath=(r:Claimed)=>base+"/"+r.claim_id+"/preview";
+  const poolPath=(r:Pool)=>projectBase+"/invoice-pool/"+r.id+"/preview";
   const common=[{title:"发票号码",dataIndex:"invoice_no"},{title:"日期",dataIndex:"issue_date"},{title:"往来单位",dataIndex:"counterparty_name"},{title:"币种",dataIndex:"currency"},{title:"未税",dataIndex:"net"},{title:"税额",dataIndex:"tax"}];
   return <section>
     <Alert type="info" showIcon message="会议、团队公共和个人归属共用会务发票池，同一分配只能领取一次。个人归属与付款人独立；领取仅登记业务用途，不生成会计凭证或费用账。"/>
@@ -80,17 +84,18 @@ export function CostClaimsPanel({entity,line,canWrite,user}:{entity:number;line:
       <Button disabled={records.length<100||busy} onClick={()=>setArchiveCursor(records[records.length-1].claim_id)}>下一批档案</Button>
     </Space>
     <Alert type="info" message="个人垫付需报销的发票，财务在资金费用中办理个人预支报销，并在团队费用登记中核对垫付人与报销明细；仅有同票报销单不自动认定该人员已报销。" style={{marginBottom:8}}/>
-    <Table<Claimed> rowKey="claim_id" size="small" loading={busy} dataSource={records} columns={[
+    <Table<Claimed> rowKey="claim_id" size="small" loading={busy} dataSource={records} onRow={r=>detailRow(()=>setPreview(archivePath(r)))} columns={[
       ...common,{title:"含税领取",dataIndex:"total"},{title:"费用用途",dataIndex:"purpose"},
       {title:"付款来源",render:(_,r)=>payerNames[r.payer_type??""]??"待核验"},{title:"付款人",dataIndex:"payer_user_name"},
       {title:"是否报销",render:(_,r)=>intentNames[r.reimbursement_intent??""]??"待核验"},
       {title:"财务实际状态",render:(_,r)=><><Tag color={r.reimbursement_state==="reimbursed"?"green":r.reimbursement_state==="invalid"?"red":"default"}>{stateNames[r.reimbursement_state]??r.reimbursement_state}</Tag>{r.reimbursement_amount&&<span>{r.reimbursement_amount} {r.currency}</span>}{r.advance_no&&<div>报销单 {r.advance_no}</div>}</>},
-      {title:"操作",render:(_,r)=>canReceive||finance?<Button size="small" onClick={()=>{setRelease(r);setReleaseReason("");setError("")}}>撤回领取</Button>:null}
+      {title:"操作",render:(_,r)=><Space><Button size="small" onClick={()=>setPreview(archivePath(r))}>预览</Button>{(canReceive||finance)&&<Button size="small" onClick={()=>{setRelease(r);setReleaseReason("");setError("")}}>撤回领取</Button>}</Space>}
     ]}/>
     {canReceive&&<><h4>会务待领取发票池</h4>
       <Space style={{marginBottom:8}}><Button type="primary" disabled={!pick.length||busy} onClick={()=>{form.resetFields();form.setFieldsValue({payer_type:"company",reimbursement_intent:"none"});setClaimOpen(true)}}>领取选中 {pick.length} 张</Button><Button disabled={!cursor||busy} onClick={()=>setCursor(0)}>首页</Button><Button disabled={pool.length<100||busy} onClick={()=>setCursor(pool[pool.length-1].id)}>下一批</Button></Space>
-      <Table<Pool> rowKey="id" size="small" loading={busy} dataSource={pool} rowSelection={{selectedRowKeys:pick,onChange:keys=>setPick(keys.map(Number))}} columns={[...common,{title:"票据类型",render:(_,r)=>r.is_red?<Tag color="red">红冲</Tag>:"蓝票"}]}/>
+      <Table<Pool> rowKey="id" size="small" loading={busy} dataSource={pool} onRow={r=>detailRow(()=>setPreview(poolPath(r)))} rowSelection={{selectedRowKeys:pick,onChange:keys=>setPick(keys.map(Number))}} columns={[...common,{title:"票据类型",render:(_,r)=>r.is_red?<Tag color="red">红冲</Tag>:"蓝票"},{title:"操作",render:(_,r)=><Button size="small" onClick={()=>setPreview(poolPath(r))}>预览</Button>}]}/>
     </>}
+    {preview&&<ScopedInvoicePreview key={preview} path={preview} close={()=>setPreview(null)}/>}
     <Modal open={claimOpen} title={kind==="team"?"领取至会务团队公共费用":"领取至个人费用档案"} onCancel={()=>{if(!saving)setClaimOpen(false)}} onOk={()=>void claim()} confirmLoading={saving} destroyOnClose>
       <Alert type="info" message="本批发票使用同一付款信息；红票继承原蓝票用途，不允许另设归属。"/>
       {error&&<Alert type="error" message={error}/>}
