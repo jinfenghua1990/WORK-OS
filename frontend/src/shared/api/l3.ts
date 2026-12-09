@@ -14,6 +14,53 @@ export interface BankAccountDTO {
   created_at: string;
 }
 
+export type BankTxAccountingMode = "subledger" | "direct" | "internal_transfer" | "suspense";
+
+export type BankTxClaimStatus =
+  | "unclaimed"
+  | "pending_approval"
+  | "claimed_subledger"
+  | "claimed_suspense"
+  | "claimed_direct"
+  | "claimed_transfer"
+  | "ignored";
+
+export interface BankTxAllocationDTO {
+  id: number;
+  line_no: number;
+  account_id: number;
+  account_code: string | null;
+  account_name: string | null;
+  account_category: string | null;
+  amount: string;
+  business_line_id: number | null;
+  project_id: number | null;
+  party_id: number | null;
+  party_name: string | null;
+  memo: string;
+  journal_entry_id: number | null;
+}
+
+export interface BankTxAllocationInput {
+  account_id: number;
+  amount: string;
+  business_line_id?: number | null;
+  project_id?: number | null;
+  party_id?: number | null;
+  memo?: string;
+}
+
+export interface PostableAccountDTO {
+  id: number;
+  code: string;
+  name: string;
+  category: string;
+  normal_side: string;
+  requires_party: boolean;
+  requires_business_line: boolean;
+  requires_project: boolean;
+}
+
 export interface BankTransactionDTO {
   id: number;
   entity_id: number;
@@ -32,7 +79,11 @@ export interface BankTransactionDTO {
   raw_account_ref: string;
   source_system: string;
   source_key: string;
-  claim_status: "unclaimed" | "pending_approval" | "claimed_subledger" | "claimed_suspense" | "ignored";
+  claim_status: BankTxClaimStatus;
+  accounting_mode: BankTxAccountingMode | null;
+  counter_bank_account_id: number | null;
+  counter_bank_account_code: string | null;
+  counter_bank_account_name: string | null;
   business_line_id: number | null;
   project_id: number | null;
   party_id: number | null;
@@ -40,6 +91,7 @@ export interface BankTransactionDTO {
   claimed_subledger_item_id: number | null;
   subledger_settlement_id: number | null;
   journal_entry_id: number | null;
+  allocations: BankTxAllocationDTO[];
   processing_memo: string;
   claimed_by: number | null;
   claimed_at: string | null;
@@ -308,10 +360,13 @@ export const l3Api = {
   claimBankTx: (
     txId: number,
     payload: {
-      claim_mode: "subledger" | "suspense";
+      accounting_mode: BankTxAccountingMode;
       subledger_item_id?: number | null;
+      counter_bank_account_id?: number | null;
+      allocations?: BankTxAllocationInput[];
       settlement_rate?: string;
       business_line_id?: number | null;
+      project_id?: number | null;
       party_id?: number | null;
       note?: string;
     },
@@ -320,6 +375,15 @@ export const l3Api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  reclassifyBankTx: (txId: number, payload: { allocations: BankTxAllocationInput[]; note?: string }) =>
+    req<Record<string, unknown>>(`/api/v1/treasury/bank-transactions/${txId}/reclassify`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  postableAccounts: (category?: string) => {
+    const q = category ? `?category=${encodeURIComponent(category)}` : "";
+    return req<PostableAccountDTO[]>(`/api/v1/treasury/postable-accounts${q}`);
+  },
   updateBankTxDimensions: (
     txId: number,
     payload: {

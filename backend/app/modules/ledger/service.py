@@ -727,7 +727,13 @@ def delete_draft_journal_entry(db: Session, entry_id: int, actor: CurrentUser) -
     db.commit()
 
 
-def post_journal_entry_direct(db: Session, entry_id: int, actor: CurrentUser) -> JournalEntry:
+def post_journal_entry_direct(
+    db: Session,
+    entry_id: int,
+    actor: CurrentUser,
+    *,
+    commit: bool = True,
+) -> JournalEntry:
     entry = db.execute(select(JournalEntry).where(JournalEntry.id == entry_id)).scalar_one_or_none()
     if not entry:
         raise AppError("JOURNAL_NOT_FOUND", f"凭证 ID {entry_id} 不存在", status_code=404)

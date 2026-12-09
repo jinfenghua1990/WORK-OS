@@ -222,7 +222,8 @@ class ApprovalRequest(Base):
     __tablename__ = "approval_requests"
     __table_args__ = (
         CheckConstraint(
-            "approval_type IN ('period_close', 'manual_journal', 'opening_journal', 'bank_settlement', 'tax_cert_change', 'personal_advance_post')",
+            "approval_type IN ('period_close', 'manual_journal', 'opening_journal', 'bank_settlement', "
+            "'tax_cert_change', 'personal_advance_post', 'bank_tx_direct', 'bank_tx_transfer', 'bank_tx_reclass')",
             name="type_valid",
         ),
         CheckConstraint("status IN ('pending', 'approved', 'rejected', 'cancelled')", name="status_valid"),

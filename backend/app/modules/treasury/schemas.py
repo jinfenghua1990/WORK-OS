@@ -78,9 +78,33 @@ class BankTxDimensionsUpdateRequest(StrictDecimalModel):
     processing_memo: str = Field(default="", max_length=500)
 
 
+class BankTxAllocationIn(StrictDecimalModel):
+    """One accounting line of a direct-account claim.
+
+    ``account_id`` must reference an active leaf account of the current entity's chart of accounts.
+    Auxiliary dimensions are validated against the account's ``requires_*`` flags in the service layer.
+    """
+
+    account_id: int
+    amount: Decimal | str
+    business_line_id: int | None = None
+    project_id: int | None = None
+    party_id: int | None = None
+    memo: str = Field(default="", max_length=300)
+
+    @field_validator("amount", mode="before")
+    @classmethod
+    def _v_amount(cls, v: object) -> Decimal:
+        return parse_decimal(v, field_name="amount")
+
+
 class BankTxClaimRequest(StrictDecimalModel):
-    claim_mode: Literal["subledger", "suspense"]
+    accounting_mode: Literal["subledger", "direct", "internal_transfer", "suspense"] | None = None
+    # Legacy field kept for backward compatibility with older clients; mapped onto accounting_mode.
+    claim_mode: Literal["subledger", "suspense"] | None = None
     subledger_item_id: int | None = None
+    counter_bank_account_id: int | None = None
+    allocations: list[BankTxAllocationIn] = Field(default_factory=list)
     settlement_rate: Decimal | str = Decimal("1.00000000")
     business_line_id: int | None = None
     project_id: int | None = None
@@ -91,6 +115,35 @@ class BankTxClaimRequest(StrictDecimalModel):
     @classmethod
     def _v_rate(cls, v: object) -> Decimal:
         return parse_decimal(v, field_name="settlement_rate")
+
+    @property
+    def resolved_mode(self) -> str:
+        if self.accounting_mode:
+            return self.accounting_mode
+        return self.claim_mode or "suspense"
+
+
+class BankTxReclassifyRequest(StrictDecimalModel):
+    """Reclassify a transaction previously parked in the suspense account into real accounts."""
+
+    allocations: list[BankTxAllocationIn] = Field(min_length=1)
+    note: str = Field(default="", max_length=500)
+
+
+class BankTxAllocationOut(BaseModel):
+    id: int
+    line_no: int
+    account_id: int
+    account_code: str | None = None
+    account_name: str | None = None
+    account_category: str | None = None
+    amount: str
+    business_line_id: int | None = None
+    project_id: int | None = None
+    party_id: int | None = None
+    party_name: str | None = None
+    memo: str = ""
+    journal_entry_id: int | None = None
 
 
 class BankTransactionOut(StrictDecimalModel):
@@ -112,6 +165,10 @@ class BankTransactionOut(StrictDecimalModel):
     source_system: str
     source_key: str
     claim_status: str
+    accounting_mode: str | None = None
+    counter_bank_account_id: int | None = None
+    counter_bank_account_code: str | None = None
+    counter_bank_account_name: str | None = None
     business_line_id: int | None
     project_id: int | None
     party_id: int | None
@@ -119,6 +176,7 @@ class BankTransactionOut(StrictDecimalModel):
     claimed_subledger_item_id: int | None
     subledger_settlement_id: int | None
     journal_entry_id: int | None
+    allocations: list[BankTxAllocationOut] = Field(default_factory=list)
     processing_memo: str
     claimed_by: int | None
     claimed_at: datetime | None

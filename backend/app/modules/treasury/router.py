@@ -31,6 +31,7 @@ from app.modules.treasury.schemas import (
     BankTransactionOut,
     BankTxClaimRequest,
     BankTxDimensionsUpdateRequest,
+    BankTxReclassifyRequest,
     ExpenseAllocateRequest,
     ExpenseAllocationOut,
     ExpenseRecallRequest,
@@ -182,6 +183,26 @@ def claim_bank_transaction(
     actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES)),
 ) -> dict[str, object]:
     return service.claim_bank_transaction(db, tx_id, payload, actor)
+
+
+@router.post("/bank-transactions/{tx_id}/reclassify")
+def reclassify_bank_transaction(
+    tx_id: int,
+    payload: BankTxReclassifyRequest,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES)),
+) -> dict[str, object]:
+    return service.reclassify_bank_transaction(db, tx_id, payload, actor)
+
+
+@router.get("/postable-accounts")
+def list_postable_accounts(
+    category: str | None = None,
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(get_current_user),
+) -> list[dict[str, object]]:
+    """Active leaf-level accounts only, so the UI can never offer a non-postable account."""
+    return service.list_postable_accounts(db, category=category)
 
 
 # ---------------------------------------------------------------------------

@@ -13,6 +13,7 @@ import {
   WalletOutlined,
 } from "@ant-design/icons";
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { Modal } from "antd";
 import {
   l1Api,
   type BusinessLineItem,
@@ -27,9 +28,11 @@ import {
   l3Api,
   type BankAccountDTO,
   type BankTransactionDTO,
+  type BankTxAccountingMode,
   type InvoiceDTO,
   type OperatingExpenseDTO,
   type PersonalAdvanceDTO,
+  type PostableAccountDTO,
   type TaxReconPeriodDTO,
   type TaxUnbilledCohortDTO,
 } from "../../shared/api/l3";
@@ -44,9 +47,37 @@ const CLAIM_STATUS_LABELS: Record<string, { label: string; cls: string }> = {
   unclaimed: { label: "待认领", cls: "pill-warning" },
   pending_approval: { label: "审批中", cls: "pill-info" },
   claimed_subledger: { label: "已核销往来", cls: "pill-success" },
-  claimed_suspense: { label: "已挂暂估(1999)", cls: "pill-neutral" },
+  claimed_suspense: { label: "已暂挂待分类", cls: "pill-neutral" },
+  claimed_direct: { label: "已直接记账", cls: "pill-success" },
+  claimed_transfer: { label: "已内部转账", cls: "pill-success" },
   ignored: { label: "已忽略", cls: "pill-neutral" },
 };
+
+const ACCOUNTING_MODE_LABELS: Record<BankTxAccountingMode, string> = {
+  subledger: "核销应收/应付",
+  direct: "直接科目记账",
+  internal_transfer: "内部银行转账",
+  suspense: "暂挂待分类",
+};
+
+interface AllocationDraft {
+  account_id: string;
+  amount: string;
+  memo: string;
+  party_id: string;
+  business_line_id: string;
+  project_id: string;
+}
+
+interface ClaimDialogState {
+  tx: BankTransactionDTO;
+  reclassify: boolean;
+  mode: BankTxAccountingMode;
+  subledger_item_id: string;
+  counter_bank_account_id: string;
+  allocations: AllocationDraft[];
+  note: string;
+}
 
 const TAX_STATUS_LABELS: Record<string, { label: string; cls: string }> = {
   pending: { label: "待认证", cls: "pill-warning" },
@@ -83,25 +114,23 @@ export function BankTransactionsPage({ onNotify, onNavigate }: TreasuryPageProps
   const [parties, setParties] = useState<PartyItem[]>([]);
   const [txs, setTxs] = useState<BankTransactionDTO[]>([]);
   const [subledgers, setSubledgers] = useState<SubledgerItemDTO[]>([]);
+  const [postable, setPostable] = useState<PostableAccountDTO[]>([]);
   const [statusFilter, setStatusFilter] = useState<string>("");
   const [dirFilter, setDirFilter] = useState<string>("");
   const [searchText, setSearchText] = useState<string>("");
   const [busy, setBusy] = useState(false);
 
-  // Per-row inline attribution & claim draft state
-  const [rowDrafts, setRowDrafts] = useState<
-    Record<number, { business_line_id: string; party_id: string; claim_mode: "subledger" | "suspense"; subledger_item_id: string }>
-  >({});
-
-  // Header batch attribution state
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [batchBlId, setBatchBlId] = useState<string>("");
-  const [batchPartyId, setBatchPartyId] = useState<string>("");
+  const [batchMode, setBatchMode] = useState<"suspense" | "direct">("suspense");
+  const [batchAccountId, setBatchAccountId] = useState<string>("");
   const [batchNote, setBatchNote] = useState<string>("");
+
+  const [dialog, setDialog] = useState<ClaimDialogState | null>(null);
 
   const loadAll = useCallback(async () => {
     try {
-      const [ents, accts, bls, ptys, rows, sls] = await Promise.all([
+      const [ents, accts, bls, ptys, rows, sls, leafAccounts] = await Promise.all([
         l1Api.entities(),
         l3Api.bankAccounts(entityId),
         l1Api.businessLines(),
@@ -113,6 +142,7 @@ export function BankTransactionsPage({ onNotify, onNavigate }: TreasuryPageProps
           limit: 300,
         }),
         l2Api.subledgerItems({ entity_id: entityId }),
+        l3Api.postableAccounts(),
       ]);
       setEntities(ents);
       if (entityId === undefined && ents.length > 0) setEntityId(ents[0].id);
@@ -121,20 +151,7 @@ export function BankTransactionsPage({ onNotify, onNavigate }: TreasuryPageProps
       setParties(ptys);
       setTxs(rows);
       setSubledgers(sls.filter((s) => s.status === "open" || s.status === "partial"));
-      setRowDrafts((prev) => {
-        const next = { ...prev };
-        for (const r of rows) {
-          if (!next[r.id]) {
-            next[r.id] = {
-              business_line_id: r.business_line_id ? String(r.business_line_id) : "",
-              party_id: r.party_id ? String(r.party_id) : "",
-              claim_mode: "subledger",
-              subledger_item_id: r.claimed_subledger_item_id ? String(r.claimed_subledger_item_id) : "",
-            };
-          }
-        }
-        return next;
-      });
+      setPostable(leafAccounts);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "加载银行流水失败");
     }
@@ -159,58 +176,145 @@ export function BankTransactionsPage({ onNotify, onNavigate }: TreasuryPageProps
     }
   };
 
-  const updateDraft = (
-    txId: number,
-    patch: Partial<{ business_line_id: string; party_id: string; claim_mode: "subledger" | "suspense"; subledger_item_id: string }>,
-  ) => {
-    setRowDrafts((prev) => ({
-      ...prev,
-      [txId]: {
-        ...(prev[txId] ?? { business_line_id: "", party_id: "", claim_mode: "subledger", subledger_item_id: "" }),
-        ...patch,
-      },
-    }));
-  };
-
-  const handleSaveRowDimensions = async (tx: BankTransactionDTO) => {
-    const d = rowDrafts[tx.id];
-    if (!d) return;
+  const handleSaveBusinessLine = async (tx: BankTransactionDTO, businessLineId: string) => {
     setBusy(true);
     try {
       await l3Api.updateBankTxDimensions(tx.id, {
-        business_line_id: d.business_line_id ? Number(d.business_line_id) : null,
-        party_id: d.party_id ? Number(d.party_id) : null,
+        business_line_id: businessLineId ? Number(businessLineId) : null,
         processing_memo: tx.processing_memo,
       });
-      onNotify(`已保存流水 ${tx.source_key} 的认领归属维度`);
+      onNotify(`已保存流水 ${tx.source_key} 的业务线维度`);
       await loadAll();
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : "保存归属失败");
+      onNotify(err instanceof Error ? err.message : "保存业务线失败");
     } finally {
       setBusy(false);
     }
   };
 
-  const handleRowClaim = async (tx: BankTransactionDTO) => {
-    const d = rowDrafts[tx.id] ?? { business_line_id: "", party_id: "", claim_mode: "subledger" as const, subledger_item_id: "" };
-    if (d.claim_mode === "subledger" && !d.subledger_item_id) {
-      onNotify("核销往来时请先在行内选择待核销应收/应付子账，或切换为「暂挂 1999」");
+  const openClaimDialog = (tx: BankTransactionDTO, reclassify: boolean) => {
+    setDialog({
+      tx,
+      reclassify,
+      mode: reclassify ? "direct" : "suspense",
+      subledger_item_id: "",
+      counter_bank_account_id: "",
+      allocations: [
+        {
+          account_id: "",
+          amount: tx.amount,
+          memo: "",
+          party_id: "",
+          business_line_id: tx.business_line_id ? String(tx.business_line_id) : "",
+          project_id: "",
+        },
+      ],
+      note: "",
+    });
+  };
+
+  const updateAllocation = (index: number, patch: Partial<AllocationDraft>) => {
+    setDialog((prev) => {
+      if (!prev) return prev;
+      const allocations = prev.allocations.map((a, i) => (i === index ? { ...a, ...patch } : a));
+      return { ...prev, allocations };
+    });
+  };
+
+  const addAllocation = () => {
+    setDialog((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        allocations: [
+          ...prev.allocations,
+          {
+            account_id: "",
+            amount: "0.00",
+            memo: "",
+            party_id: "",
+            business_line_id: prev.tx.business_line_id ? String(prev.tx.business_line_id) : "",
+            project_id: "",
+          },
+        ],
+      };
+    });
+  };
+
+  const removeAllocation = (index: number) => {
+    setDialog((prev) => {
+      if (!prev || prev.allocations.length <= 1) return prev;
+      return { ...prev, allocations: prev.allocations.filter((_, i) => i !== index) };
+    });
+  };
+
+  const allocationTotal = useMemo(() => {
+    if (!dialog) return 0;
+    return dialog.allocations.reduce((sum, a) => sum + (Number(a.amount) || 0), 0);
+  }, [dialog]);
+
+  const submitDialog = async () => {
+    if (!dialog) return;
+    const { tx, mode, reclassify } = dialog;
+
+    const allocations = dialog.allocations.map((a) => ({
+      account_id: Number(a.account_id),
+      amount: a.amount.trim(),
+      business_line_id: a.business_line_id ? Number(a.business_line_id) : null,
+      project_id: a.project_id ? Number(a.project_id) : null,
+      party_id: a.party_id ? Number(a.party_id) : null,
+      memo: a.memo.trim(),
+    }));
+
+    if (mode === "direct") {
+      if (allocations.some((a) => !a.account_id)) {
+        onNotify("每一条分摊都必须选择会计科目");
+        return;
+      }
+      if (allocations.some((a) => !(Number(a.amount) > 0))) {
+        onNotify("分摊金额必须大于 0");
+        return;
+      }
+      if (Math.abs(allocationTotal - Number(tx.amount)) > 0.005) {
+        onNotify(`分摊合计 ${allocationTotal.toFixed(2)} 与流水原始金额 ${tx.amount} 不一致，禁止记账`);
+        return;
+      }
+    }
+    if (mode === "subledger" && !dialog.subledger_item_id) {
+      onNotify("核销应收/应付必须选择待核销子账");
       return;
     }
+    if (mode === "internal_transfer") {
+      if (!dialog.counter_bank_account_id) {
+        onNotify("内部银行转账必须选择对方银行账户");
+        return;
+      }
+      if (Number(dialog.counter_bank_account_id) === tx.bank_account_id) {
+        onNotify("对方银行账户不能与本笔流水所在账户相同");
+        return;
+      }
+    }
+
     setBusy(true);
     try {
-      const res = await l3Api.claimBankTx(tx.id, {
-        claim_mode: d.claim_mode,
-        subledger_item_id: d.claim_mode === "subledger" ? Number(d.subledger_item_id) : null,
-        business_line_id: d.business_line_id ? Number(d.business_line_id) : null,
-        party_id: d.party_id ? Number(d.party_id) : null,
-        note: "",
-      });
+      const res = reclassify
+        ? await l3Api.reclassifyBankTx(tx.id, { allocations, note: dialog.note.trim() })
+        : await l3Api.claimBankTx(tx.id, {
+            accounting_mode: mode,
+            subledger_item_id: mode === "subledger" ? Number(dialog.subledger_item_id) : null,
+            counter_bank_account_id: mode === "internal_transfer" ? Number(dialog.counter_bank_account_id) : null,
+            allocations: mode === "direct" ? allocations : [],
+            business_line_id: tx.business_line_id,
+            note: dialog.note.trim(),
+          });
       if (res.status === "pending_approval") {
-        onNotify(`已提交双人审批单 ${String(res.approval_request_no ?? "")}，请另一位复核人在「双人审批与关账」批准核销`);
+        onNotify(
+          `已提交双人审批单 ${String(res.approval_request_no ?? "")}，请另一位复核人在「双人审批与关账」批准后过账`,
+        );
       } else {
-        onNotify(`流水 ${tx.source_key} 已暂挂 1999（凭证 ID #${String(res.journal_entry_id ?? "")}）`);
+        onNotify(`流水 ${tx.source_key} 已暂挂待分类（凭证 ID #${String(res.journal_entry_id ?? "")}）`);
       }
+      setDialog(null);
       await loadAll();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "认领失败");
@@ -219,38 +323,59 @@ export function BankTransactionsPage({ onNotify, onNavigate }: TreasuryPageProps
     }
   };
 
-  const handleBatchAction = async (mode: "dimensions" | "suspense") => {
+  const handleBatchAction = async (action: "business_line" | "claim") => {
     if (selectedIds.length === 0) {
       onNotify("请先勾选至少一条银行流水");
+      return;
+    }
+    if (action === "claim" && batchMode === "direct" && !batchAccountId) {
+      onNotify("批量直接科目记账必须选择一个会计科目");
       return;
     }
     setBusy(true);
     let ok = 0;
     let fail = 0;
+    const firstError: string[] = [];
     for (const id of selectedIds) {
+      const tx = txs.find((t) => t.id === id);
+      if (!tx) continue;
       try {
-        if (mode === "dimensions") {
+        if (action === "business_line") {
           await l3Api.updateBankTxDimensions(id, {
             business_line_id: batchBlId ? Number(batchBlId) : null,
-            party_id: batchPartyId ? Number(batchPartyId) : null,
-            processing_memo: batchNote,
+            processing_memo: batchNote || tx.processing_memo,
+          });
+        } else if (batchMode === "suspense") {
+          await l3Api.claimBankTx(id, {
+            accounting_mode: "suspense",
+            business_line_id: batchBlId ? Number(batchBlId) : tx.business_line_id,
+            note: batchNote || "表头批量暂挂待分类",
           });
         } else {
           await l3Api.claimBankTx(id, {
-            claim_mode: "suspense",
-            business_line_id: batchBlId ? Number(batchBlId) : null,
-            party_id: batchPartyId ? Number(batchPartyId) : null,
-            note: batchNote || "表头批量暂挂 1999",
+            accounting_mode: "direct",
+            allocations: [
+              {
+                account_id: Number(batchAccountId),
+                amount: tx.amount,
+                business_line_id: batchBlId ? Number(batchBlId) : tx.business_line_id,
+                memo: batchNote,
+              },
+            ],
+            note: batchNote || "表头批量直接科目记账",
           });
         }
         ok += 1;
-      } catch {
+      } catch (err) {
         fail += 1;
+        if (firstError.length === 0) firstError.push(err instanceof Error ? err.message : "未知错误");
       }
     }
     setBusy(false);
     setSelectedIds([]);
-    onNotify(`批量处理完成：成功 ${ok} 条${fail > 0 ? `，失败/跳过 ${fail} 条` : ""}`);
+    onNotify(
+      `批量处理完成：成功 ${ok} 条${fail > 0 ? `，失败 ${fail} 条（首条原因：${firstError[0]}）` : ""}`,
+    );
     await loadAll();
   };
 
@@ -267,10 +392,10 @@ export function BankTransactionsPage({ onNotify, onNavigate }: TreasuryPageProps
 
   const unclaimedCount = useMemo(() => txs.filter((t) => t.claim_status === "unclaimed").length, [txs]);
   const pendingCount = useMemo(() => txs.filter((t) => t.claim_status === "pending_approval").length, [txs]);
+  const suspenseCount = useMemo(() => txs.filter((t) => t.claim_status === "claimed_suspense").length, [txs]);
   const blMap = useMemo(() => Object.fromEntries(businessLines.map((b) => [b.id, b.name])), [businessLines]);
 
-  const allVisibleSelected =
-    filteredTxs.length > 0 && filteredTxs.every((t) => selectedIds.includes(t.id));
+  const allVisibleSelected = filteredTxs.length > 0 && filteredTxs.every((t) => selectedIds.includes(t.id));
 
   const toggleAllVisible = () => {
     if (allVisibleSelected) {
@@ -338,24 +463,42 @@ export function BankTransactionsPage({ onNotify, onNavigate }: TreasuryPageProps
         ),
       },
       {
+        key: "counterparty_raw",
+        titleText: "原始交易对方(不可变)",
+        label: "原始交易对方 (不可变)",
+        minWidth: 170,
+        render: (tx) => (
+          <div>
+            <div style={{ fontSize: 12.5 }} title={tx.counterparty_raw}>
+              {tx.counterparty_raw || "—"}
+            </div>
+            {tx.party_name && (
+              <div className="cell-sub" title="按原始交易对方自动匹配的往来单位">
+                已匹配：{tx.party_name}
+              </div>
+            )}
+          </div>
+        ),
+      },
+      {
         key: "business_line",
-        titleText: "业务线归属",
-        label: "业务线归属",
+        titleText: "业务线维度",
+        label: "业务线维度",
         minWidth: 140,
         render: (tx) => {
-          const isUnclaimed = tx.claim_status === "unclaimed";
-          const draft = rowDrafts[tx.id] ?? {
-            business_line_id: tx.business_line_id ? String(tx.business_line_id) : "",
-            party_id: tx.party_id ? String(tx.party_id) : "",
-            claim_mode: "subledger" as const,
-            subledger_item_id: "",
-          };
-          return isUnclaimed ? (
+          if (tx.claim_status !== "unclaimed") {
+            return (
+              <span style={{ fontSize: 12.5 }}>
+                {tx.business_line_id ? blMap[tx.business_line_id] ?? `#${tx.business_line_id}` : "—"}
+              </span>
+            );
+          }
+          return (
             <select
               className="wos-input"
               style={{ minWidth: 0, width: "100%", height: 28, fontSize: 12 }}
-              value={draft.business_line_id}
-              onChange={(e) => updateDraft(tx.id, { business_line_id: e.target.value })}
+              value={tx.business_line_id ? String(tx.business_line_id) : ""}
+              onChange={(e) => void handleSaveBusinessLine(tx, e.target.value)}
             >
               <option value="">未指定业务线</option>
               {businessLines.map((b) => (
@@ -364,91 +507,34 @@ export function BankTransactionsPage({ onNotify, onNavigate }: TreasuryPageProps
                 </option>
               ))}
             </select>
-          ) : (
-            <span style={{ fontSize: 12.5 }}>{tx.business_line_id ? blMap[tx.business_line_id] ?? `#${tx.business_line_id}` : "—"}</span>
           );
         },
       },
       {
-        key: "party",
-        titleText: "往来单位归属",
-        label: "往来单位归属",
-        minWidth: 165,
+        key: "accounting",
+        titleText: "核算方式 / 会计科目",
+        label: "核算方式 / 会计科目",
+        minWidth: 240,
         render: (tx) => {
-          const isUnclaimed = tx.claim_status === "unclaimed";
-          const draft = rowDrafts[tx.id] ?? {
-            business_line_id: tx.business_line_id ? String(tx.business_line_id) : "",
-            party_id: tx.party_id ? String(tx.party_id) : "",
-            claim_mode: "subledger" as const,
-            subledger_item_id: "",
-          };
-          return isUnclaimed ? (
-            <select
-              className="wos-input"
-              style={{ minWidth: 0, width: "100%", height: 28, fontSize: 12 }}
-              value={draft.party_id}
-              onChange={(e) => updateDraft(tx.id, { party_id: e.target.value })}
-            >
-              <option value="">未指定往来单位</option>
-              {parties.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
-          ) : (
-            <span style={{ fontSize: 12.5 }}>{tx.party_name || "—"}</span>
-          );
-        },
-      },
-      {
-        key: "claim_target",
-        titleText: "认领方式 & 核销子账",
-        label: "认领方式 & 核销子账",
-        minWidth: 220,
-        render: (tx) => {
-          const isUnclaimed = tx.claim_status === "unclaimed";
-          const draft = rowDrafts[tx.id] ?? {
-            business_line_id: tx.business_line_id ? String(tx.business_line_id) : "",
-            party_id: tx.party_id ? String(tx.party_id) : "",
-            claim_mode: "subledger" as const,
-            subledger_item_id: "",
-          };
-          const allowTypes = tx.direction === "in" ? ["ar", "advance_in"] : ["ap", "employee_ap", "advance_out"];
-          const compatSls = subledgers.filter((s) => allowTypes.includes(s.item_type) && s.currency_code === tx.currency_code);
-          return isUnclaimed ? (
-            <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
-              <select
-                className="wos-input"
-                style={{ minWidth: 88, width: 88, height: 28, fontSize: 12, padding: "0 6px" }}
-                value={draft.claim_mode}
-                onChange={(e) =>
-                  updateDraft(tx.id, { claim_mode: e.target.value as "subledger" | "suspense", subledger_item_id: "" })
-                }
-              >
-                <option value="subledger">核销子账</option>
-                <option value="suspense">暂挂1999</option>
-              </select>
-              {draft.claim_mode === "subledger" && (
-                <select
-                  className="wos-input"
-                  style={{ minWidth: 0, flex: 1, height: 28, fontSize: 12, padding: "0 6px" }}
-                  value={draft.subledger_item_id}
-                  onChange={(e) => updateDraft(tx.id, { subledger_item_id: e.target.value })}
-                >
-                  <option value="">选子账({compatSls.length})</option>
-                  {compatSls.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.item_no} ({s.remaining_orig_amount})
-                    </option>
-                  ))}
-                </select>
-              )}
+          if (tx.claim_status === "unclaimed") {
+            return <span style={{ fontSize: 12, color: "var(--text-muted)" }}>点击「认领」选择核算方式</span>;
+          }
+          const modeLabel = tx.accounting_mode ? ACCOUNTING_MODE_LABELS[tx.accounting_mode] : "历史认领";
+          return (
+            <div>
+              <div style={{ fontSize: 12.5, fontWeight: 600 }}>{modeLabel}</div>
+              {tx.allocations.length > 0 ? (
+                tx.allocations.map((a) => (
+                  <div key={a.id} className="cell-sub mono">
+                    {a.account_code} {a.account_name} · {a.amount}
+                  </div>
+                ))
+              ) : tx.claimed_subledger_item_id ? (
+                <div className="cell-sub mono">子账 SL#{tx.claimed_subledger_item_id}</div>
+              ) : tx.counter_bank_account_code ? (
+                <div className="cell-sub mono">对方账户 {tx.counter_bank_account_code}</div>
+              ) : null}
             </div>
-          ) : (
-            <span className="mono" style={{ color: "var(--text-muted)" }}>
-              {tx.claimed_subledger_item_id ? `SL#${tx.claimed_subledger_item_id}` : "1999 暂挂"}
-            </span>
           );
         },
       },
@@ -467,25 +553,50 @@ export function BankTransactionsPage({ onNotify, onNavigate }: TreasuryPageProps
         label: "操作",
         align: "right",
         locked: true,
-        render: (tx) =>
-          tx.claim_status === "unclaimed" ? (
-            <div style={{ display: "inline-flex", gap: 4 }}>
-              <button className="btn btn-sm" disabled={busy} onClick={() => void handleSaveRowDimensions(tx)}>
-                存归属
-              </button>
-              <button className="btn btn-primary btn-sm" disabled={busy} onClick={() => void handleRowClaim(tx)}>
+        render: (tx) => {
+          if (tx.claim_status === "unclaimed") {
+            return (
+              <button className="btn btn-primary btn-sm" disabled={busy} onClick={() => openClaimDialog(tx, false)}>
                 认领
               </button>
-            </div>
-          ) : (
+            );
+          }
+          if (tx.claim_status === "claimed_suspense") {
+            return (
+              <button className="btn btn-sm" disabled={busy} onClick={() => openClaimDialog(tx, true)}>
+                重分类
+              </button>
+            );
+          }
+          return (
             <span className="mono" style={{ color: "var(--text-muted)" }}>
               {tx.journal_entry_id ? `JE#${tx.journal_entry_id}` : "审批中"}
             </span>
-          ),
+          );
+        },
       },
     ],
-    [allVisibleSelected, selectedIds, rowDrafts, businessLines, parties, subledgers, blMap, busy],
+    [allVisibleSelected, selectedIds, businessLines, blMap, busy],
   );
+
+  const dialogAccounts = useMemo(() => {
+    if (!dialog) return [];
+    const acc = postable.find((a) => String(a.id) === dialog.allocations[0]?.account_id);
+    return acc ? [acc] : [];
+  }, [dialog, postable]);
+
+  const compatibleSubledgers = useMemo(() => {
+    if (!dialog) return [];
+    const allowTypes = dialog.tx.direction === "in" ? ["ar", "advance_in"] : ["ap", "employee_ap", "advance_out"];
+    return subledgers.filter(
+      (s) => allowTypes.includes(s.item_type) && s.currency_code === dialog.tx.currency_code,
+    );
+  }, [dialog, subledgers]);
+
+  const counterBankAccounts = useMemo(() => {
+    if (!dialog) return [];
+    return accounts.filter((a) => a.id !== dialog.tx.bank_account_id && a.currency_code === dialog.tx.currency_code);
+  }, [dialog, accounts]);
 
   return (
     <div>
@@ -496,7 +607,7 @@ export function BankTransactionsPage({ onNotify, onNavigate }: TreasuryPageProps
             <h1 className="wos-page-title">银行流水认领（L3 资金流）</h1>
           </div>
           <p className="wos-page-subtitle">
-            三流分离铁律：银行流水认领仅可核销应收/应付子账（需双人审批）或暂挂 1999 待分类科目，严禁直接确认收入或费用；原始六列字段库级只读。
+            四种核算方式：核销应收/应付、直接科目记账（真实会计科目，可拆分）、内部银行转账、暂挂待分类。除暂挂外均需双人审批；原始六列字段与原始交易对方库级只读，禁止人工归属。
           </p>
         </div>
         <div className="wos-header-actions">
@@ -537,14 +648,14 @@ export function BankTransactionsPage({ onNotify, onNavigate }: TreasuryPageProps
           <div className="kpi-value" style={{ color: unclaimedCount > 0 ? "var(--amber-text)" : "var(--emerald-text)" }}>
             {unclaimedCount}
           </div>
-          <div className="kpi-foot">表头与行内可直接指定归属并认领</div>
+          <div className="kpi-foot">点击行内「认领」选择核算方式</div>
         </div>
         <div className="card kpi-card">
           <div className="kpi-top">
-            <span>核销双人审批中</span>
+            <span>双人审批中 / 待重分类</span>
           </div>
           <div className="kpi-value" style={{ color: "var(--brand-primary)" }}>
-            {pendingCount}
+            {pendingCount} / {suspenseCount}
           </div>
           <div className="kpi-foot">须由第二位复核人批准过账</div>
         </div>
@@ -571,6 +682,8 @@ export function BankTransactionsPage({ onNotify, onNavigate }: TreasuryPageProps
                 ["unclaimed", "待认领"],
                 ["pending_approval", "审批中"],
                 ["claimed_subledger", "已核销"],
+                ["claimed_direct", "已直接记账"],
+                ["claimed_transfer", "已内部转账"],
                 ["claimed_suspense", "已暂挂"],
               ].map(([val, label]) => (
                 <button
@@ -595,13 +708,13 @@ export function BankTransactionsPage({ onNotify, onNavigate }: TreasuryPageProps
           </div>
           <input
             className="wos-input"
-            placeholder="搜索流水号 / 摘要..."
+            placeholder="搜索流水号 / 摘要 / 原始交易对方..."
             value={searchText}
             onChange={(e) => setSearchText(e.target.value)}
           />
         </div>
 
-        {/* 表头批量认领归属操作条 */}
+        {/* 表头批量操作条 */}
         <div
           style={{
             padding: "10px 16px",
@@ -614,15 +727,15 @@ export function BankTransactionsPage({ onNotify, onNavigate }: TreasuryPageProps
           }}
         >
           <span style={{ fontSize: 12.5, fontWeight: 600, color: selectedIds.length > 0 ? "var(--brand-primary)" : "var(--text-secondary)" }}>
-            表头批量认领归属 {selectedIds.length > 0 ? `(已选 ${selectedIds.length} 条)` : "(勾选下方流水可批量设定)"}：
+            批量处理 {selectedIds.length > 0 ? `(已选 ${selectedIds.length} 条)` : "(勾选下方流水后可用)"}：
           </span>
           <select
             className="wos-input"
-            style={{ minWidth: 150, height: 30 }}
+            style={{ minWidth: 140, height: 30 }}
             value={batchBlId}
             onChange={(e) => setBatchBlId(e.target.value)}
           >
-            <option value="">归属业务线...</option>
+            <option value="">业务线维度...</option>
             {businessLines.map((b) => (
               <option key={b.id} value={b.id}>
                 {b.name}
@@ -631,37 +744,48 @@ export function BankTransactionsPage({ onNotify, onNavigate }: TreasuryPageProps
           </select>
           <select
             className="wos-input"
-            style={{ minWidth: 170, height: 30 }}
-            value={batchPartyId}
-            onChange={(e) => setBatchPartyId(e.target.value)}
+            style={{ minWidth: 150, height: 30 }}
+            value={batchMode}
+            onChange={(e) => setBatchMode(e.target.value as "suspense" | "direct")}
           >
-            <option value="">归属往来单位...</option>
-            {parties.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name}
-              </option>
-            ))}
+            <option value="suspense">批量暂挂待分类</option>
+            <option value="direct">批量直接科目记账(全额)</option>
           </select>
+          {batchMode === "direct" && (
+            <select
+              className="wos-input"
+              style={{ minWidth: 220, height: 30 }}
+              value={batchAccountId}
+              onChange={(e) => setBatchAccountId(e.target.value)}
+            >
+              <option value="">选择会计科目...</option>
+              {postable.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.code} {a.name}
+                </option>
+              ))}
+            </select>
+          )}
           <input
             className="wos-input"
             style={{ minWidth: 150, height: 30 }}
-            placeholder="批量归属备注..."
+            placeholder="批量备注..."
             value={batchNote}
             onChange={(e) => setBatchNote(e.target.value)}
           />
           <button
             className="btn btn-sm"
             disabled={busy || selectedIds.length === 0}
-            onClick={() => void handleBatchAction("dimensions")}
+            onClick={() => void handleBatchAction("business_line")}
           >
-            批量保存归属
+            批量保存业务线
           </button>
           <button
             className="btn btn-primary btn-sm"
             disabled={busy || selectedIds.length === 0}
-            onClick={() => void handleBatchAction("suspense")}
+            onClick={() => void handleBatchAction("claim")}
           >
-            批量暂挂 1999
+            批量执行核算
           </button>
         </div>
 
@@ -673,6 +797,214 @@ export function BankTransactionsPage({ onNotify, onNavigate }: TreasuryPageProps
           emptyText="暂无匹配的银行流水。可点击右上角「从已确认导入批次同步」将已入库数据物化至本池。"
         />
       </div>
+
+      <Modal
+        open={dialog !== null}
+        title={dialog?.reclassify ? `暂挂重分类 · ${dialog.tx.source_key}` : `银行流水认领 · ${dialog?.tx.source_key ?? ""}`}
+        onCancel={() => setDialog(null)}
+        onOk={() => void submitDialog()}
+        okText={dialog?.reclassify ? "提交重分类审批" : "提交认领"}
+        cancelText="取消"
+        confirmLoading={busy}
+        width={820}
+        destroyOnClose
+      >
+        {dialog && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+              原始金额 <b className="mono">{dialog.tx.amount}</b> {dialog.tx.currency_code} · 方向{" "}
+              {dialog.tx.direction === "in" ? "收入" : "支出"} · 原始交易对方{" "}
+              <b>{dialog.tx.counterparty_raw || "（空）"}</b> · 原始摘要 {dialog.tx.raw_summary || "—"}
+            </div>
+
+            {!dialog.reclassify && (
+              <div>
+                <div className="kv-label" style={{ marginBottom: 4 }}>核算方式</div>
+                <select
+                  className="wos-input"
+                  style={{ width: "100%" }}
+                  value={dialog.mode}
+                  onChange={(e) => setDialog({ ...dialog, mode: e.target.value as BankTxAccountingMode })}
+                >
+                  <option value="suspense">暂挂待分类（不确认收入/费用）</option>
+                  <option value="subledger">核销应收/应付子账</option>
+                  <option value="direct">直接科目记账（真实会计科目，可拆分）</option>
+                  <option value="internal_transfer">内部银行转账（资产科目互转）</option>
+                </select>
+              </div>
+            )}
+
+            {dialog.mode === "subledger" && (
+              <div>
+                <div className="kv-label" style={{ marginBottom: 4 }}>待核销子账</div>
+                <select
+                  className="wos-input"
+                  style={{ width: "100%" }}
+                  value={dialog.subledger_item_id}
+                  onChange={(e) => setDialog({ ...dialog, subledger_item_id: e.target.value })}
+                >
+                  <option value="">选择子账（{compatibleSubledgers.length} 条可用）</option>
+                  {compatibleSubledgers.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.item_no} · {s.item_type} · 未核销 {s.remaining_orig_amount} {s.currency_code}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            {dialog.mode === "internal_transfer" && (
+              <div>
+                <div className="kv-label" style={{ marginBottom: 4 }}>对方银行账户（同币种）</div>
+                <select
+                  className="wos-input"
+                  style={{ width: "100%" }}
+                  value={dialog.counter_bank_account_id}
+                  onChange={(e) => setDialog({ ...dialog, counter_bank_account_id: e.target.value })}
+                >
+                  <option value="">选择对方账户（{counterBankAccounts.length} 个可选）</option>
+                  {counterBankAccounts.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.account_code} · {a.account_name} · {a.currency_code}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            {dialog.mode === "direct" && (
+              <div>
+                <div className="kv-label" style={{ marginBottom: 4 }}>
+                  会计科目分摊（仅可选末级有效科目；合计必须等于原始金额）
+                </div>
+                {dialog.allocations.map((line, idx) => {
+                  const acc = postable.find((a) => String(a.id) === line.account_id);
+                  return (
+                    <div
+                      key={idx}
+                      style={{
+                        display: "grid",
+                        gridTemplateColumns: "2fr 1fr 1.2fr auto",
+                        gap: 8,
+                        marginBottom: 8,
+                        alignItems: "center",
+                      }}
+                    >
+                      <select
+                        className="wos-input"
+                        value={line.account_id}
+                        onChange={(e) => updateAllocation(idx, { account_id: e.target.value })}
+                      >
+                        <option value="">选择会计科目...</option>
+                        {postable.map((a) => (
+                          <option key={a.id} value={a.id}>
+                            {a.code} {a.name}
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        className="wos-input mono"
+                        placeholder="金额"
+                        value={line.amount}
+                        onChange={(e) => updateAllocation(idx, { amount: e.target.value })}
+                      />
+                      <input
+                        className="wos-input"
+                        placeholder="摘要（选填）"
+                        value={line.memo}
+                        onChange={(e) => updateAllocation(idx, { memo: e.target.value })}
+                      />
+                      <button
+                        className="btn btn-sm"
+                        disabled={dialog.allocations.length <= 1}
+                        onClick={() => removeAllocation(idx)}
+                      >
+                        删除
+                      </button>
+                      {acc && (acc.requires_party || acc.requires_business_line || acc.requires_project) && (
+                        <div style={{ gridColumn: "1 / -1", display: "flex", gap: 8, flexWrap: "wrap" }}>
+                          <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                            科目 {acc.code} 要求辅助核算：
+                          </span>
+                          {acc.requires_party && (
+                            <select
+                              className="wos-input"
+                              style={{ minWidth: 200, height: 28, fontSize: 12 }}
+                              value={line.party_id}
+                              onChange={(e) => updateAllocation(idx, { party_id: e.target.value })}
+                            >
+                              <option value="">往来单位（留空则按原始交易对方匹配）</option>
+                              {parties.map((p) => (
+                                <option key={p.id} value={p.id}>
+                                  {p.name}
+                                </option>
+                              ))}
+                            </select>
+                          )}
+                          {acc.requires_business_line && (
+                            <select
+                              className="wos-input"
+                              style={{ minWidth: 160, height: 28, fontSize: 12 }}
+                              value={line.business_line_id}
+                              onChange={(e) => updateAllocation(idx, { business_line_id: e.target.value })}
+                            >
+                              <option value="">业务线（必填）</option>
+                              {businessLines.map((b) => (
+                                <option key={b.id} value={b.id}>
+                                  {b.name}
+                                </option>
+                              ))}
+                            </select>
+                          )}
+                          {acc.requires_project && (
+                            <input
+                              className="wos-input"
+                              style={{ width: 120, height: 28, fontSize: 12 }}
+                              placeholder="项目 ID（必填）"
+                              value={line.project_id}
+                              onChange={(e) => updateAllocation(idx, { project_id: e.target.value })}
+                            />
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <button className="btn btn-sm" onClick={addAllocation}>
+                    <PlusOutlined /> 新增分摊行
+                  </button>
+                  <span
+                    className="mono"
+                    style={{
+                      fontSize: 12.5,
+                      color: Math.abs(allocationTotal - Number(dialog.tx.amount)) > 0.005 ? "var(--rose-text)" : "var(--emerald-text)",
+                    }}
+                  >
+                    合计 {allocationTotal.toFixed(2)} / 原始 {dialog.tx.amount}
+                  </span>
+                </div>
+                {dialogAccounts.length === 0 && dialog.allocations.length === 1 && !dialog.allocations[0].account_id && (
+                  <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 4 }}>
+                    提示：科目下拉仅列出有效末级科目；非末级科目由后端硬拦截。
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div>
+              <div className="kv-label" style={{ marginBottom: 4 }}>认领说明（选填）</div>
+              <input
+                className="wos-input"
+                style={{ width: "100%" }}
+                placeholder="给复核人的说明..."
+                value={dialog.note}
+                onChange={(e) => setDialog({ ...dialog, note: e.target.value })}
+              />
+            </div>
+          </div>
+        )}
+      </Modal>
     </div>
   );
 }

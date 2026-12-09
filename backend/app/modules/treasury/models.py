@@ -76,8 +76,14 @@ class BankTransaction(Base):
         CheckConstraint("direction IN ('in', 'out')", name="ck_bank_tx_direction_valid"),
         CheckConstraint("amount > 0", name="ck_bank_tx_amount_positive"),
         CheckConstraint(
-            "claim_status IN ('unclaimed', 'pending_approval', 'claimed_subledger', 'claimed_suspense', 'ignored')",
+            "claim_status IN ('unclaimed', 'pending_approval', 'claimed_subledger', 'claimed_suspense', "
+            "'claimed_direct', 'claimed_transfer', 'ignored')",
             name="ck_bank_tx_claim_status_valid",
+        ),
+        CheckConstraint(
+            "accounting_mode IS NULL OR accounting_mode IN "
+            "('subledger', 'direct', 'internal_transfer', 'suspense')",
+            name="ck_bank_tx_accounting_mode_valid",
         ),
     )
 
@@ -98,6 +104,10 @@ class BankTransaction(Base):
     source_key: Mapped[str] = mapped_column(String(128), nullable=False)
 
     claim_status: Mapped[str] = mapped_column(String(24), default="unclaimed", nullable=False, index=True)
+    accounting_mode: Mapped[str | None] = mapped_column(String(24), nullable=True, index=True)
+    counter_bank_account_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("bank_accounts.id"), nullable=True
+    )
     business_line_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("business_lines.id"), nullable=True)
     project_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     party_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("parties.id"), nullable=True)
@@ -419,4 +429,34 @@ class TaxUnbilledOffset(Base):
     cohort_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("tax_unbilled_cohorts.id"), nullable=False, index=True)
     offset_period_ym: Mapped[str] = mapped_column(String(7), nullable=False)
     offset_amount: Mapped[Decimal] = mapped_column(Numeric(20, 4), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class BankTxAllocation(Base):
+    """One accounting line of a bank transaction.
+
+    A single-account claim writes exactly one row; a split claim writes N rows whose amounts must sum
+    exactly to the original transaction amount (validated in the service layer, never rounded away).
+    """
+
+    __tablename__ = "bank_tx_allocations"
+    __table_args__ = (
+        UniqueConstraint("bank_tx_id", "line_no", name="uq_bank_tx_allocations_tx_line"),
+        CheckConstraint("amount > 0", name="ck_bank_tx_allocations_amount_positive"),
+        CheckConstraint("line_no >= 1", name="ck_bank_tx_allocations_line_no_positive"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    bank_tx_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("bank_transactions.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    line_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    account_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("accounts.id"), nullable=False, index=True)
+    amount: Mapped[Decimal] = mapped_column(Numeric(20, 4), nullable=False)
+    business_line_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("business_lines.id"), nullable=True)
+    project_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    party_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("parties.id"), nullable=True)
+    memo: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    journal_entry_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("journal_entries.id"), nullable=True)
+    created_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)

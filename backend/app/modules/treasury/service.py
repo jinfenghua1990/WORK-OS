@@ -27,6 +27,7 @@ from app.modules.treasury.models import (
     BankAccount,
     BankStatement,
     BankTransaction,
+    BankTxAllocation,
     ExpenseAllocation,
     Invoice,
     InvoiceLine,
@@ -45,8 +46,10 @@ from app.modules.treasury.schemas import (
     BankStatementCreateRequest,
     BankStatementOut,
     BankTransactionOut,
+    BankTxAllocationOut,
     BankTxClaimRequest,
     BankTxDimensionsUpdateRequest,
+    BankTxReclassifyRequest,
     ExpenseAllocateRequest,
     ExpenseAllocationOut,
     ExpenseRecallRequest,
@@ -273,6 +276,12 @@ def update_bank_tx_dimensions(
     tx = db.execute(select(BankTransaction).where(BankTransaction.id == tx_id)).scalar_one_or_none()
     if not tx:
         raise AppError("BANK_TX_NOT_FOUND", f"银行流水 ID {tx_id} 不存在", status_code=404)
+    if tx.claim_status != "unclaimed":
+        raise AppError(
+            "BANK_TX_DIMENSIONS_LOCKED",
+            f"该流水已认领（{tx.claim_status}），归属维度不可修改；已过账凭证只能通过红冲处理",
+            status_code=409,
+        )
     # Hard lock check: financial processing dimensions are read-only once period is closed
     ledger_service.ensure_period_open(db, tx.entity_id, tx.tx_date)
 
@@ -308,20 +317,286 @@ def update_bank_tx_dimensions(
     return tx
 
 
+# ---------------------------------------------------------------------------
+# Bank transaction accounting modes
+#   subledger         -> settle AR/AP through SubledgerService (never re-recognizes revenue/expense)
+#   direct            -> post to real accounts chosen by the accountant (draft + dual approval)
+#   internal_transfer -> move cash between two bank accounts (never revenue/expense)
+#   suspense          -> park in the suspense account until classified
+# ---------------------------------------------------------------------------
+
+ACCOUNTING_MODES = ("subledger", "direct", "internal_transfer", "suspense")
+
+
+def _non_leaf_account_codes(db: Session) -> set[str]:
+    """Account codes referenced as a parent by any account, i.e. NOT postable leaves."""
+    rows = db.execute(select(Account.parent_code).where(Account.parent_code.is_not(None))).scalars().all()
+    return {r for r in rows if r}
+
+
+def _resolve_postable_account(db: Session, account_id: int) -> Account:
+    """Load an account and enforce: exists, active, leaf-level. Never hardcodes codes."""
+    acc = db.execute(select(Account).where(Account.id == account_id)).scalar_one_or_none()
+    if not acc:
+        raise AppError("ACCOUNT_NOT_FOUND", f"会计科目 ID {account_id} 不存在", status_code=404)
+    if not acc.is_active:
+        raise AppError("ACCOUNT_INACTIVE", f"会计科目 {acc.code} {acc.name} 已停用，禁止记账", status_code=409)
+    if acc.code in _non_leaf_account_codes(db):
+        raise AppError(
+            "ACCOUNT_NOT_LEAF",
+            f"会计科目 {acc.code} {acc.name} 不是末级科目，禁止记账；请选择其下属明细科目",
+            status_code=409,
+        )
+    return acc
+
+
+def _resolve_suspense_account(db: Session) -> Account:
+    """Resolve the suspense account by category, never by a hardcoded code."""
+    rows = (
+        db.execute(
+            select(Account).where(Account.category == "suspense", Account.is_active.is_(True)).order_by(Account.code)
+        )
+        .scalars()
+        .all()
+    )
+    if not rows:
+        raise AppError(
+            "SUSPENSE_ACCOUNT_MISSING",
+            "科目表中没有有效的暂挂类科目（category=suspense），无法暂挂",
+            status_code=409,
+        )
+    if len(rows) > 1:
+        codes = ", ".join(a.code for a in rows)
+        raise AppError(
+            "SUSPENSE_ACCOUNT_AMBIGUOUS",
+            f"存在多个有效暂挂科目（{codes}），请停用多余科目后再暂挂",
+            status_code=409,
+        )
+    return rows[0]
+
+
+def _match_party_by_counterparty(db: Session, entity_id: int, counterparty_raw: str) -> Party | None:
+    """Match the immutable bank counterparty text against the party master, exact name only."""
+    name = (counterparty_raw or "").strip()
+    if not name:
+        return None
+    return db.execute(
+        select(Party).where(
+            Party.name == name,
+            Party.is_active.is_(True),
+            (Party.entity_id == entity_id) | (Party.entity_id.is_(None)),
+        )
+    ).scalars().first()
+
+
+def _validate_aux_dimensions(
+    acc: Account,
+    *,
+    business_line_id: int | None,
+    project_id: int | None,
+    party_id: int | None,
+    line_label: str,
+) -> None:
+    missing: list[str] = []
+    if acc.requires_party and party_id is None:
+        missing.append("往来单位")
+    if acc.requires_business_line and business_line_id is None:
+        missing.append("业务线")
+    if acc.requires_project and project_id is None:
+        missing.append("项目")
+    if missing:
+        raise AppError(
+            "AUX_DIMENSION_REQUIRED",
+            f"{line_label}科目 {acc.code} {acc.name} 要求辅助核算：{'、'.join(missing)} 未指定",
+            status_code=400,
+        )
+
+
+def _prepare_allocations(
+    db: Session,
+    tx: BankTransaction,
+    payload: BankTxClaimRequest,
+    actor: CurrentUser,
+) -> list[tuple[BankTxAllocation, Account]]:
+    """Validate split lines and build allocation rows. Sum must equal the original amount exactly."""
+    if not payload.allocations:
+        raise AppError("ALLOCATION_REQUIRED", "直接科目记账必须至少指定一条会计科目分摊", status_code=400)
+
+    currencies = _get_currency_map(db)
+    minor = currencies.get(tx.currency_code, 2)
+    tx_amount = quantize_money(tx.amount, minor_unit=minor, field_name="tx.amount")
+
+    rows: list[tuple[BankTxAllocation, Account]] = []
+    total = Decimal("0")
+    for idx, line in enumerate(payload.allocations, start=1):
+        label = f"第 {idx} 行"
+        acc = _resolve_postable_account(db, line.account_id)
+        amt = quantize_money(line.amount, minor_unit=minor, field_name="allocations.amount")
+        if amt <= Decimal("0"):
+            raise AppError("ALLOCATION_AMOUNT_POSITIVE", f"{label}分摊金额必须大于 0", status_code=400)
+
+        bl_id = line.business_line_id if line.business_line_id is not None else payload.business_line_id
+        proj_id = line.project_id if line.project_id is not None else payload.project_id
+        party_id = line.party_id if line.party_id is not None else payload.party_id
+
+        if party_id is None and acc.requires_party:
+            matched = _match_party_by_counterparty(db, tx.entity_id, tx.counterparty_raw)
+            if matched is None:
+                raise AppError(
+                    "PARTY_REQUIRED",
+                    f"{label}科目 {acc.code} {acc.name} 要求往来辅助核算；原始交易对方"
+                    f"「{tx.counterparty_raw or '空'}」未匹配到往来单位档案，请人工指定",
+                    status_code=400,
+                )
+            party_id = matched.id
+
+        _validate_aux_dimensions(
+            acc,
+            business_line_id=bl_id,
+            project_id=proj_id,
+            party_id=party_id,
+            line_label=label,
+        )
+
+        total += amt
+        rows.append(
+            (
+                BankTxAllocation(
+                    bank_tx_id=tx.id,
+                    line_no=idx,
+                    account_id=acc.id,
+                    amount=amt,
+                    business_line_id=bl_id,
+                    project_id=proj_id,
+                    party_id=party_id,
+                    memo=line.memo.strip(),
+                    created_by=actor.id,
+                ),
+                acc,
+            )
+        )
+
+    if total != tx_amount:
+        raise AppError(
+            "ALLOCATION_SUM_MISMATCH",
+            f"分摊金额合计 {total} 与银行流水原始金额 {tx_amount} 不一致，禁止记账",
+            status_code=400,
+        )
+    return rows
+
+
+def _direct_journal_lines(
+    *,
+    tx: BankTransaction,
+    cash_account_id: int,
+    allocations: list[tuple[BankTxAllocation, Account]],
+    rate: Decimal,
+    amount: Decimal,
+) -> list[JournalLineIn]:
+    """Bank receipt: Dr cash / Cr accounts. Bank payment: Dr accounts / Cr cash."""
+    is_in = tx.direction == "in"
+    lines: list[JournalLineIn] = [
+        JournalLineIn(
+            account_id=cash_account_id,
+            business_line_id=tx.business_line_id,
+            project_id=tx.project_id,
+            party_id=None,
+            memo=f"银行流水 {tx.source_key}",
+            currency_code=tx.currency_code,
+            orig_debit=amount if is_in else Decimal("0"),
+            orig_credit=Decimal("0") if is_in else amount,
+            exchange_rate=rate,
+            rate_date=tx.tx_date,
+        )
+    ]
+    for alloc, acc in allocations:
+        lines.append(
+            JournalLineIn(
+                account_id=acc.id,
+                business_line_id=alloc.business_line_id,
+                project_id=alloc.project_id,
+                party_id=alloc.party_id,
+                memo=alloc.memo or f"{tx.source_key} {acc.code} {acc.name}",
+                currency_code=tx.currency_code,
+                orig_debit=Decimal("0") if is_in else alloc.amount,
+                orig_credit=alloc.amount if is_in else Decimal("0"),
+                exchange_rate=rate,
+                rate_date=tx.tx_date,
+            )
+        )
+    return lines
+
+
+def _register_bank_tx_approval(
+    db: Session,
+    *,
+    tx: BankTransaction,
+    approval_type: str,
+    request_note: str,
+    payload_json: dict[str, Any],
+    actor: CurrentUser,
+) -> ApprovalRequest:
+    return ledger_service.create_approval_request(
+        db,
+        entity_id=tx.entity_id,
+        approval_type=approval_type,
+        target_type="bank_transaction",
+        target_id=str(tx.id),
+        request_note=request_note,
+        payload_json=payload_json,
+        actor=actor,
+        commit=False,
+    )
+
+
+def list_postable_accounts(db: Session, category: str | None = None) -> list[dict[str, Any]]:
+    """Active leaf-level accounts of the shared chart of accounts, safe to offer for direct posting."""
+    non_leaf = _non_leaf_account_codes(db)
+    stmt = select(Account).where(Account.is_active.is_(True)).order_by(Account.code)
+    if category:
+        stmt = stmt.where(Account.category == category)
+    rows = db.execute(stmt).scalars().all()
+    return [
+        {
+            "id": a.id,
+            "code": a.code,
+            "name": a.name,
+            "category": a.category,
+            "normal_side": a.normal_side,
+            "requires_party": a.requires_party,
+            "requires_business_line": a.requires_business_line,
+            "requires_project": a.requires_project,
+        }
+        for a in rows
+        if a.code not in non_leaf
+    ]
+
+
 def claim_bank_transaction(
     db: Session,
     tx_id: int,
     payload: BankTxClaimRequest,
     actor: CurrentUser,
 ) -> dict[str, Any]:
-    """Claim bank transaction ONLY to settle AR/AP (via dual approval) or park in 1999 suspense.
-    NEVER directly recognizes sales revenue or operating expense.
+    """Claim a bank transaction under one of four accounting modes.
+
+    subledger         -> settle AR/AP via SubledgerService; never re-recognizes revenue or expense.
+    direct            -> post to accountant-chosen real accounts as a DRAFT entry, then dual approval.
+    internal_transfer -> move cash between two bank accounts; never revenue or expense.
+    suspense          -> park in the suspense account until classified (reclassify later).
+
+    Every mode writes an idempotency key, and no mode posts a final entry without dual approval
+    except suspense parking (which recognizes neither revenue nor expense).
     """
     tx = db.execute(select(BankTransaction).where(BankTransaction.id == tx_id)).scalar_one_or_none()
     if not tx:
         raise AppError("BANK_TX_NOT_FOUND", f"银行流水 ID {tx_id} 不存在", status_code=404)
     if tx.claim_status != "unclaimed":
         raise AppError("BANK_TX_ALREADY_CLAIMED", f"该银行流水当前状态为 {tx.claim_status}，不可重复认领", status_code=409)
+
+    mode = payload.resolved_mode
+    if mode not in ACCOUNTING_MODES:
+        raise AppError("ACCOUNTING_MODE_INVALID", f"不支持的核算方式: {mode}", status_code=400)
 
     entity, base_minor = _get_entity_and_minor(db, tx.entity_id)
     ledger_service.ensure_period_open(db, tx.entity_id, tx.tx_date)
@@ -335,18 +610,209 @@ def claim_bank_transaction(
         tx.party_id = payload.party_id
     if payload.note.strip():
         tx.processing_memo = payload.note.strip()
+    tx.accounting_mode = mode
 
-    if payload.claim_mode == "suspense":
-        # Park in 1999 (待分类资金往来) ONLY — never direct revenue/expense
-        suspense_acc = ledger_service.get_account_by_code(db, "1999")
-        currencies = _get_currency_map(db)
-        orig_minor = currencies.get(tx.currency_code, 2)
-        amt = quantize_money(tx.amount, minor_unit=orig_minor)
-        rate = quantize_rate(payload.settlement_rate)
-        if tx.currency_code == entity.base_currency and rate != Decimal("1.00000000"):
-            raise AppError("BASE_CURRENCY_RATE_INVALID", f"本位币({tx.currency_code})汇率必须为 1.00000000", status_code=400)
+    currencies = _get_currency_map(db)
+    orig_minor = currencies.get(tx.currency_code, 2)
+    amt = quantize_money(tx.amount, minor_unit=orig_minor)
+    rate = quantize_rate(payload.settlement_rate)
+    if tx.currency_code == entity.base_currency and rate != Decimal("1.00000000"):
+        raise AppError("BASE_CURRENCY_RATE_INVALID", f"本位币({tx.currency_code})汇率必须为 1.00000000", status_code=400)
+    is_in = tx.direction == "in"
 
-        is_in = tx.direction == "in"
+    if mode == "direct":
+        allocations = _prepare_allocations(db, tx, payload, actor)
+        je = ledger_service.create_journal_entry(
+            db,
+            JournalEntryCreateRequest(
+                entity_id=tx.entity_id,
+                entry_date=tx.tx_date,
+                entry_type="auto",
+                description=f"银行流水直接科目记账({tx.source_key}) - {tx.raw_summary}"[:400],
+                source_type="bank_tx_direct",
+                source_id=str(tx.id),
+                idempotency_key=f"bank_direct:{tx.id}",
+                evidence_file_id=tx.evidence_file_id,
+                lines=_direct_journal_lines(
+                    tx=tx,
+                    cash_account_id=ba.gl_account_id,
+                    allocations=allocations,
+                    rate=rate,
+                    amount=amt,
+                ),
+            ),
+            actor,
+            auto_post=False,
+            commit=False,
+        )
+        for alloc, _acc in allocations:
+            alloc.journal_entry_id = je.id
+            db.add(alloc)
+        tx.claim_status = "pending_approval"
+        tx.journal_entry_id = je.id
+        req = _register_bank_tx_approval(
+            db,
+            tx=tx,
+            approval_type="bank_tx_direct",
+            request_note=payload.note.strip() or f"银行流水 {tx.source_key} 直接科目记账（草稿凭证 {je.entry_no}）",
+            payload_json={
+                "bank_tx_id": tx.id,
+                "source_key": tx.source_key,
+                "journal_entry_id": je.id,
+                "journal_entry_no": je.entry_no,
+                "amount": str(amt),
+                "currency_code": tx.currency_code,
+            },
+            actor=actor,
+        )
+        write_audit_log(
+            db,
+            actor_user_id=actor.id,
+            actor_username=actor.username,
+            action="bank_tx.claim_direct",
+            resource_type="bank_transaction",
+            resource_id=tx.id,
+            after_snapshot={
+                "accounting_mode": mode,
+                "journal_entry_id": je.id,
+                "approval_request_id": req.id,
+                "allocation_count": len(allocations),
+            },
+            ip_address=actor.ip_address,
+        )
+        db.commit()
+        db.refresh(req)
+        return {
+            "status": "pending_approval",
+            "accounting_mode": mode,
+            "bank_transaction_id": tx.id,
+            "journal_entry_id": je.id,
+            "journal_entry_no": je.entry_no,
+            "approval_request_id": req.id,
+            "approval_request_no": req.request_no,
+        }
+
+    if mode == "internal_transfer":
+        if not payload.counter_bank_account_id:
+            raise AppError("COUNTER_BANK_ACCOUNT_REQUIRED", "内部银行转账必须选择对方银行账户", status_code=400)
+        if payload.counter_bank_account_id == tx.bank_account_id:
+            raise AppError("COUNTER_BANK_ACCOUNT_SAME", "对方银行账户不能与本笔流水所在账户相同", status_code=409)
+        counter = db.execute(
+            select(BankAccount).where(BankAccount.id == payload.counter_bank_account_id)
+        ).scalar_one_or_none()
+        if not counter or counter.entity_id != tx.entity_id:
+            raise AppError("COUNTER_BANK_ACCOUNT_NOT_FOUND", "对方银行账户不存在或不属于当前主体", status_code=404)
+        if counter.currency_code != tx.currency_code:
+            raise AppError(
+                "CURRENCY_MISMATCH",
+                f"内部转账要求同币种：本笔 {tx.currency_code}，对方账户 {counter.currency_code}",
+                status_code=409,
+            )
+        counter_acc = db.execute(select(Account).where(Account.id == counter.gl_account_id)).scalar_one()
+        cash_acc = db.execute(select(Account).where(Account.id == ba.gl_account_id)).scalar_one()
+        for acc in (cash_acc, counter_acc):
+            if acc.category != "asset":
+                raise AppError(
+                    "INTERNAL_TRANSFER_NOT_ASSET",
+                    f"内部转账双方科目必须是资产类；科目 {acc.code} {acc.name} 类别为 {acc.category}，"
+                    "禁止产生营业收入或营业费用",
+                    status_code=409,
+                )
+        # Out of this account -> Dr counter / Cr cash; into this account -> Dr cash / Cr counter
+        debit_acc_id = counter_acc.id if not is_in else cash_acc.id
+        credit_acc_id = cash_acc.id if not is_in else counter_acc.id
+        je = ledger_service.create_journal_entry(
+            db,
+            JournalEntryCreateRequest(
+                entity_id=tx.entity_id,
+                entry_date=tx.tx_date,
+                entry_type="auto",
+                description=f"内部银行转账({tx.source_key}) {ba.account_code} → {counter.account_code}"[:400],
+                source_type="bank_tx_internal_transfer",
+                source_id=str(tx.id),
+                idempotency_key=f"bank_transfer:{tx.id}",
+                evidence_file_id=tx.evidence_file_id,
+                lines=[
+                    JournalLineIn(
+                        account_id=debit_acc_id,
+                        business_line_id=tx.business_line_id,
+                        project_id=tx.project_id,
+                        party_id=None,
+                        memo=f"内部转账 {tx.source_key}",
+                        currency_code=tx.currency_code,
+                        orig_debit=amt,
+                        orig_credit=Decimal("0"),
+                        exchange_rate=rate,
+                        rate_date=tx.tx_date,
+                    ),
+                    JournalLineIn(
+                        account_id=credit_acc_id,
+                        business_line_id=tx.business_line_id,
+                        project_id=tx.project_id,
+                        party_id=None,
+                        memo=f"内部转账 {tx.source_key}",
+                        currency_code=tx.currency_code,
+                        orig_debit=Decimal("0"),
+                        orig_credit=amt,
+                        exchange_rate=rate,
+                        rate_date=tx.tx_date,
+                    ),
+                ],
+            ),
+            actor,
+            auto_post=False,
+            commit=False,
+        )
+        tx.claim_status = "pending_approval"
+        tx.counter_bank_account_id = counter.id
+        tx.journal_entry_id = je.id
+        req = _register_bank_tx_approval(
+            db,
+            tx=tx,
+            approval_type="bank_tx_transfer",
+            request_note=payload.note.strip()
+            or f"内部银行转账 {tx.source_key}：{ba.account_code} → {counter.account_code}（草稿凭证 {je.entry_no}）",
+            payload_json={
+                "bank_tx_id": tx.id,
+                "source_key": tx.source_key,
+                "journal_entry_id": je.id,
+                "journal_entry_no": je.entry_no,
+                "counter_bank_account_id": counter.id,
+                "amount": str(amt),
+                "currency_code": tx.currency_code,
+            },
+            actor=actor,
+        )
+        write_audit_log(
+            db,
+            actor_user_id=actor.id,
+            actor_username=actor.username,
+            action="bank_tx.claim_internal_transfer",
+            resource_type="bank_transaction",
+            resource_id=tx.id,
+            after_snapshot={
+                "accounting_mode": mode,
+                "journal_entry_id": je.id,
+                "counter_bank_account_id": counter.id,
+                "approval_request_id": req.id,
+            },
+            ip_address=actor.ip_address,
+        )
+        db.commit()
+        db.refresh(req)
+        return {
+            "status": "pending_approval",
+            "accounting_mode": mode,
+            "bank_transaction_id": tx.id,
+            "journal_entry_id": je.id,
+            "journal_entry_no": je.entry_no,
+            "approval_request_id": req.id,
+            "approval_request_no": req.request_no,
+        }
+
+    if mode == "suspense":
+        # Park in the suspense account ONLY — never direct revenue/expense
+        suspense_acc = _resolve_suspense_account(db)
         je = ledger_service.create_journal_entry(
             db,
             JournalEntryCreateRequest(
@@ -405,9 +871,14 @@ def claim_bank_transaction(
         )
         db.commit()
         db.refresh(tx)
-        return {"status": "claimed_suspense", "bank_transaction_id": tx.id, "journal_entry_id": je.id}
+        return {
+            "status": "claimed_suspense",
+            "accounting_mode": mode,
+            "bank_transaction_id": tx.id,
+            "journal_entry_id": je.id,
+        }
 
-    # claim_mode == "subledger" -> Dual-person approval required (`bank_settlement`)
+    # mode == "subledger" -> Dual-person approval required (`bank_settlement`)
     if not payload.subledger_item_id:
         raise AppError("SUBLEDGER_ITEM_REQUIRED", "核销应收/应付认领必须指定往来子账 ID (subledger_item_id)", status_code=400)
 
@@ -466,10 +937,224 @@ def claim_bank_transaction(
     db.refresh(req)
     return {
         "status": "pending_approval",
+        "accounting_mode": mode,
         "bank_transaction_id": tx.id,
         "approval_request_id": req.id,
         "approval_request_no": req.request_no,
     }
+
+
+def reclassify_bank_transaction(
+    db: Session,
+    tx_id: int,
+    payload: BankTxReclassifyRequest,
+    actor: CurrentUser,
+) -> dict[str, Any]:
+    """Move a transaction parked in the suspense account into real accounts.
+
+    The original parking entry stays posted and untouched; a new draft entry reverses the suspense leg
+    and posts to the chosen accounts. Only after dual approval is it posted.
+    """
+    tx = db.execute(select(BankTransaction).where(BankTransaction.id == tx_id)).scalar_one_or_none()
+    if not tx:
+        raise AppError("BANK_TX_NOT_FOUND", f"银行流水 ID {tx_id} 不存在", status_code=404)
+    if tx.claim_status != "claimed_suspense":
+        raise AppError(
+            "RECLASSIFY_NOT_ALLOWED",
+            f"仅暂挂待分类（claimed_suspense）的流水可重新分类，当前状态 {tx.claim_status}",
+            status_code=409,
+        )
+    entity, base_minor = _get_entity_and_minor(db, tx.entity_id)
+    ledger_service.ensure_period_open(db, tx.entity_id, tx.tx_date)
+    ba = db.execute(select(BankAccount).where(BankAccount.id == tx.bank_account_id)).scalar_one()
+    suspense_acc = _resolve_suspense_account(db)
+
+    currencies = _get_currency_map(db)
+    minor = currencies.get(tx.currency_code, 2)
+    amt = quantize_money(tx.amount, minor_unit=minor, field_name="tx.amount")
+    rate = Decimal("1.00000000")
+    is_in = tx.direction == "in"
+
+    claim_like = BankTxClaimRequest(
+        accounting_mode="direct",
+        allocations=payload.allocations,
+        business_line_id=tx.business_line_id,
+        project_id=tx.project_id,
+        party_id=tx.party_id,
+        note=payload.note,
+    )
+    allocations = _prepare_allocations(db, tx, claim_like, actor)
+
+    # Parking entry was: in -> Dr cash / Cr suspense ; out -> Dr suspense / Cr cash.
+    # Reclassification therefore: in -> Dr suspense / Cr target ; out -> Dr target / Cr suspense.
+    lines: list[JournalLineIn] = [
+        JournalLineIn(
+            account_id=suspense_acc.id,
+            business_line_id=tx.business_line_id,
+            project_id=tx.project_id,
+            party_id=None,
+            memo=f"暂挂转出 {tx.source_key}",
+            currency_code=tx.currency_code,
+            orig_debit=amt if is_in else Decimal("0"),
+            orig_credit=Decimal("0") if is_in else amt,
+            exchange_rate=rate,
+            rate_date=tx.tx_date,
+        )
+    ]
+    for alloc, acc in allocations:
+        lines.append(
+            JournalLineIn(
+                account_id=acc.id,
+                business_line_id=alloc.business_line_id,
+                project_id=alloc.project_id,
+                party_id=alloc.party_id,
+                memo=alloc.memo or f"{tx.source_key} 重分类 {acc.code} {acc.name}",
+                currency_code=tx.currency_code,
+                orig_debit=Decimal("0") if is_in else alloc.amount,
+                orig_credit=alloc.amount if is_in else Decimal("0"),
+                exchange_rate=rate,
+                rate_date=tx.tx_date,
+            )
+        )
+
+    je = ledger_service.create_journal_entry(
+        db,
+        JournalEntryCreateRequest(
+            entity_id=tx.entity_id,
+            entry_date=tx.tx_date,
+            entry_type="auto",
+            description=f"暂挂重新分类({tx.source_key}) - {tx.raw_summary}"[:400],
+            source_type="bank_tx_reclassify",
+            source_id=str(tx.id),
+            idempotency_key=f"bank_reclass:{tx.id}",
+            evidence_file_id=tx.evidence_file_id,
+            lines=lines,
+        ),
+        actor,
+        auto_post=False,
+        commit=False,
+    )
+    for alloc, _acc in allocations:
+        alloc.journal_entry_id = je.id
+        db.add(alloc)
+    parking_entry_id = tx.journal_entry_id
+    tx.claim_status = "pending_approval"
+    tx.journal_entry_id = je.id
+    req = _register_bank_tx_approval(
+        db,
+        tx=tx,
+        approval_type="bank_tx_reclass",
+        request_note=payload.note.strip() or f"银行流水 {tx.source_key} 暂挂重新分类（草稿凭证 {je.entry_no}）",
+        payload_json={
+            "bank_tx_id": tx.id,
+            "source_key": tx.source_key,
+            "journal_entry_id": je.id,
+            "journal_entry_no": je.entry_no,
+            "amount": str(amt),
+            "currency_code": tx.currency_code,
+            "restore_status": "claimed_suspense",
+            "restore_journal_entry_id": parking_entry_id,
+        },
+        actor=actor,
+    )
+    write_audit_log(
+        db,
+        actor_user_id=actor.id,
+        actor_username=actor.username,
+        action="bank_tx.reclassify",
+        resource_type="bank_transaction",
+        resource_id=tx.id,
+        after_snapshot={
+            "journal_entry_id": je.id,
+            "approval_request_id": req.id,
+            "allocation_count": len(allocations),
+        },
+        ip_address=actor.ip_address,
+    )
+    db.commit()
+    db.refresh(req)
+    return {
+        "status": "pending_approval",
+        "accounting_mode": "direct",
+        "bank_transaction_id": tx.id,
+        "journal_entry_id": je.id,
+        "journal_entry_no": je.entry_no,
+        "approval_request_id": req.id,
+        "approval_request_no": req.request_no,
+    }
+
+
+def _post_bank_tx_draft(db: Session, tx: BankTransaction, req: ApprovalRequest, actor: CurrentUser) -> None:
+    """Shared approve path for direct / internal_transfer / reclassify: post the draft entry."""
+    p = req.payload_json or {}
+    je_id = int(p["journal_entry_id"])
+    ledger_service.post_journal_entry_direct(db, je_id, actor, commit=False)
+    tx.claim_status = "claimed_direct" if tx.accounting_mode != "internal_transfer" else "claimed_transfer"
+    tx.journal_entry_id = je_id
+    tx.claimed_by = actor.id
+    tx.claimed_at = datetime.now(timezone.utc)
+    write_audit_log(
+        db,
+        actor_user_id=actor.id,
+        actor_username=actor.username,
+        action="bank_tx.draft_posted",
+        resource_type="bank_transaction",
+        resource_id=tx.id,
+        after_snapshot={"claim_status": tx.claim_status, "journal_entry_id": je_id},
+        ip_address=actor.ip_address,
+    )
+
+
+def _discard_bank_tx_draft(db: Session, tx: BankTransaction, req: ApprovalRequest, actor: CurrentUser) -> None:
+    """Shared reject path: leave NO posted entry behind, return the transaction to its prior state."""
+    p = req.payload_json or {}
+    je_id = int(p["journal_entry_id"])
+    db.execute(
+        BankTxAllocation.__table__.delete().where(
+            BankTxAllocation.bank_tx_id == tx.id, BankTxAllocation.journal_entry_id == je_id
+        )
+    )
+    # Reclassification rejects fall back to the still-posted parking entry; fresh claims go back to unclaimed.
+    # The reference MUST be released before the draft entry is deleted, otherwise the FK from
+    # bank_transactions.journal_entry_id blocks the delete.
+    tx.claim_status = str(p.get("restore_status") or "unclaimed")
+    restore_je = p.get("restore_journal_entry_id")
+    tx.journal_entry_id = int(restore_je) if restore_je else None
+    tx.counter_bank_account_id = None
+    if not restore_je:
+        tx.accounting_mode = None
+    db.flush()
+    ledger_service.delete_draft_journal_entry(db, je_id, actor)
+    write_audit_log(
+        db,
+        actor_user_id=actor.id,
+        actor_username=actor.username,
+        action="bank_tx.draft_discarded",
+        resource_type="bank_transaction",
+        resource_id=tx.id,
+        after_snapshot={
+            "claim_status": tx.claim_status,
+            "discarded_journal_entry_id": je_id,
+            "restored_journal_entry_id": tx.journal_entry_id,
+        },
+        ip_address=actor.ip_address,
+    )
+
+
+def _make_draft_handlers(approval_type: str) -> tuple[Any, Any]:
+    def on_approve(db: Session, req: ApprovalRequest, actor: CurrentUser) -> None:
+        tx = db.execute(select(BankTransaction).where(BankTransaction.id == int(req.target_id))).scalar_one_or_none()
+        if not tx:
+            raise AppError("BANK_TX_NOT_FOUND", "关联银行流水不存在", status_code=404)
+        _post_bank_tx_draft(db, tx, req, actor)
+
+    def on_reject(db: Session, req: ApprovalRequest, actor: CurrentUser) -> None:
+        tx = db.execute(select(BankTransaction).where(BankTransaction.id == int(req.target_id))).scalar_one_or_none()
+        if not tx:
+            return
+        _discard_bank_tx_draft(db, tx, req, actor)
+
+    return on_approve, on_reject
 
 
 def _on_approve_bank_settlement(db: Session, req: ApprovalRequest, actor: CurrentUser) -> None:
@@ -2015,9 +2700,51 @@ def serialize_bank_transactions(db: Session, rows: list[BankTransaction]) -> lis
         return []
     currencies = _get_currency_map(db)
     ba_ids = {r.bank_account_id for r in rows}
+    ba_ids |= {r.counter_bank_account_id for r in rows if r.counter_bank_account_id is not None}
     party_ids = {r.party_id for r in rows if r.party_id is not None}
+    tx_ids = [r.id for r in rows]
     bas = {b.id: b for b in db.execute(select(BankAccount).where(BankAccount.id.in_(ba_ids))).scalars().all()}
     parties = {p.id: p for p in db.execute(select(Party).where(Party.id.in_(party_ids))).scalars().all()} if party_ids else {}
+
+    alloc_rows = (
+        db.execute(
+            select(BankTxAllocation)
+            .where(BankTxAllocation.bank_tx_id.in_(tx_ids))
+            .order_by(BankTxAllocation.bank_tx_id, BankTxAllocation.line_no)
+        )
+        .scalars()
+        .all()
+    )
+    alloc_acc_ids = {a.account_id for a in alloc_rows}
+    alloc_party_ids = {a.party_id for a in alloc_rows if a.party_id is not None}
+    accs = {a.id: a for a in db.execute(select(Account).where(Account.id.in_(alloc_acc_ids))).scalars().all()} if alloc_acc_ids else {}
+    alloc_parties = (
+        {p.id: p for p in db.execute(select(Party).where(Party.id.in_(alloc_party_ids))).scalars().all()}
+        if alloc_party_ids
+        else {}
+    )
+    alloc_map: dict[int, list[BankTxAllocationOut]] = {}
+    tx_minor = {r.id: currencies.get(r.currency_code, 2) for r in rows}
+    for a in alloc_rows:
+        acc = accs.get(a.account_id)
+        alloc_map.setdefault(a.bank_tx_id, []).append(
+            BankTxAllocationOut(
+                id=a.id,
+                line_no=a.line_no,
+                account_id=a.account_id,
+                account_code=acc.code if acc else None,
+                account_name=acc.name if acc else None,
+                account_category=acc.category if acc else None,
+                amount=str(quantize_money(a.amount, minor_unit=tx_minor.get(a.bank_tx_id, 2))),
+                business_line_id=a.business_line_id,
+                project_id=a.project_id,
+                party_id=a.party_id,
+                party_name=alloc_parties[a.party_id].name if a.party_id in alloc_parties else None,
+                memo=a.memo,
+                journal_entry_id=a.journal_entry_id,
+            )
+        )
+
     return [
         BankTransactionOut(
             id=r.id,
@@ -2038,6 +2765,14 @@ def serialize_bank_transactions(db: Session, rows: list[BankTransaction]) -> lis
             source_system=r.source_system,
             source_key=r.source_key,
             claim_status=r.claim_status,
+            accounting_mode=r.accounting_mode,
+            counter_bank_account_id=r.counter_bank_account_id,
+            counter_bank_account_code=bas[r.counter_bank_account_id].account_code
+            if r.counter_bank_account_id in bas
+            else None,
+            counter_bank_account_name=bas[r.counter_bank_account_id].account_name
+            if r.counter_bank_account_id in bas
+            else None,
             business_line_id=r.business_line_id,
             project_id=r.project_id,
             party_id=r.party_id,
@@ -2045,6 +2780,7 @@ def serialize_bank_transactions(db: Session, rows: list[BankTransaction]) -> lis
             claimed_subledger_item_id=r.claimed_subledger_item_id,
             subledger_settlement_id=r.subledger_settlement_id,
             journal_entry_id=r.journal_entry_id,
+            allocations=alloc_map.get(r.id, []),
             processing_memo=r.processing_memo,
             claimed_by=r.claimed_by,
             claimed_at=r.claimed_at,
@@ -2345,6 +3081,9 @@ def register_l3_approval_handlers() -> None:
         on_approve=_on_approve_personal_advance,
         on_reject=_on_reject_personal_advance,
     )
+    for _mode_type in ("bank_tx_direct", "bank_tx_transfer", "bank_tx_reclass"):
+        _approve, _reject = _make_draft_handlers(_mode_type)
+        ledger_service.register_approval_handler(_mode_type, on_approve=_approve, on_reject=_reject)
 
 
 # Register immediately on module import (L3 -> L2 unidirectional)
