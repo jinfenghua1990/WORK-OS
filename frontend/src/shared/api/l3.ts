@@ -370,6 +370,14 @@ export const l3Api = {
       method: "PATCH",
       body: JSON.stringify({ business_line_id }),
     }),
+  batchUpdateInvoiceBusinessLine: (invoice_ids: number[], business_line_id: number | null) =>
+    req<{ updated: InvoiceDTO[]; updated_count: number; skipped: { id: number; invoice_no: string; reason: string }[] }>(
+      "/api/v1/treasury/invoices/business-line/batch",
+      {
+        method: "POST",
+        body: JSON.stringify({ invoice_ids, business_line_id }),
+      },
+    ),
   syncFromImports: (entityId?: number) =>
     req<ImportSyncResultDTO>(
       entityId ? `/api/v1/treasury/sync-from-imports?entity_id=${entityId}` : "/api/v1/treasury/sync-from-imports",

@@ -311,6 +311,27 @@ def update_invoice_business_line(
     return service.serialize_invoices(db, [inv])[0]
 
 
+class InvoiceBusinessLineBatchUpdate(BaseModel):
+    invoice_ids: list[int]
+    business_line_id: int | None = None
+
+
+@router.post("/invoices/business-line/batch")
+def batch_update_invoice_business_line(
+    payload: InvoiceBusinessLineBatchUpdate,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES)),
+) -> dict[str, object]:
+    result = service.batch_update_invoice_business_line(
+        db, payload.invoice_ids, payload.business_line_id, actor
+    )
+    return {
+        "updated": service.serialize_invoices(db, result["updated"]),
+        "updated_count": len(result["updated"]),
+        "skipped": result["skipped"],
+    }
+
+
 @router.get("/invoices/input", response_model=list[InvoiceOut])
 def list_input_invoices(
     entity_id: int | None = None,

@@ -1594,6 +1594,77 @@ def update_invoice_business_line(
     return inv
 
 
+BATCH_BUSINESS_LINE_LIMIT = 500
+
+
+def batch_update_invoice_business_line(
+    db: Session,
+    invoice_ids: list[int],
+    business_line_id: int | None,
+    actor: CurrentUser,
+) -> dict[str, Any]:
+    """Assign one business line to many invoices in a single transaction.
+
+    Void invoices are skipped and reported instead of aborting the whole batch,
+    because a mixed selection is normal when a clerk sweeps a whole page.
+    Unknown ids are a hard error: silently dropping them would hide a real
+    mismatch between what the UI showed and what the server holds.
+    """
+    ids: list[int] = []
+    for raw in invoice_ids:
+        value = int(raw)
+        if value not in ids:
+            ids.append(value)
+    if not ids:
+        raise AppError("EMPTY_SELECTION", "未选择任何发票", status_code=400)
+    if len(ids) > BATCH_BUSINESS_LINE_LIMIT:
+        raise AppError(
+            "BATCH_TOO_LARGE",
+            f"单次最多调整 {BATCH_BUSINESS_LINE_LIMIT} 张发票，当前 {len(ids)} 张",
+            status_code=400,
+        )
+    if business_line_id is not None:
+        bl = db.execute(select(BusinessLine).where(BusinessLine.id == business_line_id)).scalar_one_or_none()
+        if not bl or not bl.is_active:
+            raise AppError("INVALID_BUSINESS_LINE", f"业务线 ID {business_line_id} 无效", status_code=400)
+
+    rows = db.execute(select(Invoice).where(Invoice.id.in_(ids))).scalars().all()
+    found = {inv.id: inv for inv in rows}
+    missing = [i for i in ids if i not in found]
+    if missing:
+        raise AppError(
+            "INVOICE_NOT_FOUND",
+            f"以下发票不存在：{', '.join(str(i) for i in missing[:20])}",
+            status_code=404,
+        )
+
+    updated: list[Invoice] = []
+    skipped: list[dict[str, Any]] = []
+    for inv in rows:
+        if inv.tax_status == "void":
+            skipped.append({"id": inv.id, "invoice_no": inv.invoice_no, "reason": "VOID_INVOICE"})
+            continue
+        before_bl = inv.business_line_id
+        inv.business_line_id = business_line_id
+        write_audit_log(
+            db,
+            actor_user_id=actor.id,
+            actor_username=actor.username,
+            action="invoice.update_business_line",
+            resource_type="invoice",
+            resource_id=inv.id,
+            before_snapshot={"business_line_id": before_bl},
+            after_snapshot={"business_line_id": business_line_id, "batch": True},
+            ip_address=actor.ip_address,
+        )
+        updated.append(inv)
+
+    db.commit()
+    for inv in updated:
+        db.refresh(inv)
+    return {"updated": updated, "skipped": skipped}
+
+
 # ---------------------------------------------------------------------------
 # Operating Expenses & Open-Period Allocations / Recall
 # ---------------------------------------------------------------------------

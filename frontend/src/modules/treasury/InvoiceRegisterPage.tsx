@@ -57,6 +57,39 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
     saving: boolean;
     error: string;
   }|null>(null);
+  const [selectedIds,setSelectedIds]=useState<number[]>([]);
+  const [batchLineId,setBatchLineId]=useState<number>();
+  const [batchClear,setBatchClear]=useState(false);
+  const [batchOpen,setBatchOpen]=useState(false);
+  const [batchBusy,setBatchBusy]=useState(false);
+  const [batchError,setBatchError]=useState("");
+  const [batchResult,setBatchResult]=useState<{updated:number;skipped:{id:number;invoice_no:string;reason:string}[]}|null>(null);
+
+  const activeLines=lines.filter(l=>l.is_active&&["coffee","exhibition","alsvid","shared"].includes(l.code));
+
+  async function submitBatch(){
+    if(!canWrite||selectedIds.length===0)return;
+    if(!batchClear&&!batchLineId){
+      setBatchError("请选择要批量设置的归属业务线，或改用「批量清除归属」");
+      return;
+    }
+    setBatchBusy(true);setBatchError("");
+    try{
+      const result=await l3Api.batchUpdateInvoiceBusinessLine(selectedIds,batchClear?null:(batchLineId??null));
+      setBatchResult({updated:result.updated_count,skipped:result.skipped});
+      onNotify(`批量归属完成：成功 ${result.updated_count} 张${result.skipped.length?`，跳过 ${result.skipped.length} 张（作废票）`:""}`);
+      setBatchOpen(false);setSelectedIds([]);setBatchLineId(undefined);setBatchClear(false);
+      setReload(n=>n+1);
+    }catch(e){
+      setBatchError(e instanceof Error?e.message:"批量调整归属失败");
+    }finally{
+      setBatchBusy(false);
+    }
+  }
+
+  function selectUnassignedOnPage(){
+    setSelectedIds(data.items.filter(r=>r.business_line_id===null&&r.tax_status!=="void").map(r=>r.id));
+  }
 
   async function openSplit(row:InvoiceDTO){
     setSplitModal({
@@ -170,6 +203,8 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
       .finally(()=>{if(active)setLoading(false)});
     return ()=>{active=false};
   },[canRead,direction,entityId,year,assignment,search,page,pageSize,reload]);
+  // A selection made under one filter must not silently survive a different scope.
+  useEffect(()=>{setSelectedIds([])},[direction,entityId,year,assignment,search]);
 
   async function upload(){
     if (!file||!uploadEntity||!canWrite) return;
@@ -219,8 +254,34 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
       </Space>
     </div>
     {failure&&<Alert style={{marginTop:12}} showIcon type="error" message="发票加载失败" description={failure} action={<Button size="small" onClick={()=>setReload(n=>n+1)}>重试</Button>}/>}
+    {batchResult&&(batchResult.skipped.length>0)&&<Alert style={{marginTop:12}} closable onClose={()=>setBatchResult(null)} showIcon type="warning" message={`批量归属完成：成功 ${batchResult.updated} 张，跳过 ${batchResult.skipped.length} 张`} description={<div style={{maxHeight:120,overflow:"auto"}}>{batchResult.skipped.map(s=><div key={s.id}>发票 {s.invoice_no}：{s.reason==="VOID_INVOICE"?"作废发票不可调整归属":s.reason}</div>)}</div>}/>}
+    {canWrite&&<div className="card" style={{padding:12,marginTop:12}}>
+      <Space wrap>
+        <Tag color={selectedIds.length?"blue":"default"}>已选 {selectedIds.length} 张</Tag>
+        <Select
+          style={{width:220}}
+          placeholder="批量归属到业务线"
+          allowClear
+          value={batchLineId}
+          disabled={batchClear}
+          options={activeLines.map(l=>({value:l.id,label:l.name}))}
+          onChange={v=>{setBatchLineId(v);setBatchClear(false)}}
+        />
+        <Button type="primary" disabled={selectedIds.length===0||batchClear||!batchLineId} onClick={()=>{setBatchError("");setBatchOpen(true)}}>批量设置归属</Button>
+        <Button danger disabled={selectedIds.length===0} onClick={()=>{setBatchClear(true);setBatchLineId(undefined);setBatchError("");setBatchOpen(true)}}>批量清除归属</Button>
+        <Button disabled={selectedIds.length===0} onClick={()=>setSelectedIds([])}>取消选择</Button>
+        <Button onClick={selectUnassignedOnPage} disabled={!data.items.some(r=>r.business_line_id===null&&r.tax_status!=="void")}>选中本页未归属</Button>
+        <span style={{color:"#8c8c8c",fontSize:12}}>勾选跨页保留；单次最多 500 张；作废发票会被跳过并提示。</span>
+      </Space>
+    </div>}
     <div className="card" style={{marginTop:12}}>
       <Table<InvoiceDTO> size="small" rowKey="id" loading={loading} dataSource={data.items} scroll={{x:1850}}
+        rowSelection={canWrite?{
+          selectedRowKeys:selectedIds,
+          preserveSelectedRowKeys:true,
+          onChange:keys=>setSelectedIds(keys as number[]),
+          getCheckboxProps:r=>({disabled:r.tax_status==="void",name:r.invoice_no}),
+        }:undefined}
         pagination={{current:page,pageSize,total:data.total,showSizeChanger:true,pageSizeOptions:[20,50,100],showTotal:n=>`共 ${n} 张`}}
         onChange={p=>{setPage(p.pageSize!==pageSize?1:p.current??1);setPageSize(p.pageSize??50)}}
         locale={{emptyText:failure?"读取失败":loading?"正在读取":"当前范围暂无发票台账数据"}}
@@ -348,6 +409,15 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
       <Button size="small" onClick={()=>setSplitModal(p=>p?{...p,rows:[...p.rows,{target:undefined,net:"",tax:"0"}]}:null)}>+ 增加拆分行</Button>
       <Input.TextArea rows={2} style={{marginTop:10}} value={splitModal.reason} placeholder="分配或撤回原因（必填）" onChange={e=>setSplitModal(p=>p?{...p,reason:e.target.value}:null)}/>
     </Modal>}
+    <Modal open={batchOpen} title={batchClear?"批量清除归属":"批量设置归属"} onCancel={()=>{if(!batchBusy)setBatchOpen(false)}} onOk={()=>void submitBatch()} okText="确认执行" cancelText="取消" confirmLoading={batchBusy} okButtonProps={{danger:batchClear}} maskClosable={!batchBusy} closable={!batchBusy}>
+      <Alert type={batchClear?"warning":"info"} showIcon message={batchClear?`将把已选 ${selectedIds.length} 张发票的归属清空为「未归属」。`:`将把已选 ${selectedIds.length} 张发票的归属设置为「${businessName(batchLineId??null)}」。`}/>
+      <div style={{marginTop:12,fontSize:13,color:"#595959"}}>
+        <div>· 每张发票写入一条审计日志，整批在同一个事务内提交，失败则全部不生效。</div>
+        <div>· 作废发票会被跳过并在完成后列出。</div>
+        <div>· 这里只改台账归属，不产生分配、过账或核销。</div>
+      </div>
+      {batchError&&<Alert style={{marginTop:12}} type="error" showIcon message={batchError}/>}
+    </Modal>
     {face&&<InvoicePreview data={face.data} loading={face.loading} error={face.error} close={()=>setFace(null)}
       project={businessName(face.row.business_line_id)}
       actions={<>
