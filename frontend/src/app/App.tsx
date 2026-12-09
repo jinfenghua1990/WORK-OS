@@ -268,7 +268,7 @@ function AuthenticatedWorkbench({
             <div className="wos-sidebar-footer-row">
               <span>主线服务端口</span>
               <span className="mono" style={{ color: "#059669", fontWeight: 600 }}>
-                :8280
+                :8380
               </span>
             </div>
           </div>
