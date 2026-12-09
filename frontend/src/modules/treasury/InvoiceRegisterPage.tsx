@@ -356,7 +356,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
               style={{width:"100%"}}
               loading={savingId===r.id}
               value={r.business_line_id??undefined}
-              options={lines.filter(l=>l.is_active).map(l=>({value:l.id,label:l.name}))}
+              options={activeLines.map(l=>({value:l.id,label:l.name}))}
               onChange={v=>void changeBusinessLine(r,v)}
             />
           ):businessName(r.business_line_id)},
