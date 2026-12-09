@@ -485,3 +485,27 @@ def test_stage3_l3_end_to_end_rules_and_controls(stage3_client) -> None:
     tb = client.get(f"/api/v1/ledger/trial-balance?entity_id={entity_id}").json()
     assert tb["balanced"] is True
     assert tb["total_debit"] == tb["total_credit"]
+
+    # Custom user table preferences (column order & visibility persistence)
+    pref_key = f"treasury_bank_{suffix}"
+    p_get0 = client.get(f"/api/v1/foundation/table-preferences/{pref_key}")
+    assert p_get0.status_code == 200
+    assert p_get0.json()["columns"] == []
+
+    p_put = client.put(
+        f"/api/v1/foundation/table-preferences/{pref_key}",
+        json={
+            "columns": [
+                {"key": "amount", "visible": True, "order": 0},
+                {"key": "raw_summary", "visible": False, "order": 1},
+            ]
+        },
+    )
+    assert p_put.status_code == 200
+    p_get1 = client.get(f"/api/v1/foundation/table-preferences/{pref_key}")
+    assert p_get1.status_code == 200
+    assert len(p_get1.json()["columns"]) == 2
+    assert p_get1.json()["columns"][0]["key"] == "amount"
+
+    assert client.delete(f"/api/v1/foundation/table-preferences/{pref_key}").status_code == 200
+    assert client.get(f"/api/v1/foundation/table-preferences/{pref_key}").json()["columns"] == []

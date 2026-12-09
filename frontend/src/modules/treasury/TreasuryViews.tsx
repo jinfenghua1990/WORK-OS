@@ -22,6 +22,7 @@ import {
   type UserProfile,
 } from "../../shared/api/l1";
 import { l2Api, type AccountItem, type SubledgerItemDTO } from "../../shared/api/l2";
+import { ConfigurableTable, type TableColumnDef } from "../../shared/components/ConfigurableTable";
 import {
   l3Api,
   type BankAccountDTO,
@@ -283,6 +284,209 @@ export function BankTransactionsPage({ onNotify, onNavigate }: TreasuryPageProps
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   };
 
+  const bankColumns = useMemo<TableColumnDef<BankTransactionDTO>[]>(
+    () => [
+      {
+        key: "select",
+        titleText: "勾选",
+        locked: true,
+        width: 34,
+        label: <input type="checkbox" checked={allVisibleSelected} onChange={toggleAllVisible} />,
+        render: (tx) => (
+          <input type="checkbox" checked={selectedIds.includes(tx.id)} onChange={() => toggleOne(tx.id)} />
+        ),
+      },
+      {
+        key: "tx_meta",
+        titleText: "日期 / 账户 / 流水号",
+        label: "日期 / 账户 / 流水号",
+        render: (tx) => (
+          <>
+            <div className="cell-primary mono">{tx.tx_date}</div>
+            <div className="cell-sub mono">
+              {tx.bank_account_code ?? tx.raw_account_ref} · {tx.source_key}
+            </div>
+          </>
+        ),
+      },
+      {
+        key: "amount",
+        titleText: "方向 / 金额",
+        label: "方向 / 金额",
+        align: "right",
+        render: (tx) => (
+          <>
+            <div
+              className="mono-num"
+              style={{ fontWeight: 700, color: tx.direction === "in" ? "var(--emerald-text)" : "var(--rose-text)" }}
+            >
+              {tx.direction === "in" ? "+" : "-"}
+              {tx.amount}
+            </div>
+            <div className="cell-sub">{tx.currency_code}</div>
+          </>
+        ),
+      },
+      {
+        key: "raw_summary",
+        titleText: "原始摘要(不可变)",
+        label: "原始摘要 (不可变)",
+        render: (tx) => (
+          <div style={{ maxWidth: 240, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={tx.raw_summary}>
+            {tx.raw_summary || "—"}
+          </div>
+        ),
+      },
+      {
+        key: "business_line",
+        titleText: "业务线归属",
+        label: "业务线归属",
+        minWidth: 140,
+        render: (tx) => {
+          const isUnclaimed = tx.claim_status === "unclaimed";
+          const draft = rowDrafts[tx.id] ?? {
+            business_line_id: tx.business_line_id ? String(tx.business_line_id) : "",
+            party_id: tx.party_id ? String(tx.party_id) : "",
+            claim_mode: "subledger" as const,
+            subledger_item_id: "",
+          };
+          return isUnclaimed ? (
+            <select
+              className="wos-input"
+              style={{ minWidth: 0, width: "100%", height: 28, fontSize: 12 }}
+              value={draft.business_line_id}
+              onChange={(e) => updateDraft(tx.id, { business_line_id: e.target.value })}
+            >
+              <option value="">未指定业务线</option>
+              {businessLines.map((b) => (
+                <option key={b.id} value={b.id}>
+                  {b.name}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <span style={{ fontSize: 12.5 }}>{tx.business_line_id ? blMap[tx.business_line_id] ?? `#${tx.business_line_id}` : "—"}</span>
+          );
+        },
+      },
+      {
+        key: "party",
+        titleText: "往来单位归属",
+        label: "往来单位归属",
+        minWidth: 165,
+        render: (tx) => {
+          const isUnclaimed = tx.claim_status === "unclaimed";
+          const draft = rowDrafts[tx.id] ?? {
+            business_line_id: tx.business_line_id ? String(tx.business_line_id) : "",
+            party_id: tx.party_id ? String(tx.party_id) : "",
+            claim_mode: "subledger" as const,
+            subledger_item_id: "",
+          };
+          return isUnclaimed ? (
+            <select
+              className="wos-input"
+              style={{ minWidth: 0, width: "100%", height: 28, fontSize: 12 }}
+              value={draft.party_id}
+              onChange={(e) => updateDraft(tx.id, { party_id: e.target.value })}
+            >
+              <option value="">未指定往来单位</option>
+              {parties.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <span style={{ fontSize: 12.5 }}>{tx.party_name || "—"}</span>
+          );
+        },
+      },
+      {
+        key: "claim_target",
+        titleText: "认领方式 & 核销子账",
+        label: "认领方式 & 核销子账",
+        minWidth: 220,
+        render: (tx) => {
+          const isUnclaimed = tx.claim_status === "unclaimed";
+          const draft = rowDrafts[tx.id] ?? {
+            business_line_id: tx.business_line_id ? String(tx.business_line_id) : "",
+            party_id: tx.party_id ? String(tx.party_id) : "",
+            claim_mode: "subledger" as const,
+            subledger_item_id: "",
+          };
+          const allowTypes = tx.direction === "in" ? ["ar", "advance_in"] : ["ap", "employee_ap", "advance_out"];
+          const compatSls = subledgers.filter((s) => allowTypes.includes(s.item_type) && s.currency_code === tx.currency_code);
+          return isUnclaimed ? (
+            <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
+              <select
+                className="wos-input"
+                style={{ minWidth: 88, width: 88, height: 28, fontSize: 12, padding: "0 6px" }}
+                value={draft.claim_mode}
+                onChange={(e) =>
+                  updateDraft(tx.id, { claim_mode: e.target.value as "subledger" | "suspense", subledger_item_id: "" })
+                }
+              >
+                <option value="subledger">核销子账</option>
+                <option value="suspense">暂挂1999</option>
+              </select>
+              {draft.claim_mode === "subledger" && (
+                <select
+                  className="wos-input"
+                  style={{ minWidth: 0, flex: 1, height: 28, fontSize: 12, padding: "0 6px" }}
+                  value={draft.subledger_item_id}
+                  onChange={(e) => updateDraft(tx.id, { subledger_item_id: e.target.value })}
+                >
+                  <option value="">选子账({compatSls.length})</option>
+                  {compatSls.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.item_no} ({s.remaining_orig_amount})
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+          ) : (
+            <span className="mono" style={{ color: "var(--text-muted)" }}>
+              {tx.claimed_subledger_item_id ? `SL#${tx.claimed_subledger_item_id}` : "1999 暂挂"}
+            </span>
+          );
+        },
+      },
+      {
+        key: "claim_status",
+        titleText: "认领状态",
+        label: "认领状态",
+        render: (tx) => {
+          const st = CLAIM_STATUS_LABELS[tx.claim_status] ?? { label: tx.claim_status, cls: "pill-neutral" };
+          return <StatusPill cls={st.cls} label={st.label} />;
+        },
+      },
+      {
+        key: "actions",
+        titleText: "操作",
+        label: "操作",
+        align: "right",
+        locked: true,
+        render: (tx) =>
+          tx.claim_status === "unclaimed" ? (
+            <div style={{ display: "inline-flex", gap: 4 }}>
+              <button className="btn btn-sm" disabled={busy} onClick={() => void handleSaveRowDimensions(tx)}>
+                存归属
+              </button>
+              <button className="btn btn-primary btn-sm" disabled={busy} onClick={() => void handleRowClaim(tx)}>
+                认领
+              </button>
+            </div>
+          ) : (
+            <span className="mono" style={{ color: "var(--text-muted)" }}>
+              {tx.journal_entry_id ? `JE#${tx.journal_entry_id}` : "审批中"}
+            </span>
+          ),
+      },
+    ],
+    [allVisibleSelected, selectedIds, rowDrafts, businessLines, parties, subledgers, blMap, busy],
+  );
+
   return (
     <div>
       <div className="wos-page-header">
@@ -461,166 +665,13 @@ export function BankTransactionsPage({ onNotify, onNavigate }: TreasuryPageProps
           </button>
         </div>
 
-        <div className="wos-table-wrap">
-          <table className="wos-table">
-            <thead>
-              <tr>
-                <th style={{ width: 34 }}>
-                  <input type="checkbox" checked={allVisibleSelected} onChange={toggleAllVisible} />
-                </th>
-                <th>日期 / 账户 / 流水号</th>
-                <th className="align-right">方向 / 金额</th>
-                <th>原始摘要 (不可变)</th>
-                <th style={{ minWidth: 140 }}>业务线归属</th>
-                <th style={{ minWidth: 165 }}>往来单位归属</th>
-                <th style={{ minWidth: 220 }}>认领方式 & 核销子账</th>
-                <th>认领状态</th>
-                <th className="align-right">操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              {filteredTxs.map((tx) => {
-                const st = CLAIM_STATUS_LABELS[tx.claim_status] ?? { label: tx.claim_status, cls: "pill-neutral" };
-                const draft = rowDrafts[tx.id] ?? {
-                  business_line_id: tx.business_line_id ? String(tx.business_line_id) : "",
-                  party_id: tx.party_id ? String(tx.party_id) : "",
-                  claim_mode: "subledger" as const,
-                  subledger_item_id: "",
-                };
-                const allowTypes = tx.direction === "in" ? ["ar", "advance_in"] : ["ap", "employee_ap", "advance_out"];
-                const compatSls = subledgers.filter((s) => allowTypes.includes(s.item_type) && s.currency_code === tx.currency_code);
-                const isUnclaimed = tx.claim_status === "unclaimed";
-
-                return (
-                  <tr key={tx.id}>
-                    <td>
-                      <input type="checkbox" checked={selectedIds.includes(tx.id)} onChange={() => toggleOne(tx.id)} />
-                    </td>
-                    <td>
-                      <div className="cell-primary mono">{tx.tx_date}</div>
-                      <div className="cell-sub mono">
-                        {tx.bank_account_code ?? tx.raw_account_ref} · {tx.source_key}
-                      </div>
-                    </td>
-                    <td className="align-right">
-                      <div
-                        className="mono-num"
-                        style={{ fontWeight: 700, color: tx.direction === "in" ? "var(--emerald-text)" : "var(--rose-text)" }}
-                      >
-                        {tx.direction === "in" ? "+" : "-"}
-                        {tx.amount}
-                      </div>
-                      <div className="cell-sub">{tx.currency_code}</div>
-                    </td>
-                    <td style={{ maxWidth: 240, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={tx.raw_summary}>
-                      {tx.raw_summary || "—"}
-                    </td>
-                    <td>
-                      {isUnclaimed ? (
-                        <select
-                          className="wos-input"
-                          style={{ minWidth: 0, width: "100%", height: 28, fontSize: 12 }}
-                          value={draft.business_line_id}
-                          onChange={(e) => updateDraft(tx.id, { business_line_id: e.target.value })}
-                        >
-                          <option value="">未指定业务线</option>
-                          {businessLines.map((b) => (
-                            <option key={b.id} value={b.id}>
-                              {b.name}
-                            </option>
-                          ))}
-                        </select>
-                      ) : (
-                        <span style={{ fontSize: 12.5 }}>{tx.business_line_id ? blMap[tx.business_line_id] ?? `#${tx.business_line_id}` : "—"}</span>
-                      )}
-                    </td>
-                    <td>
-                      {isUnclaimed ? (
-                        <select
-                          className="wos-input"
-                          style={{ minWidth: 0, width: "100%", height: 28, fontSize: 12 }}
-                          value={draft.party_id}
-                          onChange={(e) => updateDraft(tx.id, { party_id: e.target.value })}
-                        >
-                          <option value="">未指定往来单位</option>
-                          {parties.map((p) => (
-                            <option key={p.id} value={p.id}>
-                              {p.name}
-                            </option>
-                          ))}
-                        </select>
-                      ) : (
-                        <span style={{ fontSize: 12.5 }}>{tx.party_name || "—"}</span>
-                      )}
-                    </td>
-                    <td>
-                      {isUnclaimed ? (
-                        <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
-                          <select
-                            className="wos-input"
-                            style={{ minWidth: 88, width: 88, height: 28, fontSize: 12, padding: "0 6px" }}
-                            value={draft.claim_mode}
-                            onChange={(e) =>
-                              updateDraft(tx.id, { claim_mode: e.target.value as "subledger" | "suspense", subledger_item_id: "" })
-                            }
-                          >
-                            <option value="subledger">核销子账</option>
-                            <option value="suspense">暂挂1999</option>
-                          </select>
-                          {draft.claim_mode === "subledger" && (
-                            <select
-                              className="wos-input"
-                              style={{ minWidth: 0, flex: 1, height: 28, fontSize: 12, padding: "0 6px" }}
-                              value={draft.subledger_item_id}
-                              onChange={(e) => updateDraft(tx.id, { subledger_item_id: e.target.value })}
-                            >
-                              <option value="">选子账({compatSls.length})</option>
-                              {compatSls.map((s) => (
-                                <option key={s.id} value={s.id}>
-                                  {s.item_no} ({s.remaining_orig_amount})
-                                </option>
-                              ))}
-                            </select>
-                          )}
-                        </div>
-                      ) : (
-                        <span className="mono" style={{ color: "var(--text-muted)" }}>
-                          {tx.claimed_subledger_item_id ? `SL#${tx.claimed_subledger_item_id}` : "1999 暂挂"}
-                        </span>
-                      )}
-                    </td>
-                    <td>
-                      <StatusPill cls={st.cls} label={st.label} />
-                    </td>
-                    <td className="align-right">
-                      {isUnclaimed ? (
-                        <div style={{ display: "inline-flex", gap: 4 }}>
-                          <button className="btn btn-sm" disabled={busy} onClick={() => void handleSaveRowDimensions(tx)}>
-                            存归属
-                          </button>
-                          <button className="btn btn-primary btn-sm" disabled={busy} onClick={() => void handleRowClaim(tx)}>
-                            认领
-                          </button>
-                        </div>
-                      ) : (
-                        <span className="mono" style={{ color: "var(--text-muted)" }}>
-                          {tx.journal_entry_id ? `JE#${tx.journal_entry_id}` : "审批中"}
-                        </span>
-                      )}
-                    </td>
-                  </tr>
-                );
-              })}
-              {filteredTxs.length === 0 && (
-                <tr>
-                  <td colSpan={9} style={{ textAlign: "center", padding: 32, color: "var(--text-muted)" }}>
-                    暂无匹配的银行流水。可点击右上角「从已确认导入批次同步」将已入库数据物化至本池。
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
+        <ConfigurableTable
+          tableKey="treasury_bank_transactions"
+          columns={bankColumns}
+          rows={filteredTxs}
+          rowKey={(tx) => tx.id}
+          emptyText="暂无匹配的银行流水。可点击右上角「从已确认导入批次同步」将已入库数据物化至本池。"
+        />
       </div>
     </div>
   );
@@ -748,6 +799,81 @@ function InvoicePoolBase({
   const blueCount = useMemo(() => invoices.filter((i) => !i.is_red).length, [invoices]);
   const redCount = useMemo(() => invoices.filter((i) => i.is_red).length, [invoices]);
 
+  const invoiceColumns = useMemo<TableColumnDef<InvoiceDTO>[]>(
+    () => [
+      { key: "issue_date", label: "开票日期", render: (inv) => <span className="mono">{inv.issue_date}</span> },
+      { key: "invoice_no", label: "发票号码", render: (inv) => <span className="mono">{inv.invoice_no}</span> },
+      {
+        key: "is_red",
+        label: "蓝/红",
+        render: (inv) => <StatusPill cls={inv.is_red ? "pill-danger" : "pill-info"} label={inv.is_red ? "红票" : "蓝票"} />,
+      },
+      {
+        key: "counterparty_name",
+        label: "往来单位",
+        render: (inv) => (
+          <div style={{ maxWidth: 220, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+            {inv.counterparty_name || "—"}
+          </div>
+        ),
+      },
+      {
+        key: "amount_excl_tax",
+        label: "不含税金额",
+        align: "right",
+        render: (inv) => <span className="mono-num">{inv.amount_excl_tax}</span>,
+      },
+      {
+        key: "tax_amount",
+        label: "税额",
+        align: "right",
+        render: (inv) => <span className="mono-num">{inv.tax_amount}</span>,
+      },
+      {
+        key: "total_amount",
+        label: "价税合计",
+        align: "right",
+        render: (inv) => <span className="mono-num" style={{ fontWeight: 600 }}>{inv.total_amount}</span>,
+      },
+      {
+        key: "tax_status",
+        label: "税务状态",
+        render: (inv) => {
+          const ts = TAX_STATUS_LABELS[inv.tax_status] ?? { label: inv.tax_status, cls: "pill-neutral" };
+          return <StatusPill cls={ts.cls} label={ts.label} />;
+        },
+      },
+      {
+        key: "extra",
+        titleText: isInput ? "报销绑定 / 认证" : "关联原蓝票 / 订单号",
+        label: isInput ? "报销绑定 / 认证" : "关联原蓝票 / 订单号",
+        render: (inv) =>
+          isInput ? (
+            <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+              {inv.bound_to_advance && <StatusPill cls="pill-success" label="已报销绑定" />}
+              {inv.tax_status === "pending" && !inv.is_red && (
+                <button className="btn btn-sm" disabled={busy} onClick={() => void handleSubmitTaxCert(inv, "verified_deductible")}>
+                  申请认证抵扣
+                </button>
+              )}
+              {inv.tax_status === "verified_deductible" && (
+                <button className="btn btn-sm" disabled={busy} onClick={() => void handleSubmitTaxCert(inv, "non_deductible")}>
+                  进项转出
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="cell-sub" style={{ marginTop: 0 }}>
+              {inv.original_invoice_no ? `冲:${inv.original_invoice_no}` : ""}
+              {inv.source_order_refs.length > 0 ? ` 订单:${inv.source_order_refs.join(",")}` : ""}
+              {!inv.original_invoice_no && inv.source_order_refs.length === 0 ? "—" : ""}
+            </div>
+          ),
+      },
+    ],
+    [isInput, busy],
+  );
+
   return (
     <div>
       <div className="wos-page-header">
@@ -839,86 +965,13 @@ function InvoicePoolBase({
           />
         </div>
 
-        <div className="wos-table-wrap">
-          <table className="wos-table">
-            <thead>
-              <tr>
-                <th>开票日期</th>
-                <th>发票号码</th>
-                <th>蓝/红</th>
-                <th>往来单位</th>
-                <th className="align-right">不含税金额</th>
-                <th className="align-right">税额</th>
-                <th className="align-right">价税合计</th>
-                <th>税务状态</th>
-                <th>{isInput ? "报销绑定 / 认证" : "关联原蓝票 / 订单号"}</th>
-              </tr>
-            </thead>
-            <tbody>
-              {filteredInvoices.map((inv) => {
-                const ts = TAX_STATUS_LABELS[inv.tax_status] ?? { label: inv.tax_status, cls: "pill-neutral" };
-                return (
-                  <tr key={inv.id}>
-                    <td className="mono">{inv.issue_date}</td>
-                    <td className="mono">{inv.invoice_no}</td>
-                    <td>
-                      <StatusPill cls={inv.is_red ? "pill-danger" : "pill-info"} label={inv.is_red ? "红票" : "蓝票"} />
-                    </td>
-                    <td style={{ maxWidth: 220, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {inv.counterparty_name || "—"}
-                    </td>
-                    <td className="align-right mono-num">{inv.amount_excl_tax}</td>
-                    <td className="align-right mono-num">{inv.tax_amount}</td>
-                    <td className="align-right mono-num" style={{ fontWeight: 600 }}>
-                      {inv.total_amount}
-                    </td>
-                    <td>
-                      <StatusPill cls={ts.cls} label={ts.label} />
-                    </td>
-                    <td>
-                      {isInput ? (
-                        <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-                          {inv.bound_to_advance && <StatusPill cls="pill-success" label="已报销绑定" />}
-                          {inv.tax_status === "pending" && !inv.is_red && (
-                            <button
-                              className="btn btn-sm"
-                              disabled={busy}
-                              onClick={() => void handleSubmitTaxCert(inv, "verified_deductible")}
-                            >
-                              申请认证抵扣
-                            </button>
-                          )}
-                          {inv.tax_status === "verified_deductible" && (
-                            <button
-                              className="btn btn-sm"
-                              disabled={busy}
-                              onClick={() => void handleSubmitTaxCert(inv, "non_deductible")}
-                            >
-                              进项转出
-                            </button>
-                          )}
-                        </div>
-                      ) : (
-                        <div className="cell-sub" style={{ marginTop: 0 }}>
-                          {inv.original_invoice_no ? `冲:${inv.original_invoice_no}` : ""}
-                          {inv.source_order_refs.length > 0 ? ` 订单:${inv.source_order_refs.join(",")}` : ""}
-                          {!inv.original_invoice_no && inv.source_order_refs.length === 0 ? "—" : ""}
-                        </div>
-                      )}
-                    </td>
-                  </tr>
-                );
-              })}
-              {filteredInvoices.length === 0 && (
-                <tr>
-                  <td colSpan={9} style={{ textAlign: "center", padding: 32, color: "var(--text-muted)" }}>
-                    暂无匹配的{isInput ? "进项" : "销项"}发票。
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
+        <ConfigurableTable
+          tableKey={isInput ? "treasury_invoices_input" : "treasury_invoices_output"}
+          columns={invoiceColumns}
+          rows={filteredInvoices}
+          rowKey={(inv) => inv.id}
+          emptyText={`暂无匹配的${isInput ? "进项" : "销项"}发票。`}
+        />
       </div>
 
       {showCreate && (
@@ -1147,84 +1200,61 @@ export function OperatingExpensesPage({ onNotify }: TreasuryPageProps) {
       </div>
 
       <div className="card">
-        <div className="wos-table-wrap">
-          <table className="wos-table">
-            <thead>
-              <tr>
-                <th>费用单号</th>
-                <th>日期</th>
-                <th>科目</th>
-                <th>摘要</th>
-                <th className="align-right">总额</th>
-                <th className="align-right">已分摊 / 剩余</th>
-                <th>分摊明细</th>
-                <th className="align-right">操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              {expenses.map((ex) => (
-                <tr key={ex.id}>
-                  <td className="mono">{ex.expense_no}</td>
-                  <td className="mono">{ex.expense_date}</td>
-                  <td>
-                    {ex.account_code} {ex.account_name}
-                  </td>
-                  <td>{ex.description}</td>
-                  <td className="align-right mono-num" style={{ fontWeight: 600 }}>
-                    {ex.amount}
-                  </td>
-                  <td className="align-right mono-num">
-                    {ex.allocated_amount} / {ex.remaining_amount}
-                  </td>
-                  <td>
-                    {ex.allocations.length === 0 ? (
-                      <span className="cell-sub" style={{ marginTop: 0 }}>未分摊</span>
-                    ) : (
-                      ex.allocations.map((a) => (
-                        <div key={a.id} style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 4 }}>
-                          <StatusPill
-                            cls={a.status === "active" ? "pill-success" : "pill-neutral"}
-                            label={`${a.target_business_line_name ?? `项目#${a.target_project_id}`}: ${a.allocated_amount}`}
-                          />
-                          {a.status === "active" && (
-                            <button
-                              className="btn btn-sm"
-                              disabled={busy}
-                              onClick={() => void handleRecall(a.id, a.allocation_date)}
-                            >
-                              <RollbackOutlined /> 撤回
-                            </button>
-                          )}
-                        </div>
-                      ))
-                    )}
-                  </td>
-                  <td className="align-right">
-                    {ex.allocation_status !== "allocated" && (
-                      <button
-                        className="btn btn-primary btn-sm"
-                        onClick={() => {
-                          setAllocExp(ex);
-                          setAllocAmt(ex.remaining_amount);
-                          setTargetBlId(businessLines[0] ? String(businessLines[0].id) : "");
-                        }}
-                      >
-                        分摊
-                      </button>
-                    )}
-                  </td>
-                </tr>
-              ))}
-              {expenses.length === 0 && (
-                <tr>
-                  <td colSpan={8} style={{ textAlign: "center", padding: 32, color: "var(--text-muted)" }}>
-                    暂无经营费用记录
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
+        <ConfigurableTable
+          tableKey="treasury_operating_expenses"
+          rows={expenses}
+          rowKey={(ex) => ex.id}
+          emptyText="暂无经营费用记录"
+          columns={[
+            { key: "expense_no", label: "费用单号", render: (ex) => <span className="mono">{ex.expense_no}</span> },
+            { key: "expense_date", label: "日期", render: (ex) => <span className="mono">{ex.expense_date}</span> },
+            { key: "account", label: "科目", render: (ex) => `${ex.account_code ?? ""} ${ex.account_name ?? ""}` },
+            { key: "description", label: "摘要", render: (ex) => ex.description },
+            { key: "amount", label: "总额", align: "right", render: (ex) => <span className="mono-num" style={{ fontWeight: 600 }}>{ex.amount}</span> },
+            { key: "alloc_prog", label: "已分摊 / 剩余", align: "right", render: (ex) => <span className="mono-num">{ex.allocated_amount} / {ex.remaining_amount}</span> },
+            {
+              key: "allocations",
+              label: "分摊明细",
+              render: (ex) =>
+                ex.allocations.length === 0 ? (
+                  <span className="cell-sub" style={{ marginTop: 0 }}>未分摊</span>
+                ) : (
+                  ex.allocations.map((a) => (
+                    <div key={a.id} style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 4 }}>
+                      <StatusPill
+                        cls={a.status === "active" ? "pill-success" : "pill-neutral"}
+                        label={`${a.target_business_line_name ?? `项目#${a.target_project_id}`}: ${a.allocated_amount}`}
+                      />
+                      {a.status === "active" && (
+                        <button className="btn btn-sm" disabled={busy} onClick={() => void handleRecall(a.id, a.allocation_date)}>
+                          <RollbackOutlined /> 撤回
+                        </button>
+                      )}
+                    </div>
+                  ))
+                ),
+            },
+            {
+              key: "actions",
+              label: "操作",
+              align: "right",
+              locked: true,
+              render: (ex) =>
+                ex.allocation_status !== "allocated" ? (
+                  <button
+                    className="btn btn-primary btn-sm"
+                    onClick={() => {
+                      setAllocExp(ex);
+                      setAllocAmt(ex.remaining_amount);
+                      setTargetBlId(businessLines[0] ? String(businessLines[0].id) : "");
+                    }}
+                  >
+                    分摊
+                  </button>
+                ) : null,
+            },
+          ]}
+        />
       </div>
 
       {allocExp && (
@@ -1434,58 +1464,52 @@ export function PersonalAdvancesPage({ onNotify, onNavigate }: TreasuryPageProps
       </div>
 
       <div className="card">
-        <div className="wos-table-wrap">
-          <table className="wos-table">
-            <thead>
-              <tr>
-                <th>报销单号</th>
-                <th>日期</th>
-                <th>垫付人</th>
-                <th className="align-right">报销总额</th>
-                <th>绑定进项发票明细</th>
-                <th>状态</th>
-                <th>凭证 / 子账</th>
-              </tr>
-            </thead>
-            <tbody>
-              {advances.map((adv) => {
+        <ConfigurableTable
+          tableKey="treasury_personal_advances"
+          rows={advances}
+          rowKey={(adv) => adv.id}
+          emptyText="暂无个人垫付报销单"
+          columns={[
+            { key: "advance_no", label: "报销单号", render: (adv) => <span className="mono">{adv.advance_no}</span> },
+            { key: "claim_date", label: "日期", render: (adv) => <span className="mono">{adv.claim_date}</span> },
+            { key: "employee", label: "垫付人", render: (adv) => adv.employee_name ?? `#${adv.employee_party_id}` },
+            {
+              key: "total_amount",
+              label: "报销总额",
+              align: "right",
+              render: (adv) => <span className="mono-num" style={{ fontWeight: 600 }}>{adv.total_amount} {adv.currency_code}</span>,
+            },
+            {
+              key: "items",
+              label: "绑定进项发票明细",
+              render: (adv) =>
+                adv.items.map((it) => (
+                  <div key={it.id} className="cell-sub" style={{ marginTop: 0 }}>
+                    <span className="mono">{it.invoice_no}</span> · {it.claim_mode === "ap_transfer" ? "债权转移" : it.expense_account_code} ·{" "}
+                    <strong>{it.amount}</strong>
+                  </div>
+                )),
+            },
+            {
+              key: "status",
+              label: "状态",
+              render: (adv) => {
                 const st = ADVANCE_STATUS_LABELS[adv.status] ?? { label: adv.status, cls: "pill-neutral" };
-                return (
-                  <tr key={adv.id}>
-                    <td className="mono">{adv.advance_no}</td>
-                    <td className="mono">{adv.claim_date}</td>
-                    <td>{adv.employee_name ?? `#${adv.employee_party_id}`}</td>
-                    <td className="align-right mono-num" style={{ fontWeight: 600 }}>
-                      {adv.total_amount} {adv.currency_code}
-                    </td>
-                    <td>
-                      {adv.items.map((it) => (
-                        <div key={it.id} className="cell-sub" style={{ marginTop: 0 }}>
-                          <span className="mono">{it.invoice_no}</span> · {it.claim_mode === "ap_transfer" ? "债权转移" : it.expense_account_code} ·{" "}
-                          <strong>{it.amount}</strong>
-                        </div>
-                      ))}
-                    </td>
-                    <td>
-                      <StatusPill cls={st.cls} label={st.label} />
-                    </td>
-                    <td className="mono">
-                      {adv.journal_entry_id ? `JE#${adv.journal_entry_id}` : "—"}
-                      {adv.employee_subledger_item_id ? ` / SL#${adv.employee_subledger_item_id}` : ""}
-                    </td>
-                  </tr>
-                );
-              })}
-              {advances.length === 0 && (
-                <tr>
-                  <td colSpan={7} style={{ textAlign: "center", padding: 32, color: "var(--text-muted)" }}>
-                    暂无个人垫付报销单
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
+                return <StatusPill cls={st.cls} label={st.label} />;
+              },
+            },
+            {
+              key: "refs",
+              label: "凭证 / 子账",
+              render: (adv) => (
+                <span className="mono">
+                  {adv.journal_entry_id ? `JE#${adv.journal_entry_id}` : "—"}
+                  {adv.employee_subledger_item_id ? ` / SL#${adv.employee_subledger_item_id}` : ""}
+                </span>
+              ),
+            },
+          ]}
+        />
       </div>
     </div>
   );
@@ -1646,105 +1670,88 @@ export function TaxReconciliationPage({ onNotify }: TreasuryPageProps) {
         <div className="section-card-head">
           <div className="section-card-title">申报期对账与 FIFO 冲减记录</div>
         </div>
-        <div className="wos-table-wrap">
-          <table className="wos-table">
-            <thead>
-              <tr>
-                <th>期间</th>
-                <th>税率</th>
-                <th className="align-right">应税未税销售</th>
-                <th className="align-right">蓝票 - 红票 = 净开票</th>
-                <th className="align-right">本期未开票调整</th>
-                <th className="align-right">期末余额池</th>
-                <th>状态 / FIFO 冲减</th>
-                <th className="align-right">操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              {recons.map((r) => (
-                <tr key={r.id}>
-                  <td className="mono">{r.period_ym}</td>
-                  <td className="mono">{r.tax_rate}</td>
-                  <td className="align-right mono-num">{r.taxable_sales_excl_tax}</td>
-                  <td className="align-right mono-num">
-                    {r.blue_output_excl_tax} - {r.red_output_excl_tax} = <strong>{r.net_invoiced_excl_tax}</strong>
-                  </td>
-                  <td className="align-right mono-num" style={{ fontWeight: 600, color: Number(r.unbilled_adjustment) < 0 ? "var(--rose-text)" : "var(--emerald-text)" }}>
-                    {r.unbilled_adjustment}
-                  </td>
-                  <td className="align-right mono-num">{r.closing_unbilled_pool}</td>
-                  <td>
-                    <StatusPill cls={r.status === "confirmed" ? "pill-success" : "pill-warning"} label={r.status === "confirmed" ? "已确认滚存" : "草稿"} />
-                    {r.offsets.map((o) => (
-                      <div key={o.id} className="cell-sub">
-                        冲减 {o.cohort_source_period_ym} 批次: {o.offset_amount}
-                      </div>
-                    ))}
-                  </td>
-                  <td className="align-right">
-                    {r.status === "draft" ? (
-                      <button className="btn btn-primary btn-sm" disabled={busy} onClick={() => void handleConfirm(r)}>
-                        <CheckCircleOutlined /> 确认滚存
-                      </button>
-                    ) : (
-                      <span className="mono" style={{ color: "var(--text-muted)" }}>
-                        {r.journal_entry_id ? `JE#${r.journal_entry_id}` : "已确认"}
-                      </span>
-                    )}
-                  </td>
-                </tr>
-              ))}
-              {recons.length === 0 && (
-                <tr>
-                  <td colSpan={8} style={{ textAlign: "center", padding: 28, color: "var(--text-muted)" }}>
-                    暂无税务对账期间
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
+        <ConfigurableTable
+          tableKey="treasury_tax_reconciliations"
+          rows={recons}
+          rowKey={(r) => r.id}
+          emptyText="暂无税务对账期间"
+          columns={[
+            { key: "period_ym", label: "期间", render: (r) => <span className="mono">{r.period_ym}</span> },
+            { key: "tax_rate", label: "税率", render: (r) => <span className="mono">{r.tax_rate}</span> },
+            { key: "taxable_sales", label: "应税未税销售", align: "right", render: (r) => <span className="mono-num">{r.taxable_sales_excl_tax}</span> },
+            {
+              key: "net_invoiced",
+              label: "蓝票 - 红票 = 净开票",
+              align: "right",
+              render: (r) => (
+                <span className="mono-num">
+                  {r.blue_output_excl_tax} - {r.red_output_excl_tax} = <strong>{r.net_invoiced_excl_tax}</strong>
+                </span>
+              ),
+            },
+            {
+              key: "unbilled_adj",
+              label: "本期未开票调整",
+              align: "right",
+              render: (r) => (
+                <span className="mono-num" style={{ fontWeight: 600, color: Number(r.unbilled_adjustment) < 0 ? "var(--rose-text)" : "var(--emerald-text)" }}>
+                  {r.unbilled_adjustment}
+                </span>
+              ),
+            },
+            { key: "closing_pool", label: "期末余额池", align: "right", render: (r) => <span className="mono-num">{r.closing_unbilled_pool}</span> },
+            {
+              key: "status",
+              label: "状态 / FIFO 冲减",
+              render: (r) => (
+                <>
+                  <StatusPill cls={r.status === "confirmed" ? "pill-success" : "pill-warning"} label={r.status === "confirmed" ? "已确认滚存" : "草稿"} />
+                  {r.offsets.map((o) => (
+                    <div key={o.id} className="cell-sub">
+                      冲减 {o.cohort_source_period_ym} 批次: {o.offset_amount}
+                    </div>
+                  ))}
+                </>
+              ),
+            },
+            {
+              key: "actions",
+              label: "操作",
+              align: "right",
+              locked: true,
+              render: (r) =>
+                r.status === "draft" ? (
+                  <button className="btn btn-primary btn-sm" disabled={busy} onClick={() => void handleConfirm(r)}>
+                    <CheckCircleOutlined /> 确认滚存
+                  </button>
+                ) : (
+                  <span className="mono" style={{ color: "var(--text-muted)" }}>
+                    {r.journal_entry_id ? `JE#${r.journal_entry_id}` : "已确认"}
+                  </span>
+                ),
+            },
+          ]}
+        />
       </div>
 
       <div className="card">
         <div className="section-card-head">
           <div className="section-card-title">未开票余额 FIFO 批次明细</div>
         </div>
-        <div className="wos-table-wrap">
-          <table className="wos-table">
-            <thead>
-              <tr>
-                <th>批次 ID</th>
-                <th>来源期间</th>
-                <th>税率</th>
-                <th className="align-right">原始入池金额</th>
-                <th className="align-right">当前剩余可冲减余额</th>
-                <th>备注</th>
-              </tr>
-            </thead>
-            <tbody>
-              {cohorts.map((c) => (
-                <tr key={c.id}>
-                  <td className="mono">#{c.id}</td>
-                  <td className="mono">{c.source_period_ym}</td>
-                  <td className="mono">{c.tax_rate}</td>
-                  <td className="align-right mono-num">{c.original_amount}</td>
-                  <td className="align-right mono-num" style={{ fontWeight: 600 }}>
-                    {c.remaining_amount}
-                  </td>
-                  <td>{c.note || "—"}</td>
-                </tr>
-              ))}
-              {cohorts.length === 0 && (
-                <tr>
-                  <td colSpan={6} style={{ textAlign: "center", padding: 24, color: "var(--text-muted)" }}>
-                    暂无 FIFO 未开票批次
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
+        <ConfigurableTable
+          tableKey="treasury_tax_cohorts"
+          rows={cohorts}
+          rowKey={(c) => c.id}
+          emptyText="暂无 FIFO 未开票批次"
+          columns={[
+            { key: "id", label: "批次 ID", render: (c) => <span className="mono">#{c.id}</span> },
+            { key: "source_period_ym", label: "来源期间", render: (c) => <span className="mono">{c.source_period_ym}</span> },
+            { key: "tax_rate", label: "税率", render: (c) => <span className="mono">{c.tax_rate}</span> },
+            { key: "original_amount", label: "原始入池金额", align: "right", render: (c) => <span className="mono-num">{c.original_amount}</span> },
+            { key: "remaining_amount", label: "当前剩余可冲减余额", align: "right", render: (c) => <span className="mono-num" style={{ fontWeight: 600 }}>{c.remaining_amount}</span> },
+            { key: "note", label: "备注", render: (c) => c.note || "—" },
+          ]}
+        />
       </div>
     </div>
   );

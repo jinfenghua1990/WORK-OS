@@ -117,6 +117,12 @@ export interface SummaryCounts {
   audit_logs: number;
 }
 
+export interface TableColumnPref {
+  key: string;
+  visible: boolean;
+  order: number;
+}
+
 export interface EvidenceProcessingInfo {
   batch_id: number;
   batch_code: string;
@@ -327,4 +333,19 @@ export const l1Api = {
       method: "POST",
       body: JSON.stringify({ reason }),
     }),
+
+  getTablePreference: (tableKey: string) =>
+    req<{ table_key: string; columns: TableColumnPref[] }>(
+      `/api/v1/foundation/table-preferences/${encodeURIComponent(tableKey)}`,
+    ),
+  saveTablePreference: (tableKey: string, columns: TableColumnPref[]) =>
+    req<{ table_key: string; columns: TableColumnPref[] }>(
+      `/api/v1/foundation/table-preferences/${encodeURIComponent(tableKey)}`,
+      { method: "PUT", body: JSON.stringify({ columns }) },
+    ),
+  resetTablePreference: (tableKey: string) =>
+    req<{ table_key: string; columns: TableColumnPref[] }>(
+      `/api/v1/foundation/table-preferences/${encodeURIComponent(tableKey)}`,
+      { method: "DELETE" },
+    ),
 };

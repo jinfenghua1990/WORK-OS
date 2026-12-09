@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Query, Request, Response
+from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -10,7 +11,18 @@ from app.core.security import SESSION_COOKIE_NAME, SESSION_TTL_HOURS
 from app.modules.evidence.models import EvidenceFile, ImportBatch
 from app.modules.foundation import service
 from app.modules.foundation.deps import CurrentUser, get_client_ip, get_current_user, require_roles
-from app.modules.foundation.models import AuditLog, BusinessLine, Currency, Entity, Party, Role, TaxRate, Uom, User
+from app.modules.foundation.models import (
+    AuditLog,
+    BusinessLine,
+    Currency,
+    Entity,
+    Party,
+    Role,
+    TaxRate,
+    Uom,
+    User,
+    UserTablePreference,
+)
 from app.modules.foundation.schemas import (
     AuditLogOut,
     BusinessLineCreateRequest,
@@ -283,3 +295,70 @@ def create_tax_rate(
         effective_to=r.effective_to,
         is_active=r.is_active,
     )
+
+
+class TableColumnPrefItem(BaseModel):
+    key: str = Field(min_length=1, max_length=64)
+    visible: bool = True
+    order: int = 0
+
+
+class TablePreferencePayload(BaseModel):
+    columns: list[TableColumnPrefItem] = Field(default_factory=list)
+
+
+@router.get("/table-preferences/{table_key}")
+def get_table_preference(
+    table_key: str,
+    actor: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    pref = db.execute(
+        select(UserTablePreference).where(
+            UserTablePreference.user_id == actor.id,
+            UserTablePreference.table_key == table_key.strip()[:80],
+        )
+    ).scalar_one_or_none()
+    return {"table_key": table_key, "columns": pref.columns_json if pref else []}
+
+
+@router.put("/table-preferences/{table_key}")
+def save_table_preference(
+    table_key: str,
+    payload: TablePreferencePayload,
+    actor: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    key = table_key.strip()[:80]
+    cols = [c.model_dump() for c in payload.columns]
+    pref = db.execute(
+        select(UserTablePreference).where(
+            UserTablePreference.user_id == actor.id,
+            UserTablePreference.table_key == key,
+        )
+    ).scalar_one_or_none()
+    if pref:
+        pref.columns_json = cols
+    else:
+        pref = UserTablePreference(user_id=actor.id, table_key=key, columns_json=cols)
+        db.add(pref)
+    db.commit()
+    return {"table_key": key, "columns": cols}
+
+
+@router.delete("/table-preferences/{table_key}")
+def reset_table_preference(
+    table_key: str,
+    actor: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    pref = db.execute(
+        select(UserTablePreference).where(
+            UserTablePreference.user_id == actor.id,
+            UserTablePreference.table_key == table_key.strip()[:80],
+        )
+    ).scalar_one_or_none()
+    if pref:
+        db.delete(pref)
+        db.commit()
+    return {"table_key": table_key, "columns": []}
