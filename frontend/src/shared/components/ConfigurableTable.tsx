@@ -23,10 +23,16 @@ interface ConfigurableTableProps<T> {
   rows: T[];
   rowKey: (row: T) => string | number;
   emptyText?: string;
+  loading?: boolean;
+  /** Optional fixed max height for the scroll area; defaults to the global CSS rule. */
+  maxHeight?: number | string;
   onRowClick?: (row: T) => void;
+  onRowDoubleClick?: (row: T) => void;
   rowClassName?: (row: T) => string;
   /** Optional extra content on the left side of the column-config bar */
   toolbarExtra?: ReactNode;
+  /** Override the default drag/column hint in the config bar */
+  hint?: ReactNode;
 }
 
 function mergePrefs<T>(defs: TableColumnDef<T>[], saved: TableColumnPref[]): TableColumnPref[] {
@@ -64,9 +70,13 @@ export function ConfigurableTable<T>({
   rows,
   rowKey,
   emptyText = "暂无数据",
+  loading = false,
+  maxHeight,
   onRowClick,
+  onRowDoubleClick,
   rowClassName,
   toolbarExtra,
+  hint,
 }: ConfigurableTableProps<T>) {
   const [prefs, setPrefs] = useState<TableColumnPref[]>(() => mergePrefs(columns, []));
   const columnsRef = useRef(columns);
@@ -169,7 +179,7 @@ export function ConfigurableTable<T>({
       >
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
           {toolbarExtra}
-          <span>提示：可直接拖动表头调整列顺序，或在右侧自定义显示字段（后端自动保存）</span>
+          <span>{hint ?? "提示：可直接拖动表头调整列顺序，或在右侧自定义显示字段（后端自动保存）"}</span>
         </div>
         <div style={{ position: "relative", display: "flex", alignItems: "center", gap: 6 }}>
           {saving && <span style={{ fontSize: 11.5, color: "var(--brand-primary)" }}>保存中...</span>}
@@ -276,7 +286,7 @@ export function ConfigurableTable<T>({
         </div>
       </div>
 
-      <div className="wos-table-wrap">
+      <div className="wos-table-wrap" style={maxHeight !== undefined ? { maxHeight } : undefined}>
         <table className="wos-table">
           <thead>
             <tr>
@@ -318,6 +328,7 @@ export function ConfigurableTable<T>({
               <tr
                 key={rowKey(row)}
                 onClick={onRowClick ? () => onRowClick(row) : undefined}
+                onDoubleClick={onRowDoubleClick ? () => onRowDoubleClick(row) : undefined}
                 className={rowClassName ? rowClassName(row) : undefined}
               >
                 {visibleDefs.map((col) => (
@@ -330,7 +341,7 @@ export function ConfigurableTable<T>({
             {rows.length === 0 && (
               <tr>
                 <td colSpan={Math.max(1, visibleDefs.length)} style={{ textAlign: "center", padding: 32, color: "var(--text-muted)" }}>
-                  {emptyText}
+                  {loading ? "正在加载数据..." : emptyText}
                 </td>
               </tr>
             )}

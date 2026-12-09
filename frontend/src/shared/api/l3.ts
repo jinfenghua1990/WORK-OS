@@ -98,6 +98,26 @@ export interface BankTransactionDTO {
   created_at: string;
 }
 
+export interface BankTxDirectionTotalDTO {
+  direction: "in" | "out";
+  currency_code: string;
+  total_amount: string;
+}
+
+export interface BankTxPeriodCountDTO {
+  period_ym: string;
+  count: number;
+}
+
+export interface BankTxSummaryDTO {
+  total: number;
+  by_status: Record<string, number>;
+  by_direction: BankTxDirectionTotalDTO[];
+  periods: BankTxPeriodCountDTO[];
+  earliest_date: string | null;
+  latest_date: string | null;
+}
+
 export interface InvoiceLineDTO {
   id: number;
   line_no: number;
@@ -395,15 +415,28 @@ export const l3Api = {
     currency_code: string;
   }) => req<BankAccountDTO>("/api/v1/treasury/bank-accounts", { method: "POST", body: JSON.stringify(payload) }),
 
-  bankTransactions: (params?: { entity_id?: number; claim_status?: string; direction?: string; period_ym?: string; limit?: number }) => {
+  bankTransactions: (params?: { entity_id?: number; bank_account_id?: number; claim_status?: string; direction?: string; period_ym?: string; keyword?: string; limit?: number }) => {
     const qs = new URLSearchParams();
     if (params?.entity_id) qs.set("entity_id", String(params.entity_id));
+    if (params?.bank_account_id) qs.set("bank_account_id", String(params.bank_account_id));
     if (params?.claim_status) qs.set("claim_status", params.claim_status);
     if (params?.direction) qs.set("direction", params.direction);
     if (params?.period_ym) qs.set("period_ym", params.period_ym);
+    if (params?.keyword) qs.set("keyword", params.keyword);
     if (params?.limit) qs.set("limit", String(params.limit));
     const q = qs.toString();
     return req<BankTransactionDTO[]>(q ? `/api/v1/treasury/bank-transactions?${q}` : "/api/v1/treasury/bank-transactions");
+  },
+  bankTxSummary: (params?: { entity_id?: number; bank_account_id?: number; claim_status?: string; direction?: string; period_ym?: string; keyword?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.entity_id) qs.set("entity_id", String(params.entity_id));
+    if (params?.bank_account_id) qs.set("bank_account_id", String(params.bank_account_id));
+    if (params?.claim_status) qs.set("claim_status", params.claim_status);
+    if (params?.direction) qs.set("direction", params.direction);
+    if (params?.period_ym) qs.set("period_ym", params.period_ym);
+    if (params?.keyword) qs.set("keyword", params.keyword);
+    const q = qs.toString();
+    return req<BankTxSummaryDTO>(q ? `/api/v1/treasury/bank-transactions/summary?${q}` : "/api/v1/treasury/bank-transactions/summary");
   },
   claimBankTx: (
     txId: number,

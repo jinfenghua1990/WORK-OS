@@ -1,0 +1,317 @@
+"""Exhibition project domain models.
+
+Accounting facts never live here: the module records business facts (projects,
+contracts, budget, funding, payments, expenses) and links invoices claimed in
+the business bridge. Money is Decimal with 4 decimal places.
+"""
+
+from __future__ import annotations
+
+from datetime import date, datetime
+from decimal import Decimal
+
+from sqlalchemy import (
+    BigInteger,
+    CheckConstraint,
+    Date,
+    DateTime,
+    ForeignKey,
+    Identity,
+    Numeric,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+)
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.core.database import Base
+
+PROJECT_TYPES = ("exhibition", "meeting", "activity")
+PROJECT_STATUSES = ("preparing", "executing", "closing", "settled", "archived", "cancelled")
+MEMBER_ROLES = ("lead", "manager", "finance", "staff", "viewer")
+CONTRACT_DIRECTIONS = ("income", "expense")
+CONTRACT_STATUSES = ("draft", "signed", "performing", "completed", "terminated")
+MILESTONE_STATUSES = ("pending", "partial", "done")
+PAYMENT_DIRECTIONS = ("in", "out")
+PAYER_TYPES = ("company", "project_fund", "employee", "other")
+REIMBURSEMENT_STATUSES = ("none", "pending", "reimbursed", "self_paid")
+TASK_STATUSES = ("todo", "doing", "done", "blocked")
+
+BUDGET_CATEGORIES = (
+    "venue",
+    "booth",
+    "equipment",
+    "travel",
+    "logistics",
+    "materials",
+    "catering",
+    "personnel",
+    "other",
+)
+
+
+def _in(column: str, values: tuple[str, ...], name: str) -> CheckConstraint:
+    allowed = ", ".join(f"'{value}'" for value in values)
+    return CheckConstraint(f"{column} IN ({allowed})", name=name)
+
+
+class ExhibitionProject(Base):
+    __tablename__ = "exhibition_projects"
+    __table_args__ = (
+        UniqueConstraint("entity_id", "project_no", name="uq_exhibition_project_no"),
+        _in("project_type", PROJECT_TYPES, "ck_exhibition_project_type"),
+        _in("status", PROJECT_STATUSES, "ck_exhibition_project_status"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    entity_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("entities.id"), nullable=False, index=True)
+    business_line_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("business_lines.id"), nullable=False)
+    project_no: Mapped[str] = mapped_column(String(32), nullable=False)
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    project_type: Mapped[str] = mapped_column(String(16), default="exhibition", nullable=False)
+    organizer_party_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("parties.id"), nullable=True)
+    owner_user_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=True)
+    starts_on: Mapped[date | None] = mapped_column(Date, nullable=True)
+    ends_on: Mapped[date | None] = mapped_column(Date, nullable=True)
+    city: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    venue: Mapped[str] = mapped_column(String(200), default="", nullable=False)
+    status: Mapped[str] = mapped_column(String(16), default="preparing", nullable=False, index=True)
+    budget_currency: Mapped[str] = mapped_column(String(3), ForeignKey("currencies.code"), default="CNY", nullable=False)
+    note: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    created_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
+class ExhibitionProjectMember(Base):
+    __tablename__ = "exhibition_project_members"
+    __table_args__ = (
+        UniqueConstraint("project_id", "user_id", name="uq_exhibition_member_project_user"),
+        _in("role", MEMBER_ROLES, "ck_exhibition_member_role"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    project_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("exhibition_projects.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=False, index=True)
+    role: Mapped[str] = mapped_column(String(16), default="staff", nullable=False)
+    created_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class ExhibitionContract(Base):
+    __tablename__ = "exhibition_contracts"
+    __table_args__ = (
+        UniqueConstraint("project_id", "contract_no", name="uq_exhibition_contract_no"),
+        _in("direction", CONTRACT_DIRECTIONS, "ck_exhibition_contract_direction"),
+        _in("status", CONTRACT_STATUSES, "ck_exhibition_contract_status"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    project_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("exhibition_projects.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    contract_no: Mapped[str] = mapped_column(String(64), nullable=False)
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    party_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("parties.id"), nullable=True)
+    direction: Mapped[str] = mapped_column(String(8), nullable=False)
+    budget_category: Mapped[str] = mapped_column(String(32), default="other", nullable=False)
+    signed_on: Mapped[date | None] = mapped_column(Date, nullable=True)
+    gross_amount: Mapped[Decimal] = mapped_column(Numeric(20, 4), default=Decimal("0"), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), default="draft", nullable=False)
+    evidence_file_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("evidence_files.id"), nullable=True)
+    note: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    created_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
+class ExhibitionContractMilestone(Base):
+    __tablename__ = "exhibition_contract_milestones"
+    __table_args__ = (_in("status", MILESTONE_STATUSES, "ck_exhibition_milestone_status"),)
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    contract_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("exhibition_contracts.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    due_on: Mapped[date | None] = mapped_column(Date, nullable=True)
+    amount: Mapped[Decimal] = mapped_column(Numeric(20, 4), default=Decimal("0"), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), default="pending", nullable=False)
+    note: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class ExhibitionBudgetLine(Base):
+    __tablename__ = "exhibition_budget_lines"
+    __table_args__ = (UniqueConstraint("project_id", "category", name="uq_exhibition_budget_category"),)
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    project_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("exhibition_projects.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    category: Mapped[str] = mapped_column(String(32), nullable=False)
+    initial_amount: Mapped[Decimal] = mapped_column(Numeric(20, 4), default=Decimal("0"), nullable=False)
+    approved_adjustment: Mapped[Decimal] = mapped_column(Numeric(20, 4), default=Decimal("0"), nullable=False)
+    note: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    updated_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
+class ExhibitionFunding(Base):
+    __tablename__ = "exhibition_fundings"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    project_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("exhibition_projects.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    investor_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    investor_party_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("parties.id"), nullable=True)
+    committed_amount: Mapped[Decimal] = mapped_column(Numeric(20, 4), default=Decimal("0"), nullable=False)
+    share_note: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    agreement_file_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("evidence_files.id"), nullable=True)
+    note: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    created_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class ExhibitionFundingReceipt(Base):
+    __tablename__ = "exhibition_funding_receipts"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    funding_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("exhibition_fundings.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    amount: Mapped[Decimal] = mapped_column(Numeric(20, 4), nullable=False)
+    received_on: Mapped[date] = mapped_column(Date, nullable=False)
+    account_name: Mapped[str] = mapped_column(String(128), default="", nullable=False)
+    evidence_file_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("evidence_files.id"), nullable=True)
+    note: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    created_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class ExhibitionPayment(Base):
+    __tablename__ = "exhibition_payments"
+    __table_args__ = (
+        _in("direction", PAYMENT_DIRECTIONS, "ck_exhibition_payment_direction"),
+        _in("payer_type", PAYER_TYPES, "ck_exhibition_payment_payer"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    project_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("exhibition_projects.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    contract_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("exhibition_contracts.id"), nullable=True
+    )
+    direction: Mapped[str] = mapped_column(String(8), nullable=False)
+    amount: Mapped[Decimal] = mapped_column(Numeric(20, 4), nullable=False)
+    paid_on: Mapped[date] = mapped_column(Date, nullable=False)
+    payer_type: Mapped[str] = mapped_column(String(16), default="company", nullable=False)
+    payer_user_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=True)
+    counterparty: Mapped[str] = mapped_column(String(128), default="", nullable=False)
+    account_name: Mapped[str] = mapped_column(String(128), default="", nullable=False)
+    note: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    created_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class ExhibitionExpense(Base):
+    """Project expense (project_id set) or team shared expense (project_id NULL)."""
+
+    __tablename__ = "exhibition_expenses"
+    __table_args__ = (
+        _in("payer_type", PAYER_TYPES, "ck_exhibition_expense_payer"),
+        _in("reimbursement_status", REIMBURSEMENT_STATUSES, "ck_exhibition_expense_reimbursement"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    entity_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("entities.id"), nullable=False, index=True)
+    business_line_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("business_lines.id"), nullable=False)
+    project_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("exhibition_projects.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    category: Mapped[str] = mapped_column(String(32), default="other", nullable=False)
+    amount: Mapped[Decimal] = mapped_column(Numeric(20, 4), nullable=False)
+    incurred_on: Mapped[date] = mapped_column(Date, nullable=False)
+    description: Mapped[str] = mapped_column(String(300), default="", nullable=False)
+    payer_type: Mapped[str] = mapped_column(String(16), default="company", nullable=False)
+    payer_user_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=True)
+    reimbursement_status: Mapped[str] = mapped_column(String(16), default="none", nullable=False)
+    evidence_file_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("evidence_files.id"), nullable=True)
+    note: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    created_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class ExhibitionTask(Base):
+    __tablename__ = "exhibition_tasks"
+    __table_args__ = (_in("status", TASK_STATUSES, "ck_exhibition_task_status"),)
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    project_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("exhibition_projects.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    assignee_user_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=True)
+    due_on: Mapped[date | None] = mapped_column(Date, nullable=True)
+    status: Mapped[str] = mapped_column(String(16), default="todo", nullable=False)
+    note: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    created_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
+class ExhibitionTargetLink(Base):
+    """Bind a business-bridge classification target to a real project/contract.
+
+    Targets are the bridge's own identity; this table never duplicates targets
+    and keeps the bridge as the only invoice-claim authority.
+    """
+
+    __tablename__ = "exhibition_target_links"
+    __table_args__ = (UniqueConstraint("target_id", name="uq_exhibition_target_link_target"),)
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    target_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("biz_classification_targets.id"), nullable=False, index=True
+    )
+    project_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("exhibition_projects.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    contract_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("exhibition_contracts.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class ExhibitionInvoiceLink(Base):
+    """Project-side association of a claimed invoice to a contract or expense."""
+
+    __tablename__ = "exhibition_invoice_links"
+    __table_args__ = (UniqueConstraint("claim_id", name="uq_exhibition_invoice_link_claim"),)
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    project_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("exhibition_projects.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    claim_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("biz_invoice_classifications.id"), nullable=False, index=True
+    )
+    contract_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("exhibition_contracts.id"), nullable=True
+    )
+    note: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    created_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)

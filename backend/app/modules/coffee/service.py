@@ -1466,6 +1466,40 @@ def _resolve_item_by_sku(db: Session, entity_id: int, sku_code: str) -> Item | N
     return None
 
 
+def _get_or_create_sales_item(
+    db: Session,
+    entity_id: int,
+    sku_code: str,
+    goods_name: str,
+    actor_id: int,
+) -> Item | None:
+    """销售出库单出现未建档 SKU 时自动新建正品档案；采购成本待后续采购/入库回填。"""
+    it = _resolve_item_by_sku(db, entity_id, sku_code)
+    if it:
+        return it
+    sku = (sku_code or "").strip()
+    if not sku:
+        return None
+    it = Item(
+        entity_id=entity_id,
+        sku_code=sku[:64],
+        name=((goods_name or "").strip() or sku)[:255],
+        item_type="finished",
+        category="",
+        uom_code="pcs",
+        barcode=sku if sku.isdigit() else "",
+        packaging_mode="none",
+        latest_purchase_unit_cost=Decimal("0"),
+        safety_stock_qty=Decimal("0"),
+        is_active=True,
+        note="由销售出库单自动新建",
+        created_by=actor_id,
+    )
+    db.add(it)
+    db.flush()
+    return it
+
+
 def _parse_iso_date(val: str | None) -> date | None:
     if not val:
         return None
@@ -1497,7 +1531,7 @@ def create_sales_order_ledger(
     built_lines: list[SalesOrderLedgerLine] = []
 
     for idx, ln in enumerate(payload.lines, start=1):
-        it = _resolve_item_by_sku(db, entity.id, ln.sku_code)
+        it = _get_or_create_sales_item(db, entity.id, ln.sku_code, ln.goods_name or "", actor.id)
         dp = uom_map.get(it.uom_code, 0) if it else 0
         qty = quantize_qty(ln.qty, decimal_places=dp, field_name="qty")
         if qty <= Decimal("0"):
@@ -1645,9 +1679,11 @@ def sync_sales_ledger_from_imports(
                 qty_raw = parse_decimal(raw_d.get("数量") or raw_d.get("发货数量") or "1")
                 if qty_raw <= Decimal("0"):
                     continue
-                it = _resolve_item_by_sku(db, eff_entity_id, sku) if disp_status != "skipped_cancelled" else None
-                if disp_status != "skipped_cancelled" and sku and not it:
-                    unmatched_skus.add(sku)
+                it = (
+                    _get_or_create_sales_item(db, eff_entity_id, sku, goods_name, actor.id)
+                    if disp_status != "skipped_cancelled"
+                    else None
+                )
                 dp = uom_map.get(it.uom_code, 0) if it else 0
                 qty = quantize_qty(qty_raw, decimal_places=dp)
                 amt = quantize_money(

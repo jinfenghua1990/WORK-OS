@@ -13,6 +13,8 @@ import {
 } from "../modules/ledger/LedgerViews";
 import {
   BankTransactionsPage,
+} from "../modules/treasury/BankTransactionsPage";
+import {
   OperatingExpensesPage,
   PersonalAdvancesPage,
   TaxReconciliationPage,

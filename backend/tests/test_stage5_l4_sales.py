@@ -192,3 +192,39 @@ def test_stage5_31col_sales_ledger_dedup_status_filter_and_po_cost_dispatch(stag
     tb = client.get(f"/api/v1/ledger/trial-balance?entity_id={entity_id}").json()
     assert tb["balanced"] is True
     assert tb["total_debit"] == tb["total_credit"]
+
+
+def test_sales_order_auto_creates_missing_item_master(stage5_client: TestClient) -> None:
+    client = stage5_client
+    suffix = secrets.token_hex(3).upper()
+    _login(client, "jinfenghua")
+    ent = client.post(
+        "/api/v1/foundation/entities",
+        json={"code": f"AE{suffix}", "name": f"自动建档主体-{suffix}", "taxpayer_type": "general", "base_currency": "CNY"},
+    ).json()
+    entity_id = ent["id"]
+    sku = f"AUTO-{suffix}"
+    res = client.post(
+        "/api/v1/coffee/sales-orders",
+        json={
+            "entity_id": entity_id,
+            "order_no": f"SO-AUTO-{suffix}",
+            "platform": "PDD",
+            "shop_name": "自动建档测试店",
+            "order_status": "已完成",
+            "order_date": "2026-03-01",
+            "lines": [
+                {"sku_code": sku, "goods_name": "自动建档测试商品", "qty": "2", "unit_price": "9.90", "line_amount": "19.80"}
+            ],
+        },
+    )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["lines"][0]["item_id"] is not None
+
+    items = client.get("/api/v1/coffee/items", params={"entity_id": entity_id}).json()
+    hit = [i for i in items if i["sku_code"] == sku]
+    assert len(hit) == 1
+    assert hit[0]["item_type"] == "finished"
+    assert hit[0]["name"] == "自动建档测试商品"
+    assert hit[0]["note"] == "由销售出库单自动新建"

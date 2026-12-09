@@ -146,6 +146,28 @@ class BankTxAllocationOut(BaseModel):
     journal_entry_id: int | None = None
 
 
+class BankTxDirectionTotalOut(BaseModel):
+    direction: str
+    currency_code: str
+    total_amount: str
+
+
+class BankTxPeriodCountOut(BaseModel):
+    period_ym: str
+    count: int
+
+
+class BankTxSummaryOut(BaseModel):
+    """Aggregates for the bank-claim workbench, scoped by the same filters as the list."""
+
+    total: int
+    by_status: dict[str, int] = Field(default_factory=dict)
+    by_direction: list[BankTxDirectionTotalOut] = Field(default_factory=list)
+    periods: list[BankTxPeriodCountOut] = Field(default_factory=list)
+    earliest_date: date | None = None
+    latest_date: date | None = None
+
+
 class BankTransactionOut(StrictDecimalModel):
     id: int
     entity_id: int

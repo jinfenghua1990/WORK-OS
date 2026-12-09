@@ -6,7 +6,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.errors import AppError
@@ -49,7 +49,10 @@ from app.modules.treasury.schemas import (
     BankTxAllocationOut,
     BankTxClaimRequest,
     BankTxDimensionsUpdateRequest,
+    BankTxDirectionTotalOut,
+    BankTxPeriodCountOut,
     BankTxReclassifyRequest,
+    BankTxSummaryOut,
     ExpenseAllocateRequest,
     ExpenseAllocationOut,
     ExpenseRecallRequest,
@@ -2801,6 +2804,128 @@ def serialize_bank_statements(db: Session, rows: list[BankStatement]) -> list[Ba
         )
         for r in rows
     ]
+
+
+def bank_tx_conditions(
+    *,
+    entity_id: int | None = None,
+    bank_account_id: int | None = None,
+    period_ym: str | None = None,
+    claim_status: str | None = None,
+    direction: str | None = None,
+    keyword: str | None = None,
+) -> list[Any]:
+    """Shared SQL predicates so the list and its summary can never drift apart."""
+    conditions: list[Any] = []
+    if entity_id is not None:
+        conditions.append(BankTransaction.entity_id == entity_id)
+    if bank_account_id is not None:
+        conditions.append(BankTransaction.bank_account_id == bank_account_id)
+    if period_ym:
+        conditions.append(BankTransaction.period_ym == period_ym)
+    if claim_status:
+        conditions.append(BankTransaction.claim_status == claim_status)
+    if direction:
+        conditions.append(BankTransaction.direction == direction)
+    if keyword and keyword.strip():
+        like = f"%{keyword.strip()}%"
+        conditions.append(
+            or_(
+                BankTransaction.source_key.ilike(like),
+                BankTransaction.raw_summary.ilike(like),
+                BankTransaction.counterparty_raw.ilike(like),
+                BankTransaction.raw_account_ref.ilike(like),
+            )
+        )
+    return conditions
+
+
+def summarize_bank_transactions(
+    db: Session,
+    *,
+    entity_id: int | None = None,
+    bank_account_id: int | None = None,
+    period_ym: str | None = None,
+    claim_status: str | None = None,
+    direction: str | None = None,
+    keyword: str | None = None,
+) -> BankTxSummaryOut:
+    """Accurate workbench counters independent of the list page limit.
+
+    Facet rules:
+    - ``by_status`` ignores the status filter, so tab badges stay stable while browsing a status.
+    - ``periods`` ignores period/status filters, so the month selector never collapses to itself.
+    - ``total`` / ``by_direction`` / date range honor every filter, including status.
+    """
+    all_conditions = bank_tx_conditions(
+        entity_id=entity_id,
+        bank_account_id=bank_account_id,
+        period_ym=period_ym,
+        claim_status=claim_status,
+        direction=direction,
+        keyword=keyword,
+    )
+    status_conditions = bank_tx_conditions(
+        entity_id=entity_id,
+        bank_account_id=bank_account_id,
+        period_ym=period_ym,
+        direction=direction,
+        keyword=keyword,
+    )
+    period_conditions = bank_tx_conditions(
+        entity_id=entity_id,
+        bank_account_id=bank_account_id,
+        direction=direction,
+        keyword=keyword,
+    )
+
+    status_rows = db.execute(
+        select(BankTransaction.claim_status, func.count(BankTransaction.id))
+        .where(*status_conditions)
+        .group_by(BankTransaction.claim_status)
+    ).all()
+    period_rows = db.execute(
+        select(BankTransaction.period_ym, func.count(BankTransaction.id))
+        .where(*period_conditions)
+        .group_by(BankTransaction.period_ym)
+        .order_by(BankTransaction.period_ym.desc())
+    ).all()
+    dir_rows = db.execute(
+        select(
+            BankTransaction.direction,
+            BankTransaction.currency_code,
+            func.coalesce(func.sum(BankTransaction.amount), 0),
+        )
+        .where(*all_conditions)
+        .group_by(BankTransaction.direction, BankTransaction.currency_code)
+        .order_by(BankTransaction.direction, BankTransaction.currency_code)
+    ).all()
+    total = db.execute(select(func.count(BankTransaction.id)).where(*all_conditions)).scalar_one()
+    earliest, latest = db.execute(
+        select(func.min(BankTransaction.tx_date), func.max(BankTransaction.tx_date)).where(*all_conditions)
+    ).one()
+
+    currencies = _get_currency_map(db)
+    by_direction = [
+        BankTxDirectionTotalOut(
+            direction=row_direction,
+            currency_code=row_currency,
+            total_amount=str(quantize_money(row_total, minor_unit=currencies.get(row_currency, 2))),
+        )
+        for row_direction, row_currency, row_total in dir_rows
+    ]
+
+    return BankTxSummaryOut(
+        total=int(total or 0),
+        by_status={str(row_status): int(row_count) for row_status, row_count in status_rows},
+        by_direction=by_direction,
+        periods=[
+            BankTxPeriodCountOut(period_ym=str(row_period), count=int(row_count))
+            for row_period, row_count in period_rows
+        ],
+        earliest_date=earliest,
+        latest_date=latest,
+    )
 
 
 def serialize_bank_transactions(db: Session, rows: list[BankTransaction]) -> list[BankTransactionOut]:

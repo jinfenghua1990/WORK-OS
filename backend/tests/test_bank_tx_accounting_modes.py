@@ -779,3 +779,59 @@ def test_subledger_mode_still_requires_a_target_item(bank_client) -> None:
     assert not_found.status_code == 404
     assert not_found.json()["code"] == "SUBLEDGER_NOT_FOUND"
     assert _tx(client, eid, tx["id"])["claim_status"] == "unclaimed"
+
+
+def test_bank_tx_keyword_filters_and_summary_facets(bank_client) -> None:
+    """The workbench summary must stay accurate beyond the list limit and keep tab facets stable."""
+    client, _ = bank_client
+    suffix = secrets.token_hex(3).upper()
+    ctx = _setup(client, suffix)
+    eid = ctx["entity_id"]
+
+    _import_bank_rows(
+        client, eid, suffix,
+        [
+            (f"BK-{suffix}-01", f"A{suffix}", "收入", "100.00", "展会服务费", "甲公司"),
+            (f"BK-{suffix}-02", f"A{suffix}", "收入", "50.00", "尾款", "甲公司"),
+            (f"BK-{suffix}-03", f"A{suffix}", "支出", "40.00", "线上广告费", "乙公司"),
+        ],
+    )
+
+    summary = client.get(f"/api/v1/treasury/bank-transactions/summary?entity_id={eid}")
+    assert summary.status_code == 200, summary.text
+    body = summary.json()
+    assert body["total"] == 3
+    assert body["by_status"] == {"unclaimed": 3}
+    assert body["earliest_date"] == TX_DATE
+    assert body["latest_date"] == TX_DATE
+    assert {p["period_ym"]: p["count"] for p in body["periods"]} == {TX_MONTH: 3}
+    totals = {(d["direction"], d["currency_code"]): d["total_amount"] for d in body["by_direction"]}
+    assert totals == {("in", "CNY"): "150.00", ("out", "CNY"): "40.00"}
+
+    # Keyword search covers source key, summary and counterparty text.
+    hit = client.get(f"/api/v1/treasury/bank-transactions?entity_id={eid}&keyword=广告")
+    assert hit.status_code == 200, hit.text
+    assert [t["source_key"] for t in hit.json()] == [f"BK-{suffix}-03"]
+
+    by_party = client.get(f"/api/v1/treasury/bank-transactions?entity_id={eid}&keyword=甲公司")
+    assert {t["source_key"] for t in by_party.json()} == {f"BK-{suffix}-01", f"BK-{suffix}-02"}
+
+    # Filtered summary: total follows the keyword, tab facets do not disappear.
+    filtered = client.get(f"/api/v1/treasury/bank-transactions/summary?entity_id={eid}&keyword=广告").json()
+    assert filtered["total"] == 1
+    assert filtered["by_status"] == {"unclaimed": 1}
+
+    # A status filter must not collapse the status tab facets to a single tab.
+    status_scoped = client.get(
+        f"/api/v1/treasury/bank-transactions/summary?entity_id={eid}&claim_status=claimed_suspense"
+    ).json()
+    assert status_scoped["total"] == 0
+    assert status_scoped["by_status"] == {"unclaimed": 3}
+
+    # A period filter must not collapse the period selector to only the selected month.
+    period_scoped = client.get(
+        f"/api/v1/treasury/bank-transactions/summary?entity_id={eid}&period_ym=1999-01"
+    ).json()
+    assert period_scoped["total"] == 0
+    assert {p["period_ym"]: p["count"] for p in period_scoped["periods"]} == {TX_MONTH: 3}
+

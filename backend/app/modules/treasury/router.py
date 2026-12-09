@@ -35,6 +35,7 @@ from app.modules.treasury.schemas import (
     BankTxClaimRequest,
     BankTxDimensionsUpdateRequest,
     BankTxReclassifyRequest,
+    BankTxSummaryOut,
     ExpenseAllocateRequest,
     ExpenseAllocationOut,
     ExpenseRecallRequest,
@@ -149,22 +150,48 @@ def list_bank_transactions(
     period_ym: str | None = None,
     claim_status: str | None = None,
     direction: str | None = None,
+    keyword: str | None = None,
     limit: int = Query(default=200, ge=1, le=1000),
     db: Session = Depends(get_db),
     _: CurrentUser = Depends(get_current_user),
 ) -> list[BankTransactionOut]:
-    stmt = select(BankTransaction).order_by(BankTransaction.tx_date.desc(), BankTransaction.id.desc()).limit(limit)
-    if entity_id is not None:
-        stmt = stmt.where(BankTransaction.entity_id == entity_id)
-    if bank_account_id is not None:
-        stmt = stmt.where(BankTransaction.bank_account_id == bank_account_id)
-    if period_ym:
-        stmt = stmt.where(BankTransaction.period_ym == period_ym)
-    if claim_status:
-        stmt = stmt.where(BankTransaction.claim_status == claim_status)
-    if direction:
-        stmt = stmt.where(BankTransaction.direction == direction)
+    conditions = service.bank_tx_conditions(
+        entity_id=entity_id,
+        bank_account_id=bank_account_id,
+        period_ym=period_ym,
+        claim_status=claim_status,
+        direction=direction,
+        keyword=keyword,
+    )
+    stmt = (
+        select(BankTransaction)
+        .where(*conditions)
+        .order_by(BankTransaction.tx_date.desc(), BankTransaction.id.desc())
+        .limit(limit)
+    )
     return service.serialize_bank_transactions(db, list(db.execute(stmt).scalars().all()))
+
+
+@router.get("/bank-transactions/summary", response_model=BankTxSummaryOut)
+def summarize_bank_transactions(
+    entity_id: int | None = None,
+    bank_account_id: int | None = None,
+    period_ym: str | None = None,
+    claim_status: str | None = None,
+    direction: str | None = None,
+    keyword: str | None = None,
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(get_current_user),
+) -> BankTxSummaryOut:
+    return service.summarize_bank_transactions(
+        db,
+        entity_id=entity_id,
+        bank_account_id=bank_account_id,
+        period_ym=period_ym,
+        claim_status=claim_status,
+        direction=direction,
+        keyword=keyword,
+    )
 
 
 @router.patch("/bank-transactions/{tx_id}/dimensions", response_model=BankTransactionOut)

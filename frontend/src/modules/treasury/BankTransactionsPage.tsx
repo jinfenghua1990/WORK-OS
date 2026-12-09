@@ -1,0 +1,1595 @@
+import {
+  BankOutlined,
+  CloudSyncOutlined,
+  DeleteOutlined,
+  InfoCircleOutlined,
+  PlusOutlined,
+  ReloadOutlined,
+  SafetyCertificateOutlined,
+  SearchOutlined,
+  SwapOutlined,
+} from "@ant-design/icons";
+import { Alert, Button, Descriptions, Drawer, Input, Modal, Select, Space, Tag, Tooltip } from "antd";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  l1Api,
+  type BusinessLineItem,
+  type EntityItem,
+  type PartyItem,
+  type UserProfile,
+} from "../../shared/api/l1";
+import { l2Api, type SubledgerItemDTO } from "../../shared/api/l2";
+import { ConfigurableTable, type TableColumnDef } from "../../shared/components/ConfigurableTable";
+import {
+  l3Api,
+  type BankAccountDTO,
+  type BankTransactionDTO,
+  type BankTxAccountingMode,
+  type BankTxSummaryDTO,
+  type PostableAccountDTO,
+} from "../../shared/api/l3";
+
+interface BankTransactionsPageProps {
+  currentUser: UserProfile;
+  onNotify: (msg: string) => void;
+  onNavigate?: (path: string) => void;
+}
+
+const WRITE_ROLES = ["owner", "finance_approver", "finance_clerk"];
+const STANDARD_BUSINESS_CODES = ["coffee", "exhibition", "alsvid", "shared"];
+
+const CLAIM_STATUS_LABELS: Record<string, { label: string; cls: string }> = {
+  unclaimed: { label: "待认领", cls: "pill-warning" },
+  pending_approval: { label: "双人审批中", cls: "pill-info" },
+  claimed_subledger: { label: "已核销往来", cls: "pill-success" },
+  claimed_suspense: { label: "已暂挂待分类", cls: "pill-neutral" },
+  claimed_direct: { label: "已直接记账", cls: "pill-success" },
+  claimed_transfer: { label: "已内部转账", cls: "pill-success" },
+  ignored: { label: "已忽略", cls: "pill-neutral" },
+};
+
+const ACCOUNTING_MODE_LABELS: Record<BankTxAccountingMode, string> = {
+  subledger: "核销应收/应付",
+  direct: "直接科目记账",
+  internal_transfer: "内部银行转账",
+  suspense: "暂挂待分类",
+};
+
+const SUBLEDGER_TYPE_LABELS: Record<SubledgerItemDTO["item_type"], string> = {
+  ar: "应收",
+  ap: "应付",
+  employee_ap: "员工应付",
+  advance_in: "预收",
+  advance_out: "预付",
+};
+
+const MODE_CARDS: Array<{
+  value: BankTxAccountingMode;
+  title: string;
+  desc: string;
+  instant?: boolean;
+}> = [
+  {
+    value: "suspense",
+    title: "暂挂待分类",
+    desc: "先挂入待分类科目，不确认收入/费用；后续可重分类。",
+    instant: true,
+  },
+  {
+    value: "subledger",
+    title: "核销应收/应付",
+    desc: "仅冲销已有往来子账，不重复确认收入/费用。",
+  },
+  {
+    value: "direct",
+    title: "直接科目记账",
+    desc: "选择真实末级科目，可拆分为多行，合计须等于流水金额。",
+  },
+  {
+    value: "internal_transfer",
+    title: "内部银行转账",
+    desc: "同币种银行账户间资产互转，不产生收入/费用。",
+  },
+];
+
+const EMPTY_SUMMARY: BankTxSummaryDTO = {
+  total: 0,
+  by_status: {},
+  by_direction: [],
+  periods: [],
+  earliest_date: null,
+  latest_date: null,
+};
+
+interface AllocationDraft {
+  account_id?: number;
+  amount: string;
+  memo: string;
+  party_id?: number;
+  business_line_id?: number;
+  project_id: string;
+}
+
+interface ClaimDialogState {
+  tx: BankTransactionDTO;
+  reclassify: boolean;
+  mode: BankTxAccountingMode;
+  subledger_item_id?: number;
+  counter_bank_account_id?: number;
+  allocations: AllocationDraft[];
+  note: string;
+  settlement_rate: string;
+  error: string;
+}
+
+function StatusPill({ cls, label }: { cls: string; label: string }) {
+  return (
+    <span className={`pill ${cls}`}>
+      <span className="pill-dot" />
+      {label}
+    </span>
+  );
+}
+
+function formatAmount(value: string | number): string {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return String(value);
+  return n.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+function formatDateTime(value: string | null): string {
+  if (!value) return "—";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return date.toLocaleString("zh-CN", { hour12: false });
+}
+
+function newAllocation(amount: string, businessLineId?: number | null): AllocationDraft {
+  return {
+    account_id: undefined,
+    amount,
+    memo: "",
+    party_id: undefined,
+    business_line_id: businessLineId ?? undefined,
+    project_id: "",
+  };
+}
+
+export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: BankTransactionsPageProps) {
+  const canWrite = currentUser.roles.some((role) => WRITE_ROLES.includes(role));
+
+  const [entities, setEntities] = useState<EntityItem[]>([]);
+  const [entityId, setEntityId] = useState<number | undefined>(undefined);
+  const [accounts, setAccounts] = useState<BankAccountDTO[]>([]);
+  const [businessLines, setBusinessLines] = useState<BusinessLineItem[]>([]);
+  const [parties, setParties] = useState<PartyItem[]>([]);
+  const [postable, setPostable] = useState<PostableAccountDTO[]>([]);
+  const [subledgers, setSubledgers] = useState<SubledgerItemDTO[]>([]);
+
+  const [keyword, setKeyword] = useState("");
+  const [searchText, setSearchText] = useState("");
+  const [statusFilter, setStatusFilter] = useState("");
+  const [dirFilter, setDirFilter] = useState("");
+  const [accountFilter, setAccountFilter] = useState<number | undefined>(undefined);
+  const [periodFilter, setPeriodFilter] = useState<string | undefined>(undefined);
+
+  const [txs, setTxs] = useState<BankTransactionDTO[]>([]);
+  const [summary, setSummary] = useState<BankTxSummaryDTO>(EMPTY_SUMMARY);
+  const [loading, setLoading] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const [loadError, setLoadError] = useState("");
+  const [lookupTick, setLookupTick] = useState(0);
+
+  const [selectedIds, setSelectedIds] = useState<number[]>([]);
+  const [batchBlId, setBatchBlId] = useState<number | undefined>(undefined);
+  const [batchMode, setBatchMode] = useState<"suspense" | "direct">("suspense");
+  const [batchAccountId, setBatchAccountId] = useState<number | undefined>(undefined);
+  const [batchNote, setBatchNote] = useState("");
+  const [batchConfirmOpen, setBatchConfirmOpen] = useState(false);
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [savingLineId, setSavingLineId] = useState<number | null>(null);
+
+  const [dialog, setDialog] = useState<ClaimDialogState | null>(null);
+  const [detailTx, setDetailTx] = useState<BankTransactionDTO | null>(null);
+
+  const tableAnchorRef = useRef<HTMLDivElement | null>(null);
+  const [tableMaxHeight, setTableMaxHeight] = useState(480);
+
+  const measureTable = useCallback(() => {
+    const el = tableAnchorRef.current;
+    if (!el) return;
+    const top = el.getBoundingClientRect().top;
+    setTableMaxHeight(Math.max(260, Math.floor(window.innerHeight - top - 58)));
+  }, []);
+
+  useEffect(() => {
+    measureTable();
+    const timer = window.setTimeout(measureTable, 80);
+    const observer = new ResizeObserver(measureTable);
+    observer.observe(document.body);
+    window.addEventListener("resize", measureTable);
+    return () => {
+      window.clearTimeout(timer);
+      observer.disconnect();
+      window.removeEventListener("resize", measureTable);
+    };
+  }, [measureTable]);
+
+  useEffect(() => {
+    measureTable();
+  }, [measureTable, loading, summary.total, selectedIds.length, dialog !== null]);
+
+  // Debounce the keyword so typing does not fire one query per keystroke.
+  useEffect(() => {
+    const timer = window.setTimeout(() => setSearchText(keyword.trim()), 250);
+    return () => window.clearTimeout(timer);
+  }, [keyword]);
+
+  // Static dictionaries: load once.
+  useEffect(() => {
+    let alive = true;
+    Promise.all([l1Api.entities(), l1Api.businessLines(), l1Api.parties(), l3Api.postableAccounts()])
+      .then(([ents, bls, ptys, leafAccounts]) => {
+        if (!alive) return;
+        setEntities(ents);
+        setBusinessLines(bls);
+        setParties(ptys);
+        setPostable(leafAccounts);
+        setEntityId((prev) => prev ?? ents[0]?.id);
+      })
+      .catch((err) => {
+        if (alive) setLoadError(err instanceof Error ? err.message : "基础档案加载失败");
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  // Account-specific lookups.
+  useEffect(() => {
+    if (entityId === undefined) return;
+    let alive = true;
+    Promise.all([l3Api.bankAccounts(entityId), l2Api.subledgerItems({ entity_id: entityId })])
+      .then(([accts, sls]) => {
+        if (!alive) return;
+        setAccounts(accts);
+        setSubledgers(sls.filter((s) => s.status === "open" || s.status === "partial"));
+      })
+      .catch((err) => {
+        if (alive) setLoadError(err instanceof Error ? err.message : "银行账户/子账加载失败");
+      });
+    return () => {
+      alive = false;
+    };
+  }, [entityId, lookupTick]);
+
+  const loadTxData = useCallback(async () => {
+    if (entityId === undefined) return;
+    setLoading(true);
+    setLoadError("");
+    try {
+      const params = {
+        entity_id: entityId,
+        bank_account_id: accountFilter,
+        period_ym: periodFilter,
+        claim_status: statusFilter || undefined,
+        direction: dirFilter || undefined,
+        keyword: searchText || undefined,
+      };
+      const [rows, sum] = await Promise.all([
+        l3Api.bankTransactions({ ...params, limit: 1000 }),
+        l3Api.bankTxSummary(params),
+      ]);
+      setTxs(rows);
+      setSummary(sum);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : "加载银行流水失败");
+      setTxs([]);
+    } finally {
+      setLoading(false);
+    }
+  }, [entityId, accountFilter, periodFilter, statusFilter, dirFilter, searchText]);
+
+  useEffect(() => {
+    if (entityId === undefined) return;
+    void loadTxData();
+  }, [entityId, loadTxData]);
+
+  // A selection made under one filter must not survive a different scope.
+  useEffect(() => {
+    setSelectedIds([]);
+  }, [entityId, accountFilter, periodFilter, statusFilter, dirFilter, searchText]);
+
+  const standardBusinessLines = useMemo(
+    () => businessLines.filter((b) => b.is_active && STANDARD_BUSINESS_CODES.includes(b.code)),
+    [businessLines],
+  );
+  const blMap = useMemo(() => Object.fromEntries(businessLines.map((b) => [b.id, b.name])), [businessLines]);
+  const partyMap = useMemo(() => Object.fromEntries(parties.map((p) => [p.id, p.name])), [parties]);
+
+  const statusCount = useCallback(
+    (status: string) => summary.by_status[status] ?? 0,
+    [summary],
+  );
+  const allCount = useMemo(
+    () => Object.values(summary.by_status).reduce((sum, n) => sum + n, 0),
+    [summary.by_status],
+  );
+  const unclaimedCount = statusCount("unclaimed");
+  const pendingCount = statusCount("pending_approval");
+  const suspenseCount = statusCount("claimed_suspense");
+
+  const selectableTxs = useMemo(() => txs.filter((tx) => tx.claim_status === "unclaimed"), [txs]);
+  const allVisibleSelected =
+    canWrite && selectableTxs.length > 0 && selectableTxs.every((tx) => selectedIds.includes(tx.id));
+
+  const toggleAllVisible = () => {
+    if (allVisibleSelected) {
+      setSelectedIds([]);
+    } else {
+      setSelectedIds(selectableTxs.map((tx) => tx.id));
+    }
+  };
+
+  const toggleOne = (id: number) => {
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  const handleSync = async () => {
+    setSyncing(true);
+    try {
+      const result = await l3Api.syncFromImports(entityId);
+      onNotify(
+        `同步完成：扫描 ${result.batches_scanned} 批次，新增流水 ${result.bank_transactions_created} 条、发票 ${result.invoices_created} 张`,
+      );
+      setLookupTick((v) => v + 1);
+      await loadTxData();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "同步失败");
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const handleSaveBusinessLine = async (tx: BankTransactionDTO, businessLineId: number | undefined) => {
+    if (!canWrite) return;
+    setSavingLineId(tx.id);
+    try {
+      await l3Api.updateBankTxDimensions(tx.id, {
+        business_line_id: businessLineId ?? null,
+        processing_memo: tx.processing_memo,
+      });
+      onNotify(
+        `流水 ${tx.source_key} 的业务线已更新为「${businessLineId ? blMap[businessLineId] ?? `#${businessLineId}` : "未指定"}」`,
+      );
+      await loadTxData();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "保存业务线失败");
+    } finally {
+      setSavingLineId(null);
+    }
+  };
+
+  const openClaimDialog = (tx: BankTransactionDTO, reclassify: boolean) => {
+    setDetailTx(null);
+    setDialog({
+      tx,
+      reclassify,
+      mode: reclassify ? "direct" : "suspense",
+      subledger_item_id: undefined,
+      counter_bank_account_id: undefined,
+      allocations: [newAllocation(tx.amount, tx.business_line_id)],
+      note: "",
+      settlement_rate: "1",
+      error: "",
+    });
+  };
+
+  const updateAllocation = (index: number, patch: Partial<AllocationDraft>) => {
+    setDialog((prev) => {
+      if (!prev) return prev;
+      const allocations = prev.allocations.map((a, i) => (i === index ? { ...a, ...patch } : a));
+      return { ...prev, allocations };
+    });
+  };
+
+  const allocationTotal = useMemo(() => {
+    if (!dialog) return 0;
+    return dialog.allocations.reduce((sum, a) => sum + (Number(a.amount) || 0), 0);
+  }, [dialog]);
+
+  const allocationRemaining = dialog ? Number(dialog.tx.amount) - allocationTotal : 0;
+
+  const addAllocation = () => {
+    setDialog((prev) => {
+      if (!prev) return prev;
+      const total = prev.allocations.reduce((sum, a) => sum + (Number(a.amount) || 0), 0);
+      const remaining = Number(prev.tx.amount) - total;
+      return {
+        ...prev,
+        allocations: [
+          ...prev.allocations,
+          newAllocation(remaining > 0 ? remaining.toFixed(2) : "0.00", prev.tx.business_line_id),
+        ],
+      };
+    });
+  };
+
+  const removeAllocation = (index: number) => {
+    setDialog((prev) => {
+      if (!prev || prev.allocations.length <= 1) return prev;
+      return { ...prev, allocations: prev.allocations.filter((_, i) => i !== index) };
+    });
+  };
+
+  const autoBalanceAllocation = () => {
+    setDialog((prev) => {
+      if (!prev) return prev;
+      const total = prev.allocations.reduce((sum, a) => sum + (Number(a.amount) || 0), 0);
+      const diff = Number(prev.tx.amount) - total;
+      if (Math.abs(diff) < 0.005) return prev;
+      const allocations = prev.allocations.map((a) => ({ ...a }));
+      const last = allocations[allocations.length - 1];
+      const next = Number(last.amount) + diff;
+      if (next < 0) {
+        return { ...prev, error: "当前分摊已超出流水金额，请先下调其他行金额" };
+      }
+      last.amount = next.toFixed(2);
+      return { ...prev, allocations, error: "" };
+    });
+  };
+
+  const setDialogError = (message: string) => {
+    setDialog((prev) => (prev ? { ...prev, error: message } : prev));
+  };
+
+  const submitDialog = async () => {
+    if (!dialog || !canWrite) return;
+    const { tx, mode, reclassify } = dialog;
+
+    const allocations = dialog.allocations.map((a) => ({
+      account_id: Number(a.account_id),
+      amount: a.amount.trim(),
+      business_line_id: a.business_line_id ?? null,
+      project_id: a.project_id ? Number(a.project_id) : null,
+      party_id: a.party_id ?? null,
+      memo: a.memo.trim(),
+    }));
+
+    if (mode === "direct" || reclassify) {
+      if (allocations.some((a) => !a.account_id)) {
+        setDialogError("每一条分摊都必须选择会计科目");
+        return;
+      }
+      if (allocations.some((a) => !(Number(a.amount) > 0))) {
+        setDialogError("分摊金额必须大于 0");
+        return;
+      }
+      if (Math.abs(allocationTotal - Number(tx.amount)) > 0.005) {
+        setDialogError(`分摊合计 ${allocationTotal.toFixed(2)} 与流水原始金额 ${tx.amount} 不一致，禁止记账`);
+        return;
+      }
+    }
+    if (mode === "subledger" && !dialog.subledger_item_id) {
+      setDialogError("核销应收/应付必须选择待核销子账");
+      return;
+    }
+    if (mode === "internal_transfer") {
+      if (!dialog.counter_bank_account_id) {
+        setDialogError("内部银行转账必须选择对方银行账户");
+        return;
+      }
+      if (dialog.counter_bank_account_id === tx.bank_account_id) {
+        setDialogError("对方银行账户不能与本笔流水所在账户相同");
+        return;
+      }
+    }
+
+    setDialog((prev) => (prev ? { ...prev, error: "" } : prev));
+    setBatchBusy(true);
+    try {
+      const res = reclassify
+        ? await l3Api.reclassifyBankTx(tx.id, { allocations, note: dialog.note.trim() })
+        : await l3Api.claimBankTx(tx.id, {
+            accounting_mode: mode,
+            subledger_item_id: mode === "subledger" ? dialog.subledger_item_id : null,
+            counter_bank_account_id:
+              mode === "internal_transfer" ? dialog.counter_bank_account_id : null,
+            allocations: mode === "direct" ? allocations : [],
+            settlement_rate: dialog.settlement_rate.trim() || "1",
+            business_line_id: tx.business_line_id,
+            note: dialog.note.trim(),
+          });
+
+      const requestNo = String(res.approval_request_no ?? "");
+      if (reclassify) {
+        onNotify(`已提交重分类审批单 ${requestNo}，复核通过后自动过账`);
+      } else if (mode === "suspense") {
+        onNotify(
+          `流水 ${tx.source_key} 已暂挂待分类（凭证 #${String(res.journal_entry_id ?? "")}），可稍后重分类`,
+        );
+      } else {
+        onNotify(`已提交双人审批单 ${requestNo}，请另一位复核人批准后过账`);
+      }
+      setDialog(null);
+      await loadTxData();
+      setLookupTick((v) => v + 1);
+    } catch (err) {
+      setDialogError(err instanceof Error ? err.message : "认领失败");
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
+  const handleBatchAction = async (action: "business_line" | "claim") => {
+    if (!canWrite || selectedIds.length === 0) {
+      onNotify("请先勾选至少一条待认领流水");
+      return;
+    }
+    if (action === "claim" && batchMode === "direct" && !batchAccountId) {
+      onNotify("批量直接科目记账必须选择一个会计科目");
+      return;
+    }
+    if (action === "claim" && batchMode === "direct") {
+      setBatchConfirmOpen(true);
+      return;
+    }
+    await runBatchAction(action);
+  };
+
+  const runBatchAction = async (action: "business_line" | "claim") => {
+    setBatchConfirmOpen(false);
+    setBatchBusy(true);
+    let ok = 0;
+    let fail = 0;
+    let firstError = "";
+    for (const id of selectedIds) {
+      const tx = txs.find((t) => t.id === id);
+      if (!tx) continue;
+      try {
+        if (action === "business_line") {
+          await l3Api.updateBankTxDimensions(id, {
+            business_line_id: batchBlId ?? null,
+            processing_memo: batchNote || tx.processing_memo,
+          });
+        } else if (batchMode === "suspense") {
+          await l3Api.claimBankTx(id, {
+            accounting_mode: "suspense",
+            business_line_id: batchBlId ?? tx.business_line_id,
+            note: batchNote || "表头批量暂挂待分类",
+          });
+        } else {
+          await l3Api.claimBankTx(id, {
+            accounting_mode: "direct",
+            allocations: [
+              {
+                account_id: Number(batchAccountId),
+                amount: tx.amount,
+                business_line_id: batchBlId ?? tx.business_line_id,
+                memo: batchNote,
+              },
+            ],
+            note: batchNote || "表头批量直接科目记账",
+          });
+        }
+        ok += 1;
+      } catch (err) {
+        fail += 1;
+        if (!firstError) firstError = err instanceof Error ? err.message : "未知错误";
+      }
+    }
+    setBatchBusy(false);
+    setSelectedIds([]);
+    onNotify(`批量处理完成：成功 ${ok} 条${fail > 0 ? `，失败 ${fail} 条（首条原因：${firstError}）` : ""}`);
+    await loadTxData();
+  };
+
+  const accountOptions = useMemo(
+    () => accounts.filter((a) => a.is_active).map((a) => ({ value: a.id, label: `${a.account_code} ${a.account_name}` })),
+    [accounts],
+  );
+  const postableOptions = useMemo(
+    () => postable.map((a) => ({ value: a.id, label: `${a.code} ${a.name}` })),
+    [postable],
+  );
+  const partyOptions = useMemo(
+    () => parties.filter((p) => p.is_active).map((p) => ({ value: p.id, label: p.name })),
+    [parties],
+  );
+  const periodOptions = useMemo(
+    () => summary.periods.map((p) => ({ value: p.period_ym, label: `${p.period_ym}（${p.count}）` })),
+    [summary.periods],
+  );
+
+  const compatibleSubledgers = useMemo(() => {
+    if (!dialog) return [];
+    const allowTypes =
+      dialog.tx.direction === "in" ? ["ar", "advance_in"] : ["ap", "employee_ap", "advance_out"];
+    const rawParty = (dialog.tx.party_name || dialog.tx.counterparty_raw || "").trim();
+    return subledgers
+      .filter((s) => allowTypes.includes(s.item_type) && s.currency_code === dialog.tx.currency_code)
+      .sort((a, b) => {
+        const score = (s: SubledgerItemDTO) => {
+          const partyMatch =
+            rawParty && s.party_name && (s.party_name.includes(rawParty) || rawParty.includes(s.party_name))
+              ? 2
+              : 0;
+          const amountMatch = Math.abs(Number(s.remaining_orig_amount) - Number(dialog.tx.amount)) < 0.005 ? 1 : 0;
+          return partyMatch + amountMatch;
+        };
+        return score(b) - score(a);
+      });
+  }, [dialog, subledgers]);
+
+  const counterBankAccounts = useMemo(() => {
+    if (!dialog) return [];
+    return accounts.filter(
+      (a) => a.is_active && a.id !== dialog.tx.bank_account_id && a.currency_code === dialog.tx.currency_code,
+    );
+  }, [dialog, accounts]);
+
+  const dialogEntity = dialog ? entities.find((e) => e.id === dialog.tx.entity_id) : undefined;
+  const showSettlementRate =
+    Boolean(dialog) && !dialog?.reclassify && dialog?.tx.currency_code !== (dialogEntity?.base_currency ?? "CNY");
+
+  const directionTotals = useMemo(() => {
+    const result: Record<string, string[]> = { in: [], out: [] };
+    for (const row of summary.by_direction) {
+      const text = `${row.currency_code} ${formatAmount(row.total_amount)}`;
+      result[row.direction]?.push(text);
+    }
+    return result;
+  }, [summary.by_direction]);
+
+  const statusTabs: Array<[string, string, number]> = [
+    ["", "全部", allCount],
+    ["unclaimed", "待认领", unclaimedCount],
+    ["pending_approval", "审批中", pendingCount],
+    ["claimed_subledger", "已核销", statusCount("claimed_subledger")],
+    ["claimed_direct", "已记账", statusCount("claimed_direct")],
+    ["claimed_transfer", "已转账", statusCount("claimed_transfer")],
+    ["claimed_suspense", "已暂挂", suspenseCount],
+  ];
+
+  const bankColumns = useMemo<TableColumnDef<BankTransactionDTO>[]>(() => {
+    const columns: TableColumnDef<BankTransactionDTO>[] = [];
+    if (canWrite) {
+      columns.push({
+        key: "select",
+        titleText: "勾选",
+        locked: true,
+        width: 34,
+        label: (
+          <input
+            type="checkbox"
+            aria-label="勾选当前页全部待认领流水"
+            checked={allVisibleSelected}
+            onChange={toggleAllVisible}
+          />
+        ),
+        render: (tx) =>
+          tx.claim_status === "unclaimed" ? (
+            <input
+              type="checkbox"
+              aria-label={`勾选流水 ${tx.source_key}`}
+              checked={selectedIds.includes(tx.id)}
+              onChange={() => toggleOne(tx.id)}
+            />
+          ) : (
+            <span style={{ color: "var(--text-subtle)" }} title="已认领流水不可批量处理">
+              —
+            </span>
+          ),
+      });
+    }
+    columns.push(
+      {
+        key: "tx_meta",
+        titleText: "日期 / 账户 / 流水号",
+        label: "日期 / 账户 / 流水号",
+        minWidth: 170,
+        render: (tx) => (
+          <>
+            <div className="cell-primary mono">{tx.tx_date}</div>
+            <div className="cell-sub mono" title={`${tx.bank_account_code ?? tx.raw_account_ref} · ${tx.source_key}`}>
+              {tx.bank_account_code ?? tx.raw_account_ref} · {tx.source_key}
+            </div>
+          </>
+        ),
+      },
+      {
+        key: "amount",
+        titleText: "方向 / 金额",
+        label: "方向 / 金额",
+        align: "right",
+        minWidth: 120,
+        render: (tx) => (
+          <>
+            <div
+              className="mono-num"
+              style={{
+                fontWeight: 700,
+                color: tx.direction === "in" ? "var(--emerald-text)" : "var(--rose-text)",
+              }}
+            >
+              {tx.direction === "in" ? "+" : "-"}
+              {formatAmount(tx.amount)}
+            </div>
+            <div className="cell-sub">{tx.currency_code}</div>
+          </>
+        ),
+      },
+      {
+        key: "raw_summary",
+        titleText: "原始摘要(不可变)",
+        label: "原始摘要 (不可变)",
+        minWidth: 200,
+        render: (tx) => (
+          <div
+            style={{ maxWidth: 260, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+            title={tx.raw_summary}
+          >
+            {tx.raw_summary || "—"}
+          </div>
+        ),
+      },
+      {
+        key: "counterparty_raw",
+        titleText: "原始交易对方(不可变)",
+        label: "原始交易对方 (不可变)",
+        minWidth: 170,
+        render: (tx) => (
+          <div>
+            <div style={{ fontSize: 12.5 }} title={tx.counterparty_raw}>
+              {tx.counterparty_raw || "—"}
+            </div>
+            {tx.party_name && (
+              <div className="cell-sub" title="按原始交易对方自动匹配的往来单位">
+                已匹配：{tx.party_name}
+              </div>
+            )}
+          </div>
+        ),
+      },
+      {
+        key: "business_line",
+        titleText: "业务线维度",
+        label: "业务线维度",
+        minWidth: 145,
+        render: (tx) => {
+          if (tx.claim_status !== "unclaimed" || !canWrite) {
+            return (
+              <span style={{ fontSize: 12.5 }}>
+                {tx.business_line_id ? blMap[tx.business_line_id] ?? `#${tx.business_line_id}` : "—"}
+              </span>
+            );
+          }
+          return (
+            <Select
+              size="small"
+              style={{ width: "100%", minWidth: 120 }}
+              value={tx.business_line_id ?? undefined}
+              allowClear
+              placeholder="未指定"
+              loading={savingLineId === tx.id}
+              disabled={savingLineId === tx.id}
+              options={standardBusinessLines.map((b) => ({ value: b.id, label: b.name }))}
+              onChange={(value) => void handleSaveBusinessLine(tx, value)}
+            />
+          );
+        },
+      },
+      {
+        key: "accounting",
+        titleText: "核算方式 / 会计科目",
+        label: "核算方式 / 会计科目",
+        minWidth: 230,
+        render: (tx) => {
+          if (tx.claim_status === "unclaimed") {
+            return <span style={{ fontSize: 12, color: "var(--text-muted)" }}>点击「认领」选择核算方式</span>;
+          }
+          const modeLabel = tx.accounting_mode ? ACCOUNTING_MODE_LABELS[tx.accounting_mode] : "历史认领";
+          return (
+            <div>
+              <div style={{ fontSize: 12.5, fontWeight: 600 }}>{modeLabel}</div>
+              {tx.allocations.length > 0 ? (
+                tx.allocations.map((a) => (
+                  <div key={a.id} className="cell-sub mono">
+                    {a.account_code} {a.account_name} · {formatAmount(a.amount)}
+                  </div>
+                ))
+              ) : tx.claimed_subledger_item_id ? (
+                <div className="cell-sub mono">子账 SL#{tx.claimed_subledger_item_id}</div>
+              ) : tx.counter_bank_account_code ? (
+                <div className="cell-sub mono">对方账户 {tx.counter_bank_account_code}</div>
+              ) : (
+                <div className="cell-sub">凭证 #{tx.journal_entry_id ?? "—"}</div>
+              )}
+            </div>
+          );
+        },
+      },
+      {
+        key: "claim_status",
+        titleText: "认领状态",
+        label: "认领状态",
+        minWidth: 120,
+        render: (tx) => {
+          const status = CLAIM_STATUS_LABELS[tx.claim_status] ?? {
+            label: tx.claim_status,
+            cls: "pill-neutral",
+          };
+          return <StatusPill cls={status.cls} label={status.label} />;
+        },
+      },
+      {
+        key: "actions",
+        titleText: "操作",
+        label: "操作",
+        align: "right",
+        locked: true,
+        minWidth: 140,
+        render: (tx) => (
+          <Space size={2}>
+            <Button size="small" type="link" onClick={() => setDetailTx(tx)}>
+              详情
+            </Button>
+            {canWrite && tx.claim_status === "unclaimed" && (
+              <Button size="small" type="primary" onClick={() => openClaimDialog(tx, false)}>
+                认领
+              </Button>
+            )}
+            {canWrite && tx.claim_status === "claimed_suspense" && (
+              <Button size="small" onClick={() => openClaimDialog(tx, true)}>
+                重分类
+              </Button>
+            )}
+            {tx.claim_status === "pending_approval" && (
+              <span className="cell-sub" style={{ whiteSpace: "nowrap" }}>
+                待复核
+              </span>
+            )}
+          </Space>
+        ),
+      },
+    );
+    return columns;
+  }, [
+    allVisibleSelected,
+    blMap,
+    canWrite,
+    savingLineId,
+    selectedIds,
+    standardBusinessLines,
+  ]);
+
+  const detailStatus = detailTx
+    ? CLAIM_STATUS_LABELS[detailTx.claim_status] ?? {
+        label: detailTx.claim_status,
+        cls: "pill-neutral",
+      }
+    : null;
+
+  return (
+    <div>
+      <div className="wos-page-header">
+        <div>
+          <div className="wos-page-title-row" style={{ flexWrap: "wrap" }}>
+            <BankOutlined style={{ fontSize: 18, color: "var(--brand-primary)" }} />
+            <h1 className="wos-page-title" style={{ margin: 0 }}>
+              银行流水认领
+            </h1>
+            <Tag color="blue" style={{ marginInlineEnd: 0 }}>
+              当前 {summary.total}
+            </Tag>
+            <Tag color={unclaimedCount > 0 ? "orange" : "green"} style={{ marginInlineEnd: 0 }}>
+              待认领 {unclaimedCount}
+            </Tag>
+            <Tag style={{ marginInlineEnd: 0 }}>审批中 {pendingCount}</Tag>
+            <Tag color={suspenseCount > 0 ? "purple" : "default"} style={{ marginInlineEnd: 0 }}>
+              暂挂 {suspenseCount}
+            </Tag>
+            <Tooltip
+              title={
+                <div style={{ fontSize: 12, lineHeight: 1.7 }}>
+                  原始六列字段（日期、方向、金额、摘要、交易对方、账户引用）库级只读。
+                  <br />
+                  四种核算方式：核销子账、直接科目记账（可拆分）、内部转账、暂挂待分类。
+                  <br />
+                  除暂挂外均生成草稿凭证并进入双人审批，复核通过后才过账。
+                </div>
+              }
+            >
+              <InfoCircleOutlined style={{ color: "var(--text-muted)", cursor: "help" }} />
+            </Tooltip>
+          </div>
+          <p className="wos-page-subtitle" style={{ marginTop: 3 }}>
+            原始六列库级只读；先勾选流水可批量处理业务线或核算，双击任意行查看原始信息与凭证。
+          </p>
+        </div>
+        <div className="wos-header-actions">
+          {onNavigate && (
+            <Button icon={<SafetyCertificateOutlined />} onClick={() => onNavigate("/ledger/approvals")}>
+              双人审批
+            </Button>
+          )}
+          {canWrite && (
+            <Button
+              type="primary"
+              icon={<CloudSyncOutlined />}
+              loading={syncing}
+              disabled={loading}
+              onClick={() => void handleSync()}
+            >
+              同步导入
+            </Button>
+          )}
+          <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void loadTxData()}>
+            刷新
+          </Button>
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="wos-toolbar" style={{ alignItems: "flex-start", gap: 10 }}>
+          <Space size={[8, 8]} wrap style={{ flex: 1 }}>
+            <Select
+              style={{ width: 210 }}
+              value={entityId}
+              placeholder="选择经营主体"
+              options={entities.filter((e) => e.is_active).map((e) => ({ value: e.id, label: e.name }))}
+              onChange={(value) => {
+                setEntityId(value);
+                setAccountFilter(undefined);
+                setPeriodFilter(undefined);
+              }}
+            />
+            <Select
+              style={{ width: 170 }}
+              allowClear
+              value={accountFilter}
+              placeholder="全部银行账户"
+              options={accountOptions}
+              onChange={(value) => setAccountFilter(value)}
+            />
+            <Select
+              style={{ width: 160 }}
+              allowClear
+              showSearch
+              value={periodFilter}
+              placeholder="全部期间"
+              options={periodOptions}
+              onChange={(value) => setPeriodFilter(value)}
+            />
+            <Select
+              style={{ width: 110 }}
+              allowClear
+              value={dirFilter || undefined}
+              placeholder="全部方向"
+              options={[
+                { value: "in", label: "收入 (+)" },
+                { value: "out", label: "支出 (-)" },
+              ]}
+              onChange={(value) => setDirFilter(value ?? "")}
+            />
+            <Input
+              allowClear
+              prefix={<SearchOutlined style={{ color: "var(--text-muted)" }} />}
+              style={{ width: 250 }}
+              value={keyword}
+              placeholder="搜索流水号 / 摘要 / 交易对方"
+              onChange={(e) => setKeyword(e.target.value)}
+            />
+          </Space>
+          <div className="segmented-group" style={{ flexWrap: "wrap", maxWidth: "100%" }}>
+            {statusTabs.map(([value, label, count]) => (
+              <button
+                key={value || "all"}
+                className={`segmented-btn ${statusFilter === value ? "active" : ""}`}
+                onClick={() => setStatusFilter(value)}
+              >
+                {label}
+                <span className="segmented-count">{count}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 18,
+            flexWrap: "wrap",
+            padding: "8px 16px",
+            borderBottom: "1px solid var(--border-hairline)",
+            background: "#fafbfd",
+            fontSize: 12.5,
+            color: "var(--text-secondary)",
+          }}
+        >
+          <span>
+            当前筛选 <b className="mono">{summary.total}</b> 笔
+          </span>
+          <span>
+            流入{" "}
+            <b className="mono" style={{ color: "var(--emerald-text)" }}>
+              {directionTotals.in.join(" / ") || "—"}
+            </b>
+          </span>
+          <span>
+            流出{" "}
+            <b className="mono" style={{ color: "var(--rose-text)" }}>
+              {directionTotals.out.join(" / ") || "—"}
+            </b>
+          </span>
+          <span style={{ marginLeft: "auto", color: "var(--text-muted)" }}>
+            数据区间 {summary.earliest_date ?? "—"} ~ {summary.latest_date ?? "—"}
+            {summary.total > txs.length ? ` · 当前仅展示最近 ${txs.length} 笔` : ""}
+          </span>
+        </div>
+
+        {loadError && (
+          <Alert
+            style={{ margin: "10px 16px" }}
+            type="error"
+            showIcon
+            message="银行流水加载失败"
+            description={loadError}
+            action={
+              <Button size="small" onClick={() => void loadTxData()}>
+                重试
+              </Button>
+            }
+          />
+        )}
+
+        {canWrite && selectedIds.length > 0 && (
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+              flexWrap: "wrap",
+              padding: "9px 16px",
+              background: "#eff6ff",
+              borderBottom: "1px solid #bfdbfe",
+            }}
+          >
+            <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--brand-primary)" }}>
+              已选 {selectedIds.length} 条待认领流水
+            </span>
+            <Select
+              style={{ width: 150 }}
+              size="small"
+              allowClear
+              placeholder="业务线..."
+              value={batchBlId}
+              options={standardBusinessLines.map((b) => ({ value: b.id, label: b.name }))}
+              onChange={(value) => setBatchBlId(value)}
+            />
+            <Select
+              style={{ width: 170 }}
+              size="small"
+              value={batchMode}
+              options={[
+                { value: "suspense", label: "批量暂挂待分类" },
+                { value: "direct", label: "批量直接科目记账" },
+              ]}
+              onChange={(value) => setBatchMode(value)}
+            />
+            {batchMode === "direct" && (
+              <Select
+                style={{ width: 230 }}
+                size="small"
+                showSearch
+                placeholder="选择会计科目..."
+                value={batchAccountId}
+                options={postableOptions}
+                filterOption={(input, option) =>
+                  String(option?.label ?? "").toLowerCase().includes(input.toLowerCase())
+                }
+                onChange={(value) => setBatchAccountId(value)}
+              />
+            )}
+            <Input
+              style={{ width: 160 }}
+              size="small"
+              placeholder="批量备注..."
+              value={batchNote}
+              onChange={(e) => setBatchNote(e.target.value)}
+            />
+            <Button size="small" disabled={batchBusy} onClick={() => void handleBatchAction("business_line")}>
+              保存业务线
+            </Button>
+            <Button
+              size="small"
+              type="primary"
+              disabled={batchBusy}
+              onClick={() => void handleBatchAction("claim")}
+            >
+              执行核算
+            </Button>
+            <Button size="small" type="text" onClick={() => setSelectedIds([])}>
+              取消选择
+            </Button>
+          </div>
+        )}
+
+        <div ref={tableAnchorRef}>
+          <ConfigurableTable
+            tableKey="treasury_bank_transactions_v2"
+            columns={bankColumns}
+            rows={txs}
+            rowKey={(tx) => tx.id}
+            loading={loading}
+            maxHeight={tableMaxHeight}
+            emptyText="暂无匹配的银行流水。可点击右上角「同步导入」将已确认批次物化至本池。"
+            hint="双击任意行查看原始六列、核算分摊、凭证与原件信息；拖动表头可调整列顺序。"
+            onRowDoubleClick={(tx) => setDetailTx(tx)}
+          />
+        </div>
+      </div>
+
+      <Modal
+        open={batchConfirmOpen}
+        title="确认批量直接科目记账"
+        onCancel={() => setBatchConfirmOpen(false)}
+        onOk={() => void runBatchAction("claim")}
+        okText="确认生成草稿凭证"
+        cancelText="取消"
+        confirmLoading={batchBusy}
+        width={520}
+      >
+        <div style={{ fontSize: 13, lineHeight: 1.7 }}>
+          <div>
+            将对已勾选的 <b>{selectedIds.length}</b> 条流水按<b>全额单科目</b>记账：
+          </div>
+          <div className="mono" style={{ margin: "6px 0" }}>
+            {postable.find((a) => a.id === batchAccountId)?.code}{" "}
+            {postable.find((a) => a.id === batchAccountId)?.name}
+          </div>
+          <div>
+            会生成 <b>{selectedIds.length}</b> 张草稿凭证并全部进入双人审批队列，复核通过后才过账。
+          </div>
+          <div style={{ color: "var(--rose-text)", marginTop: 6 }}>该操作不可批量撤销，请确认科目无误。</div>
+        </div>
+      </Modal>
+
+      <Modal
+        open={dialog !== null}
+        title={
+          dialog?.reclassify
+            ? `暂挂重分类 · ${dialog.tx.source_key}`
+            : `银行流水认领 · ${dialog?.tx.source_key ?? ""}`
+        }
+        onCancel={() => {
+          if (!batchBusy) setDialog(null);
+        }}
+        onOk={() => void submitDialog()}
+        okText={dialog?.reclassify ? "提交重分类审批" : "提交认领"}
+        cancelText="取消"
+        confirmLoading={batchBusy}
+        width={860}
+        destroyOnClose
+      >
+        {dialog && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 14,
+                flexWrap: "wrap",
+                padding: "9px 12px",
+                background: "#f8fafc",
+                border: "1px solid var(--border-hairline)",
+                borderRadius: 8,
+                fontSize: 12.5,
+                color: "var(--text-secondary)",
+              }}
+            >
+              <span>
+                原始金额 <b className="mono">{formatAmount(dialog.tx.amount)}</b> {dialog.tx.currency_code}
+              </span>
+              <span>方向 {dialog.tx.direction === "in" ? "收入 (+)" : "支出 (-)"}</span>
+              <span>
+                原始交易对方 <b>{dialog.tx.counterparty_raw || "（空）"}</b>
+              </span>
+              <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                原始摘要 {dialog.tx.raw_summary || "—"}
+              </span>
+            </div>
+
+            {dialog.reclassify ? (
+              <Alert
+                type="warning"
+                showIcon
+                message="该流水当前暂挂在待分类科目：本次选择真实科目后生成冲销暂挂的草稿凭证，需双人审批后过账。"
+              />
+            ) : (
+              <div>
+                <div className="kv-label" style={{ marginBottom: 6 }}>
+                  核算方式
+                </div>
+                <div className="bank-mode-grid">
+                  {MODE_CARDS.map((mode) => (
+                    <button
+                      key={mode.value}
+                      type="button"
+                      className={`bank-mode-card ${dialog.mode === mode.value ? "active" : ""}`}
+                      onClick={() => setDialog({ ...dialog, mode: mode.value, error: "" })}
+                    >
+                      <div className="bank-mode-card-title">
+                        <span>{mode.title}</span>
+                        {mode.instant ? (
+                          <Tag color="default" style={{ marginInlineEnd: 0 }}>
+                            即时生效
+                          </Tag>
+                        ) : (
+                          <Tag color="blue" style={{ marginInlineEnd: 0 }}>
+                            双人审批
+                          </Tag>
+                        )}
+                      </div>
+                      <div className="bank-mode-card-desc">{mode.desc}</div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {dialog.mode === "subledger" && (
+              <div>
+                <div className="kv-label" style={{ marginBottom: 4 }}>
+                  待核销子账（同币种、同方向，共 {compatibleSubledgers.length} 条可用）
+                </div>
+                <Select
+                  style={{ width: "100%" }}
+                  showSearch
+                  value={dialog.subledger_item_id}
+                  placeholder="选择子账，可按单号/往来单位搜索"
+                  options={compatibleSubledgers.map((s) => ({
+                    value: s.id,
+                    label: `${s.item_no} · ${SUBLEDGER_TYPE_LABELS[s.item_type]} · ${s.party_name ?? "—"} · 剩余 ${formatAmount(s.remaining_orig_amount)} ${s.currency_code}`,
+                  }))}
+                  filterOption={(input, option) =>
+                    String(option?.label ?? "").toLowerCase().includes(input.toLowerCase())
+                  }
+                  onChange={(value) => setDialog({ ...dialog, subledger_item_id: value, error: "" })}
+                />
+                {compatibleSubledgers.length === 0 && (
+                  <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 4 }}>
+                    当前主体下没有同币种、同方向的未核销子账。
+                  </div>
+                )}
+              </div>
+            )}
+
+            {dialog.mode === "internal_transfer" && (
+              <div>
+                <div className="kv-label" style={{ marginBottom: 4 }}>
+                  对方银行账户（同币种，共 {counterBankAccounts.length} 个可选）
+                </div>
+                <Select
+                  style={{ width: "100%" }}
+                  showSearch
+                  value={dialog.counter_bank_account_id}
+                  placeholder="选择对方账户"
+                  options={counterBankAccounts.map((a) => ({
+                    value: a.id,
+                    label: `${a.account_code} · ${a.account_name} · ${a.currency_code}`,
+                  }))}
+                  filterOption={(input, option) =>
+                    String(option?.label ?? "").toLowerCase().includes(input.toLowerCase())
+                  }
+                  onChange={(value) => setDialog({ ...dialog, counter_bank_account_id: value, error: "" })}
+                />
+                <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 4 }}>
+                  内部转账只会生成资产科目间的借贷，不会产生收入或费用。
+                </div>
+              </div>
+            )}
+
+            {(dialog.mode === "direct" || dialog.reclassify) && (
+              <div>
+                <div className="kv-label" style={{ marginBottom: 4 }}>
+                  会计科目分摊（仅可选末级有效科目；合计必须等于原始金额）
+                </div>
+                {dialog.allocations.map((line, idx) => {
+                  const account = postable.find((a) => a.id === line.account_id);
+                  return (
+                    <div
+                      key={idx}
+                      style={{
+                        border: "1px solid var(--border-hairline)",
+                        borderRadius: 8,
+                        padding: "9px 10px",
+                        marginBottom: 8,
+                        background: "#ffffff",
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: "grid",
+                          gridTemplateColumns: "2.2fr 1fr 1.4fr auto",
+                          gap: 8,
+                          alignItems: "center",
+                        }}
+                      >
+                        <Select
+                          showSearch
+                          style={{ width: "100%" }}
+                          value={line.account_id}
+                          placeholder="选择会计科目..."
+                          options={postableOptions}
+                          filterOption={(input, option) =>
+                            String(option?.label ?? "").toLowerCase().includes(input.toLowerCase())
+                          }
+                          onChange={(value) => updateAllocation(idx, { account_id: value })}
+                        />
+                        <Input
+                          className="mono"
+                          placeholder="金额"
+                          value={line.amount}
+                          onChange={(e) => updateAllocation(idx, { amount: e.target.value })}
+                        />
+                        <Input
+                          placeholder="摘要（选填）"
+                          value={line.memo}
+                          onChange={(e) => updateAllocation(idx, { memo: e.target.value })}
+                        />
+                        <Button
+                          icon={<DeleteOutlined />}
+                          disabled={dialog.allocations.length <= 1}
+                          onClick={() => removeAllocation(idx)}
+                        />
+                      </div>
+                      {account && (account.requires_party || account.requires_business_line || account.requires_project) && (
+                        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 8 }}>
+                          <span style={{ fontSize: 12, color: "var(--text-muted)", lineHeight: "28px" }}>
+                            科目 {account.code} 要求辅助核算：
+                          </span>
+                          {account.requires_party && (
+                            <Select
+                              size="small"
+                              showSearch
+                              allowClear
+                              style={{ minWidth: 230 }}
+                              value={line.party_id}
+                              placeholder="往来单位（留空按原始交易对方匹配）"
+                              options={partyOptions}
+                              filterOption={(input, option) =>
+                                String(option?.label ?? "").toLowerCase().includes(input.toLowerCase())
+                              }
+                              onChange={(value) => updateAllocation(idx, { party_id: value })}
+                            />
+                          )}
+                          {account.requires_business_line && (
+                            <Select
+                              size="small"
+                              style={{ minWidth: 170 }}
+                              value={line.business_line_id}
+                              placeholder="业务线（必填）"
+                              options={standardBusinessLines.map((b) => ({ value: b.id, label: b.name }))}
+                              onChange={(value) => updateAllocation(idx, { business_line_id: value })}
+                            />
+                          )}
+                          {account.requires_project && (
+                            <Input
+                              size="small"
+                              style={{ width: 140 }}
+                              placeholder="项目 ID（必填）"
+                              value={line.project_id}
+                              onChange={(e) => updateAllocation(idx, { project_id: e.target.value })}
+                            />
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+                <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                  <Button size="small" onClick={addAllocation}>
+                    <PlusOutlined /> 新增分摊行
+                  </Button>
+                  <Button size="small" icon={<SwapOutlined />} onClick={autoBalanceAllocation}>
+                    按差额填平
+                  </Button>
+                  <span
+                    className="mono"
+                    style={{
+                      marginLeft: "auto",
+                      fontSize: 12.5,
+                      color:
+                        Math.abs(allocationRemaining) > 0.005 ? "var(--rose-text)" : "var(--emerald-text)",
+                    }}
+                  >
+                    合计 {allocationTotal.toFixed(2)} / 原始 {formatAmount(dialog.tx.amount)}
+                    {Math.abs(allocationRemaining) > 0.005
+                      ? ` · 差额 ${allocationRemaining.toFixed(2)}`
+                      : " · 已平衡"}
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {showSettlementRate && (
+              <div>
+                <div className="kv-label" style={{ marginBottom: 4 }}>
+                  结算汇率（{dialog.tx.currency_code} → {dialogEntity?.base_currency ?? "本位币"}，用于生成凭证本位币金额）
+                </div>
+                <Input
+                  className="mono"
+                  style={{ width: 180 }}
+                  value={dialog.settlement_rate}
+                  onChange={(e) => setDialog({ ...dialog, settlement_rate: e.target.value })}
+                />
+              </div>
+            )}
+
+            <div>
+              <div className="kv-label" style={{ marginBottom: 4 }}>
+                认领说明（选填）
+              </div>
+              <Input
+                placeholder="给复核人的说明..."
+                value={dialog.note}
+                onChange={(e) => setDialog({ ...dialog, note: e.target.value })}
+              />
+            </div>
+
+            {dialog.error && <Alert type="error" showIcon message={dialog.error} />}
+          </div>
+        )}
+      </Modal>
+
+      <Drawer
+        open={detailTx !== null}
+        width={640}
+        title={
+          detailTx ? (
+            <Space size={8} wrap>
+              <span>流水详情</span>
+              <span className="mono" style={{ fontSize: 12.5, color: "var(--text-muted)" }}>
+                {detailTx.source_key}
+              </span>
+            </Space>
+          ) : (
+            "流水详情"
+          )
+        }
+        onClose={() => setDetailTx(null)}
+        extra={
+          detailTx &&
+          detailStatus && (
+            <StatusPill cls={detailStatus.cls} label={detailStatus.label} />
+          )
+        }
+        footer={
+          detailTx && (
+            <Space style={{ width: "100%", justifyContent: "flex-end" }}>
+              {canWrite && detailTx.claim_status === "unclaimed" && (
+                <Button type="primary" onClick={() => openClaimDialog(detailTx, false)}>
+                  认领此流水
+                </Button>
+              )}
+              {canWrite && detailTx.claim_status === "claimed_suspense" && (
+                <Button onClick={() => openClaimDialog(detailTx, true)}>重分类</Button>
+              )}
+              <Button onClick={() => setDetailTx(null)}>关闭</Button>
+            </Space>
+          )
+        }
+      >
+        {detailTx && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <Descriptions size="small" column={1} bordered>
+              <Descriptions.Item label="交易日期">{detailTx.tx_date}</Descriptions.Item>
+              <Descriptions.Item label="所属期间">{detailTx.period_ym}</Descriptions.Item>
+              <Descriptions.Item label="银行账户">
+                {detailTx.bank_account_code ?? detailTx.raw_account_ref} {detailTx.bank_account_name ?? ""}
+              </Descriptions.Item>
+              <Descriptions.Item label="方向 / 金额">
+                <span
+                  className="mono"
+                  style={{ color: detailTx.direction === "in" ? "var(--emerald-text)" : "var(--rose-text)" }}
+                >
+                  {detailTx.direction === "in" ? "+" : "-"}
+                  {formatAmount(detailTx.amount)} {detailTx.currency_code}
+                </span>
+              </Descriptions.Item>
+              <Descriptions.Item label="原始摘要（不可变）">{detailTx.raw_summary || "—"}</Descriptions.Item>
+              <Descriptions.Item label="原始交易对方（不可变）">
+                {detailTx.counterparty_raw || "—"}
+              </Descriptions.Item>
+              <Descriptions.Item label="原始账户引用（不可变）">
+                <span className="mono">{detailTx.raw_account_ref || "—"}</span>
+              </Descriptions.Item>
+              <Descriptions.Item label="来源 / 流水号">
+                <span className="mono">
+                  {detailTx.source_system} · {detailTx.source_key}
+                </span>
+              </Descriptions.Item>
+              <Descriptions.Item label="业务线 / 往来单位">
+                {detailTx.business_line_id ? blMap[detailTx.business_line_id] ?? `#${detailTx.business_line_id}` : "—"}
+                {" · "}
+                {detailTx.party_name ?? (detailTx.party_id ? partyMap[detailTx.party_id] ?? `#${detailTx.party_id}` : "—")}
+              </Descriptions.Item>
+              <Descriptions.Item label="项目 ID">{detailTx.project_id ?? "—"}</Descriptions.Item>
+              <Descriptions.Item label="核算方式">
+                {detailTx.accounting_mode ? ACCOUNTING_MODE_LABELS[detailTx.accounting_mode] : "—"}
+              </Descriptions.Item>
+              <Descriptions.Item label="处理备注">{detailTx.processing_memo || "—"}</Descriptions.Item>
+              <Descriptions.Item label="认领人 / 时间">
+                {detailTx.claimed_by ? `用户 #${detailTx.claimed_by}` : "—"} · {formatDateTime(detailTx.claimed_at)}
+              </Descriptions.Item>
+              <Descriptions.Item label="凭证">
+                {detailTx.journal_entry_id ? `JE #${detailTx.journal_entry_id}` : "—"}
+              </Descriptions.Item>
+              <Descriptions.Item label="来源批次 / 原件">
+                <Space size={10} wrap>
+                  {detailTx.import_batch_id && onNavigate ? (
+                    <Button
+                      size="small"
+                      type="link"
+                      style={{ padding: 0 }}
+                      onClick={() => onNavigate(`/evidence/imports?batch=${detailTx.import_batch_id}`)}
+                    >
+                      导入批次 #{detailTx.import_batch_id}
+                    </Button>
+                  ) : (
+                    <span>—</span>
+                  )}
+                  {detailTx.evidence_file_id && (
+                    <a
+                      href={`/api/v1/evidence/files/${detailTx.evidence_file_id}/download`}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      下载归档原件
+                    </a>
+                  )}
+                </Space>
+              </Descriptions.Item>
+            </Descriptions>
+
+            {detailTx.allocations.length > 0 && (
+              <div>
+                <div className="kv-label" style={{ marginBottom: 6 }}>
+                  核算分摊
+                </div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  {detailTx.allocations.map((a) => (
+                    <div
+                      key={a.id}
+                      style={{
+                        border: "1px solid var(--border-hairline)",
+                        borderRadius: 8,
+                        padding: "8px 10px",
+                        fontSize: 12.5,
+                      }}
+                    >
+                      <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+                        <span className="mono">
+                          {a.account_code} {a.account_name}
+                        </span>
+                        <b className="mono">{formatAmount(a.amount)}</b>
+                      </div>
+                      <div className="cell-sub" style={{ marginTop: 3 }}>
+                        业务线 {a.business_line_id ? blMap[a.business_line_id] ?? `#${a.business_line_id}` : "—"}
+                        {" · "}项目 {a.project_id ?? "—"}
+                        {" · "}往来 {a.party_name ?? (a.party_id ? partyMap[a.party_id] ?? `#${a.party_id}` : "—")}
+                        {a.memo ? ` · ${a.memo}` : ""}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </Drawer>
+    </div>
+  );
+}

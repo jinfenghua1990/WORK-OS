@@ -1,0 +1,1777 @@
+"""Exhibition project business workspace.
+
+This module is the single entry for the exhibition business domain: project
+archives, members, contracts, budget, funding, payments, expenses and tasks.
+Accounting facts stay in the finance modules; invoices are claimed through the
+business bridge and only linked here.
+"""
+
+from __future__ import annotations
+
+from datetime import date
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from typing import Literal
+
+from fastapi import APIRouter, Depends, Query
+from pydantic import BaseModel, Field
+from sqlalchemy import and_, func, insert, or_, select
+from sqlalchemy.orm import Session
+
+from app.core.database import get_db
+from app.core.errors import AppError
+from app.modules.business_bridge.models import (
+    alloc as biz_alloc,
+    classify as biz_classify,
+    scope as biz_scope,
+    targets as biz_targets,
+)
+from app.modules.foundation.deps import CurrentUser, get_current_user
+from app.modules.foundation.models import BusinessLine, Entity, Party, User
+from app.modules.foundation.service import write_audit_log
+from app.modules.treasury.models import Invoice
+from .models import (
+    BUDGET_CATEGORIES,
+    ExhibitionBudgetLine,
+    ExhibitionContract,
+    ExhibitionContractMilestone,
+    ExhibitionExpense,
+    ExhibitionFunding,
+    ExhibitionFundingReceipt,
+    ExhibitionInvoiceLink,
+    ExhibitionPayment,
+    ExhibitionProject,
+    ExhibitionProjectMember,
+    ExhibitionTargetLink,
+    ExhibitionTask,
+)
+
+router = APIRouter(prefix="/api/v1/projects/exhibitions", tags=["exhibition-projects"])
+
+FINANCE_ROLES = {"finance_approver", "finance_clerk"}
+AUDIT_ROLES = {"viewer"}
+PROJECT_FIELDS = (
+    "id",
+    "entity_id",
+    "business_line_id",
+    "project_no",
+    "name",
+    "project_type",
+    "organizer_party_id",
+    "owner_user_id",
+    "starts_on",
+    "ends_on",
+    "city",
+    "venue",
+    "status",
+    "budget_currency",
+    "note",
+    "created_at",
+    "updated_at",
+)
+
+
+def fail(code: str, message: str, status: int = 422) -> None:
+    raise AppError(code, message, status_code=status)
+
+
+def to_money(value: Decimal | int | str | None, field: str = "金额", *, allow_negative: bool = False) -> Decimal:
+    if value is None or value == "":
+        fail("AMOUNT_REQUIRED", f"{field}不能为空")
+    try:
+        amount = Decimal(str(value)).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+    except (InvalidOperation, ValueError):
+        fail("AMOUNT_INVALID", f"{field}格式无效")
+    if not amount.is_finite():
+        fail("AMOUNT_INVALID", f"{field}格式无效")
+    if not allow_negative and amount < 0:
+        fail("AMOUNT_NEGATIVE", f"{field}不能为负数")
+    return amount
+
+
+def plain(value):
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, date):
+        return value.isoformat()
+    return value
+
+
+def as_dict(obj) -> dict:
+    return {column.key: plain(getattr(obj, column.key)) for column in obj.__table__.columns}
+
+
+def next_no(prefix: str, existing: list[str]) -> str:
+    seq = 0
+    for value in existing:
+        tail = value[len(prefix):] if value.startswith(prefix) else ""
+        if tail.isdigit():
+            seq = max(seq, int(tail))
+    return f"{prefix}{seq + 1:02d}"
+
+
+def line_grants(db: Session, user_id: int) -> list[tuple[int, int]]:
+    rows = db.execute(
+        select(biz_scope.c.entity_id, biz_scope.c.business_line_id).where(biz_scope.c.user_id == user_id)
+    ).all()
+    return [(row[0], row[1]) for row in rows]
+
+
+def member_role(db: Session, project_id: int, user_id: int) -> str | None:
+    return db.execute(
+        select(ExhibitionProjectMember.role).where(
+            ExhibitionProjectMember.project_id == project_id,
+            ExhibitionProjectMember.user_id == user_id,
+        )
+    ).scalar_one_or_none()
+
+
+def get_project(db: Session, project_id: int) -> ExhibitionProject:
+    project = db.get(ExhibitionProject, project_id)
+    if not project:
+        fail("PROJECT_NOT_FOUND", "展会项目不存在", 404)
+    return project
+
+
+def find_line(db: Session, code: str) -> BusinessLine:
+    line = db.execute(
+        select(BusinessLine).where(BusinessLine.code == code, BusinessLine.is_active.is_(True))
+    ).scalar_one_or_none()
+    if not line:
+        fail("BUSINESS_LINE_MISSING", f"业务线 {code} 未启用", 422)
+    return line
+
+
+def can_view(db: Session, user: CurrentUser, project: ExhibitionProject) -> bool:
+    if "owner" in user.roles or user.roles & (FINANCE_ROLES | AUDIT_ROLES):
+        return True
+    if member_role(db, project.id, user.id):
+        return True
+    return (project.entity_id, project.business_line_id) in line_grants(db, user.id)
+
+
+def ensure_view(db: Session, user: CurrentUser, project: ExhibitionProject) -> None:
+    if not can_view(db, user, project):
+        fail("FORBIDDEN", "无权查看该展会项目", 403)
+
+
+def can_manage_line(db: Session, user: CurrentUser, project: ExhibitionProject) -> bool:
+    if "owner" in user.roles:
+        return True
+    return "ops_clerk" in user.roles and (project.entity_id, project.business_line_id) in line_grants(db, user.id)
+
+
+def ensure_edit(db: Session, user: CurrentUser, project: ExhibitionProject, area: str = "general") -> None:
+    if can_manage_line(db, user, project):
+        return
+    role = member_role(db, project.id, user.id)
+    if role in ("lead", "manager"):
+        return
+    if role == "finance" and area in {"budget", "funding", "payment", "expense", "invoice"}:
+        return
+    if role == "staff" and area in {"contract", "task", "expense"}:
+        return
+    fail("FORBIDDEN", "无权修改该展会项目的业务数据", 403)
+
+
+def ensure_member_admin(db: Session, user: CurrentUser, project: ExhibitionProject) -> None:
+    if can_manage_line(db, user, project):
+        return
+    if member_role(db, project.id, user.id) in ("lead", "manager"):
+        return
+    fail("FORBIDDEN", "仅项目负责人或项目经理可维护项目成员", 403)
+
+
+def permission_flags(db: Session, user: CurrentUser, project: ExhibitionProject) -> dict:
+    """Mirror of ensure_edit for the frontend; the backend stays authoritative."""
+    manage = can_manage_line(db, user, project)
+    role = member_role(db, project.id, user.id)
+    if manage or role in ("lead", "manager"):
+        return {key: True for key in ("manage", "members", "contract", "budget", "funding", "payment", "expense", "invoice", "task")}
+    return {
+        "manage": False,
+        "members": False,
+        "contract": role == "staff",
+        "budget": role == "finance",
+        "funding": role == "finance",
+        "payment": role == "finance",
+        "expense": role in ("finance", "staff"),
+        "invoice": role == "finance",
+        "task": role == "staff",
+    }
+
+
+def ensure_team_edit(db: Session, user: CurrentUser, entity_id: int, business_line_id: int) -> None:
+    if "owner" in user.roles or user.roles & FINANCE_ROLES:
+        return
+    if "ops_clerk" in user.roles and (entity_id, business_line_id) in line_grants(db, user.id):
+        return
+    fail("FORBIDDEN", "无权维护展会团队公共费用", 403)
+
+
+def audit(db: Session, user: CurrentUser, action: str, resource: str, resource_id, before=None, after=None):
+    write_audit_log(
+        db,
+        actor_user_id=user.id,
+        actor_username=user.username,
+        action=action,
+        resource_type=resource,
+        resource_id=str(resource_id),
+        before_snapshot=before,
+        after_snapshot=after,
+        ip_address=user.ip_address,
+    )
+
+
+def ensure_target(db: Session, project: ExhibitionProject) -> int:
+    target = db.execute(
+        select(biz_targets).where(
+            biz_targets.c.entity_id == project.entity_id,
+            biz_targets.c.business_line_id == project.business_line_id,
+            biz_targets.c.code == project.project_no,
+        )
+    ).mappings().first()
+    if target:
+        link = db.execute(
+            select(ExhibitionTargetLink).where(ExhibitionTargetLink.target_id == target["id"])
+        ).scalar_one_or_none()
+        if link and link.project_id != project.id:
+            fail("TARGET_CONFLICT", "发票领取目标编号已被其他项目占用")
+        if not link:
+            db.add(ExhibitionTargetLink(target_id=target["id"], project_id=project.id))
+        if not target["active"]:
+            db.execute(biz_targets.update().where(biz_targets.c.id == target["id"]).values(active=True))
+        return target["id"]
+    result = db.execute(
+        insert(biz_targets)
+        .values(
+            entity_id=project.entity_id,
+            business_line_id=project.business_line_id,
+            code=project.project_no,
+            name=project.name,
+            kind="meeting",
+            active=True,
+        )
+        .returning(biz_targets.c.id)
+    )
+    target_id = result.scalar_one()
+    db.add(ExhibitionTargetLink(target_id=target_id, project_id=project.id))
+    return target_id
+
+
+def sync_target_name(db: Session, project: ExhibitionProject) -> None:
+    db.execute(
+        biz_targets.update()
+        .where(
+            biz_targets.c.entity_id == project.entity_id,
+            biz_targets.c.business_line_id == project.business_line_id,
+            biz_targets.c.code == project.project_no,
+        )
+        .values(name=project.name)
+    )
+
+
+# ---------------------------------------------------------------- schemas
+
+class ProjectIn(BaseModel):
+    entity_id: int
+    business_line_id: int | None = None
+    project_no: str | None = Field(default=None, max_length=32)
+    name: str = Field(min_length=1, max_length=200)
+    project_type: Literal["exhibition", "meeting", "activity"] = "exhibition"
+    organizer_party_id: int | None = None
+    owner_user_id: int | None = None
+    starts_on: date | None = None
+    ends_on: date | None = None
+    city: str = Field(default="", max_length=64)
+    venue: str = Field(default="", max_length=200)
+    status: Literal["preparing", "executing", "closing", "settled", "archived", "cancelled"] = "preparing"
+    budget_currency: str = Field(default="CNY", min_length=3, max_length=3)
+    note: str = ""
+
+
+class ProjectPatch(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    project_type: Literal["exhibition", "meeting", "activity"] | None = None
+    organizer_party_id: int | None = None
+    owner_user_id: int | None = None
+    starts_on: date | None = None
+    ends_on: date | None = None
+    city: str | None = Field(default=None, max_length=64)
+    venue: str | None = Field(default=None, max_length=200)
+    status: Literal["preparing", "executing", "closing", "settled", "archived", "cancelled"] | None = None
+    budget_currency: str | None = Field(default=None, min_length=3, max_length=3)
+    note: str | None = None
+
+
+class MemberIn(BaseModel):
+    user_id: int
+    role: Literal["lead", "manager", "finance", "staff", "viewer"] = "staff"
+
+
+class MilestoneIn(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    due_on: date | None = None
+    amount: Decimal
+    status: Literal["pending", "partial", "done"] = "pending"
+    note: str = ""
+
+
+class ContractIn(BaseModel):
+    contract_no: str | None = Field(default=None, max_length=64)
+    name: str = Field(min_length=1, max_length=200)
+    party_id: int | None = None
+    direction: Literal["income", "expense"]
+    budget_category: str = "other"
+    signed_on: date | None = None
+    gross_amount: Decimal
+    status: Literal["draft", "signed", "performing", "completed", "terminated"] = "draft"
+    evidence_file_id: int | None = None
+    note: str = ""
+    milestones: list[MilestoneIn] = Field(default_factory=list, max_length=50)
+
+
+class ContractPatch(BaseModel):
+    contract_no: str | None = Field(default=None, max_length=64)
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    party_id: int | None = None
+    direction: Literal["income", "expense"] | None = None
+    budget_category: str | None = None
+    signed_on: date | None = None
+    gross_amount: Decimal | None = None
+    status: Literal["draft", "signed", "performing", "completed", "terminated"] | None = None
+    evidence_file_id: int | None = None
+    note: str | None = None
+    milestones: list[MilestoneIn] | None = Field(default=None, max_length=50)
+
+
+class BudgetLineIn(BaseModel):
+    category: str
+    initial_amount: Decimal
+    approved_adjustment: Decimal = Decimal("0")
+    note: str = ""
+
+
+class BudgetIn(BaseModel):
+    lines: list[BudgetLineIn] = Field(max_length=50)
+
+
+class ReceiptIn(BaseModel):
+    amount: Decimal
+    received_on: date
+    account_name: str = ""
+    evidence_file_id: int | None = None
+    note: str = ""
+
+
+class FundingIn(BaseModel):
+    investor_name: str = Field(min_length=1, max_length=128)
+    investor_party_id: int | None = None
+    committed_amount: Decimal
+    share_note: str = ""
+    agreement_file_id: int | None = None
+    note: str = ""
+    receipts: list[ReceiptIn] = Field(default_factory=list, max_length=50)
+
+
+class FundingPatch(BaseModel):
+    investor_name: str | None = Field(default=None, min_length=1, max_length=128)
+    investor_party_id: int | None = None
+    committed_amount: Decimal | None = None
+    share_note: str | None = None
+    agreement_file_id: int | None = None
+    note: str | None = None
+    receipts: list[ReceiptIn] | None = None
+
+
+class PaymentIn(BaseModel):
+    contract_id: int | None = None
+    direction: Literal["in", "out"]
+    amount: Decimal
+    paid_on: date
+    payer_type: Literal["company", "project_fund", "employee", "other"] = "company"
+    payer_user_id: int | None = None
+    counterparty: str = Field(default="", max_length=128)
+    account_name: str = Field(default="", max_length=128)
+    note: str = ""
+
+
+class PaymentPatch(BaseModel):
+    contract_id: int | None = None
+    direction: Literal["in", "out"] | None = None
+    amount: Decimal | None = None
+    paid_on: date | None = None
+    payer_type: Literal["company", "project_fund", "employee", "other"] | None = None
+    payer_user_id: int | None = None
+    counterparty: str | None = Field(default=None, max_length=128)
+    account_name: str | None = Field(default=None, max_length=128)
+    note: str | None = None
+
+
+class ExpenseIn(BaseModel):
+    project_id: int | None = None
+    entity_id: int | None = None
+    category: str = "other"
+    amount: Decimal
+    incurred_on: date
+    description: str = Field(default="", max_length=300)
+    payer_type: Literal["company", "project_fund", "employee", "other"] = "company"
+    payer_user_id: int | None = None
+    reimbursement_status: Literal["none", "pending", "reimbursed", "self_paid"] = "none"
+    evidence_file_id: int | None = None
+    note: str = ""
+
+
+class ExpensePatch(BaseModel):
+    category: str | None = None
+    amount: Decimal | None = None
+    incurred_on: date | None = None
+    description: str | None = Field(default=None, max_length=300)
+    payer_type: Literal["company", "project_fund", "employee", "other"] | None = None
+    payer_user_id: int | None = None
+    reimbursement_status: Literal["none", "pending", "reimbursed", "self_paid"] | None = None
+    evidence_file_id: int | None = None
+    note: str | None = None
+
+
+class TaskIn(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    assignee_user_id: int | None = None
+    due_on: date | None = None
+    status: Literal["todo", "doing", "done", "blocked"] = "todo"
+    note: str = ""
+
+
+class TaskPatch(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    assignee_user_id: int | None = None
+    due_on: date | None = None
+    status: Literal["todo", "doing", "done", "blocked"] | None = None
+    note: str | None = None
+
+
+class InvoiceLinkIn(BaseModel):
+    contract_id: int | None = None
+    note: str = ""
+
+
+# ---------------------------------------------------------------- aggregates
+
+def aggregate(db: Session, project_ids: list[int]) -> dict[int, dict]:
+    result = {
+        pid: {
+            "contract_income": "0.0000",
+            "contract_expense": "0.0000",
+            "budget_total": "0.0000",
+            "actual_expense": "0.0000",
+            "payments_in": "0.0000",
+            "payments_out": "0.0000",
+            "funding_committed": "0.0000",
+            "funding_received": "0.0000",
+            "invoice_count": 0,
+            "invoice_net": "0.0000",
+            "invoice_tax": "0.0000",
+            "contract_count": 0,
+        }
+        for pid in project_ids
+    }
+    if not project_ids:
+        return result
+    for pid, direction, total in db.execute(
+        select(
+            ExhibitionContract.project_id,
+            ExhibitionContract.direction,
+            func.coalesce(func.sum(ExhibitionContract.gross_amount), 0),
+        )
+        .where(ExhibitionContract.project_id.in_(project_ids))
+        .group_by(ExhibitionContract.project_id, ExhibitionContract.direction)
+    ).all():
+        result[pid]["contract_income" if direction == "income" else "contract_expense"] = str(total)
+    for pid, total, count in db.execute(
+        select(
+            ExhibitionContract.project_id,
+            func.coalesce(func.sum(ExhibitionContract.gross_amount), 0),
+            func.count(ExhibitionContract.id),
+        )
+        .where(ExhibitionContract.project_id.in_(project_ids))
+        .group_by(ExhibitionContract.project_id)
+    ).all():
+        result[pid]["contract_count"] = int(count)
+    for pid, total in db.execute(
+        select(
+            ExhibitionBudgetLine.project_id,
+            func.coalesce(func.sum(ExhibitionBudgetLine.initial_amount + ExhibitionBudgetLine.approved_adjustment), 0),
+        )
+        .where(ExhibitionBudgetLine.project_id.in_(project_ids))
+        .group_by(ExhibitionBudgetLine.project_id)
+    ).all():
+        result[pid]["budget_total"] = str(total)
+    for pid, total in db.execute(
+        select(ExhibitionExpense.project_id, func.coalesce(func.sum(ExhibitionExpense.amount), 0))
+        .where(ExhibitionExpense.project_id.in_(project_ids))
+        .group_by(ExhibitionExpense.project_id)
+    ).all():
+        if pid in result:
+            result[pid]["actual_expense"] = str(total)
+    for pid, direction, total in db.execute(
+        select(
+            ExhibitionPayment.project_id,
+            ExhibitionPayment.direction,
+            func.coalesce(func.sum(ExhibitionPayment.amount), 0),
+        )
+        .where(ExhibitionPayment.project_id.in_(project_ids))
+        .group_by(ExhibitionPayment.project_id, ExhibitionPayment.direction)
+    ).all():
+        result[pid]["payments_in" if direction == "in" else "payments_out"] = str(total)
+    for pid, total in db.execute(
+        select(ExhibitionFunding.project_id, func.coalesce(func.sum(ExhibitionFunding.committed_amount), 0))
+        .where(ExhibitionFunding.project_id.in_(project_ids))
+        .group_by(ExhibitionFunding.project_id)
+    ).all():
+        result[pid]["funding_committed"] = str(total)
+    for pid, total in db.execute(
+        select(ExhibitionFunding.project_id, func.coalesce(func.sum(ExhibitionFundingReceipt.amount), 0))
+        .join(ExhibitionFunding, ExhibitionFunding.id == ExhibitionFundingReceipt.funding_id)
+        .where(ExhibitionFunding.project_id.in_(project_ids))
+        .group_by(ExhibitionFunding.project_id)
+    ).all():
+        result[pid]["funding_received"] = str(total)
+    for pid, count, net, tax in db.execute(
+        select(
+            ExhibitionTargetLink.project_id,
+            func.count(biz_classify.c.id),
+            func.coalesce(func.sum(biz_classify.c.net), 0),
+            func.coalesce(func.sum(biz_classify.c.tax), 0),
+        )
+        .select_from(biz_classify)
+        .join(ExhibitionTargetLink, ExhibitionTargetLink.target_id == biz_classify.c.target_id)
+        .where(ExhibitionTargetLink.project_id.in_(project_ids), biz_classify.c.active.is_(True))
+        .group_by(ExhibitionTargetLink.project_id)
+    ).all():
+        result[pid]["invoice_count"] = int(count)
+        result[pid]["invoice_net"] = str(net)
+        result[pid]["invoice_tax"] = str(tax)
+    return result
+
+
+def project_payload(project: ExhibitionProject, agg: dict) -> dict:
+    data = as_dict(project)
+    data.update(agg)
+    return data
+
+
+def visible_filter(db: Session, user: CurrentUser):
+    if "owner" in user.roles or user.roles & (FINANCE_ROLES | AUDIT_ROLES):
+        return None
+    member_projects = select(ExhibitionProjectMember.project_id).where(ExhibitionProjectMember.user_id == user.id)
+    grants = line_grants(db, user.id)
+    pairs = [and_(ExhibitionProject.entity_id == entity, ExhibitionProject.business_line_id == line) for entity, line in grants]
+    conditions = [ExhibitionProject.id.in_(member_projects)]
+    conditions.extend(pairs)
+    return or_(*conditions)
+
+
+# ---------------------------------------------------------------- projects
+
+@router.get("/overview")
+def overview(db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    query = select(ExhibitionProject).order_by(ExhibitionProject.starts_on.desc().nullslast(), ExhibitionProject.id.desc())
+    condition = visible_filter(db, user)
+    if condition is not None:
+        query = query.where(condition)
+    projects = db.execute(query).scalars().all()
+    aggs = aggregate(db, [p.id for p in projects])
+    rows = [project_payload(p, aggs[p.id]) for p in projects]
+    totals = {
+        "projects": len(rows),
+        "contract_income": str(sum(Decimal(r["contract_income"]) for r in rows)),
+        "contract_expense": str(sum(Decimal(r["contract_expense"]) for r in rows)),
+        "budget_total": str(sum(Decimal(r["budget_total"]) for r in rows)),
+        "actual_expense": str(sum(Decimal(r["actual_expense"]) for r in rows)),
+        "funding_received": str(sum(Decimal(r["funding_received"]) for r in rows)),
+        "payments_in": str(sum(Decimal(r["payments_in"]) for r in rows)),
+        "payments_out": str(sum(Decimal(r["payments_out"]) for r in rows)),
+        "invoice_count": sum(int(r["invoice_count"]) for r in rows),
+    }
+    return {"projects": rows, "totals": totals}
+
+
+@router.get("/projects")
+def list_projects(
+    keyword: str = Query(default="", max_length=100),
+    status: str = Query(default=""),
+    db: Session = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+):
+    query = select(ExhibitionProject)
+    condition = visible_filter(db, user)
+    if condition is not None:
+        query = query.where(condition)
+    if keyword.strip():
+        like = f"%{keyword.strip()}%"
+        query = query.where(or_(ExhibitionProject.name.ilike(like), ExhibitionProject.project_no.ilike(like)))
+    if status.strip():
+        query = query.where(ExhibitionProject.status == status.strip())
+    query = query.order_by(ExhibitionProject.starts_on.desc().nullslast(), ExhibitionProject.id.desc())
+    projects = db.execute(query).scalars().all()
+    aggs = aggregate(db, [p.id for p in projects])
+    return [project_payload(p, aggs[p.id]) for p in projects]
+
+
+@router.get("/projects/{project_id}")
+def project_detail(project_id: int, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    project = get_project(db, project_id)
+    ensure_view(db, user, project)
+    aggs = aggregate(db, [project.id])
+    data = project_payload(project, aggs[project.id])
+    data["members"] = member_rows(db, project.id)
+    data["permissions"] = permission_flags(db, user, project)
+    data["target_id"] = db.execute(
+        select(ExhibitionTargetLink.target_id).where(ExhibitionTargetLink.project_id == project.id)
+    ).scalar_one_or_none()
+    return data
+
+
+@router.post("/projects")
+def create_project(payload: ProjectIn, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    entity = db.get(Entity, payload.entity_id)
+    if not entity or not entity.is_active:
+        fail("ENTITY_INVALID", "经营主体无效", 422)
+    line = find_line(db, "exhibition")
+    if payload.business_line_id is not None and payload.business_line_id != line.id:
+        fail("BUSINESS_LINE_INVALID", "展会项目只能归属展会业务线", 422)
+    if "owner" not in user.roles and not ("ops_clerk" in user.roles and (entity.id, line.id) in line_grants(db, user.id)):
+        fail("FORBIDDEN", "仅负责人或已授权展会业务岗可新建项目", 403)
+    if payload.starts_on and payload.ends_on and payload.ends_on < payload.starts_on:
+        fail("DATE_RANGE_INVALID", "结束日期不能早于开始日期")
+    no = (payload.project_no or "").strip()
+    if no:
+        exists = db.execute(
+            select(ExhibitionProject.id).where(ExhibitionProject.entity_id == entity.id, ExhibitionProject.project_no == no)
+        ).scalar_one_or_none()
+        if exists:
+            fail("PROJECT_NO_DUPLICATE", "项目编号已存在", 409)
+    else:
+        prefix = f"ZH-{date.today().strftime('%Y%m%d')}-"
+        existing = db.execute(
+            select(ExhibitionProject.project_no).where(
+                ExhibitionProject.entity_id == entity.id, ExhibitionProject.project_no.like(prefix + "%")
+            )
+        ).scalars().all()
+        no = next_no(prefix, list(existing))
+    project = ExhibitionProject(
+        entity_id=entity.id,
+        business_line_id=line.id,
+        project_no=no,
+        name=payload.name.strip(),
+        project_type=payload.project_type,
+        organizer_party_id=payload.organizer_party_id,
+        owner_user_id=payload.owner_user_id or user.id,
+        starts_on=payload.starts_on,
+        ends_on=payload.ends_on,
+        city=payload.city,
+        venue=payload.venue,
+        status=payload.status,
+        budget_currency=payload.budget_currency.upper(),
+        note=payload.note,
+        created_by=user.id,
+    )
+    db.add(project)
+    db.flush()
+    owner_id = project.owner_user_id
+    if owner_id:
+        db.add(ExhibitionProjectMember(project_id=project.id, user_id=owner_id, role="lead", created_by=user.id))
+    ensure_target(db, project)
+    audit(db, user, "exhibition.project.create", "exhibition_project", project.id, after=as_dict(project))
+    db.commit()
+    db.refresh(project)
+    return project_detail(project.id, db, user)
+
+
+@router.put("/projects/{project_id}")
+def update_project(
+    project_id: int,
+    payload: ProjectPatch,
+    db: Session = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+):
+    project = get_project(db, project_id)
+    ensure_edit(db, user, project)
+    before = as_dict(project)
+    changes = payload.model_dump(exclude_unset=True)
+    for field, value in changes.items():
+        setattr(project, field, value)
+    if project.starts_on and project.ends_on and project.ends_on < project.starts_on:
+        fail("DATE_RANGE_INVALID", "结束日期不能早于开始日期")
+    if project.name != before["name"]:
+        sync_target_name(db, project)
+    audit(db, user, "exhibition.project.update", "exhibition_project", project.id, before=before, after=as_dict(project))
+    db.commit()
+    db.refresh(project)
+    return project_detail(project.id, db, user)
+
+
+@router.delete("/projects/{project_id}")
+def delete_project(project_id: int, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    project = get_project(db, project_id)
+    if not (can_manage_line(db, user, project) or member_role(db, project.id, user.id) == "lead"):
+        fail("FORBIDDEN", "仅负责人或项目负责人可删除项目", 403)
+    for model, label in (
+        (ExhibitionContract, "合同"),
+        (ExhibitionFunding, "投入资金"),
+        (ExhibitionPayment, "收付款"),
+        (ExhibitionExpense, "费用"),
+        (ExhibitionTask, "任务"),
+        (ExhibitionInvoiceLink, "发票关联"),
+    ):
+        count = db.execute(select(func.count(model.id)).where(model.project_id == project.id)).scalar_one()
+        if count:
+            fail("PROJECT_IN_USE", f"项目已有{label}记录，不能删除，可改为归档")
+    links = db.execute(select(ExhibitionTargetLink).where(ExhibitionTargetLink.project_id == project.id)).scalars().all()
+    for link in links:
+        db.execute(biz_targets.update().where(biz_targets.c.id == link.target_id).values(active=False))
+        db.delete(link)
+    before = as_dict(project)
+    db.delete(project)
+    audit(db, user, "exhibition.project.delete", "exhibition_project", project_id, before=before)
+    db.commit()
+    return {"deleted": True}
+
+
+# ---------------------------------------------------------------- members
+
+def member_rows(db: Session, project_id: int) -> list[dict]:
+    rows = db.execute(
+        select(
+            ExhibitionProjectMember.user_id,
+            ExhibitionProjectMember.role,
+            User.username,
+            User.display_name,
+        )
+        .join(User, User.id == ExhibitionProjectMember.user_id)
+        .where(ExhibitionProjectMember.project_id == project_id)
+        .order_by(ExhibitionProjectMember.id)
+    ).all()
+    return [
+        {"user_id": row[0], "role": row[1], "username": row[2], "display_name": row[3]}
+        for row in rows
+    ]
+
+
+@router.get("/projects/{project_id}/members")
+def list_members(project_id: int, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    project = get_project(db, project_id)
+    ensure_view(db, user, project)
+    return member_rows(db, project_id)
+
+
+@router.post("/projects/{project_id}/members")
+def upsert_member(
+    project_id: int,
+    payload: MemberIn,
+    db: Session = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+):
+    project = get_project(db, project_id)
+    ensure_member_admin(db, user, project)
+    target = db.get(User, payload.user_id)
+    if not target or not target.is_active:
+        fail("USER_INVALID", "成员账号无效", 422)
+    member = db.execute(
+        select(ExhibitionProjectMember).where(
+            ExhibitionProjectMember.project_id == project.id, ExhibitionProjectMember.user_id == payload.user_id
+        )
+    ).scalar_one_or_none()
+    if member:
+        if member.role == "lead" and payload.role != "lead":
+            leads = db.execute(
+                select(func.count(ExhibitionProjectMember.id)).where(
+                    ExhibitionProjectMember.project_id == project.id, ExhibitionProjectMember.role == "lead"
+                )
+            ).scalar_one()
+            if leads <= 1:
+                fail("LAST_LEAD", "项目至少保留一名负责人")
+        member.role = payload.role
+    else:
+        db.add(ExhibitionProjectMember(project_id=project.id, user_id=payload.user_id, role=payload.role, created_by=user.id))
+    audit(db, user, "exhibition.member.upsert", "exhibition_project", project.id, after={"user_id": payload.user_id, "role": payload.role})
+    db.commit()
+    return member_rows(db, project.id)
+
+
+@router.delete("/projects/{project_id}/members/{user_id}")
+def remove_member(
+    project_id: int, user_id: int, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)
+):
+    project = get_project(db, project_id)
+    ensure_member_admin(db, user, project)
+    member = db.execute(
+        select(ExhibitionProjectMember).where(
+            ExhibitionProjectMember.project_id == project.id, ExhibitionProjectMember.user_id == user_id
+        )
+    ).scalar_one_or_none()
+    if not member:
+        fail("MEMBER_NOT_FOUND", "项目成员不存在", 404)
+    if member.role == "lead":
+        leads = db.execute(
+            select(func.count(ExhibitionProjectMember.id)).where(
+                ExhibitionProjectMember.project_id == project.id, ExhibitionProjectMember.role == "lead"
+            )
+        ).scalar_one()
+        if leads <= 1:
+            fail("LAST_LEAD", "项目至少保留一名负责人")
+    db.delete(member)
+    audit(db, user, "exhibition.member.remove", "exhibition_project", project.id, before={"user_id": user_id})
+    db.commit()
+    return member_rows(db, project.id)
+
+
+# ---------------------------------------------------------------- contracts
+
+def milestone_rows(db: Session, contract_ids: list[int]) -> dict[int, list[dict]]:
+    if not contract_ids:
+        return {}
+    rows = db.execute(
+        select(ExhibitionContractMilestone)
+        .where(ExhibitionContractMilestone.contract_id.in_(contract_ids))
+        .order_by(ExhibitionContractMilestone.due_on)
+    ).scalars().all()
+    result: dict[int, list[dict]] = {}
+    for row in rows:
+        result.setdefault(row.contract_id, []).append(as_dict(row))
+    return result
+
+
+def validate_milestones(payload: list[MilestoneIn], gross: Decimal) -> None:
+    total = sum((to_money(item.amount, "节点金额") for item in payload), Decimal("0"))
+    if total > gross:
+        fail("MILESTONE_OVERFLOW", "收付款节点合计不能超过合同金额")
+    names = [item.name.strip() for item in payload]
+    if len(set(names)) != len(names):
+        fail("MILESTONE_DUPLICATE", "收付款节点名称不能重复")
+
+
+def replace_milestones(db: Session, contract: ExhibitionContract, payload: list[MilestoneIn]) -> None:
+    db.execute(
+        ExhibitionContractMilestone.__table__.delete().where(ExhibitionContractMilestone.contract_id == contract.id)
+    )
+    for item in payload:
+        db.add(
+            ExhibitionContractMilestone(
+                contract_id=contract.id,
+                name=item.name.strip(),
+                due_on=item.due_on,
+                amount=to_money(item.amount, "节点金额"),
+                status=item.status,
+                note=item.note,
+            )
+        )
+
+
+def contract_rows(db: Session, project_id: int) -> list[dict]:
+    contracts = db.execute(
+        select(ExhibitionContract)
+        .where(ExhibitionContract.project_id == project_id)
+        .order_by(ExhibitionContract.direction, ExhibitionContract.id)
+    ).scalars().all()
+    milestones = milestone_rows(db, [c.id for c in contracts])
+    paid = {
+        contract_id: total
+        for contract_id, total in db.execute(
+            select(ExhibitionPayment.contract_id, func.coalesce(func.sum(ExhibitionPayment.amount), 0))
+            .where(ExhibitionPayment.project_id == project_id, ExhibitionPayment.contract_id.is_not(None))
+            .group_by(ExhibitionPayment.contract_id)
+        ).all()
+    }
+    parties = {
+        party.id: party.name
+        for party in db.execute(select(Party).where(Party.id.in_([c.party_id for c in contracts if c.party_id]))).scalars()
+    } if any(c.party_id for c in contracts) else {}
+    rows = []
+    for contract in contracts:
+        data = as_dict(contract)
+        data["milestones"] = milestones.get(contract.id, [])
+        data["party_name"] = parties.get(contract.party_id) if contract.party_id else None
+        data["paid_amount"] = str(paid.get(contract.id, Decimal("0")))
+        rows.append(data)
+    return rows
+
+
+@router.get("/projects/{project_id}/contracts")
+def list_contracts(project_id: int, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    project = get_project(db, project_id)
+    ensure_view(db, user, project)
+    return contract_rows(db, project_id)
+
+
+@router.post("/projects/{project_id}/contracts")
+def create_contract(
+    project_id: int,
+    payload: ContractIn,
+    db: Session = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+):
+    project = get_project(db, project_id)
+    ensure_edit(db, user, project, "contract")
+    if payload.budget_category not in BUDGET_CATEGORIES:
+        fail("BUDGET_CATEGORY_INVALID", "预算分类无效")
+    gross = to_money(payload.gross_amount, "合同金额")
+    validate_milestones(payload.milestones, gross)
+    no = (payload.contract_no or "").strip()
+    if not no:
+        prefix = f"{project.project_no}-HT"
+        existing = db.execute(
+            select(ExhibitionContract.contract_no).where(
+                ExhibitionContract.project_id == project.id, ExhibitionContract.contract_no.like(prefix + "%")
+            )
+        ).scalars().all()
+        no = next_no(prefix, list(existing))
+    else:
+        exists = db.execute(
+            select(ExhibitionContract.id).where(
+                ExhibitionContract.project_id == project.id, ExhibitionContract.contract_no == no
+            )
+        ).scalar_one_or_none()
+        if exists:
+            fail("CONTRACT_NO_DUPLICATE", "合同编号已存在", 409)
+    contract = ExhibitionContract(
+        project_id=project.id,
+        contract_no=no,
+        name=payload.name.strip(),
+        party_id=payload.party_id,
+        direction=payload.direction,
+        budget_category=payload.budget_category,
+        signed_on=payload.signed_on,
+        gross_amount=gross,
+        status=payload.status,
+        evidence_file_id=payload.evidence_file_id,
+        note=payload.note,
+        created_by=user.id,
+    )
+    db.add(contract)
+    db.flush()
+    replace_milestones(db, contract, payload.milestones)
+    audit(db, user, "exhibition.contract.create", "exhibition_contract", contract.id, after=as_dict(contract))
+    db.commit()
+    return contract_rows(db, project.id)
+
+
+@router.put("/contracts/{contract_id}")
+def update_contract(
+    contract_id: int,
+    payload: ContractPatch,
+    db: Session = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+):
+    contract = db.get(ExhibitionContract, contract_id)
+    if not contract:
+        fail("CONTRACT_NOT_FOUND", "合同不存在", 404)
+    project = get_project(db, contract.project_id)
+    ensure_edit(db, user, project, "contract")
+    before = as_dict(contract)
+    changes = payload.model_dump(exclude_unset=True, exclude={"milestones"})
+    if "budget_category" in changes and changes["budget_category"] not in BUDGET_CATEGORIES:
+        fail("BUDGET_CATEGORY_INVALID", "预算分类无效")
+    if "gross_amount" in changes:
+        changes["gross_amount"] = to_money(changes["gross_amount"], "合同金额")
+    if "contract_no" in changes and changes["contract_no"]:
+        duplicate = db.execute(
+            select(ExhibitionContract.id).where(
+                ExhibitionContract.project_id == project.id,
+                ExhibitionContract.contract_no == changes["contract_no"],
+                ExhibitionContract.id != contract.id,
+            )
+        ).scalar_one_or_none()
+        if duplicate:
+            fail("CONTRACT_NO_DUPLICATE", "合同编号已存在", 409)
+    for field, value in changes.items():
+        setattr(contract, field, value)
+    if payload.milestones is not None:
+        validate_milestones(payload.milestones, contract.gross_amount)
+        replace_milestones(db, contract, payload.milestones)
+    audit(db, user, "exhibition.contract.update", "exhibition_contract", contract.id, before=before, after=as_dict(contract))
+    db.commit()
+    return contract_rows(db, project.id)
+
+
+@router.delete("/contracts/{contract_id}")
+def delete_contract(contract_id: int, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    contract = db.get(ExhibitionContract, contract_id)
+    if not contract:
+        fail("CONTRACT_NOT_FOUND", "合同不存在", 404)
+    project = get_project(db, contract.project_id)
+    ensure_edit(db, user, project, "contract")
+    if db.execute(select(func.count(ExhibitionPayment.id)).where(ExhibitionPayment.contract_id == contract.id)).scalar_one():
+        fail("CONTRACT_IN_USE", "合同已有收付款记录，不能删除")
+    if db.execute(
+        select(func.count(ExhibitionInvoiceLink.id)).where(ExhibitionInvoiceLink.contract_id == contract.id)
+    ).scalar_one():
+        fail("CONTRACT_IN_USE", "合同已关联发票，不能删除")
+    before = as_dict(contract)
+    db.delete(contract)
+    audit(db, user, "exhibition.contract.delete", "exhibition_contract", contract_id, before=before)
+    db.commit()
+    return {"deleted": True}
+
+
+# ---------------------------------------------------------------- budget
+
+@router.get("/projects/{project_id}/budgets")
+def get_budgets(project_id: int, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    project = get_project(db, project_id)
+    ensure_view(db, user, project)
+    rows = {
+        line.category: line
+        for line in db.execute(
+            select(ExhibitionBudgetLine).where(ExhibitionBudgetLine.project_id == project_id)
+        ).scalars()
+    }
+    committed = {
+        category: total
+        for category, total in db.execute(
+            select(ExhibitionContract.budget_category, func.coalesce(func.sum(ExhibitionContract.gross_amount), 0))
+            .where(ExhibitionContract.project_id == project_id, ExhibitionContract.direction == "expense")
+            .group_by(ExhibitionContract.budget_category)
+        ).all()
+    }
+    actual = {
+        category: total
+        for category, total in db.execute(
+            select(ExhibitionExpense.category, func.coalesce(func.sum(ExhibitionExpense.amount), 0))
+            .where(ExhibitionExpense.project_id == project_id)
+            .group_by(ExhibitionExpense.category)
+        ).all()
+    }
+    result = []
+    for category in BUDGET_CATEGORIES:
+        line = rows.get(category)
+        initial = line.initial_amount if line else Decimal("0")
+        adjustment = line.approved_adjustment if line else Decimal("0")
+        committed_amount = committed.get(category, Decimal("0"))
+        actual_amount = actual.get(category, Decimal("0"))
+        result.append(
+            {
+                "category": category,
+                "initial_amount": str(initial),
+                "approved_adjustment": str(adjustment),
+                "budget_total": str(initial + adjustment),
+                "committed_amount": str(committed_amount),
+                "actual_amount": str(actual_amount),
+                "remaining": str(initial + adjustment - actual_amount),
+                "committed_remaining": str(initial + adjustment - committed_amount),
+                "over_budget": (actual_amount > initial + adjustment) or (committed_amount > initial + adjustment),
+                "note": line.note if line else "",
+            }
+        )
+    return result
+
+
+@router.put("/projects/{project_id}/budgets")
+def save_budgets(
+    project_id: int,
+    payload: BudgetIn,
+    db: Session = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+):
+    project = get_project(db, project_id)
+    ensure_edit(db, user, project, "budget")
+    seen = set()
+    normalized = []
+    for line in payload.lines:
+        if line.category not in BUDGET_CATEGORIES:
+            fail("BUDGET_CATEGORY_INVALID", f"预算分类无效：{line.category}")
+        if line.category in seen:
+            fail("BUDGET_CATEGORY_DUPLICATE", f"预算分类重复：{line.category}")
+        seen.add(line.category)
+        initial = to_money(line.initial_amount, "初始预算")
+        adjustment = to_money(line.approved_adjustment, "预算调整", allow_negative=True)
+        if initial + adjustment < 0:
+            fail("BUDGET_NEGATIVE", "预算总额不能小于 0")
+        normalized.append((line, initial, adjustment))
+    existing = {
+        row.category: row
+        for row in db.execute(
+            select(ExhibitionBudgetLine).where(ExhibitionBudgetLine.project_id == project_id)
+        ).scalars()
+    }
+    before = [as_dict(row) for row in existing.values()]
+    for line, initial, adjustment in normalized:
+        row = existing.get(line.category)
+        if row:
+            row.initial_amount = initial
+            row.approved_adjustment = adjustment
+            row.note = line.note
+            row.updated_by = user.id
+        else:
+            db.add(
+                ExhibitionBudgetLine(
+                    project_id=project_id,
+                    category=line.category,
+                    initial_amount=initial,
+                    approved_adjustment=adjustment,
+                    note=line.note,
+                    updated_by=user.id,
+                )
+            )
+    audit(db, user, "exhibition.budget.save", "exhibition_project", project_id, before=before, after=[item[0].model_dump() for item in normalized])
+    db.commit()
+    return get_budgets(project_id, db, user)
+
+
+# ---------------------------------------------------------------- funding
+
+def funding_rows(db: Session, project_id: int) -> list[dict]:
+    fundings = db.execute(
+        select(ExhibitionFunding).where(ExhibitionFunding.project_id == project_id).order_by(ExhibitionFunding.id)
+    ).scalars().all()
+    receipts: dict[int, list[dict]] = {}
+    for receipt in db.execute(
+        select(ExhibitionFundingReceipt)
+        .where(ExhibitionFundingReceipt.funding_id.in_([f.id for f in fundings]))
+        .order_by(ExhibitionFundingReceipt.received_on)
+    ).scalars():
+        receipts.setdefault(receipt.funding_id, []).append(as_dict(receipt))
+    parties = {
+        party.id: party.name
+        for party in db.execute(
+            select(Party).where(Party.id.in_([f.investor_party_id for f in fundings if f.investor_party_id]))
+        ).scalars()
+    } if any(f.investor_party_id for f in fundings) else {}
+    result = []
+    for funding in fundings:
+        data = as_dict(funding)
+        data["receipts"] = receipts.get(funding.id, [])
+        data["received_amount"] = str(sum(Decimal(item["amount"]) for item in data["receipts"]))
+        data["outstanding"] = str(funding.committed_amount - Decimal(data["received_amount"]))
+        data["investor_party_name"] = parties.get(funding.investor_party_id) if funding.investor_party_id else None
+        result.append(data)
+    return result
+
+
+@router.get("/projects/{project_id}/fundings")
+def list_fundings(project_id: int, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    project = get_project(db, project_id)
+    ensure_view(db, user, project)
+    return funding_rows(db, project_id)
+
+
+@router.post("/projects/{project_id}/fundings")
+def create_funding(
+    project_id: int,
+    payload: FundingIn,
+    db: Session = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+):
+    project = get_project(db, project_id)
+    ensure_edit(db, user, project, "funding")
+    committed = to_money(payload.committed_amount, "约定投入")
+    receipts_total = sum((to_money(item.amount, "到账金额") for item in payload.receipts), Decimal("0"))
+    if receipts_total > committed:
+        fail("FUNDING_OVERFLOW", "实际到账合计不能超过约定投入")
+    funding = ExhibitionFunding(
+        project_id=project.id,
+        investor_name=payload.investor_name.strip(),
+        investor_party_id=payload.investor_party_id,
+        committed_amount=committed,
+        share_note=payload.share_note,
+        agreement_file_id=payload.agreement_file_id,
+        note=payload.note,
+        created_by=user.id,
+    )
+    db.add(funding)
+    db.flush()
+    for item in payload.receipts:
+        db.add(
+            ExhibitionFundingReceipt(
+                funding_id=funding.id,
+                amount=to_money(item.amount, "到账金额"),
+                received_on=item.received_on,
+                account_name=item.account_name,
+                evidence_file_id=item.evidence_file_id,
+                note=item.note,
+                created_by=user.id,
+            )
+        )
+    audit(db, user, "exhibition.funding.create", "exhibition_funding", funding.id, after=as_dict(funding))
+    db.commit()
+    return funding_rows(db, project.id)
+
+
+@router.put("/fundings/{funding_id}")
+def update_funding(
+    funding_id: int,
+    payload: FundingPatch,
+    db: Session = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+):
+    funding = db.get(ExhibitionFunding, funding_id)
+    if not funding:
+        fail("FUNDING_NOT_FOUND", "投入资金记录不存在", 404)
+    project = get_project(db, funding.project_id)
+    ensure_edit(db, user, project, "funding")
+    before = as_dict(funding)
+    changes = payload.model_dump(exclude_unset=True, exclude={"receipts"})
+    if "committed_amount" in changes:
+        changes["committed_amount"] = to_money(changes["committed_amount"], "约定投入")
+    for field, value in changes.items():
+        setattr(funding, field, value)
+    if payload.receipts is not None:
+        receipts_total = sum((to_money(item.amount, "到账金额") for item in payload.receipts), Decimal("0"))
+        if receipts_total > funding.committed_amount:
+            fail("FUNDING_OVERFLOW", "实际到账合计不能超过约定投入")
+        db.execute(
+            ExhibitionFundingReceipt.__table__.delete().where(ExhibitionFundingReceipt.funding_id == funding.id)
+        )
+        for item in payload.receipts:
+            db.add(
+                ExhibitionFundingReceipt(
+                    funding_id=funding.id,
+                    amount=to_money(item.amount, "到账金额"),
+                    received_on=item.received_on,
+                    account_name=item.account_name,
+                    evidence_file_id=item.evidence_file_id,
+                    note=item.note,
+                    created_by=user.id,
+                )
+            )
+    audit(db, user, "exhibition.funding.update", "exhibition_funding", funding.id, before=before, after=as_dict(funding))
+    db.commit()
+    return funding_rows(db, project.id)
+
+
+@router.delete("/fundings/{funding_id}")
+def delete_funding(funding_id: int, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    funding = db.get(ExhibitionFunding, funding_id)
+    if not funding:
+        fail("FUNDING_NOT_FOUND", "投入资金记录不存在", 404)
+    project = get_project(db, funding.project_id)
+    ensure_edit(db, user, project, "funding")
+    before = as_dict(funding)
+    db.delete(funding)
+    audit(db, user, "exhibition.funding.delete", "exhibition_funding", funding_id, before=before)
+    db.commit()
+    return {"deleted": True}
+
+
+# ---------------------------------------------------------------- payments
+
+def payment_rows(db: Session, project_id: int) -> list[dict]:
+    rows = db.execute(
+        select(ExhibitionPayment, ExhibitionContract.contract_no, ExhibitionContract.name)
+        .outerjoin(ExhibitionContract, ExhibitionContract.id == ExhibitionPayment.contract_id)
+        .where(ExhibitionPayment.project_id == project_id)
+        .order_by(ExhibitionPayment.paid_on.desc(), ExhibitionPayment.id.desc())
+    ).all()
+    result = []
+    for payment, contract_no, contract_name in rows:
+        data = as_dict(payment)
+        data["contract_no"] = contract_no
+        data["contract_name"] = contract_name
+        result.append(data)
+    return result
+
+
+def check_contract_direction(db: Session, project_id: int, contract_id: int | None, direction: str) -> None:
+    if contract_id is None:
+        return
+    contract = db.get(ExhibitionContract, contract_id)
+    if not contract or contract.project_id != project_id:
+        fail("CONTRACT_NOT_FOUND", "合同不属于该项目", 404)
+    expected = "in" if contract.direction == "income" else "out"
+    if direction != expected:
+        fail("PAYMENT_DIRECTION_MISMATCH", "收付款方向必须与合同收支方向一致")
+
+
+@router.get("/projects/{project_id}/payments")
+def list_payments(project_id: int, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    project = get_project(db, project_id)
+    ensure_view(db, user, project)
+    return payment_rows(db, project_id)
+
+
+@router.post("/projects/{project_id}/payments")
+def create_payment(
+    project_id: int,
+    payload: PaymentIn,
+    db: Session = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+):
+    project = get_project(db, project_id)
+    ensure_edit(db, user, project, "payment")
+    check_contract_direction(db, project.id, payload.contract_id, payload.direction)
+    amount = to_money(payload.amount, "收付款金额")
+    if payload.payer_type == "employee" and not payload.payer_user_id:
+        fail("PAYER_REQUIRED", "员工垫付必须选择垫付人")
+    payment = ExhibitionPayment(
+        project_id=project.id,
+        contract_id=payload.contract_id,
+        direction=payload.direction,
+        amount=amount,
+        paid_on=payload.paid_on,
+        payer_type=payload.payer_type,
+        payer_user_id=payload.payer_user_id,
+        counterparty=payload.counterparty,
+        account_name=payload.account_name,
+        note=payload.note,
+        created_by=user.id,
+    )
+    db.add(payment)
+    db.flush()
+    audit(db, user, "exhibition.payment.create", "exhibition_payment", payment.id, after=as_dict(payment))
+    db.commit()
+    return payment_rows(db, project.id)
+
+
+@router.put("/payments/{payment_id}")
+def update_payment(
+    payment_id: int,
+    payload: PaymentPatch,
+    db: Session = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+):
+    payment = db.get(ExhibitionPayment, payment_id)
+    if not payment:
+        fail("PAYMENT_NOT_FOUND", "收付款记录不存在", 404)
+    project = get_project(db, payment.project_id)
+    ensure_edit(db, user, project, "payment")
+    before = as_dict(payment)
+    changes = payload.model_dump(exclude_unset=True)
+    if "amount" in changes:
+        changes["amount"] = to_money(changes["amount"], "收付款金额")
+    contract_id = changes.get("contract_id", payment.contract_id)
+    direction = changes.get("direction", payment.direction)
+    check_contract_direction(db, project.id, contract_id, direction)
+    payer_type = changes.get("payer_type", payment.payer_type)
+    payer_user_id = changes.get("payer_user_id", payment.payer_user_id)
+    if payer_type == "employee" and not payer_user_id:
+        fail("PAYER_REQUIRED", "员工垫付必须选择垫付人")
+    for field, value in changes.items():
+        setattr(payment, field, value)
+    audit(db, user, "exhibition.payment.update", "exhibition_payment", payment.id, before=before, after=as_dict(payment))
+    db.commit()
+    return payment_rows(db, project.id)
+
+
+@router.delete("/payments/{payment_id}")
+def delete_payment(payment_id: int, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    payment = db.get(ExhibitionPayment, payment_id)
+    if not payment:
+        fail("PAYMENT_NOT_FOUND", "收付款记录不存在", 404)
+    project = get_project(db, payment.project_id)
+    ensure_edit(db, user, project, "payment")
+    before = as_dict(payment)
+    db.delete(payment)
+    audit(db, user, "exhibition.payment.delete", "exhibition_payment", payment_id, before=before)
+    db.commit()
+    return {"deleted": True}
+
+
+# ---------------------------------------------------------------- expenses
+
+def expense_rows(db: Session, project_id: int | None) -> list[dict]:
+    query = select(ExhibitionExpense).order_by(ExhibitionExpense.incurred_on.desc(), ExhibitionExpense.id.desc())
+    if project_id is None:
+        query = query.where(ExhibitionExpense.project_id.is_(None))
+    else:
+        query = query.where(ExhibitionExpense.project_id == project_id)
+    rows = db.execute(query).scalars().all()
+    users = {
+        user.id: user.display_name
+        for user in db.execute(
+            select(User).where(User.id.in_([row.payer_user_id for row in rows if row.payer_user_id]))
+        ).scalars()
+    } if any(row.payer_user_id for row in rows) else {}
+    result = []
+    for row in rows:
+        data = as_dict(row)
+        data["payer_user_name"] = users.get(row.payer_user_id) if row.payer_user_id else None
+        result.append(data)
+    return result
+
+
+def resolve_expense_scope(db: Session, project_id: int | None, entity_id: int | None) -> tuple[int, int]:
+    if project_id is not None:
+        project = get_project(db, project_id)
+        return project.entity_id, project.business_line_id
+    if entity_id is None:
+        fail("ENTITY_REQUIRED", "团队公共费用必须指定经营主体")
+    entity = db.get(Entity, entity_id)
+    if not entity or not entity.is_active:
+        fail("ENTITY_INVALID", "经营主体无效")
+    line = find_line(db, "exhibition")
+    return entity.id, line.id
+
+
+@router.get("/expenses")
+def list_expenses(
+    project_id: int | None = None,
+    scope: Literal["project", "team"] = "project",
+    entity_id: int | None = None,
+    db: Session = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+):
+    if scope == "team":
+        entity, line = resolve_expense_scope(db, None, entity_id)
+        if not (
+            "owner" in user.roles
+            or user.roles & (FINANCE_ROLES | AUDIT_ROLES)
+            or ("ops_clerk" in user.roles and (entity, line) in line_grants(db, user.id))
+        ):
+            fail("FORBIDDEN", "无权查看展会团队公共费用", 403)
+        return expense_rows(db, None)
+    if project_id is None:
+        fail("PROJECT_REQUIRED", "请选择展会项目")
+    project = get_project(db, project_id)
+    ensure_view(db, user, project)
+    return expense_rows(db, project.id)
+
+
+@router.post("/expenses")
+def create_expense(payload: ExpenseIn, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    entity_id, line_id = resolve_expense_scope(db, payload.project_id, payload.entity_id)
+    if payload.project_id is not None:
+        ensure_edit(db, user, get_project(db, payload.project_id), "expense")
+    else:
+        ensure_team_edit(db, user, entity_id, line_id)
+    if payload.category not in BUDGET_CATEGORIES:
+        fail("BUDGET_CATEGORY_INVALID", "费用分类无效")
+    if payload.payer_type == "employee" and not payload.payer_user_id:
+        fail("PAYER_REQUIRED", "员工垫付必须选择垫付人")
+    status = payload.reimbursement_status
+    if payload.payer_type == "employee" and status == "none":
+        status = "pending"
+    expense = ExhibitionExpense(
+        entity_id=entity_id,
+        business_line_id=line_id,
+        project_id=payload.project_id,
+        category=payload.category,
+        amount=to_money(payload.amount, "费用金额"),
+        incurred_on=payload.incurred_on,
+        description=payload.description,
+        payer_type=payload.payer_type,
+        payer_user_id=payload.payer_user_id,
+        reimbursement_status=status,
+        evidence_file_id=payload.evidence_file_id,
+        note=payload.note,
+        created_by=user.id,
+    )
+    db.add(expense)
+    db.flush()
+    audit(db, user, "exhibition.expense.create", "exhibition_expense", expense.id, after=as_dict(expense))
+    db.commit()
+    return expense_rows(db, payload.project_id)
+
+
+@router.put("/expenses/{expense_id}")
+def update_expense(
+    expense_id: int,
+    payload: ExpensePatch,
+    db: Session = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+):
+    expense = db.get(ExhibitionExpense, expense_id)
+    if not expense:
+        fail("EXPENSE_NOT_FOUND", "费用记录不存在", 404)
+    if expense.project_id is not None:
+        ensure_edit(db, user, get_project(db, expense.project_id), "expense")
+    else:
+        ensure_team_edit(db, user, expense.entity_id, expense.business_line_id)
+    before = as_dict(expense)
+    changes = payload.model_dump(exclude_unset=True)
+    if "category" in changes and changes["category"] not in BUDGET_CATEGORIES:
+        fail("BUDGET_CATEGORY_INVALID", "费用分类无效")
+    if "amount" in changes:
+        changes["amount"] = to_money(changes["amount"], "费用金额")
+    payer_type = changes.get("payer_type", expense.payer_type)
+    payer_user_id = changes.get("payer_user_id", expense.payer_user_id)
+    if payer_type == "employee" and not payer_user_id:
+        fail("PAYER_REQUIRED", "员工垫付必须选择垫付人")
+    for field, value in changes.items():
+        setattr(expense, field, value)
+    if expense.payer_type == "employee" and expense.reimbursement_status == "none":
+        expense.reimbursement_status = "pending"
+    audit(db, user, "exhibition.expense.update", "exhibition_expense", expense.id, before=before, after=as_dict(expense))
+    db.commit()
+    return expense_rows(db, expense.project_id)
+
+
+@router.delete("/expenses/{expense_id}")
+def delete_expense(expense_id: int, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    expense = db.get(ExhibitionExpense, expense_id)
+    if not expense:
+        fail("EXPENSE_NOT_FOUND", "费用记录不存在", 404)
+    if expense.project_id is not None:
+        ensure_edit(db, user, get_project(db, expense.project_id), "expense")
+    else:
+        ensure_team_edit(db, user, expense.entity_id, expense.business_line_id)
+    before = as_dict(expense)
+    db.delete(expense)
+    audit(db, user, "exhibition.expense.delete", "exhibition_expense", expense_id, before=before)
+    db.commit()
+    return {"deleted": True}
+
+
+# ---------------------------------------------------------------- tasks
+
+@router.get("/projects/{project_id}/tasks")
+def list_tasks(project_id: int, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    project = get_project(db, project_id)
+    ensure_view(db, user, project)
+    rows = db.execute(
+        select(ExhibitionTask, User.display_name)
+        .outerjoin(User, User.id == ExhibitionTask.assignee_user_id)
+        .where(ExhibitionTask.project_id == project_id)
+        .order_by(ExhibitionTask.status, ExhibitionTask.due_on.nullslast(), ExhibitionTask.id)
+    ).all()
+    result = []
+    for task, assignee in rows:
+        data = as_dict(task)
+        data["assignee_name"] = assignee
+        result.append(data)
+    return result
+
+
+@router.post("/projects/{project_id}/tasks")
+def create_task(
+    project_id: int,
+    payload: TaskIn,
+    db: Session = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+):
+    project = get_project(db, project_id)
+    ensure_edit(db, user, project, "task")
+    task = ExhibitionTask(
+        project_id=project.id,
+        title=payload.title.strip(),
+        assignee_user_id=payload.assignee_user_id,
+        due_on=payload.due_on,
+        status=payload.status,
+        note=payload.note,
+        created_by=user.id,
+    )
+    db.add(task)
+    db.flush()
+    audit(db, user, "exhibition.task.create", "exhibition_task", task.id, after=as_dict(task))
+    db.commit()
+    return list_tasks(project_id, db, user)
+
+
+@router.put("/tasks/{task_id}")
+def update_task(
+    task_id: int,
+    payload: TaskPatch,
+    db: Session = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+):
+    task = db.get(ExhibitionTask, task_id)
+    if not task:
+        fail("TASK_NOT_FOUND", "任务不存在", 404)
+    project = get_project(db, task.project_id)
+    ensure_edit(db, user, project, "task")
+    before = as_dict(task)
+    for field, value in payload.model_dump(exclude_unset=True).items():
+        setattr(task, field, value)
+    audit(db, user, "exhibition.task.update", "exhibition_task", task.id, before=before, after=as_dict(task))
+    db.commit()
+    return list_tasks(project.id, db, user)
+
+
+@router.delete("/tasks/{task_id}")
+def delete_task(task_id: int, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    task = db.get(ExhibitionTask, task_id)
+    if not task:
+        fail("TASK_NOT_FOUND", "任务不存在", 404)
+    project = get_project(db, task.project_id)
+    ensure_edit(db, user, project, "task")
+    before = as_dict(task)
+    db.delete(task)
+    audit(db, user, "exhibition.task.delete", "exhibition_task", task_id, before=before)
+    db.commit()
+    return {"deleted": True}
+
+
+# ---------------------------------------------------------------- invoices
+
+def invoice_rows(db: Session, project_id: int) -> list[dict]:
+    statement = (
+        select(
+            biz_classify.c.id.label("claim_id"),
+            biz_classify.c.net,
+            biz_classify.c.tax,
+            biz_classify.c.created_at.label("claimed_at"),
+            Invoice.id.label("invoice_id"),
+            Invoice.invoice_no,
+            Invoice.issue_date,
+            Invoice.counterparty_name,
+            Invoice.currency_code.label("currency"),
+            Invoice.direction,
+            Invoice.total_amount.label("total"),
+            biz_targets.c.code.label("target_code"),
+            biz_targets.c.name.label("target_name"),
+            ExhibitionInvoiceLink.contract_id,
+            ExhibitionInvoiceLink.note.label("link_note"),
+        )
+        .select_from(biz_classify)
+        .join(biz_alloc, biz_alloc.c.id == biz_classify.c.allocation_id)
+        .join(Invoice, Invoice.id == biz_alloc.c.invoice_id)
+        .join(biz_targets, biz_targets.c.id == biz_classify.c.target_id)
+        .join(ExhibitionTargetLink, ExhibitionTargetLink.target_id == biz_targets.c.id)
+        .outerjoin(
+            ExhibitionInvoiceLink,
+            and_(ExhibitionInvoiceLink.claim_id == biz_classify.c.id, ExhibitionInvoiceLink.project_id == project_id),
+        )
+        .where(ExhibitionTargetLink.project_id == project_id, biz_classify.c.active.is_(True))
+        .order_by(biz_classify.c.id.desc())
+    )
+    return [{key: plain(value) for key, value in row.items()} for row in db.execute(statement).mappings().all()]
+
+
+@router.get("/projects/{project_id}/invoices")
+def list_project_invoices(project_id: int, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    project = get_project(db, project_id)
+    ensure_view(db, user, project)
+    return invoice_rows(db, project_id)
+
+
+@router.put("/projects/{project_id}/invoices/{claim_id}")
+def link_project_invoice(
+    project_id: int,
+    claim_id: int,
+    payload: InvoiceLinkIn,
+    db: Session = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+):
+    project = get_project(db, project_id)
+    ensure_edit(db, user, project, "invoice")
+    claim = db.execute(
+        select(biz_classify).where(biz_classify.c.id == claim_id, biz_classify.c.active.is_(True))
+    ).mappings().first()
+    if not claim:
+        fail("CLAIM_NOT_FOUND", "发票领取记录不存在或已撤回", 404)
+    linked = db.execute(
+        select(ExhibitionTargetLink).where(
+            ExhibitionTargetLink.target_id == claim["target_id"], ExhibitionTargetLink.project_id == project_id
+        )
+    ).scalar_one_or_none()
+    if not linked:
+        fail("CLAIM_NOT_IN_PROJECT", "该发票不属于当前项目", 403)
+    if payload.contract_id is not None:
+        contract = db.get(ExhibitionContract, payload.contract_id)
+        if not contract or contract.project_id != project_id:
+            fail("CONTRACT_NOT_FOUND", "合同不属于该项目", 404)
+    link = db.execute(select(ExhibitionInvoiceLink).where(ExhibitionInvoiceLink.claim_id == claim_id)).scalar_one_or_none()
+    if link and link.project_id != project_id:
+        fail("CLAIM_LINK_CONFLICT", "该发票已关联其他项目", 409)
+    if link:
+        link.contract_id = payload.contract_id
+        link.note = payload.note
+    else:
+        db.add(
+            ExhibitionInvoiceLink(
+                project_id=project_id,
+                claim_id=claim_id,
+                contract_id=payload.contract_id,
+                note=payload.note,
+                created_by=user.id,
+            )
+        )
+    audit(db, user, "exhibition.invoice.link", "exhibition_invoice", claim_id, after=payload.model_dump())
+    db.commit()
+    return invoice_rows(db, project_id)
+
+
+@router.delete("/projects/{project_id}/invoices/{claim_id}")
+def unlink_project_invoice(
+    project_id: int, claim_id: int, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)
+):
+    project = get_project(db, project_id)
+    ensure_edit(db, user, project, "invoice")
+    link = db.execute(
+        select(ExhibitionInvoiceLink).where(
+            ExhibitionInvoiceLink.claim_id == claim_id, ExhibitionInvoiceLink.project_id == project_id
+        )
+    ).scalar_one_or_none()
+    if not link:
+        fail("LINK_NOT_FOUND", "发票关联不存在", 404)
+    db.delete(link)
+    audit(db, user, "exhibition.invoice.unlink", "exhibition_invoice", claim_id)
+    db.commit()
+    return invoice_rows(db, project_id)
+
+
+# ---------------------------------------------------------------- settlement
+
+@router.get("/projects/{project_id}/settlement")
+def settlement(project_id: int, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    project = get_project(db, project_id)
+    ensure_view(db, user, project)
+    agg = aggregate(db, [project.id])[project.id]
+    income = Decimal(agg["contract_income"])
+    expense_commit = Decimal(agg["contract_expense"])
+    actual = Decimal(agg["actual_expense"])
+    paid_in = Decimal(agg["payments_in"])
+    paid_out = Decimal(agg["payments_out"])
+    funding_received = Decimal(agg["funding_received"])
+    categories = get_budgets(project_id, db, user)
+    contracts = contract_rows(db, project_id)
+    milestones = [
+        {"contract_no": contract["contract_no"], "name": item["name"], "due_on": item["due_on"], "amount": item["amount"], "status": item["status"], "direction": contract["direction"]}
+        for contract in contracts
+        for item in contract["milestones"]
+    ]
+    milestones.sort(key=lambda item: (item["due_on"] or "9999-12-31"))
+    return {
+        "project": as_dict(project),
+        "figures": {
+            **agg,
+            "receivables": str(max(income - paid_in, Decimal("0"))),
+            "payables": str(max(expense_commit - paid_out, Decimal("0"))),
+            "funding_balance": str(funding_received + paid_in - paid_out),
+            "business_profit": str(income - actual),
+            "budget_remaining": str(Decimal(agg["budget_total"]) - actual),
+        },
+        "categories": categories,
+        "contracts": contracts,
+        "milestones": milestones,
+        "notes": [
+            "合同金额、实际费用、实际收付款为三套业务口径，互不替代。",
+            "投入资金属于项目资金投入，不是营业收入，也不直接构成项目利润。",
+            "已领取发票仅代表业务归属，不等于会计收入或成本已确认。",
+            "实际确认收入与成本以财务中心总账为准，本页不生成会计凭证。",
+        ],
+    }
+
+
+@router.get("/profit")
+def profit(db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    query = select(ExhibitionProject).order_by(ExhibitionProject.id)
+    condition = visible_filter(db, user)
+    if condition is not None:
+        query = query.where(condition)
+    projects = db.execute(query).scalars().all()
+    aggs = aggregate(db, [p.id for p in projects])
+    rows = []
+    for project in projects:
+        agg = aggs[project.id]
+        income = Decimal(agg["contract_income"])
+        actual = Decimal(agg["actual_expense"])
+        rows.append(
+            {
+                "project_id": project.id,
+                "project_no": project.project_no,
+                "name": project.name,
+                "status": project.status,
+                "contract_income": agg["contract_income"],
+                "contract_expense": agg["contract_expense"],
+                "budget_total": agg["budget_total"],
+                "actual_expense": agg["actual_expense"],
+                "funding_received": agg["funding_received"],
+                "payments_in": agg["payments_in"],
+                "payments_out": agg["payments_out"],
+                "invoice_net": agg["invoice_net"],
+                "business_profit": str(income - actual),
+            }
+        )
+    return {
+        "rows": rows,
+        "basis": "业务口径：合同收入 − 已登记实际费用；未接入总账确认收入与成本，不代表会计报表利润。",
+    }
