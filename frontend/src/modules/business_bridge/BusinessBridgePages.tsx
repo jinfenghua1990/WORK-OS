@@ -12,7 +12,7 @@ const canFinance=(u:UserProfile)=>u.roles.some(r=>["owner","finance_approver","f
 const err=(e:unknown)=>e instanceof Error?e.message:"请求失败";
 type Money={net:string;tax:string};
 type Classification=Money&{target_id:number};
-type Allocation=Money&{id:number;business_line_id:number;classification_status:string;classifications:Classification[]};
+type Allocation=Money&{id:number;business_line_id:number;classification_status:string;classifications:Classification[];claim_status?:"claimed"|"unclaimed";claim_targets?:ClaimTarget[]};
 type Invoice=Money&{id:number;entity_id:number;invoice_no:string;direction:string;issue_date:string;counterparty_name:string;currency:string;item_summary?:string;total:string;remaining_net:string;remaining_tax:string;version:number;assignment_status:string;legacy_business_line_id:number|null;allocations:Allocation[]};
 type ClaimTarget={target_id:number;code:string|null;name:string|null;kind:string|null;net:string;tax:string};
 type InboxRow=Allocation&{invoice_no:string;direction:string;issue_date:string;counterparty_name:string;currency:string;version:number;claim_status:"claimed"|"unclaimed";claim_targets:ClaimTarget[]};
@@ -82,6 +82,10 @@ export function FinanceAssignmentPage({currentUser,direction:fixedDirection}:{cu
             {title:"币种",dataIndex:"currency"},{title:"含税金额",dataIndex:"total"},{title:"待分未税",dataIndex:"remaining_net"},{title:"待分税额",dataIndex:"remaining_tax"},
             {title:"归属",render:(_,r)=><Space><Tag color={r.assignment_status==="unassigned"?"red":r.assignment_status==="partial"?"orange":"green"}>{status[r.assignment_status]}</Tag>{r.legacy_business_line_id&&!r.allocations.length?<Tag>旧字段待复核</Tag>:null}</Space>},
             {title:"项目",render:(_,r)=>r.allocations.map(a=><Tag key={a.id}>{lines.find(l=>l.value===a.business_line_id)?.label??a.business_line_id}: {a.net} + {a.tax}</Tag>)},
+            {title:"领取状态",width:150,render:(_,r)=>{const c=r.allocations.filter(a=>a.claim_status==="claimed");if(!r.allocations.length)return <span className="muted">—</span>;
+              return c.length
+                ? <Space size={4} wrap>{c.flatMap(a=>(a.claim_targets??[]).map(t=><Tag key={a.id+"-"+t.target_id} color="green">{t.code}</Tag>))}</Space>
+                : <Tag color="orange">待项目领取</Tag>}},
             {title:"操作",render:(_,r)=><Button size="small" disabled={!canFinance(currentUser)} onClick={()=>setEdit(r)}>分配 / 撤回</Button>}
         ]}/>
         {edit&&<SplitEditor key={edit.id} title={"财务归属："+edit.invoice_no+"（未税 "+edit.net+" / 税 "+edit.tax+"）"} options={lines}
