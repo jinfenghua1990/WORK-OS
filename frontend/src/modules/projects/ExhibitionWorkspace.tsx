@@ -1,6 +1,7 @@
 import { Alert, Button, Form, Input, Modal, Select, Space, Table, Tabs, Tag } from "antd";
 import { useCallback, useEffect, useState } from "react";
 import { apiFetch } from "../../shared/api/client";
+import { OperatingReport } from "./OperatingReport";
 import { CostClaimsPanel } from "./CostClaimsPanel";
 import { FinanceLinkCell, type FinanceKind } from "./FinanceLinkCell";
 import type { UserProfile } from "../../shared/api/l1";
@@ -59,7 +60,7 @@ export function ExhibitionWorkspace({currentUser,team=false}:{currentUser:UserPr
     setBusy(true);setFailure("");
     try{
       if(team){setData(await read<Row[]>(base+"/expenses?scope=team&entity_id="+entity));return;}
-      if(!detail)return;
+      if(!detail||tab==="operating-report")return;
       const path=base+"/projects/"+detail.id;
       setData(await read<Row[]>(tab==="expenses"?base+"/expenses?project_id="+detail.id:path+"/"+tab));
       if(tab==="invoices"||tab==="payments"){
@@ -135,8 +136,8 @@ export function ExhibitionWorkspace({currentUser,team=false}:{currentUser:UserPr
         line={scopes.find(s=>s.entity_id===entity)!.business_line_id} canWrite={owner||scopes.some(s=>s.entity_id===entity&&s.can_classify&&currentUser.roles.includes("ops_clerk"))} user={currentUser}/>
         :<Table rowKey="id" size="small" loading={busy} dataSource={data} columns={financeColumns("expense")}/>}</>:detail&&<>
       <h3>{detail.project_no} · {detail.name}</h3>
-      <Tabs activeKey={tab} onChange={v=>{setTab(v);setCursor(0)}} items={[["invoices","发票档案"],["contracts","合同"],["budgets","预算执行"],["fundings","投入资金"],["payments","收付款"],["expenses","项目费用"],["tasks","任务"],["members","成员"]].map(([key,label])=>({key,label}))}/>
-      {tab==="invoices"?<>
+      <Tabs activeKey={tab} onChange={v=>{setTab(v);setCursor(0)}} items={[["invoices","发票档案"],["contracts","合同"],["budgets","预算执行"],["fundings","投入资金"],["payments","收付款"],["expenses","项目费用"],["tasks","任务"],["members","成员"],["operating-report","经营核算"]].map(([key,label])=>({key,label}))}/>
+      {tab==="operating-report"?<OperatingReport key={detail.id} projectId={detail.id}/>:tab==="invoices"?<>
         <Table rowKey="claim_id" size="small" loading={busy} dataSource={data} columns={invoiceCols}/>
         {allowed("invoice")&&!allowedForPool(detail)&&<Alert type="warning" message="领取发票还需要系统中该经营主体的展会业务线领取权限。"/>}
         {allowedForPool(detail)&&<><h4>展会待领取发票池</h4><Space><Button disabled={!pick.length} type="primary" onClick={()=>open("claim")}>领取选中 {pick.length} 张到本项目</Button><Button disabled={!cursor} onClick={()=>setCursor(0)}>首页</Button><Button disabled={pool.length<100} onClick={()=>setCursor(pool[pool.length-1].id)}>下一批</Button></Space>

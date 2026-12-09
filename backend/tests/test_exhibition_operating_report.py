@@ -1,0 +1,69 @@
+"""Project report: booked P&L, signed contracts and cross-period reversal."""
+import secrets
+from decimal import Decimal
+
+from test_stage2_l2 import stage2_client, _login
+from test_exhibition_projects import _setup, BASE
+
+
+def test_operating_report_uses_only_scoped_posted_profit(stage2_client):
+    client, _ = stage2_client
+    _login(client, "jinfenghua")
+    entity, lines, _ = _setup(client)
+    create = client.post(BASE + "/projects", json={"entity_id": entity, "name": "核算测试-" + secrets.token_hex(3)})
+    assert create.status_code == 200, create.text
+    pid = create.json()["id"]
+    url = BASE + f"/projects/{pid}/operating-report"
+    contract = client.post(BASE + f"/projects/{pid}/contracts", json={
+        "name": "收入合同", "direction": "income", "gross_amount": "1000", "status": "signed"})
+    assert contract.status_code == 200, contract.text
+    cid = contract.json()[0]["id"]
+    payment = client.post(BASE + f"/projects/{pid}/payments", json={
+        "contract_id": cid, "direction": "in", "amount": "200", "paid_on": "2026-12-09"})
+    assert payment.status_code == 200, payment.text
+    report = client.get(url).json()
+    assert report["accounting"]["profit"] is None
+    assert Decimal(report["reconciliation"]["contracts"][0]["contract_payment_gap"]) == 1000
+    assert report["reconciliation"]["issues"]["unverified_payment"] == 1
+    assert client.get(url, params={"period": "2026-13"}).status_code == 422
+
+    period = client.post("/api/v1/ledger/periods", json={"entity_id": entity, "period_ym": "2027-01"})
+    assert period.status_code == 201, period.text
+    acc = {a["code"]: a["id"] for a in client.get("/api/v1/ledger/accounts").json()}
+
+    def journal(code, debit, credit, scoped=True, post=True):
+        _login(client, "jinfenghua")
+        dim = {"business_line_id": lines["exhibition"], "project_id": pid if scoped else None}
+        response = client.post("/api/v1/ledger/journals", json={
+            "entity_id": entity, "entry_date": "2026-12-10", "entry_type": "manual",
+            "description": "项目损益核算测试", "lines": [
+                {"account_id": acc[code], "orig_debit": debit, "orig_credit": credit, **dim},
+                {"account_id": acc["1002"], "orig_debit": credit, "orig_credit": debit, **dim},
+            ]})
+        assert response.status_code == 201, response.text
+        jid = response.json()["id"]
+        if post:
+            approval = client.post(f"/api/v1/ledger/journals/{jid}/submit-approval", json={})
+            assert approval.status_code == 201, approval.text
+            _login(client, "limin")
+            ok = client.post(f"/api/v1/ledger/approvals/{approval.json()['id']}/approve", json={"note": "复核"})
+            assert ok.status_code == 200, ok.text
+        return jid
+
+    rev_id = journal("6001", "0", "1000")
+    journal("6602", "400", "0")
+    journal("4001", "0", "200000")  # ownership funding, not operating revenue
+    journal("6001", "0", "777", scoped=False)
+    journal("6001", "0", "999", post=False)
+    report = client.get(url, params={"period": "2026-12"}).json()["accounting"]
+    assert Decimal(report["revenue"]) == 1000
+    assert Decimal(report["expense"]) == 400
+    assert Decimal(report["profit"]) == 600
+
+    _login(client, "jinfenghua")
+    rev = client.post(f"/api/v1/ledger/journals/{rev_id}/reverse",
+                      json={"reversal_date": "2027-01-02", "reason": "跨期更正测试"})
+    assert rev.status_code == 201, rev.text
+    assert Decimal(client.get(url, params={"period": "2026-12"}).json()["accounting"]["profit"]) == 600
+    assert Decimal(client.get(url, params={"period": "2027-01"}).json()["accounting"]["profit"]) == -1000
+    assert Decimal(client.get(url).json()["accounting"]["profit"]) == -400

@@ -31,6 +31,7 @@ from app.modules.foundation.service import write_audit_log
 from app.modules.treasury.models import Invoice
 from . import finance_links as fin
 from . import cost_claims as costs
+from . import operating_report
 from .models import (
     BUDGET_CATEGORIES,
     ExhibitionBudgetLine,
@@ -1743,6 +1744,18 @@ def unlink_project_invoice(
 
 
 # ---------------------------------------------------------------- settlement
+
+@router.get("/projects/{project_id}/operating-report")
+def project_operating_report(
+    project_id: int,
+    period: str | None = Query(None, pattern=r"^[0-9]{4}-(0[1-9]|1[0-2])$"),
+    db: Session = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+):
+    project = get_project(db, project_id)
+    ensure_view(db, user, project)
+    return operating_report.report(db, project, period)
+
 
 @router.get("/projects/{project_id}/settlement")
 def settlement(project_id: int, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
