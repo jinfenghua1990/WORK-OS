@@ -23,10 +23,13 @@ from app.modules.evidence.schemas import (
     EvidenceFileOut,
     EvidenceLinkCreateRequest,
     EvidenceLinkOut,
+    EvidenceProcessingInfo,
+    EvidenceProcessRequest,
     EvidenceUploadResponse,
     ImportAcknowledgeRequest,
     ImportBatchDetailOut,
     ImportBatchOut,
+    ImportConfirmAndPostRequest,
     ImportConfirmRequest,
     ImportMapRequest,
     ImportRawRowOut,
@@ -51,6 +54,30 @@ def evidence_status() -> dict[str, object]:
     return {"module": "evidence", "layer": "L1", "stage": 1, "status": "ready"}
 
 
+def _to_processing_info(batch: ImportBatch) -> EvidenceProcessingInfo:
+    s = batch.summary_json or {}
+    dedup = int(s.get("dedup_skipped_rows", 0) or 0)
+    eff = s.get("effective_new_rows")
+    if eff is None:
+        eff = max(0, batch.total_rows - dedup - batch.error_rows)
+    non_dedup_warn = s.get("non_dedup_warning_rows")
+    if non_dedup_warn is None:
+        non_dedup_warn = max(0, int(s.get("warning_rows", 0) or 0) - dedup)
+    return EvidenceProcessingInfo(
+        batch_id=batch.id,
+        batch_code=batch.batch_code,
+        batch_type=batch.batch_type,
+        status=batch.status,
+        total_rows=batch.total_rows,
+        effective_new_rows=int(eff),
+        dedup_skipped_rows=dedup,
+        non_dedup_warning_rows=int(non_dedup_warn),
+        error_rows=batch.error_rows,
+        cross_year_warning=s.get("cross_year_warning"),
+        outcome_note=s.get("outcome_note"),
+    )
+
+
 @router.get("/files", response_model=list[EvidenceFileOut])
 def list_evidence_files(
     category: str | None = None,
@@ -62,7 +89,28 @@ def list_evidence_files(
     if category:
         stmt = stmt.where(EvidenceFile.file_category == category)
     rows = db.execute(stmt).scalars().all()
-    return [EvidenceFileOut.model_validate(r) for r in rows]
+    if not rows:
+        return []
+
+    file_ids = [r.id for r in rows]
+    batches = db.execute(
+        select(ImportBatch)
+        .where(ImportBatch.evidence_file_id.in_(file_ids))
+        .order_by(ImportBatch.id.desc())
+    ).scalars().all()
+    latest_batch_by_file: dict[int, ImportBatch] = {}
+    for b in batches:
+        if b.evidence_file_id not in latest_batch_by_file:
+            latest_batch_by_file[b.evidence_file_id] = b
+
+    out: list[EvidenceFileOut] = []
+    for r in rows:
+        item = EvidenceFileOut.model_validate(r)
+        b = latest_batch_by_file.get(r.id)
+        if b is not None:
+            item.processing = _to_processing_info(b)
+        out.append(item)
+    return out
 
 
 @router.post("/files/upload", response_model=EvidenceUploadResponse, status_code=201)
@@ -70,22 +118,76 @@ async def upload_evidence_file(
     file: UploadFile = File(...),
     file_category: str = Form(default="general"),
     entity_id: int | None = Form(default=None),
+    auto_process: bool = Form(default=True),
     actor: CurrentUser = Depends(require_roles(*WRITE_ROLES)),
     db: Session = Depends(get_db),
     storage: StorageBackend = Depends(get_storage),
 ) -> EvidenceUploadResponse:
     data = await file.read()
+    filename = file.filename or "unnamed.bin"
     ef, deduplicated = service.archive_evidence_file(
         db,
         storage,
         data=data,
-        filename=file.filename or "unnamed.bin",
+        filename=filename,
         content_type=file.content_type or "application/octet-stream",
         file_category=file_category,
         entity_id=entity_id,
         actor=actor,
     )
-    return EvidenceUploadResponse(file=EvidenceFileOut.model_validate(ef), deduplicated=deduplicated)
+
+    auto_batch: ImportBatch | None = None
+    inferred_type = service.infer_batch_type(file_category, filename)
+    if auto_process and service.is_tabular_filename(filename) and inferred_type is not None:
+        auto_batch = service.process_archived_evidence_file(
+            db,
+            storage,
+            evidence_file=ef,
+            batch_type=inferred_type,
+            actor=actor,
+            raw_bytes=data,
+            deduplicated_evidence=deduplicated,
+            uploaded_filename=filename,
+            source_system=inferred_type,
+            auto_process=True,
+        )
+
+    ef_out = EvidenceFileOut.model_validate(ef)
+    if auto_batch is not None:
+        ef_out.processing = _to_processing_info(auto_batch)
+    return EvidenceUploadResponse(
+        file=ef_out,
+        deduplicated=deduplicated,
+        auto_processed_batch=ImportBatchOut.model_validate(auto_batch) if auto_batch is not None else None,
+    )
+
+
+@router.post("/files/{file_id}/process", response_model=ImportBatchOut, status_code=201)
+def process_evidence_file(
+    file_id: int,
+    payload: EvidenceProcessRequest,
+    actor: CurrentUser = Depends(require_roles(*WRITE_ROLES)),
+    db: Session = Depends(get_db),
+    storage: StorageBackend = Depends(get_storage),
+) -> ImportBatchOut:
+    ef = db.execute(select(EvidenceFile).where(EvidenceFile.id == file_id)).scalar_one_or_none()
+    if not ef:
+        raise AppError("EVIDENCE_NOT_FOUND", f"原件 ID {file_id} 不存在", status_code=404)
+    if not service.is_tabular_filename(ef.original_filename):
+        raise AppError("NON_TABULAR_EVIDENCE", "仅 .csv / .xlsx / .json 表格类原始凭证支持自动加工", status_code=400)
+    resolved_type = payload.batch_type or service.infer_batch_type(ef.file_category, ef.original_filename)
+    if not resolved_type:
+        raise AppError("UNKNOWN_BATCH_TYPE", "无法自动识别业务类型，请指定银行流水/进项/销项/销售明细分类", status_code=400)
+    batch = service.process_archived_evidence_file(
+        db,
+        storage,
+        evidence_file=ef,
+        batch_type=resolved_type,
+        actor=actor,
+        source_system=payload.source_system or resolved_type,
+        auto_process=True,
+    )
+    return ImportBatchOut.model_validate(batch)
 
 
 @router.get("/files/{file_id}/download")
@@ -165,6 +267,7 @@ async def upload_import_batch(
     file: UploadFile = File(...),
     batch_type: str = Form(default="bank_statement"),
     entity_id: int | None = Form(default=None),
+    auto_process: bool = Form(default=True),
     actor: CurrentUser = Depends(require_roles(*WRITE_ROLES)),
     db: Session = Depends(get_db),
     storage: StorageBackend = Depends(get_storage),
@@ -179,6 +282,7 @@ async def upload_import_batch(
         batch_type=batch_type,
         entity_id=entity_id,
         actor=actor,
+        auto_process=auto_process,
     )
     return ImportBatchOut.model_validate(batch)
 
@@ -283,6 +387,24 @@ def post_import_batch(
     db: Session = Depends(get_db),
 ) -> ImportBatchOut:
     return ImportBatchOut.model_validate(service.post_import_batch(db, batch_id=batch_id, actor=actor))
+
+
+@router.post("/import-batches/{batch_id}/confirm-and-post", response_model=ImportBatchOut)
+def confirm_and_post_import_batch(
+    batch_id: int,
+    payload: ImportConfirmAndPostRequest,
+    actor: CurrentUser = Depends(require_roles(*CONFIRM_ROLES)),
+    db: Session = Depends(get_db),
+) -> ImportBatchOut:
+    return ImportBatchOut.model_validate(
+        service.confirm_and_post_import_batch(
+            db,
+            batch_id=batch_id,
+            note=payload.note,
+            acknowledge_warnings=payload.acknowledge_warnings,
+            actor=actor,
+        )
+    )
 
 
 @router.post("/import-batches/{batch_id}/reject", response_model=ImportBatchOut)

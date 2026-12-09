@@ -155,9 +155,9 @@ function AuthenticatedWorkbench({
       case "/foundation/rbac":
         return <RbacAuditPage onNotify={showToast} />;
       case "/evidence/files":
-        return <EvidenceCenterPage onNotify={showToast} />;
+        return <EvidenceCenterPage onNotify={showToast} onNavigate={goPath} />;
       case "/evidence/imports":
-        return <SixStageImportPage onNotify={showToast} />;
+        return <SixStageImportPage onNotify={showToast} onNavigate={goPath} />;
       default:
         return <PlannedStagePage navItem={currentItem} onNavigate={goPath} />;
     }

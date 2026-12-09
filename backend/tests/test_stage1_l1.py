@@ -171,7 +171,7 @@ def test_evidence_sha256_dedup_and_six_stage_import_state_machine(stage1_client)
 
     up = client.post(
         "/api/v1/evidence/import-batches/upload",
-        data={"batch_type": "bank_statement"},
+        data={"batch_type": "bank_statement", "auto_process": "false"},
         files={"file": ("bank_2026.csv", csv_text, "text/csv")},
     )
     assert up.status_code == 201, up.text
@@ -262,7 +262,7 @@ def test_evidence_sha256_dedup_and_six_stage_import_state_machine(stage1_client)
     ).encode("utf-8-sig")
     bad_up = client.post(
         "/api/v1/evidence/import-batches/upload",
-        data={"batch_type": "invoice_input"},
+        data={"batch_type": "invoice_input", "auto_process": "false"},
         files={"file": ("bad_in.csv", bad_inv_csv, "text/csv")},
     )
     bad_id = bad_up.json()["id"]
@@ -270,3 +270,95 @@ def test_evidence_sha256_dedup_and_six_stage_import_state_machine(stage1_client)
     bad_val = client.post(f"/api/v1/evidence/import-batches/{bad_id}/validate")
     assert bad_val.json()["error_rows"] == 1
     assert client.post(f"/api/v1/evidence/import-batches/{bad_id}/confirm", json={}).status_code == 409
+
+
+def test_evidence_auto_processing_and_pure_duplicate_archive(stage1_client) -> None:
+    client, _ = stage1_client
+    suffix = secrets.token_hex(3).upper()
+    _login(client, "jinfenghua")
+
+    # 1. Upload tabular CSV directly to Evidence Center -> auto-archive + auto-map + auto-validate
+    in_csv = (
+        "发票号码,方向,往来单位,开票日期,价税合计,税额,币种\n"
+        f"INV_AUTO_{suffix}_01,purchase,咖啡豆供应商A,2026-11-09,1200.00,138.05,CNY\n"
+        f"INV_AUTO_{suffix}_02,purchase,包材供应商B,2026-12-02,800.00,92.04,CNY\n"
+    ).encode("utf-8-sig")
+    r1 = client.post(
+        "/api/v1/evidence/files/upload",
+        data={"file_category": "invoice_input"},
+        files={"file": (f"进项发票_2026_{suffix}.csv", in_csv, "text/csv")},
+    )
+    assert r1.status_code == 201, r1.text
+    body1 = r1.json()
+    b1 = body1["auto_processed_batch"]
+    assert b1 is not None
+    assert b1["status"] == "validated"
+    assert b1["summary_json"]["effective_new_rows"] == 2
+    assert b1["summary_json"]["dedup_skipped_rows"] == 0
+    assert b1["summary_json"]["processing_outcome"] == "ready_to_confirm"
+
+    # One-click confirm-and-post (still records confirmed_by + posted_by)
+    posted = client.post(
+        f"/api/v1/evidence/import-batches/{b1['id']}/confirm-and-post",
+        json={"note": "自动加工核对无误"},
+    )
+    assert posted.status_code == 200, posted.text
+    pb = posted.json()
+    assert pb["status"] == "posted"
+    assert pb["confirmed_by"] is not None
+    assert pb["posted_by"] is not None
+
+    # 2. Upload 100% duplicate CSV with 2022 filename -> auto-archived as dedup_archived with cross-year warning
+    dup_2022_csv = (
+        "发票号码,方向,往来单位,开票日期,价税合计,税额,币种\n"
+        f"INV_AUTO_{suffix}_01,purchase,咖啡豆供应商A,2026-11-09,1200.00,138.05,CNY\n"
+        f"INV_AUTO_{suffix}_02,purchase,包材供应商B,2026-12-02,800.00,92.04,CNY\n"
+    ).encode("utf-8-sig")
+    r2 = client.post(
+        "/api/v1/evidence/files/upload",
+        data={"file_category": "invoice_input"},
+        files={"file": (f"进项发票_2022_重复_{suffix}.csv", dup_2022_csv, "text/csv")},
+    )
+    assert r2.status_code == 201, r2.text
+    b2 = r2.json()["auto_processed_batch"]
+    assert b2 is not None
+    assert b2["status"] == "dedup_archived"
+    assert b2["summary_json"]["effective_new_rows"] == 0
+    assert b2["summary_json"]["dedup_skipped_rows"] == 2
+    assert b2["summary_json"]["total_amount"] == "0"
+    assert "2022" in (b2["summary_json"]["cross_year_warning"] or "")
+
+    # Posting a dedup_archived batch must be blocked cleanly
+    repost = client.post(f"/api/v1/evidence/import-batches/{b2['id']}/confirm-and-post", json={})
+    assert repost.status_code == 409
+
+    # 3. Partial overlap (1 dup + 1 clean new) -> pure dup auto-acknowledged, ready for 1-click confirm-and-post
+    partial_csv = (
+        "发票号码,方向,往来单位,开票日期,价税合计,税额,币种\n"
+        f"INV_AUTO_{suffix}_01,purchase,咖啡豆供应商A,2026-11-09,1200.00,138.05,CNY\n"
+        f"INV_AUTO_{suffix}_03,purchase,新供应商C,2026-12-05,500.00,57.52,CNY\n"
+    ).encode("utf-8-sig")
+    r3 = client.post(
+        "/api/v1/evidence/files/upload",
+        data={"file_category": "invoice_input"},
+        files={"file": (f"进项发票_2026_增量_{suffix}.csv", partial_csv, "text/csv")},
+    )
+    assert r3.status_code == 201, r3.text
+    b3 = r3.json()["auto_processed_batch"]
+    assert b3["status"] == "validated"
+    assert b3["summary_json"]["effective_new_rows"] == 1
+    assert b3["summary_json"]["dedup_skipped_rows"] == 1
+    assert b3["summary_json"]["unacked_warning_rows"] == 0
+    assert b3["summary_json"]["total_amount"] == "500.00"
+    assert b3["summary_json"]["processing_outcome"] == "ready_to_confirm"
+
+    p3 = client.post(f"/api/v1/evidence/import-batches/{b3['id']}/confirm-and-post", json={})
+    assert p3.status_code == 200, p3.text
+    assert p3.json()["status"] == "posted"
+
+    # 4. Evidence Center file listing includes attached processing status
+    files = client.get("/api/v1/evidence/files?limit=20").json()
+    matched = [f for f in files if f["id"] == r2.json()["file"]["id"]]
+    assert len(matched) == 1
+    assert matched[0]["processing"]["status"] == "dedup_archived"
+    assert matched[0]["processing"]["dedup_skipped_rows"] == 2

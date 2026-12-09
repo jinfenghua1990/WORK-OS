@@ -117,6 +117,20 @@ export interface SummaryCounts {
   audit_logs: number;
 }
 
+export interface EvidenceProcessingInfo {
+  batch_id: number;
+  batch_code: string;
+  batch_type: string;
+  status: "uploaded" | "mapped" | "validated" | "confirmed" | "posted" | "dedup_archived" | "rejected";
+  total_rows: number;
+  effective_new_rows: number;
+  dedup_skipped_rows: number;
+  non_dedup_warning_rows: number;
+  error_rows: number;
+  cross_year_warning?: string | null;
+  outcome_note?: string | null;
+}
+
 export interface EvidenceFileItem {
   id: number;
   entity_id: number | null;
@@ -130,6 +144,7 @@ export interface EvidenceFileItem {
   uploaded_by: number;
   verified_at: string | null;
   created_at: string;
+  processing?: EvidenceProcessingInfo | null;
 }
 
 export interface ImportBatchItem {
@@ -139,7 +154,7 @@ export interface ImportBatchItem {
   batch_type: string;
   evidence_file_id: number;
   template_id: number | null;
-  status: "uploaded" | "mapped" | "validated" | "confirmed" | "posted" | "rejected";
+  status: "uploaded" | "mapped" | "validated" | "confirmed" | "posted" | "dedup_archived" | "rejected";
   total_rows: number;
   valid_rows: number;
   error_rows: number;
@@ -249,20 +264,30 @@ export const l1Api = {
   auditLogs: (limit = 60) => req<AuditLogItem[]>(`/api/v1/foundation/audit-logs?limit=${limit}`),
 
   evidenceFiles: () => req<EvidenceFileItem[]>("/api/v1/evidence/files"),
-  uploadEvidence: (file: File, fileCategory: string) => {
+  uploadEvidence: (file: File, fileCategory: string, autoProcess = true) => {
     const fd = new FormData();
     fd.append("file", file);
     fd.append("file_category", fileCategory);
-    return req<{ file: EvidenceFileItem; deduplicated: boolean }>("/api/v1/evidence/files/upload", {
-      method: "POST",
-      body: fd,
-    });
+    fd.append("auto_process", autoProcess ? "true" : "false");
+    return req<{ file: EvidenceFileItem; deduplicated: boolean; auto_processed_batch: ImportBatchItem | null }>(
+      "/api/v1/evidence/files/upload",
+      {
+        method: "POST",
+        body: fd,
+      },
+    );
   },
+  processEvidenceFile: (fileId: number, batchType?: string) =>
+    req<ImportBatchItem>(`/api/v1/evidence/files/${fileId}/process`, {
+      method: "POST",
+      body: JSON.stringify({ batch_type: batchType || null }),
+    }),
   importBatches: () => req<ImportBatchItem[]>("/api/v1/evidence/import-batches"),
-  uploadImportBatch: (file: File, batchType: string) => {
+  uploadImportBatch: (file: File, batchType: string, autoProcess = true) => {
     const fd = new FormData();
     fd.append("file", file);
     fd.append("batch_type", batchType);
+    fd.append("auto_process", autoProcess ? "true" : "false");
     return req<ImportBatchItem>("/api/v1/evidence/import-batches/upload", {
       method: "POST",
       body: fd,
@@ -292,6 +317,11 @@ export const l1Api = {
     }),
   postImportBatch: (batchId: number) =>
     req<ImportBatchItem>(`/api/v1/evidence/import-batches/${batchId}/post`, { method: "POST" }),
+  confirmAndPostImportBatch: (batchId: number, note: string, acknowledgeWarnings = false) =>
+    req<ImportBatchItem>(`/api/v1/evidence/import-batches/${batchId}/confirm-and-post`, {
+      method: "POST",
+      body: JSON.stringify({ note, acknowledge_warnings: acknowledgeWarnings }),
+    }),
   rejectImportBatch: (batchId: number, reason: string) =>
     req<ImportBatchItem>(`/api/v1/evidence/import-batches/${batchId}/reject`, {
       method: "POST",

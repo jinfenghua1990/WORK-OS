@@ -40,6 +40,37 @@ AUTO_FIELD_CANDIDATES: dict[str, list[str]] = {
     "source_key": ["流水号", "银行流水号", "发票号码", "订单号", "订单编号", "网店订单号", "单据编号", "source_key", "id"],
 }
 
+TABULAR_EXTENSIONS = (".csv", ".xlsx", ".json")
+
+
+def is_tabular_filename(filename: str) -> bool:
+    return filename.lower().endswith(TABULAR_EXTENSIONS)
+
+
+def infer_batch_type(file_category: str | None, filename: str) -> str | None:
+    cat = (file_category or "").strip().lower()
+    if cat in {"bank_statement", "import_bank_statement"}:
+        return "bank_statement"
+    if cat in {"invoice_input", "import_invoice_input"}:
+        return "invoice_input"
+    if cat in {"invoice_output", "import_invoice_output"}:
+        return "invoice_output"
+    if cat in {"sales_ledger", "import_sales_ledger"}:
+        return "sales_ledger"
+    if cat == "bank_receipt" and is_tabular_filename(filename):
+        return "bank_statement"
+
+    name = filename or ""
+    if "进项" in name:
+        return "invoice_input"
+    if "销项" in name:
+        return "invoice_output"
+    if any(k in name for k in ("银行", "流水", "交易明细")):
+        return "bank_statement"
+    if "销售" in name:
+        return "sales_ledger"
+    return None
+
 
 def archive_evidence_file(
     db: Session,
@@ -219,45 +250,46 @@ def _parse_tabular_rows(data: bytes, filename: str) -> list[dict[str, Any]]:
     return rows
 
 
-def create_import_batch_from_upload(
+def process_archived_evidence_file(
     db: Session,
     storage: StorageBackend,
     *,
-    data: bytes,
-    filename: str,
-    content_type: str,
+    evidence_file: EvidenceFile,
     batch_type: str,
-    entity_id: int | None,
     actor: CurrentUser,
-) -> tuple[ImportBatch, EvidenceFile, bool]:
-    """Stages 1 & 2: Archive original file (SHA-256) and store immutable raw rows (JSONB)."""
-    rows = _parse_tabular_rows(data, filename)
+    raw_bytes: bytes | None = None,
+    deduplicated_evidence: bool = False,
+    uploaded_filename: str | None = None,
+    source_system: str | None = None,
+    auto_process: bool = True,
+) -> ImportBatch:
+    """Create a processing batch directly on top of an immutable archived evidence file."""
+    data = raw_bytes
+    if data is None:
+        _, data = download_evidence_bytes(db, storage, evidence_file.id)
+
+    effective_filename = uploaded_filename or evidence_file.original_filename
+    rows = _parse_tabular_rows(data, effective_filename)
     if not rows:
         raise AppError("EMPTY_IMPORT_ROWS", "文件中未解析到任何有效数据行", status_code=400)
-
-    ef, deduplicated = archive_evidence_file(
-        db,
-        storage,
-        data=data,
-        filename=filename,
-        content_type=content_type,
-        file_category=f"import_{batch_type}",
-        entity_id=entity_id,
-        actor=actor,
-    )
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
     batch_code = f"IMP-{stamp}-{secrets.token_hex(2).upper()}"
     batch = ImportBatch(
         batch_code=batch_code,
-        entity_id=entity_id,
+        entity_id=evidence_file.entity_id,
         batch_type=batch_type,
-        evidence_file_id=ef.id,
+        evidence_file_id=evidence_file.id,
         status="uploaded",
         total_rows=len(rows),
         valid_rows=0,
         error_rows=0,
-        summary_json={"headers": list(rows[0].keys()), "deduplicated_evidence": deduplicated},
+        summary_json={
+            "headers": list(rows[0].keys()),
+            "deduplicated_evidence": deduplicated_evidence,
+            "uploaded_filename": effective_filename,
+            "auto_processed": auto_process,
+        },
         created_by=actor.id,
     )
     db.add(batch)
@@ -265,7 +297,7 @@ def create_import_batch_from_upload(
 
     db.add(
         EvidenceLink(
-            evidence_file_id=ef.id,
+            evidence_file_id=evidence_file.id,
             target_type="import_batch",
             target_id=str(batch.id),
             relation_role="source_file",
@@ -286,13 +318,68 @@ def create_import_batch_from_upload(
         after_snapshot={
             "batch_code": batch.batch_code,
             "batch_type": batch.batch_type,
-            "evidence_file_id": ef.id,
+            "evidence_file_id": evidence_file.id,
             "total_rows": len(rows),
+            "auto_process": auto_process,
         },
         ip_address=actor.ip_address,
     )
     db.commit()
     db.refresh(batch)
+
+    if auto_process:
+        map_import_batch(
+            db,
+            batch_id=batch.id,
+            template_id=None,
+            column_mapping=None,
+            source_system=source_system or batch_type,
+            actor=actor,
+        )
+        batch = validate_import_batch(db, batch_id=batch.id, actor=actor)
+
+    return batch
+
+
+def create_import_batch_from_upload(
+    db: Session,
+    storage: StorageBackend,
+    *,
+    data: bytes,
+    filename: str,
+    content_type: str,
+    batch_type: str,
+    entity_id: int | None,
+    actor: CurrentUser,
+    auto_process: bool = True,
+) -> tuple[ImportBatch, EvidenceFile, bool]:
+    """Archive original file (SHA-256), store immutable raw rows, and optionally auto-map/validate/dedup."""
+    rows = _parse_tabular_rows(data, filename)
+    if not rows:
+        raise AppError("EMPTY_IMPORT_ROWS", "文件中未解析到任何有效数据行", status_code=400)
+
+    ef, deduplicated = archive_evidence_file(
+        db,
+        storage,
+        data=data,
+        filename=filename,
+        content_type=content_type,
+        file_category=f"import_{batch_type}",
+        entity_id=entity_id,
+        actor=actor,
+    )
+    batch = process_archived_evidence_file(
+        db,
+        storage,
+        evidence_file=ef,
+        batch_type=batch_type,
+        actor=actor,
+        raw_bytes=data,
+        deduplicated_evidence=deduplicated,
+        uploaded_filename=filename,
+        source_system=batch_type,
+        auto_process=auto_process,
+    )
     return batch, ef, deduplicated
 
 
@@ -388,13 +475,14 @@ def validate_import_batch(db: Session, *, batch_id: int, actor: CurrentUser) -> 
     batch = db.execute(select(ImportBatch).where(ImportBatch.id == batch_id)).scalar_one_or_none()
     if not batch:
         raise AppError("BATCH_NOT_FOUND", f"导入批次 {batch_id} 不存在", status_code=404)
-    if batch.status not in {"mapped", "validated"}:
+    if batch.status not in {"mapped", "validated", "dedup_archived"}:
         raise AppError("INVALID_BATCH_STATE", f"请先完成第 3 步字段映射（当前状态：{batch.status}）", status_code=409)
 
     ef = db.execute(select(EvidenceFile).where(EvidenceFile.id == batch.evidence_file_id)).scalar_one_or_none()
+    filename_for_year = str((batch.summary_json or {}).get("uploaded_filename") or (ef.original_filename if ef else ""))
     file_year: str | None = None
-    if ef and ef.original_filename:
-        ym = re.search(r"(20\d{2})", ef.original_filename)
+    if filename_for_year:
+        ym = re.search(r"(20\d{2})", filename_for_year)
         if ym:
             file_year = ym.group(1)
 
@@ -421,16 +509,22 @@ def validate_import_batch(db: Session, *, batch_id: int, actor: CurrentUser) -> 
     seen_in_batch: set[str] = set()
     valid_count = 0
     warning_count = 0
+    non_dedup_warning_count = 0
+    unacked_warning_count = 0
     error_count = 0
     dedup_skipped_count = 0
+    effective_new_rows = 0
     effective_total_amount = Decimal("0")
     raw_total_amount = Decimal("0")
+    cross_year_dates: list[str] = []
 
     for row in staged_rows:
         msgs: list[str] = []
         status = "valid"
+        has_non_dedup_warning = False
         norm = dict(row.normalized_data or {})
         norm.pop("dedup_skipped", None)
+        norm.pop("auto_dedup_acknowledged", None)
 
         # Currency validation
         curr = str(norm.get("currency") or "CNY").strip().upper() or "CNY"
@@ -456,9 +550,11 @@ def validate_import_batch(db: Session, *, batch_id: int, actor: CurrentUser) -> 
                 raw_total_amount += quantized_amt
                 if parsed_amt != quantized_amt and status != "error":
                     status = "warning"
+                    has_non_dedup_warning = True
                     msgs.append(f"金额尾差自动按 {curr}({minor_unit}位) 舍入：{raw_amt} → {quantized_amt}，需人工确认")
                 if quantized_amt < Decimal("0") and status != "error":
                     status = "warning"
+                    has_non_dedup_warning = True
                     msgs.append(f"红冲/负数金额 ({quantized_amt})，请确认已关联蓝字原单")
             except ValueError as exc:
                 status = "error"
@@ -469,8 +565,10 @@ def validate_import_batch(db: Session, *, batch_id: int, actor: CurrentUser) -> 
         if file_year and biz_date:
             dm = re.match(r"^(20\d{2})", biz_date)
             if dm and dm.group(1) != file_year:
+                cross_year_dates.append(biz_date)
                 if status != "error":
                     status = "warning"
+                    has_non_dedup_warning = True
                 msgs.append(f"文件名年份({file_year})与单据日期({biz_date})跨年不一致，请核实归属期间")
 
         # Direction isolation check
@@ -495,30 +593,85 @@ def validate_import_batch(db: Session, *, batch_id: int, actor: CurrentUser) -> 
             seen_in_batch.add(row.source_key)
         elif status != "error":
             status = "warning"
+            has_non_dedup_warning = True
             msgs.append("缺少唯一来源键(source_key)，建议人工核对防重后勾选确认")
 
-        if quantized_amt is not None and not is_dedup:
-            effective_total_amount += quantized_amt
+        if status != "error" and not is_dedup:
+            effective_new_rows += 1
+            if quantized_amt is not None:
+                effective_total_amount += quantized_amt
+
+        auto_ack = is_dedup and not has_non_dedup_warning and status == "warning"
+        if auto_ack:
+            norm["auto_dedup_acknowledged"] = True
 
         row.normalized_data = norm
         row.validation_status = status
         row.validation_messages = msgs
-        row.user_acknowledged = False
+        row.user_acknowledged = auto_ack
         if status == "valid":
             valid_count += 1
         elif status == "warning":
             warning_count += 1
+            if has_non_dedup_warning:
+                non_dedup_warning_count += 1
+            if not auto_ack:
+                unacked_warning_count += 1
         else:
             error_count += 1
 
+    cross_year_warning: str | None = None
+    if file_year and cross_year_dates:
+        d_min = min(cross_year_dates)
+        d_max = max(cross_year_dates)
+        date_span = d_min if d_min == d_max else f"{d_min} ~ {d_max}"
+        cross_year_warning = f"文件名年份({file_year})与单据日期({date_span})跨年不一致，共 {len(cross_year_dates)} 条"
+
     before = {"status": batch.status}
-    batch.status = "validated"
+    is_all_duplicates = (
+        error_count == 0
+        and len(staged_rows) > 0
+        and effective_new_rows == 0
+        and dedup_skipped_count == len(staged_rows)
+    )
+
+    if is_all_duplicates:
+        batch.status = "dedup_archived"
+        processing_outcome = "all_duplicates_archived"
+        outcome_note = (
+            f"原件已不可变归档；自动加工检测到全部 {dedup_skipped_count} 条记录已在历史入账批次中存在，"
+            "已自动去重跳过（有效新增 0 条，不影响下游账务）"
+        )
+    else:
+        batch.status = "validated"
+        if error_count > 0:
+            processing_outcome = "blocked_by_errors"
+            outcome_note = f"检测到 {error_count} 条阻断错误，请修正原件后重新上传"
+        elif unacked_warning_count > 0:
+            processing_outcome = "needs_warning_review"
+            outcome_note = (
+                f"有效新增 {effective_new_rows} 条（自动去重跳过 {dedup_skipped_count} 条），"
+                f"另有 {unacked_warning_count} 条财务预警待复核确认"
+            )
+        else:
+            processing_outcome = "ready_to_confirm"
+            outcome_note = (
+                f"自动加工通过：有效新增 {effective_new_rows} 条（自动去重跳过 {dedup_skipped_count} 条），"
+                "可直接一键确认入库"
+            )
+
     batch.valid_rows = valid_count
     batch.error_rows = error_count
     batch.summary_json = {
         **(batch.summary_json or {}),
+        "effective_new_rows": effective_new_rows,
         "warning_rows": warning_count,
+        "non_dedup_warning_rows": non_dedup_warning_count,
+        "unacked_warning_rows": unacked_warning_count,
         "dedup_skipped_rows": dedup_skipped_count,
+        "cross_year_warning": cross_year_warning,
+        "processing_outcome": processing_outcome,
+        "outcome_note": outcome_note,
         "total_amount": str(effective_total_amount),
         "raw_total_amount": str(raw_total_amount),
     }
@@ -526,16 +679,20 @@ def validate_import_batch(db: Session, *, batch_id: int, actor: CurrentUser) -> 
         db,
         actor_user_id=actor.id,
         actor_username=actor.username,
-        action="import_batch.validate",
+        action="import_batch.auto_dedup_archive" if is_all_duplicates else "import_batch.validate",
         resource_type="import_batch",
         resource_id=batch.id,
         before_snapshot=before,
         after_snapshot={
             "status": batch.status,
             "valid_rows": valid_count,
+            "effective_new_rows": effective_new_rows,
             "warning_rows": warning_count,
+            "non_dedup_warning_rows": non_dedup_warning_count,
             "dedup_skipped_rows": dedup_skipped_count,
             "error_rows": error_count,
+            "cross_year_warning": cross_year_warning,
+            "processing_outcome": processing_outcome,
             "total_amount": str(effective_total_amount),
         },
         ip_address=actor.ip_address,
@@ -543,6 +700,22 @@ def validate_import_batch(db: Session, *, batch_id: int, actor: CurrentUser) -> 
     db.commit()
     db.refresh(batch)
     return batch
+
+
+def _refresh_unacked_summary(db: Session, batch: ImportBatch) -> None:
+    remaining = db.execute(
+        select(ImportStagedRow.id).where(
+            ImportStagedRow.batch_id == batch.id,
+            ImportStagedRow.validation_status == "warning",
+            ImportStagedRow.user_acknowledged.is_(False),
+        )
+    ).all()
+    unacked_cnt = len(remaining)
+    summary = dict(batch.summary_json or {})
+    summary["unacked_warning_rows"] = unacked_cnt
+    if batch.status == "validated" and batch.error_rows == 0:
+        summary["processing_outcome"] = "ready_to_confirm" if unacked_cnt == 0 else "needs_warning_review"
+    batch.summary_json = summary
 
 
 def acknowledge_staged_row(
@@ -562,6 +735,8 @@ def acknowledge_staged_row(
     if not row:
         raise AppError("STAGED_ROW_NOT_FOUND", "待确认行不存在", status_code=404)
     row.user_acknowledged = acknowledged
+    db.flush()
+    _refresh_unacked_summary(db, batch)
     write_audit_log(
         db,
         actor_user_id=actor.id,
@@ -591,6 +766,8 @@ def acknowledge_all_warnings(db: Session, *, batch_id: int, actor: CurrentUser) 
     ).scalars().all()
     for r in warn_rows:
         r.user_acknowledged = True
+    db.flush()
+    _refresh_unacked_summary(db, batch)
     write_audit_log(
         db,
         actor_user_id=actor.id,
@@ -682,6 +859,31 @@ def post_import_batch(db: Session, *, batch_id: int, actor: CurrentUser) -> Impo
     db.commit()
     db.refresh(batch)
     return batch
+
+
+def confirm_and_post_import_batch(
+    db: Session,
+    *,
+    batch_id: int,
+    note: str | None,
+    acknowledge_warnings: bool,
+    actor: CurrentUser,
+) -> ImportBatch:
+    """One-click Stage 5 human confirmation + Stage 6 formal posting (never bypasses Stage 5 gates)."""
+    batch = db.execute(select(ImportBatch).where(ImportBatch.id == batch_id)).scalar_one_or_none()
+    if not batch:
+        raise AppError("BATCH_NOT_FOUND", f"导入批次 {batch_id} 不存在", status_code=404)
+    if batch.status == "dedup_archived":
+        raise AppError(
+            "DEDUP_ARCHIVED_NO_NEW_ROWS",
+            "该批次已全量自动去重归档（有效新增 0 条），原件已留档备查，无需重复入库",
+            status_code=409,
+        )
+    if batch.status == "validated" and acknowledge_warnings and batch.error_rows == 0:
+        acknowledge_all_warnings(db, batch_id=batch_id, actor=actor)
+    if batch.status == "validated":
+        confirm_import_batch(db, batch_id=batch_id, note=note or "复核自动加工汇总后确认并入库", actor=actor)
+    return post_import_batch(db, batch_id=batch_id, actor=actor)
 
 
 def reject_import_batch(db: Session, *, batch_id: int, reason: str, actor: CurrentUser) -> ImportBatch:

@@ -81,7 +81,7 @@ class ImportBatch(Base):
     __tablename__ = "import_batches"
     __table_args__ = (
         CheckConstraint(
-            "status IN ('uploaded', 'mapped', 'validated', 'confirmed', 'posted', 'rejected')",
+            "status IN ('uploaded', 'mapped', 'validated', 'confirmed', 'posted', 'dedup_archived', 'rejected')",
             name="import_batch_status_valid",
         ),
     )

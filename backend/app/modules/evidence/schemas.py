@@ -6,6 +6,20 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 
+class EvidenceProcessingInfo(BaseModel):
+    batch_id: int
+    batch_code: str
+    batch_type: str
+    status: str
+    total_rows: int
+    effective_new_rows: int
+    dedup_skipped_rows: int
+    non_dedup_warning_rows: int
+    error_rows: int
+    cross_year_warning: str | None = None
+    outcome_note: str | None = None
+
+
 class EvidenceFileOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: int
@@ -20,11 +34,18 @@ class EvidenceFileOut(BaseModel):
     uploaded_by: int
     verified_at: datetime | None
     created_at: datetime
+    processing: EvidenceProcessingInfo | None = None
 
 
 class EvidenceUploadResponse(BaseModel):
     file: EvidenceFileOut
     deduplicated: bool
+    auto_processed_batch: ImportBatchOut | None = None
+
+
+class EvidenceProcessRequest(BaseModel):
+    batch_type: str | None = Field(default=None, max_length=40)
+    source_system: str | None = Field(default=None, max_length=40)
 
 
 class EvidenceLinkCreateRequest(BaseModel):
@@ -118,5 +139,13 @@ class ImportConfirmRequest(BaseModel):
     note: str | None = Field(default=None, max_length=255)
 
 
+class ImportConfirmAndPostRequest(BaseModel):
+    note: str | None = Field(default=None, max_length=255)
+    acknowledge_warnings: bool = False
+
+
 class ImportRejectRequest(BaseModel):
     reason: str = Field(min_length=2, max_length=500)
+
+
+EvidenceUploadResponse.model_rebuild()
