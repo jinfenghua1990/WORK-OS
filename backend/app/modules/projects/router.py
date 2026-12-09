@@ -932,6 +932,8 @@ def validate_contract_role(
         parent = db.get(ExhibitionContract, parent_contract_id)
         if not parent or parent.project_id != project_id or parent.contract_role != "income_main":
             fail("CONTRACT_PARENT_INVALID", "补充协议只能关联当前项目的上游收入主合同")
+        if exclude_contract_id is not None and parent.id == exclude_contract_id:
+            fail("CONTRACT_PARENT_INVALID", "合同不能关联自身")
         return direction, role, parent.id
     fail("CONTRACT_ROLE_INVALID", "合同类型无效")
 

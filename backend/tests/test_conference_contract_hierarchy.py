@@ -31,6 +31,11 @@ def test_one_income_main_many_expense_contracts_and_amendments(stage2_client):
     amendment_row = next(row for row in amendment.json() if row["contract_role"] == "income_amendment")
     assert amendment_row["parent_contract_id"] == main_row["id"]
     assert amendment_row["parent_contract_no"] == main_row["contract_no"]
+    self_parent = client.put(BASE + f"/contracts/{main_row['id']}", json={
+        "contract_role": "income_amendment", "parent_contract_id": main_row["id"],
+    })
+    assert self_parent.status_code == 422
+    assert self_parent.json()["code"] == "CONTRACT_PARENT_INVALID"
     assert _contract(client, pid, "酒店会场合同", "expense", "80000").status_code == 200
     assert _contract(client, pid, "物流合同", "expense", "12000").status_code == 200
     rows = client.get(BASE + f"/projects/{pid}/contracts").json()
