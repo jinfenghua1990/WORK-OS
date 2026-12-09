@@ -33,7 +33,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
   const [keyword,setKeyword] = useState("");
   const [search,setSearch] = useState("");
   const [page,setPage] = useState(1);
-  const [pageSize,setPageSize] = useState(50);
+  const [pageSize,setPageSize] = useState(20);
   const [data,setData] = useState<InvoiceRegisterDTO>(empty);
   const [reload,setReload] = useState(0);
   const [loading,setLoading] = useState(true);
@@ -250,10 +250,9 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
         {canWrite&&<Button type="primary" onClick={()=>{setFile(null);setUploadEntity(entities.some(e=>e.id===entityId&&e.is_active)?entityId:undefined);setUploadOpen(true)}}>导入{title}</Button>}
       </div>
     </div>
-    <Alert type="info" showIcon message="支持税务双表 Excel：原件归档 → 整票与明细金额校验 → 人工确认登记。登记发票不等于会计过账。"/>
     <div className="card" style={{padding:"8px 12px", marginTop:10}}>
-      <Space size={[6,6]} wrap align="center">
-        <Select placeholder="全部主体" allowClear style={{width:155}} value={entityId} options={entities.map(e=>({value:e.id,label:e.name}))} onChange={v=>{setEntityId(v);setPage(1)}}/>
+      <Alert style={{marginBottom:8}} type="info" showIcon message="支持税务双表 Excel：原件归档 → 整票与明细金额校验 → 人工确认登记。登记发票不等于会计过账。"/>
+      <Space size={[6,6]} wrap align="center">        <Select placeholder="全部主体" allowClear style={{width:155}} value={entityId} options={entities.map(e=>({value:e.id,label:e.name}))} onChange={v=>{setEntityId(v);setPage(1)}}/>
         <Select placeholder="年份" allowClear style={{width:95}} value={year} options={Array.from({length:30},(_,i)=>new Date().getFullYear()+1-i).map(y=>({value:y,label:`${y} 年`}))} onChange={v=>{setYear(v);setPage(1)}}/>
         <Select style={{width:110}} value={assignment} options={[{value:"all",label:"全部归属"},{value:"unassigned",label:"未归属"},{value:"recorded",label:"已归属"}]} onChange={v=>{setAssignment(v);setPage(1)}}/>
         <Input.Search
@@ -283,11 +282,9 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
           </Tooltip>
         </>}
       </Space>
-    </div>
-    {failure&&<Alert style={{marginTop:12}} showIcon type="error" message="发票加载失败" description={failure} action={<Button size="small" onClick={()=>setReload(n=>n+1)}>重试</Button>}/>}
-    {batchResult&&(batchResult.skipped.length>0)&&<Alert style={{marginTop:12}} closable onClose={()=>setBatchResult(null)} showIcon type="warning" message={`批量归属完成：成功 ${batchResult.updated} 张，跳过 ${batchResult.skipped.length} 张`} description={<div style={{maxHeight:120,overflow:"auto"}}>{batchResult.skipped.map(s=><div key={s.id}>发票 {s.invoice_no}：{s.reason==="VOID_INVOICE"?"作废发票不可调整归属":s.reason}</div>)}</div>}/>}
-    <div className="card" style={{marginTop:12}}>
-      <Table<InvoiceDTO> size="small" rowKey="id" loading={loading} dataSource={data.items} scroll={{x:1850,y:"calc(100vh - 295px)"}}
+      {failure&&<Alert style={{marginTop:10}} showIcon type="error" message="发票加载失败" description={failure} action={<Button size="small" onClick={()=>setReload(n=>n+1)}>重试</Button>}/>}
+      {batchResult&&(batchResult.skipped.length>0)&&<Alert style={{marginTop:10}} closable onClose={()=>setBatchResult(null)} showIcon type="warning" message={`批量归属完成：成功 ${batchResult.updated} 张，跳过 ${batchResult.skipped.length} 张`} description={<div style={{maxHeight:120,overflow:"auto"}}>{batchResult.skipped.map(s=><div key={s.id}>发票 {s.invoice_no}：{s.reason==="VOID_INVOICE"?"作废发票不可调整归属":s.reason}</div>)}</div>}/>}
+      <Table<InvoiceDTO> size="small" rowKey="id" loading={loading} dataSource={data.items} scroll={{x:1850}} style={{marginTop:10}}
         rowSelection={canWrite?{
           selectedRowKeys:selectedIds,
           preserveSelectedRowKeys:true,
