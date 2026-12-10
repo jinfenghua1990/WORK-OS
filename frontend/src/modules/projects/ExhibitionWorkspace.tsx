@@ -1,5 +1,5 @@
-import { Alert, Button, Form, Input, Modal, Select, Space, Table, Tabs, Tag } from "antd";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Alert, Button, Card, Col, Form, Input, Modal, Row, Select, Space, Statistic, Table, Tabs, Tag } from "antd";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { apiFetch } from "../../shared/api/client";
 import { ContractGap, ContractProgress, MeetingDashboard, type MeetingIssue } from "./MeetingDashboard";
 import { ExpenseTable } from "./ExpenseTable";
@@ -18,7 +18,7 @@ const bridge="/api/v1/business-bridge";
 const read=<T,>(path:string)=>apiFetch<T>(path);
 const write=<T,>(path:string,data:unknown,method="POST")=>apiFetch<T>(path,{method,body:JSON.stringify(data)});
 type Row=Record<string,unknown>;
-type Project={id:number;entity_id:number;business_line_id:number;project_no:string;name:string;status:string;city:string;venue:string;project_type:string;note:string;starts_on:string|null;ends_on:string|null;target_id:number|null;permissions:Record<string,boolean>};
+type Project={id:number;entity_id:number;business_line_id:number;project_no:string;name:string;status:string;city:string;venue:string;project_type:string;note:string;starts_on:string|null;ends_on:string|null;target_id:number|null;permissions:Record<string,boolean>;budget_currency?:string;contract_income?:string;contract_expense?:string;actual_expense?:string};
 type Scope={entity_id:number;entity_name:string;business_line_code:string;business_line_id:number;can_classify:boolean};
 type Pool={direction:"input"|"output";id:number;invoice_no:string;issue_date:string;counterparty_name:string;net:string;tax:string};
 const statuses:Record<string,string>={preparing:"筹备",executing:"执行中",closing:"结算中",settled:"已结清",archived:"已归档",cancelled:"取消"};
@@ -32,6 +32,11 @@ const columns=(fields:[string,string][])=>fields.map(([dataIndex,title])=>({data
 export function ExhibitionWorkspace({currentUser,team=false,mode="management"}:{currentUser:UserProfile;team?:boolean;mode?:"management"|"funding"|"settlement"}){
   const [projects,setProjects]=useState<Project[]>([]);
   const [scopes,setScopes]=useState<Scope[]>([]);
+  const [projectQuery,setProjectQuery]=useState("");
+  const [statusFilter,setStatusFilter]=useState<string>();
+  const [typeFilter,setTypeFilter]=useState<string>();
+  const [entityFilter,setEntityFilter]=useState<number>();
+  const [openProjectTabs,setOpenProjectTabs]=useState<number[]>([]);
   const [selected,setSelected]=useState<number>();
   const [entity,setEntity]=useState<number>();
   const [detail,setDetail]=useState<Project|null>(null);
@@ -79,18 +84,19 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management"}:{
     setBusy(true);setFailure("");
     try{
       if(team){const rows=await read<Row[]>(base+"/expenses?scope=team&entity_id="+entity);if(current())setData(rows);return;}
-      if(!detail||tab==="operating-report"||tab==="overview")return;
+      const invoiceTab=tab==="invoices-input"||tab==="invoices-output";
+      if(!detail||tab==="operating-report"||tab==="overview"||tab==="items"||tab==="attachments")return;
       const path=base+"/projects/"+detail.id;
-      const rows=await read<Row[]>(tab==="expenses"?base+"/expenses?project_id="+detail.id:path+"/"+tab);
+      const rows=await read<Row[]>(invoiceTab?path+"/invoices":tab==="expenses"?base+"/expenses?project_id="+detail.id:path+"/"+tab);
       if(!current())return;
       setData(rows);
       if(tab==="contracts"){setContracts(rows);}
-      if(tab==="invoices"||tab==="payments"){
+      if(invoiceTab||tab==="payments"){
         const list=await read<Row[]>(path+"/contracts");
         if(!current())return;
         setContracts(list);
       }
-      if(tab==="invoices"){
+      if(invoiceTab){
         const list=await read<Row[]>(base+"/expenses?project_id="+detail.id);
         if(!current())return;
         setExpenses(list);
@@ -148,7 +154,29 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management"}:{
   const expenseCanWrite=team?(owner||canFinance||scopes.some(s=>s.entity_id===entity&&s.can_classify)):allowed("expense");
   function showFinance(kind:Exclude<FinanceKind,"payout">,row:Row){if(kind==="expense")setExpenseReference(row);else setFinanceDetail({kind,row})}
   function patchRow(row:Row){setData(old=>old.map(r=>r.id===row.id?row:r));setDashboardRevision(n=>n+1)}
-  function changeTab(value:string){setTab(value);setCursor(0)}
+  function changeTab(value:string){
+    setTab(value);setCursor(0);
+    if(value==="invoices-input")setPoolDirection("input");
+    if(value==="invoices-output")setPoolDirection("output");
+  }
+  function openProject(id:number){
+    setOpenProjectTabs(prev=>prev.includes(id)?prev:[...prev,id]);
+    setSelected(id);
+    if(mode==="management")setTab("overview");
+  }
+  function closeProjectTab(key:string){
+    const id=Number(key);
+    setOpenProjectTabs(prev=>{
+      const next=prev.filter(value=>value!==id);
+      if(selected===id){
+        const fallback=next[next.length-1];
+        setSelected(fallback);
+        if(!fallback)setDetail(null);
+        if(mode==="management")setTab("overview");
+      }
+      return next;
+    });
+  }
   async function openIssue(issue:MeetingIssue){
     if(!detail)return;
     issueRequest.current?.abort();const c=new AbortController();issueRequest.current=c;
@@ -187,22 +215,78 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management"}:{
       {title:"财务核对",render:(_:unknown,r:Row)=><Tag color={["verified","reimbursed"].includes(String(r.finance_state))?"green":"orange"}>{({verified:"已核对",reimbursed:"已报销",unmatched:"待核对",not_requested:"无需报销",self_paid:"个人承担",awaiting_submission:"待提交",pending_approval:"待审核",awaiting_payment:"待支付",partial_settlement:"部分核销",invalid:"需复核",needs_review:"需复核"} as Record<string,string>)[String(r.finance_state)]??"待核对"}</Tag>},
       {title:"操作",render:(_:unknown,r:Row)=><Button size="small" onClick={()=>showFinance(kind,r)}>详情</Button>} ];
   }
-  const label=team?"团队与个人费用":mode==="funding"?"合作资金":mode==="settlement"?"项目结算":"会议管理";
-  return <section><h2>{label}</h2>
-    <Alert showIcon type="info" message={team?"团队公共费用与具体会议分开；个人垫付不等于已报销，以下为业务登记，正式凭证仍由财务处理。":"财务只分配业务线。进入具体会议后从会务发票池领取，合同关联在会议内部完成；领取不产生会计凭证。"} />
+  const label=team?"团队与个人费用":mode==="funding"?"合作资金总览":mode==="settlement"?"项目结算":"项目台账";
+  const entityName=(id:number)=>scopes.find(s=>s.entity_id===id)?.entity_name??("经营主体 #"+id);
+  const projectTypeName=(value:string)=>({meeting:"会议",activity:"活动",exhibition:"历史会务"} as Record<string,string>)[value]??value;
+  const visibleProjects=useMemo(()=>projects.filter(p=>{
+    const q=projectQuery.trim().toLowerCase();
+    const matchesText=!q||(p.project_no+" "+p.name+" "+p.city+" "+p.venue).toLowerCase().includes(q);
+    return matchesText&&(!statusFilter||p.status===statusFilter)&&(!typeFilter||p.project_type===typeFilter)&&(!entityFilter||p.entity_id===entityFilter);
+  }),[projects,projectQuery,statusFilter,typeFilter,entityFilter]);
+  const statusCount=(value:string)=>projects.filter(p=>p.status===value).length;
+  const workspaceItems=[
+    {key:"ledger",label:"项目台账",closable:false},
+    ...openProjectTabs.map(id=>{const p=projects.find(item=>item.id===id);return {key:String(id),label:p?p.project_no+" · "+p.name:"项目 "+id,closable:true};})
+  ];
+  const invoiceRows=data.filter(r=>String(r.direction)===(tab==="invoices-output"?"output":"input"));
+  return <section className="conference-workspace"><h2>{label}</h2>
+    <Alert showIcon type="info" message={team?"团队公共费用与具体项目分开；个人报销可属于会务业务但不强制绑定项目合同。":"会务业务以项目为核心。合同、发票、收付款、费用和合作资金在具体项目内归集；财务原始单据由财务中心管理，项目侧领取和关联，不重复记账。"} />
     {failure&&<Alert style={{marginTop:8}} type="error" showIcon closable onClose={()=>setFailure("")} message={failure}/>}
-    {team?<Space style={{margin:"12px 0"}}><Select style={{width:280}} placeholder="选择经营主体" value={entity} onChange={setEntity} options={scopes.map(s=>({value:s.entity_id,label:s.entity_name}))}/><Button onClick={()=>void reload()}>刷新</Button>{entity&&teamTab==="expenses"&&(owner||scopes.some(s=>s.entity_id===entity&&s.can_classify))&&<Button type="primary" onClick={()=>open("expense",{payer_type:"company",reimbursement_status:"none",category:"other"})}>登记团队费用</Button>}</Space>:<>
-      <Space style={{margin:"12px 0"}}>{mode==="management"&&canCreate&&<Button type="primary" onClick={()=>open("project",{project_type:"meeting"})}>新建会议</Button>}<Button onClick={()=>void loadProjects()}>刷新项目</Button></Space>
-      <Table<Project> size="small" rowKey="id" dataSource={projects} pagination={{pageSize:8}} columns={[
-        {title:"项目编号",dataIndex:"project_no",render:(v:string,r)=><Button type="link" onClick={()=>setSelected(r.id)}>{v}</Button>},{title:"名称",dataIndex:"name"},{title:"状态",dataIndex:"status",render:(v:string)=><Tag>{statuses[v]??v}</Tag>},{title:"城市",dataIndex:"city"},{title:"酒店 / 会场",dataIndex:"venue"},{title:"日期",render:(_,r)=>[r.starts_on,r.ends_on].filter(Boolean).join(" ~ ")},{title:"操作",render:(_,r)=><Button onClick={()=>setSelected(r.id)}>进入项目</Button>}]} />
-    </>}
+    {!team&&<Tabs className="conference-workspace-tabs" type="editable-card" hideAdd activeKey={selected?String(selected):"ledger"} items={workspaceItems}
+      onChange={key=>{if(key==="ledger"){setSelected(undefined);setDetail(null);setTab("overview")}else{setSelected(Number(key));if(mode==="management")setTab("overview")}}}
+      onEdit={(targetKey,action)=>{if(action==="remove"&&typeof targetKey==="string")closeProjectTab(targetKey)}} />}
+    {team?<Space style={{margin:"12px 0"}}><Select style={{width:280}} placeholder="选择经营主体" value={entity} onChange={setEntity} options={scopes.map(s=>({value:s.entity_id,label:s.entity_name}))}/><Button onClick={()=>void reload()}>刷新</Button>{entity&&teamTab==="expenses"&&(owner||scopes.some(s=>s.entity_id===entity&&s.can_classify))&&<Button type="primary" onClick={()=>open("expense",{payer_type:"company",reimbursement_status:"none",category:"other"})}>登记团队费用</Button>}</Space>:detail?<Card size="small" style={{marginTop:8}} title={<Space wrap><span>{detail.project_no} · {detail.name}</span><Tag color={detail.status==="executing"?"green":detail.status==="closing"?"orange":"blue"}>{statuses[detail.status]??detail.status}</Tag></Space>} extra={<Button onClick={()=>void reload()}>刷新项目数据</Button>}>
+      <Space wrap><span>经营主体：{entityName(detail.entity_id)}</span><span>项目类型：{projectTypeName(detail.project_type)}</span><span>举办地点：{[detail.city,detail.venue].filter(Boolean).join(" · ")||"未填写"}</span><span>举办日期：{[detail.starts_on,detail.ends_on].filter(Boolean).join(" ~ ")||"未填写"}</span></Space>
+    </Card>:<Card size="small" style={{marginTop:8}} title="项目台账" extra={<Space><Button onClick={()=>void loadProjects()}>刷新</Button>{mode==="management"&&canCreate&&<Button type="primary" onClick={()=>open("project",{project_type:"meeting"})}>新建项目</Button>}</Space>}>
+      <Row gutter={[12,12]} style={{marginBottom:14}}>
+        <Col xs={12} md={6}><Card size="small"><Statistic title="全部项目" value={projects.length}/></Card></Col>
+        <Col xs={12} md={6}><Card size="small"><Statistic title="筹备中" value={statusCount("preparing")}/></Card></Col>
+        <Col xs={12} md={6}><Card size="small"><Statistic title="执行中" value={statusCount("executing")}/></Card></Col>
+        <Col xs={12} md={6}><Card size="small"><Statistic title="结算中" value={statusCount("closing")}/></Card></Col>
+      </Row>
+      <Space wrap style={{marginBottom:12}}>
+        <Input.Search allowClear value={projectQuery} onChange={e=>setProjectQuery(e.target.value)} placeholder="搜索项目编号、名称、城市或会场" style={{width:300}}/>
+        <Select allowClear value={statusFilter} onChange={setStatusFilter} placeholder="项目状态" style={{width:140}} options={Object.entries(statuses).map(([value,label])=>({value,label}))}/>
+        <Select allowClear value={typeFilter} onChange={setTypeFilter} placeholder="项目类型" style={{width:140}} options={[{value:"meeting",label:"会议"},{value:"activity",label:"活动"},{value:"exhibition",label:"历史会务"}]}/>
+        <Select allowClear value={entityFilter} onChange={setEntityFilter} placeholder="经营主体" style={{width:240}} options={scopes.map(s=>({value:s.entity_id,label:s.entity_name}))}/>
+        <Button onClick={()=>{setProjectQuery("");setStatusFilter(undefined);setTypeFilter(undefined);setEntityFilter(undefined)}}>重置筛选</Button>
+      </Space>
+      <Alert type="info" showIcon message="双击项目行或点击项目编号，进入独立项目工作 TAB。项目金额按各项目币种展示，不跨币种汇总。" style={{marginBottom:12}}/>
+      <Table<Project> size="small" rowKey="id" dataSource={visibleProjects} pagination={{pageSize:20,showSizeChanger:true,showTotal:total=>"共 "+total+" 个项目"}} scroll={{x:1450}} onRow={r=>detailRow(()=>openProject(r.id))} columns={[
+        {title:"项目编号",dataIndex:"project_no",fixed:"left",width:160,render:(v:string,r)=><Button type="link" onClick={()=>openProject(r.id)}>{v}</Button>},
+        {title:"项目名称",dataIndex:"name",width:230},
+        {title:"项目类型",dataIndex:"project_type",width:100,render:(v:string)=><Tag color={v==="meeting"?"blue":"purple"}>{projectTypeName(v)}</Tag>},
+        {title:"经营主体",dataIndex:"entity_id",width:220,render:(v:number)=>entityName(v)},
+        {title:"举办地点",width:180,render:(_:unknown,r:Project)=>[r.city,r.venue].filter(Boolean).join(" · ")||"—"},
+        {title:"举办日期",width:190,render:(_:unknown,r:Project)=>[r.starts_on,r.ends_on].filter(Boolean).join(" ~ ")||"—"},
+        {title:"收入合同",dataIndex:"contract_income",width:150,render:(v:string,r:Project)=>v==null?"—":(r.budget_currency??"CNY")+" "+v},
+        {title:"支出合同",dataIndex:"contract_expense",width:150,render:(v:string,r:Project)=>v==null?"—":(r.budget_currency??"CNY")+" "+v},
+        {title:"已登记费用",dataIndex:"actual_expense",width:150,render:(v:string,r:Project)=>v==null?"—":(r.budget_currency??"CNY")+" "+v},
+        {title:"项目状态",dataIndex:"status",width:100,render:(v:string)=><Tag color={v==="executing"?"green":v==="closing"?"orange":v==="settled"?"blue":"default"}>{statuses[v]??v}</Tag>},
+        {title:"操作",fixed:"right",width:90,render:(_:unknown,r:Project)=><Button size="small" type="primary" ghost onClick={()=>openProject(r.id)}>打开项目</Button>}
+      ]}/>
+    </Card>}
     {team?<><Tabs activeKey={teamTab} onChange={setTeamTab} items={[{key:"claims",label:"团队 / 个人发票领取"},{key:"expenses",label:"团队费用登记与报销核对"}]}/>
       {teamTab==="claims"?entity&&scopes.find(s=>s.entity_id===entity)&&<CostClaimsPanel key={entity} entity={entity}
         line={scopes.find(s=>s.entity_id===entity)!.business_line_id} canWrite={owner||scopes.some(s=>s.entity_id===entity&&s.can_classify&&currentUser.roles.includes("ops_clerk"))} user={currentUser}/>
         :<ExpenseTable rows={data} loading={busy} categories={cats} onOpen={r=>showFinance("expense",r)}/>}</>:detail&&<>
       <h3>{detail.project_no} · {detail.name}</h3>
-      {mode==="management"&&<Tabs activeKey={tab} onChange={changeTab} items={[["overview","项目概况"],["contracts","合同管理"],["budgets","预算执行"],["invoices","发票档案"],["payments","收付款"],["expenses","项目费用"],["fundings","投入资金"],["tasks","任务管理"],["members","项目成员"],["operating-report","经营核算"]].map(([key,label])=>({key,label}))}/>}
-      {tab==="overview"?<><MeetingDashboard key={detail.id} projectId={detail.id} revision={dashboardRevision} onOpen={r=>void openIssue(r)} onTab={changeTab}/><Table rowKey="field" pagination={false} size="small" columns={[{title:"项目资料",dataIndex:"field"},{title:"内容",dataIndex:"value"}]} dataSource={[{field:"编号",value:detail.project_no},{field:"名称",value:detail.name},{field:"类型",value:detail.project_type==="activity"?"活动":detail.project_type==="exhibition"?"历史会务项目":"会议"},{field:"状态",value:statuses[detail.status]??detail.status},{field:"城市",value:detail.city||"—"},{field:"酒店 / 会场",value:detail.venue||"—"},{field:"开始日期",value:detail.starts_on||"—"},{field:"结束日期",value:detail.ends_on||"—"},{field:"备注",value:detail.note||"—"}]}/></>:tab==="operating-report"?<>{mode==="settlement"&&<FundingSettlement key={detail.id} projectId={detail.id} canConfirm={canFinance&&allowed("funding")} onConfirmed={()=>{void loadProjects();void read<Project>(base+"/projects/"+detail.id).then(setDetail).catch(e=>setFailure(msg(e)))}}/>}<OperatingReport key={detail.id} projectId={detail.id}/></>:tab==="invoices"?<>
+      {mode==="management"&&<Tabs activeKey={tab} onChange={changeTab} items={[
+        {key:"overview",label:"项目概况"},
+        {key:"contracts",label:"合同与协议"},
+        {key:"items",label:"内部事项（待接入）",disabled:true},
+        {key:"invoices-input",label:"取得发票"},
+        {key:"invoices-output",label:"开具发票"},
+        {key:"payments",label:"收付款"},
+        {key:"expenses",label:"费用与报销"},
+        {key:"fundings",label:"合作资金"},
+        {key:"budgets",label:"预算与执行"},
+        {key:"attachments",label:"项目附件（待接入）",disabled:true},
+        {key:"operating-report",label:"项目结算"},
+        {key:"tasks",label:"项目任务"},
+        {key:"members",label:"项目成员"},
+      ]}/>}
+      {tab==="overview"?<><MeetingDashboard key={detail.id} projectId={detail.id} revision={dashboardRevision} onOpen={r=>void openIssue(r)} onTab={changeTab}/><Table rowKey="field" pagination={false} size="small" columns={[{title:"项目资料",dataIndex:"field"},{title:"内容",dataIndex:"value"}]} dataSource={[{field:"编号",value:detail.project_no},{field:"名称",value:detail.name},{field:"类型",value:detail.project_type==="activity"?"活动":detail.project_type==="exhibition"?"历史会务项目":"会议"},{field:"状态",value:statuses[detail.status]??detail.status},{field:"城市",value:detail.city||"—"},{field:"酒店 / 会场",value:detail.venue||"—"},{field:"开始日期",value:detail.starts_on||"—"},{field:"结束日期",value:detail.ends_on||"—"},{field:"备注",value:detail.note||"—"}]}/></>:tab==="operating-report"?<>{mode==="settlement"&&<FundingSettlement key={detail.id} projectId={detail.id} canConfirm={canFinance&&allowed("funding")} onConfirmed={()=>{void loadProjects();void read<Project>(base+"/projects/"+detail.id).then(setDetail).catch(e=>setFailure(msg(e)))}}/>}<OperatingReport key={detail.id} projectId={detail.id}/></>:(tab==="invoices-input"||tab==="invoices-output")?<>
         <Tabs activeKey={poolDirection} onChange={v=>{loadVersion.current++;setPoolDirection(v as "input"|"output");setCursor(0);setPool([]);setPick([])}} items={[
           {key:"input",label:`进项发票（取得） · 已领取 ${invoiceCounts.input}`},
           {key:"output",label:`销项发票（开具） · 已领取 ${invoiceCounts.output}`},

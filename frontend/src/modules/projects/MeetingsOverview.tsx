@@ -24,7 +24,7 @@ export function MeetingsOverview(){
       .finally(()=>{if(!controller.signal.aborted)setLoading(false)});
     return()=>controller.abort();
   },[query,version]);
-  return <section><h2>会务总览</h2>
+  return <section><h2>会务统计分析</h2>
     <Alert type="info" showIcon message="按当前账号可查看的会议、经营主体及本位币汇总已过账损益；未归属会议的团队费用、个人费用和其他损益不计入，不代表公司完整利润。" />
     <Space wrap style={{margin:"12px 0"}}><Input type="month" style={{width:170}} value={period} aria-label="核算期间" onChange={e=>setPeriod(e.target.value)}/><Button loading={loading} onClick={()=>{setQuery(period);setVersion(n=>n+1)}}>查询</Button><Button onClick={()=>{setPeriod("");setQuery("");setVersion(n=>n+1)}}>全部期间</Button></Space>
     {error&&<Alert type="error" message={error}/>}

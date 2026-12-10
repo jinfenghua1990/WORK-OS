@@ -64,7 +64,7 @@ export function MeetingDashboard({projectId,revision,onOpen,onTab}:{projectId:nu
   },[projectId,revision,refresh]);
   const d=data;
   return <Space direction="vertical" size="middle" style={{width:"100%",marginBottom:12}}>
-    <Space wrap><Button loading={loading} onClick={()=>setRefresh(n=>n+1)}>刷新会议概况</Button><Button onClick={()=>onTab("operating-report")}>总账经营核算</Button></Space>
+    <Space wrap><Button loading={loading} onClick={()=>setRefresh(n=>n+1)}>刷新项目概况</Button><Button onClick={()=>onTab("operating-report")}>项目结算</Button></Space>
     {error&&<Alert type="error" showIcon message={error}/>}
     {loading&&<Card size="small" loading/>}
     {d&&<>
