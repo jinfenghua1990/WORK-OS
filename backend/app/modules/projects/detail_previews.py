@@ -78,7 +78,7 @@ def expense_invoice(db,storage,user,expense_id,claim_id):
     return invoice_payload(db,storage,invoice,row["net"],row["tax"])
 
 
-def bank(db,user,kind,target_id,bank_id):
+def bank(db,user,kind,target_id,bank_id,storage=None):
     if kind=="expense":
         target,project=refs.scope(db,user,target_id)
     else:
@@ -94,7 +94,7 @@ def bank(db,user,kind,target_id,bank_id):
     entity_id=target.entity_id if kind=="expense" else project.entity_id
     if not tx or tx.entity_id!=entity_id:
         fail()
-    result=treasury.serialize_bank_transactions(db,[tx])[0].model_dump()
+    result=treasury.serialize_bank_transactions(db,[tx],storage)[0].model_dump()
     # Never hand out a whole bank statement via a project-level preview.
     result.pop("evidence_file_id",None)
     result.pop("import_batch_id",None)

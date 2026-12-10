@@ -2171,8 +2171,8 @@ def expense_invoice_preview(expense_id:int,claim_id:int,db:Session=Depends(get_d
 
 
 @router.get("/details/{kind}/{target_id}/bank-preview/{bank_id}")
-def business_bank_preview(kind:fin.Kind,target_id:int,bank_id:int,db:Session=Depends(get_db),user:CurrentUser=Depends(get_current_user)):
-    return previews.bank(db,user,kind,target_id,bank_id)
+def business_bank_preview(kind:fin.Kind,target_id:int,bank_id:int,db:Session=Depends(get_db),user:CurrentUser=Depends(get_current_user),storage:StorageBackend=Depends(get_storage)):
+    return previews.bank(db,user,kind,target_id,bank_id,storage)
 
 
 @router.get("/expenses/{expense_id}/detail")

@@ -153,6 +153,7 @@ def list_bank_transactions(
     keyword: str | None = None,
     limit: int = Query(default=200, ge=1, le=1000),
     db: Session = Depends(get_db),
+    storage: StorageBackend = Depends(get_storage),
     _: CurrentUser = Depends(get_current_user),
 ) -> list[BankTransactionOut]:
     conditions = service.bank_tx_conditions(
@@ -169,7 +170,7 @@ def list_bank_transactions(
         .order_by(BankTransaction.tx_date.desc(), BankTransaction.id.desc())
         .limit(limit)
     )
-    return service.serialize_bank_transactions(db, list(db.execute(stmt).scalars().all()))
+    return service.serialize_bank_transactions(db, list(db.execute(stmt).scalars().all()), storage)
 
 
 @router.get("/bank-transactions/summary", response_model=BankTxSummaryOut)
@@ -200,9 +201,10 @@ def update_bank_tx_dimensions(
     payload: BankTxDimensionsUpdateRequest,
     db: Session = Depends(get_db),
     actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES)),
+    storage: StorageBackend = Depends(get_storage),
 ) -> BankTransactionOut:
     tx = service.update_bank_tx_dimensions(db, tx_id, payload, actor)
-    return service.serialize_bank_transactions(db, [tx])[0]
+    return service.serialize_bank_transactions(db, [tx], storage)[0]
 
 
 @router.post("/bank-transactions/{tx_id}/claim")

@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.core.errors import AppError
 from app.core.precision import parse_decimal, quantize_money, quantize_rate, quantize_tax_rate
+from app.core.storage import StorageBackend
 from app.modules.evidence.models import EvidenceFile, EvidenceLink, ImportBatch, ImportRawRow, ImportStagedRow
 from app.modules.foundation.deps import CurrentUser
 from app.modules.foundation.models import BusinessLine, Currency, Entity, Party
@@ -2934,7 +2935,9 @@ def summarize_bank_transactions(
     )
 
 
-def _bank_original_rows(db: Session, rows: list[BankTransaction]) -> dict[int, tuple[list[str], list[str], str, str]]]:
+def _bank_original_rows(
+    db: Session, rows: list[BankTransaction], storage: StorageBackend | None = None
+) -> dict[int, tuple[list[str], list[str], str, str]]:
     """Reconstruct source presentation from hash-verified original bytes, not normalized fields."""
     from app.core.config import get_settings
     from app.core.storage import get_storage_backend
@@ -2967,8 +2970,8 @@ def _bank_original_rows(db: Session, rows: list[BankTransaction]) -> dict[int, t
             continue
         if batch.evidence_file_id not in grids:
             try:
-                storage = get_storage_backend(get_settings())
-                ef, data = download_evidence_bytes(db, storage, batch.evidence_file_id)
+                backend = storage or get_storage_backend(get_settings())
+                ef, data = download_evidence_bytes(db, backend, batch.evidence_file_id)
                 grids[batch.evidence_file_id] = bank_source_grid(data, ef.original_filename)
             except Exception:
                 # Historical missing or unsupported originals remain visible as system records.
@@ -2989,10 +2992,12 @@ def _bank_original_rows(db: Session, rows: list[BankTransaction]) -> dict[int, t
     return result
 
 
-def serialize_bank_transactions(db: Session, rows: list[BankTransaction]) -> list[BankTransactionOut]:
+def serialize_bank_transactions(
+    db: Session, rows: list[BankTransaction], storage: StorageBackend | None = None
+) -> list[BankTransactionOut]:
     if not rows:
         return []
-    original_rows = _bank_original_rows(db, rows)
+    original_rows = _bank_original_rows(db, rows, storage)
     currencies = _get_currency_map(db)
     ba_ids = {r.bank_account_id for r in rows}
     ba_ids |= {r.counter_bank_account_id for r in rows if r.counter_bank_account_id is not None}
