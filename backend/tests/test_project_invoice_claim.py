@@ -37,6 +37,32 @@ def _allocate(c, iid, splits, reason="财务分配"):
     return r.json()
 
 
+def test_claim_directly_to_project_with_cost_account(stage2_client):
+    c, _ = stage2_client
+    _login(c, "jinfenghua")
+    token = secrets.token_hex(4)
+    eid, lines, _ = _setup(c, token)
+    line = lines["exhibition"]
+    project_response = c.post("/api/v1/projects/exhibitions/projects", json={"entity_id": eid, "name": "项目领票 " + token})
+    assert project_response.status_code == 200, project_response.text
+    project = project_response.json()
+    invoice_id = _invoice(c, eid, "DIRECT" + token)
+    allocation = _allocate(c, invoice_id, [{"business_line_id": line, "net": "100", "tax": "13"}])["allocations"][0]["id"]
+    accounts = {row["code"]: row["id"] for row in c.get("/api/v1/ledger/accounts").json()}
+    payload = {"entity_id": eid, "business_line_id": line, "target_id": project["target_id"], "allocation_ids": [allocation], "account_id": accounts["400201"]}
+    wrong = c.post(BASE + "/project/contract-claims", json={**payload, "account_id": accounts["6001"]})
+    assert wrong.status_code == 422 and wrong.json()["code"] == "INVOICE_ACCOUNT_INVALID"
+    assert c.get(BASE + "/finance/invoices/" + str(invoice_id)).json()["claim_status"] == "available"
+    result = c.post(BASE + "/project/contract-claims", json=payload)
+    assert result.status_code == 200, result.text
+    assert result.json()["claimed"] == 1
+    rows = c.get("/api/v1/projects/exhibitions/projects/" + str(project["id"]) + "/invoices").json()
+    assert len(rows) == 1 and rows[0]["invoice_id"] == invoice_id
+    assert rows[0]["contract_id"] is None and rows[0]["account_code"] == "400201"
+    journals = c.get("/api/v1/ledger/journals", params={"entity_id": eid})
+    assert journals.status_code == 200 and journals.json() == []
+
+
 def test_claim_flow(stage2_client):
     c, _ = stage2_client
     _login(c, "jinfenghua")
