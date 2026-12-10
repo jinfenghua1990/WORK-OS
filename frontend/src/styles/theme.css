@@ -2068,3 +2068,55 @@ body,
 }
 .wos-invoice-register-table .ant-table { font-size: 12px; }
 .wos-invoice-register-table .ant-table-cell { white-space: nowrap; }
+
+/* 会务发票明细：压缩页面节奏、列间留白和字号。 */
+.wos-project-invoice-inbox .wos-page-header {
+  margin-bottom: 6px;
+}
+.wos-project-invoice-inbox .wos-page-title {
+  font-size: 20px;
+  line-height: 1.25;
+}
+.wos-project-invoice-inbox .wos-header-actions {
+  gap: 6px;
+}
+.wos-project-invoice-inbox .wos-header-actions .ant-btn,
+.wos-project-invoice-inbox .wos-invoice-claim-toolbar .ant-btn {
+  height: 32px;
+  padding-inline: 10px;
+  font-size: 13px;
+}
+.wos-project-invoice-inbox .wos-invoice-claim-toolbar {
+  gap: 6px !important;
+  font-size: 12px;
+}
+.wos-project-invoice-inbox .wos-invoice-claim-toolbar .ant-select-selector {
+  min-height: 32px !important;
+  padding-inline: 8px !important;
+  font-size: 13px;
+}
+.wos-project-invoice-inbox .wos-invoice-claim-toolbar .ant-tag {
+  margin-inline-end: 0;
+  font-size: 12px;
+  line-height: 20px;
+}
+.wos-project-invoice-inbox .wos-invoice-claim-table .ant-table-cell {
+  padding: 6px 7px !important;
+  font-size: 12px;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+.wos-project-invoice-inbox .wos-invoice-claim-table .ant-table-thead > tr > th {
+  font-size: 12px;
+  font-weight: 600;
+}
+.wos-project-invoice-inbox .wos-invoice-claim-table .ant-tag {
+  margin-inline-end: 0;
+  padding-inline: 5px;
+  font-size: 11px;
+  line-height: 18px;
+}
+.wos-project-invoice-inbox .wos-invoice-claim-table .ant-btn-link {
+  padding-inline: 2px;
+  font-size: 12px;
+}

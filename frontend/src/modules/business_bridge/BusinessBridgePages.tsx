@@ -350,7 +350,7 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
     }
     const claimedNet=items.filter(r=>r.claim_status==="claimed").reduce((s,r)=>s+Number(r.net),0);
     const pool=<>
-        <Space style={{marginBottom:10}} wrap>
+        <Space className="wos-invoice-claim-toolbar" style={{marginBottom:6}} wrap>
           {scopes.length>1&&<Select placeholder="选择经营主体" style={{width:200}} value={entity} options={scopes.map(s=>({value:s.entity_id,label:s.entity_name}))} onChange={v=>{setEntity(v);setTargetId(undefined);setCursor(0)}}/>}
           <Select value={claimFilter} style={{width:170}} onChange={v=>{setClaimFilter(v);setCursor(0)}}
             options={[{value:"unclaimed",label:"待领取"},{value:"claimed",label:"已领取"},{value:"blocked_red",label:"待关联原蓝票"},{value:"all",label:"全部"}]}/>
@@ -358,33 +358,33 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
           <Tag color="green">已领取 {items.filter(r=>r.claim_status==="claimed").length}</Tag>
           {claimFilter==="claimed"&&<span className="muted">已领取未税合计 {claimedNet.toFixed(2)}</span>}
           {claimFilter==="blocked_red"&&<span className="muted">红票需先关联原蓝票才能领取</span>}
-          <Select style={{width:320}} placeholder="选择领取到的会议 / 项目" value={targetId} onChange={setTargetId}
+          <Select style={{width:280}} placeholder="选择领取到的会议 / 项目" value={targetId} onChange={setTargetId}
             options={meetings.map(t=>({value:t.id,label:meetingLabel(t)}))}/>
           <Button type="primary" disabled={!targetId||!pick.length} onClick={()=>{setEditingClaim(null);setClaimReason("");setAccountId(undefined);setPayerType("company");setPayerUserId(undefined);setReimbursementIntent("pending");setFailure("");setClaimOpen(true)}}>领取选中到项目</Button>
           {!!pick.length&&<span className="muted">已选 {pick.length} 张，未税 {picked.reduce((s,r)=>s+Number(r.net),0).toFixed(2)}</span>}
           <span className="muted">来源：发票税务的业务归属状态；项目领取只建立业务归属，不生成会计凭证</span>
         </Space>
-        <Table<InboxRow> rowKey="id" size="small" loading={busy} pagination={false} dataSource={items}
-          style={{marginTop:10}} scroll={{x:2010}}
+        <Table<InboxRow> className="wos-invoice-claim-table" rowKey="id" size="small" loading={busy} pagination={false} dataSource={items}
+          style={{marginTop:6}} scroll={{x:1720}}
           locale={{emptyText:"当前范围暂无发票"}}
           rowSelection={{selectedRowKeys:pick,preserveSelectedRowKeys:true,onChange:k=>setPick(k as number[]),
             getCheckboxProps:r=>({disabled:r.claim_status!=="unclaimed",name:r.invoice_no})}}
           onRow={r=>({onDoubleClick:()=>void openFace(r)})}
           rowClassName={r=>isOffsetRow(r)?"wos-row-red-offset":r.red_offset_status==="partial"?"wos-row-red-partial":""}
           columns={[
-          {title:"领取状态",width:150,fixed:"left",render:(_,r)=>r.claim_status==="claimed"?<Tag color="green">已领取</Tag>
+          {title:"领取状态",width:92,fixed:"left",render:(_,r)=>r.claim_status==="claimed"?<Tag color="green">已领取</Tag>
             :r.claim_status==="blocked_red"?<Tag color="volcano">待关联原蓝票</Tag>:<Tag color="orange">待领取</Tag>},
-          {title:"领取到",width:185,render:(_,r)=>r.claim_targets.length
-            ?<Space size={[4,4]} wrap>{r.claim_targets.map(c=><Tooltip key={c.claim_id??c.target_id} title={`${c.code??""} ${c.name??""}`.trim()}><Tag color="blue" style={{maxWidth:145,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",marginInlineEnd:0}}>{c.code} {c.name}</Tag></Tooltip>)}</Space>
+          {title:"领取到",width:145,ellipsis:{showTitle:false},render:(_,r)=>r.claim_targets.length
+            ?<Space size={[2,2]} wrap>{r.claim_targets.map(c=><Tooltip key={c.claim_id??c.target_id} title={`${c.code??""} ${c.name??""}`.trim()}><Tag color="blue" style={{maxWidth:130,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",marginInlineEnd:0}}>{c.code} {c.name}</Tag></Tooltip>)}</Space>
             :<span className="muted">—</span>},
-          ...(businessCode==="exhibition"&&direction==="input"?[{title:"付款 / 报销人",width:160,render:(_:unknown,r:InboxRow)=>r.claim_targets.length
-            ?<Space size={[4,4]} wrap>{r.claim_targets.map(c=>{const personal=c.payer_type==="employee";const intent=c.reimbursement_intent;const label=personal?`${c.payer_user_name||"未指定人员"} · ${intent==="self_paid"?"个人承担":"待报销"}`:"公司付款";return <Tag key={c.claim_id??c.target_id} color={personal?"gold":"default"}>{label}</Tag>})}</Space>
+          ...(businessCode==="exhibition"&&direction==="input"?[{title:"付款 / 报销人",width:128,render:(_:unknown,r:InboxRow)=>r.claim_targets.length
+            ?<Space size={[2,2]} wrap>{r.claim_targets.map(c=>{const personal=c.payer_type==="employee";const intent=c.reimbursement_intent;const label=personal?`${c.payer_user_name||"未指定人员"} · ${intent==="self_paid"?"个人承担":"待报销"}`:"公司付款";return <Tag key={c.claim_id??c.target_id} color={personal?"gold":"default"}>{label}</Tag>})}</Space>
             :<span className="muted">—</span>}] :[]),
-          {title:"操作",width:125,render:(_,r)=><Space size={2}>
+          {title:"操作",width:88,render:(_,r)=><Space size={0}>
             {businessCode==="exhibition"&&r.claim_status==="unclaimed"&&<Button size="small" type="link" onClick={()=>{setEditingClaim(null);setPick([r.id]);setClaimReason("");setAccountId(undefined);setPayerType("company");setPayerUserId(undefined);setReimbursementIntent("pending");setFailure("");setClaimOpen(true)}}>领取</Button>}
             {businessCode==="exhibition"&&r.claim_status==="claimed"&&r.claim_targets.length===1&&r.claim_targets[0].claim_id&&<Button size="small" type="link" onClick={()=>{const claim=r.claim_targets[0];setEditingClaim({row:r,claim});setPick([r.id]);setTargetId(claim.target_id);setAccountId(claim.account_id??undefined);setPayerType(claim.payer_type==="employee"?"employee":"company");setPayerUserId(claim.payer_user_id??undefined);setReimbursementIntent(claim.reimbursement_intent==="self_paid"?"self_paid":"pending");setFailure("");setClaimOpen(true)}}>修改领取</Button>}
           </Space>},
-          {title:"红蓝字 / 对冲",width:150,ellipsis:{showTitle:false},render:(_,r)=>{
+          {title:"红蓝字 / 对冲",width:125,ellipsis:{showTitle:false},render:(_,r)=>{
             if(r.tax_status==="void"){
               return <Tooltip title="发票已作废"><Tag color="default">已作废</Tag></Tooltip>;
             }
@@ -399,22 +399,22 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
             }
             return <Tag color="blue">蓝字</Tag>;
           }},
-          {title:"经营主体",width:180,ellipsis:{showTitle:false},render:(_,r)=>{const n=r.entity_name||entityName(r.entity_id);return <Tooltip title={n}><span>{n}</span></Tooltip>}},
-          {title:"发票号码",dataIndex:"invoice_no",width:190,ellipsis:true,render:(v:string,r)=>strike(r,v)},
-          {title:"开票日期",dataIndex:"issue_date",width:110},
-          {title:direction==="input"?"销售方":"购买方",dataIndex:"counterparty_name",width:210,ellipsis:{showTitle:false},render:(v:string)=><Tooltip title={v}><span>{v||"—"}</span></Tooltip>},
-          {title:"开票内容",width:240,ellipsis:{showTitle:false},render:(_,r)=>{const s=r.item_summary||"—";return <Tooltip title={s}><span className={isOffsetRow(r)?"wos-strike":undefined}>{s}</span></Tooltip>}},
-          {title:"税率",width:120,render:(_,r)=>{
+          {title:"经营主体",width:150,ellipsis:{showTitle:false},render:(_,r)=>{const n=r.entity_name||entityName(r.entity_id);return <Tooltip title={n}><span>{n}</span></Tooltip>}},
+          {title:"发票号码",dataIndex:"invoice_no",width:170,ellipsis:true,render:(v:string,r)=>strike(r,v)},
+          {title:"开票日期",dataIndex:"issue_date",width:96},
+          {title:direction==="input"?"销售方":"购买方",dataIndex:"counterparty_name",width:170,ellipsis:{showTitle:false},render:(v:string)=><Tooltip title={v}><span>{v||"—"}</span></Tooltip>},
+          {title:"开票内容",width:190,ellipsis:{showTitle:false},render:(_,r)=>{const s=r.item_summary||"—";return <Tooltip title={s}><span className={isOffsetRow(r)?"wos-strike":undefined}>{s}</span></Tooltip>}},
+          {title:"税率",width:78,render:(_,r)=>{
             const rates=[...new Set((r.tax_rates||[]).filter(Boolean))];
             if(!rates.length) return "—";
             return <Space size={4} wrap>{rates.map(v=><Tag key={v} color={RATE_COLORS[rateText(v).replace("%","")]??"default"}>{rateText(v)}</Tag>)}</Space>;
           }},
-          {title:"未税金额",align:"right",width:110,render:(_,r)=>strike(r,Number(r.net).toFixed(2))},
-          {title:"税额",align:"right",width:100,render:(_,r)=>strike(r,Number(r.tax).toFixed(2))},
-          {title:"价税合计",align:"right",width:120,render:(_,r)=>strike(r,(Number(r.net)+Number(r.tax)).toFixed(2))},
+          {title:"未税金额",align:"right",width:92,render:(_,r)=>strike(r,Number(r.net).toFixed(2))},
+          {title:"税额",align:"right",width:82,render:(_,r)=>strike(r,Number(r.tax).toFixed(2))},
+          {title:"价税合计",align:"right",width:98,render:(_,r)=>strike(r,(Number(r.net)+Number(r.tax)).toFixed(2))},
         ]}/>
     </>;
-    return <div>
+    return <div className="wos-project-invoice-inbox">
       <div className="wos-page-header">
         <div className="wos-page-title-row" style={{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap"}}>
           <h1 className="wos-page-title" style={{margin:0}}>{businessCode==="exhibition"?(direction==="input"?"取得发票":"开具发票"):"发票池"}</h1>
@@ -435,7 +435,7 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
       </div>
       {failure&&<Alert style={{marginTop:10}} closable onClose={()=>setFailure("")} showIcon type="error" message="发票加载失败" description={failure} action={<Button size="small" onClick={()=>void reload()}>重试</Button>}/>}
       {notice&&<Alert style={{marginTop:10}} closable onClose={()=>setNotice("")} type="success" message={notice}/>}
-      <div className="card" style={{padding:"8px 12px",marginTop:10}}>
+      <div className="card" style={{padding:"6px 8px",marginTop:8}}>
         {pool}
       </div>
       <Modal open={claimOpen} title="领取发票到项目"
