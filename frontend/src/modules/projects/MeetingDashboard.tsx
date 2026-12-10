@@ -21,7 +21,7 @@ const issueLabels:Record<string,string>={
   unverified_payment:"收付款待核对",unmatched_payment:"收付款未归合同 / 方向不符",unmatched_invoice:"发票待归纳 / 方向币种不符",inactive_contract:"未生效 / 终止合同仍有财务记录",void_claim:"作废发票需复核",
   funding_outstanding:"认缴款未到账",funding_review:"合作资金需复核"
 };
-const issueLabel=(r:MeetingIssue)=>r.kind==="contract_payment_remaining"?(r.direction==="income"?"合同待收款":"合同待付款"):r.kind==="contract_invoice_remaining"?(r.direction==="income"?"合同待开票":"合同待取得发票"):issueLabels[r.kind]??r.kind;
+export const issueLabel=(r:MeetingIssue)=>r.kind==="contract_payment_remaining"?(r.direction==="income"?"合同待收款":"合同待付款"):r.kind==="contract_invoice_remaining"?(r.direction==="income"?"合同待开票":"合同待取得发票"):issueLabels[r.kind]??r.kind;
 const isReview=(kind:string)=>kind.includes("review")||kind.includes("excess")||(kind==="void_claim"||kind==="inactive_contract");
 const money=(v:unknown,currency?:string)=>v==null?"未确认":(currency?currency+" ":"")+expenseMoney(v);
 const progressStates:Record<string,string>={complete:"已完成",partial:"部分完成",pending:"待处理",excess:"超额",review:"需复核",inactive:"非执行合同"};
