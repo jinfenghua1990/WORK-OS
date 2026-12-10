@@ -602,6 +602,26 @@ def project_payload(project: ExhibitionProject, agg: dict) -> dict:
     return data
 
 
+def with_names(db: Session, rows: list[dict]) -> list[dict]:
+    """Attach display names so the ledger never shows raw ids for entity or owner."""
+    entity_ids = {int(row["entity_id"]) for row in rows if row.get("entity_id")}
+    user_ids = {int(row["owner_user_id"]) for row in rows if row.get("owner_user_id")}
+    entities = (
+        {item.id: item.name for item in db.execute(select(Entity).where(Entity.id.in_(entity_ids))).scalars()}
+        if entity_ids
+        else {}
+    )
+    users = (
+        {item.id: item.display_name for item in db.execute(select(User).where(User.id.in_(user_ids))).scalars()}
+        if user_ids
+        else {}
+    )
+    for row in rows:
+        row["entity_name"] = entities.get(int(row["entity_id"])) if row.get("entity_id") else None
+        row["owner_name"] = users.get(int(row["owner_user_id"])) if row.get("owner_user_id") else None
+    return rows
+
+
 def visible_filter(db: Session, user: CurrentUser):
     if "owner" in user.roles or user.roles & (FINANCE_ROLES | AUDIT_ROLES):
         return None
@@ -623,7 +643,7 @@ def overview(db: Session = Depends(get_db), user: CurrentUser = Depends(get_curr
         query = query.where(condition)
     projects = db.execute(query).scalars().all()
     aggs = aggregate(db, [p.id for p in projects])
-    rows = [project_payload(p, aggs[p.id]) for p in projects]
+    rows = with_names(db, [project_payload(p, aggs[p.id]) for p in projects])
     totals = {
         "projects": len(rows),
         "contract_income": str(sum(Decimal(r["contract_income"]) for r in rows)),
@@ -657,7 +677,7 @@ def list_projects(
     query = query.order_by(ExhibitionProject.starts_on.desc().nullslast(), ExhibitionProject.id.desc())
     projects = db.execute(query).scalars().all()
     aggs = aggregate(db, [p.id for p in projects])
-    return [project_payload(p, aggs[p.id]) for p in projects]
+    return with_names(db, [project_payload(p, aggs[p.id]) for p in projects])
 
 
 @router.get("/projects/{project_id}")
@@ -666,6 +686,7 @@ def project_detail(project_id: int, db: Session = Depends(get_db), user: Current
     ensure_view(db, user, project)
     aggs = aggregate(db, [project.id])
     data = project_payload(project, aggs[project.id])
+    with_names(db, [data])
     data["members"] = member_rows(db, project.id)
     data["permissions"] = permission_flags(db, user, project)
     data["target_id"] = db.execute(
@@ -1141,6 +1162,27 @@ def download_contract_attachment(contract_id: int, file_id: int, preview: bool =
     db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user),
     storage: StorageBackend = Depends(get_storage)):
     return attachments.download(db, storage, user, contract_id, file_id, preview)
+
+
+@router.get("/projects/{project_id}/attachments")
+def list_project_attachments(project_id: int, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    """Project archive: every contract attachment of this project, without duplicating files."""
+    project = get_project(db, project_id)
+    ensure_view(db, user, project)
+    contracts = db.execute(
+        select(ExhibitionContract).where(ExhibitionContract.project_id == project.id).order_by(ExhibitionContract.id)
+    ).scalars().all()
+    rows = []
+    for contract in contracts:
+        for file in attachments.files(db, contract, project):
+            rows.append({
+                **attachments.metadata(file, contract),
+                "contract_id": contract.id,
+                "contract_no": contract.contract_no,
+                "contract_name": contract.name,
+                "contract_role": contract.contract_role,
+            })
+    return rows
 
 
 @router.delete("/contracts/{contract_id}")
