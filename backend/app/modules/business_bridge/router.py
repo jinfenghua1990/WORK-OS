@@ -194,7 +194,7 @@ def finance_view(db,inv):
     elif status=="assigned" and all(v["claim_targets"] or v["business_line_code"]=="shared" or (inv.direction=="output" and v["business_line_code"]!="exhibition") for v in views): claim_status="claimed"
     else: claim_status="available"
     first=claims[0] if claims else None
-    return {"id":inv.id,"entity_id":inv.entity_id,"invoice_no":inv.invoice_no,"direction":inv.direction,
+    return {"id":inv.id,"entity_id":inv.entity_id,"invoice_no":inv.invoice_no,"invoice_type":inv.invoice_type,"direction":inv.direction,
         "issue_date":inv.issue_date,"counterparty_name":inv.counterparty_name,"currency":inv.currency_code,
         "item_summary":item_summary,"is_red":inv.is_red,"original_invoice_no":inv.original_invoice_no,
         "net":str(inv.amount_excl_tax),"tax":str(inv.tax_amount),"total":str(inv.total_amount),
@@ -209,6 +209,38 @@ def finance_view(db,inv):
         "claimed_at":first["claimed_at"] if first else None,
         "claimed_by_name":first["claimed_by_name"] if first else None,
         "allocations":views}
+
+
+def raw_invoice_fields_for(db, invoices):
+    """Project archived source cells for invoice list views without changing the source archive."""
+    batch_ids=sorted({inv.import_batch_id for inv in invoices if inv.import_batch_id is not None})
+    if not batch_ids:return {}
+    grouped:dict[tuple[int,str],dict[str,dict[str,object]]]={}
+    for raw in db.execute(select(ImportRawRow).where(ImportRawRow.batch_id.in_(batch_ids))
+            .order_by(ImportRawRow.row_number)).scalars():
+        payload=raw.raw_data or {}
+        fields=payload.get("fields",payload) if isinstance(payload,dict) else None
+        if not isinstance(fields,dict):continue
+        number=str(fields.get("数电发票号码") or "").strip()
+        if number in {"","-","--","—","——","/"}:number=str(fields.get("发票号码") or "").strip()
+        if not number:continue
+        kind="base" if payload.get("sheet")=="发票基础信息" else "detail"
+        bucket=grouped.setdefault((raw.batch_id,number),{"base":{},"detail":{}})[kind]
+        for name,value in fields.items():
+            text="" if value is None else str(value).strip()
+            if not text:continue
+            if kind=="base":bucket[name]=text
+            else:
+                values=bucket.setdefault(name,[])
+                if text not in values:values.append(text)
+    result={}
+    for key,parts in grouped.items():
+        merged={str(k):str(v) for k,v in parts["base"].items()}
+        for name,values in parts["detail"].items():
+            joined=" / ".join(values) if isinstance(values,list) else str(values)
+            merged[f"明细{name}" if name in {"金额","税额","价税合计"} else name]=joined
+        result[key]=merged
+    return result
 
 def claimed_exists():
     return select(classify.c.id).select_from(classify).join(alloc,classify.c.allocation_id==alloc.c.id).where(
@@ -319,9 +351,24 @@ def finance_page(direction:str=Query(pattern="^(input|output)$"),entity_id:int|N
         db:Session=Depends(get_db),u:CurrentUser=Depends(require_roles(*READ))):
     conds=finance_conditions(direction,entity_id,assignment,business_line_id,claim_status,None,search,year)
     total=db.execute(select(func.count(Invoice.id)).where(*conds)).scalar_one()
-    rows=db.execute(select(Invoice).where(*conds).order_by(Invoice.issue_date.desc(),Invoice.id.desc())
-        .offset((page-1)*page_size).limit(page_size)).scalars()
-    return {"items":[finance_view(db,i) for i in rows],"total":total,"scope_total":total,
+    invoices=db.execute(select(Invoice).where(*conds).order_by(Invoice.issue_date.desc(),Invoice.id.desc())
+        .offset((page-1)*page_size).limit(page_size)).scalars().all()
+    raw_fields=raw_invoice_fields_for(db,invoices)
+    red_refs:dict[int,list[tuple[str,Decimal]]]={}
+    if invoices:
+        for origin_id,red_no,amount in db.execute(select(Invoice.original_invoice_id,Invoice.invoice_no,Invoice.total_amount).where(
+                Invoice.original_invoice_id.in_([inv.id for inv in invoices]),Invoice.is_red.is_(True),Invoice.tax_status!="void")).all():
+            if origin_id is not None:red_refs.setdefault(origin_id,[]).append((red_no,abs(Decimal(amount))))
+    items=[]
+    for inv in invoices:
+        view=finance_view(db,inv)
+        view["raw_invoice_fields"]=raw_fields.get((inv.import_batch_id,inv.invoice_no),{}) if inv.import_batch_id is not None else {}
+        refs=red_refs.get(inv.id,[])
+        offset=sum((amount for _,amount in refs),Decimal("0"))
+        view["red_offset_status"]="red" if inv.is_red else ("none" if offset<=0 else "full" if offset>=Decimal(inv.total_amount) else "partial")
+        view["red_offset_invoice_nos"]=[number for number,_ in refs]
+        items.append(view)
+    return {"items":items,"total":total,"scope_total":total,
         "page":page,"page_size":page_size}
 
 @router.get("/finance/invoices/{invoice_id}")
@@ -409,34 +456,6 @@ def inbox(entity_id:int,business_line_id:int,claim:str=Query("all",pattern="^(al
             if orig_id is None: continue
             red_refs.setdefault(orig_id,[]).append((red_no,abs(Decimal(red_amt))))
     entity_names:dict[int,str]={}
-    raw_fields_by_invoice:dict[tuple[int,str],dict[str,str]]={}
-    batch_ids=sorted({a["invoice_id"] for a in page})
-    invoices_by_id={i.id:i for i in db.execute(select(Invoice).where(Invoice.id.in_(batch_ids))).scalars().all()} if batch_ids else {}
-    invoice_batches=sorted({i.import_batch_id for i in invoices_by_id.values() if i.import_batch_id is not None})
-    if invoice_batches:
-        grouped:dict[tuple[int,str],dict[str,dict[str,object]]]={}
-        for raw in db.execute(select(ImportRawRow).where(ImportRawRow.batch_id.in_(invoice_batches)).order_by(ImportRawRow.row_number)).scalars():
-            payload=raw.raw_data or {}
-            fields=payload.get("fields",payload) if isinstance(payload,dict) else None
-            if not isinstance(fields,dict):continue
-            number=str(fields.get("数电发票号码") or "").strip()
-            if number in {"","-","--","—","——","/"}:number=str(fields.get("发票号码") or "").strip()
-            if not number:continue
-            kind="base" if payload.get("sheet")=="发票基础信息" else "detail"
-            bucket=grouped.setdefault((raw.batch_id,number),{"base":{},"detail":{}})[kind]
-            for name,value in fields.items():
-                text="" if value is None else str(value).strip()
-                if not text:continue
-                if kind=="base":bucket[name]=text
-                else:
-                    values=bucket.setdefault(name,[])
-                    if text not in values:values.append(text)
-        for key,parts in grouped.items():
-            merged={str(k):str(v) for k,v in parts["base"].items()}
-            for name,values in parts["detail"].items():
-                joined=" / ".join(values) if isinstance(values,list) else str(values)
-                merged[f"明细{name}" if name in {"金额","税额","价税合计"} else name]=joined
-            raw_fields_by_invoice[key]=merged
     result=[]
     for a in page:
         i=invoice(db,a["invoice_id"])
@@ -462,7 +481,6 @@ def inbox(entity_id:int,business_line_id:int,claim:str=Query("all",pattern="^(al
             "issue_date":i.issue_date,"counterparty_name":i.counterparty_name,"currency":i.currency_code,
             "entity_id":i.entity_id,"entity_name":entity_names[i.entity_id],
             "item_summary":item_summary,"tax_rates":tax_rates,
-            "raw_invoice_fields":raw_fields_by_invoice.get((i.import_batch_id,i.invoice_no),{}) if i.import_batch_id is not None else {},
             "assignment_status":view["classification_status"],
             "tax_status":i.tax_status,"red_offset_status":red_status,
             "red_flushed_amount":str(red_flushed),"red_offset_invoice_nos":[x[0] for x in refs],

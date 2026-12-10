@@ -20,9 +20,9 @@ const rateText=(value:string)=>{const n=Number(value);if(!Number.isFinite(n))ret
 type Money={net:string;tax:string};
 type Classification=Money&{target_id:number};
 type Allocation=Money&{id:number;business_line_id:number;business_line_code?:string;business_line_name?:string;classification_status:string;classifications:Classification[];claim_status?:"claimed"|"unclaimed"|"blocked_red";claim_targets?:ClaimTarget[]};
-type Invoice=Money&{id:number;entity_id:number;invoice_no:string;direction:string;issue_date:string;counterparty_name:string;currency:string;item_summary?:string;total:string;remaining_net:string;remaining_tax:string;version:number;assignment_status:string;legacy_business_line_id:number|null;allocations:Allocation[];is_red?:boolean;original_invoice_no?:string|null;business_line_name?:string|null;claim_status?:"unassigned_business"|"available"|"claimed"|"blocked_red"|"not_required";claimed_project_code?:string|null;claimed_project_name?:string|null;claimed_at?:string|null;claimed_by_name?:string|null};
+type Invoice=Money&{id:number;entity_id:number;invoice_no:string;invoice_type?:string;direction:string;issue_date:string;counterparty_name:string;currency:string;item_summary?:string;raw_invoice_fields?:Record<string,string>;total:string;remaining_net:string;remaining_tax:string;version:number;assignment_status:string;legacy_business_line_id:number|null;allocations:Allocation[];is_red?:boolean;original_invoice_no?:string|null;red_offset_status?:"none"|"partial"|"full"|"red";red_offset_invoice_nos?:string[];business_line_name?:string|null;claim_status?:"unassigned_business"|"available"|"claimed"|"blocked_red"|"not_required";claimed_project_code?:string|null;claimed_project_name?:string|null;claimed_at?:string|null;claimed_by_name?:string|null};
 type ClaimTarget={claim_id?:number;target_id:number;code:string|null;name:string|null;kind:string|null;net:string;tax:string;account_id?:number|null;payer_type?:string;payer_user_id?:number|null;payer_user_name?:string|null;reimbursement_intent?:string;claimed_at?:string|null;claimed_by_name?:string|null};
-type InboxRow=Allocation&{invoice_id:number;invoice_no:string;direction:string;issue_date:string;counterparty_name:string;currency:string;entity_id:number;entity_name?:string;item_summary:string;raw_invoice_fields?:Record<string,string>;tax_rates:string[];tax_status?:string;red_offset_status?:"none"|"partial"|"full"|"red";red_flushed_amount?:string;red_offset_invoice_nos?:string[];assignment_status:string;version:number;claim_status:"claimed"|"unclaimed"|"blocked_red";claim_targets:ClaimTarget[];is_red?:boolean;original_invoice_no?:string|null};
+type InboxRow=Allocation&{invoice_id:number;invoice_no:string;direction:string;issue_date:string;counterparty_name:string;currency:string;entity_id:number;entity_name?:string;item_summary:string;tax_rates:string[];tax_status?:string;red_offset_status?:"none"|"partial"|"full"|"red";red_flushed_amount?:string;red_offset_invoice_nos?:string[];assignment_status:string;version:number;claim_status:"claimed"|"unclaimed"|"blocked_red";claim_targets:ClaimTarget[];is_red?:boolean;original_invoice_no?:string|null};
 type Scope={entity_id:number;entity_name:string;business_line_id:number;business_line_code:string;business_line_name:string;can_classify:boolean};
 type Target={id:number;code:string;name:string;kind:string;meeting_address?:string};
 type EditRow=Money&{target:number|undefined};
@@ -184,7 +184,7 @@ export function SharedInvoicePage({currentUser,onNavigate}:{currentUser:UserProf
             </Space>
             {failure&&<Alert style={{marginTop:10}} showIcon type="error" message="发票加载失败" description={failure}
                 action={<Button size="small" onClick={()=>void reload()}>重试</Button>}/>}
-            <Table rowKey="id" size="small" loading={loading} dataSource={data.items} style={{marginTop:10}} scroll={{x:1640}}
+            <Table rowKey="id" size="small" loading={loading} dataSource={data.items} style={{marginTop:10}} scroll={{x:"max-content"}}
                 pagination={{current:page,pageSize,total:data.total,showSizeChanger:true,pageSizeOptions:["20","50","100"],
                     showTotal:n=>`共 ${n} 张`}}
                 onChange={p=>{setPage(p.current??1);setPageSize(p.pageSize??20)}}
@@ -194,18 +194,31 @@ export function SharedInvoicePage({currentUser,onNavigate}:{currentUser:UserProf
                     {title:"归属状态",width:110,fixed:"left",render:(_,r)=><Tag color={r.assignment_status==="unassigned"?"red":r.assignment_status==="partial"?"orange":"green"}>{status[r.assignment_status]??r.assignment_status}</Tag>},
                     {title:"发票号码",dataIndex:"invoice_no",width:170,ellipsis:true},
                     {title:"开票日期",dataIndex:"issue_date",width:110},
-                    {title:"含税金额",dataIndex:"total",width:120,align:"right"},
-                    {title:"未税",dataIndex:"net",width:110,align:"right"},
+                    {title:"发票票种",width:120,render:(_,r)=><span>{r.raw_invoice_fields?.["发票票种"]||r.raw_invoice_fields?.["票种"]||r.raw_invoice_fields?.["发票类型"]||r.invoice_type||"—"}</span>},
+                    {title:"红蓝字 / 对冲",width:130,render:(_,r)=>{
+                        const offset=r.red_offset_status;
+                        const label=r.is_red?"红字冲销":offset==="full"?"蓝字·已全额红冲":offset==="partial"?"蓝字·部分红冲":"蓝字";
+                        const detail=r.is_red?(r.original_invoice_no?`原蓝票：${r.original_invoice_no}`:"红字发票"):r.red_offset_invoice_nos?.length?`关联红票：${r.red_offset_invoice_nos.join("、")}`:"蓝字发票";
+                        return <Tooltip title={detail}><Tag color={r.is_red?"red":offset==="partial"?"orange":offset==="full"?"default":"blue"}>{label}</Tag></Tooltip>;
+                    }},
+                    {title:"价税合计",dataIndex:"total",width:120,align:"right"},
+                    {title:"未税金额",dataIndex:"net",width:110,align:"right"},
                     {title:"税额",dataIndex:"tax",width:100,align:"right"},
                     {title:"经营主体",width:150,ellipsis:true,render:(_,r)=>entityName(r.entity_id)},
-                    {title:"往来单位",dataIndex:"counterparty_name",width:160,ellipsis:true},
+                    {title:"销售方",dataIndex:"counterparty_name",width:160,ellipsis:true},
+                    ...(["数电发票号码","销方识别号","购买方名称","税收分类编码","货物或应税劳务名称"] as const).map(key=>({
+                        title:key,width:key==="购买方名称"||key==="货物或应税劳务名称"?170:140,ellipsis:true,
+                        render:(_:unknown,r:Invoice)=>{const value=r.raw_invoice_fields?.[key]||(key==="货物或应税劳务名称"?r.item_summary:"");return <Tooltip title={value||"该票种原始清单未提供此字段"}><span>{value||"—"}</span></Tooltip>}
+                    })),
                     {title:"开票内容",dataIndex:"item_summary",width:200,ellipsis:true},
+                    {title:"税率",width:90,render:(_,r)=><Tooltip title={r.raw_invoice_fields?.["税率"]||"该票种原始清单未提供此字段"}>{r.raw_invoice_fields?.["税率"]||"—"}</Tooltip>},
+                    {title:"所属业务（可调整）",width:170,ellipsis:true,render:(_,r)=><Tooltip title={r.business_line_name||"暂无业务归属"}><span>{r.business_line_name||"—"}</span></Tooltip>},
                     {title:"公共分摊归属",width:200,render:(_,r)=>{
                         const own=r.allocations.filter(a=>a.business_line_code==="shared");
                         if(!own.length)return <span className="muted">—</span>;
                         return <Space size={4} wrap>{r.allocations.map(a=><Tag key={a.id} color={a.business_line_code==="shared"?"blue":undefined}>
                             {lineName(a.business_line_id)} {a.net}+{a.tax}</Tag>)}</Space>}},
-                    {title:"领取",width:110,render:(_,r)=>r.claim_status==="not_required"?<Tag>无需领取</Tag>:<Tag color="orange">含项目部分</Tag>},
+                    {title:"项目领取",width:110,render:(_,r)=>r.claim_status==="not_required"?<Tag>无需领取</Tag>:<Tag color="orange">含项目部分</Tag>},
                     {title:"操作",width:140,fixed:"right",render:(_,r)=><Space size={0}>
                         <Button size="small" type="link" disabled={!canFinance(currentUser)} onClick={()=>setEdit(r)}>分配/撤回</Button>
                         <Button size="small" type="link" onClick={()=>void openFace(r)}>详情</Button>
@@ -372,14 +385,11 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
           onRow={r=>({onDoubleClick:()=>void openFace(r)})}
           rowClassName={r=>isOffsetRow(r)?"wos-row-red-offset":r.red_offset_status==="partial"?"wos-row-red-partial":""}
           columns={[
-          {title:"归属状态",width:90,fixed:"left",render:(_,r)=>{
-            const state=r.classification_status;
-            return <Tag color={state==="assigned"?"green":state==="partial"?"orange":state==="invalid"?"red":"default"}>{status[state]??state}</Tag>;
-          }},
-          {title:"项目领取",width:150,ellipsis:{showTitle:false},render:(_,r)=>r.claim_targets.length
-            ?<Space size={[2,2]} wrap><Tag color="green">已领取</Tag>{r.claim_targets.map(c=><Tooltip key={c.claim_id??c.target_id} title={`${c.code??""} ${c.name??""}`.trim()}><Tag color="blue" style={{maxWidth:125,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",marginInlineEnd:0}}>{c.code} {c.name}</Tag></Tooltip>)}</Space>
-            :<Tag color={r.claim_status==="blocked_red"?"volcano":"orange"}>{r.claim_status==="blocked_red"?"待关联原蓝票":"待项目领取"}</Tag>},
-          {title:"所属业务（可调整）",width:130,ellipsis:true,render:(_,r)=><Tooltip title={r.business_line_name||r.business_line_code||"会务项目"}><span>{r.business_line_name||r.business_line_code||"会务项目"}</span></Tooltip>},
+          {title:"领取状态",width:92,fixed:"left",render:(_,r)=>r.claim_status==="claimed"?<Tag color="green">已领取</Tag>
+            :r.claim_status==="blocked_red"?<Tag color="volcano">待关联原蓝票</Tag>:<Tag color="orange">待领取</Tag>},
+          {title:"领取到",width:145,ellipsis:{showTitle:false},render:(_,r)=>r.claim_targets.length
+            ?<Space size={[2,2]} wrap>{r.claim_targets.map(c=><Tooltip key={c.claim_id??c.target_id} title={`${c.code??""} ${c.name??""}`.trim()}><Tag color="blue" style={{maxWidth:130,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",marginInlineEnd:0}}>{c.code} {c.name}</Tag></Tooltip>)}</Space>
+            :<span className="muted">—</span>},
           ...(businessCode==="exhibition"&&direction==="input"?[{title:"付款 / 报销人",width:128,render:(_:unknown,r:InboxRow)=>r.claim_targets.length
             ?<Space size={[2,2]} wrap>{r.claim_targets.map(c=>{const personal=c.payer_type==="employee";const intent=c.reimbursement_intent;const label=personal?`${c.payer_user_name||"未指定人员"} · ${intent==="self_paid"?"个人承担":"待报销"}`:"公司付款";return <Tag key={c.claim_id??c.target_id} color={personal?"gold":"default"}>{label}</Tag>})}</Space>
             :<span className="muted">—</span>}] :[]),
@@ -406,10 +416,6 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
           {title:"发票号码",dataIndex:"invoice_no",width:170,ellipsis:true,render:(v:string,r)=>strike(r,v)},
           {title:"开票日期",dataIndex:"issue_date",width:96},
           {title:direction==="input"?"销售方":"购买方",dataIndex:"counterparty_name",width:170,ellipsis:{showTitle:false},render:(v:string)=><Tooltip title={v}><span>{v||"—"}</span></Tooltip>},
-          ...(["数电发票号码","销方识别号","购买方名称","税收分类编码","货物或应税劳务名称"] as const).map(key=>({
-            title:key,width:key==="购买方名称"||key==="货物或应税劳务名称"?170:140,ellipsis:{showTitle:false},
-            render:(_:unknown,r:InboxRow)=>{const value=r.raw_invoice_fields?.[key]||(key==="货物或应税劳务名称"?r.item_summary:"");return <Tooltip title={value||"该票种原始清单未提供此字段"}><span>{value||"—"}</span></Tooltip>}
-          })),
           {title:"开票内容",width:190,ellipsis:{showTitle:false},render:(_,r)=>{const s=r.item_summary||"—";return <Tooltip title={s}><span className={isOffsetRow(r)?"wos-strike":undefined}>{s}</span></Tooltip>}},
           {title:"税率",width:78,render:(_,r)=>{
             const rates=[...new Set((r.tax_rates||[]).filter(Boolean))];
