@@ -364,8 +364,8 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
           {!!pick.length&&<span className="muted">已选 {pick.length} 张，未税 {picked.reduce((s,r)=>s+Number(r.net),0).toFixed(2)}</span>}
           <span className="muted">来源：发票税务的业务归属状态；项目领取只建立业务归属，不生成会计凭证</span>
         </Space>
-        <Table<InboxRow> className="wos-invoice-claim-table" rowKey="id" size="small" loading={busy} pagination={false} dataSource={items}
-          style={{marginTop:6}} scroll={{x:1720}}
+        <Table<InboxRow> className="wos-invoice-claim-table" rowKey="id" size="small" tableLayout="fixed" loading={busy} pagination={false} dataSource={items}
+          style={{marginTop:6}} scroll={{x:"max-content"}}
           locale={{emptyText:"当前范围暂无发票"}}
           rowSelection={{selectedRowKeys:pick,preserveSelectedRowKeys:true,onChange:k=>setPick(k as number[]),
             getCheckboxProps:r=>({disabled:r.claim_status!=="unclaimed",name:r.invoice_no})}}
