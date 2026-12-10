@@ -181,17 +181,8 @@ def cancel(db,user,payout_id,payload):
     return {"cancelled":True}
 
 
-def close(db,user,project_id,payload):
-    from .router import audit, as_dict, ensure_edit
-    fin.require_finance(user)
-    p=db.execute(select(ExhibitionProject).where(ExhibitionProject.id==project_id).with_for_update()).scalar_one_or_none()
-    if not p:fin.fail("PROJECT_NOT_FOUND","会议项目不存在",404)
-    ensure_edit(db,user,p,"funding")
-    fin.guard_project(p)
-    if not payload.reason.strip():fin.fail("REASON_REQUIRED","请填写最终结算依据",422)
-    s=summary(db,p)
-    if not s["funding_count"]:fin.fail("NO_FUNDING","无合作资金记录，请按普通项目结清")
-    if s["issues"]:fin.fail("FUNDING_SETTLEMENT_PENDING","；".join(s["issues"])[:500])
+def validate_project_close(db,p,accounting):
+    """Both ordinary and cooperation meetings use identical financial checks."""
     if not db.execute(select(ExhibitionContract.id).where(ExhibitionContract.project_id==p.id,
         ExhibitionContract.contract_role=="income_main",ExhibitionContract.status.in_(["signed","performing","completed"]))).first():
         fin.fail("PROJECT_MAIN_INCOME_REQUIRED","项目结清前须有有效上游收入主合同")
@@ -207,12 +198,52 @@ def close(db,user,project_id,payload):
     reconciliation=operating_report.reconciliations(db,p)
     if reconciliation["issues"]["void_claim"] or reconciliation["issues"]["unmatched_invoice"]:
         fin.fail("PROJECT_INVOICE_PENDING","项目仍有作废或未归纳发票，请先处理")
-    if s["accounting_profit"] is None:fin.fail("PROJECT_PROFIT_UNCONFIRMED","总账尚无项目损益，不能最终结算")
+    if accounting["profit"] is None:fin.fail("PROJECT_PROFIT_UNCONFIRMED","总账尚无项目损益，不能最终结算")
+    return reconciliation
+
+
+def has_contract_gaps(reconciliation):
+    return any(Decimal(row[k])!=ZERO for row in reconciliation["contract_totals"].values()
+        for k in ("payment_remaining","payment_excess","invoice_remaining","invoice_excess"))
+
+
+def close_ordinary(db,user,project_id,payload):
+    from .router import audit, as_dict, ensure_edit
+    fin.require_finance(user)
+    p=db.execute(select(ExhibitionProject).where(ExhibitionProject.id==project_id).with_for_update()).scalar_one_or_none()
+    if not p:fin.fail("PROJECT_NOT_FOUND","会议项目不存在",404)
+    ensure_edit(db,user,p,"funding")
+    fin.guard_project(p)
+    if not payload.reason.strip():fin.fail("REASON_REQUIRED","请填写最终结算依据",422)
+    if db.execute(select(ExhibitionFunding.id).where(ExhibitionFunding.project_id==p.id)).first():
+        fin.fail("USE_FUNDING_SETTLEMENT","有合作资金的会议须走合作资金最终结算")
+    accounting=operating_report.accounting(db,p,None)
+    reconciliation=validate_project_close(db,p,accounting)
+    if has_contract_gaps(reconciliation) and not payload.accept_remaining:
+        fin.fail("CONTRACT_GAP_CONFIRMATION","合同仍有差额，请按合同变更或结算协议明确说明并确认")
+    before=as_dict(p);p.status="settled"
+    audit(db,user,"exhibition.project.settle","exhibition_project",p.id,before=before,
+        after={"project":as_dict(p),"accounting":accounting,"contract_totals":reconciliation["contract_totals"],
+               "reason":payload.reason.strip(),"accept_remaining":payload.accept_remaining})
+    db.commit()
+    return {"settled":True}
+
+
+def close(db,user,project_id,payload):
+    from .router import audit, as_dict, ensure_edit
+    fin.require_finance(user)
+    p=db.execute(select(ExhibitionProject).where(ExhibitionProject.id==project_id).with_for_update()).scalar_one_or_none()
+    if not p:fin.fail("PROJECT_NOT_FOUND","会议项目不存在",404)
+    ensure_edit(db,user,p,"funding")
+    fin.guard_project(p)
+    if not payload.reason.strip():fin.fail("REASON_REQUIRED","请填写最终结算依据",422)
+    s=summary(db,p)
+    if not s["funding_count"]:fin.fail("NO_FUNDING","无合作资金记录，请按普通项目结清")
+    if s["issues"]:fin.fail("FUNDING_SETTLEMENT_PENDING","；".join(s["issues"])[:500])
+    reconciliation=validate_project_close(db,p,{"profit":s["accounting_profit"]})
     if (Decimal(s["remaining_principal"])!=ZERO or Decimal(s["verified_outstanding"])!=ZERO) and not payload.accept_remaining:
         fin.fail("FUNDING_REMAINDER_CONFIRMATION","未退本金或未到账认缴须依据协议明确确认其处理，不默认全部归还")
-    gaps=any(Decimal(row[k])!=ZERO for row in reconciliation["contract_totals"].values()
-        for k in ("payment_remaining","payment_excess","invoice_remaining","invoice_excess"))
-    if gaps and not payload.accept_remaining:
+    if has_contract_gaps(reconciliation) and not payload.accept_remaining:
         fin.fail("CONTRACT_GAP_CONFIRMATION","合同仍有差额，请按合同变更或结算协议明确说明并确认")
     before=as_dict(p);p.status="settled"
     audit(db,user,"exhibition.funding.settle","exhibition_project",p.id,before=before,

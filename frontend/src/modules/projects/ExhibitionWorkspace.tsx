@@ -20,7 +20,7 @@ const write=<T,>(path:string,data:unknown,method="POST")=>apiFetch<T>(path,{meth
 type Row=Record<string,unknown>;
 type Project={id:number;entity_id:number;business_line_id:number;project_no:string;name:string;status:string;city:string;venue:string;project_type:string;note:string;starts_on:string|null;ends_on:string|null;target_id:number|null;permissions:Record<string,boolean>};
 type Scope={entity_id:number;entity_name:string;business_line_code:string;business_line_id:number;can_classify:boolean};
-type Pool={id:number;invoice_no:string;issue_date:string;counterparty_name:string;net:string;tax:string};
+type Pool={direction:"input"|"output";id:number;invoice_no:string;issue_date:string;counterparty_name:string;net:string;tax:string};
 const statuses:Record<string,string>={preparing:"筹备",executing:"执行中",closing:"结算中",settled:"已结清",archived:"已归档",cancelled:"取消"};
 const cats=[["accommodation","酒店住宿费"],["venue","会议场地费"],["catering","餐饮及茶歇费"],["booth","会场布置费（含历史搭建）"],["equipment","音响及设备费"],["materials","会议资料及物料费"],["travel","交通及差旅费"],["logistics","运输及物流费"],["personnel","人员及劳务费"],["photography","摄影摄像费"],["other","其他费用"]].map(([value,label])=>({value,label}));
 const msg=(e:unknown)=>e instanceof Error?e.message:String(e);
@@ -37,10 +37,12 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management"}:{
   const [detail,setDetail]=useState<Project|null>(null);
   const [dashboardRevision,setDashboardRevision]=useState(0);
   const issueRequest=useRef<AbortController|null>(null);
+  const loadVersion=useRef(0);
   const [tab,setTab]=useState(mode==="funding"?"fundings":mode==="settlement"?"operating-report":"overview");
   const [teamTab,setTeamTab]=useState("claims");
   const [data,setData]=useState<Row[]>([]);
   const [pool,setPool]=useState<Pool[]>([]);
+  const [poolDirection,setPoolDirection]=useState<"input"|"output">("input");
   const [pick,setPick]=useState<number[]>([]);
   const [cursor,setCursor]=useState(0);
   const [claimReason,setClaimReason]=useState("");
@@ -65,33 +67,41 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management"}:{
     try {setProjects(await read<Project[]>(base+"/projects"));}catch(e){setFailure(msg(e))}
   },[]);
   useEffect(()=>{void loadProjects();read<Scope[]>(bridge+"/project/scopes").then(s=>setScopes(s.filter(x=>x.business_line_code==="exhibition"))).catch(e=>setFailure(msg(e)))},[loadProjects]);
-  useEffect(()=>{issueRequest.current?.abort();setDetail(null);setAttachment(null);setExpenseReference(null);setFinanceDetail(null);setInvoicePreview(null);setData([]);setPool([]);setPick([]);setCursor(0);
+  useEffect(()=>{loadVersion.current++;issueRequest.current?.abort();setDetail(null);setAttachment(null);setExpenseReference(null);setFinanceDetail(null);setInvoicePreview(null);setData([]);setPool([]);setPick([]);setCursor(0);
     if(!selected)return;
     let active=true; read<Project>(base+"/projects/"+selected).then(d=>{if(active)setDetail(d)}).catch(e=>{if(active)setFailure(msg(e))});return()=>{active=false};
   },[selected]);
   const reload=useCallback(async()=>{
+    const version=++loadVersion.current;
+    const current=()=>version===loadVersion.current;
     setData([]);setPool([]);setPick([]);
-    if(team){if(!entity)return;}
-    else if(!detail)return;
+    if(team&&!entity||!team&&!detail){setBusy(false);return;}
     setBusy(true);setFailure("");
     try{
-      if(team){setData(await read<Row[]>(base+"/expenses?scope=team&entity_id="+entity));return;}
+      if(team){const rows=await read<Row[]>(base+"/expenses?scope=team&entity_id="+entity);if(current())setData(rows);return;}
       if(!detail||tab==="operating-report"||tab==="overview")return;
       const path=base+"/projects/"+detail.id;
-      setData(await read<Row[]>(tab==="expenses"?base+"/expenses?project_id="+detail.id:path+"/"+tab));
-      if(tab==="contracts"){setContracts(await read<Row[]>(path+"/contracts"));}
+      const rows=await read<Row[]>(tab==="expenses"?base+"/expenses?project_id="+detail.id:path+"/"+tab);
+      if(!current())return;
+      setData(rows);
+      if(tab==="contracts"){setContracts(rows);}
       if(tab==="invoices"||tab==="payments"){
-        setContracts(await read<Row[]>(path+"/contracts"));
+        const list=await read<Row[]>(path+"/contracts");
+        if(!current())return;
+        setContracts(list);
       }
       if(tab==="invoices"){
-        setExpenses(await read<Row[]>(base+"/expenses?project_id="+detail.id));
+        const list=await read<Row[]>(base+"/expenses?project_id="+detail.id);
+        if(!current())return;
+        setExpenses(list);
         if(allowedForPool(detail)){
-          const q="entity_id="+detail.entity_id+"&business_line_id="+detail.business_line_id+"&claim=unclaimed&after_id="+cursor;
-          setPool(await read<Pool[]>(bridge+"/project/inbox?"+q));
+          const q="entity_id="+detail.entity_id+"&business_line_id="+detail.business_line_id+"&claim=unclaimed&after_id="+cursor+"&direction="+poolDirection;
+          const list=await read<Pool[]>(bridge+"/project/inbox?"+q);
+          if(current())setPool(list);
         }
       }
-    }catch(e){setFailure(msg(e))}finally{setBusy(false)}
-  },[team,entity,detail,tab,cursor,scopes,owner]);
+    }catch(e){if(current())setFailure(msg(e))}finally{if(current())setBusy(false)}
+  },[team,entity,detail,tab,cursor,scopes,owner,poolDirection]);
   useEffect(()=>{void reload()},[reload]);
   function allowedForPool(d:Project){return d.permissions?.invoice&&!["settled","archived","cancelled"].includes(d.status)&&(owner||scopes.some(s=>s.entity_id===d.entity_id&&s.can_classify))}
   function open(kind:string,initial:Row={}){
@@ -193,7 +203,7 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management"}:{
       {tab==="overview"?<><MeetingDashboard key={detail.id} projectId={detail.id} revision={dashboardRevision} onOpen={r=>void openIssue(r)} onTab={changeTab}/><Table rowKey="field" pagination={false} size="small" columns={[{title:"项目资料",dataIndex:"field"},{title:"内容",dataIndex:"value"}]} dataSource={[{field:"编号",value:detail.project_no},{field:"名称",value:detail.name},{field:"类型",value:detail.project_type==="activity"?"活动":detail.project_type==="exhibition"?"历史会务项目":"会议"},{field:"状态",value:statuses[detail.status]??detail.status},{field:"城市",value:detail.city||"—"},{field:"酒店 / 会场",value:detail.venue||"—"},{field:"开始日期",value:detail.starts_on||"—"},{field:"结束日期",value:detail.ends_on||"—"},{field:"备注",value:detail.note||"—"}]}/></>:tab==="operating-report"?<>{mode==="settlement"&&<FundingSettlement key={detail.id} projectId={detail.id} canConfirm={canFinance&&allowed("funding")} onConfirmed={()=>{void loadProjects();void read<Project>(base+"/projects/"+detail.id).then(setDetail).catch(e=>setFailure(msg(e)))}}/>}<OperatingReport key={detail.id} projectId={detail.id}/></>:tab==="invoices"?<>
         <Table rowKey="claim_id" size="small" loading={busy} dataSource={data} onRow={r=>detailRow(()=>setInvoicePreview(claimPath(r)))} columns={invoiceCols}/>
         {allowed("invoice")&&!allowedForPool(detail)&&<Alert type="warning" message="领取发票还需要系统中该经营主体的会务业务线领取权限。"/>}
-        {allowedForPool(detail)&&<><h4>会务待领取发票池</h4><Space><Button disabled={!pick.length} type="primary" onClick={()=>open("claim")}>领取选中 {pick.length} 张到本项目</Button><Button disabled={!cursor} onClick={()=>setCursor(0)}>首页</Button><Button disabled={pool.length<100} onClick={()=>setCursor(pool[pool.length-1].id)}>下一批</Button></Space>
+        {allowedForPool(detail)&&<><h4>会务待领取发票池</h4><Space><Select value={poolDirection} onChange={v=>{loadVersion.current++;setPoolDirection(v);setCursor(0);setPool([]);setPick([])}} options={[{value:"input",label:"取得发票（费用）"},{value:"output",label:"开具发票（收入）"}]}/><Button disabled={!pick.length} type="primary" onClick={()=>open("claim")}>领取选中 {pick.length} 张到本项目</Button><Button disabled={!cursor} onClick={()=>setCursor(0)}>首页</Button><Button disabled={pool.length<100} onClick={()=>setCursor(pool[pool.length-1].id)}>下一批</Button></Space>
           <Table<Pool> size="small" rowKey="id" dataSource={pool} onRow={r=>detailRow(()=>setInvoicePreview(poolPath(r.id)))} rowSelection={{selectedRowKeys:pick,onChange:ids=>setPick(ids.map(Number))}} columns={[{title:"票号",dataIndex:"invoice_no"},{title:"日期",dataIndex:"issue_date"},{title:"往来单位",dataIndex:"counterparty_name"},{title:"分配未税",dataIndex:"net"},{title:"分配税额",dataIndex:"tax"},{title:"操作",render:(_,r)=><Button size="small" onClick={()=>setInvoicePreview(poolPath(r.id))}>预览</Button>}]}/></>}
       </>:<>
         <Space style={{marginBottom:8}}><Button onClick={()=>void reload()}>刷新</Button>

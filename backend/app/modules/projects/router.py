@@ -141,6 +141,14 @@ def get_project(db: Session, project_id: int) -> ExhibitionProject:
     return project
 
 
+def get_project_for_write(db, project_id):
+    project=db.execute(select(ExhibitionProject).where(ExhibitionProject.id==project_id)
+        .with_for_update().execution_options(populate_existing=True)).scalar_one_or_none()
+    if not project: fail("PROJECT_NOT_FOUND","会务项目不存在",404)
+    fin.guard_project(project)
+    return project
+
+
 def find_line(db: Session, code: str) -> BusinessLine:
     line = db.execute(
         select(BusinessLine).where(BusinessLine.code == code, BusinessLine.is_active.is_(True))
@@ -668,6 +676,8 @@ def project_detail(project_id: int, db: Session = Depends(get_db), user: Current
 
 @router.post("/projects")
 def create_project(payload: ProjectIn, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    if payload.status in {"settled","archived","cancelled"}:
+        fail("PROJECT_CLOSED_STATUS","新建会议不能直接设为结清、归档或取消",422)
     entity = db.get(Entity, payload.entity_id)
     if not entity or not entity.is_active:
         fail("ENTITY_INVALID", "经营主体无效", 422)
@@ -737,18 +747,29 @@ def update_project(
     changes = payload.model_dump(exclude_unset=True)
     has_funding=db.execute(select(ExhibitionFunding.id).where(ExhibitionFunding.project_id==project.id).limit(1)).first()
     new_status=changes.get("status",project.status)
-    if has_funding and new_status!=project.status:
-        if new_status=="settled" or new_status in {"archived","cancelled"} and project.status!="settled":
-            fail("USE_FUNDING_SETTLEMENT","有合作资金的会议须先完成合作资金最终结算，不能直接结清、归档或取消",409)
-        if project.status in {"settled","archived","cancelled"} and not (project.status=="settled" and new_status=="archived"):
-            fail("PROJECT_CLOSED","已结算项目不可直接重开、取消或修改结算状态",409)
-    if changes.get("status") == "settled":
-        main_contract = db.execute(select(ExhibitionContract.id).where(
-            ExhibitionContract.project_id == project.id,
-            ExhibitionContract.contract_role == "income_main",
-        ).limit(1)).scalar_one_or_none()
-        if not main_contract:
-            fail("PROJECT_MAIN_INCOME_REQUIRED", "项目结清前必须先建立上游收入主合同", 409)
+    if project.status in {"settled","archived","cancelled"}:
+        if set(changes)-{"status"} or not (new_status==project.status or (project.status in {"settled","cancelled"} and new_status=="archived")):
+            fail("PROJECT_CLOSED","已结清、归档或取消的会议不可直接重开或修改",409)
+    elif new_status=="settled":
+        if has_funding:
+            fail("USE_FUNDING_SETTLEMENT","有合作资金的会议须先完成合作资金最终结算",409)
+        if not db.execute(select(ExhibitionContract.id).where(ExhibitionContract.project_id==project.id,
+            ExhibitionContract.contract_role=="income_main",ExhibitionContract.status.in_(operating_report.ACTIVE_CONTRACTS))).first():
+            fail("PROJECT_MAIN_INCOME_REQUIRED","项目结清前须有有效上游收入主合同",409)
+        fail("USE_PROJECT_SETTLEMENT","请通过最终结算确认完成财务检查，不可直接修改结清状态",409)
+    elif new_status=="archived":
+        fail("PROJECT_SETTLEMENT_REQUIRED","会议须先结清或取消才能归档",409)
+    elif new_status=="cancelled":
+        if has_funding or any(db.execute(select(model.id).where(model.project_id==project.id).limit(1)).first()
+                              for model in (ExhibitionPayment,ExhibitionExpense,ExhibitionInvoiceLink)):
+            fail("PROJECT_IN_USE","会议存在资金、支出或发票关联，须先完成财务处理，不可直接取消",409)
+        if db.execute(select(ExhibitionContract.id).where(ExhibitionContract.project_id==project.id,
+                ExhibitionContract.status.in_(operating_report.ACTIVE_CONTRACTS))).first() or db.execute(
+                select(biz_classify.c.id).join(ExhibitionTargetLink,ExhibitionTargetLink.target_id==biz_classify.c.target_id)
+                .where(ExhibitionTargetLink.project_id==project.id,biz_classify.c.active.is_(True))).first():
+            fail("PROJECT_IN_USE","会议存在有效合同或发票领取，不可直接取消",409)
+    if any(changes.get(k,False) is None and k in changes for k in ("name","project_type","city","venue","status","budget_currency","note")):
+        fail("PROJECT_FIELD_REQUIRED","会议必填字段不能为空",422)
     if "budget_currency" in changes and changes["budget_currency"] != project.budget_currency:
         for model in (ExhibitionFunding,ExhibitionPayment,ExhibitionExpense,ExhibitionBudgetLine,ExhibitionContract):
             if db.execute(select(model.id).where(model.project_id==project.id).limit(1)).first():
@@ -829,7 +850,7 @@ def upsert_member(
     db: Session = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ):
-    project = get_project(db, project_id)
+    project = get_project_for_write(db, project_id)
     ensure_member_admin(db, user, project)
     target = db.get(User, payload.user_id)
     if not target or not target.is_active:
@@ -860,7 +881,7 @@ def upsert_member(
 def remove_member(
     project_id: int, user_id: int, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)
 ):
-    project = get_project(db, project_id)
+    project = get_project_for_write(db, project_id)
     ensure_member_admin(db, user, project)
     member = db.execute(
         select(ExhibitionProjectMember).where(
@@ -1057,7 +1078,7 @@ def update_contract(contract_id: int, payload: ContractPatch, db: Session = Depe
     contract = db.execute(select(ExhibitionContract).where(ExhibitionContract.id == contract_id).with_for_update()).scalar_one_or_none()
     if not contract:
         fail("CONTRACT_NOT_FOUND", "合同不存在", 404)
-    project = get_project(db, contract.project_id)
+    project = get_project_for_write(db, contract.project_id)
     fin.guard_project(project)
     ensure_edit(db, user, project, "contract")
     before = as_dict(contract)
@@ -1127,7 +1148,7 @@ def delete_contract(contract_id: int, db: Session = Depends(get_db), user: Curre
     contract = db.execute(select(ExhibitionContract).where(ExhibitionContract.id == contract_id).with_for_update()).scalar_one_or_none()
     if not contract:
         fail("CONTRACT_NOT_FOUND", "合同不存在", 404)
-    project = get_project(db, contract.project_id)
+    project = get_project_for_write(db, contract.project_id)
     fin.guard_project(project)
     ensure_edit(db, user, project, "contract")
     if db.execute(select(func.count(ExhibitionPayment.id)).where(ExhibitionPayment.contract_id == contract.id)).scalar_one():
@@ -1444,7 +1465,7 @@ def create_payment(
     db: Session = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ):
-    project = get_project(db, project_id)
+    project = get_project_for_write(db, project_id)
     fin.guard_project(project)
     ensure_edit(db, user, project, "payment")
     check_contract_direction(db, project.id, payload.contract_id, payload.direction)
@@ -1481,7 +1502,7 @@ def update_payment(
     payment = db.execute(select(ExhibitionPayment).where(ExhibitionPayment.id==payment_id).with_for_update()).scalar_one_or_none()
     if not payment:
         fail("PAYMENT_NOT_FOUND", "收付款记录不存在", 404)
-    project = get_project(db, payment.project_id)
+    project = get_project_for_write(db, payment.project_id)
     fin.guard_project(project)
     ensure_edit(db, user, project, "payment")
     if fin.payment_used(db,payment.id):
@@ -1510,7 +1531,7 @@ def delete_payment(payment_id: int, db: Session = Depends(get_db), user: Current
     payment = db.execute(select(ExhibitionPayment).where(ExhibitionPayment.id==payment_id).with_for_update()).scalar_one_or_none()
     if not payment:
         fail("PAYMENT_NOT_FOUND", "收付款记录不存在", 404)
-    project = get_project(db, payment.project_id)
+    project = get_project_for_write(db, payment.project_id)
     fin.guard_project(project)
     ensure_edit(db, user, project, "payment")
     if fin.payment_used(db,payment.id):
@@ -1622,7 +1643,7 @@ def list_expenses(
 def create_expense(payload: ExpenseIn, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
     entity_id, line_id = resolve_expense_scope(db, payload.project_id, payload.entity_id)
     if payload.project_id is not None:
-        project=get_project(db,payload.project_id)
+        project=get_project_for_write(db,payload.project_id)
         fin.guard_project(project)
         ensure_edit(db,user,project,"expense")
     else:
@@ -1674,7 +1695,7 @@ def update_expense(
     if not expense:
         fail("EXPENSE_NOT_FOUND", "费用记录不存在", 404)
     if expense.project_id is not None:
-        project=get_project(db,expense.project_id)
+        project=get_project_for_write(db,expense.project_id)
         fin.guard_project(project)
         ensure_edit(db,user,project,"expense")
     else:
@@ -1709,7 +1730,7 @@ def delete_expense(expense_id: int, db: Session = Depends(get_db), user: Current
     if not expense:
         fail("EXPENSE_NOT_FOUND", "费用记录不存在", 404)
     if expense.project_id is not None:
-        project=get_project(db,expense.project_id)
+        project=get_project_for_write(db,expense.project_id)
         fin.guard_project(project)
         ensure_edit(db,user,project,"expense")
     else:
@@ -1752,7 +1773,7 @@ def create_task(
     db: Session = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ):
-    project = get_project(db, project_id)
+    project = get_project_for_write(db, project_id)
     ensure_edit(db, user, project, "task")
     task = ExhibitionTask(
         project_id=project.id,
@@ -1780,7 +1801,7 @@ def update_task(
     task = db.get(ExhibitionTask, task_id)
     if not task:
         fail("TASK_NOT_FOUND", "任务不存在", 404)
-    project = get_project(db, task.project_id)
+    project = get_project_for_write(db, task.project_id)
     ensure_edit(db, user, project, "task")
     before = as_dict(task)
     for field, value in payload.model_dump(exclude_unset=True).items():
@@ -1795,7 +1816,7 @@ def delete_task(task_id: int, db: Session = Depends(get_db), user: CurrentUser =
     task = db.get(ExhibitionTask, task_id)
     if not task:
         fail("TASK_NOT_FOUND", "任务不存在", 404)
-    project = get_project(db, task.project_id)
+    project = get_project_for_write(db, task.project_id)
     ensure_edit(db, user, project, "task")
     before = as_dict(task)
     db.delete(task)
@@ -1995,6 +2016,12 @@ def project_operating_report(
     project = get_project(db, project_id)
     ensure_view(db, user, project)
     return operating_report.report(db, project, period)
+
+
+@router.post("/projects/{project_id}/settlement/confirm")
+def confirm_project_settlement(project_id:int,payload:funding_close.CloseIn,
+    db:Session=Depends(get_db),user:CurrentUser=Depends(get_current_user)):
+    return funding_close.close_ordinary(db,user,project_id,payload)
 
 
 @router.get("/projects/{project_id}/settlement")

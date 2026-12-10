@@ -60,7 +60,7 @@ def pool_invoice(db,storage,user,allocation_id):
     row=db.execute(select(Invoice,alloc.c.net,alloc.c.tax).select_from(alloc)
         .join(Invoice,Invoice.id==alloc.c.invoice_id)
         .where(alloc.c.id==allocation_id,alloc.c.active.is_(True),alloc.c.business_line_id==line.id,
-            Invoice.direction=="input",or_(Invoice.is_red.is_(False),Invoice.original_invoice_id.is_not(None)),
+            Invoice.direction.in_(("input","output")),or_(Invoice.is_red.is_(False),Invoice.original_invoice_id.is_not(None)),
             ~select(classify.c.id).where(classify.c.allocation_id==alloc.c.id,classify.c.active.is_(True)).exists())).first()
     if not row:fail()
     invoice,net,tax=row

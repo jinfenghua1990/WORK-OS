@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Alert, Button, Input, Modal, Select, Space, Table, Tabs, Tag } from "antd";
 import { apiFetch } from "../../shared/api/client";
 import { l1Api, type UserProfile } from "../../shared/api/l1";
@@ -224,6 +224,7 @@ export function SharedInvoicePage({currentUser,onNavigate}:{currentUser:UserProf
 export function ProjectInvoiceInbox({businessCode,currentUser}:{businessCode:"coffee"|"exhibition"|"alsvid";currentUser:UserProfile}){
     const [scopes,setScopes]=useState<Scope[]>([]);
     const [entity,setEntity]=useState<number>();
+    const [direction,setDirection]=useState<"input"|"output">("input");
     const [tab,setTab]=useState<"pool"|"archive">("pool");
     const [claimFilter,setClaimFilter]=useState<"unclaimed"|"claimed"|"all"|"blocked_red">("unclaimed");
     const [releaseRow,setReleaseRow]=useState<ArchiveItem|null>(null);
@@ -239,24 +240,28 @@ export function ProjectInvoiceInbox({businessCode,currentUser}:{businessCode:"co
     const [code,setCode]=useState("");const [name,setName]=useState("");const [kind,setKind]=useState("meeting");
     const [failure,setFailure]=useState("");const [busy,setBusy]=useState(false);const [notice,setNotice]=useState("");
     const [cursor,setCursor]=useState(0);
+    const listGeneration=useRef(0),archiveGeneration=useRef(0),claimGeneration=useRef(0);
     const selected=scopes.find(s=>s.entity_id===entity&&s.business_line_code===businessCode);
     const line=selected?.business_line_id;
     const query="entity_id="+entity+"&business_line_id="+line;
+    const invoiceQuery=query+"&direction="+(businessCode==="exhibition"?direction:"input");
     const canWrite=currentUser.roles.includes("owner")||(currentUser.roles.includes("ops_clerk")&&selected?.can_classify===true);
     const meetings=targets.filter(t=>businessCode==="exhibition"?t.kind==="meeting":t.kind!=="contract");
     const contracts=targets.filter(t=>t.kind==="contract");
     useEffect(()=>{setEntity(undefined);setScopes([]);get<Scope[]>("/project/scopes").then(s=>setScopes(s.filter(x=>x.business_line_code===businessCode))).catch(e=>setFailure(err(e)))},[businessCode]);
     const reload=useCallback(async()=>{
-        setItems([]);setTargets([]);if(!entity||!line)return;
+        const generation=++listGeneration.current;
+        setItems([]);setTargets([]);if(!entity||!line){setBusy(false);return;}
         setBusy(true);setFailure("");
-        try{const [a,b]=await Promise.all([get<InboxRow[]>("/project/inbox?"+query+"&claim="+(tab==="pool"?claimFilter:"all")+"&after_id="+cursor),get<Target[]>("/project/targets?"+query)]);setItems(a);setTargets(b)}
-        catch(e){setFailure(err(e))}finally{setBusy(false)}
-    },[entity,line,query,cursor,tab,claimFilter]);
+        try{const [a,b]=await Promise.all([get<InboxRow[]>("/project/inbox?"+invoiceQuery+"&claim="+(tab==="pool"?claimFilter:"all")+"&after_id="+cursor),get<Target[]>("/project/targets?"+query)]);if(generation===listGeneration.current){setItems(a);setTargets(b)}}
+        catch(e){if(generation===listGeneration.current)setFailure(err(e))}finally{if(generation===listGeneration.current)setBusy(false)}
+    },[entity,line,query,invoiceQuery,cursor,tab,claimFilter]);
     useEffect(()=>{void reload()},[reload]);
     const reloadArchive=useCallback(async()=>{
+        const generation=++archiveGeneration.current;
         setArchive(null);if(!entity||!line||!targetId)return;
-        try{setArchive(await get<Archive>("/project/archive?"+query+"&target_id="+targetId))}catch(e){setFailure(err(e))}
-    },[entity,line,query,targetId]);
+        try{const result=await get<Archive>("/project/archive?"+(businessCode==="exhibition"?invoiceQuery:query)+"&target_id="+targetId);if(generation===archiveGeneration.current)setArchive(result)}catch(e){if(generation===archiveGeneration.current)setFailure(err(e))}
+    },[entity,line,query,invoiceQuery,targetId,businessCode]);
     useEffect(()=>{void reloadArchive()},[reloadArchive]);
     async function addTarget(){try{
         await post("/project/targets",{entity_id:entity,business_line_id:line,code:code.trim(),name:name.trim(),kind});
@@ -264,8 +269,9 @@ export function ProjectInvoiceInbox({businessCode,currentUser}:{businessCode:"co
     }catch(e){setFailure(err(e))}}
     async function openClaim(){
         if(!targetId){setFailure("请先选择要领取到的会议");return}
-        setClaimReason("");setClaimPick([]);setClaimOpen(true);
-        try{setClaimRows(await get<InboxRow[]>("/project/inbox?"+query+"&claim=unclaimed"))}catch(e){setFailure(err(e))}
+        const generation=++claimGeneration.current;
+        setClaimReason("");setClaimPick([]);setClaimRows([]);setClaimOpen(true);
+        try{const result=await get<InboxRow[]>("/project/inbox?"+invoiceQuery+"&claim=unclaimed");if(generation===claimGeneration.current)setClaimRows(result)}catch(e){if(generation===claimGeneration.current)setFailure(err(e))}
     }
     async function submitClaim(){
         if(!claimPick.length){setFailure("请勾选至少一张发票");return}
@@ -293,17 +299,18 @@ export function ProjectInvoiceInbox({businessCode,currentUser}:{businessCode:"co
     }
     const claimedNet=items.filter(r=>r.claim_status==="claimed").reduce((s,r)=>s+Number(r.net),0);
     return <section>
-      <h2>项目发票池</h2>
+      <h2>{businessCode==="exhibition"?"会务发票池":"项目发票池"}</h2>
       <Alert type="info" showIcon message="财务分配业务线后发票进入本业务发票池；项目领取只建立业务归属，不代表已会计记账。未领取的发票始终留在池中。"/>
       {failure&&<Alert style={{marginTop:8}} closable onClose={()=>setFailure("")} type="error" message={failure}/>}
       {notice&&<Alert style={{marginTop:8}} closable onClose={()=>setNotice("")} type="success" message={notice}/>}
       <Space style={{margin:"12px 0"}} wrap>
-        <Select style={{width:260}} placeholder="选择已授权主体" value={entity} options={scopes.map(s=>({value:s.entity_id,label:s.entity_name}))} onChange={v=>{setEntity(v);setCursor(0);setTargetId(undefined)}}/>
+        <Select style={{width:260}} placeholder="选择已授权主体" value={entity} options={scopes.map(s=>({value:s.entity_id,label:s.entity_name}))} onChange={v=>{++listGeneration.current;++archiveGeneration.current;++claimGeneration.current;setEntity(v);setCursor(0);setTargetId(undefined);setClaimOpen(false);setClaimPick([]);setReleaseRow(null)}}/>
+        {businessCode==="exhibition"&&<Select<"input"|"output"> style={{width:145}} value={direction} onChange={v=>{++listGeneration.current;++archiveGeneration.current;++claimGeneration.current;setDirection(v);setCursor(0);setItems([]);setArchive(null);setClaimOpen(false);setClaimPick([])}} options={[{value:"input",label:"取得发票"},{value:"output",label:"开具发票"}]}/>}
         <Button onClick={()=>void reload()}>刷新</Button>
         <Button disabled={cursor===0} onClick={()=>setCursor(0)}>首页</Button>
         <Button disabled={items.length!==100} onClick={()=>setCursor(items[items.length-1].id)}>下一批</Button>
       </Space>
-      <Tabs activeKey={tab} onChange={k=>setTab(k as "pool"|"archive")} items={[
+      <Tabs activeKey={tab} onChange={k=>{setTab(k as "pool"|"archive");setCursor(0)}} items={[
         {key:"pool",label:"发票池",children:<>
             <Space style={{marginBottom:10}} wrap>
               <Select value={claimFilter} style={{width:170}} onChange={v=>{setClaimFilter(v);setCursor(0)}}

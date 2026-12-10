@@ -173,11 +173,11 @@ def finance_view(db,inv):
     views=[allocation_view(db,x,red_blocked(inv)) for x in a]
     claims=[t for v in views for t in v["claim_targets"]]
     shared_only=bool(views) and all(v["business_line_code"]=="shared" for v in views)
-    if inv.direction=="output": claim_status="not_required"
+    if inv.direction=="output" and not any(v["business_line_code"]=="exhibition" for v in views): claim_status="not_required"
     elif red_blocked(inv): claim_status="blocked_red"
     elif not views: claim_status="unassigned_business"
     elif shared_only: claim_status="not_required"
-    elif status=="assigned" and all(v["claim_targets"] or v["business_line_code"]=="shared" for v in views): claim_status="claimed"
+    elif status=="assigned" and all(v["claim_targets"] or v["business_line_code"]=="shared" or (inv.direction=="output" and v["business_line_code"]!="exhibition") for v in views): claim_status="claimed"
     else: claim_status="available"
     first=claims[0] if claims else None
     return {"id":inv.id,"entity_id":inv.entity_id,"invoice_no":inv.invoice_no,"direction":inv.direction,
@@ -223,10 +223,12 @@ def validate_red_claim(db, inv, a, source):
 
 def inherit_red_claims(db, inv, u):
     """Use the RED allocation's own signed amount, not the full blue amount."""
-    if inv.direction != "input" or not inv.is_red or not inv.original_invoice_id:
+    if not inv.is_red or not inv.original_invoice_id:
         return []
     created = []
     for red in allocations(db, inv.id):
+        if inv.direction == "output" and active_line(db,red["business_line_id"]).code != "exhibition":
+            continue
         source = blue_claim(db, inv, red["business_line_id"])
         if not source or classifications(db, red["id"]):
             continue
@@ -266,16 +268,20 @@ def finance_conditions(direction,entity_id=None,assignment="all",business_line_i
             classify.c.target_id==target_id).exists())
     blocked=and_(Invoice.is_red.is_(True),Invoice.original_invoice_id.is_(None))
     shared_lines=select(BusinessLine.id).where(BusinessLine.code=="shared")
-    nonshared=select(alloc.c.id).where(alloc.c.invoice_id==Invoice.id,alloc.c.active.is_(True),
-        alloc.c.business_line_id.notin_(shared_lines)).exists()
+    meeting_lines=select(BusinessLine.id).where(BusinessLine.code=="exhibition")
+    requires_claim=or_(and_(Invoice.direction=="input",alloc.c.business_line_id.notin_(shared_lines)),and_(Invoice.direction=="output",alloc.c.business_line_id.in_(meeting_lines)))
+    nonshared=select(alloc.c.id).where(alloc.c.invoice_id==Invoice.id,alloc.c.active.is_(True),requires_claim).exists()
     unclaimed_nonshared=select(alloc.c.id).where(alloc.c.invoice_id==Invoice.id,alloc.c.active.is_(True),
-        alloc.c.business_line_id.notin_(shared_lines),
+        requires_claim,
         ~select(classify.c.id).where(classify.c.allocation_id==alloc.c.id,classify.c.active.is_(True)).exists()).exists()
+    meeting=select(alloc.c.id).where(alloc.c.invoice_id==Invoice.id,alloc.c.active.is_(True),
+        alloc.c.business_line_id.in_(meeting_lines)).exists()
+    claimable=or_(Invoice.direction=="input",and_(Invoice.direction=="output",meeting))
     if claim_status=="unassigned_business":conds.extend([Invoice.direction=="input",~active,~blocked])
-    elif claim_status=="available":conds.extend([Invoice.direction=="input",active,nonshared,or_(unclaimed_nonshared,~complete),~blocked])
-    elif claim_status=="claimed":conds.extend([Invoice.direction=="input",nonshared,~unclaimed_nonshared,complete,~blocked])
-    elif claim_status=="blocked_red":conds.extend([Invoice.direction=="input",blocked])
-    elif claim_status=="not_required":conds.append(or_(Invoice.direction=="output",and_(active,~nonshared,~blocked)))
+    elif claim_status=="available":conds.extend([claimable,active,nonshared,or_(unclaimed_nonshared,~complete),~blocked])
+    elif claim_status=="claimed":conds.extend([claimable,nonshared,~unclaimed_nonshared,complete,~blocked])
+    elif claim_status=="blocked_red":conds.extend([claimable,blocked])
+    elif claim_status=="not_required":conds.append(or_(and_(Invoice.direction=="output",~meeting),and_(Invoice.direction=="input",active,~nonshared,~blocked)))
     return conds
 
 @router.get("/finance/invoices")
@@ -359,12 +365,14 @@ def assign_whole_invoice(db, inv, line_id, u):
 
 @router.get("/project/inbox")
 def inbox(entity_id:int,business_line_id:int,claim:str=Query("all",pattern="^(all|claimed|unclaimed|blocked_red)$"),
-        after_id:int=0,limit:int=Query(100,ge=1,le=200),db:Session=Depends(get_db),u:CurrentUser=Depends(get_current_user)):
+        after_id:int=0,limit:int=Query(100,ge=1,le=200),direction:str=Query("input",pattern="^(input|output)$"),db:Session=Depends(get_db),u:CurrentUser=Depends(get_current_user)):
     check_scope(db,u,entity_id,business_line_id)
     # 公共分摊由财务直接归属，不进入任何项目的发票池。
-    if active_line(db,business_line_id).code=="shared":return []
+    line_code=active_line(db,business_line_id).code
+    if line_code=="shared":return []
+    if direction=="output" and line_code!="exhibition":fail("OUTPUT_CLAIM_SCOPE","仅会务会议开放单独的开具发票归属池",422)
     q=select(alloc).join(Invoice,Invoice.id==alloc.c.invoice_id).where(Invoice.entity_id==entity_id,
-      Invoice.direction=="input",
+      Invoice.direction==direction,
       alloc.c.business_line_id==business_line_id,alloc.c.active.is_(True),alloc.c.id>after_id)
     if active_line(db,business_line_id).code=="exhibition" and not set(u.roles)&set(FINANCE):
         from app.modules.projects.models import ExhibitionCostTarget
@@ -432,7 +440,7 @@ def classify_invoice(allocation_id:int,p:Classify,db:Session=Depends(get_db),u:C
     guard(db,inv,p.version)
     a=db.execute(select(alloc).where(alloc.c.id==allocation_id,alloc.c.active.is_(True))).mappings().first()
     if not a:fail("REVOKED","分配已撤回")
-    if inv.direction!="input": fail("NOT_INPUT_INVOICE","开具发票不进入领取池",422)
+    if inv.direction!="input" and active_line(db,a["business_line_id"]).code!="exhibition": fail("NOT_INPUT_INVOICE","开具发票不进入该业务领取池",422)
     if not p.reason.strip(): fail("REASON","请填写变更原因",422)
     if len(p.splits)>1: fail("SPLIT_NOT_SUPPORTED","一笔分配只能领取到一个项目",422)
     if not p.splits:
@@ -478,6 +486,7 @@ def claim_batch_impl(p:Claim,db:Session,u:CurrentUser,*,cost_claim=False,commit=
     invoice_ids=db.execute(select(alloc.c.invoice_id).where(alloc.c.id.in_(ids)).distinct()).scalars().all()
     lock_invoice_families(db,invoice_ids)
     for iid in sorted(invoice_ids): invoice(db,iid,True)
+    meeting_target=False
     if line.code=="exhibition":
         from app.modules.projects.models import ExhibitionTargetLink, ExhibitionProject
         from app.modules.projects.router import ensure_edit
@@ -491,6 +500,7 @@ def claim_batch_impl(p:Claim,db:Session,u:CurrentUser,*,cost_claim=False,commit=
             if not link:fail("LEGACY_TARGET","旧目标尚未绑定真实会务项目，请先人工核验",409)
             project=db.execute(select(ExhibitionProject).where(ExhibitionProject.id==link.project_id).with_for_update()).scalar_one()
             ensure_edit(db,u,project,"invoice")
+            meeting_target=True
             if project.status in {"archived","settled","cancelled"}:
                 fail("PROJECT_CLOSED","已结清、归档或取消的项目不能领取发票")
     locked=rows(db,select(alloc).where(alloc.c.id.in_(ids),alloc.c.active.is_(True)).order_by(alloc.c.id).with_for_update())
@@ -503,8 +513,8 @@ def claim_batch_impl(p:Claim,db:Session,u:CurrentUser,*,cost_claim=False,commit=
         inv=invoice(db,a["invoice_id"],True)
         if inv.entity_id!=p.entity_id or a["business_line_id"]!=p.business_line_id:
             fail("SCOPE_MISMATCH","发票 "+inv.invoice_no+" 不属于该主体和业务线",409)
-        if inv.direction!="input":
-            fail("NOT_INPUT_INVOICE","开具发票不进入项目领取池",422)
+        if inv.direction!="input" and not meeting_target:
+            fail("NOT_INPUT_INVOICE","开具发票只能归入具体会务会议，不进入团队或个人费用池",422)
         if inv.is_red:
             if inv.original_invoice_id is None:
                 fail("RED_NOT_LINKED","红票 "+inv.invoice_no+" 尚未关联原蓝票，不能领取",422)
@@ -573,14 +583,14 @@ def release_claim(allocation_id:int,p:Release,db:Session=Depends(get_db),u:Curre
     if active_line(db,p.business_line_id).code=="exhibition":
         from app.modules.projects.cost_claims import check_target_access
         for c in old:check_target_access(db,u,c["target_id"])
-    if active_line(db,p.business_line_id).code=="exhibition" and not set(u.roles)&set(FINANCE):
+    if active_line(db,p.business_line_id).code=="exhibition":
         from app.modules.projects.models import ExhibitionTargetLink, ExhibitionProject
         from app.modules.projects.router import ensure_edit
         for c in old:
             link=db.execute(select(ExhibitionTargetLink).where(ExhibitionTargetLink.target_id==c["target_id"])).scalar_one_or_none()
             if link:
-                project=db.get(ExhibitionProject,link.project_id)
-                ensure_edit(db,u,project,"invoice")
+                project=db.execute(select(ExhibitionProject).where(ExhibitionProject.id==link.project_id).with_for_update().execution_options(populate_existing=True)).scalar_one()
+                if not set(u.roles)&set(FINANCE):ensure_edit(db,u,project,"invoice")
                 if project.status in {"archived","settled","cancelled"}:
                     fail("PROJECT_CLOSED","已结清、归档或取消的项目须走财务调整")
     if not inv.is_red:
@@ -621,7 +631,7 @@ def claim_history(allocation_id:int,db:Session=Depends(get_db),u:CurrentUser=Dep
 
 
 @router.get("/project/archive")
-def project_archive(entity_id:int,business_line_id:int,target_id:int,db:Session=Depends(get_db),u:CurrentUser=Depends(get_current_user)):
+def project_archive(entity_id:int,business_line_id:int,target_id:int,direction:str|None=Query(None,pattern="^(input|output)$"),db:Session=Depends(get_db),u:CurrentUser=Depends(get_current_user)):
     """Meeting financial archive: only claimed amounts, never the whole invoice."""
     check_scope(db,u,entity_id,business_line_id)
     from app.modules.projects.cost_claims import check_target_access
@@ -635,6 +645,7 @@ def project_archive(entity_id:int,business_line_id:int,target_id:int,db:Session=
         a=db.execute(select(alloc).where(alloc.c.id==c["allocation_id"])).mappings().first()
         if not a or not a["active"]: continue
         inv=invoice(db,a["invoice_id"])
+        if direction and inv.direction!=direction: continue
         items.append({"allocation_id":a["id"],"invoice_id":inv.id,"invoice_no":inv.invoice_no,
             "direction":inv.direction,"issue_date":inv.issue_date,"counterparty_name":inv.counterparty_name,
             "currency":inv.currency_code,"net":str(c["net"]),"tax":str(c["tax"]),
