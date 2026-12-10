@@ -56,7 +56,7 @@ function currencyTotals(rows:Project[],getCurrency:(row:Project)=>string|undefin
     .map(([currency,value])=>currency+" "+formatMoneyUnits(value)).join(" / ")||"—";
 }
 
-export function ExhibitionWorkspace({currentUser,team=false,mode="management"}:{currentUser:UserProfile;team?:boolean;mode?:"management"|"funding"|"settlement"}){
+export function ExhibitionWorkspace({currentUser,team=false,mode="management",hideTitle=false}:{currentUser:UserProfile;team?:boolean;mode?:"management"|"settlement";hideTitle?:boolean}){
   const [projects,setProjects]=useState<Project[]>([]);
   const [scopes,setScopes]=useState<Scope[]>([]);
   const [projectQuery,setProjectQuery]=useState("");
@@ -76,7 +76,7 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management"}:{
   const [dashboardRevision,setDashboardRevision]=useState(0);
   const issueRequest=useRef<AbortController|null>(null);
   const loadVersion=useRef(0);
-  const [tab,setTab]=useState(mode==="funding"?"fundings":mode==="settlement"?"operating-report":"overview");
+  const [tab,setTab]=useState(mode==="settlement"?"operating-report":"overview");
   const [teamTab,setTeamTab]=useState("claims");
   const [data,setData]=useState<Row[]>([]);
   const [pool,setPool]=useState<Pool[]>([]);
@@ -198,7 +198,7 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management"}:{
   function openProject(id:number){
     setOpenProjectTabs(prev=>prev.includes(id)?prev:[...prev,id]);
     setSelected(id);
-    if(mode==="management")setTab("overview");
+    setTab(mode==="settlement"?"operating-report":"overview");
   }
   function closeProjectTab(key:string){
     const id=Number(key);
@@ -208,7 +208,7 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management"}:{
         const fallback=next[next.length-1];
         setSelected(fallback);
         if(!fallback)setDetail(null);
-        if(mode==="management")setTab("overview");
+        setTab(mode==="settlement"?"operating-report":"overview");
       }
       return next;
     });
@@ -251,7 +251,7 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management"}:{
       {title:"财务核对",render:(_:unknown,r:Row)=><Tag color={["verified","reimbursed"].includes(String(r.finance_state))?"green":"orange"}>{({verified:"已核对",reimbursed:"已报销",unmatched:"待核对",not_requested:"无需报销",self_paid:"个人承担",awaiting_submission:"待提交",pending_approval:"待审核",awaiting_payment:"待支付",partial_settlement:"部分核销",invalid:"需复核",needs_review:"需复核"} as Record<string,string>)[String(r.finance_state)]??"待核对"}</Tag>},
       {title:"操作",render:(_:unknown,r:Row)=><Button size="small" onClick={()=>showFinance(kind,r)}>详情</Button>} ];
   }
-  const label=team?"团队与个人费用":mode==="funding"?"合作资金总览":mode==="settlement"?"项目结算":"项目台账";
+  const label=team?"团队与个人费用":mode==="settlement"?"项目结算":"项目台账";
   const entityName=(id:number)=>scopes.find(s=>s.entity_id===id)?.entity_name??("经营主体 #"+id);
   const entityLabel=(p:Project)=>p.entity_name??entityName(p.entity_id);
   const visibleProjects=useMemo(()=>projects.filter(p=>{
@@ -347,11 +347,11 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management"}:{
     {key:"ledger",label:"项目台账",closable:false},
     ...openProjectTabs.map(id=>{const p=projects.find(item=>item.id===id);return {key:String(id),label:p?p.project_no+" · "+p.name:"项目 "+id,closable:true};})
   ];
-  return <section className="conference-workspace"><h2>{label}</h2>
+  return <section className="conference-workspace">{!hideTitle&&<h2>{label}</h2>}
     {team&&<Alert showIcon type="info" message="团队公共费用与具体项目分开；个人报销可属于会务业务但不强制绑定项目合同。" />}
     {failure&&<Alert style={{marginTop:8}} type="error" showIcon closable onClose={()=>setFailure("")} message={failure}/>}
     {!team&&openProjectTabs.length>0&&<Tabs className="conference-workspace-tabs" type="editable-card" hideAdd activeKey={selected?String(selected):"ledger"} items={workspaceItems}
-      onChange={key=>{if(key==="ledger"){setSelected(undefined);setDetail(null);setTab("overview")}else{setSelected(Number(key));if(mode==="management")setTab("overview")}}}
+      onChange={key=>{if(key==="ledger"){setSelected(undefined);setDetail(null);setTab(mode==="settlement"?"operating-report":"overview")}else{setSelected(Number(key));setTab(mode==="settlement"?"operating-report":"overview")}}}
       onEdit={(targetKey,action)=>{if(action==="remove"&&typeof targetKey==="string")closeProjectTab(targetKey)}} />}
     {team?<Space style={{margin:"12px 0"}}><Select style={{width:280}} placeholder="选择经营主体" value={entity} onChange={setEntity} options={scopes.map(s=>({value:s.entity_id,label:s.entity_name}))}/><Button onClick={()=>void reload()}>刷新</Button>{entity&&teamTab==="expenses"&&(owner||scopes.some(s=>s.entity_id===entity&&s.can_classify))&&<Button type="primary" onClick={()=>open("expense",{payer_type:"company",reimbursement_status:"none",category:"other"})}>登记团队费用</Button>}</Space>:detail?<Card size="small" style={{marginTop:8}} title={<Space wrap><span>{detail.project_no} · {detail.name}</span><Tag color={detail.status==="executing"?"green":detail.status==="closing"?"orange":"blue"}>{statuses[detail.status]??detail.status}</Tag></Space>} extra={<Space>
         {mode==="management"&&<>
@@ -359,12 +359,12 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management"}:{
           <Button onClick={()=>changeTab("attachments")}>项目档案</Button>
           <Button onClick={()=>changeTab("operating-report")}>生成决算</Button>
         </>}
-        <Dropdown menu={{items:[...(mode==="management"?[{key:"fundings",label:"合作资金"},{key:"members",label:"项目成员"}]:[]),{key:"refresh",label:"刷新项目数据"},{key:"back",label:"返回项目台账"}],onClick:({key})=>{if(key==="refresh")void reload();else if(key==="back"){setSelected(undefined);setDetail(null);setTab("overview")}else changeTab(key)}}}>
+        <Dropdown menu={{items:[...(mode==="management"?[{key:"members",label:"项目成员"}]:[]),{key:"refresh",label:"刷新项目数据"},{key:"back",label:"返回项目台账"}],onClick:({key})=>{if(key==="refresh")void reload();else if(key==="back"){setSelected(undefined);setDetail(null);setTab(mode==="settlement"?"operating-report":"overview")}else changeTab(key)}}}>
           <Button>更多</Button>
         </Dropdown>
       </Space>}>
       <Space wrap><span>经营主体：{detail.entity_name??entityName(detail.entity_id)}</span><span>项目类型：{projectTypeName(detail.project_type)}</span><span>举办地点：{[detail.city,detail.venue].filter(Boolean).join(" · ")||"未填写"}</span><span>举办日期：{[detail.starts_on,detail.ends_on].filter(Boolean).join(" ~ ")||"未填写"}</span><span>负责人：{detail.owner_name??"待指定"}</span></Space>
-    </Card>:<Card size="small" style={{marginTop:8}} title={mode==="management"?"项目列表":mode==="funding"?"选择项目查看合作资金":"选择项目查看结算"} extra={mode==="management"?<Space>
+    </Card>:<Card size="small" style={{marginTop:8}} title={mode==="management"?"项目列表":"选择项目查看结算"} extra={mode==="management"?<Space>
         <Button type="primary" disabled={!canCreate} onClick={()=>open("project",{project_type:"meeting"})}>新建项目</Button>
         <Button loading={importing} disabled={!canCreate} onClick={()=>importInput.current?.click()}>导入</Button>
         <input ref={importInput} type="file" accept=".csv,text/csv" style={{display:"none"}} onChange={e=>{const file=e.target.files?.[0];if(file)void importLedger(file);}}/>
@@ -432,8 +432,11 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management"}:{
       {teamTab==="claims"?entity&&scopes.find(s=>s.entity_id===entity)&&<CostClaimsPanel key={entity} entity={entity}
         line={scopes.find(s=>s.entity_id===entity)!.business_line_id} canWrite={owner||scopes.some(s=>s.entity_id===entity&&s.can_classify&&currentUser.roles.includes("ops_clerk"))} user={currentUser}/>
         :<ExpenseTable rows={data} loading={busy} categories={cats} onOpen={r=>showFinance("expense",r)}/>}</>:detail&&<>
-      {mode==="management"&&<div style={{display:"flex",alignItems:"center",gap:8}}>
-        <Tabs style={{flex:1}} activeKey={tab} onChange={changeTab} items={[
+      {(mode==="management"||mode==="settlement")&&<div style={{display:"flex",alignItems:"center",gap:8}}>
+        <Tabs style={{flex:1}} activeKey={tab} onChange={changeTab} items={mode==="settlement"?[
+          {key:"operating-report",label:"经营结算"},
+          {key:"fundings",label:"合作资金"},
+        ]:[
           {key:"overview",label:"项目概况"},
           {key:"contracts",label:"合同与协议"},
           {key:"tasks",label:"内部事项"},
@@ -445,13 +448,15 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management"}:{
           {key:"attachments",label:"项目附件"},
           {key:"operating-report",label:"项目结算"},
         ]}/>
-        <Dropdown menu={{items:[{key:"fundings",label:"合作资金"},{key:"members",label:"项目成员"}],onClick:({key})=>changeTab(key)}}>
-          <Button>更多</Button>
-        </Dropdown>
       </div>}
-      {tab==="overview"?<ProjectOverviewPanel key={detail.id} detail={detail} revision={dashboardRevision} onOpen={r=>void openIssue(r)} onTab={changeTab}/>:tab==="operating-report"?<>{mode==="settlement"&&<FundingSettlement key={detail.id} projectId={detail.id} canConfirm={canFinance&&allowed("funding")} onConfirmed={()=>{void loadProjects();void read<Project>(base+"/projects/"+detail.id).then(setDetail).catch(e=>setFailure(msg(e)))}}/>}<OperatingReport key={detail.id} projectId={detail.id}/></>:(tab==="invoices-input"||tab==="invoices-output")?<>
-        <Space wrap style={{marginBottom:8}}><Tag color="blue">进项已领取 {invoiceCounts.input} 张</Tag><Tag color="purple">销项已领取 {invoiceCounts.output} 张</Tag></Space>
-        <Alert showIcon type="info" message="进项、销项按方向一比一归入对应档案；财务分配到会务业务线的发票先进入待领取池，领取后才计入本项目，未领取的仍留在池中。"/>
+      {tab==="overview"?<ProjectOverviewPanel key={detail.id} detail={detail} revision={dashboardRevision} onOpen={r=>void openIssue(r)} onTab={changeTab}/>:tab==="operating-report"?<OperatingReport key={detail.id} projectId={detail.id}/>:tab==="fundings"&&mode==="settlement"?<>
+        <Space style={{marginBottom:8}}>
+          <Button onClick={()=>void reload()}>刷新合作资金</Button>
+          {allowed("funding")&&<Button type="primary" onClick={()=>open("funding")}>登记认缴投入</Button>}
+        </Space>
+        <FundingSettlement key={detail.id+"-"+dashboardRevision} projectId={detail.id} title="合作资金与最终结算" showFundingTable={false} canConfirm={canFinance&&allowed("funding")} onConfirmed={()=>{void loadProjects();void read<Project>(base+"/projects/"+detail.id).then(setDetail).catch(e=>setFailure(msg(e)))}}/>
+        <Table<Row> rowKey="id" size="small" loading={busy} dataSource={data} onRow={r=>detailRow(()=>showFinance("funding",r))} locale={{emptyText:"本项目暂无合作资金记录"}} columns={financeColumns("funding")}/>
+      </>:(tab==="invoices-input"||tab==="invoices-output")?<>
         <h4 style={{margin:"12px 0 8px"}}>本项目已领取 · {poolDirection==="input"?"进项（取得）":"销项（开具）"} · {invoiceRows.length} 张</h4>
         <Table rowKey="claim_id" size="small" loading={busy} dataSource={invoiceRows} onRow={r=>detailRow(()=>setInvoicePreview(claimPath(r)))} locale={{emptyText:"本项目暂无该方向已领取发票，可从下方待领取池勾选领取"}} columns={invoiceCols}/>
         {allowed("invoice")&&!allowedForPool(detail)&&<Alert type="warning" message="领取发票还需要系统中该经营主体的会务业务线领取权限。"/>}

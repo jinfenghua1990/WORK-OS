@@ -276,17 +276,9 @@ export const NAV_DOMAINS: NavDomain[] = [
             domainLabel: "会务项目",
           },
           {
-            path: "/projects/meetings/funding",
-            label: "合作资金总览",
-            subtitle: "跨项目查看认缴、真实到账、退还本金及利润分配；明细仍归属具体项目",
-            icon: ic(WalletOutlined),
-            domainKey: "projects",
-            domainLabel: "会务项目",
-          },
-          {
             path: "/projects/meetings/settlement",
             label: "项目结算",
-            subtitle: "按项目核对合同、收付款、费用与已过账损益",
+            subtitle: "统一管理项目经营结算与合作资金；按项目查看认缴、到账、退还本金、利润分配和已过账损益",
             icon: ic(ReconciliationOutlined),
             domainKey: "projects",
             domainLabel: "会务项目",

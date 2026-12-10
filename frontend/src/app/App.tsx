@@ -22,6 +22,7 @@ import {
 } from "../modules/treasury/TreasuryViews";
 import { MeetingsOverview } from "../modules/projects/MeetingsOverview";
 import { ExhibitionWorkspace } from "../modules/projects/ExhibitionWorkspace";
+import { MeetingSettlementWorkspace } from "../modules/projects/MeetingSettlementWorkspace";
 import { InvoiceRegisterPage } from "../modules/treasury/InvoiceRegisterPage";
 import { CoffeeInventoryPage, CoffeeItemArchivePage, CoffeePackagingRecipePage, CoffeeProcurementPage, CoffeeSalesPage } from "../modules/coffee/CoffeeViews";
 import { BusinessScopeAdmin, FinanceAssignmentPage, ProjectInvoiceInbox, SharedInvoicePage } from "../modules/business_bridge/BusinessBridgePages";
@@ -168,10 +169,12 @@ function AuthenticatedWorkbench({
     [navigate],
   );
 
-  // 旧采购页地址兼容：统一跳转到「采购正品」
+  // 旧地址兼容：旧采购页跳转到采购正品；旧合作资金页跳转到统一结算模块的合作资金 TAB。
   useEffect(() => {
     if (location.pathname === "/coffee/procurement") {
       navigate("/coffee/purchase/finished", { replace: true });
+    } else if (location.pathname === "/projects/meetings/funding") {
+      navigate("/projects/meetings/settlement?view=funding", { replace: true });
     }
   }, [location.pathname, navigate]);
 
@@ -241,10 +244,8 @@ function AuthenticatedWorkbench({
         return <MeetingsOverview />;
       case "/projects/exhibitions":
         return <ExhibitionWorkspace key="meetings" currentUser={user} />;
-      case "/projects/meetings/funding":
-        return <ExhibitionWorkspace key="meeting-funding" currentUser={user} mode="funding" />;
       case "/projects/meetings/settlement":
-        return <ExhibitionWorkspace key="meeting-settlement" currentUser={user} mode="settlement" />;
+        return <MeetingSettlementWorkspace key="meeting-settlement" currentUser={user} initialTab={new URLSearchParams(location.search).get("view")==="funding"?"funding":"settlement"} />;
       case "/projects/exhibitions/team":
         return <ExhibitionWorkspace key="team" currentUser={user} team />;
       case "/projects/exhibitions/invoices":

@@ -9,7 +9,7 @@ const fields:[string,string][]=[
   ["committed_amount","认缴投入"],["verified_amount","真实到账"],["verified_outstanding","未到账认缴"],["principal_return_planned","计划退回本金"],
   ["principal_return_verified","实际退回本金"],["remaining_principal","尚未退回本金"],["profit_distribution_planned","约定利润分配"],["profit_distribution_verified","实际利润分配"],
 ];
-export function FundingSettlement({projectId,canConfirm,onConfirmed}:{projectId:number;canConfirm:boolean;onConfirmed:()=>void}){
+export function FundingSettlement({projectId,canConfirm,onConfirmed,title="会议最终结算",showFundingTable=true}:{projectId:number;canConfirm:boolean;onConfirmed:()=>void;title?:string;showFundingTable?:boolean}){
   const [data,setData]=useState<Summary|null>(null);
   const [error,setError]=useState("");
   const [busy,setBusy]=useState(false);
@@ -30,12 +30,12 @@ export function FundingSettlement({projectId,canConfirm,onConfirmed}:{projectId:
       setOpen(false);refresh(n=>n+1);onConfirmed();
     }catch(e){setError(msg(e))}finally{setBusy(false)}
   }
-  return <Card title="会议最终结算" size="small" loading={busy&&!open} style={{marginBottom:12}}>
+  return <Card title={title} size="small" loading={busy&&!open} style={{marginBottom:12}}>
     {error&&<Alert type="error" showIcon message={error}/>}
     <Alert type="info" showIcon message="总账损益不等于可直接分配的现金；按合作协议和实际财务核对确认，资金退回及利润分配不计入项目经营收入或费用。"/>
     {data&&(data.funding_count===0?<><p>本会议没有合作资金记录，按普通会议结算。</p><Space><Button onClick={()=>refresh(x=>x+1)}>刷新结算数据</Button>{["settled","archived","cancelled"].includes(String(data.project_status))?<Tag>{data.project_status==="cancelled"?"已取消":"已结清 / 归档"}</Tag>:canConfirm&&<Button type="primary" onClick={()=>{setReason("");setAccept(false);setError("");setOpen(true)}}>最终确认并结清项目</Button>}</Space></>:<>
       <Details row={data} fields={[["currency","业务币种"],["accounting_profit","累计账面利润（总账）"],["accounting_currency","总账币种"],["unallocated_profit_limit","账面利润尚未列入分配计划的上限"],["verified_cooperation_net_cash","合作资金净流入"],...fields]}/>
-      <Table<DetailRow> size="small" rowKey="id" dataSource={data.fundings} scroll={{x:1200}} columns={[{title:"合作人",dataIndex:"investor_name"},...fields.map(([dataIndex,title])=>({dataIndex,title})),{title:"待核对付款",dataIndex:"payout_pending_count"}]}/>
+      {showFundingTable&&<Table<DetailRow> size="small" rowKey="id" dataSource={data.fundings} scroll={{x:1200}} columns={[{title:"合作人",dataIndex:"investor_name"},...fields.map(([dataIndex,title])=>({dataIndex,title})),{title:"待核对付款",dataIndex:"payout_pending_count"}]}/>}
       {data.issues.length>0&&<Alert type="warning" showIcon message="结算待处理事项" description={<ul>{data.issues.map((x,i)=><li key={i}>{x}</li>)}</ul>}/>}
       <Space style={{marginTop:12}}>
         <Button onClick={()=>refresh(x=>x+1)}>刷新结算数据</Button>

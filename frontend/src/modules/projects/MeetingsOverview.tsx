@@ -1,6 +1,5 @@
 import { Alert, Button, Card, Input, Space, Table, Tag } from "antd";
 import { useEffect, useState } from "react";
-import { CooperationOverview } from "./CooperationOverview";
 import { apiFetch } from "../../shared/api/client";
 
 type Row={id?:number;entity_id:number;entity_name:string;currency:string;project_no?:string;name?:string;status?:string;line_count?:number;project_count?:number;booked_project_count?:number;revenue:string|null;expense:string|null;profit:string|null};
@@ -34,6 +33,5 @@ export function MeetingsOverview(){
     <Card size="small" title="会议明细" style={{marginTop:12}}>
       <Table loading={loading} size="small" rowKey={r=>String(r.id)} dataSource={data?.projects??[]} columns={[{title:"经营主体",dataIndex:"entity_name"},{title:"会议编号",dataIndex:"project_no"},{title:"名称",dataIndex:"name"},{title:"状态",dataIndex:"status",render:v=><Tag>{status[v]??v}</Tag>},{title:"本位币",dataIndex:"currency"},...moneyColumns]}/>
     </Card>
-    <CooperationOverview/>
   </section>
 }
