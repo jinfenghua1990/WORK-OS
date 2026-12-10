@@ -253,8 +253,8 @@ export const NAV_DOMAINS: NavDomain[] = [
         items: [
           {
             path: "/projects/meetings/overview",
-            label: "经营总览",
-            subtitle: "按经营主体查看各会议已归属总账损益",
+            label: "会务总览",
+            subtitle: "按经营主体查看会议损益及合作资金汇总",
             icon: ic(PieChartOutlined),
             domainKey: "projects",
             domainLabel: "会务项目",

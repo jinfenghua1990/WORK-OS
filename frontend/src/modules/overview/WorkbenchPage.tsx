@@ -152,7 +152,7 @@ const GROUPS: { key: string; label: string; rows: WorkbenchEntry[] }[] = [
       },
       {
         path: "/projects/meetings/overview",
-        label: "会务经营总览",
+        label: "会务总览",
         detail: "按主体核对各会议已归属损益",
         icon: <ProjectOutlined />,
       },

@@ -10,6 +10,13 @@ def test_conference_labels_and_categories(stage2_client):
     line = next(x for x in client.get("/api/v1/foundation/business-lines").json() if x["code"] == "exhibition")
     assert line["id"] == lines["exhibition"]
     assert line["name"] == "会务项目"
+    role=next(r for r in client.get("/api/v1/foundation/roles").json() if r["code"]=="ops_clerk")
+    assert role["description"]=="咖啡采销、盘点与会务项目单据录入与导入"
+    accounts={r["code"]:r for r in client.get("/api/v1/ledger/accounts").json()}
+    assert accounts["1406"]["name"]=="发出商品（样品与在途）"
+    assert accounts["1406"]["category"]=="asset"
+    assert accounts["660102"]["name"]=="销售费用-会务及样品费"
+    assert accounts["660102"]["category"]=="expense"
     response = client.post(BASE + "/projects", json={
         "entity_id": eid, "name": "酒店学术会议", "venue": "测试酒店",
         "starts_on": "2026-12-18", "ends_on": "2026-12-20"})

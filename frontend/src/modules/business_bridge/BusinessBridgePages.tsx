@@ -356,7 +356,7 @@ export function ProjectInvoiceInbox({businessCode,currentUser}:{businessCode:"co
                   :<span className="muted">—</span>},
               ]}/>
             </>}
-            {!targetId&&<Alert type="warning" showIcon message="请先选择一个会议；会务会议通过会议管理建立。"/>}
+            {!targetId&&<Alert type="warning" showIcon message="请先选择一个会议；会议通过会议管理建立。"/>}
             {businessCode!=="exhibition"&&<div style={{marginTop:18}}>
               <h4 style={{margin:"0 0 8px"}}>合同管理</h4>
               {canWrite&&<Space wrap style={{marginBottom:10}}>
@@ -393,7 +393,7 @@ export function ProjectInvoiceInbox({businessCode,currentUser}:{businessCode:"co
           已选 <b>{claimPick.length}</b> 张，未税合计{" "}
           <b>{claimRows.filter(r=>claimPick.includes(r.id)).reduce((s,r)=>s+Number(r.net),0).toFixed(2)}</b>
         </div>
-        <Input.TextArea placeholder="领取原因（必填，例如：ZH-20261208-01 公立医院高质量发会务议费用归集）"
+        <Input.TextArea placeholder="领取原因（必填，例如：ZH-20261208-01 公立医院高质量发展会议费用归集）"
           value={claimReason} onChange={e=>setClaimReason(e.target.value)}/>
       </Modal>
       <Modal open={!!releaseRow} title={"撤回领取："+(releaseRow?.invoice_no??"")} width={560}
