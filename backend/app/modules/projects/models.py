@@ -292,6 +292,19 @@ class ExhibitionExpense(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 
+class ExhibitionExpensePaymentRef(Base):
+    """Reuse a verified project payment without copying its bank/ledger facts."""
+    __tablename__ = "exhibition_expense_payment_refs"
+    __table_args__ = (
+        UniqueConstraint("payment_id",name="uq_ex_expense_payment_ref"),
+        ForeignKeyConstraint(["project_id","expense_id"],["exhibition_expenses.project_id","exhibition_expenses.id"],name="fk_ex_exp_pay_expense"),
+        ForeignKeyConstraint(["project_id","payment_id"],["exhibition_payments.project_id","exhibition_payments.id"],name="fk_ex_exp_pay_payment"),
+    )
+    expense_id: Mapped[int] = mapped_column(BigInteger,primary_key=True)
+    payment_id: Mapped[int] = mapped_column(BigInteger,primary_key=True)
+    project_id: Mapped[int] = mapped_column(BigInteger,nullable=False)
+
+
 class ExhibitionTask(Base):
     __tablename__ = "exhibition_tasks"
     __table_args__ = (_in("status", TASK_STATUSES, "ck_exhibition_task_status"),)
@@ -405,8 +418,11 @@ class ExhibitionFinanceLink(Base):
     __table_args__ = (
         *[Index("uq_ex_fin_link_active_" + key, key, unique=True,
                 postgresql_where=text("released_at IS NULL AND " + key + " IS NOT NULL"))
-          for key in ("bank_tx_id", "advance_item_id", "payment_id", "expense_id", "payout_id")],
+          for key in ("bank_tx_id", "advance_item_id", "payment_id", "payout_id")],
         Index("ix_ex_fin_link_funding", "funding_id"),
+        Index("uq_ex_fin_link_active_expense_advance","expense_id",unique=True,
+              postgresql_where=text("released_at IS NULL AND expense_id IS NOT NULL AND advance_item_id IS NOT NULL")),
+        Index("ix_ex_fin_link_expense","expense_id"),
         CheckConstraint(
             "(payout_id IS NULL AND ((bank_tx_id IS NOT NULL AND advance_item_id IS NULL AND expense_id IS NULL "
             "AND ((funding_id IS NOT NULL AND payment_id IS NULL) OR (funding_id IS NULL AND payment_id IS NOT NULL))) "

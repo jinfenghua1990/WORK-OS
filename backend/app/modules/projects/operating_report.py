@@ -131,8 +131,8 @@ def reconciliations(db: Session, project: ExhibitionProject):
             fin.Link.bank_tx_id.is_not(None))).all()
     for expense,link in direct_expenses:
         view=fin.link_view(db,link,"expense",expense,project)
-        detail={"record_type":"expense","record_id":expense.id,"reference":expense.description,
-                "date":expense.incurred_on.isoformat(),"direction":"out","amount":str(expense.amount),
+        detail={"record_type":"expense","record_id":expense.id,"finance_link_id":link.id,"reference":expense.description,
+                "date":view.get("date",expense.incurred_on.isoformat()),"direction":"out","amount":view["amount"],
                 "currency":project.budget_currency,"contract_id":expense.contract_id,"finance_state":view["state"]}
         if view["state"]!="verified":
             issue("unverified_payment",**detail)

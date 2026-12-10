@@ -1,4 +1,5 @@
-"""One expense row links original invoice claim, finance payment and optional contract."""
+"""One expense row links an original invoice claim, whole payments and optional contract."""
+from decimal import Decimal
 from pydantic import BaseModel, Field
 from sqlalchemy import select, or_
 
@@ -6,7 +7,7 @@ from app.core.errors import AppError
 from app.modules.business_bridge.models import alloc, classify
 from app.modules.treasury.models import Invoice
 from .models import (ExhibitionContract, ExhibitionCostClaim, ExhibitionCostTarget, ExhibitionExpense,
-                     ExhibitionInvoiceLink, ExhibitionPayment, ExhibitionTargetLink)
+                     ExhibitionInvoiceLink, ExhibitionPayment, ExhibitionTargetLink, ExhibitionExpensePaymentRef)
 from . import finance_links as fin
 
 
@@ -14,6 +15,7 @@ class ReferencesIn(BaseModel):
     claim_id: int | None = Field(default=None,gt=0)
     contract_id: int | None = Field(default=None,gt=0)
     payment_id: int | None = Field(default=None,gt=0)
+    payment_ids: list[int] | None = Field(default=None,max_length=100)
 
 
 def fail(code, message, status=409):
@@ -81,6 +83,35 @@ def linked_claims(db,expense,project):
         .order_by(classify.c.id)).mappings().all()
 
 
+def payment_tracking(expense,data,links,verified):
+    amount=expense.amount
+    paid=Decimal(data.get("verified_amount","0"))
+    self_paid=expense.payer_type=="employee" and expense.reimbursement_status=="self_paid"
+    result={}
+    result["paid_amount"]=str(paid)
+    result["unpaid_amount"]=str(Decimal("0") if self_paid else max(amount-paid,Decimal("0")))
+    result["self_paid_amount"]=str(amount if self_paid else Decimal("0"))
+    result["missing_invoice_amount"]=str(amount if data["invoice_state"]=="missing" else Decimal("0"))
+    review=data.get("finance_state") in {"invalid","needs_review"} or paid>amount
+    batch=expense.payer_type=="employee" and (any(x.get("bank_batch") for x in links) or (paid>0 and not verified))
+    state=("review" if review else "self_paid" if self_paid else "batch_review" if batch else
+           "paid" if paid==amount and amount>0 else "partial" if paid>0 else "unpaid")
+    result["payment_state"]=state
+    invoice_state=data["invoice_state"]
+    if invoice_state=="review" or state=="review": follow="review"
+    elif state=="batch_review": follow="batch_review"
+    elif state=="self_paid": follow="self_paid" if invoice_state=="matched" else "awaiting_invoice"
+    elif invoice_state=="matched" and state=="paid": follow="complete"
+    elif invoice_state=="missing" and state=="paid": follow="awaiting_invoice"
+    elif state=="partial": follow="partial_payment"
+    elif invoice_state=="matched": follow="awaiting_payment"
+    else: follow="pending"
+    result["followup_state"]=follow
+    # Preserve the previous generic contract for callers; only fully matched rows close.
+    result["reference_state"]=follow if follow in {"complete","review","batch_review","self_paid"} else "pending"
+    return result
+
+
 def decorate(db,expense,project,data):
     rows=linked_claims(db,expense,project)
     # Existing inactive or incompatible bindings remain visible, not silently cleared.
@@ -92,13 +123,13 @@ def decorate(db,expense,project,data):
     data["contract_no"]=contract.contract_no if contract else None
     data["contract_name"]=contract.name if contract else None
     links=data.get("finance_links",[])
-    verified=next((x for x in links if x["state"] in {"verified","reimbursed"} and x.get("bank_tx_id")),None)
-    data["bank_reference"]=(verified.get("bank_reference") or verified.get("reference")) if verified else None
-    data["bank_tx_id"]=verified.get("bank_tx_id") if verified else None
-    data["reference_state"]=("complete" if data["invoice_state"]=="matched" and verified else
-        "review" if data["invoice_state"]=="review" or data.get("finance_state")=="invalid" else
-        "batch_review" if data["invoice_state"]=="matched" and any(x.get("bank_batch") for x in links) else
-        "self_paid" if data["invoice_state"]=="matched" and expense.payer_type=="employee" and expense.reimbursement_status=="self_paid" else "pending")
+    verified=[x for x in links if x["state"] in {"verified","reimbursed"} and x.get("bank_tx_id")]
+    data["bank_reference"]=(verified[0].get("bank_reference") or verified[0].get("reference")) if len(verified)==1 else None
+    data["bank_tx_id"]=verified[0].get("bank_tx_id") if len(verified)==1 else None
+    data["bank_payment_count"]=len({x["bank_tx_id"] for x in verified})
+    data["payment_ids"]=fin.expense_payment_ids(db,expense)
+    data.update(payment_tracking(expense,data,links,verified))
+    data["payment_currency"]=fin.scope_values(expense,project)[3]
     return data
 
 
@@ -118,15 +149,17 @@ def candidates(db,user,expense_id):
             select(ExhibitionContract).where(ExhibitionContract.project_id==project.id,
                  ExhibitionContract.direction=="expense").order_by(ExhibitionContract.id)).scalars()]
         if expense.payer_type!="employee" and user.roles & fin.FINANCE:
-            used=select(ExhibitionExpense.payment_id).where(ExhibitionExpense.payment_id.is_not(None),
-                ExhibitionExpense.id!=expense.id)
+            selected=set(fin.expense_payment_ids(db,expense))
             for payment in db.execute(select(ExhibitionPayment).where(ExhibitionPayment.project_id==project.id,
-                ExhibitionPayment.direction=="out",ExhibitionPayment.amount==expense.amount,
-                ExhibitionPayment.id.not_in(used))).scalars():
+                ExhibitionPayment.direction=="out",ExhibitionPayment.amount>0,ExhibitionPayment.amount<=expense.amount)
+                .order_by(ExhibitionPayment.paid_on.desc(),ExhibitionPayment.id.desc())).scalars():
+                if payment.id not in selected and fin.payment_used(db,payment.id,expense.id):continue
                 info=fin.enrich(db,"payment",payment,project,{})
-                if info["finance_state"]=="verified":
+                if payment.id in selected or info["finance_state"]=="verified":
                     payments.append({"id":payment.id,"contract_id":payment.contract_id,"date":payment.paid_on.isoformat(),
-                        "counterparty":payment.counterparty,"bank_reference":info["finance_links"][0].get("reference")})
+                        "amount":str(payment.amount),"counterparty":payment.counterparty,
+                        "bank_reference":info["finance_links"][0].get("reference") if info["finance_links"] else "待核对",
+                        "state":info["finance_state"]})
     return {"invoices":result,"contracts":contracts,"payments":payments}
 
 
@@ -136,7 +169,7 @@ def set_invoice(db,user,expense,project,claim_id,contract_id):
         ExhibitionInvoiceLink.expense_id==expense.id).with_for_update()).scalars().all()
     if len(existing)==1 and existing[0].claim_id==claim_id:
         return
-    if existing and (fin.active_links(db,"expense",expense.id) or expense.payment_id):
+    if existing and (fin.active_links(db,"expense",expense.id) or fin.expense_payment_ids(db,expense)):
         fail("EXPENSE_REFERENCE_IN_USE","先解除已核对财务关联，才能更换发票")
     if claim_id is None:
         for item in existing:db.delete(item)
@@ -180,29 +213,48 @@ def save(db,user,expense_id,payload):
         ExhibitionInvoiceLink.expense_id==expense.id)).scalars()]
     fields=payload.model_fields_set
     contract_id=payload.contract_id if "contract_id" in fields else expense.contract_id
-    payment_id=payload.payment_id if "payment_id" in fields else expense.payment_id
+    old_payments=fin.expense_payment_ids(db,expense)
+    if "payment_id" in fields and "payment_ids" in fields:
+        fail("EXPENSE_PAYMENT_FIELDS","请只传 payment_ids 或兼容字段 payment_id",422)
+    if "payment_ids" in fields: payment_ids=payload.payment_ids or []
+    elif "payment_id" in fields: payment_ids=[payload.payment_id] if payload.payment_id else []
+    else: payment_ids=old_payments
+    if any(i<=0 for i in payment_ids) or len(set(payment_ids))!=len(payment_ids):
+        fail("EXPENSE_PAYMENT_IDS","付款编号无效或重复",422)
+    payment_ids=sorted(payment_ids)
     if contract_id:
         contract=db.get(ExhibitionContract,contract_id)
         if not project or not contract or contract.project_id!=project.id or contract.direction!="expense":
             fail("EXPENSE_CONTRACT_SCOPE","只能选择本会议的支出合同")
-    if payment_id!=expense.payment_id:
+    if payment_ids!=old_payments:
         fin.require_finance(user)
-        if fin.active_links(db,"expense",expense.id):
-            fail("EXPENSE_PAYMENT_EXISTS","请先解除该支出已有财务关联")
-    if payment_id:
-        payment=db.execute(select(ExhibitionPayment).where(ExhibitionPayment.id==payment_id).with_for_update()).scalar_one_or_none()
-        if (not project or not payment or payment.project_id!=project.id or payment.direction!="out" or
-                expense.payer_type=="employee" or payment.amount!=expense.amount or payment.contract_id!=contract_id):
-            fail("EXPENSE_PAYMENT_SCOPE","收付款必须属于本会议、同合同（或均无合同）、等额且为付款")
-        if db.execute(select(ExhibitionExpense.id).where(ExhibitionExpense.payment_id==payment_id,ExhibitionExpense.id!=expense.id)).first():
-            fail("EXPENSE_PAYMENT_USED","该付款已关联其他支出")
-        if payment_id!=expense.payment_id and fin.enrich(db,"payment",payment,project,{})["finance_state"]!="verified":
-            fail("EXPENSE_PAYMENT_UNVERIFIED","只允许引用有效财务核对的付款")
+    if payment_ids and (not project or expense.payer_type=="employee"):
+        fail("EXPENSE_PAYMENT_SCOPE","个人垫付或团队费用不能引用会议付款")
+    if payment_ids:
+        payments=db.execute(select(ExhibitionPayment).where(ExhibitionPayment.id.in_(payment_ids))
+            .order_by(ExhibitionPayment.id)).scalars().all()
+        if len(payments)!=len(payment_ids):
+            fail("EXPENSE_PAYMENT_SCOPE","所选付款不存在")
+        for payment in payments:
+            if (payment.project_id!=project.id or payment.direction!="out" or not 0<payment.amount<=expense.amount
+                    or payment.contract_id!=contract_id):
+                fail("EXPENSE_PAYMENT_SCOPE","收付款必须属于本会议、同合同（或均无合同）且为有效付款")
+            if fin.payment_used(db,payment.id,expense.id):
+                fail("EXPENSE_PAYMENT_USED","该付款已关联其他支出")
+            if payment.id not in old_payments and fin.enrich(db,"payment",payment,project,{})["finance_state"]!="verified":
+                fail("EXPENSE_PAYMENT_UNVERIFIED","只允许引用有效财务核对的付款")
+    if payment_ids!=old_payments and fin.reserved_expense(db,expense,payment_ids)>expense.amount:
+        fail("EXPENSE_PAYMENT_OVERFLOW","关联付款累计超过支出金额")
     if "claim_id" in fields:
         set_invoice(db,user,expense,project,payload.claim_id,contract_id)
     expense.contract_id=contract_id
-    expense.payment_id=payment_id
+    if payment_ids!=old_payments:
+        db.execute(ExhibitionExpensePaymentRef.__table__.delete().where(ExhibitionExpensePaymentRef.expense_id==expense.id))
+        for i in payment_ids:
+            db.add(ExhibitionExpensePaymentRef(expense_id=expense.id,payment_id=i,project_id=project.id))
+        # Retain legacy single-reference response for older clients; new list is authoritative.
+        expense.payment_id=payment_ids[0] if len(payment_ids)==1 else None
     audit(db,user,"exhibition.expense.references","exhibition_expense",expense.id,
-          before={**before,"claim_ids":old_claims},after={**as_dict(expense),"requested":payload.model_dump(exclude_unset=True)})
+          before={**before,"claim_ids":old_claims,"payment_ids":old_payments},after={**as_dict(expense),"payment_ids":payment_ids,"requested":payload.model_dump(exclude_unset=True)})
     db.commit()
     return decorate(db,expense,project,fin.enrich(db,"expense",expense,project,as_dict(expense)))

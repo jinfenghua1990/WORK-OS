@@ -18,7 +18,7 @@ from app.modules.ledger.service import ensure_period_open
 from app.modules.treasury.models import BankTransaction, BankTxAllocation, Invoice, PersonalAdvance, PersonalAdvanceItem
 from app.modules.business_bridge.models import alloc, classify
 from .models import (ExhibitionFinanceLink as Link, ExhibitionFunding, ExhibitionPayment,
-                     ExhibitionExpense, ExhibitionProject, ExhibitionTargetLink, ExhibitionFundingPayout)
+                     ExhibitionExpense, ExhibitionProject, ExhibitionTargetLink, ExhibitionFundingPayout, ExhibitionExpensePaymentRef)
 
 Kind = Literal["funding", "payment", "expense", "payout"]
 TARGETS = {"funding": ExhibitionFunding, "payment": ExhibitionPayment, "expense": ExhibitionExpense, "payout": ExhibitionFundingPayout}
@@ -88,6 +88,46 @@ def active_links(db, kind, target_id):
         Link.released_at.is_(None)).order_by(Link.id)).scalars().all()
 
 
+def expense_payment_ids(db, expense):
+    ids=set(db.execute(select(ExhibitionExpensePaymentRef.payment_id).where(
+        ExhibitionExpensePaymentRef.expense_id==expense.id)).scalars())
+    if expense.payment_id is not None:ids.add(expense.payment_id)
+    return sorted(ids)
+
+
+def payment_used(db,payment_id,exclude_expense_id=None):
+    q=select(ExhibitionExpensePaymentRef.expense_id).where(ExhibitionExpensePaymentRef.payment_id==payment_id)
+    legacy=select(ExhibitionExpense.id).where(ExhibitionExpense.payment_id==payment_id)
+    if exclude_expense_id is not None:
+        q=q.where(ExhibitionExpensePaymentRef.expense_id!=exclude_expense_id)
+        legacy=legacy.where(ExhibitionExpense.id!=exclude_expense_id)
+    return bool(db.execute(q.limit(1)).first() or db.execute(legacy.limit(1)).first())
+
+
+def reserved_expense(db,expense,payment_ids=None):
+    """Include invalid-but-active references until an explicit finance correction."""
+    directly=sum((db.get(BankTransaction,x.bank_tx_id).amount for x in active_links(db,"expense",expense.id)
+                  if x.bank_tx_id is not None),ZERO)
+    ids=expense_payment_ids(db,expense) if payment_ids is None else payment_ids
+    return directly+sum((db.get(ExhibitionPayment,i).amount for i in ids),ZERO)
+
+
+def expense_payment_views(db,expense,project):
+    views=[]
+    for i in expense_payment_ids(db,expense):
+        p=db.get(ExhibitionPayment,i)
+        links=active_links(db,"payment",i)
+        if (p and project and p.project_id==project.id and p.direction=="out" and
+                p.amount>ZERO and p.amount<=expense.amount and p.contract_id==expense.contract_id and
+                expense.payer_type!="employee" and links):
+            v=link_view(db,links[0],"payment",p,project)
+        else:
+            v={"id":-i,"source_id":i,"state":"invalid","reference":"项目付款 #"+str(i),
+               "amount":str(p.amount) if p else "0","accounts":[]}
+        views.append({**v,"inherited_payment":True,"payment_id":i})
+    return views
+
+
 def assert_editable(db, kind, target_id, deletion=False):
     # History remains referentially intact, including released links.
     q = select(Link.id).where(target_column(kind)==target_id)
@@ -117,8 +157,8 @@ def bank_check(db, kind, target, project, tx):
         fail("FUNDING_BANK_INVALID", "项目投入仅可关联已过账的直接科目收款")
     if kind == "payment" and (tx.direction != target.direction or tx.amount != target.amount or target.payer_type == "employee"):
         fail("PAYMENT_BANK_MISMATCH", "银行流水方向、金额或付款人不符；个人垫付请走报销")
-    if kind == "expense" and (target.payer_type == "employee" or tx.direction != "out" or tx.amount != target.amount):
-        fail("EXPENSE_BANK_MISMATCH", "仅非个人垫付支出可整笔匹配等额付款流水")
+    if kind == "expense" and (target.payer_type == "employee" or tx.direction != "out" or not ZERO < tx.amount <= target.amount):
+        fail("EXPENSE_BANK_MISMATCH", "仅非个人垫付支出可整笔匹配正数、不超过支出金额的付款流水")
     accounts = []
     if tx.accounting_mode == "direct":
         rows = db.execute(select(BankTxAllocation, Account)
@@ -217,7 +257,7 @@ def link_view(db, link, kind, target, project):
     try:
         if link.bank_tx_id is not None:
             tx=db.get(BankTransaction,link.bank_tx_id)
-            out.update(bank_tx_id=tx.id,reference=tx.source_key,amount=str(tx.amount),currency=tx.currency_code,date=tx.tx_date.isoformat())
+            out.update(bank_tx_id=tx.id,reference=tx.source_key,amount=str(tx.amount),currency=tx.currency_code,date=tx.tx_date.isoformat(),counterparty=tx.counterparty_raw)
             accounts=bank_check(db,kind,target,project,tx)
             out.update(accounts=accounts,state="verified")
         else:
@@ -247,29 +287,26 @@ def link_view(db, link, kind, target, project):
 
 def enrich(db, kind, target, project, data):
     links=[link_view(db,x,kind,target,project) for x in active_links(db,kind,target.id)]
+    if kind=="expense" and target.payer_type!="employee":
+        links+=expense_payment_views(db,target,project)
     data["finance_links"]=links
-    data["verified_amount"]=str(sum((Decimal(x["amount"]) for x in links if x["state"] in {"verified","reimbursed"}),ZERO))
+    verified=sum((Decimal(x["amount"]) for x in links if x["state"] in {"verified","reimbursed"}),ZERO)
+    data["verified_amount"]=str(verified)
     data["finance_state"]=links[0]["state"] if kind!="funding" and links else ("verified" if links and all(x["state"]=="verified" for x in links) else "needs_review" if links else "unmatched")
-    if kind=="expense" and not links:
-        if target.payment_id is not None:
-            payment=db.get(ExhibitionPayment,target.payment_id)
-            payment_links=active_links(db,"payment",payment.id) if payment else []
-            if (payment and payment.project_id==target.project_id and payment.direction=="out" and
-                    payment.amount==target.amount and payment.contract_id==target.contract_id and target.payer_type!="employee" and payment_links):
-                inherited=link_view(db,payment_links[0],"payment",payment,project)
-                data["finance_links"]=[{**inherited,"inherited_payment":True}]
-                data["finance_state"]=inherited["state"]
-                data["verified_amount"]=inherited["amount"] if inherited["state"]=="verified" else "0"
+    if kind=="expense":
+        if target.payer_type!="employee":
+            if any(x["state"]!="verified" for x in links) or verified>target.amount:
+                data["finance_state"]="needs_review"
+            elif verified==target.amount and links:
+                data["finance_state"]="verified"
+            elif verified>ZERO:
+                data["finance_state"]="partial_payment"
             else:
                 data["finance_state"]="unmatched"
-        elif target.payer_type!="employee":
-            data["finance_state"]="unmatched"
-        elif target.reimbursement_status=="self_paid":
-            data["finance_state"]="self_paid"
-        else:
-            data["finance_state"]="awaiting_submission"
+        elif not links:
+            data["finance_state"]="self_paid" if target.reimbursement_status=="self_paid" else "awaiting_submission"
     if kind=="funding":
-        data["verified_outstanding"]=str(target.committed_amount-Decimal(data["verified_amount"]))
+        data["verified_outstanding"]=str(target.committed_amount-verified)
     return data
 
 
@@ -281,8 +318,6 @@ def candidates(db, kind, target_id, after_id, u):
         fail("PAYOUT_CANCELLED","已取消的付款计划不能匹配流水")
     entity,line,pid,currency=scope_values(target,project)
     result=[]
-    if kind=="expense" and target.payment_id is not None:
-        return {"items":[],"next_after_id":None}
     if kind=="expense" and target.payer_type=="employee":
         q=select(PersonalAdvanceItem,PersonalAdvance).join(PersonalAdvance,PersonalAdvance.id==PersonalAdvanceItem.advance_id).where(
             PersonalAdvance.entity_id==entity,PersonalAdvance.currency_code==currency,
@@ -306,8 +341,12 @@ def candidates(db, kind, target_id, after_id, u):
         or_(BankTransaction.project_id==pid,BankTransaction.project_id.is_(None)),
         ~select(Link.id).where(Link.bank_tx_id==BankTransaction.id,Link.released_at.is_(None)).exists())
     q=q.where(BankTransaction.direction==("in" if kind=="funding" else "out" if kind in {"expense","payout"} else target.direction))
-    if kind in {"payment","expense","payout"}:
+    if kind in {"payment","payout"}:
         q=q.where(BankTransaction.amount==target.amount)
+    elif kind=="expense":
+        remaining=target.amount-reserved_expense(db,target)
+        if remaining<=ZERO:return {"items":[],"next_after_id":None}
+        q=q.where(BankTransaction.amount>ZERO,BankTransaction.amount<=remaining)
     raw=db.execute(q.order_by(BankTransaction.id).limit(100)).scalars().all()
     for tx in raw:
         try:
@@ -328,11 +367,9 @@ def create_link(db, p, u):
         from . import funding_settlement
         funding_settlement.validate_payout(db,project,target)
     existing=active_links(db,p.kind,target.id)
-    if p.kind!="funding" and existing:
+    if p.kind!="funding" and not (p.kind=="expense" and target.payer_type!="employee") and existing:
         fail("FINANCE_LINK_EXISTS","本业务记录已有关联")
     kwargs={p.kind+"_id":target.id,"reason":p.reason.strip(),"created_by":u.id}
-    if p.kind=="expense" and target.payment_id is not None:
-        fail("EXPENSE_PAYMENT_EXISTS","已引用项目付款，请先解除付款引用")
     if p.kind=="expense" and target.payer_type=="employee":
         item=db.execute(select(PersonalAdvanceItem).where(PersonalAdvanceItem.id==p.source_id).with_for_update()).scalar_one_or_none()
         if not item:fail("SOURCE_NOT_FOUND","报销明细不存在",404)
@@ -349,6 +386,8 @@ def create_link(db, p, u):
         guard_period(db,entity,tx.tx_date)
         if db.execute(select(Link.id).where(Link.bank_tx_id==tx.id,Link.released_at.is_(None))).first():
             fail("SOURCE_ALREADY_LINKED","该银行流水已关联其他投入或收付款")
+        if p.kind=="expense" and reserved_expense(db,target)+tx.amount>target.amount:
+            fail("EXPENSE_PAYMENT_OVERFLOW","关联付款累计超过支出金额，不能重复或超额核对")
         if p.kind=="funding":
             total=sum((db.get(BankTransaction,x.bank_tx_id).amount for x in existing),ZERO)
             if total+tx.amount>target.committed_amount:

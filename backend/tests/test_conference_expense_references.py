@@ -1,4 +1,4 @@
-"""One linked invoice, one bank payment, optional contract; no duplicated finance facts."""
+"""One linked invoice, multiple whole bank payments, optional contract; no duplicated finance facts."""
 from decimal import Decimal
 from types import SimpleNamespace
 import secrets
@@ -60,6 +60,8 @@ def test_expense_invoice_and_optional_contract(stage2_client):
     r=link(one,claim_id=claim_id,contract_id=contract_id)
     assert r.status_code==200,r.text
     assert r.json()["invoice_state"]=="matched" and r.json()["reference_state"]=="pending"
+    assert r.json()["followup_state"]=="awaiting_payment" and r.json()["payment_state"]=="unpaid"
+    assert Decimal(r.json()["missing_invoice_amount"])==0 and Decimal(r.json()["unpaid_amount"])==113
     assert r.json()["contract_id"]==contract_id
     assert link(other,claim_id=claim_id).status_code==409
     assert c.get(BASE+f"/expenses/{other}/invoice-preview/{claim_id}").status_code==404
@@ -90,12 +92,17 @@ def test_expense_bank_reuse_and_direct_link(bank_client):
     txs=_import_bank_rows(c,eid,token,[
         ("EX-"+token+"-1","A"+token,"支出","100","酒店","酒店"),
         ("EX-"+token+"-2","A"+token,"支出","100","会议","会议"),
+        ("EX-"+token+"-3","A"+token,"支出","40","酒店","定金"),
+        ("EX-"+token+"-4","A"+token,"支出","60","酒店","尾款"),
+        ("EX-"+token+"-5","A"+token,"支出","10","酒店","多余付款"),
+        ("EX-"+token+"-6","A"+token,"支出","30","酒店","第一笔"),
+        ("EX-"+token+"-7","A"+token,"支出","70","酒店","第二笔"),
     ])
-    ids=[txs["EX-"+token+"-"+str(i)]["id"] for i in (1,2)]
-    for tx in ids:
+    ids=[txs["EX-"+token+"-"+str(i)]["id"] for i in range(1,8)]
+    for tx,amount in zip(ids,["100","100","40","60","10","30","70"]):
         _login(c,"jinfenghua")
         r=_claim(c,tx,{"accounting_mode":"direct","business_line_id":line,
-            "allocations":[{"account_id":account,"amount":"100","business_line_id":line}]})
+            "allocations":[{"account_id":account,"amount":amount,"business_line_id":line}]})
         assert r.status_code==200,r.text
         _login(c,"limin")
         ok=c.post(f"/api/v1/ledger/approvals/{r.json()['approval_request_id']}/approve",json={"note":"复核"})
@@ -130,6 +137,42 @@ def test_expense_bank_reuse_and_direct_link(bank_client):
     report=c.get(BASE+f"/projects/{pid}/operating-report").json()
     assert Decimal(report["reconciliation"]["contracts"][0]["verified_payment"])==200
     assert Decimal(report["reconciliation"]["contracts"][0]["contract_payment_gap"])==0
+
+    # Payment-first, with an independent missing invoice state.
+    split=new_expense("分次")
+    assert bank("expense",split,ids[2]).status_code==200
+    row=c.get(BASE+f"/expenses/{split}/detail").json()
+    assert row["payment_state"]=="partial" and row["invoice_state"]=="missing"
+    assert Decimal(row["paid_amount"])==40 and Decimal(row["unpaid_amount"])==60
+    assert bank("expense",split,ids[3]).status_code==200
+    row=c.get(BASE+f"/expenses/{split}/detail").json()
+    assert row["followup_state"]=="awaiting_invoice" and row["payment_state"]=="paid"
+    assert row["bank_payment_count"]==2 and row["bank_tx_id"] is None
+    assert Decimal(row["paid_amount"])==100 and Decimal(row["unpaid_amount"])==0
+    assert Decimal(row["missing_invoice_amount"])==100
+    assert bank("expense",split,ids[4]).status_code==409
+    for source in ids[2:4]:
+        assert c.get(BASE+f"/details/expense/{split}/bank-preview/{source}").status_code==200
+
+    # Reuse several already verified project payments without generating finance facts.
+    reuse=new_expense("复用分次")
+    payment_ids=[]
+    for amount,source in zip(("30","70"),ids[5:7]):
+        response=c.post(BASE+f"/projects/{pid}/payments",json={"direction":"out","amount":amount,"paid_on":"2026-06-15"})
+        assert response.status_code==200,response.text
+        payment_id=max(x["id"] for x in response.json())
+        assert bank("payment",payment_id,source).status_code==200
+        payment_ids.append(payment_id)
+    r=refs(reuse,payment_ids=payment_ids)
+    assert r.status_code==200,r.text
+    assert r.json()["payment_ids"]==payment_ids and r.json()["bank_payment_count"]==2
+    assert Decimal(r.json()["paid_amount"])==100
+    assert refs(split,payment_ids=payment_ids).status_code==409
+    r=refs(reuse,payment_ids=payment_ids[:1])
+    assert r.status_code==200,r.text
+    assert r.json()["payment_state"]=="partial" and Decimal(r.json()["unpaid_amount"])==70
+    assert refs(reuse,payment_ids=payment_ids).status_code==200
+
 
 def test_partial_pool_preview_does_not_expose_whole_invoice(stage2_client):
     c,_=stage2_client

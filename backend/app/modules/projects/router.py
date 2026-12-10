@@ -1475,7 +1475,7 @@ def update_payment(
     project = get_project(db, payment.project_id)
     fin.guard_project(project)
     ensure_edit(db, user, project, "payment")
-    if db.execute(select(ExhibitionExpense.id).where(ExhibitionExpense.payment_id==payment.id)).first():
+    if fin.payment_used(db,payment.id):
         fail("PAYMENT_IN_USE","付款已关联支出明细，请先解除支出引用",409)
     fin.assert_editable(db,"payment",payment_id,deletion=False)
     before = as_dict(payment)
@@ -1504,7 +1504,7 @@ def delete_payment(payment_id: int, db: Session = Depends(get_db), user: Current
     project = get_project(db, payment.project_id)
     fin.guard_project(project)
     ensure_edit(db, user, project, "payment")
-    if db.execute(select(ExhibitionExpense.id).where(ExhibitionExpense.payment_id==payment.id)).first():
+    if fin.payment_used(db,payment.id):
         fail("PAYMENT_IN_USE","付款已关联支出明细，请先解除支出引用",409)
     fin.assert_editable(db,"payment",payment_id,deletion=True)
     before = as_dict(payment)
@@ -1674,7 +1674,7 @@ def update_expense(
     before = as_dict(expense)
     changes = payload.model_dump(exclude_unset=True)
     if changes.get("reimbursement_status")=="reimbursed":fail("USE_FINANCE_SETTLEMENT","已报销必须由财务核销事实确认",409)
-    if expense.payment_id is not None or db.execute(select(ExhibitionInvoiceLink.id).where(
+    if fin.expense_payment_ids(db,expense) or db.execute(select(ExhibitionInvoiceLink.id).where(
             ExhibitionInvoiceLink.expense_id==expense.id).limit(1)).first():
         if any(k in changes and changes[k]!=getattr(expense,k) for k in ("amount","payer_type","payer_user_id","reimbursement_status")):
             fail("EXPENSE_REFERENCE_IN_USE","费用已关联发票或付款，请先核对解除关联后再修改金额或付款性质",409)
@@ -1706,7 +1706,7 @@ def delete_expense(expense_id: int, db: Session = Depends(get_db), user: Current
     else:
         ensure_team_edit(db, user, expense.entity_id, expense.business_line_id)
     fin.assert_editable(db,"expense",expense_id,deletion=True)
-    if expense.payment_id is not None or db.execute(select(ExhibitionInvoiceLink.id).where(
+    if fin.expense_payment_ids(db,expense) or db.execute(select(ExhibitionInvoiceLink.id).where(
             ExhibitionInvoiceLink.expense_id==expense.id).limit(1)).first():
         fail("EXPENSE_REFERENCE_IN_USE","已有发票或付款关联，请先解除关联",409)
     before = as_dict(expense)

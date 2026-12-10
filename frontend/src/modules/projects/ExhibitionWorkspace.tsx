@@ -1,6 +1,7 @@
 import { Alert, Button, Form, Input, Modal, Select, Space, Table, Tabs, Tag } from "antd";
 import { useCallback, useEffect, useState } from "react";
 import { apiFetch } from "../../shared/api/client";
+import { ExpenseTable } from "./ExpenseTable";
 import { ExpenseReferences } from "./ExpenseReferences";
 import { ContractAttachments } from "./ContractAttachments";
 import { OperatingReport } from "./OperatingReport";
@@ -149,14 +150,8 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management"}:{
     tasks:[["title","任务"],["due_on","期限"],["status","状态"]],
     members:[["display_name","成员"],["role","角色"]],
   };
-  function financeColumns(kind:Exclude<FinanceKind,"payout">){
-    return [...columns(fields[kind==="expense"?"expenses":kind==="funding"?"fundings":"payments"]),
-      ...(kind==="expense"?[
-        {title:"取得发票",render:(_:unknown,r:Row)=>{const list=(r.invoice_references??[]) as Row[];return <>{list.map(i=><div key={String(i.claim_id)}>{String(i.invoice_no)} · {String(i.total)}</div>)}<Tag color={r.invoice_state==="matched"?"green":"orange"}>{r.invoice_state==="matched"?"已关联":r.invoice_state==="review"?"需复核":"待到票"}</Tag></>}},
-        {title:"合同（选填）",render:(_:unknown,r:Row)=>String(r.contract_no??"—")},
-        {title:"付款流水",render:(_:unknown,r:Row)=>r.bank_reference?<>{String(r.bank_reference)} <span>#{String(r.bank_tx_id)}</span></>:r.reference_state==="batch_review"?<Tag>批量核销</Tag>:<Tag>待匹配</Tag>},
-        {title:"核对状态",render:(_:unknown,r:Row)=><Tag color={r.reference_state==="complete"?"green":"orange"}>{({complete:"已核对",pending:"待完善",review:"需复核",batch_review:"批量核销，待逐笔核验",self_paid:"个人承担"} as Record<string,string>)[String(r.reference_state)]??"待完善"}</Tag>},
-      ]:[]),
+  function financeColumns(kind:"funding"|"payment"){
+    return [...columns(fields[kind==="funding"?"fundings":"payments"]),
       {title:"财务核对",render:(_:unknown,r:Row)=><Tag color={["verified","reimbursed"].includes(String(r.finance_state))?"green":"orange"}>{({verified:"已核对",reimbursed:"已报销",unmatched:"待核对",not_requested:"无需报销",self_paid:"个人承担",awaiting_submission:"待提交",pending_approval:"待审核",awaiting_payment:"待支付",partial_settlement:"部分核销",invalid:"需复核",needs_review:"需复核"} as Record<string,string>)[String(r.finance_state)]??"待核对"}</Tag>},
       {title:"操作",render:(_:unknown,r:Row)=><Button size="small" onClick={()=>showFinance(kind,r)}>详情</Button>} ];
   }
@@ -172,7 +167,7 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management"}:{
     {team?<><Tabs activeKey={teamTab} onChange={setTeamTab} items={[{key:"claims",label:"团队 / 个人发票领取"},{key:"expenses",label:"团队费用登记与报销核对"}]}/>
       {teamTab==="claims"?entity&&scopes.find(s=>s.entity_id===entity)&&<CostClaimsPanel key={entity} entity={entity}
         line={scopes.find(s=>s.entity_id===entity)!.business_line_id} canWrite={owner||scopes.some(s=>s.entity_id===entity&&s.can_classify&&currentUser.roles.includes("ops_clerk"))} user={currentUser}/>
-        :<Table rowKey="id" size="small" loading={busy} dataSource={data} onRow={r=>detailRow(()=>showFinance("expense",r))} columns={financeColumns("expense")}/>}</>:detail&&<>
+        :<ExpenseTable rows={data} loading={busy} categories={cats} onOpen={r=>showFinance("expense",r)}/>}</>:detail&&<>
       <h3>{detail.project_no} · {detail.name}</h3>
       {mode==="management"&&<Tabs activeKey={tab} onChange={v=>{setTab(v);setCursor(0)}} items={[["overview","项目概况"],["contracts","合同管理"],["budgets","预算执行"],["invoices","发票档案"],["payments","收付款"],["expenses","项目费用"],["fundings","投入资金"],["tasks","任务管理"],["members","项目成员"],["operating-report","经营核算"]].map(([key,label])=>({key,label}))}/>}
       {tab==="overview"?<><Table rowKey="field" pagination={false} size="small" columns={[{title:"项目资料",dataIndex:"field"},{title:"内容",dataIndex:"value"}]} dataSource={[{field:"编号",value:detail.project_no},{field:"名称",value:detail.name},{field:"类型",value:detail.project_type==="activity"?"活动":detail.project_type==="exhibition"?"历史会务项目":"会议"},{field:"状态",value:statuses[detail.status]??detail.status},{field:"城市",value:detail.city||"—"},{field:"酒店 / 会场",value:detail.venue||"—"},{field:"开始日期",value:detail.starts_on||"—"},{field:"结束日期",value:detail.ends_on||"—"},{field:"备注",value:detail.note||"—"}]}/></>:tab==="operating-report"?<>{mode==="settlement"&&<FundingSettlement key={detail.id} projectId={detail.id} canConfirm={canFinance&&allowed("funding")} onConfirmed={()=>{void loadProjects();void read<Project>(base+"/projects/"+detail.id).then(setDetail).catch(e=>setFailure(msg(e)))}}/>}<OperatingReport key={detail.id} projectId={detail.id}/></>:tab==="invoices"?<>
@@ -188,7 +183,7 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management"}:{
         {tab==="expenses"&&allowed("expense")&&<Button type="primary" onClick={()=>open("expense",{payer_type:"company",reimbursement_status:"none",category:"other"})}>登记项目费用</Button>}
         {tab==="tasks"&&allowed("task")&&<Button type="primary" onClick={()=>open("task",{status:"todo"})}>新建任务</Button>}</Space>
         {["fundings","payments","expenses","budgets"].includes(tab)&&<Alert type="warning" message="业务登记与财务事实分列；只有有效过账的匹配流水和实际报销核销才进入核对状态，预算与费用登记不代表会计利润。"/>}
-        <Table rowKey={r=>String(r.id??r.category??r.user_id)} size="small" loading={busy} dataSource={data} onRow={r=>tab==="contracts"?detailRow(()=>setAttachment(r)):tab==="fundings"?detailRow(()=>showFinance("funding",r)):tab==="payments"?detailRow(()=>showFinance("payment",r)):tab==="expenses"?detailRow(()=>showFinance("expense",r)):{}} columns={tab==="fundings"?financeColumns("funding"):tab==="payments"?financeColumns("payment"):tab==="expenses"?financeColumns("expense"):tab==="contracts"?[...columns(fields.contracts),{title:"操作",render:(_:unknown,r:Row)=><Button size="small" onClick={()=>setAttachment(r)}>详情 / 附件</Button>}]:columns(fields[tab]??[])}/>
+        {tab==="expenses"?<ExpenseTable rows={data} loading={busy} categories={cats} onOpen={r=>showFinance("expense",r)}/>:<Table rowKey={r=>String(r.id??r.category??r.user_id)} size="small" loading={busy} dataSource={data} onRow={r=>tab==="contracts"?detailRow(()=>setAttachment(r)):tab==="fundings"?detailRow(()=>showFinance("funding",r)):tab==="payments"?detailRow(()=>showFinance("payment",r)):{}} columns={tab==="fundings"?financeColumns("funding"):tab==="payments"?financeColumns("payment"):tab==="contracts"?[...columns(fields.contracts),{title:"操作",render:(_:unknown,r:Row)=><Button size="small" onClick={()=>setAttachment(r)}>详情 / 附件</Button>} ]:columns(fields[tab]??[])}/>}
       </>}
     </>}
     {expenseReference&&<ExpenseReferences key={Number(expenseReference.id)} row={expenseReference} finance={canFinance} team={team} canWrite={expenseCanWrite} canFinance={canFinance&&!closed} onClose={()=>setExpenseReference(null)} onSaved={patchRow}/>}
