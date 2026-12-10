@@ -63,6 +63,39 @@ def test_claim_directly_to_project_with_cost_account(stage2_client):
     assert journals.status_code == 200 and journals.json() == []
 
 
+def test_claim_target_can_be_corrected_without_losing_history_or_account(stage2_client):
+    c, _ = stage2_client
+    _login(c, "jinfenghua")
+    token = secrets.token_hex(4)
+    eid, lines, _ = _setup(c, token)
+    line = lines["exhibition"]
+    first = c.post("/api/v1/projects/exhibitions/projects", json={"entity_id": eid, "name": "误领项目 " + token}).json()
+    second = c.post("/api/v1/projects/exhibitions/projects", json={"entity_id": eid, "name": "正确项目 " + token}).json()
+    invoice_id = _invoice(c, eid, "MOVE" + token)
+    allocation = _allocate(c, invoice_id, [{"business_line_id": line, "net": "100", "tax": "13"}])["allocations"][0]["id"]
+    accounts = {row["code"]: row["id"] for row in c.get("/api/v1/ledger/accounts").json()}
+    claim = c.post(BASE + "/project/contract-claims", json={
+        "entity_id": eid, "business_line_id": line, "target_id": first["target_id"],
+        "allocation_ids": [allocation], "account_id": accounts["400201"]})
+    assert claim.status_code == 200, claim.text
+    old_claim_id = claim.json()["invoices"][0]["claim_id"]
+
+    moved = c.post(BASE + f"/project/claims/{old_claim_id}/target", json={
+        "target_id": second["target_id"], "reason": "误选了项目，改到正确项目"})
+    assert moved.status_code == 200, moved.text
+    pool = c.get(BASE + "/project/inbox", params={"entity_id": eid, "business_line_id": line, "claim": "claimed"}).json()
+    row = next(item for item in pool if item["invoice_id"] == invoice_id)
+    assert row["claim_status"] == "claimed" and row["claim_targets"][0]["target_id"] == second["target_id"]
+    history = c.get(BASE + "/project/claims/history", params={"allocation_id": allocation}).json()["items"]
+    assert len(history) == 2 and {item["target_id"] for item in history} == {first["target_id"], second["target_id"]}
+    assert next(item for item in history if item["id"] == old_claim_id)["active"] is False
+    new_claim_id = next(item["id"] for item in history if item["active"])
+    new_project_invoices = c.get(f"/api/v1/projects/exhibitions/projects/{second['id']}/invoices").json()
+    assert len(new_project_invoices) == 1 and new_project_invoices[0]["claim_id"] == new_claim_id
+    assert new_project_invoices[0]["account_code"] == "400201"
+    assert c.get(f"/api/v1/projects/exhibitions/projects/{first['id']}/invoices").json() == []
+
+
 def test_claim_personal_advance_records_person_and_intent(stage2_client):
     c, _ = stage2_client
     _login(c, "jinfenghua")

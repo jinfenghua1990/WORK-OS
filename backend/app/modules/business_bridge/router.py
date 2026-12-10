@@ -684,6 +684,11 @@ class Release(BaseModel):
     reason: str = Field(min_length=1,max_length=500)
 
 
+class ChangeClaimTarget(BaseModel):
+    target_id: int = Field(gt=0)
+    reason: str = Field(min_length=1,max_length=500)
+
+
 @router.post("/project/allocations/{allocation_id}/release")
 def release_claim(allocation_id:int,p:Release,db:Session=Depends(get_db),u:CurrentUser=Depends(get_current_user)):
     """Return a claimed invoice to the business pool without deleting the claim record.
@@ -742,6 +747,88 @@ def release_claim(allocation_id:int,p:Release,db:Session=Depends(get_db),u:Curre
          "released_net":str(sum((r["net"] for r in old),Decimal("0"))),
          "released_tax":str(sum((r["tax"] for r in old),Decimal("0")))})
     result=allocation_view(db,dict(a));result["released"]=len(old);result["version"]=version(db,inv.id)
+    db.commit()
+    return result
+
+
+@router.post("/project/claims/{claim_id}/target")
+def change_claim_target(claim_id:int,p:ChangeClaimTarget,db:Session=Depends(get_db),u:CurrentUser=Depends(get_current_user)):
+    """Move one whole active meeting claim while retaining its audit history."""
+    from app.modules.projects.models import ExhibitionInvoiceLink, ExhibitionProject, ExhibitionTargetLink
+    from app.modules.projects.router import ensure_edit, expense_payment_intent
+    from app.modules.projects.cost_claims import check_target_access
+
+    source=db.execute(select(classify.c.allocation_id).where(classify.c.id==claim_id,
+        classify.c.active.is_(True))).scalar_one_or_none()
+    if source is None:fail("CLAIM_NOT_FOUND","领取记录不存在或已撤回",404)
+    initial=db.execute(select(alloc).where(alloc.c.id==source)).mappings().first()
+    if not initial:fail("ALLOC_NOT_FOUND","发票分配不存在",404)
+    inv=invoice(db,initial["invoice_id"],True)
+    lock_invoice_families(db,[inv.id])
+    inv=invoice(db,inv.id,True)
+    allocation=db.execute(select(alloc).where(alloc.c.id==source,alloc.c.active.is_(True))
+        .with_for_update()).mappings().first()
+    claim=db.execute(select(classify).where(classify.c.id==claim_id,classify.c.active.is_(True))
+        .with_for_update()).mappings().first()
+    if not allocation or not claim:fail("CLAIM_CHANGED","发票领取状态已变化，请刷新后重试",409)
+    if active_line(db,allocation["business_line_id"]).code!="exhibition":
+        fail("CLAIM_TARGET_EDIT_UNSUPPORTED","仅会务项目发票支持直接修改领取项目",422)
+    if not p.reason.strip():fail("REASON","请填写修改原因",422)
+    check_scope(db,u,inv.entity_id,allocation["business_line_id"],True)
+    guard(db,inv,version(db,inv.id))
+    guard_reimbursement(db,inv)
+    active_claims=classifications(db,allocation["id"])
+    if len(active_claims)!=1 or active_claims[0]["id"]!=claim_id:
+        fail("CLAIM_SPLIT_EXISTS","该发票存在多条有效领取归属，请先逐条核对后修改",409)
+    if claim["target_id"]==p.target_id:fail("SAME_TARGET","新项目与当前领取项目相同",422)
+
+    old_project=meeting_for_target(db,u,claim["target_id"],inv.entity_id,allocation["business_line_id"])
+    new_project=meeting_for_target(db,u,p.target_id,inv.entity_id,allocation["business_line_id"])
+    ensure_edit(db,u,old_project,"invoice");ensure_edit(db,u,new_project,"invoice")
+    for project in (old_project,new_project):
+        project=db.execute(select(ExhibitionProject).where(ExhibitionProject.id==project.id)
+            .with_for_update().execution_options(populate_existing=True)).scalar_one()
+        if project.status in {"archived","settled","cancelled"}:
+            fail("PROJECT_CLOSED","已结清、归档或取消的项目不能修改领取归属",409)
+    check_target_access(db,u,claim["target_id"]);check_target_access(db,u,p.target_id)
+    if inv.is_red:
+        origin=blue_claim(db,inv,allocation["business_line_id"])
+        if not origin or origin["target_id"]!=p.target_id:
+            fail("RED_INHERIT_MISMATCH","红票必须跟随原蓝票的领取项目，不能修改到其他会议",409)
+    else:
+        linked_red=db.execute(select(classify.c.id).join(alloc,alloc.c.id==classify.c.allocation_id)
+            .join(Invoice,Invoice.id==alloc.c.invoice_id).where(Invoice.original_invoice_id==inv.id,
+                alloc.c.active.is_(True),classify.c.active.is_(True),
+                alloc.c.business_line_id==allocation["business_line_id"])).first()
+        if linked_red:fail("RED_CLAIM_EXISTS","存在关联红票领取，请先按红冲调整流程处理",409)
+
+    old_link=db.execute(select(ExhibitionInvoiceLink).where(
+        ExhibitionInvoiceLink.claim_id==claim_id,ExhibitionInvoiceLink.project_id==old_project.id)
+        .with_for_update()).scalar_one_or_none()
+    if old_link and (old_link.contract_id is not None or old_link.expense_id is not None):
+        fail("CLAIM_LINK_IN_USE","该发票已关联合同或费用，请先解除关联再修改领取项目",409)
+    payer_values=None
+    if old_link and old_link.payer_type=="employee":
+        payer_values=(old_link.payer_type,old_link.payer_user_id,expense_payment_intent(db,u,
+            new_project.entity_id,new_project.business_line_id,new_project.id,old_link.payer_type,
+            old_link.payer_user_id,old_link.reimbursement_intent))
+
+    reason=p.reason.strip()
+    db.execute(update(classify).where(classify.c.id==claim_id,classify.c.active.is_(True)).values(
+        active=False,released_at=func.now(),released_by=u.id,release_reason="更正领取项目："+reason))
+    new_claim_id=db.execute(insert(classify).values(allocation_id=allocation["id"],target_id=p.target_id,
+        net=claim["net"],tax=claim["tax"],reason="修改领取项目："+reason,created_by=u.id).returning(classify.c.id)).scalar_one()
+    if old_link:
+        db.add(ExhibitionInvoiceLink(project_id=new_project.id,claim_id=new_claim_id,
+            account_id=old_link.account_id,note=old_link.note,created_by=u.id,
+            payer_type=payer_values[0] if payer_values else old_link.payer_type,
+            payer_user_id=payer_values[1] if payer_values else old_link.payer_user_id,
+            reimbursement_intent=payer_values[2] if payer_values else old_link.reimbursement_intent))
+    bump(db,inv.id,version(db,inv.id))
+    audit(db,u,"invoice.project.move",claim_id,{"target_id":claim["target_id"],"claim_id":claim_id},
+        {"target_id":p.target_id,"claim_id":new_claim_id,"reason":reason,
+         "invoice_no":inv.invoice_no,"allocation_id":allocation["id"]})
+    result=allocation_view(db,dict(allocation));result["version"]=version(db,inv.id)
     db.commit()
     return result
 
