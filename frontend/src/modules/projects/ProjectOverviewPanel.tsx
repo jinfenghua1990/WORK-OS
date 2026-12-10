@@ -22,6 +22,10 @@ export type OverviewDetail = {
   budget_total?: string;
   actual_expense?: string;
   contract_income?: string;
+  accounting_currency?: string | null;
+  accounting_revenue?: string | null;
+  accounting_profit?: string | null;
+  accounting_line_count?: number;
 };
 type Dashboard = { issue_details: MeetingIssue[] };
 const base = "/api/v1/projects/exhibitions";
@@ -69,9 +73,7 @@ export function ProjectOverviewPanel({
   }, [detail.id, revision]);
 
   const currency = detail.budget_currency ?? "CNY";
-  const income = num(detail.contract_income);
-  const actual = num(detail.actual_expense);
-  const profit = income - actual;
+  const booked = Number(detail.accounting_line_count??0)>0;
   const actualTotal = budgets.reduce((sum, row) => sum + num(row.actual_amount), 0);
   const budgetTotal = budgets.reduce((sum, row) => sum + num(row.budget_total), 0);
   const signed = contracts.filter((row) => ["signed", "performing", "completed"].includes(String(row.status)));
@@ -126,8 +128,8 @@ export function ProjectOverviewPanel({
             {[
               ["预算总额", money(budgetTotal || detail.budget_total, currency)],
               ["实际发生", money(detail.actual_expense, currency)],
-              ["项目收入", money(detail.contract_income, currency)],
-              ["项目利润", money(profit, currency)],
+              ["已入账收入", booked?money(detail.accounting_revenue, detail.accounting_currency??undefined):"未入账"],
+              ["已过账损益", booked?money(detail.accounting_profit, detail.accounting_currency??undefined):"未入账"],
             ].map(([title, value]) => (
               <Col key={title} xs={12} sm={6}>
                 <Card size="small">
@@ -140,7 +142,7 @@ export function ProjectOverviewPanel({
             type="info"
             showIcon
             style={{ margin: "10px 0" }}
-            message="业务口径：项目收入为收入合同金额，项目利润 = 合同收入 − 已登记费用，不代表会计利润。"
+            message="预算及登记费用为业务口径；收入和损益仅依据已过账总账，与会务清单一致。"
           />
           <h4 style={{ margin: "4px 0 8px" }}>收支构成（按科目）</h4>
           <Table

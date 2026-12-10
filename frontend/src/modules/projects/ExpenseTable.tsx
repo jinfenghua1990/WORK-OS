@@ -1,5 +1,6 @@
 import { Alert, Button, Card, Select, Space, Table, Tag } from "antd";
 import { useState } from "react";
+import { VerificationTag } from "./VerificationTag";
 import { detailRow } from "./DetailPreviews";
 import { formatDecimalString } from "../../shared/utils/decimal";
 
@@ -31,6 +32,7 @@ export function ExpenseTable({rows,loading,categories,onOpen}:{rows:Row[];loadin
       {title:"已付款",dataIndex:"paid_amount",align:"right",width:105,render:expenseMoney},{title:"待付款",dataIndex:"unpaid_amount",align:"right",width:105,render:expenseMoney},
       {title:"付款状态",width:140,render:(_,r)=><><PaymentStatus state={r.payment_state}/>{Boolean(r.bank_payment_count)&&<div>{String(r.bank_payment_count)} 笔流水</div>}</>},
       {title:"合同编号",dataIndex:"contract_no",width:110,render:v=>String(v??"—")},{title:"跟进状态",width:135,render:(_,r)=><Tag color={r.followup_state==="complete"?"green":r.followup_state==="review"?"red":"default"}>{followLabels[String(r.followup_state)]??"待完善"}</Tag>},
+      {title:"票款校验",width:100,render:(_,r)=>r.payer_type==="employee"?<Tag>报销核对</Tag>:<VerificationTag value={r.verification}/>},
       {title:"操作",width:70,fixed:"right",render:(_,r)=><Button size="small" onClick={()=>onOpen(r)}>详情</Button>}
     ]}/>
   </>

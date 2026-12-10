@@ -4,6 +4,7 @@ import { Details, detailRow, ScopedInvoicePreview, projectBase } from "./DetailP
 import { InvoiceStatus, PaymentStatus, expenseMoney } from "./ExpenseTable";
 import { FinanceLinkCell } from "./FinanceLinkCell";
 import { ContractAttachments } from "./ContractAttachments";
+import { VerificationTag } from "./VerificationTag";
 import { apiFetch } from "../../shared/api/client";
 
 type Row=Record<string,unknown>;
@@ -54,7 +55,7 @@ export function ExpenseReferences({row:initial,finance,team,canWrite,canFinance,
     <Alert type="info" showIcon message="一条支出关联一张有效取得发票、零至多笔真实银行付款，合同选填。发票与付款独立核对，累计付款不得超过支出金额；不生成第二笔流水。"/>
     {row.invoice_state==="review"&&<Alert type="warning" message="存在历史多票、失效或不等额关联，请人工选择一张正确发票；已核对款项需先解除财务关联。"/>}
     {error&&<Alert type="error" message={error}/>}
-    <Space style={{margin:"12px 0"}}><Tag>支出金额 {expenseMoney(row.amount)}</Tag><Tag color="green">已付款 {expenseMoney(row.paid_amount)}</Tag><Tag color="orange">待付款 {expenseMoney(row.unpaid_amount)}</Tag><InvoiceStatus state={row.invoice_state}/><PaymentStatus state={row.payment_state}/></Space>
+    <Space style={{margin:"12px 0"}}><Tag>支出金额 {expenseMoney(row.amount)}</Tag><Tag color="green">已付款 {expenseMoney(row.paid_amount)}</Tag><Tag color="orange">待付款 {expenseMoney(row.unpaid_amount)}</Tag><InvoiceStatus state={row.invoice_state}/><PaymentStatus state={row.payment_state}/>{row.payer_type!=="employee"&&<VerificationTag value={row.verification}/>}</Space>
     <Details row={{...row,payer_type:({company:"公司支付",project_fund:"项目资金",employee:"个人垫付",other:"其他"} as Record<string,string>)[String(row.payer_type)]??row.payer_type}} fields={[["description","支出用途"],["amount","支出金额"],["incurred_on","发生日期"],["payer_type","付款来源"],["payer_user_name","实际垫付人"],["verified_amount","实际核销金额"]]}/>
     <Card size="small" title="取得发票" style={{marginTop:12}}>
       <Table<Invoice> size="small" rowKey="claim_id" pagination={false} dataSource={invoiceRefs} locale={{emptyText:"待关联发票"}} onRow={r=>detailRow(()=>setPreview(r.claim_id))} columns={[{title:"发票号码",dataIndex:"invoice_no"},{title:"开票日期",dataIndex:"issue_date"},{title:"往来单位",dataIndex:"counterparty_name"},{title:"含税金额",dataIndex:"total"},{title:"操作",render:(_,r)=><Button size="small" onClick={()=>setPreview(r.claim_id)}>预览</Button>}]}/>

@@ -738,7 +738,7 @@ def list_projects(
 def project_detail(project_id: int, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
     project = get_project(db, project_id)
     ensure_view(db, user, project)
-    aggs = aggregate(db, [project.id])
+    aggs = aggregate(db, [project.id], include_accounting=True)
     data = project_payload(project, aggs[project.id])
     with_names(db, [data])
     data["members"] = member_rows(db, project.id)
@@ -1106,6 +1106,14 @@ def list_contracts(project_id: int, db: Session = Depends(get_db), user: Current
     return contracts_with_progress(db, project)
 
 
+def validate_contract_party(db, project, party_id):
+    if party_id is None:
+        return
+    party = db.get(Party, party_id)
+    if not party or not party.is_active or party.entity_id not in (None, project.entity_id):
+        fail("CONTRACT_PARTY_INVALID", "合同往来单位不属于当前经营主体或已停用", 422)
+
+
 @router.post("/projects/{project_id}/contracts")
 def create_contract(project_id: int, payload: ContractIn, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
     project = db.execute(select(ExhibitionProject).where(ExhibitionProject.id == project_id).with_for_update()).scalar_one_or_none()
@@ -1133,6 +1141,7 @@ def create_contract(project_id: int, payload: ContractIn, db: Session = Depends(
         )).scalar_one_or_none()
         if exists:
             fail("CONTRACT_NO_DUPLICATE", "合同编号已存在", 409)
+    validate_contract_party(db, project, payload.party_id)
     attachments.validate_primary(db, project, payload.evidence_file_id)
     contract = ExhibitionContract(
         project_id=project.id, contract_no=no, name=payload.name.strip(), party_id=payload.party_id,
@@ -1186,6 +1195,8 @@ def update_contract(contract_id: int, payload: ContractPatch, db: Session = Depe
         if attachments.files(db, contract, project):
             fail("CONTRACT_ATTACHMENT_RETAINED", "已有合同原件，不允许覆盖主附件；请追加附件", 409)
         attachments.validate_primary(db, project, changes["evidence_file_id"])
+    if "party_id" in changes:
+        validate_contract_party(db, project, changes["party_id"])
     contract.direction, contract.contract_role, contract.parent_contract_id = direction, role, parent_id
     for field, value in changes.items():
         setattr(contract, field, value)
@@ -1935,6 +1946,7 @@ def invoice_rows(db: Session, project_id: int) -> list[dict]:
             Invoice.issue_date,
             Invoice.counterparty_name,
             Invoice.currency_code.label("currency"),
+            Invoice.tax_status,
             Invoice.direction,
             (biz_classify.c.net + biz_classify.c.tax).label("total"),
             biz_alloc.c.id.label("allocation_id"),

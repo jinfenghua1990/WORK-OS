@@ -253,7 +253,7 @@ export const NAV_DOMAINS: NavDomain[] = [
         items: [
           {
             path: "/projects/exhibitions",
-            label: "项目台账",
+            label: "会务清单",
             subtitle: "会务项目统一入口；双击项目进入独立工作区，合同、发票、收付款和费用在项目内归集",
             icon: ic(ProjectOutlined),
             domainKey: "projects",

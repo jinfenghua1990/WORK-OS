@@ -12,6 +12,8 @@ from app.modules.ledger.models import Account, JournalEntry, JournalLine
 from app.modules.treasury.models import Invoice
 from app.modules.business_bridge.models import alloc, classify
 from . import finance_links as fin
+from .conference_verification import verify
+from app.modules.foundation.models import Party
 from .meeting_dashboard import contract_progress
 from .models import ExhibitionContract, ExhibitionExpense, ExhibitionInvoiceLink, ExhibitionPayment, ExhibitionProject, ExhibitionTargetLink
 
@@ -101,6 +103,8 @@ def reconciliations(db: Session, project: ExhibitionProject):
                  .where(ExhibitionContract.project_id == project.id).order_by(ExhibitionContract.id)).scalars()}
     paid = dict.fromkeys(contracts, ZERO)
     billed = dict.fromkeys(contracts, ZERO)
+    bank_facts = {i: [] for i in contracts}
+    invoice_facts = {i: [] for i in contracts}
     other_payments = {"in": ZERO, "out": ZERO}
     issue_counts = {"unverified_payment": 0, "unmatched_payment": 0, "unmatched_invoice": 0,
                     "void_claim": 0, "inactive_contract": 0}
@@ -109,6 +113,11 @@ def reconciliations(db: Session, project: ExhibitionProject):
     def issue(kind, **detail):
         issue_counts[kind] += 1
         issue_details.append({"kind": kind, **detail})
+
+    payment_matter = {}
+    for expense in db.execute(select(ExhibitionExpense).where(ExhibitionExpense.project_id == project.id)).scalars():
+        for payment_id in fin.expense_payment_ids(db, expense):
+            payment_matter[payment_id] = expense.id
 
     payments = db.execute(select(ExhibitionPayment).where(ExhibitionPayment.project_id == project.id)).scalars().all()
     for payment in payments:
@@ -119,6 +128,10 @@ def reconciliations(db: Session, project: ExhibitionProject):
                   "date": payment.paid_on.isoformat(), "direction": payment.direction,
                   "amount": str(payment.amount), "currency": project.budget_currency,
                   "contract_id": payment.contract_id, "finance_state": data["finance_state"]}
+        if payment.contract_id in contracts:
+            expected_direction = "in" if contracts[payment.contract_id].direction == "income" else "out"
+            bank_facts[payment.contract_id].extend({**link, "matter": payment_matter.get(payment.id),
+                "state": link["state"] if payment.direction == expected_direction else "invalid"} for link in data["finance_links"])
         if data["finance_state"] != "verified":
             issue("unverified_payment", **detail)
             continue
@@ -139,6 +152,9 @@ def reconciliations(db: Session, project: ExhibitionProject):
         detail={"record_type":"expense","record_id":expense.id,"finance_link_id":link.id,"reference":expense.description,
                 "date":view.get("date",expense.incurred_on.isoformat()),"direction":"out","amount":view["amount"],
                 "currency":project.budget_currency,"contract_id":expense.contract_id,"finance_state":view["state"]}
+        if expense.contract_id in contracts:
+            bank_facts[expense.contract_id].append({**view, "matter": expense.id,
+                "state": view["state"] if contracts[expense.contract_id].direction == "expense" else "invalid"})
         if view["state"]!="verified":
             issue("unverified_payment",**detail)
         elif expense.contract_id in contracts and contracts[expense.contract_id].direction=="expense":
@@ -150,7 +166,7 @@ def reconciliations(db: Session, project: ExhibitionProject):
             issue("unmatched_payment",**detail)
 
     invoices = db.execute(
-        select(classify.c.id, Invoice.invoice_no, Invoice.issue_date, Invoice.direction, Invoice.currency_code, Invoice.tax_status,
+        select(classify.c.id, Invoice.id, Invoice.counterparty_name, Invoice.invoice_no, Invoice.issue_date, Invoice.direction, Invoice.currency_code, Invoice.tax_status,
                classify.c.net, classify.c.tax, ExhibitionInvoiceLink.contract_id, ExhibitionInvoiceLink.expense_id)
         .select_from(classify).join(alloc, alloc.c.id == classify.c.allocation_id)
         .join(Invoice, Invoice.id == alloc.c.invoice_id)
@@ -162,12 +178,19 @@ def reconciliations(db: Session, project: ExhibitionProject):
                Invoice.entity_id == project.entity_id)).all()
     totals = {}
     expense_invoice_totals = {}
-    for claim_id, invoice_no, issue_date, direction, currency, tax_status, net, tax, contract_id, expense_id in invoices:
+    for claim_id, invoice_id, counterparty, invoice_no, issue_date, direction, currency, tax_status, net, tax, contract_id, expense_id in invoices:
         detail = {"record_type": "invoice_claim", "record_id": claim_id,
                   "reference": invoice_no, "date": issue_date.isoformat(), "direction": direction,
                   "amount": str(net + tax), "currency": currency,
                   "contract_id": contract_id, "finance_state": tax_status}
+        fact = {"invoice_id": invoice_id, "counterparty": counterparty, "amount": str(net + tax), "currency": currency, "matter": expense_id}
         if tax_status == "void":
+            linked_contract = contract_id
+            if linked_contract is None and expense_id is not None:
+                expense = db.get(ExhibitionExpense, expense_id)
+                linked_contract = expense.contract_id if expense and expense.project_id == project.id else None
+            if linked_contract in contracts:
+                invoice_facts[linked_contract].append({**fact, "invalid": True})
             issue("void_claim", **detail)
             continue
         key = (direction, currency)
@@ -180,8 +203,11 @@ def reconciliations(db: Session, project: ExhibitionProject):
         if contract_id is not None:
             if (not contract or currency != project.budget_currency or
                     direction != ("output" if contract.direction == "income" else "input")):
+                if contract:
+                    invoice_facts[contract.id].append({**fact, "invalid": True})
                 issue("unmatched_invoice", **detail)
                 continue
+            invoice_facts[contract.id].append(fact)
             billed[contract.id] += net + tax
             if contract.status not in ACTIVE_CONTRACTS:
                 issue("inactive_contract", **detail)
@@ -201,6 +227,7 @@ def reconciliations(db: Session, project: ExhibitionProject):
             if expense.contract_id is not None:
                 contract=contracts.get(expense.contract_id)
                 if contract and contract.direction=="expense":
+                    invoice_facts[contract.id].append(fact)
                     billed[contract.id]+=net+tax
                     if contract.status not in ACTIVE_CONTRACTS:
                         issue("inactive_contract", **{**detail, "contract_id": contract.id})
@@ -212,6 +239,11 @@ def reconciliations(db: Session, project: ExhibitionProject):
     contract_rows = [contract_row(c, paid[c.id], billed[c.id],
         contracts[c.parent_contract_id].contract_no if c.parent_contract_id in contracts else None)
         for c in contracts.values()]
+    for row in contract_rows:
+        contract = contracts[row["id"]]
+        party = db.get(Party, contract.party_id) if contract.party_id else None
+        row["verification"] = verify(invoice_facts[contract.id], bank_facts[contract.id], project.budget_currency,
+            party.name if party else "", contract.gross_amount, inactive=contract.status not in ACTIVE_CONTRACTS)
     return {
         "currency": project.budget_currency,
         "contracts": contract_rows,

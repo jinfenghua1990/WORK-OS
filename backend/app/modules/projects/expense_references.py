@@ -9,6 +9,7 @@ from app.modules.treasury.models import Invoice
 from .models import (ExhibitionContract, ExhibitionCostClaim, ExhibitionCostTarget, ExhibitionExpense,
                      ExhibitionInvoiceLink, ExhibitionPayment, ExhibitionTargetLink, ExhibitionExpensePaymentRef)
 from . import finance_links as fin
+from .conference_verification import verify
 
 
 class ReferencesIn(BaseModel):
@@ -130,6 +131,12 @@ def decorate(db,expense,project,data):
     data["payment_ids"]=fin.expense_payment_ids(db,expense)
     data.update(payment_tracking(expense,data,links,verified))
     data["payment_currency"]=fin.scope_values(expense,project)[3]
+    if expense.payer_type != "employee":
+        data["verification"] = verify([{"invoice_id": i["invoice_id"], "counterparty": i["counterparty_name"],
+            "amount": str(i["total"]), "currency": i["currency"]} for i in valid], links,
+            data["payment_currency"], expected=expense.amount)
+        if data["verification"]["state"] == "review":
+            data["followup_state"] = data["reference_state"] = "review"
     return data
 
 
