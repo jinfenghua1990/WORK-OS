@@ -75,6 +75,13 @@ def test_stage4_l4_coffee_po_cost_fifo_negative_outbound_and_stocktake(stage4_cl
     )
     assert wh.status_code == 200, wh.text
     wh_id = wh.json()["id"]
+    factory = client.post("/api/v1/coffee/warehouses", json={
+        "entity_id": entity_id, "code": f"PK-{suffix}", "name": "工厂耗材仓",
+        "warehouse_type": "factory", "is_sellable": False,
+    })
+    assert factory.status_code == 200, factory.text
+    factory_id = factory.json()["id"]
+    packaging_source = {"packaging_warehouse_id": factory_id}
 
     bean = client.post(
         "/api/v1/coffee/items",
@@ -142,7 +149,7 @@ def test_stage4_l4_coffee_po_cost_fifo_negative_outbound_and_stocktake(stage4_cl
         json={
             "entity_id": entity_id,
             "po_id": po_pkg["id"],
-            "warehouse_id": wh_id,
+            "warehouse_id": factory_id,
             "receipt_date": "2026-01-06",
             "lines": [{"po_line_id": po_pkg["lines"][0]["id"], "qty_received": "100"}],
         },
@@ -205,15 +212,29 @@ def test_stage4_l4_coffee_po_cost_fifo_negative_outbound_and_stocktake(stage4_cl
     assert register([(line, "5")], request_id).status_code == 409
     assert register([(line, "1"), (line, "1")]).status_code == 400
 
+    wrong_warehouse = client.post(f"/api/v1/coffee/goods-receipts/{receipt_id}/confirm",
+                                  json={"packaging_warehouse_id": wh_id})
+    assert wrong_warehouse.status_code == 409, wrong_warehouse.text
+    assert stock(bean["id"]) == 0 and stock(bag["id"]) == 100
+
     with ThreadPoolExecutor(max_workers=2) as executor:
         replies = list(executor.map(
-            lambda _: client.post(f"/api/v1/coffee/goods-receipts/{receipt_id}/confirm"), range(2)
+            lambda _: client.post(f"/api/v1/coffee/goods-receipts/{receipt_id}/confirm", json=packaging_source), range(2)
         ))
     for confirmed in replies:
         assert confirmed.status_code == 200, confirmed.text
         assert confirmed.json()["id"] == receipt_id
         assert confirmed.json()["status"] == "posted"
+        assert confirmed.json()["warehouse_id"] == wh_id
+        assert confirmed.json()["packaging_warehouse_id"] == factory_id
+        assert confirmed.json()["packaging_warehouse_name"] == "工厂耗材仓"
         assert stock(bean["id"]) == 4 and stock(bag["id"]) == 96
+    assert client.post(f"/api/v1/coffee/goods-receipts/{receipt_id}/confirm",
+                       json={"packaging_warehouse_id": wh_id}).status_code == 409
+    movements = client.get(f"/api/v1/coffee/movements?entity_id={entity_id}").json()
+    related = {(m["movement_type"], m["warehouse_id"], m["qty_delta"])
+               for m in movements if m["source_type"] == "goods_receipt" and m["source_id"] == str(receipt_id)}
+    assert related == {("purchase_in", wh_id, "4"), ("packaging_use", factory_id, "-4")}
 
     # The only packaging lot arrived Jan 6; a Jan 5 receipt must not consume it.
     too_early = client.post("/api/v1/coffee/goods-receipts", json={
@@ -226,7 +247,7 @@ def test_stage4_l4_coffee_po_cost_fifo_negative_outbound_and_stocktake(stage4_cl
     })
     assert too_early.status_code == 200, too_early.text
     bad_id = too_early.json()["id"]
-    failed = client.post(f"/api/v1/coffee/goods-receipts/{bad_id}/confirm")
+    failed = client.post(f"/api/v1/coffee/goods-receipts/{bad_id}/confirm", json=packaging_source)
     assert failed.status_code == 409, failed.text
     assert stock(bean["id"]) == 4 and stock(bag["id"]) == 96
     receipts = client.get(f"/api/v1/coffee/goods-receipts?entity_id={entity_id}").json()
@@ -235,7 +256,7 @@ def test_stage4_l4_coffee_po_cost_fifo_negative_outbound_and_stocktake(stage4_cl
 
     second = register([(line, "3")])
     assert second.status_code == 200, second.text
-    second = client.post(f"/api/v1/coffee/goods-receipts/{second.json()['id']}/confirm")
+    second = client.post(f"/api/v1/coffee/goods-receipts/{second.json()['id']}/confirm", json=packaging_source)
     assert second.status_code == 200, second.text
     assert stock(bean["id"]) == 7 and stock(bag["id"]) == 93
     orders = client.get(f"/api/v1/coffee/purchase-orders?entity_id={entity_id}").json()
@@ -245,7 +266,7 @@ def test_stage4_l4_coffee_po_cost_fifo_negative_outbound_and_stocktake(stage4_cl
 
     gr_bean = register([(line, "43"), (other_line, "10")])
     assert gr_bean.status_code == 200, gr_bean.text
-    gr_bean = client.post(f"/api/v1/coffee/goods-receipts/{gr_bean.json()['id']}/confirm")
+    gr_bean = client.post(f"/api/v1/coffee/goods-receipts/{gr_bean.json()['id']}/confirm", json=packaging_source)
     assert gr_bean.status_code == 200, gr_bean.text
     assert gr_bean.json()["packaging_journal_entry_id"] is not None
 
@@ -282,7 +303,7 @@ def test_stage4_l4_coffee_po_cost_fifo_negative_outbound_and_stocktake(stage4_cl
         "/api/v1/coffee/stocktakes",
         json={
             "entity_id": entity_id,
-            "warehouse_id": wh_id,
+            "warehouse_id": factory_id,
             "stocktake_date": "2026-01-20",
             "lines": [{"item_id": bag["id"], "actual_qty": "48", "reason": "包材破损"}],
         },

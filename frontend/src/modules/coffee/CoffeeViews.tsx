@@ -10,7 +10,7 @@
   ShoppingCartOutlined,
 } from "@ant-design/icons";
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
-import { l1Api, type PartyItem, type UomItem, type UserProfile } from "../../shared/api/l1";
+import { l1Api, type EntityItem, type PartyItem, type UomItem, type UserProfile } from "../../shared/api/l1";
 import {
   coffeeApi,
   type CoffeeItemDTO,
@@ -39,10 +39,8 @@ interface CoffeePageProps {
 export function CoffeeItemArchivePage({ onNotify, onNavigate }: CoffeePageProps) {
   const [entityId, setEntityId] = useState<number | undefined>(undefined);
   const [uoms, setUoms] = useState<UomItem[]>([]);
-  const [warehouses, setWarehouses] = useState<WarehouseDTO[]>([]);
   const [items, setItems] = useState<CoffeeItemDTO[]>([]);
   const [bomCount, setBomCount] = useState(0);
-  const [tab, setTab] = useState<"items" | "warehouses">("items");
   const [busy, setBusy] = useState(false);
 
   // Item form
@@ -54,23 +52,16 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate }: CoffeePageProps)
   const [refCost, setRefCost] = useState("0");
   const [safetyQty, setSafetyQty] = useState("10");
 
-  // Warehouse form
-  const [whCode, setWhCode] = useState("");
-  const [whName, setWhName] = useState("");
-  const [whType, setWhType] = useState<WarehouseDTO["warehouse_type"]>("owned");
-
   const loadAll = useCallback(async () => {
     try {
-      const [ents, uList, whs, its, bm] = await Promise.all([
+      const [ents, uList, its, bm] = await Promise.all([
         l1Api.entities(),
         l1Api.uoms(),
-        coffeeApi.warehouses(entityId),
         coffeeApi.items(entityId),
         coffeeApi.boms(entityId),
       ]);
       if (entityId === undefined && ents.length > 0) setEntityId(ents[0].id);
       setUoms(uList);
-      setWarehouses(whs);
       setItems(its);
       setBomCount(bm.length);
     } catch (err) {
@@ -108,29 +99,6 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate }: CoffeePageProps)
     }
   };
 
-  const handleCreateWarehouse = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!entityId) return;
-    setBusy(true);
-    try {
-      await coffeeApi.createWarehouse({
-        entity_id: entityId,
-        code: whCode,
-        name: whName,
-        warehouse_type: whType,
-        is_sellable: whType !== "factory",
-      });
-      onNotify(`已创建仓库 ${whName}`);
-      setWhCode("");
-      setWhName("");
-      await loadAll();
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : "创建仓库失败");
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const finishedItems = useMemo(() => items.filter((i) => i.item_type === "finished"), [items]);
   const consumableItems = useMemo(() => items.filter((i) => i.item_type === "consumable"), [items]);
 
@@ -143,13 +111,14 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate }: CoffeePageProps)
             <h1 className="wos-page-title">货品档案</h1>
           </div>
           <p className="wos-page-subtitle">
-            咖啡成品 (finished)、包材耗材 (consumable) 与仓库主档；成品入库时的耗材扣减规则已独立到「预包装配方」。
+            管理咖啡成品与包材耗材。仓库和耗材配方请分别到对应的档案页维护。
           </p>
         </div>
         <div className="wos-header-actions">
           <button className="btn" onClick={() => onNavigate?.("/coffee/recipes")}>
             预包装配方 ({bomCount})
           </button>
+          <button className="btn" onClick={() => onNavigate?.("/coffee/warehouses")}>仓库档案</button>
           <button className="btn" onClick={() => void loadAll()}>
             <ReloadOutlined /> 刷新
           </button>
@@ -167,33 +136,9 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate }: CoffeePageProps)
           <div className="kpi-value" style={{ color: "var(--emerald-text)" }}>{consumableItems.length}</div>
           <div className="kpi-foot">作为预包装配方的消耗项</div>
         </div>
-        <div className="card kpi-card">
-          <div className="kpi-top"><span>仓库数</span></div>
-          <div className="kpi-value">{warehouses.length}</div>
-          <div className="kpi-foot">自有仓 / 工厂代管 / B2C 仓</div>
-        </div>
       </div>
 
       <div className="card">
-        <div className="wos-toolbar">
-          <div className="segmented-group">
-            {[
-              ["items", `货品与耗材 (${items.length})`],
-              ["warehouses", `仓库主档 (${warehouses.length})`],
-            ].map(([k, lbl]) => (
-              <button
-                key={k}
-                className={`segmented-btn ${tab === k ? "active" : ""}`}
-                onClick={() => setTab(k as "items" | "warehouses")}
-              >
-                {lbl}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        {tab === "items" && (
-          <>
             <div className="section-card-body" style={{ borderBottom: "1px solid var(--border-hairline)" }}>
               <form onSubmit={(e) => void handleCreateItem(e)} style={{ display: "grid", gridTemplateColumns: "140px 1fr 120px 110px 120px 130px 110px auto", gap: 8 }}>
                 <input className="wos-input" style={{ minWidth: 0 }} required placeholder="SKU 编码" value={sku} onChange={(e) => setSku(e.target.value)} />
@@ -240,38 +185,95 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate }: CoffeePageProps)
                 { key: "safety_stock_qty", label: "安全库存", align: "right", render: (i) => <span className="mono-num">{i.safety_stock_qty}</span> },
               ]}
             />
-          </>
-        )}
+      </div>
+    </div>
+  );
+}
 
-        {tab === "warehouses" && (
-          <>
-            <div className="section-card-body" style={{ borderBottom: "1px solid var(--border-hairline)" }}>
-              <form onSubmit={(e) => void handleCreateWarehouse(e)} style={{ display: "grid", gridTemplateColumns: "150px 1fr 160px auto", gap: 8 }}>
-                <input className="wos-input" style={{ minWidth: 0 }} required placeholder="仓库编码 如 WH-HZ" value={whCode} onChange={(e) => setWhCode(e.target.value)} />
-                <input className="wos-input" style={{ minWidth: 0 }} required placeholder="仓库名称 如 杭州自有总仓" value={whName} onChange={(e) => setWhName(e.target.value)} />
-                <select className="wos-input" style={{ minWidth: 0 }} value={whType} onChange={(e) => setWhType(e.target.value as WarehouseDTO["warehouse_type"])}>
-                  <option value="owned">自有仓 (owned)</option>
-                  <option value="b2c">B2C 电商仓 (b2c)</option>
-                  <option value="factory">工厂代管仓 (factory)</option>
-                  <option value="consignment">寄售仓 (consignment)</option>
-                </select>
-                <button type="submit" className="btn btn-primary" disabled={busy}><PlusOutlined /> 创建仓库</button>
-              </form>
-            </div>
-            <ConfigurableTable
-              tableKey="coffee_warehouses"
-              rows={warehouses}
-              rowKey={(w) => w.id}
-              emptyText="暂无仓库"
-              columns={[
-                { key: "code", label: "仓库编码", render: (w) => <span className="mono cell-primary">{w.code}</span> },
-                { key: "name", label: "仓库名称", render: (w) => w.name },
-                { key: "warehouse_type", label: "类型", render: (w) => <span className="mono">{w.warehouse_type}</span> },
-                { key: "is_sellable", label: "可售口径", render: (w) => (w.is_sellable ? "参与可售" : "非可售") },
-              ]}
-            />
-          </>
-        )}
+const warehouseTypeNames: Record<WarehouseDTO["warehouse_type"], string> = {
+  owned: "自有仓", factory: "工厂代管仓", consignment: "寄售仓", b2c: "电商仓",
+};
+
+export function CoffeeWarehouseArchivePage({ onNotify }: CoffeePageProps) {
+  const [entities, setEntities] = useState<EntityItem[]>([]);
+  const [chosenEntity, setChosenEntity] = useState<number>();
+  const [warehouses, setWarehouses] = useState<WarehouseDTO[]>([]);
+  const [code, setCode] = useState("");
+  const [name, setName] = useState("");
+  const [kind, setKind] = useState<WarehouseDTO["warehouse_type"]>("owned");
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const entityId = chosenEntity ?? entities.find((x) => x.is_active)?.id;
+
+  const loadEntities = useCallback(async () => {
+    try { setEntities(await l1Api.entities()); }
+    catch (err) { onNotify(err instanceof Error ? err.message : "加载经营主体失败"); }
+    finally { setLoading(false); }
+  }, [onNotify]);
+  useEffect(() => { void loadEntities(); }, [loadEntities]);
+  useEffect(() => {
+    if (entityId === undefined) return;
+    let alive = true;
+    void coffeeApi.warehouses(entityId).then((rows) => {
+      if (alive) setWarehouses(rows);
+    }).catch((err: unknown) => {
+      if (alive) onNotify(err instanceof Error ? err.message : "加载仓库失败");
+    });
+    return () => { alive = false; };
+  }, [entityId, onNotify]);
+
+  const create = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!entityId || busy || !code.trim() || !name.trim()) return;
+    setBusy(true);
+    try {
+      const row = await coffeeApi.createWarehouse({
+        entity_id: entityId, code: code.trim(), name: name.trim(), warehouse_type: kind,
+        is_sellable: kind !== "factory", note: note.trim(),
+      });
+      setWarehouses((all) => [...all.filter((x) => x.id !== row.id), row]);
+      onNotify("仓库已建立，可在采购入库时选择");
+      setCode(""); setName(""); setNote("");
+    } catch (err) { onNotify(err instanceof Error ? err.message : "新建仓库失败"); }
+    finally { setBusy(false); }
+  };
+
+  return (
+    <div>
+      <div className="wos-page-header">
+        <div>
+          <div className="wos-page-title-row"><ContainerOutlined /><h1 className="wos-page-title">仓库档案</h1></div>
+          <p className="wos-page-subtitle">自有成品仓和工厂耗材仓分别建档。建仓本身不会改变库存。</p>
+        </div>
+      </div>
+      <div className="card">
+        <div className="section-card-body">
+          <form onSubmit={(e) => void create(e)} style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+            <select className="wos-input" aria-label="经营主体" value={entityId ?? ""} required disabled={busy}
+              onChange={(e) => setChosenEntity(Number(e.target.value))}>
+              <option value="" disabled>{loading ? "加载主体…" : "请选择经营主体"}</option>
+              {entities.filter((x) => x.is_active).map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
+            </select>
+            <input className="wos-input" required aria-label="仓库编码" placeholder="仓库编码" value={code} onChange={(e) => setCode(e.target.value)} />
+            <input className="wos-input" required aria-label="仓库名称" placeholder="仓库名称" value={name} onChange={(e) => setName(e.target.value)} />
+            <select className="wos-input" aria-label="仓库类型" value={kind} onChange={(e) => setKind(e.target.value as WarehouseDTO["warehouse_type"])}>
+              {Object.entries(warehouseTypeNames).map(([v, label]) => <option key={v} value={v}>{label}</option>)}
+            </select>
+            <input className="wos-input" aria-label="备注" placeholder="备注（选填）" value={note} onChange={(e) => setNote(e.target.value)} />
+            <button type="submit" className="btn btn-primary" disabled={!entityId || busy}><PlusOutlined /> 新建仓库</button>
+          </form>
+        </div>
+        <ConfigurableTable tableKey="coffee_warehouses" rows={warehouses.filter((w) => w.entity_id === entityId)} rowKey={(w) => w.id}
+          emptyText="该主体暂无仓库"
+          columns={[
+            { key: "code", label: "仓库编码", render: (w) => <span className="mono cell-primary">{w.code}</span> },
+            { key: "name", label: "仓库名称", render: (w) => w.name },
+            { key: "warehouse_type", label: "类型", render: (w) => warehouseTypeNames[w.warehouse_type] },
+            { key: "is_sellable", label: "可售口径", render: (w) => w.is_sellable ? "参与可售" : "非可售" },
+            { key: "is_active", label: "状态", render: (w) => w.is_active ? "启用" : "停用" },
+            { key: "note", label: "备注", render: (w) => w.note || "—" },
+          ]} />
       </div>
     </div>
   );
@@ -589,6 +591,7 @@ export function CoffeeProcurementPage({
   const [recQty, setRecQty] = useState<Record<number, string>>({});
   const [receiptRequestId, setReceiptRequestId] = useState("");
   const [confirmingReceipt, setConfirmingReceipt] = useState<GoodsReceiptDTO | null>(null);
+  const [packagingWarehouseId, setPackagingWarehouseId] = useState("");
   const [recDate, setRecDate] = useState(new Date().toISOString().slice(0, 10));
 
   // Cost alloc modal
@@ -728,10 +731,12 @@ export function CoffeeProcurementPage({
   };
 
   const postReceipt = async () => {
-    if (!confirmingReceipt || busy) return;
+    if (!confirmingReceipt || busy || (purchaseType === "finished" && !packagingWarehouseId)) return;
     setBusy(true);
     try {
-      await coffeeApi.confirmGoodsReceipt(confirmingReceipt.id);
+      await coffeeApi.confirmGoodsReceipt(
+        confirmingReceipt.id, purchaseType === "finished" ? Number(packagingWarehouseId) : undefined,
+      );
       setConfirmingReceipt(null);
       onNotify("已确认入库，库存、包材和凭证已更新");
       await loadAll();
@@ -918,11 +923,12 @@ export function CoffeeProcurementPage({
             { key: "receipt_date", label: "到货日期", render: (g) => <span className="mono">{g.receipt_date}</span> },
             { key: "po_no", label: "关联采购单", render: (g) => <span className="mono">{g.po_no}</span> },
             { key: "warehouse_name", label: "入库仓库", render: (g) => g.warehouse_name ?? String(g.warehouse_id) },
+            { key: "packaging_warehouse", label: "耗材扣减仓", render: (g) => g.packaging_warehouse_name ?? "—" },
             { key: "status", label: "入库状态", render: (g) => g.status === "draft" ? "待确认" : g.status === "posted" ? "已入库" : g.status },
             {
               key: "receipt_action", label: "操作",
               render: (g) => g.status === "draft" ? (
-                <button className="btn btn-primary btn-sm" type="button" disabled={busy} onClick={() => setConfirmingReceipt(g)}>核对并确认</button>
+                <button className="btn btn-primary btn-sm" type="button" disabled={busy} onClick={() => { setConfirmingReceipt(g); setPackagingWarehouseId(""); }}>核对并确认</button>
               ) : "—",
             },
             {
@@ -1006,11 +1012,23 @@ export function CoffeeProcurementPage({
               {confirmingReceipt.lines.map((ln) => (
                 <p key={ln.id}>{ln.sku_code} · {ln.item_name}：{ln.qty_received}</p>
               ))}
-              <p>确认后才更新库存、包材扣减和入库凭证。</p>
+              {purchaseType === "finished" && (
+                <label>
+                  <div className="kv-label">耗材扣减仓（可与成品入库仓不同）</div>
+                  <select className="wos-input" required value={packagingWarehouseId} onChange={(e) => setPackagingWarehouseId(e.target.value)}>
+                    <option value="">请选择耗材实际所在仓库</option>
+                    {warehouses.filter((w) => w.entity_id === confirmingReceipt.entity_id && w.is_active).map((w) => (
+                      <option key={w.id} value={w.id}>{w.code} · {w.name}</option>
+                    ))}
+                  </select>
+                  <p>使用配方的货品只从指定仓扣耗材；没有耗材配方且无需包材扣减的成品不扣。</p>
+                </label>
+              )}
+              <p>确认后才更新库存和入库凭证。</p>
             </div>
             <div className="drawer-footer" style={{ justifyContent: "flex-end" }}>
               <button type="button" className="btn" disabled={busy} onClick={() => setConfirmingReceipt(null)}>返回</button>
-              <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void postReceipt()}>确认入库</button>
+              <button type="button" className="btn btn-primary" disabled={busy || (purchaseType === "finished" && !packagingWarehouseId)} onClick={() => void postReceipt()}>确认入库</button>
             </div>
           </div>
         </div>

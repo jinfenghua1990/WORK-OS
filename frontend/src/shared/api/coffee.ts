@@ -89,6 +89,8 @@ export interface GoodsReceiptDTO {
   subledger_item_id: number | null;
   journal_entry_id: number | null;
   packaging_journal_entry_id: number | null;
+  packaging_warehouse_id?: number | null;
+  packaging_warehouse_name?: string | null;
   note: string;
   lines: Array<{
     id: number;
@@ -270,8 +272,11 @@ export const coffeeApi = {
     note?: string;
     lines: Array<{ po_line_id: number; qty_received: string }>;
   }) => req<GoodsReceiptDTO>("/api/v1/coffee/goods-receipts", { method: "POST", body: JSON.stringify(payload) }),
-  confirmGoodsReceipt: (id: number) =>
-    req<GoodsReceiptDTO>(`/api/v1/coffee/goods-receipts/${id}/confirm`, { method: "POST" }),
+  confirmGoodsReceipt: (id: number, packagingWarehouseId?: number) =>
+    req<GoodsReceiptDTO>(`/api/v1/coffee/goods-receipts/${id}/confirm`, {
+      method: "POST",
+      body: JSON.stringify({ packaging_warehouse_id: packagingWarehouseId }),
+    }),
 
   stockSummary: (entityId?: number) =>
     req<StockSummaryRowDTO[]>(entityId ? `/api/v1/coffee/stock-summary?entity_id=${entityId}` : "/api/v1/coffee/stock-summary"),

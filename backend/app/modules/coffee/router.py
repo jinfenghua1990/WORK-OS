@@ -20,6 +20,7 @@ from app.modules.coffee.models import (
     Warehouse,
 )
 from app.modules.coffee.schemas import (
+    GoodsReceiptConfirmRequest,
     GoodsReceiptCreateRequest,
     GoodsReceiptOut,
     InventoryLotOut,
@@ -255,10 +256,13 @@ def create_goods_receipt(
 @router.post("/goods-receipts/{receipt_id}/confirm", response_model=GoodsReceiptOut)
 def confirm_goods_receipt(
     receipt_id: int,
+    payload: GoodsReceiptConfirmRequest | None = None,
     db: Session = Depends(get_db),
     actor: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES)),
 ) -> GoodsReceiptOut:
-    gr = service.confirm_goods_receipt(db, receipt_id, actor)
+    gr = service.confirm_goods_receipt(
+        db, receipt_id, actor, packaging_warehouse_id=payload.packaging_warehouse_id if payload else None
+    )
     return service.serialize_goods_receipts(db, [gr])[0]
 
 

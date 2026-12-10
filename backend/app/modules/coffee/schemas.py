@@ -222,6 +222,10 @@ class GoodsReceiptCreateRequest(StrictDecimalModel):
     request_id: UUID | None = None
 
 
+class GoodsReceiptConfirmRequest(StrictDecimalModel):
+    packaging_warehouse_id: int | None = Field(default=None, gt=0)
+
+
 class GoodsReceiptLineOut(StrictDecimalModel):
     id: int
     line_no: int
@@ -248,6 +252,8 @@ class GoodsReceiptOut(StrictDecimalModel):
     subledger_item_id: int | None
     journal_entry_id: int | None
     packaging_journal_entry_id: int | None
+    packaging_warehouse_id: int | None = None
+    packaging_warehouse_name: str | None = None
     note: str
     lines: list[GoodsReceiptLineOut] = Field(default_factory=list)
     created_at: datetime

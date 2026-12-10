@@ -151,8 +151,16 @@ export const NAV_DOMAINS: NavDomain[] = [
           {
             path: "/coffee/items",
             label: "货品档案",
-            subtitle: "咖啡成品、包材耗材与仓库主档（包装配方已独立成页）",
+            subtitle: "咖啡成品、包材耗材与 SKU",
             icon: ic(CoffeeOutlined),
+            domainKey: "coffee",
+            domainLabel: "咖啡项目",
+          },
+          {
+            path: "/coffee/warehouses",
+            label: "仓库档案",
+            subtitle: "自有成品仓、工厂耗材仓等仓库的建档与查看",
+            icon: ic(InboxOutlined),
             domainKey: "coffee",
             domainLabel: "咖啡项目",
           },

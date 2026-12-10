@@ -23,7 +23,7 @@ import {
 import { ExhibitionWorkspace } from "../modules/projects/ExhibitionWorkspace";
 import { MeetingCalendar } from "../modules/projects/MeetingCalendar";
 import { InvoiceRegisterPage } from "../modules/treasury/InvoiceRegisterPage";
-import { CoffeeInventoryPage, CoffeeItemArchivePage, CoffeePackagingRecipePage, CoffeeProcurementPage, CoffeeSalesPage } from "../modules/coffee/CoffeeViews";
+import { CoffeeInventoryPage, CoffeeItemArchivePage, CoffeePackagingRecipePage, CoffeeProcurementPage, CoffeeSalesPage, CoffeeWarehouseArchivePage } from "../modules/coffee/CoffeeViews";
 import { FinanceAssignmentPage, ProjectInvoiceInbox, SharedInvoicePage } from "../modules/business_bridge/BusinessBridgePages";
 import { CockpitPage, PlannedStagePage } from "../modules/overview/OverviewAndPlannedViews";
 import { WorkbenchPage } from "../modules/overview/WorkbenchPage";
@@ -258,6 +258,8 @@ function AuthenticatedWorkbench({
         return <ProjectInvoiceInbox businessCode="alsvid" />;
       case "/coffee/items":
         return <CoffeeItemArchivePage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
+      case "/coffee/warehouses":
+        return <CoffeeWarehouseArchivePage currentUser={user} onNotify={showToast} />;
       case "/coffee/recipes":
         return <CoffeePackagingRecipePage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       case "/coffee/purchase/finished":

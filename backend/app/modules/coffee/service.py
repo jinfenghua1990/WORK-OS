@@ -451,7 +451,7 @@ def _execute_outbound_fifo(
     if (not allow_negative) and qty > total_avail:
         raise AppError(
             "INSUFFICIENT_STOCK",
-            f"库存不足拦截：{item.sku_code} 当前可用 {total_avail}，需求 {qty}",
+            f"库存不足：{item.sku_code} 可用 {total_avail}，需 {qty}，短缺 {qty - total_avail}",
             status_code=409,
         )
 
@@ -704,7 +704,9 @@ def create_goods_receipt(db: Session, payload: GoodsReceiptCreateRequest, actor:
     return gr
 
 
-def confirm_goods_receipt(db: Session, receipt_id: int, actor: CurrentUser) -> GoodsReceipt:
+def confirm_goods_receipt(
+    db: Session, receipt_id: int, actor: CurrentUser, *, packaging_warehouse_id: int | None = None,
+) -> GoodsReceipt:
     header = db.get(GoodsReceipt, receipt_id)
     if not header:
         raise AppError("RECEIPT_NOT_FOUND", "找不到入库单", status_code=404)
@@ -713,6 +715,17 @@ def confirm_goods_receipt(db: Session, receipt_id: int, actor: CurrentUser) -> G
         select(GoodsReceipt).where(GoodsReceipt.id == receipt_id).with_for_update().execution_options(populate_existing=True)
     ).scalar_one()
     if gr.status == "posted":
+        if packaging_warehouse_id is not None:
+            used_warehouses = set(db.scalars(
+                select(InventoryMovement.warehouse_id).where(
+                    InventoryMovement.entity_id == gr.entity_id,
+                    InventoryMovement.source_type == "goods_receipt",
+                    InventoryMovement.source_id == str(gr.id),
+                    InventoryMovement.movement_type == "packaging_use",
+                ).distinct()
+            ))
+            if used_warehouses and used_warehouses != {packaging_warehouse_id}:
+                raise AppError("RECEIPT_PACKAGING_WAREHOUSE_ALREADY_POSTED", "入库单已确认，不能更换已扣减的耗材仓", status_code=409)
         return gr
     if gr.status != "draft":
         raise AppError("RECEIPT_NOT_CONFIRMABLE", "只有待确认入库单可以过账", status_code=409)
@@ -735,6 +748,9 @@ def confirm_goods_receipt(db: Session, receipt_id: int, actor: CurrentUser) -> G
     ).scalars().all()
     if not draft_lines:
         raise AppError("EMPTY_RECEIPT", "入库单没有明细，不能确认", status_code=409)
+    packaging_wh = wh if packaging_warehouse_id is None else db.get(Warehouse, packaging_warehouse_id)
+    if not packaging_wh or packaging_wh.entity_id != entity.id or not packaging_wh.is_active:
+        raise AppError("PACKAGING_WAREHOUSE_INVALID", "耗材仓不存在、已停用或不属于当前主体", status_code=409)
     packaging_snapshot = []
 
     finished_cost_sum = quantize_money("0", minor_unit=base_minor)
@@ -822,7 +838,7 @@ def confirm_goods_receipt(db: Session, receipt_id: int, actor: CurrentUser) -> G
                     pkg_mv, pkg_c = _execute_outbound_fifo(
                         db,
                         entity_id=entity.id,
-                        warehouse_id=wh.id,
+                        warehouse_id=packaging_wh.id,
                         item=con_item,
                         movement_date=gr.receipt_date,
                         qty=need_pkg,
@@ -831,7 +847,7 @@ def confirm_goods_receipt(db: Session, receipt_id: int, actor: CurrentUser) -> G
                         receipt_cutoff=True,
                         source_type="goods_receipt",
                         source_id=str(gr.id),
-                        note=f"成品 {it.sku_code} 入库触发耗材领用",
+                        note=f"成品 {it.sku_code} 入库触发耗材领用 · {packaging_wh.name}",
                         actor=actor,
                         base_minor=base_minor,
                     )
@@ -839,7 +855,7 @@ def confirm_goods_receipt(db: Session, receipt_id: int, actor: CurrentUser) -> G
                     packaging_snapshot.append({
                         "receipt_line_id": ln_in.id, "bom_id": bom.id, "consumable_item_id": con_item.id,
                         "qty_per_unit": str(bom.qty_per_unit), "qty_used": str(need_pkg),
-                        "warehouse_id": wh.id, "movement_id": pkg_mv.id,
+                        "warehouse_id": packaging_wh.id, "movement_id": pkg_mv.id,
                     })
 
     # Update PO status
@@ -1370,7 +1386,15 @@ def serialize_goods_receipts(db: Session, rows: list[GoodsReceipt]) -> list[Good
         return []
     gr_ids = [r.id for r in rows]
     po_ids = {r.po_id for r in rows}
-    wh_ids = {r.warehouse_id for r in rows}
+    source_ids = {str(r.id) for r in rows}
+    packaging_warehouses = dict(db.execute(
+        select(InventoryMovement.source_id, InventoryMovement.warehouse_id).where(
+            InventoryMovement.source_type == "goods_receipt",
+            InventoryMovement.source_id.in_(source_ids),
+            InventoryMovement.movement_type == "packaging_use",
+        ).distinct()
+    ).all())
+    wh_ids = {r.warehouse_id for r in rows} | set(packaging_warehouses.values())
     lines = db.execute(
         select(GoodsReceiptLine).where(GoodsReceiptLine.receipt_id.in_(gr_ids)).order_by(GoodsReceiptLine.line_no)
     ).scalars().all()
@@ -1413,6 +1437,8 @@ def serialize_goods_receipts(db: Session, rows: list[GoodsReceipt]) -> list[Good
             subledger_item_id=r.subledger_item_id,
             journal_entry_id=r.journal_entry_id,
             packaging_journal_entry_id=r.packaging_journal_entry_id,
+            packaging_warehouse_id=(packaging_id := packaging_warehouses.get(str(r.id))),
+            packaging_warehouse_name=whs[packaging_id].name if packaging_id in whs else None,
             note=r.note,
             lines=lines_map.get(r.id, []),
             created_at=r.created_at,
