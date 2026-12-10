@@ -376,10 +376,9 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
           {title:"领取到",width:185,render:(_,r)=>r.claim_targets.length
             ?<Space size={[4,4]} wrap>{r.claim_targets.map(c=><Tooltip key={c.claim_id??c.target_id} title={`${c.code??""} ${c.name??""}`.trim()}><Tag color="blue" style={{maxWidth:145,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",marginInlineEnd:0}}>{c.code} {c.name}</Tag></Tooltip>)}</Space>
             :<span className="muted">—</span>},
-          {title:"操作",width:165,render:(_,r)=><Space size={2}>
+          {title:"操作",width:125,render:(_,r)=><Space size={2}>
             {businessCode==="exhibition"&&r.claim_status==="unclaimed"&&<Button size="small" type="link" onClick={()=>{setPick([r.id]);setClaimReason("");setPayerType("company");setPayerUserId(undefined);setReimbursementIntent("pending");setClaimOpen(true)}}>领取</Button>}
             {businessCode==="exhibition"&&r.claim_status==="claimed"&&r.claim_targets.length===1&&r.claim_targets[0].claim_id&&<Button size="small" type="link" onClick={()=>{setEditingClaim({row:r,claim:r.claim_targets[0]});setEditClaimTarget(undefined);setEditClaimReason("");setFailure("")}}>修改领取</Button>}
-            <Button size="small" type="link" onClick={()=>void openFace(r)}>查看发票</Button>
           </Space>},
           {title:"红蓝字 / 对冲",width:150,ellipsis:{showTitle:false},render:(_,r)=>{
             if(r.tax_status==="void"){
