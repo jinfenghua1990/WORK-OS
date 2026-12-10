@@ -71,6 +71,8 @@ export interface BankTransactionDTO {
   evidence_file_id: number | null;
   original_headers?: string[] | null;
   original_cells?: string[] | null;
+  source_batch_code?: string | null;
+  source_file_name?: string | null;
   tx_date: string;
   period_ym: string;
   direction: "in" | "out";

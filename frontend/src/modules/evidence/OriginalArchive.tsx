@@ -73,7 +73,7 @@ export function OriginalArchive({category="all",onNotify,onNavigate}:{category?:
   },[category,page,version,onNotify]);
   async function upload(e:ChangeEvent<HTMLInputElement>){
     const chosen=e.target.files?.[0];if(!chosen)return;setBusy(true);
-    try{const result=await l1Api.uploadEvidence(chosen,uploadCategory,true);onNotify(result.deduplicated?"原件已存在，复用不可变原件":"原件已归档");setPage(1);setVersion(v=>v+1);}
+    try{const autoProcess=["bank_statement","invoice_input","invoice_output","sales_ledger"].includes(uploadCategory);const result=await l1Api.uploadEvidence(chosen,uploadCategory,autoProcess);onNotify(result.deduplicated?"原件已存在，复用不可变原件":"原件已归档");setPage(1);setVersion(v=>v+1);}
     catch(err){onNotify(err instanceof Error?err.message:"上传失败");}
     finally{setBusy(false);e.target.value="";}
   }
@@ -95,7 +95,7 @@ export function OriginalArchive({category="all",onNotify,onNavigate}:{category?:
         <td className="mono">{new Date(b?.created_at||f.created_at).toLocaleString("zh-CN")}</td>
         <td><div className="cell-primary">{f.original_filename}</div><div className="cell-sub">{b?.batch_code||"仅原件归档"} · 上传人 #{f.uploaded_by} · {options.find(o=>o.value===f.file_category.replace(/^import_/,""))?.label||f.file_category}</div></td>
         <td>{s?.date_start&&s.date_end?`${s.date_start} ～ ${s.date_end}`:"—"}</td>
-        <td className="mono">{s?.record_count??"—"}</td>
+        <td className="mono">{s?.record_count??b?.total_rows??"—"}</td>
         <td>{s&&Object.keys(s.amounts).length?Object.entries(s.amounts).map(([currency,amounts])=><div key={currency} className="mono">{currency} {Object.entries(amounts).map(([k,v])=>`${k} ${v??"—"}`).join(" / ")}</div>):"—"}</td>
         <td>{b?(statuses[b.status]||b.status):"仅归档"}</td>
         <td>{b?`异常 ${b.error_rows} / 重复 ${b.summary_json.dedup_skipped_rows??b.summary_json.duplicates??"—"}`:"—"}</td>

@@ -2934,7 +2934,7 @@ def summarize_bank_transactions(
     )
 
 
-def _bank_original_rows(db: Session, rows: list[BankTransaction]) -> dict[int, tuple[list[str], list[str]]]:
+def _bank_original_rows(db: Session, rows: list[BankTransaction]) -> dict[int, tuple[list[str], list[str], str, str]]]:
     """Reconstruct source presentation from hash-verified original bytes, not normalized fields."""
     from app.core.config import get_settings
     from app.core.storage import get_storage_backend
@@ -2944,6 +2944,11 @@ def _bank_original_rows(db: Session, rows: list[BankTransaction]) -> dict[int, t
     if not batch_ids:
         return {}
     batches = {b.id: b for b in db.execute(select(ImportBatch).where(ImportBatch.id.in_(batch_ids))).scalars()}
+    file_ids = {b.evidence_file_id for b in batches.values()}
+    evidence_files = (
+        {f.id: f for f in db.execute(select(EvidenceFile).where(EvidenceFile.id.in_(file_ids))).scalars()}
+        if file_ids else {}
+    )
     by_key = {}
     for staged, raw in db.execute(
         select(ImportStagedRow, ImportRawRow).join(ImportRawRow, ImportRawRow.id == ImportStagedRow.raw_row_id)
@@ -2974,7 +2979,13 @@ def _bank_original_rows(db: Session, rows: list[BankTransaction]) -> dict[int, t
             cells, parsed = original[index]
             if parsed == raw.raw_data:
                 # Extra cells without a header must still remain visible.
-                result[tx.id] = (headers + [""] * max(0, len(cells) - len(headers)), cells)
+                source_file = evidence_files.get(batch.evidence_file_id)
+                result[tx.id] = (
+                    headers + [""] * max(0, len(cells) - len(headers)),
+                    cells,
+                    batch.batch_code,
+                    source_file.original_filename if source_file else "",
+                )
     return result
 
 
@@ -3040,6 +3051,8 @@ def serialize_bank_transactions(db: Session, rows: list[BankTransaction]) -> lis
             evidence_file_id=r.evidence_file_id,
             original_headers=original_rows[r.id][0] if r.id in original_rows else None,
             original_cells=original_rows[r.id][1] if r.id in original_rows else None,
+            source_batch_code=original_rows[r.id][2] if r.id in original_rows else None,
+            source_file_name=original_rows[r.id][3] if r.id in original_rows else None,
             tx_date=r.tx_date,
             period_ym=r.period_ym,
             direction=r.direction,

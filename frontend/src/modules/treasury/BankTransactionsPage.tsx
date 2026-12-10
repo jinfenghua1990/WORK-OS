@@ -879,11 +879,16 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
 
   // Different bank exports have different original headers. Keep each layout separate.
   const sourceGroups = useMemo(() => {
-    const groups = new Map<string, {headers: string[] | null; rows: BankTransactionDTO[]}>();
+    const groups = new Map<string, {headers: string[] | null; batchCode: string | null; fileName: string | null; rows: BankTransactionDTO[]}>();
     for (const tx of txs) {
       const headers = tx.original_headers ?? null;
-      const key = JSON.stringify(headers);
-      if (!groups.has(key)) groups.set(key, {headers, rows: []});
+      const key = `${tx.import_batch_id ?? "manual"}:${JSON.stringify(headers)}`;
+      if (!groups.has(key)) groups.set(key, {
+        headers,
+        batchCode: tx.source_batch_code ?? null,
+        fileName: tx.source_file_name ?? null,
+        rows: [],
+      });
       groups.get(key)!.rows.push(tx);
     }
     return Array.from(groups.entries());
@@ -918,7 +923,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
             <Tooltip
               title={
                 <div style={{ fontSize: 12, lineHeight: 1.7 }}>
-                  原始六列字段（日期、方向、金额、摘要、交易对方、账户引用）库级只读。
+                  上传银行原表的全部字段按原始列顺序只读展示；系统认领与核算字段独立显示。
                   <br />
                   四种核算方式：核销子账、直接科目记账（可拆分）、内部转账、暂挂待分类。
                   <br />
@@ -930,7 +935,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
             </Tooltip>
           </div>
           <p className="wos-page-subtitle" style={{ marginTop: 3 }}>
-            原始六列库级只读；先勾选流水可批量处理业务线或核算，双击任意行查看原始信息与凭证。
+            按导入批次保留各银行原表的完整列结构；先勾选流水可批量处理业务线或核算，双击查看原始行及认领凭证。
           </p>
         </div>
         <div className="wos-header-actions">
@@ -1152,7 +1157,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
               const system = bankColumns.filter(c=>["business_line","accounting","claim_status","actions"].includes(c.key));
               const fallback = bankColumns.filter(c=>["tx_meta","amount","raw_summary","counterparty_raw"].includes(c.key));
               return <section key={key} style={{marginBottom:12}}>
-                <div className="wos-toolbar"><b>{group.headers ? "银行原表" : "系统历史记录（原件列未能核验）"}</b><span>{group.rows.length} 条</span></div>
+                <div className="wos-toolbar"><b>{group.fileName || (group.batchCode ? `导入批次 ${group.batchCode}` : group.headers ? "银行原表" : "系统历史记录（原件列未能核验）")}</b><span>{group.batchCode ? `${group.batchCode} · ` : ""}{group.rows.length} 条 · {group.headers?.length ?? fallback.length} 列</span></div>
                 <table className="wos-table" style={{width:"max-content",minWidth:"100%"}}>
                   <thead><tr>{selectCol&&<th rowSpan={2}>{selectCol.label}</th>}
                     <th colSpan={group.headers?.length||fallback.length}>{group.headers?"原表字段":"系统记录字段"}</th>
@@ -1532,6 +1537,17 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
       >
         {detailTx && (
           <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            {detailTx.original_headers?.length && detailTx.original_cells ? (
+              <div className="card" style={{ padding: 12 }}>
+                <div className="kv-label" style={{ marginBottom: 8 }}>原始银行流水行（完整原表字段，只读）</div>
+                <div className="wos-table-wrap" style={{ maxHeight: 220, overflow: "auto" }}>
+                  <table className="wos-table" style={{ width: "max-content", minWidth: "100%" }}>
+                    <thead><tr>{detailTx.original_headers.map((header, index) => <th key={index} style={{ whiteSpace: "pre" }}>{header}</th>)}</tr></thead>
+                    <tbody><tr>{detailTx.original_headers.map((_, index) => <td key={index} style={{ whiteSpace: "pre" }}>{detailTx.original_cells?.[index] ?? ""}</td>)}</tr></tbody>
+                  </table>
+                </div>
+              </div>
+            ) : null}
             <Descriptions size="small" column={1} bordered>
               <Descriptions.Item label="交易日期">{detailTx.tx_date}</Descriptions.Item>
               <Descriptions.Item label="所属期间">{detailTx.period_ym}</Descriptions.Item>

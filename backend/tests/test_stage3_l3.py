@@ -129,6 +129,10 @@ def test_stage3_l3_end_to_end_rules_and_controls(stage3_client) -> None:
     txs = client.get(f"/api/v1/treasury/bank-transactions?entity_id={entity_id}").json()
     tx_in = next(t for t in txs if t["source_key"] == f"BK-{suffix}-01")
     tx_out = next(t for t in txs if t["source_key"] == f"BK-{suffix}-02")
+    assert tx_in["original_headers"] == ["交易日期", "账户", "流水号", "收支方向", "金额", "币种", "摘要"]
+    assert tx_in["original_cells"] == ["2026-01-10", "1394", f"BK-{suffix}-01", "收入", "1000.00", "CNY", "客户回款"]
+    assert tx_in["source_file_name"] == f"银行流水_{suffix}.csv"
+    assert tx_in["source_batch_code"].startswith("IMP-")
 
     # DB trigger MUST forbid mutating raw bank transaction columns
     with session_factory() as db:

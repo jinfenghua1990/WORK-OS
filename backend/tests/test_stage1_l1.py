@@ -362,3 +362,37 @@ def test_evidence_auto_processing_and_pure_duplicate_archive(stage1_client) -> N
     assert len(matched) == 1
     assert matched[0]["processing"]["status"] == "dedup_archived"
     assert matched[0]["processing"]["dedup_skipped_rows"] == 2
+
+def test_original_archive_batch_summary_and_original_grid(stage1_client) -> None:
+    client, _ = stage1_client
+    _login(client, "chenhang")
+    suffix = secrets.token_hex(3).upper()
+    original = (
+        "交易日期,收支方向,金额,账户,流水号,币种,摘要,原始扩展列\\n"
+        f"2026-12-01,收入,100.00,1394,BK-{suffix},CNY,客户回款,  保留空格  \\n"
+    ).encode("utf-8-sig")
+
+    uploaded = client.post(
+        "/api/v1/evidence/files/upload",
+        data={"file_category": "bank_statement", "auto_process": "true"},
+        files={"file": (f"银行流水-{suffix}.csv", original, "text/csv")},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    file_id = uploaded.json()["file"]["id"]
+    batch_id = uploaded.json()["auto_processed_batch"]["id"]
+
+    archive = client.get("/api/v1/evidence/archive-batches?category=bank").json()
+    item = next(row for row in archive["items"] if row["batch"] and row["batch"]["id"] == batch_id)
+    assert item["original_summary"]["record_count"] == 1
+    assert item["original_summary"]["date_start"] == "2026-12-01"
+    assert item["original_summary"]["date_end"] == "2026-12-01"
+    assert item["original_summary"]["amounts"]["CNY"] == {"收入": "100.00", "支出": "0"}
+
+    grid = client.get(f"/api/v1/evidence/files/{file_id}/original-grid?offset=0&limit=10").json()
+    assert grid["rows"][0] == ["交易日期", "收支方向", "金额", "账户", "流水号", "币种", "摘要", "原始扩展列"]
+    assert grid["rows"][1][-1] == "  保留空格  "
+    assert grid["total_rows"] == 2
+
+    downloaded = client.get(f"/api/v1/evidence/files/{file_id}/download")
+    assert downloaded.status_code == 200
+    assert downloaded.content == original
