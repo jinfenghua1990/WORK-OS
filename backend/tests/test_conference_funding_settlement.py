@@ -89,6 +89,17 @@ def test_cooperation_payout_and_settle(bank_client):
     assert Decimal(s["remaining_principal"])==100000
     assert Decimal(s["profit_distribution_verified"])==5000
     assert Decimal(s["accounting_profit"])==10000
+    overview=c.get(BASE+"/cooperation-overview")
+    assert overview.status_code==200,overview.text
+    summary_row=next(x for x in overview.json()["projects"] if x["id"]==pid)
+    assert Decimal(summary_row["verified_amount"])==200000
+    assert Decimal(summary_row["principal_return_verified"])==100000
+    assert Decimal(summary_row["profit_distribution_verified"])==5000
+    assert Decimal(summary_row["verified_cooperation_net_cash"])==95000
+    assert "fundings" not in summary_row
+    assert any(x["id"]==pid for x in overview.json()["creatable_projects"])
+    grouped=next(x for x in overview.json()["totals"] if x["entity_id"]==eid and x["currency"]=="CNY")
+    assert Decimal(grouped["verified_cooperation_net_cash"])==95000
     assert c.get(BASE+f"/details/payout/{aid}/bank-preview/{ids[1]}").status_code==200
     assert c.get(BASE+f"/details/payout/{aid}/bank-preview/{ids[3]}").status_code==404
     assert c.put(BASE+f"/projects/{pid}",json={"status":"settled"}).status_code==409
@@ -97,6 +108,7 @@ def test_cooperation_payout_and_settle(bank_client):
     r=c.post(close,json={"reason":"协议确认保留未退本金、原合同差额另有结算附件","accept_remaining":True})
     assert r.status_code==200,r.text
     assert summary()["project_status"]=="settled"
+    assert not any(x["id"]==pid for x in c.get(BASE+"/cooperation-overview").json()["creatable_projects"])
     assert plan("principal_return","1").status_code==409
     assert c.put(BASE+f"/projects/{pid}",json={"status":"executing"}).status_code==409
     for journal in journals:

@@ -2173,3 +2173,35 @@ def cancel_funding_payout(payout_id:int,payload:funding_close.ReasonIn,db:Sessio
 @router.post("/projects/{project_id}/funding-settlement/confirm")
 def confirm_funding_settlement(project_id:int,payload:funding_close.CloseIn,db:Session=Depends(get_db),user:CurrentUser=Depends(get_current_user)):
     return funding_close.close(db,user,project_id,payload)
+
+
+@router.get("/cooperation-overview")
+def cooperation_overview(db:Session=Depends(get_db),user:CurrentUser=Depends(get_current_user)):
+    """Cumulative cash overview, not affected by the operating period selector."""
+    query=select(ExhibitionProject).order_by(ExhibitionProject.entity_id,ExhibitionProject.id)
+    condition=visible_filter(db,user)
+    if condition is not None:query=query.where(condition)
+    fields=("committed_amount","verified_amount","verified_outstanding","principal_return_verified",
+            "remaining_principal","profit_distribution_planned","profit_distribution_verified","verified_cooperation_net_cash")
+    projects=[];totals={};creatable=[]
+    for p in db.execute(query).scalars():
+        entity=db.get(Entity,p.entity_id)
+        info={"id":p.id,"entity_id":p.entity_id,"entity_name":entity.name,"project_no":p.project_no,
+              "name":p.name,"status":p.status,"currency":p.budget_currency}
+        permitted=permission_flags(db,user,p)["funding"] and p.status not in {"settled","archived","cancelled"}
+        if permitted:creatable.append(info)
+        if not db.execute(select(ExhibitionFunding.id).where(ExhibitionFunding.project_id==p.id).limit(1)).first():continue
+        s=funding_close.summary(db,p)
+        # Only project totals here; actual member records stay behind the detail endpoint.
+        row={**info,**{k:s[k] for k in fields},"funding_count":s["funding_count"],
+             "accounting_profit":s["accounting_profit"],"accounting_currency":s["accounting_currency"],
+             "unallocated_profit_limit":s["unallocated_profit_limit"],"issue_count":len(s["issues"]),
+             "can_confirm":bool(permitted and user.roles & fin.FINANCE)}
+        projects.append(row)
+        key=(p.entity_id,p.budget_currency)
+        t=totals.setdefault(key,{"entity_id":p.entity_id,"entity_name":entity.name,"currency":p.budget_currency,
+             "project_count":0,"funding_count":0,"issue_count":0,**{k:Decimal("0") for k in fields}})
+        for k in fields:t[k]+=Decimal(s[k])
+        t["project_count"]+=1;t["funding_count"]+=s["funding_count"];t["issue_count"]+=len(s["issues"])
+    return {"projects":projects,"totals":[{k:str(v) if isinstance(v,Decimal) else v for k,v in t.items()} for t in totals.values()],
+            "creatable_projects":creatable}
