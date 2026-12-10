@@ -1001,6 +1001,12 @@ body,
   box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.12);
 }
 
+/* All Ant Design data tables use the shared 12px table type scale. */
+.ant-table-wrapper .ant-table,
+.ant-table-wrapper .ant-table-cell {
+  font-size: 12px;
+}
+
 /* Data Tables: Freeze thead and scroll table body independently */
 .wos-table-wrap {
   width: 100%;
@@ -1013,7 +1019,7 @@ body,
   width: 100%;
   border-collapse: separate;
   border-spacing: 0;
-  font-size: 13px;
+  font-size: 12px;
 }
 
 .wos-table th {
