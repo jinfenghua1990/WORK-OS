@@ -164,13 +164,15 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management"}:{
   }
   const claimPath=(row:Row)=>base+"/projects/"+detail?.id+"/invoice-preview/"+row.claim_id;
   const poolPath=(id:number)=>base+"/invoice-pool/"+id+"/preview";
-  const invoiceCols=[...columns([["claim_id","领取 ID"],["invoice_no","发票号"],["direction","发票方向"],["issue_date","开票日"],["counterparty_name","往来单位"],["net","领取未税"],["tax","税额"],["currency","币种"]]),
+  const invoiceCols=[...columns([["claim_id","领取 ID"],["invoice_no","发票号"],["direction","发票方向"],["issue_date","开票日"],["counterparty_name","往来单位"],["net","领取未税"],["tax","税额"],["currency","币种"]]).map(c=>c.dataIndex==="direction"?{...c,render:(v:unknown)=>v==="input"?"进项（取得）":"销项（开具）"}:c),
     {title:"项目内归属",render:(_:unknown,r:Row)=>{
       const contract=contracts.find(c=>Number(c.id)===Number(r.contract_id));
       const expense=expenses.find(e=>Number(e.id)===Number(r.expense_id));
       return [contract&&String(contract.name),expense&&String(expense.description)].filter(Boolean).join(" / ")||"待归纳";
     }},
     {title:"操作",render:(_:unknown,r:Row)=><Space><Button size="small" onClick={()=>setInvoicePreview(claimPath(r))}>预览</Button>{allowed("invoice")&&<>{r.expense_id!=null?<Tag>支出明细内维护</Tag>:<Button size="small" onClick={()=>open("link",{claim_id:r.claim_id,invoice_direction:r.direction,contract_id:r.contract_id,expense_id:r.expense_id,note:r.link_note})}>归入合同 / 费用</Button>}<Button size="small" onClick={()=>open("release",{allocation_id:r.allocation_id})}>撤回领取</Button></>}</Space>}];
+  const invoiceRows=data.filter(r=>String(r.direction)===poolDirection);
+  const invoiceCounts={input:data.filter(r=>String(r.direction)==="input").length,output:data.filter(r=>String(r.direction)==="output").length};
   const fields:Record<string,[string,string][]>={
     contracts:[["contract_no","合同编号"],["name","合同名称"],["contract_role_label","合同类型"],["parent_contract_no","所属主合同"],["gross_amount","合同金额"],["status","状态"]],
     budgets:[["category","费用类别"],["budget_total","预算"],["committed_amount","合同承诺"],["actual_amount","已登记费用"],["remaining","余额"]],
@@ -201,10 +203,15 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management"}:{
       <h3>{detail.project_no} · {detail.name}</h3>
       {mode==="management"&&<Tabs activeKey={tab} onChange={changeTab} items={[["overview","项目概况"],["contracts","合同管理"],["budgets","预算执行"],["invoices","发票档案"],["payments","收付款"],["expenses","项目费用"],["fundings","投入资金"],["tasks","任务管理"],["members","项目成员"],["operating-report","经营核算"]].map(([key,label])=>({key,label}))}/>}
       {tab==="overview"?<><MeetingDashboard key={detail.id} projectId={detail.id} revision={dashboardRevision} onOpen={r=>void openIssue(r)} onTab={changeTab}/><Table rowKey="field" pagination={false} size="small" columns={[{title:"项目资料",dataIndex:"field"},{title:"内容",dataIndex:"value"}]} dataSource={[{field:"编号",value:detail.project_no},{field:"名称",value:detail.name},{field:"类型",value:detail.project_type==="activity"?"活动":detail.project_type==="exhibition"?"历史会务项目":"会议"},{field:"状态",value:statuses[detail.status]??detail.status},{field:"城市",value:detail.city||"—"},{field:"酒店 / 会场",value:detail.venue||"—"},{field:"开始日期",value:detail.starts_on||"—"},{field:"结束日期",value:detail.ends_on||"—"},{field:"备注",value:detail.note||"—"}]}/></>:tab==="operating-report"?<>{mode==="settlement"&&<FundingSettlement key={detail.id} projectId={detail.id} canConfirm={canFinance&&allowed("funding")} onConfirmed={()=>{void loadProjects();void read<Project>(base+"/projects/"+detail.id).then(setDetail).catch(e=>setFailure(msg(e)))}}/>}<OperatingReport key={detail.id} projectId={detail.id}/></>:tab==="invoices"?<>
-        <Table rowKey="claim_id" size="small" loading={busy} dataSource={data} onRow={r=>detailRow(()=>setInvoicePreview(claimPath(r)))} columns={invoiceCols}/>
+        <Tabs activeKey={poolDirection} onChange={v=>{loadVersion.current++;setPoolDirection(v as "input"|"output");setCursor(0);setPool([]);setPick([])}} items={[
+          {key:"input",label:`进项发票（取得） · 已领取 ${invoiceCounts.input}`},
+          {key:"output",label:`销项发票（开具） · 已领取 ${invoiceCounts.output}`},
+        ]}/>
+        <Alert showIcon type="info" message="进项、销项按方向一比一归入对应档案；财务分配到会务业务线的发票先进入待领取池，领取后才计入本项目，未领取的仍留在池中。"/>
+        <Table rowKey="claim_id" size="small" loading={busy} dataSource={invoiceRows} onRow={r=>detailRow(()=>setInvoicePreview(claimPath(r)))} locale={{emptyText:"本项目暂无该方向已领取发票，可从下方待领取池勾选领取"}} columns={invoiceCols}/>
         {allowed("invoice")&&!allowedForPool(detail)&&<Alert type="warning" message="领取发票还需要系统中该经营主体的会务业务线领取权限。"/>}
-        {allowedForPool(detail)&&<><h4>会务待领取发票池</h4><Space><Select value={poolDirection} onChange={v=>{loadVersion.current++;setPoolDirection(v);setCursor(0);setPool([]);setPick([])}} options={[{value:"input",label:"取得发票（费用）"},{value:"output",label:"开具发票（收入）"}]}/><Button disabled={!pick.length} type="primary" onClick={()=>open("claim")}>领取选中 {pick.length} 张到本项目</Button><Button disabled={!cursor} onClick={()=>setCursor(0)}>首页</Button><Button disabled={pool.length<100} onClick={()=>setCursor(pool[pool.length-1].id)}>下一批</Button></Space>
-          <Table<Pool> size="small" rowKey="id" dataSource={pool} onRow={r=>detailRow(()=>setInvoicePreview(poolPath(r.id)))} rowSelection={{selectedRowKeys:pick,onChange:ids=>setPick(ids.map(Number))}} columns={[{title:"票号",dataIndex:"invoice_no"},{title:"日期",dataIndex:"issue_date"},{title:"往来单位",dataIndex:"counterparty_name"},{title:"分配未税",dataIndex:"net"},{title:"分配税额",dataIndex:"tax"},{title:"操作",render:(_,r)=><Button size="small" onClick={()=>setInvoicePreview(poolPath(r.id))}>预览</Button>}]}/></>}
+        {allowedForPool(detail)&&<><h4 style={{marginTop:16}}>会务待领取发票池 · {poolDirection==="input"?"进项（取得）":"销项（开具）"} · 待领取 {pool.length} 张</h4><Space><Button disabled={!pick.length} type="primary" onClick={()=>open("claim")}>领取选中 {pick.length} 张到本项目</Button><Button disabled={!cursor} onClick={()=>setCursor(0)}>首页</Button><Button disabled={pool.length<100} onClick={()=>setCursor(pool[pool.length-1].id)}>下一批</Button></Space>
+          <Table<Pool> size="small" rowKey="id" dataSource={pool} onRow={r=>detailRow(()=>setInvoicePreview(poolPath(r.id)))} rowSelection={{selectedRowKeys:pick,onChange:ids=>setPick(ids.map(Number))}} locale={{emptyText:"该方向暂无待领取发票"}} columns={[{title:"票号",dataIndex:"invoice_no"},{title:"日期",dataIndex:"issue_date"},{title:"往来单位",dataIndex:"counterparty_name"},{title:"分配未税",dataIndex:"net"},{title:"分配税额",dataIndex:"tax"},{title:"操作",render:(_,r)=><Button size="small" onClick={()=>setInvoicePreview(poolPath(r.id))}>预览</Button>}]}/></>}
       </>:<>
         <Space style={{marginBottom:8}}><Button onClick={()=>void reload()}>刷新</Button>
         {tab==="contracts"&&allowed("contract")&&<Button type="primary" onClick={()=>open("contract",{contract_role:contracts.some(c=>c.contract_role==="income_main")?"expense":"income_main",status:"draft",budget_category:"other"})}>新增收入主合同 / 补充协议 / 支出合同</Button>}
