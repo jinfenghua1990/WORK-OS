@@ -74,3 +74,16 @@ def test_dashboard_valid_no_contract_expense_not_reported_as_unmatched():
     r["issue_details"] = [{"kind":"unmatched_payment", "record_type":"expense", "record_id":3, "amount":"100", "currency":"CNY"}]
     d = summarize(r, expenses, None, fundings, {})
     assert "unmatched_payment" not in d["issue_counts"]
+
+
+def test_inactive_contract_keeps_cash_and_review_visible():
+    r, _, _ = data()
+    r["contracts"].append(contract(9, "expense", "500", "70", "30", "terminated"))
+    r["issue_details"].append({"kind": "inactive_contract", "record_type": "payment",
+        "record_id": 8, "reference": "终止合同已付款", "amount": "70", "currency": "CNY"})
+    d = summarize(r, [], None, [], {"profit": None})
+    # Cash actually paid still belongs in the project; inactive commitments do not.
+    assert Decimal(d["cash_out"]) == 190
+    assert d["contract_expense"] == "200"
+    assert d["issue_counts"]["inactive_contract"] == 1
+    assert not any(x["kind"].startswith("contract_") and x["record_id"] == 9 for x in d["issue_details"])

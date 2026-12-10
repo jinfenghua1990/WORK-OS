@@ -9,7 +9,7 @@ type Report={
 };
 const fields=(pairs:[string,string][])=>pairs.map(([dataIndex,title])=>({dataIndex,title,render:(v:unknown)=>v===null||v===undefined?"—":String(v)}));
 const status:Record<string,string>={draft:"草稿",signed:"已签订",performing:"履行中",completed:"已完成",terminated:"已终止"};
-const labels:Record<string,string>={unverified_payment:"未核对收付款",unmatched_payment:"未归合同或方向不符的已核对收付款",unmatched_invoice:"未归合同或方向/币种不符的发票领取",void_claim:"作废票领取（已排除）"};
+const labels:Record<string,string>={unverified_payment:"未核对收付款",unmatched_payment:"未归合同或方向不符的已核对收付款",unmatched_invoice:"未归合同或方向/币种不符的发票领取",inactive_contract:"未生效 / 终止合同仍有财务记录",void_claim:"作废票领取（已排除）"};
 
 export function OperatingReport({projectId}:{projectId:number}){
   const [period,setPeriod]=useState("");

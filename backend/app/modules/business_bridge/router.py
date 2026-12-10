@@ -580,6 +580,10 @@ def release_claim(allocation_id:int,p:Release,db:Session=Depends(get_db),u:Curre
             ExhibitionInvoiceLink.claim_id.in_([r["id"] for r in old]),
             ExhibitionInvoiceLink.expense_id.is_not(None))).first():
             fail("EXPENSE_REFERENCE_IN_USE","该发票已关联支出明细，请先在支出明细解除关联")
+        if db.execute(select(ExhibitionInvoiceLink.id).where(
+            ExhibitionInvoiceLink.claim_id.in_([r["id"] for r in old]),
+            ExhibitionInvoiceLink.contract_id.is_not(None))).first():
+            fail("CONTRACT_REFERENCE_IN_USE","该发票已关联合同，请先在会议发票档案解除关联")
     if active_line(db,p.business_line_id).code=="exhibition":
         from app.modules.projects.cost_claims import check_target_access
         for c in old:check_target_access(db,u,c["target_id"])

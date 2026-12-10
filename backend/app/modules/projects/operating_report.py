@@ -103,7 +103,7 @@ def reconciliations(db: Session, project: ExhibitionProject):
     billed = dict.fromkeys(contracts, ZERO)
     other_payments = {"in": ZERO, "out": ZERO}
     issue_counts = {"unverified_payment": 0, "unmatched_payment": 0, "unmatched_invoice": 0,
-                    "void_claim": 0}
+                    "void_claim": 0, "inactive_contract": 0}
     issue_details = []
 
     def issue(kind, **detail):
@@ -128,6 +128,8 @@ def reconciliations(db: Session, project: ExhibitionProject):
             other_payments[payment.direction] += verified
         else:
             paid[contract.id] += verified
+            if contract.status not in ACTIVE_CONTRACTS:
+                issue("inactive_contract", **detail)
 
     direct_expenses=db.execute(select(ExhibitionExpense,fin.Link).join(fin.Link,fin.Link.expense_id==ExhibitionExpense.id)
         .where(ExhibitionExpense.project_id==project.id,fin.Link.released_at.is_(None),
@@ -141,6 +143,8 @@ def reconciliations(db: Session, project: ExhibitionProject):
             issue("unverified_payment",**detail)
         elif expense.contract_id in contracts and contracts[expense.contract_id].direction=="expense":
             paid[expense.contract_id]+=Decimal(view["amount"])
+            if contracts[expense.contract_id].status not in ACTIVE_CONTRACTS:
+                issue("inactive_contract", **detail)
         else:
             other_payments["out"]+=Decimal(view["amount"])
             issue("unmatched_payment",**detail)
@@ -179,6 +183,8 @@ def reconciliations(db: Session, project: ExhibitionProject):
                 issue("unmatched_invoice", **detail)
                 continue
             billed[contract.id] += net + tax
+            if contract.status not in ACTIVE_CONTRACTS:
+                issue("inactive_contract", **detail)
         elif expense_id is not None:
             expense = db.get(ExhibitionExpense, expense_id)
             if not expense or expense.project_id != project.id or currency != project.budget_currency or direction != "input":
@@ -196,6 +202,8 @@ def reconciliations(db: Session, project: ExhibitionProject):
                 contract=contracts.get(expense.contract_id)
                 if contract and contract.direction=="expense":
                     billed[contract.id]+=net+tax
+                    if contract.status not in ACTIVE_CONTRACTS:
+                        issue("inactive_contract", **{**detail, "contract_id": contract.id})
                 else:
                     issue("unmatched_invoice",**detail)
         else:

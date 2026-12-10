@@ -198,6 +198,8 @@ def validate_project_close(db,p,accounting):
     reconciliation=operating_report.reconciliations(db,p)
     if reconciliation["issues"]["void_claim"] or reconciliation["issues"]["unmatched_invoice"]:
         fin.fail("PROJECT_INVOICE_PENDING","项目仍有作废或未归纳发票，请先处理")
+    if reconciliation["issues"]["inactive_contract"]:
+        fin.fail("PROJECT_INACTIVE_CONTRACT","未生效或终止的合同仍有收付款或发票，须先完成合同及财务复核")
     if accounting["profit"] is None:fin.fail("PROJECT_PROFIT_UNCONFIRMED","总账尚无项目损益，不能最终结算")
     return reconciliation
 

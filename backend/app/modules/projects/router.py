@@ -1898,6 +1898,10 @@ def link_project_invoice(project_id: int, claim_id: int, payload: InvoiceLinkIn,
     if not invoice:
         fail("INVOICE_NOT_FOUND", "原始发票不存在或已失效", 404)
     if payload.contract_id is not None:
+        if invoice.tax_status == "void":
+            fail("INVOICE_VOID", "作废发票不能关联合同，请先完成财务复核", 409)
+        if invoice.currency_code != project.budget_currency:
+            fail("INVOICE_CONTRACT_CURRENCY", "发票币种与会议业务币种不一致", 422)
         contract = db.get(ExhibitionContract, payload.contract_id)
         if not contract or contract.project_id != project_id:
             fail("CONTRACT_NOT_FOUND", "合同不属于该项目", 404)
@@ -1905,18 +1909,28 @@ def link_project_invoice(project_id: int, claim_id: int, payload: InvoiceLinkIn,
         if invoice.direction != expected:
             fail("INVOICE_CONTRACT_DIRECTION", "开具发票只能关联收入合同，取得发票只能关联支出合同", 422)
     if payload.expense_id is not None:
-        expense=db.execute(select(ExhibitionExpense).where(ExhibitionExpense.id==payload.expense_id).with_for_update()).scalar_one_or_none()
-        if not expense or expense.project_id!=project_id:
+        expense,locked_project=refs.scope(db,user,payload.expense_id,write=True)
+        if not locked_project or expense.project_id!=project_id:
             fail("EXPENSE_NOT_FOUND","费用事项不属于该项目",404)
         existing=db.execute(select(ExhibitionInvoiceLink).where(ExhibitionInvoiceLink.expense_id==expense.id)).scalars().all()
         if any(item.claim_id!=claim_id for item in existing):
             fail("EXPENSE_INVOICE_USED","该支出已关联其他发票，请在支出明细中更正",409)
-        refs.set_invoice(db,user,expense,project,claim_id,expense.contract_id)
+        refs.set_invoice(db,user,expense,locked_project,claim_id,expense.contract_id)
         audit(db,user,"exhibition.invoice.link","exhibition_invoice",claim_id,after=payload.model_dump())
         db.commit()
         return invoice_rows(db,project_id)
     from app.modules.business_bridge.router import lock_invoice_families
     lock_invoice_families(db,[invoice.id])
+    project=get_project_for_write(db,project_id)
+    ensure_edit(db,user,project,"invoice")
+    # Revalidate the target after acquiring the project lock.
+    if payload.contract_id is not None:
+        contract=db.execute(select(ExhibitionContract).where(ExhibitionContract.id==payload.contract_id).execution_options(populate_existing=True)).scalar_one_or_none()
+        db.refresh(invoice)
+        if not contract or contract.project_id!=project_id:
+            fail("CONTRACT_NOT_FOUND","合同不属于该项目",404)
+        if invoice.tax_status=="void" or invoice.currency_code!=project.budget_currency or invoice.direction!=("output" if contract.direction=="income" else "input"):
+            fail("INVOICE_CONTRACT_INVALID","发票状态、币种或方向已变化，请重新核对",409)
     if not db.execute(select(biz_classify.c.id).join(biz_alloc,biz_alloc.c.id==biz_classify.c.allocation_id).where(
         biz_classify.c.id==claim_id,biz_classify.c.active.is_(True),biz_alloc.c.active.is_(True))).first():
         fail("CLAIM_NOT_FOUND","发票领取记录已变化，请重新核对",409)
@@ -1942,8 +1956,7 @@ def link_project_invoice(project_id: int, claim_id: int, payload: InvoiceLinkIn,
 def unlink_project_invoice(
     project_id: int, claim_id: int, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)
 ):
-    project = get_project(db, project_id)
-    fin.guard_project(project)
+    project = get_project_for_write(db, project_id)
     ensure_edit(db, user, project, "invoice")
     link = db.execute(
         select(ExhibitionInvoiceLink).where(
