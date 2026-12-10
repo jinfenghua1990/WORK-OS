@@ -11,6 +11,7 @@ from app.modules.foundation.models import BusinessLine, Entity, User
 from app.modules.foundation.service import write_audit_log
 from app.modules.ledger.models import AccountingPeriod
 from app.modules.ledger.service import ensure_period_open
+from app.modules.evidence.models import ImportRawRow
 from app.modules.treasury.models import Invoice, InvoiceLine
 from .models import scope, targets, alloc, classify, revisions
 from .rules import validate_splits, state
@@ -408,6 +409,34 @@ def inbox(entity_id:int,business_line_id:int,claim:str=Query("all",pattern="^(al
             if orig_id is None: continue
             red_refs.setdefault(orig_id,[]).append((red_no,abs(Decimal(red_amt))))
     entity_names:dict[int,str]={}
+    raw_fields_by_invoice:dict[tuple[int,str],dict[str,str]]={}
+    batch_ids=sorted({a["invoice_id"] for a in page})
+    invoices_by_id={i.id:i for i in db.execute(select(Invoice).where(Invoice.id.in_(batch_ids))).scalars().all()} if batch_ids else {}
+    invoice_batches=sorted({i.import_batch_id for i in invoices_by_id.values() if i.import_batch_id is not None})
+    if invoice_batches:
+        grouped:dict[tuple[int,str],dict[str,dict[str,object]]]={}
+        for raw in db.execute(select(ImportRawRow).where(ImportRawRow.batch_id.in_(invoice_batches)).order_by(ImportRawRow.row_number)).scalars():
+            payload=raw.raw_data or {}
+            fields=payload.get("fields",payload) if isinstance(payload,dict) else None
+            if not isinstance(fields,dict):continue
+            number=str(fields.get("数电发票号码") or "").strip()
+            if number in {"","-","--","—","——","/"}:number=str(fields.get("发票号码") or "").strip()
+            if not number:continue
+            kind="base" if payload.get("sheet")=="发票基础信息" else "detail"
+            bucket=grouped.setdefault((raw.batch_id,number),{"base":{},"detail":{}})[kind]
+            for name,value in fields.items():
+                text="" if value is None else str(value).strip()
+                if not text:continue
+                if kind=="base":bucket[name]=text
+                else:
+                    values=bucket.setdefault(name,[])
+                    if text not in values:values.append(text)
+        for key,parts in grouped.items():
+            merged={str(k):str(v) for k,v in parts["base"].items()}
+            for name,values in parts["detail"].items():
+                joined=" / ".join(values) if isinstance(values,list) else str(values)
+                merged[f"明细{name}" if name in {"金额","税额","价税合计"} else name]=joined
+            raw_fields_by_invoice[key]=merged
     result=[]
     for a in page:
         i=invoice(db,a["invoice_id"])
@@ -433,6 +462,7 @@ def inbox(entity_id:int,business_line_id:int,claim:str=Query("all",pattern="^(al
             "issue_date":i.issue_date,"counterparty_name":i.counterparty_name,"currency":i.currency_code,
             "entity_id":i.entity_id,"entity_name":entity_names[i.entity_id],
             "item_summary":item_summary,"tax_rates":tax_rates,
+            "raw_invoice_fields":raw_fields_by_invoice.get((i.import_batch_id,i.invoice_no),{}) if i.import_batch_id is not None else {},
             "assignment_status":view["classification_status"],
             "tax_status":i.tax_status,"red_offset_status":red_status,
             "red_flushed_amount":str(red_flushed),"red_offset_invoice_nos":[x[0] for x in refs],
