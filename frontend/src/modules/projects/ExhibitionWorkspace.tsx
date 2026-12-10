@@ -228,7 +228,6 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management"}:{
     {key:"ledger",label:"项目台账",closable:false},
     ...openProjectTabs.map(id=>{const p=projects.find(item=>item.id===id);return {key:String(id),label:p?p.project_no+" · "+p.name:"项目 "+id,closable:true};})
   ];
-  const invoiceRows=data.filter(r=>String(r.direction)===(tab==="invoices-output"?"output":"input"));
   return <section className="conference-workspace"><h2>{label}</h2>
     <Alert showIcon type="info" message={team?"团队公共费用与具体项目分开；个人报销可属于会务业务但不强制绑定项目合同。":"会务业务以项目为核心。合同、发票、收付款、费用和合作资金在具体项目内归集；财务原始单据由财务中心管理，项目侧领取和关联，不重复记账。"} />
     {failure&&<Alert style={{marginTop:8}} type="error" showIcon closable onClose={()=>setFailure("")} message={failure}/>}
