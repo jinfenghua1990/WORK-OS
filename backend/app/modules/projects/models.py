@@ -432,6 +432,9 @@ class ExhibitionInvoiceLink(Base):
     expense_id: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("exhibition_expenses.id"), nullable=True
     )
+    account_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("accounts.id", ondelete="RESTRICT"), nullable=True, index=True
+    )
     note: Mapped[str] = mapped_column(Text, default="", nullable=False)
     created_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)

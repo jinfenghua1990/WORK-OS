@@ -186,6 +186,16 @@ def update_user(
     )
 
 
+@router.delete("/users/{user_id}")
+def delete_user(
+    user_id: int,
+    actor: CurrentUser = Depends(require_roles("owner")),
+    db: Session = Depends(get_db),
+) -> dict[str, bool]:
+    service.delete_user(db, user_id, actor)
+    return {"ok": True}
+
+
 @router.post("/users/{user_id}/reset-password", response_model=UserOut)
 def reset_user_password(
     user_id: int,

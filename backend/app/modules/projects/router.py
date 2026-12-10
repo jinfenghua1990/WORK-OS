@@ -589,6 +589,7 @@ class TaskPatch(BaseModel):
 class InvoiceLinkIn(BaseModel):
     contract_id: int | None = None
     expense_id: int | None = None
+    account_id: int | None = None
     note: str = ""
 
 
@@ -1158,6 +1159,12 @@ def session_overview(
         fail("SESSION_NOT_FOUND", "场次不存在", 404)
     expenses = expense_rows(db, project.id, session_id=session.id)
     payments = payment_rows(db, project.id, session_id=session.id)
+    project_income_contracts = [
+        row for row in contracts_with_progress(db, project) if row["direction"] == "income"
+    ]
+    project_income_payments = [
+        row for row in payment_rows(db, project.id) if row["direction"] == "in"
+    ]
     contract_ids = {int(row["contract_id"]) for row in expenses + payments if row.get("contract_id")}
     contracts = [
         row
@@ -1235,6 +1242,8 @@ def session_overview(
         "session": as_dict(session),
         "expenses": expenses,
         "payments": payments,
+        "project_income_contracts": project_income_contracts,
+        "project_income_payments": project_income_payments,
         "contracts": contracts,
         "invoices": invoices,
         "bank_transactions": sorted(bank.values(), key=lambda item: (item["date"] or "", item["bank_tx_id"])),
@@ -1618,14 +1627,16 @@ def contract_rows(db: Session, project_id: int) -> list[dict]:
         ).all()
     }
     parties = {
-        party.id: party.name
+        party.id: party
         for party in db.execute(select(Party).where(Party.id.in_([c.party_id for c in contracts if c.party_id]))).scalars()
     } if any(c.party_id for c in contracts) else {}
     rows = []
     for contract in contracts:
         data = as_dict(contract)
         data["milestones"] = milestones.get(contract.id, [])
-        data["party_name"] = parties.get(contract.party_id) if contract.party_id else None
+        party = parties.get(contract.party_id) if contract.party_id else None
+        data["party_name"] = party.name if party else None
+        data["party_tax_id"] = party.tax_id if party else None
         parent = contract_by_id.get(contract.parent_contract_id)
         data["parent_contract_no"] = parent.contract_no if parent else None
         data["contract_role_label"] = {
@@ -1652,10 +1663,12 @@ def list_contracts(project_id: int, db: Session = Depends(get_db), user: Current
 
 def validate_contract_party(db, project, party_id):
     if party_id is None:
-        return
+        fail("CONTRACT_PARTY_REQUIRED", "合同往来单位和税号为必填项", 422)
     party = db.get(Party, party_id)
     if not party or not party.is_active or party.entity_id not in (None, project.entity_id):
         fail("CONTRACT_PARTY_INVALID", "合同往来单位不属于当前经营主体或已停用", 422)
+    if not party.normalized_tax_id:
+        fail("CONTRACT_PARTY_TAX_ID_REQUIRED", "请先为该往来单位补充税号", 422)
 
 
 @router.post("/projects/{project_id}/contracts")
@@ -2512,7 +2525,10 @@ def invoice_rows(db: Session, project_id: int) -> list[dict]:
             biz_targets.c.name.label("target_name"),
             func.coalesce(ExhibitionInvoiceLink.contract_id,ExhibitionExpense.contract_id).label("contract_id"),
             ExhibitionInvoiceLink.expense_id,
+            ExhibitionInvoiceLink.account_id,
             ExhibitionInvoiceLink.note.label("link_note"),
+            Account.code.label("account_code"),
+            Account.name.label("account_name"),
         )
         .select_from(biz_classify)
         .join(biz_alloc, biz_alloc.c.id == biz_classify.c.allocation_id)
@@ -2524,6 +2540,7 @@ def invoice_rows(db: Session, project_id: int) -> list[dict]:
             and_(ExhibitionInvoiceLink.claim_id == biz_classify.c.id, ExhibitionInvoiceLink.project_id == project_id),
         )
         .outerjoin(ExhibitionExpense,ExhibitionExpense.id==ExhibitionInvoiceLink.expense_id)
+        .outerjoin(Account, Account.id == ExhibitionInvoiceLink.account_id)
         .where(ExhibitionTargetLink.project_id == project_id, biz_classify.c.active.is_(True), biz_alloc.c.active.is_(True))
         .order_by(biz_classify.c.id.desc())
     )
@@ -2580,6 +2597,16 @@ def link_project_invoice_impl(project_id: int, claim_id: int, payload: InvoiceLi
         expected = "output" if contract.direction == "income" else "input"
         if invoice.direction != expected:
             fail("INVOICE_CONTRACT_DIRECTION", "开具发票只能关联收入合同，取得发票只能关联支出合同", 422)
+    if payload.account_id is not None:
+        account = db.get(Account, payload.account_id)
+        allowed_categories = {"revenue"} if invoice.direction == "output" else {"cost", "expense"}
+        if not account or not account.is_active or account.category not in allowed_categories:
+            fail("INVOICE_ACCOUNT_INVALID", "所选科目不存在、已停用或与合同方向不匹配", 422)
+        has_active_child = db.execute(select(Account.id).where(
+            Account.parent_code == account.code
+        ).limit(1)).first()
+        if has_active_child:
+            fail("INVOICE_ACCOUNT_NOT_POSTABLE", "请选择可记账的末级会计科目", 422)
     if payload.expense_id is not None:
         expense,locked_project=refs.scope(db,user,payload.expense_id,write=True)
         if not locked_project or expense.project_id!=project_id:
@@ -2619,10 +2646,12 @@ def link_project_invoice_impl(project_id: int, claim_id: int, payload: InvoiceLi
         fail("EXPENSE_REFERENCE_IN_USE","请从支出明细更正发票关联",409)
     if link:
         link.contract_id, link.expense_id, link.note = payload.contract_id, payload.expense_id, payload.note
+        if payload.account_id is not None or payload.contract_id is None:
+            link.account_id = payload.account_id
     else:
         db.add(ExhibitionInvoiceLink(project_id=project_id, claim_id=claim_id,
             contract_id=payload.contract_id, expense_id=payload.expense_id,
-            note=payload.note, created_by=user.id))
+            account_id=payload.account_id, note=payload.note, created_by=user.id))
     audit(db, user, "exhibition.invoice.link", "exhibition_invoice", claim_id, after=payload.model_dump())
     if commit:
         db.commit()

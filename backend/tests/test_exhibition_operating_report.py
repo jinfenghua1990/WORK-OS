@@ -3,7 +3,7 @@ import secrets
 from decimal import Decimal
 
 from test_stage2_l2 import stage2_client, _login
-from test_exhibition_projects import _setup, BASE
+from test_exhibition_projects import _setup, _contract_party, BASE
 
 
 def test_operating_report_uses_only_scoped_posted_profit(stage2_client):
@@ -15,7 +15,7 @@ def test_operating_report_uses_only_scoped_posted_profit(stage2_client):
     pid = create.json()["id"]
     url = BASE + f"/projects/{pid}/operating-report"
     contract = client.post(BASE + f"/projects/{pid}/contracts", json={
-        "name": "收入合同", "direction": "income", "gross_amount": "1000", "status": "signed"})
+        "name": "收入合同", "direction": "income", "gross_amount": "1000", "status": "signed", "party_id": _contract_party(client,entity)})
     assert contract.status_code == 200, contract.text
     cid = contract.json()[0]["id"]
     payment = client.post(BASE + f"/projects/{pid}/payments", json={

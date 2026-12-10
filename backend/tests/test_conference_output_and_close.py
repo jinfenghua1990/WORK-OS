@@ -4,6 +4,7 @@ import secrets
 
 from test_stage2_l2 import stage2_client, _login
 from test_project_invoice_claim import _setup, _allocate, _invoice
+from test_exhibition_projects import _contract_party
 
 P="/api/v1/projects/exhibitions"
 B="/api/v1/business-bridge"
@@ -17,7 +18,7 @@ def test_output_invoice_claim_into_income_contract(stage2_client):
     line=lines["exhibition"]
     meeting=c.post(P+"/projects",json={"entity_id":eid,"name":"会务开票 "+token}).json()
     pid=meeting["id"]
-    income=c.post(P+f"/projects/{pid}/contracts",json={"name":"会议收入","direction":"income","gross_amount":"113","status":"signed"})
+    income=c.post(P+f"/projects/{pid}/contracts",json={"name":"会议收入","direction":"income","gross_amount":"113","status":"signed","party_id":_contract_party(c,eid)})
     assert income.status_code==200,income.text
     contract=income.json()[0]["id"]
     output=c.post("/api/v1/treasury/invoices/output",json={"entity_id":eid,"invoice_no":"OUT"+token,
@@ -66,7 +67,7 @@ def test_ordinary_closure_requires_financial_checks(stage2_client):
     pid=meeting["id"]
     path=P+f"/projects/{pid}"
     assert c.put(path,json={"status":"archived"}).status_code==409
-    contract=c.post(path+"/contracts",json={"name":"会议收入","direction":"income","gross_amount":"113","status":"signed"})
+    contract=c.post(path+"/contracts",json={"name":"会议收入","direction":"income","gross_amount":"113","status":"signed","party_id":_contract_party(c,eid)})
     assert contract.status_code==200,contract.text
     assert c.put(path,json={"status":"settled"}).json()["code"]=="USE_PROJECT_SETTLEMENT"
     close=path+"/settlement/confirm"
@@ -78,7 +79,7 @@ def test_ordinary_closure_requires_financial_checks(stage2_client):
     # Even if contract gaps are explicitly accepted, a draft expense contract
     # with invoice activity is a distinct financial review blocker.
     draft=c.post(path+"/contracts",json={"name":"未生效支出合同","direction":"expense",
-        "gross_amount":"113","status":"draft"})
+        "gross_amount":"113","status":"draft","party_id":_contract_party(c,eid)})
     assert draft.status_code==200,draft.text
     contract_id=next(x["id"] for x in draft.json() if x["name"]=="未生效支出合同")
     invoice_id=_invoice(c,eid,"DRAFT"+token)

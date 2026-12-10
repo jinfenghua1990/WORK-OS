@@ -52,7 +52,6 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
   // 用户手动选过每页条数后不再自动改写；否则按屏幕可用高度自适应。
   const [sizePinned,setSizePinned] = useState(false);
   const [autoRows,setAutoRows] = useState(20);
-  const [wrapWidth,setWrapWidth] = useState(0);
   const tableWrapRef = useRef<HTMLDivElement>(null);
   const [data,setData] = useState<InvoiceRegisterDTO>(empty);
   const [reload,setReload] = useState(0);
@@ -228,7 +227,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
   },[canRead,direction,entityId,year,assignment,search,page,pageSize,reload]);
   // A selection made under one filter must not silently survive a different scope.
   useEffect(()=>{setSelectedIds([])},[direction,entityId,year,assignment,search]);
-  // 不同显示器自适应：按表格上方剩余高度算每页行数，宽度够宽时不留空白、不够时才横向滚动。
+  // 按屏幕剩余高度设置每页行数；表格按实际列宽显示，列多时使用横向滚动条。
   const recomputeRef = useRef<()=>void>(()=>{});
   useEffect(()=>{
     const el=tableWrapRef.current;
@@ -238,7 +237,6 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
       cancelAnimationFrame(raf);
       raf=requestAnimationFrame(()=>{
         const box=el.getBoundingClientRect();
-        if(box.width>0)setWrapWidth(Math.floor(box.width));
         const avail=window.innerHeight-box.top-16;
         setAutoRows(Math.max(5,Math.min(100,Math.floor((avail-40-56)/39))));
       });
@@ -291,10 +289,10 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
   const extraInvoiceColumns = RAW_INVOICE_COLUMNS.filter(([key])=>rawColumns.includes(key)).map(([key,title])=>({
     title,
     key:`raw-${key}`,
-    width:150,
+    width:170,
     ellipsis:{showTitle:false},
     render:(_:unknown,r:InvoiceDTO)=>{
-      const value=r.raw_invoice_fields?.[key]??"";
+      const value=r.raw_invoice_fields?.[key]||(key==="货物或应税劳务名称"?r.lines.map(line=>line.item_name).filter(Boolean).join(" / "):"");
       return <Tooltip title={value}><span>{value||"—"}</span></Tooltip>;
     },
   }));
@@ -322,7 +320,6 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
           <Button>列设置</Button>
         </Popover>
         <Button onClick={()=>setReload(n=>n+1)}>刷新</Button>
-        <Button onClick={()=>onNavigate("/treasury/invoices-assignment")}>多项目拆分归属</Button>
         <Button onClick={()=>void history()}>导入批次</Button><Button onClick={()=>onNavigate("/evidence/files")}>原件中心</Button>
         {canWrite&&<Button type="primary" onClick={()=>{setFile(null);setUploadEntity(entities.some(e=>e.id===entityId&&e.is_active)?entityId:undefined);setUploadOpen(true)}}>导入{title}</Button>}
       </div>
@@ -361,8 +358,8 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
       </Space>
       {failure&&<Alert style={{marginTop:10}} showIcon type="error" message="发票加载失败" description={failure} action={<Button size="small" onClick={()=>setReload(n=>n+1)}>重试</Button>}/>}
       {batchResult&&(batchResult.skipped.length>0)&&<Alert style={{marginTop:10}} closable onClose={()=>setBatchResult(null)} showIcon type="warning" message={`批量归属完成：成功 ${batchResult.updated} 张，跳过 ${batchResult.skipped.length} 张`} description={<div style={{maxHeight:120,overflow:"auto"}}>{batchResult.skipped.map(s=><div key={s.id}>发票 {s.invoice_no}：{s.reason==="VOID_INVOICE"?"作废发票不可调整归属":s.reason}</div>)}</div>}/>}
-      <div ref={tableWrapRef} style={{marginTop:10}}>
-      <Table<InvoiceDTO> size="small" rowKey="id" loading={loading} dataSource={data.items} scroll={{x:Math.max(1850,wrapWidth||0)}}
+      <div ref={tableWrapRef} className="wos-invoice-register-table" style={{marginTop:10}}>
+      <Table<InvoiceDTO> size="small" rowKey="id" loading={loading} dataSource={data.items} scroll={{x:"max-content"}}
         rowSelection={canWrite?{
           selectedRowKeys:selectedIds,
           preserveSelectedRowKeys:true,
@@ -380,7 +377,13 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
         onRow={r=>({onDoubleClick:()=>void openFace(r)})}
         rowClassName={r=>isOffsetRow(r)?"wos-row-red-offset":r.red_offset_status==="partial"?"wos-row-red-partial":""}
         columns={[
-          {title:"归属状态",width:165,fixed:"left",render:(_,r)=>ownership(r)},
+          {title:"归属状态",width:165,render:(_,r)=>ownership(r)},
+          {title:"项目领取",width:220,render:(_,r)=>{
+            const claims=r.project_claims??[];
+            const label:Record<string,string>={unassigned_business:"待分配业务",available:"待项目领取",claimed:"已领取",blocked_red:"待关联原蓝票",not_required:"无需领取"};
+            const status=r.project_claim_status??"unassigned_business";
+            return <Space size={4} wrap><Tag color={status==="claimed"?"green":status==="available"?"orange":"default"}>{label[status]??status}</Tag>{claims.map((c,i)=><Tooltip key={`${c.target_id}-${i}`} title={[c.name,c.claimed_at?.slice(0,10)].filter(Boolean).join(" · ")}><Tag color="blue">{c.code||c.name||"项目"}</Tag></Tooltip>)}</Space>;
+          }},
           {title:"所属业务（可调整）",width:180,render:(_,r)=>canWrite&&r.tax_status!=="void"&&(r.allocation_count??0)<2&&r.allocation_status!=="partial"&&r.allocation_status!=="invalid"?(
             <Select
               size="small"
@@ -413,12 +416,12 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
             return <Tag color="blue">蓝字</Tag>;
           }},
 
-          {title:"经营主体",width:180,ellipsis:{showTitle:false},render:(_,r)=>{const n=entityName(r.entity_id);return <Tooltip title={n}><span>{n}</span></Tooltip>}},
+          {title:"经营主体",width:210,ellipsis:{showTitle:false},render:(_,r)=>{const n=entityName(r.entity_id);return <Tooltip title={n}><span>{n}</span></Tooltip>}},
           {title:"发票号码",dataIndex:"invoice_no",width:190,ellipsis:true,render:(v:string,r)=>strike(r,v)},
           {title:"开票日期",dataIndex:"issue_date",width:110},
-          {title:direction==="input"?"销售方":"购买方",dataIndex:"counterparty_name",width:210,ellipsis:{showTitle:false},render:(v:string)=><Tooltip title={v}><span>{v||"—"}</span></Tooltip>},
+          {title:direction==="input"?"销售方":"购买方",dataIndex:"counterparty_name",width:250,ellipsis:{showTitle:false},render:(v:string)=><Tooltip title={v}><span>{v||"—"}</span></Tooltip>},
           ...extraInvoiceColumns,
-          {title:"开票内容",width:240,ellipsis:{showTitle:false},render:(_,r)=>{const s=itemSummary(r);return <Tooltip title={s}><span className={isOffsetRow(r)?"wos-strike":undefined}>{s}</span></Tooltip>}},
+          {title:"开票内容",width:260,ellipsis:{showTitle:false},render:(_,r)=>{const s=itemSummary(r);return <Tooltip title={s}><span className={isOffsetRow(r)?"wos-strike":undefined}>{s}</span></Tooltip>}},
           {title:"税率",width:120,render:(_,r)=>{
             const rates=[...new Set(r.lines.map(l=>l.tax_rate).filter(Boolean))];
             if(!rates.length) return "—";

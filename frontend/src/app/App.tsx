@@ -24,7 +24,7 @@ import { ExhibitionWorkspace } from "../modules/projects/ExhibitionWorkspace";
 import { MeetingCalendar } from "../modules/projects/MeetingCalendar";
 import { InvoiceRegisterPage } from "../modules/treasury/InvoiceRegisterPage";
 import { CoffeeInventoryPage, CoffeeItemArchivePage, CoffeePackagingRecipePage, CoffeeProcurementPage, CoffeeSalesPage } from "../modules/coffee/CoffeeViews";
-import { BusinessScopeAdmin, FinanceAssignmentPage, ProjectInvoiceInbox, SharedInvoicePage } from "../modules/business_bridge/BusinessBridgePages";
+import { FinanceAssignmentPage, ProjectInvoiceInbox, SharedInvoicePage } from "../modules/business_bridge/BusinessBridgePages";
 import { CockpitPage, PlannedStagePage } from "../modules/overview/OverviewAndPlannedViews";
 import { WorkbenchPage } from "../modules/overview/WorkbenchPage";
 import { l1Api, type UserProfile } from "../shared/api/l1";
@@ -202,7 +202,7 @@ function AuthenticatedWorkbench({
       case "/foundation/users":
         return <RbacUsersPage onNotify={showToast} />;
       case "/foundation/business-scope":
-        return <BusinessScopeAdmin />;
+        return <Navigate to="/foundation/users" replace />;
       case "/evidence/files":
         return <OriginalArchive key="all" onNotify={showToast} onNavigate={goPath} />;
       case "/evidence/bank":

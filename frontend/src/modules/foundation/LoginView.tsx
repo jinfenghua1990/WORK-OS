@@ -3,14 +3,6 @@ import { useState, type FormEvent } from "react";
 import { l1Api, type UserProfile } from "../../shared/api/l1";
 import "./login-studio.css";
 
-const DEV_ACCOUNTS = [
-  { username: "jinfenghua", label: "金丰华 · 所有者" },
-  { username: "limin", label: "李敏 · 财务复核岗" },
-  { username: "chenhang", label: "陈航 · 财务制单岗" },
-  { username: "linyue", label: "林悦 · 业务运营岗" },
-  { username: "shenji", label: "审计只读 · 只读审计岗" },
-];
-
 function PaperStack() {
   return (
     <div className="paper-stack" aria-hidden="true">
@@ -31,8 +23,8 @@ function PaperStack() {
 }
 
 export function LoginView({ onLoggedIn }: { onLoggedIn: (user: UserProfile) => void }) {
-  const [username, setUsername] = useState("jinfenghua");
-  const [password, setPassword] = useState("WorkOS2026!");
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
@@ -110,25 +102,6 @@ export function LoginView({ onLoggedIn }: { onLoggedIn: (user: UserProfile) => v
             </button>
           </form>
 
-          <div className="login-dev">
-            <div className="login-dev-title">
-              本机开发初始化具名账号（默认密码 <code>WorkOS2026!</code>，点击快填测试不同 RBAC 权限）：
-            </div>
-            <div className="login-dev-chips">
-              {DEV_ACCOUNTS.map((acc) => (
-                <button
-                  key={acc.username}
-                  type="button"
-                  onClick={() => {
-                    setUsername(acc.username);
-                    setPassword("WorkOS2026!");
-                  }}
-                >
-                  {acc.label}
-                </button>
-              ))}
-            </div>
-          </div>
         </div>
       </section>
     </main>

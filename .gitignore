@@ -6,6 +6,11 @@
 # Local runtime state (PG cluster, local storage, logs)
 .local/
 
+# Local, one-off recovery scripts contain machine-specific paths and account details.
+scripts/inspect_invoice_recovery.py
+scripts/invoice_recovery_snapshot.py
+scripts/restore_invoice_sources.py
+
 # Python
 backend/.venv/
 **/__pycache__/

@@ -136,6 +136,8 @@ export interface InvoiceDTO {
   raw_invoice_fields?: Record<string, string>;
   allocation_status?: "unassigned" | "partial" | "assigned" | "invalid";
   allocation_count?: number;
+  project_claim_status?: "unassigned_business" | "available" | "claimed" | "blocked_red" | "not_required";
+  project_claims?: {target_id:number;code:string|null;name:string|null;claimed_at?:string|null}[];
   legacy_only?: boolean;
   id: number;
   entity_id: number;

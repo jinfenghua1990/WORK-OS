@@ -2,7 +2,7 @@
 from __future__ import annotations
 import secrets
 from test_stage2_l2 import stage2_client, _login
-from test_exhibition_projects import BASE, BRIDGE, _setup
+from test_exhibition_projects import BASE, BRIDGE, _setup, _contract_party
 
 def _project(client, entity_id, name):
     response = client.post(BASE + "/projects", json={"entity_id": entity_id, "name": name + "-" + secrets.token_hex(3), "project_type": "meeting"})
@@ -10,8 +10,10 @@ def _project(client, entity_id, name):
     return response.json()
 
 def _contract(client, pid, name, role, amount="10000", parent_id=None):
+    entity_id = client.get(BASE + f"/projects/{pid}").json()["entity_id"]
     return client.post(BASE + f"/projects/{pid}/contracts", json={
         "name": name, "direction": "expense" if role == "expense" else "income",
+        "party_id": _contract_party(client, entity_id),
         "contract_role": role, "parent_contract_id": parent_id, "gross_amount": amount, "budget_category": "other",
     })
 

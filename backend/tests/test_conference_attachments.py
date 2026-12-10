@@ -2,7 +2,7 @@
 import secrets
 
 from app.modules.projects.contract_attachments import safe_media
-from test_exhibition_projects import _setup, BASE
+from test_exhibition_projects import _setup, _contract_party, BASE
 from test_stage2_l2 import stage2_client, _login
 
 
@@ -21,7 +21,7 @@ def test_contract_attachment_access_and_retention(stage2_client):
     project = client.post(BASE + "/projects", json={"entity_id":entity, "name":"附件会议-"+suffix})
     assert project.status_code == 200, project.text
     pid = project.json()["id"]
-    contracts = client.post(BASE+f"/projects/{pid}/contracts", json={"name":"酒店合同","direction":"expense","gross_amount":"1000"})
+    contracts = client.post(BASE+f"/projects/{pid}/contracts", json={"name":"酒店合同","direction":"expense","gross_amount":"1000","party_id":_contract_party(client,entity)})
     assert contracts.status_code == 200, contracts.text
     cid = contracts.json()[0]["id"]
     root = BASE+f"/contracts/{cid}/attachments"

@@ -8,6 +8,7 @@ from __future__ import annotations
 import secrets
 
 from test_stage2_l2 import stage2_client, _login
+from test_exhibition_projects import _contract_party
 
 BASE = "/api/v1/projects/exhibitions"
 
@@ -117,7 +118,7 @@ def test_session_owns_its_money_records(stage2_client) -> None:
 
     contract = client.post(
         BASE + f"/projects/{project_id}/contracts",
-        json={"name": "会议收入主合同", "direction": "income", "contract_role": "income_main", "gross_amount": "100000", "status": "signed"},
+        json={"name": "会议收入主合同", "direction": "income", "contract_role": "income_main", "gross_amount": "100000", "status": "signed", "party_id": _contract_party(client,project["entity_id"])},
     )
     assert contract.status_code == 200, contract.text
 

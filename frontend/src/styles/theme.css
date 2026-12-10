@@ -1658,6 +1658,120 @@ body,
   color: var(--text-subtle);
 }
 
+.wos-contract-editor {
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(280px, 0.95fr);
+  align-items: start;
+  gap: 24px;
+}
+
+.wos-contract-editor-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  column-gap: 16px;
+  min-width: 0;
+}
+
+.wos-contract-editor-fields > .ant-form-item {
+  min-width: 0;
+  margin-bottom: 8px;
+}
+
+.wos-contract-editor-fields > .wos-contract-editor-field-wide {
+  grid-column: 1 / -1;
+}
+
+.wos-contract-editor-recognition {
+  position: sticky;
+  top: 0;
+  min-width: 0;
+  padding: 18px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 10px;
+  background: linear-gradient(155deg, #f7f9ff 0%, #ffffff 48%, #f7fbff 100%);
+  box-shadow: 0 8px 24px rgba(34, 62, 113, 0.06);
+}
+
+.wos-contract-recognition-title {
+  margin-bottom: 6px;
+  color: var(--text-primary);
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.wos-contract-recognition-hint,
+.wos-contract-recognition-footnote {
+  color: var(--text-subtle);
+  font-size: 12px;
+  line-height: 1.65;
+}
+
+.wos-contract-recognition-input {
+  min-height: 300px;
+  margin-top: 14px;
+  resize: vertical;
+  background: rgba(255, 255, 255, 0.88);
+}
+
+.wos-contract-pdf-import {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 14px;
+  min-height: 64px;
+  padding: 10px 12px;
+  border: 1px dashed #a9b9d7;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.74);
+  transition: border-color 120ms ease, background 120ms ease, box-shadow 120ms ease;
+}
+
+.wos-contract-pdf-import.is-dragging {
+  border-color: var(--brand-primary);
+  background: #edf4ff;
+  box-shadow: 0 0 0 3px rgba(67, 103, 232, 0.12);
+}
+
+.wos-contract-pdf-import span {
+  color: var(--text-subtle);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.wos-contract-recognition-footnote {
+  margin-top: 10px;
+}
+
+@media (max-width: 700px) {
+  .wos-project-modal.ant-modal {
+    max-width: calc(100vw - 24px);
+    margin: 12px auto;
+  }
+
+  .wos-contract-editor {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+
+  .wos-contract-editor-recognition {
+    position: static;
+  }
+
+  .wos-contract-editor-fields {
+    grid-template-columns: minmax(0, 1fr);
+    column-gap: 0;
+  }
+
+  .wos-contract-editor-fields > .wos-contract-editor-field-wide {
+    grid-column: auto;
+  }
+
+  .wos-contract-recognition-input {
+    min-height: 220px;
+  }
+}
+
 .wos-readonly-field {
   display: flex;
   align-items: center;
@@ -1952,3 +2066,5 @@ body,
 .conference-workspace-tabs.ant-tabs-card > .ant-tabs-nav .ant-tabs-tab-active .ant-tabs-tab-remove:hover {
   color: #ffffff;
 }
+.wos-invoice-register-table .ant-table { font-size: 12px; }
+.wos-invoice-register-table .ant-table-cell { white-space: nowrap; }

@@ -102,12 +102,13 @@ def invoice(db,id,lock=False):
 def version(db,id):
     return db.execute(select(revisions.c.version).where(revisions.c.invoice_id==id)).scalar_one_or_none() or 0
 
-def guard(db,inv,expected):
+def guard(db,inv,expected,*,allow_unopened=False):
     if version(db,inv.id)!=expected:fail("STALE_VERSION","数据已经更新，请刷新后重试")
     if inv.tax_status=="void":fail("VOID","作废发票不能归属")
     # Lock the period row before changing classification, and respect the original ledger guard.
-    db.execute(select(AccountingPeriod).where(AccountingPeriod.entity_id==inv.entity_id,AccountingPeriod.period_ym==inv.period_ym).with_for_update()).scalar_one_or_none()
-    ensure_period_open(db,inv.entity_id,inv.issue_date)
+    period=db.execute(select(AccountingPeriod).where(AccountingPeriod.entity_id==inv.entity_id,AccountingPeriod.period_ym==inv.period_ym).with_for_update()).scalar_one_or_none()
+    if period is not None or not allow_unopened:
+        ensure_period_open(db,inv.entity_id,inv.issue_date)
     if inv.journal_entry_id is not None:
         fail("POSTED","已生成凭证的发票须走财务调整流程，不在这里改归属")
 
@@ -584,7 +585,7 @@ def claim_batch_impl(p:Claim,db:Session,u:CurrentUser,*,cost_claim=False,commit=
             if all(x["target_id"]==p.target_id for x in existing):
                 skipped+=1; continue
             fail("ALREADY_CLAIMED","发票 "+inv.invoice_no+" 已被其他归属领取，不能重复领取",409)
-        guard(db,inv,version(db,inv.id))
+        guard(db,inv,version(db,inv.id),allow_unopened=meeting_target)
         guard_reimbursement(db,inv)
         if not (a["net"] or 0) and not (a["tax"] or 0):
             fail("ZERO","发票 "+inv.invoice_no+" 分配金额为零，无法领取",422)
@@ -603,7 +604,9 @@ def claim_batch_impl(p:Claim,db:Session,u:CurrentUser,*,cost_claim=False,commit=
 
 
 class ContractClaim(Claim):
-    contract_id: int
+    contract_id: int | None = None
+    account_id: int = Field(gt=0)
+    reason: str = Field(default="会务项目发票领取", min_length=1, max_length=500)
 
 
 def meeting_for_target(db, user, target_id: int, entity_id: int, business_line_id: int):
@@ -641,7 +644,7 @@ def claim_to_contract(p: ContractClaim, db: Session = Depends(get_db), u: Curren
     if result["skipped"]:
         fail("ALREADY_CLAIMED", "发票领取状态已变化，请刷新后重试", 409)
     for item in result["invoices"]:
-        link_project_invoice_impl(project.id, item["claim_id"], InvoiceLinkIn(contract_id=p.contract_id, note=p.reason), db, u, commit=False)
+        link_project_invoice_impl(project.id, item["claim_id"], InvoiceLinkIn(contract_id=p.contract_id, account_id=p.account_id, note=p.reason), db, u, commit=False)
     db.commit()
     return result
 
@@ -761,8 +764,10 @@ def project_archive(entity_id:int,business_line_id:int,target_id:int,direction:s
 
 
 @router.get("/admin/memberships")
-def memberships(db:Session=Depends(get_db),u:CurrentUser=Depends(require_roles("owner"))):
-    return rows(db,select(scope).order_by(scope.c.user_id,scope.c.entity_id,scope.c.business_line_id))
+def memberships(user_id:int|None=None,db:Session=Depends(get_db),u:CurrentUser=Depends(require_roles("owner"))):
+    q=select(scope)
+    if user_id is not None:q=q.where(scope.c.user_id==user_id)
+    return rows(db,q.order_by(scope.c.user_id,scope.c.entity_id,scope.c.business_line_id))
 
 @router.put("/admin/memberships")
 def set_membership(p:Membership,db:Session=Depends(get_db),u:CurrentUser=Depends(require_roles("owner"))):

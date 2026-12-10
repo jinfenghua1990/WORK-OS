@@ -14,6 +14,16 @@ BASE = "/api/v1/projects/exhibitions"
 BRIDGE = "/api/v1/business-bridge"
 
 
+def _contract_party(client, entity_id):
+    suffix = secrets.token_hex(6).upper()
+    response = client.post("/api/v1/foundation/parties", json={
+        "entity_id": entity_id, "code": "TEST" + suffix, "name": "合同测试单位" + suffix,
+        "tax_id": "TEST" + suffix, "party_roles": ["customer", "supplier"],
+    })
+    assert response.status_code == 201, response.text
+    return response.json()["id"]
+
+
 def _setup(client) -> tuple[int, dict, dict]:
     suffix = secrets.token_hex(4)
     entity = client.post(
@@ -179,6 +189,7 @@ def test_exhibition_project_full_framework(stage2_client) -> None:
         BASE + f"/projects/{project_id}/contracts",
         json={
             "name": "展台搭建合同",
+            "party_id": _contract_party(client, entity_id),
             "direction": "expense",
             "budget_category": "booth",
             "gross_amount": "12000",
@@ -200,6 +211,7 @@ def test_exhibition_project_full_framework(stage2_client) -> None:
         BASE + f"/projects/{project_id}/contracts",
         json={
             "name": "超额节点合同",
+            "party_id": _contract_party(client, entity_id),
             "direction": "expense",
             "budget_category": "booth",
             "gross_amount": "1000",

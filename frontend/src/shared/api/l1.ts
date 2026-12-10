@@ -29,6 +29,23 @@ export interface UserProfile {
   created_at: string;
 }
 
+export interface Membership {
+  user_id: number;
+  entity_id: number;
+  business_line_id: number;
+  can_classify: boolean;
+  enabled?: boolean;
+}
+
+export interface ProjectScope {
+  entity_id: number;
+  entity_name: string;
+  business_line_id: number;
+  business_line_code: string;
+  business_line_name: string;
+  can_classify: boolean;
+}
+
 export interface RoleItem {
   id: number;
   code: string;
@@ -248,6 +265,7 @@ export const l1Api = {
   businessLines: () => req<BusinessLineItem[]>("/api/v1/foundation/business-lines"),
   parties: () => req<PartyItem[]>("/api/v1/foundation/parties"),
   createParty: (payload: {
+    entity_id?: number;
     code: string;
     name: string;
     party_roles: string[];
@@ -271,6 +289,14 @@ export const l1Api = {
     req<UserProfile>(`/api/v1/foundation/users/${id}`, { method: "PATCH", body: JSON.stringify(payload) }),
   resetUserPassword: (id: number, password: string, reason: string) =>
     req<UserProfile>(`/api/v1/foundation/users/${id}/reset-password`, { method: "POST", body: JSON.stringify({ password, reason }) }),
+  deleteUser: (id: number) =>
+    req<{ ok: boolean }>(`/api/v1/foundation/users/${id}`, { method: "DELETE" }),
+  memberships: (userId?: number) =>
+    req<Membership[]>(`/api/v1/business-bridge/admin/memberships${userId !== undefined ? `?user_id=${userId}` : ""}`),
+  setMembership: (payload: Membership) =>
+    req<{ ok: boolean }>("/api/v1/business-bridge/admin/memberships", { method: "PUT", body: JSON.stringify(payload) }),
+  projectScopes: () =>
+    req<ProjectScope[]>("/api/v1/business-bridge/project/scopes"),
   createUser: (payload: {
     username: string;
     display_name: string;

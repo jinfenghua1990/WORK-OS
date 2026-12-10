@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { Alert, Button, Input, Modal, Select, Space, Table, Tag, Tooltip } from "antd";
 import { apiFetch } from "../../shared/api/client";
 import { l1Api, type UserProfile } from "../../shared/api/l1";
+import { l2Api, type AccountItem } from "../../shared/api/l2";
 import { l3Api, type InvoicePreviewDTO } from "../../shared/api/l3";
 import { InvoicePreview } from "../treasury/InvoicePreview";
 
@@ -25,7 +26,6 @@ type InboxRow=Allocation&{invoice_id:number;invoice_no:string;direction:string;i
 type Scope={entity_id:number;entity_name:string;business_line_id:number;business_line_code:string;business_line_name:string;can_classify:boolean};
 type Target={id:number;code:string;name:string;kind:string;meeting_address?:string};
 type EditRow=Money&{target:number|undefined};
-type ContractOption={id:number;contract_no:string;name:string;status:string};
 
 function SplitEditor({title,initial,options,save,close}:{title:string;initial:EditRow[];options:{value:number;label:string}[];save:(rows:EditRow[],reason:string)=>Promise<void>;close:()=>void}){
     const [rows,setRows]=useState<EditRow[]>(initial);
@@ -234,10 +234,10 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
     const [pick,setPick]=useState<number[]>([]);
     const [claimOpen,setClaimOpen]=useState(false);
     const [claimReason,setClaimReason]=useState("");
-    const [contractId,setContractId]=useState<number>();
-    const [contracts,setContracts]=useState<ContractOption[]>([]);
-    const [contractsLoading,setContractsLoading]=useState(false);
-    const [contractsError,setContractsError]=useState("");
+    const [accounts,setAccounts]=useState<AccountItem[]>([]);
+    const [accountId,setAccountId]=useState<number>();
+    const [accountsLoading,setAccountsLoading]=useState(false);
+    const [accountsError,setAccountsError]=useState("");
     const [face,setFace]=useState<{row:InboxRow;data:InvoicePreviewDTO|null;loading:boolean;error:string}|null>(null);
     const [failure,setFailure]=useState("");const [busy,setBusy]=useState(false);const [notice,setNotice]=useState("");
     const [cursor,setCursor]=useState(0);
@@ -282,24 +282,26 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
         catch(e){setFace({row,data:null,loading:false,error:e instanceof Error?e.message:"无法读取发票原件"})}
     }
     useEffect(()=>{
-        setContractId(undefined);setContracts([]);setContractsError("");
-        if(!claimOpen||businessCode!=="exhibition"||!targetId||!entity||!line)return;
-        let active=true;setContractsLoading(true);
-        get<ContractOption[]>(`/project/targets/${targetId}/contracts?${query}&direction=${direction}`)
-          .then(rows=>{if(active)setContracts(rows)})
-          .catch(e=>{if(active)setContractsError(err(e))})
-          .finally(()=>{if(active)setContractsLoading(false)});
+        setAccountId(undefined);setAccounts([]);setAccountsError("");
+        if(!claimOpen||businessCode!=="exhibition")return;
+        let active=true;setAccountsLoading(true);
+        l2Api.accounts()
+          .then(rows=>{if(active)setAccounts(rows)})
+          .catch(e=>{if(active)setAccountsError(err(e))})
+          .finally(()=>{if(active)setAccountsLoading(false)});
         return ()=>{active=false};
-    },[claimOpen,businessCode,targetId,entity,line,query,direction]);
+    },[claimOpen,businessCode,direction]);
+    const accountOptions=accounts.filter(a=>a.is_active&&(direction==="input"?["cost","expense"].includes(a.category):a.category==="revenue")&&!accounts.some(child=>child.parent_code===a.code))
+      .map(a=>({value:a.id,label:`${a.code} · ${a.name}`}));
     async function submitClaim(){
         if(!targetId){setFailure("请先选择要领取到的会议");return}
         if(!pick.length){setFailure("请先勾选待领取发票");return}
-        if(!claimReason.trim()){setFailure("请填写领取原因");return}
-        if(businessCode==="exhibition"&&!contractId){setFailure("请选择对应合同");return}
+        if(businessCode!=="exhibition"&&!claimReason.trim()){setFailure("请填写领取原因");return}
+        if(businessCode==="exhibition"&&!accountId){setFailure("请选择标准会计科目");return}
         setBusy(true);setFailure("");
         try{
             const result=await post<{claimed:number;skipped:number;claimed_net:string;claimed_tax:string}>(businessCode==="exhibition"?"/project/contract-claims":"/project/claims",
-                {entity_id:entity,business_line_id:line,target_id:targetId,allocation_ids:pick,reason:claimReason.trim(),...(businessCode==="exhibition"?{contract_id:contractId}:{})});
+                {entity_id:entity,business_line_id:line,target_id:targetId,allocation_ids:pick,...(businessCode==="exhibition"?{account_id:accountId}:{reason:claimReason.trim()})});
             setClaimOpen(false);
             const target=meetings.find(t=>t.id===targetId);
             setNotice(`已领取 ${result.claimed} 张到 ${target?.code??""} ${target?.name??""}，未税 ${result.claimed_net} / 税额 ${result.claimed_tax}`+(result.skipped?`，${result.skipped} 张此前已在本会议`:""));
@@ -319,7 +321,7 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
           {claimFilter==="blocked_red"&&<span className="muted">红票需先关联原蓝票才能领取</span>}
           <Select style={{width:320}} placeholder="选择领取到的会议 / 项目" value={targetId} onChange={setTargetId}
             options={meetings.map(t=>({value:t.id,label:meetingLabel(t)}))}/>
-          <Button type="primary" disabled={!targetId||!pick.length} onClick={()=>{setClaimReason("");setClaimOpen(true)}}>领取选中到{businessCode==="exhibition"?"合同":"项目"}</Button>
+          <Button type="primary" disabled={!targetId||!pick.length} onClick={()=>{setClaimReason("");setAccountId(undefined);setClaimOpen(true)}}>领取选中到项目</Button>
           {!!pick.length&&<span className="muted">已选 {pick.length} 张，未税 {picked.reduce((s,r)=>s+Number(r.net),0).toFixed(2)}</span>}
           <span className="muted">来源：发票税务的业务归属状态；项目领取只建立业务归属，不生成会计凭证</span>
         </Space>
@@ -337,7 +339,7 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
             ?r.claim_targets.map(c=><Tag key={c.claim_id??c.target_id} color="blue">{c.code} {c.name}</Tag>)
             :<span className="muted">—</span>},
           {title:"操作",width:110,render:(_,r)=>businessCode==="exhibition"&&r.claim_status==="unclaimed"
-            ?<Button size="small" type="link" onClick={()=>{setPick([r.id]);setClaimReason("");setClaimOpen(true)}}>领取到合同</Button>
+            ?<Button size="small" type="link" onClick={()=>{setPick([r.id]);setClaimReason("");setClaimOpen(true)}}>领取到项目</Button>
             :<Button size="small" type="link" onClick={()=>void openFace(r)}>查看发票</Button>},
           {title:"红蓝字 / 对冲",width:150,ellipsis:{showTitle:false},render:(_,r)=>{
             if(r.tax_status==="void"){
@@ -393,39 +395,19 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
       <div className="card" style={{padding:"8px 12px",marginTop:10}}>
         {pool}
       </div>
-      <Modal open={claimOpen} title={businessCode==="exhibition"?"领取发票到合同":"领取发票到项目"}
+      <Modal open={claimOpen} title="领取发票到项目"
         onCancel={()=>setClaimOpen(false)} onOk={()=>void submitClaim()} okText="确认领取" cancelText="取消"
-        confirmLoading={busy} okButtonProps={{disabled:!claimReason.trim()||!targetId||(businessCode==="exhibition"&&!contractId)}} destroyOnClose>
+        confirmLoading={busy} okButtonProps={{disabled:!targetId||(businessCode==="exhibition"?!accountId:!claimReason.trim())}} destroyOnClose>
         <Select showSearch optionFilterProp="label" optionRender={renderMeetingOption} style={{width:"100%",marginBottom:10}} placeholder="选择会议 / 项目" value={targetId} onChange={setTargetId} options={meetings.map(t=>({value:t.id,label:meetingLabel(t)}))}/>
         {businessCode==="exhibition"&&<>
-          <Select showSearch optionFilterProp="label" style={{width:"100%",marginBottom:10}} placeholder={direction==="input"?"选择支出合同":"选择收入合同"} value={contractId} onChange={setContractId} loading={contractsLoading} disabled={!targetId||contractsLoading} options={contracts.map(c=>({value:c.id,label:`${c.contract_no} · ${c.name}${c.status==="completed"?"（已完成）":c.status==="terminated"?"（已终止）":""}`,disabled:["completed","terminated"].includes(c.status)}))} notFoundContent={contractsError?"合同加载失败":"该会议暂无对应合同"}/>
-          {contractsError&&<Alert type="error" showIcon message="合同加载失败" description={contractsError} style={{marginBottom:10}}/>}
+          <Select showSearch optionFilterProp="label" style={{width:"100%",marginBottom:10}} placeholder={direction==="input"?"选择项目成本或费用科目":"选择收入科目"} value={accountId} onChange={setAccountId} loading={accountsLoading} disabled={!targetId||accountsLoading} options={accountOptions} notFoundContent={accountsError?"科目加载失败":"该类别暂无可记账末级科目"}/>
+          {accountsError&&<Alert type="error" showIcon message="标准会计科目加载失败" description={accountsError} style={{marginBottom:10}}/>}
         </>}
         <div style={{marginBottom:10}}>已选 <b>{pick.length}</b> 张，未税合计 <b>{picked.reduce((s,r)=>s+Number(r.net),0).toFixed(2)}</b></div>
-        <Input.TextArea placeholder="领取原因（必填，例如：会务项目费用归集）" value={claimReason} onChange={e=>setClaimReason(e.target.value)}/>
+        {businessCode!=="exhibition"&&<Input.TextArea placeholder="领取原因" value={claimReason} onChange={e=>setClaimReason(e.target.value)}/>}
       </Modal>
       {face&&<InvoicePreview data={face.data} loading={face.loading} error={face.error} close={()=>setFace(null)}
         project={face.row.claim_targets.map(c=>`${c.code??""} ${c.name??""}`.trim()).filter(Boolean).join("、")||"未领取"}
         actions={<Button size="small" type="primary" onClick={()=>setFace(null)}>关闭</Button>}/>}
     </div>
-}
-
-type Membership={user_id:number;entity_id:number;business_line_id:number;can_classify:boolean};
-export function BusinessScopeAdmin(){
-    const [data,setData]=useState<Membership[]>([]);
-    const [users,setUsers]=useState<{value:number;label:string}[]>([]);
-    const [scopes,setScopes]=useState<Scope[]>([]);
-    const [user,setUser]=useState<number>();
-    const [scopeKey,setScopeKey]=useState<string>();
-    const [mode,setMode]=useState("read");
-    const [failure,setFailure]=useState("");
-    const reload=useCallback(async()=>{try{const a=await get<Membership[]>("/admin/memberships");setData(a)}catch(e){setFailure(err(e))}},[]);
-    useEffect(()=>{void reload();Promise.all([l1Api.users(),get<Scope[]>("/project/scopes")]).then(([us,ss])=>{setUsers(us.filter(u=>u.is_active).map(u=>({value:u.id,label:u.display_name+" ("+u.username+")"})));setScopes(ss)}).catch(e=>setFailure(err(e)))},[reload]);
-    async function save(){const s=scopes.find(x=>scopeKey===x.entity_id+":"+x.business_line_id);if(!user||!s)return;try{await put("/admin/memberships",{user_id:user,entity_id:s.entity_id,business_line_id:s.business_line_id,can_classify:mode==="write",enabled:mode!=="revoke"});await reload()}catch(e){setFailure(err(e))}}
-    return <section><h2>项目人员权限</h2>{failure&&<Alert type="error" message={failure}/>}<Alert type="info" message="按经营主体与业务线授权。允许内部归类还需 ops_clerk 角色；仅查看不允许修改。"/>
-      <Space wrap style={{margin:"12px 0"}}><Select style={{width:210}} placeholder="选择人员" value={user} options={users} onChange={setUser}/>
-      <Select style={{width:280}} placeholder="经营主体 / 业务线" value={scopeKey} options={scopes.map(s=>({value:s.entity_id+":"+s.business_line_id,label:s.entity_name+" / "+s.business_line_name}))} onChange={setScopeKey}/>
-      <Select value={mode} onChange={setMode} options={[{value:"read",label:"仅查看"},{value:"write",label:"查看及内部归类"},{value:"revoke",label:"撤销权限"}]}/><Button disabled={!user||!scopeKey} onClick={()=>void save()}>保存权限</Button></Space>
-      <Table size="small" rowKey={r=>r.user_id+":"+r.entity_id+":"+r.business_line_id} dataSource={data} columns={[{title:"人员",render:(_,r)=>users.find(u=>u.value===r.user_id)?.label??r.user_id},{title:"授权范围",render:(_,r)=>{const s=scopes.find(x=>x.entity_id===r.entity_id&&x.business_line_id===r.business_line_id);return s?s.entity_name+" / "+s.business_line_name:r.entity_id+" / "+r.business_line_id}},{title:"权限",render:(_,r)=>r.can_classify?"查看及归类":"仅查看"}]}/>
-    </section>
 }

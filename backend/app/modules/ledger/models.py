@@ -31,7 +31,7 @@ class Account(Base):
     __tablename__ = "accounts"
     __table_args__ = (
         CheckConstraint(
-            "category IN ('asset', 'liability', 'equity', 'revenue', 'expense', 'suspense')",
+            "category IN ('asset', 'liability', 'equity', 'cost', 'revenue', 'expense', 'suspense')",
             name="category_valid",
         ),
         CheckConstraint("normal_side IN ('debit', 'credit')", name="normal_side_valid"),

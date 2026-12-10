@@ -1405,7 +1405,7 @@ export function AccountsAndPeriodsPage({ onNotify, onNavigate }: LedgerPageProps
   const [catFilter, setCatFilter] = useState("all");
 
   // New period form
-  const [newYm, setNewYm] = useState("2026-12");
+  const [newYm, setNewYm] = useState(() => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}`; });
   const [isOpening, setIsOpening] = useState(false);
 
   // New account form
@@ -1524,7 +1524,8 @@ export function AccountsAndPeriodsPage({ onNotify, onNavigate }: LedgerPageProps
           <form onSubmit={(e) => void handleOpenPeriod(e)} style={{ display: "flex", gap: 8, alignItems: "center" }}>
             <input
               className="wos-input mono"
-              style={{ width: 115 }}
+              type="month"
+              style={{ width: 165 }}
               placeholder="YYYY-MM"
               pattern="\d{4}-\d{2}"
               value={newYm}

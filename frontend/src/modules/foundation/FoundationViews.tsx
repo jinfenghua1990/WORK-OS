@@ -6,7 +6,9 @@ import {
   type BusinessLineItem,
   type CurrencyItem,
   type EntityItem,
+  type Membership,
   type PartyItem,
+  type ProjectScope,
   type RoleItem,
   type TaxRateItem,
   type UomItem,
@@ -611,20 +613,34 @@ type UserDraft = {
 };
 
 export function RbacUsersPage({ onNotify }: NotifyProps) {
+  const [creating, setCreating] = useState(false);
+  const [newUser, setNewUser] = useState({username:"", display_name:"", email:"", password:"", role:""});
   const [users, setUsers] = useState<UserProfile[]>([]);
   const [roles, setRoles] = useState<RoleItem[]>([]);
+  const [memberships, setMemberships] = useState<Membership[]>([]);
+  const [scopes, setScopes] = useState<ProjectScope[]>([]);
+  const [scopeFor, setScopeFor] = useState<UserProfile | null>(null);
+  const [scopeKey, setScopeKey] = useState<string>("");
+  const [scopeMode, setScopeMode] = useState("read");
   const [editing, setEditing] = useState<number | null>(null);
   const [draft, setDraft] = useState<UserDraft | null>(null);
   const [passwordFor, setPasswordFor] = useState<number | null>(null);
+  const [deleteFor, setDeleteFor] = useState<number | null>(null);
   const [newPassword, setNewPassword] = useState("");
   const [passwordReason, setPasswordReason] = useState("");
   const [busy, setBusy] = useState(false);
 
   const reload = useCallback(async () => {
     try {
-      const [u, r] = await Promise.all([l1Api.users(), l1Api.roles()]);
+      const [u, r, m, s] = await Promise.all([
+        l1Api.users(), l1Api.roles(),
+        l1Api.memberships().catch(() => [] as Membership[]),
+        l1Api.projectScopes().catch(() => [] as ProjectScope[]),
+      ]);
       setUsers(u);
       setRoles(r);
+      setMemberships(m);
+      setScopes(s);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "加载账号与角色失败");
     }
@@ -633,6 +649,61 @@ export function RbacUsersPage({ onNotify }: NotifyProps) {
   useEffect(() => { void reload(); }, [reload]);
 
   const roleName = (code: string) => roles.find((r) => r.code === code)?.name ?? code;
+  const scopeLabel = (m: Membership) => {
+    const s = scopes.find((x) => x.entity_id === m.entity_id && x.business_line_id === m.business_line_id);
+    return s ? `${s.entity_name} / ${s.business_line_name}` : `${m.entity_id} / ${m.business_line_id}`;
+  };
+
+  function beginScope(u: UserProfile) {
+    setScopeFor(u);
+    const first = memberships.find((m) => m.user_id === u.id);
+    setScopeKey(first ? `${first.entity_id}:${first.business_line_id}` : "");
+    setScopeMode("read");
+  }
+
+  async function createUser() {
+    if (newUser.username.trim().length < 2 || !newUser.display_name.trim() || newUser.password.length < 8 || !newUser.role) {
+      onNotify("请填写用户名、姓名、至少 8 位密码并选择角色"); return;
+    }
+    setBusy(true);
+    try {
+      const user = await l1Api.createUser({username:newUser.username.trim(), display_name:newUser.display_name.trim(), email:newUser.email.trim()||undefined, password:newUser.password, roles:[newUser.role]});
+      setNewUser({username:"",display_name:"",email:"",password:"",role:""});
+      setCreating(false);
+      onNotify(`账号 ${user.username} 已创建，请为其配置业务权限`);
+      await reload();
+    } catch (err) { onNotify(err instanceof Error ? err.message : "创建账号失败"); }
+    finally { setBusy(false); }
+  }
+
+  async function saveScope() {
+    if (!scopeFor || !scopeKey) return;
+    const s = scopes.find((x) => `${x.entity_id}:${x.business_line_id}` === scopeKey);
+    if (!s) return;
+    setBusy(true);
+    try {
+      await l1Api.setMembership({ user_id: scopeFor.id, entity_id: s.entity_id, business_line_id: s.business_line_id, can_classify: scopeMode === "write", enabled: true });
+      onNotify(`已为 ${scopeFor.username} 配置项目权限`);
+      await reload();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "保存项目权限失败");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function revokeScope(m: Membership) {
+    setBusy(true);
+    try {
+      await l1Api.setMembership({ ...m, enabled: false });
+      onNotify("项目权限已撤销");
+      await reload();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "撤销项目权限失败");
+    } finally {
+      setBusy(false);
+    }
+  }
 
   function beginEdit(u: UserProfile) {
     setEditing(u.id);
@@ -661,6 +732,20 @@ export function RbacUsersPage({ onNotify }: NotifyProps) {
     }
   }
 
+  async function removeUser(u: UserProfile) {
+    setBusy(true);
+    try {
+      await l1Api.deleteUser(u.id);
+      onNotify(`账号 ${u.username} 已删除`);
+      setDeleteFor(null);
+      await reload();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "删除账号失败");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function savePassword(u: UserProfile) {
     if (newPassword.length < 8 || !passwordReason.trim()) return;
     setBusy(true);
@@ -682,19 +767,32 @@ export function RbacUsersPage({ onNotify }: NotifyProps) {
       <div className="wos-page-header">
         <div>
           <div className="wos-page-title-row">
-            <h1 className="wos-page-title">具名账号与 RBAC 角色</h1>
+            <h1 className="wos-page-title">具名账号与权限</h1>
             <span className="pill pill-success">
               <SafetyCertificateOutlined /> 具名操作留痕
             </span>
           </div>
           <p className="wos-page-subtitle">
-            {users.length} 个具名账号 · {roles.length} 级标准角色，所有写操作以具名账号计入只追加审计流
+            {users.length} 个具名账号 · {roles.length} 级标准角色 · 项目范围授权在账号行内配置，所有写操作以具名账号计入只追加审计流
           </p>
         </div>
-        <button className="btn" onClick={() => void reload()}>
+        <div><button className="btn btn-primary" onClick={() => setCreating(true)}>新增账号</button>{" "}<button className="btn" onClick={() => void reload()}>
           <ReloadOutlined /> 刷新
-        </button>
+        </button></div>
       </div>
+
+      {creating && <div className="card" style={{padding:16,marginBottom:16}}>
+        <h3>新增具名账号</h3>
+        <div style={{display:"flex",gap:12,flexWrap:"wrap",alignItems:"end"}}>
+          <label>用户名<input className="wos-input" value={newUser.username} onChange={e=>setNewUser({...newUser,username:e.target.value})} placeholder="登录用户名" maxLength={64}/></label>
+          <label>姓名<input className="wos-input" value={newUser.display_name} onChange={e=>setNewUser({...newUser,display_name:e.target.value})} placeholder="人员姓名" maxLength={64}/></label>
+          <label>邮箱（选填）<input className="wos-input" type="email" value={newUser.email} onChange={e=>setNewUser({...newUser,email:e.target.value})} maxLength={128}/></label>
+          <label>初始密码<input className="wos-input" type="password" autoComplete="new-password" value={newUser.password} onChange={e=>setNewUser({...newUser,password:e.target.value})} placeholder="至少 8 位" maxLength={128}/></label>
+          <label>角色<select className="wos-input" value={newUser.role} onChange={e=>setNewUser({...newUser,role:e.target.value})}><option value="">请选择角色</option>{roles.map(r=><option key={r.code} value={r.code}>{r.name}</option>)}</select></label>
+          <button className="btn btn-primary" disabled={busy} onClick={()=>void createUser()}>保存</button>
+          <button className="btn" disabled={busy} onClick={()=>{setCreating(false);setNewUser({username:"",display_name:"",email:"",password:"",role:""})}}>取消</button>
+        </div>
+      </div>}
 
       <div className="card">
         <div style={{ padding: 16 }}>
@@ -707,7 +805,8 @@ export function RbacUsersPage({ onNotify }: NotifyProps) {
                   <th>邮箱</th>
                   <th>RBAC 角色</th>
                   <th>状态</th>
-                  <th style={{ width: 180 }}>操作</th>
+                  <th style={{ width: 240 }}>项目权限</th>
+                  <th style={{ width: 280 }}>操作</th>
                 </tr>
               </thead>
               <tbody>
@@ -737,6 +836,7 @@ export function RbacUsersPage({ onNotify }: NotifyProps) {
                         <option value="inactive">停用</option>
                       </select>
                     </td>
+                    <td style={{ color: "var(--text-muted)", fontSize: 12 }}>保存后可配置</td>
                     <td>
                       <button className="btn btn-primary btn-sm" disabled={busy} onClick={() => void saveEdit(u)}>保存</button>{" "}
                       <button className="btn btn-sm" disabled={busy} onClick={() => { setEditing(null); setDraft(null); }}>取消</button>
@@ -758,8 +858,28 @@ export function RbacUsersPage({ onNotify }: NotifyProps) {
                       <span className={`pill ${u.is_active ? "pill-success" : "pill-warning"}`}>{u.is_active ? "正常" : "停用"}</span>
                     </td>
                     <td>
-                      <button className="btn btn-sm" onClick={() => beginEdit(u)}>编辑</button>{" "}
-                      <button className="btn btn-sm" onClick={() => { setPasswordFor(u.id); setNewPassword(""); setPasswordReason(""); }}>重置密码</button>
+                      {(() => {
+                        const ms = memberships.filter((m) => m.user_id === u.id);
+                        if (!ms.length) return <span style={{ color: "var(--text-muted)", fontSize: 12 }}>未授权</span>;
+                        const brief = ms.slice(0, 2).map(scopeLabel).join("、");
+                        return <span title={ms.map(scopeLabel).join("；")} style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                          {brief}{ms.length > 2 ? ` 等 ${ms.length} 项` : ""}
+                          {ms.some((m) => m.can_classify) ? <span style={{ color: "#9a6700", marginLeft: 4 }}>· 可归类</span> : null}
+                        </span>;
+                      })()}
+                    </td>
+                    <td>
+                      <button className="btn btn-sm" disabled={busy} onClick={() => beginScope(u)}>配置权限</button>{" "}
+                      <button className="btn btn-sm" disabled={busy} onClick={() => beginEdit(u)}>编辑</button>{" "}
+                      <button className="btn btn-sm" disabled={busy} onClick={() => { setPasswordFor(u.id); setNewPassword(""); setPasswordReason(""); }}>重置密码</button>{" "}
+                      {deleteFor === u.id ? (
+                        <>
+                          <button className="btn btn-sm btn-primary" disabled={busy} onClick={() => void removeUser(u)}>确认删除</button>{" "}
+                          <button className="btn btn-sm" disabled={busy} onClick={() => setDeleteFor(null)}>取消</button>
+                        </>
+                      ) : (
+                        <button className="btn btn-sm" disabled={busy} onClick={() => setDeleteFor(u.id)}>删除</button>
+                      )}
                     </td>
                   </tr>
                 ))}
@@ -779,6 +899,39 @@ export function RbacUsersPage({ onNotify }: NotifyProps) {
               </div>
             </div>
           ) : null)}
+
+          {scopeFor && (
+            <div className="wos-form-section" style={{ marginBottom: 16 }}>
+              <div className="wos-form-section-title">配置「{scopeFor.display_name}（{scopeFor.username}）」的项目权限</div>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginBottom: 10 }}>
+                <select className="wos-input" style={{ width: 300 }} value={scopeKey} onChange={(e) => setScopeKey(e.target.value)}>
+                  <option value="">选择经营主体 / 业务线</option>
+                  {scopes.map((s) => <option key={`${s.entity_id}:${s.business_line_id}`} value={`${s.entity_id}:${s.business_line_id}`}>{s.entity_name} / {s.business_line_name}</option>)}
+                </select>
+                <select className="wos-input" style={{ width: 150 }} value={scopeMode} onChange={(e) => setScopeMode(e.target.value)}>
+                  <option value="read">仅查看</option>
+                  <option value="write">查看及内部归类</option>
+                </select>
+                <button className="btn btn-primary" disabled={busy || !scopeKey} onClick={() => void saveScope()}>保存授权</button>
+                <button className="btn" disabled={busy} onClick={() => setScopeFor(null)}>关闭</button>
+                <span style={{ color: "var(--text-muted)", fontSize: 12 }}>允许内部归类还需 ops_clerk 角色；撤销后该账号将无法看到对应范围数据。</span>
+              </div>
+              <table className="wos-table">
+                <thead><tr><th>授权范围</th><th>权限</th><th style={{ width: 100 }}>操作</th></tr></thead>
+                <tbody>
+                  {memberships.filter((m) => m.user_id === scopeFor.id).length === 0
+                    ? <tr><td colSpan={3} style={{ color: "var(--text-muted)" }}>暂无授权</td></tr>
+                    : memberships.filter((m) => m.user_id === scopeFor.id).map((m) => (
+                      <tr key={`${m.entity_id}:${m.business_line_id}`}>
+                        <td>{scopeLabel(m)}</td>
+                        <td>{m.can_classify ? "查看及内部归类" : "仅查看"}</td>
+                        <td><button className="btn btn-sm" disabled={busy} onClick={() => void revokeScope(m)}>撤销</button></td>
+                      </tr>
+                    ))}
+                </tbody>
+              </table>
+            </div>
+          )}
 
           <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 8 }}>{roles.length} 级标准 RBAC 角色矩阵</div>
           <div className="wos-table-wrap">

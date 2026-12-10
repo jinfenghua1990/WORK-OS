@@ -6,7 +6,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, or_, select, text, update
 from sqlalchemy.orm import Session
 
 from app.core.errors import AppError
@@ -25,6 +25,7 @@ from app.modules.foundation.models import (
     User,
     UserRole,
     UserSession,
+    UserTablePreference,
 )
 from app.modules.foundation.schemas import (
     BusinessLineCreateRequest,
@@ -232,6 +233,79 @@ def update_user(db: Session, user_id: int, req: UserUpdateRequest, actor: Curren
     return user, assigned
 
 
+def delete_user(db: Session, user_id: int, actor: CurrentUser) -> None:
+    """删除具名账号。仅允许删除没有业务留痕的账号；有留痕的请改用停用。"""
+    user = db.get(User, user_id)
+    if not user:
+        raise AppError("USER_NOT_FOUND", "账号不存在", status_code=404)
+    if actor.id == user_id:
+        raise AppError("SELF_DELETE", "不能删除当前登录账号", status_code=400)
+    roles = get_user_roles(db, user_id)
+    if "owner" in roles:
+        owner_count = db.execute(
+            select(func.count())
+            .select_from(UserRole)
+            .join(Role, Role.id == UserRole.role_id)
+            .where(Role.code == "owner")
+        ).scalar_one()
+        if owner_count <= 1:
+            raise AppError("LAST_OWNER", "不能删除最后一个所有者账号", status_code=400)
+
+    # 除级联表（角色/会话/表格偏好）外，任何对用户的引用都阻止硬删除。
+    fks = db.execute(text("""
+        SELECT tc.table_name, kcu.column_name, rc.delete_rule
+        FROM information_schema.referential_constraints rc
+        JOIN information_schema.key_column_usage kcu
+          ON kcu.constraint_catalog=rc.constraint_catalog
+         AND kcu.constraint_schema=rc.constraint_schema
+         AND kcu.constraint_name=rc.constraint_name
+        JOIN information_schema.constraint_column_usage ccu
+          ON ccu.constraint_catalog=rc.constraint_catalog
+         AND ccu.constraint_schema=rc.constraint_schema
+         AND ccu.constraint_name=rc.constraint_name
+        JOIN information_schema.table_constraints tc
+          ON tc.constraint_catalog=rc.constraint_catalog
+         AND tc.constraint_schema=rc.constraint_schema
+         AND tc.constraint_name=rc.constraint_name
+        WHERE ccu.table_name='users' AND tc.table_schema='public'
+    """)).all()
+    blockers: list[str] = []
+    for table, column, rule in fks:
+        # 权限授权属于配置项，删除账号时随账号一并清理，不作为业务留痕阻止删除。
+        if rule == "CASCADE" or table == "biz_line_memberships":
+            continue
+        n = db.execute(
+            text(f'SELECT count(*) FROM "{table}" WHERE "{column}" = :uid'), {"uid": user_id}
+        ).scalar_one()
+        if n:
+            blockers.append(f"{table} {n}条")
+    if blockers:
+        raise AppError(
+            "USER_IN_USE",
+            f"账号已产生业务数据或审计留痕（{'、'.join(blockers[:4])}），不能删除；如需停用请在编辑中改为「停用」",
+            status_code=409,
+        )
+
+    before = {"username": user.username, "display_name": user.display_name,
+              "email": user.email, "is_active": user.is_active, "roles": roles}
+    db.execute(delete(UserRole).where(UserRole.user_id == user_id))
+    db.execute(delete(UserSession).where(UserSession.user_id == user_id))
+    db.execute(delete(UserTablePreference).where(UserTablePreference.user_id == user_id))
+    db.execute(text("DELETE FROM biz_line_memberships WHERE user_id = :uid"), {"uid": user_id})
+    db.delete(user)
+    write_audit_log(
+        db,
+        actor_user_id=actor.id,
+        actor_username=actor.username,
+        action="user.delete",
+        resource_type="user",
+        resource_id=user_id,
+        before_snapshot=before,
+        ip_address=actor.ip_address,
+    )
+    db.commit()
+
+
 def reset_password(db: Session, user_id: int, req: PasswordResetRequest, actor: CurrentUser) -> User:
     user = db.get(User, user_id)
     if not user:
@@ -312,6 +386,16 @@ def create_party(db: Session, req: PartyCreateRequest, actor: CurrentUser) -> Pa
     if req.entity_id is not None:
         if not db.execute(select(Entity).where(Entity.id == req.entity_id)).scalar_one_or_none():
             raise AppError("ENTITY_NOT_FOUND", f"主体 ID {req.entity_id} 不存在", status_code=404)
+    normalized_tax_id = normalize_tax_id(req.tax_id)
+    if normalized_tax_id:
+        duplicate_tax_id = db.execute(
+            select(Party).where(
+                Party.normalized_tax_id == normalized_tax_id,
+                or_(Party.entity_id == req.entity_id, Party.entity_id.is_(None)),
+            ).limit(1)
+        ).scalar_one_or_none()
+        if duplicate_tax_id:
+            raise AppError("DUPLICATE_PARTY_TAX_ID", f"该税号已登记为「{duplicate_tax_id.name}」", status_code=409)
     if not db.execute(select(Currency).where(Currency.code == req.default_currency)).scalar_one_or_none():
         raise AppError("INVALID_CURRENCY", f"币种 {req.default_currency} 不存在", status_code=400)
 
@@ -321,7 +405,7 @@ def create_party(db: Session, req: PartyCreateRequest, actor: CurrentUser) -> Pa
         name=req.name.strip(),
         party_roles=list(dict.fromkeys(req.party_roles)),
         tax_id=req.tax_id.strip() if req.tax_id else None,
-        normalized_tax_id=normalize_tax_id(req.tax_id),
+        normalized_tax_id=normalized_tax_id,
         default_currency=req.default_currency,
         created_by=actor.id,
     )

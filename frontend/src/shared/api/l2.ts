@@ -2,7 +2,7 @@ export interface AccountItem {
   id: number;
   code: string;
   name: string;
-  category: "asset" | "liability" | "equity" | "revenue" | "expense" | "suspense";
+  category: "asset" | "liability" | "equity" | "cost" | "revenue" | "expense" | "suspense";
   normal_side: "debit" | "credit";
   parent_code: string | null;
   requires_party: boolean;

@@ -7,6 +7,7 @@ from app.modules.projects.expense_references import valid_claim
 from test_project_invoice_claim import _invoice, _allocate, _setup as claim_setup
 from test_stage2_l2 import stage2_client, _login
 from test_bank_tx_accounting_modes import bank_client, _setup as bank_setup, _import_bank_rows, _claim, _create_account
+from test_exhibition_projects import _contract_party
 
 BASE="/api/v1/projects/exhibitions"
 BRIDGE="/api/v1/business-bridge"
@@ -30,7 +31,7 @@ def test_expense_invoice_and_optional_contract(stage2_client):
     assert p.status_code==200,p.text
     pid=p.json()["id"]
     target=p.json()["target_id"]
-    contracts=c.post(BASE+f"/projects/{pid}/contracts",json={"name":"酒店场地","direction":"expense","gross_amount":"113","status":"signed"})
+    contracts=c.post(BASE+f"/projects/{pid}/contracts",json={"name":"酒店场地","direction":"expense","gross_amount":"113","status":"signed","party_id":_contract_party(c,eid)})
     assert contracts.status_code==200,contracts.text
     contract_id=contracts.json()[0]["id"]
     invoice_id=_invoice(c,eid,token+"INV")
@@ -87,7 +88,7 @@ def test_expense_bank_reuse_and_direct_link(bank_client):
     project=c.post(BASE+"/projects",json={"entity_id":eid,"name":"银行支出 "+token})
     assert project.status_code==200,project.text
     pid=project.json()["id"]
-    contract=c.post(BASE+f"/projects/{pid}/contracts",json={"name":"酒店","direction":"expense","gross_amount":"200","status":"signed"}).json()[0]["id"]
+    contract=c.post(BASE+f"/projects/{pid}/contracts",json={"name":"酒店","direction":"expense","gross_amount":"200","status":"signed","party_id":_contract_party(c,eid)}).json()[0]["id"]
     account=_create_account(c,"EXE"+token,"会务费用测试",category="expense",normal_side="debit")
     txs=_import_bank_rows(c,eid,token,[
         ("EX-"+token+"-1","A"+token,"支出","100","酒店","酒店"),

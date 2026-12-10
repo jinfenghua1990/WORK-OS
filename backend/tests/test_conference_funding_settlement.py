@@ -3,6 +3,7 @@ import secrets
 from decimal import Decimal
 
 from test_bank_tx_accounting_modes import bank_client, _setup, _login, _import_bank_rows, _claim, _create_account, _journal
+from test_exhibition_projects import _contract_party
 
 BASE="/api/v1/projects/exhibitions"
 
@@ -24,7 +25,7 @@ def test_cooperation_payout_and_settle(bank_client):
     fid=fund.json()[0]["id"]
     account=_create_account(c,"EXL"+token,"参与资金往来",category="liability",normal_side="credit")
     rev=_create_account(c,"EXR"+token,"会议收入",category="revenue",normal_side="credit")
-    contract=c.post(BASE+f"/projects/{pid}/contracts",json={"name":"会议主合同","contract_role":"income_main","direction":"income","gross_amount":"10000","status":"signed"})
+    contract=c.post(BASE+f"/projects/{pid}/contracts",json={"name":"会议主合同","contract_role":"income_main","direction":"income","gross_amount":"10000","status":"signed","party_id":_contract_party(c,eid)})
     assert contract.status_code==200,contract.text
     txs=_import_bank_rows(c,eid,token,[
         ("EX-"+token+"-1","A"+token,"收入","200000","投入","合作人A"),

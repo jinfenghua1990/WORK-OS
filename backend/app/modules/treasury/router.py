@@ -309,7 +309,7 @@ def invoice_register(
             )
         )
     from app.modules.business_bridge.models import alloc
-    from app.modules.business_bridge.router import allocations
+    from app.modules.business_bridge.router import allocations, finance_view
     from app.modules.business_bridge.rules import state
     active = select(alloc.c.id).where(alloc.c.invoice_id==Invoice.id,alloc.c.active.is_(True)).exists()
     unassigned = db.execute(select(func.count(Invoice.id)).where(*filters, ~active)).scalar_one()
@@ -331,7 +331,7 @@ def invoice_register(
         grouped_raw: dict[tuple[int, str], dict[str, object]] = {}
         for raw_row in raw_rows:
             payload = raw_row.raw_data or {}
-            fields = payload.get("fields") if isinstance(payload, dict) else None
+            fields = payload.get("fields", payload) if isinstance(payload, dict) else None
             if not isinstance(fields, dict):
                 continue
             number = str(fields.get("数电发票号码") or "").strip()
@@ -368,6 +368,7 @@ def invoice_register(
     items=[]
     for inv, dto in zip(rows,service.serialize_invoices(db,list(rows))):
         a=allocations(db,inv.id)
+        bridge_view=finance_view(db,inv)
         try:
             status=state(inv.amount_excl_tax,inv.tax_amount,a)
         except ValueError:
@@ -375,6 +376,8 @@ def invoice_register(
         raw_key = (inv.import_batch_id, inv.invoice_no) if inv.import_batch_id is not None else None
         items.append({**dto.model_dump(),"raw_invoice_fields":raw_fields_by_invoice.get(raw_key, {}) if raw_key else {},
             "allocation_status":status,
+            "project_claim_status":bridge_view["claim_status"],
+            "project_claims":[claim for allocation in bridge_view["allocations"] for claim in allocation["claim_targets"]],
             "allocation_count":len(a),"legacy_only":not a and inv.business_line_id is not None})
     return {"items": items, "total": total,
             "scope_total": scope_total, "unassigned": unassigned, "page": page, "page_size": page_size}

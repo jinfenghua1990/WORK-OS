@@ -276,50 +276,6 @@
   cursor: not-allowed;
 }
 
-/* ---------- 本机开发账号快填 ---------- */
-.studio-login .login-dev {
-  margin-top: 18px;
-  padding-top: 14px;
-  border-top: 1px solid #eef1f4;
-}
-
-.studio-login .login-dev-title {
-  margin-bottom: 8px;
-  font-size: 11.5px;
-  color: #6b7a8c;
-  line-height: 1.5;
-}
-
-.studio-login .login-dev-title code {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 11px;
-  color: #3d4b5c;
-}
-
-.studio-login .login-dev-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.studio-login .login-dev-chips button {
-  height: 26px;
-  padding: 0 9px;
-  border: 1px solid #dbe4de;
-  border-radius: 6px;
-  background: #f8fafb;
-  color: #3d4b5c;
-  font-family: inherit;
-  font-size: 11.5px;
-  cursor: pointer;
-  transition: border-color 0.15s ease, color 0.15s ease;
-}
-
-.studio-login .login-dev-chips button:hover {
-  border-color: #3557b6;
-  color: #3557b6;
-}
-
 /* ---------- 响应式（对齐 studio.css 断点） ---------- */
 @media (max-width: 790px) {
   .studio-login {

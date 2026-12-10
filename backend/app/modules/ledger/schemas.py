@@ -12,7 +12,7 @@ from app.core.precision import parse_decimal
 class AccountCreateRequest(BaseModel):
     code: str = Field(min_length=2, max_length=32)
     name: str = Field(min_length=1, max_length=128)
-    category: Literal["asset", "liability", "equity", "revenue", "expense", "suspense"]
+    category: Literal["asset", "liability", "equity", "cost", "revenue", "expense", "suspense"]
     normal_side: Literal["debit", "credit"]
     parent_code: str | None = Field(default=None, max_length=32)
     requires_party: bool = False
