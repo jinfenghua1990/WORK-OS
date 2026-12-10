@@ -4,7 +4,7 @@ import { detailRow, projectBase, ScopedBankPreview } from "./DetailPreviews";
 import { apiFetch } from "../../shared/api/client";
 
 const base="/api/v1/projects/exhibitions/finance-links";
-export type FinanceKind="funding"|"payment"|"expense";
+export type FinanceKind="funding"|"payment"|"expense"|"payout";
 type Account={code:string;name:string};
 type Link={id:number;source_id:number;state:string;reference?:string;date?:string;amount:string;currency?:string;accounts?:Account[];invoice_no?:string;employee_name?:string;inherited_payment?:boolean;bank_tx_id?:number;bank_reference?:string;bank_batch?:boolean};
 type Candidate={id:number;reference:string;date:string;amount:string;currency:string;counterparty:string;accounts?:Account[];invoice_no?:string;state?:string};

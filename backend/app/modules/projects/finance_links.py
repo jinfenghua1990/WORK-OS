@@ -18,10 +18,10 @@ from app.modules.ledger.service import ensure_period_open
 from app.modules.treasury.models import BankTransaction, BankTxAllocation, Invoice, PersonalAdvance, PersonalAdvanceItem
 from app.modules.business_bridge.models import alloc, classify
 from .models import (ExhibitionFinanceLink as Link, ExhibitionFunding, ExhibitionPayment,
-                     ExhibitionExpense, ExhibitionProject, ExhibitionTargetLink)
+                     ExhibitionExpense, ExhibitionProject, ExhibitionTargetLink, ExhibitionFundingPayout)
 
-Kind = Literal["funding", "payment", "expense"]
-TARGETS = {"funding": ExhibitionFunding, "payment": ExhibitionPayment, "expense": ExhibitionExpense}
+Kind = Literal["funding", "payment", "expense", "payout"]
+TARGETS = {"funding": ExhibitionFunding, "payment": ExhibitionPayment, "expense": ExhibitionExpense, "payout": ExhibitionFundingPayout}
 ZERO = Decimal("0")
 FINANCE = {"owner", "finance_clerk", "finance_approver"}
 
@@ -108,6 +108,11 @@ def bank_check(db, kind, target, project, tx):
         fail("FINANCE_SCOPE_MISMATCH", "银行流水主体、业务线、项目或币种不一致")
     if tx.claim_status not in {"claimed_direct", "claimed_subledger"} or not posted(db, tx.journal_entry_id):
         fail("BANK_NOT_POSTED", "银行流水须经财务认领、审核并有效过账")
+    if kind == "payout":
+        funding=db.get(ExhibitionFunding,target.funding_id)
+        if (target.cancelled_at or not funding or funding.project_id!=project.id or not funding.investor_party_id
+                or tx.direction!="out" or tx.accounting_mode!="direct" or tx.amount!=target.amount):
+            fail("PAYOUT_BANK_MISMATCH","仅可匹配等额、同项目、明确合作人、已过账的直接科目支出流水")
     if kind == "funding" and (tx.direction != "in" or tx.accounting_mode != "direct"):
         fail("FUNDING_BANK_INVALID", "项目投入仅可关联已过账的直接科目收款")
     if kind == "payment" and (tx.direction != target.direction or tx.amount != target.amount or target.payer_type == "employee"):
@@ -124,6 +129,9 @@ def bank_check(db, kind, target, project, tx):
         for a, account in rows:
             if a.business_line_id != line or a.project_id not in (None, pid) or a.journal_entry_id != tx.journal_entry_id:
                 fail("BANK_ALLOCATION_SCOPE", "银行分摊行含其他业务或项目，不支持整笔关联")
+            if kind == "payout" and (account.category not in {"liability","equity"} or
+                    a.party_id!=funding.investor_party_id or a.project_id!=pid):
+                fail("PAYOUT_ACCOUNT_OR_PARTY","合作款退回/分配须核对实际负债或权益科目、同一合作人及项目，不作为经营费用")
             if kind == "funding" and account.category not in {"liability", "equity"}:
                 fail("FUNDING_ACCOUNT_INVALID", "投入款须由财务选择符合实际性质的负债或权益科目，禁止计入经营收入")
             if kind == "funding" and target.investor_party_id is not None and a.party_id != target.investor_party_id:
@@ -269,6 +277,8 @@ def candidates(db, kind, target_id, after_id, u):
     require_finance(u)
     target, project=target_record(db,kind,target_id)
     guard_project(project)
+    if kind=="payout" and target.cancelled_at:
+        fail("PAYOUT_CANCELLED","已取消的付款计划不能匹配流水")
     entity,line,pid,currency=scope_values(target,project)
     result=[]
     if kind=="expense" and target.payment_id is not None:
@@ -295,8 +305,8 @@ def candidates(db, kind, target_id, after_id, u):
         BankTransaction.claim_status.in_(["claimed_direct","claimed_subledger"]),
         or_(BankTransaction.project_id==pid,BankTransaction.project_id.is_(None)),
         ~select(Link.id).where(Link.bank_tx_id==BankTransaction.id,Link.released_at.is_(None)).exists())
-    q=q.where(BankTransaction.direction==("in" if kind=="funding" else "out" if kind=="expense" else target.direction))
-    if kind in {"payment","expense"}:
+    q=q.where(BankTransaction.direction==("in" if kind=="funding" else "out" if kind in {"expense","payout"} else target.direction))
+    if kind in {"payment","expense","payout"}:
         q=q.where(BankTransaction.amount==target.amount)
     raw=db.execute(q.order_by(BankTransaction.id).limit(100)).scalars().all()
     for tx in raw:
@@ -314,6 +324,9 @@ def create_link(db, p, u):
     target,project=target_record(db,p.kind,p.target_id,True)
     guard_project(project)
     entity,_,_,_=scope_values(target,project)
+    if p.kind=="payout":
+        from . import funding_settlement
+        funding_settlement.validate_payout(db,project,target)
     existing=active_links(db,p.kind,target.id)
     if p.kind!="funding" and existing:
         fail("FINANCE_LINK_EXISTS","本业务记录已有关联")
@@ -364,6 +377,9 @@ def release_link(db, link_id, p, u):
     date=(db.get(BankTransaction,link.bank_tx_id).tx_date if link.bank_tx_id else
         db.get(PersonalAdvance,db.get(PersonalAdvanceItem,link.advance_item_id).advance_id).claim_date)
     guard_period(db,entity,date)
+    if kind=="funding":
+        from . import funding_settlement
+        funding_settlement.guard_receipt_release(db,target,project,link)
     link.released_at=datetime.now(timezone.utc);link.released_by=u.id;link.release_reason=p.reason.strip()
     from .router import audit
     audit(db,u,"exhibition.finance.release","exhibition_finance_link",link.id,after={"reason":p.reason})

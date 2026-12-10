@@ -3,9 +3,10 @@ import { useState } from "react";
 import { apiFetch } from "../../shared/api/client";
 import { Details, projectBase, type DetailRow } from "./DetailPreviews";
 import { FinanceLinkCell } from "./FinanceLinkCell";
+import { FundingPayoutPanel } from "./FundingPayoutPanel";
 import { ContractAttachments } from "./ContractAttachments";
 
-export function FinanceRecordDetail({kind,row:initial,canWrite,close,onUpdated}:{kind:"funding"|"payment";row:DetailRow;canWrite:boolean;close:()=>void;onUpdated:(row:DetailRow)=>void}){
+export function FinanceRecordDetail({kind,row:initial,entityId,canWrite,close,onUpdated}:{kind:"funding"|"payment";row:DetailRow;entityId:number;canWrite:boolean;close:()=>void;onUpdated:(row:DetailRow)=>void}){
   const [row,setRow]=useState(initial);
   const [error,setError]=useState("");
   const [contract,setContract]=useState(false);
@@ -24,6 +25,7 @@ export function FinanceRecordDetail({kind,row:initial,canWrite,close,onUpdated}:
       {funding&&<Card size="small" title="历史手工到账登记（非财务核对）" style={{marginTop:12}}>
         <Table size="small" rowKey="id" pagination={false} dataSource={(row.receipts??[]) as DetailRow[]} columns={[{title:"登记日期",dataIndex:"received_on"},{title:"金额",dataIndex:"amount"},{title:"备注",dataIndex:"note"}]}/>
       </Card>}
+      {funding&&<FundingPayoutPanel row={row} entityId={entityId} canWrite={canWrite} onUpdated={()=>void refresh()}/>}
       {!funding&&row.contract_id!=null&&<Button style={{marginTop:12}} onClick={()=>setContract(true)}>合同详情及附件预览</Button>}
     </Modal>
     {contract&&<ContractAttachments contractId={Number(row.contract_id)} name={String(row.contract_name??"")} canWrite={false} onClose={()=>setContract(false)}/>}

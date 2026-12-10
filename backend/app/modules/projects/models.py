@@ -196,6 +196,7 @@ class ExhibitionBudgetLine(Base):
 
 class ExhibitionFunding(Base):
     __tablename__ = "exhibition_fundings"
+    __table_args__ = (UniqueConstraint("project_id","id",name="uq_ex_funding_project_id"),)
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
     project_id: Mapped[int] = mapped_column(
@@ -375,26 +376,51 @@ class ExhibitionInvoiceLink(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 
+class ExhibitionFundingPayout(Base):
+    """Agreed return/distribution. Actual cash only comes from a finance link."""
+    __tablename__ = "exhibition_funding_payouts"
+    __table_args__ = (
+        ForeignKeyConstraint(["project_id","funding_id"],["exhibition_fundings.project_id","exhibition_fundings.id"],name="fk_ex_payout_funding_project"),
+        CheckConstraint("kind IN ('principal_return','profit_distribution')", name="ck_ex_payout_kind"),
+        CheckConstraint("amount > 0", name="ck_ex_payout_positive"),
+        CheckConstraint("(cancelled_at IS NULL AND cancelled_by IS NULL AND cancel_reason IS NULL) OR (cancelled_at IS NOT NULL AND cancelled_by IS NOT NULL AND cancel_reason IS NOT NULL)", name="ck_ex_payout_cancel"),
+    )
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    funding_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
+    project_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("exhibition_projects.id"), nullable=False, index=True)
+    kind: Mapped[str] = mapped_column(String(24), nullable=False)
+    amount: Mapped[Decimal] = mapped_column(Numeric(20,4), nullable=False)
+    planned_on: Mapped[date] = mapped_column(Date, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    created_by: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cancelled_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=True)
+    cancel_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
 class ExhibitionFinanceLink(Base):
     """References central finance facts; never stores a second financial amount."""
     __tablename__ = "exhibition_finance_links"
     __table_args__ = (
         *[Index("uq_ex_fin_link_active_" + key, key, unique=True,
                 postgresql_where=text("released_at IS NULL AND " + key + " IS NOT NULL"))
-          for key in ("bank_tx_id", "advance_item_id", "payment_id", "expense_id")],
+          for key in ("bank_tx_id", "advance_item_id", "payment_id", "expense_id", "payout_id")],
         Index("ix_ex_fin_link_funding", "funding_id"),
         CheckConstraint(
-            "(bank_tx_id IS NOT NULL AND advance_item_id IS NULL AND expense_id IS NULL "
+            "(payout_id IS NULL AND ((bank_tx_id IS NOT NULL AND advance_item_id IS NULL AND expense_id IS NULL "
             "AND ((funding_id IS NOT NULL AND payment_id IS NULL) OR (funding_id IS NULL AND payment_id IS NOT NULL))) "
             "OR (bank_tx_id IS NULL AND advance_item_id IS NOT NULL AND expense_id IS NOT NULL "
             "AND funding_id IS NULL AND payment_id IS NULL) "
-            "OR (bank_tx_id IS NOT NULL AND advance_item_id IS NULL AND expense_id IS NOT NULL AND funding_id IS NULL AND payment_id IS NULL)", name="ck_exhibition_finance_link_target"
+            "OR (bank_tx_id IS NOT NULL AND advance_item_id IS NULL AND expense_id IS NOT NULL AND funding_id IS NULL AND payment_id IS NULL))) "
+            "OR (payout_id IS NOT NULL AND bank_tx_id IS NOT NULL AND advance_item_id IS NULL AND funding_id IS NULL AND payment_id IS NULL AND expense_id IS NULL)", name="ck_exhibition_finance_link_target"
         ),
     )
     id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
     funding_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("exhibition_fundings.id"), nullable=True)
     payment_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("exhibition_payments.id"), nullable=True)
     expense_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("exhibition_expenses.id"), nullable=True)
+    payout_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("exhibition_funding_payouts.id"), nullable=True)
     bank_tx_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("bank_transactions.id"), nullable=True)
     advance_item_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("personal_advance_items.id"), nullable=True)
     reason: Mapped[str] = mapped_column(Text, nullable=False)

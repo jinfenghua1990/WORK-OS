@@ -35,6 +35,7 @@ from . import operating_report
 from . import contract_attachments as attachments
 from . import expense_references as refs
 from . import detail_previews as previews
+from . import funding_settlement as funding_close
 from app.modules.evidence.router import get_storage
 from app.core.storage import StorageBackend
 from .models import (
@@ -729,10 +730,18 @@ def update_project(
     db: Session = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ):
-    project = get_project(db, project_id)
+    project = db.execute(select(ExhibitionProject).where(ExhibitionProject.id==project_id).with_for_update()).scalar_one_or_none()
+    if not project: fail("PROJECT_NOT_FOUND","会务项目不存在",404)
     ensure_edit(db, user, project)
     before = as_dict(project)
     changes = payload.model_dump(exclude_unset=True)
+    has_funding=db.execute(select(ExhibitionFunding.id).where(ExhibitionFunding.project_id==project.id).limit(1)).first()
+    new_status=changes.get("status",project.status)
+    if has_funding and new_status!=project.status:
+        if new_status=="settled" or new_status in {"archived","cancelled"} and project.status!="settled":
+            fail("USE_FUNDING_SETTLEMENT","有合作资金的会议须先完成合作资金最终结算，不能直接结清、归档或取消",409)
+        if project.status in {"settled","archived","cancelled"} and not (project.status=="settled" and new_status=="archived"):
+            fail("PROJECT_CLOSED","已结算项目不可直接重开、取消或修改结算状态",409)
     if changes.get("status") == "settled":
         main_contract = db.execute(select(ExhibitionContract.id).where(
             ExhibitionContract.project_id == project.id,
@@ -1263,7 +1272,8 @@ def funding_rows(db: Session, project_id: int) -> list[dict]:
         data["received_amount"] = str(sum(Decimal(item["amount"]) for item in data["receipts"]))
         data["outstanding"] = str(funding.committed_amount - Decimal(data["received_amount"]))
         data["investor_party_name"] = parties.get(funding.investor_party_id) if funding.investor_party_id else None
-        result.append(fin.enrich(db,"funding",funding,db.get(ExhibitionProject,project_id),data))
+        project=db.get(ExhibitionProject,project_id)
+        result.append(funding_close.decorate(db,funding,project,fin.enrich(db,"funding",funding,project,data)))
     return result
 
 
@@ -1281,9 +1291,11 @@ def create_funding(
     db: Session = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ):
-    project = get_project(db, project_id)
+    project = db.execute(select(ExhibitionProject).where(ExhibitionProject.id==project_id).with_for_update()).scalar_one_or_none()
+    if not project: fail("PROJECT_NOT_FOUND","会务项目不存在",404)
     fin.guard_project(project)
     ensure_edit(db, user, project, "funding")
+    if payload.investor_party_id is not None: funding_close.party(db,project,payload.investor_party_id)
     committed = to_money(payload.committed_amount, "约定投入")
     receipts_total = sum((to_money(item.amount, "到账金额") for item in payload.receipts), Decimal("0"))
     if receipts_total > committed:
@@ -1327,14 +1339,16 @@ def update_funding(
     funding = db.execute(select(ExhibitionFunding).where(ExhibitionFunding.id==funding_id).with_for_update()).scalar_one_or_none()
     if not funding:
         fail("FUNDING_NOT_FOUND", "投入资金记录不存在", 404)
-    project = get_project(db, funding.project_id)
+    project = db.execute(select(ExhibitionProject).where(ExhibitionProject.id==funding.project_id).with_for_update()).scalar_one()
     fin.guard_project(project)
     ensure_edit(db, user, project, "funding")
     fin.assert_editable(db,"funding",funding_id,deletion=False)
+    if funding_close.rows(db,project.id,funding.id): fail("FUNDING_PAYOUT_EXISTS","已有结算记录，不能直接修改合作资金",409)
     before = as_dict(funding)
     changes = payload.model_dump(exclude_unset=True, exclude={"receipts"})
     if "committed_amount" in changes:
         changes["committed_amount"] = to_money(changes["committed_amount"], "约定投入")
+    if changes.get("investor_party_id") is not None: funding_close.party(db,project,changes["investor_party_id"])
     for field, value in changes.items():
         setattr(funding, field, value)
     if payload.receipts is not None:
@@ -1366,10 +1380,11 @@ def delete_funding(funding_id: int, db: Session = Depends(get_db), user: Current
     funding = db.execute(select(ExhibitionFunding).where(ExhibitionFunding.id==funding_id).with_for_update()).scalar_one_or_none()
     if not funding:
         fail("FUNDING_NOT_FOUND", "投入资金记录不存在", 404)
-    project = get_project(db, funding.project_id)
+    project = db.execute(select(ExhibitionProject).where(ExhibitionProject.id==funding.project_id).with_for_update()).scalar_one()
     fin.guard_project(project)
     ensure_edit(db, user, project, "funding")
     fin.assert_editable(db,"funding",funding_id,deletion=True)
+    if funding_close.rows(db,project.id,funding.id): fail("FUNDING_PAYOUT_EXISTS","有结算历史的合作资金不可删除",409)
     before = as_dict(funding)
     db.delete(funding)
     audit(db, user, "exhibition.funding.delete", "exhibition_funding", funding_id, before=before)
@@ -1994,6 +2009,7 @@ def settlement(project_id: int, db: Session = Depends(get_db), user: CurrentUser
             "business_profit": str(income - actual),
             "budget_remaining": str(Decimal(agg["budget_total"]) - actual),
         },
+        "cooperation": funding_close.summary(db,project),
         "categories": categories,
         "contracts": contracts,
         "milestones": milestones,
@@ -2129,3 +2145,31 @@ def payment_detail(payment_id:int,db:Session=Depends(get_db),user:CurrentUser=De
     payment,project=fin.target_record(db,"payment",payment_id)
     ensure_view(db,user,project)
     return next(r for r in payment_rows(db,project.id) if r["id"]==payment.id)
+
+
+# Cooperation plans, existing finance link and explicit final settlement.
+@router.get("/projects/{project_id}/funding-settlement")
+def cooperation_summary(project_id:int,db:Session=Depends(get_db),user:CurrentUser=Depends(get_current_user)):
+    project=get_project(db,project_id)
+    ensure_view(db,user,project)
+    return funding_close.summary(db,project)
+
+
+@router.post("/fundings/{funding_id}/bind-party")
+def bind_funding_party(funding_id:int,payload:funding_close.BindPartyIn,db:Session=Depends(get_db),user:CurrentUser=Depends(get_current_user)):
+    return funding_close.bind_party(db,user,funding_id,payload)
+
+
+@router.post("/fundings/{funding_id}/payouts",status_code=201)
+def create_funding_payout(funding_id:int,payload:funding_close.PayoutIn,db:Session=Depends(get_db),user:CurrentUser=Depends(get_current_user)):
+    return funding_close.create(db,user,funding_id,payload)
+
+
+@router.post("/payouts/{payout_id}/cancel")
+def cancel_funding_payout(payout_id:int,payload:funding_close.ReasonIn,db:Session=Depends(get_db),user:CurrentUser=Depends(get_current_user)):
+    return funding_close.cancel(db,user,payout_id,payload)
+
+
+@router.post("/projects/{project_id}/funding-settlement/confirm")
+def confirm_funding_settlement(project_id:int,payload:funding_close.CloseIn,db:Session=Depends(get_db),user:CurrentUser=Depends(get_current_user)):
+    return funding_close.close(db,user,project_id,payload)

@@ -18,6 +18,7 @@ import {
   type PartyItem,
   type UserProfile,
 } from "../../shared/api/l1";
+import { apiFetch } from "../../shared/api/client";
 import { l2Api, type SubledgerItemDTO } from "../../shared/api/l2";
 import { ConfigurableTable, type TableColumnDef } from "../../shared/components/ConfigurableTable";
 import {
@@ -163,6 +164,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
   const [accounts, setAccounts] = useState<BankAccountDTO[]>([]);
   const [businessLines, setBusinessLines] = useState<BusinessLineItem[]>([]);
   const [parties, setParties] = useState<PartyItem[]>([]);
+  const [meetingProjects,setMeetingProjects]=useState<{id:number;entity_id:number;business_line_id:number;project_no:string;name:string;status:string}[]>([]);
   const [postable, setPostable] = useState<PostableAccountDTO[]>([]);
   const [subledgers, setSubledgers] = useState<SubledgerItemDTO[]>([]);
 
@@ -244,6 +246,18 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
       alive = false;
     };
   }, []);
+
+  // Load the current finance-visible meeting list only while a claim dialog is open.
+  const claimEntity=dialog?.tx.entity_id;
+  useEffect(()=>{
+    if(claimEntity===undefined)return;
+    const c=new AbortController();
+    setMeetingProjects([]);
+    apiFetch<typeof meetingProjects>("/api/v1/projects/exhibitions/projects",{signal:c.signal})
+      .then(rows=>{if(!c.signal.aborted)setMeetingProjects(rows.filter(p=>p.entity_id===claimEntity&&!["settled","archived","cancelled"].includes(p.status)))})
+      .catch(e=>{if(!c.signal.aborted)setLoadError(e instanceof Error?e.message:"会务项目读取失败")});
+    return()=>c.abort();
+  },[claimEntity]);
 
   // Account-specific lookups.
   useEffect(() => {
@@ -1298,6 +1312,8 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
                 </div>
                 {dialog.allocations.map((line, idx) => {
                   const account = postable.find((a) => a.id === line.account_id);
+                  const cooperation=!!account&&["liability","equity"].includes(account.category)&&
+                    businessLines.some(b=>b.code==="exhibition"&&b.id===(line.business_line_id??dialog.tx.business_line_id));
                   return (
                     <div
                       key={idx}
@@ -1345,20 +1361,20 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
                           onClick={() => removeAllocation(idx)}
                         />
                       </div>
-                      {account && (account.requires_party || account.requires_business_line || account.requires_project) && (
+                      {account && (account.requires_party || account.requires_business_line || account.requires_project || cooperation) && (
                         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 8 }}>
                           <span style={{ fontSize: 12, color: "var(--text-muted)", lineHeight: "28px" }}>
-                            科目 {account.code} 要求辅助核算：
+                            科目 {account.code} 辅助核算：
                           </span>
-                          {account.requires_party && (
+                          {(account.requires_party || cooperation) && (
                             <Select
                               size="small"
                               showSearch
                               allowClear
                               style={{ minWidth: 230 }}
                               value={line.party_id}
-                              placeholder="往来单位（留空按原始交易对方匹配）"
-                              options={partyOptions}
+                              placeholder={cooperation?"合作往来单位（核对必填）":"往来单位（留空按原始交易对方匹配）"}
+                              options={cooperation?parties.filter(p=>p.is_active&&(p.entity_id===null||p.entity_id===dialog.tx.entity_id)).map(p=>({value:p.id,label:p.code+" · "+p.name})):partyOptions}
                               filterOption={(input, option) =>
                                 String(option?.label ?? "").toLowerCase().includes(input.toLowerCase())
                               }
@@ -1375,7 +1391,13 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
                               onChange={(value) => updateAllocation(idx, { business_line_id: value })}
                             />
                           )}
-                          {account.requires_project && (
+                          {cooperation?<Select
+                            size="small" showSearch optionFilterProp="label" allowClear style={{minWidth:250}}
+                            placeholder="关联会务会议（核对必填）"
+                            value={line.project_id?Number(line.project_id):undefined}
+                            options={meetingProjects.map(p=>({value:p.id,label:p.project_no+" · "+p.name}))}
+                            onChange={v=>updateAllocation(idx,{project_id:v?String(v):""})}
+                          />:account.requires_project && (
                             <Input
                               size="small"
                               style={{ width: 140 }}
