@@ -60,7 +60,7 @@ from app.modules.coffee.schemas import (
     WarehouseCreateRequest,
     WarehouseOut,
 )
-from app.modules.evidence.models import ImportBatch, ImportRawRow, ImportStagedRow
+from app.modules.evidence.models import EvidenceFile, ImportBatch, ImportRawRow, ImportStagedRow
 from app.modules.foundation.deps import CurrentUser
 from app.modules.foundation.models import Currency, Entity, Party, Uom
 from app.modules.foundation.service import write_audit_log
@@ -341,7 +341,7 @@ def allocate_purchase_cost(
     actor: CurrentUser,
 ) -> PurchaseOrder:
     """Capitalize freight/customs onto PO lines and update effective_unit_cost (6 decimals)."""
-    po = db.execute(select(PurchaseOrder).where(PurchaseOrder.id == po_id)).scalar_one_or_none()
+    po = db.execute(select(PurchaseOrder).where(PurchaseOrder.id == po_id).with_for_update()).scalar_one_or_none()
     if not po:
         raise AppError("PO_NOT_FOUND", f"采购单 ID {po_id} 不存在", status_code=404)
     if po.status in {"received", "cancelled"}:
@@ -429,9 +429,10 @@ def _execute_outbound_fifo(
     note: str,
     actor: CurrentUser,
     base_minor: int,
+    receipt_cutoff: bool = False,
 ) -> tuple[InventoryMovement, Decimal]:
     """Consume FIFO lots; if allow_negative=True and stock is short, record negative stock outbound using PO latest cost."""
-    lots = db.execute(
+    stmt = (
         select(InventoryLot)
         .where(
             InventoryLot.entity_id == entity_id,
@@ -440,7 +441,11 @@ def _execute_outbound_fifo(
             InventoryLot.remaining_qty > 0,
         )
         .order_by(InventoryLot.receipt_date.asc(), InventoryLot.id.asc())
-    ).scalars().all()
+        .with_for_update()
+    )
+    if receipt_cutoff:
+        stmt = stmt.where(InventoryLot.receipt_date <= movement_date)
+    lots = db.execute(stmt).scalars().all()
 
     total_avail = sum((lt.remaining_qty for lt in lots), Decimal("0"))
     if (not allow_negative) and qty > total_avail:
@@ -604,20 +609,120 @@ def outbound_inventory(db: Session, payload: InventoryOutboundRequest, actor: Cu
 # Goods Receipts (From PO Cost -> FIFO Lots + AP Subledger + Packaging BOM)
 # ---------------------------------------------------------------------------
 
-def create_goods_receipt(db: Session, payload: GoodsReceiptCreateRequest, actor: CurrentUser) -> GoodsReceipt:
-    entity, base_minor = _get_entity_and_minor(db, payload.entity_id)
-    ledger_service.ensure_period_open(db, entity.id, payload.receipt_date)
-
-    po = db.execute(select(PurchaseOrder).where(PurchaseOrder.id == payload.po_id)).scalar_one_or_none()
-    if not po or po.entity_id != entity.id:
+def _lock_receiving_po(db: Session, po_id: int, entity_id: int) -> PurchaseOrder:
+    po = db.execute(
+        select(PurchaseOrder).where(PurchaseOrder.id == po_id, PurchaseOrder.entity_id == entity_id).with_for_update()
+    ).scalar_one_or_none()
+    if not po:
         raise AppError("PO_NOT_FOUND", "采购单不存在或不属于当前主体", status_code=404)
-    if po.status in {"received", "cancelled"}:
+    return po
+
+
+def _ensure_po_receivable(po: PurchaseOrder) -> None:
+    if po.status not in {"confirmed", "partial_received"}:
         raise AppError("PO_NOT_RECEIVABLE", f"采购单 {po.po_no} 当前状态({po.status})不可收货", status_code=409)
 
-    wh = db.execute(select(Warehouse).where(Warehouse.id == payload.warehouse_id)).scalar_one_or_none()
+
+def _check_receipt_evidence(db: Session, evidence_id: int | None, entity_id: int) -> None:
+    if evidence_id is None:
+        return
+    evidence = db.get(EvidenceFile, evidence_id)
+    if evidence is None or evidence.entity_id != entity_id:
+        raise AppError("RECEIPT_EVIDENCE_ENTITY_MISMATCH", "入库原件不存在或与采购单不属于同一主体", status_code=409)
+
+
+def create_goods_receipt(db: Session, payload: GoodsReceiptCreateRequest, actor: CurrentUser) -> GoodsReceipt:
+    """Register a draft; stock, purchase totals, and finance stay unchanged."""
+    po = _lock_receiving_po(db, payload.po_id, payload.entity_id)
+    receipt_no = f"GR-D-{payload.request_id.hex}" if payload.request_id else _gen_no("GR", payload.receipt_date)
+    if payload.request_id:
+        # Scope the serialization key to the receipt number too, so retries using a
+        # different PO cannot race the unique receipt number.
+        db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(receipt_no, 0))))
+        existing = db.execute(select(GoodsReceipt).where(GoodsReceipt.receipt_no == receipt_no)).scalar_one_or_none()
+        if existing:
+            recorded = db.execute(
+                select(GoodsReceiptLine).where(GoodsReceiptLine.receipt_id == existing.id).order_by(GoodsReceiptLine.line_no)
+            ).scalars().all()
+            same = (
+                (existing.entity_id, existing.po_id, existing.warehouse_id, existing.receipt_date,
+                 existing.evidence_file_id, existing.note)
+                == (payload.entity_id, payload.po_id, payload.warehouse_id, payload.receipt_date,
+                    payload.evidence_file_id, payload.note.strip())
+                and [(line.po_line_id, line.qty_received) for line in recorded]
+                == [(line.po_line_id, Decimal(line.qty_received)) for line in payload.lines]
+            )
+            if not same:
+                raise AppError("RECEIPT_REQUEST_CONFLICT", "这次登记编号已使用，请重新登记这一批", status_code=409)
+            return existing
+    _ensure_po_receivable(po)
+    wh = db.get(Warehouse, payload.warehouse_id)
+    if not wh or wh.entity_id != po.entity_id:
+        raise AppError("WAREHOUSE_NOT_FOUND", "入库仓库不存在或不属于当前主体", status_code=404)
+    _check_receipt_evidence(db, payload.evidence_file_id, po.entity_id)
+    po_lines = {
+        line.id: line
+        for line in db.execute(select(PurchaseOrderLine).where(PurchaseOrderLine.po_id == po.id)).scalars().all()
+    }
+    uoms = _get_uom_map(db)
+    checked = []
+    used = set()
+    for ln in payload.lines:
+        po_ln = po_lines.get(ln.po_line_id)
+        if not po_ln:
+            raise AppError("PO_LINE_NOT_FOUND", "到货明细不属于选定采购单", status_code=404)
+        if ln.po_line_id in used:
+            raise AppError("DUPLICATE_RECEIPT_LINE", "每批到货同一采购明细只能登记一次", status_code=400)
+        used.add(ln.po_line_id)
+        item = db.get(Item, po_ln.item_id)
+        qty = quantize_qty(ln.qty_received, decimal_places=uoms.get(item.uom_code, 0), field_name="qty_received")
+        if qty <= 0:
+            raise AppError("INVALID_QTY", "到货数量必须大于 0", status_code=400)
+        if qty != Decimal(ln.qty_received):
+            raise AppError("INVALID_QTY_PRECISION", "到货数量的小数位超出计量单位精度", status_code=400)
+        if qty > po_ln.qty_ordered - po_ln.qty_received:
+            raise AppError("OVER_RECEIPT_BLOCKED", "到货数量超过采购待收数量", status_code=409)
+        checked.append((po_ln, qty))
+    gr = GoodsReceipt(
+        receipt_no=receipt_no, entity_id=po.entity_id, po_id=po.id, warehouse_id=wh.id,
+        receipt_date=payload.receipt_date, period_ym=payload.receipt_date.strftime("%Y-%m"),
+        status="draft", evidence_file_id=payload.evidence_file_id, note=payload.note.strip(), created_by=actor.id,
+    )
+    db.add(gr)
+    db.flush()
+    for idx, (po_ln, qty) in enumerate(checked, 1):
+        db.add(GoodsReceiptLine(
+            receipt_id=gr.id, line_no=idx, po_line_id=po_ln.id, item_id=po_ln.item_id,
+            qty_received=qty, unit_cost=Decimal("0"), line_cost_total=Decimal("0"),
+        ))
+    write_audit_log(
+        db, actor_user_id=actor.id, actor_username=actor.username, action="coffee.goods_receipt.register",
+        resource_type="goods_receipt", resource_id=gr.id,
+        after_snapshot={"receipt_no": gr.receipt_no, "po_no": po.po_no}, ip_address=actor.ip_address,
+    )
+    db.commit()
+    return gr
+
+
+def confirm_goods_receipt(db: Session, receipt_id: int, actor: CurrentUser) -> GoodsReceipt:
+    header = db.get(GoodsReceipt, receipt_id)
+    if not header:
+        raise AppError("RECEIPT_NOT_FOUND", "找不到入库单", status_code=404)
+    po = _lock_receiving_po(db, header.po_id, header.entity_id)
+    gr = db.execute(
+        select(GoodsReceipt).where(GoodsReceipt.id == receipt_id).with_for_update().execution_options(populate_existing=True)
+    ).scalar_one()
+    if gr.status == "posted":
+        return gr
+    if gr.status != "draft":
+        raise AppError("RECEIPT_NOT_CONFIRMABLE", "只有待确认入库单可以过账", status_code=409)
+    _ensure_po_receivable(po)
+    entity, base_minor = _get_entity_and_minor(db, gr.entity_id)
+    ledger_service.ensure_period_open(db, entity.id, gr.receipt_date)
+    _check_receipt_evidence(db, gr.evidence_file_id, entity.id)
+    wh = db.get(Warehouse, gr.warehouse_id)
     if not wh or wh.entity_id != entity.id:
         raise AppError("WAREHOUSE_NOT_FOUND", "入库仓库不存在或不属于当前主体", status_code=404)
-
     po_lines = {
         ln.id: ln
         for ln in db.execute(select(PurchaseOrderLine).where(PurchaseOrderLine.po_id == po.id)).scalars().all()
@@ -625,27 +730,18 @@ def create_goods_receipt(db: Session, payload: GoodsReceiptCreateRequest, actor:
     uom_map = _get_uom_map(db)
     item_ids = {ln.item_id for ln in po_lines.values()}
     items = {it.id: it for it in db.execute(select(Item).where(Item.id.in_(item_ids))).scalars().all()}
-
-    gr = GoodsReceipt(
-        receipt_no=_gen_no("GR", payload.receipt_date),
-        entity_id=entity.id,
-        po_id=po.id,
-        warehouse_id=wh.id,
-        receipt_date=payload.receipt_date,
-        period_ym=payload.receipt_date.strftime("%Y-%m"),
-        status="posted",
-        evidence_file_id=payload.evidence_file_id,
-        note=payload.note.strip(),
-        created_by=actor.id,
-    )
-    db.add(gr)
-    db.flush()
+    draft_lines = db.execute(
+        select(GoodsReceiptLine).where(GoodsReceiptLine.receipt_id == gr.id).order_by(GoodsReceiptLine.line_no)
+    ).scalars().all()
+    if not draft_lines:
+        raise AppError("EMPTY_RECEIPT", "入库单没有明细，不能确认", status_code=409)
+    packaging_snapshot = []
 
     finished_cost_sum = quantize_money("0", minor_unit=base_minor)
     consumable_cost_sum = quantize_money("0", minor_unit=base_minor)
     pkg_cost_sum = quantize_money("0", minor_unit=base_minor)
 
-    for idx, ln_in in enumerate(payload.lines, start=1):
+    for idx, ln_in in enumerate(draft_lines, start=1):
         po_ln = po_lines.get(ln_in.po_line_id)
         if not po_ln:
             raise AppError("PO_LINE_NOT_FOUND", f"采购明细行 ID {ln_in.po_line_id} 不存在", status_code=404)
@@ -671,24 +767,15 @@ def create_goods_receipt(db: Session, payload: GoodsReceiptCreateRequest, actor:
         else:
             consumable_cost_sum += line_cost
 
-        db.add(
-            GoodsReceiptLine(
-                receipt_id=gr.id,
-                line_no=idx,
-                po_line_id=po_ln.id,
-                item_id=it.id,
-                qty_received=qty_rec,
-                unit_cost=unit_cost,
-                line_cost_total=line_cost,
-            )
-        )
+        ln_in.unit_cost = unit_cost
+        ln_in.line_cost_total = line_cost
         db.add(
             InventoryLot(
-                lot_no=_gen_no("LOT", payload.receipt_date),
+                lot_no=_gen_no("LOT", gr.receipt_date),
                 entity_id=entity.id,
                 warehouse_id=wh.id,
                 item_id=it.id,
-                receipt_date=payload.receipt_date,
+                receipt_date=gr.receipt_date,
                 source_type="goods_receipt",
                 source_id=str(gr.id),
                 unit_cost=unit_cost,
@@ -699,11 +786,11 @@ def create_goods_receipt(db: Session, payload: GoodsReceiptCreateRequest, actor:
         )
         db.add(
             InventoryMovement(
-                movement_no=_gen_no("MV", payload.receipt_date),
+                movement_no=_gen_no("MV", gr.receipt_date),
                 entity_id=entity.id,
                 warehouse_id=wh.id,
                 item_id=it.id,
-                movement_date=payload.receipt_date,
+                movement_date=gr.receipt_date,
                 movement_type="purchase_in",
                 qty_delta=qty_rec,
                 unit_cost=unit_cost,
@@ -721,21 +808,27 @@ def create_goods_receipt(db: Session, payload: GoodsReceiptCreateRequest, actor:
         if it.item_type == "finished" and it.packaging_mode == "bom":
             boms = db.execute(
                 select(PackagingBom).where(PackagingBom.finished_item_id == it.id, PackagingBom.is_active.is_(True))
+                .order_by(PackagingBom.consumable_item_id)
             ).scalars().all()
+            if not boms:
+                raise AppError("PACKAGING_BOM_REQUIRED", f"{it.sku_code} 未设置有效包材配方，不能确认入库", status_code=409)
             for bom in boms:
                 con_item = db.execute(select(Item).where(Item.id == bom.consumable_item_id)).scalar_one()
+                if con_item.entity_id != entity.id or con_item.item_type != "consumable":
+                    raise AppError("INVALID_CONSUMABLE_ITEM", "包材配方必须引用同一主体的耗材", status_code=409)
                 con_dec = uom_map.get(con_item.uom_code, 0)
                 need_pkg = quantize_qty(qty_rec * bom.qty_per_unit, decimal_places=con_dec)
                 if need_pkg > Decimal("0"):
-                    _, pkg_c = _execute_outbound_fifo(
+                    pkg_mv, pkg_c = _execute_outbound_fifo(
                         db,
                         entity_id=entity.id,
                         warehouse_id=wh.id,
                         item=con_item,
-                        movement_date=payload.receipt_date,
+                        movement_date=gr.receipt_date,
                         qty=need_pkg,
                         movement_type="packaging_use",
-                        allow_negative=True,
+                        allow_negative=False,
+                        receipt_cutoff=True,
                         source_type="goods_receipt",
                         source_id=str(gr.id),
                         note=f"成品 {it.sku_code} 入库触发耗材领用",
@@ -743,6 +836,11 @@ def create_goods_receipt(db: Session, payload: GoodsReceiptCreateRequest, actor:
                         base_minor=base_minor,
                     )
                     pkg_cost_sum += pkg_c
+                    packaging_snapshot.append({
+                        "receipt_line_id": ln_in.id, "bom_id": bom.id, "consumable_item_id": con_item.id,
+                        "qty_per_unit": str(bom.qty_per_unit), "qty_used": str(need_pkg),
+                        "warehouse_id": wh.id, "movement_id": pkg_mv.id,
+                    })
 
     # Update PO status
     all_done = all(ln.qty_received >= ln.qty_ordered for ln in po_lines.values())
@@ -794,13 +892,13 @@ def create_goods_receipt(db: Session, payload: GoodsReceiptCreateRequest, actor:
             db,
             JournalEntryCreateRequest(
                 entity_id=entity.id,
-                entry_date=payload.receipt_date,
+                entry_date=gr.receipt_date,
                 entry_type="auto",
                 description=f"咖啡采购到货入库 {gr.receipt_no} (PO: {po.po_no})",
                 source_type="goods_receipt",
                 source_id=str(gr.id),
                 idempotency_key=f"gr:{gr.id}",
-                evidence_file_id=payload.evidence_file_id,
+                evidence_file_id=gr.evidence_file_id,
                 lines=je_lines,
             ),
             actor,
@@ -816,7 +914,7 @@ def create_goods_receipt(db: Session, payload: GoodsReceiptCreateRequest, actor:
                 entity_id=entity.id,
                 party_id=po.supplier_party_id,
                 account_id=ap_acc.id,
-                doc_date=payload.receipt_date,
+                doc_date=gr.receipt_date,
                 currency_code=entity.base_currency,
                 orig_amount=total_rec_cost,
                 exchange_rate=Decimal("1.00000000"),
@@ -839,7 +937,7 @@ def create_goods_receipt(db: Session, payload: GoodsReceiptCreateRequest, actor:
             db,
             JournalEntryCreateRequest(
                 entity_id=entity.id,
-                entry_date=payload.receipt_date,
+                entry_date=gr.receipt_date,
                 entry_type="auto",
                 description=f"成品入库耗材领用结转 {gr.receipt_no}",
                 source_type="goods_receipt_packaging",
@@ -870,14 +968,18 @@ def create_goods_receipt(db: Session, payload: GoodsReceiptCreateRequest, actor:
         )
         gr.packaging_journal_entry_id = pkg_je.id
 
+    gr.status = "posted"
     write_audit_log(
         db,
         actor_user_id=actor.id,
         actor_username=actor.username,
-        action="coffee.goods_receipt.create",
+        action="coffee.goods_receipt.confirm",
         resource_type="goods_receipt",
         resource_id=gr.id,
-        after_snapshot={"receipt_no": gr.receipt_no, "po_no": po.po_no, "total_cost": str(total_rec_cost)},
+        after_snapshot={
+            "receipt_no": gr.receipt_no, "po_no": po.po_no, "total_cost": str(total_rec_cost),
+            "packaging": packaging_snapshot,
+        },
         ip_address=actor.ip_address,
     )
     db.commit()

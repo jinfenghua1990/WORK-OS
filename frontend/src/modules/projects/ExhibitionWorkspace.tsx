@@ -147,6 +147,8 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
   const [expenseReference,setExpenseReference]=useState<Row|null>(null);
   const [financeDetail,setFinanceDetail]=useState<{kind:"funding"|"payment";row:Row}|null>(null);
   const [invoicePreview,setInvoicePreview]=useState<string|null>(null);
+  const [invoiceExpense,setInvoiceExpense]=useState<Row|null>(null);
+  const [invoiceExpenseCategory,setInvoiceExpenseCategory]=useState("other");
   const [expenses,setExpenses]=useState<Row[]>([]);
   const [payments,setPayments]=useState<Row[]>([]);
   const [contractParties,setContractParties]=useState<PartyItem[]>([]);
@@ -315,6 +317,15 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
       if(saveWarning)setSaveNotice(saveWarning);
     }catch(e){setFailure(msg(e))}finally{setBusy(false)}
   }
+  async function registerInvoiceExpense(){
+    if(!detail||!invoiceExpense)return;
+    setBusy(true);setFailure("");
+    try{
+      await write(base+"/projects/"+detail.id+"/invoices/"+String(invoiceExpense.claim_id)+"/register-expense",{category:invoiceExpenseCategory});
+      setInvoiceExpense(null);setDashboardRevision(n=>n+1);await reload();await loadProjects();
+      setNotice("已将发票按含税金额登记为项目支出；银行流水和报销核销仍需按实际记录核对。");
+    }catch(e){setFailure(msg(e))}finally{setBusy(false)}
+  }
   async function removeSession(sessionId:number){
     if(!detail)return;
     setBusy(true);setFailure("");
@@ -365,13 +376,15 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
   }
   const claimPath=(row:Row)=>base+"/projects/"+detail?.id+"/invoice-preview/"+row.claim_id;
   const invoiceCols=[...columns([["claim_id","领取 ID"],["invoice_no","发票号"],["direction","发票方向"],["issue_date","开票日"],["counterparty_name","往来单位"],["net","领取未税"],["tax","税额"],["total","含税金额"],["tax_status","票据状态"],["currency","币种"]]).map(c=>c.dataIndex==="direction"?{...c,render:(v:unknown)=>v==="input"?"进项（取得）":"销项（开具）"}:c),
+    {title:"付款来源 / 垫付人",render:(_:unknown,r:Row)=>r.payer_type==="employee"?`个人垫付 · ${String(r.payer_user_name??"待核验")}`:({company:"公司公账",project_fund:"项目资金",other:"其他"} as Record<string,string>)[String(r.payer_type)]??"—"},
+    {title:"报销跟进",render:(_:unknown,r:Row)=>r.payer_type!=="employee"?"无需报销":r.reimbursement_intent==="self_paid"?"个人承担":<Tag color="orange">待报销</Tag>},
     {title:"项目内归属",render:(_:unknown,r:Row)=>{
       const contract=contracts.find(c=>Number(c.id)===Number(r.contract_id));
       const expense=expenses.find(e=>Number(e.id)===Number(r.expense_id));
       return [contract&&String(contract.name),expense&&String(expense.description)].filter(Boolean).join(" / ")||"待归纳";
     }},
     {title:"标准会计科目",render:(_:unknown,r:Row)=>r.account_code?`${String(r.account_code)} · ${String(r.account_name??"")}`:"—"},
-    {title:"操作",render:(_:unknown,r:Row)=><Space><Button size="small" onClick={()=>setInvoicePreview(claimPath(r))}>预览</Button>{allowed("invoice")&&<>{r.expense_id!=null?<Tag>支出明细内维护</Tag>:<Button size="small" onClick={()=>open("link",{claim_id:r.claim_id,invoice_direction:r.direction,contract_id:r.contract_id,expense_id:r.expense_id,note:r.link_note})}>归入合同 / 费用</Button>}<Button size="small" onClick={()=>open("release",{allocation_id:r.allocation_id})}>撤回领取</Button></>}</Space>}];
+    {title:"操作",render:(_:unknown,r:Row)=><Space><Button size="small" onClick={()=>setInvoicePreview(claimPath(r))}>预览</Button>{r.direction==="input"&&r.expense_id==null&&allowed("expense")&&<Button size="small" type="link" onClick={()=>{setInvoiceExpense(r);setInvoiceExpenseCategory("other")}}>登记项目支出</Button>}{allowed("invoice")&&<>{r.expense_id!=null?<Tag>支出明细内维护</Tag>:<Button size="small" onClick={()=>open("link",{claim_id:r.claim_id,invoice_direction:r.direction,contract_id:r.contract_id,expense_id:r.expense_id,note:r.link_note})}>归入合同 / 费用</Button>}<Button size="small" onClick={()=>open("release",{allocation_id:r.allocation_id})}>撤回领取</Button></>}</Space>}];
   const invoiceRows=data.filter(r=>String(r.direction)===poolDirection);
   const fields:Record<string,[string,string][]>={
     contracts:[["contract_no","合同编号"],["name","合同名称"],["contract_role_label","合同类型"],["parent_contract_no","所属主合同"],["gross_amount","合同金额"],["status","状态"]],
@@ -719,6 +732,13 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
     {financeDetail&&<FinanceRecordDetail key={financeDetail.kind+String(financeDetail.row.id)} kind={financeDetail.kind} row={financeDetail.row} entityId={detail?.entity_id??0} canWrite={canFinance&&!closed} close={()=>setFinanceDetail(null)} onUpdated={patchRow}/>}
     {invoicePreview&&<ScopedInvoicePreview key={invoicePreview} path={invoicePreview} close={()=>setInvoicePreview(null)}/>}
     {attachment&&detail&&<ContractAttachments key={Number(attachment.id)} contractId={Number(attachment.id)} name={String(attachment.name)} canWrite={allowed("contract")} onClose={()=>setAttachment(null)}/>}
+    <Modal open={invoiceExpense!==null} title="登记为项目支出" onCancel={()=>{if(!busy)setInvoiceExpense(null)}} onOk={()=>void registerInvoiceExpense()} confirmLoading={busy} okText="登记费用" cancelText="取消" destroyOnClose>
+      {invoiceExpense&&<>
+        <p>将发票含税金额 <b>{money(invoiceExpense.total,detail?.budget_currency??"CNY")}</b> 登记为一笔项目费用，付款人和报销意向沿用领取信息。</p>
+        <Select style={{width:"100%"}} value={invoiceExpenseCategory} onChange={setInvoiceExpenseCategory} options={cats}/>
+        <Alert style={{marginTop:12}} type="info" showIcon message="只创建费用记录并关联这张发票，不生成会计凭证或银行流水。实际公司付款仍按银行流水核对；个人垫付进入现有报销跟进。"/>
+      </>}
+    </Modal>
     <Modal open={modal!==null} destroyOnClose width={modal==="project"||modal==="project-edit"?760:modal==="session"||modal==="session-edit"?640:modal==="contract"||modal==="contract-edit"?1120:520} className={modal==="project"||modal==="project-edit"||modal==="contract"||modal==="contract-edit"?"wos-project-modal":undefined} title={({project:"新建会议项目","project-edit":"编辑项目信息",session:"新增场次","session-edit":"编辑场次",release:"撤回领取",link:"项目内归入合同",expense:"费用登记",contract:"新建合同","contract-edit":"编辑合同",funding:"登记认缴投入",payment:"登记待核对收付款",task:"新建任务"} as Record<string,string>)[modal??""]} onCancel={()=>{if(!busy)setModal(null)}} onOk={()=>void save()} confirmLoading={busy} okText={modal==="project"||modal==="project-edit"||modal==="session"||modal==="session-edit"?"保存":"确定"} cancelText="取消">
       {failure&&<Alert type="error" message={failure}/>}
       <Form form={form} layout="vertical">

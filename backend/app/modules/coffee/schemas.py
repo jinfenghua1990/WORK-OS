@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from uuid import UUID
+
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Literal
@@ -217,6 +219,7 @@ class GoodsReceiptCreateRequest(StrictDecimalModel):
     evidence_file_id: int | None = None
     note: str = Field(default="", max_length=500)
     lines: list[GoodsReceiptLineIn] = Field(min_length=1)
+    request_id: UUID | None = None
 
 
 class GoodsReceiptLineOut(StrictDecimalModel):

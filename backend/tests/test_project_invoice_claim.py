@@ -63,6 +63,68 @@ def test_claim_directly_to_project_with_cost_account(stage2_client):
     assert journals.status_code == 200 and journals.json() == []
 
 
+def test_claim_personal_advance_records_person_and_intent(stage2_client):
+    c, _ = stage2_client
+    _login(c, "jinfenghua")
+    token = secrets.token_hex(4)
+    eid, lines, users = _setup(c, token)
+    line = lines["exhibition"]
+    project = c.post("/api/v1/projects/exhibitions/projects", json={"entity_id": eid, "name": "个人垫付 " + token}).json()
+    c.put(BASE + "/admin/memberships", json={"user_id": users["linyue"], "entity_id": eid,
+        "business_line_id": line, "can_classify": True})
+    invoice_id = _invoice(c, eid, "PERSONAL" + token)
+    allocation = _allocate(c, invoice_id, [{"business_line_id": line, "net": "100", "tax": "13"}])["allocations"][0]["id"]
+    target_id = project["target_id"]
+    payers = c.get(BASE + f"/project/targets/{target_id}/expense-payers", params={"entity_id": eid, "business_line_id": line})
+    assert payers.status_code == 200 and users["linyue"] in {p["id"] for p in payers.json()}
+    accounts = {row["code"]: row["id"] for row in c.get("/api/v1/ledger/accounts").json()}
+    payload = {"entity_id": eid, "business_line_id": line, "target_id": target_id,
+        "allocation_ids": [allocation], "account_id": accounts["400201"],
+        "payer_type": "employee", "payer_user_id": users["linyue"], "reimbursement_intent": "pending"}
+    missing_person = c.post(BASE + "/project/contract-claims", json={**payload, "payer_user_id": None})
+    assert missing_person.status_code == 422
+    invalid_person = c.post(BASE + "/project/contract-claims", json={**payload, "payer_user_id": 999999999})
+    assert invalid_person.status_code == 422
+    assert c.get(BASE + "/project/inbox", params={"entity_id": eid, "business_line_id": line}).json()[0]["claim_status"] == "unclaimed"
+    claim = c.post(BASE + "/project/contract-claims", json=payload)
+    assert claim.status_code == 200, claim.text
+    rows = c.get("/api/v1/projects/exhibitions/projects/" + str(project["id"]) + "/invoices").json()
+    assert rows[0]["payer_type"] == "employee" and rows[0]["payer_user_id"] == users["linyue"]
+    assert rows[0]["payer_user_name"] and rows[0]["reimbursement_intent"] == "pending"
+    expenses = c.post(f"/api/v1/projects/exhibitions/projects/{project['id']}/invoices/{rows[0]['claim_id']}/register-expense",
+        json={"category":"travel"})
+    assert expenses.status_code == 200, expenses.text
+    expense = next(row for row in expenses.json() if row["description"].startswith("发票 PERSONAL"))
+    assert expense["amount"] == "113.0000" and expense["payer_type"] == "employee"
+    assert expense["payer_user_id"] == users["linyue"] and expense["reimbursement_status"] == "pending"
+    repeated = c.post(f"/api/v1/projects/exhibitions/projects/{project['id']}/invoices/{rows[0]['claim_id']}/register-expense",
+        json={"category":"travel"})
+    assert repeated.status_code == 200 and len(repeated.json()) == 1
+    rows = c.get("/api/v1/projects/exhibitions/projects/" + str(project["id"]) + "/invoices").json()
+    assert rows[0]["expense_id"] == expense["id"]
+    assert c.get("/api/v1/ledger/journals", params={"entity_id": eid}).json() == []
+
+
+def test_edit_invoice_link_preserves_account_when_omitted(stage2_client):
+    c, _ = stage2_client
+    _login(c, "jinfenghua")
+    token = secrets.token_hex(4)
+    eid, lines, _ = _setup(c, token)
+    line = lines["exhibition"]
+    project = c.post("/api/v1/projects/exhibitions/projects", json={"entity_id": eid, "name": "保留科目 " + token}).json()
+    invoice_id = _invoice(c, eid, "ACCOUNT" + token)
+    allocation = _allocate(c, invoice_id, [{"business_line_id": line, "net": "100", "tax": "13"}])["allocations"][0]["id"]
+    accounts = {row["code"]: row["id"] for row in c.get("/api/v1/ledger/accounts").json()}
+    claim = c.post(BASE + "/project/contract-claims", json={"entity_id": eid, "business_line_id": line,
+        "target_id": project["target_id"], "allocation_ids": [allocation], "account_id": accounts["400201"]})
+    assert claim.status_code == 200, claim.text
+    claim_id = claim.json()["invoices"][0]["claim_id"]
+    edit = c.put(f"/api/v1/projects/exhibitions/projects/{project['id']}/invoices/{claim_id}", json={"note":"编辑说明"})
+    assert edit.status_code == 200, edit.text
+    rows = c.get("/api/v1/projects/exhibitions/projects/" + str(project["id"]) + "/invoices").json()
+    assert rows[0]["account_code"] == "400201"
+
+
 def test_claim_flow(stage2_client):
     c, _ = stage2_client
     _login(c, "jinfenghua")

@@ -1,4 +1,5 @@
 from decimal import Decimal
+from typing import Literal
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select, insert, update, delete, and_, or_, func, literal
@@ -607,6 +608,9 @@ class ContractClaim(Claim):
     contract_id: int | None = None
     account_id: int = Field(gt=0)
     reason: str = Field(default="会务项目发票领取", min_length=1, max_length=500)
+    payer_type: Literal["company", "project_fund", "employee", "other"] = "company"
+    payer_user_id: int | None = Field(default=None, gt=0)
+    reimbursement_intent: Literal["none", "pending", "self_paid"] = "none"
 
 
 def meeting_for_target(db, user, target_id: int, entity_id: int, business_line_id: int):
@@ -636,15 +640,39 @@ def target_contracts(target_id: int, entity_id: int, business_line_id: int, dire
     return [{"id": c.id, "contract_no": c.contract_no, "name": c.name, "status": c.status} for c in contracts]
 
 
+@router.get("/project/targets/{target_id}/expense-payers")
+def target_expense_payers(target_id: int, entity_id: int, business_line_id: int,
+        db: Session = Depends(get_db), u: CurrentUser = Depends(get_current_user)):
+    from app.modules.projects.router import ensure_edit, expense_payers
+    project = meeting_for_target(db, u, target_id, entity_id, business_line_id)
+    ensure_edit(db, u, project, "expense")
+    return [{"id": person.id, "name": person.display_name} for person in
+            expense_payers(db, u, project.entity_id, project.business_line_id, project.id)]
+
+
 @router.post("/project/contract-claims")
 def claim_to_contract(p: ContractClaim, db: Session = Depends(get_db), u: CurrentUser = Depends(get_current_user)):
-    from app.modules.projects.router import InvoiceLinkIn, link_project_invoice_impl
+    from app.modules.projects.router import InvoiceLinkIn, link_project_invoice_impl, expense_payment_intent, ensure_edit
     project = meeting_for_target(db, u, p.target_id, p.entity_id, p.business_line_id)
+    intent = "none"
+    if p.payer_type == "employee" or p.payer_user_id is not None or p.reimbursement_intent != "none":
+        from app.modules.treasury.models import Invoice
+        directions = db.execute(select(Invoice.direction).select_from(alloc).join(
+            Invoice, Invoice.id == alloc.c.invoice_id).where(alloc.c.id.in_(p.allocation_ids))).scalars().all()
+        if len(directions) != len(p.allocation_ids) or any(direction != "input" for direction in directions):
+            fail("PAYER_ONLY_INPUT", "个人垫付及报销登记仅适用于取得发票", 422)
+        ensure_edit(db, u, project, "expense")
+        intent = expense_payment_intent(db, u, project.entity_id, project.business_line_id, project.id,
+            p.payer_type, p.payer_user_id, p.reimbursement_intent)
     result = claim_batch_impl(p, db, u, commit=False)
     if result["skipped"]:
         fail("ALREADY_CLAIMED", "发票领取状态已变化，请刷新后重试", 409)
     for item in result["invoices"]:
-        link_project_invoice_impl(project.id, item["claim_id"], InvoiceLinkIn(contract_id=p.contract_id, account_id=p.account_id, note=p.reason), db, u, commit=False)
+        link_payload = InvoiceLinkIn(contract_id=p.contract_id, account_id=p.account_id, note=p.reason)
+        if p.payer_type != "company" or p.payer_user_id is not None or intent != "none":
+            link_payload = InvoiceLinkIn(contract_id=p.contract_id, account_id=p.account_id, note=p.reason,
+                payer_type=p.payer_type, payer_user_id=p.payer_user_id, reimbursement_intent=intent)
+        link_project_invoice_impl(project.id, item["claim_id"], link_payload, db, u, commit=False)
     db.commit()
     return result
 

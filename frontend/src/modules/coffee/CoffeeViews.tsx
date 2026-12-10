@@ -586,6 +586,9 @@ export function CoffeeProcurementPage({
   // Receipt modal
   const [receivingPo, setReceivingPo] = useState<PurchaseOrderDTO | null>(null);
   const [recWhId, setRecWhId] = useState("");
+  const [recQty, setRecQty] = useState<Record<number, string>>({});
+  const [receiptRequestId, setReceiptRequestId] = useState("");
+  const [confirmingReceipt, setConfirmingReceipt] = useState<GoodsReceiptDTO | null>(null);
   const [recDate, setRecDate] = useState(new Date().toISOString().slice(0, 10));
 
   // Cost alloc modal
@@ -698,24 +701,42 @@ export function CoffeeProcurementPage({
     setBusy(true);
     try {
       const remLines = receivingPo.lines
-        .map((ln) => ({
-          po_line_id: ln.id,
-          qty_received: String(Number(ln.qty_ordered) - Number(ln.qty_received)),
-        }))
-        .filter((x) => Number(x.qty_received) > 0);
+        .filter((ln) => ln.item_type === purchaseType)
+        .map((ln) => ({ po_line_id: ln.id, qty_received: (recQty[ln.id] ?? "").trim() }))
+        .filter((ln) => ln.qty_received !== "" && Number(ln.qty_received) !== 0);
+      if (remLines.length === 0) {
+        onNotify("请填写本次实际到货数量");
+        return;
+      }
       await coffeeApi.createGoodsReceipt({
         entity_id: entityId,
         po_id: receivingPo.id,
         warehouse_id: Number(recWhId),
         receipt_date: recDate,
+        request_id: receiptRequestId,
         note: `按采购单 ${receivingPo.po_no} 到货入库`,
         lines: remLines,
       });
-      onNotify("到货入库成功：已按采购单成本建 FIFO 批次、生成应付账款与耗材领用凭证");
+      onNotify("到货已登记，确认前不会增加库存或扣减包材");
       setReceivingPo(null);
       await loadAll();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "到货入库失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const postReceipt = async () => {
+    if (!confirmingReceipt || busy) return;
+    setBusy(true);
+    try {
+      await coffeeApi.confirmGoodsReceipt(confirmingReceipt.id);
+      setConfirmingReceipt(null);
+      onNotify("已确认入库，库存、包材和凭证已更新");
+      await loadAll();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "确认入库失败");
     } finally {
       setBusy(false);
     }
@@ -869,10 +890,12 @@ export function CoffeeProcurementPage({
                       className="btn btn-primary btn-sm"
                       onClick={() => {
                         setReceivingPo(p);
+                        setRecQty({});
+                        setReceiptRequestId(crypto.randomUUID());
                         setRecWhId(warehouses[0] ? String(warehouses[0].id) : "");
                       }}
                     >
-                      到货入库
+                      登记到货
                     </button>
                   </div>
                 ),
@@ -894,7 +917,14 @@ export function CoffeeProcurementPage({
             { key: "receipt_no", label: "入库单号", render: (g) => <span className="mono cell-primary">{g.receipt_no}</span> },
             { key: "receipt_date", label: "到货日期", render: (g) => <span className="mono">{g.receipt_date}</span> },
             { key: "po_no", label: "关联采购单", render: (g) => <span className="mono">{g.po_no}</span> },
-            { key: "warehouse_name", label: "入库仓库", render: (g) => g.warehouse_name ?? `#${g.warehouse_id}` },
+            { key: "warehouse_name", label: "入库仓库", render: (g) => g.warehouse_name ?? String(g.warehouse_id) },
+            { key: "status", label: "入库状态", render: (g) => g.status === "draft" ? "待确认" : g.status === "posted" ? "已入库" : g.status },
+            {
+              key: "receipt_action", label: "操作",
+              render: (g) => g.status === "draft" ? (
+                <button className="btn btn-primary btn-sm" type="button" disabled={busy} onClick={() => setConfirmingReceipt(g)}>核对并确认</button>
+              ) : "—",
+            },
             {
               key: "refs",
               label: "L2 凭证 / 应付子账",
@@ -950,12 +980,38 @@ export function CoffeeProcurementPage({
                   <div className="kv-label" style={{ marginBottom: 4 }}>实际到货日期</div>
                   <input className="wos-input" style={{ width: "100%" }} type="date" required value={recDate} onChange={(e) => setRecDate(e.target.value)} />
                 </div>
+                {receivingPo.lines.filter((ln) => ln.item_type === purchaseType && Number(ln.qty_ordered) > Number(ln.qty_received)).map((ln) => (
+                  <label key={ln.id}>
+                    <div className="kv-label">{ln.sku_code} · {ln.item_name} · 待收 {Number(ln.qty_ordered) - Number(ln.qty_received)}</div>
+                    <input className="wos-input" style={{ width: "100%" }} type="number" min="0" step="any"
+                      placeholder="本次实际到货，未到货留空" value={recQty[ln.id] ?? ""}
+                      onChange={(e) => { const qty = e.target.value; setRecQty((curr) => ({ ...curr, [ln.id]: qty })); }} />
+                  </label>
+                ))}
               </div>
               <div className="drawer-footer" style={{ justifyContent: "flex-end" }}>
                 <button type="button" className="btn" onClick={() => setReceivingPo(null)}>取消</button>
-                <button type="submit" className="btn btn-primary" disabled={busy}>确认全部入库</button>
+                <button type="submit" className="btn btn-primary" disabled={busy}>保存到货登记</button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+      {confirmingReceipt && (
+        <div className="cmd-backdrop">
+          <div className="cmd-modal" role="dialog" aria-modal="true" style={{ width: 440 }}>
+            <div className="drawer-header"><div className="cell-primary">核对本次到货 · {confirmingReceipt.po_no}</div></div>
+            <div className="drawer-body">
+              <p>{confirmingReceipt.receipt_date} · {confirmingReceipt.warehouse_name}</p>
+              {confirmingReceipt.lines.map((ln) => (
+                <p key={ln.id}>{ln.sku_code} · {ln.item_name}：{ln.qty_received}</p>
+              ))}
+              <p>确认后才更新库存、包材扣减和入库凭证。</p>
+            </div>
+            <div className="drawer-footer" style={{ justifyContent: "flex-end" }}>
+              <button type="button" className="btn" disabled={busy} onClick={() => setConfirmingReceipt(null)}>返回</button>
+              <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void postReceipt()}>确认入库</button>
+            </div>
           </div>
         </div>
       )}

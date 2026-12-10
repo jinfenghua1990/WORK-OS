@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import secrets
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -146,13 +148,19 @@ def test_stage4_l4_coffee_po_cost_fifo_negative_outbound_and_stocktake(stage4_cl
         },
     )
     assert gr_pkg.status_code == 200, gr_pkg.text
+    assert gr_pkg.json()["status"] == "draft"
+    pkg_id = gr_pkg.json()["id"]
+    gr_pkg = client.post(f"/api/v1/coffee/goods-receipts/{pkg_id}/confirm")
+    assert gr_pkg.status_code == 200, gr_pkg.text
+    assert gr_pkg.json()["status"] == "posted"
+
 
     po_bean = client.post(
         "/api/v1/coffee/purchase-orders",
         json={
             "entity_id": entity_id,
             "supplier_party_id": supp["id"],
-            "order_date": "2026-01-08",
+            "order_date": "2026-01-04",
             "currency_code": "CNY",
             "lines": [
                 {"item_id": bean["id"], "qty_ordered": "50", "unit_price_excl_tax": "20.000000", "tax_rate": "0.130000"},
@@ -169,21 +177,76 @@ def test_stage4_l4_coffee_po_cost_fifo_negative_outbound_and_stocktake(stage4_cl
     assert po_alloc.json()["lines"][0]["effective_unit_cost"] == "22.000000"
     assert po_alloc.json()["lines"][1]["effective_unit_cost"] == "55.000000"
 
-    gr_bean = client.post(
-        "/api/v1/coffee/goods-receipts",
-        json={
+    def stock(item_id: int) -> int:
+        rows = client.get(f"/api/v1/coffee/stock-summary?entity_id={entity_id}").json()
+        return next((int(row["on_hand_qty"]) for row in rows if row["item_id"] == item_id), 0)
+
+    def register(quantities: list[tuple[int, str]], key: str | None = None):
+        return client.post("/api/v1/coffee/goods-receipts", json={
             "entity_id": entity_id,
             "po_id": po_bean["id"],
             "warehouse_id": wh_id,
             "receipt_date": "2026-01-10",
-            "lines": [
-                {"po_line_id": po_bean["lines"][0]["id"], "qty_received": "50"},
-                {"po_line_id": po_bean["lines"][1]["id"], "qty_received": "10"},
-            ],
-        },
-    )
+            "request_id": key or str(uuid4()),
+            "lines": [{"po_line_id": line, "qty_received": qty} for line, qty in quantities],
+        })
+
+    line = po_bean["lines"][0]["id"]
+    other_line = po_bean["lines"][1]["id"]
+    request_id = str(uuid4())
+    first = register([(line, "4")], request_id)
+    assert first.status_code == 200, first.text
+    receipt_id = first.json()["id"]
+    assert first.json()["status"] == "draft"
+    assert first.json()["journal_entry_id"] is None
+    assert first.json()["subledger_item_id"] is None
+    assert stock(bean["id"]) == 0 and stock(bag["id"]) == 100
+    assert register([(line, "4")], request_id).json()["id"] == receipt_id
+    assert register([(line, "5")], request_id).status_code == 409
+    assert register([(line, "1"), (line, "1")]).status_code == 400
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        replies = list(executor.map(
+            lambda _: client.post(f"/api/v1/coffee/goods-receipts/{receipt_id}/confirm"), range(2)
+        ))
+    for confirmed in replies:
+        assert confirmed.status_code == 200, confirmed.text
+        assert confirmed.json()["id"] == receipt_id
+        assert confirmed.json()["status"] == "posted"
+        assert stock(bean["id"]) == 4 and stock(bag["id"]) == 96
+
+    # The only packaging lot arrived Jan 6; a Jan 5 receipt must not consume it.
+    too_early = client.post("/api/v1/coffee/goods-receipts", json={
+        "entity_id": entity_id,
+        "po_id": po_bean["id"],
+        "warehouse_id": wh_id,
+        "receipt_date": "2026-01-05",
+        "request_id": str(uuid4()),
+        "lines": [{"po_line_id": line, "qty_received": "1"}],
+    })
+    assert too_early.status_code == 200, too_early.text
+    bad_id = too_early.json()["id"]
+    failed = client.post(f"/api/v1/coffee/goods-receipts/{bad_id}/confirm")
+    assert failed.status_code == 409, failed.text
+    assert stock(bean["id"]) == 4 and stock(bag["id"]) == 96
+    receipts = client.get(f"/api/v1/coffee/goods-receipts?entity_id={entity_id}").json()
+    blocked = next(row for row in receipts if row["id"] == bad_id)
+    assert blocked["status"] == "draft" and blocked["journal_entry_id"] is None
+
+    second = register([(line, "3")])
+    assert second.status_code == 200, second.text
+    second = client.post(f"/api/v1/coffee/goods-receipts/{second.json()['id']}/confirm")
+    assert second.status_code == 200, second.text
+    assert stock(bean["id"]) == 7 and stock(bag["id"]) == 93
+    orders = client.get(f"/api/v1/coffee/purchase-orders?entity_id={entity_id}").json()
+    partial = next(order for order in orders if order["id"] == po_bean["id"])
+    assert partial["status"] == "partial_received"
+    assert partial["lines"][0]["qty_received"] == "7"
+
+    gr_bean = register([(line, "43"), (other_line, "10")])
     assert gr_bean.status_code == 200, gr_bean.text
-    # Packaging BOM should have deducted 50 bags (from 100 -> 50) and NOT deducted for mode=none
+    gr_bean = client.post(f"/api/v1/coffee/goods-receipts/{gr_bean.json()['id']}/confirm")
+    assert gr_bean.status_code == 200, gr_bean.text
     assert gr_bean.json()["packaging_journal_entry_id"] is not None
 
     # 3. Negative Stock Outbound (-库存出库): bean has 50, outbound 70 -> shortage 20!

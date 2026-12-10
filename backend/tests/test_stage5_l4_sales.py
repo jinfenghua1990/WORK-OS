@@ -96,19 +96,19 @@ def test_stage5_31col_sales_ledger_dedup_status_filter_and_po_cost_dispatch(stag
             "lines": [{"item_id": item["id"], "qty_ordered": "10", "unit_price_excl_tax": "30.000000", "tax_rate": "0.130000"}],
         },
     ).json()
-    assert (
-        client.post(
-            "/api/v1/coffee/goods-receipts",
-            json={
-                "entity_id": entity_id,
-                "po_id": po["id"],
-                "warehouse_id": wh["id"],
-                "receipt_date": "2026-02-02",
-                "lines": [{"po_line_id": po["lines"][0]["id"], "qty_received": "10"}],
-            },
-        ).status_code
-        == 200
+    draft = client.post(
+        "/api/v1/coffee/goods-receipts",
+        json={
+            "entity_id": entity_id,
+            "po_id": po["id"],
+            "warehouse_id": wh["id"],
+            "receipt_date": "2026-02-02",
+            "lines": [{"po_line_id": po["lines"][0]["id"], "qty_received": "10"}],
+        },
     )
+    assert draft.status_code == 200, draft.text
+    posted = client.post(f"/api/v1/coffee/goods-receipts/{draft.json()['id']}/confirm")
+    assert posted.status_code == 200, posted.text
 
     # 1. Import 31-col Sales Ledger CSV with bogus external '货品成本=999.00' (MUST BE IGNORED!)
     # Includes: 已完成 (6), 发货在途 (6 -> triggers -2 negative stock), 已取消 (50 -> MUST BE SKIPPED)

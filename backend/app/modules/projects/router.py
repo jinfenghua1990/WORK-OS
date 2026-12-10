@@ -591,6 +591,13 @@ class InvoiceLinkIn(BaseModel):
     expense_id: int | None = None
     account_id: int | None = None
     note: str = ""
+    payer_type: Literal["company", "project_fund", "employee", "other"] | None = None
+    payer_user_id: int | None = None
+    reimbursement_intent: Literal["none", "pending", "self_paid"] | None = None
+
+
+class InvoiceExpenseFromIn(BaseModel):
+    category: str = "other"
 
 
 # ---------------------------------------------------------------- aggregates
@@ -2526,6 +2533,10 @@ def invoice_rows(db: Session, project_id: int) -> list[dict]:
             func.coalesce(ExhibitionInvoiceLink.contract_id,ExhibitionExpense.contract_id).label("contract_id"),
             ExhibitionInvoiceLink.expense_id,
             ExhibitionInvoiceLink.account_id,
+            func.coalesce(ExhibitionExpense.payer_type,ExhibitionInvoiceLink.payer_type).label("payer_type"),
+            func.coalesce(ExhibitionExpense.payer_user_id,ExhibitionInvoiceLink.payer_user_id).label("payer_user_id"),
+            User.display_name.label("payer_user_name"),
+            func.coalesce(ExhibitionExpense.reimbursement_status,ExhibitionInvoiceLink.reimbursement_intent).label("reimbursement_intent"),
             ExhibitionInvoiceLink.note.label("link_note"),
             Account.code.label("account_code"),
             Account.name.label("account_name"),
@@ -2540,6 +2551,7 @@ def invoice_rows(db: Session, project_id: int) -> list[dict]:
             and_(ExhibitionInvoiceLink.claim_id == biz_classify.c.id, ExhibitionInvoiceLink.project_id == project_id),
         )
         .outerjoin(ExhibitionExpense,ExhibitionExpense.id==ExhibitionInvoiceLink.expense_id)
+        .outerjoin(User,User.id==func.coalesce(ExhibitionExpense.payer_user_id,ExhibitionInvoiceLink.payer_user_id))
         .outerjoin(Account, Account.id == ExhibitionInvoiceLink.account_id)
         .where(ExhibitionTargetLink.project_id == project_id, biz_classify.c.active.is_(True), biz_alloc.c.active.is_(True))
         .order_by(biz_classify.c.id.desc())
@@ -2552,6 +2564,71 @@ def list_project_invoices(project_id: int, db: Session = Depends(get_db), user: 
     project = get_project(db, project_id)
     ensure_view(db, user, project)
     return invoice_rows(db, project_id)
+
+
+@router.post("/projects/{project_id}/invoices/{claim_id}/register-expense")
+def register_invoice_expense(project_id: int, claim_id: int, payload: InvoiceExpenseFromIn,
+        db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    """Explicitly turn a claimed input invoice into one project expense record.
+
+    This creates no journal or bank transaction. It only reuses the invoice as
+    the expense's evidence, carrying payer/reimbursement intent into the normal
+    expense and finance-reconciliation workflow.
+    """
+    project = get_project_for_write(db, project_id)
+    fin.guard_project(project)
+    ensure_edit(db, user, project, "expense")
+    if payload.category not in BUDGET_CATEGORIES:
+        fail("BUDGET_CATEGORY_INVALID", "费用分类无效")
+    claim = db.execute(select(biz_classify).where(
+        biz_classify.c.id == claim_id, biz_classify.c.active.is_(True)).with_for_update()).mappings().first()
+    if not claim:
+        fail("CLAIM_NOT_FOUND", "发票领取记录不存在或已撤回", 404)
+    project_target = db.execute(select(ExhibitionTargetLink).where(
+        ExhibitionTargetLink.target_id == claim["target_id"], ExhibitionTargetLink.project_id == project_id
+    )).scalar_one_or_none()
+    if not project_target:
+        fail("CLAIM_NOT_IN_PROJECT", "该发票不属于当前项目", 403)
+    allocation = db.execute(select(biz_alloc).where(
+        biz_alloc.c.id == claim["allocation_id"], biz_alloc.c.active.is_(True))).mappings().first()
+    invoice = db.get(Invoice, allocation["invoice_id"]) if allocation else None
+    if not allocation or not invoice:
+        fail("INVOICE_NOT_FOUND", "原始发票不存在或已失效", 404)
+    if invoice.direction != "input" or invoice.is_red or invoice.tax_status == "void":
+        fail("EXPENSE_INVOICE_INVALID", "只有有效的取得蓝字发票可以登记项目支出", 409)
+    if invoice.currency_code != project.budget_currency:
+        fail("EXPENSE_CURRENCY_MISMATCH", "发票币种与项目业务币种不一致", 422)
+    from app.modules.business_bridge.router import lock_invoice_families
+    lock_invoice_families(db, [invoice.id])
+    link = db.execute(select(ExhibitionInvoiceLink).where(
+        ExhibitionInvoiceLink.claim_id == claim_id, ExhibitionInvoiceLink.project_id == project_id
+    ).with_for_update()).scalar_one_or_none()
+    if not link:
+        fail("INVOICE_LINK_REQUIRED", "请先将发票领取到本项目", 409)
+    if link.expense_id is not None:
+        return expense_rows(db, project_id)
+    contract_id = link.contract_id
+    if contract_id is not None:
+        contract = db.get(ExhibitionContract, contract_id)
+        if not contract or contract.project_id != project_id or contract.direction != "expense":
+            fail("EXPENSE_CONTRACT_SCOPE", "发票关联的合同不是本项目支出合同，不能转为费用", 409)
+    payer_status = expense_payment_intent(db, user, project.entity_id, project.business_line_id, project.id,
+        link.payer_type, link.payer_user_id, link.reimbursement_intent)
+    amount = to_money(claim["net"] + claim["tax"], "发票含税金额")
+    description = (f"发票 {invoice.invoice_no} · {invoice.counterparty_name or '往来单位未填写'}")[:300]
+    expense = ExhibitionExpense(project_id=project.id, entity_id=project.entity_id,
+        business_line_id=project.business_line_id, contract_id=contract_id, category=payload.category,
+        amount=amount, incurred_on=invoice.issue_date, description=description,
+        payer_type=link.payer_type, payer_user_id=link.payer_user_id, reimbursement_status=payer_status,
+        note=f"由已领取发票 {invoice.invoice_no} 登记；未生成凭证或银行流水", created_by=user.id)
+    db.add(expense)
+    db.flush()
+    refs.set_invoice(db, user, expense, project, claim_id, contract_id)
+    audit(db, user, "exhibition.invoice.register_expense", "exhibition_invoice", claim_id,
+        after={"expense_id": expense.id, "category": expense.category, "amount": str(expense.amount),
+               "payer_type": expense.payer_type, "payer_user_id": expense.payer_user_id})
+    db.commit()
+    return expense_rows(db, project_id)
 
 
 @router.put("/projects/{project_id}/invoices/{claim_id}")
@@ -2584,6 +2661,18 @@ def link_project_invoice_impl(project_id: int, claim_id: int, payload: InvoiceLi
     ).scalar_one_or_none()
     if not invoice:
         fail("INVOICE_NOT_FOUND", "原始发票不存在或已失效", 404)
+    payer_fields = {"payer_type", "payer_user_id", "reimbursement_intent"} & payload.model_fields_set
+    payer_values = None
+    if payer_fields:
+        from .router import expense_payment_intent as validate_expense_payment_intent
+        ensure_edit(db, user, project, "expense")
+        payer_type = payload.payer_type or "company"
+        payer_user_id = payload.payer_user_id
+        reimbursement_intent = payload.reimbursement_intent or "none"
+        if payer_type == "employee" and invoice.direction != "input":
+            fail("PAYER_ONLY_INPUT", "个人垫付及报销登记仅适用于取得发票", 422)
+        payer_values = (payer_type, payer_user_id, validate_expense_payment_intent(db,user,project.entity_id,
+            project.business_line_id,project.id,payer_type,payer_user_id,reimbursement_intent))
     if payload.contract_id is not None:
         if invoice.tax_status == "void":
             fail("INVOICE_VOID", "作废发票不能关联合同，请先完成财务复核", 409)
@@ -2646,12 +2735,23 @@ def link_project_invoice_impl(project_id: int, claim_id: int, payload: InvoiceLi
         fail("EXPENSE_REFERENCE_IN_USE","请从支出明细更正发票关联",409)
     if link:
         link.contract_id, link.expense_id, link.note = payload.contract_id, payload.expense_id, payload.note
-        if payload.account_id is not None or payload.contract_id is None:
+        if "account_id" in payload.model_fields_set:
             link.account_id = payload.account_id
+        if "payer_type" in payload.model_fields_set:
+            link.payer_type = payload.payer_type or "company"
+        if "payer_user_id" in payload.model_fields_set:
+            link.payer_user_id = payload.payer_user_id
+        if "reimbursement_intent" in payload.model_fields_set:
+            link.reimbursement_intent = payload.reimbursement_intent or "none"
+        if payer_values:
+            link.payer_type, link.payer_user_id, link.reimbursement_intent = payer_values
     else:
         db.add(ExhibitionInvoiceLink(project_id=project_id, claim_id=claim_id,
             contract_id=payload.contract_id, expense_id=payload.expense_id,
-            account_id=payload.account_id, note=payload.note, created_by=user.id))
+            account_id=payload.account_id, note=payload.note, created_by=user.id,
+            payer_type=payer_values[0] if payer_values else "company",
+            payer_user_id=payer_values[1] if payer_values else None,
+            reimbursement_intent=payer_values[2] if payer_values else "none"))
     audit(db, user, "exhibition.invoice.link", "exhibition_invoice", claim_id, after=payload.model_dump())
     if commit:
         db.commit()

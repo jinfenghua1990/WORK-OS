@@ -417,6 +417,13 @@ class ExhibitionInvoiceLink(Base):
         CheckConstraint("project_id IS NOT NULL OR (expense_id IS NOT NULL AND contract_id IS NULL)",
                         name="ck_ex_invoice_link_team_scope"),
         CheckConstraint("contract_id IS NULL OR expense_id IS NULL", name="ck_exhibition_invoice_link_one_target"),
+        CheckConstraint("payer_type IN ('company','project_fund','employee','other')", name="ck_ex_invoice_link_payer_type"),
+        CheckConstraint("reimbursement_intent IN ('none','pending','self_paid')", name="ck_ex_invoice_link_reimbursement_intent"),
+        CheckConstraint(
+            "(payer_type = 'employee' AND payer_user_id IS NOT NULL AND reimbursement_intent IN ('pending','self_paid')) "
+            "OR (payer_type <> 'employee' AND payer_user_id IS NULL AND reimbursement_intent = 'none')",
+            name="ck_ex_invoice_link_payer_intent",
+        ),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
@@ -435,6 +442,9 @@ class ExhibitionInvoiceLink(Base):
     account_id: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("accounts.id", ondelete="RESTRICT"), nullable=True, index=True
     )
+    payer_type: Mapped[str] = mapped_column(String(16), default="company", nullable=False)
+    payer_user_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=True)
+    reimbursement_intent: Mapped[str] = mapped_column(String(16), default="none", nullable=False)
     note: Mapped[str] = mapped_column(Text, default="", nullable=False)
     created_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)

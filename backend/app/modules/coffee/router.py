@@ -252,6 +252,16 @@ def create_goods_receipt(
     return service.serialize_goods_receipts(db, [gr])[0]
 
 
+@router.post("/goods-receipts/{receipt_id}/confirm", response_model=GoodsReceiptOut)
+def confirm_goods_receipt(
+    receipt_id: int,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES)),
+) -> GoodsReceiptOut:
+    gr = service.confirm_goods_receipt(db, receipt_id, actor)
+    return service.serialize_goods_receipts(db, [gr])[0]
+
+
 # ---------------------------------------------------------------------------
 # FIFO Lots, Outbound (Negative Stock Allowed) & Stocktakes
 # ---------------------------------------------------------------------------
