@@ -118,6 +118,7 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
   const [data,setData]=useState<Row[]>([]);
   const [poolDirection,setPoolDirection]=useState<"input"|"output">("input");
   const [failure,setFailure]=useState("");
+  const [saveNotice,setSaveNotice]=useState("");
   const [busy,setBusy]=useState(false);
   const [modal,setModal]=useState<string|null>(null);
   const [form]=Form.useForm();
@@ -250,9 +251,10 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
       starts_on:v.starts_on||null,ends_on:v.ends_on||null,start_time:v.start_time||null,end_time:v.end_time||null};
   }
   async function save(){
+    let saveWarning="";
     try{
       const v=await form.validateFields();
-      setBusy(true);setFailure("");
+      setBusy(true);setFailure("");setSaveNotice("");
       if(modal==="project"){
         const payload:Row=projectPayload(v);
         if(payload.contract_amount===""||payload.contract_amount==null)delete payload.contract_amount;
@@ -291,10 +293,12 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
         const savedContract=modal==="contract-edit"?{id:Number(id)}:result.find(r=>!contracts.some(c=>c.id===r.id));
         if(modal==="contract"&&savedContract)setAttachment(savedContract);
         if(contractPdfFile&&savedContract){
-          const fd=new FormData();fd.append("file",contractPdfFile);
-          const response=await fetch(base+"/contracts/"+String(savedContract.id)+"/attachments",{method:"POST",body:fd});
-          if(!response.ok)setFailure("合同已保存，但 PDF 原件归档失败；可在合同附件中重新上传。");
-        }
+          try{
+            const fd=new FormData();fd.append("file",contractPdfFile);
+            const response=await fetch(base+"/contracts/"+String(savedContract.id)+"/attachments",{method:"POST",body:fd});
+            if(!response.ok)throw new Error("上传失败");
+          }catch{saveWarning="合同已保存，但 PDF 原件归档失败；请在合同附件中重新上传。";}
+        }else if(contractPdfFile){saveWarning="合同已保存，但未能确认合同编号，PDF 原件未归档；请在合同附件中重新上传。";}
       }else if(detail&&modal==="payment"){
         await write(base+"/projects/"+detail.id+"/payments",v);
       }else if(detail&&modal==="funding"){
@@ -308,6 +312,7 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
         await write(base+"/projects/"+detail.id+"/sessions/"+id,{...values,start_time:v.start_time||null,end_time:v.end_time||null},"PUT");
       }
       setModal(null);setDashboardRevision(n=>n+1);await reload();await loadProjects();if(detail)setDetail(await read<Project>(base+"/projects/"+detail.id));
+      if(saveWarning)setSaveNotice(saveWarning);
     }catch(e){setFailure(msg(e))}finally{setBusy(false)}
   }
   async function removeSession(sessionId:number){
@@ -472,6 +477,7 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
   ];
   return <section className="conference-workspace">{!hideTitle&&!detail&&mode!=="management"&&<h2>{label}</h2>}
     {failure&&<Alert style={{marginTop:8}} type="error" showIcon closable onClose={()=>setFailure("")} message={failure}/>}
+    {saveNotice&&<Alert style={{marginTop:8}} type="warning" showIcon closable onClose={()=>setSaveNotice("")} message={saveNotice}/>}
     {!team&&!embedded&&openProjectTabs.length>0&&<Tabs className="conference-workspace-tabs" type="editable-card" hideAdd activeKey={selected?String(selected):"ledger"} items={workspaceItems}
       onChange={key=>{if(key==="ledger"){setSelected(undefined);setDetail(null);setTab(mode==="settlement"?"operating-report":"overview")}else{setSelected(Number(key));setTab(mode==="settlement"?"operating-report":"overview")}}}
       onEdit={(targetKey,action)=>{if(action==="remove"&&typeof targetKey==="string")closeProjectTab(targetKey)}} />}
