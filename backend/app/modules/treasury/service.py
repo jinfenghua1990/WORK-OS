@@ -2934,9 +2934,54 @@ def summarize_bank_transactions(
     )
 
 
+def _bank_original_rows(db: Session, rows: list[BankTransaction]) -> dict[int, tuple[list[str], list[str]]]:
+    """Reconstruct source presentation from hash-verified original bytes, not normalized fields."""
+    from app.core.config import get_settings
+    from app.core.storage import get_storage_backend
+    from app.modules.evidence.service import download_evidence_bytes
+    from app.modules.evidence.original_view import bank_source_grid
+    batch_ids = {row.import_batch_id for row in rows if row.import_batch_id is not None}
+    if not batch_ids:
+        return {}
+    batches = {b.id: b for b in db.execute(select(ImportBatch).where(ImportBatch.id.in_(batch_ids))).scalars()}
+    by_key = {}
+    for staged, raw in db.execute(
+        select(ImportStagedRow, ImportRawRow).join(ImportRawRow, ImportRawRow.id == ImportStagedRow.raw_row_id)
+        .where(ImportStagedRow.batch_id.in_(batch_ids), ImportStagedRow.validation_status.in_(("valid", "warning")))
+        .order_by(ImportStagedRow.row_number)
+    ):
+        norm = staged.normalized_data or {}
+        key = str(staged.source_key or norm.get("source_key") or f"batch{staged.batch_id}:r{staged.row_number}").strip()[:128]
+        by_key.setdefault((staged.batch_id, key), raw)
+    result = {}
+    grids = {}
+    for tx in rows:
+        batch = batches.get(tx.import_batch_id)
+        raw = by_key.get((tx.import_batch_id, tx.source_key))
+        if not batch or not raw or batch.evidence_file_id != tx.evidence_file_id:
+            continue
+        if batch.evidence_file_id not in grids:
+            try:
+                storage = get_storage_backend(get_settings())
+                ef, data = download_evidence_bytes(db, storage, batch.evidence_file_id)
+                grids[batch.evidence_file_id] = bank_source_grid(data, ef.original_filename)
+            except Exception:
+                # Historical missing or unsupported originals remain visible as system records.
+                grids[batch.evidence_file_id] = ([], [])
+        headers, original = grids[batch.evidence_file_id]
+        index = raw.row_number - 1
+        if headers and 0 <= index < len(original):
+            cells, parsed = original[index]
+            if parsed == raw.raw_data:
+                # Extra cells without a header must still remain visible.
+                result[tx.id] = (headers + [""] * max(0, len(cells) - len(headers)), cells)
+    return result
+
+
 def serialize_bank_transactions(db: Session, rows: list[BankTransaction]) -> list[BankTransactionOut]:
     if not rows:
         return []
+    original_rows = _bank_original_rows(db, rows)
     currencies = _get_currency_map(db)
     ba_ids = {r.bank_account_id for r in rows}
     ba_ids |= {r.counter_bank_account_id for r in rows if r.counter_bank_account_id is not None}
@@ -2993,6 +3038,8 @@ def serialize_bank_transactions(db: Session, rows: list[BankTransaction]) -> lis
             bank_account_name=bas[r.bank_account_id].account_name if r.bank_account_id in bas else None,
             import_batch_id=r.import_batch_id,
             evidence_file_id=r.evidence_file_id,
+            original_headers=original_rows[r.id][0] if r.id in original_rows else None,
+            original_cells=original_rows[r.id][1] if r.id in original_rows else None,
             tx_date=r.tx_date,
             period_ym=r.period_ym,
             direction=r.direction,

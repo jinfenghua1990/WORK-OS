@@ -2,7 +2,8 @@ import { CheckCircleOutlined, CloseOutlined, DownOutlined, LogoutOutlined, Right
 import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import { BrowserRouter, useLocation, useNavigate } from "react-router-dom";
 import { ALL_NAV_ITEMS, findDomainByPath, findNavItem, NAV_DOMAINS } from "./navigation";
-import { EvidenceCenterPage, SixStageImportPage } from "../modules/evidence/EvidenceViews";
+import { SixStageImportPage } from "../modules/evidence/EvidenceViews";
+import { OriginalArchive } from "../modules/evidence/OriginalArchive";
 import { DictionariesPage, MasterDataPage, RbacAuditPage } from "../modules/foundation/FoundationViews";
 import { LoginView } from "../modules/foundation/LoginView";
 import {
@@ -200,7 +201,16 @@ function AuthenticatedWorkbench({
       case "/foundation/business-scope":
         return <BusinessScopeAdmin />;
       case "/evidence/files":
-        return <EvidenceCenterPage onNotify={showToast} onNavigate={goPath} />;
+        return <OriginalArchive key="all" onNotify={showToast} onNavigate={goPath} />;
+      case "/evidence/bank":
+        return <OriginalArchive key="bank" category="bank" onNotify={showToast} onNavigate={goPath} />;
+      case "/evidence/input":
+        return <OriginalArchive key="input" category="input" onNotify={showToast} onNavigate={goPath} />;
+      case "/evidence/output":
+        return <OriginalArchive key="output" category="output" onNotify={showToast} onNavigate={goPath} />;
+      case "/evidence/other":
+        return <OriginalArchive key="other" category="other" onNotify={showToast} onNavigate={goPath} />;
+
       case "/evidence/imports":
         return <SixStageImportPage onNotify={showToast} onNavigate={goPath} />;
       case "/ledger/approvals":

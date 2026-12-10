@@ -187,6 +187,14 @@ export interface ImportStagedRowItem {
   user_acknowledged: boolean;
 }
 
+export interface ArchiveBatchItem {
+  file: EvidenceFileItem;
+  batch: ImportBatchItem | null;
+  original_summary: { record_count: number; date_start: string | null; date_end: string | null; amounts: Record<string, Record<string, string | null>> } | null;
+}
+export interface OriginalGrid {
+  sheets: string[]; sheet_index: number; total_rows: number; column_count: number; offset: number; rows: string[][];
+}
 export interface ImportBatchDetail {
   batch: ImportBatchItem;
   evidence_file: EvidenceFileItem;
@@ -269,6 +277,8 @@ export const l1Api = {
   roles: () => req<RoleItem[]>("/api/v1/foundation/roles"),
   auditLogs: (limit = 60) => req<AuditLogItem[]>(`/api/v1/foundation/audit-logs?limit=${limit}`),
 
+  archiveBatches: (category: string, offset: number, limit = 50) => req<{total: number; items: ArchiveBatchItem[]; category_counts?: Record<string,number>}>(`/api/v1/evidence/archive-batches?category=${encodeURIComponent(category)}&offset=${offset}&limit=${limit}`),
+  originalGrid: (id: number, sheet: number, offset: number, limit = 100) => req<OriginalGrid>(`/api/v1/evidence/files/${id}/original-grid?sheet=${sheet}&offset=${offset}&limit=${limit}`),
   evidenceFiles: () => req<EvidenceFileItem[]>("/api/v1/evidence/files"),
   uploadEvidence: (file: File, fileCategory: string, autoProcess = true) => {
     const fd = new FormData();

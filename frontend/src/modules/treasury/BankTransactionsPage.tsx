@@ -20,7 +20,7 @@ import {
 } from "../../shared/api/l1";
 import { apiFetch } from "../../shared/api/client";
 import { l2Api, type SubledgerItemDTO } from "../../shared/api/l2";
-import { ConfigurableTable, type TableColumnDef } from "../../shared/components/ConfigurableTable";
+import { type TableColumnDef } from "../../shared/components/ConfigurableTable";
 import {
   l3Api,
   type BankAccountDTO,
@@ -877,6 +877,18 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
     standardBusinessLines,
   ]);
 
+  // Different bank exports have different original headers. Keep each layout separate.
+  const sourceGroups = useMemo(() => {
+    const groups = new Map<string, {headers: string[] | null; rows: BankTransactionDTO[]}>();
+    for (const tx of txs) {
+      const headers = tx.original_headers ?? null;
+      const key = JSON.stringify(headers);
+      if (!groups.has(key)) groups.set(key, {headers, rows: []});
+      groups.get(key)!.rows.push(tx);
+    }
+    return Array.from(groups.entries());
+  }, [txs]);
+
   const detailStatus = detailTx
     ? CLAIM_STATUS_LABELS[detailTx.claim_status] ?? {
         label: detailTx.claim_status,
@@ -1131,17 +1143,31 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
         )}
 
         <div ref={tableAnchorRef}>
-          <ConfigurableTable
-            tableKey="treasury_bank_transactions_v2"
-            columns={bankColumns}
-            rows={txs}
-            rowKey={(tx) => tx.id}
-            loading={loading}
-            maxHeight={tableMaxHeight}
-            emptyText="暂无匹配的银行流水。可点击右上角「同步导入」将已确认批次物化至本池。"
-            hint="双击任意行查看原始六列、核算分摊、凭证与原件信息；拖动表头可调整列顺序。"
-            onRowDoubleClick={(tx) => setDetailTx(tx)}
-          />
+          <div className="wos-toolbar"><span>按上传原表列名及顺序显示 · 不同表头分组 · 双击查看认领及核算详情</span></div>
+          <div className="wos-table-wrap" style={{maxHeight:tableMaxHeight,overflow:"auto"}}>
+            {loading && <div style={{padding:12}}>正在加载流水…</div>}
+            {!loading && !sourceGroups.length && <div style={{padding:24,textAlign:"center"}}>暂无匹配的银行流水</div>}
+            {sourceGroups.map(([key,group]) => {
+              const selectCol = bankColumns.find(c=>c.key==="select");
+              const system = bankColumns.filter(c=>["business_line","accounting","claim_status","actions"].includes(c.key));
+              const fallback = bankColumns.filter(c=>["tx_meta","amount","raw_summary","counterparty_raw"].includes(c.key));
+              return <section key={key} style={{marginBottom:12}}>
+                <div className="wos-toolbar"><b>{group.headers ? "银行原表" : "系统历史记录（原件列未能核验）"}</b><span>{group.rows.length} 条</span></div>
+                <table className="wos-table" style={{width:"max-content",minWidth:"100%"}}>
+                  <thead><tr>{selectCol&&<th rowSpan={2}>{selectCol.label}</th>}
+                    <th colSpan={group.headers?.length||fallback.length}>{group.headers?"原表字段":"系统记录字段"}</th>
+                    <th colSpan={system.length} style={{borderLeft:"2px solid var(--border-subtle)"}}>系统认领与核算</th></tr>
+                    <tr>{group.headers ? group.headers.map((h,i)=><th key={i} style={{whiteSpace:"pre"}}>{h}</th>) : fallback.map(c=><th key={c.key}>{c.label}</th>)}
+                      {system.map(c=><th key={c.key} style={{minWidth:c.minWidth}}>{c.label}</th>)}</tr></thead>
+                  <tbody>{group.rows.map((tx,i)=><tr key={tx.id} onDoubleClick={()=>setDetailTx(tx)}>
+                    {selectCol&&<td>{selectCol.render(tx,i)}</td>}
+                    {group.headers ? group.headers.map((_,j)=><td key={j} style={{whiteSpace:"pre",fontVariantNumeric:"tabular-nums"}}>{tx.original_cells?.[j]??""}</td>) : fallback.map(c=><td key={c.key}>{c.render(tx,i)}</td>)}
+                    {system.map(c=><td key={c.key} style={{minWidth:c.minWidth}}>{c.render(tx,i)}</td>)}
+                  </tr>)}</tbody>
+                </table>
+              </section>;
+            })}
+          </div>
         </div>
       </div>
 

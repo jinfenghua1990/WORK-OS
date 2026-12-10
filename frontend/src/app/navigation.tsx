@@ -511,12 +511,44 @@ export const NAV_DOMAINS: NavDomain[] = [
     group: "finance",
     sections: [
       {
-        title: "原始凭证归档与自动加工",
+        title: "原始凭证归档",
         items: [
           {
             path: "/evidence/files",
-            label: "原始凭证收件与归档",
+            label: "原始凭证总览",
             subtitle: "统一收件留档（SHA-256 防篡改），表格类原件自动解析、校验与跨文件自动去重",
+            icon: ic(FileSearchOutlined),
+            domainKey: "evidence",
+            domainLabel: "财务原始凭证",
+          },
+          {
+            path: "/evidence/bank",
+            label: "银行流水原件",
+            subtitle: "按导入批次查看完整原始凭证",
+            icon: ic(FileSearchOutlined),
+            domainKey: "evidence",
+            domainLabel: "财务原始凭证",
+          },
+          {
+            path: "/evidence/input",
+            label: "取得发票（进项）",
+            subtitle: "按导入批次查看完整原始凭证",
+            icon: ic(FileSearchOutlined),
+            domainKey: "evidence",
+            domainLabel: "财务原始凭证",
+          },
+          {
+            path: "/evidence/output",
+            label: "开具发票（销项）",
+            subtitle: "按导入批次查看完整原始凭证",
+            icon: ic(FileSearchOutlined),
+            domainKey: "evidence",
+            domainLabel: "财务原始凭证",
+          },
+          {
+            path: "/evidence/other",
+            label: "其他原始凭证",
+            subtitle: "按导入批次查看完整原始凭证",
             icon: ic(FileSearchOutlined),
             domainKey: "evidence",
             domainLabel: "财务原始凭证",

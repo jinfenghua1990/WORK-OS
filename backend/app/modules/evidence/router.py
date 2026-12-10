@@ -11,6 +11,7 @@ from app.core.database import get_db
 from app.core.errors import AppError
 from app.core.storage import StorageBackend, get_storage_backend
 from app.modules.evidence import service
+from app.modules.evidence.original_view import original_grid, summarize_raw
 from app.modules.evidence.models import (
     EvidenceFile,
     EvidenceLink,
@@ -38,6 +39,7 @@ from app.modules.evidence.schemas import (
     ImportTemplateOut,
 )
 from app.modules.foundation.deps import CurrentUser, get_current_user, require_roles
+from app.modules.foundation.service import write_audit_log
 
 router = APIRouter(prefix="/api/v1/evidence", tags=["evidence"])
 
@@ -115,6 +117,86 @@ def list_evidence_files(
             item.processing = _to_processing_info(b)
         out.append(item)
     return out
+
+
+def _audit_evidence_read(db: Session, actor: CurrentUser, action: str, resource_id: str | int, details: dict | None = None) -> None:
+    write_audit_log(db, actor_user_id=actor.id, actor_username=actor.username, action=action,
+                    resource_type="evidence_file", resource_id=resource_id, after_snapshot=details,
+                    ip_address=actor.ip_address)
+    db.commit()
+
+
+@router.get("/archive-batches")
+def archive_batches(
+    category: str = "all",
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=50, ge=1, le=100),
+    actor: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """One entry per import batch, plus files which have no batch."""
+    from sqlalchemy import func
+    groups = {
+        "bank": ("bank_statement", "import_bank_statement"),
+        "input": ("invoice_input", "import_invoice_input"),
+        "output": ("invoice_output", "import_invoice_output"),
+    }
+    stmt = select(EvidenceFile, ImportBatch).outerjoin(ImportBatch, ImportBatch.evidence_file_id == EvidenceFile.id)
+    if not actor.roles.intersection(CONFIRM_ROLES):
+        stmt = stmt.where(EvidenceFile.file_category != CONTRACT_CATEGORY)
+    if category == "all":
+        counts = {}
+        for name, values in groups.items():
+            counts[name] = db.execute(select(func.count()).select_from(stmt.where(EvidenceFile.file_category.in_(values)).subquery())).scalar_one()
+        counts["other"] = db.execute(select(func.count()).select_from(stmt.where(EvidenceFile.file_category.not_in(tuple(c for group in groups.values() for c in group))).subquery())).scalar_one()
+        _audit_evidence_read(db, actor, "evidence.archive_list", category)
+        return {"total": sum(counts.values()), "items": [], "category_counts": counts}
+    if category in groups:
+        stmt = stmt.where(EvidenceFile.file_category.in_(groups[category]))
+    elif category == "other":
+        stmt = stmt.where(EvidenceFile.file_category.not_in(tuple(c for group in groups.values() for c in group)))
+    total = db.execute(select(func.count()).select_from(stmt.subquery())).scalar_one()
+    pairs = db.execute(stmt.order_by(func.coalesce(ImportBatch.created_at, EvidenceFile.created_at).desc(),
+                                      EvidenceFile.id.desc(), ImportBatch.id.desc()).offset(offset).limit(limit)).all()
+    ids = [b.id for _, b in pairs if b]
+    raw_by_batch: dict[int, list[dict]] = {}
+    if ids:
+        for batch_id, raw in db.execute(select(ImportRawRow.batch_id, ImportRawRow.raw_data)
+                                         .where(ImportRawRow.batch_id.in_(ids)).order_by(ImportRawRow.row_number)):
+            raw_by_batch.setdefault(batch_id, []).append(raw)
+    items = []
+    for file, batch in pairs:
+        item = EvidenceFileOut.model_validate(file)
+        summary = None
+        if batch:
+            item.processing = _to_processing_info(batch)
+            if batch.id in raw_by_batch:
+                summary = summarize_raw(raw_by_batch[batch.id], batch.batch_type)
+        items.append({"file": item, "batch": ImportBatchOut.model_validate(batch) if batch else None, "original_summary": summary})
+    _audit_evidence_read(db, actor, "evidence.archive_list", category, {"offset": offset, "limit": limit})
+    return {"total": total, "items": items}
+
+
+@router.get("/files/{file_id}/original-grid")
+def get_original_grid(
+    file_id: int,
+    sheet: int = Query(default=0, ge=0),
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=100, ge=1, le=500),
+    actor: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    storage: StorageBackend = Depends(get_storage),
+) -> dict:
+    file = db.get(EvidenceFile, file_id)
+    if file and file.file_category == CONTRACT_CATEGORY and not actor.roles.intersection(CONFIRM_ROLES):
+        raise AppError("FORBIDDEN", "请在有权限的会议合同中查看附件", status_code=403)
+    ef, data = service.download_evidence_bytes(db, storage, file_id)
+    try:
+        result = original_grid(data, ef.original_filename, sheet, offset, limit)
+    except Exception as exc:
+        raise AppError("ORIGINAL_PREVIEW_UNAVAILABLE", "无法预览原件，请下载原文件查看", status_code=422) from exc
+    _audit_evidence_read(db, actor, "evidence.preview", file_id, {"sheet": sheet, "offset": offset})
+    return result
 
 
 @router.post("/files/upload", response_model=EvidenceUploadResponse, status_code=201)
@@ -210,6 +292,7 @@ def download_evidence_file(
         raise AppError("FORBIDDEN", "请在有权限的会议合同中查看附件", status_code=403)
     ef, data = service.download_evidence_bytes(db, storage, file_id)
     encoded_name = quote(ef.original_filename)
+    _audit_evidence_read(db, _, "evidence.download", file_id)
     return Response(
         content=data,
         media_type=ef.content_type,

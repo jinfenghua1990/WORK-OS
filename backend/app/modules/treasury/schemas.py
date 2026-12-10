@@ -176,6 +176,8 @@ class BankTransactionOut(StrictDecimalModel):
     bank_account_name: str | None = None
     import_batch_id: int | None
     evidence_file_id: int | None
+    original_headers: list[str] | None = None
+    original_cells: list[str] | None = None
     tx_date: date
     period_ym: str
     direction: str

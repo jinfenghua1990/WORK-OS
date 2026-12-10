@@ -5,14 +5,11 @@ import {
   DownloadOutlined,
   FileProtectOutlined,
   ReloadOutlined,
-  SafetyCertificateOutlined,
-  ThunderboltOutlined,
 } from "@ant-design/icons";
 import { useCallback, useEffect, useMemo, useState, type ChangeEvent } from "react";
 import { useSearchParams } from "react-router-dom";
 import {
   l1Api,
-  type EvidenceFileItem,
   type ImportBatchDetail,
   type ImportBatchItem,
 } from "../../shared/api/l1";
@@ -29,26 +26,6 @@ const BATCH_TYPE_LABELS: Record<string, string> = {
   sales_ledger: "销售明细",
 };
 
-const CATEGORY_LABELS: Record<string, string> = {
-  bank_statement: "银行流水原表",
-  import_bank_statement: "银行流水原表",
-  invoice_input: "进项发票原表",
-  import_invoice_input: "进项发票原表",
-  invoice_output: "销项发票原表",
-  import_invoice_output: "销项发票原表",
-  sales_ledger: "销售明细原表",
-  import_sales_ledger: "销售明细原表",
-  bank_receipt: "银行回单",
-  tax_return: "税务申报回执",
-  conference_contract: "会务合同附件",
-  general: "其他原始凭证",
-};
-
-function isTabularFilename(name: string): boolean {
-  const lower = name.toLowerCase();
-  return lower.endsWith(".csv") || lower.endsWith(".xlsx") || lower.endsWith(".json");
-}
-
 function getBatchStatusBadge(status: string, errorRows = 0): { label: string; className: string } {
   if (status === "posted") return { label: "已正式入库", className: "pill-success" };
   if (status === "dedup_archived") return { label: "已归档·全量去重", className: "pill-info" };
@@ -60,269 +37,6 @@ function getBatchStatusBadge(status: string, errorRows = 0): { label: string; cl
       : { label: "待确认入库", className: "pill-warning" };
   }
   return { label: "加工中", className: "pill-neutral" };
-}
-
-export function EvidenceCenterPage({ onNotify, onNavigate }: EvidencePageProps) {
-  const [files, setFiles] = useState<EvidenceFileItem[]>([]);
-  const [category, setCategory] = useState("invoice_input");
-  const [uploading, setUploading] = useState(false);
-  const [processingId, setProcessingId] = useState<number | null>(null);
-
-  const loadFiles = useCallback(async () => {
-    try {
-      setFiles(await l1Api.evidenceFiles());
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : "加载原始凭证失败");
-    }
-  }, [onNotify]);
-
-  useEffect(() => {
-    void loadFiles();
-  }, [loadFiles]);
-
-  const stats = useMemo(() => {
-    let posted = 0;
-    let dedupArchived = 0;
-    let pendingReview = 0;
-    for (const f of files) {
-      const st = f.processing?.status;
-      if (st === "posted") posted += 1;
-      else if (st === "dedup_archived") dedupArchived += 1;
-      else if (st === "validated" || st === "confirmed") pendingReview += 1;
-    }
-    return { total: files.length, posted, dedupArchived, pendingReview };
-  }, [files]);
-
-  const handleFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setUploading(true);
-    try {
-      const res = await l1Api.uploadEvidence(file, category, true);
-      const b = res.auto_processed_batch;
-      if (b) {
-        const s = b.summary_json || {};
-        const eff = Number(s.effective_new_rows ?? 0);
-        const dedup = Number(s.dedup_skipped_rows ?? 0);
-        if (b.status === "dedup_archived") {
-          onNotify(
-            `原件 #${res.file.id} 已归档；自动加工发现全部 ${dedup} 条均已在历史入账批次中存在，已自动去重归档（有效新增 0 条）`,
-          );
-        } else {
-          onNotify(
-            `原件 #${res.file.id} 已归档并自动加工完成：有效新增 ${eff} 条 / 自动去重跳过 ${dedup} 条 / 错误 ${b.error_rows} 条`,
-          );
-        }
-      } else {
-        onNotify(
-          res.deduplicated
-            ? `SHA-256 去重命中！复用已归档原件 #${res.file.id}（指纹 ${res.file.sha256.slice(0, 12)}...）`
-            : `原件已不可变归档 #${res.file.id}（SHA-256: ${res.file.sha256.slice(0, 12)}...）`,
-        );
-      }
-      await loadFiles();
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : "上传原件失败");
-    } finally {
-      setUploading(false);
-      e.target.value = "";
-    }
-  };
-
-  const handleManualProcess = async (file: EvidenceFileItem) => {
-    setProcessingId(file.id);
-    try {
-      const batch = await l1Api.processEvidenceFile(file.id);
-      const s = batch.summary_json || {};
-      onNotify(
-        batch.status === "dedup_archived"
-          ? `自动加工完成：全部 ${Number(s.dedup_skipped_rows ?? 0)} 条重复，已自动去重归档`
-          : `自动加工完成（批次 ${batch.batch_code}）：有效新增 ${Number(s.effective_new_rows ?? 0)} 条，自动去重 ${Number(s.dedup_skipped_rows ?? 0)} 条`,
-      );
-      await loadFiles();
-      onNavigate?.(`/evidence/imports?batch=${batch.id}`);
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : "自动加工失败");
-    } finally {
-      setProcessingId(null);
-    }
-  };
-
-  return (
-    <div>
-      <div className="wos-page-header">
-        <div>
-          <div className="wos-page-title-row">
-            <h1 className="wos-page-title">原始凭证收件与自动加工中心</h1>
-            <span className="pill pill-success">
-              <SafetyCertificateOutlined /> 原件不可变留档 · 表格自动加工去重
-            </span>
-          </div>
-          <p className="wos-page-subtitle">
-            所有银行流水、进销项导出表、回单 PDF 统一先收进原始凭证（SHA-256 锁定），表格类原件自动完成解析、校验与跨批次去重
-          </p>
-        </div>
-        <div className="wos-header-actions">
-          <select
-            className="wos-input"
-            style={{ minWidth: 155 }}
-            value={category}
-            onChange={(e) => setCategory(e.target.value)}
-          >
-            <option value="bank_statement">银行流水原表 (自动加工)</option>
-            <option value="invoice_input">进项发票原表 (自动加工)</option>
-            <option value="invoice_output">销项发票原表 (自动加工)</option>
-            <option value="sales_ledger">销售明细原表 (自动加工)</option>
-            <option value="bank_receipt">银行电子回单 (仅归档)</option>
-            <option value="tax_return">增值税申报回执 (仅归档)</option>
-            <option value="general">其他原始凭证</option>
-          </select>
-          <label className="btn btn-primary" style={{ cursor: "pointer" }}>
-            <CloudUploadOutlined /> {uploading ? "归档并自动加工中..." : "上传原始凭证（自动加工去重）"}
-            <input type="file" style={{ display: "none" }} onChange={handleFileChange} disabled={uploading} />
-          </label>
-          <button className="btn" onClick={() => void loadFiles()} title="刷新列表">
-            <ReloadOutlined />
-          </button>
-        </div>
-      </div>
-
-      {/* Summary KPI strip */}
-      <div className="kpi-grid" style={{ marginBottom: 16 }}>
-        <div className="kpi-card">
-          <div className="kpi-label">已归档不可变原件</div>
-          <div className="kpi-value mono-num">{stats.total}</div>
-          <div className="kpi-sub">SHA-256 内容寻址，永不篡改</div>
-        </div>
-        <div className="kpi-card">
-          <div className="kpi-label">已加工并正式入库</div>
-          <div className="kpi-value mono-num" style={{ color: "#059669" }}>
-            {stats.posted}
-          </div>
-          <div className="kpi-sub">经人工确认落账，可用于下游核算</div>
-        </div>
-        <div className="kpi-card">
-          <div className="kpi-label">全量去重自动归档</div>
-          <div className="kpi-value mono-num" style={{ color: "#2563eb" }}>
-            {stats.dedupArchived}
-          </div>
-          <div className="kpi-sub">原件留档备查，0 新增不污染账务</div>
-        </div>
-        <div className="kpi-card">
-          <div className="kpi-label">待人工复核确认</div>
-          <div className="kpi-value mono-num" style={{ color: stats.pendingReview > 0 ? "#d97706" : "#64748b" }}>
-            {stats.pendingReview}
-          </div>
-          <div className="kpi-sub">
-            {stats.pendingReview === 0 ? "当前无积压待处理批次" : "点击对应原件「查看加工明细」复核"}
-          </div>
-        </div>
-      </div>
-
-      <div className="card">
-        <div className="wos-table-wrap">
-          <table className="wos-table">
-            <thead>
-              <tr>
-                <th>原件 ID / 文件名</th>
-                <th>分类 / 存储</th>
-                <th>自动加工与去重结果</th>
-                <th>SHA-256 指纹</th>
-                <th>归档时间</th>
-                <th className="align-right">加工 / 验签</th>
-              </tr>
-            </thead>
-            <tbody>
-              {files.length === 0 ? (
-                <tr>
-                  <td colSpan={6} style={{ textAlign: "center", color: "var(--text-muted)", padding: 28 }}>
-                    原件库当前为空，点击右上角「上传原始凭证」即可自动完成原件归档、解析、校验与去重
-                  </td>
-                </tr>
-              ) : (
-                files.map((f) => {
-                  const p = f.processing;
-                  const badge = p ? getBatchStatusBadge(p.status, p.error_rows) : null;
-                  const canProcess = !p && isTabularFilename(f.original_filename);
-                  return (
-                    <tr key={f.id}>
-                      <td>
-                        <div className="cell-primary">
-                          <FileProtectOutlined style={{ marginRight: 6, color: "var(--brand-primary)" }} />
-                          #{f.id} · {f.original_filename}
-                        </div>
-                        <div className="cell-sub mono">
-                          {f.byte_size.toLocaleString()} Bytes · {f.object_key.slice(0, 32)}...
-                        </div>
-                      </td>
-                      <td>
-                        <span className="pill pill-info">{CATEGORY_LABELS[f.file_category] || f.file_category}</span>{" "}
-                        <span className="pill pill-neutral mono">{f.storage_backend}</span>
-                      </td>
-                      <td>
-                        {p && badge ? (
-                          <div>
-                            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                              <span className={`pill ${badge.className}`}>{badge.label}</span>
-                              <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-                                共 {p.total_rows} 条 · 有效新增 <b>{p.effective_new_rows}</b> · 自动去重{" "}
-                                <b>{p.dedup_skipped_rows}</b>
-                              </span>
-                            </div>
-                            {p.cross_year_warning && (
-                              <div className="cell-sub" style={{ color: "#b45309", marginTop: 3 }}>
-                                <AlertOutlined style={{ marginRight: 4 }} />
-                                {p.cross_year_warning}
-                              </div>
-                            )}
-                          </div>
-                        ) : (
-                          <span className="pill pill-neutral">
-                            {isTabularFilename(f.original_filename) ? "未加工（可一键自动加工）" : "纯原件归档"}
-                          </span>
-                        )}
-                      </td>
-                      <td className="mono">{f.sha256.slice(0, 16)}...</td>
-                      <td className="mono">{new Date(f.created_at).toLocaleString("zh-CN")}</td>
-                      <td className="align-right">
-                        <div style={{ display: "inline-flex", gap: 6 }}>
-                          {p && onNavigate && (
-                            <button
-                              className="btn btn-sm btn-primary"
-                              onClick={() => onNavigate(`/evidence/imports?batch=${p.batch_id}`)}
-                            >
-                              查看加工明细
-                            </button>
-                          )}
-                          {canProcess && (
-                            <button
-                              className="btn btn-sm btn-primary"
-                              disabled={processingId === f.id}
-                              onClick={() => void handleManualProcess(f)}
-                            >
-                              <ThunderboltOutlined /> {processingId === f.id ? "加工中..." : "自动加工"}
-                            </button>
-                          )}
-                          <a
-                            className="btn btn-sm"
-                            href={`/api/v1/evidence/files/${f.id}/download`}
-                            target="_blank"
-                            rel="noreferrer"
-                          >
-                            <DownloadOutlined /> 验签下载
-                          </a>
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
-    </div>
-  );
 }
 
 const STAGE_STEPS = [
@@ -359,7 +73,7 @@ export function SixStageImportPage({ onNotify, onNavigate }: EvidencePageProps) 
 
   const loadBatches = useCallback(async () => {
     try {
-      const list = await l1Api.importBatches();
+      const list = (await l1Api.importBatches()).filter(b => !b.batch_type.startsWith("invoice_register_"));
       setBatches(list);
       setSelectedId((prev) => {
         if (requestedBatchId && list.some((b) => b.id === requestedBatchId)) return requestedBatchId;
@@ -387,10 +101,10 @@ export function SixStageImportPage({ onNotify, onNavigate }: EvidencePageProps) 
   }, [loadBatches]);
 
   useEffect(() => {
-    if (requestedBatchId) {
+    if (requestedBatchId && batches.some(b => b.id === requestedBatchId)) {
       setSelectedId(requestedBatchId);
     }
-  }, [requestedBatchId]);
+  }, [requestedBatchId, batches]);
 
   useEffect(() => {
     if (selectedId !== null) {
@@ -752,33 +466,33 @@ export function SixStageImportPage({ onNotify, onNavigate }: EvidencePageProps) 
                     <tr>
                       <th>行号</th>
                       <th>来源键 (source_key)</th>
-                      <th>标准化字段预览</th>
+                      <th>识别结果</th>
                       <th>自动校验与去重说明</th>
                       <th className="align-right">复核状态</th>
                     </tr>
                   </thead>
                   <tbody>
                     {detail.staged_rows.length === 0 ? (
-                      detail.raw_rows.slice(0, 20).map((rr) => (
+                      detail.raw_rows.map((rr) => (
                         <tr key={rr.id}>
                           <td className="mono">#{rr.row_number}</td>
                           <td className="mono" style={{ color: "var(--text-muted)" }}>
                             待映射
                           </td>
                           <td className="mono" colSpan={3} style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
-                            {JSON.stringify(rr.raw_data)}
+                            尚未映射；请查看原件核对内容
                           </td>
                         </tr>
                       ))
                     ) : (
-                      detail.staged_rows.slice(0, 50).map((sr) => {
+                      detail.staged_rows.map((sr) => {
                         const isDedup = Boolean(sr.normalized_data?.dedup_skipped);
                         return (
                           <tr key={sr.id} style={isDedup ? { opacity: 0.72 } : undefined}>
                             <td className="mono">#{sr.row_number}</td>
                             <td className="mono">{sr.source_key || "—"}</td>
                             <td className="mono" style={{ fontSize: 11.5, maxWidth: 420, wordBreak: "break-all" }}>
-                              {JSON.stringify(sr.normalized_data)}
+                              {[sr.normalized_data?.biz_date, sr.normalized_data?.direction, sr.normalized_data?.amount_normalized ?? sr.normalized_data?.amount, sr.normalized_data?.currency, sr.normalized_data?.counterparty].filter(v => v !== undefined && v !== null && v !== "").map(String).join(" · ") || "—"}
                             </td>
                             <td>
                               <span
