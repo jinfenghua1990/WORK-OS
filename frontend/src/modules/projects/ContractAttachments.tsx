@@ -1,6 +1,7 @@
 import { Alert, Button, Modal, Space, Table, Tag } from "antd";
 import { useEffect, useRef, useState } from "react";
 import { Details, detailRow, useDetail, type DetailRow } from "./DetailPreviews";
+import { ContractGap, ContractProgress } from "./MeetingDashboard";
 import { apiFetch } from "../../shared/api/client";
 
 type Attachment={id:number;original_filename:string;content_type:string;byte_size:number;sha256:string;primary:boolean};
@@ -52,6 +53,7 @@ export function ContractAttachments({contractId,name,canWrite,onClose}:{contract
   return <Modal open width={1050} title={"合同详情及附件 · "+name} onCancel={onClose} footer={<Button onClick={onClose}>关闭</Button>}>
     {detail.error&&<Alert type="error" message={detail.error}/>}
     {detail.data&&<Details row={detail.data} fields={[["contract_no","合同编号"],["name","合同名称"],["contract_role_label","类型"],["gross_amount","合同金额"],["party_name","往来单位"],["status","状态"],["parent_contract_no","主合同"],["note","备注"]]}/>}
+    {detail.data&&<Space wrap style={{margin:"12px 0"}}><div><strong>收付款执行</strong><ContractProgress row={detail.data} kind="payment"/><div>待处理：<ContractGap row={detail.data} kind="payment"/></div></div><div><strong>发票执行</strong><ContractProgress row={detail.data} kind="invoice"/><div>待处理：<ContractGap row={detail.data} kind="invoice"/></div></div></Space>}
     <Alert type="info" message="合同原件统一归档，SHA-256 去重；本处仅维护附件引用。PDF、图片支持预览，Word、Excel 等保留原件下载。" showIcon/>
     {error&&<Alert type="error" message={error} style={{marginTop:8}}/>}
     <Space style={{margin:"12px 0"}}>

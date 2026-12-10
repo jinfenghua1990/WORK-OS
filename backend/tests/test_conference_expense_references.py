@@ -137,6 +137,11 @@ def test_expense_bank_reuse_and_direct_link(bank_client):
     report=c.get(BASE+f"/projects/{pid}/operating-report").json()
     assert Decimal(report["reconciliation"]["contracts"][0]["verified_payment"])==200
     assert Decimal(report["reconciliation"]["contracts"][0]["contract_payment_gap"])==0
+    dashboard=c.get(BASE+f"/projects/{pid}/dashboard")
+    assert dashboard.status_code==200,dashboard.text
+    assert Decimal(dashboard.json()["cash_out"])==200
+    assert Decimal(dashboard.json()["expenses"]["paid_amount"])==200
+
 
     # Payment-first, with an independent missing invoice state.
     split=new_expense("分次")

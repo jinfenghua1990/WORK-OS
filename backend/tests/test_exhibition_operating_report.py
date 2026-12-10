@@ -35,6 +35,22 @@ def test_operating_report_uses_only_scoped_posted_profit(stage2_client):
     assert detail[0]["contract_id"] == cid
     assert Decimal(detail[0]["amount"]) == 200
     assert client.get(url, params={"period": "2026-13"}).status_code == 422
+    dashboard = client.get(BASE + f"/projects/{pid}/dashboard")
+    assert dashboard.status_code == 200, dashboard.text
+    d = dashboard.json()
+    assert d["accounting"]["profit"] is None and d["budget_total"] is None
+    assert Decimal(d["contract_income"]) == 1000 and Decimal(d["cash_in"]) == 0
+    assert d["issue_counts"]["unverified_payment"] == 1
+    assert d["issue_counts"]["contract_payment_remaining"] == 1
+    rows = client.get(BASE + f"/projects/{pid}/contracts").json()
+    assert rows[0]["payment_state"] == "pending"
+    assert Decimal(rows[0]["payment_remaining"]) == 1000
+    budget = client.put(BASE + f"/projects/{pid}/budgets", json={"lines": [
+        {"category": "venue", "initial_amount": "400", "approved_adjustment": "50"}]})
+    assert budget.status_code == 200, budget.text
+    d = client.get(BASE + f"/projects/{pid}/dashboard").json()
+    assert Decimal(d["budget_total"]) == 450 and Decimal(d["budget_surplus"]) == 550
+
 
     period = client.post("/api/v1/ledger/periods", json={"entity_id": entity, "period_ym": "2027-01"})
     assert period.status_code == 201, period.text

@@ -12,6 +12,7 @@ from app.modules.ledger.models import Account, JournalEntry, JournalLine
 from app.modules.treasury.models import Invoice
 from app.modules.business_bridge.models import alloc, classify
 from . import finance_links as fin
+from .meeting_dashboard import contract_progress
 from .models import ExhibitionContract, ExhibitionExpense, ExhibitionInvoiceLink, ExhibitionPayment, ExhibitionProject, ExhibitionTargetLink
 
 ZERO = Decimal("0")
@@ -61,7 +62,7 @@ def accounting(db: Session, project: ExhibitionProject, period: str | None):
 def contract_row(contract, verified, invoiced, parent_contract_no=None):
     active = contract.status in ACTIVE_CONTRACTS
     role_labels = {"income_main": "上游收入主合同", "income_amendment": "收入补充协议", "expense": "支出合同"}
-    return {"id": contract.id, "contract_no": contract.contract_no, "name": contract.name,
+    row = {"id": contract.id, "contract_no": contract.contract_no, "name": contract.name,
             "direction": contract.direction, "contract_role": contract.contract_role,
             "contract_role_label": role_labels.get(contract.contract_role, contract.contract_role),
             "parent_contract_no": parent_contract_no, "status": contract.status,
@@ -69,6 +70,8 @@ def contract_row(contract, verified, invoiced, parent_contract_no=None):
             "invoice_gross": str(invoiced),
             "contract_payment_gap": str(contract.gross_amount - verified) if active else None,
             "contract_invoice_gap": str(contract.gross_amount - invoiced) if active else None}
+    row.update(contract_progress(row))
+    return row
 
 
 def contract_totals(rows):

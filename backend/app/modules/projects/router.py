@@ -998,11 +998,16 @@ def contract_rows(db: Session, project_id: int) -> list[dict]:
     return rows
 
 
+def contracts_with_progress(db, project):
+    verified = {r["id"]: r for r in operating_report.reconciliations(db, project)["contracts"]}
+    return [{**r, **verified.get(r["id"], {})} for r in contract_rows(db, project.id)]
+
+
 @router.get("/projects/{project_id}/contracts")
 def list_contracts(project_id: int, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
     project = get_project(db, project_id)
     ensure_view(db, user, project)
-    return contract_rows(db, project_id)
+    return contracts_with_progress(db, project)
 
 
 @router.post("/projects/{project_id}/contracts")
@@ -1158,7 +1163,8 @@ def get_budgets(project_id: int, db: Session = Depends(get_db), user: CurrentUse
         category: total
         for category, total in db.execute(
             select(ExhibitionContract.budget_category, func.coalesce(func.sum(ExhibitionContract.gross_amount), 0))
-            .where(ExhibitionContract.project_id == project_id, ExhibitionContract.direction == "expense")
+            .where(ExhibitionContract.project_id == project_id, ExhibitionContract.direction == "expense",
+                   ExhibitionContract.status.in_(operating_report.ACTIVE_CONTRACTS))
             .group_by(ExhibitionContract.budget_category)
         ).all()
     }
@@ -1187,7 +1193,8 @@ def get_budgets(project_id: int, db: Session = Depends(get_db), user: CurrentUse
                 "actual_amount": str(actual_amount),
                 "remaining": str(initial + adjustment - actual_amount),
                 "committed_remaining": str(initial + adjustment - committed_amount),
-                "over_budget": (actual_amount > initial + adjustment) or (committed_amount > initial + adjustment),
+                "budget_configured": line is not None,
+                "over_budget": line is not None and ((actual_amount > initial + adjustment) or (committed_amount > initial + adjustment)),
                 "note": line.note if line else "",
             }
         )
@@ -1201,7 +1208,9 @@ def save_budgets(
     db: Session = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ):
-    project = get_project(db, project_id)
+    project = db.execute(select(ExhibitionProject).where(ExhibitionProject.id == project_id).with_for_update()).scalar_one_or_none()
+    if not project: fail("PROJECT_NOT_FOUND", "会务项目不存在", 404)
+    fin.guard_project(project)
     ensure_edit(db, user, project, "budget")
     seen = set()
     normalized = []
@@ -1968,6 +1977,14 @@ def meeting_operating_overview(
          for k, v in t.items()} for t in totals.values()]}
 
 
+@router.get("/projects/{project_id}/dashboard")
+def project_dashboard(project_id: int, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    from . import meeting_dashboard
+    project = get_project(db, project_id)
+    ensure_view(db, user, project)
+    return meeting_dashboard.dashboard(db, project)
+
+
 @router.get("/projects/{project_id}/operating-report")
 def project_operating_report(
     project_id: int,
@@ -2130,7 +2147,7 @@ def expense_detail(expense_id:int,db:Session=Depends(get_db),user:CurrentUser=De
 @router.get("/contracts/{contract_id}/detail")
 def contract_detail(contract_id:int,db:Session=Depends(get_db),user:CurrentUser=Depends(get_current_user)):
     contract,project=attachments.contract_context(db,user,contract_id)
-    return next(r for r in contract_rows(db,project.id) if r["id"]==contract.id)
+    return next(r for r in contracts_with_progress(db,project) if r["id"]==contract.id)
 
 
 @router.get("/fundings/{funding_id}/detail")
