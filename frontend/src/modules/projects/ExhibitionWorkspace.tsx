@@ -1,4 +1,4 @@
-import { Alert, Button, Card, Dropdown, Form, Input, Modal, Select, Space, Table, Tabs, Tag } from "antd";
+import { Alert, Button, Card, Dropdown, Form, Input, Modal, Select, Space, Statistic, Table, Tabs, Tag } from "antd";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { apiFetch } from "../../shared/api/client";
 import { ContractGap, ContractProgress, type MeetingIssue } from "./MeetingDashboard";
@@ -20,7 +20,7 @@ const bridge="/api/v1/business-bridge";
 const read=<T,>(path:string)=>apiFetch<T>(path);
 const write=<T,>(path:string,data:unknown,method="POST")=>apiFetch<T>(path,{method,body:JSON.stringify(data)});
 type Row=Record<string,unknown>;
-type Project={id:number;entity_id:number;business_line_id:number;project_no:string;name:string;status:string;city:string;venue:string;project_type:string;note:string;starts_on:string|null;ends_on:string|null;target_id:number|null;permissions:Record<string,boolean>;budget_currency?:string;contract_income?:string;contract_expense?:string;actual_expense?:string;budget_total?:string;entity_name?:string|null;owner_name?:string|null;owner_user_id?:number|null;created_at?:string};
+type Project={id:number;entity_id:number;business_line_id:number;project_no:string;name:string;status:string;city:string;venue:string;project_type:string;note:string;starts_on:string|null;ends_on:string|null;target_id:number|null;permissions:Record<string,boolean>;budget_currency?:string;contract_income?:string;contract_expense?:string;actual_expense?:string;budget_total?:string;budget_line_count?:number;accounting_currency?:string|null;accounting_revenue?:string|null;accounting_expense?:string|null;accounting_profit?:string|null;accounting_line_count?:number;entity_name?:string|null;owner_name?:string|null;owner_user_id?:number|null;created_at?:string};
 type Scope={entity_id:number;entity_name:string;business_line_code:string;business_line_id:number;can_classify:boolean};
 type Pool={direction:"input"|"output";id:number;invoice_no:string;issue_date:string;counterparty_name:string;net:string;tax:string};
 const msg=(e:unknown)=>e instanceof Error?e.message:String(e);
@@ -28,6 +28,33 @@ const payer=[{value:"company",label:"公司支付"},{value:"project_fund",label:
 const reimburse=[{value:"pending",label:"需要报销"},{value:"self_paid",label:"个人承担、不报销"}];
 const options=(xs:Record<string,string>)=>Object.entries(xs).map(([value,label])=>({value,label}));
 const columns=(fields:[string,string][])=>fields.map(([dataIndex,title])=>({dataIndex,title,render:(v:unknown)=>v==null?"—":dataIndex==="category"?categoryName(v):String(v)}));
+function decimalUnits(value:unknown):bigint{
+  const raw=String(value??"0").trim();
+  if(!raw)return 0n;
+  const negative=raw.startsWith("-");
+  const normalized=negative?raw.slice(1):raw;
+  const [wholePart,fractionPart=""]=normalized.split(".");
+  const units=BigInt(wholePart||"0")*10000n+BigInt((fractionPart+"0000").slice(0,4));
+  return negative?-units:units;
+}
+function formatMoneyUnits(units:bigint):string{
+  const negative=units<0n;
+  const absolute=negative?-units:units;
+  const cents=(absolute+50n)/100n;
+  const whole=(cents/100n).toString().replace(/\B(?=(\d{3})+(?!\d))/g,",");
+  return (negative?"-":"")+whole+"."+(cents%100n).toString().padStart(2,"0");
+}
+function currencyTotals(rows:Project[],getCurrency:(row:Project)=>string|undefined,getValue:(row:Project)=>string|null|undefined):string{
+  const totals=new Map<string,bigint>();
+  for(const row of rows){
+    const value=getValue(row);
+    if(value===null||value===undefined||value==="")continue;
+    const currency=getCurrency(row)||"未指定币种";
+    totals.set(currency,(totals.get(currency)??0n)+decimalUnits(value));
+  }
+  return [...totals.entries()].sort(([a],[b])=>a.localeCompare(b,"zh-CN"))
+    .map(([currency,value])=>currency+" "+formatMoneyUnits(value)).join(" / ")||"—";
+}
 
 export function ExhibitionWorkspace({currentUser,team=false,mode="management"}:{currentUser:UserProfile;team?:boolean;mode?:"management"|"funding"|"settlement"}){
   const [projects,setProjects]=useState<Project[]>([]);
@@ -130,7 +157,7 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management"}:{
       const v=await form.validateFields();
       setBusy(true);setFailure("");
       if(modal==="project"){
-        const p=await write<Project>(base+"/projects",{...v,starts_on:v.starts_on||null,ends_on:v.ends_on||null});await loadProjects();setSelected(p.id);
+        const p=await write<Project>(base+"/projects",{...v,starts_on:v.starts_on||null,ends_on:v.ends_on||null});await loadProjects();setOpenProjectTabs(prev=>prev.includes(p.id)?prev:[...prev,p.id]);setSelected(p.id);
       }else if(modal==="project-edit"&&detail){
         await write(base+"/projects/"+detail.id,{...v,starts_on:v.starts_on||null,ends_on:v.ends_on||null},"PUT");
         setDetail(await read<Project>(base+"/projects/"+detail.id));await loadProjects();
@@ -224,26 +251,34 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management"}:{
       {title:"财务核对",render:(_:unknown,r:Row)=><Tag color={["verified","reimbursed"].includes(String(r.finance_state))?"green":"orange"}>{({verified:"已核对",reimbursed:"已报销",unmatched:"待核对",not_requested:"无需报销",self_paid:"个人承担",awaiting_submission:"待提交",pending_approval:"待审核",awaiting_payment:"待支付",partial_settlement:"部分核销",invalid:"需复核",needs_review:"需复核"} as Record<string,string>)[String(r.finance_state)]??"待核对"}</Tag>},
       {title:"操作",render:(_:unknown,r:Row)=><Button size="small" onClick={()=>showFinance(kind,r)}>详情</Button>} ];
   }
-  const label=team?"团队与个人费用":mode==="funding"?"合作资金总览":mode==="settlement"?"项目结算":"项目台账（会务 / 展会 / 会议）";
+  const label=team?"团队与个人费用":mode==="funding"?"合作资金总览":mode==="settlement"?"项目结算":"项目台账";
   const entityName=(id:number)=>scopes.find(s=>s.entity_id===id)?.entity_name??("经营主体 #"+id);
   const entityLabel=(p:Project)=>p.entity_name??entityName(p.entity_id);
-  const profitOf=(p:Project)=>Number(p.contract_income??0)-Number(p.actual_expense??0);
   const visibleProjects=useMemo(()=>projects.filter(p=>{
     const q=projectQuery.trim().toLowerCase();
-    const matchesText=!q||(p.project_no+" "+p.name+" "+p.city+" "+p.venue).toLowerCase().includes(q);
+    const matchesText=!q||(p.project_no+" "+p.name+" "+p.city+" "+p.venue+" "+(p.entity_name??"")+" "+(p.owner_name??"")).toLowerCase().includes(q);
     const start=p.starts_on??"";
     const end=p.ends_on??start;
-    const inRange=(!dateFrom||!end||end>=dateFrom)&&(!dateTo||!start||start<=dateTo);
+    const rangeStart=start||end;
+    const rangeEnd=end||start;
+    const inRange=(!dateFrom&&!dateTo)||!!rangeStart&&!!rangeEnd&&(!dateFrom||rangeEnd>=dateFrom)&&(!dateTo||rangeStart<=dateTo);
     return matchesText&&inRange&&(!statusFilter||p.status===statusFilter)&&(!typeFilter||p.project_type===typeFilter)&&(!entityFilter||p.entity_id===entityFilter);
   }),[projects,projectQuery,statusFilter,typeFilter,entityFilter,dateFrom,dateTo]);
-  const ledgerTotals=useMemo(()=>{
-    const rows=visibleProjects.filter(p=>(p.budget_currency??"CNY")==="CNY");
-    const budget=rows.reduce((sum,p)=>sum+Number(p.budget_total??0),0);
-    const actual=rows.reduce((sum,p)=>sum+Number(p.actual_expense??0),0);
-    const income=rows.reduce((sum,p)=>sum+Number(p.contract_income??0),0);
-    const profit=income-actual;
-    return {count:visibleProjects.length,budget,actual,income,profit,margin:income>0?profit/income*100:null,mixed:visibleProjects.length!==rows.length};
-  },[visibleProjects]);
+  const projectStatusStats=useMemo(()=>({
+    total:projects.length,
+    preparing:projects.filter(p=>p.status==="preparing").length,
+    executing:projects.filter(p=>p.status==="executing").length,
+    closing:projects.filter(p=>p.status==="closing").length,
+    completed:projects.filter(p=>p.status==="settled"||p.status==="archived").length,
+  }),[projects]);
+  const ledgerTotals=useMemo(()=>({
+    count:visibleProjects.length,
+    budget:currencyTotals(visibleProjects,p=>p.budget_currency,p=>Number(p.budget_line_count??0)>0?p.budget_total:null),
+    actual:currencyTotals(visibleProjects,p=>p.budget_currency,p=>p.actual_expense??"0"),
+    income:currencyTotals(visibleProjects,p=>p.accounting_currency??undefined,p=>Number(p.accounting_line_count??0)>0?p.accounting_revenue:null),
+    profit:currencyTotals(visibleProjects,p=>p.accounting_currency??undefined,p=>Number(p.accounting_line_count??0)>0?p.accounting_profit:null),
+    bookedCount:visibleProjects.filter(p=>Number(p.accounting_line_count??0)>0).length,
+  }),[visibleProjects]);
   function parseCsv(text:string){
     const rows:string[][]=[];let row:string[]=[];let cell="";let quoted=false;
     const clean=text.replace(/^\ufeff/,"");
@@ -259,16 +294,20 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management"}:{
     return rows.filter(r=>r.some(v=>v.trim()));
   }
   function exportLedger(){
-    const header=["项目编号","项目名称","项目类型","举办地点","开始日期","结束日期","经营主体","负责人","预算金额","实际发生","项目收入","项目利润","利润率","项目状态"];
+    const header=["项目编号","项目名称","项目类型","城市","酒店 / 会场","开始日期","结束日期","经营主体","负责人","预算币种","预算金额","已登记费用","核算币种","已入账收入","已过账损益","利润率","项目状态"];
     const source=ledgerPick.length?visibleProjects.filter(p=>ledgerPick.includes(p.id)):visibleProjects;
     const lines=source.map(p=>{
-      const income=Number(p.contract_income??0);const profit=profitOf(p);
-      return [p.project_no,p.name,projectTypeName(p.project_type),[p.city,p.venue].filter(Boolean).join(" · "),p.starts_on??"",p.ends_on??"",entityLabel(p),p.owner_name??"",p.budget_total??"0",p.actual_expense??"0",p.contract_income??"0",profit.toFixed(2),income>0?(profit/income*100).toFixed(1)+"%":"",statuses[p.status]??p.status];
+      const booked=Number(p.accounting_line_count??0)>0;
+      const income=booked?p.accounting_revenue??"":"";
+      const profit=booked?p.accounting_profit??"":"";
+      const margin=booked&&Number(income)>0?(Number(profit)/Number(income)*100).toFixed(1)+"%":"";
+      return [p.project_no,p.name,projectTypeName(p.project_type),p.city,p.venue,p.starts_on??"",p.ends_on??"",entityLabel(p),p.owner_name??"",p.budget_currency??"CNY",
+        Number(p.budget_line_count??0)>0?p.budget_total??"":"",p.actual_expense??"0",p.accounting_currency??"",income,profit,margin,statuses[p.status]??p.status];
     });
     const csv=[header,...lines].map(r=>r.map(c=>`"${String(c??"").replace(/"/g,'""')}"`).join(",")).join("\r\n");
     const url=URL.createObjectURL(new Blob(["\ufeff"+csv],{type:"text/csv;charset=utf-8;"}));
     const link=document.createElement("a");link.href=url;link.download="项目台账.csv";link.click();URL.revokeObjectURL(url);
-    setNotice(`已导出 ${source.length} 个项目`);
+    setNotice(`已导出 ${source.length} 个项目；收入和损益只导出已过账数据，未入账项目留空`);
   }
   async function importLedger(file:File){
     setImporting(true);setFailure("");setNotice("");
@@ -277,22 +316,31 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management"}:{
       if(rows.length<2)throw new Error("CSV 至少需要表头和一行数据");
       const head=rows[0].map(h=>h.trim());
       const at=(name:string,row:string[])=>row[head.indexOf(name)]?.trim()??"";
+      const existingProjects=await read<Project[]>(base+"/projects");
+      setProjects(existingProjects);
+      const existingNos=new Set(existingProjects.map(p=>String(p.entity_id)+":"+p.project_no));
       let created=0;const failed:string[]=[];
       for(const row of rows.slice(1)){
         const name=at("项目名称",row);
         if(!name){failed.push("存在缺少项目名称的行");continue;}
-        const entity=scopes.find(s=>s.entity_name===at("经营主体",row))??scopes[0];
-        if(!entity){failed.push(name+"：没有可用经营主体");continue;}
+        const entityNameFromFile=at("经营主体",row);
+        const entity=scopes.find(s=>s.entity_name===entityNameFromFile)??(scopes.length===1?scopes[0]:undefined);
+        if(!entity){failed.push(name+"：经营主体无法唯一匹配");continue;}
+        const projectNo=at("项目编号",row);
+        if(projectNo&&existingNos.has(String(entity.entity_id)+":"+projectNo)){failed.push(name+"：项目编号已存在，未重复导入");continue;}
         const typeValue=at("项目类型",row);
+        const budgetCurrency=(at("预算币种",row)||"CNY").toUpperCase();
+        if(!/^[A-Z]{3}$/.test(budgetCurrency)){failed.push(name+"：预算币种必须为三位字母代码");continue;}
         try{
-          await write(base+"/projects",{entity_id:entity.entity_id,name,project_no:at("项目编号",row)||null,
+          await write(base+"/projects",{entity_id:entity.entity_id,name,project_no:projectNo||null,budget_currency:budgetCurrency,
             project_type:typeValue==="活动"?"activity":typeValue==="历史会务"?"exhibition":"meeting",
-            city:at("城市",row),venue:at("酒店 / 会场",row),starts_on:at("开始日期",row)||null,ends_on:at("结束日期",row)||null,note:at("备注",row)});
+            city:at("城市",row),venue:at("酒店 / 会场",row)||at("举办地点",row),starts_on:at("开始日期",row)||null,ends_on:at("结束日期",row)||null,note:at("备注",row)});
+          if(projectNo)existingNos.add(String(entity.entity_id)+":"+projectNo);
           created++;
         }catch(e){failed.push(name+"："+msg(e));}
       }
       await loadProjects();
-      setNotice(`导入完成：成功 ${created} 个${failed.length?"，失败 "+failed.length+" 个（"+failed.slice(0,3).join("；")+"）":""}`);
+      setNotice(`导入完成：成功 ${created} 个${failed.length?"，失败 "+failed.length+" 个（"+failed.slice(0,3).join("；")+"）":""}。仅导入项目基础资料，预算、费用和会计数据不会通过 CSV 回写。`);
     }catch(e){setFailure(msg(e))}finally{setImporting(false);if(importInput.current)importInput.current.value="";}
   }
   const workspaceItems=[
@@ -302,7 +350,7 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management"}:{
   return <section className="conference-workspace"><h2>{label}</h2>
     {team&&<Alert showIcon type="info" message="团队公共费用与具体项目分开；个人报销可属于会务业务但不强制绑定项目合同。" />}
     {failure&&<Alert style={{marginTop:8}} type="error" showIcon closable onClose={()=>setFailure("")} message={failure}/>}
-    {!team&&<Tabs className="conference-workspace-tabs" type="editable-card" hideAdd activeKey={selected?String(selected):"ledger"} items={workspaceItems}
+    {!team&&openProjectTabs.length>0&&<Tabs className="conference-workspace-tabs" type="editable-card" hideAdd activeKey={selected?String(selected):"ledger"} items={workspaceItems}
       onChange={key=>{if(key==="ledger"){setSelected(undefined);setDetail(null);setTab("overview")}else{setSelected(Number(key));if(mode==="management")setTab("overview")}}}
       onEdit={(targetKey,action)=>{if(action==="remove"&&typeof targetKey==="string")closeProjectTab(targetKey)}} />}
     {team?<Space style={{margin:"12px 0"}}><Select style={{width:280}} placeholder="选择经营主体" value={entity} onChange={setEntity} options={scopes.map(s=>({value:s.entity_id,label:s.entity_name}))}/><Button onClick={()=>void reload()}>刷新</Button>{entity&&teamTab==="expenses"&&(owner||scopes.some(s=>s.entity_id===entity&&s.can_classify))&&<Button type="primary" onClick={()=>open("expense",{payer_type:"company",reimbursement_status:"none",category:"other"})}>登记团队费用</Button>}</Space>:detail?<Card size="small" style={{marginTop:8}} title={<Space wrap><span>{detail.project_no} · {detail.name}</span><Tag color={detail.status==="executing"?"green":detail.status==="closing"?"orange":"blue"}>{statuses[detail.status]??detail.status}</Tag></Space>} extra={<Space>
@@ -316,13 +364,20 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management"}:{
         </Dropdown>
       </Space>}>
       <Space wrap><span>经营主体：{detail.entity_name??entityName(detail.entity_id)}</span><span>项目类型：{projectTypeName(detail.project_type)}</span><span>举办地点：{[detail.city,detail.venue].filter(Boolean).join(" · ")||"未填写"}</span><span>举办日期：{[detail.starts_on,detail.ends_on].filter(Boolean).join(" ~ ")||"未填写"}</span><span>负责人：{detail.owner_name??"待指定"}</span></Space>
-    </Card>:<Card size="small" style={{marginTop:8}} title={mode==="management"?"项目台账":mode==="funding"?"选择项目查看合作资金":"选择项目查看结算"} extra={mode==="management"?<Space>
+    </Card>:<Card size="small" style={{marginTop:8}} title={mode==="management"?"项目列表":mode==="funding"?"选择项目查看合作资金":"选择项目查看结算"} extra={mode==="management"?<Space>
         <Button type="primary" disabled={!canCreate} onClick={()=>open("project",{project_type:"meeting"})}>新建项目</Button>
         <Button loading={importing} disabled={!canCreate} onClick={()=>importInput.current?.click()}>导入</Button>
         <input ref={importInput} type="file" accept=".csv,text/csv" style={{display:"none"}} onChange={e=>{const file=e.target.files?.[0];if(file)void importLedger(file);}}/>
         <Button onClick={exportLedger}>导出</Button>
         <Button onClick={()=>void loadProjects()}>刷新</Button>
       </Space>:<Button onClick={()=>void loadProjects()}>刷新</Button>}>
+      {mode==="management"&&<div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(132px,1fr))",gap:8,marginBottom:12}}>
+        <Card size="small"><Statistic title="全部项目" value={projectStatusStats.total}/></Card>
+        <Card size="small"><Statistic title="筹备中" value={projectStatusStats.preparing}/></Card>
+        <Card size="small"><Statistic title="执行中" value={projectStatusStats.executing}/></Card>
+        <Card size="small"><Statistic title="结算中" value={projectStatusStats.closing}/></Card>
+        <Card size="small"><Statistic title="已完成" value={projectStatusStats.completed}/></Card>
+      </div>}
       {notice&&<Alert type="success" showIcon closable onClose={()=>setNotice("")} message={notice} style={{marginBottom:12}}/>}
       <Space wrap style={{marginBottom:12}}>
         <Select allowClear value={typeFilter} onChange={setTypeFilter} placeholder="项目类型" style={{width:140}} options={[{value:"meeting",label:"会议"},{value:"activity",label:"活动"},{value:"exhibition",label:"历史会务"}]}/>
@@ -335,7 +390,7 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management"}:{
         <Input.Search allowClear value={projectQuery} onChange={e=>setProjectQuery(e.target.value)} placeholder="项目编号 / 项目名称 / 关键词" style={{width:260}}/>
         <Button onClick={()=>{setProjectQuery("");setStatusFilter(undefined);setTypeFilter(undefined);setEntityFilter(undefined);setDateFrom("");setDateTo("");setLedgerPick([])}}>重置</Button>
       </Space>
-      <Alert type="info" showIcon message="双击项目行或点击项目编号，进入项目详情（工作区）。金额按各项目币种展示，合计行仅汇总 CNY 项目。" style={{marginBottom:12}}/>
+      <Alert type="info" showIcon message="双击项目行或点击项目编号，进入项目详情（工作区）。预算与登记费用按项目币种展示；收入与损益读取已过账总账，合计按币种分组，不跨币种相加。" style={{marginBottom:12}}/>
       <Table<Project> size="small" rowKey="id" dataSource={visibleProjects}
         rowSelection={{selectedRowKeys:ledgerPick,onChange:keys=>setLedgerPick(keys.map(Number))}}
         pagination={{pageSize:20,showSizeChanger:true,showTotal:total=>"共 "+total+" 条"}}
@@ -349,11 +404,11 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management"}:{
           {title:"开始日期",dataIndex:"starts_on",width:110,render:(v:string|null)=>v??"—"},
           {title:"结束日期",dataIndex:"ends_on",width:110,render:(v:string|null)=>v??"—"},
           {title:"经营主体",width:200,render:(_:unknown,r:Project)=>entityLabel(r)},
-          {title:"预算金额",dataIndex:"budget_total",width:140,align:"right",render:(v:string|null)=>money(v)},
-          {title:"实际发生",dataIndex:"actual_expense",width:140,align:"right",render:(v:string|null)=>money(v)},
-          {title:"项目收入",dataIndex:"contract_income",width:140,align:"right",render:(v:string|null)=>money(v)},
-          {title:"项目利润",width:140,align:"right",render:(_:unknown,r:Project)=>money(profitOf(r))},
-          {title:"利润率",width:90,align:"right",render:(_:unknown,r:Project)=>Number(r.contract_income??0)>0?(profitOf(r)/Number(r.contract_income)*100).toFixed(1)+"%":"—"},
+          {title:"预算金额",dataIndex:"budget_total",width:150,align:"right",render:(v:string|null,r:Project)=>Number(r.budget_line_count??0)>0?money(v,r.budget_currency):"未设置"},
+          {title:"已登记费用",dataIndex:"actual_expense",width:150,align:"right",render:(v:string|null,r:Project)=>money(v,r.budget_currency)},
+          {title:"已入账收入",dataIndex:"accounting_revenue",width:150,align:"right",render:(v:string|null,r:Project)=>Number(r.accounting_line_count??0)>0?money(v,r.accounting_currency??undefined):"未入账"},
+          {title:"已过账损益",dataIndex:"accounting_profit",width:150,align:"right",render:(v:string|null,r:Project)=>Number(r.accounting_line_count??0)>0?money(v,r.accounting_currency??undefined):"未入账"},
+          {title:"利润率",width:90,align:"right",render:(_:unknown,r:Project)=>Number(r.accounting_line_count??0)>0&&Number(r.accounting_revenue??0)>0?(Number(r.accounting_profit??0)/Number(r.accounting_revenue??0)*100).toFixed(1)+"%":"—"},
           {title:"项目状态",dataIndex:"status",width:100,render:(v:string)=><Tag color={v==="executing"?"green":v==="closing"?"orange":v==="settled"?"blue":"default"}>{statuses[v]??v}</Tag>},
           {title:"负责人",width:110,render:(_:unknown,r:Project)=>r.owner_name??<span className="muted">待指定</span>},
           {title:"操作",fixed:"right",width:90,render:(_:unknown,r:Project)=><Button size="small" type="primary" ghost onClick={()=>openProject(r.id)}>打开</Button>}
@@ -362,12 +417,12 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management"}:{
           <Table.Summary fixed>
             <Table.Summary.Row>
               <Table.Summary.Cell index={0}/>
-              <Table.Summary.Cell index={1} colSpan={7}>合计（{ledgerTotals.count} 项目）{ledgerTotals.mixed?" · 含非 CNY 项目，未计入合计":""}</Table.Summary.Cell>
-              <Table.Summary.Cell index={8} align="right">{money(ledgerTotals.budget)}</Table.Summary.Cell>
-              <Table.Summary.Cell index={9} align="right">{money(ledgerTotals.actual)}</Table.Summary.Cell>
-              <Table.Summary.Cell index={10} align="right">{money(ledgerTotals.income)}</Table.Summary.Cell>
-              <Table.Summary.Cell index={11} align="right">{money(ledgerTotals.profit)}</Table.Summary.Cell>
-              <Table.Summary.Cell index={12} align="right">{ledgerTotals.margin===null?"—":ledgerTotals.margin.toFixed(1)+"%"}</Table.Summary.Cell>
+              <Table.Summary.Cell index={1} colSpan={7}>合计（{ledgerTotals.count} 项目） · 金额按币种分组；收入 / 损益仅计已过账项目（{ledgerTotals.bookedCount} 个）</Table.Summary.Cell>
+              <Table.Summary.Cell index={8} align="right">{ledgerTotals.budget}</Table.Summary.Cell>
+              <Table.Summary.Cell index={9} align="right">{ledgerTotals.actual}</Table.Summary.Cell>
+              <Table.Summary.Cell index={10} align="right">{ledgerTotals.income}</Table.Summary.Cell>
+              <Table.Summary.Cell index={11} align="right">{ledgerTotals.profit}</Table.Summary.Cell>
+              <Table.Summary.Cell index={12} align="right">—</Table.Summary.Cell>
               <Table.Summary.Cell index={13} colSpan={3}/>
             </Table.Summary.Row>
           </Table.Summary>

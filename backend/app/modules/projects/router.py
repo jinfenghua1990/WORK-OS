@@ -28,6 +28,7 @@ from app.modules.business_bridge.models import (
 from app.modules.foundation.deps import CurrentUser, get_current_user
 from app.modules.foundation.models import BusinessLine, Entity, Party, User
 from app.modules.foundation.service import write_audit_log
+from app.modules.ledger.models import Account, JournalEntry, JournalLine
 from app.modules.treasury.models import Invoice
 from . import finance_links as fin
 from . import cost_claims as costs
@@ -478,12 +479,18 @@ class InvoiceLinkIn(BaseModel):
 
 # ---------------------------------------------------------------- aggregates
 
-def aggregate(db: Session, project_ids: list[int]) -> dict[int, dict]:
+def aggregate(db: Session, project_ids: list[int], *, include_accounting: bool = False) -> dict[int, dict]:
     result = {
         pid: {
             "contract_income": "0.0000",
             "contract_expense": "0.0000",
             "budget_total": "0.0000",
+            "budget_line_count": 0,
+            "accounting_currency": None,
+            "accounting_revenue": None,
+            "accounting_expense": None,
+            "accounting_profit": None,
+            "accounting_line_count": 0,
             "actual_expense": "0.0000",
             "payments_in": "0.0000",
             "payments_out": "0.0000",
@@ -521,15 +528,17 @@ def aggregate(db: Session, project_ids: list[int]) -> dict[int, dict]:
         .group_by(ExhibitionContract.project_id)
     ).all():
         result[pid]["contract_count"] = int(count)
-    for pid, total in db.execute(
+    for pid, total, count in db.execute(
         select(
             ExhibitionBudgetLine.project_id,
             func.coalesce(func.sum(ExhibitionBudgetLine.initial_amount + ExhibitionBudgetLine.approved_adjustment), 0),
+            func.count(ExhibitionBudgetLine.id),
         )
         .where(ExhibitionBudgetLine.project_id.in_(project_ids))
         .group_by(ExhibitionBudgetLine.project_id)
     ).all():
         result[pid]["budget_total"] = str(total)
+        result[pid]["budget_line_count"] = int(count)
     for pid, total in db.execute(
         select(ExhibitionExpense.project_id, func.coalesce(func.sum(ExhibitionExpense.amount), 0))
         .where(ExhibitionExpense.project_id.in_(project_ids))
@@ -593,6 +602,51 @@ def aggregate(db: Session, project_ids: list[int]) -> dict[int, dict]:
         if v["state"]=="verified":
             key="verified_payments_out"
             result[item.project_id][key]=str(Decimal(result[item.project_id][key])+Decimal(v["amount"]))
+    if include_accounting:
+        # Use posted GL entries for project revenue/profit; contracts and expense
+        # registrations are operational facts, not accounting profit.
+        for pid, currency in db.execute(
+            select(ExhibitionProject.id, Entity.base_currency)
+            .join(Entity, Entity.id == ExhibitionProject.entity_id)
+            .where(ExhibitionProject.id.in_(project_ids))
+        ).all():
+            result[pid]["accounting_currency"] = currency
+
+        posted_rows = db.execute(
+            select(
+                JournalLine.project_id,
+                Entity.base_currency,
+                Account.category,
+                func.coalesce(func.sum(JournalLine.base_debit), 0),
+                func.coalesce(func.sum(JournalLine.base_credit), 0),
+                func.count(JournalLine.id),
+            )
+            .select_from(JournalLine)
+            .join(JournalEntry, JournalEntry.id == JournalLine.entry_id)
+            .join(Account, Account.id == JournalLine.account_id)
+            .join(ExhibitionProject, ExhibitionProject.id == JournalLine.project_id)
+            .join(Entity, Entity.id == ExhibitionProject.entity_id)
+            .where(
+                JournalLine.project_id.in_(project_ids),
+                JournalEntry.entity_id == ExhibitionProject.entity_id,
+                JournalLine.business_line_id == ExhibitionProject.business_line_id,
+                JournalEntry.status.in_(("posted", "reversed")),
+                JournalEntry.entry_type != "opening",
+                Account.category.in_(("revenue", "expense")),
+            )
+            .group_by(JournalLine.project_id, Entity.base_currency, Account.category)
+        ).all()
+        for pid, currency, category, debit, credit, count in posted_rows:
+            row = result[pid]
+            row["accounting_currency"] = currency
+            if row["accounting_line_count"] == 0:
+                row["accounting_revenue"] = "0.0000"
+                row["accounting_expense"] = "0.0000"
+            field = "accounting_revenue" if category == "revenue" else "accounting_expense"
+            amount = Decimal(credit or 0) - Decimal(debit or 0) if category == "revenue" else Decimal(debit or 0) - Decimal(credit or 0)
+            row[field] = str(Decimal(row[field]) + amount)
+            row["accounting_line_count"] += int(count)
+            row["accounting_profit"] = str(Decimal(row["accounting_revenue"]) - Decimal(row["accounting_expense"]))
     return result
 
 
@@ -676,7 +730,7 @@ def list_projects(
         query = query.where(ExhibitionProject.status == status.strip())
     query = query.order_by(ExhibitionProject.starts_on.desc().nullslast(), ExhibitionProject.id.desc())
     projects = db.execute(query).scalars().all()
-    aggs = aggregate(db, [p.id for p in projects])
+    aggs = aggregate(db, [p.id for p in projects], include_accounting=True)
     return with_names(db, [project_payload(p, aggs[p.id]) for p in projects])
 
 

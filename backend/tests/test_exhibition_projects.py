@@ -57,6 +57,15 @@ def test_exhibition_project_full_framework(stage2_client) -> None:
     assert project["business_line_id"] == lines["exhibition"]
     assert any(member["username"] == "linyue" and member["role"] == "lead" for member in project["members"])
 
+    ledger = client.get(BASE + "/projects")
+    assert ledger.status_code == 200, ledger.text
+    ledger_project = next(row for row in ledger.json() if row["id"] == project_id)
+    assert ledger_project["accounting_currency"] == "CNY"
+    assert ledger_project["accounting_line_count"] == 0
+    assert ledger_project["accounting_revenue"] is None
+    assert ledger_project["accounting_profit"] is None
+    assert ledger_project["budget_line_count"] == 0
+
     # 项目创建时自动生成发票领取目标，供展会发票池直接领取到本项目。
     targets = client.get(
         BRIDGE + "/project/targets",
@@ -77,6 +86,11 @@ def test_exhibition_project_full_framework(stage2_client) -> None:
         },
     )
     assert budgets.status_code == 200, budgets.text
+    ledger_after_budget = client.get(BASE + "/projects")
+    assert ledger_after_budget.status_code == 200, ledger_after_budget.text
+    budget_project = next(row for row in ledger_after_budget.json() if row["id"] == project_id)
+    assert budget_project["budget_line_count"] == 3
+    assert budget_project["budget_total"] == "165000.0000"
     venue = next(row for row in budgets.json() if row["category"] == "venue")
     booth = next(row for row in budgets.json() if row["category"] == "booth")
     assert venue["budget_total"] == "100000.0000"
