@@ -148,9 +148,20 @@ def allocation_view(db,a,blocked=False):
     for child in children:
         t=db.execute(select(targets.c.id,targets.c.code,targets.c.name,targets.c.kind).where(targets.c.id==child["target_id"])).mappings().first()
         owner=db.get(User,child["created_by"]) if child["created_by"] else None
+        invoice_link=None
+        if line.code=="exhibition":
+            from app.modules.projects.models import ExhibitionInvoiceLink
+            invoice_link=db.execute(select(ExhibitionInvoiceLink).where(
+                ExhibitionInvoiceLink.claim_id==child["id"])).scalar_one_or_none()
+        payer=db.get(User,invoice_link.payer_user_id) if invoice_link and invoice_link.payer_user_id else None
         claimed.append({"claim_id":child["id"],"target_id":child["target_id"],"code":t["code"] if t else None,
             "name":t["name"] if t else None,"kind":t["kind"] if t else None,
             "net":str(child["net"]),"tax":str(child["tax"]),"reason":child["reason"],
+            "account_id":invoice_link.account_id if invoice_link else None,
+            "payer_type":invoice_link.payer_type if invoice_link else "company",
+            "payer_user_id":invoice_link.payer_user_id if invoice_link else None,
+            "payer_user_name":payer.display_name if payer else None,
+            "reimbursement_intent":invoice_link.reimbursement_intent if invoice_link else "none",
             "claimed_at":child["created_at"].isoformat() if child["created_at"] else None,
             "claimed_by_name":getattr(owner,"display_name",None) if owner else None})
     claim_status="blocked_red" if blocked else ("claimed" if children else "unclaimed")
@@ -645,7 +656,7 @@ def target_expense_payers(target_id: int, entity_id: int, business_line_id: int,
         db: Session = Depends(get_db), u: CurrentUser = Depends(get_current_user)):
     from app.modules.projects.router import ensure_edit, expense_payers
     project = meeting_for_target(db, u, target_id, entity_id, business_line_id)
-    ensure_edit(db, u, project, "expense")
+    ensure_edit(db, u, project, "invoice")
     return [{"id": person.id, "name": person.display_name} for person in
             expense_payers(db, u, project.entity_id, project.business_line_id, project.id)]
 
@@ -686,7 +697,11 @@ class Release(BaseModel):
 
 class ChangeClaimTarget(BaseModel):
     target_id: int = Field(gt=0)
-    reason: str = Field(min_length=1,max_length=500)
+    account_id: int = Field(gt=0)
+    payer_type: Literal["company", "employee"] = "company"
+    payer_user_id: int | None = Field(default=None, gt=0)
+    reimbursement_intent: Literal["none", "pending", "self_paid"] = "none"
+    reason: str = Field(default="从领取弹窗保存修改",max_length=500)
 
 
 @router.post("/project/allocations/{allocation_id}/release")
@@ -757,6 +772,7 @@ def change_claim_target(claim_id:int,p:ChangeClaimTarget,db:Session=Depends(get_
     from app.modules.projects.models import ExhibitionInvoiceLink, ExhibitionProject, ExhibitionTargetLink
     from app.modules.projects.router import ensure_edit, expense_payment_intent
     from app.modules.projects.cost_claims import check_target_access
+    from app.modules.ledger.models import Account
 
     source=db.execute(select(classify.c.allocation_id).where(classify.c.id==claim_id,
         classify.c.active.is_(True))).scalar_one_or_none()
@@ -773,19 +789,19 @@ def change_claim_target(claim_id:int,p:ChangeClaimTarget,db:Session=Depends(get_
     if not allocation or not claim:fail("CLAIM_CHANGED","发票领取状态已变化，请刷新后重试",409)
     if active_line(db,allocation["business_line_id"]).code!="exhibition":
         fail("CLAIM_TARGET_EDIT_UNSUPPORTED","仅会务项目发票支持直接修改领取项目",422)
-    if not p.reason.strip():fail("REASON","请填写修改原因",422)
+    if not p.reason.strip():fail("REASON","修改说明不能为空",422)
     check_scope(db,u,inv.entity_id,allocation["business_line_id"],True)
     guard(db,inv,version(db,inv.id))
     guard_reimbursement(db,inv)
     active_claims=classifications(db,allocation["id"])
     if len(active_claims)!=1 or active_claims[0]["id"]!=claim_id:
         fail("CLAIM_SPLIT_EXISTS","该发票存在多条有效领取归属，请先逐条核对后修改",409)
-    if claim["target_id"]==p.target_id:fail("SAME_TARGET","新项目与当前领取项目相同",422)
-
     old_project=meeting_for_target(db,u,claim["target_id"],inv.entity_id,allocation["business_line_id"])
     new_project=meeting_for_target(db,u,p.target_id,inv.entity_id,allocation["business_line_id"])
     ensure_edit(db,u,old_project,"invoice");ensure_edit(db,u,new_project,"invoice")
-    for project in (old_project,new_project):
+    if p.payer_type=="employee":
+        ensure_edit(db,u,new_project,"expense")
+    for project in {old_project.id:old_project,new_project.id:new_project}.values():
         project=db.execute(select(ExhibitionProject).where(ExhibitionProject.id==project.id)
             .with_for_update().execution_options(populate_existing=True)).scalar_one()
         if project.status in {"archived","settled","cancelled"}:
@@ -805,28 +821,62 @@ def change_claim_target(claim_id:int,p:ChangeClaimTarget,db:Session=Depends(get_
     old_link=db.execute(select(ExhibitionInvoiceLink).where(
         ExhibitionInvoiceLink.claim_id==claim_id,ExhibitionInvoiceLink.project_id==old_project.id)
         .with_for_update()).scalar_one_or_none()
-    if old_link and (old_link.contract_id is not None or old_link.expense_id is not None):
+    moving=claim["target_id"]!=p.target_id
+    if old_link and moving and (old_link.contract_id is not None or old_link.expense_id is not None):
         fail("CLAIM_LINK_IN_USE","该发票已关联合同或费用，请先解除关联再修改领取项目",409)
-    payer_values=None
-    if old_link and old_link.payer_type=="employee":
-        payer_values=(old_link.payer_type,old_link.payer_user_id,expense_payment_intent(db,u,
-            new_project.entity_id,new_project.business_line_id,new_project.id,old_link.payer_type,
-            old_link.payer_user_id,old_link.reimbursement_intent))
+    if old_link and not moving and old_link.expense_id is not None:
+        fail("EXPENSE_REFERENCE_IN_USE","该发票已归入项目费用，请在费用记录中调整付款人和报销状态",409)
+    account=db.get(Account,p.account_id)
+    allowed_categories={"revenue"} if inv.direction=="output" else {"cost","expense"}
+    if not account or not account.is_active or account.category not in allowed_categories:
+        fail("INVOICE_ACCOUNT_INVALID","所选科目不存在、已停用或与发票方向不匹配",422)
+    if db.execute(select(Account.id).where(Account.parent_code==account.code).limit(1)).first():
+        fail("INVOICE_ACCOUNT_NOT_POSTABLE","请选择可记账的末级会计科目",422)
+    if inv.direction!="input" and (p.payer_type!="company" or p.payer_user_id is not None or p.reimbursement_intent!="none"):
+        fail("PAYER_ONLY_INPUT","个人垫付及报销登记仅适用于取得发票",422)
+    if p.payer_type=="employee":
+        intent=expense_payment_intent(db,u,new_project.entity_id,new_project.business_line_id,
+            new_project.id,p.payer_type,p.payer_user_id,p.reimbursement_intent)
+    else:
+        if p.payer_user_id is not None or p.reimbursement_intent!="none":
+            fail("PAYER_INTENT","公司付款不能指定个人或报销状态",422)
+        intent="none"
 
     reason=p.reason.strip()
-    db.execute(update(classify).where(classify.c.id==claim_id,classify.c.active.is_(True)).values(
-        active=False,released_at=func.now(),released_by=u.id,release_reason="更正领取项目："+reason))
-    new_claim_id=db.execute(insert(classify).values(allocation_id=allocation["id"],target_id=p.target_id,
-        net=claim["net"],tax=claim["tax"],reason="修改领取项目："+reason,created_by=u.id).returning(classify.c.id)).scalar_one()
-    if old_link:
+    new_claim_id=claim_id
+    old_values={"target_id":claim["target_id"],"claim_id":claim_id,
+        "account_id":old_link.account_id if old_link else None,
+        "payer_type":old_link.payer_type if old_link else "company",
+        "payer_user_id":old_link.payer_user_id if old_link else None,
+        "reimbursement_intent":old_link.reimbursement_intent if old_link else "none"}
+    if moving:
+        db.execute(update(classify).where(classify.c.id==claim_id,classify.c.active.is_(True)).values(
+            active=False,released_at=func.now(),released_by=u.id,release_reason="更正领取项目："+reason))
+        new_claim_id=db.execute(insert(classify).values(allocation_id=allocation["id"],target_id=p.target_id,
+            net=claim["net"],tax=claim["tax"],reason="修改领取项目："+reason,created_by=u.id).returning(classify.c.id)).scalar_one()
+    if old_link and not moving:
+        old_link.account_id=p.account_id
+        old_link.payer_type=p.payer_type
+        old_link.payer_user_id=p.payer_user_id
+        old_link.reimbursement_intent=intent
+    elif moving:
+        if old_link:
+            db.add(ExhibitionInvoiceLink(project_id=new_project.id,claim_id=new_claim_id,
+                account_id=p.account_id,note=old_link.note,created_by=u.id,payer_type=p.payer_type,
+                payer_user_id=p.payer_user_id,reimbursement_intent=intent))
+        else:
+            db.add(ExhibitionInvoiceLink(project_id=new_project.id,claim_id=new_claim_id,
+                account_id=p.account_id,note=reason,created_by=u.id,payer_type=p.payer_type,
+                payer_user_id=p.payer_user_id,reimbursement_intent=intent))
+    else:
         db.add(ExhibitionInvoiceLink(project_id=new_project.id,claim_id=new_claim_id,
-            account_id=old_link.account_id,note=old_link.note,created_by=u.id,
-            payer_type=payer_values[0] if payer_values else old_link.payer_type,
-            payer_user_id=payer_values[1] if payer_values else old_link.payer_user_id,
-            reimbursement_intent=payer_values[2] if payer_values else old_link.reimbursement_intent))
+            account_id=p.account_id,note=reason,created_by=u.id,payer_type=p.payer_type,
+            payer_user_id=p.payer_user_id,reimbursement_intent=intent))
     bump(db,inv.id,version(db,inv.id))
-    audit(db,u,"invoice.project.move",claim_id,{"target_id":claim["target_id"],"claim_id":claim_id},
-        {"target_id":p.target_id,"claim_id":new_claim_id,"reason":reason,
+    audit(db,u,"invoice.project.move" if moving else "invoice.project.edit",claim_id,
+        old_values,
+        {"target_id":p.target_id,"claim_id":new_claim_id,"reason":reason,"account_id":p.account_id,
+         "payer_type":p.payer_type,"payer_user_id":p.payer_user_id,"reimbursement_intent":intent,
          "invoice_no":inv.invoice_no,"allocation_id":allocation["id"]})
     result=allocation_view(db,dict(allocation));result["version"]=version(db,inv.id)
     db.commit()

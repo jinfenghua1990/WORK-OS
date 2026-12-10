@@ -81,7 +81,8 @@ def test_claim_target_can_be_corrected_without_losing_history_or_account(stage2_
     old_claim_id = claim.json()["invoices"][0]["claim_id"]
 
     moved = c.post(BASE + f"/project/claims/{old_claim_id}/target", json={
-        "target_id": second["target_id"], "reason": "误选了项目，改到正确项目"})
+        "target_id": second["target_id"], "account_id": accounts["400201"],
+        "reason": "误选了项目，改到正确项目"})
     assert moved.status_code == 200, moved.text
     pool = c.get(BASE + "/project/inbox", params={"entity_id": eid, "business_line_id": line, "claim": "claimed"}).json()
     row = next(item for item in pool if item["invoice_id"] == invoice_id)
@@ -94,6 +95,37 @@ def test_claim_target_can_be_corrected_without_losing_history_or_account(stage2_
     assert len(new_project_invoices) == 1 and new_project_invoices[0]["claim_id"] == new_claim_id
     assert new_project_invoices[0]["account_code"] == "400201"
     assert c.get(f"/api/v1/projects/exhibitions/projects/{first['id']}/invoices").json() == []
+
+
+def test_claim_edit_updates_person_and_account_in_same_target(stage2_client):
+    c, _ = stage2_client
+    _login(c, "jinfenghua")
+    token = secrets.token_hex(4)
+    eid, lines, users = _setup(c, token)
+    line = lines["exhibition"]
+    project = c.post("/api/v1/projects/exhibitions/projects", json={"entity_id": eid, "name": "修改领取 " + token}).json()
+    invoice_id = _invoice(c, eid, "EDIT" + token)
+    allocation = _allocate(c, invoice_id, [{"business_line_id": line, "net": "100", "tax": "13"}])["allocations"][0]["id"]
+    accounts = {row["code"]: row["id"] for row in c.get("/api/v1/ledger/accounts").json()}
+    claim = c.post(BASE + "/project/contract-claims", json={
+        "entity_id": eid, "business_line_id": line, "target_id": project["target_id"],
+        "allocation_ids": [allocation], "account_id": accounts["400201"]})
+    assert claim.status_code == 200, claim.text
+    claim_id = claim.json()["invoices"][0]["claim_id"]
+
+    changed = c.post(BASE + f"/project/claims/{claim_id}/target", json={
+        "target_id": project["target_id"], "account_id": accounts["400203"],
+        "payer_type": "employee", "payer_user_id": users["linyue"], "reimbursement_intent": "pending"})
+    assert changed.status_code == 200, changed.text
+    row = next(item for item in c.get(BASE + "/project/inbox", params={
+        "entity_id": eid, "business_line_id": line, "claim": "claimed"}).json() if item["invoice_id"] == invoice_id)
+    target = row["claim_targets"][0]
+    assert target["target_id"] == project["target_id"] and target["claim_id"] == claim_id
+    assert target["account_id"] == accounts["400203"]
+    assert target["payer_type"] == "employee" and target["payer_user_id"] == users["linyue"]
+    assert target["reimbursement_intent"] == "pending"
+    history = c.get(BASE + "/project/claims/history", params={"allocation_id": allocation}).json()["items"]
+    assert len(history) == 1 and history[0]["active"] is True
 
 
 def test_claim_personal_advance_records_person_and_intent(stage2_client):
@@ -121,6 +153,11 @@ def test_claim_personal_advance_records_person_and_intent(stage2_client):
     assert c.get(BASE + "/project/inbox", params={"entity_id": eid, "business_line_id": line}).json()[0]["claim_status"] == "unclaimed"
     claim = c.post(BASE + "/project/contract-claims", json=payload)
     assert claim.status_code == 200, claim.text
+    inbox_rows = c.get(BASE + "/project/inbox", params={
+        "entity_id": eid, "business_line_id": line, "claim": "claimed"}).json()
+    claim_view = next(item["claim_targets"][0] for item in inbox_rows if item["invoice_id"] == invoice_id)
+    assert claim_view["payer_user_name"]
+    assert claim_view["payer_type"] == "employee" and claim_view["reimbursement_intent"] == "pending"
     rows = c.get("/api/v1/projects/exhibitions/projects/" + str(project["id"]) + "/invoices").json()
     assert rows[0]["payer_type"] == "employee" and rows[0]["payer_user_id"] == users["linyue"]
     assert rows[0]["payer_user_name"] and rows[0]["reimbursement_intent"] == "pending"

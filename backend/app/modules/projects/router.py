@@ -2264,13 +2264,10 @@ def resolve_expense_scope(db: Session, project_id: int | None, entity_id: int | 
 
 
 def expense_payers(db, user, entity_id, line_id, project_id=None):
-    allowed = set(db.execute(select(biz_scope.c.user_id).where(
-        biz_scope.c.entity_id==entity_id,biz_scope.c.business_line_id==line_id)).scalars())
-    if project_id is not None:
-        allowed.update(db.execute(select(ExhibitionProjectMember.user_id).where(
-            ExhibitionProjectMember.project_id==project_id)).scalars())
-    allowed.add(user.id)
-    return db.execute(select(User).where(User.id.in_(allowed),User.is_active.is_(True))
+    # The named account archive is the authoritative employee/payee list.
+    # Project and business-line membership controls who may record the expense,
+    # not which employee may be recorded as the person who paid it.
+    return db.execute(select(User).where(User.is_active.is_(True))
         .order_by(User.display_name,User.id)).scalars().all()
 
 

@@ -21,7 +21,7 @@ type Money={net:string;tax:string};
 type Classification=Money&{target_id:number};
 type Allocation=Money&{id:number;business_line_id:number;business_line_code?:string;business_line_name?:string;classification_status:string;classifications:Classification[];claim_status?:"claimed"|"unclaimed"|"blocked_red";claim_targets?:ClaimTarget[]};
 type Invoice=Money&{id:number;entity_id:number;invoice_no:string;direction:string;issue_date:string;counterparty_name:string;currency:string;item_summary?:string;total:string;remaining_net:string;remaining_tax:string;version:number;assignment_status:string;legacy_business_line_id:number|null;allocations:Allocation[];is_red?:boolean;original_invoice_no?:string|null;business_line_name?:string|null;claim_status?:"unassigned_business"|"available"|"claimed"|"blocked_red"|"not_required";claimed_project_code?:string|null;claimed_project_name?:string|null;claimed_at?:string|null;claimed_by_name?:string|null};
-type ClaimTarget={claim_id?:number;target_id:number;code:string|null;name:string|null;kind:string|null;net:string;tax:string;claimed_at?:string|null;claimed_by_name?:string|null};
+type ClaimTarget={claim_id?:number;target_id:number;code:string|null;name:string|null;kind:string|null;net:string;tax:string;account_id?:number|null;payer_type?:string;payer_user_id?:number|null;payer_user_name?:string|null;reimbursement_intent?:string;claimed_at?:string|null;claimed_by_name?:string|null};
 type InboxRow=Allocation&{invoice_id:number;invoice_no:string;direction:string;issue_date:string;counterparty_name:string;currency:string;entity_id:number;entity_name?:string;item_summary:string;tax_rates:string[];tax_status?:string;red_offset_status?:"none"|"partial"|"full"|"red";red_flushed_amount?:string;red_offset_invoice_nos?:string[];assignment_status:string;version:number;claim_status:"claimed"|"unclaimed"|"blocked_red";claim_targets:ClaimTarget[];is_red?:boolean;original_invoice_no?:string|null};
 type Scope={entity_id:number;entity_name:string;business_line_id:number;business_line_code:string;business_line_name:string;can_classify:boolean};
 type Target={id:number;code:string;name:string;kind:string;meeting_address?:string};
@@ -234,8 +234,6 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
     const [pick,setPick]=useState<number[]>([]);
     const [claimOpen,setClaimOpen]=useState(false);
     const [editingClaim,setEditingClaim]=useState<{row:InboxRow;claim:ClaimTarget}|null>(null);
-    const [editClaimTarget,setEditClaimTarget]=useState<number>();
-    const [editClaimReason,setEditClaimReason]=useState("");
     const [claimReason,setClaimReason]=useState("");
     const [accounts,setAccounts]=useState<AccountItem[]>([]);
     const [accountId,setAccountId]=useState<number>();
@@ -291,17 +289,17 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
         catch(e){setFace({row,data:null,loading:false,error:e instanceof Error?e.message:"无法读取发票原件"})}
     }
     useEffect(()=>{
-        setAccountId(undefined);setAccounts([]);setAccountsError("");
+        if(!editingClaim)setAccountId(undefined);setAccounts([]);setAccountsError("");
         if(!claimOpen||businessCode!=="exhibition")return;
         let active=true;setAccountsLoading(true);
         l2Api.accounts()
-          .then(rows=>{if(active)setAccounts(rows)})
+          .then(rows=>{if(active){setAccounts(rows);if(editingClaim)setAccountId(editingClaim.claim.account_id??undefined)}})
           .catch(e=>{if(active)setAccountsError(err(e))})
           .finally(()=>{if(active)setAccountsLoading(false)});
         return ()=>{active=false};
-    },[claimOpen,businessCode,direction]);
+    },[claimOpen,businessCode,direction,editingClaim]);
     useEffect(()=>{
-        setPayers([]);setPayersError("");setPayerUserId(undefined);setPayersLoading(false);
+        setPayers([]);setPayersError("");if(!editingClaim)setPayerUserId(undefined);setPayersLoading(false);
         if(!claimOpen||businessCode!=="exhibition"||direction!=="input"||!targetId||!entity||!line)return;
         let active=true;setPayersLoading(true);
         get<{id:number;name:string}[]>(`/project/targets/${targetId}/expense-payers?entity_id=${entity}&business_line_id=${line}`)
@@ -309,7 +307,7 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
           .catch(e=>{if(active)setPayersError(err(e))})
           .finally(()=>{if(active)setPayersLoading(false)});
         return()=>{active=false}
-    },[claimOpen,businessCode,direction,targetId,entity,line]);
+    },[claimOpen,businessCode,direction,targetId,entity,line,editingClaim]);
     useEffect(()=>{
         if(!claimOpen||payerType!=="employee"||payerUserId||payersLoading||payers.length===0)return;
         const preferred=payers.length===1?payers[0]:undefined;
@@ -317,34 +315,37 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
     },[claimOpen,payerType,payerUserId,payers,payersLoading]);
     const accountOptions=accounts.filter(a=>a.is_active&&(direction==="input"?["cost","expense"].includes(a.category):a.category==="revenue")&&!accounts.some(child=>child.parent_code===a.code))
       .map(a=>({value:a.id,label:`${a.code} · ${a.name}`}));
+    const payerChoice=payerType==="employee"&&payerUserId?`employee:${payerUserId}`:"company";
+    const payerOptions=[{value:"company",label:"公司付款（无需个人报销）"},...payers.map(p=>({value:`employee:${p.id}`,label:p.name}))];
     async function submitClaim(){
         if(!targetId){setFailure("请先选择要领取到的会议");return}
-        if(!pick.length){setFailure("请先勾选待领取发票");return}
+        if(!editingClaim&&!pick.length){setFailure("请先勾选待领取发票");return}
         if(businessCode!=="exhibition"&&!claimReason.trim()){setFailure("请填写领取原因");return}
         if(businessCode==="exhibition"&&!accountId){setFailure("请选择标准会计科目");return}
+        if(businessCode==="exhibition"&&direction==="input"&&payerType==="employee"&&!payerUserId){setFailure("请选择报销人");return}
         setBusy(true);setFailure("");
         try{
+            if(editingClaim?.claim.claim_id){
+                await post(`/project/claims/${editingClaim.claim.claim_id}/target`,{
+                    target_id:targetId,account_id:accountId,payer_type:direction==="input"?payerType:"company",
+                    payer_user_id:direction==="input"&&payerType==="employee"?payerUserId:null,
+                    reimbursement_intent:direction==="input"&&payerType==="employee"?reimbursementIntent:"none",
+                    reason:"从领取窗口保存修改",
+                });
+                setClaimOpen(false);setEditingClaim(null);
+                setNotice("已保存发票领取信息修改。");setClaimFilter("claimed");setCursor(0);await reload("claimed");return;
+            }
             const result=await post<{claimed:number;skipped:number;claimed_net:string;claimed_tax:string}>(businessCode==="exhibition"?"/project/contract-claims":"/project/claims",
                 {entity_id:entity,business_line_id:line,target_id:targetId,allocation_ids:pick,...(businessCode==="exhibition"?{
                     account_id:accountId,
-                    ...(direction==="input"&&payerType==="employee"?{payer_type:payerType,payer_user_id:payerUserId,
-                      reimbursement_intent:reimbursementIntent}:{})
+                    ...(direction==="input"?{payer_type:payerType,payer_user_id:payerType==="employee"?payerUserId:null,
+                      reimbursement_intent:payerType==="employee"?reimbursementIntent:"none"}:{})
                 }:{reason:claimReason.trim()})});
-            setClaimOpen(false);
+            setClaimOpen(false);setEditingClaim(null);
             const target=meetings.find(t=>t.id===targetId);
             setNotice(`已领取 ${result.claimed} 张到 ${target?.code??""} ${target?.name??""}，未税 ${result.claimed_net} / 税额 ${result.claimed_tax}`+(result.skipped?`，${result.skipped} 张此前已在本会议`:""));
             setClaimFilter("claimed");setCursor(0);
             await reload("claimed");
-        }catch(e){setFailure(err(e))}finally{setBusy(false)}
-    }
-    async function submitClaimTargetChange(){
-        if(!editingClaim?.claim.claim_id||!editClaimTarget||!editClaimReason.trim())return;
-        setBusy(true);setFailure("");
-        try{
-            await post(`/project/claims/${editingClaim.claim.claim_id}/target`,{target_id:editClaimTarget,reason:editClaimReason.trim()});
-            setEditingClaim(null);setEditClaimTarget(undefined);setEditClaimReason("");
-            setNotice("已修改发票领取项目，原领取记录已保留在历史中。");
-            setClaimFilter("claimed");setCursor(0);await reload("claimed");
         }catch(e){setFailure(err(e))}finally{setBusy(false)}
     }
     const claimedNet=items.filter(r=>r.claim_status==="claimed").reduce((s,r)=>s+Number(r.net),0);
@@ -359,7 +360,7 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
           {claimFilter==="blocked_red"&&<span className="muted">红票需先关联原蓝票才能领取</span>}
           <Select style={{width:320}} placeholder="选择领取到的会议 / 项目" value={targetId} onChange={setTargetId}
             options={meetings.map(t=>({value:t.id,label:meetingLabel(t)}))}/>
-          <Button type="primary" disabled={!targetId||!pick.length} onClick={()=>{setClaimReason("");setAccountId(undefined);setPayerType("company");setPayerUserId(undefined);setReimbursementIntent("pending");setClaimOpen(true)}}>领取选中到项目</Button>
+          <Button type="primary" disabled={!targetId||!pick.length} onClick={()=>{setEditingClaim(null);setClaimReason("");setAccountId(undefined);setPayerType("company");setPayerUserId(undefined);setReimbursementIntent("pending");setFailure("");setClaimOpen(true)}}>领取选中到项目</Button>
           {!!pick.length&&<span className="muted">已选 {pick.length} 张，未税 {picked.reduce((s,r)=>s+Number(r.net),0).toFixed(2)}</span>}
           <span className="muted">来源：发票税务的业务归属状态；项目领取只建立业务归属，不生成会计凭证</span>
         </Space>
@@ -376,9 +377,12 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
           {title:"领取到",width:185,render:(_,r)=>r.claim_targets.length
             ?<Space size={[4,4]} wrap>{r.claim_targets.map(c=><Tooltip key={c.claim_id??c.target_id} title={`${c.code??""} ${c.name??""}`.trim()}><Tag color="blue" style={{maxWidth:145,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",marginInlineEnd:0}}>{c.code} {c.name}</Tag></Tooltip>)}</Space>
             :<span className="muted">—</span>},
+          ...(businessCode==="exhibition"&&direction==="input"?[{title:"付款 / 报销人",width:160,render:(_:unknown,r:InboxRow)=>r.claim_targets.length
+            ?<Space size={[4,4]} wrap>{r.claim_targets.map(c=>{const personal=c.payer_type==="employee";const intent=c.reimbursement_intent;const label=personal?`${c.payer_user_name||"未指定人员"} · ${intent==="self_paid"?"个人承担":"待报销"}`:"公司付款";return <Tag key={c.claim_id??c.target_id} color={personal?"gold":"default"}>{label}</Tag>})}</Space>
+            :<span className="muted">—</span>}] :[]),
           {title:"操作",width:125,render:(_,r)=><Space size={2}>
-            {businessCode==="exhibition"&&r.claim_status==="unclaimed"&&<Button size="small" type="link" onClick={()=>{setPick([r.id]);setClaimReason("");setPayerType("company");setPayerUserId(undefined);setReimbursementIntent("pending");setClaimOpen(true)}}>领取</Button>}
-            {businessCode==="exhibition"&&r.claim_status==="claimed"&&r.claim_targets.length===1&&r.claim_targets[0].claim_id&&<Button size="small" type="link" onClick={()=>{setEditingClaim({row:r,claim:r.claim_targets[0]});setEditClaimTarget(undefined);setEditClaimReason("");setFailure("")}}>修改领取</Button>}
+            {businessCode==="exhibition"&&r.claim_status==="unclaimed"&&<Button size="small" type="link" onClick={()=>{setEditingClaim(null);setPick([r.id]);setClaimReason("");setAccountId(undefined);setPayerType("company");setPayerUserId(undefined);setReimbursementIntent("pending");setFailure("");setClaimOpen(true)}}>领取</Button>}
+            {businessCode==="exhibition"&&r.claim_status==="claimed"&&r.claim_targets.length===1&&r.claim_targets[0].claim_id&&<Button size="small" type="link" onClick={()=>{const claim=r.claim_targets[0];setEditingClaim({row:r,claim});setPick([r.id]);setTargetId(claim.target_id);setAccountId(claim.account_id??undefined);setPayerType(claim.payer_type==="employee"?"employee":"company");setPayerUserId(claim.payer_user_id??undefined);setReimbursementIntent(claim.reimbursement_intent==="self_paid"?"self_paid":"pending");setFailure("");setClaimOpen(true)}}>修改领取</Button>}
           </Space>},
           {title:"红蓝字 / 对冲",width:150,ellipsis:{showTitle:false},render:(_,r)=>{
             if(r.tax_status==="void"){
@@ -435,16 +439,15 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
         {pool}
       </div>
       <Modal open={claimOpen} title="领取发票到项目"
-        onCancel={()=>setClaimOpen(false)} onOk={()=>void submitClaim()} okText="确认领取" cancelText="取消"
+        onCancel={()=>{if(!busy){setClaimOpen(false);setEditingClaim(null);setFailure("")}}} onOk={()=>void submitClaim()} okText={editingClaim?"确认保存":"确认领取"} cancelText="取消"
         confirmLoading={busy} okButtonProps={{disabled:!targetId||(businessCode==="exhibition"?(!accountId||(direction==="input"&&payerType==="employee"&&!payerUserId)):!claimReason.trim())}} destroyOnClose>
         <Select showSearch optionFilterProp="label" optionRender={renderMeetingOption} style={{width:"100%",marginBottom:10}} placeholder="选择会议 / 项目" value={targetId} onChange={setTargetId} options={meetings.map(t=>({value:t.id,label:meetingLabel(t)}))}/>
         {businessCode==="exhibition"&&<>
           <Select showSearch optionFilterProp="label" style={{width:"100%",marginBottom:10}} placeholder={direction==="input"?"选择项目成本或费用科目":"选择收入科目"} value={accountId} onChange={setAccountId} loading={accountsLoading} disabled={!targetId||accountsLoading} options={accountOptions} notFoundContent={accountsError?"科目加载失败":"该类别暂无可记账末级科目"}/>
           {direction==="input"&&<>
-            <Select style={{width:"100%",marginBottom:10}} value={payerType} onChange={v=>{setPayerType(v);setPayerUserId(undefined)}} options={[{value:"company",label:"公司公账付款"},{value:"employee",label:"个人垫付"}]}/>
+            <Select showSearch optionFilterProp="label" style={{width:"100%",marginBottom:10}} value={payerChoice} onChange={v=>{if(v==="company"){setPayerType("company");setPayerUserId(undefined)}else{setPayerType("employee");setPayerUserId(Number(v.split(":")[1]))}}} loading={payersLoading} disabled={!targetId||payersLoading} options={payerOptions} placeholder="付款 / 报销人" notFoundContent={payersLoading?"人员加载中":payersError?"人员加载失败":"没有可选具名账号"}/>
+            {payersError&&<Alert type="error" showIcon message="付款 / 报销人加载失败" description={payersError} style={{marginBottom:10}}/>}
             {payerType==="employee"&&<>
-              <Select showSearch optionFilterProp="label" style={{width:"100%",marginBottom:10}} placeholder="选择垫付人员" value={payerUserId} onChange={setPayerUserId} loading={payersLoading} disabled={!targetId||payersLoading} options={payers.map(p=>({value:p.id,label:p.name}))} notFoundContent={payersLoading?"人员加载中":payersError?"人员加载失败":"暂无已授权项目人员，请先在后台配置"}/>
-              {payersError&&<Alert type="error" showIcon message="垫付人员加载失败" description={payersError} style={{marginBottom:10}}/>}
               <Select style={{width:"100%",marginBottom:10}} value={reimbursementIntent} onChange={setReimbursementIntent} options={[{value:"pending",label:"待报销"},{value:"self_paid",label:"个人承担，不申请报销"}]}/>
             </>}
           </>}
@@ -452,20 +455,6 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
         </>}
         <div style={{marginBottom:10}}>已选 <b>{pick.length}</b> 张，未税合计 <b>{picked.reduce((s,r)=>s+Number(r.net),0).toFixed(2)}</b></div>
         {businessCode!=="exhibition"&&<Input.TextArea placeholder="领取原因" value={claimReason} onChange={e=>setClaimReason(e.target.value)}/>}
-      </Modal>
-      <Modal open={editingClaim!==null} title="修改领取项目" onCancel={()=>{if(!busy){setEditingClaim(null);setFailure("")}}}
-        onOk={()=>void submitClaimTargetChange()} confirmLoading={busy} okText="保存修改" cancelText="取消"
-        okButtonProps={{disabled:!editClaimTarget||!editClaimReason.trim()}} destroyOnClose>
-        {editingClaim&&<>
-          <div style={{marginBottom:12}}>发票：<b>{editingClaim.row.invoice_no}</b></div>
-          <div style={{marginBottom:8}}>当前领取到：{editingClaim.claim.code} {editingClaim.claim.name}</div>
-          <Select showSearch optionFilterProp="label" style={{width:"100%",marginBottom:12}} placeholder="选择正确的会议项目"
-            value={editClaimTarget} onChange={setEditClaimTarget}
-            options={meetings.filter(t=>t.id!==editingClaim.claim.target_id).map(t=>({value:t.id,label:meetingLabel(t)}))}/>
-          <Input.TextArea rows={3} maxLength={500} showCount placeholder="请填写修改原因" value={editClaimReason} onChange={e=>setEditClaimReason(e.target.value)}/>
-          {failure&&<Alert style={{marginTop:10}} type="error" showIcon message={failure}/>}
-          <Alert style={{marginTop:10}} type="info" showIcon message="修改会保留原领取历史。已关联合同或项目费用的发票需先解除关联；红字发票仍跟随原蓝票项目。"/>
-        </>}
       </Modal>
       {face&&<InvoicePreview data={face.data} loading={face.loading} error={face.error} close={()=>setFace(null)}
         project={face.row.claim_targets.map(c=>`${c.code??""} ${c.name??""}`.trim()).filter(Boolean).join("、")||"未领取"}
