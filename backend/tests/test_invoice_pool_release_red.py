@@ -269,7 +269,7 @@ def test_claim_never_touches_invoice_or_ledger(stage2_client):
         assert db.execute(text("select count(*) from journal_lines")).scalar_one() == journal_lines
 
 
-def test_output_invoice_never_enters_the_project_pool(stage2_client):
+def test_output_invoice_is_claimable_only_inside_meeting_project(stage2_client):
     c, _ = stage2_client
     _login(c, "jinfenghua")
     token = secrets.token_hex(4)
@@ -285,12 +285,15 @@ def test_output_invoice_never_enters_the_project_pool(stage2_client):
     oid = r.json()["id"]
     _allocate(c, oid, [{"business_line_id": ex, "net": "300", "tax": "18"}])
 
-    # 销项发票保留自己的台账，不进入取得发票的项目领取池。
+    # 销项发票保留自己的台账，不混入取得发票的项目领取池。
     assert _pool(c, q) == []
     aid = c.get(BASE + f"/finance/invoices/{oid}").json()["allocations"][0]["id"]
     tid = _target(c, q, "ZH-" + token)
-    claim = c.post(BASE + "/project/claims", json={**q, "target_id": tid, "allocation_ids": [aid], "reason": "越界"})
-    assert claim.status_code == 422 and claim.json()["code"] == "NOT_INPUT_INVOICE"
+    # 会务会议项目可单独归集开具发票，但不进入取得发票池。
+    claim = c.post(BASE + "/project/claims", json={**q, "target_id": tid, "allocation_ids": [aid], "reason": "会务销项归集"})
+    assert claim.status_code == 200, claim.text
+    assert claim.json()["claimed"] == 1
+    assert c.get(BASE + "/project/archive", params={**q, "target_id": tid}).json()["count"] == 1
 
 
 def test_shared_allocation_never_asks_a_project_to_claim(stage2_client):

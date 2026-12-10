@@ -26,16 +26,17 @@ def test_one_income_main_many_expense_contracts_and_amendments(stage2_client):
     main_row = next(row for row in main.json() if row["contract_role"] == "income_main")
     duplicate = _contract(client, pid, "第二份独立收入合同", "income_main", "10000")
     assert duplicate.status_code == 409 and duplicate.json()["code"] == "INCOME_MAIN_EXISTS"
-    amendment = _contract(client, pid, "上游合同补充协议一", "income_amendment", "20000", main_row["id"])
-    assert amendment.status_code == 200, amendment.text
-    amendment_row = next(row for row in amendment.json() if row["contract_role"] == "income_amendment")
-    assert amendment_row["parent_contract_id"] == main_row["id"]
-    assert amendment_row["parent_contract_no"] == main_row["contract_no"]
+    # 自关联校验必须在主合同产生补充协议之前验证，否则会先触发“合同类型已被引用”保护。
     self_parent = client.put(BASE + f"/contracts/{main_row['id']}", json={
         "contract_role": "income_amendment", "parent_contract_id": main_row["id"],
     })
     assert self_parent.status_code == 422
     assert self_parent.json()["code"] == "CONTRACT_PARENT_INVALID"
+    amendment = _contract(client, pid, "上游合同补充协议一", "income_amendment", "20000", main_row["id"])
+    assert amendment.status_code == 200, amendment.text
+    amendment_row = next(row for row in amendment.json() if row["contract_role"] == "income_amendment")
+    assert amendment_row["parent_contract_id"] == main_row["id"]
+    assert amendment_row["parent_contract_no"] == main_row["contract_no"]
     assert _contract(client, pid, "酒店会场合同", "expense", "80000").status_code == 200
     assert _contract(client, pid, "物流合同", "expense", "12000").status_code == 200
     rows = client.get(BASE + f"/projects/{pid}/contracts").json()
@@ -101,7 +102,7 @@ def test_input_invoice_can_link_to_project_expense_contract_or_expense_item(stag
     assert linked.json()[0]["contract_id"] == expense_contract_id
     assert client.delete(BASE + f"/projects/{pid}/invoices/{claim_id}").status_code == 200
     expense = client.post(BASE + "/expenses", json={
-        "project_id": pid, "category": "other", "amount": "1000", "incurred_on": "2026-12-08",
+        "project_id": pid, "category": "other", "amount": "1060", "incurred_on": "2026-12-08",
         "description": "酒店住宿费", "payer_type": "company", "reimbursement_status": "none",
     })
     assert expense.status_code == 200, expense.text

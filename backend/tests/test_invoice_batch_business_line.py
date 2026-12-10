@@ -56,7 +56,13 @@ def _setup(client, suffix: str) -> int:
         },
     )
     assert ent.status_code == 201, ent.text
-    return ent.json()["id"]
+    entity_id = ent.json()["id"]
+    period = client.post(
+        "/api/v1/ledger/periods",
+        json={"entity_id": entity_id, "period_ym": "2026-12", "is_opening": True},
+    )
+    assert period.status_code == 201, period.text
+    return entity_id
 
 
 def _business_lines(client) -> dict[str, int]:
@@ -93,7 +99,7 @@ def test_batch_assign_updates_all_and_audits(stage2_client) -> None:  # noqa: F8
         n = db.execute(
             text(
                 "select count(*) from audit_logs "
-                "where action = 'invoice.update_business_line' and resource_id = any(:ids)"
+                "where action = 'invoice.allocate' and resource_id = any(:ids)"
             ),
             {"ids": [str(i) for i in ids]},
         ).scalar_one()

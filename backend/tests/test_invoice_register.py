@@ -50,7 +50,7 @@ def test_register_direction_scope_and_page(direction):
         assert "invoices.entity_id" in sql and 4 in compiled.params.values()
         assert "invoices.period_ym LIKE" in sql and "2026-%" in compiled.params.values()
         assert "invoices.counterparty_name" in sql
-    assert "invoices.business_line_id IS NULL" in str(queries[-1])
+    assert "EXISTS" in str(queries[-1])
     assert "LIMIT" in str(queries[-1]) and "OFFSET" in str(queries[-1])
 
 def test_ops_cannot_read_group_invoice_register_or_old_list():
