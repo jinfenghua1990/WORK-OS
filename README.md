@@ -7,6 +7,7 @@
 - [02-数据库设计冻结规范](docs/02-DATABASE-DESIGN.md)
 - [03-业务与财务核心规则](docs/03-BUSINESS-RULES.md)
 - [04-阶段开发与验收路线](docs/04-ROADMAP.md)
+- [财务原始凭证与银行流水页面规范](docs/PATCH-03-10-IMPLEMENTATION.md#财务原始凭证与银行流水页面展示规范新增冻结要求)
 
 ## 本机并行开发说明
 - 本机独立 PostgreSQL 监听 `127.0.0.1:5439`（数据库 `workos_v2` / `workos_v2_test`），不接触任何旧数据库。
