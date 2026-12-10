@@ -368,8 +368,8 @@ def test_original_archive_batch_summary_and_original_grid(stage1_client) -> None
     _login(client, "chenhang")
     suffix = secrets.token_hex(3).upper()
     original = (
-        "交易日期,收支方向,金额,账户,流水号,币种,摘要,原始扩展列\\n"
-        f"2026-12-01,收入,100.00,1394,BK-{suffix},CNY,客户回款,  保留空格  \\n"
+        "交易日期,收支方向,金额,账户,流水号,币种,摘要,原始扩展列\n"
+        f"2026-12-01,收入,100.00,1394,BK-{suffix},CNY,客户回款,  保留空格  \n"
     ).encode("utf-8-sig")
 
     uploaded = client.post(
