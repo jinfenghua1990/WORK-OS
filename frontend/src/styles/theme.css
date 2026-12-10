@@ -553,7 +553,19 @@ body,
 
 .wos-tab-chip:hover {
   background: #f1f5f9;
-  color: var(--text-primary);
+  color: #0f172a !important;
+  -webkit-text-fill-color: #0f172a;
+}
+
+.wos-tab-chip:hover > span {
+  color: #0f172a !important;
+  -webkit-text-fill-color: #0f172a;
+}
+
+.wos-workspace-col .wos-tabbar .wos-tabs-scroll .wos-tab-chip:not(.active):hover,
+.wos-workspace-col .wos-tabbar .wos-tabs-scroll .wos-tab-chip:not(.active):hover > span {
+  color: #0f172a !important;
+  -webkit-text-fill-color: #0f172a !important;
 }
 
 .wos-tab-chip.active {
@@ -561,6 +573,23 @@ body,
   border-color: var(--border-accent);
   color: var(--brand-primary);
   font-weight: 600;
+}
+
+.wos-tab-chip.active:hover {
+  background: #dbeafe;
+  color: #1d4ed8 !important;
+  -webkit-text-fill-color: #1d4ed8;
+}
+
+.wos-tab-chip.active:hover > span {
+  color: #1d4ed8 !important;
+  -webkit-text-fill-color: #1d4ed8;
+}
+
+.wos-workspace-col .wos-tabbar .wos-tabs-scroll .wos-tab-chip.active:hover,
+.wos-workspace-col .wos-tabbar .wos-tabs-scroll .wos-tab-chip.active:hover > span {
+  color: #1d4ed8 !important;
+  -webkit-text-fill-color: #1d4ed8 !important;
 }
 
 .wos-tab-close {
@@ -1408,4 +1437,518 @@ body,
 
 .wos-row-red-partial td {
   background-color: #fffbe6 !important;
+}
+
+/* ---------- 会议日历（无外框 / 文字加深） ---------- */
+.meeting-calendar-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(280px, 350px);
+  gap: 12px;
+  margin-top: 12px;
+  align-items: start;
+}
+
+.meeting-calendar-sidebar { display: grid; gap: 12px; min-width: 0; }
+.meeting-range-label { color: var(--text-muted); font-size: 12px; }
+
+/* 去掉日历外层卡片框，日历直接铺在页面上 */
+.meeting-calendar-panel {
+  border: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+.meeting-calendar-panel .ant-card-body { padding: 10px 0 0; }
+
+.meeting-calendar-weekdays { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); }
+.meeting-calendar-weekdays span { text-align: center; color: #334155; font-size: 14px; font-weight: 600; padding: 5px 0 8px; }
+.meeting-calendar-weekdays .is-weekend { color: #b13e4e; font-weight: 700; }
+.meeting-calendar-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; }
+.meeting-calendar-week { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 5px; }
+.meeting-calendar-date { min-width: 0; min-height: 104px; padding: 7px 6px; border: 1px solid transparent; border-radius: 7px; cursor: pointer; }
+/* 整周无会议：压缩高度 + 虚线框，把空间让给有会议的周 */
+.meeting-calendar-week.is-compact .meeting-calendar-date {
+  min-height: 40px;
+  padding: 5px 6px;
+  border: 1px dashed #c3cedd;
+  background: transparent;
+}
+.meeting-calendar-week.is-compact .meeting-calendar-date.is-weekend { border-top: 1px dashed #d9b3ba; }
+.meeting-calendar-week.is-compact .mtg-cell { display: none; }
+.meeting-calendar-date.month-tone-0 { background: #f2f6fc; }
+.meeting-calendar-date.month-tone-1 { background: #f7f3eb; }
+.meeting-calendar-date.is-empty.month-tone-0 { background: #f2f5f9; }
+.meeting-calendar-date.is-empty.month-tone-1 { background: #f9f5ef; }
+.meeting-calendar-date.is-empty.is-weekend { background: #faf1f2; }
+.meeting-calendar-date.is-weekend { border-top: 2px solid #cf8795; }
+.meeting-calendar-date.is-weekend .meeting-date-label { color: #a83347; }
+.meeting-calendar-date.is-past-empty { color: #7b8794; }
+.meeting-calendar-date.is-past-empty .meeting-date-label { color: #7b8794; }
+.meeting-calendar-date.has-meeting { background: #e9f2fc; border-color: #a5bdf3; }
+.meeting-calendar-date.has-meeting.is-weekend { border-top: 2px solid #c16477; }
+.meeting-calendar-date:hover, .meeting-calendar-date:focus-visible { border-color: #8da9dc; outline: none; }
+.meeting-calendar-date.is-selected { border-color: #4168cb; box-shadow: inset 0 0 0 1px #4168cb; }
+
+/* 日期数字加深 */
+.meeting-date-label { display: flex; justify-content: space-between; align-items: baseline; gap: 3px; color: #0f172a; font-size: 14px; line-height: 20px; font-weight: 700; }
+.meeting-today-label { color: #1d4ed8; font-size: 11px; font-weight: 700; }
+.meeting-tasks-panel { position: sticky; top: 12px; }
+.meeting-tasks-hint { color: var(--text-muted); font-size: 12px; margin-bottom: 8px; }
+.meeting-task-list { max-height: 68vh; overflow-y: auto; }
+.meeting-task-row { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; padding: 9px 2px; border-bottom: 1px solid var(--border-hairline); }
+.meeting-task-row:last-child { border-bottom: 0; }
+.meeting-task-main { min-width: 0; font-size: 12px; }
+.meeting-task-main strong { display: inline; }
+.meeting-task-main .ant-tag { margin-inline-end: 5px; }
+.meeting-task-meta { color: var(--text-muted); font-size: 11px; line-height: 1.45; margin-top: 3px; overflow-wrap: anywhere; }
+.meeting-tasks-empty { color: var(--text-muted); text-align: center; padding: 24px 8px; }
+.mtg-cell { display: flex; flex-direction: column; gap: 4px; padding-top: 5px; }
+
+/* 会议条：保持浅底细线，文字加深 */
+.mtg-chip {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  background: transparent;
+  border-left: 0;
+  border-top: 1px solid #b9cdf0;
+  border-radius: 0;
+  padding: 4px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #0f172a;
+  overflow: hidden;
+  cursor: pointer;
+}
+.mtg-chip-title { font-weight: 700; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+.mtg-chip-time { font-weight: 700; color: #0f172a; white-space: nowrap; }
+.mtg-chip-mode, .mtg-chip-place { color: #334155; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mtg-chip-place { color: #475569; }
+.mtg-chip:hover { background: transparent; }
+
+.mtg-chip-executing .mtg-chip-time { color: #065f46; }
+.mtg-chip-closing .mtg-chip-time { color: #92400e; }
+.mtg-chip-settled .mtg-chip-time { color: #155e75; }
+.mtg-chip-cancelled { text-decoration: line-through; }
+.mtg-chip-cancelled .mtg-chip-time { color: #991b1b; }
+.mtg-chip-archived .mtg-chip-time { color: #475569; }
+
+.mtg-more { padding: 0; font-size: 11px; font-weight: 600; color: #1d4ed8; }
+
+.meeting-day-panel .ant-card-body {
+  max-height: 540px;
+  overflow-y: auto;
+}
+
+.mtg-day-card {
+  border: 1px solid var(--border-hairline);
+  border-radius: 8px;
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  cursor: pointer;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.mtg-day-card:hover {
+  border-color: #93c5fd;
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.08);
+}
+
+.mtg-day-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.mtg-day-meta {
+  margin-top: 3px;
+  font-size: 14px;
+  line-height: 1.65;
+  color: var(--text-muted);
+}
+
+.mtg-day-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  margin-top: 6px;
+  font-size: 11.5px;
+  color: #475569;
+}
+
+.mtg-warn {
+  color: #b45309;
+  font-weight: 600;
+}
+
+@media (max-width: 800px) {
+  .meeting-calendar-layout { grid-template-columns: minmax(780px, 1fr); overflow-x: auto; }
+}
+
+/* ---------- 会议项目表单弹窗 ---------- */
+.wos-project-modal .ant-modal-content {
+  border-radius: 12px;
+}
+
+.wos-project-modal .ant-modal-header {
+  margin-bottom: 18px;
+}
+
+.wos-project-modal .ant-modal-body {
+  max-height: calc(100vh - 220px);
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.wos-project-modal .ant-modal-title {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.wos-form-section {
+  margin-bottom: 18px;
+}
+
+.wos-form-section:last-of-type {
+  margin-bottom: 4px;
+}
+
+.wos-form-section-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 12px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border-hairline);
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-secondary);
+  letter-spacing: 0.02em;
+}
+
+.wos-form-section-title::before {
+  content: "";
+  width: 3px;
+  height: 12px;
+  border-radius: 2px;
+  background: var(--brand-primary);
+}
+
+.wos-form-section .ant-form-item {
+  margin-bottom: 12px;
+}
+
+.wos-form-section .ant-form-item-label {
+  padding-bottom: 4px;
+}
+
+.wos-form-section .ant-form-item-label > label {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.wos-form-section .ant-form-item-extra {
+  margin-top: 4px;
+  font-size: 11.5px;
+  color: var(--text-subtle);
+}
+
+.wos-readonly-field {
+  display: flex;
+  align-items: center;
+  height: 32px;
+  padding: 0 11px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 6px;
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+/* ---------- 会务清单表格：每条项目固定一行，长文本省略 ---------- */
+.wos-ledger-table .ant-table-cell {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wos-ledger-table .ant-table-cell .ant-btn-link {
+  padding: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wos-ledger-table .wos-ledger-row-invoice_followup > .ant-table-cell { background: #fff0ef; }
+.wos-ledger-table .wos-ledger-row-preparing_urgent > .ant-table-cell { background: #fff2e9; }
+.wos-ledger-table .wos-ledger-row-preparing_soon > .ant-table-cell { background: #fff9e8; }
+.wos-ledger-table .wos-ledger-row-preparing > .ant-table-cell { background: #eef5ff; }
+.wos-ledger-table .wos-ledger-row-meeting_active > .ant-table-cell,
+.wos-ledger-table .wos-ledger-row-executing > .ant-table-cell { background: #edf8f2; }
+.wos-ledger-table .wos-ledger-row-closing > .ant-table-cell { background: #fff5e8; }
+.wos-ledger-table .wos-ledger-row-settled > .ant-table-cell,
+.wos-ledger-table .wos-ledger-row-archived > .ant-table-cell,
+.wos-ledger-table .wos-ledger-row-cancelled > .ant-table-cell { background: #f3f5f8; }
+
+.wos-ledger-table .wos-ledger-row:hover > .ant-table-cell {
+  filter: brightness(0.975);
+}
+
+/* ---------- 场次页签：列表内展开当前场次信息 ---------- */
+.wos-session-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.wos-session-item {
+  padding: 8px 10px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 6px;
+  background: var(--bg-surface);
+  cursor: pointer;
+}
+
+.wos-session-item:hover {
+  border-color: var(--border-accent);
+  background: var(--bg-hover);
+}
+
+.wos-session-item.is-active {
+  border-color: var(--brand-primary);
+  background: var(--brand-soft);
+}
+
+.wos-session-item-main {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.wos-session-item-sub {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.wos-session-item-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.wos-session-item-detail {
+  display: grid;
+  gap: 5px;
+  margin-top: 10px;
+  padding-top: 9px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.wos-session-item-detail-row {
+  display: grid;
+  grid-template-columns: 96px minmax(0, 1fr);
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.wos-session-item-detail-row > :first-child {
+  color: var(--text-muted);
+}
+
+.wos-session-item-detail-row > :last-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* Keep the conference workspace compact without changing spacing elsewhere. */
+.conference-workspace > .ant-tabs,
+.conference-workspace > .conference-workspace-tabs {
+  margin-bottom: 4px;
+}
+
+.conference-workspace .ant-tabs-nav {
+  margin-bottom: 6px !important;
+}
+
+.conference-workspace .ant-card-small > .ant-card-head {
+  min-height: 38px;
+  padding: 0 12px;
+}
+
+.conference-workspace .ant-card-small > .ant-card-body {
+  padding: 10px 12px;
+}
+
+.conference-workspace .wos-session-list {
+  gap: 4px;
+}
+
+.conference-workspace .wos-session-item {
+  padding: 7px 9px;
+}
+
+.wos-session-selected-detail {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.wos-session-selected-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 5px;
+}
+
+.wos-session-info-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px 18px;
+}
+
+.wos-session-info-item {
+  display: grid;
+  grid-template-columns: minmax(96px, 34%) minmax(0, 1fr);
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  padding: 4px 6px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.58);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.wos-session-info-item > span {
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.wos-session-info-item > b {
+  min-width: 0;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.wos-session-summary-compact {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px 10px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.wos-session-summary-title {
+  grid-column: 1 / -1;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.wos-session-summary-item {
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+  padding: 4px 6px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.62);
+  font-size: 12px;
+}
+
+.wos-session-summary-item > span {
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.wos-session-summary-item > b {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+@media (max-width: 700px) {
+  .wos-session-info-grid { grid-template-columns: minmax(0, 1fr); }
+}
+
+.wos-session-data-tabs .ant-tabs-nav {
+  margin-bottom: 8px !important;
+}
+
+.conference-workspace-tabs.ant-tabs-card > .ant-tabs-nav .ant-tabs-tab {
+  position: relative;
+  margin-inline-end: 6px;
+  padding: 7px 12px;
+  border: 1px solid #dbe5f1;
+  border-radius: 8px 8px 4px 4px;
+  background: linear-gradient(180deg, #ffffff 0%, #f4f7fb 100%);
+  box-shadow: 0 1px 2px rgba(20, 38, 70, 0.05);
+  transition: background 160ms ease, border-color 160ms ease, box-shadow 160ms ease, transform 160ms ease;
+}
+
+.conference-workspace-tabs.ant-tabs-card > .ant-tabs-nav .ant-tabs-tab .ant-tabs-tab-btn {
+  color: #344765;
+  transition: color 160ms ease;
+}
+
+.conference-workspace-tabs.ant-tabs-card > .ant-tabs-nav .ant-tabs-tab:hover {
+  border-color: #9ab9df;
+  background: linear-gradient(180deg, #ffffff 0%, #eaf2fd 100%);
+  transform: translateY(-1px);
+}
+
+.conference-workspace-tabs.ant-tabs-card > .ant-tabs-nav .ant-tabs-tab:hover .ant-tabs-tab-btn {
+  color: #1d4ed8 !important;
+}
+
+.conference-workspace-tabs.ant-tabs-card > .ant-tabs-nav .ant-tabs-tab-active {
+  border-color: #526fbe;
+  background: linear-gradient(135deg, #17243f 0%, #263d69 100%);
+  box-shadow: 0 3px 10px rgba(28, 52, 98, 0.2), inset 0 1px 0 rgba(255, 255, 255, 0.1);
+}
+
+.conference-workspace-tabs.ant-tabs-card > .ant-tabs-nav .ant-tabs-tab-active,
+.conference-workspace-tabs.ant-tabs-card > .ant-tabs-nav .ant-tabs-tab-active:hover {
+  border-color: #526fbe !important;
+  background: linear-gradient(135deg, #17243f 0%, #263d69 100%) !important;
+}
+
+.conference-workspace-tabs.ant-tabs-card > .ant-tabs-nav .ant-tabs-tab-active::after {
+  position: absolute;
+  right: 10px;
+  bottom: -1px;
+  left: 10px;
+  height: 2px;
+  border-radius: 2px;
+  background: #6ee7f9;
+  box-shadow: 0 0 8px rgba(110, 231, 249, 0.75);
+  content: "";
+}
+
+.conference-workspace-tabs.ant-tabs-card > .ant-tabs-nav .ant-tabs-tab-active .ant-tabs-tab-btn {
+  color: #f4fbff !important;
+  font-weight: 600;
+}
+
+.conference-workspace-tabs.ant-tabs-card > .ant-tabs-nav .ant-tabs-tab-active:hover .ant-tabs-tab-btn {
+  color: #ffffff !important;
+  -webkit-text-fill-color: #ffffff !important;
+}
+
+.conference-workspace-tabs.ant-tabs-card > .ant-tabs-nav .ant-tabs-tab-active .ant-tabs-tab-remove {
+  color: #b8cae7;
+}
+
+.conference-workspace-tabs.ant-tabs-card > .ant-tabs-nav .ant-tabs-tab-active .ant-tabs-tab-remove:hover {
+  color: #ffffff;
 }

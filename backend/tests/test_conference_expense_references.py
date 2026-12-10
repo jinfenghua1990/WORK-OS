@@ -92,8 +92,8 @@ def test_expense_bank_reuse_and_direct_link(bank_client):
     txs=_import_bank_rows(c,eid,token,[
         ("EX-"+token+"-1","A"+token,"支出","100","酒店","酒店"),
         ("EX-"+token+"-2","A"+token,"支出","100","会议","会议"),
-        ("EX-"+token+"-3","A"+token,"支出","40","酒店","定金"),
-        ("EX-"+token+"-4","A"+token,"支出","60","酒店","尾款"),
+        ("EX-"+token+"-3","A"+token,"支出","40","定金","酒店"),
+        ("EX-"+token+"-4","A"+token,"支出","60","尾款","酒店"),
         ("EX-"+token+"-5","A"+token,"支出","10","酒店","多余付款"),
         ("EX-"+token+"-6","A"+token,"支出","30","酒店","第一笔"),
         ("EX-"+token+"-7","A"+token,"支出","70","酒店","第二笔"),

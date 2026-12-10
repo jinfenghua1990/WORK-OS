@@ -7,7 +7,7 @@ the business bridge. Money is Decimal with 4 decimal places.
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, time
 from decimal import Decimal
 
 from sqlalchemy import (
@@ -23,6 +23,7 @@ from sqlalchemy import (
     Numeric,
     String,
     Text,
+    Time,
     UniqueConstraint,
     func,
 )
@@ -31,6 +32,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.core.database import Base
 
 PROJECT_TYPES = ("exhibition", "meeting", "activity")
+MEETING_MODES = ("online", "offline")
 PROJECT_STATUSES = ("preparing", "executing", "closing", "settled", "archived", "cancelled")
 MEMBER_ROLES = ("lead", "manager", "finance", "staff", "viewer")
 CONTRACT_DIRECTIONS = ("income", "expense")
@@ -67,6 +69,10 @@ class ExhibitionProject(Base):
     __table_args__ = (
         UniqueConstraint("entity_id", "project_no", name="uq_exhibition_project_no"),
         _in("project_type", PROJECT_TYPES, "ck_exhibition_project_type"),
+        CheckConstraint(
+            "meeting_mode IS NULL OR meeting_mode IN ('online', 'offline')",
+            name="ck_exhibition_meeting_mode",
+        ),
         _in("status", PROJECT_STATUSES, "ck_exhibition_project_status"),
     )
 
@@ -76,6 +82,11 @@ class ExhibitionProject(Base):
     project_no: Mapped[str] = mapped_column(String(32), nullable=False)
     name: Mapped[str] = mapped_column(String(200), nullable=False)
     project_type: Mapped[str] = mapped_column(String(16), default="meeting", nullable=False)
+    meeting_mode: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    start_time: Mapped[time | None] = mapped_column(Time, nullable=True)
+    end_time: Mapped[time | None] = mapped_column(Time, nullable=True)
+    customer_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    association_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
     organizer_party_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("parties.id"), nullable=True)
     owner_user_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=True)
     starts_on: Mapped[date | None] = mapped_column(Date, nullable=True)
@@ -90,6 +101,37 @@ class ExhibitionProject(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
     )
+
+
+class ExhibitionProjectSession(Base):
+    """One session of a meeting project.
+
+    The project keeps a single contract and a single set of money records; sessions
+    only carry the schedule facts (date, time window, mode, place) so one meeting
+    name can run several times without duplicating contracts or amounts.
+    """
+
+    __tablename__ = "exhibition_project_sessions"
+    __table_args__ = (
+        CheckConstraint(
+            "meeting_mode IS NULL OR meeting_mode IN ('online', 'offline')",
+            name="ck_exhibition_session_meeting_mode",
+        ),
+        Index("ix_exhibition_session_project_date", "project_id", "session_on"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    project_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("exhibition_projects.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    session_on: Mapped[date] = mapped_column(Date, nullable=False)
+    start_time: Mapped[time | None] = mapped_column(Time, nullable=True)
+    end_time: Mapped[time | None] = mapped_column(Time, nullable=True)
+    meeting_mode: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    city: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    venue: Mapped[str] = mapped_column(String(200), default="", nullable=False)
+    note: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 
 class ExhibitionProjectMember(Base):
@@ -243,6 +285,9 @@ class ExhibitionPayment(Base):
     contract_id: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("exhibition_contracts.id"), nullable=True
     )
+    session_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("exhibition_project_sessions.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     direction: Mapped[str] = mapped_column(String(8), nullable=False)
     amount: Mapped[Decimal] = mapped_column(Numeric(20, 4), nullable=False)
     paid_on: Mapped[date] = mapped_column(Date, nullable=False)
@@ -279,6 +324,9 @@ class ExhibitionExpense(Base):
     )
     contract_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     payment_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    session_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("exhibition_project_sessions.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     category: Mapped[str] = mapped_column(String(32), default="other", nullable=False)
     amount: Mapped[Decimal] = mapped_column(Numeric(20, 4), nullable=False)
     incurred_on: Mapped[date] = mapped_column(Date, nullable=False)

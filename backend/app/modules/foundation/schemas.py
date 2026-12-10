@@ -21,6 +21,19 @@ class UserCreateRequest(BaseModel):
     roles: list[str] = Field(min_length=1)
 
 
+class UserUpdateRequest(BaseModel):
+    username: str = Field(min_length=2, max_length=64)
+    display_name: str = Field(min_length=1, max_length=64)
+    email: str | None = Field(default=None, max_length=128)
+    is_active: bool = True
+    roles: list[str] = Field(min_length=1)
+
+
+class PasswordResetRequest(BaseModel):
+    password: str = Field(min_length=8, max_length=128)
+    reason: str = Field(min_length=1, max_length=500)
+
+
 class UserOut(BaseModel):
     id: int
     username: str

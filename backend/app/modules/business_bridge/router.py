@@ -385,12 +385,44 @@ def inbox(entity_id:int,business_line_id:int,claim:str=Query("all",pattern="^(al
     if claim=="claimed": q=q.where(taken,~blocked)
     elif claim=="unclaimed": q=q.where(~taken,~blocked)
     elif claim=="blocked_red": q=q.where(blocked)
+    page=rows(db,q.order_by(alloc.c.id).limit(limit))
+    # 红冲状态与「发票税务」台账同口径：蓝票按被有效红票冲减的金额判定部分/全额红冲。
+    red_refs:dict[int,list[tuple[str,Decimal]]]={}
+    if page:
+        for orig_id,red_no,red_amt in db.execute(select(Invoice.original_invoice_id,Invoice.invoice_no,Invoice.total_amount).where(
+                Invoice.original_invoice_id.in_([a["invoice_id"] for a in page]),
+                Invoice.is_red.is_(True),Invoice.tax_status!="void")).all():
+            if orig_id is None: continue
+            red_refs.setdefault(orig_id,[]).append((red_no,abs(Decimal(red_amt))))
+    entity_names:dict[int,str]={}
     result=[]
-    for a in rows(db,q.order_by(alloc.c.id).limit(limit)):
+    for a in page:
         i=invoice(db,a["invoice_id"])
-        # No full invoice amount, other projects, or whole-file download link.
-        result.append({**allocation_view(db,a,red_blocked(i)),"invoice_no":i.invoice_no,"direction":i.direction,
+        lines=rows(db,select(InvoiceLine.item_name,InvoiceLine.tax_rate).where(InvoiceLine.invoice_id==i.id).order_by(InvoiceLine.line_no))
+        item_summary="；".join([x["item_name"] for x in lines if x["item_name"]]) or i.remark or "—"
+        tax_rates=sorted(set(str(x["tax_rate"]) for x in lines if x["tax_rate"] is not None))
+        view=allocation_view(db,a,red_blocked(i))
+        refs=red_refs.get(i.id,[])
+        flushed=sum((x[1] for x in refs),Decimal("0"))
+        if i.is_red:
+            red_status,red_flushed="red",abs(Decimal(i.total_amount))
+        elif flushed<=Decimal("0"):
+            red_status,red_flushed="none",Decimal("0")
+        elif flushed>=Decimal(i.total_amount):
+            red_status,red_flushed="full",flushed
+        else:
+            red_status,red_flushed="partial",flushed
+        if i.entity_id not in entity_names:
+            ent=db.get(Entity,i.entity_id)
+            entity_names[i.entity_id]=ent.name if ent else f"主体 #{i.entity_id}"
+        # No whole invoice amount, other projects, or whole-file download link.
+        result.append({**view,"invoice_id":i.id,"invoice_no":i.invoice_no,"direction":i.direction,
             "issue_date":i.issue_date,"counterparty_name":i.counterparty_name,"currency":i.currency_code,
+            "entity_id":i.entity_id,"entity_name":entity_names[i.entity_id],
+            "item_summary":item_summary,"tax_rates":tax_rates,
+            "assignment_status":view["classification_status"],
+            "tax_status":i.tax_status,"red_offset_status":red_status,
+            "red_flushed_amount":str(red_flushed),"red_offset_invoice_nos":[x[0] for x in refs],
             "is_red":i.is_red,"original_invoice_no":i.original_invoice_no,"version":version(db,i.id)})
     return result
 
@@ -399,8 +431,33 @@ def list_targets(entity_id:int,business_line_id:int,db:Session=Depends(get_db),u
     check_scope(db,u,entity_id,business_line_id)
     result=rows(db,select(targets).where(targets.c.entity_id==entity_id,targets.c.business_line_id==business_line_id,targets.c.active.is_(True)).order_by(targets.c.code))
     if active_line(db,business_line_id).code=="exhibition":
-        from app.modules.projects.models import ExhibitionCostTarget
+        from app.modules.projects.models import ExhibitionCostTarget, ExhibitionProject, ExhibitionProjectSession, ExhibitionTargetLink
         result=[t for t in result if not db.get(ExhibitionCostTarget,t["id"])]
+        # Include the meeting address in invoice-claim choices so similarly named
+        # meetings can be distinguished without changing the underlying target.
+        def place_text(*values):
+            distinct=[]
+            for value in values:
+                text=str(value or "").strip()
+                if text and text not in distinct:
+                    distinct.append(text)
+            return " · ".join(distinct)
+        for t in result:
+            project=db.execute(select(ExhibitionProject).join(ExhibitionTargetLink,
+                ExhibitionTargetLink.project_id==ExhibitionProject.id).where(
+                ExhibitionTargetLink.target_id==t["id"]
+            )).scalar_one_or_none()
+            addresses=[]
+            if project:
+                base_address=place_text(project.city,project.venue)
+                if base_address: addresses.append(base_address)
+                sessions=db.execute(select(ExhibitionProjectSession).where(
+                    ExhibitionProjectSession.project_id==project.id
+                ).order_by(ExhibitionProjectSession.session_on)).scalars().all()
+                for session in sessions:
+                    address=place_text(session.city,session.venue)
+                    if address and address not in addresses: addresses.append(address)
+            t["meeting_address"]=" / ".join(addresses)
     # Meeting archive totals come from claimed allocations only; no ledger side effects.
     for t in result:
         agg=db.execute(select(func.count(classify.c.id),func.coalesce(func.sum(classify.c.net),0),func.coalesce(func.sum(classify.c.tax),0))
@@ -543,6 +600,50 @@ def claim_batch_impl(p:Claim,db:Session,u:CurrentUser,*,cost_claim=False,commit=
         "skipped":skipped,"invoices":claimed,
         "claimed_net":str(sum((Decimal(x["net"]) for x in claimed),Decimal("0"))),
         "claimed_tax":str(sum((Decimal(x["tax"]) for x in claimed),Decimal("0")))}
+
+
+class ContractClaim(Claim):
+    contract_id: int
+
+
+def meeting_for_target(db, user, target_id: int, entity_id: int, business_line_id: int):
+    from app.modules.projects.models import ExhibitionProject, ExhibitionTargetLink
+    from app.modules.projects.router import ensure_view
+    check_scope(db, user, entity_id, business_line_id)
+    if active_line(db, business_line_id).code != "exhibition":
+        fail("TARGET_SCOPE", "只能选择会务项目合同", 422)
+    project = db.execute(select(ExhibitionProject).join(ExhibitionTargetLink,
+        ExhibitionTargetLink.project_id == ExhibitionProject.id).where(
+        ExhibitionTargetLink.target_id == target_id, ExhibitionTargetLink.contract_id.is_(None),
+        ExhibitionProject.entity_id == entity_id, ExhibitionProject.business_line_id == business_line_id)).scalar_one_or_none()
+    if not project:
+        fail("TARGET_SCOPE", "会议不属于当前经营主体或业务线", 404)
+    ensure_view(db, user, project)
+    return project
+
+
+@router.get("/project/targets/{target_id}/contracts")
+def target_contracts(target_id: int, entity_id: int, business_line_id: int, direction: str = Query(pattern="^(input|output)$"),
+        db: Session = Depends(get_db), u: CurrentUser = Depends(get_current_user)):
+    from app.modules.projects.models import ExhibitionContract
+    project = meeting_for_target(db, u, target_id, entity_id, business_line_id)
+    contract_direction = "expense" if direction == "input" else "income"
+    contracts = db.execute(select(ExhibitionContract).where(ExhibitionContract.project_id == project.id,
+        ExhibitionContract.direction == contract_direction).order_by(ExhibitionContract.id)).scalars().all()
+    return [{"id": c.id, "contract_no": c.contract_no, "name": c.name, "status": c.status} for c in contracts]
+
+
+@router.post("/project/contract-claims")
+def claim_to_contract(p: ContractClaim, db: Session = Depends(get_db), u: CurrentUser = Depends(get_current_user)):
+    from app.modules.projects.router import InvoiceLinkIn, link_project_invoice_impl
+    project = meeting_for_target(db, u, p.target_id, p.entity_id, p.business_line_id)
+    result = claim_batch_impl(p, db, u, commit=False)
+    if result["skipped"]:
+        fail("ALREADY_CLAIMED", "发票领取状态已变化，请刷新后重试", 409)
+    for item in result["invoices"]:
+        link_project_invoice_impl(project.id, item["claim_id"], InvoiceLinkIn(contract_id=p.contract_id, note=p.reason), db, u, commit=False)
+    db.commit()
+    return result
 
 
 class Release(BaseModel):

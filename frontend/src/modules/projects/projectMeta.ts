@@ -25,6 +25,12 @@ export const statuses: Record<string, string> = {
 export const projectTypeName = (value: string) =>
   ({ meeting: "会议", activity: "活动", exhibition: "历史会务" } as Record<string, string>)[value] ?? value;
 
+export const meetingModeName = (value?: string | null) =>
+  ({ online: "线上会议", offline: "线下会议" } as Record<string, string>)[value ?? ""] ?? "会议";
+
+export const projectTypeLabel = (value: string, meetingMode?: string | null) =>
+  value === "meeting" ? meetingModeName(meetingMode) : projectTypeName(value);
+
 export const categoryName = (value: unknown) =>
   cats.find((item) => item.value === value)?.label ?? String(value ?? "—");
 

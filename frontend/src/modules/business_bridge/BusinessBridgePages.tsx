@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Alert, Button, Input, Modal, Select, Space, Table, Tabs, Tag } from "antd";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { Alert, Button, Input, Modal, Select, Space, Table, Tag, Tooltip } from "antd";
 import { apiFetch } from "../../shared/api/client";
 import { l1Api, type UserProfile } from "../../shared/api/l1";
 import { l3Api, type InvoicePreviewDTO } from "../../shared/api/l3";
@@ -13,17 +13,19 @@ const status:Record<string,string>={unassigned:"未归属",partial:"部分归属
 const claimLabel:Record<string,string>={unassigned_business:"待分配业务",available:"待项目领取",claimed:"已领取",blocked_red:"待关联原蓝票",not_required:"无需领取"};
 const canFinance=(u:UserProfile)=>u.roles.some(r=>["owner","finance_approver","finance_clerk"].includes(r));
 const err=(e:unknown)=>e instanceof Error?e.message:"请求失败";
+// 与「发票税务 · 取得发票 / 开具发票」保持同一套税率与红冲展示口径。
+const RATE_COLORS:Record<string,string>={"13":"blue","9":"cyan","6":"purple","3":"orange","1":"gold","0":"default"};
+const rateText=(value:string)=>{const n=Number(value);if(!Number.isFinite(n))return value;return n<=1?`${Math.round(n*100)}%`:`${n}%`};
 type Money={net:string;tax:string};
 type Classification=Money&{target_id:number};
 type Allocation=Money&{id:number;business_line_id:number;business_line_code?:string;business_line_name?:string;classification_status:string;classifications:Classification[];claim_status?:"claimed"|"unclaimed"|"blocked_red";claim_targets?:ClaimTarget[]};
 type Invoice=Money&{id:number;entity_id:number;invoice_no:string;direction:string;issue_date:string;counterparty_name:string;currency:string;item_summary?:string;total:string;remaining_net:string;remaining_tax:string;version:number;assignment_status:string;legacy_business_line_id:number|null;allocations:Allocation[];is_red?:boolean;original_invoice_no?:string|null;business_line_name?:string|null;claim_status?:"unassigned_business"|"available"|"claimed"|"blocked_red"|"not_required";claimed_project_code?:string|null;claimed_project_name?:string|null;claimed_at?:string|null;claimed_by_name?:string|null};
 type ClaimTarget={claim_id?:number;target_id:number;code:string|null;name:string|null;kind:string|null;net:string;tax:string;claimed_at?:string|null;claimed_by_name?:string|null};
-type InboxRow=Allocation&{invoice_no:string;direction:string;issue_date:string;counterparty_name:string;currency:string;version:number;claim_status:"claimed"|"unclaimed"|"blocked_red";claim_targets:ClaimTarget[];is_red?:boolean;original_invoice_no?:string|null};
+type InboxRow=Allocation&{invoice_id:number;invoice_no:string;direction:string;issue_date:string;counterparty_name:string;currency:string;entity_id:number;entity_name?:string;item_summary:string;tax_rates:string[];tax_status?:string;red_offset_status?:"none"|"partial"|"full"|"red";red_flushed_amount?:string;red_offset_invoice_nos?:string[];assignment_status:string;version:number;claim_status:"claimed"|"unclaimed"|"blocked_red";claim_targets:ClaimTarget[];is_red?:boolean;original_invoice_no?:string|null};
 type Scope={entity_id:number;entity_name:string;business_line_id:number;business_line_code:string;business_line_name:string;can_classify:boolean};
-type Target={id:number;code:string;name:string;kind:string;claimed_count:number;claimed_net:string;claimed_tax:string};
-type ArchiveItem={allocation_id:number;invoice_id:number;invoice_no:string;direction:string;issue_date:string;counterparty_name:string;currency:string;net:string;tax:string;claimed_at:string|null;reason:string};
-type Archive={target:Target;items:ArchiveItem[];count:number;total_net:string;total_tax:string};
+type Target={id:number;code:string;name:string;kind:string;meeting_address?:string};
 type EditRow=Money&{target:number|undefined};
+type ContractOption={id:number;contract_no:string;name:string;status:string};
 
 function SplitEditor({title,initial,options,save,close}:{title:string;initial:EditRow[];options:{value:number;label:string}[];save:(rows:EditRow[],reason:string)=>Promise<void>;close:()=>void}){
     const [rows,setRows]=useState<EditRow[]>(initial);
@@ -221,201 +223,191 @@ export function SharedInvoicePage({currentUser,onNavigate}:{currentUser:UserProf
     </div>;
 }
 
-export function ProjectInvoiceInbox({businessCode,currentUser}:{businessCode:"coffee"|"exhibition"|"alsvid";currentUser:UserProfile}){
+export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCode:"coffee"|"exhibition"|"alsvid";initialDirection?:"input"|"output"}){
     const [scopes,setScopes]=useState<Scope[]>([]);
     const [entity,setEntity]=useState<number>();
-    const [direction,setDirection]=useState<"input"|"output">("input");
-    const [tab,setTab]=useState<"pool"|"archive">("pool");
+    const direction:"input"|"output"=businessCode==="exhibition"?(initialDirection??"input"):"input";
     const [claimFilter,setClaimFilter]=useState<"unclaimed"|"claimed"|"all"|"blocked_red">("unclaimed");
-    const [releaseRow,setReleaseRow]=useState<ArchiveItem|null>(null);
-    const [releaseReason,setReleaseReason]=useState("");
     const [items,setItems]=useState<InboxRow[]>([]);
     const [targets,setTargets]=useState<Target[]>([]);
     const [targetId,setTargetId]=useState<number>();
-    const [archive,setArchive]=useState<Archive|null>(null);
+    const [pick,setPick]=useState<number[]>([]);
     const [claimOpen,setClaimOpen]=useState(false);
-    const [claimRows,setClaimRows]=useState<InboxRow[]>([]);
-    const [claimPick,setClaimPick]=useState<number[]>([]);
     const [claimReason,setClaimReason]=useState("");
-    const [code,setCode]=useState("");const [name,setName]=useState("");const [kind,setKind]=useState("meeting");
+    const [contractId,setContractId]=useState<number>();
+    const [contracts,setContracts]=useState<ContractOption[]>([]);
+    const [contractsLoading,setContractsLoading]=useState(false);
+    const [contractsError,setContractsError]=useState("");
+    const [face,setFace]=useState<{row:InboxRow;data:InvoicePreviewDTO|null;loading:boolean;error:string}|null>(null);
     const [failure,setFailure]=useState("");const [busy,setBusy]=useState(false);const [notice,setNotice]=useState("");
     const [cursor,setCursor]=useState(0);
-    const listGeneration=useRef(0),archiveGeneration=useRef(0),claimGeneration=useRef(0);
+    const listGeneration=useRef(0);
     const selected=scopes.find(s=>s.entity_id===entity&&s.business_line_code===businessCode);
     const line=selected?.business_line_id;
     const query="entity_id="+entity+"&business_line_id="+line;
     const invoiceQuery=query+"&direction="+(businessCode==="exhibition"?direction:"input");
-    const canWrite=currentUser.roles.includes("owner")||(currentUser.roles.includes("ops_clerk")&&selected?.can_classify===true);
-    const meetings=targets.filter(t=>businessCode==="exhibition"?t.kind==="meeting":t.kind!=="contract");
-    const contracts=targets.filter(t=>t.kind==="contract");
-    useEffect(()=>{setEntity(undefined);setScopes([]);get<Scope[]>("/project/scopes").then(s=>setScopes(s.filter(x=>x.business_line_code===businessCode))).catch(e=>setFailure(err(e)))},[businessCode]);
-    const reload=useCallback(async()=>{
+    useEffect(()=>{setEntity(undefined);setScopes([]);setTargetId(undefined);setPick([]);
+        get<Scope[]>("/project/scopes").then(s=>{const list=s.filter(x=>x.business_line_code===businessCode);setScopes(list);setEntity(list.length===1?list[0].entity_id:undefined)}).catch(e=>setFailure(err(e)))},[businessCode]);
+    const reload=useCallback(async(claimOverride?:string)=>{
         const generation=++listGeneration.current;
-        setItems([]);setTargets([]);if(!entity||!line){setBusy(false);return;}
+        setItems([]);setPick([]);if(!entity||!line){setBusy(false);return;}
         setBusy(true);setFailure("");
-        try{const [a,b]=await Promise.all([get<InboxRow[]>("/project/inbox?"+invoiceQuery+"&claim="+(tab==="pool"?claimFilter:"all")+"&after_id="+cursor),get<Target[]>("/project/targets?"+query)]);if(generation===listGeneration.current){setItems(a);setTargets(b)}}
-        catch(e){if(generation===listGeneration.current)setFailure(err(e))}finally{if(generation===listGeneration.current)setBusy(false)}
-    },[entity,line,query,invoiceQuery,cursor,tab,claimFilter]);
+        try{const [rows,targetRows]=await Promise.all([
+            get<InboxRow[]>("/project/inbox?"+invoiceQuery+"&claim="+(claimOverride??claimFilter)+"&after_id="+cursor),
+            get<Target[]>("/project/targets?"+query),
+        ]);
+            if(generation===listGeneration.current){setItems(rows);setTargets(targetRows)}}
+        catch(e){if(generation===listGeneration.current)setFailure(err(e))}
+        finally{if(generation===listGeneration.current)setBusy(false)}
+    },[entity,line,invoiceQuery,cursor,claimFilter,query]);
     useEffect(()=>{void reload()},[reload]);
-    const reloadArchive=useCallback(async()=>{
-        const generation=++archiveGeneration.current;
-        setArchive(null);if(!entity||!line||!targetId)return;
-        try{const result=await get<Archive>("/project/archive?"+(businessCode==="exhibition"?invoiceQuery:query)+"&target_id="+targetId);if(generation===archiveGeneration.current)setArchive(result)}catch(e){if(generation===archiveGeneration.current)setFailure(err(e))}
-    },[entity,line,query,invoiceQuery,targetId,businessCode]);
-    useEffect(()=>{void reloadArchive()},[reloadArchive]);
-    async function addTarget(){try{
-        await post("/project/targets",{entity_id:entity,business_line_id:line,code:code.trim(),name:name.trim(),kind});
-        setCode("");setName("");setNotice("已新建：" + name.trim());await reload();
-    }catch(e){setFailure(err(e))}}
-    async function openClaim(){
-        if(!targetId){setFailure("请先选择要领取到的会议");return}
-        const generation=++claimGeneration.current;
-        setClaimReason("");setClaimPick([]);setClaimRows([]);setClaimOpen(true);
-        try{const result=await get<InboxRow[]>("/project/inbox?"+invoiceQuery+"&claim=unclaimed");if(generation===claimGeneration.current)setClaimRows(result)}catch(e){if(generation===claimGeneration.current)setFailure(err(e))}
+    const meetings=targets.filter(t=>businessCode==="exhibition"?t.kind==="meeting":t.kind!=="contract");
+    const meetingLabel=(t:Target)=>[t.code,t.name,t.meeting_address?`地点：${t.meeting_address}`:""].filter(Boolean).join(" · ");
+    const renderMeetingOption=(option:{value?:unknown;label?:ReactNode})=>{
+        const target=meetings.find(t=>t.id===Number(option.value));
+        if(!target)return option.label;
+        return <div style={{lineHeight:1.5,padding:"2px 0"}}>
+          <div>{target.code} · {target.name}</div>
+          <div style={{fontSize:12,color:"#718096",whiteSpace:"normal"}}>地点：{target.meeting_address||"暂无地点"}</div>
+        </div>;
+    };
+    const picked=items.filter(r=>pick.includes(r.id));
+    // 表格其余列与「发票税务」台账一字不差，仅领取相关列按会务口径替换。
+    const isOffsetRow=(r:InboxRow)=>r.red_offset_status==="full"||r.red_offset_status==="red";
+    const strike=(r:InboxRow,text:string)=><span className={isOffsetRow(r)?"wos-strike":undefined}>{text}</span>;
+    const entityName=(id:number)=>scopes.find(s=>s.entity_id===id)?.entity_name??`主体 #${id}`;
+    async function openFace(row:InboxRow){
+        setFace({row,data:null,loading:true,error:""});
+        try{setFace({row,data:await l3Api.invoiceFacePreview(row.invoice_id),loading:false,error:""})}
+        catch(e){setFace({row,data:null,loading:false,error:e instanceof Error?e.message:"无法读取发票原件"})}
     }
+    useEffect(()=>{
+        setContractId(undefined);setContracts([]);setContractsError("");
+        if(!claimOpen||businessCode!=="exhibition"||!targetId||!entity||!line)return;
+        let active=true;setContractsLoading(true);
+        get<ContractOption[]>(`/project/targets/${targetId}/contracts?${query}&direction=${direction}`)
+          .then(rows=>{if(active)setContracts(rows)})
+          .catch(e=>{if(active)setContractsError(err(e))})
+          .finally(()=>{if(active)setContractsLoading(false)});
+        return ()=>{active=false};
+    },[claimOpen,businessCode,targetId,entity,line,query,direction]);
     async function submitClaim(){
-        if(!claimPick.length){setFailure("请勾选至少一张发票");return}
+        if(!targetId){setFailure("请先选择要领取到的会议");return}
+        if(!pick.length){setFailure("请先勾选待领取发票");return}
         if(!claimReason.trim()){setFailure("请填写领取原因");return}
+        if(businessCode==="exhibition"&&!contractId){setFailure("请选择对应合同");return}
         setBusy(true);setFailure("");
         try{
-            const r=await post<{claimed:number;skipped:number;claimed_net:string;claimed_tax:string}>("/project/claims",
-                {entity_id:entity,business_line_id:line,target_id:targetId,allocation_ids:claimPick,reason:claimReason.trim()});
+            const result=await post<{claimed:number;skipped:number;claimed_net:string;claimed_tax:string}>(businessCode==="exhibition"?"/project/contract-claims":"/project/claims",
+                {entity_id:entity,business_line_id:line,target_id:targetId,allocation_ids:pick,reason:claimReason.trim(),...(businessCode==="exhibition"?{contract_id:contractId}:{})});
             setClaimOpen(false);
-            setNotice(`已领取 ${r.claimed} 张，未税 ${r.claimed_net} / 税额 ${r.claimed_tax}`+(r.skipped?`，${r.skipped} 张此前已在本会议`:""));
-            await reload();await reloadArchive();
-        }catch(e){setFailure(err(e))}finally{setBusy(false)}
-    }
-    async function submitRelease(){
-        if(!releaseRow)return;
-        if(!releaseReason.trim()){setFailure("请填写撤回原因");return}
-        setBusy(true);setFailure("");
-        try{
-            await post("/project/allocations/"+releaseRow.allocation_id+"/release",
-                {entity_id:entity,business_line_id:line,target_id:targetId,reason:releaseReason.trim()});
-            setNotice(`已撤回 ${releaseRow.invoice_no}，发票回到本业务发票池，领取记录保留`);
-            setReleaseRow(null);setReleaseReason("");
-            await reload();await reloadArchive();
+            const target=meetings.find(t=>t.id===targetId);
+            setNotice(`已领取 ${result.claimed} 张到 ${target?.code??""} ${target?.name??""}，未税 ${result.claimed_net} / 税额 ${result.claimed_tax}`+(result.skipped?`，${result.skipped} 张此前已在本会议`:""));
+            setClaimFilter("claimed");setCursor(0);
+            await reload("claimed");
         }catch(e){setFailure(err(e))}finally{setBusy(false)}
     }
     const claimedNet=items.filter(r=>r.claim_status==="claimed").reduce((s,r)=>s+Number(r.net),0);
-    return <section>
-      <h2>{businessCode==="exhibition"?"会务发票池":"项目发票池"}</h2>
-      <Alert type="info" showIcon message="财务分配业务线后发票进入本业务发票池；项目领取只建立业务归属，不代表已会计记账。未领取的发票始终留在池中。"/>
-      {failure&&<Alert style={{marginTop:8}} closable onClose={()=>setFailure("")} type="error" message={failure}/>}
-      {notice&&<Alert style={{marginTop:8}} closable onClose={()=>setNotice("")} type="success" message={notice}/>}
-      <Space style={{margin:"12px 0"}} wrap>
-        <Select style={{width:260}} placeholder="选择已授权主体" value={entity} options={scopes.map(s=>({value:s.entity_id,label:s.entity_name}))} onChange={v=>{++listGeneration.current;++archiveGeneration.current;++claimGeneration.current;setEntity(v);setCursor(0);setTargetId(undefined);setClaimOpen(false);setClaimPick([]);setReleaseRow(null)}}/>
-        {businessCode==="exhibition"&&<Select<"input"|"output"> style={{width:145}} value={direction} onChange={v=>{++listGeneration.current;++archiveGeneration.current;++claimGeneration.current;setDirection(v);setCursor(0);setItems([]);setArchive(null);setClaimOpen(false);setClaimPick([])}} options={[{value:"input",label:"取得发票"},{value:"output",label:"开具发票"}]}/>}
-        <Button onClick={()=>void reload()}>刷新</Button>
-        <Button disabled={cursor===0} onClick={()=>setCursor(0)}>首页</Button>
-        <Button disabled={items.length!==100} onClick={()=>setCursor(items[items.length-1].id)}>下一批</Button>
-      </Space>
-      <Tabs activeKey={tab} onChange={k=>{setTab(k as "pool"|"archive");setCursor(0)}} items={[
-        {key:"pool",label:"发票池",children:<>
-            <Space style={{marginBottom:10}} wrap>
-              <Select value={claimFilter} style={{width:170}} onChange={v=>{setClaimFilter(v);setCursor(0)}}
-                options={[{value:"unclaimed",label:"待领取"},{value:"claimed",label:"已领取"},{value:"blocked_red",label:"待关联原蓝票"},{value:"all",label:"全部"}]}/>
-              <Tag color="orange">待领取 {items.filter(r=>r.claim_status==="unclaimed").length}</Tag>
-              <Tag color="green">已领取 {items.filter(r=>r.claim_status==="claimed").length}</Tag>
-              {claimFilter==="claimed"&&<span className="muted">已领取未税合计 {claimedNet.toFixed(2)}</span>}
-              {claimFilter==="blocked_red"&&<span className="muted">红票需先关联原蓝票才能领取</span>}
-            </Space>
-            <Table rowKey="id" size="small" loading={busy} pagination={false} dataSource={items} columns={[
-              {title:"方向",width:64,render:(_,r)=>r.is_red?<Tag color="red">红票</Tag>:r.direction==="input"?"取得":"开具"},
-              {title:"发票号码",dataIndex:"invoice_no"},
-              {title:"开票日期",dataIndex:"issue_date"},
-              {title:"往来单位",dataIndex:"counterparty_name",ellipsis:true},
-              {title:"原蓝票",width:130,render:(_,r)=>r.original_invoice_no??<span className="muted">—</span>},
-              {title:"币种",dataIndex:"currency",width:70},
-              {title:"分配未税",dataIndex:"net",align:"right"},
-              {title:"分配税额",dataIndex:"tax",align:"right"},
-              {title:"领取状态",width:120,render:(_,r)=>r.claim_status==="claimed"?<Tag color="green">已领取</Tag>
-                :r.claim_status==="blocked_red"?<Tag color="volcano">待关联原蓝票</Tag>:<Tag color="orange">待领取</Tag>},
-              {title:"领取到",render:(_,r)=>r.claim_targets.length
-                ?r.claim_targets.map(c=><Tag key={c.claim_id??c.target_id} color="blue">{c.code} {c.name}</Tag>)
-                :<span className="muted">—</span>},
-            ]}/>
-        </>},
-        {key:"archive",label:"会议财务档案",children:<>
-            <Space style={{marginBottom:10}} wrap>
-              <Select style={{width:320}} placeholder="选择会议 / 项目事项" value={targetId} onChange={setTargetId}
-                options={meetings.map(t=>({value:t.id,label:t.code+" "+t.name}))}/>
-              {targetId&&canWrite&&<Button type="primary" disabled={!canWrite} onClick={()=>void openClaim()}>勾选领取发票</Button>}
-            </Space>
-            {archive&&<>
-              <Space size={24} style={{margin:"10px 0"}} wrap>
-                <span>已领取 <b>{archive.count}</b> 张</span>
-                <span>未税合计 <b>{Number(archive.total_net).toFixed(2)}</b></span>
-                <span>税额合计 <b>{Number(archive.total_tax).toFixed(2)}</b></span>
-                <Tag color="blue">{archive.target.code} {archive.target.name}</Tag>
-              </Space>
-              <Table rowKey="allocation_id" size="small" pagination={false} dataSource={archive.items}
-                locale={{emptyText:"该会议尚未领取发票，点击上方「勾选领取发票」从本业务发票池中领取"}} columns={[
-                {title:"方向",render:(_,r)=>r.direction==="input"?"取得":"开具"},
-                {title:"发票号码",dataIndex:"invoice_no"},
-                {title:"开票日期",dataIndex:"issue_date"},
-                {title:"往来单位",dataIndex:"counterparty_name",ellipsis:true},
-                {title:"领取未税",dataIndex:"net",align:"right"},
-                {title:"领取税额",dataIndex:"tax",align:"right"},
-                {title:"领取时间",dataIndex:"claimed_at",render:(v:string)=>v?v.slice(0,19).replace("T"," "):"—"},
-                {title:"操作",width:90,render:(_,r)=>(canWrite||canFinance(currentUser))
-                  ?<Button size="small" onClick={()=>{setReleaseRow(r);setReleaseReason("")}}>撤回领取</Button>
-                  :<span className="muted">—</span>},
-              ]}/>
-            </>}
-            {!targetId&&<Alert type="warning" showIcon message="请先选择一个会议；会议通过会议管理建立。"/>}
-            {businessCode!=="exhibition"&&<div style={{marginTop:18}}>
-              <h4 style={{margin:"0 0 8px"}}>合同管理</h4>
-              {canWrite&&<Space wrap style={{marginBottom:10}}>
-                <Input placeholder="内部编号，如 ZH-20261208-01" style={{width:230}} value={code} onChange={e=>setCode(e.target.value)}/>
-                <Input placeholder="会议 / 合同名称" style={{width:250}} value={name} onChange={e=>setName(e.target.value)}/>
-                <Select value={kind} style={{width:130}} onChange={setKind} options={[["meeting","会议"],["contract","合同"],["procurement","采购"],["sales","销售"],["expense","费用"],["other","其他"]].map(([value,label])=>({value,label}))}/>
-                <Button disabled={!code.trim()||!name.trim()} onClick={()=>void addTarget()}>新建</Button>
-              </Space>}
-              <Table rowKey="id" size="small" pagination={false} dataSource={contracts}
-                locale={{emptyText:"暂无合同。可在上方选择「合同」类型新建后，把发票领取到该合同。"}} columns={[
-                {title:"编号",dataIndex:"code"},{title:"名称",dataIndex:"name"},
-                {title:"已领取张数",dataIndex:"claimed_count",width:120},
-                {title:"已领取未税",dataIndex:"claimed_net",align:"right"},
-                {title:"已领取税额",dataIndex:"claimed_tax",align:"right"},
-              ]}/>
-            </div>}
-        </>},
-      ]}/>
-      <Modal open={claimOpen} title={"领取发票到 "+(targets.find(t=>t.id===targetId)?.code??"")+" "+(targets.find(t=>t.id===targetId)?.name??"")}
-        width={980} onCancel={()=>setClaimOpen(false)} onOk={()=>void submitClaim()} okText="确认领取" cancelText="取消"
-        confirmLoading={busy} okButtonProps={{disabled:!claimPick.length||!claimReason.trim()}} destroyOnClose>
-        <Alert type="info" showIcon style={{marginBottom:10}}
-          message="只列出本业务池中尚未领取的发票。一张发票只能被一个会议领取；领取后仍可从财务中心追溯原始发票，且不会生成会计凭证。"/>
-        {failure&&<Alert type="error" showIcon message={failure} style={{marginBottom:10}}/>}
-        <Table rowKey="id" size="small" pagination={false} dataSource={claimRows} scroll={{y:360}}
-          locale={{emptyText:"本业务池已无待领取发票"}}
-          rowSelection={{selectedRowKeys:claimPick,preserveSelectedRowKeys:true,onChange:k=>setClaimPick(k as number[])}}
+    const pool=<>
+        <Space style={{marginBottom:10}} wrap>
+          {scopes.length>1&&<Select placeholder="选择经营主体" style={{width:200}} value={entity} options={scopes.map(s=>({value:s.entity_id,label:s.entity_name}))} onChange={v=>{setEntity(v);setTargetId(undefined);setCursor(0)}}/>}
+          <Select value={claimFilter} style={{width:170}} onChange={v=>{setClaimFilter(v);setCursor(0)}}
+            options={[{value:"unclaimed",label:"待领取"},{value:"claimed",label:"已领取"},{value:"blocked_red",label:"待关联原蓝票"},{value:"all",label:"全部"}]}/>
+          <Tag color="orange">待领取 {items.filter(r=>r.claim_status==="unclaimed").length}</Tag>
+          <Tag color="green">已领取 {items.filter(r=>r.claim_status==="claimed").length}</Tag>
+          {claimFilter==="claimed"&&<span className="muted">已领取未税合计 {claimedNet.toFixed(2)}</span>}
+          {claimFilter==="blocked_red"&&<span className="muted">红票需先关联原蓝票才能领取</span>}
+          <Select style={{width:320}} placeholder="选择领取到的会议 / 项目" value={targetId} onChange={setTargetId}
+            options={meetings.map(t=>({value:t.id,label:meetingLabel(t)}))}/>
+          <Button type="primary" disabled={!targetId||!pick.length} onClick={()=>{setClaimReason("");setClaimOpen(true)}}>领取选中到{businessCode==="exhibition"?"合同":"项目"}</Button>
+          {!!pick.length&&<span className="muted">已选 {pick.length} 张，未税 {picked.reduce((s,r)=>s+Number(r.net),0).toFixed(2)}</span>}
+          <span className="muted">来源：发票税务的业务归属状态；项目领取只建立业务归属，不生成会计凭证</span>
+        </Space>
+        <Table<InboxRow> rowKey="id" size="small" loading={busy} pagination={false} dataSource={items}
+          style={{marginTop:10}} scroll={{x:2010}}
+          locale={{emptyText:"当前范围暂无发票"}}
+          rowSelection={{selectedRowKeys:pick,preserveSelectedRowKeys:true,onChange:k=>setPick(k as number[]),
+            getCheckboxProps:r=>({disabled:r.claim_status!=="unclaimed",name:r.invoice_no})}}
+          onRow={r=>({onDoubleClick:()=>void openFace(r)})}
+          rowClassName={r=>isOffsetRow(r)?"wos-row-red-offset":r.red_offset_status==="partial"?"wos-row-red-partial":""}
           columns={[
-            {title:"发票号码",dataIndex:"invoice_no"},{title:"开票日期",dataIndex:"issue_date"},
-            {title:"往来单位",dataIndex:"counterparty_name",ellipsis:true},
-            {title:"分配未税",dataIndex:"net",align:"right"},{title:"分配税额",dataIndex:"tax",align:"right"},
-          ]}/>
-        <div style={{margin:"10px 0"}}>
-          已选 <b>{claimPick.length}</b> 张，未税合计{" "}
-          <b>{claimRows.filter(r=>claimPick.includes(r.id)).reduce((s,r)=>s+Number(r.net),0).toFixed(2)}</b>
+          {title:"领取状态",width:150,fixed:"left",render:(_,r)=>r.claim_status==="claimed"?<Tag color="green">已领取</Tag>
+            :r.claim_status==="blocked_red"?<Tag color="volcano">待关联原蓝票</Tag>:<Tag color="orange">待领取</Tag>},
+          {title:"领取到",width:220,render:(_,r)=>r.claim_targets.length
+            ?r.claim_targets.map(c=><Tag key={c.claim_id??c.target_id} color="blue">{c.code} {c.name}</Tag>)
+            :<span className="muted">—</span>},
+          {title:"操作",width:110,render:(_,r)=>businessCode==="exhibition"&&r.claim_status==="unclaimed"
+            ?<Button size="small" type="link" onClick={()=>{setPick([r.id]);setClaimReason("");setClaimOpen(true)}}>领取到合同</Button>
+            :<Button size="small" type="link" onClick={()=>void openFace(r)}>查看发票</Button>},
+          {title:"红蓝字 / 对冲",width:150,ellipsis:{showTitle:false},render:(_,r)=>{
+            if(r.tax_status==="void"){
+              return <Tooltip title="发票已作废"><Tag color="default">已作废</Tag></Tooltip>;
+            }
+            if(r.is_red){
+              return <Tooltip title={r.original_invoice_no?`对冲蓝票：${r.original_invoice_no}`:"红字冲销"}><Tag color="red">红字冲销</Tag></Tooltip>;
+            }
+            if(r.red_offset_status==="full"){
+              return <Tooltip title={r.red_offset_invoice_nos?.length?`红票：${r.red_offset_invoice_nos.join(", ")}`:"已全额红冲"}><Tag color="default">蓝字·已全额红冲</Tag></Tooltip>;
+            }
+            if(r.red_offset_status==="partial"){
+              return <Tooltip title={r.red_offset_invoice_nos?.length?`红票：${r.red_offset_invoice_nos.join(", ")}`:"部分红冲"}><Tag color="orange">蓝字·部分红冲 (-{r.red_flushed_amount})</Tag></Tooltip>;
+            }
+            return <Tag color="blue">蓝字</Tag>;
+          }},
+          {title:"经营主体",width:180,ellipsis:{showTitle:false},render:(_,r)=>{const n=r.entity_name||entityName(r.entity_id);return <Tooltip title={n}><span>{n}</span></Tooltip>}},
+          {title:"发票号码",dataIndex:"invoice_no",width:190,ellipsis:true,render:(v:string,r)=>strike(r,v)},
+          {title:"开票日期",dataIndex:"issue_date",width:110},
+          {title:direction==="input"?"销售方":"购买方",dataIndex:"counterparty_name",width:210,ellipsis:{showTitle:false},render:(v:string)=><Tooltip title={v}><span>{v||"—"}</span></Tooltip>},
+          {title:"开票内容",width:240,ellipsis:{showTitle:false},render:(_,r)=>{const s=r.item_summary||"—";return <Tooltip title={s}><span className={isOffsetRow(r)?"wos-strike":undefined}>{s}</span></Tooltip>}},
+          {title:"税率",width:120,render:(_,r)=>{
+            const rates=[...new Set((r.tax_rates||[]).filter(Boolean))];
+            if(!rates.length) return "—";
+            return <Space size={4} wrap>{rates.map(v=><Tag key={v} color={RATE_COLORS[rateText(v).replace("%","")]??"default"}>{rateText(v)}</Tag>)}</Space>;
+          }},
+          {title:"未税金额",align:"right",width:110,render:(_,r)=>strike(r,Number(r.net).toFixed(2))},
+          {title:"税额",align:"right",width:100,render:(_,r)=>strike(r,Number(r.tax).toFixed(2))},
+          {title:"价税合计",align:"right",width:120,render:(_,r)=>strike(r,(Number(r.net)+Number(r.tax)).toFixed(2))},
+        ]}/>
+    </>;
+    return <div>
+      <div className="wos-page-header">
+        <div className="wos-page-title-row" style={{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap"}}>
+          <h1 className="wos-page-title" style={{margin:0}}>{businessCode==="exhibition"?(direction==="input"?"取得发票":"开具发票"):"发票池"}</h1>
+          <Space size={4} wrap>
+            <Tag color="default" style={{marginInlineEnd:0}}>会务项目发票池</Tag>
+            <Tag color="blue" style={{marginInlineEnd:0}}>共 {items.length}</Tag>
+            <Tag color="orange" style={{marginInlineEnd:0}}>待领取 {items.filter(r=>r.claim_status==="unclaimed").length}</Tag>
+            <Tag color="green" style={{marginInlineEnd:0}}>已领取 {items.filter(r=>r.claim_status==="claimed").length}</Tag>
+            <Tag color={pick.length?"blue":"default"} style={{marginInlineEnd:0}}>选 {pick.length}</Tag>
+            {scopes.length>1&&selected&&<Tag color="blue" style={{marginInlineEnd:0}}>{selected.entity_name}</Tag>}
+          </Space>
         </div>
-        <Input.TextArea placeholder="领取原因（必填，例如：ZH-20261208-01 公立医院高质量发展会议费用归集）"
-          value={claimReason} onChange={e=>setClaimReason(e.target.value)}/>
-      </Modal>
-      <Modal open={!!releaseRow} title={"撤回领取："+(releaseRow?.invoice_no??"")} width={560}
-        onCancel={()=>{setReleaseRow(null);setReleaseReason("")}} onOk={()=>void submitRelease()}
-        okText="确认撤回" cancelText="取消" confirmLoading={busy}
-        okButtonProps={{disabled:!releaseReason.trim(),danger:true}} destroyOnClose>
-        <Alert type="warning" showIcon style={{marginBottom:10}}
-          message="撤回后发票回到本业务发票池，可由本业务其他会议重新领取。撤回不会删除领取记录，也不影响原发票金额、税额、凭证与认证状态。"/>
-        <div style={{marginBottom:8}}>
-          发票 <b>{releaseRow?.invoice_no}</b>，领取未税 <b>{releaseRow?Number(releaseRow.net).toFixed(2):""}</b>
+        <div className="wos-header-actions">
+          <Button onClick={()=>void reload()}>刷新</Button>
+          <Button disabled={cursor===0} onClick={()=>setCursor(0)}>首页</Button>
+          <Button disabled={items.length!==100} onClick={()=>setCursor(items[items.length-1].id)}>下一批</Button>
         </div>
-        <Input.TextArea placeholder="撤回原因（必填，例如：误领取，实际属于另一场会议）"
-          value={releaseReason} onChange={e=>setReleaseReason(e.target.value)}/>
+      </div>
+      {failure&&<Alert style={{marginTop:10}} closable onClose={()=>setFailure("")} showIcon type="error" message="发票加载失败" description={failure} action={<Button size="small" onClick={()=>void reload()}>重试</Button>}/>}
+      {notice&&<Alert style={{marginTop:10}} closable onClose={()=>setNotice("")} type="success" message={notice}/>}
+      <div className="card" style={{padding:"8px 12px",marginTop:10}}>
+        {pool}
+      </div>
+      <Modal open={claimOpen} title={businessCode==="exhibition"?"领取发票到合同":"领取发票到项目"}
+        onCancel={()=>setClaimOpen(false)} onOk={()=>void submitClaim()} okText="确认领取" cancelText="取消"
+        confirmLoading={busy} okButtonProps={{disabled:!claimReason.trim()||!targetId||(businessCode==="exhibition"&&!contractId)}} destroyOnClose>
+        <Select showSearch optionFilterProp="label" optionRender={renderMeetingOption} style={{width:"100%",marginBottom:10}} placeholder="选择会议 / 项目" value={targetId} onChange={setTargetId} options={meetings.map(t=>({value:t.id,label:meetingLabel(t)}))}/>
+        {businessCode==="exhibition"&&<>
+          <Select showSearch optionFilterProp="label" style={{width:"100%",marginBottom:10}} placeholder={direction==="input"?"选择支出合同":"选择收入合同"} value={contractId} onChange={setContractId} loading={contractsLoading} disabled={!targetId||contractsLoading} options={contracts.map(c=>({value:c.id,label:`${c.contract_no} · ${c.name}${c.status==="completed"?"（已完成）":c.status==="terminated"?"（已终止）":""}`,disabled:["completed","terminated"].includes(c.status)}))} notFoundContent={contractsError?"合同加载失败":"该会议暂无对应合同"}/>
+          {contractsError&&<Alert type="error" showIcon message="合同加载失败" description={contractsError} style={{marginBottom:10}}/>}
+        </>}
+        <div style={{marginBottom:10}}>已选 <b>{pick.length}</b> 张，未税合计 <b>{picked.reduce((s,r)=>s+Number(r.net),0).toFixed(2)}</b></div>
+        <Input.TextArea placeholder="领取原因（必填，例如：会务项目费用归集）" value={claimReason} onChange={e=>setClaimReason(e.target.value)}/>
       </Modal>
-    </section>
+      {face&&<InvoicePreview data={face.data} loading={face.loading} error={face.error} close={()=>setFace(null)}
+        project={face.row.claim_targets.map(c=>`${c.code??""} ${c.name??""}`.trim()).filter(Boolean).join("、")||"未领取"}
+        actions={<Button size="small" type="primary" onClick={()=>setFace(null)}>关闭</Button>}/>}
+    </div>
 }
 
 type Membership={user_id:number;entity_id:number;business_line_id:number;can_classify:boolean};

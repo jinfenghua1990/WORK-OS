@@ -4,11 +4,11 @@ import { l1Api, type UserProfile } from "../../shared/api/l1";
 import "./login-studio.css";
 
 const DEV_ACCOUNTS = [
-  { username: "jinfenghua", label: "金丰华 · 所有者(owner)" },
-  { username: "limin", label: "李敏 · 财务复核岗(finance_approver)" },
-  { username: "chenhang", label: "陈航 · 财务制单岗(finance_clerk)" },
-  { username: "linyue", label: "林悦 · 业务运营岗(ops_clerk)" },
-  { username: "shenji", label: "审计只读 · 只读(viewer)" },
+  { username: "jinfenghua", label: "金丰华 · 所有者" },
+  { username: "limin", label: "李敏 · 财务复核岗" },
+  { username: "chenhang", label: "陈航 · 财务制单岗" },
+  { username: "linyue", label: "林悦 · 业务运营岗" },
+  { username: "shenji", label: "审计只读 · 只读审计岗" },
 ];
 
 function PaperStack() {

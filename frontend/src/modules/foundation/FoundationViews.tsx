@@ -530,33 +530,24 @@ export function DictionariesPage({ onNotify }: NotifyProps) {
   );
 }
 
-export function RbacAuditPage({ onNotify }: NotifyProps) {
-  const [tab, setTab] = useState<"audit" | "users">("audit");
-  const [users, setUsers] = useState<UserProfile[]>([]);
-  const [roles, setRoles] = useState<RoleItem[]>([]);
+export function AuditLogPage({ onNotify }: NotifyProps) {
   const [logs, setLogs] = useState<AuditLogItem[]>([]);
-
-  const loadAll = useCallback(async () => {
+  const reload = useCallback(async () => {
     try {
-      const [u, r, a] = await Promise.all([l1Api.users(), l1Api.roles(), l1Api.auditLogs(80)]);
-      setUsers(u);
-      setRoles(r);
-      setLogs(a);
+      setLogs(await l1Api.auditLogs(80));
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : "加载权限与审计日志失败");
+      onNotify(err instanceof Error ? err.message : "加载审计日志失败");
     }
   }, [onNotify]);
 
-  useEffect(() => {
-    void loadAll();
-  }, [loadAll]);
+  useEffect(() => { void reload(); }, [reload]);
 
   return (
     <div>
       <div className="wos-page-header">
         <div>
           <div className="wos-page-title-row">
-            <h1 className="wos-page-title">角色权限与只追加审计日志</h1>
+            <h1 className="wos-page-title">不可变审计流</h1>
             <span className="pill pill-success">
               <SafetyCertificateOutlined /> DB 触发器硬防篡改
             </span>
@@ -565,112 +556,252 @@ export function RbacAuditPage({ onNotify }: NotifyProps) {
             PostgreSQL 层 `trg_audit_logs_immutable` 禁止对 `audit_logs` 执行任何 UPDATE / DELETE，全链路具名留痕
           </p>
         </div>
-        <button className="btn" onClick={() => void loadAll()}>
+        <button className="btn" onClick={() => void reload()}>
           <ReloadOutlined /> 刷新日志
         </button>
       </div>
 
       <div className="card">
         <div className="wos-toolbar">
-          <div className="segmented-group">
-            <button className={`segmented-btn ${tab === "audit" ? "active" : ""}`} onClick={() => setTab("audit")}>
-              不可变审计流 <span className="segmented-count">{logs.length}</span>
-            </button>
-            <button className={`segmented-btn ${tab === "users" ? "active" : ""}`} onClick={() => setTab("users")}>
-              具名账号与 RBAC 角色 <span className="segmented-count">{users.length}</span>
-            </button>
-          </div>
+          <span className="pill pill-info">共 {logs.length} 条</span>
         </div>
+        <div className="wos-table-wrap">
+          <table className="wos-table">
+            <thead>
+              <tr>
+                <th>ID / 时间</th>
+                <th>具名操作人</th>
+                <th>动作</th>
+                <th>目标资源</th>
+                <th>变更快照 (JSONB)</th>
+              </tr>
+            </thead>
+            <tbody>
+              {logs.map((log) => (
+                <tr key={log.id}>
+                  <td className="mono">
+                    #{log.id} · {new Date(log.created_at).toLocaleString("zh-CN")}
+                  </td>
+                  <td className="cell-primary">{log.actor_username}</td>
+                  <td>
+                    <span className="pill pill-info mono">{log.action}</span>
+                  </td>
+                  <td className="mono">
+                    {log.resource_type}#{log.resource_id}
+                  </td>
+                  <td className="mono" style={{ maxWidth: 460, wordBreak: "break-all", color: "var(--text-muted)" }}>
+                    {JSON.stringify(log.after_snapshot || {})}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+}
 
-        {tab === "audit" ? (
-          <div className="wos-table-wrap">
+type UserDraft = {
+  username: string;
+  display_name: string;
+  email: string;
+  is_active: boolean;
+  roles: string[];
+};
+
+export function RbacUsersPage({ onNotify }: NotifyProps) {
+  const [users, setUsers] = useState<UserProfile[]>([]);
+  const [roles, setRoles] = useState<RoleItem[]>([]);
+  const [editing, setEditing] = useState<number | null>(null);
+  const [draft, setDraft] = useState<UserDraft | null>(null);
+  const [passwordFor, setPasswordFor] = useState<number | null>(null);
+  const [newPassword, setNewPassword] = useState("");
+  const [passwordReason, setPasswordReason] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const reload = useCallback(async () => {
+    try {
+      const [u, r] = await Promise.all([l1Api.users(), l1Api.roles()]);
+      setUsers(u);
+      setRoles(r);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "加载账号与角色失败");
+    }
+  }, [onNotify]);
+
+  useEffect(() => { void reload(); }, [reload]);
+
+  const roleName = (code: string) => roles.find((r) => r.code === code)?.name ?? code;
+
+  function beginEdit(u: UserProfile) {
+    setEditing(u.id);
+    setDraft({ username: u.username, display_name: u.display_name, email: u.email ?? "", is_active: u.is_active, roles: [...u.roles] });
+  }
+
+  async function saveEdit(u: UserProfile) {
+    if (!draft || !draft.username.trim() || !draft.display_name.trim() || !draft.roles.length) return;
+    setBusy(true);
+    try {
+      await l1Api.updateUser(u.id, {
+        username: draft.username.trim(),
+        display_name: draft.display_name.trim(),
+        email: draft.email.trim() || null,
+        is_active: draft.is_active,
+        roles: draft.roles,
+      });
+      onNotify(`账号 ${u.username} 已更新`);
+      setEditing(null);
+      setDraft(null);
+      await reload();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "保存账号失败");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function savePassword(u: UserProfile) {
+    if (newPassword.length < 8 || !passwordReason.trim()) return;
+    setBusy(true);
+    try {
+      await l1Api.resetUserPassword(u.id, newPassword, passwordReason.trim());
+      onNotify(`账号 ${u.username} 的密码已重置，其现有会话已全部失效`);
+      setPasswordFor(null);
+      setNewPassword("");
+      setPasswordReason("");
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "重置密码失败");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div>
+      <div className="wos-page-header">
+        <div>
+          <div className="wos-page-title-row">
+            <h1 className="wos-page-title">具名账号与 RBAC 角色</h1>
+            <span className="pill pill-success">
+              <SafetyCertificateOutlined /> 具名操作留痕
+            </span>
+          </div>
+          <p className="wos-page-subtitle">
+            {users.length} 个具名账号 · {roles.length} 级标准角色，所有写操作以具名账号计入只追加审计流
+          </p>
+        </div>
+        <button className="btn" onClick={() => void reload()}>
+          <ReloadOutlined /> 刷新
+        </button>
+      </div>
+
+      <div className="card">
+        <div style={{ padding: 16 }}>
+          <div className="wos-table-wrap" style={{ marginBottom: 16 }}>
             <table className="wos-table">
               <thead>
                 <tr>
-                  <th>ID / 时间</th>
-                  <th>具名操作人</th>
-                  <th>动作</th>
-                  <th>目标资源</th>
-                  <th>变更快照 (JSONB)</th>
+                  <th>用户名</th>
+                  <th>姓名</th>
+                  <th>邮箱</th>
+                  <th>RBAC 角色</th>
+                  <th>状态</th>
+                  <th style={{ width: 180 }}>操作</th>
                 </tr>
               </thead>
               <tbody>
-                {logs.map((log) => (
-                  <tr key={log.id}>
-                    <td className="mono">
-                      #{log.id} · {new Date(log.created_at).toLocaleString("zh-CN")}
-                    </td>
-                    <td className="cell-primary">{log.actor_username}</td>
+                {users.map((u) => editing === u.id && draft ? (
+                  <tr key={u.id}>
+                    <td><input className="wos-input mono" style={{ width: 150 }} value={draft.username} onChange={(e) => setDraft({ ...draft, username: e.target.value })} /></td>
+                    <td><input className="wos-input" style={{ width: 120 }} value={draft.display_name} onChange={(e) => setDraft({ ...draft, display_name: e.target.value })} /></td>
+                    <td><input className="wos-input" style={{ width: 190 }} value={draft.email} onChange={(e) => setDraft({ ...draft, email: e.target.value })} /></td>
                     <td>
-                      <span className="pill pill-info mono">{log.action}</span>
+                      <select
+                        className="wos-input"
+                        style={{ width: 190 }}
+                        value={draft.roles[0] ?? ""}
+                        onChange={(e) => setDraft({ ...draft, roles: [e.target.value] })}
+                      >
+                        {roles.map((r) => <option key={r.code} value={r.code}>{r.name}</option>)}
+                      </select>
                     </td>
-                    <td className="mono">
-                      {log.resource_type}#{log.resource_id}
+                    <td>
+                      <select
+                        className="wos-input"
+                        style={{ width: 90 }}
+                        value={draft.is_active ? "active" : "inactive"}
+                        onChange={(e) => setDraft({ ...draft, is_active: e.target.value === "active" })}
+                      >
+                        <option value="active">正常</option>
+                        <option value="inactive">停用</option>
+                      </select>
                     </td>
-                    <td className="mono" style={{ maxWidth: 460, wordBreak: "break-all", color: "var(--text-muted)" }}>
-                      {JSON.stringify(log.after_snapshot || {})}
+                    <td>
+                      <button className="btn btn-primary btn-sm" disabled={busy} onClick={() => void saveEdit(u)}>保存</button>{" "}
+                      <button className="btn btn-sm" disabled={busy} onClick={() => { setEditing(null); setDraft(null); }}>取消</button>
+                    </td>
+                  </tr>
+                ) : (
+                  <tr key={u.id}>
+                    <td className="mono cell-primary">{u.username}</td>
+                    <td className="cell-primary">{u.display_name}</td>
+                    <td style={{ color: "var(--text-secondary)" }}>{u.email ?? "—"}</td>
+                    <td>
+                      {u.roles.map((rc) => (
+                        <span key={rc} className="pill pill-info" style={{ marginRight: 6 }} title={rc}>
+                          {roleName(rc)}
+                        </span>
+                      ))}
+                    </td>
+                    <td>
+                      <span className={`pill ${u.is_active ? "pill-success" : "pill-warning"}`}>{u.is_active ? "正常" : "停用"}</span>
+                    </td>
+                    <td>
+                      <button className="btn btn-sm" onClick={() => beginEdit(u)}>编辑</button>{" "}
+                      <button className="btn btn-sm" onClick={() => { setPasswordFor(u.id); setNewPassword(""); setPasswordReason(""); }}>重置密码</button>
                     </td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
-        ) : (
-          <div style={{ padding: 16 }}>
-            <div className="wos-table-wrap" style={{ marginBottom: 16 }}>
-              <table className="wos-table">
-                <thead>
-                  <tr>
-                    <th>用户名</th>
-                    <th>姓名</th>
-                    <th>RBAC 角色</th>
-                    <th>状态</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {users.map((u) => (
-                    <tr key={u.id}>
-                      <td className="mono cell-primary">{u.username}</td>
-                      <td className="cell-primary">{u.display_name}</td>
-                      <td>
-                        {u.roles.map((rc) => (
-                          <span key={rc} className="pill pill-info" style={{ marginRight: 6 }}>
-                            {rc}
-                          </span>
-                        ))}
-                      </td>
-                      <td>
-                        <span className="pill pill-success">{u.is_active ? "正常" : "停用"}</span>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
 
-            <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 8 }}>5 级标准 RBAC 角色矩阵</div>
-            <div className="wos-table-wrap">
-              <table className="wos-table">
-                <thead>
-                  <tr>
-                    <th>角色代码</th>
-                    <th>名称</th>
-                    <th>权限边界说明</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {roles.map((r) => (
-                    <tr key={r.id}>
-                      <td className="mono cell-primary">{r.code}</td>
-                      <td className="cell-primary">{r.name}</td>
-                      <td style={{ color: "var(--text-secondary)" }}>{r.description}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+          {users.map((u) => passwordFor === u.id ? (
+            <div key={u.id} className="wos-form-section" style={{ marginBottom: 16 }}>
+              <div className="wos-form-section-title">为「{u.display_name}（{u.username}）」重置密码</div>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                <input className="wos-input" type="password" style={{ width: 220 }} placeholder="新密码（至少 8 位）" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} />
+                <input className="wos-input" style={{ width: 280 }} placeholder="重置原因（计入审计）" value={passwordReason} onChange={(e) => setPasswordReason(e.target.value)} />
+                <button className="btn btn-primary" disabled={busy || newPassword.length < 8 || !passwordReason.trim()} onClick={() => void savePassword(u)}>确认重置</button>
+                <button className="btn" disabled={busy} onClick={() => setPasswordFor(null)}>取消</button>
+                <span style={{ color: "var(--text-muted)", fontSize: 12 }}>重置后该账号所有会话立即失效，需重新登录。</span>
+              </div>
             </div>
+          ) : null)}
+
+          <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 8 }}>{roles.length} 级标准 RBAC 角色矩阵</div>
+          <div className="wos-table-wrap">
+            <table className="wos-table">
+              <thead>
+                <tr>
+                  <th>角色名称</th>
+                  <th>角色代码</th>
+                  <th>权限边界说明</th>
+                </tr>
+              </thead>
+              <tbody>
+                {roles.map((r) => (
+                  <tr key={r.id}>
+                    <td className="cell-primary">{r.name}</td>
+                    <td className="mono" style={{ color: "var(--text-muted)" }}>{r.code}</td>
+                    <td style={{ color: "var(--text-secondary)" }}>{r.description}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
-        )}
+        </div>
       </div>
     </div>
   );

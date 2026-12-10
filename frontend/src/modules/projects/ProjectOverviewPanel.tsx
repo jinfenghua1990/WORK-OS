@@ -1,19 +1,37 @@
-import { Alert, Card, Col, Empty, List, Row, Space, Statistic, Table, Tag, Timeline } from "antd";
+import { Alert, Button, Card, Col, Empty, List, Row, Space, Table, Tag, Timeline } from "antd";
 import { useEffect, useState } from "react";
 import { apiFetch } from "../../shared/api/client";
 import { issueLabel, type MeetingIssue } from "./MeetingDashboard";
-import { categoryName, money, projectTypeName, statuses } from "./projectMeta";
+import { money, projectTypeLabel, statuses } from "./projectMeta";
 
 type Row = Record<string, unknown>;
+export type SessionItem = {
+  id: number;
+  session_on: string;
+  start_time?: string | null;
+  end_time?: string | null;
+  meeting_mode?: string | null;
+  city?: string | null;
+  venue?: string | null;
+  note?: string | null;
+};
 export type OverviewDetail = {
   id: number;
   project_no: string;
   name: string;
   project_type: string;
+  meeting_mode?: string | null;
+  contract_amount?: string | null;
   city: string;
   venue: string;
   starts_on: string | null;
   ends_on: string | null;
+  start_time?: string | null;
+  end_time?: string | null;
+  customer_name?: string | null;
+  association_name?: string | null;
+  session_count?: number;
+  sessions?: SessionItem[];
   status: string;
   created_at?: string;
   entity_name?: string | null;
@@ -29,7 +47,14 @@ export type OverviewDetail = {
 };
 type Dashboard = { issue_details: MeetingIssue[] };
 const base = "/api/v1/projects/exhibitions";
-const num = (value: unknown) => (value === null || value === undefined || value === "" ? 0 : Number(value));
+const weekdays = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+const weekdayOf = (value?: string | null) => {
+  if (!value) return "";
+  const day = new Date(String(value).slice(0, 10) + "T00:00:00");
+  return Number.isNaN(day.getTime()) ? "" : weekdays[day.getDay()];
+};
+const timeOf = (value?: string | null) => (value ? String(value).slice(0, 5) : "");
+const placeText = (...values: (string | null | undefined)[]) => [...new Set(values.map((value) => String(value ?? "").trim()).filter(Boolean))].join(" · ");
 
 export function ProjectOverviewPanel({
   detail,
@@ -42,7 +67,6 @@ export function ProjectOverviewPanel({
   onOpen: (issue: MeetingIssue) => void;
   onTab: (tab: string) => void;
 }) {
-  const [budgets, setBudgets] = useState<Row[]>([]);
   const [contracts, setContracts] = useState<Row[]>([]);
   const [issues, setIssues] = useState<MeetingIssue[]>([]);
   const [error, setError] = useState("");
@@ -53,13 +77,11 @@ export function ProjectOverviewPanel({
     setLoading(true);
     setError("");
     Promise.all([
-      apiFetch<Row[]>(base + "/projects/" + detail.id + "/budgets", { signal: controller.signal }),
       apiFetch<Row[]>(base + "/projects/" + detail.id + "/contracts", { signal: controller.signal }),
       apiFetch<Dashboard>(base + "/projects/" + detail.id + "/dashboard", { signal: controller.signal }),
     ])
-      .then(([budgetRows, contractRows, dashboard]) => {
+      .then(([contractRows, dashboard]) => {
         if (controller.signal.aborted) return;
-        setBudgets(budgetRows);
         setContracts(contractRows);
         setIssues(dashboard.issue_details ?? []);
       })
@@ -72,10 +94,7 @@ export function ProjectOverviewPanel({
     return () => controller.abort();
   }, [detail.id, revision]);
 
-  const currency = detail.budget_currency ?? "CNY";
-  const booked = Number(detail.accounting_line_count??0)>0;
-  const actualTotal = budgets.reduce((sum, row) => sum + num(row.actual_amount), 0);
-  const budgetTotal = budgets.reduce((sum, row) => sum + num(row.budget_total), 0);
+  const sessions = detail.sessions ?? [];
   const signed = contracts.filter((row) => ["signed", "performing", "completed"].includes(String(row.status)));
   const signedOn = signed.map((row) => String(row.signed_on ?? "")).filter(Boolean).sort().pop();
 
@@ -98,19 +117,23 @@ export function ProjectOverviewPanel({
 
   return (
     <Row gutter={[12, 12]}>
-      <Col xs={24} lg={5}>
-        <Card size="small" title="项目基本信息" loading={loading}>
+      <Col xs={24} lg={7}>
+        <Card size="small" title="项目基础信息" loading={loading}>
           <table className="wos-kv-table" style={{ width: "100%" }}>
             <tbody>
               {[
-                ["项目编号", detail.project_no],
-                ["项目名称", detail.name],
-                ["项目类型", projectTypeName(detail.project_type)],
-                ["举办地点", [detail.city, detail.venue].filter(Boolean).join(" · ") || "—"],
-                ["举办时间", [detail.starts_on, detail.ends_on].filter(Boolean).join(" ~ ") || "—"],
+                ["会议编号", detail.project_no],
+                ["会议名称", detail.name],
+                ["客户名称", detail.customer_name || "—"],
+                ["协会名称", detail.association_name || "—"],
+                ["会议形式", projectTypeLabel(detail.project_type, detail.meeting_mode)],
+                ["日期", detail.starts_on ? detail.starts_on + "（" + weekdayOf(detail.starts_on) + "）" + (detail.ends_on && detail.ends_on !== detail.starts_on ? " ~ " + detail.ends_on : "") : "—"],
+                ["时间", detail.start_time || detail.end_time ? [timeOf(detail.start_time), timeOf(detail.end_time)].filter(Boolean).join(" - ") : "—"],
+                ["地点 / 线上平台", placeText(detail.city, detail.venue) || "—"],
                 ["经营主体", detail.entity_name ?? "—"],
-                ["项目负责人", detail.owner_name ?? "待指定"],
+                ["负责人", detail.owner_name ?? "待指定"],
                 ["项目状态", statuses[detail.status] ?? detail.status],
+                ["合同金额", Number(detail.contract_amount ?? 0) > 0 ? money(detail.contract_amount, detail.budget_currency ?? "CNY") : "—"],
               ].map(([label, value]) => (
                 <tr key={label}>
                   <th style={{ textAlign: "left", fontWeight: 400, color: "var(--text-muted, inherit)", width: 92, verticalAlign: "top" }}>{label}</th>
@@ -121,60 +144,43 @@ export function ProjectOverviewPanel({
           </table>
         </Card>
       </Col>
-      <Col xs={24} lg={13}>
-        <Card size="small" title="项目核心数据（实时汇总）" loading={loading}>
+      <Col xs={24} lg={10}>
+        <Card
+          size="small"
+          title={`场次（${sessions.length}）`}
+          loading={loading}
+          extra={<Button size="small" type="link" onClick={() => onTab("sessions")}>管理场次</Button>}
+        >
           {error && <Alert type="error" showIcon message={error} style={{ marginBottom: 8 }} />}
-          <Row gutter={[8, 8]}>
-            {[
-              ["预算总额", money(budgetTotal || detail.budget_total, currency)],
-              ["实际发生", money(detail.actual_expense, currency)],
-              ["已入账收入", booked?money(detail.accounting_revenue, detail.accounting_currency??undefined):"未入账"],
-              ["已过账损益", booked?money(detail.accounting_profit, detail.accounting_currency??undefined):"未入账"],
-            ].map(([title, value]) => (
-              <Col key={title} xs={12} sm={6}>
-                <Card size="small">
-                  <Statistic title={title} value={value} valueStyle={{ fontSize: 18 }} />
-                </Card>
-              </Col>
-            ))}
-          </Row>
-          <Alert
-            type="info"
-            showIcon
-            style={{ margin: "10px 0" }}
-            message="预算及登记费用为业务口径；收入和损益仅依据已过账总账，与会务清单一致。"
-          />
-          <h4 style={{ margin: "4px 0 8px" }}>收支构成（按科目）</h4>
-          <Table
+          <Table<SessionItem>
             size="small"
-            rowKey="category"
+            rowKey="id"
             pagination={false}
-            dataSource={budgets}
-            locale={{ emptyText: "尚未设置分类预算" }}
+            dataSource={sessions}
+            locale={{ emptyText: "本会议暂无场次，可在「场次」页签新增" }}
             columns={[
-              { title: "科目类别", dataIndex: "category", render: (value: unknown) => categoryName(value) },
-              { title: "预算金额", dataIndex: "budget_total", align: "right", render: (value: unknown) => money(value) },
-              { title: "实际发生", dataIndex: "actual_amount", align: "right", render: (value: unknown) => money(value) },
+              { title: "日期", dataIndex: "session_on", width: 110, render: (value: string) => value || "—" },
+              { title: "星期", width: 64, render: (_: unknown, row: SessionItem) => weekdayOf(row.session_on) || "—" },
               {
-                title: "占比",
-                align: "right",
-                width: 90,
-                render: (_: unknown, row: Row) =>
-                  actualTotal > 0 ? ((num(row.actual_amount) / actualTotal) * 100).toFixed(1) + "%" : "—",
+                title: "时间",
+                width: 120,
+                render: (_: unknown, row: SessionItem) =>
+                  row.start_time || row.end_time ? [timeOf(row.start_time), timeOf(row.end_time)].filter(Boolean).join(" - ") : "—",
               },
+              {
+                title: "会议形式",
+                width: 90,
+                render: (_: unknown, row: SessionItem) =>
+                  row.meeting_mode === "online" ? "线上" : row.meeting_mode === "offline" ? "线下" : "—",
+              },
+              { title: "城市", dataIndex: "city", width: 100, render: (value: unknown) => String(value || "—") },
+              { title: "地点 / 线上平台", dataIndex: "venue", render: (value: unknown) => String(value || "—") },
+              { title: "备注", dataIndex: "note", render: (value: unknown) => String(value || "—") },
             ]}
-            summary={() => (
-              <Table.Summary.Row>
-                <Table.Summary.Cell index={0}>合计</Table.Summary.Cell>
-                <Table.Summary.Cell index={1} align="right">{money(budgetTotal)}</Table.Summary.Cell>
-                <Table.Summary.Cell index={2} align="right">{money(actualTotal)}</Table.Summary.Cell>
-                <Table.Summary.Cell index={3} align="right">{actualTotal > 0 ? "100.0%" : "—"}</Table.Summary.Cell>
-              </Table.Summary.Row>
-            )}
           />
         </Card>
       </Col>
-      <Col xs={24} lg={6}>
+      <Col xs={24} lg={7}>
         <Card size="small" title="项目进度" loading={loading}>
           <Timeline
             items={progress.map((node) => ({

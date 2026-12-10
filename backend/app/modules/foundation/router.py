@@ -34,6 +34,7 @@ from app.modules.foundation.schemas import (
     LoginRequest,
     PartyCreateRequest,
     PartyOut,
+    PasswordResetRequest,
     RoleOut,
     TaxRateCreateRequest,
     TaxRateOut,
@@ -41,6 +42,7 @@ from app.modules.foundation.schemas import (
     UomOut,
     UserCreateRequest,
     UserOut,
+    UserUpdateRequest,
 )
 
 router = APIRouter(prefix="/api/v1/foundation", tags=["foundation"])
@@ -161,6 +163,44 @@ def create_user(
         email=u.email,
         is_active=u.is_active,
         roles=roles,
+        created_at=u.created_at,
+    )
+
+
+@router.patch("/users/{user_id}", response_model=UserOut)
+def update_user(
+    user_id: int,
+    payload: UserUpdateRequest,
+    actor: CurrentUser = Depends(require_roles("owner")),
+    db: Session = Depends(get_db),
+) -> UserOut:
+    u, roles = service.update_user(db, user_id, payload, actor)
+    return UserOut(
+        id=u.id,
+        username=u.username,
+        display_name=u.display_name,
+        email=u.email,
+        is_active=u.is_active,
+        roles=roles,
+        created_at=u.created_at,
+    )
+
+
+@router.post("/users/{user_id}/reset-password", response_model=UserOut)
+def reset_user_password(
+    user_id: int,
+    payload: PasswordResetRequest,
+    actor: CurrentUser = Depends(require_roles("owner")),
+    db: Session = Depends(get_db),
+) -> UserOut:
+    u = service.reset_password(db, user_id, payload, actor)
+    return UserOut(
+        id=u.id,
+        username=u.username,
+        display_name=u.display_name,
+        email=u.email,
+        is_active=u.is_active,
+        roles=service.get_user_roles(db, u.id),
         created_at=u.created_at,
     )
 

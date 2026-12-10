@@ -31,6 +31,85 @@ def _setup(client) -> tuple[int, dict, dict]:
     return entity_id, lines, users
 
 
+def test_meeting_number_mode_and_contract_amount(stage2_client) -> None:
+    client, _ = stage2_client
+    _login(client, "jinfenghua")
+    entity_id, lines, users = _setup(client)
+
+    first = client.post(
+        BASE + "/projects",
+        json={
+            "entity_id": entity_id,
+            "name": "线上学术会议",
+            "project_type": "meeting",
+            "meeting_mode": "online",
+            "starts_on": "2027-02-18",
+            "ends_on": "2027-02-19",
+            "start_time": "09:00",
+            "end_time": "17:30",
+            "customer_name": "华东医学会",
+            "association_name": "省医学会",
+            "contract_amount": "88000",
+        },
+    )
+    assert first.status_code == 200, first.text
+    project = first.json()
+    assert project["project_no"] == "ZH-20270218"
+    assert project["meeting_mode"] == "online"
+    assert project["start_time"] == "09:00:00"
+    assert project["end_time"] == "17:30:00"
+    assert project["customer_name"] == "华东医学会"
+    assert project["association_name"] == "省医学会"
+    assert project["contract_amount"] == "88000.0000"
+    assert project["contract_income"] == "88000.0000"
+
+    contracts = client.get(BASE + f"/projects/{project['id']}/contracts")
+    assert contracts.status_code == 200, contracts.text
+    main = next(row for row in contracts.json() if row["contract_role"] == "income_main")
+    assert main["name"] == "项目主合同"
+    assert main["gross_amount"] == "88000.0000"
+    assert main["status"] == "signed"
+
+    second = client.post(
+        BASE + "/projects",
+        json={
+            "entity_id": entity_id,
+            "name": "同日线下会议",
+            "project_type": "meeting",
+            "meeting_mode": "offline",
+            "starts_on": "2027-02-18",
+            "ends_on": "2027-02-18",
+        },
+    )
+    assert second.status_code == 200, second.text
+    assert second.json()["project_no"] == "ZH-20270218-02"
+    assert second.json()["meeting_mode"] == "offline"
+    assert second.json()["contract_amount"] is None
+
+    updated = client.put(
+        BASE + f"/projects/{project['id']}",
+        json={
+            "contract_amount": "99000.50",
+            "meeting_mode": "offline",
+            "start_time": "13:30",
+            "end_time": "18:00",
+            "customer_name": "华南医学会",
+            "association_name": "",
+        },
+    )
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["contract_amount"] == "99000.5000"
+    assert updated.json()["meeting_mode"] == "offline"
+    assert updated.json()["start_time"] == "13:30:00"
+    assert updated.json()["end_time"] == "18:00:00"
+    assert updated.json()["customer_name"] == "华南医学会"
+    assert updated.json()["association_name"] == ""
+    contracts = client.get(BASE + f"/projects/{project['id']}/contracts").json()
+    mains = [row for row in contracts if row["contract_role"] == "income_main"]
+    assert len(mains) == 1
+    assert mains[0]["gross_amount"] == "99000.5000"
+
+
 def test_exhibition_project_full_framework(stage2_client) -> None:
     client, _ = stage2_client
     _login(client, "jinfenghua")

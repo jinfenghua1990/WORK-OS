@@ -151,12 +151,6 @@ const GROUPS: { key: string; label: string; rows: WorkbenchEntry[] }[] = [
         icon: <ProjectOutlined />,
       },
       {
-        path: "/projects/meetings/overview",
-        label: "会务总览",
-        detail: "按主体核对各会议已归属损益",
-        icon: <ProjectOutlined />,
-      },
-      {
         path: "/projects/alsvid",
         label: "ALSVID 业务对接",
         detail: "外部系统事件入账",

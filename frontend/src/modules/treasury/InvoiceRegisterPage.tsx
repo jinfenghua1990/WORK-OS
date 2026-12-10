@@ -1,4 +1,4 @@
-import { Alert, Button, Input, Modal, Select, Space, Table, Tag, Tooltip } from "antd";
+import { Alert, Button, Checkbox, Input, Modal, Popover, Select, Space, Table, Tag, Tooltip } from "antd";
 import { InfoCircleOutlined } from "@ant-design/icons";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { apiFetch } from "../../shared/api/client";
@@ -21,6 +21,15 @@ const taxLabels: Record<string, string> = {
 };
 const empty: InvoiceRegisterDTO = {items:[],total:0,scope_total:0,unassigned:0,page:1,page_size:50};
 const RATE_COLORS: Record<string,string> = {"13":"blue","9":"cyan","6":"purple","3":"orange","1":"gold","0":"default"};
+const RAW_INVOICE_COLUMNS = [
+  ["序号","序号"],["数电发票号码","数电发票号码"],["销方识别号","销方识别号"],["销方名称","销方名称"],
+  ["购方识别号","购方识别号"],["购买方名称","购买方名称"],["税收分类编码","税收分类编码"],
+  ["特定业务类型","特定业务类型"],["货物或应税劳务名称","货物或应税劳务名称"],["规格型号","规格型号"],
+  ["单位","单位"],["数量","数量"],["单价","单价"],["税率","税率"],["发票来源","发票来源"],
+  ["发票状态","发票状态"],["是否正数发票","是否正数发票"],["发票风险等级","发票风险等级"],
+  ["开票人","开票人"],["明细金额","明细金额"],["明细税额","明细税额"],["明细价税合计","明细价税合计"],
+] as const;
+const DEFAULT_RAW_COLUMNS = ["数电发票号码","销方识别号","购买方名称","货物或应税劳务名称","税收分类编码"];
 const rateText=(value:string)=>{
   const n=Number(value);
   if(!Number.isFinite(n)) return value;
@@ -76,6 +85,17 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
   const [batchBusy,setBatchBusy]=useState(false);
   const [batchError,setBatchError]=useState("");
   const [batchResult,setBatchResult]=useState<{updated:number;skipped:{id:number;invoice_no:string;reason:string}[]}|null>(null);
+  const rawColumnStorageKey=`workos.invoice-register.columns.${direction}`;
+  const [rawColumns,setRawColumns]=useState<string[]>(()=>{
+    try{
+      const saved=localStorage.getItem(`workos.invoice-register.columns.${direction}`);
+      const parsed=saved?JSON.parse(saved):null;
+      return Array.isArray(parsed)?parsed.filter((v):v is string=>typeof v==="string"):DEFAULT_RAW_COLUMNS.slice();
+    }catch{return DEFAULT_RAW_COLUMNS.slice()}
+  });
+  useEffect(()=>{
+    try{localStorage.setItem(rawColumnStorageKey,JSON.stringify(rawColumns))}catch{/* browser storage may be disabled */}
+  },[rawColumnStorageKey,rawColumns]);
 
   const activeLines=lines.filter(l=>l.is_active&&["coffee","exhibition","alsvid","shared"].includes(l.code));
 
@@ -268,6 +288,16 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
     ()=>Array.from(new Set([autoRows,20,50,100])).sort((a,b)=>a-b).map(String),
     [autoRows],
   );
+  const extraInvoiceColumns = RAW_INVOICE_COLUMNS.filter(([key])=>rawColumns.includes(key)).map(([key,title])=>({
+    title,
+    key:`raw-${key}`,
+    width:150,
+    ellipsis:{showTitle:false},
+    render:(_:unknown,r:InvoiceDTO)=>{
+      const value=r.raw_invoice_fields?.[key]??"";
+      return <Tooltip title={value}><span>{value||"—"}</span></Tooltip>;
+    },
+  }));
 
   if(!canRead) return <Alert type="warning" showIcon message="当前账号无权读取完整财务发票清单" description="后续业务负责人通过本项目财务单据入口查看自己的分配记录。"/>;
   return <div>
@@ -282,6 +312,15 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
         </Space>}
       </div>
       <div className="wos-header-actions">
+        <Popover trigger="click" placement="bottomRight" content={<div style={{maxWidth:380}}>
+          <div style={{fontWeight:600,marginBottom:8}}>选择要显示的原始字段</div>
+          <Checkbox.Group value={rawColumns} onChange={v=>setRawColumns(v as string[])}
+            options={RAW_INVOICE_COLUMNS.map(([value,label])=>({value,label}))}
+            style={{display:"grid",gridTemplateColumns:"repeat(2,minmax(145px,1fr))",gap:"8px 12px"}}/>
+          <Button size="small" style={{marginTop:10}} onClick={()=>setRawColumns(DEFAULT_RAW_COLUMNS.slice())}>恢复常用列</Button>
+        </div>}>
+          <Button>列设置</Button>
+        </Popover>
         <Button onClick={()=>setReload(n=>n+1)}>刷新</Button>
         <Button onClick={()=>onNavigate("/treasury/invoices-assignment")}>多项目拆分归属</Button>
         <Button onClick={()=>void history()}>导入批次</Button><Button onClick={()=>onNavigate("/evidence/files")}>原件中心</Button>
@@ -378,6 +417,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
           {title:"发票号码",dataIndex:"invoice_no",width:190,ellipsis:true,render:(v:string,r)=>strike(r,v)},
           {title:"开票日期",dataIndex:"issue_date",width:110},
           {title:direction==="input"?"销售方":"购买方",dataIndex:"counterparty_name",width:210,ellipsis:{showTitle:false},render:(v:string)=><Tooltip title={v}><span>{v||"—"}</span></Tooltip>},
+          ...extraInvoiceColumns,
           {title:"开票内容",width:240,ellipsis:{showTitle:false},render:(_,r)=>{const s=itemSummary(r);return <Tooltip title={s}><span className={isOffsetRow(r)?"wos-strike":undefined}>{s}</span></Tooltip>}},
           {title:"税率",width:120,render:(_,r)=>{
             const rates=[...new Set(r.lines.map(l=>l.tax_rate).filter(Boolean))];

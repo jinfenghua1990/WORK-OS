@@ -133,6 +133,7 @@ export interface InvoiceLineDTO {
 }
 
 export interface InvoiceDTO {
+  raw_invoice_fields?: Record<string, string>;
   allocation_status?: "unassigned" | "partial" | "assigned" | "invalid";
   allocation_count?: number;
   legacy_only?: boolean;

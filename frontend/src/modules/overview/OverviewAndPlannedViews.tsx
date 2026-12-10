@@ -87,7 +87,7 @@ export function CockpitPage({ onNavigate }: { onNavigate: (path: string) => void
           </div>
         </div>
 
-        <div className="card kpi-card clickable" onClick={() => onNavigate("/foundation/rbac")}>
+        <div className="card kpi-card clickable" onClick={() => onNavigate("/foundation/audit")}>
           <div className="kpi-top">
             <span>不可篡改审计日志</span>
             <span className="pill pill-success">DB 触发器锁</span>

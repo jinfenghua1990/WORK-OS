@@ -1,10 +1,10 @@
 import { CheckCircleOutlined, CloseOutlined, DownOutlined, LogoutOutlined, RightOutlined, SearchOutlined } from "@ant-design/icons";
 import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
-import { BrowserRouter, useLocation, useNavigate } from "react-router-dom";
+import { BrowserRouter, Navigate, useLocation, useNavigate } from "react-router-dom";
 import { ALL_NAV_ITEMS, findDomainByPath, findNavItem, NAV_DOMAINS } from "./navigation";
 import { SixStageImportPage } from "../modules/evidence/EvidenceViews";
 import { OriginalArchive } from "../modules/evidence/OriginalArchive";
-import { DictionariesPage, MasterDataPage, RbacAuditPage } from "../modules/foundation/FoundationViews";
+import { AuditLogPage, DictionariesPage, MasterDataPage, RbacUsersPage } from "../modules/foundation/FoundationViews";
 import { LoginView } from "../modules/foundation/LoginView";
 import {
   AccountsAndPeriodsPage,
@@ -20,9 +20,8 @@ import {
   PersonalAdvancesPage,
   TaxReconciliationPage,
 } from "../modules/treasury/TreasuryViews";
-import { MeetingsOverview } from "../modules/projects/MeetingsOverview";
 import { ExhibitionWorkspace } from "../modules/projects/ExhibitionWorkspace";
-import { MeetingSettlementWorkspace } from "../modules/projects/MeetingSettlementWorkspace";
+import { MeetingCalendar } from "../modules/projects/MeetingCalendar";
 import { InvoiceRegisterPage } from "../modules/treasury/InvoiceRegisterPage";
 import { CoffeeInventoryPage, CoffeeItemArchivePage, CoffeePackagingRecipePage, CoffeeProcurementPage, CoffeeSalesPage } from "../modules/coffee/CoffeeViews";
 import { BusinessScopeAdmin, FinanceAssignmentPage, ProjectInvoiceInbox, SharedInvoicePage } from "../modules/business_bridge/BusinessBridgePages";
@@ -169,12 +168,9 @@ function AuthenticatedWorkbench({
     [navigate],
   );
 
-  // 旧地址兼容：旧采购页跳转到采购正品；旧合作资金页跳转到统一结算模块的合作资金 TAB。
   useEffect(() => {
     if (location.pathname === "/coffee/procurement") {
       navigate("/coffee/purchase/finished", { replace: true });
-    } else if (location.pathname === "/projects/meetings/funding") {
-      navigate("/projects/meetings/settlement?view=funding", { replace: true });
     }
   }, [location.pathname, navigate]);
 
@@ -200,7 +196,11 @@ function AuthenticatedWorkbench({
       case "/foundation/dictionaries":
         return <DictionariesPage onNotify={showToast} />;
       case "/foundation/rbac":
-        return <RbacAuditPage onNotify={showToast} />;
+        return <Navigate to="/foundation/audit" replace />;
+      case "/foundation/audit":
+        return <AuditLogPage onNotify={showToast} />;
+      case "/foundation/users":
+        return <RbacUsersPage onNotify={showToast} />;
       case "/foundation/business-scope":
         return <BusinessScopeAdmin />;
       case "/evidence/files":
@@ -239,19 +239,23 @@ function AuthenticatedWorkbench({
       case "/shared/invoices":
         return <SharedInvoicePage currentUser={user} onNavigate={goPath} />;
       case "/coffee/invoices":
-        return <ProjectInvoiceInbox businessCode="coffee" currentUser={user} />;
-      case "/projects/meetings/overview":
-        return <MeetingsOverview />;
-      case "/projects/exhibitions":
-        return <ExhibitionWorkspace key="meetings" currentUser={user} />;
-      case "/projects/meetings/settlement":
-        return <MeetingSettlementWorkspace key="meeting-settlement" currentUser={user} initialTab={new URLSearchParams(location.search).get("view")==="funding"?"funding":"settlement"} />;
+        return <ProjectInvoiceInbox businessCode="coffee" />;
+      case "/projects/exhibitions": {
+        const focusId = Number(new URLSearchParams(location.search).get("project"));
+        return <ExhibitionWorkspace key={`meetings-${focusId > 0 ? focusId : 0}`} currentUser={user} initialProjectId={focusId > 0 ? focusId : undefined} />;
+      }
+      case "/projects/meetings/calendar":
+        return <MeetingCalendar currentUser={user} />;
       case "/projects/exhibitions/team":
         return <ExhibitionWorkspace key="team" currentUser={user} team />;
       case "/projects/exhibitions/invoices":
-        return <ProjectInvoiceInbox businessCode="exhibition" currentUser={user} />;
+        return <ProjectInvoiceInbox businessCode="exhibition" initialDirection="input" />;
+      case "/projects/exhibitions/invoices-in":
+        return <ProjectInvoiceInbox key="exhibition-input" businessCode="exhibition" initialDirection="input" />;
+      case "/projects/exhibitions/invoices-out":
+        return <ProjectInvoiceInbox key="exhibition-output" businessCode="exhibition" initialDirection="output" />;
       case "/projects/alsvid/invoices":
-        return <ProjectInvoiceInbox businessCode="alsvid" currentUser={user} />;
+        return <ProjectInvoiceInbox businessCode="alsvid" />;
       case "/coffee/items":
         return <CoffeeItemArchivePage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       case "/coffee/recipes":

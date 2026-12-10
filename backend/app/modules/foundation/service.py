@@ -6,7 +6,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
 from app.core.errors import AppError
@@ -34,6 +34,8 @@ from app.modules.foundation.schemas import (
     TaxRateCreateRequest,
     UomCreateRequest,
     UserCreateRequest,
+    PasswordResetRequest,
+    UserUpdateRequest,
 )
 
 
@@ -184,6 +186,72 @@ def create_user(db: Session, req: UserCreateRequest, actor: CurrentUser) -> tupl
     db.commit()
     db.refresh(user)
     return user, assigned
+
+
+def update_user(db: Session, user_id: int, req: UserUpdateRequest, actor: CurrentUser) -> tuple[User, list[str]]:
+    user = db.get(User, user_id)
+    if not user:
+        raise AppError("USER_NOT_FOUND", "账号不存在", status_code=404)
+    before = {"username": user.username, "display_name": user.display_name, "email": user.email,
+              "is_active": user.is_active, "roles": get_user_roles(db, user_id)}
+    duplicate = db.execute(select(User).where(User.username == req.username.strip(), User.id != user_id)).scalar_one_or_none()
+    if duplicate:
+        raise AppError("DUPLICATE_USERNAME", f"用户名 {req.username} 已被占用", status_code=409)
+    role_rows = db.execute(select(Role).where(Role.code.in_(req.roles))).scalars().all()
+    if len(role_rows) != len(set(req.roles)):
+        raise AppError("INVALID_ROLE", "包含未定义的 RBAC 角色代码", status_code=400)
+    if actor.id == user_id and (not req.is_active or "owner" not in req.roles):
+        raise AppError("SELF_LOCKOUT", "不能停用自己或移除自己的所有者角色", status_code=400)
+
+    user.username = req.username.strip()
+    user.display_name = req.display_name.strip()
+    user.email = req.email.strip() if req.email and req.email.strip() else None
+    user.is_active = req.is_active
+    db.execute(delete(UserRole).where(UserRole.user_id == user_id))
+    db.flush()
+    for r in role_rows:
+        db.add(UserRole(user_id=user_id, role_id=r.id))
+    assigned = sorted(r.code for r in role_rows)
+    if not req.is_active:
+        db.execute(update(UserSession).where(UserSession.user_id == user_id,
+                                             UserSession.revoked_at.is_(None)).values(revoked_at=datetime.now(timezone.utc)))
+    write_audit_log(
+        db,
+        actor_user_id=actor.id,
+        actor_username=actor.username,
+        action="user.update",
+        resource_type="user",
+        resource_id=user_id,
+        before_snapshot=before,
+        after_snapshot={"username": user.username, "display_name": user.display_name,
+                        "email": user.email, "is_active": user.is_active, "roles": assigned},
+        ip_address=actor.ip_address,
+    )
+    db.commit()
+    db.refresh(user)
+    return user, assigned
+
+
+def reset_password(db: Session, user_id: int, req: PasswordResetRequest, actor: CurrentUser) -> User:
+    user = db.get(User, user_id)
+    if not user:
+        raise AppError("USER_NOT_FOUND", "账号不存在", status_code=404)
+    user.password_hash = hash_password(req.password)
+    db.execute(update(UserSession).where(UserSession.user_id == user_id,
+                                         UserSession.revoked_at.is_(None)).values(revoked_at=datetime.now(timezone.utc)))
+    write_audit_log(
+        db,
+        actor_user_id=actor.id,
+        actor_username=actor.username,
+        action="user.password_reset",
+        resource_type="user",
+        resource_id=user_id,
+        after_snapshot={"username": user.username, "reason": req.reason},
+        ip_address=actor.ip_address,
+    )
+    db.commit()
+    db.refresh(user)
+    return user
 
 
 def create_entity(db: Session, req: EntityCreateRequest, actor: CurrentUser) -> Entity:
