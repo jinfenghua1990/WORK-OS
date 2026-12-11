@@ -4,6 +4,7 @@ No journal, bank transaction, original document, or reimbursement is written her
 """
 from datetime import datetime, timezone
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -19,6 +20,7 @@ from app.modules.treasury.models import BankTransaction, BankTxAllocation, Invoi
 from app.modules.business_bridge.models import alloc, classify
 from .models import (ExhibitionFinanceLink as Link, ExhibitionFunding, ExhibitionPayment,
                      ExhibitionExpense, ExhibitionProject, ExhibitionTargetLink, ExhibitionFundingPayout, ExhibitionExpensePaymentRef)
+from .models import ExhibitionExpensePayerSplit
 
 Kind = Literal["funding", "payment", "expense", "payout"]
 TARGETS = {"funding": ExhibitionFunding, "payment": ExhibitionPayment, "expense": ExhibitionExpense, "payout": ExhibitionFundingPayout}
@@ -30,6 +32,7 @@ class LinkIn(BaseModel):
     kind: Kind
     target_id: int = Field(gt=0)
     source_id: int = Field(gt=0)
+    split_id: int | None = Field(default=None,gt=0)
     reason: str = Field(min_length=1, max_length=500)
 
 
@@ -110,6 +113,26 @@ def reserved_expense(db,expense,payment_ids=None):
                   if x.bank_tx_id is not None),ZERO)
     ids=expense_payment_ids(db,expense) if payment_ids is None else payment_ids
     return directly+sum((db.get(ExhibitionPayment,i).amount for i in ids),ZERO)
+
+
+def split_record(db, split_id, expense_id=None, lock=False):
+    q=select(ExhibitionExpensePayerSplit).where(ExhibitionExpensePayerSplit.id==split_id)
+    if expense_id is not None:q=q.where(ExhibitionExpensePayerSplit.expense_id==expense_id)
+    if lock:q=q.with_for_update()
+    split=db.execute(q).scalar_one_or_none()
+    if not split:fail("PAYER_SPLIT_NOT_FOUND","费用付款分摊不存在",404)
+    return split
+
+
+def split_proxy(expense,split):
+    return SimpleNamespace(**{**{c:getattr(expense,c) for c in ("id","project_id","entity_id","business_line_id","contract_id")},
+        "amount":split.amount,"payer_type":split.payer_type,"payer_user_id":split.payer_user_id,
+        "reimbursement_status":"self_paid" if split.reimbursement_intent=="self_paid" else "pending"})
+
+
+def split_reserved(db,split):
+    return sum((db.get(BankTransaction,x.bank_tx_id).amount for x in db.execute(select(Link).where(
+        Link.expense_split_id==split.id,Link.released_at.is_(None),Link.bank_tx_id.is_not(None))).scalars()),ZERO)
 
 
 def expense_payment_views(db,expense,project):
@@ -252,19 +275,21 @@ def reimbursement_state(db, advance):
 
 
 def link_view(db, link, kind, target, project):
+    split=db.get(ExhibitionExpensePayerSplit,link.expense_split_id) if link.expense_split_id else None
+    finance_target=split_proxy(target,split) if split and kind=="expense" else target
     out={"id":link.id,"reason":link.reason,"source_id":link.bank_tx_id or link.advance_item_id,
-         "state":"invalid","amount":"0","accounts":[]}
+         "state":"invalid","amount":"0","accounts":[],"split_id":link.expense_split_id}
     try:
         if link.bank_tx_id is not None:
             tx=db.get(BankTransaction,link.bank_tx_id)
             out.update(bank_tx_id=tx.id,reference=tx.source_key,amount=str(tx.amount),currency=tx.currency_code,date=tx.tx_date.isoformat(),counterparty=tx.counterparty_raw)
-            accounts=bank_check(db,kind,target,project,tx)
+            accounts=bank_check(db,kind,finance_target,project,tx)
             out.update(accounts=accounts,state="verified")
         else:
             item=db.get(PersonalAdvanceItem,link.advance_item_id)
             adv=db.get(PersonalAdvance,item.advance_id)
             out.update(reference=adv.advance_no,amount=str(item.amount),currency=adv.currency_code,date=adv.claim_date.isoformat())
-            inv,party=advance_check(db,target,project,item,adv)
+            inv,party=advance_check(db,finance_target,project,item,adv)
             out.update(invoice_no=inv.invoice_no,employee_name=party.name,state=reimbursement_state(db,adv))
             # A batch/partial reimbursement can involve multiple invoices. Only a
             # one-item reimbursement paid by a single exact bank settlement is a 1:1 bank reference.
@@ -295,9 +320,12 @@ def enrich(db, kind, target, project, data):
     data["finance_state"]=links[0]["state"] if kind!="funding" and links else ("verified" if links and all(x["state"]=="verified" for x in links) else "needs_review" if links else "unmatched")
     if kind=="expense":
         if target.payer_type!="employee":
-            if any(x["state"]!="verified" for x in links) or verified>target.amount:
+            splits=db.execute(select(ExhibitionExpensePayerSplit).where(
+                ExhibitionExpensePayerSplit.expense_id==target.id)).scalars().all() if target.payer_type=="mixed" else []
+            acceptable={"verified","reimbursed"}
+            if any(x["state"] not in acceptable for x in links) or verified>target.amount:
                 data["finance_state"]="needs_review"
-            elif verified==target.amount and links:
+            elif verified+sum((s.amount for s in splits if s.payer_type=="employee" and s.reimbursement_intent=="self_paid"),ZERO)==target.amount and (links or splits):
                 data["finance_state"]="verified"
             elif verified>ZERO:
                 data["finance_state"]="partial_payment"
@@ -310,28 +338,30 @@ def enrich(db, kind, target, project, data):
     return data
 
 
-def candidates(db, kind, target_id, after_id, u):
+def candidates(db, kind, target_id, after_id, u, split_id=None):
     require_finance(u)
     target, project=target_record(db,kind,target_id)
     guard_project(project)
+    split=split_record(db,split_id,target.id) if split_id is not None and kind=="expense" else None
+    finance_target=split_proxy(target,split) if split else target
     if kind=="payout" and target.cancelled_at:
         fail("PAYOUT_CANCELLED","已取消的付款计划不能匹配流水")
     entity,line,pid,currency=scope_values(target,project)
     result=[]
-    if kind=="expense" and target.payer_type=="employee":
+    if kind=="expense" and finance_target.payer_type=="employee":
         q=select(PersonalAdvanceItem,PersonalAdvance).join(PersonalAdvance,PersonalAdvance.id==PersonalAdvanceItem.advance_id).where(
             PersonalAdvance.entity_id==entity,PersonalAdvance.currency_code==currency,
             PersonalAdvanceItem.business_line_id==line, PersonalAdvanceItem.project_id==pid,
-            PersonalAdvanceItem.amount==target.amount,PersonalAdvanceItem.is_active_binding.is_(True),
+            PersonalAdvanceItem.amount==finance_target.amount,PersonalAdvanceItem.is_active_binding.is_(True),
             PersonalAdvanceItem.id>after_id,
             ~select(Link.id).where(Link.advance_item_id==PersonalAdvanceItem.id,Link.released_at.is_(None)).exists()
         ).order_by(PersonalAdvanceItem.id).limit(100)
         raw=db.execute(q).all()
         for item,adv in raw:
             try:
-                inv,party=advance_check(db,target,project,item,adv)
+                inv,party=advance_check(db,finance_target,project,item,adv)
                 result.append({"id":item.id,"reference":adv.advance_no,"date":adv.claim_date.isoformat(),
-                    "amount":str(item.amount),"currency":currency,"counterparty":party.name,
+                    "amount":str(item.amount),"currency":currency,"counterparty":party.name,"split_id":split_id,
                     "invoice_no":inv.invoice_no,"state":reimbursement_state(db,adv)})
             except AppError:continue
         return {"items":result,"next_after_id":raw[-1][0].id if len(raw)==100 else None}
@@ -344,15 +374,15 @@ def candidates(db, kind, target_id, after_id, u):
     if kind in {"payment","payout"}:
         q=q.where(BankTransaction.amount==target.amount)
     elif kind=="expense":
-        remaining=target.amount-reserved_expense(db,target)
+        remaining=(finance_target.amount-split_reserved(db,split)) if split else (target.amount-reserved_expense(db,target))
         if remaining<=ZERO:return {"items":[],"next_after_id":None}
         q=q.where(BankTransaction.amount>ZERO,BankTransaction.amount<=remaining)
     raw=db.execute(q.order_by(BankTransaction.id).limit(100)).scalars().all()
     for tx in raw:
         try:
-            accounts=bank_check(db,kind,target,project,tx)
+            accounts=bank_check(db,kind,finance_target,project,tx)
             result.append({"id":tx.id,"reference":tx.source_key,"date":tx.tx_date.isoformat(),"amount":str(tx.amount),
-                "currency":currency,"counterparty":tx.counterparty_raw,"accounts":accounts})
+                "currency":currency,"counterparty":tx.counterparty_raw,"accounts":accounts,"split_id":split_id})
         except AppError:continue
     return {"items":result,"next_after_id":raw[-1].id if len(raw)==100 else None}
 
@@ -362,6 +392,10 @@ def create_link(db, p, u):
     if not p.reason.strip():fail("REASON_REQUIRED","请填写核对依据",422)
     target,project=target_record(db,p.kind,p.target_id,True)
     guard_project(project)
+    split=split_record(db,p.split_id,target.id,True) if p.split_id is not None and p.kind=="expense" else None
+    finance_target=split_proxy(target,split) if split else target
+    if target.payer_type=="mixed" and not split:
+        fail("EXPENSE_SPLIT_REQUIRED","混合付款费用必须选择具体付款份额")
     entity,_,_,_=scope_values(target,project)
     if p.kind=="payout":
         from . import funding_settlement
@@ -370,29 +404,34 @@ def create_link(db, p, u):
     if p.kind!="funding" and not (p.kind=="expense" and target.payer_type!="employee") and existing:
         fail("FINANCE_LINK_EXISTS","本业务记录已有关联")
     kwargs={p.kind+"_id":target.id,"reason":p.reason.strip(),"created_by":u.id}
-    if p.kind=="expense" and target.payer_type=="employee":
+    if p.kind=="expense" and finance_target.payer_type=="employee":
         item=db.execute(select(PersonalAdvanceItem).where(PersonalAdvanceItem.id==p.source_id).with_for_update()).scalar_one_or_none()
         if not item:fail("SOURCE_NOT_FOUND","报销明细不存在",404)
         adv=db.get(PersonalAdvance,item.advance_id)
-        advance_check(db,target,project,item,adv)
+        advance_check(db,finance_target,project,item,adv)
         guard_period(db,entity,adv.claim_date)
         kwargs["advance_item_id"]=item.id
         if db.execute(select(Link.id).where(Link.advance_item_id==item.id,Link.released_at.is_(None))).first():
             fail("SOURCE_ALREADY_LINKED","该报销明细已关联其他费用")
+        if split:kwargs["expense_split_id"]=split.id
     else:
         tx=db.execute(select(BankTransaction).where(BankTransaction.id==p.source_id).with_for_update()).scalar_one_or_none()
         if not tx:fail("SOURCE_NOT_FOUND","银行流水不存在",404)
-        bank_check(db,p.kind,target,project,tx)
+        bank_check(db,p.kind,finance_target,project,tx)
         guard_period(db,entity,tx.tx_date)
         if db.execute(select(Link.id).where(Link.bank_tx_id==tx.id,Link.released_at.is_(None))).first():
             fail("SOURCE_ALREADY_LINKED","该银行流水已关联其他投入或收付款")
-        if p.kind=="expense" and reserved_expense(db,target)+tx.amount>target.amount:
-            fail("EXPENSE_PAYMENT_OVERFLOW","关联付款累计超过支出金额，不能重复或超额核对")
+        if p.kind=="expense":
+            used=split_reserved(db,split) if split else reserved_expense(db,target)
+            limit=finance_target.amount
+            if used+tx.amount>limit:
+                fail("EXPENSE_PAYMENT_OVERFLOW","关联付款累计超过该付款份额，不能重复或超额核对")
         if p.kind=="funding":
             total=sum((db.get(BankTransaction,x.bank_tx_id).amount for x in existing),ZERO)
             if total+tx.amount>target.committed_amount:
                 fail("FUNDING_OVERFLOW","已关联流水合计超过约定投入")
         kwargs["bank_tx_id"]=tx.id
+        if split:kwargs["expense_split_id"]=split.id
     link=Link(**kwargs)
     db.add(link);db.flush()
     from .router import audit

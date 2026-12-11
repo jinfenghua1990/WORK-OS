@@ -7,7 +7,7 @@ from app.core.errors import AppError
 from app.modules.business_bridge.models import alloc, classify
 from app.modules.treasury.models import Invoice
 from .models import (ExhibitionContract, ExhibitionCostClaim, ExhibitionCostTarget, ExhibitionExpense,
-                     ExhibitionInvoiceLink, ExhibitionPayment, ExhibitionTargetLink, ExhibitionExpensePaymentRef)
+                     ExhibitionExpensePayerSplit, ExhibitionInvoiceLink, ExhibitionPayment, ExhibitionTargetLink, ExhibitionExpensePaymentRef)
 from . import finance_links as fin
 from .conference_verification import verify
 
@@ -84,19 +84,20 @@ def linked_claims(db,expense,project):
         .order_by(classify.c.id)).mappings().all()
 
 
-def payment_tracking(expense,data,links,verified):
+def payment_tracking(expense,data,links,verified,self_paid_override=None):
     amount=expense.amount
     paid=Decimal(data.get("verified_amount","0"))
     self_paid=expense.payer_type=="employee" and expense.reimbursement_status=="self_paid"
+    self_paid_amount=amount if self_paid else (self_paid_override or Decimal("0"))
     result={}
     result["paid_amount"]=str(paid)
-    result["unpaid_amount"]=str(Decimal("0") if self_paid else max(amount-paid,Decimal("0")))
-    result["self_paid_amount"]=str(amount if self_paid else Decimal("0"))
+    result["unpaid_amount"]=str(max(amount-paid-self_paid_amount,Decimal("0")))
+    result["self_paid_amount"]=str(self_paid_amount)
     result["missing_invoice_amount"]=str(amount if data["invoice_state"]=="missing" else Decimal("0"))
     review=data.get("finance_state") in {"invalid","needs_review"} or paid>amount
     batch=expense.payer_type=="employee" and (any(x.get("bank_batch") for x in links) or (paid>0 and not verified))
     state=("review" if review else "self_paid" if self_paid else "batch_review" if batch else
-           "paid" if paid==amount and amount>0 else "partial" if paid>0 else "unpaid")
+           "paid" if paid+self_paid_amount==amount and amount>0 else "partial" if paid+self_paid_amount>0 else "unpaid")
     result["payment_state"]=state
     invoice_state=data["invoice_state"]
     if invoice_state=="review" or state=="review": follow="review"
@@ -124,12 +125,23 @@ def decorate(db,expense,project,data):
     data["contract_no"]=contract.contract_no if contract else None
     data["contract_name"]=contract.name if contract else None
     links=data.get("finance_links",[])
+    split_rows=db.execute(select(ExhibitionExpensePayerSplit).where(
+        ExhibitionExpensePayerSplit.expense_id==expense.id).order_by(ExhibitionExpensePayerSplit.id)).scalars().all()
+    data["payer_splits"]=[{"id":s.id,"payer_type":s.payer_type,"payer_user_id":s.payer_user_id,
+        "amount":str(s.amount),"reimbursement_intent":s.reimbursement_intent,"note":s.note,
+        "finance_links":[x for x in links if x.get("split_id")==s.id]} for s in split_rows]
+    payer_ids={s.payer_user_id for s in split_rows if s.payer_user_id}
+    if payer_ids:
+        from app.modules.foundation.models import User
+        names={u.id:u.display_name for u in db.execute(select(User).where(User.id.in_(payer_ids))).scalars()}
+        for split in data["payer_splits"]:split["payer_user_name"]=names.get(split["payer_user_id"])
+    split_self_paid=sum((s.amount for s in split_rows if s.payer_type=="employee" and s.reimbursement_intent=="self_paid"),Decimal("0"))
     verified=[x for x in links if x["state"] in {"verified","reimbursed"} and x.get("bank_tx_id")]
     data["bank_reference"]=(verified[0].get("bank_reference") or verified[0].get("reference")) if len(verified)==1 else None
     data["bank_tx_id"]=verified[0].get("bank_tx_id") if len(verified)==1 else None
     data["bank_payment_count"]=len({x["bank_tx_id"] for x in verified})
     data["payment_ids"]=fin.expense_payment_ids(db,expense)
-    data.update(payment_tracking(expense,data,links,verified))
+    data.update(payment_tracking(expense,data,links,verified,split_self_paid))
     data["payment_currency"]=fin.scope_values(expense,project)[3]
     if expense.payer_type != "employee":
         data["verification"] = verify([{"invoice_id": i["invoice_id"], "counterparty": i["counterparty_name"],

@@ -11,7 +11,7 @@ type Candidate={id:number;reference:string;date:string;amount:string;currency:st
 const label:Record<string,string>={verified:"银行已核对",partial_payment:"部分付款",unmatched:"待财务核对",not_requested:"无需报销",awaiting_submission:"待提交财务",needs_review:"需复核",invalid:"来源失效，待复核",pending_approval:"报销待审核",awaiting_payment:"已过账待支付",partial_settlement:"整单部分核销",reimbursed:"已核销报销",self_paid:"个人承担、不报销"};
 const color=(state:string)=>["verified","reimbursed"].includes(state)?"green":state==="invalid"?"red":["not_requested","self_paid"].includes(state)?"default":"orange";
 const accounts=(items?:Account[])=>items?.map(a=>a.code+" "+a.name).join(" / ")||"—";
-export function FinanceLinkCell({kind,id,links,state,canWrite,onUpdated,bankExpense=false,canMatch=true}:{kind:FinanceKind;id:number;links:Link[];state:string;canWrite:boolean;onUpdated:()=>void;bankExpense?:boolean;canMatch?:boolean}){
+export function FinanceLinkCell({kind,id,links,state,canWrite,onUpdated,bankExpense=false,canMatch=true,splitId}:{kind:FinanceKind;id:number;links:Link[];state:string;canWrite:boolean;onUpdated:()=>void;bankExpense?:boolean;canMatch?:boolean;splitId?:number}){
   const expenseAdvance=kind==="expense"&&!bankExpense;
   const [open,setOpen]=useState(false);
   const [bank,setBank]=useState<number|null>(null);
@@ -26,7 +26,7 @@ export function FinanceLinkCell({kind,id,links,state,canWrite,onUpdated,bankExpe
   async function load(after=0){
     setBusy(true);setError("");setRows([]);setSelected(undefined);setCursor(after);
     try{
-      const result=await apiFetch<{items:Candidate[];next_after_id:number|null}>(base+"/candidates?kind="+kind+"&target_id="+id+"&after_id="+after);
+      const result=await apiFetch<{items:Candidate[];next_after_id:number|null}>(base+"/candidates?kind="+kind+"&target_id="+id+"&after_id="+after+(splitId?"&split_id="+splitId:""));
       setRows(result.items);setNext(result.next_after_id);
     }catch(e){setError(e instanceof Error?e.message:String(e))}finally{setBusy(false)}
   }
@@ -34,7 +34,7 @@ export function FinanceLinkCell({kind,id,links,state,canWrite,onUpdated,bankExpe
     if(!reason.trim()||(!release&&!selected))return;
     setBusy(true);setError("");
     try{
-      await apiFetch(release?base+"/"+release.id+"/release":base,{method:"POST",body:JSON.stringify(release?{reason:reason.trim()}:{kind,target_id:id,source_id:selected,reason:reason.trim()})});
+      await apiFetch(release?base+"/"+release.id+"/release":base,{method:"POST",body:JSON.stringify(release?{reason:reason.trim()}:{kind,target_id:id,source_id:selected,split_id:splitId,reason:reason.trim()})});
       setOpen(false);setRelease(null);onUpdated();
     }catch(e){setError(e instanceof Error?e.message:String(e))}finally{setBusy(false)}
   }

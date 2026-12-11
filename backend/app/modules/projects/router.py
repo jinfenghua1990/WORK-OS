@@ -45,6 +45,7 @@ from .models import (
     ExhibitionContract,
     ExhibitionContractMilestone,
     ExhibitionExpense,
+    ExhibitionExpensePayerSplit,
     ExhibitionFunding,
     ExhibitionFundingReceipt,
     ExhibitionInvoiceLink,
@@ -568,6 +569,18 @@ class ExpensePatch(BaseModel):
     reimbursement_status: Literal["none", "pending", "reimbursed", "self_paid"] | None = None
     evidence_file_id: int | None = None
     note: str | None = None
+
+
+class ExpensePayerSplitIn(BaseModel):
+    payer_type: Literal["company", "project_fund", "employee", "other"]
+    payer_user_id: int | None = None
+    amount: Decimal
+    reimbursement_intent: Literal["none", "pending", "self_paid"] = "none"
+    note: str = ""
+
+
+class ExpensePayerSplitsIn(BaseModel):
+    splits: list[ExpensePayerSplitIn] = Field(min_length=2, max_length=20)
 
 
 class TaskIn(BaseModel):
@@ -2278,6 +2291,49 @@ def list_expense_payers(project_id: int, db: Session=Depends(get_db), user: Curr
     return [{"id":p.id,"name":p.display_name} for p in expense_payers(db,user,project.entity_id,project.business_line_id,project.id)]
 
 
+@router.get("/expenses/{expense_id}/payer-splits")
+def get_expense_payer_splits(expense_id:int,db:Session=Depends(get_db),user:CurrentUser=Depends(get_current_user)):
+    expense,project=refs.scope(db,user,expense_id)
+    rows=db.execute(select(ExhibitionExpensePayerSplit).where(ExhibitionExpensePayerSplit.expense_id==expense.id)
+        .order_by(ExhibitionExpensePayerSplit.id)).scalars().all()
+    return [{"id":r.id,"payer_type":r.payer_type,"payer_user_id":r.payer_user_id,"amount":str(r.amount),
+        "reimbursement_intent":r.reimbursement_intent,"note":r.note} for r in rows]
+
+
+@router.put("/expenses/{expense_id}/payer-splits")
+def put_expense_payer_splits(expense_id:int,payload:ExpensePayerSplitsIn,db:Session=Depends(get_db),user:CurrentUser=Depends(get_current_user)):
+    expense,project=refs.scope(db,user,expense_id,write=True)
+    if not payload.splits or sum((to_money(x.amount,"分摊金额") for x in payload.splits),Decimal("0"))!=expense.amount:
+        fail("PAYER_SPLIT_TOTAL","各付款份额合计必须等于费用金额")
+    old=db.execute(select(ExhibitionExpensePayerSplit).where(ExhibitionExpensePayerSplit.expense_id==expense.id)
+        .with_for_update()).scalars().all()
+    if db.execute(select(fin.Link.id).where(fin.Link.expense_id==expense.id).limit(1)).first():
+        fail("PAYER_SPLIT_IN_USE","已有付款或报销核销记录，不能改动分摊；请先按财务更正流程解除")
+    before=[{"id":x.id,"payer_type":x.payer_type,"payer_user_id":x.payer_user_id,"amount":str(x.amount),"reimbursement_intent":x.reimbursement_intent} for x in old]
+    for x in old:db.delete(x)
+    db.flush()
+    prepared=[]
+    for share in payload.splits:
+        amount=to_money(share.amount,"分摊金额")
+        if share.payer_type=="employee":
+            intent=expense_payment_intent(db,user,expense.entity_id,expense.business_line_id,expense.project_id,
+                share.payer_type,share.payer_user_id,share.reimbursement_intent)
+        else:
+            intent=expense_payment_intent(db,user,expense.entity_id,expense.business_line_id,expense.project_id,
+                share.payer_type,None,"none")
+        prepared.append(ExhibitionExpensePayerSplit(expense_id=expense.id,payer_type=share.payer_type,
+            payer_user_id=share.payer_user_id if share.payer_type=="employee" else None,amount=amount,
+            reimbursement_intent=intent,note=share.note,created_by=user.id))
+    db.add_all(prepared)
+    expense.payer_type="mixed";expense.payer_user_id=None;expense.reimbursement_status="none"
+    db.execute(ExhibitionInvoiceLink.__table__.update().where(ExhibitionInvoiceLink.expense_id==expense.id)
+        .values(payer_type="mixed",payer_user_id=None,reimbursement_intent="none"))
+    audit(db,user,"exhibition.expense.payer_splits","exhibition_expense",expense.id,before=before,
+        after=[x.model_dump() for x in payload.splits])
+    db.commit()
+    return get_expense_payer_splits(expense.id,db,user)
+
+
 def expense_payment_intent(db,user,entity_id,line_id,project_id,payer_type,payer_user_id,status):
     if payer_type not in {"company","project_fund","employee","other"} or status not in {"none","pending","self_paid","reimbursed"}:
         fail("PAYER_INTENT","请选择有效付款来源和报销要求")
@@ -2388,6 +2444,8 @@ def update_expense(
             ExhibitionInvoiceLink.expense_id==expense.id).limit(1)).first():
         if any(k in changes and changes[k]!=getattr(expense,k) for k in ("amount","payer_type","payer_user_id","reimbursement_status")):
             fail("EXPENSE_REFERENCE_IN_USE","费用已关联发票或付款，请先核对解除关联后再修改金额或付款性质",409)
+    if expense.payer_type=="mixed" and any(k in changes for k in ("amount","payer_type","payer_user_id","reimbursement_status")):
+        fail("PAYER_SPLITS_REQUIRED","混合付款费用请在付款份额中维护承担方，不能直接修改整笔付款性质")
     if "category" in changes and changes["category"] not in BUDGET_CATEGORIES:
         fail("BUDGET_CATEGORY_INVALID", "费用分类无效")
     if "amount" in changes:
@@ -2861,7 +2919,11 @@ def settlement(project_id: int, db: Session = Depends(get_db), user: CurrentUser
         row = expense_categories.setdefault(key, {"category": key, "amount": Decimal("0"), "company_amount": Decimal("0"), "personal_amount": Decimal("0")})
         amount = Decimal(item["amount"])
         row["amount"] += amount
-        row["personal_amount" if item["payer_type"] == "employee" else "company_amount"] += amount
+        if item["payer_type"]=="mixed":
+            for split in item.get("payer_splits",[]):
+                row["personal_amount" if split["payer_type"]=="employee" else "company_amount"] += Decimal(split["amount"])
+        else:
+            row["personal_amount" if item["payer_type"] == "employee" else "company_amount"] += amount
     pending_reimbursements = [
         {"expense_id": int(item["id"]), "description": item["description"], "payer_user_id": item["payer_user_id"],
          "payer_user_name": item.get("payer_user_name"), "session_id": item.get("session_id"),
@@ -2871,13 +2933,34 @@ def settlement(project_id: int, db: Session = Depends(get_db), user: CurrentUser
         if item["payer_type"] == "employee" and item["reimbursement_status"] != "self_paid"
         and item["finance_state"] != "reimbursed"
     ]
+    for item in expense_items:
+        if item["payer_type"]!="mixed":continue
+        for split in item.get("payer_splits",[]):
+            if split["payer_type"]=="employee" and split["reimbursement_intent"]=="pending":
+                reimbursed=sum((Decimal(link["amount"]) for link in split.get("finance_links",[])
+                    if link["state"]=="reimbursed"),Decimal("0"))
+                pending=max(Decimal(split["amount"])-reimbursed,Decimal("0"))
+                if pending:
+                    pending_reimbursements.append({"expense_id":int(item["id"]),"description":item["description"],
+                        "payer_user_id":split["payer_user_id"],"payer_user_name":split.get("payer_user_name"),
+                        "session_id":item["session_id"],"amount":split["amount"],"pending_amount":str(pending),
+                        "finance_state":"awaiting_submission","incurred_on":item["incurred_on"]})
     pending_people = {item["payer_user_id"] for item in pending_reimbursements if item["payer_user_id"] is not None}
+    company_paid_total=Decimal("0");company_due_total=Decimal("0")
+    for item in expense_items:
+        if item["payer_type"]=="mixed":
+            for split in item.get("payer_splits",[]):
+                if split["payer_type"]=="employee":continue
+                paid=sum((Decimal(link["amount"]) for link in split.get("finance_links",[]) if link["state"]=="verified"),Decimal("0"))
+                company_paid_total+=paid;company_due_total+=max(Decimal(split["amount"])-paid,Decimal("0"))
+        elif item["payer_type"]!="employee":
+            company_paid_total+=Decimal(item["paid_amount"]);company_due_total+=Decimal(item["unpaid_amount"])
     expense_followup = {
         "total": str(sum((Decimal(item["amount"]) for item in expense_items), Decimal("0"))),
-        "company_paid": str(sum((Decimal(item["paid_amount"]) for item in expense_items if item["payer_type"] != "employee"), Decimal("0"))),
-        "company_due": str(sum((Decimal(item["unpaid_amount"]) for item in expense_items if item["payer_type"] != "employee"), Decimal("0"))),
-        "personal_advance": str(sum((Decimal(item["amount"]) for item in expense_items if item["payer_type"] == "employee"), Decimal("0"))),
-        "personal_reimbursed": str(sum((Decimal(item["paid_amount"]) for item in expense_items if item["payer_type"] == "employee"), Decimal("0"))),
+        "company_paid": str(company_paid_total),
+        "company_due": str(company_due_total),
+        "personal_advance": str(sum((Decimal(item["amount"]) for item in expense_items if item["payer_type"] == "employee"), Decimal("0"))+sum((Decimal(s["amount"]) for item in expense_items for s in item.get("payer_splits",[]) if item["payer_type"]=="mixed" and s["payer_type"]=="employee"),Decimal("0"))),
+        "personal_reimbursed": str(sum((Decimal(item["paid_amount"]) for item in expense_items if item["payer_type"] == "employee"), Decimal("0"))+sum((Decimal(l["amount"]) for item in expense_items for s in item.get("payer_splits",[]) if item["payer_type"]=="mixed" and s["payer_type"]=="employee" for l in s["finance_links"] if l["state"]=="reimbursed"),Decimal("0"))),
         "personal_due": str(sum((Decimal(item["unpaid_amount"]) for item in pending_reimbursements), Decimal("0"))),
         "pending_people_count": len(pending_people),
         "pending_reimbursements": pending_reimbursements,
@@ -2950,9 +3033,9 @@ def profit(db: Session = Depends(get_db), user: CurrentUser = Depends(get_curren
 
 
 @router.get("/finance-links/candidates")
-def finance_link_candidates(kind: fin.Kind, target_id: int, after_id: int = Query(0,ge=0),
+def finance_link_candidates(kind: fin.Kind, target_id: int, after_id: int = Query(0,ge=0), split_id:int|None=None,
         db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
-    return fin.candidates(db,kind,target_id,after_id,user)
+    return fin.candidates(db,kind,target_id,after_id,user,split_id)
 
 
 @router.post("/finance-links")

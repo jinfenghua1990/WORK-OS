@@ -41,6 +41,7 @@ CONTRACT_STATUSES = ("draft", "signed", "performing", "completed", "terminated")
 MILESTONE_STATUSES = ("pending", "partial", "done")
 PAYMENT_DIRECTIONS = ("in", "out")
 PAYER_TYPES = ("company", "project_fund", "employee", "other")
+EXPENSE_PAYER_TYPES = (*PAYER_TYPES, "mixed")
 REIMBURSEMENT_STATUSES = ("none", "pending", "reimbursed", "self_paid")
 TASK_STATUSES = ("todo", "doing", "done", "blocked")
 
@@ -312,8 +313,10 @@ class ExhibitionExpense(Base):
         ForeignKeyConstraint(["project_id","payment_id"], ["exhibition_payments.project_id","exhibition_payments.id"],
                              name="fk_ex_expense_payment_project", ondelete="RESTRICT"),
         CheckConstraint("project_id IS NOT NULL OR (contract_id IS NULL AND payment_id IS NULL)", name="ck_ex_expense_reference_scope"),
-        _in("payer_type", PAYER_TYPES, "ck_exhibition_expense_payer"),
+        _in("payer_type", EXPENSE_PAYER_TYPES, "ck_exhibition_expense_payer"),
         _in("reimbursement_status", REIMBURSEMENT_STATUSES, "ck_exhibition_expense_reimbursement"),
+        CheckConstraint("payer_type <> 'mixed' OR (payer_user_id IS NULL AND reimbursement_status = 'none')",
+                        name="ck_exhibition_expense_mixed_payer"),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
@@ -335,6 +338,32 @@ class ExhibitionExpense(Base):
     payer_user_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=True)
     reimbursement_status: Mapped[str] = mapped_column(String(16), default="none", nullable=False)
     evidence_file_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("evidence_files.id"), nullable=True)
+    note: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    created_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class ExhibitionExpensePayerSplit(Base):
+    """Exact payer shares for an expense; the expense and invoice remain single records."""
+    __tablename__ = "exhibition_expense_payer_splits"
+    __table_args__ = (
+        UniqueConstraint("expense_id", "id", name="uq_ex_expense_split_expense_id"),
+        ForeignKeyConstraint(["expense_id"], ["exhibition_expenses.id"], ondelete="CASCADE",
+                             name="fk_ex_expense_split_expense"),
+        CheckConstraint("payer_type IN ('company','project_fund','employee','other')", name="ck_ex_expense_split_payer"),
+        CheckConstraint("amount > 0", name="ck_ex_expense_split_positive"),
+        CheckConstraint("reimbursement_intent IN ('none','pending','self_paid')", name="ck_ex_expense_split_intent"),
+        CheckConstraint(
+            "(payer_type = 'employee' AND payer_user_id IS NOT NULL AND reimbursement_intent IN ('pending','self_paid')) "
+            "OR (payer_type <> 'employee' AND payer_user_id IS NULL AND reimbursement_intent = 'none')",
+            name="ck_ex_expense_split_payer_intent"),
+    )
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    expense_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
+    payer_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    payer_user_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=True)
+    amount: Mapped[Decimal] = mapped_column(Numeric(20, 4), nullable=False)
+    reimbursement_intent: Mapped[str] = mapped_column(String(16), default="none", nullable=False)
     note: Mapped[str] = mapped_column(Text, default="", nullable=False)
     created_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
@@ -417,7 +446,7 @@ class ExhibitionInvoiceLink(Base):
         CheckConstraint("project_id IS NOT NULL OR (expense_id IS NOT NULL AND contract_id IS NULL)",
                         name="ck_ex_invoice_link_team_scope"),
         CheckConstraint("contract_id IS NULL OR expense_id IS NULL", name="ck_exhibition_invoice_link_one_target"),
-        CheckConstraint("payer_type IN ('company','project_fund','employee','other')", name="ck_ex_invoice_link_payer_type"),
+        CheckConstraint("payer_type IN ('company','project_fund','employee','other','mixed')", name="ck_ex_invoice_link_payer_type"),
         CheckConstraint("reimbursement_intent IN ('none','pending','self_paid')", name="ck_ex_invoice_link_reimbursement_intent"),
         CheckConstraint(
             "(payer_type = 'employee' AND payer_user_id IS NOT NULL AND reimbursement_intent IN ('pending','self_paid')) "
@@ -482,8 +511,15 @@ class ExhibitionFinanceLink(Base):
           for key in ("bank_tx_id", "advance_item_id", "payment_id", "payout_id")],
         Index("ix_ex_fin_link_funding", "funding_id"),
         Index("uq_ex_fin_link_active_expense_advance","expense_id",unique=True,
-              postgresql_where=text("released_at IS NULL AND expense_id IS NOT NULL AND advance_item_id IS NOT NULL")),
+              postgresql_where=text("released_at IS NULL AND expense_id IS NOT NULL AND expense_split_id IS NULL AND advance_item_id IS NOT NULL")),
+        Index("uq_ex_fin_link_active_split_advance","expense_split_id",unique=True,
+              postgresql_where=text("released_at IS NULL AND expense_split_id IS NOT NULL AND advance_item_id IS NOT NULL")),
         Index("ix_ex_fin_link_expense","expense_id"),
+        ForeignKeyConstraint(["expense_id", "expense_split_id"],
+                             ["exhibition_expense_payer_splits.expense_id", "exhibition_expense_payer_splits.id"],
+                             name="fk_ex_fin_link_expense_split"),
+        CheckConstraint("expense_split_id IS NULL OR (expense_id IS NOT NULL AND payout_id IS NULL AND funding_id IS NULL AND payment_id IS NULL)",
+                        name="ck_ex_fin_link_split_scope"),
         CheckConstraint(
             "(payout_id IS NULL AND ((bank_tx_id IS NOT NULL AND advance_item_id IS NULL AND expense_id IS NULL "
             "AND ((funding_id IS NOT NULL AND payment_id IS NULL) OR (funding_id IS NULL AND payment_id IS NOT NULL))) "
@@ -497,6 +533,7 @@ class ExhibitionFinanceLink(Base):
     funding_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("exhibition_fundings.id"), nullable=True)
     payment_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("exhibition_payments.id"), nullable=True)
     expense_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("exhibition_expenses.id"), nullable=True)
+    expense_split_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     payout_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("exhibition_funding_payouts.id"), nullable=True)
     bank_tx_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("bank_transactions.id"), nullable=True)
     advance_item_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("personal_advance_items.id"), nullable=True)
