@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import date
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -374,13 +374,14 @@ def list_sales_orders(
     entity_id: int | None = None,
     dispatch_status: str | None = None,
     limit: int = Query(default=200, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
     _: CurrentUser = Depends(get_current_user),
 ) -> list[SalesOrderLedgerOut]:
     stmt = (
         select(SalesOrderLedger)
         .order_by(SalesOrderLedger.order_date.desc(), SalesOrderLedger.id.desc())
-        .limit(limit)
+        .limit(limit).offset(offset)
     )
     if entity_id is not None:
         stmt = stmt.where(SalesOrderLedger.entity_id == entity_id)
@@ -694,3 +695,26 @@ def release_purchase_finance_link(
         raise AppError("SOURCE_NOT_FOUND", "采购来源记录不存在", status_code=404)
     finance_recon_service.release_finance_link(db, src, link_id, payload.reason, actor)
     return {"ok": True}
+
+
+@router.post("/direct-goods-receipts/import")
+async def import_erp_goods_receipts_endpoint(
+    entity_id: int = Form(...),
+    warehouse_id: int = Form(...),
+    dry_run: bool = Form(True),
+    auto_confirm: bool = Form(True),
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES)),
+) -> dict[str, object]:
+    raw_bytes = await file.read()
+    return receipt_service.import_erp_goods_receipts(
+        db,
+        entity_id=entity_id,
+        warehouse_id=warehouse_id,
+        raw_bytes=raw_bytes,
+        filename=file.filename or "import.csv",
+        dry_run=dry_run,
+        auto_confirm=auto_confirm,
+        actor=actor,
+    )

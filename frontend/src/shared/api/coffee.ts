@@ -625,3 +625,53 @@ export const coffeeReceiptApi = {
       body: JSON.stringify({ reason }),
     }),
 };
+
+
+export interface ErpReceiptImportPreviewItemDTO {
+  erp_receipt_no: string;
+  receipt_date: string;
+  platform_code: string;
+  platform_order_no: string;
+  supplier_name: string;
+  line_count: number;
+  total_qty: string;
+  total_amount: string;
+  status: "new" | "duplicate";
+  receipt_type: string;
+}
+
+export interface ErpReceiptImportResultDTO {
+  dry_run: boolean;
+  total_rows: number;
+  receipt_count: number;
+  new_count: number;
+  duplicate_count: number;
+  created: number;
+  confirmed: number;
+  items: ErpReceiptImportPreviewItemDTO[];
+}
+
+export async function importErpGoodsReceipts(params: {
+  entity_id: number;
+  warehouse_id: number;
+  dry_run: boolean;
+  auto_confirm: boolean;
+  file: File;
+}): Promise<ErpReceiptImportResultDTO> {
+  const fd = new FormData();
+  fd.append("entity_id", String(params.entity_id));
+  fd.append("warehouse_id", String(params.warehouse_id));
+  fd.append("dry_run", String(params.dry_run));
+  fd.append("auto_confirm", String(params.auto_confirm));
+  fd.append("file", params.file);
+  const res = await fetch("/api/v1/coffee/direct-goods-receipts/import", {
+    method: "POST",
+    credentials: "include",
+    body: fd,
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.message || err.detail || `导入失败 (${res.status})`);
+  }
+  return res.json();
+}

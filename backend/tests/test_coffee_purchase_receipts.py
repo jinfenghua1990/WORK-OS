@@ -376,3 +376,54 @@ def test_finance_reconciliation_conservative_matching_manual_and_release(pg_clie
         json={"reason": "关联错误需解除"},
     )
     assert ok_rel.status_code == 200
+
+
+def test_erp_receipt_csv_import_and_dedup(pg_client: TestClient) -> None:
+    c = pg_client
+    _login(c)
+    sfx = secrets.token_hex(3).upper()
+    ctx = _setup_entity_wh_items(c, sfx)
+    eid = ctx["entity_id"]
+    wh_id = ctx["wh"]["id"]
+
+    erp_csv = (
+        "申请单号,入库类型,审核状态,往来单位,入库原因,创建时间,货品编号,货品名称,入库数量,关闭状态,货品入库状态,1688采购订单,采购总金额\n"
+        f"RK-{sfx}-01,采购入库,已审核,河北鸿鲲食品有限公司,采购,2025-05-24 21:58:44,SKU-A-{sfx},意式香醇胶囊,31,未关闭,入库完成,4351563867957821020,0\n"
+        f"RK-{sfx}-01,采购入库,已审核,河北鸿鲲食品有限公司,采购,2025-05-24 21:58:44,SKU-B-{sfx},卖咖啡的熊豆,100,未关闭,入库完成,4351563867957821020,1950\n"
+        f"RK-{sfx}-02,采购入库,已审核,PDD临时采购,采购,2025-10-15 13:54:09,SKU-C-{sfx},百力滋礼盒,100,未关闭,入库完成,20260501001,1952\n"
+    ).encode("utf-8-sig")
+
+    prev = c.post(
+        "/api/v1/coffee/direct-goods-receipts/import",
+        data={"entity_id": str(eid), "warehouse_id": str(wh_id), "dry_run": "true", "auto_confirm": "true"},
+        files={"file": (f"erp_{sfx}.csv", erp_csv, "text/csv")},
+    )
+    assert prev.status_code == 200, prev.text
+    assert prev.json()["new_count"] == 2
+    assert prev.json()["duplicate_count"] == 0
+
+    imp = c.post(
+        "/api/v1/coffee/direct-goods-receipts/import",
+        data={"entity_id": str(eid), "warehouse_id": str(wh_id), "dry_run": "false", "auto_confirm": "true"},
+        files={"file": (f"erp_{sfx}.csv", erp_csv, "text/csv")},
+    )
+    assert imp.status_code == 200, imp.text
+    assert imp.json()["created"] == 2
+    assert imp.json()["confirmed"] == 2
+
+    # Duplicate re-import must skip both
+    imp2 = c.post(
+        "/api/v1/coffee/direct-goods-receipts/import",
+        data={"entity_id": str(eid), "warehouse_id": str(wh_id), "dry_run": "false", "auto_confirm": "true"},
+        files={"file": (f"erp_{sfx}.csv", erp_csv, "text/csv")},
+    )
+    assert imp2.status_code == 200
+    assert imp2.json()["created"] == 0
+    assert imp2.json()["duplicate_count"] == 2
+
+    # Verify inventory balances updated for auto-created SKUs
+    bals = c.get(f"/api/v1/coffee/inventory/balances?entity_id={eid}").json()
+    by_sku = {b["sku_code"]: b["on_hand_qty"] for b in bals}
+    assert by_sku[f"SKU-A-{sfx}"] == "31"
+    assert by_sku[f"SKU-B-{sfx}"] == "100"
+    assert by_sku[f"SKU-C-{sfx}"] == "100"

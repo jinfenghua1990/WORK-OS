@@ -1016,3 +1016,277 @@ def serialize_inventory_issues(db: Session, rows: list[InventoryIssue]) -> list[
             )
         )
     return out
+
+
+def _detect_platform(party_name: str, order_no: str) -> str:
+    p = (party_name or "").upper()
+    if "PDD" in p or "拼多多" in p:
+        return "pdd"
+    if "淘宝" in p or "天猫" in p:
+        return "taobao"
+    if "京东" in p or "JD" in p:
+        return "jd"
+    if order_no:
+        return "1688"
+    return "other"
+
+
+def _parse_erp_rows(raw_bytes: bytes, filename: str) -> list[dict[str, str]]:
+    import csv
+    import io
+
+    lower = (filename or "").lower()
+    if lower.endswith(".xlsx"):
+        import openpyxl
+
+        wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), data_only=True)
+        ws = wb.active
+        all_rows = list(ws.iter_rows(values_only=True))
+        if not all_rows:
+            return []
+        headers = [str(c or "").strip() for c in all_rows[0]]
+        out: list[dict[str, str]] = []
+        for row in all_rows[1:]:
+            if not any(c is not None and str(c).strip() != "" for c in row):
+                continue
+            d: dict[str, str] = {}
+            for idx, h in enumerate(headers):
+                if h and idx < len(row):
+                    v = row[idx]
+                    d[h] = "" if v is None else str(v).strip()
+            out.append(d)
+        return out
+
+    text = None
+    for enc in ("utf-8-sig", "utf-8", "gb18030", "gbk"):
+        try:
+            text = raw_bytes.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if text is None:
+        raise AppError("INVALID_ENCODING", "无法识别文件编码，请使用 UTF-8 或 GBK CSV / Excel", status_code=400)
+    reader = csv.DictReader(io.StringIO(text))
+    return [{(k or "").strip(): (v or "").strip() for k, v in r.items()} for r in reader if any((v or "").strip() for v in r.values())]
+
+
+def import_erp_goods_receipts(
+    db: Session,
+    *,
+    entity_id: int,
+    warehouse_id: int,
+    raw_bytes: bytes,
+    filename: str,
+    dry_run: bool,
+    auto_confirm: bool,
+    actor: CurrentUser,
+) -> dict[str, object]:
+    wh = db.get(Warehouse, warehouse_id)
+    if not wh or wh.entity_id != entity_id or not wh.is_active:
+        raise AppError("WAREHOUSE_INVALID", "请选择有效的收货仓库", status_code=400)
+
+    raw_rows = _parse_erp_rows(raw_bytes, filename)
+    if not raw_rows:
+        raise AppError("EMPTY_FILE", "导入文件中没有数据行", status_code=400)
+
+    # Group by 申请单号 (ERP receipt no)
+    grouped: dict[str, list[dict[str, str]]] = {}
+    for idx, r in enumerate(raw_rows, 2):
+        erp_no = r.get("申请单号", "").strip()
+        sku = r.get("货品编号", "").strip()
+        qty_str = r.get("入库数量", "").strip()
+        if not erp_no or not sku or not qty_str:
+            raise AppError("INVALID_ROW", f"第 {idx} 行缺少 申请单号 / 货品编号 / 入库数量", status_code=400)
+        grouped.setdefault(erp_no, []).append(r)
+
+    existing_erp = set(
+        db.execute(
+            select(GoodsReceipt.erp_receipt_no).where(
+                GoodsReceipt.entity_id == entity_id,
+                GoodsReceipt.erp_receipt_no.in_(list(grouped.keys())),
+                GoodsReceipt.status != "reversed",
+            )
+        ).scalars().all()
+    )
+
+    preview_items: list[dict[str, object]] = []
+    new_count = 0
+    dup_count = 0
+
+    for erp_no, rows in grouped.items():
+        first = rows[0]
+        is_dup = erp_no in existing_erp
+        if is_dup:
+            dup_count += 1
+        else:
+            new_count += 1
+        dt_raw = (first.get("创建时间") or "")[:10]
+        try:
+            rec_date = date.fromisoformat(dt_raw)
+        except ValueError:
+            rec_date = date.today()
+        order_nos = list(dict.fromkeys([r.get("1688采购订单", "").strip() for r in rows if r.get("1688采购订单", "").strip()]))
+        primary_order = order_nos[0] if order_nos else f"ERP-{erp_no}"
+        party_name = first.get("往来单位", "").strip()
+        plat = _detect_platform(party_name, order_nos[0] if order_nos else "")
+        total_qty = sum((Decimal(r.get("入库数量", "0") or "0") for r in rows), Decimal("0"))
+        total_amt = sum((Decimal(r.get("采购总金额", "0") or "0") for r in rows), Decimal("0"))
+        preview_items.append(
+            {
+                "erp_receipt_no": erp_no,
+                "receipt_date": rec_date.isoformat(),
+                "platform_code": plat,
+                "platform_order_no": primary_order,
+                "supplier_name": party_name,
+                "line_count": len(rows),
+                "total_qty": str(total_qty),
+                "total_amount": str(quantize_money(total_amt)),
+                "status": "duplicate" if is_dup else "new",
+                "receipt_type": first.get("入库类型", ""),
+            }
+        )
+
+    if dry_run:
+        return {
+            "dry_run": True,
+            "total_rows": len(raw_rows),
+            "receipt_count": len(grouped),
+            "new_count": new_count,
+            "duplicate_count": dup_count,
+            "created": 0,
+            "confirmed": 0,
+            "items": preview_items,
+        }
+
+    # Archive original file in EvidenceFile (dedup by sha256)
+    import hashlib
+    from app.modules.evidence.models import EvidenceFile
+
+    sha = hashlib.sha256(raw_bytes).hexdigest()
+    ev = db.execute(
+        select(EvidenceFile).where(EvidenceFile.entity_id == entity_id, EvidenceFile.sha256 == sha)
+    ).scalar_one_or_none()
+    ev_id = ev.id if ev else None
+
+    uom_map = _uom_map(db)
+    created_cnt = 0
+    confirmed_cnt = 0
+
+    for erp_no, rows in grouped.items():
+        if erp_no in existing_erp:
+            continue
+        first = rows[0]
+        dt_raw = (first.get("创建时间") or "")[:10]
+        try:
+            rec_date = date.fromisoformat(dt_raw)
+        except ValueError:
+            rec_date = date.today()
+        order_nos = list(dict.fromkeys([r.get("1688采购订单", "").strip() for r in rows if r.get("1688采购订单", "").strip()]))
+        primary_order = order_nos[0] if order_nos else f"ERP-{erp_no}"
+        party_name = first.get("往来单位", "").strip()
+        plat = _detect_platform(party_name, order_nos[0] if order_nos else "")
+        total_amt = sum((Decimal(r.get("采购总金额", "0") or "0") for r in rows), Decimal("0"))
+
+        src, _ = get_or_create_purchase_source(
+            db,
+            entity_id=entity_id,
+            src_in=PurchaseSourceIn(
+                platform_code=plat,
+                platform_order_no=primary_order,
+                order_date=rec_date,
+                paid_at=rec_date,
+                supplier_name=party_name,
+                paid_amount=quantize_money(total_amt) if total_amt > Decimal("0") else None,
+                evidence_file_ids=[ev_id] if ev_id else [],
+                note=f"ERP导入 {erp_no}; 订单号: {', '.join(order_nos)}" if len(order_nos) > 1 else f"ERP导入 {erp_no}",
+            ),
+            actor=actor,
+        )
+
+        receipt_no = _next_doc_no(db, "GR", rec_date, GoodsReceipt, "receipt_no")
+        gr = GoodsReceipt(
+            receipt_no=receipt_no,
+            erp_receipt_no=erp_no,
+            entity_id=entity_id,
+            po_id=None,
+            purchase_source_id=src.id,
+            warehouse_id=wh.id,
+            receipt_date=rec_date,
+            period_ym=rec_date.strftime("%Y-%m"),
+            status="draft",
+            evidence_file_id=ev_id,
+            evidence_file_ids=[ev_id] if ev_id else [],
+            note=f"{first.get('入库类型', '采购入库')} | {party_name} | 订单 {', '.join(order_nos)}".strip(" |"),
+            created_by=actor.id,
+        )
+        db.add(gr)
+        db.flush()
+
+        for idx, r in enumerate(rows, 1):
+            sku = r.get("货品编号", "").strip()
+            name = (r.get("货品名称", "") or sku).strip()[:255]
+            qty_raw = Decimal(r.get("入库数量", "0") or "0")
+            amt_raw = Decimal(r.get("采购总金额", "0") or "0")
+
+            it = db.execute(
+                select(Item).where(Item.entity_id == entity_id, Item.sku_code == sku)
+            ).scalar_one_or_none()
+            if not it:
+                it = Item(
+                    entity_id=entity_id,
+                    sku_code=sku,
+                    name=name,
+                    item_type="finished",
+                    uom_code="pcs",
+                    packaging_mode="none",
+                    latest_purchase_unit_cost=quantize_price(amt_raw / qty_raw) if qty_raw > 0 and amt_raw > 0 else Decimal("0"),
+                    safety_stock_qty=Decimal("0"),
+                    is_active=True,
+                    note="ERP采购入库导入自动建档",
+                    created_by=actor.id,
+                )
+                db.add(it)
+                db.flush()
+
+            dp = uom_map.get(it.uom_code, 0)
+            qty = quantize_qty(qty_raw, decimal_places=dp)
+            if qty <= Decimal("0"):
+                raise AppError("INVALID_QTY", f"{erp_no} SKU {sku} 入库数量必须大于 0", status_code=400)
+            unit_cost = quantize_price(amt_raw / qty) if amt_raw > Decimal("0") else Decimal("0")
+            line_total = quantize_money(amt_raw)
+            db.add(
+                GoodsReceiptLine(
+                    receipt_id=gr.id,
+                    line_no=idx,
+                    po_line_id=None,
+                    item_id=it.id,
+                    sku_snapshot=it.sku_code,
+                    product_name_snapshot=it.name,
+                    inventory_type_snapshot=it.item_type,
+                    uom_code=it.uom_code,
+                    qty_received=qty,
+                    unit_cost=unit_cost,
+                    line_cost_total=line_total,
+                    note=f"ERP订单:{r.get('1688采购订单', '').strip()}" if r.get("1688采购订单", "").strip() else "",
+                )
+            )
+
+        db.flush()
+        created_cnt += 1
+        if auto_confirm:
+            confirm_direct_goods_receipt(db, gr.id, actor)
+            confirmed_cnt += 1
+        else:
+            run_conservative_auto_match(db, src, actor.id)
+            db.commit()
+
+    return {
+        "dry_run": False,
+        "total_rows": len(raw_rows),
+        "receipt_count": len(grouped),
+        "new_count": new_count,
+        "duplicate_count": dup_count,
+        "created": created_cnt,
+        "confirmed": confirmed_cnt,
+        "items": preview_items,
+    }

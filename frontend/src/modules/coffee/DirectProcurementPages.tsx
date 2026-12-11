@@ -1,6 +1,7 @@
 import {
   Alert,
   Button,
+  Checkbox,
   DatePicker,
   Descriptions,
   Drawer,
@@ -21,9 +22,11 @@ import { l1Api, type EntityItem, type PartyItem, type UserProfile } from "../../
 import {
   coffeeApi,
   coffeeReceiptApi,
+  importErpGoodsReceipts,
   type CoffeeItemDTO,
   type DirectGoodsReceiptDTO,
   type DirectGoodsReceiptListDTO,
+  type ErpReceiptImportResultDTO,
   type FinanceCandidateDTO,
   type FinanceReconciliationDetailDTO,
   type InventoryBalanceRowDTO,
@@ -210,6 +213,14 @@ export function CoffeePurchaseReceiptsPage({
   // Release Finance Link Modal
   const [relLinkId, setRelLinkId] = useState<number | null>(null);
   const [relReason, setRelReason] = useState("");
+
+  // Import ERP Receipt Modal
+  const [impOpen, setImpOpen] = useState(false);
+  const [impWh, setImpWh] = useState<number>();
+  const [impFile, setImpFile] = useState<File | null>(null);
+  const [impAutoConfirm, setImpAutoConfirm] = useState(true);
+  const [impPreview, setImpPreview] = useState<ErpReceiptImportResultDTO | null>(null);
+  const [impBusy, setImpBusy] = useState(false);
 
   useEffect(() => {
     Promise.all([l1Api.entities(), coffeeReceiptApi.platforms()])
@@ -525,9 +536,23 @@ export function CoffeePurchaseReceiptsPage({
         <div className="wos-header-actions">
           <Button icon={<ReloadOutlined />} onClick={() => void loadList()}>刷新</Button>
           {canWrite && (
-            <Button type="primary" icon={<PlusOutlined />} onClick={openNewForm}>
-              新建入库单
-            </Button>
+            <>
+              <Button
+                icon={<UploadOutlined />}
+                onClick={() => {
+                  setImpWh(warehouses.find((w) => w.is_active)?.id);
+                  setImpFile(null);
+                  setImpPreview(null);
+                  setImpAutoConfirm(true);
+                  setImpOpen(true);
+                }}
+              >
+                导入入库单
+              </Button>
+              <Button type="primary" icon={<PlusOutlined />} onClick={openNewForm}>
+                新建入库单
+              </Button>
+            </>
           )}
         </div>
       </div>
@@ -746,14 +771,15 @@ export function CoffeePurchaseReceiptsPage({
         />
       </div>
 
-      {/* 新建 / 编辑入库单 Drawer */}
-      <Drawer
+      {/* 新建 / 编辑入库单 Modal */}
+      <Modal
         open={formOpen}
         title={editingId ? "编辑采购入库单（草稿）" : "新建采购入库单"}
-        width={860}
-        onClose={() => !saving && setFormOpen(false)}
+        width={900}
+        maskClosable={!saving}
+        onCancel={() => !saving && setFormOpen(false)}
         footer={
-          <Space style={{ float: "right" }}>
+          <Space>
             <Button disabled={saving} onClick={() => setFormOpen(false)}>取消</Button>
             <Button loading={saving} onClick={() => void saveForm(false)}>保存草稿</Button>
             <Button type="primary" loading={saving} onClick={() => void saveForm(true)}>
@@ -882,7 +908,133 @@ export function CoffeePurchaseReceiptsPage({
             </Tag>
           ))}
         </Space>
-      </Drawer>
+      </Modal>
+
+      {/* 导入 ERP 采购入库单 Modal */}
+      <Modal
+        open={impOpen}
+        title="导入 ERP 采购入库单（CSV / Excel）"
+        width={920}
+        maskClosable={!impBusy}
+        onCancel={() => !impBusy && setImpOpen(false)}
+        footer={
+          <Space>
+            <Button disabled={impBusy} onClick={() => setImpOpen(false)}>关闭</Button>
+            {!impPreview ? (
+              <Button
+                type="primary"
+                loading={impBusy}
+                disabled={!entityId || !impWh || !impFile}
+                onClick={async () => {
+                  if (!entityId || !impWh || !impFile) return;
+                  setImpBusy(true);
+                  try {
+                    const prev = await importErpGoodsReceipts({
+                      entity_id: entityId,
+                      warehouse_id: impWh,
+                      dry_run: true,
+                      auto_confirm: impAutoConfirm,
+                      file: impFile,
+                    });
+                    setImpPreview(prev);
+                  } catch (e) {
+                    onNotify(e instanceof Error ? e.message : "解析失败");
+                  } finally {
+                    setImpBusy(false);
+                  }
+                }}
+              >
+                解析并预览
+              </Button>
+            ) : (
+              <Button
+                type="primary"
+                loading={impBusy}
+                disabled={impPreview.new_count === 0}
+                onClick={async () => {
+                  if (!entityId || !impWh || !impFile) return;
+                  setImpBusy(true);
+                  try {
+                    const res = await importErpGoodsReceipts({
+                      entity_id: entityId,
+                      warehouse_id: impWh,
+                      dry_run: false,
+                      auto_confirm: impAutoConfirm,
+                      file: impFile,
+                    });
+                    onNotify(`导入完成：新增 ${res.created} 张入库单，确认入库 ${res.confirmed} 张，跳过重复 ${res.duplicate_count} 张`);
+                    setImpOpen(false);
+                    await loadList();
+                  } catch (e) {
+                    onNotify(e instanceof Error ? e.message : "导入失败");
+                  } finally {
+                    setImpBusy(false);
+                  }
+                }}
+              >
+                确认导入 ({impPreview.new_count} 张)
+              </Button>
+            )}
+          </Space>
+        }
+      >
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message="支持 ERP 导出的采购入库单明细（申请单号, 入库类型, 审核状态, 往来单位, 创建时间, 货品编号, 货品名称, 入库数量, 1688采购订单, 采购总金额），按申请单号自动聚合，未建档 SKU 自动建档。"
+        />
+        <Space wrap style={{ marginBottom: 12 }}>
+          <Select
+            style={{ width: 220 }}
+            placeholder="选择收货仓库（必填）"
+            value={impWh}
+            options={warehouses.filter((w) => w.is_active).map((w) => ({ value: w.id, label: w.name }))}
+            onChange={setImpWh}
+          />
+          <input
+            type="file"
+            accept=".csv,.xlsx"
+            onChange={(e) => {
+              setImpFile(e.target.files?.[0] ?? null);
+              setImpPreview(null);
+            }}
+          />
+          <Checkbox checked={impAutoConfirm} onChange={(e) => setImpAutoConfirm(e.target.checked)}>
+            导入后自动确认入库（按实收数量增加库存）
+          </Checkbox>
+        </Space>
+        {impPreview && (
+          <>
+            <Space style={{ marginBottom: 8 }}>
+              <Tag color="blue">总明细 {impPreview.total_rows} 行</Tag>
+              <Tag color="green">新增入库单 {impPreview.new_count} 张</Tag>
+              <Tag color="default">跳过重复 {impPreview.duplicate_count} 张</Tag>
+            </Space>
+            <Table
+              size="small"
+              rowKey="erp_receipt_no"
+              dataSource={impPreview.items}
+              pagination={{ pageSize: 10 }}
+              columns={[
+                {
+                  title: "状态",
+                  width: 85,
+                  render: (_, r) => <Tag color={r.status === "new" ? "green" : "default"}>{r.status === "new" ? "待导入" : "重复跳过"}</Tag>,
+                },
+                { title: "ERP 单号", dataIndex: "erp_receipt_no", width: 150 },
+                { title: "日期", dataIndex: "receipt_date", width: 105 },
+                { title: "平台", dataIndex: "platform_code", width: 70 },
+                { title: "平台订单号", dataIndex: "platform_order_no", width: 185 },
+                { title: "往来单位", dataIndex: "supplier_name", ellipsis: true },
+                { title: "明细数", dataIndex: "line_count", width: 70, align: "right" },
+                { title: "总数量", dataIndex: "total_qty", width: 80, align: "right" },
+                { title: "采购总额", dataIndex: "total_amount", width: 95, align: "right" },
+              ]}
+            />
+          </>
+        )}
+      </Modal>
 
       {/* 入库单详情 Drawer */}
       <Drawer
@@ -1417,13 +1569,14 @@ export function CoffeeSimpleInventoryPage({
         </>
       )}
 
-      <Drawer
+      <Modal
         open={issueOpen}
         title={`简单出库 · ${pageTitle}`}
-        width={480}
-        onClose={() => !saving && setIssueOpen(false)}
+        width={500}
+        maskClosable={!saving}
+        onCancel={() => !saving && setIssueOpen(false)}
         footer={
-          <Space style={{ float: "right" }}>
+          <Space>
             <Button onClick={() => setIssueOpen(false)}>取消</Button>
             <Button type="primary" loading={saving} onClick={() => void submitIssue()}>确认出库</Button>
           </Space>
@@ -1459,7 +1612,7 @@ export function CoffeeSimpleInventoryPage({
           />
           <Input.TextArea rows={3} placeholder="备注（可选）" value={issNote} onChange={(e) => setIssNote(e.target.value)} />
         </Space>
-      </Drawer>
+      </Modal>
     </div>
   );
 }
