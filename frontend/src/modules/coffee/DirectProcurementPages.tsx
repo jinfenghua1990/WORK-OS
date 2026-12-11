@@ -795,48 +795,91 @@ export function CoffeePurchaseReceiptsPage({
           message="商品实际到仓后登记：系统按实收数量增加库存；确认入库后自动核对公共财务（个人垫付/报销/发票/付款）。"
         />
         <div style={{ fontWeight: 600, marginBottom: 8 }}>1. 采购来源信息（同平台+同订单号自动复用，保留前导零）</div>
-        <Space wrap size={[8, 8]} style={{ width: "100%", marginBottom: 14 }}>
-          <Select style={{ width: 150 }} value={fPlatform} options={platforms.map((p) => ({ value: p.code, label: p.label }))} onChange={setFPlatform} />
-          <Input style={{ width: 220 }} placeholder="平台订单号（必填）" value={fOrderNo} onChange={(e) => setFOrderNo(e.target.value)} />
-          <Select
-            allowClear
-            showSearch
-            optionFilterProp="label"
-            style={{ width: 180 }}
-            placeholder="付款人（往来主体）"
-            value={fPayerId}
-            options={parties.map((p) => ({ value: p.id, label: p.name }))}
-            onChange={setFPayerId}
-          />
-          <Input style={{ width: 130 }} placeholder="实付金额（可选）" value={fPaidAmount} onChange={(e) => setFPaidAmount(e.target.value)} />
-          <Input style={{ width: 160 }} placeholder="店铺/供应商名称" value={fSupplierName} onChange={(e) => setFSupplierName(e.target.value)} />
-          <Input style={{ width: 140 }} type="date" title="下单日期" value={fOrderDate} onChange={(e) => setFOrderDate(e.target.value)} />
-          <Input style={{ width: 140 }} type="date" title="付款日期" value={fPaidAt} onChange={(e) => setFPaidAt(e.target.value)} />
-        </Space>
+        <div style={{ display: "grid", gridTemplateColumns: "150px 1fr 190px 140px", gap: 10, marginBottom: 10 }}>
+          <div>
+            <div style={{ fontSize: 12, color: "#595959", marginBottom: 4 }}>采购平台 *</div>
+            <Select style={{ width: "100%" }} value={fPlatform} options={platforms.map((p) => ({ value: p.code, label: p.label }))} onChange={setFPlatform} />
+          </div>
+          <div>
+            <div style={{ fontSize: 12, color: "#595959", marginBottom: 4 }}>平台订单号 *</div>
+            <Input placeholder="输入平台原始订单号" value={fOrderNo} onChange={(e) => setFOrderNo(e.target.value)} />
+          </div>
+          <div>
+            <div style={{ fontSize: 12, color: "#595959", marginBottom: 4 }}>付款人（往来主体）</div>
+            <Select
+              allowClear
+              showSearch
+              optionFilterProp="label"
+              style={{ width: "100%" }}
+              placeholder="选择付款人"
+              value={fPayerId}
+              options={parties.map((p) => ({ value: p.id, label: p.name }))}
+              onChange={setFPayerId}
+            />
+          </div>
+          <div>
+            <div style={{ fontSize: 12, color: "#595959", marginBottom: 4 }}>实付金额（可选）</div>
+            <Input placeholder="0.00" value={fPaidAmount} onChange={(e) => setFPaidAmount(e.target.value)} />
+          </div>
+        </div>
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 160px 160px", gap: 10, marginBottom: 14 }}>
+          <div>
+            <div style={{ fontSize: 12, color: "#595959", marginBottom: 4 }}>店铺 / 供应商名称</div>
+            <Input placeholder="如：河北鸿鲲食品有限公司" value={fSupplierName} onChange={(e) => setFSupplierName(e.target.value)} />
+          </div>
+          <div>
+            <div style={{ fontSize: 12, color: "#595959", marginBottom: 4 }}>下单日期</div>
+            <Input type="date" value={fOrderDate} onChange={(e) => setFOrderDate(e.target.value)} />
+          </div>
+          <div>
+            <div style={{ fontSize: 12, color: "#595959", marginBottom: 4 }}>付款日期</div>
+            <Input type="date" value={fPaidAt} onChange={(e) => setFPaidAt(e.target.value)} />
+          </div>
+        </div>
 
         <div style={{ fontWeight: 600, marginBottom: 8 }}>2. 收货信息</div>
-        <Space wrap size={[8, 8]} style={{ width: "100%", marginBottom: 14 }}>
-          <Input style={{ width: 150 }} type="date" value={fReceiptDate} onChange={(e) => setFReceiptDate(e.target.value)} />
-          <Select
-            style={{ width: 200 }}
-            placeholder="收货仓库（必填）"
-            value={fWarehouseId}
-            options={warehouses.filter((w) => w.is_active).map((w) => ({ value: w.id, label: w.name }))}
-            onChange={setFWarehouseId}
-          />
-          <Input style={{ width: 180 }} placeholder="ERP 入库单号（可选）" value={fErpNo} onChange={(e) => setFErpNo(e.target.value)} />
-          <Input style={{ width: 240 }} placeholder="备注（可选）" value={fNote} onChange={(e) => setFNote(e.target.value)} />
-        </Space>
+        <div style={{ display: "grid", gridTemplateColumns: "160px 210px 190px 1fr", gap: 10, marginBottom: 14 }}>
+          <div>
+            <div style={{ fontSize: 12, color: "#595959", marginBottom: 4 }}>到货日期 *</div>
+            <Input type="date" value={fReceiptDate} onChange={(e) => setFReceiptDate(e.target.value)} />
+          </div>
+          <div>
+            <div style={{ fontSize: 12, color: "#595959", marginBottom: 4 }}>收货仓库 *</div>
+            <Select
+              style={{ width: "100%" }}
+              placeholder="选择收货仓库"
+              value={fWarehouseId}
+              options={warehouses.filter((w) => w.is_active).map((w) => ({ value: w.id, label: w.name }))}
+              onChange={setFWarehouseId}
+            />
+          </div>
+          <div>
+            <div style={{ fontSize: 12, color: "#595959", marginBottom: 4 }}>ERP 入库单号（可选）</div>
+            <Input placeholder="如：RK202608310001" value={fErpNo} onChange={(e) => setFErpNo(e.target.value)} />
+          </div>
+          <div>
+            <div style={{ fontSize: 12, color: "#595959", marginBottom: 4 }}>备注（可选）</div>
+            <Input placeholder="收货备注" value={fNote} onChange={(e) => setFNote(e.target.value)} />
+          </div>
+        </div>
 
-        <div style={{ fontWeight: 600, marginBottom: 8 }}>3. 实收商品明细（支持正品 / 赠品 / 耗材混合录入）</div>
+        <div style={{ fontWeight: 600, marginBottom: 6 }}>3. 实收商品明细（支持正品 / 赠品 / 耗材混合录入）</div>
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 68px 110px 56px 115px 60px", gap: 8, padding: "4px 0", fontSize: 12, color: "#8c8c8c", borderBottom: "1px solid #f0f0f0", marginBottom: 8 }}>
+          <span>商品 (SKU) *</span>
+          <span>类型</span>
+          <span>实收数量 *</span>
+          <span>单位</span>
+          <span>单价(可选)</span>
+          <span>操作</span>
+        </div>
         {fLines.map((ln, idx) => {
           const matchedItem = items.find((i) => i.id === ln.item_id);
           return (
-            <Space key={idx} wrap style={{ display: "flex", marginBottom: 8 }}>
+            <div key={idx} style={{ display: "grid", gridTemplateColumns: "1fr 68px 110px 56px 115px 60px", gap: 8, alignItems: "center", marginBottom: 8 }}>
               <Select
                 showSearch
                 optionFilterProp="label"
-                style={{ width: 290 }}
+                style={{ width: "100%" }}
                 placeholder="选择咖啡货品（SKU）"
                 value={ln.item_id}
                 options={itemOptions}
@@ -849,19 +892,19 @@ export function CoffeePurchaseReceiptsPage({
                   );
                 }}
               />
-              <Tag color={invTypeLabel[matchedItem?.item_type ?? "finished"]?.color}>
-                {invTypeLabel[matchedItem?.item_type ?? "finished"]?.text ?? "正品"}
-              </Tag>
+              <div>
+                <Tag color={invTypeLabel[matchedItem?.item_type ?? "finished"]?.color} style={{ marginInlineEnd: 0 }}>
+                  {invTypeLabel[matchedItem?.item_type ?? "finished"]?.text ?? "正品"}
+                </Tag>
+              </div>
               <Input
-                style={{ width: 110 }}
-                placeholder="实收数量"
+                placeholder="数量"
                 value={ln.qty_received}
                 onChange={(e) => setFLines((prev) => prev.map((x, i) => (i === idx ? { ...x, qty_received: e.target.value } : x)))}
               />
-              <span style={{ fontSize: 12, color: "#8c8c8c", minWidth: 32 }}>{matchedItem?.uom_code || "PCS"}</span>
+              <span style={{ fontSize: 12, color: "#8c8c8c" }}>{matchedItem?.uom_code || "PCS"}</span>
               <Input
-                style={{ width: 110 }}
-                placeholder="单价(可选)"
+                placeholder="单价"
                 value={ln.unit_cost}
                 onChange={(e) => setFLines((prev) => prev.map((x, i) => (i === idx ? { ...x, unit_cost: e.target.value } : x)))}
               />
@@ -873,7 +916,7 @@ export function CoffeePurchaseReceiptsPage({
               >
                 删除
               </Button>
-            </Space>
+            </div>
           );
         })}
         <Button size="small" icon={<PlusOutlined />} onClick={() => setFLines((p) => [...p, { item_id: undefined, qty_received: "1", unit_cost: "0", note: "" }])}>
