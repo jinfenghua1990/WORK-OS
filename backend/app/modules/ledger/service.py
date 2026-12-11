@@ -137,7 +137,7 @@ def get_account_by_code(db: Session, code: str) -> Account:
 
 def _gen_no(prefix: str, ref_date: date | None = None) -> str:
     d = ref_date or datetime.now(timezone.utc).date()
-    return f"{prefix}-{d.strftime('%Y%m')}-{secrets.token_hex(3).upper()}"
+    return f"{prefix}-{d.strftime('%Y%m')}-{secrets.token_hex(6).upper()}"
 
 
 def _get_entity_and_base_minor(db: Session, entity_id: int) -> tuple[Entity, int]:
