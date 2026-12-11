@@ -4,7 +4,6 @@ import {
   Checkbox,
   DatePicker,
   Descriptions,
-  Drawer,
   Input,
   Modal,
   Popconfirm,
@@ -673,7 +672,7 @@ export function CoffeePurchaseReceiptsPage({
           rowKey="id"
           loading={loading}
           dataSource={listData.items}
-          scroll={{ x: 1320, y: "calc(100vh - 285px)" }}
+          scroll={{ x: 1320, y: detailRow ? "calc(46vh - 210px)" : "calc(100vh - 285px)" }}
           pagination={{
             current: page,
             pageSize: 50,
@@ -681,10 +680,12 @@ export function CoffeePurchaseReceiptsPage({
             onChange: (p) => setPage(p),
             showTotal: (t) => `共 ${t} 条`,
           }}
-          onRow={(r) => ({ onDoubleClick: () => void openDetail(r) })}
+          onRow={(r) => ({ onDoubleClick: () => void openDetail(r), onClick: () => detailRow && detailRow.id !== r.id && void openDetail(r) })}
+          rowClassName={(r) => (detailRow?.id === r.id ? "ant-table-row-selected" : "")}
           columns={[
             {
               title: "入库单号",
+
               width: 175,
               fixed: "left",
               render: (_, r) => (
@@ -1079,14 +1080,14 @@ export function CoffeePurchaseReceiptsPage({
         )}
       </Modal>
 
-      {/* 入库单详情 Drawer */}
-      <Drawer
-        open={!!detailRow}
-        title={detailRow ? `入库单详情 · ${detailRow.receipt_no}` : ""}
-        width={920}
-        onClose={() => setDetailRow(null)}
-      >
-        {detailRow && (
+      {/* 入库单详情：列表下方明细面板（双击行打开） */}
+      {detailRow && (
+        <div className="card" style={{ marginTop: 10, padding: "8px 14px 12px" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+            <strong>入库单明细 · <span className="mono">{detailRow.receipt_no}</span></strong>
+            <Button size="small" onClick={() => setDetailRow(null)}>收起明细</Button>
+          </div>
+          <div style={{ maxHeight: "calc(54vh - 90px)", overflow: "auto" }}>
           <>
             <Descriptions size="small" bordered column={3} style={{ marginBottom: 12 }}>
               <Descriptions.Item label="系统入库单号"><span className="mono">{detailRow.receipt_no}</span></Descriptions.Item>
@@ -1265,8 +1266,9 @@ export function CoffeePurchaseReceiptsPage({
               ]}
             />
           </>
-        )}
-      </Drawer>
+          </div>
+        </div>
+      )}
 
       {/* 冲销弹窗 */}
       <Modal
