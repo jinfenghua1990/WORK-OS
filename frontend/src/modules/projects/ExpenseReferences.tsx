@@ -53,6 +53,7 @@ export function ExpenseReferences({row:initial,finance,team,canWrite,canFinance,
   return <><Modal open title={"支出明细 · "+String(row.description??"")} width={1080}
     onCancel={onClose} footer={<Space><Button onClick={onClose}>关闭</Button>{canWrite&&<Button type="primary" loading={loading} disabled={!Object.keys(changed).length} onClick={()=>void save()}>保存关联</Button>}</Space>}>
     <Alert type="info" showIcon message="一条支出关联一张有效取得发票、零至多笔真实银行付款，合同选填。发票与付款独立核对，累计付款不得超过支出金额；不生成第二笔流水。"/>
+    <Alert type="warning" showIcon message="一笔费用目前只支持一种付款来源。同一张发票由公司和个人共同支付时，请勿重复登记发票或费用；分摊级付款与报销核销尚未上线。"/>
     {row.invoice_state==="review"&&<Alert type="warning" message="存在历史多票、失效或不等额关联，请人工选择一张正确发票；已核对款项需先解除财务关联。"/>}
     {error&&<Alert type="error" message={error}/>}
     <Space style={{margin:"12px 0"}}><Tag>支出金额 {expenseMoney(row.amount)}</Tag><Tag color="green">已付款 {expenseMoney(row.paid_amount)}</Tag><Tag color="orange">待付款 {expenseMoney(row.unpaid_amount)}</Tag><InvoiceStatus state={row.invoice_state}/><PaymentStatus state={row.payment_state}/>{row.payer_type!=="employee"&&<VerificationTag value={row.verification}/>}</Space>
