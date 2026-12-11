@@ -1,4 +1,5 @@
 import { PlusOutlined, ReloadOutlined, SafetyCertificateOutlined } from "@ant-design/icons";
+import { Modal } from "antd";
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import {
   l1Api,
@@ -35,6 +36,8 @@ export function MasterDataPage({ onNotify }: NotifyProps) {
   const [partyName, setPartyName] = useState("");
   const [partyRole, setPartyRole] = useState("supplier");
   const [partyTaxId, setPartyTaxId] = useState("");
+  const [entityModalOpen, setEntityModalOpen] = useState(false);
+  const [partyModalOpen, setPartyModalOpen] = useState(false);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -87,6 +90,7 @@ export function MasterDataPage({ onNotify }: NotifyProps) {
       setPartyCode("");
       setPartyName("");
       setPartyTaxId("");
+      setPartyModalOpen(false);
       onNotify("已新建往来客商（税号自动归一化）并写入审计日志");
       await loadAll();
     } catch (err) {
@@ -106,9 +110,21 @@ export function MasterDataPage({ onNotify }: NotifyProps) {
             统一管理法人纳税主体、多业务线与客户/供应商/平台/员工客商主档，所有写操作受 RBAC 权限保护并记入审计日志
           </p>
         </div>
-        <button className="btn" onClick={() => void loadAll()} disabled={loading}>
-          <ReloadOutlined /> 刷新数据
-        </button>
+        <div className="wos-header-actions">
+          <button className="btn" onClick={() => void loadAll()} disabled={loading}>
+            <ReloadOutlined /> 刷新数据
+          </button>
+          {tab === "entities" && (
+            <button className="btn btn-primary" onClick={() => setEntityModalOpen(true)}>
+              <PlusOutlined /> 新增主体
+            </button>
+          )}
+          {tab === "parties" && (
+            <button className="btn btn-primary" onClick={() => setPartyModalOpen(true)}>
+              <PlusOutlined /> 新增客商
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="kpi-grid-3">
@@ -155,47 +171,6 @@ export function MasterDataPage({ onNotify }: NotifyProps) {
 
         {tab === "entities" && (
           <div style={{ padding: 16 }}>
-            <form
-              onSubmit={handleCreateEntity}
-              style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 14, alignItems: "center" }}
-            >
-              <input
-                className="wos-input"
-                style={{ minWidth: 130 }}
-                placeholder="主体编码 (如 CBWL)"
-                value={entCode}
-                onChange={(e) => setEntCode(e.target.value)}
-                required
-              />
-              <input
-                className="wos-input"
-                style={{ minWidth: 220 }}
-                placeholder="主体名称 (如 浙江柴本网络科技)"
-                value={entName}
-                onChange={(e) => setEntName(e.target.value)}
-                required
-              />
-              <input
-                className="wos-input"
-                style={{ minWidth: 180 }}
-                placeholder="纳税人识别号（可选）"
-                value={entTaxId}
-                onChange={(e) => setEntTaxId(e.target.value)}
-              />
-              <select
-                className="wos-input"
-                style={{ minWidth: 130 }}
-                value={entType}
-                onChange={(e) => setEntType(e.target.value as "general" | "small_scale")}
-              >
-                <option value="general">一般纳税人 (13%)</option>
-                <option value="small_scale">小规模纳税人</option>
-              </select>
-              <button className="btn btn-primary" type="submit">
-                <PlusOutlined /> 新增主体
-              </button>
-            </form>
-
             <div className="wos-table-wrap">
               <table className="wos-table">
                 <thead>
@@ -237,49 +212,6 @@ export function MasterDataPage({ onNotify }: NotifyProps) {
 
         {tab === "parties" && (
           <div style={{ padding: 16 }}>
-            <form
-              onSubmit={handleCreateParty}
-              style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 14, alignItems: "center" }}
-            >
-              <input
-                className="wos-input"
-                style={{ minWidth: 130 }}
-                placeholder="客商编码 (如 SUP001)"
-                value={partyCode}
-                onChange={(e) => setPartyCode(e.target.value)}
-                required
-              />
-              <input
-                className="wos-input"
-                style={{ minWidth: 220 }}
-                placeholder="客商全称"
-                value={partyName}
-                onChange={(e) => setPartyName(e.target.value)}
-                required
-              />
-              <select
-                className="wos-input"
-                style={{ minWidth: 120 }}
-                value={partyRole}
-                onChange={(e) => setPartyRole(e.target.value)}
-              >
-                <option value="supplier">供应商</option>
-                <option value="customer">客户</option>
-                <option value="platform">电商平台</option>
-                <option value="employee">员工</option>
-              </select>
-              <input
-                className="wos-input"
-                style={{ minWidth: 180 }}
-                placeholder="税号（自动归一化）"
-                value={partyTaxId}
-                onChange={(e) => setPartyTaxId(e.target.value)}
-              />
-              <button className="btn btn-primary" type="submit">
-                <PlusOutlined /> 新增客商
-              </button>
-            </form>
-
             <div className="wos-table-wrap">
               <table className="wos-table">
                 <thead>
@@ -340,6 +272,46 @@ export function MasterDataPage({ onNotify }: NotifyProps) {
           </div>
         )}
       </div>
+
+      <Modal open={entityModalOpen} title="新增经营主体" footer={null} onCancel={() => setEntityModalOpen(false)} width={520}>
+        <form
+          onSubmit={async (e) => {
+            await handleCreateEntity(e);
+            setEntityModalOpen(false);
+          }}
+          style={{ display: "grid", gap: 10, marginTop: 8 }}
+        >
+          <input className="wos-input" placeholder="主体编码 (如 CBWL)" value={entCode} onChange={(e) => setEntCode(e.target.value)} required />
+          <input className="wos-input" placeholder="主体名称 (如 浙江柴本网络科技)" value={entName} onChange={(e) => setEntName(e.target.value)} required />
+          <input className="wos-input" placeholder="纳税人识别号（可选）" value={entTaxId} onChange={(e) => setEntTaxId(e.target.value)} />
+          <select className="wos-input" value={entType} onChange={(e) => setEntType(e.target.value as "general" | "small_scale")}>
+            <option value="general">一般纳税人 (13%)</option>
+            <option value="small_scale">小规模纳税人</option>
+          </select>
+          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 6 }}>
+            <button type="button" className="btn" onClick={() => setEntityModalOpen(false)}>取消</button>
+            <button className="btn btn-primary" type="submit"><PlusOutlined /> 确认新增</button>
+          </div>
+        </form>
+      </Modal>
+
+      <Modal open={partyModalOpen} title="新增往来客商" footer={null} onCancel={() => setPartyModalOpen(false)} width={520}>
+        <form onSubmit={handleCreateParty} style={{ display: "grid", gap: 10, marginTop: 8 }}>
+          <input className="wos-input" placeholder="客商编码 (如 SUP001)" value={partyCode} onChange={(e) => setPartyCode(e.target.value)} required />
+          <input className="wos-input" placeholder="客商全称" value={partyName} onChange={(e) => setPartyName(e.target.value)} required />
+          <select className="wos-input" value={partyRole} onChange={(e) => setPartyRole(e.target.value)}>
+            <option value="supplier">供应商</option>
+            <option value="customer">客户</option>
+            <option value="platform">电商平台</option>
+            <option value="employee">员工</option>
+          </select>
+          <input className="wos-input" placeholder="税号（自动归一化）" value={partyTaxId} onChange={(e) => setPartyTaxId(e.target.value)} />
+          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 6 }}>
+            <button type="button" className="btn" onClick={() => setPartyModalOpen(false)}>取消</button>
+            <button className="btn btn-primary" type="submit"><PlusOutlined /> 确认新增</button>
+          </div>
+        </form>
+      </Modal>
     </div>
   );
 }
@@ -353,6 +325,7 @@ export function DictionariesPage({ onNotify }: NotifyProps) {
   const [taxName, setTaxName] = useState("");
   const [taxRateVal, setTaxRateVal] = useState("0.01");
   const [taxBasis, setTaxBasis] = useState("财税政策依据");
+  const [taxModalOpen, setTaxModalOpen] = useState(false);
 
   const loadAll = useCallback(async () => {
     try {
@@ -381,6 +354,7 @@ export function DictionariesPage({ onNotify }: NotifyProps) {
       });
       setTaxCode("");
       setTaxName("");
+      setTaxModalOpen(false);
       onNotify("已新增高精度税率字典（NUMERIC(10,6)）");
       await loadAll();
     } catch (err) {
@@ -463,45 +437,11 @@ export function DictionariesPage({ onNotify }: NotifyProps) {
       <div className="card">
         <div className="section-card-head">
           <div className="section-card-title">增值税与税率字典 (tax_rates · NUMERIC(10,6))</div>
+          <button className="btn btn-primary" onClick={() => setTaxModalOpen(true)}>
+            <PlusOutlined /> 新增税率
+          </button>
         </div>
         <div style={{ padding: 16 }}>
-          <form onSubmit={handleAddTax} style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 14 }}>
-            <input
-              className="wos-input"
-              style={{ minWidth: 120 }}
-              placeholder="税率代码 (如 VAT_1)"
-              value={taxCode}
-              onChange={(e) => setTaxCode(e.target.value)}
-              required
-            />
-            <input
-              className="wos-input"
-              style={{ minWidth: 180 }}
-              placeholder="税率名称"
-              value={taxName}
-              onChange={(e) => setTaxName(e.target.value)}
-              required
-            />
-            <input
-              className="wos-input mono"
-              style={{ minWidth: 110 }}
-              placeholder="小数如 0.01"
-              value={taxRateVal}
-              onChange={(e) => setTaxRateVal(e.target.value)}
-              required
-            />
-            <input
-              className="wos-input"
-              style={{ minWidth: 180 }}
-              placeholder="税务依据"
-              value={taxBasis}
-              onChange={(e) => setTaxBasis(e.target.value)}
-            />
-            <button className="btn btn-primary" type="submit">
-              <PlusOutlined /> 新增税率
-            </button>
-          </form>
-
           <div className="wos-table-wrap">
             <table className="wos-table">
               <thead>
@@ -528,6 +468,19 @@ export function DictionariesPage({ onNotify }: NotifyProps) {
           </div>
         </div>
       </div>
+
+      <Modal open={taxModalOpen} title="新增税率字典" footer={null} onCancel={() => setTaxModalOpen(false)} width={520}>
+        <form onSubmit={handleAddTax} style={{ display: "grid", gap: 10, marginTop: 8 }}>
+          <input className="wos-input" placeholder="税率代码 (如 VAT_1)" value={taxCode} onChange={(e) => setTaxCode(e.target.value)} required />
+          <input className="wos-input" placeholder="税率名称" value={taxName} onChange={(e) => setTaxName(e.target.value)} required />
+          <input className="wos-input mono" placeholder="小数如 0.01" value={taxRateVal} onChange={(e) => setTaxRateVal(e.target.value)} required />
+          <input className="wos-input" placeholder="税务依据" value={taxBasis} onChange={(e) => setTaxBasis(e.target.value)} />
+          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 6 }}>
+            <button type="button" className="btn" onClick={() => setTaxModalOpen(false)}>取消</button>
+            <button className="btn btn-primary" type="submit"><PlusOutlined /> 确认新增</button>
+          </div>
+        </form>
+      </Modal>
     </div>
   );
 }

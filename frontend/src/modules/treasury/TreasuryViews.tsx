@@ -11,6 +11,7 @@ import {
   UserSwitchOutlined,
   WalletOutlined,
 } from "@ant-design/icons";
+import { Modal } from "antd";
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import {
   l1Api,
@@ -461,6 +462,7 @@ export function OperatingExpensesPage({ onNotify }: TreasuryPageProps) {
   const [allocExp, setAllocExp] = useState<OperatingExpenseDTO | null>(null);
   const [targetBlId, setTargetBlId] = useState("");
   const [allocAmt, setAllocAmt] = useState("");
+  const [createOpen, setCreateOpen] = useState(false);
 
   const loadAll = useCallback(async () => {
     try {
@@ -500,6 +502,7 @@ export function OperatingExpensesPage({ onNotify }: TreasuryPageProps) {
       onNotify("经营费用已入账并自动生成 L2 平衡凭证");
       setAmt("");
       setDesc("");
+      setCreateOpen(false);
       await loadAll();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "创建费用失败");
@@ -556,29 +559,9 @@ export function OperatingExpensesPage({ onNotify }: TreasuryPageProps) {
           <button className="btn" onClick={() => void loadAll()}>
             <ReloadOutlined /> 刷新
           </button>
-        </div>
-      </div>
-
-      <div className="card" style={{ marginBottom: 16 }}>
-        <div className="section-card-head">
-          <div className="section-card-title">登记经营费用</div>
-        </div>
-        <div className="section-card-body">
-          <form onSubmit={(e) => void handleCreate(e)} style={{ display: "grid", gridTemplateColumns: "150px 230px 140px 1fr auto", gap: 10 }}>
-            <input className="wos-input" style={{ minWidth: 0 }} type="date" required value={expDate} onChange={(e) => setExpDate(e.target.value)} />
-            <select className="wos-input" style={{ minWidth: 0 }} required value={accId} onChange={(e) => setAccId(e.target.value)}>
-              {expenseAccounts.map((a) => (
-                <option key={a.id} value={a.id}>
-                  {a.code} {a.name}
-                </option>
-              ))}
-            </select>
-            <input className="wos-input" style={{ minWidth: 0 }} required placeholder="金额 (CNY)" value={amt} onChange={(e) => setAmt(e.target.value)} />
-            <input className="wos-input" style={{ minWidth: 0 }} required placeholder="费用摘要（如 2026-01 仓库公共房租）" value={desc} onChange={(e) => setDesc(e.target.value)} />
-            <button type="submit" className="btn btn-primary" disabled={busy}>
-              <PlusOutlined /> 入账
-            </button>
-          </form>
+          <button className="btn btn-primary" onClick={() => setCreateOpen(true)}>
+            <PlusOutlined /> 登记经营费用
+          </button>
         </div>
       </div>
 
@@ -680,6 +663,25 @@ export function OperatingExpensesPage({ onNotify }: TreasuryPageProps) {
           </div>
         </div>
       )}
+
+      <Modal open={createOpen} title="登记经营费用" footer={null} onCancel={() => !busy && setCreateOpen(false)} width={560}>
+        <form onSubmit={(e) => void handleCreate(e)} style={{ display: "grid", gap: 10, marginTop: 8 }}>
+          <input className="wos-input" type="date" required value={expDate} onChange={(e) => setExpDate(e.target.value)} />
+          <select className="wos-input" required value={accId} onChange={(e) => setAccId(e.target.value)}>
+            {expenseAccounts.map((a) => (
+              <option key={a.id} value={a.id}>
+                {a.code} {a.name}
+              </option>
+            ))}
+          </select>
+          <input className="wos-input" required placeholder="金额 (CNY)" value={amt} onChange={(e) => setAmt(e.target.value)} />
+          <input className="wos-input" required placeholder="费用摘要（如 2026-01 仓库公共房租）" value={desc} onChange={(e) => setDesc(e.target.value)} />
+          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 6 }}>
+            <button type="button" className="btn" onClick={() => setCreateOpen(false)}>取消</button>
+            <button type="submit" className="btn btn-primary" disabled={busy}><PlusOutlined /> 确认入账</button>
+          </div>
+        </form>
+      </Modal>
     </div>
   );
 }
@@ -703,6 +705,7 @@ export function PersonalAdvancesPage({ onNotify, onNavigate }: TreasuryPageProps
   const [expAccId, setExpAccId] = useState("");
   const [targetApId, setTargetApId] = useState("");
   const [memo, setMemo] = useState("");
+  const [createOpen, setCreateOpen] = useState(false);
 
   const loadAll = useCallback(async () => {
     try {
@@ -763,6 +766,7 @@ export function PersonalAdvancesPage({ onNotify, onNavigate }: TreasuryPageProps
       onNotify(`已创建报销单 ${res.advance.advance_no} 并提交双人审批（${res.approval_request.request_no}）`);
       setSelectedInvId("");
       setMemo("");
+      setCreateOpen(false);
       await loadAll();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "提交报销失败");
@@ -784,65 +788,15 @@ export function PersonalAdvancesPage({ onNotify, onNavigate }: TreasuryPageProps
           </p>
         </div>
         <div className="wos-header-actions">
+          <StatusPill cls="pill-info" label={`可选蓝票：${availInvoices.length} 张`} />
           {onNavigate && (
             <button className="btn" onClick={() => onNavigate("/ledger/approvals")}>
               <SafetyCertificateOutlined /> 前往审批队列
             </button>
           )}
-        </div>
-      </div>
-
-      <div className="card" style={{ marginBottom: 16 }}>
-        <div className="section-card-head">
-          <div className="section-card-title">勾选进项发票新建个人报销单（无可用发票不可提交）</div>
-          <StatusPill cls="pill-info" label={`可选未绑定蓝票：${availInvoices.length} 张`} />
-        </div>
-        <div className="section-card-body">
-          <form onSubmit={(e) => void handleSubmit(e)} style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))", gap: 10 }}>
-            <select className="wos-input" style={{ minWidth: 0 }} required value={employeeId} onChange={(e) => setEmployeeId(e.target.value)}>
-              <option value="">选择垫付员工/往来主体...</option>
-              {parties.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name} ({(p.party_roles || []).join("/") || "往来"})
-                </option>
-              ))}
-            </select>
-            <input className="wos-input" style={{ minWidth: 0 }} type="date" required value={claimDate} onChange={(e) => setClaimDate(e.target.value)} />
-            <select className="wos-input" style={{ minWidth: 0 }} required value={selectedInvId} onChange={(e) => setSelectedInvId(e.target.value)}>
-              <option value="">必选：勾选进项蓝字发票 ({availInvoices.length}张可用)</option>
-              {availInvoices.map((inv) => (
-                <option key={inv.id} value={inv.id}>
-                  {inv.invoice_no} | {inv.counterparty_name} | {inv.total_amount}
-                </option>
-              ))}
-            </select>
-            <select className="wos-input" style={{ minWidth: 0 }} value={claimMode} onChange={(e) => setClaimMode(e.target.value as "expense" | "ap_transfer")}>
-              <option value="expense">费用报销（借费用 / 贷2241员工应付）</option>
-              <option value="ap_transfer">债权转移（借2202供应商应付 / 贷2241员工应付）</option>
-            </select>
-            {claimMode === "expense" ? (
-              <select className="wos-input" style={{ minWidth: 0 }} value={expAccId} onChange={(e) => setExpAccId(e.target.value)}>
-                {expenseAccounts.map((a) => (
-                  <option key={a.id} value={a.id}>
-                    {a.code} {a.name}
-                  </option>
-                ))}
-              </select>
-            ) : (
-              <select className="wos-input" style={{ minWidth: 0 }} required value={targetApId} onChange={(e) => setTargetApId(e.target.value)}>
-                <option value="">选择被代付的供应商应付子账...</option>
-                {openAps.map((ap) => (
-                  <option key={ap.id} value={ap.id}>
-                    {ap.item_no} | {ap.party_name} | 余 {ap.remaining_orig_amount}
-                  </option>
-                ))}
-              </select>
-            )}
-            <input className="wos-input" style={{ minWidth: 0 }} placeholder="报销事由说明" value={memo} onChange={(e) => setMemo(e.target.value)} />
-            <button type="submit" className="btn btn-primary" disabled={busy || !selectedInvId}>
-              <PlusOutlined /> 提交双人审批
-            </button>
-          </form>
+          <button className="btn btn-primary" onClick={() => setCreateOpen(true)}>
+            <PlusOutlined /> 新建个人报销单
+          </button>
         </div>
       </div>
 
@@ -894,6 +848,55 @@ export function PersonalAdvancesPage({ onNotify, onNavigate }: TreasuryPageProps
           ]}
         />
       </div>
+
+      <Modal open={createOpen} title="新建个人报销单（见票报销 · 无票禁建）" footer={null} onCancel={() => !busy && setCreateOpen(false)} width={600}>
+        <form onSubmit={(e) => void handleSubmit(e)} style={{ display: "grid", gap: 10, marginTop: 8 }}>
+          <select className="wos-input" required value={employeeId} onChange={(e) => setEmployeeId(e.target.value)}>
+            <option value="">选择垫付员工/往来主体...</option>
+            {parties.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name} ({(p.party_roles || []).join("/") || "往来"})
+              </option>
+            ))}
+          </select>
+          <input className="wos-input" type="date" required value={claimDate} onChange={(e) => setClaimDate(e.target.value)} />
+          <select className="wos-input" required value={selectedInvId} onChange={(e) => setSelectedInvId(e.target.value)}>
+            <option value="">必选：勾选进项蓝字发票 ({availInvoices.length}张可用)</option>
+            {availInvoices.map((inv) => (
+              <option key={inv.id} value={inv.id}>
+                {inv.invoice_no} | {inv.counterparty_name} | {inv.total_amount}
+              </option>
+            ))}
+          </select>
+          <select className="wos-input" value={claimMode} onChange={(e) => setClaimMode(e.target.value as "expense" | "ap_transfer")}>
+            <option value="expense">费用报销（借费用 / 贷2241员工应付）</option>
+            <option value="ap_transfer">债权转移（借2202供应商应付 / 贷2241员工应付）</option>
+          </select>
+          {claimMode === "expense" ? (
+            <select className="wos-input" value={expAccId} onChange={(e) => setExpAccId(e.target.value)}>
+              {expenseAccounts.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.code} {a.name}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <select className="wos-input" required value={targetApId} onChange={(e) => setTargetApId(e.target.value)}>
+              <option value="">选择被代付的供应商应付子账...</option>
+              {openAps.map((ap) => (
+                <option key={ap.id} value={ap.id}>
+                  {ap.item_no} | {ap.party_name} | 余 {ap.remaining_orig_amount}
+                </option>
+              ))}
+            </select>
+          )}
+          <input className="wos-input" placeholder="报销事由说明" value={memo} onChange={(e) => setMemo(e.target.value)} />
+          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 6 }}>
+            <button type="button" className="btn" onClick={() => setCreateOpen(false)}>取消</button>
+            <button type="submit" className="btn btn-primary" disabled={busy || !selectedInvId}><PlusOutlined /> 提交双人审批</button>
+          </div>
+        </form>
+      </Modal>
     </div>
   );
 }
@@ -913,6 +916,7 @@ export function TaxReconciliationPage({ onNotify }: TreasuryPageProps) {
   const [taxableSales, setTaxableSales] = useState("");
   const [evidenceId, setEvidenceId] = useState("");
   const [note, setNote] = useState("");
+  const [createOpen, setCreateOpen] = useState(false);
 
   const loadAll = useCallback(async () => {
     try {
@@ -951,6 +955,7 @@ export function TaxReconciliationPage({ onNotify }: TreasuryPageProps) {
       onNotify(`已生成 ${periodYm} 税务对账草稿（自动汇总当期销项蓝/红票未税额）`);
       setTaxableSales("");
       setNote("");
+      setCreateOpen(false);
       await loadAll();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "创建对账草稿失败");
@@ -994,6 +999,11 @@ export function TaxReconciliationPage({ onNotify }: TreasuryPageProps) {
             公式：当期未开票调整 = 当期应税未税销售额 - (当期蓝字未税额 - 当期红字未税额)。正数入池，负数按最早批次 FIFO 冲减，超额冲减硬阻断。
           </p>
         </div>
+        <div className="wos-header-actions">
+          <button className="btn btn-primary" onClick={() => setCreateOpen(true)}>
+            <PlusOutlined /> 新建申报期对账
+          </button>
+        </div>
       </div>
 
       <div className="kpi-grid-3">
@@ -1021,31 +1031,6 @@ export function TaxReconciliationPage({ onNotify }: TreasuryPageProps) {
             {recons.filter((r) => r.status === "confirmed").length}
           </div>
           <div className="kpi-foot">已归档申报原件并过账 L2 凭证</div>
-        </div>
-      </div>
-
-      <div className="card" style={{ marginBottom: 16 }}>
-        <div className="section-card-head">
-          <div className="section-card-title">新建申报期税务对账（自动汇总当期销项发票）</div>
-        </div>
-        <div className="section-card-body">
-          <form onSubmit={(e) => void handleCreate(e)} style={{ display: "grid", gridTemplateColumns: "120px 120px 180px 240px 1fr auto", gap: 10 }}>
-            <input className="wos-input" style={{ minWidth: 0 }} required pattern="\d{4}-(0[1-9]|1[0-2])" value={periodYm} onChange={(e) => setPeriodYm(e.target.value)} placeholder="YYYY-MM" />
-            <input className="wos-input" style={{ minWidth: 0 }} required value={taxRate} onChange={(e) => setTaxRate(e.target.value)} placeholder="0.130000" />
-            <input className="wos-input" style={{ minWidth: 0 }} required value={taxableSales} onChange={(e) => setTaxableSales(e.target.value)} placeholder="当期应税未税销售额" />
-            <select className="wos-input" style={{ minWidth: 0 }} value={evidenceId} onChange={(e) => setEvidenceId(e.target.value)}>
-              <option value="">挂接申报表原件（确认必选）</option>
-              {evidences.map((ev) => (
-                <option key={ev.id} value={ev.id}>
-                  #{ev.id} {ev.original_filename}
-                </option>
-              ))}
-            </select>
-            <input className="wos-input" style={{ minWidth: 0 }} value={note} onChange={(e) => setNote(e.target.value)} placeholder="备注" />
-            <button type="submit" className="btn btn-primary" disabled={busy}>
-              <PlusOutlined /> 生成对账
-            </button>
-          </form>
         </div>
       </div>
 
@@ -1136,6 +1121,27 @@ export function TaxReconciliationPage({ onNotify }: TreasuryPageProps) {
           ]}
         />
       </div>
+
+      <Modal open={createOpen} title="新建申报期税务对账（自动汇总当期销项发票）" footer={null} onCancel={() => !busy && setCreateOpen(false)} width={560}>
+        <form onSubmit={(e) => void handleCreate(e)} style={{ display: "grid", gap: 10, marginTop: 8 }}>
+          <input className="wos-input" required pattern="\d{4}-(0[1-9]|1[0-2])" value={periodYm} onChange={(e) => setPeriodYm(e.target.value)} placeholder="申报期间 YYYY-MM" />
+          <input className="wos-input" required value={taxRate} onChange={(e) => setTaxRate(e.target.value)} placeholder="税率如 0.130000" />
+          <input className="wos-input" required value={taxableSales} onChange={(e) => setTaxableSales(e.target.value)} placeholder="当期应税未税销售额" />
+          <select className="wos-input" value={evidenceId} onChange={(e) => setEvidenceId(e.target.value)}>
+            <option value="">挂接申报表原件（确认必选）</option>
+            {evidences.map((ev) => (
+              <option key={ev.id} value={ev.id}>
+                #{ev.id} {ev.original_filename}
+              </option>
+            ))}
+          </select>
+          <input className="wos-input" value={note} onChange={(e) => setNote(e.target.value)} placeholder="备注" />
+          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 6 }}>
+            <button type="button" className="btn" onClick={() => setCreateOpen(false)}>取消</button>
+            <button type="submit" className="btn btn-primary" disabled={busy}><PlusOutlined /> 生成对账</button>
+          </div>
+        </form>
+      </Modal>
     </div>
   );
 }

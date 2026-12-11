@@ -10,6 +10,7 @@ import {
   SafetyCertificateOutlined,
   SwapOutlined,
 } from "@ant-design/icons";
+import { Modal } from "antd";
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import {
   l1Api,
@@ -622,8 +623,8 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
             value={periodFilter}
             onChange={(e) => setPeriodFilter(e.target.value)}
           />
-          <button className="btn btn-primary" onClick={() => setShowCreate((v) => !v)}>
-            <PlusOutlined /> {showCreate ? "收起录入" : "新建凭证（手工/期初）"}
+          <button className="btn btn-primary" onClick={() => setShowCreate(true)}>
+            <PlusOutlined /> 新建凭证（手工/期初）
           </button>
           <button className="btn" onClick={() => entityId && void loadLedger(entityId, periodFilter)}>
             <ReloadOutlined />
@@ -631,9 +632,8 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
         </div>
       </div>
 
-      {showCreate && (
-        <div className="card" style={{ marginBottom: 16, padding: 16 }}>
-          <form onSubmit={(e) => void handleCreateSubmit(e)}>
+      <Modal open={showCreate} title="新建凭证（手工 / 期初）" footer={null} onCancel={() => setShowCreate(false)} width={940}>
+          <form onSubmit={(e) => void handleCreateSubmit(e)} style={{ marginTop: 8 }}>
             <div style={{ display: "grid", gridTemplateColumns: "180px 160px 1fr 260px", gap: 10, marginBottom: 12 }}>
               <select
                 className="wos-input"
@@ -842,8 +842,7 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
               </button>
             </div>
           </form>
-        </div>
-      )}
+      </Modal>
 
       <div className="card">
         <div className="wos-table-wrap">
@@ -1125,8 +1124,8 @@ export function SubledgerPage({ onNotify }: LedgerPageProps) {
               </option>
             ))}
           </select>
-          <button className="btn btn-primary" onClick={() => setShowCreate((v) => !v)}>
-            <PlusOutlined /> {showCreate ? "收起表单" : "登记往来子账"}
+          <button className="btn btn-primary" onClick={() => setShowCreate(true)}>
+            <PlusOutlined /> 登记往来子账
           </button>
           <button className="btn" onClick={() => entityId && void loadSubledger(entityId)}>
             <ReloadOutlined />
@@ -1134,9 +1133,8 @@ export function SubledgerPage({ onNotify }: LedgerPageProps) {
         </div>
       </div>
 
-      {showCreate && (
-        <div className="card" style={{ marginBottom: 16, padding: 16 }}>
-          <form onSubmit={(e) => void handleCreateItem(e)} style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 10 }}>
+      <Modal open={showCreate} title="登记往来子账" footer={null} onCancel={() => setShowCreate(false)} width={760}>
+          <form onSubmit={(e) => void handleCreateItem(e)} style={{ display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: 10, marginTop: 8 }}>
             <select className="wos-input" value={itemType} onChange={(e) => setItemType(e.target.value as SubledgerItemDTO["item_type"])}>
               <option value="ar">应收账款 (AR)</option>
               <option value="ap">应付账款 (AP)</option>
@@ -1200,20 +1198,20 @@ export function SubledgerPage({ onNotify }: LedgerPageProps) {
               </button>
             </div>
           </form>
-        </div>
-      )}
+      </Modal>
 
-      {settlingItem && (
-        <div className="card" style={{ marginBottom: 16, padding: 16, borderColor: "#3b82f6", background: "#eff6ff" }}>
-          <div style={{ fontWeight: 600, marginBottom: 10 }}>
-            核销 {settlingItem.item_no}（{settlingItem.party_name} · 未核销 {settlingItem.remaining_orig_amount}{" "}
-            {settlingItem.currency_code} / 记账汇率 {settlingItem.exchange_rate}）
-          </div>
-          <form onSubmit={(e) => void handleSettle(e)} style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+      <Modal
+        open={!!settlingItem}
+        title={settlingItem ? `核销 ${settlingItem.item_no}（${settlingItem.party_name} · 未核销 ${settlingItem.remaining_orig_amount} ${settlingItem.currency_code} / 记账汇率 ${settlingItem.exchange_rate}）` : ""}
+        footer={null}
+        onCancel={() => setSettlingItem(null)}
+        width={620}
+      >
+        {settlingItem && (
+          <form onSubmit={(e) => void handleSettle(e)} style={{ display: "grid", gap: 10, marginTop: 8 }}>
             <input type="date" className="wos-input" value={settleDate} onChange={(e) => setSettleDate(e.target.value)} required />
             <input
               className="wos-input mono"
-              style={{ width: 140 }}
               placeholder="本次核销原币"
               value={settleAmt}
               onChange={(e) => setSettleAmt(e.target.value)}
@@ -1221,7 +1219,6 @@ export function SubledgerPage({ onNotify }: LedgerPageProps) {
             />
             <input
               className="wos-input mono"
-              style={{ width: 150 }}
               placeholder="结汇汇率 (8位)"
               value={settleRate}
               onChange={(e) => setSettleRate(e.target.value)}
@@ -1229,20 +1226,21 @@ export function SubledgerPage({ onNotify }: LedgerPageProps) {
             />
             <input
               className="wos-input"
-              style={{ flex: 1, minWidth: 160 }}
               placeholder="核销备注"
               value={settleMemo}
               onChange={(e) => setSettleMemo(e.target.value)}
             />
-            <button type="submit" className="btn btn-emerald" disabled={busy}>
-              确认核销并自动过账
-            </button>
-            <button type="button" className="btn" onClick={() => setSettlingItem(null)}>
-              取消
-            </button>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 6 }}>
+              <button type="button" className="btn" onClick={() => setSettlingItem(null)}>
+                取消
+              </button>
+              <button type="submit" className="btn btn-emerald" disabled={busy}>
+                确认核销并自动过账
+              </button>
+            </div>
           </form>
-        </div>
-      )}
+        )}
+      </Modal>
 
       <div className="card" style={{ marginBottom: 16 }}>
         <div className="section-card-head">
@@ -1511,7 +1509,7 @@ export function AccountsAndPeriodsPage({ onNotify, onNavigate }: LedgerPageProps
               </option>
             ))}
           </select>
-          <button className="btn btn-primary" onClick={() => setShowAccForm((v) => !v)}>
+          <button className="btn btn-primary" onClick={() => setShowAccForm(true)}>
             <PlusOutlined /> 新增自定义科目
           </button>
         </div>
@@ -1589,12 +1587,10 @@ export function AccountsAndPeriodsPage({ onNotify, onNavigate }: LedgerPageProps
         </div>
       </div>
 
-      {showAccForm && (
-        <div className="card" style={{ marginBottom: 16, padding: 14 }}>
-          <form onSubmit={(e) => void handleCreateAccount(e)} style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+      <Modal open={showAccForm} title="新增自定义科目" footer={null} onCancel={() => setShowAccForm(false)} width={560}>
+          <form onSubmit={(e) => void handleCreateAccount(e)} style={{ display: "grid", gap: 10, marginTop: 8 }}>
             <input
               className="wos-input mono"
-              style={{ width: 130 }}
               placeholder="科目编码(如660105)"
               value={accCode}
               onChange={(e) => setAccCode(e.target.value)}
@@ -1602,7 +1598,6 @@ export function AccountsAndPeriodsPage({ onNotify, onNavigate }: LedgerPageProps
             />
             <input
               className="wos-input"
-              style={{ flex: 1, minWidth: 200 }}
               placeholder="科目名称"
               value={accName}
               onChange={(e) => setAccName(e.target.value)}
@@ -1619,12 +1614,14 @@ export function AccountsAndPeriodsPage({ onNotify, onNavigate }: LedgerPageProps
               <option value="debit">借方余额</option>
               <option value="credit">贷方余额</option>
             </select>
-            <button type="submit" className="btn btn-primary">
-              保存科目
-            </button>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 6 }}>
+              <button type="button" className="btn" onClick={() => setShowAccForm(false)}>取消</button>
+              <button type="submit" className="btn btn-primary">
+                保存科目
+              </button>
+            </div>
           </form>
-        </div>
-      )}
+      </Modal>
 
       {/* Chart of Accounts Table */}
       <div className="card">
