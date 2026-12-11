@@ -1447,7 +1447,20 @@ body,
 
 .wos-table-compact .ant-table-thead > tr > th,
 .wos-table-compact .ant-table-tbody > tr > td {
-  padding: 4px 8px !important;
+  padding: 3px 8px !important;
+  line-height: 1.35 !important;
+}
+
+.wos-table-compact .ant-tag {
+  line-height: 18px !important;
+  padding-inline: 5px !important;
+  font-size: 11px !important;
+}
+
+.wos-desc-compact .ant-descriptions-item-label,
+.wos-desc-compact .ant-descriptions-item-content {
+  padding: 3px 8px !important;
+  font-size: 12px !important;
   line-height: 1.35 !important;
 }
 

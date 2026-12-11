@@ -4,6 +4,7 @@ import {
   Checkbox,
   DatePicker,
   Descriptions,
+  Empty,
   Input,
   Modal,
   Popconfirm,
@@ -193,6 +194,8 @@ export function CoffeePurchaseReceiptsPage({
 
   // Detail Drawer
   const [detailRow, setDetailRow] = useState<DirectGoodsReceiptDTO | null>(null);
+  const detailIdRef = useRef<number | null>(null);
+  detailIdRef.current = detailRow?.id ?? null;
   const [detailSource, setDetailSource] = useState<PurchaseSourceDTO | null>(null);
   const [detailMovements, setDetailMovements] = useState<InventoryMovementDTO[]>([]);
   const [detailRecon, setDetailRecon] = useState<FinanceReconciliationDetailDTO | null>(null);
@@ -244,6 +247,31 @@ export function CoffeePurchaseReceiptsPage({
       .catch((e) => onNotify(e instanceof Error ? e.message : "档案加载失败"));
   }, [entityId, onNotify]);
 
+  const openDetail = useCallback(async (row: DirectGoodsReceiptDTO) => {
+    detailIdRef.current = row.id;
+    setDetailRow(row);
+    setDetailLoading(true);
+    setDetailSource(null);
+    setDetailRecon(null);
+    setDetailMovements([]);
+    try {
+      const fresh = await coffeeReceiptApi.getDirectReceipt(row.id);
+      setDetailRow(fresh);
+      const [src, recon, mvs] = await Promise.all([
+        fresh.purchase_source_id ? coffeeReceiptApi.purchaseSource(fresh.purchase_source_id) : Promise.resolve(null),
+        fresh.purchase_source_id ? coffeeReceiptApi.getFinanceReconciliation(fresh.purchase_source_id) : Promise.resolve(null),
+        coffeeReceiptApi.inventoryMovements({ entity_id: fresh.entity_id }),
+      ]);
+      setDetailSource(src);
+      setDetailRecon(recon);
+      setDetailMovements(mvs.filter((m) => m.source_id === String(fresh.id)));
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : "读取入库详情失败");
+    } finally {
+      setDetailLoading(false);
+    }
+  }, [onNotify]);
+
   const loadList = useCallback(async () => {
     setLoading(true);
     try {
@@ -261,12 +289,19 @@ export function CoffeePurchaseReceiptsPage({
         page_size: 50,
       });
       setListData(res);
+      if (res.items.length > 0) {
+        if (!detailIdRef.current || !res.items.some((x) => x.id === detailIdRef.current)) {
+          void openDetail(res.items[0]);
+        }
+      } else {
+        setDetailRow(null);
+      }
     } catch (e) {
       onNotify(e instanceof Error ? e.message : "读取入库单失败");
     } finally {
       setLoading(false);
     }
-  }, [entityId, platformCode, warehouseId, invType, statusFilter, finFilter, search, dateRange, page, onNotify]);
+  }, [entityId, platformCode, warehouseId, invType, statusFilter, finFilter, search, dateRange, page, onNotify, openDetail]);
 
   useEffect(() => {
     void loadList();
@@ -379,30 +414,6 @@ export function CoffeePurchaseReceiptsPage({
       onNotify(e instanceof Error ? e.message : "保存失败");
     } finally {
       setSaving(false);
-    }
-  };
-
-  const openDetail = async (row: DirectGoodsReceiptDTO) => {
-    setDetailRow(row);
-    setDetailLoading(true);
-    setDetailSource(null);
-    setDetailRecon(null);
-    setDetailMovements([]);
-    try {
-      const fresh = await coffeeReceiptApi.getDirectReceipt(row.id);
-      setDetailRow(fresh);
-      const [src, recon, mvs] = await Promise.all([
-        fresh.purchase_source_id ? coffeeReceiptApi.purchaseSource(fresh.purchase_source_id) : Promise.resolve(null),
-        fresh.purchase_source_id ? coffeeReceiptApi.getFinanceReconciliation(fresh.purchase_source_id) : Promise.resolve(null),
-        coffeeReceiptApi.inventoryMovements({ entity_id: fresh.entity_id }),
-      ]);
-      setDetailSource(src);
-      setDetailRecon(recon);
-      setDetailMovements(mvs.filter((m) => m.source_id === String(fresh.id)));
-    } catch (e) {
-      onNotify(e instanceof Error ? e.message : "读取入库详情失败");
-    } finally {
-      setDetailLoading(false);
     }
   };
 
@@ -528,9 +539,9 @@ export function CoffeePurchaseReceiptsPage({
     window.addEventListener("resize", calc);
     return () => window.removeEventListener("resize", calc);
   }, []);
-  const detailH = detailRow ? Math.round(modH * 0.3) : 0;
-  // header(≈44) + filter bar(≈52) + gaps(≈24) + table head(≈39) + pagination(≈60)
-  const tableBodyH = Math.max(120, modH - 44 - 52 - 24 - 39 - 60 - (detailRow ? detailH + 10 : 0));
+  const detailH = Math.round(modH * 0.3);
+  // header(≈44) + filter bar(≈52) + gaps(≈24) + table head(≈36) + pagination(≈56)
+  const tableBodyH = Math.max(120, modH - 44 - 52 - 24 - 36 - 56 - (detailH + 8));
 
   return (
     <div ref={wrapRef} style={{ height: modH, display: "flex", flexDirection: "column", overflow: "hidden" }}>
@@ -689,7 +700,7 @@ export function CoffeePurchaseReceiptsPage({
           rowKey="id"
           loading={loading}
           dataSource={listData.items}
-          scroll={{ x: 1320, y: tableBodyH }}
+          scroll={{ x: 1360, y: tableBodyH }}
           pagination={{
             current: page,
             pageSize: 50,
@@ -700,7 +711,7 @@ export function CoffeePurchaseReceiptsPage({
           onRow={(r) => ({
             onMouseDown: (e) => { if (e.detail > 1) e.preventDefault(); },
             onDoubleClick: () => void openDetail(r),
-            onClick: () => detailRow && detailRow.id !== r.id && void openDetail(r),
+            onClick: () => detailRow?.id !== r.id && void openDetail(r),
           })}
           rowClassName={(r) => (detailRow?.id === r.id ? "ant-table-row-selected" : "")}
           columns={[
@@ -723,15 +734,17 @@ export function CoffeePurchaseReceiptsPage({
               },
             },
             {
-              title: "平台 / 平台订单号",
-              width: 210,
+              title: "平台",
+              width: 90,
+              render: (_, r) => (r.platform_label ? <Tag style={{ marginInlineEnd: 0 }}>{r.platform_label}</Tag> : "—"),
+            },
+            {
+              title: "平台订单号",
+              width: 175,
               ellipsis: { showTitle: false },
               render: (_, r) => (
-                <Tooltip title={`${r.platform_label} ${r.platform_order_no}`}>
-                  <span>
-                    {r.platform_label && <Tag style={{ marginInlineEnd: 4 }}>{r.platform_label}</Tag>}
-                    <span className="mono">{r.platform_order_no || "—"}</span>
-                  </span>
+                <Tooltip title={r.platform_order_no || "—"}>
+                  <span className="mono">{r.platform_order_no || "—"}</span>
                 </Tooltip>
               ),
             },
@@ -1105,16 +1118,20 @@ export function CoffeePurchaseReceiptsPage({
         )}
       </Modal>
 
-      {/* 入库单详情：列表下方明细面板（双击行打开） */}
-      {detailRow && (
-        <div className="card" style={{ marginTop: 10, padding: "8px 14px 12px", height: detailH, flex: "none", display: "flex", flexDirection: "column", overflow: "hidden" }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
-            <strong>入库单明细 · <span className="mono">{detailRow.receipt_no}</span></strong>
-            <Button size="small" onClick={() => setDetailRow(null)}>收起明细</Button>
-          </div>
-          <div style={{ flex: 1, minHeight: 0, overflow: "auto" }}>
+      {/* 入库单详情：永久固定在列表下方（占模块高度 30%，默认选中首行，点击或双击行切换） */}
+      <div className="card" style={{ marginTop: 8, padding: "6px 12px 8px", height: detailH, flex: "none", display: "flex", flexDirection: "column", overflow: "hidden" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
+          <strong style={{ fontSize: 13 }}>
+            入库单明细{detailRow ? <> · <span className="mono">{detailRow.receipt_no}</span></> : ""}
+          </strong>
+          {detailRow && (
+            <span style={{ fontSize: 12, color: "#8c8c8c" }}>点击或双击上方列表行切换明细</span>
+          )}
+        </div>
+        <div style={{ flex: 1, minHeight: 0, overflow: "auto" }}>
+        {detailRow ? (
           <>
-            <Descriptions size="small" bordered column={3} style={{ marginBottom: 12 }}>
+            <Descriptions className="wos-desc-compact" size="small" bordered column={3} style={{ marginBottom: 6 }}>
               <Descriptions.Item label="系统入库单号"><span className="mono">{detailRow.receipt_no}</span></Descriptions.Item>
               <Descriptions.Item label="ERP 入库单号">{detailRow.erp_receipt_no || "—"}</Descriptions.Item>
               <Descriptions.Item label="入库状态">
@@ -1134,12 +1151,15 @@ export function CoffeePurchaseReceiptsPage({
             </Descriptions>
 
             <Tabs
+              size="small"
+              tabBarStyle={{ marginBottom: 6 }}
               items={[
                 {
                   key: "lines",
                   label: "入库明细",
                   children: (
                     <Table
+                      className="wos-table-compact"
                       size="small"
                       rowKey="id"
                       pagination={false}
@@ -1165,6 +1185,7 @@ export function CoffeePurchaseReceiptsPage({
                   label: `库存流水 (${detailMovements.length})`,
                   children: (
                     <Table
+                      className="wos-table-compact"
                       size="small"
                       rowKey="id"
                       pagination={false}
@@ -1185,7 +1206,7 @@ export function CoffeePurchaseReceiptsPage({
                   label: "财务核对",
                   children: detailRecon ? (
                     <div>
-                      <Space style={{ marginBottom: 10 }}>
+                      <Space style={{ marginBottom: 6 }}>
                         <Button size="small" icon={<ReloadOutlined />} onClick={() => void refreshRecon()}>
                           重新核对
                         </Button>
@@ -1203,10 +1224,11 @@ export function CoffeePurchaseReceiptsPage({
                         )}
                       </Space>
                       <Table
+                        className="wos-table-compact"
                         size="small"
                         rowKey="item"
                         pagination={false}
-                        style={{ marginBottom: 14 }}
+                        style={{ marginBottom: 8 }}
                         dataSource={[
                           { item: "个人垫付款", status: paStatusText[detailRecon.summary.personal_advance_status] ?? detailRecon.summary.personal_advance_status },
                           { item: "报销申请", status: expStatusText[detailRecon.summary.expense_status] ?? detailRecon.summary.expense_status },
@@ -1226,8 +1248,9 @@ export function CoffeePurchaseReceiptsPage({
                           },
                         ]}
                       />
-                      <div style={{ fontWeight: 600, marginBottom: 6 }}>已匹配 / 候选公共财务记录</div>
+                      <div style={{ fontWeight: 600, fontSize: 12, marginBottom: 4 }}>已匹配 / 候选公共财务记录</div>
                       <Table
+                        className="wos-table-compact"
                         size="small"
                         rowKey="id"
                         pagination={false}
@@ -1291,9 +1314,15 @@ export function CoffeePurchaseReceiptsPage({
               ]}
             />
           </>
-          </div>
+        ) : (
+          <Empty
+            image={Empty.PRESENTED_IMAGE_SIMPLE}
+            description={loading ? "正在加载入库单明细..." : "暂无入库单，点击或双击上方列表行查看明细"}
+            style={{ margin: "24px 0" }}
+          />
+        )}
         </div>
-      )}
+      </div>
 
       {/* 冲销弹窗 */}
       <Modal
