@@ -1,541 +1,12 @@
-import { Alert, Button, Card, Col, Form, Input, Modal, Row, Select, Space, Table, Tabs, Tag } from "antd";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { apiFetch } from "../../shared/api/client";
-import { ContractGap, ContractProgress, type MeetingIssue } from "./MeetingDashboard";
-import { ProjectCostPanel } from "./ProjectCostPanel";
-import { ProjectOverviewPanel, type SessionItem } from "./ProjectOverviewPanel";
-import { ExpenseTable } from "./ExpenseTable";
-import { ExpenseReferences } from "./ExpenseReferences";
-import { ContractAttachments } from "./ContractAttachments";
-import { OperatingReport } from "./OperatingReport";
-import { CostClaimsPanel } from "./CostClaimsPanel";
-import type { FinanceKind } from "./FinanceLinkCell";
-import { detailRow, ScopedInvoicePreview } from "./DetailPreviews";
-import { FinanceRecordDetail } from "./FinanceRecordDetail";
-import { FundingSettlement } from "./FundingSettlement";
-import { VerificationTag } from "./VerificationTag";
-import { cats, categoryName, money, projectTypeLabel, statuses } from "./projectMeta";
-import { l1Api, type PartyItem, type UserProfile } from "../../shared/api/l1";
-import { extractContractFields } from "./contractPdfRecognition";
-
-const base="/api/v1/projects/exhibitions";
-const bridge="/api/v1/business-bridge";
-const read=<T,>(path:string)=>apiFetch<T>(path);
-const write=<T,>(path:string,data:unknown,method="POST")=>apiFetch<T>(path,{method,body:JSON.stringify(data)});
-type Row=Record<string,unknown>;
-type Project={id:number;entity_id:number;business_line_id:number;project_no:string;name:string;status:string;city:string;venue:string;project_type:string;meeting_mode?:string|null;contract_amount?:string|null;note:string;starts_on:string|null;ends_on:string|null;start_time?:string|null;end_time?:string|null;customer_name?:string|null;association_name?:string|null;session_count?:number;sessions?:SessionItem[];target_id:number|null;permissions:Record<string,boolean>;budget_currency?:string;contract_income?:string;contract_expense?:string;contract_count?:number;invoice_count?:number;actual_expense?:string;budget_total?:string;budget_line_count?:number;accounting_currency?:string|null;accounting_revenue?:string|null;accounting_expense?:string|null;accounting_profit?:string|null;accounting_line_count?:number;entity_name?:string|null;owner_name?:string|null;owner_user_id?:number|null;created_at?:string};
-type Scope={entity_id:number;entity_name:string;business_line_code:string;business_line_id:number;can_classify:boolean};
-type SessionView={session:SessionItem;expenses:Row[];payments:Row[];project_income_contracts:Row[];project_income_payments:Row[];contracts:Row[];invoices:Row[];bank_transactions:Row[];reimbursements:Row[];summary:Record<string,string|number>};
-const msg=(e:unknown)=>e instanceof Error?e.message:String(e);
-const payer=[{value:"company",label:"å…¬å¸æ”¯ä»˜"},{value:"project_fund",label:"é¡¹ç›®èµ„é‡‘æ”¯ä»˜"},{value:"employee",label:"ä¸ªäººå«ä»˜"},{value:"other",label:"å…¶ä»–"}];
-const reimburse=[{value:"pending",label:"éœ€è¦æŠ¥é”€"},{value:"self_paid",label:"ä¸ªäººæ‰¿æ‹…ã€ä¸æŠ¥é”€"}];
-const financeLabels:Record<string,string>={verified:"å·²æ ¸å¯¹",reimbursed:"å·²æŠ¥é”€",unmatched:"å¾…æ ¸å¯¹",not_requested:"æ— éœ€æŠ¥é”€",self_paid:"ä¸ªäººæ‰¿æ‹…",awaiting_submission:"å¾…æäº¤æŠ¥é”€",pending_approval:"å¾…å®¡æ ¸",awaiting_payment:"å¾…æ”¯ä»˜æŠ¥é”€",partial_settlement:"éƒ¨åˆ†æ ¸é”€",invalid:"éœ€å¤æ ¸",needs_review:"éœ€å¤æ ¸"};
-const reimbursementLabels:Record<string,string>={none:"æ— éœ€æŠ¥é”€",pending:"éœ€è¦æŠ¥é”€",self_paid:"ä¸ªäººæ‰¿æ‹…",reimbursed:"å·²æŠ¥é”€"};
-const options=(xs:Record<string,string>)=>Object.entries(xs).map(([value,label])=>({value,label}));
-const weekdays=["å‘¨æ—¥","å‘¨ä¸€","å‘¨äºŒ","å‘¨ä¸‰","å‘¨å››","å‘¨äº”","å‘¨å…­"];
-const weekdayOf=(value?:string|null)=>{if(!value)return "â€”";const d=new Date(String(value).slice(0,10)+"T00:00:00");return Number.isNaN(d.getTime())?"â€”":weekdays[d.getDay()]};
-const timeOf=(value?:string|null)=>value?String(value).slice(0,5):"â€”";
-const timeRangeOf=(row:{start_time?:string|null;end_time?:string|null})=>row.start_time||row.end_time?[timeOf(row.start_time),timeOf(row.end_time)].filter(v=>v!=="â€”").join(" - "):"â€”";
-const placeText=(...values:(string|null|undefined)[])=>[...new Set(values.map(v=>String(v??"").trim()).filter(Boolean))].join(" Â· ");
-const localDateKey=()=>{const d=new Date();return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`};
-function projectStatusView(project:Project){
-  if(["settled","archived","cancelled"].includes(project.status))return {key:project.status,label:statuses[project.status]??project.status,color:project.status==="settled"?"green":"default",hint:""};
-  const today=localDateKey();
-  const start=project.starts_on??"";
-  const end=project.ends_on??start;
-  if(end&&end<today)return {key:"invoice_followup",label:"å‘ç¥¨è·Ÿè¿›",color:"red",hint:"ä¼šè®®å·²ç»“æŸï¼Œè¯·è·Ÿè¿›å‘ç¥¨åŠé¡¹ç›®æ”¶å°¾"};
-  if(start&&end&&start<=today&&today<=end)return {key:"meeting_active",label:"ä¼šè®®è¿›è¡Œä¸­",color:"green",hint:"ä¼šè®®æ—¥æœŸåœ¨ä»Šå¤©"};
-  if(project.status==="preparing"&&start&&start>today){
-    const days=Math.floor((Date.parse(`${start}T00:00:00Z`)-Date.parse(`${today}T00:00:00Z`))/86400000);
-    if(days<=3)return {key:"preparing_urgent",label:"ç´§æ€¥ç­¹å¤‡",color:"red",hint:`è·ç¦»ä¼šè®® ${days} å¤©`};
-    if(days<=7)return {key:"preparing_soon",label:"ä¸´è¿‘ç­¹å¤‡",color:"orange",hint:`è·ç¦»ä¼šè®® ${days} å¤©`};
-    return {key:"preparing",label:"ç­¹å¤‡",color:"blue",hint:`è·ç¦»ä¼šè®® ${days} å¤©`};
-  }
-  const colors:Record<string,string>={executing:"cyan",closing:"orange"};
-  return {key:project.status,label:statuses[project.status]??project.status,color:colors[project.status]??"default",hint:""};
-}
-const projectStatusOptions=[
-  {value:"preparing",label:"ç­¹å¤‡"},{value:"preparing_soon",label:"ä¸´è¿‘ç­¹å¤‡"},{value:"preparing_urgent",label:"ç´§æ€¥ç­¹å¤‡"},
-  {value:"meeting_active",label:"ä¼šè®®è¿›è¡Œä¸­"},{value:"invoice_followup",label:"å‘ç¥¨è·Ÿè¿›"},
-  ...Object.entries(statuses).filter(([key])=>key!=="preparing").map(([value,label])=>({value,label})),
-];
-const tip=(text:string)=><span title={text}>{text}</span>;
-const columns=(fields:[string,string][])=>fields.map(([dataIndex,title])=>({dataIndex,title,render:(v:unknown)=>v==null?"â€”":dataIndex==="category"||dataIndex==="budget_category"?categoryName(v):dataIndex==="tax_status"?({void:"ä½œåºŸ",pending:"å¾…ç¡®è®¤",verified:"å·²æ ¸éªŒ"} as Record<string,string>)[String(v)]??String(v):String(v)}));
-function decimalUnits(value:unknown):bigint{
-  const raw=String(value??"0").trim();
-  if(!raw)return 0n;
-  const negative=raw.startsWith("-");
-  const normalized=negative?raw.slice(1):raw;
-  const [wholePart,fractionPart=""]=normalized.split(".");
-  const units=BigInt(wholePart||"0")*10000n+BigInt((fractionPart+"0000").slice(0,4));
-  return negative?-units:units;
-}
-function formatMoneyUnits(units:bigint):string{
-  const negative=units<0n;
-  const absolute=negative?-units:units;
-  const cents=(absolute+50n)/100n;
-  const whole=(cents/100n).toString().replace(/\B(?=(\d{3})+(?!\d))/g,",");
-  return (negative?"-":"")+whole+"."+(cents%100n).toString().padStart(2,"0");
-}
-function currencyTotals(rows:Project[],getCurrency:(row:Project)=>string|undefined,getValue:(row:Project)=>string|null|undefined):string{
-  const totals=new Map<string,bigint>();
-  for(const row of rows){
-    const value=getValue(row);
-    if(value===null||value===undefined||value==="")continue;
-    const currency=getCurrency(row)||"æœªæŒ‡å®šå¸ç§";
-    totals.set(currency,(totals.get(currency)??0n)+decimalUnits(value));
-  }
-  return [...totals.entries()].sort(([a],[b])=>a.localeCompare(b,"zh-CN"))
-    .map(([currency,value])=>currency+" "+formatMoneyUnits(value)).join(" / ")||"â€”";
-}
-
-export function ExhibitionWorkspace({currentUser,team=false,mode="management",hideTitle=false,embedded=false,initialProjectId}:{currentUser:UserProfile;team?:boolean;mode?:"management"|"settlement";hideTitle?:boolean;embedded?:boolean;initialProjectId?:number}){
-  const [projects,setProjects]=useState<Project[]>([]);
-  const [scopes,setScopes]=useState<Scope[]>([]);
-  const [projectQuery,setProjectQuery]=useState("");
-  const [statusFilter,setStatusFilter]=useState<string>();
-  const [typeFilter,setTypeFilter]=useState<string>();
-  const [entityFilter,setEntityFilter]=useState<number>();
-  const [dateFrom,setDateFrom]=useState("");
-  const [dateTo,setDateTo]=useState("");
-  const [ledgerPick,setLedgerPick]=useState<number[]>([]);
-  const [notice,setNotice]=useState("");
-  const [importing,setImporting]=useState(false);
-  const importInput=useRef<HTMLInputElement|null>(null);
-  const [openProjectTabs,setOpenProjectTabs]=useState<number[]>([]);
-  const [selected,setSelected]=useState<number>();
-  const [entity,setEntity]=useState<number>();
-  const [detail,setDetail]=useState<Project|null>(null);
-  const [dashboardRevision,setDashboardRevision]=useState(0);
-  const [sessionPick,setSessionPick]=useState<number|null>(null);
-  const [sessionSection,setSessionSection]=useState("expenses");
-  const [sessionView,setSessionView]=useState<SessionView|null>(null);
-  const [sessionBusy,setSessionBusy]=useState(false);
-  const issueRequest=useRef<AbortController|null>(null);
-  const loadVersion=useRef(0);
-  const [tab,setTab]=useState(mode==="settlement"?"operating-report":"overview");
-  const [teamTab,setTeamTab]=useState("claims");
-  const [data,setData]=useState<Row[]>([]);
-  const [poolDirection,setPoolDirection]=useState<"input"|"output">("input");
-  const [failure,setFailure]=useState("");
-  const [saveNotice,setSaveNotice]=useState("");
-  const [busy,setBusy]=useState(false);
-  const [modal,setModal]=useState<string|null>(null);
-  const [form]=Form.useForm();
-  const watchedKind=Form.useWatch("project_kind",form);
-  const watchedStart=Form.useWatch("starts_on",form);
-  const watchedSessionOn=Form.useWatch("session_on",form);
-  const sessionList=detail?.sessions??[];
-  const activeSession=sessionList.find(item=>item.id===sessionPick)??sessionList[0]??null;
-  const lastAutoStart=useRef("");
-  useEffect(()=>{
-    if(modal!=="project"){lastAutoStart.current=watchedStart??"";return;}
-    if(!watchedStart){lastAutoStart.current="";return;}
-    const compact=String(watchedStart).replace(/-/g,"");
-    const currentNo=String(form.getFieldValue("project_no")??"");
-    if(!currentNo||/^ZH-\d{8}(-\d{2})?$/.test(currentNo)){
-      form.setFieldValue("project_no","ZH-"+compact);
-    }
-    const currentEnd=form.getFieldValue("ends_on");
-    if(!currentEnd||currentEnd===lastAutoStart.current){
-      form.setFieldValue("ends_on",watchedStart);
-    }
-    lastAutoStart.current=String(watchedStart);
-  },[watchedStart,modal,form]);
-  const [contracts,setContracts]=useState<Row[]>([]);
-  const [attachment,setAttachment]=useState<Row|null>(null);
-  const [expenseReference,setExpenseReference]=useState<Row|null>(null);
-  const [financeDetail,setFinanceDetail]=useState<{kind:"funding"|"payment";row:Row}|null>(null);
-  const [invoicePreview,setInvoicePreview]=useState<string|null>(null);
-  const [invoiceExpense,setInvoiceExpense]=useState<Row|null>(null);
-  const [invoiceExpenseCategory,setInvoiceExpenseCategory]=useState("other");
-  const [expenses,setExpenses]=useState<Row[]>([]);
-  const [payments,setPayments]=useState<Row[]>([]);
-  const [contractParties,setContractParties]=useState<PartyItem[]>([]);
-  const [contractPdfFile,setContractPdfFile]=useState<File|null>(null);
-  const [pdfNotice,setPdfNotice]=useState("");
-  const [contractText,setContractText]=useState("");
-  const [pdfDragging,setPdfDragging]=useState(false);
-  const contractPdfInput=useRef<HTMLInputElement|null>(null);
-  const [fundingParties,setFundingParties]=useState<PartyItem[]>([]);
-  const [expensePayers,setExpensePayers]=useState<{id:number;name:string}[]>([]);
-  const [users,setUsers]=useState<UserProfile[]>([]);
-  const owner=currentUser.roles.includes("owner");
-  const canFinance=currentUser.roles.some(r=>["owner","finance_approver","finance_clerk"].includes(r));
-  const canCreate=owner||currentUser.roles.includes("ops_clerk");
-  const closed=detail&&["settled","archived","cancelled"].includes(detail.status);
-  const allowed=(area:string)=>!!detail?.permissions?.[area]&&!closed;
-  const loadProjects=useCallback(async()=>{
-    try {setProjects(await read<Project[]>(base+"/projects"));}catch(e){setFailure(msg(e))}
-  },[]);
-  useEffect(()=>{void loadProjects();read<Scope[]>(bridge+"/project/scopes").then(s=>{const list=s.filter(x=>x.business_line_code==="exhibition");setScopes(list);if(list.length===1)setEntity(list[0].entity_id)}).catch(e=>setFailure(msg(e)));l1Api.users().then(items=>setUsers(items.filter(u=>u.is_active))).catch(()=>{})},[loadProjects]);
-  // ä»ä¼šè®®æ—¥å†å¼¹çª—è¿›æ¥æ—¶ç›´æ¥å®šä½åˆ°æŒ‡å®šé¡¹ç›®ï¼Œä¸æ˜¾ç¤ºä¼šåŠ¡æ¸…å•åˆ—è¡¨
-  const focusedProject=useRef<number|undefined>(undefined);
-  useEffect(()=>{
-    if(!initialProjectId||focusedProject.current===initialProjectId)return;
-    if(!projects.some(item=>item.id===initialProjectId))return;
-    focusedProject.current=initialProjectId;
-    openProject(initialProjectId);
-  },[initialProjectId,projects]);
-  useEffect(()=>{loadVersion.current++;issueRequest.current?.abort();setDetail(null);setAttachment(null);setExpenseReference(null);setFinanceDetail(null);setInvoicePreview(null);setData([]);setContracts([]);setExpenses([]);setPayments([]);
-    if(!selected)return;
-    let active=true; read<Project>(base+"/projects/"+selected).then(d=>{if(active)setDetail(d)}).catch(e=>{if(active)setFailure(msg(e))});return()=>{active=false};
-  },[selected]);
-  const reload=useCallback(async()=>{
-    const version=++loadVersion.current;
-    const current=()=>version===loadVersion.current;
-    setData([]);
-    if(team&&!entity||!team&&!detail){setBusy(false);return;}
-    setBusy(true);setFailure("");
-    try{
-      if(team){const rows=await read<Row[]>(base+"/expenses?scope=team&entity_id="+entity);if(current())setData(rows);return;}
-      const businessTab=tab==="income"||tab==="expense";
-      const invoiceTab=tab==="project-invoices"||tab==="invoices-input"||tab==="invoices-output"||businessTab;
-      if(!detail||tab==="operating-report"||tab==="overview"||tab==="items"||tab==="sessions"||tab==="costs")return;
-      const path=base+"/projects/"+detail.id;
-      const rows=await read<Row[]>(invoiceTab?path+"/invoices":tab==="expenses"?base+"/expenses?project_id="+detail.id:path+"/"+tab);
-      if(!current())return;
-      setData(rows);
-      if(tab==="contracts"){setContracts(rows);}
-      if(invoiceTab||tab==="payments"){
-        const list=await read<Row[]>(path+"/contracts");
-        if(!current())return;
-        setContracts(list);
-      }
-      if(invoiceTab){
-        if(businessTab){const list=await read<Row[]>(path+"/payments");if(!current())return;setPayments(list);}
-        const list=await read<Row[]>(base+"/expenses?project_id="+detail.id);
-        if(!current())return;
-        setExpenses(list);
-      }
-    }catch(e){if(current())setFailure(msg(e))}finally{if(current())setBusy(false)}
-  },[team,entity,detail,tab,poolDirection]);
-  useEffect(()=>{void reload()},[reload]);
-  const sessionId=activeSession?.id??null;
-  useEffect(()=>{
-    if(tab!=="sessions"||!detail||!sessionId){setSessionView(null);return;}
-    let active=true;setSessionBusy(true);
-    read<SessionView>(base+"/projects/"+detail.id+"/sessions/"+sessionId+"/overview")
-      .then(view=>{if(active)setSessionView(view)})
-      .catch(e=>{if(active)setFailure(msg(e))})
-      .finally(()=>{if(active)setSessionBusy(false)});
-    return()=>{active=false};
-  },[tab,detail,sessionId,dashboardRevision]);
-  const sessionOptions=sessionList.map(item=>({value:item.id,label:item.session_on+"ï¼ˆ"+weekdayOf(item.session_on)+"ï¼‰"+(item.city?" Â· "+item.city:"")}));
-  function applyContractText(text:string){
-    const fields=extractContractFields(text);
-    if(Object.keys(fields).length){form.setFieldsValue(fields);setPdfNotice("å·²æå– "+Object.keys(fields).length+" é¡¹ï¼Œè¯·æ ¸å¯¹ï¼›å…¶ä»–å­—æ®µå¯ç»§ç»­è¡¥å……ã€‚")}
-    else setPdfNotice(text.trim()?"æš‚æœªæå–åˆ°å¯å¡«å­—æ®µï¼Œå·²æœ‰å†…å®¹ä¸ä¼šæ¸…ç©ºï¼Œå¯æ‰‹åŠ¨å¡«å†™ã€‚":"");
-  }
-  function attachContractPdf(file:File){
-    if(file.type!=="application/pdf"&&!file.name.toLowerCase().endsWith(".pdf")){setFailure("è¯·é€‰æ‹© PDF æ–‡ä»¶ä½œä¸ºåˆåŒåŸä»¶");return}
-    if(file.size>30*1024*1024){setFailure("PDF æ–‡ä»¶ä¸èƒ½è¶…è¿‡ 30 MB");return}
-    setFailure("");setContractPdfFile(file);setPdfNotice("å·²æ·»åŠ åˆåŒåŸä»¶ï¼Œä¿å­˜åˆåŒåå°†å½’æ¡£ã€‚æ–‡ä»¶å†…å®¹ä¸ä¼šè‡ªåŠ¨è¯†åˆ«ã€‚")
-  }
-  function open(kind:string,initial:Row={}){
-    form.resetFields();
-    form.setFieldsValue(kind==="project"?{project_kind:"meeting_offline",...(scopes.filter(s=>owner||s.can_classify).length===1?{entity_id:scopes.filter(s=>owner||s.can_classify)[0].entity_id}:{}),...initial}:kind==="contract"?{contract_no:detail?.project_no,...initial}:initial);
-    if(kind==="contract"||kind==="contract-edit"){setContractPdfFile(null);setPdfNotice("");setContractText("");}
-    setModal(kind);
-    if(kind==="funding"&&canFinance){setFundingParties([]);l1Api.parties().then(items=>setFundingParties(items.filter(p=>p.is_active&&(p.entity_id==null||p.entity_id===detail?.entity_id)))).catch(e=>setFailure(msg(e)))}
-    if((kind==="contract"||kind==="contract-edit")&&detail){setContractParties([]);l1Api.parties().then(items=>setContractParties(items.filter(p=>p.is_active&&(p.entity_id==null||p.entity_id===detail.entity_id)))).catch(e=>setFailure(msg(e)))}
-    if(kind==="expense"){
-      setExpensePayers([]);
-      const path=team?base+"/cost-claims/people?entity_id="+entity:base+"/projects/"+detail?.id+"/expense-payers";
-      read<{id:number;name:string}[]>(path).then(setExpensePayers).catch(e=>setFailure(msg(e)));
-    }
-  }
-  function projectPayload(v:Row):Row{
-    const {project_kind,...rest}=v;
-    const kind=String(project_kind??"meeting_offline");
-    return {...rest,project_type:kind==="activity"?"activity":kind==="exhibition"?"exhibition":"meeting",
-      meeting_mode:kind==="meeting_online"?"online":kind==="meeting_offline"?"offline":null,
-      starts_on:v.starts_on||null,ends_on:v.ends_on||null,start_time:v.start_time||null,end_time:v.end_time||null};
-  }
-  async function save(){
-    let saveWarning="";
-    try{
-      const v=await form.validateFields();
-      setBusy(true);setFailure("");setSaveNotice("");
-      if(modal==="project"){
-        const payload:Row=projectPayload(v);
-        if(payload.contract_amount===""||payload.contract_amount==null)delete payload.contract_amount;
-        const p=await write<Project>(base+"/projects",payload);await loadProjects();setOpenProjectTabs(prev=>prev.includes(p.id)?prev:[...prev,p.id]);setSelected(p.id);
-      }else if(modal==="project-edit"&&detail){
-        const payload:Row=projectPayload(v);
-        if(payload.contract_amount===""||payload.contract_amount==null)delete payload.contract_amount;
-        await write(base+"/projects/"+detail.id,payload,"PUT");
-        setDetail(await read<Project>(base+"/projects/"+detail.id));await loadProjects();
-      }else if(modal==="release"&&detail){
-        await write(bridge+"/project/allocations/"+v.allocation_id+"/release",{entity_id:detail.entity_id,business_line_id:detail.business_line_id,target_id:detail.target_id,reason:v.reason});
-      }else if(modal==="link"&&detail){
-        await write(base+"/projects/"+detail.id+"/invoices/"+v.claim_id,{contract_id:v.contract_id??null,expense_id:v.expense_id??null,note:v.note??""},"PUT");
-      }else if(modal==="expense"){
-        const {payer_user_id,...rest}=v;
-        await write(base+"/expenses",{...rest,entity_id:team?entity:detail?.entity_id,project_id:team?null:detail?.id,
-          reimbursement_status:v.payer_type==="employee"?v.reimbursement_status:"none",payer_user_id:v.payer_type==="employee"&&payer_user_id?Number(payer_user_id):null});
-      }else if(detail&&modal==="budget"){
-        await write(base+"/projects/"+detail.id+"/budgets",{lines:[v]},"PUT");
-      }else if(detail&&(modal==="contract"||modal==="contract-edit")){
-        const role=String(v.contract_role);
-        const {id,party_name:_partyName,party_tax_id:_partyTaxId,...values}=v;
-        const partyName=String(v.party_name??"").trim();
-        const taxId=String(v.party_tax_id??"").trim();
-        if(!partyName||!taxId)throw new Error("è¯·å¡«å†™åˆåŒå¾€æ¥å•ä½å’Œç¨å·");
-        const normalizedTaxId=taxId.replace(/[^A-Za-z0-9]/g,"").toUpperCase();
-        if(!normalizedTaxId)throw new Error("è¯·è¾“å…¥æœ‰æ•ˆç¨å·");
-        let partyId:number|null=null;
-        const existingByTax=contractParties.find(p=>p.is_active&&(p.entity_id==null||p.entity_id===detail.entity_id)&&(p.normalized_tax_id||p.tax_id?.replace(/[^A-Za-z0-9]/g,"").toUpperCase())===normalizedTaxId);
-        if(existingByTax&&existingByTax.name.trim().toLocaleLowerCase()!==partyName.toLocaleLowerCase())throw new Error("è¯¥ç¨å·å·²ç™»è®°ä¸ºã€Œ"+existingByTax.name+"ã€ï¼Œè¯·æ ¸å¯¹å•ä½åç§°æˆ–ç¨å·");
-        const party=existingByTax??await l1Api.createParty({entity_id:detail.entity_id,code:"EXH-"+Date.now().toString(36).toUpperCase()+"-"+Math.random().toString(36).slice(2,6).toUpperCase(),name:partyName,tax_id:taxId,party_roles:[role==="expense"?"supplier":"customer"],default_currency:"CNY"});
-        partyId=party.id;
-        if(!existingByTax)setContractParties(prev=>[party,...prev]);
-        const result=await write<Row[]>(modal==="contract-edit"?base+"/contracts/"+id:base+"/projects/"+detail.id+"/contracts",{...values,party_id:partyId,signed_on:v.signed_on||null,direction:role==="expense"?"expense":"income",
-          parent_contract_id:role==="income_amendment"?Number(v.parent_contract_id):null},modal==="contract-edit"?"PUT":"POST");
-        const savedContract=modal==="contract-edit"?{id:Number(id)}:result.find(r=>!contracts.some(c=>c.id===r.id));
-        if(modal==="contract"&&savedContract)setAttachment(savedContract);
-        if(contractPdfFile&&savedContract){
-          try{
-            const fd=new FormData();fd.append("file",contractPdfFile);
-            const response=await fetch(base+"/contracts/"+String(savedContract.id)+"/attachments",{method:"POST",body:fd});
-            if(!response.ok)throw new Error("ä¸Šä¼ å¤±è´¥");
-          }catch{saveWarning="åˆåŒå·²ä¿å­˜ï¼Œä½† PDF åŸä»¶å½’æ¡£å¤±è´¥ï¼›è¯·åœ¨åˆåŒé™„ä»¶ä¸­é‡æ–°ä¸Šä¼ ã€‚";}
-        }else if(contractPdfFile){saveWarning="åˆåŒå·²ä¿å­˜ï¼Œä½†æœªèƒ½ç¡®è®¤åˆåŒç¼–å·ï¼ŒPDF åŸä»¶æœªå½’æ¡£ï¼›è¯·åœ¨åˆåŒé™„ä»¶ä¸­é‡æ–°ä¸Šä¼ ã€‚";}
-      }else if(detail&&modal==="payment"){
-        await write(base+"/projects/"+detail.id+"/payments",v);
-      }else if(detail&&modal==="funding"){
-        await write(base+"/projects/"+detail.id+"/fundings",{...v,receipts:[]});
-      }else if(detail&&modal==="task"){
-        await write(base+"/projects/"+detail.id+"/tasks",v);
-      }else if(detail&&modal==="session"){
-        await write(base+"/projects/"+detail.id+"/sessions",{...v,start_time:v.start_time||null,end_time:v.end_time||null});
-      }else if(detail&&modal==="session-edit"){
-        const {id,...values}=v;
-        await write(base+"/projects/"+detail.id+"/sessions/"+id,{...values,start_time:v.start_time||null,end_time:v.end_time||null},"PUT");
-      }
-      setModal(null);setDashboardRevision(n=>n+1);await reload();await loadProjects();if(detail)setDetail(await read<Project>(base+"/projects/"+detail.id));
-      if(saveWarning)setSaveNotice(saveWarning);
-    }catch(e){setFailure(msg(e))}finally{setBusy(false)}
-  }
-  async function registerInvoiceExpense(){
-    if(!detail||!invoiceExpense)return;
-    setBusy(true);setFailure("");
-    try{
-      await write(base+"/projects/"+detail.id+"/invoices/"+String(invoiceExpense.claim_id)+"/register-expense",{category:invoiceExpenseCategory});
-      setInvoiceExpense(null);setDashboardRevision(n=>n+1);await reload();await loadProjects();
-      setNotice("å·²å°†å‘ç¥¨æŒ‰å«ç¨é‡‘é¢ç™»è®°ä¸ºé¡¹ç›®æ”¯å‡ºï¼›é“¶è¡Œæµæ°´å’ŒæŠ¥é”€æ ¸é”€ä»éœ€æŒ‰å®é™…è®°å½•æ ¸å¯¹ã€‚");
-    }catch(e){setFailure(msg(e))}finally{setBusy(false)}
-  }
-  async function removeSession(sessionId:number){
-    if(!detail)return;
-    setBusy(true);setFailure("");
-    try{
-      await write(base+"/projects/"+detail.id+"/sessions/"+sessionId,{},"DELETE");
-      setDetail(await read<Project>(base+"/projects/"+detail.id));await loadProjects();
-    }catch(e){setFailure(msg(e))}finally{setBusy(false)}
-  }
-  const expenseCanWrite=team?(owner||canFinance||scopes.some(s=>s.entity_id===entity&&s.can_classify)):allowed("expense");
-  function showFinance(kind:Exclude<FinanceKind,"payout">,row:Row){if(kind==="expense")setExpenseReference(row);else setFinanceDetail({kind,row})}
-  function patchRow(_row:Row){setDashboardRevision(n=>n+1);void reload();void loadProjects()}
-  function changeTab(value:string){
-    const next=mode==="management"?({contracts:"income",payments:"income","invoices-input":"expense","invoices-output":"income",expenses:"expense"} as Record<string,string>)[value]??value:value;
-    setTab(next);
-    if(next==="invoices-input"||next==="expense")setPoolDirection("input");
-    if(next==="invoices-output"||next==="income")setPoolDirection("output");
-  }
-  function openProject(id:number){
-    setOpenProjectTabs(prev=>prev.includes(id)?prev:[...prev,id]);
-    setSelected(id);
-    setTab(mode==="settlement"?"operating-report":"overview");
-  }
-  function closeProjectTab(key:string){
-    const id=Number(key);
-    setOpenProjectTabs(prev=>{
-      const next=prev.filter(value=>value!==id);
-      if(selected===id){
-        const fallback=next[next.length-1];
-        setSelected(fallback);
-        if(!fallback)setDetail(null);
-        setTab(mode==="settlement"?"operating-report":"overview");
-      }
-      return next;
-    });
-  }
-  async function openIssue(issue:MeetingIssue){
-    if(!detail)return;
-    issueRequest.current?.abort();const c=new AbortController();issueRequest.current=c;
-    setFailure("");
-    try{
-      if(issue.record_type==="invoice_claim"){changeTab(issue.direction==="output"?"income":"expense");setInvoicePreview(base+"/projects/"+detail.id+"/invoice-preview/"+issue.record_id);return}
-      if(issue.record_type==="contract"){setAttachment({id:issue.record_id,name:issue.reference});return}
-      if(!["expense","payment","funding"].includes(issue.record_type))return;
-      const kind=issue.record_type as "expense"|"payment"|"funding";
-      const r=await apiFetch<Row>(base+"/"+({expense:"expenses",payment:"payments",funding:"fundings"}[kind])+"/"+issue.record_id+"/detail",{signal:c.signal});
-      if(!c.signal.aborted)showFinance(kind,r);
-    }catch(e){if(!c.signal.aborted)setFailure(msg(e))}
-  }
-  const claimPath=(row:Row)=>base+"/projects/"+detail?.id+"/invoice-preview/"+row.claim_id;
-  const invoiceCols=[...columns([["claim_id","é¢†å– ID"],["invoice_no","å‘ç¥¨å·"],["direction","å‘ç¥¨æ–¹å‘"],["issue_date","å¼€ç¥¨æ—¥"],["counterparty_name","å¾€æ¥å•ä½"],["net","é¢†å–æœªç¨"],["tax","ç¨é¢"],["total","å«ç¨é‡‘é¢"],["tax_status","ç¥¨æ®çŠ¶æ€"],["currency","å¸ç§"]]).map(c=>c.dataIndex==="direction"?{...c,render:(v:unknown)=>v==="input"?"è¿›é¡¹ï¼ˆå–å¾—ï¼‰":"é”€é¡¹ï¼ˆå¼€å…·ï¼‰"}:c),
-    {title:"ä»˜æ¬¾æ¥æº / å«ä»˜äºº",render:(_:unknown,r:Row)=>r.payer_type==="employee"?`ä¸ªäººå«ä»˜ Â· ${String(r.payer_user_name??"å¾…æ ¸éªŒ")}`:({company:"å…¬å¸å…¬è´¦",project_fund:"é¡¹ç›®èµ„é‡‘",other:"å…¶ä»–"} as Record<string,string>)[String(r.payer_type)]??"â€”"},
-    {title:"æŠ¥é”€è·Ÿè¿›",render:(_:unknown,r:Row)=>r.payer_type!=="employee"?"æ— éœ€æŠ¥é”€":r.reimbursement_intent==="self_paid"?"ä¸ªäººæ‰¿æ‹…":<Tag color="orange">å¾…æŠ¥é”€</Tag>},
-    {title:"é¡¹ç›®å†…å½’å±",render:(_:unknown,r:Row)=>{
-      const contract=contracts.find(c=>Number(c.id)===Number(r.contract_id));
-      const expense=expenses.find(e=>Number(e.id)===Number(r.expense_id));
-      return [contract&&String(contract.name),expense&&String(expense.description)].filter(Boolean).join(" / ")||"å¾…å½’çº³";
-    }},
-    {title:"æ ‡å‡†ä¼šè®¡ç§‘ç›®",render:(_:unknown,r:Row)=>r.account_code?`${String(r.account_code)} Â· ${String(r.account_name??"")}`:"â€”"},
-    {title:"æ“ä½œ",render:(_:unknown,r:Row)=><Space><Button size="small" onClick={()=>setInvoicePreview(claimPath(r))}>é¢„è§ˆ</Button>{r.direction==="input"&&r.expense_id==null&&allowed("expense")&&<Button size="small" type="link" onClick={()=>{setInvoiceExpense(r);setInvoiceExpenseCategory("other")}}>ç™»è®°é¡¹ç›®æ”¯å‡º</Button>}{allowed("invoice")&&<>{r.expense_id!=null?<Tag>æ”¯å‡ºæ˜ç»†å†…ç»´æŠ¤</Tag>:<Button size="small" onClick={()=>open("link",{claim_id:r.claim_id,invoice_direction:r.direction,contract_id:r.contract_id,expense_id:r.expense_id,note:r.link_note})}>å½’å…¥åˆåŒ / è´¹ç”¨</Button>}<Button size="small" onClick={()=>open("release",{allocation_id:r.allocation_id})}>æ’¤å›é¢†å–</Button></>}</Space>}];
-  const invoiceRows=data.filter(r=>String(r.direction)===poolDirection);
-  const fields:Record<string,[string,string][]>={
-    contracts:[["contract_no","åˆåŒç¼–å·"],["name","åˆåŒåç§°"],["contract_role_label","åˆåŒç±»å‹"],["parent_contract_no","æ‰€å±ä¸»åˆåŒ"],["gross_amount","åˆåŒé‡‘é¢"],["status","çŠ¶æ€"]],
-    budgets:[["category","è´¹ç”¨ç±»åˆ«"],["budget_total","é¢„ç®—"],["committed_amount","åˆåŒæ‰¿è¯º"],["actual_amount","å·²ç™»è®°è´¹ç”¨"],["remaining","ä½™é¢"]],
-    fundings:[["investor_name","å‡ºèµ„äºº"],["committed_amount","æ‰¿è¯ºæŠ•å…¥"],["verified_amount","çœŸå®åˆ°è´¦"],["verified_outstanding","æœªåˆ°è´¦è®¤ç¼´"],["principal_return_verified","å·²é€€æœ¬é‡‘"],["remaining_principal","æœªé€€æœ¬é‡‘"],["profit_distribution_verified","å·²æ ¸å¯¹åˆ©æ¶¦åˆ†é…"],["payout_pending_count","å¾…æ ¸å¯¹ä»˜æ¬¾"]],
-    payments:[["id","è®°å½• ID"],["paid_on","æ—¥æœŸ"],["direction","æ”¶ä»˜æ–¹å‘"],["amount","é‡‘é¢"],["counterparty","å¾€æ¥å•ä½"],["payer_type","ä»˜æ¬¾æ¥æº"]],
-    expenses:[["incurred_on","æ—¥æœŸ"],["description","ç”¨é€”"],["category","è´¹ç”¨ç±»åˆ«"],["amount","é‡‘é¢"],["payer_type","ä»˜æ¬¾æ¥æº"],["payer_user_name","å«ä»˜äºº"],["reimbursement_status","åŸä¸šåŠ¡æŠ¥é”€ç™»è®°"],["verified_amount","å®é™…æ ¸é”€é‡‘é¢"]],
-    tasks:[["title","ä»»åŠ¡"],["due_on","æœŸé™"],["status","çŠ¶æ€"]],
-    members:[["display_name","æˆå‘˜"],["role","è§’è‰²"]],
-  };
-  function financeColumns(kind:"funding"|"payment"){
-    return [...columns(fields[kind==="funding"?"fundings":"payments"]),
-      {title:"è´¢åŠ¡æ ¸å¯¹",render:(_:unknown,r:Row)=><Tag color={["verified","reimbursed"].includes(String(r.finance_state))?"green":"orange"}>{({verified:"å·²æ ¸å¯¹",reimbursed:"å·²æŠ¥é”€",unmatched:"å¾…æ ¸å¯¹",not_requested:"æ— éœ€æŠ¥é”€",self_paid:"ä¸ªäººæ‰¿æ‹…",awaiting_submission:"å¾…æäº¤",pending_approval:"å¾…å®¡æ ¸",awaiting_payment:"å¾…æ”¯ä»˜",partial_settlement:"éƒ¨åˆ†æ ¸é”€",invalid:"éœ€å¤æ ¸",needs_review:"éœ€å¤æ ¸"} as Record<string,string>)[String(r.finance_state)]??"å¾…æ ¸å¯¹"}</Tag>},
-      {title:"æ“ä½œ",render:(_:unknown,r:Row)=><Button size="small" onClick={()=>showFinance(kind,r)}>è¯¦æƒ…</Button>} ];
-  }
-  const label=team?"å›¢é˜Ÿä¸ä¸ªäººè´¹ç”¨":mode==="settlement"?"é¡¹ç›®ç»“ç®—":"ä¼šåŠ¡æ¸…å•";
-  const visibleProjects=useMemo(()=>projects.filter(p=>{
-    const q=projectQuery.trim().toLowerCase();
-    const matchesText=!q||(p.project_no+" "+p.name+" "+p.city+" "+p.venue+" "+(p.customer_name??"")+" "+(p.association_name??"")+" "+(p.entity_name??"")+" "+(p.owner_name??"")).toLowerCase().includes(q);
-    const start=p.starts_on??"";
-    const end=p.ends_on??start;
-    const rangeStart=start||end;
-    const rangeEnd=end||start;
-    const inRange=(!dateFrom&&!dateTo)||!!rangeStart&&!!rangeEnd&&(!dateFrom||rangeEnd>=dateFrom)&&(!dateTo||rangeStart<=dateTo);
-    return matchesText&&inRange&&(!statusFilter||projectStatusView(p).key===statusFilter)&&(!typeFilter||p.project_type===typeFilter)&&(!entityFilter||p.entity_id===entityFilter);
-  }),[projects,projectQuery,statusFilter,typeFilter,entityFilter,dateFrom,dateTo]);
-  const ledgerTotals=useMemo(()=>({
-    count:visibleProjects.length,
-    contract:currencyTotals(visibleProjects,p=>p.budget_currency,p=>p.contract_income??"0"),
-    actual:currencyTotals(visibleProjects,p=>p.budget_currency,p=>p.actual_expense??"0"),
-  }),[visibleProjects]);
-  function parseCsv(text:string){
-    const rows:string[][]=[];let row:string[]=[];let cell="";let quoted=false;
-    const clean=text.replace(/^\ufeff/,"");
-    for(let i=0;i<clean.length;i++){
-      const ch=clean[i];
-      if(quoted){if(ch==='"'){if(clean[i+1]==='"'){cell+='"';i++;}else quoted=false;}else cell+=ch;continue;}
-      if(ch==='"'){quoted=true;continue;}
-      if(ch===","){row.push(cell);cell="";continue;}
-      if(ch==="\n"||ch==="\r"){if(ch==="\r"&&clean[i+1]==="\n")i++;row.push(cell);rows.push(row);row=[];cell="";continue;}
-      cell+=ch;
-    }
-    if(cell||row.length){row.push(cell);rows.push(row);}
-    return rows.filter(r=>r.some(v=>v.trim()));
-  }
-  function exportLedger(){
-    const header=["é¡¹ç›®çŠ¶æ€","ä¼šè®®ç¼–å·","æ—¥æœŸ","æ˜ŸæœŸ","å¼€å§‹æ—¶é—´","ç»“æŸæ—¶é—´","åœºæ¬¡","åœ°ç‚¹ / çº¿ä¸Šå¹³å°","ä¼šè®®åç§°","å®¢æˆ·åç§°","åä¼šåç§°","ä¼šè®®å½¢å¼","åˆåŒé‡‘é¢","å·²æ”¯å‡ºé‡‘é¢","åˆåŒæ•°é‡","å·²å…³è”å‘ç¥¨","å¤‡æ³¨"];
-    const source=ledgerPick.length?visibleProjects.filter(p=>ledgerPick.includes(p.id)):visibleProjects;
-    const lines=source.map(p=>{
-      return [projectStatusView(p).label,p.project_no,p.starts_on??"",weekdayOf(p.starts_on),timeOf(p.start_time),timeOf(p.end_time),p.session_count??0,placeText(p.city,p.venue),p.name,p.customer_name??"",p.association_name??"",projectTypeLabel(p.project_type,p.meeting_mode),p.contract_income??"0",p.actual_expense??"0",p.contract_count??0,p.invoice_count??0,p.note??""];
-    });
-    const csv=[header,...lines].map(r=>r.map(c=>`"${String(c??"").replace(/"/g,'""')}"`).join(",")).join("\r\n");
-    const url=URL.createObjectURL(new Blob(["\ufeff"+csv],{type:"text/csv;charset=utf-8;"}));
-    const link=document.createElement("a");link.href=url;link.download="ä¼šåŠ¡æ¸…å•.csv";link.click();URL.revokeObjectURL(url);
-    setNotice(`å·²å¯¼å‡º ${source.length} ä¸ªé¡¹ç›®`);
-  }
-  async function importLedger(file:File){
-    setImporting(true);setFailure("");setNotice("");
-    try{
-      const rows=parseCsv(await file.text());
-      if(rows.length<2)throw new Error("CSV è‡³å°‘éœ€è¦è¡¨å¤´å’Œä¸€è¡Œæ•°æ®");
-      const head=rows[0].map(h=>h.trim());
-      const at=(name:string,row:string[])=>row[head.indexOf(name)]?.trim()??"";
-      const toTime=(value:string)=>{const m=value.match(/^(\d{1,2}):(\d{2})/);return m?m[1].padStart(2,"0")+":"+m[2]:null};
-      const existingProjects=await read<Project[]>(base+"/projects");
-      setProjects(existingProjects);
-      const existingNos=new Set(existingProjects.map(p=>String(p.entity_id)+":"+p.project_no));
-      let created=0;const failed:string[]=[];
-      for(const row of rows.slice(1)){
-        const name=at("ä¼šè®®åç§°",row)||at("é¡¹ç›®åç§°",row);
-        if(!name){failed.push("å­˜åœ¨ç¼ºå°‘ä¼šè®®åç§°çš„è¡Œ");continue;}
-        const entityNameFromFile=at("ç»è¥ä¸»ä½“",row);
-        const entity=scopes.find(s=>s.entity_name===entityNameFromFile)??(scopes.length===1?scopes[0]:undefined);
-        if(!entity){failed.push(name+"ï¼šç»è¥ä¸»ä½“æ— æ³•å”¯ä¸€åŒ¹é…");continue;}
-        const projectNo=at("ä¼šè®®ç¼–å·",row)||at("é¡¹ç›®ç¼–å·",row);
-        if(projectNo&&existingNos.has(String(entity.entity_id)+":"+projectNo)){failed.push(name+"ï¼šä¼šè®®ç¼–å·å·²å­˜åœ¨ï¼Œæœªé‡å¤å¯¼å…¥");continue;}
-        const typeValue=at("é¡¹ç›®ç±»å‹",row);
-        const budgetCurrency=(at("é¢„ç®—å¸ç§",row)||"CNY").toUpperCase();
-        if(!/^[A-Z]{3}$/.test(budgetCurrency)){failed.push(name+"ï¼šé¢„ç®—å¸ç§å¿…é¡»ä¸ºä¸‰ä½å­—æ¯ä»£ç ");continue;}
-        const mode=at("ä¼šè®®å½¢å¼",row);
-        const ownerName=at("è´Ÿè´£äºº",row);
-        const ownerUser=ownerName?users.find(u=>u.display_name===ownerName||u.username===ownerName):undefined;
-        const startDate=at("æ—¥æœŸ",row)||at("å¼€å§‹æ—¥æœŸ",row);
-        try{
-          await write(base+"/projects",{entity_id:entity.entity_id,name,project_no:projectNo||null,budget_currency:budgetCurrency,
-            project_type:typeValue==="æ´»åŠ¨"?"activity":typeValue==="å†å²ä¼šåŠ¡"||typeValue==="å±•ä¼š"?"exhibition":"meeting",
-            meeting_mode:mode.includes("çº¿ä¸Š")?"online":mode.includes("çº¿ä¸‹")?"offline":undefined,
-            customer_name:at("å®¢æˆ·åç§°",row),association_name:at("åä¼šåç§°",row),owner_user_id:ownerUser?.id??null,
-            city:at("åŸå¸‚",row),venue:at("åœ°ç‚¹ / çº¿ä¸Šå¹³å°",row)||at("é…’åº— / ä¼šåœº",row)||at("ä¸¾åŠåœ°ç‚¹",row),
-            starts_on:startDate||null,ends_on:at("ç»“æŸæ—¥æœŸ",row)||startDate||null,
-            start_time:toTime(at("å¼€å§‹æ—¶é—´",row)),end_time:toTime(at("ç»“æŸæ—¶é—´",row)),note:at("å¤‡æ³¨",row)});
-          if(projectNo)existingNos.add(String(entity.entity_id)+":"+projectNo);
-          created++;
-        }catch(e){failed.push(name+"ï¼š"+msg(e));}
-      }
-      await loadProjects();
-      setNotice(`å¯¼å…¥å®Œæˆï¼šæˆåŠŸ ${created} ä¸ª${failed.length?"ï¼Œå¤±è´¥ "+failed.length+" ä¸ªï¼ˆ"+failed.slice(0,3).join("ï¼›")+"ï¼‰":""}ã€‚ä»…å¯¼å…¥é¡¹ç›®åŸºç¡€èµ„æ–™ï¼Œé¢„ç®—ã€è´¹ç”¨å’Œä¼šè®¡æ•°æ®ä¸ä¼šé€šè¿‡ CSV å›å†™ã€‚`);
-    }catch(e){setFailure(msg(e))}finally{setImporting(false);if(importInput.current)importInput.current.value="";}
-  }
-  const workspaceItems=[
-    {key:"ledger",label:"ä¼šåŠ¡æ¸…å•",closable:false},
-    ...openProjectTabs.map(id=>{const p=projects.find(item=>item.id===id);return {key:String(id),label:p?p.project_no+" Â· "+p.name:"é¡¹ç›® "+id,closable:true};})
-  ];
-  return <section className="conference-workspace">{!hideTitle&&!detail&&mode!=="management"&&<h2>{label}</h2>}
-    {failure&&<Alert style={{marginTop:8}} type="error" showIcon closable onClose={()=>setFailure("")} message={failure}/>}
-    {saveNotice&&<Alert style={{marginTop:8}} type="warning" showIcon closable onClose={()=>setSaveNotice("")} message={saveNotice}/>}
-    {!team&&!embedded&&openProjectTabs.length>0&&<Tabs className="conference-workspace-tabs" type="editable-card" hideAdd activeKey={selected?String(selected):"ledger"} items={workspaceItems}
-      onChange={key=>{if(key==="ledger"){setSelected(undefined);setDetail(null);setTab(mode==="settlement"?"operating-report":"overview")}else{setSelected(Number(key));setTab(mode==="settlement"?"operating-report":"overview")}}}
-      onEdit={(targetKey,action)=>{if(action==="remove"&&typeof targetKey==="string")closeProjectTab(targetKey)}} />}
-    {team?<Space style={{margin:"12px 0"}}>{scopes.length>1&&<Select style={{width:280}} placeholder="é€‰æ‹©ç»è¥ä¸»ä½“" value={entity} onChange={setEntity} options={scopes.map(s=>({value:s.entity_id,label:s.entity_name}))}/>}<Button onClick={()=>void reload()}>åˆ·æ–°</Button>{entity&&teamTab==="expenses"&&(owner||scopes.some(s=>s.entity_id===entity&&s.can_classify))&&<Button type="primary" onClick={()=>open("expense",{payer_type:"company",reimbursement_status:"none",category:"other"})}>ç™»è®°å›¢é˜Ÿè´¹ç”¨</Button>}</Space>:detail?null:<Card size="small" style={{marginTop:8}} title={mode==="management"?"ä¼šåŠ¡æ¸…å•":"é€‰æ‹©é¡¹ç›®æŸ¥çœ‹ç»“ç®—"}>
-      {notice&&<Alert type="success" showIcon closable onClose={()=>setNotice("")} message={notice} style={{marginBottom:12}}/>}
-      <Space wrap style={{marginBottom:12}}>
-        <Select allowClear value={typeFilter} onChange={setTypeFilter} placeholder="é¡¹ç›®ç±»å‹" style={{width:140}} options={[{value:"meeting",label:"ä¼šè®®"},{value:"activity",label:"æ´»åŠ¨"},{value:"exhibition",label:"å†å²ä¼šåŠ¡"}]}/>
-        <Select allowClear value={statusFilter} onChange={setStatusFilter} placeholder="é¡¹ç›®çŠ¶æ€" style={{width:140}} options={projectStatusOptions}/>
-        {scopes.length>1&&<Select allowClear value={entityFilter} onChange={setEntityFilter} placeholder="ç»è¥ä¸»ä½“" style={{width:240}} options={scopes.map(s=>({value:s.entity_id,label:s.entity_name}))}/>}
-        <span>æ—¶é—´èŒƒå›´</span>
-        <Input type="date" value={dateFrom} onChange={e=>setDateFrom(e.target.value)} style={{width:150}}/>
-        <span>~</span>
-        <Input type="date" value={dateTo} onChange={e=>setDateTo(e.target.value)} style={{width:150}}/>
-        <Input.Search allowClear value={projectQuery} onChange={e=>setProjectQuery(e.target.value)} placeholder="ä¼šè®®ç¼–å· / é¡¹ç›®åç§° / å…³é”®è¯" style={{width:260}}/>
-        <Button onClick={()=>{setProjectQuery("");setStatusFilter(undefined);setTypeFilter(undefined);setEntityFilter(undefined);setDateFrom("");setDateTo("");setLedgerPick([])}}>é‡ç½®</Button>
-        {mode==="management"&&<>
-          <Button type="primary" disabled={!canCreate} onClick={()=>open("project")}>æ–°å»ºé¡¹ç›®</Button>
-          <Button loading={importing} disabled={!canCreate} onClick={()=>importInput.current?.click()}>å¯¼å…¥</Button>
-          <input ref={importInput} type="file" accept=".csv,text/csv" style={{display:"none"}} onChange={e=>{const file=e.target.files?.[0];if(file)void importLedger(file);}}/>
-          <Button onClick={exportLedger}>å¯¼å‡º</Button>
-        </>}
-        <Button onClick={()=>void loadProjects()}>åˆ·æ–°</Button>
-      </Space>
-      <Table<Project> className="wos-ledger-table" size="small" rowKey="id" dataSource={visibleProjects}
-        rowSelection={{selectedRowKeys:ledgerPick,onChange:keys=>setLedgerPick(keys.map(Number))}}
-        pagination={{pageSize:20,showSizeChanger:true,showTotal:total=>"å…± "+total+" æ¡"}}
-        scroll={{x:2160}}
-        onRow={r=>({...detailRow(()=>openProject(r.id)),className:`wos-ledger-row wos-ledger-row-${projectStatusView(r).key}`})}
-        columns={[
-          {title:"é¡¹ç›®çŠ¶æ€",dataIndex:"status",fixed:"left",width:120,render:(_:unknown,r:Project)=>{const state=projectStatusView(r);return <Tag title={state.hint} color={state.color}>{state.label}</Tag>}},
-          {title:"ä¼šè®®ç¼–å·",dataIndex:"project_no",fixed:"left",width:180,render:(v:string,r:Project)=><Button type="link" onClick={()=>openProject(r.id)}>{v}</Button>},
-          {title:"æ—¥æœŸ",width:150,render:(_:unknown,r:Project)=>r.starts_on?<span style={{whiteSpace:"nowrap"}} title={r.starts_on+(r.ends_on&&r.ends_on!==r.starts_on?" è‡³ "+r.ends_on:"")}>{r.ends_on&&r.ends_on!==r.starts_on?r.starts_on+"â€”"+r.ends_on.slice(5):r.starts_on}</span>:"â€”"},
-          {title:"æ˜ŸæœŸ",width:70,render:(_:unknown,r:Project)=>weekdayOf(r.starts_on)},
-          {title:"æ—¶é—´",width:120,render:(_:unknown,r:Project)=>timeRangeOf(r)},
-          {title:"åœºæ¬¡",width:90,render:(_:unknown,r:Project)=>(r.session_count??0)>1?<Tag color="blue">{r.session_count} åœº</Tag>:<span className="muted">å•åœº</span>},
-          {title:"åœ°ç‚¹ / çº¿ä¸Šå¹³å°",width:200,render:(_:unknown,r:Project)=>{const text=placeText(r.city,r.venue);return text?tip(text):"â€”";}},
-          {title:"ä¼šè®®åç§°",dataIndex:"name",width:260,render:(v:string)=>tip(v)},
-          {title:"å®¢æˆ·åç§°",width:140,render:(_:unknown,r:Project)=>r.customer_name?tip(r.customer_name):"â€”"},
-          {title:"åä¼šåç§°",width:140,render:(_:unknown,r:Project)=>r.association_name?tip(r.association_name):"â€”"},
-          {title:"ä¼šè®®å½¢å¼",width:110,render:(_:unknown,r:Project)=><Tag color={r.project_type==="meeting"?(r.meeting_mode==="online"?"cyan":"blue"):"purple"}>{projectTypeLabel(r.project_type,r.meeting_mode)}</Tag>},
-          {title:"åˆåŒé‡‘é¢",dataIndex:"contract_income",width:150,align:"right",render:(v:string|null,r:Project)=>money(v,r.budget_currency)},
-          {title:"å·²æ”¯å‡ºé‡‘é¢",dataIndex:"actual_expense",width:150,align:"right",render:(v:string|null,r:Project)=>money(v,r.budget_currency)},
-          {title:"åˆåŒæƒ…å†µ",dataIndex:"contract_count",width:120,render:(v:number)=>Number(v??0)>0?`${v} ä»½åˆåŒ`:"æš‚æ— åˆåŒ"},
-          {title:"å‘ç¥¨æƒ…å†µ",dataIndex:"invoice_count",width:120,render:(v:number)=>Number(v??0)>0?`${v} å¼ å·²å…³è”`:"æš‚æ— å…³è”å‘ç¥¨"},
-          {title:"æ“ä½œ",fixed:"right",width:90,render:(_:unknown,r:Project)=><Button size="small" type="primary" ghost onClick={()=>openProject(r.id)}>æ‰“å¼€</Button>}
+YªçŠx-®éÜj×¢ëiºÚ+Š§j[h‘éÜ¢éíßN:Õ:-jZ.¶›­–)Ş³V–×÷'B²ÆW'BÂ'WGFöâÂ6&BÂ6öÂÂf÷&ÒÂ–çWBÂÖöFÂÂ&÷rÂ6VÆV7BÂ76RÂF&ÆRÂF'2ÂFrÒg&öÒ&çFB#°¦–×÷'B²W6T6ÆÆ&6²ÂW6TVffV7BÂW6TÖVÖòÂW6U&VbÂW6U7FFRÒg&öÒ'&V7B#°¦–×÷'B²”fWF6‚Òg&öÒ"ââòââ÷6†&VBö’ö6Æ–VçB#°¦–×÷'B²6öçG&7DvÂ6öçG&7E&öw&W72ÂG—RÖVWF–æt—77VRÒg&öÒ"âôÖVWF–ætF6†&ö&B#°¦–×÷'B²&ö¦V7D6÷7EæVÂÒg&öÒ"âõ&ö¦V7D6÷7EæVÂ#°¦–×÷'B²&ö¦V7D÷fW'f–WuæVÂÂG—R6W76–öä—FVÒÒg&öÒ"âõ&ö¦V7D÷fW'f–WuæVÂ#°¦–×÷'B²W‡Vç6UF&ÆRÒg&öÒ"âôW‡Vç6UF&ÆR#°¦–×÷'B²W‡Vç6U&VfW&Væ6W2Òg&öÒ"âôW‡Vç6U&VfW&Væ6W2#°¦–×÷'B²6öçG&7DGF6†ÖVçG2Òg&öÒ"âô6öçG&7DGF6†ÖVçG2#°¦–×÷'B²÷W&F–æu&W÷'BÒg&öÒ"âô÷W&F–æu&W÷'B#°¦–×÷'B²6÷7D6Æ–×5æVÂÒg&öÒ"âô6÷7D6Æ–×5æVÂ#°¦–×÷'BG—R²f–ææ6T¶–æBÒg&öÒ"âôf–ææ6TÆ–æ´6VÆÂ#°¦–×÷'B²FWF–Å&÷rÂ66÷VD–çfö–6U&Wf–WrÒg&öÒ"âôFWF–Å&Wf–Ww2#°¦–×÷'B²f–ææ6U&V6÷&DFWF–ÂÒg&öÒ"âôf–ææ6U&V6÷&DFWF–Â#°¦–×÷'B²gVæF–æu6WGFÆVÖVçBÒg&öÒ"âôgVæF–æu6WGFÆVÖVçB#°¦–×÷'B²fW&–f–6F–öåFrÒg&öÒ"âõfW&–f–6F–öåFr#°¦–×÷'B²6G2Â6FVv÷'”æÖRÂÖöæW’Â&ö¦V7EG—TÆ&VÂÂ7FGW6W2Òg&öÒ"â÷&ö¦V7DÖWF#°¦–×÷'B²Ã’ÂG—R'G”—FVÒÂG—RW6W%&öf–ÆRÒg&öÒ"ââòââ÷6†&VBö’öÃ#°¦–×÷'B²W‡G&7D6öçG&7Df–VÆG2Òg&öÒ"âö6öçG&7EFe&V6övæ—F–öâ#° ¦6öç7B&6SÒ"ö’÷c÷&ö¦V7G2öW††–&—F–öç2#°¦6öç7B'&–FvSÒ"ö’÷cö'W6–æW72Ö'&–FvR#°¦6öç7B&VCÓÅBÃâ‡Fƒ§7G&–ær“Óæ”fWF6ƒÅCâ‡F‚“°¦6öç7Bw&—FSÓÅBÃâ‡Fƒ§7G&–ærÆFF§Væ¶æ÷vâÆÖWF†öCÒ%õ5B"“Óæ”fWF6ƒÅCâ‡F‚Ç¶ÖWF†öBÆ&öG“¤¥4ôâç7G&–æv–g’†FF—Ò“°§G—R&÷sÕ&V6÷&CÇ7G&–ærÇVæ¶æ÷vãã°§G—R&ö¦V7C×¶–C¦çVÖ&W#¶VçF—G•ö–C¦çVÖ&W#¶'W6–æW75öÆ–æUö–C¦çVÖ&W#·&ö¦V7Eöæó§7G&–æs¶æÖS§7G&–æs·7FGW3§7G&–æs¶6—G“§7G&–æs·fVçVS§7G&–æs·&ö¦V7E÷G—S§7G&–æs¶ÖVWF–æuöÖöFSó§7G&–æwÆçVÆÃ¶6öçG&7EöÖ÷VçCó§7G&–æwÆçVÆÃ¶æ÷FS§7G&–æs·7F'G5ööã§7G&–æwÆçVÆÃ¶VæG5ööã§7G&–æwÆçVÆÃ·7F'E÷F–ÖSó§7G&–æwÆçVÆÃ¶VæE÷F–ÖSó§7G&–æwÆçVÆÃ¶7W7FöÖW%öæÖSó§7G&–æwÆçVÆÃ¶76ö6–F–öåöæÖSó§7G&–æwÆçVÆÃ·6W76–öåö6÷VçCó¦çVÖ&W#·6W76–öç3ó¥6W76–öä—FVÕµÓ·F&vWEö–C¦çVÖ&W'ÆçVÆÃ·W&Ö—76–öç3¥&V6÷&CÇ7G&–ærÆ&ööÆVãã¶'VFvWEö7W'&Væ7“ó§7G&–æs¶6öçG&7Eö–æ6öÖSó§7G&–æs¶6öçG&7EöW‡Vç6Só§7G&–æs¶6öçG&7Eö6÷VçCó¦çVÖ&W#¶–çfö–6Uö6÷VçCó¦çVÖ&W#¶7GVÅöW‡Vç6Só§7G&–æs¶'VFvWE÷F÷FÃó§7G&–æs¶'VFvWEöÆ–æUö6÷VçCó¦çVÖ&W#¶66÷VçF–æuö7W'&Væ7“ó§7G&–æwÆçVÆÃ¶66÷VçF–æu÷&WfVçVSó§7G&–æwÆçVÆÃ¶66÷VçF–æuöW‡Vç6Só§7G&–æwÆçVÆÃ¶66÷VçF–æu÷&öf—Có§7G&–æwÆçVÆÃ¶66÷VçF–æuöÆ–æUö6÷VçCó¦çVÖ&W#¶VçF—G•öæÖSó§7G&–æwÆçVÆÃ¶÷væW%öæÖSó§7G&–æwÆçVÆÃ¶÷væW%÷W6W%ö–Có¦çVÖ&W'ÆçVÆÃ¶7&VFVEöCó§7G&–æwÓ°§G—R66÷S×¶VçF—G•ö–C¦çVÖ&W#¶VçF—G•öæÖS§7G&–æs¶'W6–æW75öÆ–æUö6öFS§7G&–æs¶'W6–æW75öÆ–æUö–C¦çVÖ&W#¶6åö6Æ76–g“¦&ööÆVçÓ°§G—R6W76–öåf–Ws×·6W76–öã¥6W76–öä—FVÓ¶W‡Vç6W3¥&÷uµÓ·–ÖVçG3¥&÷uµÓ·&ö¦V7Eö–æ6öÖUö6öçG&7G3¥&÷uµÓ·&ö¦V7Eö–æ6öÖU÷–ÖVçG3¥&÷uµÓ¶6öçG&7G3¥&÷uµÓ¶–çfö–6W3¥&÷uµÓ¶&æµ÷G&ç67F–öç3¥&÷uµÓ·&V–Ö'W'6VÖVçG3¥&÷uµÓ·7VÖÖ'“¥&V6÷&CÇ7G&–ærÇ7G&–æwÆçVÖ&W#çÓ°¦6öç7B×6sÒ†S§Væ¶æ÷vâ“ÓæR–ç7Fæ6VöbW'&÷#öRæÖW76vS¥7G&–ær†R“°¦6öç7B–W#Õ··fÇVS¢&6ö×ç’"ÆÆ&VÃ¢.XZÎXûiJşK¹‚'ÒÇ·fÇVS¢'&ö¦V7EögVæB"ÆÆ&VÃ¢.šyºî‹XN˜yiJşK¹‚'ÒÇ·fÇVS¢&V×Æ÷–VR"ÆÆ&VÃ¢.KŠ®K«®Yê¾K¹‚'ÒÇ·fÇVS¢&÷F†W""ÆÆ&VÃ¢.X[nK¹b'ÕÓ°¦6öç7B&V–Ö'W'6SÕ··fÇVS¢'VæF–ær"ÆÆ&VÃ¢.™ÈŠhhª^™H'ÒÇ·fÇVS¢'6VÆe÷–B"ÆÆ&VÃ¢.KŠ®K«®h›şh¸^8KˆŞhª^™H'ÕÓ°¦6öç7Bf–ææ6TÆ&VÇ3¥&V6÷&CÇ7G&–ærÇ7G&–æsã×·fW&–f–VC¢.[{.jZû’"Ç&V–Ö'W'6VC¢.[{.hª^™H"ÇVæÖF6†VC¢.[è^jZû’"Ææ÷E÷&WVW7FVC¢.iz™Èhª^™H"Ç6VÆe÷–C¢.KŠ®K«®h›şh¸R"Æv—F–æu÷7V&Ö—76–öã¢.[è^hùKªNhª^™H"ÇVæF–æuö&÷fÃ¢.[è^Zêj‚"Æv—F–æu÷–ÖVçC¢.[è^iJşK¹hª^™H"Ç'F–Å÷6WGFÆVÖVçC¢.˜:Xˆnj™H"Æ–çfÆ–C¢.™ÈZHŞj‚"ÆæVVG5÷&Wf–Ws¢.™ÈZHŞj‚'Ó°¦6öç7B&V–Ö'W'6VÖVçDÆ&VÇ3¥&V6÷&CÇ7G&–ærÇ7G&–æsã×¶æöæS¢.iz™Èhª^™H"ÇVæF–æs¢.™ÈŠhhª^™H"Ç6VÆe÷–C¢.KŠ®K«®h›şh¸R"Ç&V–Ö'W'6VC¢.[{.hª^™H'Ó°¦6öç7B÷F–öç3Ò‡‡3¥&V6÷&CÇ7G&–ærÇ7G&–æsâ“Óäö&¦V7BæVçG&–W2‡‡2’æÖ‚…·fÇVRÆÆ&VÅÒ“Óâ‡·fÇVRÆÆ&VÇÒ’“°¦6öç7BvVV¶F—3Õ².YizR"Â.YKˆ"Â.YK¨Â"Â.YKˆ’"Â.YY¹²"Â.YK©B"Â.YXZÒ%Ó°¦6öç7BvVV¶F”öcÒ‡fÇVSó§7G&–æwÆçVÆÂ“Óç¶–b‚fÇVR—&WGW&â.(	B#¶6öç7BCÖæWrFFR…7G&–ær‡fÇVR’ç6Æ–6RƒÃ’²%C££"“·&WGW&âçVÖ&W"æ—4æâ†BævWEF–ÖR‚’“ò.(	B#§vVV¶F—5¶BævWDF’‚•×Ó°¦6öç7BF–ÖTöcÒ‡fÇVSó§7G&–æwÆçVÆÂ“ÓçfÇVSõ7G&–ær‡fÇVR’ç6Æ–6RƒÃR“¢.(	B#°¦6öç7BF–ÖU&ævTöcÒ‡&÷s§·7F'E÷F–ÖSó§7G&–æwÆçVÆÃ¶VæE÷F–ÖSó§7G&–æwÆçVÆÇÒ“Óç&÷rç7F'E÷F–ÖWÇÇ&÷ræVæE÷F–ÖSõ·F–ÖTöb‡&÷rç7F'E÷F–ÖR’ÇF–ÖTöb‡&÷ræVæE÷F–ÖR•Òæf–ÇFW"‡cÓçbÓÒ.(	B"’æ¦ö–â‚"Ò"“¢.(	B#°¦6öç7BÆ6UFW‡CÒ‚ââçfÇVW3¢‡7G&–æwÆçVÆÇÇVæFVf–æVB•µÒ“Óå²ââææWr6WB‡fÇVW2æÖ‡cÓå7G&–ær‡cóò""’çG&–Ò‚’’æf–ÇFW"„&ööÆVâ’•Òæ¦ö–â‚"+r"“°¦6öç7BÆö6ÄFFT¶W“Ò‚“Óç¶6öç7BCÖæWrFFR‚“·&WGW&âG¶BævWDgVÆÅ–V"‚—ÒÒGµ7G&–ær†BævWDÖöçF‚‚’³’çE7F'Bƒ"Â#"—ÒÒGµ7G&–ær†BævWDFFR‚’’çE7F'Bƒ"Â#"—ÖÓ°¦gVæ7F–öâ&ö¦V7E7FGW5f–Wr‡&ö¦V7C¥&ö¦V7B—°¢–b…²'6WGFÆVB"Â&&6†—fVB"Â&6æ6VÆÆVB%Òæ–æ6ÇVFW2‡&ö¦V7Bç7FGW2’—&WGW&â¶¶W“§&ö¦V7Bç7FGW2ÆÆ&VÃ§7FGW6W5·&ö¦V7Bç7FGW5Óó÷&ö¦V7Bç7FGW2Æ6öÆ÷#§&ö¦V7Bç7FGW3ÓÓÒ'6WGFÆVB#ò&w&VVâ#¢&FVfVÇB"Æ†–çC¢"'Ó°¢6öç7BFöF“ÖÆö6ÄFFT¶W’‚“°¢6öç7B7F'C×&ö¦V7Bç7F'G5ööãóò"#°¢6öç7BVæC×&ö¦V7BæVæG5ööãó÷7F'C°¢–b†VæBbfVæCÇFöF’—&WGW&â¶¶W“¢&–çfö–6UöföÆÆ÷wW"ÆÆ&VÃ¢.XùzZ‹yş‹ù²"Æ6öÆ÷#¢'&VB"Æ†–çC¢.KÉ®Šêî[{.{¹>iÙşûÈÎŠû~‹yş‹ù¾XùzZXø®šyºîiKn[â'Ó°¢–b‡7F'BbfVæBbg7F'CÃ×FöF’bgFöF“ÃÖVæB—&WGW&â¶¶W“¢&ÖVWF–æuö7F—fR"ÆÆ&VÃ¢.KÉ®Šêî‹ù¾ŠÎKŠÒ"Æ6öÆ÷#¢&w&VVâ"Æ†–çC¢.KÉ®Šêîiz^iÉşYÊK¸®ZJ’'Ó°¢–b‡&ö¦V7Bç7FGW3ÓÓÒ'&W&–ær"bg7F'Bbg7F'CçFöF’—°¢6öç7BF—3ÔÖF‚æfÆö÷"‚„FFRç'6R†G·7F'GÕC££¦’ÔFFRç'6R†G·FöF—ÕC££¦’’óƒcC“°¢–b†F—3ÃÓ2—&WGW&â¶¶W“¢'&W&–æu÷W&vVçB"ÆÆ&VÃ¢.{J~h
+^zÛZHr"Æ6öÆ÷#¢'&VB"Æ†–çC¦‹yŞzk¾KÉ®ŠêâG¶F—7ÒZJ–Ó°¢–b†F—3ÃÓr—&WGW&â¶¶W“¢'&W&–æu÷6ööâ"ÆÆ&VÃ¢.K‹N‹ùzÛZHr"Æ6öÆ÷#¢&÷&ævR"Æ†–çC¦‹yŞzk¾KÉ®ŠêâG¶F—7ÒZJ–Ó°¢&WGW&â¶¶W“¢'&W&–ær"ÆÆ&VÃ¢.zÛZHr"Æ6öÆ÷#¢&&ÇVR"Æ†–çC¦‹yŞzk¾KÉ®ŠêâG¶F—7ÒZJ–Ó°¢Ğ¢6öç7B6öÆ÷'3¥&V6÷&CÇ7G&–ærÇ7G&–æsã×¶W†V7WF–æs¢&7–â"Æ6Æ÷6–æs¢&÷&ævR'Ó°¢&WGW&â¶¶W“§&ö¦V7Bç7FGW2ÆÆ&VÃ§7FGW6W5·&ö¦V7Bç7FGW5Óó÷&ö¦V7Bç7FGW2Æ6öÆ÷#¦6öÆ÷'5·&ö¦V7Bç7FGW5Óóò&FVfVÇB"Æ†–çC¢"'Ó°§Ğ¦6öç7B&ö¦V7E7FGW4÷F–öç3Õ°¢·fÇVS¢'&W&–ær"ÆÆ&VÃ¢.zÛZHr'ÒÇ·fÇVS¢'&W&–æu÷6ööâ"ÆÆ&VÃ¢.K‹N‹ùzÛZHr'ÒÇ·fÇVS¢'&W&–æu÷W&vVçB"ÆÆ&VÃ¢.{J~h
+^zÛZHr'ÒÀ¢·fÇVS¢&ÖVWF–æuö7F—fR"ÆÆ&VÃ¢.KÉ®Šêî‹ù¾ŠÎKŠÒ'ÒÇ·fÇVS¢&–çfö–6UöföÆÆ÷wW"ÆÆ&VÃ¢.XùzZ‹yş‹ù²'ÒÀ¢ââäö&¦V7BæVçG&–W2‡7FGW6W2’æf–ÇFW"‚…¶¶W•Ò“Óæ¶W’ÓÒ'&W&–ær"’æÖ‚…·fÇVRÆÆ&VÅÒ“Óâ‡·fÇVRÆÆ&VÇÒ’’À¥Ó°¦6öç7BF—Ò‡FW‡C§7G&–ær“ÓãÇ7âF—FÆS×·FW‡GÓç·FW‡GÓÂ÷7ãã°¦6öç7B6öÇVÖç3Ò†f–VÆG3¥·7G&–ærÇ7G&–æuÕµÒ“Óæf–VÆG2æÖ‚…¶FF–æFW‚ÇF—FÆUÒ“Óâ‡¶FF–æFW‚ÇF—FÆRÇ&VæFW#¢‡c§Væ¶æ÷vâ“ÓçcÓÖçVÆÃò.(	B#¦FF–æFWƒÓÓÒ&6FVv÷'’'ÇÆFF–æFWƒÓÓÒ&'VFvWEö6FVv÷'’#ö6FVv÷'”æÖR‡b“¦FF–æFWƒÓÓÒ'F…÷7FGW2#ò‡·fö–C¢.KÙÎ[©ò"ÇVæF–æs¢.[è^zîŠêB"ÇfW&–f–VC¢.[{.jš¨Â'Ò2&V6÷&CÇ7G&–ærÇ7G&–æsâ•µ7G&–ær‡b•Óóõ7G&–ær‡b“¥7G&–ær‡b—Ò’“°¦gVæ7F–öâFV6–ÖÅVæ—G2‡fÇVS§Væ¶æ÷vâ“¦&–v–çG°¢6öç7B&sÕ7G&–ær‡fÇVSóò#"’çG&–Ò‚“°¢–b‚&r—&WGW&âã°¢6öç7BæVvF—fS×&rç7F'G5v—F‚‚"Ò"“°¢6öç7Bæ÷&ÖÆ—¦VCÖæVvF—fS÷&rç6Æ–6Rƒ“§&s°¢6öç7B·v†öÆU'BÆg&7F–öå'CÒ"%ÓÖæ÷&ÖÆ—¦VBç7Æ—B‚"â"“°¢6öç7BVæ—G3Ô&–t–çB‡v†öÆU'GÇÂ#"’£â´&–t–çB‚†g&7F–öå'B²#"’ç6Æ–6RƒÃB’“°¢&WGW&âæVvF—fSò×Væ—G3§Væ—G3°§Ğ¦gVæ7F–öâf÷&ÖDÖöæW•Væ—G2‡Væ—G3¦&–v–çB“§7G&–æw°¢6öç7BæVvF—fS×Væ—G3Ãã°¢6öç7B'6öÇWFSÖæVvF—fSò×Væ—G3§Væ—G3°¢6öç7B6VçG3Ò†'6öÇWFR³Sâ’óã°¢6öç7Bv†öÆSÒ†6VçG2óâ’çFõ7G&–ær‚’ç&WÆ6R‚õÄ"ƒóÒ…ÆG³7Ò’²ƒòÆB’’örÂ"Â"“°¢&WGW&â†æVvF—fSò"Ò#¢""’·v†öÆR²"â"²†6VçG2Sâ’çFõ7G&–ær‚’çE7F'Bƒ"Â#"“°§Ğ¦gVæ7F–öâ7W'&Væ7•F÷FÇ2‡&÷w3¥&ö¦V7EµÒÆvWD7W'&Væ7“¢‡&÷s¥&ö¦V7B“Óç7G&–æwÇVæFVf–æVBÆvWEfÇVS¢‡&÷s¥&ö¦V7B“Óç7G&–æwÆçVÆÇÇVæFVf–æVB“§7G&–æw°¢6öç7BF÷FÇ3ÖæWrÖÇ7G&–ærÆ&–v–çCâ‚“°¢f÷"†6öç7B&÷röb&÷w2—°¢6öç7BfÇVSÖvWEfÇVR‡&÷r“°¢–b‡fÇVSÓÓÖçVÆÇÇÇfÇVSÓÓ×VæFVf–æVGÇÇfÇVSÓÓÒ""–6öçF–çVS°¢6öç7B7W'&Væ7“ÖvWD7W'&Væ7’‡&÷r—ÇÂ.iÊ®hÈ~Zé®[ˆzxÒ#°¢F÷FÇ2ç6WB†7W'&Væ7’Â‡F÷FÇ2ævWB†7W'&Væ7’“óóâ’¶FV6–ÖÅVæ—G2‡fÇVR’“°¢Ğ¢&WGW&â²ââçF÷FÇ2æVçG&–W2‚•Òç6÷'B‚…¶ÒÅ¶%Ò“ÓææÆö6ÆT6ö×&R†"Â'¦‚Ô4â"’¢æÖ‚…¶7W'&Væ7’ÇfÇVUÒ“Óæ7W'&Væ7’²""¶f÷&ÖDÖöæW•Væ—G2‡fÇVR’’æ¦ö–â‚"ò"—ÇÂ.(	B#°§Ğ ¦W‡÷'BgVæ7F–öâW††–&—F–öåv÷&·76R‡¶7W'&VçEW6W"ÇFVÓÖfÇ6RÆÖöFSÒ&ÖævVÖVçB"Æ†–FUF—FÆSÖfÇ6RÆVÖ&VFFVCÖfÇ6RÆ–æ—F–Å&ö¦V7D–GÓ§¶7W'&VçEW6W#¥W6W%&öf–ÆS·FVÓó¦&ööÆVã¶ÖöFSó¢&ÖævVÖVçB'Â'6WGFÆVÖVçB#¶†–FUF—FÆSó¦&ööÆVã¶VÖ&VFFVCó¦&ööÆVã¶–æ—F–Å&ö¦V7D–Có¦çVÖ&W'Ò—°¢6öç7B·&ö¦V7G2Ç6WE&ö¦V7G5Ó×W6U7FFSÅ&ö¦V7EµÓâ…µÒ“°¢6öç7B·66÷W2Ç6WE66÷W5Ó×W6U7FFSÅ66÷UµÓâ…µÒ“°¢6öç7B·&ö¦V7EVW'’Ç6WE&ö¦V7EVW'•Ó×W6U7FFR‚""“°¢6öç7B·7FGW4f–ÇFW"Ç6WE7FGW4f–ÇFW%Ó×W6U7FFSÇ7G&–æsâ‚“°¢6öç7B·G—Tf–ÇFW"Ç6WEG—Tf–ÇFW%Ó×W6U7FFSÇ7G&–æsâ‚“°¢6öç7B¶VçF—G”f–ÇFW"Ç6WDVçF—G”f–ÇFW%Ó×W6U7FFSÆçVÖ&W#â‚“°¢6öç7B¶FFTg&öÒÇ6WDFFTg&öÕÓ×W6U7FFR‚""“°¢6öç7B¶FFUFòÇ6WDFFUFõÓ×W6U7FFR‚""“°¢6öç7B¶ÆVFvW%–6²Ç6WDÆVFvW%–6µÓ×W6U7FFSÆçVÖ&W%µÓâ…µÒ“°¢6öç7B¶æ÷F–6RÇ6WDæ÷F–6UÓ×W6U7FFR‚""“°¢6öç7B¶–×÷'F–ærÇ6WD–×÷'F–æuÓ×W6U7FFR†fÇ6R“°¢6öç7B–×÷'D–çWC×W6U&VcÄ…DÔÄ–çWDVÆVÖVçGÆçVÆÃâ†çVÆÂ“°¢6öç7B¶÷Vå&ö¦V7EF'2Ç6WD÷Vå&ö¦V7EF'5Ó×W6U7FFSÆçVÖ&W%µÓâ…µÒ“°¢6öç7B·6VÆV7FVBÇ6WE6VÆV7FVEÓ×W6U7FFSÆçVÖ&W#â‚“°¢6öç7B¶VçF—G’Ç6WDVçF—G•Ó×W6U7FFSÆçVÖ&W#â‚“°¢6öç7B¶FWF–ÂÇ6WDFWF–ÅÓ×W6U7FFSÅ&ö¦V7GÆçVÆÃâ†çVÆÂ“°¢6öç7B¶F6†&ö&E&Wf—6–öâÇ6WDF6†&ö&E&Wf—6–öåÓ×W6U7FFRƒ“°¢6öç7B·6W76–öå–6²Ç6WE6W76–öå–6µÓ×W6U7FFSÆçVÖ&W'ÆçVÆÃâ†çVÆÂ“°¢6öç7B·6W76–öå66÷RÇ6WE6W76–öå66÷UÓ×W6U7FFSÂ&ÆÂ'Â'V&Æ–2'Â'6W76–öâ#â‚&ÆÂ"“°¢6öç7B·6W76–öå6V7F–öâÇ6WE6W76–öå6V7F–öåÓ×W6U7FFR‚&W‡Vç6W2"“°¢6öç7B·6W76–öåf–WrÇ6WE6W76–öåf–WuÓ×W6U7FFSÅ6W76–öåf–WwÆçVÆÃâ†çVÆÂ“°¢6öç7B·6W76–öä'W7’Ç6WE6W76–öä'W7•Ó×W6U7FFR†fÇ6R“°¢6öç7B—77VU&WVW7C×W6U&VcÄ&÷'D6öçG&öÆÆW'ÆçVÆÃâ†çVÆÂ“°¢6öç7BÆöEfW'6–öã×W6U&Vbƒ“°¢6öç7B·F"Ç6WEF%Ó×W6U7FFR†ÖöFSÓÓÒ'6WGFÆVÖVçB#ò&÷W&F–ær×&W÷'B#¢&÷fW'f–Wr"“°¢6öç7B·FVÕF"Ç6WEFVÕF%Ó×W6U7FFR‚&6Æ–×2"“°¢6öç7B¶FFÇ6WDFFÓ×W6U7FFSÅ&÷uµÓâ…µÒ“°¢6öç7B·ööÄF—&V7F–öâÇ6WEööÄF—&V7F–öåÓ×W6U7FFSÂ&–çWB'Â&÷WGWB#â‚&–çWB"“°¢6öç7B¶f–ÇW&RÇ6WDf–ÇW&UÓ×W6U7FFR‚""“°¢6öç7B·6fTæ÷F–6RÇ6WE6fTæ÷F–6UÓ×W6U7FFR‚""“°¢6öç7B¶'W7’Ç6WD'W7•Ó×W6U7FFR†fÇ6R“°¢6öç7B¶ÖöFÂÇ6WDÖöFÅÓ×W6U7FFSÇ7G&–æwÆçVÆÃâ†çVÆÂ“°¢6öç7B¶f÷&ÕÓÔf÷&ÒçW6Tf÷&Ò‚“°¢6öç7BvF6†VD¶–æCÔf÷&ÒçW6UvF6‚‚'&ö¦V7Eö¶–æB"Æf÷&Ò“°¢6öç7BvF6†VE7F'CÔf÷&ÒçW6UvF6‚‚'7F'G5ööâ"Æf÷&Ò“°¢6öç7BvF6†VE6W76–öäöãÔf÷&ÒçW6UvF6‚‚'6W76–öåööâ"Æf÷&Ò“°¢6öç7B6W76–öäÆ—7CÖFWF–Ãòç6W76–öç3óõµÓ°¢6öç7B7F—fU6W76–öã×6W76–öäÆ—7Bæf–æB†—FVÓÓæ—FVÒæ–CÓÓ×6W76–öå–6²“ó÷6W76–öäÆ—7E³ÓóöçVÆÃ°¢6öç7BÆ7DWFõ7F'C×W6U&Vb‚""“°¢W6TVffV7B‚‚“Óç°¢–b†ÖöFÂÓÒ'&ö¦V7B"—¶Æ7DWFõ7F'Bæ7W'&VçC×vF6†VE7F'Cóò"#·&WGW&ã·Ğ¢–b‚vF6†VE7F'B—¶Æ7DWFõ7F'Bæ7W'&VçCÒ"#·&WGW&ã·Ğ¢6öç7B6ö×7CÕ7G&–ær‡vF6†VE7F'B’ç&WÆ6R‚òÒörÂ""“°¢6öç7B7W'&VçDæóÕ7G&–ær†f÷&ÒævWDf–VÆEfÇVR‚'&ö¦V7Eöæò"“óò""“°¢–b‚7W'&VçDæ÷ÇÂõå¤‚ÕÆG³‡Ò‚ÕÆG³'Ò“òBòçFW7B†7W'&VçDæò’—°¢f÷&Òç6WDf–VÆEfÇVR‚'&ö¦V7Eöæò"Â%¤‚Ò"¶6ö×7B“°¢Ğ¢6öç7B7W'&VçDVæCÖf÷&ÒævWDf–VÆEfÇVR‚&VæG5ööâ"“°¢–b‚7W'&VçDVæGÇÆ7W'&VçDVæCÓÓÖÆ7DWFõ7F'Bæ7W'&VçB—°¢f÷&Òç6WDf–VÆEfÇVR‚&VæG5ööâ"ÇvF6†VE7F'B“°¢Ğ¢Æ7DWFõ7F'Bæ7W'&VçCÕ7G&–ær‡vF6†VE7F'B“°¢ÒÅ·vF6†VE7F'BÆÖöFÂÆf÷&ÕÒ“°¢6öç7B¶6öçG&7G2Ç6WD6öçG&7G5Ó×W6U7FFSÅ&÷uµÓâ…µÒ“°¢6öç7B¶GF6†ÖVçBÇ6WDGF6†ÖVçEÓ×W6U7FFSÅ&÷wÆçVÆÃâ†çVÆÂ“°¢6öç7B¶W‡Vç6U&VfW&Væ6RÇ6WDW‡Vç6U&VfW&Væ6UÓ×W6U7FFSÅ&÷wÆçVÆÃâ†çVÆÂ“°¢6öç7B¶f–ææ6TFWF–ÂÇ6WDf–ææ6TFWF–ÅÓ×W6U7FFSÇ¶¶–æC¢&gVæF–ær'Â'–ÖVçB#·&÷s¥&÷w×ÆçVÆÃâ†çVÆÂ“°¢6öç7B¶–çfö–6U&Wf–WrÇ6WD–çfö–6U&Wf–WuÓ×W6U7FFSÇ7G&–æwÆçVÆÃâ†çVÆÂ“°¢6öç7B¶–çfö–6TW‡Vç6RÇ6WD–çfö–6TW‡Vç6UÓ×W6U7FFSÅ&÷wÆçVÆÃâ†çVÆÂ“°¢6öç7B¶–çfö–6TW‡Vç6T6FVv÷'’Ç6WD–çfö–6TW‡Vç6T6FVv÷'•Ó×W6U7FFR‚&÷F†W""“°¢6öç7B¶W‡Vç6W2Ç6WDW‡Vç6W5Ó×W6U7FFSÅ&÷uµÓâ…µÒ“°¢6öç7B·–ÖVçG2Ç6WE–ÖVçG5Ó×W6U7FFSÅ&÷uµÓâ…µÒ“°¢6öç7B¶6öçG&7E'F–W2Ç6WD6öçG&7E'F–W5Ó×W6U7FFSÅ'G”—FVÕµÓâ…µÒ“°¢6öç7B¶6öçG&7EFdf–ÆRÇ6WD6öçG&7EFdf–ÆUÓ×W6U7FFSÄf–ÆWÆçVÆÃâ†çVÆÂ“°¢6öç7B·Fdæ÷F–6RÇ6WEFdæ÷F–6UÓ×W6U7FFR‚""“°¢6öç7B¶6öçG&7EFW‡BÇ6WD6öçG&7EFW‡EÓ×W6U7FFR‚""“°¢6öç7B·FdG&vv–ærÇ6WEFdG&vv–æuÓ×W6U7FFR†fÇ6R“°¢6öç7B6öçG&7EFd–çWC×W6U&VcÄ…DÔÄ–çWDVÆVÖVçGÆçVÆÃâ†çVÆÂ“°¢6öç7B¶gVæF–æu'F–W2Ç6WDgVæF–æu'F–W5Ó×W6U7FFSÅ'G”—FVÕµÓâ…µÒ“°¢6öç7B¶W‡Vç6U–W'2Ç6WDW‡Vç6U–W'5Ó×W6U7FFSÇ¶–C¦çVÖ&W#¶æÖS§7G&–æwÕµÓâ…µÒ“°¢6öç7B·W6W'2Ç6WEW6W'5Ó×W6U7FFSÅW6W%&öf–ÆUµÓâ…µÒ“°¢6öç7B÷væW#Ö7W'&VçEW6W"ç&öÆW2æ–æ6ÇVFW2‚&÷væW""“°¢6öç7B6äf–ææ6SÖ7W'&VçEW6W"ç&öÆW2ç6öÖR‡#Óå²&÷væW""Â&f–ææ6Uö&÷fW""Â&f–ææ6Uö6ÆW&²%Òæ–æ6ÇVFW2‡"’“°¢6öç7B6ä7&VFSÖ÷væW'ÇÆ7W'&VçEW6W"ç&öÆW2æ–æ6ÇVFW2‚&÷5ö6ÆW&²"“°¢6öç7B6Æ÷6VCÖFWF–Âbe²'6WGFÆVB"Â&&6†—fVB"Â&6æ6VÆÆVB%Òæ–æ6ÇVFW2†FWF–Âç7FGW2“°¢6öç7BÆÆ÷vVCÒ†&V§7G&–ær“ÓâFWF–ÃòçW&Ö—76–öç3òå¶&VÒbb6Æ÷6VC°¢6öç7BÆöE&ö¦V7G3×W6T6ÆÆ&6²†7–æ2‚“Óç°¢G'’·6WE&ö¦V7G2†v—B&VCÅ&ö¦V7EµÓâ†&6R²"÷&ö¦V7G2"’“·Ö6F6‚†R—·6WDf–ÇW&R†×6r†R’—Ğ¢ÒÅµÒ“°¢W6TVffV7B‚‚“Óç·fö–BÆöE&ö¦V7G2‚“·&VCÅ66÷UµÓâ†'&–FvR²"÷&ö¦V7B÷66÷W2"’çF†Vâ‡3Óç¶6öç7BÆ—7C×2æf–ÇFW"‡ƒÓç‚æ'W6–æW75öÆ–æUö6öFSÓÓÒ&W††–&—F–öâ"“·6WE66÷W2†Æ—7B“¶–b†Æ—7BæÆVæwFƒÓÓÓ—6WDVçF—G’†Æ—7E³ÒæVçF—G•ö–B—Ò’æ6F6‚†SÓç6WDf–ÇW&R†×6r†R’’“¶Ã’çW6W'2‚’çF†Vâ†—FV×3Óç6WEW6W'2†—FV×2æf–ÇFW"‡SÓçRæ—5ö7F—fR’’’æ6F6‚‚‚“Óç·Ò—ÒÅ¶ÆöE&ö¦V7G5Ò“°¢òòK¸îKÉ®Šêîiz^Xèn[Ëz©~‹ù¾iÚ^i{ny»Nhê^Zé®KØŞX‹hÈ~Zé®šyºîûÈÎKˆŞi‹îzK®KÉ®Xªkˆ^XÙ^X‰~Š€¢6öç7Bfö7W6VE&ö¦V7C×W6U&VcÆçVÖ&W'ÇVæFVf–æVCâ‡VæFVf–æVB“°¢W6TVffV7B‚‚“Óç°¢–b‚–æ—F–Å&ö¦V7D–GÇÆfö7W6VE&ö¦V7Bæ7W'&VçCÓÓÖ–æ—F–Å&ö¦V7D–B—&WGW&ã°¢–b‚&ö¦V7G2ç6öÖR†—FVÓÓæ—FVÒæ–CÓÓÖ–æ—F–Å&ö¦V7D–B’—&WGW&ã°¢fö7W6VE&ö¦V7Bæ7W'&VçCÖ–æ—F–Å&ö¦V7D–C°¢÷Vå&ö¦V7B†–æ—F–Å&ö¦V7D–B“°¢ÒÅ¶–æ—F–Å&ö¦V7D–BÇ&ö¦V7G5Ò“°¢W6TVffV7B‚‚“Óç¶ÆöEfW'6–öâæ7W'&VçB²³¶—77VU&WVW7Bæ7W'&VçCòæ&÷'B‚“·6WDFWF–Â†çVÆÂ“·6WDGF6†ÖVçB†çVÆÂ“·6WDW‡Vç6U&VfW&Væ6R†çVÆÂ“·6WDf–ææ6TFWF–Â†çVÆÂ“·6WD–çfö–6U&Wf–Wr†çVÆÂ“·6WDFF…µÒ“·6WD6öçG&7G2…µÒ“·6WDW‡Vç6W2…µÒ“·6WE–ÖVçG2…µÒ“°¢6WE6W76–öå66÷R‚&ÆÂ"“·6WE6W76–öå–6²†çVÆÂ“·6WE6W76–öåf–Wr†çVÆÂ“°¢–b‚6VÆV7FVB—&WGW&ã°¢ÆWB7F—fS×G'VS²&VCÅ&ö¦V7Câ†&6R²"÷&ö¦V7G2ò"·6VÆV7FVB’çF†Vâ†CÓç¶–b†7F—fR—6WDFWF–Â†B—Ò’æ6F6‚†SÓç¶–b†7F—fR—6WDf–ÇW&R†×6r†R’—Ò“·&WGW&â‚“Óç¶7F—fSÖfÇ6WÓ°¢ÒÅ·6VÆV7FVEÒ“°¢6öç7B&VÆöC×W6T6ÆÆ&6²†7–æ2‚“Óç°¢6öç7BfW'6–öãÒ²¶ÆöEfW'6–öâæ7W'&VçC°¢6öç7B7W'&VçCÒ‚“ÓçfW'6–öãÓÓÖÆöEfW'6–öâæ7W'&VçC°¢6WDFF…µÒ“°¢–b‡FVÒbbVçF—G—ÇÂFVÒbbFWF–Â—·6WD'W7’†fÇ6R“·&WGW&ã·Ğ¢6WD'W7’‡G'VR“·6WDf–ÇW&R‚""“°¢G'—°¢–b‡FVÒ—¶6öç7B&÷w3Öv—B&VCÅ&÷uµÓâ†&6R²"öW‡Vç6W3÷66÷S×FVÒfVçF—G•ö–CÒ"¶VçF—G’“¶–b†7W'&VçB‚’—6WDFF‡&÷w2“·&WGW&ã·Ğ¢6öç7B'W6–æW75F#×F#ÓÓÒ&–æ6öÖR'ÇÇF#ÓÓÒ&W‡Vç6R#°¢6öç7B–çfö–6UF#×F#ÓÓÒ'&ö¦V7BÖ–çfö–6W2'ÇÇF#ÓÓÒ&–çfö–6W2Ö–çWB'ÇÇF#ÓÓÒ&–çfö–6W2Ö÷WGWB'ÇÆ'W6–æW75F#°¢–b‚FWF–ÇÇÇF#ÓÓÒ&÷W&F–ær×&W÷'B'ÇÇF#ÓÓÒ&÷fW'f–Wr'ÇÇF#ÓÓÒ&—FV×2'ÇÇF#ÓÓÒ&6÷7G2"—&WGW&ã°¢6öç7BFƒÖ&6R²"÷&ö¦V7G2ò"¶FWF–Âæ–C°¢–b‡F#ÓÓÒ'6W76–öç2"—°¢6öç7B&÷w3Öv—B&VCÅ&÷uµÓâ†&6R²"öW‡Vç6W3÷&ö¦V7Eö–CÒ"¶FWF–Âæ–B“°¢–b†7W'&VçB‚’—6WDW‡Vç6W2‡&÷w2“°¢&WGW&ã°¢Ğ¢6öç7B&÷w3Öv—B&VCÅ&÷uµÓâ†–çfö–6UF#÷F‚²"ö–çfö–6W2#§F#ÓÓÒ&W‡Vç6W2#ö&6R²"öW‡Vç6W3÷&ö¦V7Eö–CÒ"¶FWF–Âæ–C§F‚²"ò"·F"“°¢–b‚7W'&VçB‚’—&WGW&ã°¢6WDFF‡&÷w2“°¢–b‡F#ÓÓÒ&6öçG&7G2"—·6WD6öçG&7G2‡&÷w2“·Ğ¢–b†–çfö–6UF'ÇÇF#ÓÓÒ'–ÖVçG2"—°¢6öç7BÆ—7CÖv—B&VCÅ&÷uµÓâ‡F‚²"ö6öçG&7G2"“°¢–b‚7W'&VçB‚’—&WGW&ã°¢6WD6öçG&7G2†Æ—7B“°¢Ğ¢–b†–çfö–6UF"—°¢–b†'W6–æW75F"—¶6öç7BÆ—7CÖv—B&VCÅ&÷uµÓâ‡F‚²"÷–ÖVçG2"“¶–b‚7W'&VçB‚’—&WGW&ã·6WE–ÖVçG2†Æ—7B“·Ğ¢6öç7BÆ—7CÖv—B&VCÅ&÷uµÓâ†&6R²"öW‡Vç6W3÷&ö¦V7Eö–CÒ"¶FWF–Âæ–B“°¢–b‚7W'&VçB‚’—&WGW&ã°¢6WDW‡Vç6W2†Æ—7B“°¢Ğ¢Ö6F6‚†R—¶–b†7W'&VçB‚’—6WDf–ÇW&R†×6r†R’—Öf–æÆÇ—¶–b†7W'&VçB‚’—6WD'W7’†fÇ6R—Ğ¢ÒÅ·FVÒÆVçF—G’ÆFWF–ÂÇF"ÇööÄF—&V7F–öåÒ“°¢W6TVffV7B‚‚“Óç·fö–B&VÆöB‚—ÒÅ·&VÆöEÒ“°¢6öç7B6W76–öä–CÖ7F—fU6W76–öãòæ–CóöçVÆÃ°¢W6TVffV7B‚‚“Óç°¢–b‡F"ÓÒ'6W76–öç2'ÇÇ6W76–öå66÷RÓÒ'6W76–öâ'ÇÂFWF–ÇÇÂ6W76–öä–B—·6WE6W76–öåf–Wr†çVÆÂ“·&WGW&ã·Ğ¢ÆWB7F—fS×G'VS·6WE6W76–öä'W7’‡G'VR“°¢&VCÅ6W76–öåf–Wsâ†&6R²"÷&ö¦V7G2ò"¶FWF–Âæ–B²"÷6W76–öç2ò"·6W76–öä–B²"ö÷fW'f–Wr"¢çF†Vâ‡f–WsÓç¶–b†7F—fR—6WE6W76–öåf–Wr‡f–Wr—Ò¢æ6F6‚†SÓç¶–b†7F—fR—6WDf–ÇW&R†×6r†R’—Ò¢æf–æÆÇ’‚‚“Óç¶–b†7F—fR—6WE6W76–öä'W7’†fÇ6R—Ò“°¢&WGW&â‚“Óç¶7F—fSÖfÇ6WÓ°¢ÒÅ·F"ÆFWF–ÂÇ6W76–öä–BÇ6W76–öå66÷RÆF6†&ö&E&Wf—6–öåÒ“°¢6öç7B6W76–öä÷F–öç3×6W76–öäÆ—7BæÖ†—FVÓÓâ‡·fÇVS¦—FVÒæ–BÆÆ&VÃ¦—FVÒç6W76–öåööâ².ûÈ‚"·vVV¶F”öb†—FVÒç6W76–öåööâ’².ûÈ’"²†—FVÒæ6—G“ò"+r"¶—FVÒæ6—G“¢""—Ò’“°¢gVæ7F–öâÇ”6öçG&7EFW‡B‡FW‡C§7G&–ær—°¢6öç7Bf–VÆG3ÖW‡G&7D6öçG&7Df–VÆG2‡FW‡B“°¢–b„ö&¦V7Bæ¶W—2†f–VÆG2’æÆVæwF‚—¶f÷&Òç6WDf–VÆG5fÇVR†f–VÆG2“·6WEFdæ÷F–6R‚.[{.hùXùb"´ö&¦V7Bæ¶W—2†f–VÆG2’æÆVæwF‚²"šûÈÎŠû~jZûûÉ¾X[nK¹nZÙ~jë^Xúş{º~{ºŞŠ^XX^8""—Ğ¢VÇ6R6WEFdæ÷F–6R‡FW‡BçG&–Ò‚“ò.i¨.iÊ®hùXùnX‹XúşZ¾ZÙ~jë^ûÈÎ[{.iÈXh^ZëKˆŞKÉ®kˆ^z›®ûÈÎXúşh˜¾XªZ¾Xi8"#¢""“°¢Ğ¢gVæ7F–öâGF6„6öçG&7EFb†f–ÆS¤f–ÆR—°¢–b†f–ÆRçG—RÓÒ&Æ–6F–öâ÷Fb"bbf–ÆRææÖRçFôÆ÷vW$66R‚’æVæG5v—F‚‚"çFb"’—·6WDf–ÇW&R‚.Šû~˜hº’Dbih~K»nKÙÎK‹®YYÎXéşK»b"“·&WGW&çĞ¢–b†f–ÆRç6—¦Sã3£#B£#B—·6WDf–ÇW&R‚%Dbih~K»nKˆŞˆ;Ş‹h^‹ør3Ô""“·&WGW&çĞ¢6WDf–ÇW&R‚""“·6WD6öçG&7EFdf–ÆR†f–ÆR“·6WEFdæ÷F–6R‚.[{.k{¾XªYYÎXéşK»nûÈÎKùŞZÙYYÎYî[n[Ù.j>8.ih~K»nXh^ZëKˆŞKÉ®ˆz®XªŠønXŠ¾8""¢Ğ¢gVæ7F–öâ÷Vâ†¶–æC§7G&–ærÆ–æ—F–Ã¥&÷s×·Ò—°¢f÷&Òç&W6WDf–VÆG2‚“°¢f÷&Òç6WDf–VÆG5fÇVR†¶–æCÓÓÒ'&ö¦V7B#÷·&ö¦V7Eö¶–æC¢&ÖVWF–æuööffÆ–æR"Ââââ‡66÷W2æf–ÇFW"‡3Óæ÷væW'ÇÇ2æ6åö6Æ76–g’’æÆVæwFƒÓÓÓ÷¶VçF—G•ö–C§66÷W2æf–ÇFW"‡3Óæ÷væW'ÇÇ2æ6åö6Æ76–g’•³ÒæVçF—G•ö–GÓ§·Ò’Âââæ–æ—F–ÇÓ¦¶–æCÓÓÒ&6öçG&7B#÷¶6öçG&7Eöæó¦FWF–Ãòç&ö¦V7EöæòÂââæ–æ—F–ÇÓ¦–æ—F–Â“°¢–b†¶–æCÓÓÒ&6öçG&7B'ÇÆ¶–æCÓÓÒ&6öçG&7BÖVF—B"—·6WD6öçG&7EFdf–ÆR†çVÆÂ“·6WEFdæ÷F–6R‚""“·6WD6öçG&7EFW‡B‚""“·Ğ¢6WDÖöFÂ†¶–æB“°¢–b†¶–æCÓÓÒ&gVæF–ær"bf6äf–ææ6R—·6WDgVæF–æu'F–W2…µÒ“¶Ã’ç'F–W2‚’çF†Vâ†—FV×3Óç6WDgVæF–æu'F–W2†—FV×2æf–ÇFW"‡Óçæ—5ö7F—fRbb‡æVçF—G•ö–CÓÖçVÆÇÇÇæVçF—G•ö–CÓÓÖFWF–ÃòæVçF—G•ö–B’’’’æ6F6‚†SÓç6WDf–ÇW&R†×6r†R’’—Ğ¢–b‚†¶–æCÓÓÒ&6öçG&7B'ÇÆ¶–æCÓÓÒ&6öçG&7BÖVF—B"’bfFWF–Â—·6WD6öçG&7E'F–W2…µÒ“¶Ã’ç'F–W2‚’çF†Vâ†—FV×3Óç6WD6öçG&7E'F–W2†—FV×2æf–ÇFW"‡Óçæ—5ö7F—fRbb‡æVçF—G•ö–CÓÖçVÆÇÇÇæVçF—G•ö–CÓÓÖFWF–ÂæVçF—G•ö–B’’’’æ6F6‚†SÓç6WDf–ÇW&R†×6r†R’’—Ğ¢–b†¶–æCÓÓÒ&W‡Vç6R"—°¢6WDW‡Vç6U–W'2…µÒ“°¢6öç7BFƒ×FVÓö&6R²"ö6÷7BÖ6Æ–×2÷V÷ÆSöVçF—G•ö–CÒ"¶VçF—G“¦&6R²"÷&ö¦V7G2ò"¶FWF–Ãòæ–B²"öW‡Vç6R×–W'2#°¢&VCÇ¶–C¦çVÖ&W#¶æÖS§7G&–æwÕµÓâ‡F‚’çF†Vâ‡6WDW‡Vç6U–W'2’æ6F6‚†SÓç6WDf–ÇW&R†×6r†R’’“°¢Ğ¢Ğ¢gVæ7F–öâ&ö¦V7E–ÆöB‡c¥&÷r“¥&÷w°¢6öç7B·&ö¦V7Eö¶–æBÂââç&W7GÓ×c°¢6öç7B¶–æCÕ7G&–ær‡&ö¦V7Eö¶–æCóò&ÖVWF–æuööffÆ–æR"“°¢&WGW&â²ââç&W7BÇ&ö¦V7E÷G—S¦¶–æCÓÓÒ&7F—f—G’#ò&7F—f—G’#¦¶–æCÓÓÒ&W††–&—F–öâ#ò&W††–&—F–öâ#¢&ÖVWF–ær"À¢ÖVWF–æuöÖöFS¦¶–æCÓÓÒ&ÖVWF–æuööæÆ–æR#ò&öæÆ–æR#¦¶–æCÓÓÒ&ÖVWF–æuööffÆ–æR#ò&öffÆ–æR#¦çVÆÂÀ¢7F'G5ööã§bç7F'G5ööçÇÆçVÆÂÆVæG5ööã§bæVæG5ööçÇÆçVÆÂÇ7F'E÷F–ÖS§bç7F'E÷F–ÖWÇÆçVÆÂÆVæE÷F–ÖS§bæVæE÷F–ÖWÇÆçVÆÇÓ°¢Ğ¢7–æ2gVæ7F–öâ6fR‚—°¢ÆWB6fUv&æ–æsÒ"#°¢G'—°¢6öç7BcÖv—Bf÷&ÒçfÆ–FFTf–VÆG2‚“°¢6WD'W7’‡G'VR“·6WDf–ÇW&R‚""“·6WE6fTæ÷F–6R‚""“°¢–b†ÖöFÃÓÓÒ'&ö¦V7B"—°¢6öç7B–ÆöC¥&÷s×&ö¦V7E–ÆöB‡b“°¢–b‡–ÆöBæ6öçG&7EöÖ÷VçCÓÓÒ"'ÇÇ–ÆöBæ6öçG&7EöÖ÷VçCÓÖçVÆÂ–FVÆWFR–ÆöBæ6öçG&7EöÖ÷VçC°¢6öç7BÖv—Bw&—FSÅ&ö¦V7Câ†&6R²"÷&ö¦V7G2"Ç–ÆöB“¶v—BÆöE&ö¦V7G2‚“·6WD÷Vå&ö¦V7EF'2‡&WcÓç&Wbæ–æ6ÇVFW2‡æ–B“÷&Wc¥²ââç&WbÇæ–EÒ“·6WE6VÆV7FVB‡æ–B“°¢ÖVÇ6R–b†ÖöFÃÓÓÒ'&ö¦V7BÖVF—B"bfFWF–Â—°¢6öç7B–ÆöC¥&÷s×&ö¦V7E–ÆöB‡b“°¢–b‡–ÆöBæ6öçG&7EöÖ÷VçCÓÓÒ"'ÇÇ–ÆöBæ6öçG&7EöÖ÷VçCÓÖçVÆÂ–FVÆWFR–ÆöBæ6öçG&7EöÖ÷VçC°¢v—Bw&—FR†&6R²"÷&ö¦V7G2ò"¶FWF–Âæ–BÇ–ÆöBÂ%UB"“°¢6WDFWF–Â†v—B&VCÅ&ö¦V7Câ†&6R²"÷&ö¦V7G2ò"¶FWF–Âæ–B’“¶v—BÆöE&ö¦V7G2‚“°¢ÖVÇ6R–b†ÖöFÃÓÓÒ'&VÆV6R"bfFWF–Â—°¢v—Bw&—FR†'&–FvR²"÷&ö¦V7BöÆÆö6F–öç2ò"·bæÆÆö6F–öåö–B²"÷&VÆV6R"Ç¶VçF—G•ö–C¦FWF–ÂæVçF—G•ö–BÆ'W6–æW75öÆ–æUö–C¦FWF–Âæ'W6–æW75öÆ–æUö–BÇF&vWEö–C¦FWF–ÂçF&vWEö–BÇ&V6öã§bç&V6öçÒ“°¢ÖVÇ6R–b†ÖöFÃÓÓÒ&Æ–æ²"bfFWF–Â—°¢v—Bw&—FR†&6R²"÷&ö¦V7G2ò"¶FWF–Âæ–B²"ö–çfö–6W2ò"·bæ6Æ–Õö–BÇ¶6öçG&7Eö–C§bæ6öçG&7Eö–CóöçVÆÂÆW‡Vç6Uö–C§bæW‡Vç6Uö–CóöçVÆÂÆæ÷FS§bææ÷FSóò"'ÒÂ%UB"“°¢ÖVÇ6R–b†ÖöFÃÓÓÒ&W‡Vç6R"—°¢6öç7B·–W%÷W6W%ö–BÂââç&W7GÓ×c°¢v—Bw&—FR†&6R²"öW‡Vç6W2"Ç²ââç&W7BÆVçF—G•ö–C§FVÓöVçF—G“¦FWF–ÃòæVçF—G•ö–BÇ&ö¦V7Eö–C§FVÓöçVÆÃ¦FWF–Ãòæ–BÀ¢&V–Ö'W'6VÖVçE÷7FGW3§bç–W%÷G—SÓÓÒ&V×Æ÷–VR#÷bç&V–Ö'W'6VÖVçE÷7FGW3¢&æöæR"Ç–W%÷W6W%ö–C§bç–W%÷G—SÓÓÒ&V×Æ÷–VR"bg–W%÷W6W%ö–CôçVÖ&W"‡–W%÷W6W%ö–B“¦çVÆÇÒ“°¢ÖVÇ6R–b†FWF–ÂbfÖöFÃÓÓÒ&'VFvWB"—°¢v—Bw&—FR†&6R²"÷&ö¦V7G2ò"¶FWF–Âæ–B²"ö'VFvWG2"Ç¶Æ–æW3¥·e×ÒÂ%UB"“°¢ÖVÇ6R–b†FWF–Âbb†ÖöFÃÓÓÒ&6öçG&7B'ÇÆÖöFÃÓÓÒ&6öçG&7BÖVF—B"’—°¢6öç7B&öÆSÕ7G&–ær‡bæ6öçG&7E÷&öÆR“°¢6öç7B¶–BÇ'G•öæÖS¥÷'G”æÖRÇ'G•÷F…ö–C¥÷'G•F„–BÂââçfÇVW7Ó×c°¢6öç7B'G”æÖSÕ7G&–ær‡bç'G•öæÖSóò""’çG&–Ò‚“°¢6öç7BF„–CÕ7G&–ær‡bç'G•÷F…ö–Cóò""’çG&–Ò‚“°¢–b‚'G”æÖWÇÂF„–B—F‡&÷ræWrW'&÷"‚.Šû~Z¾XiYYÎ[èiÚ^XÙ^KØŞY(ÎzˆîXûr"“°¢6öç7Bæ÷&ÖÆ—¦VEF„–C×F„–Bç&WÆ6R‚õµäÕ¦×£Ó•ÒörÂ""’çFõWW$66R‚“°¢–b‚æ÷&ÖÆ—¦VEF„–B—F‡&÷ræWrW'&÷"‚.Šû~‹é>XZ^iÈiXzˆîXûr"“°¢ÆWB'G”–C¦çVÖ&W'ÆçVÆÃÖçVÆÃ°¢6öç7BW†—7F–æt'•FƒÖ6öçG&7E'F–W2æf–æB‡Óçæ—5ö7F—fRbb‡æVçF—G•ö–CÓÖçVÆÇÇÇæVçF—G•ö–CÓÓÖFWF–ÂæVçF—G•ö–B’bb‡ææ÷&ÖÆ—¦VE÷F…ö–GÇÇçF…ö–Còç&WÆ6R‚õµäÕ¦×£Ó•ÒörÂ""’çFõWW$66R‚’“ÓÓÖæ÷&ÖÆ—¦VEF„–B“°¢–b†W†—7F–æt'•F‚bfW†—7F–æt'•F‚ææÖRçG&–Ò‚’çFôÆö6ÆTÆ÷vW$66R‚’Ó×'G”æÖRçFôÆö6ÆTÆ÷vW$66R‚’—F‡&÷ræWrW'&÷"‚.Šú^zˆîXû~[{.y›¾ŠëK‹®8Â"¶W†—7F–æt'•F‚ææÖR².8ŞûÈÎŠû~jZûXÙ^KØŞYŞz{h‰nzˆîXûr"“°¢6öç7B'G“ÖW†—7F–æt'•Fƒóöv—BÃ’æ7&VFU'G’‡¶VçF—G•ö–C¦FWF–ÂæVçF—G•ö–BÆ6öFS¢$U„‚Ò"´FFRææ÷r‚’çFõ7G&–ærƒ3b’çFõWW$66R‚’²"Ò"´ÖF‚ç&æFöÒ‚’çFõ7G&–ærƒ3b’ç6Æ–6Rƒ"Ãb’çFõWW$66R‚’ÆæÖS§'G”æÖRÇF…ö–C§F„–BÇ'G•÷&öÆW3¥·&öÆSÓÓÒ&W‡Vç6R#ò'7WÆ–W"#¢&7W7FöÖW"%ÒÆFVfVÇEö7W'&Væ7“¢$4å’'Ò“°¢'G”–C×'G’æ–C°¢–b‚W†—7F–æt'•F‚—6WD6öçG&7E'F–W2‡&WcÓå·'G’Âââç&WeÒ“°¢6öç7B&W7VÇCÖv—Bw&—FSÅ&÷uµÓâ†ÖöFÃÓÓÒ&6öçG&7BÖVF—B#ö&6R²"ö6öçG&7G2ò"¶–C¦&6R²"÷&ö¦V7G2ò"¶FWF–Âæ–B²"ö6öçG&7G2"Ç²ââçfÇVW2Ç'G•ö–C§'G”–BÇ6–væVEööã§bç6–væVEööçÇÆçVÆÂÆF—&V7F–öã§&öÆSÓÓÒ&W‡Vç6R#ò&W‡Vç6R#¢&–æ6öÖR"À¢&VçEö6öçG&7Eö–C§&öÆSÓÓÒ&–æ6öÖUöÖVæFÖVçB#ôçVÖ&W"‡bç&VçEö6öçG&7Eö–B“¦çVÆÇÒÆÖöFÃÓÓÒ&6öçG&7BÖVF—B#ò%UB#¢%õ5B"“°¢6öç7B6fVD6öçG&7CÖÖöFÃÓÓÒ&6öçG&7BÖVF—B#÷¶–C¤çVÖ&W"†–B—Ó§&W7VÇBæf–æB‡#Óâ6öçG&7G2ç6öÖR†3Óæ2æ–CÓÓ×"æ–B’“°¢–b†ÖöFÃÓÓÒ&6öçG&7B"bg6fVD6öçG&7B—6WDGF6†ÖVçB‡6fVD6öçG&7B“°¢–b†6öçG&7EFdf–ÆRbg6fVD6öçG&7B—°¢G'—°¢6öç7BfCÖæWrf÷&ÔFF‚“¶fBæVæB‚&f–ÆR"Æ6öçG&7EFdf–ÆR“°¢6öç7B&W7öç6SÖv—BfWF6‚†&6R²"ö6öçG&7G2ò"µ7G&–ær‡6fVD6öçG&7Bæ–B’²"öGF6†ÖVçG2"Ç¶ÖWF†öC¢%õ5B"Æ&öG“¦fGÒ“°¢–b‚&W7öç6Ræö²—F‡&÷ræWrW'&÷"‚.Kˆ®KÊZK‹JR"“°¢Ö6F6‡·6fUv&æ–æsÒ.YYÎ[{.KùŞZÙûÈÎKØbDbXéşK»n[Ù.j>ZK‹J^ûÉ¾Šû~YÊYYÎ™˜NK»nKŠŞ˜xŞikKˆ®KÊ8"#·Ğ¢ÖVÇ6R–b†6öçG&7EFdf–ÆR—·6fUv&æ–æsÒ.YYÎ[{.KùŞZÙûÈÎKØniÊ®ˆ;ŞzîŠêNYYÎ{ÉnXû~ûÈÅDbXéşK»niÊ®[Ù.j>ûÉ¾Šû~YÊYYÎ™˜NK»nKŠŞ˜xŞikKˆ®KÊ8"#·Ğ¢ÖVÇ6R–b†FWF–ÂbfÖöFÃÓÓÒ'–ÖVçB"—°¢v—Bw&—FR†&6R²"÷&ö¦V7G2ò"¶FWF–Âæ–B²"÷–ÖVçG2"Çb“°¢ÖVÇ6R–b†FWF–ÂbfÖöFÃÓÓÒ&gVæF–ær"—°¢v—Bw&—FR†&6R²"÷&ö¦V7G2ò"¶FWF–Âæ–B²"ögVæF–æw2"Ç²ââçbÇ&V6V—G3¥µ×Ò“°¢ÖVÇ6R–b†FWF–ÂbfÖöFÃÓÓÒ'F6²"—°¢v—Bw&—FR†&6R²"÷&ö¦V7G2ò"¶FWF–Âæ–B²"÷F6·2"Çb“°¢ÖVÇ6R–b†FWF–ÂbfÖöFÃÓÓÒ'6W76–öâ"—°¢v—Bw&—FR†&6R²"÷&ö¦V7G2ò"¶FWF–Âæ–B²"÷6W76–öç2"Ç²ââçbÇ7F'E÷F–ÖS§bç7F'E÷F–ÖWÇÆçVÆÂÆVæE÷F–ÖS§bæVæE÷F–ÖWÇÆçVÆÇÒ“°¢ÖVÇ6R–b†FWF–ÂbfÖöFÃÓÓÒ'6W76–öâÖVF—B"—°¢6öç7B¶–BÂââçfÇVW7Ó×c°¢v—Bw&—FR†&6R²"÷&ö¦V7G2ò"¶FWF–Âæ–B²"÷6W76–öç2ò"¶–BÇ²ââçfÇVW2Ç7F'E÷F–ÖS§bç7F'E÷F–ÖWÇÆçVÆÂÆVæE÷F–ÖS§bæVæE÷F–ÖWÇÆçVÆÇÒÂ%UB"“°¢Ğ¢6WDÖöFÂ†çVÆÂ“·6WDF6†&ö&E&Wf—6–öâ†ãÓæâ³“¶v—B&VÆöB‚“¶v—BÆöE&ö¦V7G2‚“¶–b†FWF–Â—6WDFWF–Â†v—B&VCÅ&ö¦V7Câ†&6R²"÷&ö¦V7G2ò"¶FWF–Âæ–B’“°¢–b‡6fUv&æ–ær—6WE6fTæ÷F–6R‡6fUv&æ–ær“°¢Ö6F6‚†R—·6WDf–ÇW&R†×6r†R’—Öf–æÆÇ—·6WD'W7’†fÇ6R—Ğ¢Ğ¢7–æ2gVæ7F–öâ&Vv—7FW$–çfö–6TW‡Vç6R‚—°¢–b‚FWF–ÇÇÂ–çfö–6TW‡Vç6R—&WGW&ã°¢6WD'W7’‡G'VR“·6WDf–ÇW&R‚""“°¢G'—°¢v—Bw&—FR†&6R²"÷&ö¦V7G2ò"¶FWF–Âæ–B²"ö–çfö–6W2ò"µ7G&–ær†–çfö–6TW‡Vç6Ræ6Æ–Õö–B’²"÷&Vv—7FW"ÖW‡Vç6R"Ç¶6FVv÷'“¦–çfö–6TW‡Vç6T6FVv÷'—Ò“°¢6WD–çfö–6TW‡Vç6R†çVÆÂ“·6WDF6†&ö&E&Wf—6–öâ†ãÓæâ³“¶v—B&VÆöB‚“¶v—BÆöE&ö¦V7G2‚“°¢6WDæ÷F–6R‚.[{.[nXùzZhÈY
+¾zˆî˜yš)Şy›¾ŠëK‹®šyºîiJşX{®ûÉ¾™;nŠÎkXkNY(Îhª^™Hj™HK¸Ş™ÈhÈZéî™˜^Šë[Ù^jZû8""“°¢Ö6F6‚†R—·6WDf–ÇW&R†×6r†R’—Öf–æÆÇ—·6WD'W7’†fÇ6R—Ğ¢Ğ¢7–æ2gVæ7F–öâ&VÖ÷fU6W76–öâ‡6W76–öä–C¦çVÖ&W"—°¢–b‚FWF–Â—&WGW&ã°¢6WD'W7’‡G'VR“·6WDf–ÇW&R‚""“°¢G'—°¢v—Bw&—FR†&6R²"÷&ö¦V7G2ò"¶FWF–Âæ–B²"÷6W76–öç2ò"·6W76–öä–BÇ·ÒÂ$DTÄUDR"“°¢6WDFWF–Â†v—B&VCÅ&ö¦V7Câ†&6R²"÷&ö¦V7G2ò"¶FWF–Âæ–B’“¶v—BÆöE&ö¦V7G2‚“°¢Ö6F6‚†R—·6WDf–ÇW&R†×6r†R’—Öf–æÆÇ—·6WD'W7’†fÇ6R—Ğ¢Ğ¢6öç7BW‡Vç6T6åw&—FS×FVÓò†÷væW'ÇÆ6äf–ææ6WÇÇ66÷W2ç6öÖR‡3Óç2æVçF—G•ö–CÓÓÖVçF—G’bg2æ6åö6Æ76–g’’“¦ÆÆ÷vVB‚&W‡Vç6R"“°¢gVæ7F–öâ6†÷tf–ææ6R†¶–æC¤W†6ÇVFSÄf–ææ6T¶–æBÂ'–÷WB#âÇ&÷s¥&÷r—¶–b†¶–æCÓÓÒ&W‡Vç6R"—6WDW‡Vç6U&VfW&Væ6R‡&÷r“¶VÇ6R6WDf–ææ6TFWF–Â‡¶¶–æBÇ&÷wÒ—Ğ¢gVæ7F–öâF6…&÷r…÷&÷s¥&÷r—·6WDF6†&ö&E&Wf—6–öâ†ãÓæâ³“·fö–B&VÆöB‚“·fö–BÆöE&ö¦V7G2‚—Ğ¢gVæ7F–öâ6†ævUF"‡fÇVS§7G&–ær—°¢6öç7BæW‡CÖÖöFSÓÓÒ&ÖævVÖVçB#ò‡¶6öçG&7G3¢&–æ6öÖR"Ç–ÖVçG3¢&–æ6öÖR"Â&–çfö–6W2Ö–çWB#¢'&ö¦V7BÖ–çfö–6W2"Â&–çfö–6W2Ö÷WGWB#¢'&ö¦V7BÖ–çfö–6W2"ÆW‡Vç6W3¢'6W76–öç2"ÆW‡Vç6S¢'6W76–öç2"Æ6÷7G3¢'6W76–öç2'Ò2&V6÷&CÇ7G&–ærÇ7G&–æsâ•·fÇVUÓó÷fÇVS§fÇVS°¢6WEF"†æW‡B“°¢–b†æW‡CÓÓÒ&–çfö–6W2Ö–çWB'ÇÆæW‡CÓÓÒ&W‡Vç6R"—6WEööÄF—&V7F–öâ‚&–çWB"“°¢–b†æW‡CÓÓÒ&–çfö–6W2Ö÷WGWB'ÇÆæW‡CÓÓÒ&–æ6öÖR"—6WEööÄF—&V7F–öâ‚&÷WGWB"“°¢Ğ¢gVæ7F–öâ÷Vå&ö¦V7B†–C¦çVÖ&W"—°¢6WD÷Vå&ö¦V7EF'2‡&WcÓç&Wbæ–æ6ÇVFW2†–B“÷&Wc¥²ââç&WbÆ–EÒ“°¢6WE6VÆV7FVB†–B“°¢6WEF"†ÖöFSÓÓÒ'6WGFÆVÖVçB#ò&÷W&F–ær×&W÷'B#¢&÷fW'f–Wr"“°¢Ğ¢gVæ7F–öâ6Æ÷6U&ö¦V7EF"†¶W“§7G&–ær—°¢6öç7B–CÔçVÖ&W"†¶W’“°¢6WD÷Vå&ö¦V7EF'2‡&WcÓç°¢6öç7BæW‡C×&Wbæf–ÇFW"‡fÇVSÓçfÇVRÓÖ–B“°¢–b‡6VÆV7FVCÓÓÖ–B—°¢6öç7BfÆÆ&6³ÖæW‡E¶æW‡BæÆVæwF‚ÓÓ°¢6WE6VÆV7FVB†fÆÆ&6²“°¢–b‚fÆÆ&6²—6WDFWF–Â†çVÆÂ“°¢6WEF"†ÖöFSÓÓÒ'6WGFÆVÖVçB#ò&÷W&F–ær×&W÷'B#¢&÷fW'f–Wr"“°¢Ğ¢&WGW&âæW‡C°¢Ò“°¢Ğ¢7–æ2gVæ7F–öâ÷Vä—77VR†—77VS¤ÖVWF–æt—77VR—°¢–b‚FWF–Â—&WGW&ã°¢—77VU&WVW7Bæ7W'&VçCòæ&÷'B‚“¶6öç7B3ÖæWr&÷'D6öçG&öÆÆW"‚“¶—77VU&WVW7Bæ7W'&VçCÖ3°¢6WDf–ÇW&R‚""“°¢G'—°¢–b†—77VRç&V6÷&E÷G—SÓÓÒ&–çfö–6Uö6Æ–Ò"—¶6†ævUF"‚'&ö¦V7BÖ–çfö–6W2"“·6WD–çfö–6U&Wf–Wr†&6R²"÷&ö¦V7G2ò"¶FWF–Âæ–B²"ö–çfö–6R×&Wf–Wrò"¶—77VRç&V6÷&Eö–B“·&WGW&çĞ¢–b†—77VRç&V6÷&E÷G—SÓÓÒ&6öçG&7B"—·6WDGF6†ÖVçB‡¶–C¦—77VRç&V6÷&Eö–BÆæÖS¦—77VRç&VfW&Væ6WÒ“·&WGW&çĞ¢–b‚²&W‡Vç6R"Â'–ÖVçB"Â&gVæF–ær%Òæ–æ6ÇVFW2†—77VRç&V6÷&E÷G—R’—&WGW&ã°¢6öç7B¶–æCÖ—77VRç&V6÷&E÷G—R2&W‡Vç6R'Â'–ÖVçB'Â&gVæF–ær#°¢6öç7B#Öv—B”fWF6ƒÅ&÷sâ†&6R²"ò"²‡¶W‡Vç6S¢&W‡Vç6W2"Ç–ÖVçC¢'–ÖVçG2"ÆgVæF–æs¢&gVæF–æw2'Õ¶¶–æEÒ’²"ò"¶—77VRç&V6÷&Eö–B²"öFWF–Â"Ç·6–væÃ¦2ç6–væÇÒ“°¢–b‚2ç6–væÂæ&÷'FVB—6†÷tf–ææ6R†¶–æBÇ"“°¢Ö6F6‚†R—¶–b‚2ç6–væÂæ&÷'FVB—6WDf–ÇW&R†×6r†R’—Ğ¢Ğ¢6öç7B6Æ–ÕFƒÒ‡&÷s¥&÷r“Óæ&6R²"÷&ö¦V7G2ò"¶FWF–Ãòæ–B²"ö–çfö–6R×&Wf–Wrò"·&÷ræ6Æ–Õö–C°¢6öç7B–çfö–6T6öÇ3Õ²ââæ6öÇVÖç2…µ²&6Æ–Õö–B"Â.š(nXùb”B%ÒÅ²&–çfö–6Uöæò"Â.XùzZXûr%ÒÅ²&F—&V7F–öâ"Â.XùzZikY	%ÒÅ²&—77VUöFFR"Â.[ÈzZizR%ÒÅ²&6÷VçFW''G•öæÖR"Â.[èiÚ^XÙ^KØÒ%ÒÅ²&æWB"Â.š(nXùniÊ®zˆâ%ÒÅ²'F‚"Â.zˆîš)Ò%ÒÅ²'F÷FÂ"Â.Y
+¾zˆî˜yš)Ò%ÒÅ²'F…÷7FGW2"Â.zZhÚîx«nh%ÒÅ²&7W'&Væ7’"Â.[ˆzxÒ%ÕÒ’æÖ†3Óæ2æFF–æFWƒÓÓÒ&F—&V7F–öâ#÷²ââæ2Ç&VæFW#¢‡c§Væ¶æ÷vâ“ÓçcÓÓÒ&–çWB#ò.‹ù¾šûÈXùn[é~ûÈ’#¢.™HšûÈ[ÈX[~ûÈ’'Ó¦2’À¢·F—FÆS¢.K¹jËîiÚ^k©òYê¾K¹K«¢"Ç&VæFW#¢…ó§Væ¶æ÷vâÇ#¥&÷r“Óç"ç–W%÷G—SÓÓÒ&V×Æ÷–VR#öKŠ®K«®Yê¾K¹‚+rGµ7G&–ær‡"ç–W%÷W6W%öæÖSóò.[è^jš¨Â"—Ö¢‡¶6ö×ç“¢.XZÎXûXZÎ‹Jb"Ç&ö¦V7EögVæC¢.šyºî‹XN˜y"Æ÷F†W#¢.X[nK¹b'Ò2&V6÷&CÇ7G&–ærÇ7G&–æsâ•µ7G&–ær‡"ç–W%÷G—R•Óóò.(	B'ÒÀ¢·F—FÆS¢.hª^™H‹yş‹ù²"Ç&VæFW#¢…ó§Væ¶æ÷vâÇ#¥&÷r“Óç"ç–W%÷G—RÓÒ&V×Æ÷–VR#ò.iz™Èhª^™H#§"ç&V–Ö'W'6VÖVçEö–çFVçCÓÓÒ'6VÆe÷–B#ò.KŠ®K«®h›şh¸R#£ÅFr6öÆ÷#Ò&÷&ævR#î[è^hª^™HÂõFsçÒÀ¢·F—FÆS¢.šyºîXh^[Ù.[â"Ç&VæFW#¢…ó§Væ¶æ÷vâÇ#¥&÷r“Óç°¢6öç7B6öçG&7CÖ6öçG&7G2æf–æB†3ÓäçVÖ&W"†2æ–B“ÓÓÔçVÖ&W"‡"æ6öçG&7Eö–B’“°¢6öç7BW‡Vç6SÖW‡Vç6W2æf–æB†SÓäçVÖ&W"†Ræ–B“ÓÓÔçVÖ&W"‡"æW‡Vç6Uö–B’“°¢&WGW&â¶6öçG&7Bbe7G&–ær†6öçG&7BææÖR’ÆW‡Vç6Rbe7G&–ær†W‡Vç6RæFW67&—F–öâ•Òæf–ÇFW"„&ööÆVâ’æ¦ö–â‚"ò"—ÇÂ.[è^[Ù.{«2#°¢×ÒÀ¢·F—FÆS¢.j~XxnKÉ®Šêzyyºâ"Ç&VæFW#¢…ó§Væ¶æ÷vâÇ#¥&÷r“Óç"æ66÷VçEö6öFSöGµ7G&–ær‡"æ66÷VçEö6öFR—Ò+rGµ7G&–ær‡"æ66÷VçEöæÖSóò""—Ö¢.(	B'ÒÀ¢·F—FÆS¢.i8ŞKÙÂ"Ç&VæFW#¢…ó§Væ¶æ÷vâÇ#¥&÷r“ÓãÅ76SãÄ'WGFöâ6—¦SÒ'6ÖÆÂ"öä6Æ–6³×²‚“Óç6WD–çfö–6U&Wf–Wr†6Æ–ÕF‚‡"’—Óîš(NŠxƒÂô'WGFöãç·"æF—&V7F–öãÓÓÒ&–çWB"bg"æW‡Vç6Uö–CÓÖçVÆÂbfÆÆ÷vVB‚&W‡Vç6R"’bcÄ'WGFöâ6—¦SÒ'6ÖÆÂ"G—SÒ&Æ–æ²"öä6Æ–6³×²‚“Óç·6WD–çfö–6TW‡Vç6R‡"“·6WD–çfö–6TW‡Vç6T6FVv÷'’‚&÷F†W""—×Óîy›¾ŠëšyºîiJşX{£Âô'WGFöãç×¶ÆÆ÷vVB‚&–çfö–6R"’bcÃç·"æW‡Vç6Uö–BÖçVÆÃóÅFsîiJşX{®iˆî{¸nXh^{»NhªCÂõFsã£Ä'WGFöâ6—¦SÒ'6ÖÆÂ"öä6Æ–6³×²‚“Óæ÷Vâ‚&Æ–æ²"Ç¶6Æ–Õö–C§"æ6Æ–Õö–BÆ–çfö–6UöF—&V7F–öã§"æF—&V7F–öâÆ6öçG&7Eö–C§"æ6öçG&7Eö–BÆW‡Vç6Uö–C§"æW‡Vç6Uö–BÆæ÷FS§"æÆ–æµöæ÷FWÒ—Óî[Ù.XZ^YYÂò‹KyJƒÂô'WGFöãçÓÄ'WGFöâ6—¦SÒ'6ÖÆÂ"öä6Æ–6³×²‚“Óæ÷Vâ‚'&VÆV6R"Ç¶ÆÆö6F–öåö–C§"æÆÆö6F–öåö–GÒ—Óîi*NY¹îš(nXùcÂô'WGFöããÂóçÓÂõ76SçÕÓ°¢6öç7B–çfö–6U&÷w3ÖFFæf–ÇFW"‡#Óå7G&–ær‡"æF—&V7F–öâ“ÓÓ×ööÄF—&V7F–öâ“°¢6öç7Bf–VÆG3¥&V6÷&CÇ7G&–ærÅ·7G&–ærÇ7G&–æuÕµÓã×°¢6öçG&7G3¥µ²&6öçG&7Eöæò"Â.YYÎ{ÉnXûr%ÒÅ²&æÖR"Â.YYÎYŞz{%ÒÅ²&6öçG&7E÷&öÆUöÆ&VÂ"Â.YYÎ{¾Yè²%ÒÅ²'&VçEö6öçG&7Eöæò"Â.h˜[îK‹¾YYÂ%ÒÅ²&w&÷75öÖ÷VçB"Â.YYÎ˜yš)Ò%ÒÅ²'7FGW2"Â.x«nh%ÕÒÀ¢'VFvWG3¥µ²&6FVv÷'’"Â.‹KyJ{¾XŠ²%ÒÅ²&'VFvWE÷F÷FÂ"Â.š(Nzér%ÒÅ²&6öÖÖ—GFVEöÖ÷VçB"Â.YYÎh›şŠû¢%ÒÅ²&7GVÅöÖ÷VçB"Â.[{.y›¾Šë‹KyJ‚%ÒÅ²'&VÖ–æ–ær"Â.KÙš)Ò%ÕÒÀ¢gVæF–æw3¥µ²&–çfW7F÷%öæÖR"Â.X{®‹XNK«¢%ÒÅ²&6öÖÖ—GFVEöÖ÷VçB"Â.h›şŠû®h©^XZR%ÒÅ²'fW&–f–VEöÖ÷VçB"Â.yÉşZéîX‹‹Jb%ÒÅ²'fW&–f–VEö÷WG7FæF–ær"Â.iÊ®X‹‹JnŠêN{ËB%ÒÅ²'&–æ6—Å÷&WGW&å÷fW&–f–VB"Â.[{.˜iÊÎ˜y%ÒÅ²'&VÖ–æ–æu÷&–æ6—Â"Â.iÊ®˜iÊÎ˜y%ÒÅ²'&öf—EöF—7G&–'WF–öå÷fW&–f–VB"Â.[{.jZûXŠkjnXˆn˜XÒ%ÒÅ²'–÷WE÷VæF–æuö6÷VçB"Â.[è^jZûK¹jËâ%ÕÒÀ¢–ÖVçG3¥µ²&–B"Â.Šë[ÙR”B%ÒÅ²'–Eööâ"Â.iz^iÉò%ÒÅ²&F—&V7F–öâ"Â.iKnK¹ikY	%ÒÅ²&Ö÷VçB"Â.˜yš)Ò%ÒÅ²&6÷VçFW''G’"Â.[èiÚ^XÙ^KØÒ%ÒÅ²'–W%÷G—R"Â.K¹jËîiÚ^k©%ÕÒÀ¢W‡Vç6W3¥µ²&–æ7W'&VEööâ"Â.iz^iÉò%ÒÅ²&FW67&—F–öâ"Â.yJ˜	B%ÒÅ²&6FVv÷'’"Â.‹KyJ{¾XŠ²%ÒÅ²&Ö÷VçB"Â.˜yš)Ò%ÒÅ²'–W%÷G—R"Â.K¹jËîiÚ^k©%ÒÅ²'–W%÷W6W%öæÖR"Â.Yê¾K¹K«¢%ÒÅ²'&V–Ö'W'6VÖVçE÷7FGW2"Â.XéşK‰®Xªhª^™Hy›¾Šë%ÒÅ²'fW&–f–VEöÖ÷VçB"Â.Zéî™˜^j™H˜yš)Ò%ÕÒÀ¢F6·3¥µ²'F—FÆR"Â.K»¾Xª%ÒÅ²&GVUööâ"Â.iÉş™™%ÒÅ²'7FGW2"Â.x«nh%ÕÒÀ¢ÖVÖ&W'3¥µ²&F—7Æ•öæÖR"Â.h‰Y‚%ÒÅ²'&öÆR"Â.Šy.ˆ›"%ÕÒÀ¢Ó°¢gVæ7F–öâf–ææ6T6öÇVÖç2†¶–æC¢&gVæF–ær'Â'–ÖVçB"—°¢&WGW&â²ââæ6öÇVÖç2†f–VÆG5¶¶–æCÓÓÒ&gVæF–ær#ò&gVæF–æw2#¢'–ÖVçG2%Ò’À¢·F—FÆS¢.‹J.XªjZû’"Ç&VæFW#¢…ó§Væ¶æ÷vâÇ#¥&÷r“ÓãÅFr6öÆ÷#×µ²'fW&–f–VB"Â'&V–Ö'W'6VB%Òæ–æ6ÇVFW2…7G&–ær‡"æf–ææ6U÷7FFR’“ò&w&VVâ#¢&÷&ævR'Óç²‡·fW&–f–VC¢.[{.jZû’"Ç&V–Ö'W'6VC¢.[{.hª^™H"ÇVæÖF6†VC¢.[è^jZû’"Ææ÷E÷&WVW7FVC¢.iz™Èhª^™H"Ç6VÆe÷–C¢.KŠ®K«®h›şh¸R"Æv—F–æu÷7V&Ö—76–öã¢.[è^hùKªB"ÇVæF–æuö&÷fÃ¢.[è^Zêj‚"Æv—F–æu÷–ÖVçC¢.[è^iJşK¹‚"Ç'F–Å÷6WGFÆVÖVçC¢.˜:Xˆnj™H"Æ–çfÆ–C¢.™ÈZHŞj‚"ÆæVVG5÷&Wf–Ws¢.™ÈZHŞj‚'Ò2&V6÷&CÇ7G&–ærÇ7G&–æsâ•µ7G&–ær‡"æf–ææ6U÷7FFR•Óóò.[è^jZû’'ÓÂõFsçÒÀ¢·F—FÆS¢.i8ŞKÙÂ"Ç&VæFW#¢…ó§Væ¶æ÷vâÇ#¥&÷r“ÓãÄ'WGFöâ6—¦SÒ'6ÖÆÂ"öä6Æ–6³×²‚“Óç6†÷tf–ææ6R†¶–æBÇ"—ÓîŠúnh8SÂô'WGFöãçÒÓ°¢Ğ¢6öç7BÆ&VÃ×FVÓò.Yº.™‰şKˆîKŠ®K«®‹KyJ‚#¦ÖöFSÓÓÒ'6WGFÆVÖVçB#ò.šyºî{¹>zér#¢.KÉ®Xªkˆ^XÙR#°¢6öç7B66÷VDW‡Vç6W3ÖW‡Vç6W2æf–ÇFW"‡&÷sÓç6W76–öå66÷SÓÓÒ'V&Æ–2#÷&÷rç6W76–öåö–CÓÖçVÆÃ§G'VR“°¢6öç7B6W76–öäW‡Vç6UF÷FÇ3×W6TÖVÖò‚‚“Óç°¢6öç7B7VÓÒ‡&÷w3¥&÷uµÒÆf–VÆC§7G&–ær“Óæf÷&ÖDÖöæW•Væ—G2‡&÷w2ç&VGV6R‚‡F÷FÂÇ&÷r“ÓçF÷FÂ¶FV6–ÖÅVæ—G2‡&÷u¶f–VÆEÒ’Ãâ’“°¢6öç7BVæF–æuV÷ÆSÖæWr6WB‡66÷VDW‡Vç6W2æf–ÇFW"‡&÷sÓç&÷rç–W%÷G—SÓÓÒ&V×Æ÷–VR"bg&÷rç&V–Ö'W'6VÖVçE÷7FGW2ÓÒ'6VÆe÷–B"bg&÷ræf–ææ6U÷7FFRÓÒ'&V–Ö'W'6VB"¢æÖ‡&÷sÓå7G&–ær‡&÷rç–W%÷W6W%ö–Có÷&÷rç–W%÷W6W%öæÖSó÷&÷ræ–B’’“°¢6öç7B6FVv÷&–W3ÖæWrÖÇ7G&–ærÅ&÷sâ‚“°¢f÷"†6öç7B&÷röb66÷VDW‡Vç6W2—°¢6öç7B¶W“Õ7G&–ær‡&÷ræ6FVv÷'“óò&÷F†W""“°¢6öç7B—FVÓÖ6FVv÷&–W2ævWB†¶W’“ó÷¶6FVv÷'“¦¶W’ÆÖ÷VçC£âÆ6ö×ç“£âÇW'6öæÃ£çÓ°¢—FVÒæÖ÷VçCÒ†—FVÒæÖ÷VçB2&–v–çB’¶FV6–ÖÅVæ—G2‡&÷ræÖ÷VçB“°¢–b‡&÷rç–W%÷G—SÓÓÒ&V×Æ÷–VR"–—FVÒçW'6öæÃÒ†—FVÒçW'6öæÂ2&–v–çB’¶FV6–ÖÅVæ—G2‡&÷ræÖ÷VçB“°¢VÇ6R—FVÒæ6ö×ç“Ò†—FVÒæ6ö×ç’2&–v–çB’¶FV6–ÖÅVæ—G2‡&÷ræÖ÷VçB“°¢6FVv÷&–W2ç6WB†¶W’Æ—FVÒ“°¢Ğ¢&WGW&â°¢F÷FÃ§7VÒ‡66÷VDW‡Vç6W2Â&Ö÷VçB"’Ç–C¦f÷&ÖDÖöæW•Væ—G2‡66÷VDW‡Vç6W2ç&VGV6R‚‡F÷FÂÇ&÷r“ÓçF÷FÂ¶FV6–ÖÅVæ—G2‡&÷rç–EöÖ÷VçB’¶FV6–ÖÅVæ—G2‡&÷rç6VÆe÷–EöÖ÷VçB’Ãâ’’À¢6ö×ç•VæF–æs§7VÒ‡66÷VDW‡Vç6W2æf–ÇFW"‡&÷sÓç&÷rç–W%÷G—RÓÒ&V×Æ÷–VR"’Â'Vç–EöÖ÷VçB"’À¢W'6öæÅVæF–æs§7VÒ‡66÷VDW‡Vç6W2æf–ÇFW"‡&÷sÓç&÷rç–W%÷G—SÓÓÒ&V×Æ÷–VR"bg&÷rç&V–Ö'W'6VÖVçE÷7FGW2ÓÒ'6VÆe÷–B"’Â'Vç–EöÖ÷VçB"’À¢V÷ÆS§VæF–æuV÷ÆRç6—¦RÀ¢6FVv÷&–W3¥²ââæ6FVv÷&–W2çfÇVW2‚•ÒæÖ‡&÷sÓâ‡¶6FVv÷'“§&÷ræ6FVv÷'’ÆÖ÷VçC¦f÷&ÖDÖöæW•Væ—G2‡&÷ræÖ÷VçB2&–v–çB’Æ6ö×ç“¦f÷&ÖDÖöæW•Væ—G2‡&÷ræ6ö×ç’2&–v–çB’ÇW'6öæÃ¦f÷&ÖDÖöæW•Væ—G2‡&÷rçW'6öæÂ2&–v–çB—Ò’’À¢Ó°¢ÒÅ·66÷VDW‡Vç6W5Ò“°¢6öç7Bf—6–&ÆU&ö¦V7G3×W6TÖVÖò‚‚“Óç&ö¦V7G2æf–ÇFW"‡Óç°¢6öç7B×&ö¦V7EVW'’çG&–Ò‚’çFôÆ÷vW$66R‚“°¢6öç7BÖF6†W5FW‡CÒÇÂ‡ç&ö¦V7Eöæò²""·ææÖR²""·æ6—G’²""·çfVçVR²""²‡æ7W7FöÖW%öæÖSóò""’²""²‡æ76ö6–F–öåöæÖSóò""’²""²‡æVçF—G•öæÖSóò""’²""²‡æ÷væW%öæÖSóò""’’çFôÆ÷vW$66R‚’æ–æ6ÇVFW2‡“°¢6öç7B7F'C×ç7F'G5ööãóò"#°¢6öç7BVæC×æVæG5ööãó÷7F'C°¢6öç7B&ævU7F'C×7F'GÇÆVæC°¢6öç7B&ævTVæCÖVæGÇÇ7F'C°¢6öç7B–å&ævSÒ‚FFTg&öÒbbFFUFò—ÇÂ&ævU7F'Bbb&ævTVæBbb‚FFTg&ö×ÇÇ&ævTVæCãÖFFTg&öÒ’bb‚FFUF÷ÇÇ&ævU7F'CÃÖFFUFò“°¢&WGW&âÖF6†W5FW‡Bbf–å&ævRbb‚7FGW4f–ÇFW'ÇÇ&ö¦V7E7FGW5f–Wr‡’æ¶W“ÓÓ×7FGW4f–ÇFW"’bb‚G—Tf–ÇFW'ÇÇç&ö¦V7E÷G—SÓÓ×G—Tf–ÇFW"’bb‚VçF—G”f–ÇFW'ÇÇæVçF—G•ö–CÓÓÖVçF—G”f–ÇFW"“°¢Ò’Å·&ö¦V7G2Ç&ö¦V7EVW'’Ç7FGW4f–ÇFW"ÇG—Tf–ÇFW"ÆVçF—G”f–ÇFW"ÆFFTg&öÒÆFFUFõÒ“°¢6öç7BÆVFvW%F÷FÇ3×W6TÖVÖò‚‚“Óâ‡°¢6÷VçC§f—6–&ÆU&ö¦V7G2æÆVæwF‚À¢6öçG&7C¦7W'&Væ7•F÷FÇ2‡f—6–&ÆU&ö¦V7G2ÇÓçæ'VFvWEö7W'&Væ7’ÇÓçæ6öçG&7Eö–æ6öÖSóò#"’À¢7GVÃ¦7W'&Væ7•F÷FÇ2‡f—6–&ÆU&ö¦V7G2ÇÓçæ'VFvWEö7W'&Væ7’ÇÓçæ7GVÅöW‡Vç6Sóò#"’À¢Ò’Å·f—6–&ÆU&ö¦V7G5Ò“°¢gVæ7F–öâ'6T77b‡FW‡C§7G&–ær—°¢6öç7B&÷w3§7G&–æuµÕµÓÕµÓ¶ÆWB&÷s§7G&–æuµÓÕµÓ¶ÆWB6VÆÃÒ"#¶ÆWBV÷FVCÖfÇ6S°¢6öç7B6ÆVã×FW‡Bç&WÆ6R‚õåÇVfVfbòÂ""“°¢f÷"†ÆWB“Ó¶“Æ6ÆVâæÆVæwFƒ¶’²²—°¢6öç7B6ƒÖ6ÆVå¶•Ó°¢–b‡V÷FVB—¶–b†6ƒÓÓÒr"r—¶–b†6ÆVå¶’³ÓÓÓÒr"r—¶6VÆÂ³Òr"s¶’²³·ÖVÇ6RV÷FVCÖfÇ6S·ÖVÇ6R6VÆÂ³Ö6ƒ¶6öçF–çVS·Ğ¢–b†6ƒÓÓÒr"r—·V÷FVC×G'VS¶6öçF–çVS·Ğ¢–b†6ƒÓÓÒ"Â"—·&÷rçW6‚†6VÆÂ“¶6VÆÃÒ"#¶6öçF–çVS·Ğ¢–b†6ƒÓÓÒ%Æâ'ÇÆ6ƒÓÓÒ%Ç""—¶–b†6ƒÓÓÒ%Ç""bf6ÆVå¶’³ÓÓÓÒ%Æâ"–’²³·&÷rçW6‚†6VÆÂ“·&÷w2çW6‚‡&÷r“·&÷sÕµÓ¶6VÆÃÒ"#¶6öçF–çVS·Ğ¢6VÆÂ³Ö6ƒ°¢Ğ¢–b†6VÆÇÇÇ&÷ræÆVæwF‚—·&÷rçW6‚†6VÆÂ“·&÷w2çW6‚‡&÷r“·Ğ¢&WGW&â&÷w2æf–ÇFW"‡#Óç"ç6öÖR‡cÓçbçG&–Ò‚’’“°¢Ğ¢gVæ7F–öâW‡÷'DÆVFvW"‚—°¢6öç7B†VFW#Õ².šyºîx«nh"Â.KÉ®Šêî{ÉnXûr"Â.iz^iÉò"Â.i‰şiÉò"Â.[ÈZx¾i{n™{B"Â.{¹>iÙşi{n™{B"Â.YË®jÊ"Â.YËx+’ò{«şKˆ®[›>Xû"Â.KÉ®ŠêîYŞz{"Â.Zê.h‹~YŞz{"Â.XØşKÉ®YŞz{"Â.KÉ®Šêî[Ú.[Èò"Â.YYÎ˜yš)Ò"Â.[{.iJşX{®˜yš)Ò"Â.YYÎi[˜xò"Â.[{.X[>ˆNXùzZ‚"Â.ZH~k:‚%Ó°¢6öç7B6÷W&6SÖÆVFvW%–6²æÆVæwFƒ÷f—6–&ÆU&ö¦V7G2æf–ÇFW"‡ÓæÆVFvW%–6²æ–æ6ÇVFW2‡æ–B’“§f—6–&ÆU&ö¦V7G3°¢6öç7BÆ–æW3×6÷W&6RæÖ‡Óç°¢&WGW&â·&ö¦V7E7FGW5f–Wr‡’æÆ&VÂÇç&ö¦V7EöæòÇç7F'G5ööãóò""ÇvVV¶F”öb‡ç7F'G5ööâ’ÇF–ÖTöb‡ç7F'E÷F–ÖR’ÇF–ÖTöb‡æVæE÷F–ÖR’Çç6W76–öåö6÷VçCóóÇÆ6UFW‡B‡æ6—G’ÇçfVçVR’ÇææÖRÇæ7W7FöÖW%öæÖSóò""Çæ76ö6–F–öåöæÖSóò""Ç&ö¦V7EG—TÆ&VÂ‡ç&ö¦V7E÷G—RÇæÖVWF–æuöÖöFR’Çæ6öçG&7Eö–æ6öÖSóò#"Çæ7GVÅöW‡Vç6Sóò#"Çæ6öçG&7Eö6÷VçCóóÇæ–çfö–6Uö6÷VçCóóÇææ÷FSóò"%Ó°¢Ò“°¢6öç7B77cÕ¶†VFW"ÂââæÆ–æW5ÒæÖ‡#Óç"æÖ†3Óæ"Gµ7G&–ær†3óò""’ç&WÆ6R‚ò"örÂr""r—Ò&’æ¦ö–â‚"Â"’’æ¦ö–â‚%Ç%Æâ"“°¢6öç7BW&ÃÕU$Âæ7&VFTö&¦V7EU$Â†æWr&Æö"…²%ÇVfVfb"¶77eÒÇ·G—S¢'FW‡Bö77c¶6†'6WC×WFbÓƒ²'Ò’“°¢6öç7BÆ–æ³ÖFö7VÖVçBæ7&VFTVÆVÖVçB‚&"“¶Æ–æ²æ‡&Vc×W&Ã¶Æ–æ²æF÷væÆöCÒ.KÉ®Xªkˆ^XÙRæ77b#¶Æ–æ²æ6Æ–6²‚“µU$Âç&Wfö¶Tö&¦V7EU$Â‡W&Â“°¢6WDæ÷F–6R†[{.ZûÎX{¢G·6÷W&6RæÆVæwF‡ÒKŠ®šyºæ“°¢Ğ¢7–æ2gVæ7F–öâ–×÷'DÆVFvW"†f–ÆS¤f–ÆR—°¢6WD–×÷'F–ær‡G'VR“·6WDf–ÇW&R‚""“·6WDæ÷F–6R‚""“°¢G'—°¢6öç7B&÷w3×'6T77b†v—Bf–ÆRçFW‡B‚’“°¢–b‡&÷w2æÆVæwFƒÃ"—F‡&÷ræWrW'&÷"‚$55bˆ{>[	™ÈŠhŠZKNY(ÎKˆŠÎi[hÚâ"“°¢6öç7B†VC×&÷w5³ÒæÖ†ƒÓæ‚çG&–Ò‚’“°¢6öç7BCÒ†æÖS§7G&–ærÇ&÷s§7G&–æuµÒ“Óç&÷u¶†VBæ–æFW„öb†æÖR•ÓòçG&–Ò‚“óò"#°¢6öç7BFõF–ÖSÒ‡fÇVS§7G&–ær“Óç¶6öç7BÓ×fÇVRæÖF6‚‚õâ…ÆG³Ã'Ò“¢…ÆG³'Ò’ò“·&WGW&âÓöÕ³ÒçE7F'Bƒ"Â#"’²#¢"¶Õ³%Ó¦çVÆÇÓ°¢6öç7BW†—7F–æu&ö¦V7G3Öv—B&VCÅ&ö¦V7EµÓâ†&6R²"÷&ö¦V7G2"“°¢6WE&ö¦V7G2†W†—7F–æu&ö¦V7G2“°¢6öç7BW†—7F–ætæ÷3ÖæWr6WB†W†—7F–æu&ö¦V7G2æÖ‡Óå7G&–ær‡æVçF—G•ö–B’²#¢"·ç&ö¦V7Eöæò’“°¢ÆWB7&VFVCÓ¶6öç7Bf–ÆVC§7G&–æuµÓÕµÓ°¢f÷"†6öç7B&÷röb&÷w2ç6Æ–6Rƒ’—°¢6öç7BæÖSÖB‚.KÉ®ŠêîYŞz{"Ç&÷r—ÇÆB‚.šyºîYŞz{"Ç&÷r“°¢–b‚æÖR—¶f–ÆVBçW6‚‚.ZÙYÊ{Ë®[	KÉ®ŠêîYŞz{y¨NŠÂ"“¶6öçF–çVS·Ğ¢6öç7BVçF—G”æÖTg&öÔf–ÆSÖB‚.{¸ş‰
+^K‹¾KÙ2"Ç&÷r“°¢6öç7BVçF—G“×66÷W2æf–æB‡3Óç2æVçF—G•öæÖSÓÓÖVçF—G”æÖTg&öÔf–ÆR“óò‡66÷W2æÆVæwFƒÓÓÓ÷66÷W5³Ó§VæFVf–æVB“°¢–b‚VçF—G’—¶f–ÆVBçW6‚†æÖR².ûÉ®{¸ş‰
+^K‹¾KÙ>izk9^YJşKˆXË˜XÒ"“¶6öçF–çVS·Ğ¢6öç7B&ö¦V7DæóÖB‚.KÉ®Šêî{ÉnXûr"Ç&÷r—ÇÆB‚.šyºî{ÉnXûr"Ç&÷r“°¢–b‡&ö¦V7DæòbfW†—7F–ætæ÷2æ†2…7G&–ær†VçF—G’æVçF—G•ö–B’²#¢"·&ö¦V7Dæò’—¶f–ÆVBçW6‚†æÖR².ûÉ®KÉ®Šêî{ÉnXû~[{.ZÙYÊûÈÎiÊ®˜xŞZHŞZûÎXZR"“¶6öçF–çVS·Ğ¢6öç7BG—UfÇVSÖB‚.šyºî{¾Yè²"Ç&÷r“°¢6öç7B'VFvWD7W'&Væ7“Ò†B‚.š(Nzé~[ˆzxÒ"Ç&÷r—ÇÂ$4å’"’çFõWW$66R‚“°¢–b‚õå´Õ¥×³7ÒBòçFW7B†'VFvWD7W'&Væ7’’—¶f–ÆVBçW6‚†æÖR².ûÉ®š(Nzé~[ˆzxŞ[ø^š¾K‹®KˆKØŞZÙ~jøŞKº>z"“¶6öçF–çVS·Ğ¢6öç7BÖöFSÖB‚.KÉ®Šêî[Ú.[Èò"Ç&÷r“°¢6öç7B÷væW$æÖSÖB‚.‹Iş‹J>K«¢"Ç&÷r“°¢6öç7B÷væW%W6W#Ö÷væW$æÖS÷W6W'2æf–æB‡SÓçRæF—7Æ•öæÖSÓÓÖ÷væW$æÖWÇÇRçW6W&æÖSÓÓÖ÷væW$æÖR“§VæFVf–æVC°¢6öç7B7F'DFFSÖB‚.iz^iÉò"Ç&÷r—ÇÆB‚.[ÈZx¾iz^iÉò"Ç&÷r“°¢G'—°¢v—Bw&—FR†&6R²"÷&ö¦V7G2"Ç¶VçF—G•ö–C¦VçF—G’æVçF—G•ö–BÆæÖRÇ&ö¦V7Eöæó§&ö¦V7Dæ÷ÇÆçVÆÂÆ'VFvWEö7W'&Væ7“¦'VFvWD7W'&Væ7’À¢&ö¦V7E÷G—S§G—UfÇVSÓÓÒ.kK¾Xª‚#ò&7F—f—G’#§G—UfÇVSÓÓÒ.XènXû.KÉ®Xª'ÇÇG—UfÇVSÓÓÒ.[^KÉ¢#ò&W††–&—F–öâ#¢&ÖVWF–ær"À¢ÖVWF–æuöÖöFS¦ÖöFRæ–æ6ÇVFW2‚.{«şKˆ¢"“ò&öæÆ–æR#¦ÖöFRæ–æ6ÇVFW2‚.{«şKˆ²"“ò&öffÆ–æR#§VæFVf–æVBÀ¢7W7FöÖW%öæÖS¦B‚.Zê.h‹~YŞz{"Ç&÷r’Æ76ö6–F–öåöæÖS¦B‚.XØşKÉ®YŞz{"Ç&÷r’Æ÷væW%÷W6W%ö–C¦÷væW%W6W#òæ–CóöçVÆÂÀ¢6—G“¦B‚.Yøî[ˆ""Ç&÷r’ÇfVçVS¦B‚.YËx+’ò{«şKˆ®[›>Xû"Ç&÷r—ÇÆB‚.˜Y.[©ròKÉ®YË¢"Ç&÷r—ÇÆB‚.K‹îX©îYËx+’"Ç&÷r’À¢7F'G5ööã§7F'DFFWÇÆçVÆÂÆVæG5ööã¦B‚.{¹>iÙşiz^iÉò"Ç&÷r—ÇÇ7F'DFFWÇÆçVÆÂÀ¢7F'E÷F–ÖS§FõF–ÖR†B‚.[ÈZx¾i{n™{B"Ç&÷r’’ÆVæE÷F–ÖS§FõF–ÖR†B‚.{¹>iÙşi{n™{B"Ç&÷r’’Ææ÷FS¦B‚.ZH~k:‚"Ç&÷r—Ò“°¢–b‡&ö¦V7Dæò–W†—7F–ætæ÷2æFB…7G&–ær†VçF—G’æVçF—G•ö–B’²#¢"·&ö¦V7Dæò“°¢7&VFVB²³°¢Ö6F6‚†R—¶f–ÆVBçW6‚†æÖR².ûÉ¢"¶×6r†R’“·Ğ¢Ğ¢v—BÆöE&ö¦V7G2‚“°¢6WDæ÷F–6R†ZûÎXZ^ZèÎh‰ûÉ®h‰X©òG¶7&VFVGÒKŠ¢G¶f–ÆVBæÆVæwFƒò.ûÈÎZK‹JR"¶f–ÆVBæÆVæwF‚²"KŠ®ûÈ‚"¶f–ÆVBç6Æ–6RƒÃ2’æ¦ö–â‚.ûÉ²"’².ûÈ’#¢"'Ş8.K¸^ZûÎXZ^šyºîYû®z‹XNiiûÈÎš(Nzé~8‹KyJY(ÎKÉ®Šêi[hÚîKˆŞKÉ®˜	®‹ør55bY¹îXi8&“°¢Ö6F6‚†R—·6WDf–ÇW&R†×6r†R’—Öf–æÆÇ—·6WD–×÷'F–ær†fÇ6R“¶–b†–×÷'D–çWBæ7W'&VçB––×÷'D–çWBæ7W'&VçBçfÇVSÒ"#·Ğ¢Ğ¢6öç7Bv÷&·76T—FV×3Õ°¢¶¶W“¢&ÆVFvW""ÆÆ&VÃ¢.KÉ®Xªkˆ^XÙR"Æ6Æ÷6&ÆS¦fÇ6WÒÀ¢ââæ÷Vå&ö¦V7EF'2æÖ†–CÓç¶6öç7B×&ö¦V7G2æf–æB†—FVÓÓæ—FVÒæ–CÓÓÖ–B“·&WGW&â¶¶W“¥7G&–ær†–B’ÆÆ&VÃ§÷ç&ö¦V7Eöæò²"+r"·ææÖS¢.šyºâ"¶–BÆ6Æ÷6&ÆS§G'VWÓ·Ò¢Ó°¢&WGW&âÇ6V7F–öâ6Æ74æÖSÒ&6öæfW&Væ6R×v÷&·76R#ç²†–FUF—FÆRbbFWF–ÂbfÖöFRÓÒ&ÖævVÖVçB"bcÆƒ#ç¶Æ&VÇÓÂöƒ#çĞ¢¶f–ÇW&RbcÄÆW'B7G–ÆS×·¶Ö&v–åF÷£‡×ÒG—SÒ&W'&÷""6†÷t–6öâ6Æ÷6&ÆRöä6Æ÷6S×²‚“Óç6WDf–ÇW&R‚""—ÒÖW76vS×¶f–ÇW&WÒóçĞ¢·6fTæ÷F–6RbcÄÆW'B7G–ÆS×·¶Ö&v–åF÷£‡×ÒG—SÒ'v&æ–ær"6†÷t–6öâ6Æ÷6&ÆRöä6Æ÷6S×²‚“Óç6WE6fTæ÷F–6R‚""—ÒÖW76vS×·6fTæ÷F–6WÒóçĞ¢²FVÒbbVÖ&VFFVBbf÷Vå&ö¦V7EF'2æÆVæwFƒãbcÅF'26Æ74æÖSÒ&6öæfW&Væ6R×v÷&·76R×F'2"G—SÒ&VF—F&ÆRÖ6&B"†–FTFB7F—fT¶W“×·6VÆV7FVCõ7G&–ær‡6VÆV7FVB“¢&ÆVFvW"'Ò—FV×3×·v÷&·76T—FV×7Ğ¢öä6†ævS×¶¶W“Óç¶–b†¶W“ÓÓÒ&ÆVFvW""—·6WE6VÆV7FVB‡VæFVf–æVB“·6WDFWF–Â†çVÆÂ“·6WEF"†ÖöFSÓÓÒ'6WGFÆVÖVçB#ò&÷W&F–ær×&W÷'B#¢&÷fW'f–Wr"—ÖVÇ6W·6WE6VÆV7FVB„çVÖ&W"†¶W’’“·6WEF"†ÖöFSÓÓÒ'6WGFÆVÖVçB#ò&÷W&F–ær×&W÷'B#¢&÷fW'f–Wr"—××Ğ¢öäVF—C×²‡F&vWD¶W’Æ7F–öâ“Óç¶–b†7F–öãÓÓÒ'&VÖ÷fR"bgG—VöbF&vWD¶W“ÓÓÒ'7G&–ær"–6Æ÷6U&ö¦V7EF"‡F&vWD¶W’—×ÒóçĞ¢·FVÓóÅ76R7G–ÆS×·¶Ö&v–ã¢#'‚'×Óç·66÷W2æÆVæwFƒãbcÅ6VÆV7B7G–ÆS×··v–GFƒ£#ƒ×ÒÆ6V†öÆFW#Ò.˜hº{¸ş‰
+^K‹¾KÙ2"fÇVS×¶VçF—G—Òöä6†ævS×·6WDVçF—G—Ò÷F–öç3×·66÷W2æÖ‡3Óâ‡·fÇVS§2æVçF—G•ö–BÆÆ&VÃ§2æVçF—G•öæÖWÒ’—ÒóçÓÄ'WGFöâöä6Æ–6³×²‚“Óçfö–B&VÆöB‚—ÓîX‹~ikÂô'WGFöãç¶VçF—G’bgFVÕF#ÓÓÒ&W‡Vç6W2"bb†÷væW'ÇÇ66÷W2ç6öÖR‡3Óç2æVçF—G•ö–CÓÓÖVçF—G’bg2æ6åö6Æ76–g’’’bcÄ'WGFöâG—SÒ'&–Ö'’"öä6Æ–6³×²‚“Óæ÷Vâ‚&W‡Vç6R"Ç·–W%÷G—S¢&6ö×ç’"Ç&V–Ö'W'6VÖVçE÷7FGW3¢&æöæR"Æ6FVv÷'“¢&÷F†W"'Ò—Óîy›¾ŠëYº.™‰ş‹KyJƒÂô'WGFöãçÓÂõ76Sã¦FWF–ÃöçVÆÃ£Ä6&B6—¦SÒ'6ÖÆÂ"7G–ÆS×·¶Ö&v–åF÷£‡×ÒF—FÆS×¶ÖöFSÓÓÒ&ÖævVÖVçB#ò.KÉ®Xªkˆ^XÙR#¢.˜hºšyºîiú^yÈ¾{¹>zér'Óà¢¶æ÷F–6RbcÄÆW'BG—SÒ'7V66W72"6†÷t–6öâ6Æ÷6&ÆRöä6Æ÷6S×²‚“Óç6WDæ÷F–6R‚""—ÒÖW76vS×¶æ÷F–6WÒ7G–ÆS×·¶Ö&v–ä&÷GFöÓ£'×ÒóçĞ¢Å76Rw&7G–ÆS×·¶Ö&v–ä&÷GFöÓ£'×Óà¢Å6VÆV7BÆÆ÷t6ÆV"fÇVS×·G—Tf–ÇFW'Òöä6†ævS×·6WEG—Tf–ÇFW'ÒÆ6V†öÆFW#Ò.šyºî{¾Yè²"7G–ÆS×··v–GFƒ£C×Ò÷F–öç3×µ··fÇVS¢&ÖVWF–ær"ÆÆ&VÃ¢.KÉ®Šêâ'ÒÇ·fÇVS¢&7F—f—G’"ÆÆ&VÃ¢.kK¾Xª‚'ÒÇ·fÇVS¢&W††–&—F–öâ"ÆÆ&VÃ¢.XènXû.KÉ®Xª'Õ×Òóà¢Å6VÆV7BÆÆ÷t6ÆV"fÇVS×·7FGW4f–ÇFW'Òöä6†ævS×·6WE7FGW4f–ÇFW'ÒÆ6V†öÆFW#Ò.šyºîx«nh"7G–ÆS×··v–GFƒ£C×Ò÷F–öç3×·&ö¦V7E7FGW4÷F–öç7Òóà¢·66÷W2æÆVæwFƒãbcÅ6VÆV7BÆÆ÷t6ÆV"fÇVS×¶VçF—G”f–ÇFW'Òöä6†ævS×·6WDVçF—G”f–ÇFW'ÒÆ6V†öÆFW#Ò.{¸ş‰
+^K‹¾KÙ2"7G–ÆS×··v–GFƒ£#C×Ò÷F–öç3×·66÷W2æÖ‡3Óâ‡·fÇVS§2æVçF—G•ö–BÆÆ&VÃ§2æVçF—G•öæÖWÒ’—ÒóçĞ¢Ç7ãîi{n™{NˆÈ>Y»CÂ÷7ãà¢Ä–çWBG—SÒ&FFR"fÇVS×¶FFTg&ö×Òöä6†ævS×¶SÓç6WDFFTg&öÒ†RçF&vWBçfÇVR—Ò7G–ÆS×··v–GFƒ£S×Òóà¢Ç7ãçãÂ÷7ãà¢Ä–çWBG—SÒ&FFR"fÇVS×¶FFUF÷Òöä6†ævS×¶SÓç6WDFFUFò†RçF&vWBçfÇVR—Ò7G–ÆS×··v–GFƒ£S×Òóà¢Ä–çWBå6V&6‚ÆÆ÷t6ÆV"fÇVS×·&ö¦V7EVW'—Òöä6†ævS×¶SÓç6WE&ö¦V7EVW'’†RçF&vWBçfÇVR—ÒÆ6V†öÆFW#Ò.KÉ®Šêî{ÉnXûròšyºîYŞz{òX[>™JîŠøÒ"7G–ÆS×··v–GFƒ£#c×Òóà¢Ä'WGFöâöä6Æ–6³×²‚“Óç·6WE&ö¦V7EVW'’‚""“·6WE7FGW4f–ÇFW"‡VæFVf–æVB“·6WEG—Tf–ÇFW"‡VæFVf–æVB“·6WDVçF—G”f–ÇFW"‡VæFVf–æVB“·6WDFFTg&öÒ‚""“·6WDFFUFò‚""“·6WDÆVFvW%–6²…µÒ—×Óî˜xŞ{ÚãÂô'WGFöãà¢¶ÖöFSÓÓÒ&ÖævVÖVçB"bcÃà¢Ä'WGFöâG—SÒ'&–Ö'’"F—6&ÆVC×²6ä7&VFWÒöä6Æ–6³×²‚“Óæ÷Vâ‚'&ö¦V7B"—Óîik[»®šyºãÂô'WGFöãà¢Ä'WGFöâÆöF–æs×¶–×÷'F–æwÒF—6&ÆVC×²6ä7&VFWÒöä6Æ–6³×²‚“Óæ–×÷'D–çWBæ7W'&VçCòæ6Æ–6²‚—ÓîZûÎXZSÂô'WGFöãà¢Æ–çWB&Vc×¶–×÷'D–çWGÒG—SÒ&f–ÆR"66WCÒ"æ77bÇFW‡Bö77b"7G–ÆS×·¶F—7Æ“¢&æöæR'×Òöä6†ævS×¶SÓç¶6öç7Bf–ÆSÖRçF&vWBæf–ÆW3òå³Ó¶–b†f–ÆR—fö–B–×÷'DÆVFvW"†f–ÆR“·×Òóà¢Ä'WGFöâöä6Æ–6³×¶W‡÷'DÆVFvW'ÓîZûÎX{£Âô'WGFöãà¢ÂóçĞ¢Ä'WGFöâöä6Æ–6³×²‚“Óçfö–BÆöE&ö¦V7G2‚—ÓîX‹~ikÂô'WGFöãà¢Âõ76Sà¢ÅF&ÆSÅ&ö¦V7Câ6Æ74æÖSÒ'v÷2ÖÆVFvW"×F&ÆR"6—¦SÒ'6ÖÆÂ"&÷t¶W“Ò&–B"FF6÷W&6S×·f—6–&ÆU&ö¦V7G7Ğ¢&÷u6VÆV7F–öã×··6VÆV7FVE&÷t¶W—3¦ÆVFvW%–6²Æöä6†ævS¦¶W—3Óç6WDÆVFvW%–6²†¶W—2æÖ„çVÖ&W"’—×Ğ¢v–æF–öã×··vU6—¦S£#Ç6†÷u6—¦T6†ævW#§G'VRÇ6†÷uF÷FÃ§F÷FÃÓâ.X["·F÷FÂ²"iÚ'×Ğ¢67&öÆÃ×··ƒ£#c×Ğ¢öå&÷s×·#Óâ‡²ââæFWF–Å&÷r‚‚“Óæ÷Vå&ö¦V7B‡"æ–B’’Æ6Æ74æÖS¦v÷2ÖÆVFvW"×&÷rv÷2ÖÆVFvW"×&÷rÒG·&ö¦V7E7FGW5f–Wr‡"’æ¶W—ÖÒ—Ğ¢6öÇVÖç3×µ°¢·F—FÆS¢.šyºîx«nh"ÆFF–æFWƒ¢'7FGW2"Æf—†VC¢&ÆVgB"Çv–GFƒ£#Ç&VæFW#¢…ó§Væ¶æ÷vâÇ#¥&ö¦V7B“Óç¶6öç7B7FFS×&ö¦V7E7FGW5f–Wr‡"“·&WGW&âÅFrF—FÆS×·7FFRæ†–çGÒ6öÆ÷#×·7FFRæ6öÆ÷'Óç·7FFRæÆ&VÇÓÂõFsç×ÒÀ¢·F—FÆS¢.KÉ®Šêî{ÉnXûr"ÆFF–æFWƒ¢'&ö¦V7Eöæò"Æf—†VC¢&ÆVgB"Çv–GFƒ£ƒÇ&VæFW#¢‡c§7G&–ærÇ#¥&ö¦V7B“ÓãÄ'WGFöâG—SÒ&Æ–æ²"öä6Æ–6³×²‚“Óæ÷Vå&ö¦V7B‡"æ–B—Óç·gÓÂô'WGFöãçÒÀ¢·F—FÆS¢.iz^iÉò"Çv–GFƒ£SÇ&VæFW#¢…ó§Væ¶æ÷vâÇ#¥&ö¦V7B“Óç"ç7F'G5ööãóÇ7â7G–ÆS×··v†—FU76S¢&æ÷w&'×ÒF—FÆS×·"ç7F'G5ööâ²‡"æVæG5ööâbg"æVæG5ööâÓ×"ç7F'G5ööãò"ˆ{2"·"æVæG5ööã¢""—Óç·"æVæG5ööâbg"æVæG5ööâÓ×"ç7F'G5ööã÷"ç7F'G5ööâ².(	B"·"æVæG5ööâç6Æ–6RƒR“§"ç7F'G5ööçÓÂ÷7ãã¢.(	B'ÒÀ¢·F—FÆS¢.i‰şiÉò"Çv–GFƒ£sÇ&VæFW#¢…ó§Væ¶æ÷vâÇ#¥&ö¦V7B“ÓçvVV¶F”öb‡"ç7F'G5ööâ—ÒÀ¢·F—FÆS¢.i{n™{B"Çv–GFƒ£#Ç&VæFW#¢…ó§Væ¶æ÷vâÇ#¥&ö¦V7B“ÓçF–ÖU&ævTöb‡"—ÒÀ¢·F—FÆS¢.YË®jÊ"Çv–GFƒ£“Ç&VæFW#¢…ó§Væ¶æ÷vâÇ#¥&ö¦V7B“Óâ‡"ç6W76–öåö6÷VçCóó“ãóÅFr6öÆ÷#Ò&&ÇVR#ç·"ç6W76–öåö6÷VçGÒYË£ÂõFsã£Ç7â6Æ74æÖSÒ&×WFVB#î:ÖÚ$z{-®éÜj×e="small" type="primary" ghost onClick={()=>openProject(r.id)}>æ‰“å¼€</Button>}
         ]}
         summary={()=>(
           <Table.Summary fixed>
@@ -557,20 +28,19 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
         line={scopes.find(s=>s.entity_id===entity)!.business_line_id} canWrite={owner||scopes.some(s=>s.entity_id===entity&&s.can_classify&&currentUser.roles.includes("ops_clerk"))} user={currentUser}/>
         :<ExpenseTable rows={data} loading={busy} categories={cats} onOpen={r=>showFinance("expense",r)}/>}</>:detail&&<>
       {(mode==="management"||mode==="settlement")&&<div style={{display:"flex",alignItems:"center",gap:8}}>
-        <Tabs style={{flex:1}} activeKey={mode==="management"?(["income","expense","overview","sessions","costs","project-invoices"].includes(tab)?tab:""):tab} onChange={changeTab} items={mode==="settlement"?[
+        <Tabs style={{flex:1}} activeKey={mode==="management"?(["income","overview","sessions","project-invoices","operating-report"].includes(tab)?tab:""):tab} onChange={changeTab} items={mode==="settlement"?[
           {key:"operating-report",label:"ç»è¥ç»“ç®—"},
           {key:"fundings",label:"åˆä½œèµ„é‡‘"},
         ]:[
           {key:"overview",label:"ä¼šåŠ¡æ¦‚å†µ"},
-          {key:"sessions",label:"åœºæ¬¡"},
-          {key:"costs",label:"è´¹ç”¨æƒ…å†µ"},
+          {key:"income",label:"æ‰¿æ¥ä¸šåŠ¡ï¼ˆæ”¶å…¥ï¼‰"},
+          {key:"sessions",label:"åœºæ¬¡ä¸æ”¯å‡º"},
           {key:"project-invoices",label:"é¡¹ç›®å‘ç¥¨"},
-          {key:"income",label:"æ”¶å…¥ç®¡ç†"},
-          {key:"expense",label:"æ”¯å‡ºç®¡ç†"},
+          {key:"operating-report",label:"é¡¹ç›®ç»“ç®—"},
         ]}/>
         {mode==="management"&&tab==="overview"&&<Button disabled={!allowed("manage")} onClick={()=>open("project-edit",{name:detail.name,project_no:detail.project_no,project_kind:detail.project_type==="meeting"?(detail.meeting_mode==="online"?"meeting_online":"meeting_offline"):detail.project_type,contract_amount:Number(detail.contract_amount??0)>0?detail.contract_amount??undefined:undefined,customer_name:detail.customer_name??undefined,association_name:detail.association_name??undefined,city:detail.city,venue:detail.venue,starts_on:detail.starts_on??undefined,ends_on:detail.ends_on??undefined,start_time:detail.start_time?String(detail.start_time).slice(0,5):undefined,end_time:detail.end_time?String(detail.end_time).slice(0,5):undefined,owner_user_id:detail.owner_user_id??undefined,note:detail.note})}>ç¼–è¾‘é¡¹ç›®</Button>}
       </div>}
-      {tab==="overview"?<ProjectOverviewPanel key={detail.id} detail={detail} revision={dashboardRevision} onOpen={r=>void openIssue(r)} onTab={changeTab}/>:tab==="costs"?<ProjectCostPanel key={detail.id} detail={detail} revision={dashboardRevision}/>:tab==="project-invoices"?<Table<Row> size="small" rowKey="claim_id" loading={busy} dataSource={data} scroll={{x:1600}} columns={invoiceCols} locale={{emptyText:"æœ¬é¡¹ç›®æš‚æ— å·²é¢†å–å‘ç¥¨"}}/>:tab==="operating-report"?<OperatingReport key={detail.id} projectId={detail.id}/>:tab==="fundings"?<>
+      {tab==="overview"?<ProjectOverviewPanel key={detail.id} detail={detail} revision={dashboardRevision} onOpen={r=>void openIssue(r)} onTab={changeTab}/>:tab==="costs"?<ProjectCostPanel key={detail.id} detail={detail} revision={dashboardRevision}/>:tab==="project-invoices"?<Table<Row> size="small" rowKey="claim_id" loading={busy} dataSource={data} scroll={{x:1600}} columns={invoiceCols} locale={{emptyText:"æœ¬é¡¹ç›®æš‚æ— å·²é¢†å–å‘ç¥¨"}}/>:tab==="operating-report"?<OperatingReport key={detail.id} projectId={detail.id} canConfirm={canFinance&&allowed("funding")} onConfirmed={()=>{void loadProjects();void read<Project>(base+"/projects/"+detail.id).then(setDetail).catch(e=>setFailure(msg(e)))}}/>:tab==="fundings"?<>
         <Space style={{marginBottom:8}}>
           <Button onClick={()=>void reload()}>åˆ·æ–°åˆä½œèµ„é‡‘</Button>
           {allowed("funding")&&<Button type="primary" onClick={()=>open("funding")}>ç™»è®°è®¤ç¼´æŠ•å…¥</Button>}
@@ -580,16 +50,22 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
       </>:tab==="sessions"?<>
         <Space style={{marginBottom:8}}>
           <Button onClick={()=>{if(detail)void read<Project>(base+"/projects/"+detail.id).then(setDetail).catch(e=>setFailure(msg(e)))}}>åˆ·æ–°åœºæ¬¡</Button>
+          <Button onClick={()=>void reload()}>åˆ·æ–°è´¹ç”¨</Button>
           {allowed("manage")&&<Button type="primary" onClick={()=>open("session",{meeting_mode:detail.meeting_mode??"offline"})}>æ–°å¢åœºæ¬¡</Button>}
+          {allowed("expense")&&<Button onClick={()=>open("expense",{session_id:sessionScope==="session"?(activeSession?.id??undefined):undefined,payer_type:"company",reimbursement_status:"none",category:"other"})}>ç™»è®°{sessionScope==="session"&&activeSession?"æœ¬åœºæ¬¡":"é¡¹ç›®å…¬å…±"}è´¹ç”¨</Button>}
         </Space>
-        {sessionList.length===0
+        {sessionList.length===0&&expenses.length===0
           ?<Card size="small"><span className="muted">æœ¬ä¼šè®®æš‚æ— åœºæ¬¡ï¼Œå¯ç‚¹å‡»ã€Œæ–°å¢åœºæ¬¡ã€ç™»è®°ã€‚</span></Card>
           :<Row gutter={[12,12]}>
             <Col xs={24} lg={7}>
-              <Card size="small" title={`åœºæ¬¡ï¼ˆ${sessionList.length}ï¼‰`} styles={{body:{padding:8}}}>
+              <Card size="small" title={`åœºæ¬¡ä¸è´¹ç”¨èŒƒå›´ï¼ˆ${sessionList.length} åœºï¼‰`} styles={{body:{padding:8}}}>
+                <Space wrap style={{marginBottom:8}}>
+                  <Button size="small" type={sessionScope==="all"?"primary":"default"} onClick={()=>setSessionScope("all")}>å…¨éƒ¨åœºæ¬¡</Button>
+                  <Button size="small" type={sessionScope==="public"?"primary":"default"} onClick={()=>setSessionScope("public")}>é¡¹ç›®å…¬å…±è´¹ç”¨</Button>
+                </Space>
                 <div className="wos-session-list">
                   {sessionList.map(item=>(
-                    <div key={item.id} className={"wos-session-item"+(activeSession?.id===item.id?" is-active":"")} onClick={()=>{setSessionPick(item.id);setSessionSection("expenses")}}>
+                    <div key={item.id} className={"wos-session-item"+(sessionScope==="session"&&activeSession?.id===item.id?" is-active":"")} onClick={()=>{setSessionPick(item.id);setSessionScope("session");setSessionSection("expenses")}}>
                       <div className="wos-session-item-heading">
                         <div>
                           <div className="wos-session-item-main">{item.session_on||"â€”"}ï¼ˆ{weekdayOf(item.session_on)||"â€”"}ï¼‰</div>
@@ -599,7 +75,7 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
                     </div>
                   ))}
                 </div>
-                {activeSession&&<div className="wos-session-selected-detail">
+                {sessionScope==="session"&&activeSession&&<div className="wos-session-selected-detail">
                   <div className="wos-session-selected-heading">
                     <strong>åœºæ¬¡ä¿¡æ¯</strong>
                     {allowed("manage")&&<Space size={6}>
@@ -624,7 +100,20 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
               </Card>
             </Col>
             <Col xs={24} lg={17}>
-              {activeSession&&<div style={{display:"flex",flexDirection:"column",gap:12}}>
+              {sessionScope!=="session"&&<Card size="small" title={sessionScope==="public"?"é¡¹ç›®å…¬å…±è´¹ç”¨":"å…¨éƒ¨åœºæ¬¡ä¸é¡¹ç›®å…¬å…±è´¹ç”¨"} loading={busy}>
+                <Row gutter={[8,8]} style={{marginBottom:12}}>
+                  {[["æ”¯å‡ºæ€»é¢",sessionExpenseTotals.total],["å·²ä»˜æ¬¾åŠæŠ¥é”€",sessionExpenseTotals.paid],["å¾…å…¬å¸ä»˜æ¬¾",sessionExpenseTotals.companyPending],["å¾…ä¸ªäººæŠ¥é”€",sessionExpenseTotals.personalPending],["æœªå®ŒæˆæŠ¥é”€äººæ•°",String(sessionExpenseTotals.people)+" äºº"]].map(([title,value])=><Col key={String(title)} xs={12} sm={8} lg={Math.floor(24/5)}><Card size="small"><div>{title}</div><strong>{title==="æœªå®ŒæˆæŠ¥é”€äººæ•°"?String(value):money(value,detail.budget_currency??"CNY")}</strong></Card></Col>)}
+                </Row>
+                <Table<Row> size="small" rowKey="category" pagination={false} dataSource={sessionExpenseTotals.categories} locale={{emptyText:"æš‚æ— è´¹ç”¨åˆ†ç±»è®°å½•"}} columns={[
+                  {title:"è´¹ç”¨ç±»åˆ«",dataIndex:"category",render:v=>categoryName(v)},
+                  {title:"æ”¯å‡ºåˆè®¡",dataIndex:"amount",align:"right",render:v=>money(v,detail.budget_currency??"CNY")},
+                  {title:"éä¸ªäººå«ä»˜",dataIndex:"company",align:"right",render:v=>money(v,detail.budget_currency??"CNY")},
+                  {title:"ä¸ªäººå«ä»˜",dataIndex:"personal",align:"right",render:v=>money(v,detail.budget_currency??"CNY")},
+                ]} summary={()=> <Table.Summary.Row><Table.Summary.Cell index={0}>åˆè®¡</Table.Summary.Cell><Table.Summary.Cell index={1} align="right">{money(sessionExpenseTotals.total,detail.budget_currency??"CNY")}</Table.Summary.Cell><Table.Summary.Cell index={2} align="right">{money(sessionExpenseTotals.categories.reduce((n,r)=>n+decimalUnits(r.company),0n).toString(),detail.budget_currency??"CNY")}</Table.Summary.Cell><Table.Summary.Cell index={3} align="right">{money(sessionExpenseTotals.categories.reduce((n,r)=>n+decimalUnits(r.personal),0n).toString(),detail.budget_currency??"CNY")}</Table.Summary.Cell></Table.Summary.Row>} />
+                <h4>è´¹ç”¨æ˜ç»†</h4>
+                <ExpenseTable rows={scopedExpenses} loading={busy} categories={cats} onOpen={r=>showFinance("expense",r)}/>
+              </Card>}
+              {sessionScope==="session"&&activeSession&&<div style={{display:"flex",flexDirection:"column",gap:12}}>
                 <Tabs className="wos-session-data-tabs" size="small" activeKey={sessionSection} onChange={setSessionSection} items={[
                   {key:"projectIncome",label:"é¡¹ç›®æ”¶å…¥"},
                   {key:"expenses",label:`è´¹ç”¨æ˜ç»†ï¼ˆ${sessionView?.expenses.length??0}ï¼‰`},
