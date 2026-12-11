@@ -23,7 +23,8 @@ import {
 import { ExhibitionWorkspace } from "../modules/projects/ExhibitionWorkspace";
 import { MeetingCalendar } from "../modules/projects/MeetingCalendar";
 import { InvoiceRegisterPage } from "../modules/treasury/InvoiceRegisterPage";
-import { CoffeeInventoryPage, CoffeeItemArchivePage, CoffeePackagingRecipePage, CoffeeProcurementPage, CoffeeSalesPage, CoffeeWarehouseArchivePage } from "../modules/coffee/CoffeeViews";
+import { CoffeeInventoryPage, CoffeeItemArchivePage, CoffeePackagingRecipePage, CoffeeSalesPage, CoffeeWarehouseArchivePage } from "../modules/coffee/CoffeeViews";
+import { CoffeePurchaseReceiptsPage, CoffeeSimpleInventoryPage } from "../modules/coffee/DirectProcurementPages";
 import { FinanceAssignmentPage, ProjectInvoiceInbox, SharedInvoicePage } from "../modules/business_bridge/BusinessBridgePages";
 import { CockpitPage, PlannedStagePage } from "../modules/overview/OverviewAndPlannedViews";
 import { WorkbenchPage } from "../modules/overview/WorkbenchPage";
@@ -262,16 +263,22 @@ function AuthenticatedWorkbench({
         return <CoffeeWarehouseArchivePage currentUser={user} onNotify={showToast} />;
       case "/coffee/recipes":
         return <CoffeePackagingRecipePage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
+      case "/coffee/purchase/receipts":
       case "/coffee/purchase/finished":
-        return <CoffeeProcurementPage currentUser={user} onNotify={showToast} onNavigate={goPath} purchaseType="finished" />;
       case "/coffee/purchase/consumable":
-        return <CoffeeProcurementPage currentUser={user} onNotify={showToast} onNavigate={goPath} purchaseType="consumable" />;
+        return <CoffeePurchaseReceiptsPage key="receipts" mode="receipts" currentUser={user} onNotify={showToast} />;
+      case "/coffee/purchase/records":
+        return <CoffeePurchaseReceiptsPage key="records" mode="records" currentUser={user} onNotify={showToast} />;
       case "/coffee/inventory":
         return <CoffeeInventoryPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       case "/coffee/inventory/finished":
-        return <CoffeeInventoryPage currentUser={user} onNotify={showToast} onNavigate={goPath} inventoryType="finished" />;
+        return <CoffeeSimpleInventoryPage key="inv-fin" mode="finished" currentUser={user} onNotify={showToast} />;
+      case "/coffee/inventory/gift":
+        return <CoffeeSimpleInventoryPage key="inv-gift" mode="gift" currentUser={user} onNotify={showToast} />;
       case "/coffee/inventory/consumable":
-        return <CoffeeInventoryPage currentUser={user} onNotify={showToast} onNavigate={goPath} inventoryType="consumable" />;
+        return <CoffeeSimpleInventoryPage key="inv-cons" mode="consumable" currentUser={user} onNotify={showToast} />;
+      case "/coffee/inventory/movements":
+        return <CoffeeSimpleInventoryPage key="inv-mov" mode="movements" currentUser={user} onNotify={showToast} />;
       case "/coffee/sales":
         return <CoffeeSalesPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       case "/treasury/tax-recon":

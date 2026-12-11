@@ -1,28 +1,46 @@
 from __future__ import annotations
 
+from datetime import date
+
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.modules.coffee import service
+from app.core.errors import AppError
+from app.modules.coffee import finance_recon_service, receipt_service, service
 from app.modules.coffee.models import (
     GoodsReceipt,
+    InventoryIssue,
     InventoryLot,
     InventoryMovement,
     Item,
     ItemExternalMapping,
     PackagingBom,
     PurchaseOrder,
+    PurchaseSource,
     SalesDispatch,
     SalesOrderLedger,
     Stocktake,
     Warehouse,
 )
 from app.modules.coffee.schemas import (
+    DirectGoodsReceiptCreateRequest,
+    DirectGoodsReceiptListOut,
+    DirectGoodsReceiptOut,
+    DirectGoodsReceiptReverseRequest,
+    DirectGoodsReceiptUpdateRequest,
+    FinanceCandidateOut,
+    FinanceLinkCreateRequest,
+    FinanceLinkRecordOut,
+    FinanceLinkReleaseRequest,
+    FinanceReconciliationDetailOut,
     GoodsReceiptConfirmRequest,
     GoodsReceiptCreateRequest,
     GoodsReceiptOut,
+    InventoryBalanceRowOut,
+    InventoryIssueCreateRequest,
+    InventoryIssueOut,
     InventoryLotOut,
     InventoryMovementOut,
     InventoryOutboundRequest,
@@ -35,10 +53,8 @@ from app.modules.coffee.schemas import (
     PurchaseCostAllocateRequest,
     PurchaseOrderCreateRequest,
     PurchaseOrderOut,
-    SalesDispatchBatchRequest,
-    SalesDispatchBatchResultOut,
+    PurchaseSourceOut,
     SalesDispatchOut,
-    SalesOrderCreateRequest,
     SalesOrderLedgerOut,
     SalesSyncResultOut,
     StockSummaryRowOut,
@@ -368,19 +384,10 @@ def list_sales_orders(
     )
     if entity_id is not None:
         stmt = stmt.where(SalesOrderLedger.entity_id == entity_id)
+    result = service.serialize_sales_orders(db, list(db.execute(stmt).scalars().all()))
     if dispatch_status:
-        stmt = stmt.where(SalesOrderLedger.dispatch_status == dispatch_status)
-    return service.serialize_sales_orders(db, list(db.execute(stmt).scalars().all()))
-
-
-@router.post("/sales-orders", response_model=SalesOrderLedgerOut)
-def create_sales_order(
-    payload: SalesOrderCreateRequest,
-    db: Session = Depends(get_db),
-    actor: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES)),
-) -> SalesOrderLedgerOut:
-    so = service.create_sales_order_ledger(db, payload, actor)
-    return service.serialize_sales_orders(db, [so])[0]
+        result = [order for order in result if order.dispatch_status == dispatch_status]
+    return result
 
 
 @router.post("/sales-orders/sync-from-imports", response_model=SalesSyncResultOut)
@@ -390,15 +397,6 @@ def sync_sales_orders_from_imports(
     actor: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES)),
 ) -> SalesSyncResultOut:
     return service.sync_sales_ledger_from_imports(db, entity_id=entity_id, actor=actor)
-
-
-@router.post("/sales-orders/dispatch", response_model=SalesDispatchBatchResultOut)
-def dispatch_sales_orders(
-    payload: SalesDispatchBatchRequest,
-    db: Session = Depends(get_db),
-    actor: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES)),
-) -> SalesDispatchBatchResultOut:
-    return service.dispatch_sales_orders(db, payload, actor)
 
 
 @router.get("/sales-dispatches", response_model=list[SalesDispatchOut])
@@ -412,3 +410,287 @@ def list_sales_dispatches(
     if entity_id is not None:
         stmt = stmt.where(SalesDispatch.entity_id == entity_id)
     return service.serialize_sales_dispatches(db, list(db.execute(stmt).scalars().all()))
+
+
+
+# ---------------------------------------------------------------------------
+# Direct Platform Purchase Sources, Goods Receipts, Inventory & Finance Recon
+# ---------------------------------------------------------------------------
+
+@router.get("/platforms")
+def list_platforms(_: CurrentUser = Depends(get_current_user)) -> list[dict[str, str]]:
+    return [{"code": k, "label": v} for k, v in receipt_service.PLATFORM_LABELS.items()]
+
+
+@router.get("/purchase-sources", response_model=list[PurchaseSourceOut])
+def list_purchase_sources(
+    entity_id: int | None = None,
+    platform_code: str | None = None,
+    search: str = "",
+    limit: int = Query(default=100, ge=1, le=500),
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(get_current_user),
+) -> list[PurchaseSourceOut]:
+    stmt = select(PurchaseSource).order_by(PurchaseSource.id.desc()).limit(limit)
+    if entity_id is not None:
+        stmt = stmt.where(PurchaseSource.entity_id == entity_id)
+    if platform_code:
+        stmt = stmt.where(PurchaseSource.platform_code == platform_code.strip().lower())
+    if search.strip():
+        kw = search.strip()
+        stmt = stmt.where(PurchaseSource.platform_order_no.contains(kw, autoescape=True))
+    rows = db.execute(stmt).scalars().all()
+    return [receipt_service.serialize_purchase_source(db, r) for r in rows]
+
+
+@router.get("/purchase-sources/{source_id}", response_model=PurchaseSourceOut)
+def get_purchase_source(
+    source_id: int,
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(get_current_user),
+) -> PurchaseSourceOut:
+    src = db.get(PurchaseSource, source_id)
+    if not src:
+        raise AppError("SOURCE_NOT_FOUND", "采购来源记录不存在", status_code=404)
+    return receipt_service.serialize_purchase_source(db, src)
+
+
+@router.get("/direct-goods-receipts", response_model=DirectGoodsReceiptListOut)
+def list_direct_goods_receipts(
+    entity_id: int | None = None,
+    platform_code: str | None = None,
+    platform_order_no: str | None = None,
+    receipt_no: str | None = None,
+    erp_receipt_no: str | None = None,
+    warehouse_id: int | None = None,
+    inventory_type: str | None = None,
+    status: str | None = None,
+    finance_status: str | None = None,
+    date_from: date | None = None,
+    date_to: date | None = None,
+    search: str = "",
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=200),
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(get_current_user),
+) -> DirectGoodsReceiptListOut:
+    return receipt_service.list_direct_goods_receipts(
+        db,
+        entity_id=entity_id,
+        platform_code=platform_code,
+        platform_order_no=platform_order_no,
+        receipt_no=receipt_no,
+        erp_receipt_no=erp_receipt_no,
+        warehouse_id=warehouse_id,
+        inventory_type=inventory_type,
+        status=status,
+        finance_status=finance_status,
+        date_from=date_from,
+        date_to=date_to,
+        search=search,
+        page=page,
+        page_size=page_size,
+        actor=actor,
+    )
+
+
+@router.post("/direct-goods-receipts", response_model=DirectGoodsReceiptOut)
+def create_direct_goods_receipt(
+    payload: DirectGoodsReceiptCreateRequest,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES)),
+) -> DirectGoodsReceiptOut:
+    return receipt_service.create_direct_goods_receipt(db, payload, actor)
+
+
+@router.get("/direct-goods-receipts/{receipt_id}", response_model=DirectGoodsReceiptOut)
+def get_direct_goods_receipt(
+    receipt_id: int,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(get_current_user),
+) -> DirectGoodsReceiptOut:
+    gr = db.get(GoodsReceipt, receipt_id)
+    if not gr:
+        raise AppError("RECEIPT_NOT_FOUND", "入库单不存在", status_code=404)
+    if gr.purchase_source_id:
+        src = db.get(PurchaseSource, gr.purchase_source_id)
+        if src:
+            finance_recon_service.run_conservative_auto_match(db, src, actor.id)
+            db.commit()
+    return receipt_service.serialize_direct_goods_receipts(db, [gr], actor=actor)[0]
+
+
+@router.patch("/direct-goods-receipts/{receipt_id}", response_model=DirectGoodsReceiptOut)
+def update_direct_goods_receipt(
+    receipt_id: int,
+    payload: DirectGoodsReceiptUpdateRequest,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES)),
+) -> DirectGoodsReceiptOut:
+    return receipt_service.update_direct_goods_receipt(db, receipt_id, payload, actor)
+
+
+@router.post("/direct-goods-receipts/{receipt_id}/confirm", response_model=DirectGoodsReceiptOut)
+def confirm_direct_goods_receipt(
+    receipt_id: int,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES)),
+) -> DirectGoodsReceiptOut:
+    return receipt_service.confirm_direct_goods_receipt(db, receipt_id, actor)
+
+
+@router.post("/direct-goods-receipts/{receipt_id}/reverse", response_model=DirectGoodsReceiptOut)
+def reverse_direct_goods_receipt(
+    receipt_id: int,
+    payload: DirectGoodsReceiptReverseRequest,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES)),
+) -> DirectGoodsReceiptOut:
+    return receipt_service.reverse_direct_goods_receipt(db, receipt_id, payload.reason, actor)
+
+
+@router.get("/inventory/balances", response_model=list[InventoryBalanceRowOut])
+def list_inventory_balances(
+    entity_id: int | None = None,
+    warehouse_id: int | None = None,
+    inventory_type: str | None = None,
+    search: str = "",
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(get_current_user),
+) -> list[InventoryBalanceRowOut]:
+    return receipt_service.get_inventory_balances(
+        db,
+        entity_id=entity_id,
+        warehouse_id=warehouse_id,
+        inventory_type=inventory_type,
+        search=search,
+    )
+
+
+@router.get("/inventory/movements", response_model=list[InventoryMovementOut])
+def list_inventory_movements_v2(
+    entity_id: int | None = None,
+    warehouse_id: int | None = None,
+    item_id: int | None = None,
+    inventory_type: str | None = None,
+    movement_type: str | None = None,
+    limit: int = Query(default=200, ge=1, le=500),
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(get_current_user),
+) -> list[InventoryMovementOut]:
+    stmt = select(InventoryMovement).order_by(InventoryMovement.movement_date.desc(), InventoryMovement.id.desc()).limit(limit)
+    if entity_id is not None:
+        stmt = stmt.where(InventoryMovement.entity_id == entity_id)
+    if warehouse_id is not None:
+        stmt = stmt.where(InventoryMovement.warehouse_id == warehouse_id)
+    if item_id is not None:
+        stmt = stmt.where(InventoryMovement.item_id == item_id)
+    if inventory_type:
+        stmt = stmt.where(InventoryMovement.inventory_type == inventory_type)
+    if movement_type:
+        stmt = stmt.where(InventoryMovement.movement_type == movement_type)
+    return service.serialize_movements(db, list(db.execute(stmt).scalars().all()))
+
+
+@router.get("/inventory/issues", response_model=list[InventoryIssueOut])
+def list_inventory_issues(
+    entity_id: int | None = None,
+    inventory_type: str | None = None,
+    limit: int = Query(default=200, ge=1, le=500),
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(get_current_user),
+) -> list[InventoryIssueOut]:
+    stmt = select(InventoryIssue).order_by(InventoryIssue.issue_date.desc(), InventoryIssue.id.desc()).limit(limit)
+    if entity_id is not None:
+        stmt = stmt.where(InventoryIssue.entity_id == entity_id)
+    if inventory_type:
+        stmt = stmt.where(InventoryIssue.inventory_type == inventory_type)
+    return receipt_service.serialize_inventory_issues(db, list(db.execute(stmt).scalars().all()))
+
+
+@router.post("/inventory/issues", response_model=InventoryIssueOut)
+def create_inventory_issue(
+    payload: InventoryIssueCreateRequest,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES)),
+) -> InventoryIssueOut:
+    return receipt_service.create_inventory_issue(db, payload, actor)
+
+
+@router.post("/inventory/issues/{issue_id}/confirm", response_model=InventoryIssueOut)
+def confirm_inventory_issue(
+    issue_id: int,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES)),
+) -> InventoryIssueOut:
+    return receipt_service.confirm_inventory_issue(db, issue_id, actor)
+
+
+@router.get("/purchase-sources/{source_id}/finance-reconciliation", response_model=FinanceReconciliationDetailOut)
+def get_finance_reconciliation(
+    source_id: int,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(get_current_user),
+) -> FinanceReconciliationDetailOut:
+    src = db.get(PurchaseSource, source_id)
+    if not src:
+        raise AppError("SOURCE_NOT_FOUND", "采购来源记录不存在", status_code=404)
+    detail = finance_recon_service.build_reconciliation_detail(db, src, actor=actor, auto_refresh=True)
+    db.commit()
+    return detail
+
+
+@router.post("/purchase-sources/{source_id}/finance-reconciliation/refresh", response_model=FinanceReconciliationDetailOut)
+def refresh_finance_reconciliation(
+    source_id: int,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(get_current_user),
+) -> FinanceReconciliationDetailOut:
+    src = db.get(PurchaseSource, source_id)
+    if not src:
+        raise AppError("SOURCE_NOT_FOUND", "采购来源记录不存在", status_code=404)
+    detail = finance_recon_service.build_reconciliation_detail(db, src, actor=actor, auto_refresh=True)
+    db.commit()
+    return detail
+
+
+@router.get("/purchase-sources/{source_id}/finance-candidates", response_model=list[FinanceCandidateOut])
+def get_finance_candidates(
+    source_id: int,
+    kind: str = Query(pattern="^(personal_advance|operating_expense|invoice|bank_tx)$"),
+    keyword: str = "",
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(get_current_user),
+) -> list[FinanceCandidateOut]:
+    src = db.get(PurchaseSource, source_id)
+    if not src:
+        raise AppError("SOURCE_NOT_FOUND", "采购来源记录不存在", status_code=404)
+    return finance_recon_service.search_finance_candidates(db, src, kind, keyword, actor)
+
+
+@router.post("/purchase-sources/{source_id}/finance-links", response_model=FinanceLinkRecordOut)
+def link_purchase_finance(
+    source_id: int,
+    payload: FinanceLinkCreateRequest,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(get_current_user),
+) -> FinanceLinkRecordOut:
+    src = db.get(PurchaseSource, source_id)
+    if not src:
+        raise AppError("SOURCE_NOT_FOUND", "采购来源记录不存在", status_code=404)
+    return finance_recon_service.create_manual_finance_link(db, src, payload, actor)
+
+
+@router.post("/purchase-sources/{source_id}/finance-links/{link_id}/release")
+def release_purchase_finance_link(
+    source_id: int,
+    link_id: int,
+    payload: FinanceLinkReleaseRequest,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(get_current_user),
+) -> dict[str, bool]:
+    src = db.get(PurchaseSource, source_id)
+    if not src:
+        raise AppError("SOURCE_NOT_FOUND", "采购来源记录不存在", status_code=404)
+    finance_recon_service.release_finance_link(db, src, link_id, payload.reason, actor)
+    return {"ok": True}

@@ -1,0 +1,1465 @@
+import {
+  Alert,
+  Button,
+  DatePicker,
+  Descriptions,
+  Drawer,
+  Input,
+  Modal,
+  Popconfirm,
+  Select,
+  Space,
+  Table,
+  Tabs,
+  Tag,
+  Tooltip,
+} from "antd";
+import { PlusOutlined, ReloadOutlined, UploadOutlined } from "@ant-design/icons";
+import dayjs from "dayjs";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { l1Api, type EntityItem, type PartyItem, type UserProfile } from "../../shared/api/l1";
+import {
+  coffeeApi,
+  coffeeReceiptApi,
+  type CoffeeItemDTO,
+  type DirectGoodsReceiptDTO,
+  type DirectGoodsReceiptListDTO,
+  type FinanceCandidateDTO,
+  type FinanceReconciliationDetailDTO,
+  type InventoryBalanceRowDTO,
+  type InventoryIssueDTO,
+  type InventoryMovementDTO,
+  type PlatformOptionDTO,
+  type PurchaseSourceDTO,
+  type WarehouseDTO,
+} from "../../shared/api/coffee";
+
+const writeRoles = ["owner", "finance_approver", "finance_clerk", "ops_clerk"];
+const financeWriteRoles = ["owner", "finance_approver", "finance_clerk"];
+
+const invTypeLabel: Record<string, { text: string; color: string }> = {
+  finished: { text: "正品", color: "blue" },
+  gift: { text: "赠品", color: "gold" },
+  consumable: { text: "耗材", color: "green" },
+};
+
+const receiptStatusLabel: Record<string, { text: string; color: string }> = {
+  draft: { text: "草稿", color: "default" },
+  posted: { text: "已入库", color: "green" },
+  reversed: { text: "已冲销", color: "red" },
+};
+
+const finOverallLabel: Record<string, { text: string; color: string }> = {
+  completed: { text: "已完成", color: "green" },
+  partial: { text: "部分关联", color: "orange" },
+  incomplete: { text: "未完成", color: "red" },
+};
+
+const paStatusText: Record<string, string> = {
+  unlinked: "未关联",
+  pending_confirm: "待人工确认",
+  linked: "已关联",
+};
+const expStatusText: Record<string, string> = {
+  unsubmitted: "未提交",
+  in_review: "审核中",
+  approved: "已批准",
+  paid: "已付款",
+  unlinked: "未关联",
+};
+const invStatusText: Record<string, string> = {
+  unobtained: "未取得",
+  partial: "部分关联",
+  linked: "已关联",
+  pending_confirm: "待人工确认",
+};
+const payStatusText: Record<string, string> = {
+  unpaid: "未付款",
+  partial: "部分付款",
+  paid: "已付款",
+  unlinked: "未关联",
+};
+const linkKindLabel: Record<string, string> = {
+  personal_advance: "个人垫付",
+  operating_expense: "报销/费用",
+  invoice: "取得发票",
+  bank_tx: "实际付款流水",
+};
+const movementTypeText: Record<string, string> = {
+  purchase_in: "采购入库",
+  outbound: "出库",
+  packaging_use: "包装领用",
+  stocktake_gain: "盘盈",
+  stocktake_loss: "盘亏",
+  transfer_in: "调拨入库",
+  transfer_out: "调拨出库",
+  adjustment: "库存调整",
+  reversal: "入库冲销",
+};
+const issueReasonText: Record<string, string> = {
+  sale: "销售",
+  gift: "赠送",
+  internal_use: "领用",
+  damage: "报损",
+  other: "其他",
+};
+
+async function uploadEvidenceFile(entityId: number, file: File): Promise<number> {
+  const fd = new FormData();
+  fd.append("entity_id", String(entityId));
+  fd.append("file_category", "other");
+  fd.append("auto_process", "false");
+  fd.append("file", file);
+  const res = await fetch("/api/v1/evidence/files/upload", {
+    method: "POST",
+    credentials: "include",
+    body: fd,
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.message || err.detail || `上传失败 (${res.status})`);
+  }
+  const data = await res.json();
+  return data.file.id as number;
+}
+
+type DraftLine = {
+  item_id: number | undefined;
+  inventory_type?: "finished" | "gift" | "consumable";
+  qty_received: string;
+  unit_cost: string;
+  note: string;
+};
+
+export function CoffeePurchaseReceiptsPage({
+  mode,
+  currentUser,
+  onNotify,
+}: {
+  mode: "receipts" | "records";
+  currentUser: UserProfile;
+  onNotify: (msg: string) => void;
+}) {
+  const canWrite = currentUser.roles.some((r) => writeRoles.includes(r));
+  const canFinance = currentUser.roles.some((r) => financeWriteRoles.includes(r));
+
+  const [entities, setEntities] = useState<EntityItem[]>([]);
+  const [entityId, setEntityId] = useState<number>();
+  const [platforms, setPlatforms] = useState<PlatformOptionDTO[]>([]);
+  const [warehouses, setWarehouses] = useState<WarehouseDTO[]>([]);
+  const [items, setItems] = useState<CoffeeItemDTO[]>([]);
+  const [parties, setParties] = useState<PartyItem[]>([]);
+
+  const [platformCode, setPlatformCode] = useState<string>();
+  const [warehouseId, setWarehouseId] = useState<number>();
+  const [invType, setInvType] = useState<string>();
+  const [statusFilter, setStatusFilter] = useState<string | undefined>(mode === "records" ? "posted" : undefined);
+  const [finFilter, setFinFilter] = useState<string>();
+  const [search, setSearch] = useState("");
+  const [kw, setKw] = useState("");
+  const [dateRange, setDateRange] = useState<[string, string] | null>(null);
+  const [page, setPage] = useState(1);
+
+  const [loading, setLoading] = useState(true);
+  const [listData, setListData] = useState<DirectGoodsReceiptListDTO>({
+    items: [],
+    total: 0,
+    draft_count: 0,
+    posted_count: 0,
+    incomplete_finance_count: 0,
+    page: 1,
+    page_size: 50,
+  });
+
+  // Form Drawer
+  const [formOpen, setFormOpen] = useState(false);
+  const [editingId, setEditingId] = useState<number | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [fPlatform, setFPlatform] = useState("pdd");
+  const [fOrderNo, setFOrderNo] = useState("");
+  const [fOrderDate, setFOrderDate] = useState("");
+  const [fPaidAt, setFPaidAt] = useState("");
+  const [fPayerId, setFPayerId] = useState<number>();
+  const [fSupplierName, setFSupplierName] = useState("");
+  const [fPaidAmount, setFPaidAmount] = useState("");
+  const [fWarehouseId, setFWarehouseId] = useState<number>();
+  const [fReceiptDate, setFReceiptDate] = useState(dayjs().format("YYYY-MM-DD"));
+  const [fErpNo, setFErpNo] = useState("");
+  const [fNote, setFNote] = useState("");
+  const [fEvIds, setFEvIds] = useState<number[]>([]);
+  const [fLines, setFLines] = useState<DraftLine[]>([{ item_id: undefined, qty_received: "1", unit_cost: "0", note: "" }]);
+
+  // Detail Drawer
+  const [detailRow, setDetailRow] = useState<DirectGoodsReceiptDTO | null>(null);
+  const [detailSource, setDetailSource] = useState<PurchaseSourceDTO | null>(null);
+  const [detailMovements, setDetailMovements] = useState<InventoryMovementDTO[]>([]);
+  const [detailRecon, setDetailRecon] = useState<FinanceReconciliationDetailDTO | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+
+  // Reverse Modal
+  const [revTarget, setRevTarget] = useState<DirectGoodsReceiptDTO | null>(null);
+  const [revReason, setRevReason] = useState("");
+
+  // Manual Finance Link Modal
+  const [linkModalOpen, setLinkModalOpen] = useState(false);
+  const [linkKind, setLinkKind] = useState<"personal_advance" | "operating_expense" | "invoice" | "bank_tx">("personal_advance");
+  const [linkKw, setLinkKw] = useState("");
+  const [candidates, setCandidates] = useState<FinanceCandidateDTO[]>([]);
+  const [candLoading, setCandLoading] = useState(false);
+
+  // Release Finance Link Modal
+  const [relLinkId, setRelLinkId] = useState<number | null>(null);
+  const [relReason, setRelReason] = useState("");
+
+  useEffect(() => {
+    Promise.all([l1Api.entities(), coffeeReceiptApi.platforms()])
+      .then(([es, pls]) => {
+        setEntities(es);
+        setPlatforms(pls);
+        if (es.length > 0 && !entityId) {
+          setEntityId(es[0].id);
+        }
+      })
+      .catch((e) => onNotify(e instanceof Error ? e.message : "初始化失败"));
+  }, [onNotify]);
+
+  useEffect(() => {
+    if (!entityId) return;
+    Promise.all([coffeeApi.warehouses(entityId), coffeeApi.items(entityId), l1Api.parties()])
+      .then(([whs, its, pts]) => {
+        setWarehouses(whs);
+        setItems(its);
+        setParties(pts.filter((p) => p.entity_id === null || p.entity_id === entityId));
+      })
+      .catch((e) => onNotify(e instanceof Error ? e.message : "档案加载失败"));
+  }, [entityId, onNotify]);
+
+  const loadList = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await coffeeReceiptApi.listDirectReceipts({
+        entity_id: entityId,
+        platform_code: platformCode,
+        warehouse_id: warehouseId,
+        inventory_type: invType,
+        status: statusFilter,
+        finance_status: finFilter,
+        search: search || undefined,
+        date_from: dateRange?.[0],
+        date_to: dateRange?.[1],
+        page,
+        page_size: 50,
+      });
+      setListData(res);
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : "读取入库单失败");
+    } finally {
+      setLoading(false);
+    }
+  }, [entityId, platformCode, warehouseId, invType, statusFilter, finFilter, search, dateRange, page, onNotify]);
+
+  useEffect(() => {
+    void loadList();
+  }, [loadList]);
+
+  const openNewForm = () => {
+    setEditingId(null);
+    setFPlatform("pdd");
+    setFOrderNo("");
+    setFOrderDate("");
+    setFPaidAt("");
+    setFPayerId(undefined);
+    setFSupplierName("");
+    setFPaidAmount("");
+    setFWarehouseId(warehouses.find((w) => w.is_active)?.id);
+    setFReceiptDate(dayjs().format("YYYY-MM-DD"));
+    setFErpNo("");
+    setFNote("");
+    setFEvIds([]);
+    setFLines([{ item_id: undefined, qty_received: "1", unit_cost: "0", note: "" }]);
+    setFormOpen(true);
+  };
+
+  const openEditForm = async (row: DirectGoodsReceiptDTO) => {
+    setEditingId(row.id);
+    setFPlatform(row.platform_code || "pdd");
+    setFOrderNo(row.platform_order_no || "");
+    setFWarehouseId(row.warehouse_id);
+    setFReceiptDate(row.receipt_date);
+    setFErpNo(row.erp_receipt_no || "");
+    setFNote(row.note || "");
+    setFEvIds(row.evidence_file_ids || []);
+    setFLines(
+      row.lines.map((l) => ({
+        item_id: l.item_id,
+        inventory_type: l.inventory_type,
+        qty_received: l.qty_received,
+        unit_cost: l.unit_cost,
+        note: l.note,
+      })),
+    );
+    if (row.purchase_source_id) {
+      try {
+        const src = await coffeeReceiptApi.purchaseSource(row.purchase_source_id);
+        setFOrderDate(src.order_date || "");
+        setFPaidAt(src.paid_at || "");
+        setFPayerId(src.payer_party_id ?? undefined);
+        setFSupplierName(src.supplier_name || "");
+        setFPaidAmount(src.paid_amount || "");
+      } catch {
+        // ignore
+      }
+    }
+    setFormOpen(true);
+  };
+
+  const saveForm = async (andConfirm: boolean) => {
+    if (!entityId || !fWarehouseId || !fOrderNo.trim()) {
+      onNotify("请填写采购平台、平台订单号与收货仓库");
+      return;
+    }
+    const validLines = fLines.filter((l) => l.item_id && Number(l.qty_received) > 0);
+    if (validLines.length === 0) {
+      onNotify("请至少添加一条有效的商品明细（实收数量 > 0）");
+      return;
+    }
+    setSaving(true);
+    try {
+      const payload = {
+        entity_id: entityId,
+        warehouse_id: fWarehouseId,
+        receipt_date: fReceiptDate,
+        erp_receipt_no: fErpNo.trim() || null,
+        source: {
+          platform_code: fPlatform,
+          platform_order_no: fOrderNo.trim(),
+          order_date: fOrderDate || null,
+          paid_at: fPaidAt || null,
+          payer_party_id: fPayerId ?? null,
+          supplier_name: fSupplierName.trim(),
+          paid_amount: fPaidAmount.trim() || null,
+          currency_code: "CNY",
+          evidence_file_ids: fEvIds,
+        },
+        evidence_file_ids: fEvIds,
+        note: fNote.trim(),
+        lines: validLines.map((l) => {
+          const it = items.find((x) => x.id === l.item_id);
+          return {
+            item_id: l.item_id!,
+            inventory_type: l.inventory_type || it?.item_type || "finished",
+            qty_received: l.qty_received,
+            unit_cost: l.unit_cost || "0",
+            note: l.note,
+          };
+        }),
+      };
+      const saved = editingId
+        ? await coffeeReceiptApi.updateDirectReceipt(editingId, payload)
+        : await coffeeReceiptApi.createDirectReceipt(payload);
+      if (andConfirm) {
+        const confirmed = await coffeeReceiptApi.confirmDirectReceipt(saved.id);
+        onNotify(`入库单 ${confirmed.receipt_no} 已确认入库，库存已按实收数量增加`);
+      } else {
+        onNotify(`入库单 ${saved.receipt_no} 草稿已保存`);
+      }
+      setFormOpen(false);
+      await loadList();
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : "保存失败");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const openDetail = async (row: DirectGoodsReceiptDTO) => {
+    setDetailRow(row);
+    setDetailLoading(true);
+    setDetailSource(null);
+    setDetailRecon(null);
+    setDetailMovements([]);
+    try {
+      const fresh = await coffeeReceiptApi.getDirectReceipt(row.id);
+      setDetailRow(fresh);
+      const [src, recon, mvs] = await Promise.all([
+        fresh.purchase_source_id ? coffeeReceiptApi.purchaseSource(fresh.purchase_source_id) : Promise.resolve(null),
+        fresh.purchase_source_id ? coffeeReceiptApi.getFinanceReconciliation(fresh.purchase_source_id) : Promise.resolve(null),
+        coffeeReceiptApi.inventoryMovements({ entity_id: fresh.entity_id }),
+      ]);
+      setDetailSource(src);
+      setDetailRecon(recon);
+      setDetailMovements(mvs.filter((m) => m.source_id === String(fresh.id)));
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : "读取入库详情失败");
+    } finally {
+      setDetailLoading(false);
+    }
+  };
+
+  const handleConfirmRow = async (id: number) => {
+    try {
+      const res = await coffeeReceiptApi.confirmDirectReceipt(id);
+      onNotify(`入库单 ${res.receipt_no} 已确认入库`);
+      await loadList();
+      if (detailRow?.id === id) void openDetail(res);
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : "确认入库失败");
+    }
+  };
+
+  const handleReverse = async () => {
+    if (!revTarget || !revReason.trim()) return;
+    try {
+      const res = await coffeeReceiptApi.reverseDirectReceipt(revTarget.id, revReason.trim());
+      onNotify(`入库单 ${res.receipt_no} 已冲销`);
+      setRevTarget(null);
+      setRevReason("");
+      await loadList();
+      if (detailRow?.id === res.id) void openDetail(res);
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : "冲销失败");
+    }
+  };
+
+  const refreshRecon = async () => {
+    if (!detailRow?.purchase_source_id) return;
+    try {
+      const recon = await coffeeReceiptApi.refreshFinanceReconciliation(detailRow.purchase_source_id);
+      setDetailRecon(recon);
+      await loadList();
+      onNotify("已完成公共财务重新核对");
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : "重新核对失败");
+    }
+  };
+
+  const searchCandidates = async (kind = linkKind, kwStr = linkKw) => {
+    if (!detailRow?.purchase_source_id) return;
+    setCandLoading(true);
+    try {
+      const rows = await coffeeReceiptApi.searchFinanceCandidates(detailRow.purchase_source_id, kind, kwStr);
+      setCandidates(rows);
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : "查询候选财务记录失败");
+    } finally {
+      setCandLoading(false);
+    }
+  };
+
+  const linkCandidate = async (cand: FinanceCandidateDTO) => {
+    if (!detailRow?.purchase_source_id) return;
+    try {
+      await coffeeReceiptApi.linkFinanceRecord(detailRow.purchase_source_id, {
+        link_kind: cand.link_kind,
+        target_id: cand.target_id,
+        goods_receipt_id: detailRow.id,
+        match_basis: `人工核对关联 ${cand.doc_no}`,
+      });
+      setLinkModalOpen(false);
+      await openDetail(detailRow);
+      await loadList();
+      onNotify(`已关联 ${cand.doc_no}`);
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : "关联失败");
+    }
+  };
+
+  const confirmPendingLink = async (linkKindStr: FinanceCandidateDTO["link_kind"], targetId: number) => {
+    if (!detailRow?.purchase_source_id) return;
+    try {
+      await coffeeReceiptApi.linkFinanceRecord(detailRow.purchase_source_id, {
+        link_kind: linkKindStr,
+        target_id: targetId,
+        goods_receipt_id: detailRow.id,
+        match_basis: "人工确认候选匹配",
+      });
+      await openDetail(detailRow);
+      await loadList();
+      onNotify("已确认财务关联");
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : "确认失败");
+    }
+  };
+
+  const submitReleaseLink = async () => {
+    if (!detailRow?.purchase_source_id || !relLinkId || !relReason.trim()) return;
+    try {
+      await coffeeReceiptApi.releaseFinanceLink(detailRow.purchase_source_id, relLinkId, relReason.trim());
+      setRelLinkId(null);
+      setRelReason("");
+      await openDetail(detailRow);
+      await loadList();
+      onNotify("已解除关联并记录审计原因");
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : "解除关联失败");
+    }
+  };
+
+  const itemOptions = useMemo(
+    () =>
+      items
+        .filter((i) => i.is_active)
+        .map((i) => ({
+          value: i.id,
+          label: `${i.sku_code} · ${i.name} (${invTypeLabel[i.item_type]?.text ?? i.item_type})`,
+        })),
+    [items],
+  );
+
+  return (
+    <div>
+      <div className="wos-page-header">
+        <div className="wos-page-title-row" style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+          <h1 className="wos-page-title" style={{ margin: 0 }}>
+            {mode === "receipts" ? "采购入库" : "入库记录"}
+          </h1>
+          <Space size={4}>
+            <Tag color="blue" style={{ marginInlineEnd: 0 }}>总数 {listData.total}</Tag>
+            <Tag color="default" style={{ marginInlineEnd: 0 }}>草稿 {listData.draft_count}</Tag>
+            <Tag color="green" style={{ marginInlineEnd: 0 }}>已入库 {listData.posted_count}</Tag>
+            <Tag color={listData.incomplete_finance_count ? "orange" : "green"} style={{ marginInlineEnd: 0 }}>
+              财务未完成 {listData.incomplete_finance_count}
+            </Tag>
+          </Space>
+        </div>
+        <div className="wos-header-actions">
+          <Button icon={<ReloadOutlined />} onClick={() => void loadList()}>刷新</Button>
+          {canWrite && (
+            <Button type="primary" icon={<PlusOutlined />} onClick={openNewForm}>
+              新建入库单
+            </Button>
+          )}
+        </div>
+      </div>
+
+      <div className="card" style={{ padding: "8px 12px", marginTop: 10 }}>
+        <Space size={[6, 6]} wrap align="center">
+          <Select
+            style={{ width: 170 }}
+            placeholder="经营主体"
+            value={entityId}
+            options={entities.map((e) => ({ value: e.id, label: e.name }))}
+            onChange={(v) => {
+              setEntityId(v);
+              setPage(1);
+            }}
+          />
+          <Select
+            allowClear
+            style={{ width: 120 }}
+            placeholder="采购平台"
+            value={platformCode}
+            options={platforms.map((p) => ({ value: p.code, label: p.label }))}
+            onChange={(v) => {
+              setPlatformCode(v);
+              setPage(1);
+            }}
+          />
+          <Select
+            allowClear
+            style={{ width: 105 }}
+            placeholder="商品类型"
+            value={invType}
+            options={[
+              { value: "finished", label: "正品" },
+              { value: "gift", label: "赠品" },
+              { value: "consumable", label: "耗材" },
+            ]}
+            onChange={(v) => {
+              setInvType(v);
+              setPage(1);
+            }}
+          />
+          <Select
+            allowClear
+            style={{ width: 130 }}
+            placeholder="收货仓库"
+            value={warehouseId}
+            options={warehouses.map((w) => ({ value: w.id, label: w.name }))}
+            onChange={(v) => {
+              setWarehouseId(v);
+              setPage(1);
+            }}
+          />
+          <Select
+            allowClear
+            style={{ width: 100 }}
+            placeholder="入库状态"
+            value={statusFilter}
+            options={[
+              { value: "draft", label: "草稿" },
+              { value: "posted", label: "已入库" },
+              { value: "reversed", label: "已冲销" },
+            ]}
+            onChange={(v) => {
+              setStatusFilter(v);
+              setPage(1);
+            }}
+          />
+          <Select
+            allowClear
+            style={{ width: 110 }}
+            placeholder="财务状态"
+            value={finFilter}
+            options={[
+              { value: "completed", label: "已完成" },
+              { value: "partial", label: "部分关联" },
+              { value: "incomplete", label: "未完成" },
+            ]}
+            onChange={(v) => {
+              setFinFilter(v);
+              setPage(1);
+            }}
+          />
+          <DatePicker.RangePicker
+            style={{ width: 225 }}
+            onChange={(dates) => {
+              if (dates && dates[0] && dates[1]) {
+                setDateRange([dates[0].format("YYYY-MM-DD"), dates[1].format("YYYY-MM-DD")]);
+              } else {
+                setDateRange(null);
+              }
+              setPage(1);
+            }}
+          />
+          <Input.Search
+            allowClear
+            style={{ width: 210 }}
+            placeholder="单号/ERP号/订单号/SKU"
+            value={kw}
+            onChange={(e) => {
+              setKw(e.target.value);
+              if (!e.target.value) {
+                setSearch("");
+                setPage(1);
+              }
+            }}
+            onSearch={(v) => {
+              setSearch(v.trim());
+              setPage(1);
+            }}
+          />
+        </Space>
+      </div>
+
+      <div className="card" style={{ marginTop: 10 }}>
+        <Table<DirectGoodsReceiptDTO>
+          size="small"
+          rowKey="id"
+          loading={loading}
+          dataSource={listData.items}
+          scroll={{ x: 1320, y: "calc(100vh - 285px)" }}
+          pagination={{
+            current: page,
+            pageSize: 50,
+            total: listData.total,
+            onChange: (p) => setPage(p),
+            showTotal: (t) => `共 ${t} 条`,
+          }}
+          onRow={(r) => ({ onDoubleClick: () => void openDetail(r) })}
+          columns={[
+            {
+              title: "入库单号",
+              width: 175,
+              fixed: "left",
+              render: (_, r) => (
+                <div>
+                  <span className="mono">{r.receipt_no}</span>
+                  {r.erp_receipt_no && (
+                    <div style={{ fontSize: 11, color: "#8c8c8c" }}>ERP: {r.erp_receipt_no}</div>
+                  )}
+                </div>
+              ),
+            },
+            {
+              title: "平台 / 平台订单号",
+              width: 210,
+              ellipsis: { showTitle: false },
+              render: (_, r) => (
+                <Tooltip title={`${r.platform_label} ${r.platform_order_no}`}>
+                  <span>
+                    {r.platform_label && <Tag style={{ marginInlineEnd: 4 }}>{r.platform_label}</Tag>}
+                    <span className="mono">{r.platform_order_no || "—"}</span>
+                  </span>
+                </Tooltip>
+              ),
+            },
+            { title: "到货日期", dataIndex: "receipt_date", width: 105 },
+            {
+              title: "商品摘要",
+              dataIndex: "item_summary",
+              width: 200,
+              ellipsis: true,
+            },
+            { title: "实收数量", dataIndex: "total_qty", align: "right", width: 90 },
+            { title: "仓库", dataIndex: "warehouse_name", width: 130, ellipsis: true },
+            {
+              title: "入库状态",
+              width: 90,
+              render: (_, r) => {
+                const st = receiptStatusLabel[r.status] ?? { text: r.status, color: "default" };
+                return <Tag color={st.color}>{st.text}</Tag>;
+              },
+            },
+            {
+              title: "财务状态",
+              width: 120,
+              render: (_, r) => {
+                const fs = r.finance_summary;
+                if (!fs) return <Tag color="red">未完成</Tag>;
+                const st = finOverallLabel[fs.overall_status] ?? { text: fs.overall_status, color: "default" };
+                return (
+                  <Space size={4}>
+                    <Tag color={st.color}>{st.text}</Tag>
+                    {fs.pending_confirm_count > 0 && <Tag color="orange">待确认 {fs.pending_confirm_count}</Tag>}
+                  </Space>
+                );
+              },
+            },
+            {
+              title: "操作",
+              width: 195,
+              fixed: "right",
+              render: (_, r) => (
+                <Space size={0}>
+                  <Button size="small" type="link" onClick={() => void openDetail(r)}>详情</Button>
+                  {canWrite && r.status === "draft" && (
+                    <>
+                      <Button size="small" type="link" onClick={() => void openEditForm(r)}>编辑</Button>
+                      <Popconfirm
+                        title="确认后按实收数量增加库存，是否继续？"
+                        onConfirm={() => void handleConfirmRow(r.id)}
+                      >
+                        <Button size="small" type="link">确认入库</Button>
+                      </Popconfirm>
+                    </>
+                  )}
+                  {canWrite && r.status === "posted" && (
+                    <Button size="small" type="link" danger onClick={() => { setRevTarget(r); setRevReason(""); }}>
+                      冲销
+                    </Button>
+                  )}
+                </Space>
+              ),
+            },
+          ]}
+        />
+      </div>
+
+      {/* 新建 / 编辑入库单 Drawer */}
+      <Drawer
+        open={formOpen}
+        title={editingId ? "编辑采购入库单（草稿）" : "新建采购入库单"}
+        width={860}
+        onClose={() => !saving && setFormOpen(false)}
+        footer={
+          <Space style={{ float: "right" }}>
+            <Button disabled={saving} onClick={() => setFormOpen(false)}>取消</Button>
+            <Button loading={saving} onClick={() => void saveForm(false)}>保存草稿</Button>
+            <Button type="primary" loading={saving} onClick={() => void saveForm(true)}>
+              确认入库（按实收数量增加库存）
+            </Button>
+          </Space>
+        }
+      >
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message="商品实际到仓后登记：系统按实收数量增加库存；确认入库后自动核对公共财务（个人垫付/报销/发票/付款）。"
+        />
+        <div style={{ fontWeight: 600, marginBottom: 8 }}>1. 采购来源信息（同平台+同订单号自动复用，保留前导零）</div>
+        <Space wrap size={[8, 8]} style={{ width: "100%", marginBottom: 14 }}>
+          <Select style={{ width: 150 }} value={fPlatform} options={platforms.map((p) => ({ value: p.code, label: p.label }))} onChange={setFPlatform} />
+          <Input style={{ width: 220 }} placeholder="平台订单号（必填）" value={fOrderNo} onChange={(e) => setFOrderNo(e.target.value)} />
+          <Select
+            allowClear
+            showSearch
+            optionFilterProp="label"
+            style={{ width: 180 }}
+            placeholder="付款人（往来主体）"
+            value={fPayerId}
+            options={parties.map((p) => ({ value: p.id, label: p.name }))}
+            onChange={setFPayerId}
+          />
+          <Input style={{ width: 130 }} placeholder="实付金额（可选）" value={fPaidAmount} onChange={(e) => setFPaidAmount(e.target.value)} />
+          <Input style={{ width: 160 }} placeholder="店铺/供应商名称" value={fSupplierName} onChange={(e) => setFSupplierName(e.target.value)} />
+          <Input style={{ width: 140 }} type="date" title="下单日期" value={fOrderDate} onChange={(e) => setFOrderDate(e.target.value)} />
+          <Input style={{ width: 140 }} type="date" title="付款日期" value={fPaidAt} onChange={(e) => setFPaidAt(e.target.value)} />
+        </Space>
+
+        <div style={{ fontWeight: 600, marginBottom: 8 }}>2. 收货信息</div>
+        <Space wrap size={[8, 8]} style={{ width: "100%", marginBottom: 14 }}>
+          <Input style={{ width: 150 }} type="date" value={fReceiptDate} onChange={(e) => setFReceiptDate(e.target.value)} />
+          <Select
+            style={{ width: 200 }}
+            placeholder="收货仓库（必填）"
+            value={fWarehouseId}
+            options={warehouses.filter((w) => w.is_active).map((w) => ({ value: w.id, label: w.name }))}
+            onChange={setFWarehouseId}
+          />
+          <Input style={{ width: 180 }} placeholder="ERP 入库单号（可选）" value={fErpNo} onChange={(e) => setFErpNo(e.target.value)} />
+          <Input style={{ width: 240 }} placeholder="备注（可选）" value={fNote} onChange={(e) => setFNote(e.target.value)} />
+        </Space>
+
+        <div style={{ fontWeight: 600, marginBottom: 8 }}>3. 实收商品明细（支持正品 / 赠品 / 耗材混合录入）</div>
+        {fLines.map((ln, idx) => {
+          const matchedItem = items.find((i) => i.id === ln.item_id);
+          return (
+            <Space key={idx} wrap style={{ display: "flex", marginBottom: 8 }}>
+              <Select
+                showSearch
+                optionFilterProp="label"
+                style={{ width: 290 }}
+                placeholder="选择咖啡货品（SKU）"
+                value={ln.item_id}
+                options={itemOptions}
+                onChange={(v) => {
+                  const it = items.find((x) => x.id === v);
+                  setFLines((prev) =>
+                    prev.map((x, i) =>
+                      i === idx ? { ...x, item_id: v, inventory_type: it?.item_type, unit_cost: it?.latest_purchase_unit_cost || "0" } : x,
+                    ),
+                  );
+                }}
+              />
+              <Tag color={invTypeLabel[matchedItem?.item_type ?? "finished"]?.color}>
+                {invTypeLabel[matchedItem?.item_type ?? "finished"]?.text ?? "正品"}
+              </Tag>
+              <Input
+                style={{ width: 110 }}
+                placeholder="实收数量"
+                value={ln.qty_received}
+                onChange={(e) => setFLines((prev) => prev.map((x, i) => (i === idx ? { ...x, qty_received: e.target.value } : x)))}
+              />
+              <span style={{ fontSize: 12, color: "#8c8c8c", minWidth: 32 }}>{matchedItem?.uom_code || "PCS"}</span>
+              <Input
+                style={{ width: 110 }}
+                placeholder="单价(可选)"
+                value={ln.unit_cost}
+                onChange={(e) => setFLines((prev) => prev.map((x, i) => (i === idx ? { ...x, unit_cost: e.target.value } : x)))}
+              />
+              <Button
+                danger
+                size="small"
+                disabled={fLines.length <= 1}
+                onClick={() => setFLines((prev) => prev.filter((_, i) => i !== idx))}
+              >
+                删除
+              </Button>
+            </Space>
+          );
+        })}
+        <Button size="small" icon={<PlusOutlined />} onClick={() => setFLines((p) => [...p, { item_id: undefined, qty_received: "1", unit_cost: "0", note: "" }])}>
+          添加商品行
+        </Button>
+
+        <div style={{ fontWeight: 600, marginTop: 14, marginBottom: 8 }}>4. 凭证附件（订单/支付/物流/ERP单据）</div>
+        <Space wrap>
+          <label className="btn btn-default" style={{ cursor: "pointer", display: "inline-flex", alignItems: "center", gap: 6 }}>
+            <UploadOutlined /> 上传凭证附件
+            <input
+              type="file"
+              style={{ display: "none" }}
+              onChange={async (e) => {
+                const f = e.target.files?.[0];
+                if (!f || !entityId) return;
+                try {
+                  const fid = await uploadEvidenceFile(entityId, f);
+                  setFEvIds((prev) => [...prev, fid]);
+                  onNotify(`附件已归档 (#${fid})`);
+                } catch (err) {
+                  onNotify(err instanceof Error ? err.message : "上传失败");
+                } finally {
+                  e.target.value = "";
+                }
+              }}
+            />
+          </label>
+          {fEvIds.map((fid) => (
+            <Tag key={fid} closable onClose={() => setFEvIds((prev) => prev.filter((x) => x !== fid))}>
+              凭证 #{fid}
+            </Tag>
+          ))}
+        </Space>
+      </Drawer>
+
+      {/* 入库单详情 Drawer */}
+      <Drawer
+        open={!!detailRow}
+        title={detailRow ? `入库单详情 · ${detailRow.receipt_no}` : ""}
+        width={920}
+        onClose={() => setDetailRow(null)}
+      >
+        {detailRow && (
+          <>
+            <Descriptions size="small" bordered column={3} style={{ marginBottom: 12 }}>
+              <Descriptions.Item label="系统入库单号"><span className="mono">{detailRow.receipt_no}</span></Descriptions.Item>
+              <Descriptions.Item label="ERP 入库单号">{detailRow.erp_receipt_no || "—"}</Descriptions.Item>
+              <Descriptions.Item label="入库状态">
+                <Tag color={receiptStatusLabel[detailRow.status]?.color}>{receiptStatusLabel[detailRow.status]?.text}</Tag>
+              </Descriptions.Item>
+              <Descriptions.Item label="采购平台 / 订单号">
+                {detailRow.platform_label} · <span className="mono">{detailRow.platform_order_no || "—"}</span>
+              </Descriptions.Item>
+              <Descriptions.Item label="到货日期">{detailRow.receipt_date}</Descriptions.Item>
+              <Descriptions.Item label="财务核对">
+                {detailRecon ? (
+                  <Tag color={finOverallLabel[detailRecon.summary.overall_status]?.color}>
+                    {finOverallLabel[detailRecon.summary.overall_status]?.text}
+                  </Tag>
+                ) : "—"}
+              </Descriptions.Item>
+            </Descriptions>
+
+            <Tabs
+              items={[
+                {
+                  key: "lines",
+                  label: "入库明细",
+                  children: (
+                    <Table
+                      size="small"
+                      rowKey="id"
+                      pagination={false}
+                      dataSource={detailRow.lines}
+                      columns={[
+                        { title: "行号", dataIndex: "line_no", width: 60 },
+                        { title: "SKU", dataIndex: "sku_code", width: 140 },
+                        { title: "商品名称", dataIndex: "item_name" },
+                        {
+                          title: "库存类型",
+                          width: 90,
+                          render: (_, r) => <Tag color={invTypeLabel[r.inventory_type]?.color}>{invTypeLabel[r.inventory_type]?.text}</Tag>,
+                        },
+                        { title: "实收数量", dataIndex: "qty_received", align: "right", width: 95 },
+                        { title: "单位", dataIndex: "uom_code", width: 70 },
+                        { title: "单价", dataIndex: "unit_cost", align: "right", width: 100 },
+                      ]}
+                    />
+                  ),
+                },
+                {
+                  key: "movements",
+                  label: `库存流水 (${detailMovements.length})`,
+                  children: (
+                    <Table
+                      size="small"
+                      rowKey="id"
+                      pagination={false}
+                      loading={detailLoading}
+                      dataSource={detailMovements}
+                      columns={[
+                        { title: "流水号", dataIndex: "movement_no", width: 170 },
+                        { title: "业务日期", dataIndex: "movement_date", width: 110 },
+                        { title: "流水类型", width: 100, render: (_, r) => movementTypeText[r.movement_type] ?? r.movement_type },
+                        { title: "数量变动", dataIndex: "qty_delta", align: "right", width: 100 },
+                        { title: "备注", dataIndex: "note" },
+                      ]}
+                    />
+                  ),
+                },
+                {
+                  key: "finance",
+                  label: "财务核对",
+                  children: detailRecon ? (
+                    <div>
+                      <Space style={{ marginBottom: 10 }}>
+                        <Button size="small" icon={<ReloadOutlined />} onClick={() => void refreshRecon()}>
+                          重新核对
+                        </Button>
+                        {canFinance && (
+                          <Button
+                            size="small"
+                            type="primary"
+                            onClick={() => {
+                              setLinkModalOpen(true);
+                              void searchCandidates(linkKind, "");
+                            }}
+                          >
+                            关联现有财务记录
+                          </Button>
+                        )}
+                      </Space>
+                      <Table
+                        size="small"
+                        rowKey="item"
+                        pagination={false}
+                        style={{ marginBottom: 14 }}
+                        dataSource={[
+                          { item: "个人垫付款", status: paStatusText[detailRecon.summary.personal_advance_status] ?? detailRecon.summary.personal_advance_status },
+                          { item: "报销申请", status: expStatusText[detailRecon.summary.expense_status] ?? detailRecon.summary.expense_status },
+                          { item: "取得发票", status: invStatusText[detailRecon.summary.invoice_status] ?? detailRecon.summary.invoice_status },
+                          { item: "实际付款", status: payStatusText[detailRecon.summary.payment_status] ?? detailRecon.summary.payment_status },
+                        ]}
+                        columns={[
+                          { title: "核对项", dataIndex: "item", width: 180 },
+                          {
+                            title: "当前状态（来自公共财务真实数据）",
+                            dataIndex: "status",
+                            render: (v: string) => (
+                              <Tag color={v.includes("已") ? "green" : v.includes("待") || v.includes("审") || v.includes("部分") ? "orange" : "red"}>
+                                {v}
+                              </Tag>
+                            ),
+                          },
+                        ]}
+                      />
+                      <div style={{ fontWeight: 600, marginBottom: 6 }}>已匹配 / 候选公共财务记录</div>
+                      <Table
+                        size="small"
+                        rowKey="id"
+                        pagination={false}
+                        dataSource={detailRecon.links}
+                        locale={{ emptyText: "暂未匹配到公共财务记录（显示未完成）" }}
+                        columns={[
+                          { title: "类型", width: 110, render: (_, r) => linkKindLabel[r.link_kind] ?? r.link_kind },
+                          { title: "单号", dataIndex: "doc_no", width: 150 },
+                          { title: "日期", dataIndex: "doc_date", width: 105 },
+                          { title: "往来单位/人员", dataIndex: "party_name", width: 150, ellipsis: true },
+                          { title: "金额", dataIndex: "amount", align: "right", width: 95 },
+                          { title: "财务实时状态", dataIndex: "live_status_label", width: 110 },
+                          { title: "匹配依据", dataIndex: "match_basis", ellipsis: true },
+                          {
+                            title: "操作",
+                            width: 140,
+                            render: (_, r) =>
+                              canFinance ? (
+                                <Space size={0}>
+                                  {r.status === "pending_confirm" && (
+                                    <Button size="small" type="link" onClick={() => void confirmPendingLink(r.link_kind, r.target_id)}>
+                                      确认关联
+                                    </Button>
+                                  )}
+                                  <Button size="small" type="link" danger onClick={() => { setRelLinkId(r.id); setRelReason(""); }}>
+                                    解除
+                                  </Button>
+                                </Space>
+                              ) : null,
+                          },
+                        ]}
+                      />
+                    </div>
+                  ) : (
+                    <Alert type="warning" message="未绑定采购来源记录" />
+                  ),
+                },
+                {
+                  key: "evidence",
+                  label: "附件与操作记录",
+                  children: (
+                    <div>
+                      <p><strong>创建时间：</strong>{detailRow.created_at}</p>
+                      {detailRow.confirmed_at && <p><strong>确认入库时间：</strong>{detailRow.confirmed_at}</p>}
+                      {detailRow.reversed_at && <p style={{ color: "#cf1322" }}><strong>冲销时间：</strong>{detailRow.reversed_at}　<strong>原因：</strong>{detailRow.reverse_reason}</p>}
+                      <p><strong>入库单备注：</strong>{detailRow.note || "—"}</p>
+                      <p><strong>采购来源备注：</strong>{detailSource?.note || "—"}</p>
+                      <div style={{ marginTop: 8 }}>
+                        <strong>已归档凭证附件：</strong>
+                        <Space wrap style={{ marginLeft: 8 }}>
+                          {Array.from(new Set([...(detailRow.evidence_file_ids || []), ...(detailSource?.evidence_file_ids || [])])).map((fid) => (
+                            <a key={fid} href={`/api/v1/evidence/files/${fid}/download`} target="_blank" rel="noreferrer">
+                              下载凭证 #{fid}
+                            </a>
+                          ))}
+                        </Space>
+                      </div>
+                    </div>
+                  ),
+                },
+              ]}
+            />
+          </>
+        )}
+      </Drawer>
+
+      {/* 冲销弹窗 */}
+      <Modal
+        open={!!revTarget}
+        title={`冲销入库单 · ${revTarget?.receipt_no}`}
+        onCancel={() => setRevTarget(null)}
+        onOk={() => void handleReverse()}
+        okButtonProps={{ danger: true, disabled: !revReason.trim() }}
+      >
+        <Alert type="warning" showIcon message="冲销将生成反向库存流水并恢复库存（若当前库存不足则阻断）。" style={{ marginBottom: 10 }} />
+        <Input.TextArea rows={3} placeholder="请输入冲销原因（必填）" value={revReason} onChange={(e) => setRevReason(e.target.value)} />
+      </Modal>
+
+      {/* 关联现有财务记录 Modal */}
+      <Modal
+        open={linkModalOpen}
+        title="关联现有公共财务记录（仅同经营主体）"
+        width={780}
+        footer={null}
+        onCancel={() => setLinkModalOpen(false)}
+      >
+        <Space style={{ marginBottom: 10 }} wrap>
+          <Select
+            style={{ width: 150 }}
+            value={linkKind}
+            options={[
+              { value: "personal_advance", label: "个人垫付" },
+              { value: "operating_expense", label: "报销/费用" },
+              { value: "invoice", label: "取得发票" },
+              { value: "bank_tx", label: "实际付款流水" },
+            ]}
+            onChange={(v) => {
+              setLinkKind(v);
+              void searchCandidates(v, linkKw);
+            }}
+          />
+          <Input.Search
+            style={{ width: 260 }}
+            placeholder="单号 / 摘要 / 往来单位"
+            value={linkKw}
+            onChange={(e) => setLinkKw(e.target.value)}
+            onSearch={(v) => void searchCandidates(linkKind, v)}
+          />
+        </Space>
+        <Table
+          size="small"
+          rowKey={(r) => `${r.link_kind}-${r.target_id}`}
+          loading={candLoading}
+          dataSource={candidates}
+          pagination={{ pageSize: 8 }}
+          columns={[
+            { title: "单号", dataIndex: "doc_no", width: 150 },
+            { title: "日期", dataIndex: "doc_date", width: 100 },
+            { title: "往来单位/人员", dataIndex: "party_name", width: 150, ellipsis: true },
+            { title: "金额", dataIndex: "amount", align: "right", width: 95 },
+            { title: "状态", dataIndex: "live_status_label", width: 100 },
+            { title: "摘要", dataIndex: "memo", ellipsis: true },
+            {
+              title: "操作",
+              width: 80,
+              render: (_, r) => <Button size="small" type="link" onClick={() => void linkCandidate(r)}>关联</Button>,
+            },
+          ]}
+        />
+      </Modal>
+
+      {/* 解除关联原因 Modal */}
+      <Modal
+        open={!!relLinkId}
+        title="解除财务关联"
+        onCancel={() => setRelLinkId(null)}
+        onOk={() => void submitReleaseLink()}
+        okButtonProps={{ danger: true, disabled: !relReason.trim() }}
+      >
+        <Input.TextArea rows={3} placeholder="请输入解除关联原因（必填，将记录审计日志）" value={relReason} onChange={(e) => setRelReason(e.target.value)} />
+      </Modal>
+    </div>
+  );
+}
+
+export function CoffeeSimpleInventoryPage({
+  mode,
+  currentUser,
+  onNotify,
+}: {
+  mode: "finished" | "gift" | "consumable" | "movements";
+  currentUser: UserProfile;
+  onNotify: (msg: string) => void;
+}) {
+  const canWrite = currentUser.roles.some((r) => writeRoles.includes(r));
+  const [entities, setEntities] = useState<EntityItem[]>([]);
+  const [entityId, setEntityId] = useState<number>();
+  const [warehouses, setWarehouses] = useState<WarehouseDTO[]>([]);
+  const [items, setItems] = useState<CoffeeItemDTO[]>([]);
+  const [warehouseId, setWarehouseId] = useState<number>();
+  const [search, setSearch] = useState("");
+  const [balances, setBalances] = useState<InventoryBalanceRowDTO[]>([]);
+  const [issues, setIssues] = useState<InventoryIssueDTO[]>([]);
+  const [movements, setMovements] = useState<InventoryMovementDTO[]>([]);
+  const [mvTypeFilter, setMvTypeFilter] = useState<string>();
+  const [mvInvTypeFilter, setMvInvTypeFilter] = useState<string>();
+  const [loading, setLoading] = useState(true);
+
+  const [issueOpen, setIssueOpen] = useState(false);
+  const [issWh, setIssWh] = useState<number>();
+  const [issItem, setIssItem] = useState<number>();
+  const [issQty, setIssQty] = useState("1");
+  const [issDate, setIssDate] = useState(dayjs().format("YYYY-MM-DD"));
+  const [issReason, setIssReason] = useState("sale");
+  const [issNote, setIssNote] = useState("");
+  const [saving, setSaving] = useState(false);
+
+  const pageTitle =
+    mode === "finished" ? "正品库存" : mode === "gift" ? "赠品库存" : mode === "consumable" ? "耗材库存" : "库存流水";
+
+  useEffect(() => {
+    l1Api.entities().then((es) => {
+      setEntities(es);
+      if (es.length > 0 && !entityId) setEntityId(es[0].id);
+    }).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (!entityId) return;
+    Promise.all([coffeeApi.warehouses(entityId), coffeeApi.items(entityId)])
+      .then(([whs, its]) => {
+        setWarehouses(whs);
+        setItems(its);
+      })
+      .catch(() => {});
+  }, [entityId]);
+
+  const loadData = useCallback(async () => {
+    if (!entityId) return;
+    setLoading(true);
+    try {
+      if (mode === "movements") {
+        const mvs = await coffeeReceiptApi.inventoryMovements({
+          entity_id: entityId,
+          warehouse_id: warehouseId,
+          inventory_type: mvInvTypeFilter,
+          movement_type: mvTypeFilter,
+        });
+        setMovements(mvs);
+      } else {
+        const [bals, iss] = await Promise.all([
+          coffeeReceiptApi.inventoryBalances({
+            entity_id: entityId,
+            warehouse_id: warehouseId,
+            inventory_type: mode,
+            search: search || undefined,
+          }),
+          coffeeReceiptApi.inventoryIssues(entityId, mode),
+        ]);
+        setBalances(bals);
+        setIssues(iss);
+      }
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : "加载库存数据失败");
+    } finally {
+      setLoading(false);
+    }
+  }, [entityId, mode, warehouseId, search, mvInvTypeFilter, mvTypeFilter, onNotify]);
+
+  useEffect(() => {
+    void loadData();
+  }, [loadData]);
+
+  const submitIssue = async () => {
+    if (!entityId || !issWh || !issItem) {
+      onNotify("请选择仓库和货品");
+      return;
+    }
+    setSaving(true);
+    try {
+      const created = await coffeeReceiptApi.createInventoryIssue({
+        entity_id: entityId,
+        warehouse_id: issWh,
+        item_id: issItem,
+        inventory_type: mode === "movements" ? undefined : mode,
+        qty: issQty,
+        issue_date: issDate,
+        reason_type: issReason,
+        note: issNote.trim(),
+      });
+      await coffeeReceiptApi.confirmInventoryIssue(created.id);
+      onNotify(`出库单 ${created.issue_no} 已确认出库`);
+      setIssueOpen(false);
+      await loadData();
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : "出库失败");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div>
+      <div className="wos-page-header">
+        <div className="wos-page-title-row">
+          <h1 className="wos-page-title">{pageTitle}</h1>
+        </div>
+        <div className="wos-header-actions">
+          <Button icon={<ReloadOutlined />} onClick={() => void loadData()}>刷新</Button>
+          {canWrite && mode !== "movements" && (
+            <Button
+              type="primary"
+              icon={<PlusOutlined />}
+              onClick={() => {
+                setIssWh(warehouses.find((w) => w.is_active)?.id);
+                setIssItem(undefined);
+                setIssQty("1");
+                setIssNote("");
+                setIssueOpen(true);
+              }}
+            >
+              简单出库
+            </Button>
+          )}
+        </div>
+      </div>
+
+      <div className="card" style={{ padding: "8px 12px", marginTop: 10 }}>
+        <Space wrap>
+          <Select
+            style={{ width: 180 }}
+            value={entityId}
+            options={entities.map((e) => ({ value: e.id, label: e.name }))}
+            onChange={setEntityId}
+          />
+          <Select
+            allowClear
+            style={{ width: 160 }}
+            placeholder="全部仓库"
+            value={warehouseId}
+            options={warehouses.map((w) => ({ value: w.id, label: w.name }))}
+            onChange={setWarehouseId}
+          />
+          {mode === "movements" ? (
+            <>
+              <Select
+                allowClear
+                style={{ width: 120 }}
+                placeholder="库存类型"
+                value={mvInvTypeFilter}
+                options={[
+                  { value: "finished", label: "正品" },
+                  { value: "gift", label: "赠品" },
+                  { value: "consumable", label: "耗材" },
+                ]}
+                onChange={setMvInvTypeFilter}
+              />
+              <Select
+                allowClear
+                style={{ width: 130 }}
+                placeholder="流水类型"
+                value={mvTypeFilter}
+                options={Object.entries(movementTypeText).map(([k, v]) => ({ value: k, label: v }))}
+                onChange={setMvTypeFilter}
+              />
+            </>
+          ) : (
+            <Input.Search allowClear style={{ width: 220 }} placeholder="SKU / 商品名称" onSearch={setSearch} />
+          )}
+        </Space>
+      </div>
+
+      {mode === "movements" ? (
+        <div className="card" style={{ marginTop: 10 }}>
+          <Table<InventoryMovementDTO>
+            size="small"
+            rowKey="id"
+            loading={loading}
+            dataSource={movements}
+            scroll={{ x: 1100, y: "calc(100vh - 260px)" }}
+            columns={[
+              { title: "流水号", dataIndex: "movement_no", width: 170 },
+              { title: "业务日期", dataIndex: "movement_date", width: 110 },
+              { title: "仓库", dataIndex: "warehouse_name", width: 130 },
+              { title: "SKU", dataIndex: "sku_code", width: 130 },
+              { title: "商品名称", dataIndex: "item_name", width: 180 },
+              { title: "流水类型", width: 100, render: (_, r) => movementTypeText[r.movement_type] ?? r.movement_type },
+              {
+                title: "数量变动",
+                dataIndex: "qty_delta",
+                align: "right",
+                width: 100,
+                render: (v: string) => <span style={{ color: Number(v) >= 0 ? "#389e0d" : "#cf1322" }}>{v}</span>,
+              },
+              { title: "来源单据", width: 140, render: (_, r) => (r.source_type ? `${r.source_type} #${r.source_id || ""}` : "—") },
+              { title: "备注", dataIndex: "note", ellipsis: true },
+            ]}
+          />
+        </div>
+      ) : (
+        <>
+          <div className="card" style={{ marginTop: 10 }}>
+            <Table<InventoryBalanceRowDTO>
+              size="small"
+              rowKey={(r) => `${r.warehouse_id}-${r.item_id}-${r.inventory_type}`}
+              loading={loading}
+              dataSource={balances}
+              pagination={{ pageSize: 50 }}
+              columns={[
+                { title: "仓库", dataIndex: "warehouse_name", width: 150 },
+                { title: "SKU 编码", dataIndex: "sku_code", width: 140 },
+                { title: "商品名称", dataIndex: "item_name" },
+                { title: "单位", dataIndex: "uom_code", width: 70 },
+                { title: "累计入库", dataIndex: "in_qty", align: "right", width: 100 },
+                { title: "累计出库", dataIndex: "out_qty", align: "right", width: 100 },
+                {
+                  title: "当前结存",
+                  dataIndex: "on_hand_qty",
+                  align: "right",
+                  width: 110,
+                  render: (v: string, r) => <strong style={{ color: r.below_safety ? "#d46b08" : undefined }}>{v}</strong>,
+                },
+                { title: "安全库存", dataIndex: "safety_stock_qty", align: "right", width: 100 },
+              ]}
+            />
+          </div>
+          {issues.length > 0 && (
+            <div className="card" style={{ marginTop: 10, padding: 12 }}>
+              <div style={{ fontWeight: 600, marginBottom: 8 }}>出库单记录</div>
+              <Table<InventoryIssueDTO>
+                size="small"
+                rowKey="id"
+                dataSource={issues}
+                pagination={{ pageSize: 10 }}
+                columns={[
+                  { title: "出库单号", dataIndex: "issue_no", width: 165 },
+                  { title: "出库日期", dataIndex: "issue_date", width: 105 },
+                  { title: "仓库", dataIndex: "warehouse_name", width: 130 },
+                  { title: "SKU / 名称", render: (_, r) => `${r.sku_code} ${r.item_name}` },
+                  { title: "数量", dataIndex: "qty", align: "right", width: 90 },
+                  { title: "原因", width: 85, render: (_, r) => issueReasonText[r.reason_type] ?? r.reason_type },
+                  { title: "状态", width: 85, render: (_, r) => <Tag color={r.status === "confirmed" ? "green" : "default"}>{r.status === "confirmed" ? "已确认" : "草稿"}</Tag> },
+                  { title: "备注", dataIndex: "note", ellipsis: true },
+                ]}
+              />
+            </div>
+          )}
+        </>
+      )}
+
+      <Drawer
+        open={issueOpen}
+        title={`简单出库 · ${pageTitle}`}
+        width={480}
+        onClose={() => !saving && setIssueOpen(false)}
+        footer={
+          <Space style={{ float: "right" }}>
+            <Button onClick={() => setIssueOpen(false)}>取消</Button>
+            <Button type="primary" loading={saving} onClick={() => void submitIssue()}>确认出库</Button>
+          </Space>
+        }
+      >
+        <Alert type="info" showIcon message="出库严格校验可用结存，库存不足时阻止出库并提示可用数量。" style={{ marginBottom: 12 }} />
+        <Space direction="vertical" style={{ width: "100%" }} size={12}>
+          <Select
+            style={{ width: "100%" }}
+            placeholder="出库仓库"
+            value={issWh}
+            options={warehouses.filter((w) => w.is_active).map((w) => ({ value: w.id, label: w.name }))}
+            onChange={setIssWh}
+          />
+          <Select
+            showSearch
+            optionFilterProp="label"
+            style={{ width: "100%" }}
+            placeholder="选择商品"
+            value={issItem}
+            options={items
+              .filter((i) => i.is_active && (mode === "movements" || i.item_type === mode))
+              .map((i) => ({ value: i.id, label: `${i.sku_code} · ${i.name}` }))}
+            onChange={setIssItem}
+          />
+          <Input placeholder="实际出库数量" value={issQty} onChange={(e) => setIssQty(e.target.value)} />
+          <Input type="date" value={issDate} onChange={(e) => setIssDate(e.target.value)} />
+          <Select
+            style={{ width: "100%" }}
+            value={issReason}
+            options={Object.entries(issueReasonText).map(([k, v]) => ({ value: k, label: v }))}
+            onChange={setIssReason}
+          />
+          <Input.TextArea rows={3} placeholder="备注（可选）" value={issNote} onChange={(e) => setIssNote(e.target.value)} />
+        </Space>
+      </Drawer>
+    </div>
+  );
+}

@@ -1,0 +1,882 @@
+"""Conservative read-only reconciliation between Coffee PurchaseSources and public Treasury records."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.core.errors import AppError
+from app.core.precision import quantize_money
+from app.modules.foundation.deps import CurrentUser
+from app.modules.foundation.models import Party
+from app.modules.foundation.service import write_audit_log
+from app.modules.treasury.models import (
+    BankTransaction,
+    Invoice,
+    OperatingExpense,
+    PersonalAdvance,
+    PersonalAdvanceItem,
+)
+
+from .models import CoffeePurchaseFinanceLink, PurchaseSource
+from .schemas import (
+    FinanceCandidateOut,
+    FinanceCheckSummaryOut,
+    FinanceLinkCreateRequest,
+    FinanceLinkRecordOut,
+    FinanceReconciliationDetailOut,
+)
+
+FINANCE_READ_ROLES = {"owner", "finance_approver", "finance_clerk", "viewer"}
+FINANCE_WRITE_ROLES = {"owner", "finance_approver", "finance_clerk"}
+
+
+def _can_read_finance(actor: CurrentUser | None) -> bool:
+    if actor is None:
+        return True
+    return bool(actor.roles & FINANCE_READ_ROLES)
+
+
+def _require_finance_write(actor: CurrentUser) -> None:
+    if not (actor.roles & FINANCE_WRITE_ROLES):
+        raise AppError("FORBIDDEN", "仅财务授权人员可关联或解除采购财务记录", status_code=403)
+
+
+def _party_name_map(db: Session, party_ids: set[int]) -> dict[int, str]:
+    if not party_ids:
+        return {}
+    rows = db.execute(select(Party.id, Party.name).where(Party.id.in_(party_ids))).all()
+    return {pid: name for pid, name in rows}
+
+
+def _adv_status_label(st: str) -> str:
+    return {
+        "draft": "草稿(未提交)",
+        "pending_approval": "审核中",
+        "posted": "已批准(待付款)",
+        "settled": "已付款",
+        "rejected": "已驳回",
+    }.get(st, st)
+
+
+def _inv_status_label(inv: Invoice) -> str:
+    if inv.is_red:
+        return "红字发票"
+    return {
+        "pending": "待认证",
+        "verified_deductible": "已认证可抵扣",
+        "non_deductible": "不可抵扣",
+        "void": "作废",
+    }.get(inv.tax_status, inv.tax_status)
+
+
+def _bank_status_label(st: str) -> str:
+    return {
+        "unclaimed": "待认领",
+        "pending_approval": "认领审批中",
+        "claimed_subledger": "已核销子账",
+        "claimed_suspense": "暂挂往来",
+        "claimed_direct": "已确认支出",
+        "claimed_transfer": "内部划转",
+        "ignored": "已忽略",
+    }.get(st, st)
+
+
+def _upsert_auto_link(
+    db: Session,
+    *,
+    source: PurchaseSource,
+    link_kind: str,
+    target_id: int,
+    linked_amount: Decimal | None,
+    match_mode: str,
+    match_basis: str,
+    status: str,
+    actor_id: int,
+) -> None:
+    existing = db.execute(
+        select(CoffeePurchaseFinanceLink).where(
+            CoffeePurchaseFinanceLink.purchase_source_id == source.id,
+            CoffeePurchaseFinanceLink.link_kind == link_kind,
+            CoffeePurchaseFinanceLink.target_id == target_id,
+            CoffeePurchaseFinanceLink.status != "released",
+        )
+    ).scalar_one_or_none()
+    if existing:
+        # Preserve manual confirmation or released decisions
+        return
+    # Also do not re-create if user explicitly released this exact candidate before
+    released_before = db.execute(
+        select(CoffeePurchaseFinanceLink.id).where(
+            CoffeePurchaseFinanceLink.purchase_source_id == source.id,
+            CoffeePurchaseFinanceLink.link_kind == link_kind,
+            CoffeePurchaseFinanceLink.target_id == target_id,
+            CoffeePurchaseFinanceLink.status == "released",
+        )
+    ).first()
+    if released_before:
+        return
+    db.add(
+        CoffeePurchaseFinanceLink(
+            entity_id=source.entity_id,
+            purchase_source_id=source.id,
+            link_kind=link_kind,
+            target_id=target_id,
+            linked_amount=linked_amount,
+            match_mode=match_mode,
+            match_basis=match_basis[:500],
+            status=status,
+            created_by=actor_id,
+        )
+    )
+    db.flush()
+
+
+def _invoice_available_amount(db: Session, inv: Invoice, exclude_source_id: int | None = None) -> Decimal:
+    if inv.tax_status == "void" or inv.is_red:
+        return Decimal("0")
+    q = select(func.coalesce(func.sum(CoffeePurchaseFinanceLink.linked_amount), 0)).where(
+        CoffeePurchaseFinanceLink.link_kind == "invoice",
+        CoffeePurchaseFinanceLink.target_id == inv.id,
+        CoffeePurchaseFinanceLink.status == "active",
+    )
+    if exclude_source_id is not None:
+        q = q.where(CoffeePurchaseFinanceLink.purchase_source_id != exclude_source_id)
+    used = Decimal(db.execute(q).scalar_one() or 0)
+    rem = Decimal(inv.total_amount) - used
+    return rem if rem > Decimal("0") else Decimal("0")
+
+
+def run_conservative_auto_match(db: Session, source: PurchaseSource, actor_id: int) -> None:
+    """Level 1 exact match on platform_order_no; Level 2 candidate match -> pending_confirm."""
+    order_no = (source.platform_order_no or "").strip()
+    eid = source.entity_id
+    ref_date = source.paid_at or source.order_date
+
+    # --- 1. Personal Advances ---
+    pa_exact: list[PersonalAdvance] = []
+    if len(order_no) >= 4:
+        pa_exact = list(
+            db.execute(
+                select(PersonalAdvance).where(
+                    PersonalAdvance.entity_id == eid,
+                    PersonalAdvance.status != "rejected",
+                    PersonalAdvance.memo.contains(order_no, autoescape=True),
+                )
+            ).scalars().all()
+        )
+    if len(pa_exact) == 1:
+        pa = pa_exact[0]
+        _upsert_auto_link(
+            db,
+            source=source,
+            link_kind="personal_advance",
+            target_id=pa.id,
+            linked_amount=pa.total_amount,
+            match_mode="exact",
+            match_basis=f"一级强匹配：个人垫付备注含订单号 {order_no}",
+            status="active",
+            actor_id=actor_id,
+        )
+        # Cascade invoices attached to this personal advance
+        pa_items = db.execute(
+            select(PersonalAdvanceItem).where(
+                PersonalAdvanceItem.advance_id == pa.id,
+                PersonalAdvanceItem.is_active_binding.is_(True),
+            )
+        ).scalars().all()
+        for pi in pa_items:
+            inv = db.get(Invoice, pi.invoice_id)
+            if inv and inv.entity_id == eid and inv.direction == "input" and inv.tax_status != "void":
+                avail = _invoice_available_amount(db, inv, exclude_source_id=source.id)
+                if avail > Decimal("0"):
+                    _upsert_auto_link(
+                        db,
+                        source=source,
+                        link_kind="invoice",
+                        target_id=inv.id,
+                        linked_amount=min(avail, Decimal(pi.amount)),
+                        match_mode="exact",
+                        match_basis=f"一级强匹配：经由个人垫付 {pa.advance_no} 关联发票",
+                        status="active",
+                        actor_id=actor_id,
+                    )
+    elif len(pa_exact) > 1:
+        for pa in pa_exact[:5]:
+            _upsert_auto_link(
+                db,
+                source=source,
+                link_kind="personal_advance",
+                target_id=pa.id,
+                linked_amount=pa.total_amount,
+                match_mode="candidate",
+                match_basis=f"多笔个人垫付含订单号 {order_no}，需人工确认",
+                status="pending_confirm",
+                actor_id=actor_id,
+            )
+    elif source.paid_amount is not None and source.paid_amount > Decimal("0") and ref_date is not None:
+        q_cand = select(PersonalAdvance).where(
+            PersonalAdvance.entity_id == eid,
+            PersonalAdvance.status != "rejected",
+            PersonalAdvance.total_amount == source.paid_amount,
+            PersonalAdvance.claim_date >= ref_date - timedelta(days=14),
+            PersonalAdvance.claim_date <= ref_date + timedelta(days=30),
+        )
+        if source.payer_party_id is not None:
+            q_cand = q_cand.where(PersonalAdvance.employee_party_id == source.payer_party_id)
+        for pa in db.execute(q_cand.limit(5)).scalars().all():
+            _upsert_auto_link(
+                db,
+                source=source,
+                link_kind="personal_advance",
+                target_id=pa.id,
+                linked_amount=pa.total_amount,
+                match_mode="candidate",
+                match_basis="二级候选：同主体、金额一致且日期相近，需人工确认",
+                status="pending_confirm",
+                actor_id=actor_id,
+            )
+
+    # --- 2. Operating Expenses ---
+    if len(order_no) >= 4:
+        oe_exact = list(
+            db.execute(
+                select(OperatingExpense).where(
+                    OperatingExpense.entity_id == eid,
+                    OperatingExpense.description.contains(order_no, autoescape=True),
+                )
+            ).scalars().all()
+        )
+        mode_oe = "exact" if len(oe_exact) == 1 else "candidate"
+        status_oe = "active" if len(oe_exact) == 1 else "pending_confirm"
+        for oe in oe_exact[:5]:
+            _upsert_auto_link(
+                db,
+                source=source,
+                link_kind="operating_expense",
+                target_id=oe.id,
+                linked_amount=oe.amount,
+                match_mode=mode_oe,
+                match_basis=(
+                    f"一级强匹配：费用摘要含订单号 {order_no}"
+                    if mode_oe == "exact"
+                    else f"多笔费用摘要含订单号 {order_no}，需人工确认"
+                ),
+                status=status_oe,
+                actor_id=actor_id,
+            )
+
+    # --- 3. Input Invoices (strictly direction='input', same entity) ---
+    if len(order_no) >= 4:
+        inv_exact = list(
+            db.execute(
+                select(Invoice).where(
+                    Invoice.entity_id == eid,
+                    Invoice.direction == "input",
+                    Invoice.tax_status != "void",
+                    Invoice.is_red.is_(False),
+                    Invoice.remark.contains(order_no, autoescape=True),
+                )
+            ).scalars().all()
+        )
+        for inv in inv_exact[:5]:
+            avail = _invoice_available_amount(db, inv, exclude_source_id=source.id)
+            if avail <= Decimal("0"):
+                continue
+            amt_ok = source.paid_amount is None or Decimal(inv.total_amount) == source.paid_amount
+            if len(inv_exact) == 1 and amt_ok:
+                _upsert_auto_link(
+                    db,
+                    source=source,
+                    link_kind="invoice",
+                    target_id=inv.id,
+                    linked_amount=min(avail, Decimal(inv.total_amount)),
+                    match_mode="exact",
+                    match_basis=f"一级强匹配：进项发票备注含订单号 {order_no}",
+                    status="active",
+                    actor_id=actor_id,
+                )
+            else:
+                _upsert_auto_link(
+                    db,
+                    source=source,
+                    link_kind="invoice",
+                    target_id=inv.id,
+                    linked_amount=min(avail, Decimal(inv.total_amount)),
+                    match_mode="candidate",
+                    match_basis=f"进项发票含订单号 {order_no}（金额差异或多张候选），需人工确认",
+                    status="pending_confirm",
+                    actor_id=actor_id,
+                )
+
+    # --- 4. Bank Transactions (direction='out', same entity) ---
+    bt_exact: list[BankTransaction] = []
+    if len(order_no) >= 4:
+        bt_exact = list(
+            db.execute(
+                select(BankTransaction).where(
+                    BankTransaction.entity_id == eid,
+                    BankTransaction.direction == "out",
+                    BankTransaction.claim_status != "ignored",
+                    BankTransaction.raw_summary.contains(order_no, autoescape=True),
+                )
+            ).scalars().all()
+        )
+    if len(bt_exact) == 1:
+        bt = bt_exact[0]
+        _upsert_auto_link(
+            db,
+            source=source,
+            link_kind="bank_tx",
+            target_id=bt.id,
+            linked_amount=bt.amount,
+            match_mode="exact",
+            match_basis=f"一级强匹配：银行流水摘要含订单号 {order_no}",
+            status="active",
+            actor_id=actor_id,
+        )
+    elif len(bt_exact) > 1:
+        for bt in bt_exact[:5]:
+            _upsert_auto_link(
+                db,
+                source=source,
+                link_kind="bank_tx",
+                target_id=bt.id,
+                linked_amount=bt.amount,
+                match_mode="candidate",
+                match_basis=f"多笔银行流水含订单号 {order_no}，需人工确认",
+                status="pending_confirm",
+                actor_id=actor_id,
+            )
+    elif source.paid_amount is not None and source.paid_amount > Decimal("0") and ref_date is not None:
+        q_bt = select(BankTransaction).where(
+            BankTransaction.entity_id == eid,
+            BankTransaction.direction == "out",
+            BankTransaction.claim_status != "ignored",
+            BankTransaction.amount == source.paid_amount,
+            BankTransaction.tx_date >= ref_date - timedelta(days=7),
+            BankTransaction.tx_date <= ref_date + timedelta(days=14),
+        )
+        for bt in db.execute(q_bt.limit(5)).scalars().all():
+            _upsert_auto_link(
+                db,
+                source=source,
+                link_kind="bank_tx",
+                target_id=bt.id,
+                linked_amount=bt.amount,
+                match_mode="candidate",
+                match_basis="二级候选：同主体、付款金额与日期相近，需人工确认",
+                status="pending_confirm",
+                actor_id=actor_id,
+            )
+    db.flush()
+
+
+def build_reconciliation_detail(
+    db: Session,
+    source: PurchaseSource,
+    actor: CurrentUser | None = None,
+    *,
+    auto_refresh: bool = False,
+) -> FinanceReconciliationDetailOut:
+    if auto_refresh and actor is not None:
+        run_conservative_auto_match(db, source, actor.id)
+
+    links = db.execute(
+        select(CoffeePurchaseFinanceLink)
+        .where(
+            CoffeePurchaseFinanceLink.purchase_source_id == source.id,
+            CoffeePurchaseFinanceLink.status != "released",
+        )
+        .order_by(CoffeePurchaseFinanceLink.id)
+    ).scalars().all()
+
+    can_read = _can_read_finance(actor)
+    out_links: list[FinanceLinkRecordOut] = []
+
+    pa_statuses: list[str] = []
+    pa_pending = False
+    exp_statuses: list[str] = []
+    inv_active_total = Decimal("0")
+    inv_pending = False
+    pay_active_total = Decimal("0")
+    pay_pending = False
+
+    # Preload party names if needed
+    party_ids: set[int] = set()
+    pa_map: dict[int, PersonalAdvance] = {}
+    oe_map: dict[int, OperatingExpense] = {}
+    inv_map: dict[int, Invoice] = {}
+    bt_map: dict[int, BankTransaction] = {}
+
+    for lk in links:
+        if lk.link_kind == "personal_advance":
+            obj = db.get(PersonalAdvance, lk.target_id)
+            if obj:
+                pa_map[obj.id] = obj
+                party_ids.add(obj.employee_party_id)
+        elif lk.link_kind == "operating_expense":
+            obj = db.get(OperatingExpense, lk.target_id)
+            if obj:
+                oe_map[obj.id] = obj
+                if obj.party_id:
+                    party_ids.add(obj.party_id)
+        elif lk.link_kind == "invoice":
+            obj = db.get(Invoice, lk.target_id)
+            if obj:
+                inv_map[obj.id] = obj
+                if obj.party_id:
+                    party_ids.add(obj.party_id)
+        elif lk.link_kind == "bank_tx":
+            obj = db.get(BankTransaction, lk.target_id)
+            if obj:
+                bt_map[obj.id] = obj
+                if obj.party_id:
+                    party_ids.add(obj.party_id)
+
+    pnames = _party_name_map(db, party_ids)
+
+    for lk in links:
+        if lk.link_kind == "personal_advance":
+            pa = pa_map.get(lk.target_id)
+            if not pa:
+                continue
+            if lk.status == "pending_confirm":
+                pa_pending = True
+            else:
+                pa_statuses.append(pa.status)
+                exp_statuses.append(pa.status)
+                if pa.status == "settled":
+                    pay_active_total += Decimal(pa.total_amount)
+            if can_read:
+                out_links.append(
+                    FinanceLinkRecordOut(
+                        id=lk.id,
+                        link_kind=lk.link_kind,
+                        target_id=lk.target_id,
+                        doc_no=pa.advance_no,
+                        doc_date=pa.claim_date.isoformat(),
+                        party_name=pnames.get(pa.employee_party_id, f"往来 #{pa.employee_party_id}"),
+                        amount=str(quantize_money(pa.total_amount)),
+                        linked_amount=str(quantize_money(lk.linked_amount)) if lk.linked_amount is not None else None,
+                        live_status=pa.status,
+                        live_status_label=_adv_status_label(pa.status),
+                        match_mode=lk.match_mode,
+                        match_basis=lk.match_basis,
+                        status=lk.status,
+                        extra_info={"memo": pa.memo},
+                        created_at=lk.created_at,
+                    )
+                )
+        elif lk.link_kind == "operating_expense":
+            oe = oe_map.get(lk.target_id)
+            if not oe:
+                continue
+            if lk.status == "active":
+                exp_statuses.append("posted" if oe.journal_entry_id else "pending_approval")
+            if can_read:
+                out_links.append(
+                    FinanceLinkRecordOut(
+                        id=lk.id,
+                        link_kind=lk.link_kind,
+                        target_id=lk.target_id,
+                        doc_no=oe.expense_no,
+                        doc_date=oe.expense_date.isoformat(),
+                        party_name=pnames.get(oe.party_id, "") if oe.party_id else "",
+                        amount=str(quantize_money(oe.amount)),
+                        linked_amount=str(quantize_money(lk.linked_amount)) if lk.linked_amount is not None else None,
+                        live_status=oe.allocation_status,
+                        live_status_label="已过账费用" if oe.journal_entry_id else "草稿费用",
+                        match_mode=lk.match_mode,
+                        match_basis=lk.match_basis,
+                        status=lk.status,
+                        extra_info={"description": oe.description},
+                        created_at=lk.created_at,
+                    )
+                )
+        elif lk.link_kind == "invoice":
+            inv = inv_map.get(lk.target_id)
+            if not inv:
+                continue
+            if lk.status == "pending_confirm":
+                inv_pending = True
+            elif inv.tax_status != "void":
+                eff_amt = lk.linked_amount if lk.linked_amount is not None else Decimal(inv.total_amount)
+                if inv.is_red:
+                    inv_active_total -= abs(eff_amt)
+                else:
+                    inv_active_total += eff_amt
+            if can_read:
+                out_links.append(
+                    FinanceLinkRecordOut(
+                        id=lk.id,
+                        link_kind=lk.link_kind,
+                        target_id=lk.target_id,
+                        doc_no=inv.invoice_no,
+                        doc_date=inv.issue_date.isoformat(),
+                        party_name=inv.counterparty_name,
+                        amount=str(quantize_money(inv.total_amount)),
+                        linked_amount=str(quantize_money(lk.linked_amount)) if lk.linked_amount is not None else None,
+                        live_status=inv.tax_status,
+                        live_status_label=_inv_status_label(inv),
+                        match_mode=lk.match_mode,
+                        match_basis=lk.match_basis,
+                        status=lk.status,
+                        extra_info={"is_red": inv.is_red, "original_invoice_no": inv.original_invoice_no},
+                        created_at=lk.created_at,
+                    )
+                )
+        elif lk.link_kind == "bank_tx":
+            bt = bt_map.get(lk.target_id)
+            if not bt:
+                continue
+            if lk.status == "pending_confirm":
+                pay_pending = True
+            elif bt.claim_status != "ignored":
+                pay_active_total += lk.linked_amount if lk.linked_amount is not None else Decimal(bt.amount)
+            if can_read:
+                out_links.append(
+                    FinanceLinkRecordOut(
+                        id=lk.id,
+                        link_kind=lk.link_kind,
+                        target_id=lk.target_id,
+                        doc_no=f"BTX-{bt.id}",
+                        doc_date=bt.tx_date.isoformat(),
+                        party_name=bt.counterparty_raw or (pnames.get(bt.party_id, "") if bt.party_id else ""),
+                        amount=str(quantize_money(bt.amount)),
+                        linked_amount=str(quantize_money(lk.linked_amount)) if lk.linked_amount is not None else None,
+                        live_status=bt.claim_status,
+                        live_status_label=_bank_status_label(bt.claim_status),
+                        match_mode=lk.match_mode,
+                        match_basis=lk.match_basis,
+                        status=lk.status,
+                        extra_info={"raw_summary": bt.raw_summary},
+                        created_at=lk.created_at,
+                    )
+                )
+
+    # Derive the 4 independent statuses
+    if pa_statuses:
+        pa_status = "linked"
+    elif pa_pending:
+        pa_status = "pending_confirm"
+    else:
+        pa_status = "unlinked"
+
+    if any(s == "settled" for s in exp_statuses):
+        exp_status = "paid"
+    elif any(s == "posted" for s in exp_statuses):
+        exp_status = "approved"
+    elif any(s == "pending_approval" for s in exp_statuses):
+        exp_status = "in_review"
+    elif any(s == "draft" for s in exp_statuses):
+        exp_status = "unsubmitted"
+    else:
+        exp_status = "unlinked"
+
+    paid_ref = Decimal(source.paid_amount) if source.paid_amount is not None else None
+    if inv_active_total > Decimal("0"):
+        if paid_ref is not None and paid_ref > Decimal("0") and inv_active_total < paid_ref:
+            inv_status = "partial"
+        else:
+            inv_status = "linked"
+    elif inv_pending:
+        inv_status = "pending_confirm"
+    else:
+        inv_status = "unobtained"
+
+    if pay_active_total > Decimal("0"):
+        if paid_ref is not None and paid_ref > Decimal("0") and pay_active_total < paid_ref:
+            pay_status = "partial"
+        else:
+            pay_status = "paid"
+    elif pay_pending:
+        pay_status = "unpaid"
+    elif exp_statuses:
+        pay_status = "unpaid"
+    else:
+        pay_status = "unlinked"
+
+    pending_cnt = sum(1 for lk in links if lk.status == "pending_confirm")
+    active_cnt = sum(1 for lk in links if lk.status == "active")
+    if pay_status == "paid" and inv_status == "linked" and pending_cnt == 0:
+        overall = "completed"
+    elif active_cnt > 0 or pending_cnt > 0:
+        overall = "partial"
+    else:
+        overall = "incomplete"
+
+    return FinanceReconciliationDetailOut(
+        purchase_source_id=source.id,
+        summary=FinanceCheckSummaryOut(
+            personal_advance_status=pa_status,
+            expense_status=exp_status,
+            invoice_status=inv_status,
+            payment_status=pay_status,
+            overall_status=overall,
+            pending_confirm_count=pending_cnt,
+            matched_count=active_cnt,
+        ),
+        links=out_links,
+    )
+
+
+def search_finance_candidates(
+    db: Session,
+    source: PurchaseSource,
+    kind: str,
+    keyword: str,
+    actor: CurrentUser,
+) -> list[FinanceCandidateOut]:
+    if not _can_read_finance(actor):
+        raise AppError("FORBIDDEN", "当前账号无权查询公共财务记录", status_code=403)
+    eid = source.entity_id
+    kw = keyword.strip()
+    out: list[FinanceCandidateOut] = []
+
+    if kind == "personal_advance":
+        q = select(PersonalAdvance).where(PersonalAdvance.entity_id == eid).order_by(PersonalAdvance.id.desc())
+        if kw:
+            q = q.where(
+                PersonalAdvance.advance_no.contains(kw, autoescape=True)
+                | PersonalAdvance.memo.contains(kw, autoescape=True)
+            )
+        rows = db.execute(q.limit(30)).scalars().all()
+        pnames = _party_name_map(db, {r.employee_party_id for r in rows})
+        for r in rows:
+            out.append(
+                FinanceCandidateOut(
+                    link_kind="personal_advance",
+                    target_id=r.id,
+                    doc_no=r.advance_no,
+                    doc_date=r.claim_date.isoformat(),
+                    party_name=pnames.get(r.employee_party_id, ""),
+                    amount=str(quantize_money(r.total_amount)),
+                    live_status=r.status,
+                    live_status_label=_adv_status_label(r.status),
+                    memo=r.memo,
+                )
+            )
+    elif kind == "operating_expense":
+        q = select(OperatingExpense).where(OperatingExpense.entity_id == eid).order_by(OperatingExpense.id.desc())
+        if kw:
+            q = q.where(
+                OperatingExpense.expense_no.contains(kw, autoescape=True)
+                | OperatingExpense.description.contains(kw, autoescape=True)
+            )
+        rows = db.execute(q.limit(30)).scalars().all()
+        pnames = _party_name_map(db, {r.party_id for r in rows if r.party_id})
+        for r in rows:
+            out.append(
+                FinanceLinkCandidate := FinanceCandidateOut(
+                    link_kind="operating_expense",
+                    target_id=r.id,
+                    doc_no=r.expense_no,
+                    doc_date=r.expense_date.isoformat(),
+                    party_name=pnames.get(r.party_id, "") if r.party_id else "",
+                    amount=str(quantize_money(r.amount)),
+                    live_status=r.allocation_status,
+                    live_status_label="已过账费用" if r.journal_entry_id else "草稿费用",
+                    memo=r.description,
+                )
+            )
+    elif kind == "invoice":
+        q = select(Invoice).where(
+            Invoice.entity_id == eid,
+            Invoice.direction == "input",
+            Invoice.tax_status != "void",
+        ).order_by(Invoice.id.desc())
+        if kw:
+            q = q.where(
+                Invoice.invoice_no.contains(kw, autoescape=True)
+                | Invoice.counterparty_name.contains(kw, autoescape=True)
+                | Invoice.remark.contains(kw, autoescape=True)
+            )
+        rows = db.execute(q.limit(30)).scalars().all()
+        for r in rows:
+            out.append(
+                FinanceCandidateOut(
+                    link_kind="invoice",
+                    target_id=r.id,
+                    doc_no=r.invoice_no,
+                    doc_date=r.issue_date.isoformat(),
+                    party_name=r.counterparty_name,
+                    amount=str(quantize_money(r.total_amount)),
+                    live_status=r.tax_status,
+                    live_status_label=_inv_status_label(r),
+                    memo=r.remark,
+                )
+            )
+    elif kind == "bank_tx":
+        q = select(BankTransaction).where(
+            BankTransaction.entity_id == eid,
+            BankTransaction.direction == "out",
+            BankTransaction.claim_status != "ignored",
+        ).order_by(BankTransaction.id.desc())
+        if kw:
+            q = q.where(
+                BankTransaction.counterparty_raw.contains(kw, autoescape=True)
+                | BankTransaction.raw_summary.contains(kw, autoescape=True)
+            )
+        rows = db.execute(q.limit(30)).scalars().all()
+        for r in rows:
+            out.append(
+                FinanceCandidateOut(
+                    link_kind="bank_tx",
+                    target_id=r.id,
+                    doc_no=f"BTX-{r.id}",
+                    doc_date=r.tx_date.isoformat(),
+                    party_name=r.counterparty_raw,
+                    amount=str(quantize_money(r.amount)),
+                    live_status=r.claim_status,
+                    live_status_label=_bank_status_label(r.claim_status),
+                    memo=r.raw_summary,
+                )
+            )
+    else:
+        raise AppError("INVALID_LINK_KIND", f"不支持的财务类型: {kind}", status_code=400)
+    return out
+
+
+def create_manual_finance_link(
+    db: Session,
+    source: PurchaseSource,
+    payload: FinanceLinkCreateRequest,
+    actor: CurrentUser,
+) -> FinanceLinkRecordOut:
+    _require_finance_write(actor)
+    eid = source.entity_id
+    kind = payload.link_kind
+    tid = payload.target_id
+    linked_amt = payload.linked_amount
+
+    if kind == "personal_advance":
+        target = db.get(PersonalAdvance, tid)
+        if not target or target.entity_id != eid:
+            raise AppError("TARGET_NOT_FOUND", "个人垫付单不存在或不属于当前经营主体", status_code=404)
+        if linked_amt is None:
+            linked_amt = Decimal(target.total_amount)
+    elif kind == "operating_expense":
+        target = db.get(OperatingExpense, tid)
+        if not target or target.entity_id != eid:
+            raise AppError("TARGET_NOT_FOUND", "报销/费用单不存在或不属于当前经营主体", status_code=404)
+        if linked_amt is None:
+            linked_amt = Decimal(target.amount)
+    elif kind == "invoice":
+        target = db.get(Invoice, tid)
+        if not target or target.entity_id != eid or target.direction != "input":
+            raise AppError("TARGET_NOT_FOUND", "取得发票不存在或不属于当前经营主体", status_code=404)
+        if target.tax_status == "void":
+            raise AppError("VOID_INVOICE", "作废发票不可关联", status_code=409)
+        if not target.is_red:
+            avail = _invoice_available_amount(db, target, exclude_source_id=source.id)
+            req_amt = linked_amt if linked_amt is not None else Decimal(target.total_amount)
+            if req_amt <= Decimal("0") or req_amt > avail:
+                raise AppError(
+                    "INVOICE_AMOUNT_EXCEEDED",
+                    f"发票 {target.invoice_no} 可用未关联余额为 {avail}，不可重复或超额关联 {req_amt}",
+                    status_code=409,
+                )
+            linked_amt = req_amt
+        else:
+            linked_amt = abs(Decimal(target.total_amount))
+    elif kind == "bank_tx":
+        target = db.get(BankTransaction, tid)
+        if not target or target.entity_id != eid or target.direction != "out":
+            raise AppError("TARGET_NOT_FOUND", "银行付款流水不存在或不属于当前经营主体", status_code=404)
+        if linked_amt is None:
+            linked_amt = Decimal(target.amount)
+    else:
+        raise AppError("INVALID_LINK_KIND", "不支持的财务关联类型", status_code=400)
+
+    existing = db.execute(
+        select(CoffeePurchaseFinanceLink).where(
+            CoffeePurchaseFinanceLink.purchase_source_id == source.id,
+            CoffeePurchaseFinanceLink.link_kind == kind,
+            CoffeePurchaseFinanceLink.target_id == tid,
+            CoffeePurchaseFinanceLink.status != "released",
+        )
+    ).scalar_one_or_none()
+    if existing:
+        existing.status = "active"
+        existing.match_mode = "manual"
+        existing.match_basis = payload.match_basis.strip()
+        existing.linked_amount = linked_amt
+        existing.goods_receipt_id = payload.goods_receipt_id or existing.goods_receipt_id
+        lk = existing
+    else:
+        lk = CoffeePurchaseFinanceLink(
+            entity_id=eid,
+            purchase_source_id=source.id,
+            goods_receipt_id=payload.goods_receipt_id,
+            link_kind=kind,
+            target_id=tid,
+            linked_amount=linked_amt,
+            match_mode="manual",
+            match_basis=payload.match_basis.strip(),
+            status="active",
+            created_by=actor.id,
+        )
+        db.add(lk)
+    db.flush()
+    write_audit_log(
+        db,
+        actor_user_id=actor.id,
+        actor_username=actor.username,
+        action="coffee.purchase_finance.link",
+        resource_type="coffee_purchase_finance_link",
+        resource_id=lk.id,
+        after_snapshot={
+            "purchase_source_id": source.id,
+            "link_kind": kind,
+            "target_id": tid,
+            "linked_amount": str(linked_amt),
+            "match_basis": lk.match_basis,
+        },
+        ip_address=actor.ip_address,
+    )
+    db.commit()
+    detail = build_reconciliation_detail(db, source, actor, auto_refresh=False)
+    for rec in detail.links:
+        if rec.id == lk.id:
+            return rec
+    raise AppError("LINK_SERIALIZE_ERROR", "关联已保存但读取失败", status_code=500)
+
+
+def release_finance_link(
+    db: Session,
+    source: PurchaseSource,
+    link_id: int,
+    reason: str,
+    actor: CurrentUser,
+) -> None:
+    _require_finance_write(actor)
+    lk = db.execute(
+        select(CoffeePurchaseFinanceLink)
+        .where(
+            CoffeePurchaseFinanceLink.id == link_id,
+            CoffeePurchaseFinanceLink.purchase_source_id == source.id,
+        )
+        .with_for_update()
+    ).scalar_one_or_none()
+    if not lk:
+        raise AppError("LINK_NOT_FOUND", "财务关联记录不存在", status_code=404)
+    if lk.status == "released":
+        return
+    lk.status = "released"
+    lk.released_by = actor.id
+    lk.released_at = datetime.now(timezone.utc)
+    lk.release_reason = reason.strip()
+    write_audit_log(
+        db,
+        actor_user_id=actor.id,
+        actor_username=actor.username,
+        action="coffee.purchase_finance.release",
+        resource_type="coffee_purchase_finance_link",
+        resource_id=lk.id,
+        after_snapshot={"release_reason": lk.release_reason, "target_id": lk.target_id, "link_kind": lk.link_kind},
+        ip_address=actor.ip_address,
+    )
+    db.commit()

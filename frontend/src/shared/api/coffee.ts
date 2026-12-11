@@ -15,7 +15,7 @@ export interface CoffeeItemDTO {
   entity_id: number;
   sku_code: string;
   name: string;
-  item_type: "finished" | "consumable";
+  item_type: "finished" | "gift" | "consumable";
   category: string;
   uom_code: string;
   barcode: string;
@@ -157,6 +157,7 @@ export interface InventoryMovementDTO {
   shortage_qty: string;
   is_negative_stock: boolean;
   source_type: string | null;
+  source_id: string | null;
   journal_entry_id: number | null;
   note: string;
   created_at: string;
@@ -229,7 +230,7 @@ export const coffeeApi = {
     entity_id: number;
     sku_code: string;
     name: string;
-    item_type: "finished" | "consumable";
+    item_type: "finished" | "gift" | "consumable";
     category?: string;
     uom_code: string;
     packaging_mode: "bom" | "none";
@@ -314,29 +315,11 @@ export const coffeeApi = {
     const q = qs.toString();
     return req<SalesOrderLedgerDTO[]>(q ? `/api/v1/coffee/sales-orders?${q}` : "/api/v1/coffee/sales-orders");
   },
-  createSalesOrder: (payload: {
-    entity_id: number;
-    order_no: string;
-    platform?: string;
-    shop_name?: string;
-    order_status: string;
-    order_date: string;
-    lines: Array<{ sku_code: string; goods_name?: string; qty: string; unit_price: string; line_amount: string }>;
-  }) => req<SalesOrderLedgerDTO>("/api/v1/coffee/sales-orders", { method: "POST", body: JSON.stringify(payload) }),
   syncSalesFromImports: (entityId?: number) =>
     req<SalesSyncResultDTO>(
       entityId ? `/api/v1/coffee/sales-orders/sync-from-imports?entity_id=${entityId}` : "/api/v1/coffee/sales-orders/sync-from-imports",
       { method: "POST" },
     ),
-  dispatchSalesOrders: (payload: {
-    entity_id: number;
-    warehouse_id: number;
-    sales_order_ids?: number[];
-    allow_negative: boolean;
-    note?: string;
-  }) => req<SalesDispatchBatchResultDTO>("/api/v1/coffee/sales-orders/dispatch", { method: "POST", body: JSON.stringify(payload) }),
-  salesDispatches: (entityId?: number) =>
-    req<SalesDispatchDTO[]>(entityId ? `/api/v1/coffee/sales-dispatches?entity_id=${entityId}` : "/api/v1/coffee/sales-dispatches"),
 };
 
 export interface SalesOrderLineDTO {
@@ -349,6 +332,12 @@ export interface SalesOrderLineDTO {
   qty: string;
   unit_price: string;
   line_amount: string;
+  actual_outbound_qty: string;
+  fifo_unit_cost: string | null;
+  fifo_cost_total: string | null;
+  gross_profit: string | null;
+  gross_margin: string | null;
+  outbound_details: Array<{date: string; movement_no: string; quantity: string; cost_error: boolean; batches: Array<{lot_id: number; receipt_date: string | null; quantity: string; unit_cost: string; cost: string}>}>;
 }
 
 export interface SalesDispatchDTO {
@@ -379,7 +368,16 @@ export interface SalesOrderLedgerDTO {
   currency_code: string;
   total_sales_amount: string;
   total_paid_amount: string;
-  dispatch_status: "pending" | "dispatched" | "skipped_cancelled" | "error";
+  total_qty: string;
+  sku_count: number;
+  actual_outbound_qty: string;
+  actual_sales_date: string | null;
+  fifo_cost_total: string | null;
+  amount_difference: string | null;
+  sales_source: string;
+  gross_profit: string | null;
+  gross_margin: string | null;
+  dispatch_status: "pending" | "partial" | "dispatched" | "skipped_cancelled" | "error";
   import_batch_id: number | null;
   dispatch: SalesDispatchDTO | null;
   lines: SalesOrderLineDTO[];
@@ -395,10 +393,235 @@ export interface SalesSyncResultDTO {
   unmatched_skus: string[];
 }
 
-export interface SalesDispatchBatchResultDTO {
-  dispatched_count: number;
-  skipped_count: number;
-  total_cogs_cost: string;
-  negative_stock_orders: number;
-  dispatches: SalesDispatchDTO[];
+
+export interface PlatformOptionDTO {
+  code: string;
+  label: string;
 }
+
+export interface PurchaseSourceDTO {
+  id: number;
+  entity_id: number;
+  platform_code: string;
+  platform_label: string;
+  platform_order_no: string;
+  order_date: string | null;
+  paid_at: string | null;
+  payer_party_id: number | null;
+  payer_name: string | null;
+  supplier_name: string;
+  paid_amount: string | null;
+  currency_code: string;
+  evidence_file_ids: number[];
+  note: string;
+  receipt_count: number;
+  created_at: string;
+}
+
+export interface DirectGoodsReceiptLineDTO {
+  id: number;
+  line_no: number;
+  item_id: number;
+  sku_code: string;
+  item_name: string;
+  inventory_type: "finished" | "gift" | "consumable";
+  uom_code: string;
+  qty_received: string;
+  unit_cost: string;
+  line_cost_total: string;
+  note: string;
+}
+
+export interface FinanceCheckSummaryDTO {
+  personal_advance_status: string;
+  expense_status: string;
+  invoice_status: string;
+  payment_status: string;
+  overall_status: "completed" | "partial" | "incomplete";
+  pending_confirm_count: number;
+  matched_count: number;
+}
+
+export interface DirectGoodsReceiptDTO {
+  id: number;
+  receipt_no: string;
+  erp_receipt_no: string | null;
+  entity_id: number;
+  purchase_source_id: number | null;
+  platform_code: string;
+  platform_label: string;
+  platform_order_no: string;
+  warehouse_id: number;
+  warehouse_name: string;
+  receipt_date: string;
+  status: "draft" | "posted" | "reversed";
+  total_qty: string;
+  item_summary: string;
+  inventory_types: string[];
+  evidence_file_ids: number[];
+  note: string;
+  confirmed_by: number | null;
+  confirmed_at: string | null;
+  reversed_by: number | null;
+  reversed_at: string | null;
+  reverse_reason: string;
+  finance_summary: FinanceCheckSummaryDTO | null;
+  lines: DirectGoodsReceiptLineDTO[];
+  created_at: string;
+}
+
+export interface DirectGoodsReceiptListDTO {
+  items: DirectGoodsReceiptDTO[];
+  total: number;
+  draft_count: number;
+  posted_count: number;
+  incomplete_finance_count: number;
+  page: number;
+  page_size: number;
+}
+
+export interface InventoryBalanceRowDTO {
+  entity_id: number;
+  warehouse_id: number;
+  warehouse_name: string;
+  item_id: number;
+  sku_code: string;
+  item_name: string;
+  inventory_type: "finished" | "gift" | "consumable";
+  uom_code: string;
+  in_qty: string;
+  out_qty: string;
+  on_hand_qty: string;
+  safety_stock_qty: string;
+  below_safety: boolean;
+}
+
+export interface InventoryIssueDTO {
+  id: number;
+  issue_no: string;
+  entity_id: number;
+  warehouse_id: number;
+  warehouse_name: string;
+  item_id: number;
+  sku_code: string;
+  item_name: string;
+  inventory_type: string;
+  uom_code: string;
+  qty: string;
+  issue_date: string;
+  reason_type: string;
+  status: "draft" | "confirmed";
+  evidence_file_ids: number[];
+  note: string;
+  movement_id: number | null;
+  confirmed_at: string | null;
+  created_at: string;
+}
+
+export interface FinanceLinkRecordDTO {
+  id: number;
+  link_kind: "personal_advance" | "operating_expense" | "invoice" | "bank_tx";
+  target_id: number;
+  doc_no: string;
+  doc_date: string | null;
+  party_name: string;
+  amount: string;
+  linked_amount: string | null;
+  live_status: string;
+  live_status_label: string;
+  match_mode: string;
+  match_basis: string;
+  status: "active" | "pending_confirm" | "released";
+  extra_info: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface FinanceReconciliationDetailDTO {
+  purchase_source_id: number;
+  summary: FinanceCheckSummaryDTO;
+  links: FinanceLinkRecordDTO[];
+}
+
+export interface FinanceCandidateDTO {
+  link_kind: "personal_advance" | "operating_expense" | "invoice" | "bank_tx";
+  target_id: number;
+  doc_no: string;
+  doc_date: string | null;
+  party_name: string;
+  amount: string;
+  live_status: string;
+  live_status_label: string;
+  memo: string;
+}
+
+export const coffeeReceiptApi = {
+  platforms: () => req<PlatformOptionDTO[]>("/api/v1/coffee/platforms"),
+  purchaseSource: (id: number) => req<PurchaseSourceDTO>(`/api/v1/coffee/purchase-sources/${id}`),
+  listDirectReceipts: (params: Record<string, string | number | undefined>) => {
+    const qs = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== "") qs.set(k, String(v));
+    });
+    const q = qs.toString();
+    return req<DirectGoodsReceiptListDTO>(q ? `/api/v1/coffee/direct-goods-receipts?${q}` : "/api/v1/coffee/direct-goods-receipts");
+  },
+  getDirectReceipt: (id: number) => req<DirectGoodsReceiptDTO>(`/api/v1/coffee/direct-goods-receipts/${id}`),
+  createDirectReceipt: (payload: unknown) =>
+    req<DirectGoodsReceiptDTO>("/api/v1/coffee/direct-goods-receipts", { method: "POST", body: JSON.stringify(payload) }),
+  updateDirectReceipt: (id: number, payload: unknown) =>
+    req<DirectGoodsReceiptDTO>(`/api/v1/coffee/direct-goods-receipts/${id}`, { method: "PATCH", body: JSON.stringify(payload) }),
+  confirmDirectReceipt: (id: number) =>
+    req<DirectGoodsReceiptDTO>(`/api/v1/coffee/direct-goods-receipts/${id}/confirm`, { method: "POST" }),
+  reverseDirectReceipt: (id: number, reason: string) =>
+    req<DirectGoodsReceiptDTO>(`/api/v1/coffee/direct-goods-receipts/${id}/reverse`, {
+      method: "POST",
+      body: JSON.stringify({ reason }),
+    }),
+  inventoryBalances: (params: Record<string, string | number | undefined>) => {
+    const qs = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== "") qs.set(k, String(v));
+    });
+    const q = qs.toString();
+    return req<InventoryBalanceRowDTO[]>(q ? `/api/v1/coffee/inventory/balances?${q}` : "/api/v1/coffee/inventory/balances");
+  },
+  inventoryMovements: (params: Record<string, string | number | undefined>) => {
+    const qs = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== "") qs.set(k, String(v));
+    });
+    const q = qs.toString();
+    return req<InventoryMovementDTO[]>(q ? `/api/v1/coffee/inventory/movements?${q}` : "/api/v1/coffee/inventory/movements");
+  },
+  inventoryIssues: (entityId?: number, inventoryType?: string) => {
+    const qs = new URLSearchParams();
+    if (entityId) qs.set("entity_id", String(entityId));
+    if (inventoryType) qs.set("inventory_type", inventoryType);
+    const q = qs.toString();
+    return req<InventoryIssueDTO[]>(q ? `/api/v1/coffee/inventory/issues?${q}` : "/api/v1/coffee/inventory/issues");
+  },
+  createInventoryIssue: (payload: unknown) =>
+    req<InventoryIssueDTO>("/api/v1/coffee/inventory/issues", { method: "POST", body: JSON.stringify(payload) }),
+  confirmInventoryIssue: (id: number) =>
+    req<InventoryIssueDTO>(`/api/v1/coffee/inventory/issues/${id}/confirm`, { method: "POST" }),
+  getFinanceReconciliation: (sourceId: number) =>
+    req<FinanceReconciliationDetailDTO>(`/api/v1/coffee/purchase-sources/${sourceId}/finance-reconciliation`),
+  refreshFinanceReconciliation: (sourceId: number) =>
+    req<FinanceReconciliationDetailDTO>(`/api/v1/coffee/purchase-sources/${sourceId}/finance-reconciliation/refresh`, {
+      method: "POST",
+    }),
+  searchFinanceCandidates: (sourceId: number, kind: string, keyword: string) => {
+    const qs = new URLSearchParams({ kind, keyword });
+    return req<FinanceCandidateDTO[]>(`/api/v1/coffee/purchase-sources/${sourceId}/finance-candidates?${qs.toString()}`);
+  },
+  linkFinanceRecord: (sourceId: number, payload: unknown) =>
+    req<FinanceLinkRecordDTO>(`/api/v1/coffee/purchase-sources/${sourceId}/finance-links`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  releaseFinanceLink: (sourceId: number, linkId: number, reason: string) =>
+    req<{ ok: boolean }>(`/api/v1/coffee/purchase-sources/${sourceId}/finance-links/${linkId}/release`, {
+      method: "POST",
+      body: JSON.stringify({ reason }),
+    }),
+};
