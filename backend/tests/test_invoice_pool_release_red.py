@@ -309,7 +309,7 @@ def test_shared_allocation_never_asks_a_project_to_claim(stage2_client):
     detail = c.get(BASE + f"/finance/invoices/{iid}").json()
     assert detail["claim_status"] == "not_required"
     assert detail["business_line_name"] == "公共分摊"
-    params = {"direction": "input", "business_line_id": shared, "claim_status": "not_required"}
+    params = {"direction": "input", "business_line_id": shared, "claim_status": "not_required", "entity_id": eid}
     assert token + "SH" in {x["invoice_no"] for x in c.get(BASE + "/finance/invoices", params=params).json()}
     assert _pool(c, {"entity_id": eid, "business_line_id": shared}) == []
 

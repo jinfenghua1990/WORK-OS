@@ -2382,12 +2382,11 @@ def create_expense(payload: ExpenseIn, db: Session = Depends(get_db), user: Curr
         project=get_project_for_write(db,payload.project_id)
         fin.guard_project(project)
         ensure_edit(db,user,project,"expense")
-        fail("EXPENSE_INVOICE_REQUIRED", "会务项目支出必须先将取得发票领取到项目，再从费用支出中登记", 409)
     else:
         ensure_team_edit(db, user, entity_id, line_id)
     if payload.category not in BUDGET_CATEGORIES:
         fail("BUDGET_CATEGORY_INVALID", "费用分类无效")
-    if payload.session_id is not None:
+    if payload.project_id is None and payload.session_id is not None:
         fail("SESSION_PROJECT_MISMATCH", "团队费用不能归属会务场次", 422)
     status = expense_payment_intent(db,user,entity_id,line_id,payload.project_id,payload.payer_type,
         payload.payer_user_id,payload.reimbursement_status)
@@ -2729,6 +2728,7 @@ def register_invoice_expense(project_id: int, claim_id: int, payload: InvoiceExp
         link.payer_type, link.payer_user_id, link.reimbursement_intent)
     amount = to_money(claim["net"] + claim["tax"], "发票含税金额")
     description = (f"发票 {invoice.invoice_no} · {invoice.counterparty_name or '往来单位未填写'}")[:300]
+    session = check_session(db, project.id, payload.session_id)
     expense = ExhibitionExpense(project_id=project.id, entity_id=project.entity_id,
         business_line_id=project.business_line_id, contract_id=contract_id, category=payload.category,
         session_id=session.id if session else None, amount=amount, incurred_on=invoice.issue_date, description=description,

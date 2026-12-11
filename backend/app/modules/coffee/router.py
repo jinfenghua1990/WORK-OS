@@ -54,7 +54,10 @@ from app.modules.coffee.schemas import (
     PurchaseOrderCreateRequest,
     PurchaseOrderOut,
     PurchaseSourceOut,
+    SalesDispatchBatchRequest,
+    SalesDispatchBatchResultOut,
     SalesDispatchOut,
+    SalesOrderCreateRequest,
     SalesOrderLedgerOut,
     SalesSyncResultOut,
     StockSummaryRowOut,
@@ -389,6 +392,25 @@ def list_sales_orders(
     if dispatch_status:
         result = [order for order in result if order.dispatch_status == dispatch_status]
     return result
+
+
+@router.post("/sales-orders", response_model=SalesOrderLedgerOut)
+def create_sales_order(
+    payload: SalesOrderCreateRequest,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES)),
+) -> SalesOrderLedgerOut:
+    row = service.create_sales_order_ledger(db, payload, actor)
+    return service.serialize_sales_orders(db, [row])[0]
+
+
+@router.post("/sales-orders/dispatch", response_model=SalesDispatchBatchResultOut)
+def dispatch_sales(
+    payload: SalesDispatchBatchRequest,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES)),
+) -> SalesDispatchBatchResultOut:
+    return service.dispatch_sales_orders(db, payload, actor)
 
 
 @router.post("/sales-orders/sync-from-imports", response_model=SalesSyncResultOut)
