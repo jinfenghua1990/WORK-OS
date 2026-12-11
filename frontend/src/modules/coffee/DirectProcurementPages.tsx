@@ -19,6 +19,7 @@ import { PlusOutlined, ReloadOutlined, UploadOutlined } from "@ant-design/icons"
 import dayjs from "dayjs";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { l1Api, type EntityItem, type PartyItem, type UserProfile } from "../../shared/api/l1";
+import { useLockedTableHeight } from "../../shared/hooks/useLockedTableHeight";
 import {
   coffeeApi,
   coffeeReceiptApi,
@@ -527,7 +528,7 @@ export function CoffeePurchaseReceiptsPage({
     [items],
   );
 
-  // 整个模块固定在视口内：页头/筛选栏固定，列表占剩余空间内部滚动，明细面板占模块高度 30%
+  // 整个模块固定在视口内：页头/筛选栏固定，列表占剩余空间内部滚动，明细面板保留足够高度优先显示商品栏
   const wrapRef = useRef<HTMLDivElement>(null);
   const [modH, setModH] = useState(640);
   useLayoutEffect(() => {
@@ -539,7 +540,7 @@ export function CoffeePurchaseReceiptsPage({
     window.addEventListener("resize", calc);
     return () => window.removeEventListener("resize", calc);
   }, []);
-  const detailH = Math.round(modH * 0.3);
+  const detailH = Math.max(205, Math.round(modH * 0.36));
   // header(≈44) + filter bar(≈52) + gaps(≈24) + table head(≈36) + pagination(≈56)
   const tableBodyH = Math.max(120, modH - 44 - 52 - 24 - 36 - 56 - (detailH + 8));
 
@@ -908,7 +909,7 @@ export function CoffeePurchaseReceiptsPage({
           <span>类型</span>
           <span>实收数量 *</span>
           <span>单位</span>
-          <span>单价(可选)</span>
+          <span>入库单价（选填）</span>
           <span>操作</span>
         </div>
         {fLines.map((ln, idx) => {
@@ -943,7 +944,7 @@ export function CoffeePurchaseReceiptsPage({
               />
               <span style={{ fontSize: 12, color: "#8c8c8c" }}>{matchedItem?.uom_code || "PCS"}</span>
               <Input
-                placeholder="单价"
+                placeholder="入库单价"
                 value={ln.unit_cost}
                 onChange={(e) => setFLines((prev) => prev.map((x, i) => (i === idx ? { ...x, unit_cost: e.target.value } : x)))}
               />
@@ -1118,7 +1119,7 @@ export function CoffeePurchaseReceiptsPage({
         )}
       </Modal>
 
-      {/* 入库单详情：永久固定在列表下方（占模块高度 30%，默认选中首行，点击或双击行切换） */}
+      {/* 入库单详情固定在列表下方；完整单据信息不挤占商品表格 */}
       <div className="card" style={{ marginTop: 8, padding: "6px 12px 8px", height: detailH, flex: "none", display: "flex", flexDirection: "column", overflow: "hidden" }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
           <strong style={{ fontSize: 13 }}>
@@ -1131,24 +1132,7 @@ export function CoffeePurchaseReceiptsPage({
         <div style={{ flex: 1, minHeight: 0, overflow: "auto" }}>
         {detailRow ? (
           <>
-            <Descriptions className="wos-desc-compact" size="small" bordered column={3} style={{ marginBottom: 6 }}>
-              <Descriptions.Item label="系统入库单号"><span className="mono">{detailRow.receipt_no}</span></Descriptions.Item>
-              <Descriptions.Item label="ERP 入库单号">{detailRow.erp_receipt_no || "—"}</Descriptions.Item>
-              <Descriptions.Item label="入库状态">
-                <Tag color={receiptStatusLabel[detailRow.status]?.color}>{receiptStatusLabel[detailRow.status]?.text}</Tag>
-              </Descriptions.Item>
-              <Descriptions.Item label="采购平台 / 订单号">
-                {detailRow.platform_label} · <span className="mono">{detailRow.platform_order_no || "—"}</span>
-              </Descriptions.Item>
-              <Descriptions.Item label="到货日期">{detailRow.receipt_date}</Descriptions.Item>
-              <Descriptions.Item label="财务核对">
-                {detailRecon ? (
-                  <Tag color={finOverallLabel[detailRecon.summary.overall_status]?.color}>
-                    {finOverallLabel[detailRecon.summary.overall_status]?.text}
-                  </Tag>
-                ) : "—"}
-              </Descriptions.Item>
-            </Descriptions>
+
 
             <Tabs
               size="small"
@@ -1156,7 +1140,7 @@ export function CoffeePurchaseReceiptsPage({
               items={[
                 {
                   key: "lines",
-                  label: "入库明细",
+                  label: "商品明细 (" + detailRow.lines.length + ")",
                   children: (
                     <Table
                       className="wos-table-compact"
@@ -1164,6 +1148,7 @@ export function CoffeePurchaseReceiptsPage({
                       rowKey="id"
                       pagination={false}
                       dataSource={detailRow.lines}
+                      scroll={{ x: 800 }}
                       columns={[
                         { title: "行号", dataIndex: "line_no", width: 60 },
                         { title: "SKU", dataIndex: "sku_code", width: 140 },
@@ -1174,10 +1159,35 @@ export function CoffeePurchaseReceiptsPage({
                           render: (_, r) => <Tag color={invTypeLabel[r.inventory_type]?.color}>{invTypeLabel[r.inventory_type]?.text}</Tag>,
                         },
                         { title: "实收数量", dataIndex: "qty_received", align: "right", width: 95 },
-                        { title: "单位", dataIndex: "uom_code", width: 70 },
-                        { title: "单价", dataIndex: "unit_cost", align: "right", width: 100 },
+                        { title: "单位", dataIndex: "uom_code", width: 64 },
+                        { title: "入库单价", dataIndex: "unit_cost", align: "right", width: 108 },
+                        { title: "入库金额", dataIndex: "line_cost_total", align: "right", width: 112 },
                       ]}
                     />
+                  ),
+                },
+                {
+                  key: "receipt-info",
+                  label: "单据信息",
+                  children: (
+                    <Descriptions className="wos-desc-compact" size="small" bordered column={3} style={{ marginBottom: 6 }}>
+                      <Descriptions.Item label="系统入库单号"><span className="mono">{detailRow.receipt_no}</span></Descriptions.Item>
+                      <Descriptions.Item label="ERP 入库单号">{detailRow.erp_receipt_no || "—"}</Descriptions.Item>
+                      <Descriptions.Item label="入库状态">
+                        <Tag color={receiptStatusLabel[detailRow.status]?.color}>{receiptStatusLabel[detailRow.status]?.text}</Tag>
+                      </Descriptions.Item>
+                      <Descriptions.Item label="采购平台 / 订单号">
+                        {detailRow.platform_label} · <span className="mono">{detailRow.platform_order_no || "—"}</span>
+                      </Descriptions.Item>
+                      <Descriptions.Item label="到货日期">{detailRow.receipt_date}</Descriptions.Item>
+                      <Descriptions.Item label="财务核对">
+                        {detailRecon ? (
+                          <Tag color={finOverallLabel[detailRecon.summary.overall_status]?.color}>
+                            {finOverallLabel[detailRecon.summary.overall_status]?.text}
+                          </Tag>
+                        ) : "—"}
+                      </Descriptions.Item>
+                    </Descriptions>
                   ),
                 },
                 {
@@ -1437,6 +1447,7 @@ export function CoffeeSimpleInventoryPage({
 
   const pageTitle =
     mode === "finished" ? "正品库存" : mode === "gift" ? "赠品库存" : mode === "consumable" ? "耗材库存" : "库存流水";
+  const { wrapRef, tableWrapRef, modH, tableBodyH } = useLockedTableHeight();
 
   useEffect(() => {
     l1Api.entities().then((es) => {
@@ -1520,7 +1531,7 @@ export function CoffeeSimpleInventoryPage({
   };
 
   return (
-    <div>
+    <div ref={wrapRef} className="wos-locked-page" style={{ height: modH }}>
       <div className="wos-page-header">
         <div className="wos-page-title-row">
           <h1 className="wos-page-title">{pageTitle}</h1>
@@ -1591,13 +1602,15 @@ export function CoffeeSimpleInventoryPage({
       </div>
 
       {mode === "movements" ? (
-        <div className="card" style={{ marginTop: 10 }}>
+        <div ref={tableWrapRef} className="card wos-locked-card wos-locked-table-wrap" style={{ marginTop: 10 }}>
           <Table<InventoryMovementDTO>
+            className="wos-table-compact"
             size="small"
             rowKey="id"
             loading={loading}
             dataSource={movements}
-            scroll={{ x: 1100, y: "calc(100vh - 260px)" }}
+            scroll={{ x: 1100, y: tableBodyH }}
+            pagination={{ pageSize: 50, showTotal: (t) => `共 ${t} 条` }}
             columns={[
               { title: "流水号", dataIndex: "movement_no", width: 170 },
               { title: "业务日期", dataIndex: "movement_date", width: 110 },
@@ -1617,55 +1630,100 @@ export function CoffeeSimpleInventoryPage({
             ]}
           />
         </div>
+      ) : issues.length > 0 ? (
+        <div className="card wos-locked-card" style={{ marginTop: 10, padding: "6px 12px 8px" }}>
+          <Tabs
+            size="small"
+            tabBarStyle={{ marginBottom: 6 }}
+            items={[
+              {
+                key: "balances",
+                label: `当前库存 (${balances.length})`,
+                children: (
+                  <div ref={tableWrapRef} className="wos-locked-table-wrap" style={{ height: Math.max(180, modH - 165) }}>
+                    <Table<InventoryBalanceRowDTO>
+                      className="wos-table-compact"
+                      size="small"
+                      rowKey={(r) => `${r.warehouse_id}-${r.item_id}-${r.inventory_type}`}
+                      loading={loading}
+                      dataSource={balances}
+                      scroll={{ x: 980, y: tableBodyH }}
+                      pagination={{ pageSize: 50, showTotal: (t) => `共 ${t} 条` }}
+                      columns={[
+                        { title: "仓库", dataIndex: "warehouse_name", width: 150 },
+                        { title: "SKU 编码", dataIndex: "sku_code", width: 140 },
+                        { title: "商品名称", dataIndex: "item_name" },
+                        { title: "单位", dataIndex: "uom_code", width: 70 },
+                        { title: "累计入库", dataIndex: "in_qty", align: "right", width: 100 },
+                        { title: "累计出库", dataIndex: "out_qty", align: "right", width: 100 },
+                        {
+                          title: "当前结存",
+                          dataIndex: "on_hand_qty",
+                          align: "right",
+                          width: 110,
+                          render: (v: string, r) => <strong style={{ color: r.below_safety ? "#d46b08" : undefined }}>{v}</strong>,
+                        },
+                        { title: "安全库存", dataIndex: "safety_stock_qty", align: "right", width: 100 },
+                      ]}
+                    />
+                  </div>
+                ),
+              },
+              {
+                key: "issues",
+                label: `出库单记录 (${issues.length})`,
+                children: (
+                  <Table<InventoryIssueDTO>
+                    className="wos-table-compact"
+                    size="small"
+                    rowKey="id"
+                    dataSource={issues}
+                    scroll={{ x: 980, y: tableBodyH }}
+                    pagination={{ pageSize: 20, showTotal: (t) => `共 ${t} 条` }}
+                    columns={[
+                      { title: "出库单号", dataIndex: "issue_no", width: 165 },
+                      { title: "出库日期", dataIndex: "issue_date", width: 105 },
+                      { title: "仓库", dataIndex: "warehouse_name", width: 130 },
+                      { title: "SKU / 名称", render: (_, r) => `${r.sku_code} ${r.item_name}` },
+                      { title: "数量", dataIndex: "qty", align: "right", width: 90 },
+                      { title: "原因", width: 85, render: (_, r) => issueReasonText[r.reason_type] ?? r.reason_type },
+                      { title: "状态", width: 85, render: (_, r) => <Tag color={r.status === "confirmed" ? "green" : "default"}>{r.status === "confirmed" ? "已确认" : "草稿"}</Tag> },
+                      { title: "备注", dataIndex: "note", ellipsis: true },
+                    ]}
+                  />
+                ),
+              },
+            ]}
+          />
+        </div>
       ) : (
-        <>
-          <div className="card" style={{ marginTop: 10 }}>
-            <Table<InventoryBalanceRowDTO>
-              size="small"
-              rowKey={(r) => `${r.warehouse_id}-${r.item_id}-${r.inventory_type}`}
-              loading={loading}
-              dataSource={balances}
-              pagination={{ pageSize: 50 }}
-              columns={[
-                { title: "仓库", dataIndex: "warehouse_name", width: 150 },
-                { title: "SKU 编码", dataIndex: "sku_code", width: 140 },
-                { title: "商品名称", dataIndex: "item_name" },
-                { title: "单位", dataIndex: "uom_code", width: 70 },
-                { title: "累计入库", dataIndex: "in_qty", align: "right", width: 100 },
-                { title: "累计出库", dataIndex: "out_qty", align: "right", width: 100 },
-                {
-                  title: "当前结存",
-                  dataIndex: "on_hand_qty",
-                  align: "right",
-                  width: 110,
-                  render: (v: string, r) => <strong style={{ color: r.below_safety ? "#d46b08" : undefined }}>{v}</strong>,
-                },
-                { title: "安全库存", dataIndex: "safety_stock_qty", align: "right", width: 100 },
-              ]}
-            />
-          </div>
-          {issues.length > 0 && (
-            <div className="card" style={{ marginTop: 10, padding: 12 }}>
-              <div style={{ fontWeight: 600, marginBottom: 8 }}>出库单记录</div>
-              <Table<InventoryIssueDTO>
-                size="small"
-                rowKey="id"
-                dataSource={issues}
-                pagination={{ pageSize: 10 }}
-                columns={[
-                  { title: "出库单号", dataIndex: "issue_no", width: 165 },
-                  { title: "出库日期", dataIndex: "issue_date", width: 105 },
-                  { title: "仓库", dataIndex: "warehouse_name", width: 130 },
-                  { title: "SKU / 名称", render: (_, r) => `${r.sku_code} ${r.item_name}` },
-                  { title: "数量", dataIndex: "qty", align: "right", width: 90 },
-                  { title: "原因", width: 85, render: (_, r) => issueReasonText[r.reason_type] ?? r.reason_type },
-                  { title: "状态", width: 85, render: (_, r) => <Tag color={r.status === "confirmed" ? "green" : "default"}>{r.status === "confirmed" ? "已确认" : "草稿"}</Tag> },
-                  { title: "备注", dataIndex: "note", ellipsis: true },
-                ]}
-              />
-            </div>
-          )}
-        </>
+        <div ref={tableWrapRef} className="card wos-locked-card wos-locked-table-wrap" style={{ marginTop: 10 }}>
+          <Table<InventoryBalanceRowDTO>
+            className="wos-table-compact"
+            size="small"
+            rowKey={(r) => `${r.warehouse_id}-${r.item_id}-${r.inventory_type}`}
+            loading={loading}
+            dataSource={balances}
+            scroll={{ x: 980, y: tableBodyH }}
+            pagination={{ pageSize: 50, showTotal: (t) => `共 ${t} 条` }}
+            columns={[
+              { title: "仓库", dataIndex: "warehouse_name", width: 150 },
+              { title: "SKU 编码", dataIndex: "sku_code", width: 140 },
+              { title: "商品名称", dataIndex: "item_name" },
+              { title: "单位", dataIndex: "uom_code", width: 70 },
+              { title: "累计入库", dataIndex: "in_qty", align: "right", width: 100 },
+              { title: "累计出库", dataIndex: "out_qty", align: "right", width: 100 },
+              {
+                title: "当前结存",
+                dataIndex: "on_hand_qty",
+                align: "right",
+                width: 110,
+                render: (v: string, r) => <strong style={{ color: r.below_safety ? "#d46b08" : undefined }}>{v}</strong>,
+              },
+              { title: "安全库存", dataIndex: "safety_stock_qty", align: "right", width: 100 },
+            ]}
+          />
+        </div>
       )}
 
       <Modal

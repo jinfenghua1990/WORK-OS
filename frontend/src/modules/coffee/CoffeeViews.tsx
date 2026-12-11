@@ -1537,7 +1537,7 @@ export function CoffeeSalesPage({ onNotify }: CoffeePageProps) {
             <ShopOutlined style={{ fontSize: 18, color: "var(--brand-primary)" }} />
             <h1 className="wos-page-title">销售订单</h1>
           </div>
-          <p className="wos-page-subtitle">ERP管理订单与发货；Work-OS读取销售数据，核算库存FIFO成本、商品毛利和毛利率。此模块不处理发票或实际发货。</p>
+          <p className="wos-page-subtitle">销量不等于出库量。缺少 ERP 实际出库明细时不按下单数量推算；部分出库只显示已核对的 FIFO 成本，不提前显示整单毛利。</p>
         </div>
         <div className="wos-header-actions">
           <button className="btn" disabled={busy} onClick={() => void handleSync()}>
@@ -1585,11 +1585,11 @@ export function CoffeeSalesPage({ onNotify }: CoffeePageProps) {
             { key: "sku_count", label: "SKU种类", align: "right", render: (order) => <span className="mono-num">{order.sku_count}</span> },
             { key: "total_sales_amount", label: "销售总金额", align: "right", render: (order) => <span className="mono-num">{order.total_sales_amount}</span> },
             { key: "total_paid_amount", label: "实际销售金额", align: "right", render: (order) => <span className="mono-num">{order.total_paid_amount}</span> },
-            { key: "actual_outbound_qty", label: "实际出库数量", align: "right", render: (order) => <span className="mono-num">{order.actual_outbound_qty}</span> },
+            { key: "actual_outbound_qty", label: "实际出库数量", align: "right", render: (order) => <span className="mono-num">{Number(order.actual_outbound_qty) > 0 ? order.actual_outbound_qty : "—"}</span> },
             { key: "fifo_cost_total", label: "出库成本", align: "right", render: (order) => order.fifo_cost_total ?? "待核对" },
             { key: "amount_difference", label: "金额差异", align: "right", render: (order) => Number(order.amount_difference ?? 0) === 0 ? "—" : <span title="订单实付与商品明细合计的差额">{order.amount_difference}</span> },
             { key: "dispatch_status", label: "出库状态", render: renderStatus },
-            { key: "gross_profit", label: "销售毛利", align: "right", render: (order) => order.gross_profit === null ? "待出库成本" : <span className="mono-num">{order.gross_profit}</span> },
+            { key: "gross_profit", label: "销售毛利", align: "right", render: (order) => order.gross_profit === null ? (order.dispatch_status === "partial" ? "待全部出库" : "待核对") : <span className="mono-num">{order.gross_profit}</span> },
             { key: "gross_margin", label: "毛利率", align: "right", render: (order) => order.gross_margin === null ? "—" : `${(Number(order.gross_margin) * 100).toFixed(2)}%` },
           ]}
         />
@@ -1610,10 +1610,10 @@ export function CoffeeSalesPage({ onNotify }: CoffeePageProps) {
               { key: "qty", label: "销售数量", align: "right", render: (line) => <span className="mono-num">{line.qty}</span> },
               { key: "unit_price", label: "实际成交单价", align: "right", render: (line) => <span className="mono-num">{line.unit_price}</span> },
               { key: "line_amount", label: "实际成交金额", align: "right", render: (line) => <span className="mono-num">{line.line_amount}</span> },
-              { key: "actual_outbound_qty", label: "实际出库数量", align: "right", render: (line) => <span className="mono-num">{line.actual_outbound_qty}</span> },
+              { key: "actual_outbound_qty", label: "实际出库数量", align: "right", render: (line) => <span className="mono-num">{Number(line.actual_outbound_qty) > 0 ? line.actual_outbound_qty : "—"}</span> },
               { key: "fifo_unit_cost", label: "FIFO单位成本", align: "right", render: (line) => line.fifo_unit_cost ?? "待出库" },
               { key: "fifo_cost_total", label: "FIFO出库成本", align: "right", render: (line) => line.fifo_cost_total ?? "待出库" },
-              { key: "gross_profit", label: "商品毛利", align: "right", render: (line) => line.gross_profit ?? "待出库成本" },
+              { key: "gross_profit", label: "商品毛利", align: "right", render: (line) => line.gross_profit ?? (Number(line.actual_outbound_qty) > 0 && Number(line.actual_outbound_qty) < Number(line.qty) ? "待全部出库" : "待核对") },
               { key: "gross_margin", label: "毛利率", align: "right", render: (line) => line.gross_margin === null ? "—" : `${(Number(line.gross_margin) * 100).toFixed(2)}%` },
             ]}
           />

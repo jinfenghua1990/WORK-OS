@@ -29,7 +29,7 @@ from app.modules.foundation.deps import CurrentUser, get_current_user
 from app.modules.foundation.models import BusinessLine, Entity, Party, User
 from app.modules.foundation.service import write_audit_log
 from app.modules.ledger.models import Account, JournalEntry, JournalLine
-from app.modules.treasury.models import Invoice
+from app.modules.treasury.models import Invoice, InvoiceLine
 from . import finance_links as fin
 from . import cost_claims as costs
 from . import operating_report
@@ -611,6 +611,7 @@ class InvoiceLinkIn(BaseModel):
 
 class InvoiceExpenseFromIn(BaseModel):
     category: str = "other"
+    session_id: int | None = None
 
 
 # ---------------------------------------------------------------- aggregates
@@ -2381,10 +2382,13 @@ def create_expense(payload: ExpenseIn, db: Session = Depends(get_db), user: Curr
         project=get_project_for_write(db,payload.project_id)
         fin.guard_project(project)
         ensure_edit(db,user,project,"expense")
+        fail("EXPENSE_INVOICE_REQUIRED", "会务项目支出必须先将取得发票领取到项目，再从费用支出中登记", 409)
     else:
         ensure_team_edit(db, user, entity_id, line_id)
     if payload.category not in BUDGET_CATEGORIES:
         fail("BUDGET_CATEGORY_INVALID", "费用分类无效")
+    if payload.session_id is not None:
+        fail("SESSION_PROJECT_MISMATCH", "团队费用不能归属会务场次", 422)
     status = expense_payment_intent(db,user,entity_id,line_id,payload.project_id,payload.payer_type,
         payload.payer_user_id,payload.reimbursement_status)
     expense = ExhibitionExpense(
@@ -2581,8 +2585,16 @@ def invoice_rows(db: Session, project_id: int) -> list[dict]:
             Invoice.currency_code.label("currency"),
             Invoice.tax_status,
             Invoice.direction,
+            Invoice.entity_id,
+            Entity.name.label("entity_name"),
+            Invoice.remark.label("invoice_remark"),
+            Invoice.is_red,
+            Invoice.original_invoice_no,
+            Invoice.total_amount.label("invoice_total_amount"),
             (biz_classify.c.net + biz_classify.c.tax).label("total"),
             biz_alloc.c.id.label("allocation_id"),
+            biz_alloc.c.business_line_id.label("business_line_id"),
+            biz_classify.c.target_id.label("target_id"),
             biz_targets.c.code.label("target_code"),
             biz_targets.c.name.label("target_name"),
             func.coalesce(ExhibitionInvoiceLink.contract_id,ExhibitionExpense.contract_id).label("contract_id"),
@@ -2599,6 +2611,7 @@ def invoice_rows(db: Session, project_id: int) -> list[dict]:
         .select_from(biz_classify)
         .join(biz_alloc, biz_alloc.c.id == biz_classify.c.allocation_id)
         .join(Invoice, Invoice.id == biz_alloc.c.invoice_id)
+        .join(Entity, Entity.id == Invoice.entity_id)
         .join(biz_targets, biz_targets.c.id == biz_classify.c.target_id)
         .join(ExhibitionTargetLink, ExhibitionTargetLink.target_id == biz_targets.c.id)
         .outerjoin(
@@ -2611,7 +2624,52 @@ def invoice_rows(db: Session, project_id: int) -> list[dict]:
         .where(ExhibitionTargetLink.project_id == project_id, biz_classify.c.active.is_(True), biz_alloc.c.active.is_(True))
         .order_by(biz_classify.c.id.desc())
     )
-    return [{key: plain(value) for key, value in row.items()} for row in db.execute(statement).mappings().all()]
+    raw_rows = db.execute(statement).mappings().all()
+    invoice_ids = sorted({int(r["invoice_id"]) for r in raw_rows})
+    lines_by_inv: dict[int, list[tuple[str | None, Decimal | None]]] = {}
+    red_refs: dict[int, list[tuple[str, Decimal]]] = {}
+    if invoice_ids:
+        for inv_id, item_name, tax_rate in db.execute(
+            select(InvoiceLine.invoice_id, InvoiceLine.item_name, InvoiceLine.tax_rate)
+            .where(InvoiceLine.invoice_id.in_(invoice_ids))
+            .order_by(InvoiceLine.invoice_id, InvoiceLine.line_no)
+        ).all():
+            lines_by_inv.setdefault(int(inv_id), []).append((item_name, tax_rate))
+        for orig_id, red_no, red_amt in db.execute(
+            select(Invoice.original_invoice_id, Invoice.invoice_no, Invoice.total_amount).where(
+                Invoice.original_invoice_id.in_(invoice_ids),
+                Invoice.is_red.is_(True),
+                Invoice.tax_status != "void",
+            )
+        ).all():
+            if orig_id is not None:
+                red_refs.setdefault(int(orig_id), []).append((red_no, abs(Decimal(red_amt))))
+
+    result: list[dict] = []
+    for row in raw_rows:
+        item = {key: plain(value) for key, value in row.items()}
+        inv_id = int(row["invoice_id"])
+        inv_lines = lines_by_inv.get(inv_id, [])
+        item["item_summary"] = "；".join([name for name, _ in inv_lines if name]) or (row["invoice_remark"] or "—")
+        item["tax_rates"] = sorted({str(rate) for _, rate in inv_lines if rate is not None})
+        refs = red_refs.get(inv_id, [])
+        flushed = sum((amt for _, amt in refs), Decimal("0"))
+        inv_total = abs(Decimal(row["invoice_total_amount"] or 0))
+        if row["is_red"]:
+            red_status, red_flushed = "red", inv_total
+        elif flushed <= Decimal("0"):
+            red_status, red_flushed = "none", Decimal("0")
+        elif flushed >= inv_total:
+            red_status, red_flushed = "full", flushed
+        else:
+            red_status, red_flushed = "partial", flushed
+        item["red_offset_status"] = red_status
+        item["red_flushed_amount"] = str(red_flushed)
+        item["red_offset_invoice_nos"] = [no for no, _ in refs]
+        item.pop("invoice_remark", None)
+        item.pop("invoice_total_amount", None)
+        result.append(item)
+    return result
 
 
 @router.get("/projects/{project_id}/invoices")
@@ -2673,7 +2731,7 @@ def register_invoice_expense(project_id: int, claim_id: int, payload: InvoiceExp
     description = (f"发票 {invoice.invoice_no} · {invoice.counterparty_name or '往来单位未填写'}")[:300]
     expense = ExhibitionExpense(project_id=project.id, entity_id=project.entity_id,
         business_line_id=project.business_line_id, contract_id=contract_id, category=payload.category,
-        amount=amount, incurred_on=invoice.issue_date, description=description,
+        session_id=session.id if session else None, amount=amount, incurred_on=invoice.issue_date, description=description,
         payer_type=link.payer_type, payer_user_id=link.payer_user_id, reimbursement_status=payer_status,
         note=f"由已领取发票 {invoice.invoice_no} 登记；未生成凭证或银行流水", created_by=user.id)
     db.add(expense)
@@ -2961,7 +3019,7 @@ def settlement(project_id: int, db: Session = Depends(get_db), user: CurrentUser
         "company_due": str(company_due_total),
         "personal_advance": str(sum((Decimal(item["amount"]) for item in expense_items if item["payer_type"] == "employee"), Decimal("0"))+sum((Decimal(s["amount"]) for item in expense_items for s in item.get("payer_splits",[]) if item["payer_type"]=="mixed" and s["payer_type"]=="employee"),Decimal("0"))),
         "personal_reimbursed": str(sum((Decimal(item["paid_amount"]) for item in expense_items if item["payer_type"] == "employee"), Decimal("0"))+sum((Decimal(l["amount"]) for item in expense_items for s in item.get("payer_splits",[]) if item["payer_type"]=="mixed" and s["payer_type"]=="employee" for l in s["finance_links"] if l["state"]=="reimbursed"),Decimal("0"))),
-        "personal_due": str(sum((Decimal(item["unpaid_amount"]) for item in pending_reimbursements), Decimal("0"))),
+        "personal_due": str(sum((Decimal(item["pending_amount"]) for item in pending_reimbursements), Decimal("0"))),
         "pending_people_count": len(pending_people),
         "pending_reimbursements": pending_reimbursements,
         "categories": [{key: str(value) if isinstance(value, Decimal) else value for key, value in row.items()} for row in expense_categories.values()],

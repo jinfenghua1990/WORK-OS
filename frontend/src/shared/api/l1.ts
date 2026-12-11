@@ -11,6 +11,36 @@ export interface HealthResponse {
   stage: number;
 }
 
+export interface SystemMonitorResponse {
+  status: string;
+  checked_at: string;
+  pid: number;
+  app_port: number;
+  uptime_seconds: number;
+  alembic_revision: string | null;
+  db: {
+    ok: boolean;
+    latency_ms: number;
+    size: string;
+    connections_active: number;
+    connections_idle: number;
+    connections_total: number;
+  };
+  disk: {
+    drive: string;
+    free_gb: number;
+    total_gb: number;
+    used_pct: number;
+  };
+  operations: {
+    import_batches_total: number;
+    import_batches_attention: number;
+    pending_approvals: number;
+    audit_logs_total: number;
+    latest_audit_at: string | null;
+  };
+}
+
 export interface RoadmapStage {
   stage: number;
   layer: string;
@@ -243,6 +273,7 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const l1Api = {
   health: () => req<HealthResponse>("/api/v1/health"),
+  monitor: () => req<SystemMonitorResponse>("/api/v1/system/monitor"),
   roadmap: () => req<{ current_stage: number; stages: RoadmapStage[] }>("/api/v1/meta/roadmap"),
   me: () => req<UserProfile>("/api/v1/foundation/auth/me"),
   login: (username: string, password: string) =>

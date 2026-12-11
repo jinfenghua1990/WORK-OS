@@ -1,18 +1,22 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
+import os
 from pathlib import Path
+import shutil
+import time
 
 from fastapi import Depends, FastAPI
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
 from app.core.database import check_db_health, get_db
 from app.core.errors import register_exception_handlers
 from app.core.system_models import SystemMeta
-from app.modules import analytics, coffee, evidence, foundation, ledger, projects, treasury
+from app.modules import accountant_pack, analytics, coffee, evidence, foundation, ledger, projects, treasury
 from app.modules.business_bridge.router import router as business_bridge_router
 
 ROADMAP_STAGES = [
@@ -26,6 +30,8 @@ ROADMAP_STAGES = [
     {"stage": 7, "layer": "L5", "title": "ALSVID 对接", "acceptance": "接口及财务关联正确", "status": "planned"},
     {"stage": 8, "layer": "L6", "title": "经营分析", "acceptance": "各模块数据汇总核平", "status": "planned"},
 ]
+
+_STARTED_AT = time.time()
 
 
 def create_app(settings_override: Settings | None = None) -> FastAPI:
@@ -64,6 +70,103 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             "layers": ["L1 系统基础", "L2 财务引擎", "L3 财务业务", "L4 咖啡业务", "L5 项目及外部", "L6 经营分析"],
         }
 
+    @app.get("/api/v1/system/monitor", tags=["system"])
+    def system_monitor(db: Session = Depends(get_db)) -> dict[str, object]:
+        repo_root = Path(__file__).resolve().parents[2]
+        db_ok = False
+        revision: str | None = None
+        latency_ms = 0.0
+        t0 = time.perf_counter()
+        try:
+            db_ok, revision = check_db_health(db)
+            latency_ms = round((time.perf_counter() - t0) * 1000, 2)
+        except Exception:
+            latency_ms = round((time.perf_counter() - t0) * 1000, 2)
+
+        db_size = "unknown"
+        conn_active = 0
+        conn_idle = 0
+        conn_total = 0
+        if db_ok:
+            try:
+                db_size = str(db.execute(text("SELECT pg_size_pretty(pg_database_size(current_database()))")).scalar() or "unknown")
+                rows = db.execute(
+                    text("SELECT state, count(*) FROM pg_stat_activity WHERE datname = current_database() GROUP BY state")
+                ).fetchall()
+                for state, count in rows:
+                    cnt = int(count or 0)
+                    conn_total += cnt
+                    if state == "active":
+                        conn_active += cnt
+                    elif state == "idle":
+                        conn_idle += cnt
+            except Exception:
+                pass
+
+        usage = shutil.disk_usage(repo_root)
+        total_gb = round(usage.total / (1024**3), 2)
+        free_gb = round(usage.free / (1024**3), 2)
+        used_pct = round(((usage.total - usage.free) / usage.total) * 100, 1) if usage.total else 0.0
+
+        import_batches_total = 0
+        import_batches_attention = 0
+        pending_approvals = 0
+        audit_logs_total = 0
+        latest_audit_at: str | None = None
+        if db_ok:
+            try:
+                import_batches_total = int(db.execute(text("SELECT count(*) FROM import_batches")).scalar() or 0)
+                import_batches_attention = int(
+                    db.execute(
+                        text("SELECT count(*) FROM import_batches WHERE status NOT IN ('posted', 'dedup_archived')")
+                    ).scalar()
+                    or 0
+                )
+            except Exception:
+                pass
+            try:
+                pending_approvals = int(
+                    db.execute(text("SELECT count(*) FROM approval_requests WHERE status = 'pending'")).scalar() or 0
+                )
+            except Exception:
+                pass
+            try:
+                audit_logs_total = int(db.execute(text("SELECT count(*) FROM audit_logs")).scalar() or 0)
+                latest_ts = db.execute(text("SELECT max(created_at) FROM audit_logs")).scalar()
+                latest_audit_at = latest_ts.isoformat() if latest_ts is not None else None
+            except Exception:
+                pass
+
+        return {
+            "status": "ok" if db_ok else "degraded",
+            "checked_at": datetime.now(timezone.utc).astimezone().isoformat(),
+            "pid": os.getpid(),
+            "app_port": settings.app_port,
+            "uptime_seconds": int(max(0, time.time() - _STARTED_AT)),
+            "alembic_revision": revision,
+            "db": {
+                "ok": db_ok,
+                "latency_ms": latency_ms,
+                "size": db_size,
+                "connections_active": conn_active,
+                "connections_idle": conn_idle,
+                "connections_total": conn_total,
+            },
+            "disk": {
+                "drive": repo_root.drive or str(repo_root),
+                "free_gb": free_gb,
+                "total_gb": total_gb,
+                "used_pct": used_pct,
+            },
+            "operations": {
+                "import_batches_total": import_batches_total,
+                "import_batches_attention": import_batches_attention,
+                "pending_approvals": pending_approvals,
+                "audit_logs_total": audit_logs_total,
+                "latest_audit_at": latest_audit_at,
+            },
+        }
+
     for module_router in (
         foundation.router,
         evidence.router,
@@ -72,6 +175,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         coffee.router,
         projects.router,
         analytics.router,
+        accountant_pack.router,
         business_bridge_router,
     ):
         app.include_router(module_router)

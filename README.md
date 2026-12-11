@@ -1,4 +1,6 @@
-# Work-OS 2.0
+# work-os
+
+统一项目名：`work-os`。Docker Compose 项目、服务和容器使用 `work-os`；如部署到 Google Cloud Run，使用 Cloud Run 服务名 `work-os`。现有数据库名、目录、端口和版本号不是部署服务名，不随此命名调整。
 
 全新构建的多业务经营与集团财务一体化平台（Clean-room Rebuild）。
 

@@ -3,7 +3,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "workos-v2-backend"
+name = "work-os-backend"
 version = "2.0.0"
 description = "Work-OS 2.0 Modular Monolith Backend"
 requires-python = ">=3.11"

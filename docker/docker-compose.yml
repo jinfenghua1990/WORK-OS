@@ -1,9 +1,10 @@
+name: work-os
 services:
-  workos-v2:
+  work-os:
     build:
       context: ..
       dockerfile: docker/Dockerfile
-    container_name: workos-v2-app
+    container_name: work-os
     restart: unless-stopped
     env_file:
       - ../.env

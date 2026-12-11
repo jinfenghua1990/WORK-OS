@@ -1564,16 +1564,11 @@ def serialize_stocktakes(db: Session, rows: list[Stocktake]) -> list[StocktakeOu
 # ---------------------------------------------------------------------------
 
 CANCELLED_ORDER_STATUSES = {"已取消", "取消", "已关闭", "交易关闭", "退款关闭", "cancelled", "canceled", "closed"}
-VALID_DISPATCH_STATUSES = {"已完成", "发货在途", "已发货", "交易成功", "completed", "shipped", "in_transit"}
-
-
 def _classify_order_dispatch_status(raw_status: str) -> str:
     s = (raw_status or "").strip().lower()
     if any(k in s for k in CANCELLED_ORDER_STATUSES):
         return "skipped_cancelled"
-    if not s or any(k in s for k in VALID_DISPATCH_STATUSES):
-        return "pending"
-    return "skipped_cancelled"
+    return "pending"
 
 
 def _resolve_item_by_sku(db: Session, entity_id: int, sku_code: str) -> Item | None:
@@ -1796,15 +1791,27 @@ def sync_sales_ledger_from_imports(
             platform = (first_raw.get("平台") or first_raw.get("渠道") or "").strip()
             shop_name = (first_raw.get("店铺") or first_raw.get("店铺名称") or "").strip()
 
-            # Strip out any external cost columns from raw_31_json snapshot to guarantee zero cost leakage
-            sanitized_raw = {k: v for k, v in first_raw.items() if "成本" not in str(k)}
+            # Keep the original source fields for audit; FIFO calculations never use imported cost fields.
+            sanitized_raw = dict(first_raw)
 
             tot_sales = quantize_money("0", minor_unit=base_minor)
             line_models: list[SalesOrderLedgerLine] = []
             for idx, (norm, raw_d) in enumerate(items_list, start=1):
                 sku = (raw_d.get("货品编码") or raw_d.get("SKU") or raw_d.get("商家编码") or raw_d.get("sku_code") or "").strip()
                 goods_name = (raw_d.get("货品名称") or raw_d.get("商品名称") or norm.get("summary") or "").strip()
-                qty_raw = parse_decimal(raw_d.get("数量") or raw_d.get("发货数量") or "1")
+                qty_raw = parse_decimal(
+                    raw_d.get("销售数量")
+                    or raw_d.get("订单商品数量")
+                    or raw_d.get("商品数量")
+                    or raw_d.get("数量")
+                    or "1"
+                )
+                actual_outbound_raw = (
+                    raw_d.get("实际出库数量")
+                    or raw_d.get("实际发货数量")
+                    or raw_d.get("出库数量")
+                    or raw_d.get("发货数量")
+                )
                 if qty_raw <= Decimal("0"):
                     continue
                 it = (
@@ -1827,6 +1834,11 @@ def sync_sales_ledger_from_imports(
                         goods_name=goods_name[:255],
                         item_id=it.id if it else None,
                         qty=qty,
+                        actual_outbound_qty=(
+                            quantize_qty(parse_decimal(actual_outbound_raw), decimal_places=dp)
+                            if actual_outbound_raw not in (None, "")
+                            else Decimal("0")
+                        ),
                         unit_price=up,
                         line_amount=amt,
                     )
@@ -1835,6 +1847,8 @@ def sync_sales_ledger_from_imports(
             if not line_models:
                 continue
 
+            order_total = next((first_raw[key] for key in ("订单实付金额", "订单实际金额", "订单总金额") if first_raw.get(key) not in (None, "")), None)
+            paid_total = quantize_money(parse_decimal(order_total), minor_unit=base_minor) if order_total is not None else tot_sales
             so = SalesOrderLedger(
                 entity_id=eff_entity_id,
                 order_no=order_no[:64],
@@ -1844,7 +1858,7 @@ def sync_sales_ledger_from_imports(
                 order_date=order_date,
                 currency_code="CNY",
                 total_sales_amount=tot_sales,
-                total_paid_amount=tot_sales,
+                total_paid_amount=paid_total,
                 dispatch_status=disp_status,
                 import_batch_id=batch.id,
                 source_system="sales_ledger_31",
@@ -2073,15 +2087,74 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
     ).scalars().all()
     dispatches = db.execute(select(SalesDispatch).where(SalesDispatch.sales_order_id.in_(so_ids))).scalars().all()
     disp_map = {d.sales_order_id: sd for d, sd in zip(dispatches, serialize_sales_dispatches(db, list(dispatches)))}
+    movements = db.execute(
+        select(InventoryMovement).where(
+            InventoryMovement.source_type == "sales_order",
+            InventoryMovement.source_id.in_([str(order_id) for order_id in so_ids]),
+            InventoryMovement.movement_type == "outbound",
+        )
+    ).scalars().all()
+    movement_map: dict[tuple[int, int], tuple[Decimal, Decimal]] = {}
+    movement_details: dict[tuple[int, int], list[dict]] = {}
+    movement_ids = [movement.id for movement in movements]
+    consumptions = db.execute(select(FifoConsumption).where(FifoConsumption.movement_id.in_(movement_ids))).scalars().all() if movement_ids else []
+    lot_ids = {consumption.lot_id for consumption in consumptions}
+    lots = {lot.id: lot for lot in db.execute(select(InventoryLot).where(InventoryLot.id.in_(lot_ids))).scalars().all()} if lot_ids else {}
+    consumption_map: dict[int, list[FifoConsumption]] = {}
+    for consumption in consumptions:
+        consumption_map.setdefault(consumption.movement_id, []).append(consumption)
+    invalid_movements: set[tuple[int, int]] = set()
+    for movement in movements:
+        order_id = int(movement.source_id or 0)
+        key = (order_id, movement.item_id)
+        if movement.is_negative_stock or movement.shortage_qty > 0:
+            invalid_movements.add(key)
+        batches = consumption_map.get(movement.id, [])
+        incomplete_batches = sum((batch.qty_consumed for batch in batches), Decimal('0')) != abs(movement.qty_delta)
+        if incomplete_batches:
+            invalid_movements.add(key)
+        movement_details.setdefault(key, []).append({
+            'date': movement.movement_date.isoformat(), 'movement_no': movement.movement_no,
+            'quantity': str(abs(movement.qty_delta)),
+            'batches': [{'lot_id': batch.lot_id, 'receipt_date': lots[batch.lot_id].receipt_date.isoformat() if batch.lot_id in lots else None,
+                         'quantity': str(batch.qty_consumed), 'unit_cost': str(batch.unit_cost), 'cost': str(batch.cost_total)} for batch in batches],
+            'cost_error': movement.is_negative_stock or movement.shortage_qty > 0 or incomplete_batches,
+        })
+        old_qty, old_cost = movement_map.get(key, (Decimal("0"), Decimal("0")))
+        movement_map[key] = (
+            old_qty + abs(movement.qty_delta),
+            old_cost + movement.total_cost,
+        )
 
     item_ids = {ln.item_id for ln in lines if ln.item_id}
     items = {it.id: it for it in db.execute(select(Item).where(Item.id.in_(item_ids))).scalars().all()} if item_ids else {}
     uom_map = _get_uom_map(db)
 
     lines_map: dict[int, list[SalesOrderLineOut]] = {}
+    totals_map: dict[int, dict[str, Decimal | int]] = {}
+    cancelled_order_ids = {row.id for row in rows if row.dispatch_status == "skipped_cancelled"}
     for ln in lines:
         it = items.get(ln.item_id) if ln.item_id else None
-        dp = uom_map.get(it.uom_code, 0) if it else 0
+        dp = uom_map.get(it.uom_code, 4) if it else 4
+        movement_qty, fifo_cost = movement_map.get((ln.sales_order_id, ln.item_id or 0), (Decimal("0"), Decimal("0")))
+        same_item_lines = [
+            line for line in lines
+            if line.sales_order_id == ln.sales_order_id and line.item_id == ln.item_id and line.sku_code == ln.sku_code
+        ]
+        same_item_sold_qty = sum((line.qty for line in same_item_lines), Decimal("0")) or Decimal("0")
+        same_item_actual_qty, same_item_cost = movement_map.get((ln.sales_order_id, ln.item_id or 0), (Decimal("0"), Decimal("0")))
+        if len(same_item_lines) > 1 and same_item_sold_qty > 0:
+            movement_qty = same_item_actual_qty * ln.qty / same_item_sold_qty
+            fifo_cost = same_item_cost * ln.qty / same_item_sold_qty
+        imported_actual_qty = ln.actual_outbound_qty or Decimal("0")
+        actual_qty = imported_actual_qty if imported_actual_qty > 0 else movement_qty
+        cost_valid = (actual_qty > 0 and actual_qty <= ln.qty and movement_qty == actual_qty
+                      and (ln.sales_order_id, ln.item_id or 0) not in invalid_movements
+                      and len(same_item_lines) == 1)
+        # Full-order revenue cannot be attributed to a partial shipment without real settlement detail.
+        full_line = actual_qty == ln.qty and ln.sales_order_id not in cancelled_order_ids
+        gross_profit = ln.line_amount - fifo_cost if cost_valid and full_line else None
+        gross_margin = gross_profit / ln.line_amount if gross_profit is not None and ln.line_amount > 0 else None
         lines_map.setdefault(ln.sales_order_id, []).append(
             SalesOrderLineOut(
                 id=ln.id,
@@ -2093,8 +2166,28 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
                 qty=str(quantize_qty(ln.qty, decimal_places=dp)),
                 unit_price=str(quantize_price(ln.unit_price)),
                 line_amount=str(quantize_money(ln.line_amount, minor_unit=2)),
+                actual_outbound_qty=str(quantize_qty(actual_qty, decimal_places=dp)),
+                fifo_unit_cost=str(quantize_price(fifo_cost / movement_qty)) if cost_valid else None,
+                fifo_cost_total=str(quantize_money(fifo_cost, minor_unit=2)) if cost_valid else None,
+                gross_profit=str(quantize_money(gross_profit, minor_unit=2)) if gross_profit is not None else None,
+                gross_margin=str(quantize_price(gross_margin)) if gross_margin is not None else None,
+                outbound_details=movement_details.get((ln.sales_order_id, ln.item_id or 0), []) if len(same_item_lines) == 1 else [],
             )
         )
+        totals = totals_map.setdefault(ln.sales_order_id, {"qty": Decimal("0"), "outbound": Decimal("0"), "sku": set(), "cost": Decimal("0"), "profit": Decimal("0"), "complete": True, "cost_complete": True, "error": False})
+        totals["qty"] = Decimal(totals["qty"]) + ln.qty
+        totals["outbound"] = Decimal(totals["outbound"]) + actual_qty
+        totals["sku"].add(ln.sku_code)
+        if cost_valid:
+            totals["cost"] = Decimal(totals["cost"]) + fifo_cost
+        elif actual_qty > 0 or movement_qty > 0:
+            totals["cost_complete"] = False
+        if not ln.item_id or ln.sku_code == "UNKNOWN" or actual_qty > ln.qty or (actual_qty > 0 and not cost_valid):
+            totals["error"] = True
+        if gross_profit is None:
+            totals["complete"] = False
+        else:
+            totals["profit"] = Decimal(totals["profit"]) + gross_profit
 
     return [
         SalesOrderLedgerOut(
@@ -2110,7 +2203,22 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
             currency_code=r.currency_code,
             total_sales_amount=str(quantize_money(r.total_sales_amount, minor_unit=2)),
             total_paid_amount=str(quantize_money(r.total_paid_amount, minor_unit=2)),
-            dispatch_status=r.dispatch_status,
+            total_qty=str(quantize_qty(Decimal(totals_map.get(r.id, {}).get("qty", 0)), decimal_places=4)),
+            sku_count=len(totals_map.get(r.id, {}).get("sku", set())),
+            actual_outbound_qty=str(quantize_qty(Decimal(totals_map.get(r.id, {}).get("outbound", 0)), decimal_places=4)),
+            actual_sales_date=_parse_iso_date(str(r.raw_31_json.get("实际销售日期") or r.raw_31_json.get("销售日期") or "")) or r.pay_date,
+            sales_source=str(r.raw_31_json.get("销售来源") or r.raw_31_json.get("来源") or r.platform or ""),
+            fifo_cost_total=str(quantize_money(Decimal(totals_map[r.id]['cost']), minor_unit=2)) if totals_map.get(r.id, {}).get('cost_complete') and totals_map[r.id]['outbound'] > 0 else None,
+            amount_difference=str(quantize_money(r.total_paid_amount - r.total_sales_amount, minor_unit=2)),
+            gross_profit=(str(quantize_money(r.total_paid_amount - Decimal(totals_map[r.id]["cost"]), minor_unit=2)) if totals_map.get(r.id, {}).get("complete") else None),
+            gross_margin=(str(quantize_price((r.total_paid_amount - Decimal(totals_map[r.id]["cost"])) / r.total_paid_amount)) if totals_map.get(r.id, {}).get("complete") and r.total_paid_amount > 0 else None),
+            dispatch_status=(
+                "skipped_cancelled" if r.dispatch_status == "skipped_cancelled"
+                else "error" if totals_map.get(r.id, {}).get("error")
+                else "dispatched" if Decimal(totals_map.get(r.id, {}).get("outbound", 0)) == Decimal(totals_map.get(r.id, {}).get("qty", 0)) and Decimal(totals_map.get(r.id, {}).get("qty", 0)) > 0
+                else "partial" if Decimal(totals_map.get(r.id, {}).get("outbound", 0)) > 0
+                else "pending"
+            ),
             import_batch_id=r.import_batch_id,
             dispatch=disp_map.get(r.id),
             lines=lines_map.get(r.id, []),

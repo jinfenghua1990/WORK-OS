@@ -4,7 +4,9 @@ import { apiFetch } from "../../shared/api/client";
 import { ContractGap, ContractProgress, type MeetingIssue } from "./MeetingDashboard";
 import { ProjectCostPanel } from "./ProjectCostPanel";
 import { ProjectOverviewPanel, type SessionItem } from "./ProjectOverviewPanel";
+import { ProjectInvoiceLedger } from "./ProjectInvoiceLedger";
 import { ExpenseTable } from "./ExpenseTable";
+import { SharedInvoiceTable, type SharedInvoiceRecord } from "../../shared/components/SharedInvoiceTable";
 import { ExpenseReferences } from "./ExpenseReferences";
 import { ContractAttachments } from "./ContractAttachments";
 import { OperatingReport } from "./OperatingReport";
@@ -16,6 +18,7 @@ import { FundingSettlement } from "./FundingSettlement";
 import { VerificationTag } from "./VerificationTag";
 import { cats, categoryName, money, projectTypeLabel, statuses } from "./projectMeta";
 import { l1Api, type PartyItem, type UserProfile } from "../../shared/api/l1";
+import { InvoiceClaimModal } from "../../shared/components/InvoiceClaimModal";
 import { extractContractFields } from "./contractPdfRecognition";
 
 const base="/api/v1/projects/exhibitions";
@@ -23,14 +26,14 @@ const bridge="/api/v1/business-bridge";
 const read=<T,>(path:string)=>apiFetch<T>(path);
 const write=<T,>(path:string,data:unknown,method="POST")=>apiFetch<T>(path,{method,body:JSON.stringify(data)});
 type Row=Record<string,unknown>;
+const rowInvoices=(row:Row):Row[]=>row.kind==="invoice"?[row]:(Array.isArray(row.invoice_references)?row.invoice_references as Row[]:[]);
 type Project={id:number;entity_id:number;business_line_id:number;project_no:string;name:string;status:string;city:string;venue:string;project_type:string;meeting_mode?:string|null;contract_amount?:string|null;note:string;starts_on:string|null;ends_on:string|null;start_time?:string|null;end_time?:string|null;customer_name?:string|null;association_name?:string|null;session_count?:number;sessions?:SessionItem[];target_id:number|null;permissions:Record<string,boolean>;budget_currency?:string;contract_income?:string;contract_expense?:string;contract_count?:number;invoice_count?:number;actual_expense?:string;budget_total?:string;budget_line_count?:number;accounting_currency?:string|null;accounting_revenue?:string|null;accounting_expense?:string|null;accounting_profit?:string|null;accounting_line_count?:number;entity_name?:string|null;owner_name?:string|null;owner_user_id?:number|null;created_at?:string};
 type Scope={entity_id:number;entity_name:string;business_line_code:string;business_line_id:number;can_classify:boolean};
 type SessionView={session:SessionItem;expenses:Row[];payments:Row[];project_income_contracts:Row[];project_income_payments:Row[];contracts:Row[];invoices:Row[];bank_transactions:Row[];reimbursements:Row[];summary:Record<string,string|number>};
 const msg=(e:unknown)=>e instanceof Error?e.message:String(e);
 const payer=[{value:"company",label:"公司支付"},{value:"project_fund",label:"项目资金支付"},{value:"employee",label:"个人垫付"},{value:"other",label:"其他"}];
 const reimburse=[{value:"pending",label:"需要报销"},{value:"self_paid",label:"个人承担、不报销"}];
-const financeLabels:Record<string,string>={verified:"已核对",reimbursed:"已报销",unmatched:"待核对",not_requested:"无需报销",self_paid:"个人承担",awaiting_submission:"待提交报销",pending_approval:"待审核",awaiting_payment:"待支付报销",partial_settlement:"部分核销",invalid:"需复核",needs_review:"需复核"};
-const reimbursementLabels:Record<string,string>={none:"无需报销",pending:"需要报销",self_paid:"个人承担",reimbursed:"已报销"};
+const payerLabels:Record<string,string>={company:"公司付款",project_fund:"项目资金",employee:"个人垫付",other:"其他"};
 const options=(xs:Record<string,string>)=>Object.entries(xs).map(([value,label])=>({value,label}));
 const weekdays=["周日","周一","周二","周三","周四","周五","周六"];
 const weekdayOf=(value?:string|null)=>{if(!value)return "—";const d=new Date(String(value).slice(0,10)+"T00:00:00");return Number.isNaN(d.getTime())?"—":weekdays[d.getDay()]};
@@ -108,8 +111,7 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
   const [detail,setDetail]=useState<Project|null>(null);
   const [dashboardRevision,setDashboardRevision]=useState(0);
   const [sessionPick,setSessionPick]=useState<number|null>(null);
-  const [sessionScope,setSessionScope]=useState<"all"|"public"|"session">("all");
-  const [sessionSection,setSessionSection]=useState("expenses");
+  const [sessionScope,setSessionScope]=useState<"all"|"public"|"session">("session");
   const [sessionView,setSessionView]=useState<SessionView|null>(null);
   const [sessionBusy,setSessionBusy]=useState(false);
   const issueRequest=useRef<AbortController|null>(null);
@@ -148,8 +150,10 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
   const [expenseReference,setExpenseReference]=useState<Row|null>(null);
   const [financeDetail,setFinanceDetail]=useState<{kind:"funding"|"payment";row:Row}|null>(null);
   const [invoicePreview,setInvoicePreview]=useState<string|null>(null);
+  const [claimEditRow,setClaimEditRow]=useState<Row|null>(null);
   const [invoiceExpense,setInvoiceExpense]=useState<Row|null>(null);
   const [invoiceExpenseCategory,setInvoiceExpenseCategory]=useState("other");
+  const [invoiceExpenseSessionId,setInvoiceExpenseSessionId]=useState<number|null>(null);
   const [expenses,setExpenses]=useState<Row[]>([]);
   const [payments,setPayments]=useState<Row[]>([]);
   const [contractParties,setContractParties]=useState<PartyItem[]>([]);
@@ -179,7 +183,7 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
     openProject(initialProjectId);
   },[initialProjectId,projects]);
   useEffect(()=>{loadVersion.current++;issueRequest.current?.abort();setDetail(null);setAttachment(null);setExpenseReference(null);setFinanceDetail(null);setInvoicePreview(null);setData([]);setContracts([]);setExpenses([]);setPayments([]);
-    setSessionScope("all");setSessionPick(null);setSessionView(null);
+    setSessionScope("session");setSessionPick(null);setSessionView(null);
     if(!selected)return;
     let active=true; read<Project>(base+"/projects/"+selected).then(d=>{if(active)setDetail(d)}).catch(e=>{if(active)setFailure(msg(e))});return()=>{active=false};
   },[selected]);
@@ -192,12 +196,16 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
     try{
       if(team){const rows=await read<Row[]>(base+"/expenses?scope=team&entity_id="+entity);if(current())setData(rows);return;}
       const businessTab=tab==="income"||tab==="expense";
-      const invoiceTab=tab==="project-invoices"||tab==="invoices-input"||tab==="invoices-output"||businessTab;
+      const invoiceTab=tab==="invoices-input"||tab==="invoices-output"||businessTab;
       if(!detail||tab==="operating-report"||tab==="overview"||tab==="items"||tab==="costs")return;
       const path=base+"/projects/"+detail.id;
       if(tab==="sessions"){
-        const rows=await read<Row[]>(base+"/expenses?project_id="+detail.id);
-        if(current())setExpenses(rows);
+        const [rows,invoices,projectContracts]=await Promise.all([
+          read<Row[]>(base+"/expenses?project_id="+detail.id),
+          read<Row[]>(path+"/invoices"),
+          read<Row[]>(path+"/contracts"),
+        ]);
+        if(current()){setExpenses(rows);setData(invoices);setContracts(projectContracts)}
         return;
       }
       const rows=await read<Row[]>(invoiceTab?path+"/invoices":tab==="expenses"?base+"/expenses?project_id="+detail.id:path+"/"+tab);
@@ -229,6 +237,14 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
     return()=>{active=false};
   },[tab,detail,sessionId,sessionScope,dashboardRevision]);
   const sessionOptions=sessionList.map(item=>({value:item.id,label:item.session_on+"（"+weekdayOf(item.session_on)+"）"+(item.city?" · "+item.city:"")}));
+  const sessionExpenses=sessionView?.expenses??[];
+  const linkedSessionPayments=new Set(sessionExpenses.flatMap(row=>((row.payment_ids??[]) as number[]).map(Number)));
+  const linkedSessionClaims=new Set(sessionExpenses.flatMap(row=>((row.invoice_references??[]) as Row[]).map(invoice=>Number(invoice.claim_id))));
+  const sessionOutflowRows:Row[]=[
+    ...sessionExpenses.map(row=>({kind:"expense",...row})),
+    ...(data.filter(row=>row.direction==="input"&&row.expense_id==null&&(!row.contract_id||contracts.find(c=>Number(c.id)===Number(row.contract_id))?.direction==="expense")&&!linkedSessionClaims.has(Number(row.claim_id))).map(row=>({kind:"invoice",...row}))),
+    ...((sessionView?.payments??[]).filter(row=>row.direction==="out"&&!linkedSessionPayments.has(Number(row.id))).map(row=>({kind:"payment",...row}))),
+  ];
   function applyContractText(text:string){
     const fields=extractContractFields(text);
     if(Object.keys(fields).length){form.setFieldsValue(fields);setPdfNotice("已提取 "+Object.keys(fields).length+" 项，请核对；其他字段可继续补充。")}
@@ -328,8 +344,8 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
     if(!detail||!invoiceExpense)return;
     setBusy(true);setFailure("");
     try{
-      await write(base+"/projects/"+detail.id+"/invoices/"+String(invoiceExpense.claim_id)+"/register-expense",{category:invoiceExpenseCategory});
-      setInvoiceExpense(null);setDashboardRevision(n=>n+1);await reload();await loadProjects();
+      await write(base+"/projects/"+detail.id+"/invoices/"+String(invoiceExpense.claim_id)+"/register-expense",{category:invoiceExpenseCategory,...(invoiceExpenseSessionId?{session_id:invoiceExpenseSessionId}:{})});
+      setInvoiceExpense(null);setInvoiceExpenseSessionId(null);setDashboardRevision(n=>n+1);await reload();await loadProjects();
       setNotice("已将发票按含税金额登记为项目支出；银行流水和报销核销仍需按实际记录核对。");
     }catch(e){setFailure(msg(e))}finally{setBusy(false)}
   }
@@ -345,7 +361,7 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
   function showFinance(kind:Exclude<FinanceKind,"payout">,row:Row){if(kind==="expense")setExpenseReference(row);else setFinanceDetail({kind,row})}
   function patchRow(_row:Row){setDashboardRevision(n=>n+1);void reload();void loadProjects()}
   function changeTab(value:string){
-    const next=mode==="management"?({contracts:"income",payments:"income","invoices-input":"project-invoices","invoices-output":"project-invoices",expenses:"sessions",expense:"sessions",costs:"sessions"} as Record<string,string>)[value]??value:value;
+    const next=mode==="management"?({contracts:"income",payments:"income","project-invoices":"sessions","invoices-input":"sessions","invoices-output":"sessions",expenses:"sessions",expense:"sessions",costs:"sessions"} as Record<string,string>)[value]??value:value;
     setTab(next);
     if(next==="invoices-input"||next==="expense")setPoolDirection("input");
     if(next==="invoices-output"||next==="income")setPoolDirection("output");
@@ -382,16 +398,6 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
     }catch(e){if(!c.signal.aborted)setFailure(msg(e))}
   }
   const claimPath=(row:Row)=>base+"/projects/"+detail?.id+"/invoice-preview/"+row.claim_id;
-  const invoiceCols=[...columns([["claim_id","领取 ID"],["invoice_no","发票号"],["direction","发票方向"],["issue_date","开票日"],["counterparty_name","往来单位"],["net","领取未税"],["tax","税额"],["total","含税金额"],["tax_status","票据状态"],["currency","币种"]]).map(c=>c.dataIndex==="direction"?{...c,render:(v:unknown)=>v==="input"?"进项（取得）":"销项（开具）"}:c),
-    {title:"付款来源 / 垫付人",render:(_:unknown,r:Row)=>r.payer_type==="employee"?`个人垫付 · ${String(r.payer_user_name??"待核验")}`:({company:"公司公账",project_fund:"项目资金",other:"其他"} as Record<string,string>)[String(r.payer_type)]??"—"},
-    {title:"报销跟进",render:(_:unknown,r:Row)=>r.payer_type!=="employee"?"无需报销":r.reimbursement_intent==="self_paid"?"个人承担":<Tag color="orange">待报销</Tag>},
-    {title:"项目内归属",render:(_:unknown,r:Row)=>{
-      const contract=contracts.find(c=>Number(c.id)===Number(r.contract_id));
-      const expense=expenses.find(e=>Number(e.id)===Number(r.expense_id));
-      return [contract&&String(contract.name),expense&&String(expense.description)].filter(Boolean).join(" / ")||"待归纳";
-    }},
-    {title:"标准会计科目",render:(_:unknown,r:Row)=>r.account_code?`${String(r.account_code)} · ${String(r.account_name??"")}`:"—"},
-    {title:"操作",render:(_:unknown,r:Row)=><Space><Button size="small" onClick={()=>setInvoicePreview(claimPath(r))}>预览</Button>{r.direction==="input"&&r.expense_id==null&&allowed("expense")&&<Button size="small" type="link" onClick={()=>{setInvoiceExpense(r);setInvoiceExpenseCategory("other")}}>登记项目支出</Button>}{allowed("invoice")&&<>{r.expense_id!=null?<Tag>支出明细内维护</Tag>:<Button size="small" onClick={()=>open("link",{claim_id:r.claim_id,invoice_direction:r.direction,contract_id:r.contract_id,expense_id:r.expense_id,note:r.link_note})}>归入合同 / 费用</Button>}<Button size="small" onClick={()=>open("release",{allocation_id:r.allocation_id})}>撤回领取</Button></>}</Space>}];
   const invoiceRows=data.filter(r=>String(r.direction)===poolDirection);
   const fields:Record<string,[string,string][]>={
     contracts:[["contract_no","合同编号"],["name","合同名称"],["contract_role_label","合同类型"],["parent_contract_no","所属主合同"],["gross_amount","合同金额"],["status","状态"]],
@@ -586,19 +592,18 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
         line={scopes.find(s=>s.entity_id===entity)!.business_line_id} canWrite={owner||scopes.some(s=>s.entity_id===entity&&s.can_classify&&currentUser.roles.includes("ops_clerk"))} user={currentUser}/>
         :<ExpenseTable rows={data} loading={busy} categories={cats} onOpen={r=>showFinance("expense",r)}/>}</>:detail&&<>
       {(mode==="management"||mode==="settlement")&&<div style={{display:"flex",alignItems:"center",gap:8}}>
-        <Tabs style={{flex:1}} activeKey={mode==="management"?(["income","overview","sessions","project-invoices","operating-report"].includes(tab)?tab:""):tab} onChange={changeTab} items={mode==="settlement"?[
+        <Tabs style={{flex:1}} activeKey={mode==="management"?(["income","overview","sessions","operating-report"].includes(tab)?tab:""):tab} onChange={changeTab} items={mode==="settlement"?[
           {key:"operating-report",label:"经营结算"},
           {key:"fundings",label:"合作资金"},
         ]:[
           {key:"overview",label:"会务概况"},
           {key:"income",label:"承接业务（收入）"},
-          {key:"sessions",label:"场次与支出"},
-          {key:"project-invoices",label:"项目发票"},
+          {key:"sessions",label:"费用支出"},
           {key:"operating-report",label:"项目结算"},
         ]}/>
         {mode==="management"&&tab==="overview"&&<Button disabled={!allowed("manage")} onClick={()=>open("project-edit",{name:detail.name,project_no:detail.project_no,project_kind:detail.project_type==="meeting"?(detail.meeting_mode==="online"?"meeting_online":"meeting_offline"):detail.project_type,contract_amount:Number(detail.contract_amount??0)>0?detail.contract_amount??undefined:undefined,customer_name:detail.customer_name??undefined,association_name:detail.association_name??undefined,city:detail.city,venue:detail.venue,starts_on:detail.starts_on??undefined,ends_on:detail.ends_on??undefined,start_time:detail.start_time?String(detail.start_time).slice(0,5):undefined,end_time:detail.end_time?String(detail.end_time).slice(0,5):undefined,owner_user_id:detail.owner_user_id??undefined,note:detail.note})}>编辑项目</Button>}
       </div>}
-      {tab==="overview"?<ProjectOverviewPanel key={detail.id} detail={detail} revision={dashboardRevision} onOpen={r=>void openIssue(r)} onTab={changeTab}/>:tab==="costs"?<ProjectCostPanel key={detail.id} detail={detail} revision={dashboardRevision}/>:tab==="project-invoices"?<Table<Row> size="small" rowKey="claim_id" loading={busy} dataSource={data} scroll={{x:1600}} columns={invoiceCols} locale={{emptyText:"本项目暂无已领取发票"}}/>:tab==="operating-report"?<OperatingReport key={detail.id} projectId={detail.id} canConfirm={canFinance&&allowed("funding")} onConfirmed={()=>{void loadProjects();void read<Project>(base+"/projects/"+detail.id).then(setDetail).catch(e=>setFailure(msg(e)))}}/>:tab==="fundings"?<>
+      {tab==="overview"?<ProjectOverviewPanel key={detail.id} detail={detail} revision={dashboardRevision} onOpen={r=>void openIssue(r)} onTab={changeTab}/>:tab==="costs"?<ProjectCostPanel key={detail.id} detail={detail} revision={dashboardRevision}/>:tab==="operating-report"?<OperatingReport key={detail.id} projectId={detail.id} onNavigate={value=>{if(value==="sessions")setSessionScope("all");changeTab(value)}}/>:tab==="fundings"?<>
         <Space style={{marginBottom:8}}>
           <Button onClick={()=>void reload()}>刷新合作资金</Button>
           {allowed("funding")&&<Button type="primary" onClick={()=>open("funding")}>登记认缴投入</Button>}
@@ -606,24 +611,18 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
         <FundingSettlement key={detail.id+"-"+dashboardRevision} projectId={detail.id} title="合作资金与最终结算" showFundingTable={false} canConfirm={canFinance&&allowed("funding")} onConfirmed={()=>{void loadProjects();void read<Project>(base+"/projects/"+detail.id).then(setDetail).catch(e=>setFailure(msg(e)))}}/>
         <Table<Row> rowKey="id" size="small" loading={busy} dataSource={data} onRow={r=>detailRow(()=>showFinance("funding",r))} locale={{emptyText:"本项目暂无合作资金记录"}} columns={financeColumns("funding")}/>
       </>:tab==="sessions"?<>
-        <Space style={{marginBottom:8}}>
-          <Button onClick={()=>{if(detail)void read<Project>(base+"/projects/"+detail.id).then(setDetail).catch(e=>setFailure(msg(e)))}}>刷新场次</Button>
-          <Button onClick={()=>void reload()}>刷新费用</Button>
-          {allowed("manage")&&<Button type="primary" onClick={()=>open("session",{meeting_mode:detail.meeting_mode??"offline"})}>新增场次</Button>}
-          {allowed("expense")&&<Button onClick={()=>open("expense",{session_id:sessionScope==="session"?(activeSession?.id??undefined):undefined,payer_type:"company",reimbursement_status:"none",category:"other"})}>登记{sessionScope==="session"&&activeSession?"本场次":"项目公共"}费用</Button>}
-        </Space>
         {sessionList.length===0&&expenses.length===0
-          ?<Card size="small"><span className="muted">本会议暂无场次，可点击「新增场次」登记。</span></Card>
+          ?<Card size="small" title="场次与费用范围" extra={allowed("manage")&&<Button size="small" type="primary" onClick={()=>open("session",{meeting_mode:detail.meeting_mode??"offline"})}>新增场次</Button>}><span className="muted">本会议暂无场次，可点击「新增场次」登记。</span></Card>
           :<Row gutter={[12,12]}>
-            <Col xs={24} lg={7}>
-              <Card size="small" title={`场次与费用范围（${sessionList.length} 场）`} styles={{body:{padding:8}}}>
-                <Space wrap style={{marginBottom:8}}>
+            <Col xs={24} flex="0 0 15%" style={{maxWidth:"15%",minWidth:280}} className="conference-session-sidebar">
+              <Card size="small" title={<span className="conference-session-sidebar-title">场次与费用范围 <Tag>{sessionList.length} 场</Tag></span>} extra={allowed("manage")&&<Button size="small" type="primary" onClick={()=>open("session",{meeting_mode:detail.meeting_mode??"offline"})}>新增场次</Button>} styles={{body:{padding:10}}}>
+                <Space wrap size={[6,6]} style={{marginBottom:8}}>
                   <Button size="small" type={sessionScope==="all"?"primary":"default"} onClick={()=>setSessionScope("all")}>全部场次</Button>
                   <Button size="small" type={sessionScope==="public"?"primary":"default"} onClick={()=>setSessionScope("public")}>项目公共费用</Button>
                 </Space>
                 <div className="wos-session-list">
                   {sessionList.map(item=>(
-                    <div key={item.id} className={"wos-session-item"+(sessionScope==="session"&&activeSession?.id===item.id?" is-active":"")} onClick={()=>{setSessionPick(item.id);setSessionScope("session");setSessionSection("expenses")}}>
+                    <div key={item.id} className={"wos-session-item wos-session-sidebar-item"+(sessionScope==="session"&&activeSession?.id===item.id?" is-active":"")} onClick={()=>{setSessionPick(item.id);setSessionScope("session")}}>
                       <div className="wos-session-item-heading">
                         <div>
                           <div className="wos-session-item-main">{item.session_on||"—"}（{weekdayOf(item.session_on)||"—"}）</div>
@@ -657,7 +656,7 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
                 </div>}
               </Card>
             </Col>
-            <Col xs={24} lg={17}>
+            <Col xs={24} flex="1 1 0" style={{minWidth:0}}>
               {sessionScope!=="session"&&<Card size="small" title={sessionScope==="public"?"项目公共费用":"全部场次与项目公共费用"} loading={busy}>
                 <Row gutter={[8,8]} style={{marginBottom:12}}>
                   {[["支出总额",sessionExpenseTotals.total],["已付款及报销",sessionExpenseTotals.paid],["待公司付款",sessionExpenseTotals.companyPending],["待个人报销",sessionExpenseTotals.personalPending],["未完成报销人数",String(sessionExpenseTotals.people)+" 人"]].map(([title,value])=><Col key={String(title)} xs={12} sm={8} lg={Math.floor(24/5)}><Card size="small"><div>{title}</div><strong>{title==="未完成报销人数"?String(value):money(value,detail.budget_currency??"CNY")}</strong></Card></Col>)}
@@ -671,83 +670,91 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
                 <h4>费用明细</h4>
                 <ExpenseTable rows={scopedExpenses} loading={busy} categories={cats} onOpen={r=>showFinance("expense",r)}/>
               </Card>}
-              {sessionScope==="session"&&activeSession&&<div style={{display:"flex",flexDirection:"column",gap:12}}>
-                <Tabs className="wos-session-data-tabs" size="small" activeKey={sessionSection} onChange={setSessionSection} items={[
-                  {key:"projectIncome",label:"项目收入"},
-                  {key:"expenses",label:`费用明细（${sessionView?.expenses.length??0}）`},
-                  {key:"payments",label:`收付款（${sessionView?.payments.length??0}）`},
-                  {key:"contracts",label:`合同（${sessionView?.contracts.length??0}）`},
-                  {key:"invoices",label:`发票（${sessionView?.invoices.length??0}）`},
-                  {key:"bank",label:`银行流水（${sessionView?.bank_transactions.length??0}）`},
-                  {key:"reimbursements",label:`报销（${sessionView?.reimbursements.length??0}）`},
-                ]}/>
-                {sessionSection==="projectIncome"&&<Space direction="vertical" size={12} style={{width:"100%"}}>
-                  <Card size="small" title="项目收入合同（项目层）" extra={<Button size="small" type="link" onClick={()=>changeTab("income")}>收入管理</Button>}>
-                    <Table<Row> rowKey="id" size="small" pagination={false} loading={sessionBusy} dataSource={sessionView?.project_income_contracts??[]} locale={{emptyText:"本项目暂无收入合同"}} onRow={r=>detailRow(()=>setAttachment(r))} columns={[
-                      ...columns([["contract_no","合同编号"],["name","合同名称"],["contract_role_label","合同类型"],["party_name","往来单位"],["gross_amount","含税合同金额"],["status","状态"]]),
-                      {title:"已收款",render:(_,r)=><ContractProgress row={r} kind="payment"/>},
-                      {title:"待收款",render:(_,r)=><ContractGap row={r} kind="payment"/>},
-                      {title:"操作",render:(_,r)=><Button size="small" onClick={()=>setAttachment(r)}>附件</Button>},
-                    ]}/>
-                  </Card>
-                  <Card size="small" title="项目收款记录（全项目）">
-                    <Table<Row> rowKey="id" size="small" pagination={false} loading={sessionBusy} dataSource={sessionView?.project_income_payments??[]} locale={{emptyText:"本项目暂无收款记录"}} columns={[
-                      {title:"收款日期",dataIndex:"paid_on"},
-                      {title:"合同编号",dataIndex:"contract_no",render:(v:unknown)=>String(v??"未关联合同")},
-                      {title:"往来单位",dataIndex:"counterparty",render:(v:unknown)=>String(v??"—")},
-                      {title:"收款金额",dataIndex:"amount",align:"right",render:(v:unknown)=>money(v,detail.budget_currency??"CNY")},
-                      {title:"所属场次",dataIndex:"session_id",render:(v:unknown)=>sessionList.find(s=>s.id===Number(v))?.session_on??"项目级"},
-                      {title:"财务核对",dataIndex:"finance_state",render:(v:unknown)=><Tag color={v==="verified"?"green":"orange"}>{financeLabels[String(v)]??"待核对"}</Tag>},
-                    ]}/>
-                  </Card>
-                </Space>}
-                {sessionSection==="expenses"&&<Card size="small" title="费用明细（交通费、住宿费等）" extra={allowed("expense")&&<Button size="small" type="primary" onClick={()=>open("expense",{session_id:activeSession.id,payer_type:"company",reimbursement_status:"none",category:"other",incurred_on:activeSession.session_on})}>登记费用</Button>}>
-                  <ExpenseTable rows={sessionView?.expenses??[]} loading={sessionBusy} categories={cats} onOpen={r=>showFinance("expense",r)}/>
-                </Card>}
-                {sessionSection==="payments"&&<Card size="small" title="收付款" extra={allowed("payment")&&<Button size="small" onClick={()=>open("payment",{session_id:activeSession.id,direction:"out",payer_type:"company",paid_on:activeSession.session_on})}>登记收付款</Button>}>
-                  <Table<Row> rowKey="id" size="small" pagination={false} loading={sessionBusy} dataSource={sessionView?.payments??[]} locale={{emptyText:"本场次暂无收付款登记"}} onRow={r=>detailRow(()=>showFinance("payment",r))} columns={financeColumns("payment")}/>
-                </Card>}
-                {sessionSection==="contracts"&&<Card size="small" title="合同（项目层）">
-                  <Table<Row> rowKey="id" size="small" pagination={false} loading={sessionBusy} dataSource={sessionView?.contracts??[]} locale={{emptyText:"本项目暂无合同"}} onRow={r=>detailRow(()=>setAttachment(r))} columns={[...columns([["contract_no","合同编号"],["name","合同名称"],["contract_role_label","合同类型"],["gross_amount","含税合同金额"],["status","状态"],["party_name","往来单位"]]),{title:"操作",render:(_,r)=><Button size="small" onClick={()=>setAttachment(r)}>附件</Button>}]}/>
-                </Card>}
-                {sessionSection==="invoices"&&<Card size="small" title="发票">
-                  <Table<Row> rowKey="claim_id" size="small" pagination={false} loading={sessionBusy} dataSource={sessionView?.invoices??[]} locale={{emptyText:"本场次暂无关联发票"}} onRow={r=>detailRow(()=>setInvoicePreview(claimPath(r)))} columns={[
-                    ...columns([["invoice_no","发票号"],["issue_date","开票日"],["counterparty_name","往来单位"],["total","含税金额"],["tax_status","票据状态"]]),
-                    {title:"方向",dataIndex:"direction",render:(v:unknown)=>v==="input"?"进项（取得）":"销项（开具）"},
-                    {title:"归属",render:(_,r)=>{const contract=(sessionView?.contracts??[]).find(c=>Number(c.id)===Number(r.contract_id));const expense=(sessionView?.expenses??[]).find(e=>Number(e.id)===Number(r.expense_id));return [contract&&String(contract.name),expense&&String(expense.description)].filter(Boolean).join(" / ")||"待归纳"}},
-                    {title:"操作",render:(_,r)=><Button size="small" onClick={()=>setInvoicePreview(claimPath(r))}>预览</Button>},
-                  ]}/>
-                </Card>}
-                {sessionSection==="bank"&&<Card size="small" title="银行流水">
-                  <Table<Row> rowKey="bank_tx_id" size="small" pagination={false} loading={sessionBusy} dataSource={sessionView?.bank_transactions??[]} locale={{emptyText:"本场次暂无已核对的银行流水"}} columns={[
-                    {title:"日期",dataIndex:"date"},
-                    {title:"流水号",dataIndex:"reference",render:(v:unknown)=>String(v??"—")},
-                    {title:"金额",dataIndex:"amount",align:"right",render:(v:unknown)=>money(v,detail.budget_currency??"CNY")},
-                    {title:"往来单位",dataIndex:"counterparty",render:(v:unknown)=>String(v??"—")},
-                    {title:"核对状态",dataIndex:"state",render:(v:unknown)=><Tag color={["verified","reimbursed"].includes(String(v))?"green":"orange"}>{financeLabels[String(v)]??String(v)}</Tag>},
-                    {title:"来源",render:(_,r)=>((r.sources??[]) as Row[]).map(s=>s.kind==="payment"?"收付款 #"+String(s.id):"费用 "+String(s.label||"#"+String(s.id))).join("、")||"—"},
-                  ]}/>
-                </Card>}
-                {sessionSection==="reimbursements"&&<Card size="small" title="报销情况">
-                  <Table<Row> rowKey="expense_id" size="small" pagination={false} loading={sessionBusy} dataSource={sessionView?.reimbursements??[]} locale={{emptyText:"本场次暂无个人垫付费用"}} columns={[
-                    {title:"发生日期",dataIndex:"incurred_on"},
-                    {title:"费用",dataIndex:"description"},
-                    {title:"垫付人",dataIndex:"payer_user_name",render:(v:unknown)=>String(v??"—")},
-                    {title:"金额",dataIndex:"amount",align:"right",render:(v:unknown)=>money(v,detail.budget_currency??"CNY")},
-                    {title:"登记报销",dataIndex:"reimbursement_status",render:(v:unknown)=>reimbursementLabels[String(v)]??String(v)},
-                    {title:"实际核销",dataIndex:"finance_state",render:(v:unknown)=><Tag color={v==="reimbursed"?"green":v==="self_paid"?"default":"orange"}>{financeLabels[String(v)]??String(v)}</Tag>},
-                    {title:"报销单",render:(_,r)=>((r.advances??[]) as Row[]).map(a=>String(a.reference??"—")+"（"+String(financeLabels[String(a.state)]??a.state??"")+"）").join("、")||"—"},
-                    {title:"操作",render:(_,r)=>{const row=(sessionView?.expenses??[]).find(e=>Number(e.id)===Number(r.expense_id));return row?<Button size="small" onClick={()=>showFinance("expense",row)}>详情</Button>:null}},
-                  ]}/>
-                </Card>}
-              </div>}
+              {sessionScope==="session"&&activeSession&&<Card size="small" title={`费用支出（${sessionOutflowRows.length}）`} loading={sessionBusy}>
+                <Alert type="info" showIcon style={{marginBottom:10}} message="费用支出以领取到本项目的发票为主记录；合同、银行支出和报销凭据关联到同一条费用，不重复列项。" />
+                <SharedInvoiceTable<Row & SharedInvoiceRecord>
+                  rowKey={r=>String(r.kind)+"-"+String(r.id??r.claim_id)} loading={sessionBusy}
+                  dataSource={sessionOutflowRows.map(row=>{
+                    const invoices=rowInvoices(row);
+                    const invoice=invoices[0]??{};
+                    const sum=(field:string)=>invoices.reduce((total,item)=>total+Number(item[field]??0),0);
+                    return {
+                      ...row,
+                      hasInvoice:invoices.length>0,
+                      invoice_no:invoices.map(item=>String(item.invoice_no??"")).filter(Boolean).join("、"),
+                      issue_date:String(invoice.issue_date??""),
+                      counterparty_name:String(invoice.counterparty_name??row.counterparty??""),
+                      item_summary:String(invoice.item_summary??row.description??""),
+                      entity_name:String(row.entity_name??detail.entity_name??""),
+                      is_red:invoices.length===1&&Boolean(invoice.is_red),
+                      tax_status:invoices.length===1?String(invoice.tax_status??""):null,
+                      red_offset_status:invoices.length===1?String(invoice.red_offset_status??""):null,
+                      original_invoice_no:String(invoice.original_invoice_no??""),
+                      red_offset_invoice_nos:Array.isArray(invoice.red_offset_invoice_nos)?invoice.red_offset_invoice_nos.map(String):[],
+                      red_flushed_amount:String(invoice.red_flushed_amount??""),
+                      tax_rates:[...new Set(invoices.flatMap(item=>Array.isArray(item.tax_rates)?item.tax_rates.map(String):[]))],
+                      net:sum("net"),tax:sum("tax"),total:sum("total"),
+                    };
+                  })}
+                  emptyText="本场次暂无已领取发票或付款记录"
+                  onRowDoubleClick={r=>r.kind==="expense"?showFinance("expense",r):r.kind==="payment"?showFinance("payment",r):setInvoicePreview(claimPath(r))}
+                  leadingColumns={[
+                  {title:"结算状态",fixed:"left",width:190,ellipsis:true,render:(_,r)=>{
+                    if(r.kind!=="expense"){
+                      const next=r.kind==="payment"?"待关联发票":
+                        r.payer_type!=="employee"?"缺银行支出":
+                        r.reimbursement_intent==="self_paid"?"个人承担":"待报销";
+                      const label=[r.contract_id?"":"缺合同",next].filter(Boolean).join("、");
+                      return <Tag color="orange" title={label}>{label}</Tag>;
+                    }
+                    const contract=contracts.find(c=>Number(c.id)===Number(r.contract_id));
+                    const contractStatus=String(contract?.status??"");
+                    const contractDone=!!contract&&["signed","performing","completed"].includes(contractStatus);
+                    const paymentState=String(r.payment_state??"");
+                    const paid=paymentState==="paid";
+                    const payerType=String(r.payer_type??"");
+                    const reimbursementState=String(r.finance_state??r.reimbursement_status??"");
+                    const reimbursed=payerType!=="employee"||["reimbursed","self_paid"].includes(reimbursementState);
+                    const parts=[
+                      {label:contractDone?({signed:"合同已签",performing:"合同履行中",completed:"合同已完成"} as Record<string,string>)[contractStatus]:contract?contractStatus==="draft"?"合同待签":"合同待完成":"缺合同",done:contractDone},
+                      {label:paid?"支出已核对":paymentState==="partial"?"银行支出未完成":paymentState==="review"?"银行待核对":payerType==="employee"?"个人垫付":"缺银行支出",done:paid||payerType==="employee"},
+                      {label:payerType!=="employee"?"无需报销":reimbursementState==="reimbursed"?"报销已完成":reimbursementState==="self_paid"?"个人承担":"缺报销",done:reimbursed},
+                    ];
+                    const complete=parts.every(part=>part.done);
+                    const missing=parts.filter(part=>!part.done).map(part=>part.label).join("、");
+                    const label=complete?"已结算":missing;
+                    return <Tag color={complete?"green":"orange"} title={parts.map(part=>part.label).join("、")}>{label}</Tag>;
+                  }},
+                  {title:"操作",fixed:"left",width:180,render:(_,r)=>r.kind==="expense"?<Button size="small" type="link" onClick={()=>showFinance("expense",r)}>详情 / 关联</Button>:r.kind==="invoice"?<Space size={2}>
+                    {allowed("expense")&&<Button size="small" type="link" onClick={()=>{setInvoiceExpense(r);setInvoiceExpenseCategory(String(r.budget_category??"other"));setInvoiceExpenseSessionId(activeSession.id)}}>登记费用</Button>}
+                    {allowed("invoice")&&<><Button size="small" type="link" onClick={()=>setClaimEditRow(r)}>修改领取</Button><Button size="small" type="link" danger onClick={()=>open("release",{allocation_id:r.allocation_id})}>撤回</Button></>}
+                  </Space>:<Button size="small" type="link" onClick={()=>showFinance("payment",r)}>查看付款</Button>},
+                  {title:"付款 / 报销人",width:150,render:(_,r)=>{const person=String(r.payer_user_name??"");const employee=r.payer_type==="employee";return <Tag color={employee?"orange":"default"}>{employee?(person||"待指定")+" · "+(r.finance_state==="reimbursed"?"已报销":(r.reimbursement_status??r.reimbursement_intent)==="self_paid"?"个人承担":"待报销"):(payerLabels[String(r.payer_type)]??"待确定")}</Tag>}},
+                  {title:"合同情况",width:140,ellipsis:true,render:(_,r)=>{
+                    const contract=contracts.find(c=>Number(c.id)===Number(r.contract_id));
+                    const no=String(r.contract_no??contract?.contract_no??"");
+                    const name=String(r.contract_name??contract?.name??"");
+                    const status=String(contract?.status??"");
+                    const info=[no,name,({draft:"草稿",signed:"已签订",performing:"履行中",completed:"已完成",terminated:"已终止"} as Record<string,string>)[status],contract?.gross_amount!=null?money(contract.gross_amount,detail.budget_currency??"CNY"):""].filter(Boolean).join(" · ");
+                    return no?<span title={info}>{no}</span>:<span className="muted">未关联合同</span>;
+                  }},
+                  {title:"银行 / 报销凭据",width:150,ellipsis:true,render:(_,r)=>{
+                    const links=(r.finance_links??[]) as Row[];
+                    const refs=links.map(link=>String(link.bank_reference??link.reference??link.invoice_no??link.employee_name??"")).filter(Boolean);
+                    const bank=(r.bank_reference?String(r.bank_reference):"");
+                    const all=[...new Set([...refs,bank].filter(Boolean))];
+                    return all.length?<span title={all.join("、")}>{all.join("、")}</span>:<span className="muted">待关联</span>;
+                  }},
+                  ]}
+                  trailingColumns={[{title:"支出金额",width:125,align:"right",render:(_,r)=>r.kind==="invoice"?"—":money(r.amount,detail.budget_currency??"CNY")},{title:"会计科目",width:160,render:(_,r)=>{const invoice=rowInvoices(r)[0]??{};return invoice.account_code?String(invoice.account_code)+" · "+String(invoice.account_name??""):"—"}}]}
+                />
+              </Card>}
             </Col>
           </Row>}
       </>:(tab==="invoices-input"||tab==="invoices-output"||tab==="income"||tab==="expense")?<>
         {(tab==="income"||tab==="expense")&&<>
           <Space wrap style={{margin:"8px 0"}}><Button onClick={()=>void reload()}>刷新</Button>
             {allowed("contract")&&<Button type="primary" onClick={()=>open("contract",{contract_role:tab==="expense"?"expense":contracts.some(c=>c.contract_role==="income_main")?"income_amendment":"income_main",status:"draft",budget_category:"other"})}>{tab==="income"?"新增收入合同 / 补充协议":"新增支出合同"}</Button>}
-            {allowed("expense")&&tab==="expense"&&<Button onClick={()=>open("expense",{payer_type:"company",reimbursement_status:"none",category:"other"})}>登记支出事项</Button>}
             {allowed("payment")&&<Button onClick={()=>open("payment",{direction:tab==="income"?"in":"out",payer_type:"company"})}>{tab==="income"?"登记分批收款":"登记分批付款"}</Button>}
           </Space>
           <Table<Row> size="small" rowKey="id" loading={busy} dataSource={contracts.filter(c=>c.direction===tab)} scroll={{x:1450}} onRow={r=>detailRow(()=>setAttachment(r))} columns={[
@@ -759,7 +766,7 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
             {title:"自动校验",render:(_,r)=><VerificationTag value={r.verification}/>},
             {title:"操作",render:(_,r)=><Space wrap><Button size="small" onClick={()=>setAttachment(r)}>合同附件</Button>{allowed("contract")&&<Button size="small" onClick={()=>open("contract-edit",r)}>编辑</Button>}{allowed("payment")&&<Button size="small" onClick={()=>open("payment",{direction:tab==="income"?"in":"out",contract_id:r.id,payer_type:"company",counterparty:r.party_name??""})}>{tab==="income"?"登记收款":"登记付款"}</Button>}</Space>}
           ]} expandable={{expandedRowRender:r=><Space direction="vertical" style={{width:"100%"}}>
-            <strong>发票明细</strong><Table<Row> size="small" pagination={false} rowKey="claim_id" dataSource={invoiceRows.filter(i=>i.contract_id===r.id)} columns={invoiceCols}/>
+            <strong>发票明细</strong><ProjectInvoiceLedger rows={invoiceRows.filter(i=>i.contract_id===r.id)} contracts={contracts} expenses={expenses} emptyText="该合同暂无关联发票" canExpense={allowed("expense")} canInvoice={allowed("invoice")} onPreview={inv=>setInvoicePreview(claimPath(inv))} onRegisterExpense={inv=>{setInvoiceExpense(inv);setInvoiceExpenseCategory("other")}} onEditClaim={inv=>setClaimEditRow(inv)} onRelease={inv=>open("release",{allocation_id:inv.allocation_id})}/>
             <strong>收付款明细（可分批）</strong><Table<Row> size="small" pagination={false} rowKey="id" dataSource={payments.filter(p=>p.contract_id===r.id)} columns={financeColumns("payment")}/>
             {tab==="expense"&&<><strong>所属支出事项（含直接付款及报销）</strong><ExpenseTable rows={expenses.filter(e=>e.contract_id===r.id)} loading={busy} categories={cats} onOpen={e=>showFinance("expense",e)}/></>}
           </Space>}}/>
@@ -770,7 +777,6 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
         {tab==="contracts"&&allowed("contract")&&<Button type="primary" onClick={()=>open("contract",{contract_role:contracts.some(c=>c.contract_role==="income_main")?"expense":"income_main",status:"draft",budget_category:"other"})}>新增收入主合同 / 补充协议 / 支出合同</Button>}
         {tab==="payments"&&allowed("payment")&&<Button type="primary" onClick={()=>open("payment",{direction:"out",payer_type:"company"})}>登记待核对收付款</Button>}
         {tab==="fundings"&&allowed("funding")&&<Button type="primary" onClick={()=>open("funding")}>登记认缴投入</Button>}
-        {tab==="expenses"&&allowed("expense")&&<Button type="primary" onClick={()=>open("expense",{payer_type:"company",reimbursement_status:"none",category:"other"})}>登记项目费用</Button>}
         {tab==="tasks"&&allowed("task")&&<Button type="primary" onClick={()=>open("task",{status:"todo"})}>新建任务</Button>}</Space>
         {tab==="attachments"?<Table rowKey={r=>String(r.contract_id)+"-"+String(r.id)} size="small" loading={busy} dataSource={data} locale={{emptyText:"本项目暂无合同附件"}} columns={[{title:"文件名称",dataIndex:"original_filename",render:(v:string,r:Row)=><>{v} {r.primary&&<Tag>主原件</Tag>}</>},{title:"所属合同",render:(_:unknown,r:Row)=>String(r.contract_no??"")+" · "+String(r.contract_name??"")},{title:"大小",dataIndex:"byte_size",render:(v:unknown)=>Math.ceil(Number(v)/1024)+" KB"},{title:"SHA-256",dataIndex:"sha256",render:(v:unknown)=><span title={String(v)}>{String(v).slice(0,12)}…</span>},{title:"操作",render:(_:unknown,r:Row)=><Space><Button size="small" onClick={()=>setAttachment({id:Number(r.contract_id),name:String(r.contract_name??"")})}>合同附件</Button><Button size="small" href={base+"/contracts/"+r.contract_id+"/attachments/"+r.id}>下载原件</Button></Space>}]}/>:tab==="expenses"?<ExpenseTable rows={data} loading={busy} categories={cats} onOpen={r=>showFinance("expense",r)}/>:<Table rowKey={r=>String(r.id??r.category??r.user_id)} size="small" loading={busy} dataSource={data} scroll={tab==="contracts"?{x:1550}:undefined} onRow={r=>tab==="contracts"?detailRow(()=>setAttachment(r)):tab==="fundings"?detailRow(()=>showFinance("funding",r)):tab==="payments"?detailRow(()=>showFinance("payment",r)):{}} columns={tab==="fundings"?financeColumns("funding"):tab==="payments"?financeColumns("payment"):tab==="budgets"?[...columns(fields.budgets).filter(c=>!["budget_total","remaining"].includes(c.dataIndex)),{title:"已设预算",render:(_:unknown,r:Row)=>r.budget_configured?String(r.budget_total):"未设置"},{title:"登记支出后余额",render:(_:unknown,r:Row)=>r.budget_configured?String(r.remaining):"—"},{title:"状态",render:(_:unknown,r:Row)=><Tag color={!r.budget_configured?"default":r.over_budget?"red":"green"}>{!r.budget_configured?"未设置":r.over_budget?"超预算":"正常"}</Tag>},{title:"操作",render:(_:unknown,r:Row)=>allowed("budget")?<Button size="small" onClick={()=>open("budget",{category:r.category,initial_amount:r.initial_amount,approved_adjustment:r.approved_adjustment,note:r.note})}>设置 / 调整</Button>:"—"}]:tab==="contracts"?[...columns(fields.contracts),{title:"收付款执行",render:(_:unknown,r:Row)=><ContractProgress row={r} kind="payment"/>},{title:"收付待处理",render:(_:unknown,r:Row)=><ContractGap row={r} kind="payment"/>},{title:"发票执行",render:(_:unknown,r:Row)=><ContractProgress row={r} kind="invoice"/>},{title:"票面待处理",render:(_:unknown,r:Row)=><ContractGap row={r} kind="invoice"/>},{title:"操作",render:(_:unknown,r:Row)=><Button size="small" onClick={()=>setAttachment(r)}>详情 / 附件</Button>} ]:columns(fields[tab]??[])}/>}
       </>}
@@ -778,8 +784,32 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
     {expenseReference&&<ExpenseReferences key={Number(expenseReference.id)} row={expenseReference} finance={canFinance} team={team} canWrite={expenseCanWrite} canFinance={canFinance&&!closed} onClose={()=>setExpenseReference(null)} onSaved={patchRow}/>}
     {financeDetail&&<FinanceRecordDetail key={financeDetail.kind+String(financeDetail.row.id)} kind={financeDetail.kind} row={financeDetail.row} entityId={detail?.entity_id??0} canWrite={canFinance&&!closed} close={()=>setFinanceDetail(null)} onUpdated={patchRow}/>}
     {invoicePreview&&<ScopedInvoicePreview key={invoicePreview} path={invoicePreview} close={()=>setInvoicePreview(null)}/>}
+    <InvoiceClaimModal
+      open={claimEditRow!==null}
+      entityId={claimEditRow?.entity_id!=null?Number(claimEditRow.entity_id):detail?.entity_id}
+      businessLineId={claimEditRow?.business_line_id!=null?Number(claimEditRow.business_line_id):detail?.business_line_id}
+      businessCode="exhibition"
+      direction={claimEditRow?.direction==="output"?"output":"input"}
+      editingClaim={claimEditRow?{
+        claimId:Number(claimEditRow.claim_id),
+        targetId:claimEditRow.target_id!=null?Number(claimEditRow.target_id):undefined,
+        accountId:claimEditRow.account_id!=null?Number(claimEditRow.account_id):undefined,
+        payerType:claimEditRow.payer_type?String(claimEditRow.payer_type):"company",
+        payerUserId:claimEditRow.payer_user_id!=null?Number(claimEditRow.payer_user_id):undefined,
+        reimbursementIntent:claimEditRow.reimbursement_intent?String(claimEditRow.reimbursement_intent):"pending",
+      }:null}
+      selectedCount={1}
+      selectedNetSum={Number(claimEditRow?.net??0)}
+      onCancel={()=>setClaimEditRow(null)}
+      onSuccess={message=>{
+        setClaimEditRow(null);
+        setSaveNotice(message);
+        void reload();
+        setDashboardRevision(n=>n+1);
+      }}
+    />
     {attachment&&detail&&<ContractAttachments key={Number(attachment.id)} contractId={Number(attachment.id)} name={String(attachment.name)} canWrite={allowed("contract")} onClose={()=>setAttachment(null)}/>}
-    <Modal open={invoiceExpense!==null} title="登记为项目支出" onCancel={()=>{if(!busy)setInvoiceExpense(null)}} onOk={()=>void registerInvoiceExpense()} confirmLoading={busy} okText="登记费用" cancelText="取消" destroyOnClose>
+    <Modal open={invoiceExpense!==null} title="登记为项目支出" onCancel={()=>{if(!busy){setInvoiceExpense(null);setInvoiceExpenseSessionId(null)}}} onOk={()=>void registerInvoiceExpense()} confirmLoading={busy} okText="登记费用" cancelText="取消" destroyOnClose>
       {invoiceExpense&&<>
         <p>将发票含税金额 <b>{money(invoiceExpense.total,detail?.budget_currency??"CNY")}</b> 登记为一笔项目费用，付款人和报销意向沿用领取信息。</p>
         <Select style={{width:"100%"}} value={invoiceExpenseCategory} onChange={setInvoiceExpenseCategory} options={cats}/>

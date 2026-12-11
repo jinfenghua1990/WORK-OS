@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { apiFetch } from "../../shared/api/client";
 import { l1Api, type BusinessLineItem, type EntityItem, type UserProfile } from "../../shared/api/l1";
 import { l3Api, type InvoiceDTO, type InvoiceLineDTO, type InvoiceRegisterDTO, type InvoiceImportPreview, type InvoiceImportBatch, type InvoiceImportRecord, type InvoicePreviewDTO } from "../../shared/api/l3";
+import { useLockedTableHeight } from "../../shared/hooks/useLockedTableHeight";
 import { InvoicePreview } from "./InvoicePreview";
 
 type Props = {
@@ -52,7 +53,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
   // 用户手动选过每页条数后不再自动改写；否则按屏幕可用高度自适应。
   const [sizePinned,setSizePinned] = useState(false);
   const [autoRows,setAutoRows] = useState(20);
-  const tableWrapRef = useRef<HTMLDivElement>(null);
+  const { wrapRef, tableWrapRef, modH, tableBodyH } = useLockedTableHeight();
   const [data,setData] = useState<InvoiceRegisterDTO>(empty);
   const [reload,setReload] = useState(0);
   const [loading,setLoading] = useState(true);
@@ -298,7 +299,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
   }));
 
   if(!canRead) return <Alert type="warning" showIcon message="当前账号无权读取完整财务发票清单" description="后续业务负责人通过本项目财务单据入口查看自己的分配记录。"/>;
-  return <div>
+  return <div ref={wrapRef} className="wos-locked-page" style={{height:modH}}>
     <div className="wos-page-header">
       <div className="wos-page-title-row" style={{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap"}}>
         <h1 className="wos-page-title" style={{margin:0}}>{title}</h1>
@@ -324,7 +325,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
         {canWrite&&<Button type="primary" onClick={()=>{setFile(null);setUploadEntity(entities.some(e=>e.id===entityId&&e.is_active)?entityId:undefined);setUploadOpen(true)}}>导入{title}</Button>}
       </div>
     </div>
-    <div className="card" style={{padding:"8px 12px", marginTop:10}}>
+    <div className="card wos-locked-card" style={{padding:"8px 12px", marginTop:10}}>
       <Space size={[6,6]} wrap align="center">
         <Select placeholder="全部主体" allowClear style={{width:155}} value={entityId} options={entities.map(e=>({value:e.id,label:e.name}))} onChange={v=>{setEntityId(v);setPage(1)}}/>
         <Select placeholder="年份" allowClear style={{width:95}} value={year} options={Array.from({length:30},(_,i)=>new Date().getFullYear()+1-i).map(y=>({value:y,label:`${y} 年`}))} onChange={v=>{setYear(v);setPage(1)}}/>
@@ -358,8 +359,8 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
       </Space>
       {failure&&<Alert style={{marginTop:10}} showIcon type="error" message="发票加载失败" description={failure} action={<Button size="small" onClick={()=>setReload(n=>n+1)}>重试</Button>}/>}
       {batchResult&&(batchResult.skipped.length>0)&&<Alert style={{marginTop:10}} closable onClose={()=>setBatchResult(null)} showIcon type="warning" message={`批量归属完成：成功 ${batchResult.updated} 张，跳过 ${batchResult.skipped.length} 张`} description={<div style={{maxHeight:120,overflow:"auto"}}>{batchResult.skipped.map(s=><div key={s.id}>发票 {s.invoice_no}：{s.reason==="VOID_INVOICE"?"作废发票不可调整归属":s.reason}</div>)}</div>}/>}
-      <div ref={tableWrapRef} className="wos-invoice-register-table" style={{marginTop:10}}>
-      <Table<InvoiceDTO> size="small" rowKey="id" loading={loading} dataSource={data.items} scroll={{x:"max-content"}}
+      <div ref={tableWrapRef} className="wos-invoice-register-table wos-locked-table-wrap" style={{marginTop:10}}>
+      <Table<InvoiceDTO> className="wos-table-compact" size="small" rowKey="id" loading={loading} dataSource={data.items} scroll={{x:"max-content",y:tableBodyH}}
         rowSelection={canWrite?{
           selectedRowKeys:selectedIds,
           preserveSelectedRowKeys:true,

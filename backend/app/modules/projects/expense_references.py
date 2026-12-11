@@ -231,6 +231,8 @@ def save(db,user,expense_id,payload):
     old_claims=[r.claim_id for r in db.execute(select(ExhibitionInvoiceLink).where(
         ExhibitionInvoiceLink.expense_id==expense.id)).scalars()]
     fields=payload.model_fields_set
+    if project and "claim_id" in fields and payload.claim_id is None:
+        fail("EXPENSE_INVOICE_REQUIRED", "会务项目支出必须保留已领取到项目的有效发票", 409)
     contract_id=payload.contract_id if "contract_id" in fields else expense.contract_id
     old_payments=fin.expense_payment_ids(db,expense)
     if "payment_id" in fields and "payment_ids" in fields:

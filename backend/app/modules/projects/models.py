@@ -56,6 +56,7 @@ BUDGET_CATEGORIES = (
     "catering",
     "personnel",
     "photography",
+    "entrusted",
     "other",
 )
 

@@ -50,6 +50,15 @@ def test_health_and_roadmap_against_postgres_test_db() -> None:
             assert roadmap_res.status_code == 200
             assert len(roadmap_res.json()["stages"]) == 9
 
+            monitor_res = client.get("/api/v1/system/monitor")
+            assert monitor_res.status_code == 200
+            mon = monitor_res.json()
+            assert mon["status"] == "ok"
+            assert mon["db"]["ok"] is True
+            assert mon["db"]["latency_ms"] >= 0
+            assert mon["disk"]["free_gb"] > 0
+            assert mon["uptime_seconds"] >= 0
+
             for prefix in ("foundation", "evidence", "ledger", "treasury", "coffee", "projects", "analytics"):
                 mod_res = client.get(f"/api/v1/{prefix}/status")
                 assert mod_res.status_code == 200

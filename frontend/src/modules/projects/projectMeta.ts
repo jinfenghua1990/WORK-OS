@@ -10,6 +10,7 @@ export const cats = [
   ["logistics", "运输及物流费"],
   ["personnel", "人员及劳务费"],
   ["photography", "摄影摄像费"],
+  ["entrusted", "委托承办费用"],
   ["other", "其他费用"],
 ].map(([value, label]) => ({ value, label }));
 

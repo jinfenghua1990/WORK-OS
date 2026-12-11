@@ -443,6 +443,14 @@ export const NAV_DOMAINS: NavDomain[] = [
             domainLabel: "发票税务",
           },
           {
+            path: "/treasury/accountant-pack",
+            label: "本月处理清单",
+            subtitle: "月度报税、实际出库和缺资料提醒",
+            icon: ic(ReconciliationOutlined),
+            domainKey: "tax",
+            domainLabel: "发票税务",
+          },
+          {
             path: "/treasury/tax-recon",
             label: "未开票与税务对账",
             subtitle: "申报期应税收入、已开票净额与跨期未开票收入动态调节表",

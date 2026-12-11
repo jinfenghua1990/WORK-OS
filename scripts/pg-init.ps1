@@ -37,7 +37,7 @@ if (-not (Test-Path (Join-Path $PgData "PG_VERSION"))) {
     [System.IO.File]::WriteAllLines($autoConf, $confLines, [System.Text.UTF8Encoding]::new($false))
 }
 
-& $pgisready -h 127.0.0.1 -p $Port -q
+& $pgisready -h 127.0.0.1 -p $Port -U $User -d postgres -q
 if ($LASTEXITCODE -ne 0) {
     Write-Host "Starting PostgreSQL on 127.0.0.1:$Port ..."
     & $pgctl -D $PgData -l $LogFile -o "-p $Port -h 127.0.0.1" start
@@ -45,11 +45,11 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 for ($i = 0; $i -lt 30; $i++) {
-    & $pgisready -h 127.0.0.1 -p $Port -q
+    & $pgisready -h 127.0.0.1 -p $Port -U $User -d postgres -q
     if ($LASTEXITCODE -eq 0) { break }
     Start-Sleep -Milliseconds 300
 }
-& $pgisready -h 127.0.0.1 -p $Port
+& $pgisready -h 127.0.0.1 -p $Port -U $User -d postgres
 if ($LASTEXITCODE -ne 0) { throw "PostgreSQL did not become ready on port $Port" }
 
 $env:PGPASSWORD = $Password

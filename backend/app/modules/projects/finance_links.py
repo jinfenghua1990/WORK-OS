@@ -394,7 +394,7 @@ def create_link(db, p, u):
     guard_project(project)
     split=split_record(db,p.split_id,target.id,True) if p.split_id is not None and p.kind=="expense" else None
     finance_target=split_proxy(target,split) if split else target
-    if target.payer_type=="mixed" and not split:
+    if p.kind=="expense" and target.payer_type=="mixed" and not split:
         fail("EXPENSE_SPLIT_REQUIRED","混合付款费用必须选择具体付款份额")
     entity,_,_,_=scope_values(target,project)
     if p.kind=="payout":

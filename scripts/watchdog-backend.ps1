@@ -20,14 +20,21 @@ try {
     # Start the backend below when the local health endpoint is unavailable.
 }
 
+function Append-Utf8Log([string]$Path, [string]$Message) {
+    $enc = [System.Text.UTF8Encoding]::new($false)
+    [System.IO.File]::AppendAllText($Path, "$Message`r`n", $enc)
+}
+
 if (-not (Test-Path $LogDir)) {
     New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
 }
-("[{0}] 8380 unhealthy, starting hidden backend" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss")) |
-    Out-File -FilePath $TaskLog -Append -Encoding utf8
+Append-Utf8Log $TaskLog ("[{0}] 8380 unhealthy, starting hidden backend" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"))
 
 $PowerShellExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
-& $PowerShellExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "pg-start.ps1") *>> $TaskLog
+$pgOut = & $PowerShellExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "pg-start.ps1") 2>&1
+foreach ($line in $pgOut) {
+    Append-Utf8Log $TaskLog ([string]$line)
+}
 if ($LASTEXITCODE -ne 0) {
     throw "Failed to start local PostgreSQL"
 }

@@ -11,9 +11,14 @@ if (-not (Test-Path $LogDir)) {
     New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
 }
 
+function Append-Utf8Log([string]$Path, [string]$Message) {
+    $enc = [System.Text.UTF8Encoding]::new($false)
+    [System.IO.File]::AppendAllText($Path, "$Message`r`n", $enc)
+}
+
 function Write-ServiceLog([string]$Message) {
     $line = "[{0}] {1}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $Message
-    $line | Out-File -FilePath $LogFile -Append -Encoding utf8
+    Append-Utf8Log $LogFile $line
 }
 
 Write-ServiceLog "launcher started (pid=$PID)"

@@ -22,6 +22,7 @@ import {
 } from "../modules/treasury/TreasuryViews";
 import { ExhibitionWorkspace } from "../modules/projects/ExhibitionWorkspace";
 import { MeetingCalendar } from "../modules/projects/MeetingCalendar";
+import { AccountantPackPage } from "../modules/treasury/AccountantPackPage";
 import { InvoiceRegisterPage } from "../modules/treasury/InvoiceRegisterPage";
 import { CoffeeInventoryPage, CoffeeItemArchivePage, CoffeePackagingRecipePage, CoffeeSalesPage, CoffeeWarehouseArchivePage } from "../modules/coffee/CoffeeViews";
 import { CoffeePurchaseReceiptsPage, CoffeeSimpleInventoryPage } from "../modules/coffee/DirectProcurementPages";
@@ -281,6 +282,8 @@ function AuthenticatedWorkbench({
         return <CoffeeSimpleInventoryPage key="inv-mov" mode="movements" currentUser={user} onNotify={showToast} />;
       case "/coffee/sales":
         return <CoffeeSalesPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
+      case "/treasury/accountant-pack":
+        return <AccountantPackPage onNavigate={goPath} />;
       case "/treasury/tax-recon":
         return <TaxReconciliationPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       default:
@@ -452,7 +455,7 @@ function AuthenticatedWorkbench({
               })}
             </div>
             <div className="wos-preview-notice">
-              <span>Work-OS 2.0 主线（PostgreSQL 实库）</span>
+              <span>work-os 主线（PostgreSQL 实库）</span>
             </div>
           </div>
 
@@ -489,7 +492,7 @@ export default function App() {
   if (checking) {
     return (
       <div style={{ display: "flex", height: "100vh", alignItems: "center", justifyContent: "center", color: "#64748b" }}>
-        正在校验 Work-OS 2.0 服务端会话...
+        正在校验 work-os 服务端会话...
       </div>
     );
   }

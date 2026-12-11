@@ -20,7 +20,7 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    app_name: str = "Work-OS 2.0"
+    app_name: str = "work-os"
     app_version: str = "2.0.0-stage0"
     app_env: Literal["development", "test", "production"] = "development"
     app_host: str = "127.0.0.1"

@@ -4,31 +4,65 @@ import {
   CloudUploadOutlined,
   DatabaseOutlined,
   FileProtectOutlined,
+  MonitorOutlined,
+  ReloadOutlined,
   SafetyCertificateOutlined,
 } from "@ant-design/icons";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type { NavItem } from "../../app/navigation";
-import { l1Api, type HealthResponse, type RoadmapStage, type SummaryCounts } from "../../shared/api/l1";
+import {
+  l1Api,
+  type HealthResponse,
+  type RoadmapStage,
+  type SummaryCounts,
+  type SystemMonitorResponse,
+} from "../../shared/api/l1";
+
+function formatUptime(seconds: number): string {
+  const h = Math.floor(seconds / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  const s = seconds % 60;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
+}
 
 export function CockpitPage({ onNavigate }: { onNavigate: (path: string) => void }) {
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [summary, setSummary] = useState<SummaryCounts | null>(null);
   const [stages, setStages] = useState<RoadmapStage[]>([]);
+  const [monitor, setMonitor] = useState<SystemMonitorResponse | null>(null);
+  const [monitorRefreshing, setMonitorRefreshing] = useState(false);
+
+  const loadMonitor = useCallback(async () => {
+    setMonitorRefreshing(true);
+    try {
+      const m = await l1Api.monitor();
+      setMonitor(m);
+    } finally {
+      setMonitorRefreshing(false);
+    }
+  }, []);
 
   useEffect(() => {
-    void Promise.all([l1Api.health(), l1Api.summary(), l1Api.roadmap()]).then(([h, s, r]) => {
+    void Promise.all([l1Api.health(), l1Api.summary(), l1Api.roadmap(), l1Api.monitor()]).then(([h, s, r, m]) => {
       setHealth(h);
       setSummary(s);
       setStages(r.stages);
+      setMonitor(m);
     });
-  }, []);
+    const timer = window.setInterval(() => {
+      void loadMonitor();
+    }, 30000);
+    return () => window.clearInterval(timer);
+  }, [loadMonitor]);
 
   return (
     <div>
       <div className="wos-page-header">
         <div>
           <div className="wos-page-title-row">
-            <h1 className="wos-page-title">Work-OS 2.0 经营驾驶舱</h1>
+            <h1 className="wos-page-title">work-os 经营驾驶舱</h1>
             <span className="pill pill-success">
               <span className="pill-dot" />
               阶段 1 (L1 系统底座) 实时运行中 · 干净空库起账
@@ -100,11 +134,99 @@ export function CockpitPage({ onNavigate }: { onNavigate: (path: string) => void
         </div>
       </div>
 
+      <div className="card" style={{ marginBottom: 16 }}>
+        <div className="section-card-head">
+          <div className="section-card-title">
+            <MonitorOutlined style={{ color: "#2563eb" }} />
+            系统运行监控状态
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <span className={`pill ${monitor?.status === "ok" ? "pill-success" : "pill-warning"}`}>
+              <span className="pill-dot" />
+              {monitor ? (monitor.status === "ok" ? "服务在线" : "服务降级") : "检测中"}
+            </span>
+            <button className="btn" onClick={() => void loadMonitor()} disabled={monitorRefreshing}>
+              <ReloadOutlined spin={monitorRefreshing} /> 刷新监控
+            </button>
+          </div>
+        </div>
+        <div className="kpi-grid-4">
+          <div className="card kpi-card">
+            <div className="kpi-top">
+              <span>API 服务 ({monitor?.app_port ?? 8380})</span>
+              <span className="pill pill-info">PID {monitor?.pid ?? "—"}</span>
+            </div>
+            <div className="kpi-value">{monitor ? formatUptime(monitor.uptime_seconds) : "—"}</div>
+            <div className="kpi-foot">
+              <span>运行时长 · 端口 {monitor?.app_port ?? 8380} 监听中</span>
+            </div>
+          </div>
+
+          <div className="card kpi-card">
+            <div className="kpi-top">
+              <span>PostgreSQL 数据库</span>
+              <span className={`pill ${monitor?.db.ok ? "pill-success" : "pill-danger"}`}>
+                {monitor ? (monitor.db.ok ? `${monitor.db.latency_ms} ms` : "异常") : "—"}
+              </span>
+            </div>
+            <div className="kpi-value">{monitor ? monitor.db.size : "—"}</div>
+            <div className="kpi-foot">
+              <span>
+                连接 {monitor ? `${monitor.db.connections_active} 活跃 / ${monitor.db.connections_idle} 空闲` : "—"}
+              </span>
+            </div>
+          </div>
+
+          <div className="card kpi-card">
+            <div className="kpi-top">
+              <span>磁盘空间 ({monitor?.disk.drive ?? "D:"})</span>
+              <span
+                className={`pill ${
+                  monitor && monitor.disk.used_pct >= 95
+                    ? "pill-danger"
+                    : monitor && monitor.disk.used_pct >= 85
+                      ? "pill-warning"
+                      : "pill-success"
+                }`}
+              >
+                {monitor ? `已用 ${monitor.disk.used_pct}%` : "—"}
+              </span>
+            </div>
+            <div className="kpi-value">{monitor ? `${monitor.disk.free_gb} GB` : "—"}</div>
+            <div className="kpi-foot">
+              <span>剩余可用 · 总容量 {monitor ? `${monitor.disk.total_gb} GB` : "—"}</span>
+            </div>
+          </div>
+
+          <div className="card kpi-card">
+            <div className="kpi-top">
+              <span>业务队列健康</span>
+              <span
+                className={`pill ${
+                  monitor && monitor.operations.import_batches_attention > 0 ? "pill-warning" : "pill-success"
+                }`}
+              >
+                {monitor ? `待处理 ${monitor.operations.import_batches_attention}` : "—"}
+              </span>
+            </div>
+            <div className="kpi-value">{monitor ? monitor.operations.pending_approvals : "—"}</div>
+            <div className="kpi-foot">
+              <span>
+                待审批数 · 最近审计{" "}
+                {monitor?.operations.latest_audit_at
+                  ? new Date(monitor.operations.latest_audit_at).toLocaleTimeString("zh-CN", { hour12: false })
+                  : "—"}
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <div className="card">
         <div className="section-card-head">
           <div className="section-card-title">
             <SafetyCertificateOutlined style={{ color: "#10b981" }} />
-            Work-OS 2.0 分阶段实施与验收路线（0～8）
+            work-os 分阶段实施与验收路线（0～8）
           </div>
           <span className="pill pill-info">逐阶段验收门禁</span>
         </div>
