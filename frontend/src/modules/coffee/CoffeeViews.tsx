@@ -100,9 +100,6 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate }: CoffeePageProps)
     }
   };
 
-  const finishedItems = useMemo(() => items.filter((i) => i.item_type === "finished"), [items]);
-  const consumableItems = useMemo(() => items.filter((i) => i.item_type === "consumable"), [items]);
-
   return (
     <div>
       <div className="wos-page-header">
