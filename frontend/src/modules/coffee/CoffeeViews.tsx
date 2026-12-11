@@ -8,6 +8,7 @@
   ShopOutlined,
   ShoppingCartOutlined,
 } from "@ant-design/icons";
+import { Modal } from "antd";
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { l1Api, type EntityItem, type PartyItem, type UomItem, type UserProfile } from "../../shared/api/l1";
 import {
@@ -40,6 +41,7 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate }: CoffeePageProps)
   const [items, setItems] = useState<CoffeeItemDTO[]>([]);
   const [bomCount, setBomCount] = useState(0);
   const [busy, setBusy] = useState(false);
+  const [createOpen, setCreateOpen] = useState(false);
 
   // Item form
   const [sku, setSku] = useState("");
@@ -86,9 +88,10 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate }: CoffeePageProps)
         latest_purchase_unit_cost: refCost,
         safety_stock_qty: safetyQty,
       });
-      onNotify(`已新建${itemType === "finished" ? "咖啡成品" : "包材耗材"} ${sku}`);
+      onNotify(`已新建${itemType === "finished" ? "咖啡成品" : itemType === "gift" ? "赠品" : "包材耗材"} ${sku}`);
       setSku("");
       setName("");
+      setCreateOpen(false);
       await loadAll();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "新建货品失败");
@@ -120,46 +123,13 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate }: CoffeePageProps)
           <button className="btn" onClick={() => void loadAll()}>
             <ReloadOutlined /> 刷新
           </button>
-        </div>
-      </div>
-
-      <div className="kpi-grid-3">
-        <div className="card kpi-card">
-          <div className="kpi-top"><span>咖啡成品 SKU</span></div>
-          <div className="kpi-value" style={{ color: "var(--brand-primary)" }}>{finishedItems.length}</div>
-          <div className="kpi-foot">6 位小数采购单价口径</div>
-        </div>
-        <div className="card kpi-card">
-          <div className="kpi-top"><span>包材耗材 SKU</span></div>
-          <div className="kpi-value" style={{ color: "var(--emerald-text)" }}>{consumableItems.length}</div>
-          <div className="kpi-foot">作为预包装配方的消耗项</div>
+          <button className="btn btn-primary" onClick={() => setCreateOpen(true)}>
+            <PlusOutlined /> 新增货品
+          </button>
         </div>
       </div>
 
       <div className="card">
-            <div className="section-card-body" style={{ borderBottom: "1px solid var(--border-hairline)" }}>
-              <form onSubmit={(e) => void handleCreateItem(e)} style={{ display: "grid", gridTemplateColumns: "140px 1fr 120px 110px 120px 130px 110px auto", gap: 8 }}>
-                <input className="wos-input" style={{ minWidth: 0 }} required placeholder="SKU 编码" value={sku} onChange={(e) => setSku(e.target.value)} />
-                <input className="wos-input" style={{ minWidth: 0 }} required placeholder="货品/耗材名称" value={name} onChange={(e) => setName(e.target.value)} />
-                <select className="wos-input" style={{ minWidth: 0 }} value={itemType} onChange={(e) => setItemType(e.target.value as "finished" | "gift" | "consumable")}>
-                  <option value="finished">咖啡成品</option>
-                  <option value="gift">赠品</option>
-                  <option value="consumable">包材耗材</option>
-                </select>
-                <select className="wos-input" style={{ minWidth: 0 }} value={uomCode} onChange={(e) => setUomCode(e.target.value)}>
-                  {uoms.map((u) => (
-                    <option key={u.code} value={u.code}>{u.code} ({u.name})</option>
-                  ))}
-                </select>
-                <select className="wos-input" style={{ minWidth: 0 }} value={pkgMode} onChange={(e) => setPkgMode(e.target.value as "bom" | "none")} disabled={itemType === "consumable"}>
-                  <option value="bom">BOM 扣耗材</option>
-                  <option value="none">mode=none</option>
-                </select>
-                <input className="wos-input" style={{ minWidth: 0 }} placeholder="参考采购单价" value={refCost} onChange={(e) => setRefCost(e.target.value)} />
-                <input className="wos-input" style={{ minWidth: 0 }} placeholder="安全库存" value={safetyQty} onChange={(e) => setSafetyQty(e.target.value)} />
-                <button type="submit" className="btn btn-primary" disabled={busy}><PlusOutlined /> 新增</button>
-              </form>
-            </div>
             <ConfigurableTable
               tableKey="coffee_items"
               rows={items}
@@ -185,6 +155,37 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate }: CoffeePageProps)
               ]}
             />
       </div>
+
+      <Modal open={createOpen} title="新增货品 / 耗材" footer={null} onCancel={() => !busy && setCreateOpen(false)} width={600}>
+        <form onSubmit={(e) => void handleCreateItem(e)} style={{ display: "grid", gap: 10, marginTop: 8 }}>
+          <input className="wos-input" required placeholder="SKU 编码" value={sku} onChange={(e) => setSku(e.target.value)} />
+          <input className="wos-input" required placeholder="货品 / 耗材名称" value={name} onChange={(e) => setName(e.target.value)} />
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8 }}>
+            <select className="wos-input" value={itemType} onChange={(e) => setItemType(e.target.value as "finished" | "gift" | "consumable")}>
+              <option value="finished">咖啡成品</option>
+              <option value="gift">赠品</option>
+              <option value="consumable">包材耗材</option>
+            </select>
+            <select className="wos-input" value={uomCode} onChange={(e) => setUomCode(e.target.value)}>
+              {uoms.map((u) => (
+                <option key={u.code} value={u.code}>{u.code} ({u.name})</option>
+              ))}
+            </select>
+            <select className="wos-input" value={pkgMode} onChange={(e) => setPkgMode(e.target.value as "bom" | "none")} disabled={itemType === "consumable"}>
+              <option value="bom">BOM 扣耗材</option>
+              <option value="none">mode=none</option>
+            </select>
+          </div>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+            <input className="wos-input" placeholder="参考采购单价" value={refCost} onChange={(e) => setRefCost(e.target.value)} />
+            <input className="wos-input" placeholder="安全库存" value={safetyQty} onChange={(e) => setSafetyQty(e.target.value)} />
+          </div>
+          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 6 }}>
+            <button type="button" className="btn" onClick={() => setCreateOpen(false)}>取消</button>
+            <button type="submit" className="btn btn-primary" disabled={busy}><PlusOutlined /> 确认新增</button>
+          </div>
+        </form>
+      </Modal>
     </div>
   );
 }
@@ -203,6 +204,7 @@ export function CoffeeWarehouseArchivePage({ onNotify }: CoffeePageProps) {
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [createOpen, setCreateOpen] = useState(false);
   const entityId = chosenEntity ?? entities.find((x) => x.is_active)?.id;
 
   const loadEntities = useCallback(async () => {
@@ -234,6 +236,7 @@ export function CoffeeWarehouseArchivePage({ onNotify }: CoffeePageProps) {
       setWarehouses((all) => [...all.filter((x) => x.id !== row.id), row]);
       onNotify("仓库已建立，可在采购入库时选择");
       setCode(""); setName(""); setNote("");
+      setCreateOpen(false);
     } catch (err) { onNotify(err instanceof Error ? err.message : "新建仓库失败"); }
     finally { setBusy(false); }
   };
@@ -243,26 +246,19 @@ export function CoffeeWarehouseArchivePage({ onNotify }: CoffeePageProps) {
       <div className="wos-page-header">
         <div>
           <div className="wos-page-title-row"><ContainerOutlined /><h1 className="wos-page-title">仓库档案</h1></div>
-          <p className="wos-page-subtitle">自有成品仓和工厂耗材仓分别建档。建仓本身不会改变库存。</p>
+        </div>
+        <div className="wos-header-actions">
+          <select className="wos-input" aria-label="经营主体" value={entityId ?? ""} disabled={loading}
+            onChange={(e) => setChosenEntity(Number(e.target.value))}>
+            <option value="" disabled>{loading ? "加载主体…" : "请选择经营主体"}</option>
+            {entities.filter((x) => x.is_active).map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
+          </select>
+          <button className="btn btn-primary" disabled={!entityId} onClick={() => setCreateOpen(true)}>
+            <PlusOutlined /> 新建仓库
+          </button>
         </div>
       </div>
       <div className="card">
-        <div className="section-card-body">
-          <form onSubmit={(e) => void create(e)} style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-            <select className="wos-input" aria-label="经营主体" value={entityId ?? ""} required disabled={busy}
-              onChange={(e) => setChosenEntity(Number(e.target.value))}>
-              <option value="" disabled>{loading ? "加载主体…" : "请选择经营主体"}</option>
-              {entities.filter((x) => x.is_active).map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
-            </select>
-            <input className="wos-input" required aria-label="仓库编码" placeholder="仓库编码" value={code} onChange={(e) => setCode(e.target.value)} />
-            <input className="wos-input" required aria-label="仓库名称" placeholder="仓库名称" value={name} onChange={(e) => setName(e.target.value)} />
-            <select className="wos-input" aria-label="仓库类型" value={kind} onChange={(e) => setKind(e.target.value as WarehouseDTO["warehouse_type"])}>
-              {Object.entries(warehouseTypeNames).map(([v, label]) => <option key={v} value={v}>{label}</option>)}
-            </select>
-            <input className="wos-input" aria-label="备注" placeholder="备注（选填）" value={note} onChange={(e) => setNote(e.target.value)} />
-            <button type="submit" className="btn btn-primary" disabled={!entityId || busy}><PlusOutlined /> 新建仓库</button>
-          </form>
-        </div>
         <ConfigurableTable tableKey="coffee_warehouses" rows={warehouses.filter((w) => w.entity_id === entityId)} rowKey={(w) => w.id}
           emptyText="该主体暂无仓库"
           columns={[
@@ -274,6 +270,20 @@ export function CoffeeWarehouseArchivePage({ onNotify }: CoffeePageProps) {
             { key: "note", label: "备注", render: (w) => w.note || "—" },
           ]} />
       </div>
+      <Modal open={createOpen} title="新建仓库" footer={null} onCancel={() => !busy && setCreateOpen(false)} width={520}>
+        <form onSubmit={(e) => void create(e)} style={{ display: "grid", gap: 10, marginTop: 8 }}>
+          <input className="wos-input" required aria-label="仓库编码" placeholder="仓库编码" value={code} onChange={(e) => setCode(e.target.value)} />
+          <input className="wos-input" required aria-label="仓库名称" placeholder="仓库名称" value={name} onChange={(e) => setName(e.target.value)} />
+          <select className="wos-input" aria-label="仓库类型" value={kind} onChange={(e) => setKind(e.target.value as WarehouseDTO["warehouse_type"])}>
+            {Object.entries(warehouseTypeNames).map(([v, label]) => <option key={v} value={v}>{label}</option>)}
+          </select>
+          <input className="wos-input" aria-label="备注" placeholder="备注（选填）" value={note} onChange={(e) => setNote(e.target.value)} />
+          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 6 }}>
+            <button type="button" className="btn" onClick={() => setCreateOpen(false)}>取消</button>
+            <button type="submit" className="btn btn-primary" disabled={!entityId || busy}><PlusOutlined /> 确认新建</button>
+          </div>
+        </form>
+      </Modal>
     </div>
   );
 }
@@ -295,6 +305,7 @@ export function CoffeePackagingRecipePage({ onNotify, onNavigate }: CoffeePagePr
   const [finId, setFinId] = useState("");
   const [conId, setConId] = useState("");
   const [bomQty, setBomQty] = useState("1");
+  const [createOpen, setCreateOpen] = useState(false);
 
   const loadAll = useCallback(async () => {
     try {
@@ -379,6 +390,7 @@ export function CoffeePackagingRecipePage({ onNotify, onNavigate }: CoffeePagePr
         qty_per_unit: bomQty,
       });
       onNotify("已保存预包装配方");
+      setCreateOpen(false);
       await loadAll();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "保存配方失败");
@@ -405,6 +417,9 @@ export function CoffeePackagingRecipePage({ onNotify, onNavigate }: CoffeePagePr
           </button>
           <button className="btn" onClick={() => void loadAll()}>
             <ReloadOutlined /> 刷新
+          </button>
+          <button className="btn btn-primary" onClick={() => setCreateOpen(true)}>
+            <PlusOutlined /> 绑定配方
           </button>
         </div>
       </div>
@@ -466,31 +481,6 @@ export function CoffeePackagingRecipePage({ onNotify, onNavigate }: CoffeePagePr
           />
         </div>
 
-        <div className="section-card-body" style={{ borderBottom: "1px solid var(--border-hairline)" }}>
-          {consumableItems.length === 0 && (
-            <div style={{ marginBottom: 8, color: "var(--text-muted)", fontSize: 12.5 }}>
-              尚无包材耗材档案，请先到「货品档案」新增包材耗材（类型选「包材耗材」）再绑定配方。
-            </div>
-          )}
-          <form onSubmit={(e) => void handleCreateBom(e)} style={{ display: "grid", gridTemplateColumns: "1fr 1fr 140px auto", gap: 8 }}>
-            <select className="wos-input" style={{ minWidth: 0 }} required value={finId} onChange={(e) => setFinId(e.target.value)}>
-              <option value="">选择咖啡成品...</option>
-              {finishedItems.map((i) => (
-                <option key={i.id} value={i.id}>
-                  {i.sku_code} · {i.name}
-                  {i.packaging_mode === "none" ? "（mode=none 不扣减）" : ""}
-                </option>
-              ))}
-            </select>
-            <select className="wos-input" style={{ minWidth: 0 }} required value={conId} onChange={(e) => setConId(e.target.value)}>
-              <option value="">选择消耗包材...</option>
-              {consumableItems.map((i) => <option key={i.id} value={i.id}>{i.sku_code} · {i.name}</option>)}
-            </select>
-            <input className="wos-input" style={{ minWidth: 0 }} required placeholder="单件用量" value={bomQty} onChange={(e) => setBomQty(e.target.value)} />
-            <button type="submit" className="btn btn-primary" disabled={busy}><PlusOutlined /> 绑定配方</button>
-          </form>
-        </div>
-
         {view === "byFinished" ? (
           <ConfigurableTable
             tableKey="coffee_recipe_by_finished"
@@ -548,6 +538,34 @@ export function CoffeePackagingRecipePage({ onNotify, onNavigate }: CoffeePagePr
           />
         )}
       </div>
+
+      <Modal open={createOpen} title="绑定预包装配方" footer={null} onCancel={() => !busy && setCreateOpen(false)} width={560}>
+        {consumableItems.length === 0 && (
+          <div style={{ marginBottom: 10, color: "var(--text-muted)", fontSize: 12.5 }}>
+            尚无包材耗材档案，请先到「货品档案」新增包材耗材再绑定配方。
+          </div>
+        )}
+        <form onSubmit={(e) => void handleCreateBom(e)} style={{ display: "grid", gap: 10, marginTop: 8 }}>
+          <select className="wos-input" required value={finId} onChange={(e) => setFinId(e.target.value)}>
+            <option value="">选择咖啡成品...</option>
+            {finishedItems.map((i) => (
+              <option key={i.id} value={i.id}>
+                {i.sku_code} · {i.name}
+                {i.packaging_mode === "none" ? "（mode=none 不扣减）" : ""}
+              </option>
+            ))}
+          </select>
+          <select className="wos-input" required value={conId} onChange={(e) => setConId(e.target.value)}>
+            <option value="">选择消耗包材...</option>
+            {consumableItems.map((i) => <option key={i.id} value={i.id}>{i.sku_code} · {i.name}</option>)}
+          </select>
+          <input className="wos-input" required placeholder="单件用量" value={bomQty} onChange={(e) => setBomQty(e.target.value)} />
+          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 6 }}>
+            <button type="button" className="btn" onClick={() => setCreateOpen(false)}>取消</button>
+            <button type="submit" className="btn btn-primary" disabled={busy}><PlusOutlined /> 确认绑定</button>
+          </div>
+        </form>
+      </Modal>
     </div>
   );
 }
@@ -1495,7 +1513,8 @@ export function CoffeeSalesPage({ onNotify }: CoffeePageProps) {
     const query = search.trim().toLowerCase();
     return (!query || order.order_no.toLowerCase().includes(query) || order.lines.some(line => `${line.sku_code} ${line.goods_name}`.toLowerCase().includes(query)))
       && (!dateFrom || date >= dateFrom) && (!dateTo || date <= dateTo)
-      && (!platform || order.platform === platform) && (!shop || order.shop_name === shop);
+      && (!platform || order.platform === platform) && (!shop || order.shop_name === shop)
+      && (!statusFilter || order.dispatch_status === statusFilter);
   }).sort((a,b) => sortBy === "amount_desc" ? Number(b.total_paid_amount)-Number(a.total_paid_amount) : sortBy === "date_asc" ? a.order_date.localeCompare(b.order_date) : b.order_date.localeCompare(a.order_date));
   const exportOrders = () => {
     const rows = [["订单编号","销售日期","平台","店铺","商品种类","销售数量","销售总金额","出库数量","出库成本","商品毛利","出库状态"], ...filteredOrders.map(o=>[o.order_no,o.actual_sales_date||o.order_date,o.platform,o.shop_name,String(o.sku_count),o.total_qty,o.total_paid_amount,o.actual_outbound_qty,o.fifo_cost_total??"",o.gross_profit??"",o.dispatch_status])];
