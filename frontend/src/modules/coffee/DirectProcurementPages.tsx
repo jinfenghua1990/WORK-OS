@@ -684,6 +684,7 @@ export function CoffeePurchaseReceiptsPage({
 
       <div className="card" style={{ marginTop: 10, flex: "1 1 0", minHeight: 0, overflow: "hidden" }}>
         <Table<DirectGoodsReceiptDTO>
+          className="wos-table-compact"
           size="small"
           rowKey="id"
           loading={loading}
@@ -696,22 +697,30 @@ export function CoffeePurchaseReceiptsPage({
             onChange: (p) => setPage(p),
             showTotal: (t) => `共 ${t} 条`,
           }}
-          onRow={(r) => ({ onDoubleClick: () => void openDetail(r), onClick: () => detailRow && detailRow.id !== r.id && void openDetail(r) })}
+          onRow={(r) => ({
+            onMouseDown: (e) => { if (e.detail > 1) e.preventDefault(); },
+            onDoubleClick: () => void openDetail(r),
+            onClick: () => detailRow && detailRow.id !== r.id && void openDetail(r),
+          })}
           rowClassName={(r) => (detailRow?.id === r.id ? "ant-table-row-selected" : "")}
           columns={[
             {
               title: "入库单号",
-
-              width: 175,
+              width: 170,
               fixed: "left",
-              render: (_, r) => (
-                <div>
-                  <span className="mono">{r.receipt_no}</span>
-                  {r.erp_receipt_no && (
-                    <div style={{ fontSize: 11, color: "#8c8c8c" }}>ERP: {r.erp_receipt_no}</div>
-                  )}
-                </div>
-              ),
+              ellipsis: { showTitle: false },
+              render: (_, r) => {
+                const displayNo = r.erp_receipt_no || r.receipt_no;
+                const tip =
+                  r.erp_receipt_no && r.receipt_no !== r.erp_receipt_no
+                    ? `${r.erp_receipt_no}（系统编号：${r.receipt_no}）`
+                    : displayNo;
+                return (
+                  <Tooltip title={tip}>
+                    <span className="mono">{displayNo}</span>
+                  </Tooltip>
+                );
+              },
             },
             {
               title: "平台 / 平台订单号",

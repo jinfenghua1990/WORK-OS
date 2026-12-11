@@ -1203,7 +1203,8 @@ def import_erp_goods_receipts(
             actor=actor,
         )
 
-        receipt_no = _next_doc_no(db, "GR", rec_date, GoodsReceipt, "receipt_no")
+        taken_no = db.execute(select(GoodsReceipt.id).where(GoodsReceipt.receipt_no == erp_no)).first()
+        receipt_no = _next_doc_no(db, "GR", rec_date, GoodsReceipt, "receipt_no") if taken_no else erp_no
         gr = GoodsReceipt(
             receipt_no=receipt_no,
             erp_receipt_no=erp_no,
