@@ -16,7 +16,7 @@ import {
 } from "antd";
 import { PlusOutlined, ReloadOutlined, UploadOutlined } from "@ant-design/icons";
 import dayjs from "dayjs";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { l1Api, type EntityItem, type PartyItem, type UserProfile } from "../../shared/api/l1";
 import {
   coffeeApi,
@@ -516,9 +516,25 @@ export function CoffeePurchaseReceiptsPage({
     [items],
   );
 
+  // 整个模块固定在视口内：页头/筛选栏固定，列表占剩余空间内部滚动，明细面板占模块高度 30%
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const [modH, setModH] = useState(640);
+  useLayoutEffect(() => {
+    const calc = () => {
+      const top = wrapRef.current?.getBoundingClientRect().top ?? 90;
+      setModH(Math.max(420, window.innerHeight - top - 28));
+    };
+    calc();
+    window.addEventListener("resize", calc);
+    return () => window.removeEventListener("resize", calc);
+  }, []);
+  const detailH = detailRow ? Math.round(modH * 0.3) : 0;
+  // header(≈44) + filter bar(≈52) + gaps(≈24) + table head(≈39) + pagination(≈60)
+  const tableBodyH = Math.max(120, modH - 44 - 52 - 24 - 39 - 60 - (detailRow ? detailH + 10 : 0));
+
   return (
-    <div>
-      <div className="wos-page-header">
+    <div ref={wrapRef} style={{ height: modH, display: "flex", flexDirection: "column", overflow: "hidden" }}>
+      <div className="wos-page-header" style={{ marginBottom: 0, flex: "none" }}>
         <div className="wos-page-title-row" style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
           <h1 className="wos-page-title" style={{ margin: 0 }}>
             {mode === "receipts" ? "采购入库" : "入库记录"}
@@ -556,7 +572,7 @@ export function CoffeePurchaseReceiptsPage({
         </div>
       </div>
 
-      <div className="card" style={{ padding: "8px 12px", marginTop: 10 }}>
+      <div className="card" style={{ padding: "8px 12px", marginTop: 10, flex: "none" }}>
         <Space size={[6, 6]} wrap align="center">
           <Select
             style={{ width: 170 }}
@@ -666,13 +682,13 @@ export function CoffeePurchaseReceiptsPage({
         </Space>
       </div>
 
-      <div className="card" style={{ marginTop: 10 }}>
+      <div className="card" style={{ marginTop: 10, flex: "1 1 0", minHeight: 0, overflow: "hidden" }}>
         <Table<DirectGoodsReceiptDTO>
           size="small"
           rowKey="id"
           loading={loading}
           dataSource={listData.items}
-          scroll={{ x: 1320, y: detailRow ? "calc(46vh - 210px)" : "calc(100vh - 285px)" }}
+          scroll={{ x: 1320, y: tableBodyH }}
           pagination={{
             current: page,
             pageSize: 50,
@@ -1082,12 +1098,12 @@ export function CoffeePurchaseReceiptsPage({
 
       {/* 入库单详情：列表下方明细面板（双击行打开） */}
       {detailRow && (
-        <div className="card" style={{ marginTop: 10, padding: "8px 14px 12px" }}>
+        <div className="card" style={{ marginTop: 10, padding: "8px 14px 12px", height: detailH, flex: "none", display: "flex", flexDirection: "column", overflow: "hidden" }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
             <strong>入库单明细 · <span className="mono">{detailRow.receipt_no}</span></strong>
             <Button size="small" onClick={() => setDetailRow(null)}>收起明细</Button>
           </div>
-          <div style={{ maxHeight: "calc(54vh - 90px)", overflow: "auto" }}>
+          <div style={{ flex: 1, minHeight: 0, overflow: "auto" }}>
           <>
             <Descriptions size="small" bordered column={3} style={{ marginBottom: 12 }}>
               <Descriptions.Item label="系统入库单号"><span className="mono">{detailRow.receipt_no}</span></Descriptions.Item>
@@ -1491,7 +1507,7 @@ export function CoffeeSimpleInventoryPage({
         </div>
       </div>
 
-      <div className="card" style={{ padding: "8px 12px", marginTop: 10 }}>
+      <div className="card" style={{ padding: "8px 12px", marginTop: 10, flex: "none" }}>
         <Space wrap>
           <Select
             style={{ width: 180 }}
