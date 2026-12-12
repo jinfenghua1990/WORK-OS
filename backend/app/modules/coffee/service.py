@@ -1798,6 +1798,111 @@ def create_sales_order_ledger(
     return so
 
 
+def build_imported_sales_order(
+    db: Session, *, eff_entity_id: int, batch_id: int, order_no: str,
+    items_list: list[tuple[dict, dict]], actor_id: int, base_minor: int,
+    uom_map: dict[str, int], create_items: bool = True,
+) -> tuple[SalesOrderLedger | None, list[SalesOrderLedgerLine]]:
+    """One canonical ERP import parser. Preview is read-only when create_items=False."""
+    first_norm, first_raw = items_list[0]
+    raw_status = (first_raw.get("订单状态") or first_raw.get("状态") or first_norm.get("status") or "已完成").strip()
+    disp_status = _classify_order_dispatch_status(raw_status)
+    order_date = _parse_iso_date(
+        first_norm.get("biz_date") or first_raw.get("下单时间") or first_raw.get("订单日期")
+    )
+    if order_date is None:
+        raise AppError("INVALID_ORDER_DATE", f"{order_no} 缺少有效订单日期，请核对原始销售单", status_code=400)
+    platform = (first_raw.get("平台") or first_raw.get("渠道") or "").strip()
+    shop_name = (first_raw.get("店铺") or first_raw.get("店铺名称") or "").strip()
+
+    # Keep the original source fields for audit; FIFO calculations never use imported cost fields.
+    sanitized_raw = dict(first_raw)
+
+    tot_sales = quantize_money("0", minor_unit=base_minor)
+    line_models: list[SalesOrderLedgerLine] = []
+    for idx, (norm, raw_d) in enumerate(items_list, start=1):
+        sku = (raw_d.get("货品编码") or raw_d.get("SKU") or raw_d.get("商家编码") or raw_d.get("sku_code") or "").strip()
+        goods_name = (raw_d.get("货品名称") or raw_d.get("商品名称") or norm.get("summary") or "").strip()
+        qty_raw = parse_decimal(
+            raw_d.get("销售数量")
+            or raw_d.get("订单商品数量")
+            or raw_d.get("商品数量")
+            or raw_d.get("数量")
+            or "1"
+        )
+        actual_outbound_raw = next((raw_d[k] for k in OUTBOUND_COLUMNS
+                                    if raw_d.get(k) not in (None, "")), None)
+        if qty_raw <= Decimal("0"):
+            continue
+        it = (
+            (_get_or_create_sales_item(db, eff_entity_id, sku, goods_name, actor_id)
+             if create_items else _resolve_item_by_sku(db, eff_entity_id, sku))
+            if disp_status != "skipped_cancelled"
+            else None
+        )
+        if not create_items and disp_status != "skipped_cancelled" and it is None:
+            raise AppError("UNMATCHED_SALES_SKU", f"{order_no} 第 {idx} 行 SKU 未建档，不可保留关联重建", status_code=409)
+        dp = uom_map.get(it.uom_code, 0) if it else 0
+        qty = quantize_qty(qty_raw, decimal_places=dp)
+        actual = parse_decimal(actual_outbound_raw) if actual_outbound_raw is not None else Decimal("0")
+        if qty != qty_raw or actual != quantize_qty(actual, decimal_places=dp) or not 0 <= actual <= qty:
+            raise AppError("INVALID_OUTBOUND_QTY", f"{order_no} 第 {idx} 行销售或实发数量无效", status_code=400)
+        amt = quantize_money(
+            parse_decimal(norm.get("amount_normalized") or norm.get("amount") or raw_d.get("实付金额") or raw_d.get("金额") or "0"),
+            minor_unit=base_minor,
+        )
+        up = quantize_price(amt / qty) if qty > Decimal("0") else Decimal("0")
+        tot_sales += amt
+        line_models.append(
+            SalesOrderLedgerLine(
+                line_no=idx,
+                sku_code=sku or "UNKNOWN",
+                goods_name=goods_name[:255],
+                item_id=it.id if it else None,
+                qty=qty,
+                actual_outbound_qty=actual,
+                unit_price=up,
+                line_amount=amt,
+            )
+        )
+
+    if not line_models:
+        return None, []
+
+    order_total = next((first_raw[key] for key in ("订单实付金额", "订单实际金额", "订单总金额") if first_raw.get(key) not in (None, "")), None)
+    paid_total = quantize_money(parse_decimal(order_total), minor_unit=base_minor) if order_total is not None else tot_sales
+    ship_dates = set()
+    for _, raw in items_list:
+        raw_date = next((raw[k] for k in ("实际出库日期", "实际出库时间", "出库日期", "出库时间", "发货时间", "发货日期")
+                         if raw.get(k) not in (None, "")), None)
+        if raw_date is not None:
+            shipped = _parse_iso_date(raw_date)
+            if shipped is None:
+                raise AppError("INVALID_SHIP_DATE", f"{order_no} 出库日期无效", status_code=400)
+            ship_dates.add(shipped)
+    if len(ship_dates) > 1:
+        raise AppError("MULTIPLE_SHIP_DATES", f"{order_no} 对应多个出库日期，请按出库单分开登记", status_code=409)
+    so = SalesOrderLedger(
+        ship_date=next(iter(ship_dates), None),
+        entity_id=eff_entity_id,
+        order_no=order_no[:64],
+        platform=platform[:48],
+        shop_name=shop_name[:128],
+        order_status=raw_status[:48],
+        order_date=order_date,
+        currency_code="CNY",
+        total_sales_amount=tot_sales,
+        total_paid_amount=paid_total,
+        dispatch_status=disp_status,
+        import_batch_id=batch_id,
+        source_system="sales_ledger_31",
+        source_key=order_no[:128],
+        raw_31_json=sanitized_raw,
+        created_by=actor_id,
+    )
+    return so, line_models
+
+
 def sync_sales_ledger_from_imports(
     db: Session,
     *,
@@ -1876,99 +1981,13 @@ def sync_sales_ledger_from_imports(
                 orders_dup += 1
                 continue
 
-            first_norm, first_raw = items_list[0]
-            raw_status = (first_raw.get("订单状态") or first_raw.get("状态") or first_norm.get("status") or "已完成").strip()
-            disp_status = _classify_order_dispatch_status(raw_status)
-            order_date = _parse_iso_date(
-                first_norm.get("biz_date") or first_raw.get("下单时间") or first_raw.get("订单日期")
+            so, line_models = build_imported_sales_order(
+                db, eff_entity_id=eff_entity_id, batch_id=batch.id, order_no=order_no,
+                items_list=items_list, actor_id=actor.id, base_minor=base_minor, uom_map=uom_map,
             )
-            if order_date is None:
-                raise AppError("INVALID_ORDER_DATE", f"{order_no} 缺少有效订单日期，请核对原始销售单", status_code=400)
-            platform = (first_raw.get("平台") or first_raw.get("渠道") or "").strip()
-            shop_name = (first_raw.get("店铺") or first_raw.get("店铺名称") or "").strip()
-
-            # Keep the original source fields for audit; FIFO calculations never use imported cost fields.
-            sanitized_raw = dict(first_raw)
-
-            tot_sales = quantize_money("0", minor_unit=base_minor)
-            line_models: list[SalesOrderLedgerLine] = []
-            for idx, (norm, raw_d) in enumerate(items_list, start=1):
-                sku = (raw_d.get("货品编码") or raw_d.get("SKU") or raw_d.get("商家编码") or raw_d.get("sku_code") or "").strip()
-                goods_name = (raw_d.get("货品名称") or raw_d.get("商品名称") or norm.get("summary") or "").strip()
-                qty_raw = parse_decimal(
-                    raw_d.get("销售数量")
-                    or raw_d.get("订单商品数量")
-                    or raw_d.get("商品数量")
-                    or raw_d.get("数量")
-                    or "1"
-                )
-                actual_outbound_raw = next((raw_d[k] for k in OUTBOUND_COLUMNS
-                                            if raw_d.get(k) not in (None, "")), None)
-                if qty_raw <= Decimal("0"):
-                    continue
-                it = (
-                    _get_or_create_sales_item(db, eff_entity_id, sku, goods_name, actor.id)
-                    if disp_status != "skipped_cancelled"
-                    else None
-                )
-                dp = uom_map.get(it.uom_code, 0) if it else 0
-                qty = quantize_qty(qty_raw, decimal_places=dp)
-                actual = parse_decimal(actual_outbound_raw) if actual_outbound_raw is not None else Decimal("0")
-                if qty != qty_raw or actual != quantize_qty(actual, decimal_places=dp) or not 0 <= actual <= qty:
-                    raise AppError("INVALID_OUTBOUND_QTY", f"{order_no} 第 {idx} 行销售或实发数量无效", status_code=400)
-                amt = quantize_money(
-                    parse_decimal(norm.get("amount_normalized") or norm.get("amount") or raw_d.get("实付金额") or raw_d.get("金额") or "0"),
-                    minor_unit=base_minor,
-                )
-                up = quantize_price(amt / qty) if qty > Decimal("0") else Decimal("0")
-                tot_sales += amt
-                line_models.append(
-                    SalesOrderLedgerLine(
-                        line_no=idx,
-                        sku_code=sku or "UNKNOWN",
-                        goods_name=goods_name[:255],
-                        item_id=it.id if it else None,
-                        qty=qty,
-                        actual_outbound_qty=actual,
-                        unit_price=up,
-                        line_amount=amt,
-                    )
-                )
-
-            if not line_models:
+            if so is None:
                 continue
-
-            order_total = next((first_raw[key] for key in ("订单实付金额", "订单实际金额", "订单总金额") if first_raw.get(key) not in (None, "")), None)
-            paid_total = quantize_money(parse_decimal(order_total), minor_unit=base_minor) if order_total is not None else tot_sales
-            ship_dates = set()
-            for _, raw in items_list:
-                raw_date = next((raw[k] for k in ("实际出库日期", "实际出库时间", "出库日期", "出库时间", "发货时间", "发货日期")
-                                 if raw.get(k) not in (None, "")), None)
-                if raw_date is not None:
-                    shipped = _parse_iso_date(raw_date)
-                    if shipped is None:
-                        raise AppError("INVALID_SHIP_DATE", f"{order_no} 出库日期无效", status_code=400)
-                    ship_dates.add(shipped)
-            if len(ship_dates) > 1:
-                raise AppError("MULTIPLE_SHIP_DATES", f"{order_no} 对应多个出库日期，请按出库单分开登记", status_code=409)
-            so = SalesOrderLedger(
-                ship_date=next(iter(ship_dates), None),
-                entity_id=eff_entity_id,
-                order_no=order_no[:64],
-                platform=platform[:48],
-                shop_name=shop_name[:128],
-                order_status=raw_status[:48],
-                order_date=order_date,
-                currency_code="CNY",
-                total_sales_amount=tot_sales,
-                total_paid_amount=paid_total,
-                dispatch_status=disp_status,
-                import_batch_id=batch.id,
-                source_system="sales_ledger_31",
-                source_key=order_no[:128],
-                raw_31_json=sanitized_raw,
-                created_by=actor.id,
-            )
+            disp_status = so.dispatch_status
             db.add(so)
             db.flush()
             for lm in line_models:
