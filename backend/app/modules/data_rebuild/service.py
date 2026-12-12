@@ -10,11 +10,10 @@ import json
 from datetime import date
 from typing import Any
 
-from sqlalchemy import delete, func, select, text
+from sqlalchemy import delete, func, or_, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.core.database import Base
 from app.core.errors import AppError
 from app.modules.coffee import service as coffee
 from app.modules.coffee.models import CoffeePurchaseFinanceLink, InventoryMovement, SalesOrderLedger, SalesOrderLedgerLine
@@ -46,48 +45,59 @@ def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str, separators=(",", ":"))
 
 
-def _fk_references(parent) -> list[tuple[Any, Any]]:
-    """Discover even CASCADE/SET NULL references; neither may be silently lost."""
-    target = parent.__table__.c.id
-    result = []
-    for table in Base.metadata.tables.values():
-        for fk in table.foreign_keys:
-            if fk.column is target:
-                result.append((table, fk.parent))
-    return sorted(result, key=lambda pair: (pair[0].name, pair[1].name))
+def _fk_references(db: Session, parent) -> list[tuple[str, str, str]]:
+    """Read actual PostgreSQL constraints, including legacy CASCADE/SET NULL FKs."""
+    return [tuple(row) for row in db.execute(text("""
+        SELECT DISTINCT ns.nspname, rel.relname, child.attname
+        FROM pg_constraint con
+        JOIN pg_class rel ON rel.oid = con.conrelid
+        JOIN pg_namespace ns ON ns.oid = rel.relnamespace
+        CROSS JOIN LATERAL unnest(con.conkey, con.confkey) AS cols(child_num, parent_num)
+        JOIN pg_attribute child ON child.attrelid = con.conrelid AND child.attnum = cols.child_num
+        JOIN pg_attribute par ON par.attrelid = con.confrelid AND par.attnum = cols.parent_num
+        WHERE con.contype = 'f' AND con.confrelid = to_regclass(:parent)
+          AND par.attname = 'id'
+        ORDER BY 1, 2, 3
+    """), {"parent": parent.__tablename__}).all()]
+
+
+def _qualified(db: Session, schema: str, table: str) -> str:
+    quote = db.get_bind().dialect.identifier_preparer.quote
+    return f"{quote(schema)}.{quote(table)}"
 
 
 def _references(db: Session, parent, ids: list[int], allowed_line, *, is_invoice: bool) -> list[str]:
     if not ids:
         return []
     blockers = []
-    for table, col in _fk_references(parent):
-        if table is allowed_line.__table__:
+    quote = db.get_bind().dialect.identifier_preparer.quote
+    for schema, table, col in _fk_references(db, parent):
+        if schema == "public" and table == allowed_line.__tablename__:
             continue
-        filters = [col.in_(ids)]
-        if is_invoice and table is Invoice.__table__ and col.name == "original_invoice_id":
+        condition = f"{quote(col)} = ANY(CAST(:ids AS bigint[]))"
+        if is_invoice and schema == "public" and table == Invoice.__tablename__ and col == "original_invoice_id":
             # Red and blue in this same batch can be regenerated together.
-            filters.append(table.c.id.not_in(ids))
-        n = count(db, table, *filters)
+            condition += " AND id <> ALL(CAST(:ids AS bigint[]))"
+        query = text(f"SELECT count(*) FROM {_qualified(db, schema, table)} WHERE {condition}")
+        n = db.scalar(query, {"ids": ids}) or 0
         if n:
-            blockers.append(f"存在关联记录：{table.name}（{n} 条）")
+            blockers.append(f"存在关联记录：{table}（{n} 条）")
     return blockers
 
 
 def _lock_tables(db: Session) -> None:
     # Existing writers do not take a rebuild advisory lock. Short PostgreSQL table
     # locks prevent writes to affected tables and polymorphic references during replay.
-    tables = {
+    tables = {("public", name) for name in (
         "entities", "import_batches", "import_raw_rows", "import_staged_rows", "evidence_files",
         "evidence_links", "invoices", "invoice_lines", "sales_order_ledger", "sales_order_ledger_lines",
         "accounting_periods", "tax_reconciliation_periods", "approval_requests", "journal_entries",
         "subledger_items", "inventory_movements", "coffee_purchase_finance_links",
         "items", "item_external_mappings", "currencies", "uoms",
-    }
+    )}
     for parent in (Invoice, InvoiceLine, SalesOrderLedger, SalesOrderLedgerLine):
-        tables.update(table.name for table, _ in _fk_references(parent))
-    preparer = db.get_bind().dialect.identifier_preparer
-    names = ", ".join(preparer.quote(name) for name in sorted(tables))
+        tables.update((schema, table) for schema, table, _ in _fk_references(db, parent))
+    names = ", ".join(_qualified(db, schema, table) for schema, table in sorted(tables))
     db.execute(text("SET LOCAL lock_timeout = '5s'"))
     db.execute(text(f"LOCK TABLE {names} IN SHARE ROW EXCLUSIVE MODE"))
 
@@ -231,7 +241,8 @@ def _plan(db: Session, storage, entity_id: int, batch_id: int) -> tuple[dict, An
             blockers.append("存在采购财务发票关联")
         if not is_invoice and count(db, InventoryMovement, InventoryMovement.entity_id == entity_id,
                                     InventoryMovement.source_type == "sales_order",
-                                    InventoryMovement.source_id.in_([str(i) for i in ids])):
+                                    or_(InventoryMovement.source_id.in_([str(i) for i in ids]),
+                                        InventoryMovement.source_line_id.in_(child_ids))):
             blockers.append("存在实际库存扣减流水，暂不允许重建")
     # Following periods can contain carried-forward unbilled balances and reconciliations.
     earliest = min(days).strftime("%Y-%m") if days else None
