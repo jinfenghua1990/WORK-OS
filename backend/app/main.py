@@ -187,6 +187,11 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     ):
         app.include_router(module_router)
 
+    @app.get("/favicon.ico", include_in_schema=False)
+    def favicon() -> Response:
+        # Browsers request this automatically. Never build a personalized SPA page for it.
+        return Response(status_code=204, headers={"Cache-Control": "public, max-age=86400"})
+
     frontend_dist = Path(__file__).resolve().parents[2] / "frontend" / "dist"
     assets_dir = frontend_dist / "assets"
     if assets_dir.exists():

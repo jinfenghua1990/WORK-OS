@@ -6,6 +6,7 @@ import pytest
 from app.core.config import Settings, get_settings
 from app.core.database import build_engine, build_session_factory, get_db
 from app.main import create_app
+from app.modules.foundation.deps import CurrentUser, get_current_user
 
 
 def test_settings_rejects_sqlite() -> None:
@@ -50,7 +51,14 @@ def test_health_and_roadmap_against_postgres_test_db() -> None:
             assert roadmap_res.status_code == 200
             assert len(roadmap_res.json()["stages"]) == 9
 
-            monitor_res = client.get("/api/v1/system/monitor")
+            assert client.get("/api/v1/system/monitor").status_code == 401
+            app.dependency_overrides[get_current_user] = lambda: CurrentUser(
+                1, "monitor", "Monitor", None, frozenset(), None
+            )
+            try:
+                monitor_res = client.get("/api/v1/system/monitor")
+            finally:
+                del app.dependency_overrides[get_current_user]
             assert monitor_res.status_code == 200
             mon = monitor_res.json()
             assert mon["status"] == "ok"
