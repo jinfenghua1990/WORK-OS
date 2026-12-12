@@ -355,7 +355,7 @@ def get_monthly_overview(db: Session, entity_id: int, year: int, month: int) -> 
     if unverified_outbound_count:
         warnings.append({
             "code": "OUTBOUND_DOCUMENT_MISSING",
-            "message": f"本月有 {unverified_outbound_count} 条销售库存流水缺少对应出库单，未计入出库数量及成本。请用 ERP 实际出库明细核对。",
+            "message": f"本月有 {unverified_outbound_count} 条销售库存流水缺少对应出库单，未计入出库数量及成本。请核对 Work-OS 内的销售出库单。",
         })
     estimated_journal_count = db.execute(text("""
         SELECT count(*) FROM journal_entries

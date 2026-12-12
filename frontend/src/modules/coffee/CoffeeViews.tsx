@@ -1558,7 +1558,7 @@ export function CoffeeSalesPage({ onNotify }: CoffeePageProps) {
             <ShopOutlined style={{ fontSize: 18, color: "var(--brand-primary)" }} />
             <h1 className="wos-page-title">销售出库</h1>
           </div>
-          <p className="wos-page-subtitle">销量不等于出库量。缺少 ERP 实际出库明细时不按下单数量推算；部分出库只显示已核对的 FIFO 成本，不提前显示整单毛利。</p>
+          <p className="wos-page-subtitle">销量不等于出库量。未登记销售出库时不按下单数量推算；部分出库只显示已核对的 FIFO 成本，不提前显示整单毛利。</p>
         </div>
         <div className="wos-header-actions">
           <button className="btn" disabled={busy} onClick={() => void handleSync()}>

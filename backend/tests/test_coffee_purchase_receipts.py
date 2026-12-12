@@ -314,6 +314,23 @@ def test_finance_reconciliation_conservative_matching_manual_and_release(pg_clie
     )
     assert inv1.status_code == 200, inv1.text
     inv1_id = inv1.json()["id"]
+    similar_invoice = c.post(
+        "/api/v1/treasury/invoices/input",
+        json={
+            "entity_id": eid,
+            "invoice_no": f"SIMILAR-{sfx}",
+            "invoice_type": "standard",
+            "issue_date": "2026-12-10",
+            "party_id": supp["id"],
+            "counterparty_name": supp["name"],
+            "currency_code": "CNY",
+            "exchange_rate": "1",
+            "remark": f"{order_no}0",
+            "lines": [{"item_name": "Test item", "tax_rate": "0.13", "amount_excl_tax": "176.99", "tax_amount": "23.01"}],
+        },
+    )
+    assert similar_invoice.status_code == 200, similar_invoice.text
+    similar_invoice_id = similar_invoice.json()["id"]
 
     # Create personal advance (draft -> pending_approval) referencing inv1 and order_no
     adv = c.post(
@@ -341,6 +358,10 @@ def test_finance_reconciliation_conservative_matching_manual_and_release(pg_clie
 
     # Only an authorized explicit refresh may match the exact reference.
     recon1 = c.post(f"{recon_url}/refresh").json()
+    assert not any(
+        link["link_kind"] == "invoice" and link["target_id"] == similar_invoice_id
+        for link in recon1["links"]
+    )
     assert recon1["summary"]["personal_advance_status"] == "linked"
     # 17. Personal advance pending_approval is NOT paid!
     assert recon1["summary"]["expense_status"] == "in_review"
