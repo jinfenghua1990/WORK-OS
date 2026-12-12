@@ -16,6 +16,7 @@ Usage:
 
 from __future__ import annotations
 
+import argparse
 import sys
 from decimal import Decimal
 from pathlib import Path
@@ -57,9 +58,16 @@ def ensure_period(db, entity_id: int, target_date, actor: CurrentUser) -> tuple[
     return period, True
 
 
-def main() -> int:
+def main(entity_id: int | None = None) -> int:
     with SessionLocal() as db:
-        entity = db.execute(select(Entity).where(Entity.is_active.is_(True))).scalars().first()
+        query = select(Entity).where(Entity.is_active.is_(True))
+        if entity_id is not None:
+            query = query.where(Entity.id == entity_id)
+        entities = db.scalars(query.limit(2)).all()
+        if len(entities) > 1:
+            print("ERROR: select the intended entity with --entity-id")
+            return 1
+        entity = entities[0] if entities else None
         if not entity:
             print("ERROR: no active entity")
             return 1
@@ -81,7 +89,9 @@ def main() -> int:
 
         receipts = db.execute(
             select(GoodsReceipt)
-            .where(GoodsReceipt.status == "posted", GoodsReceipt.journal_entry_id.is_(None))
+            .where(GoodsReceipt.entity_id == entity.id, GoodsReceipt.status == "posted",
+                   GoodsReceipt.po_id.is_(None), GoodsReceipt.journal_entry_id.is_(None),
+                   GoodsReceipt.subledger_item_id.is_(None))
             .order_by(GoodsReceipt.id)
         ).scalars().all()
 
@@ -96,6 +106,11 @@ def main() -> int:
         created_periods: list[str] = []
 
         for gr in receipts:
+            if APPLY:
+                db.refresh(gr, with_for_update=True)
+                if gr.status != "posted" or gr.journal_entry_id or gr.subledger_item_id:
+                    skipped += 1
+                    continue
             lines = db.execute(
                 select(GoodsReceiptLine).where(GoodsReceiptLine.receipt_id == gr.id)
             ).scalars().all()
@@ -108,10 +123,12 @@ def main() -> int:
             party = None
             if gr.purchase_source_id:
                 ps = db.get(PurchaseSource, gr.purchase_source_id)
-                if ps and ps.supplier_name:
-                    party = db.execute(
-                        select(Party).where(Party.name == ps.supplier_name)
-                    ).scalar_one_or_none()
+                if ps and ps.entity_id == entity.id and ps.supplier_name:
+                    matches = db.execute(
+                        select(Party).where(Party.name == ps.supplier_name, Party.is_active.is_(True),
+                            (Party.entity_id == entity.id) | Party.entity_id.is_(None), Party.party_roles.contains(["supplier"]))
+                    ).scalars().all()
+                    party = matches[0] if len(matches) == 1 else None
             if not party:
                 print(f"SKIP   {gr.receipt_no:<22} no supplier party matched")
                 skipped += 1
@@ -207,4 +224,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--entity-id", type=int, help="Required if multiple entities are active")
+    parser.add_argument("--apply", action="store_true")
+    args = parser.parse_args()
+    raise SystemExit(main(args.entity_id))

@@ -570,8 +570,10 @@ export const coffeeReceiptApi = {
     req<DirectGoodsReceiptDTO>("/api/v1/coffee/direct-goods-receipts", { method: "POST", body: JSON.stringify(payload) }),
   updateDirectReceipt: (id: number, payload: unknown) =>
     req<DirectGoodsReceiptDTO>(`/api/v1/coffee/direct-goods-receipts/${id}`, { method: "PATCH", body: JSON.stringify(payload) }),
-  confirmDirectReceipt: (id: number) =>
-    req<DirectGoodsReceiptDTO>(`/api/v1/coffee/direct-goods-receipts/${id}/confirm`, { method: "POST" }),
+  confirmDirectReceipt: (id: number, packagingWarehouseId?: number) =>
+    req<DirectGoodsReceiptDTO>(`/api/v1/coffee/direct-goods-receipts/${id}/confirm`, {
+      method: "POST", body: JSON.stringify({ packaging_warehouse_id: packagingWarehouseId }),
+    }),
   reverseDirectReceipt: (id: number, reason: string) =>
     req<DirectGoodsReceiptDTO>(`/api/v1/coffee/direct-goods-receipts/${id}/reverse`, {
       method: "POST",
@@ -654,6 +656,7 @@ export interface ErpReceiptImportResultDTO {
 export async function importErpGoodsReceipts(params: {
   entity_id: number;
   warehouse_id: number;
+  packaging_warehouse_id?: number;
   dry_run: boolean;
   auto_confirm: boolean;
   file: File;
@@ -662,6 +665,7 @@ export async function importErpGoodsReceipts(params: {
   fd.append("entity_id", String(params.entity_id));
   fd.append("warehouse_id", String(params.warehouse_id));
   fd.append("dry_run", String(params.dry_run));
+  if (params.packaging_warehouse_id) fd.append("packaging_warehouse_id", String(params.packaging_warehouse_id));
   fd.append("auto_confirm", String(params.auto_confirm));
   fd.append("file", params.file);
   const res = await fetch("/api/v1/coffee/direct-goods-receipts/import", {

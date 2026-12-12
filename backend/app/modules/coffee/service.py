@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import secrets
+from collections import Counter
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any
@@ -416,6 +417,24 @@ def allocate_purchase_cost(
 # Internal FIFO Outbound Engine (Supports Negative Stock Outbound!)
 # ---------------------------------------------------------------------------
 
+def lock_stock(db: Session, entity_id: int, warehouse_id: int) -> Warehouse:
+    """Serialize inventory changes across all documents for a warehouse."""
+    wh = db.scalar(select(Warehouse).where(Warehouse.id == warehouse_id,
+        Warehouse.entity_id == entity_id).with_for_update().execution_options(populate_existing=True))
+    if not wh or not wh.is_active:
+        raise AppError("WAREHOUSE_INVALID", "仓库不存在、停用或不属于当前主体", status_code=409)
+    return wh
+
+
+def _check_inventory_period(db, entity_id, day):
+    # Inventory-only history can predate the start of accounting, but never alter a locked month.
+    from app.modules.ledger.models import AccountingPeriod
+    period = db.scalar(select(AccountingPeriod).where(AccountingPeriod.entity_id == entity_id,
+        AccountingPeriod.period_ym == day.strftime("%Y-%m")).with_for_update(read=True))
+    if period and period.status != "open":
+        raise AppError("PERIOD_CLOSED", "本月已关账或正在结账，不能变动库存", status_code=409)
+
+
 def _execute_outbound_fifo(
     db: Session,
     *,
@@ -431,9 +450,14 @@ def _execute_outbound_fifo(
     note: str,
     actor: CurrentUser,
     base_minor: int,
-    receipt_cutoff: bool = False,
+    receipt_cutoff: bool = True,
+    source_line_id: int | None = None,
+    idempotency_key: str | None = None,
 ) -> tuple[InventoryMovement, Decimal]:
     """Consume FIFO lots; if allow_negative=True and stock is short, record negative stock outbound using PO latest cost."""
+    lock_stock(db, entity_id, warehouse_id)
+    if item.entity_id != entity_id or not item.is_active or qty <= 0:
+        raise AppError("INVALID_OUTBOUND", "货品主体、启用状态或出库数量有误", status_code=409)
     stmt = (
         select(InventoryLot)
         .where(
@@ -441,6 +465,10 @@ def _execute_outbound_fifo(
             InventoryLot.warehouse_id == warehouse_id,
             InventoryLot.item_id == item.id,
             InventoryLot.remaining_qty > 0,
+            ~select(GoodsReceipt.id).where(
+                InventoryLot.source_type == "goods_receipt",
+                GoodsReceipt.id.cast(InventoryLot.source_id.type) == InventoryLot.source_id,
+                GoodsReceipt.entity_id == entity_id, GoodsReceipt.status == "reversed").exists(),
         )
         .order_by(InventoryLot.receipt_date.asc(), InventoryLot.id.asc())
         .with_for_update()
@@ -465,7 +493,9 @@ def _execute_outbound_fifo(
         if rem_need <= Decimal("0"):
             break
         take = min(lot.remaining_qty, rem_need)
-        lot_cost = quantize_money(take * lot.unit_cost, minor_unit=base_minor)
+        # Difference of rounded balances preserves the last cent across partial issues.
+        lot_cost = (quantize_money(lot.remaining_qty * lot.unit_cost, minor_unit=base_minor)
+                    - quantize_money((lot.remaining_qty - take) * lot.unit_cost, minor_unit=base_minor))
         lot.remaining_qty = lot.remaining_qty - take
         rem_need = rem_need - take
         total_cost += lot_cost
@@ -485,6 +515,9 @@ def _execute_outbound_fifo(
         entity_id=entity_id,
         warehouse_id=warehouse_id,
         item_id=item.id,
+        inventory_type=item.item_type,
+        source_line_id=source_line_id,
+        idempotency_key=idempotency_key,
         movement_date=movement_date,
         movement_type=movement_type,
         qty_delta=-qty,
@@ -516,6 +549,7 @@ def _execute_outbound_fifo(
 
 def outbound_inventory(db: Session, payload: InventoryOutboundRequest, actor: CurrentUser) -> InventoryMovement:
     entity, base_minor = _get_entity_and_minor(db, payload.entity_id)
+    _check_inventory_period(db, entity.id, payload.movement_date)
     if payload.post_gl_cogs:
         ledger_service.ensure_period_open(db, entity.id, payload.movement_date)
 
@@ -695,6 +729,7 @@ def create_goods_receipt(db: Session, payload: GoodsReceiptCreateRequest, actor:
     for idx, (po_ln, qty) in enumerate(checked, 1):
         db.add(GoodsReceiptLine(
             receipt_id=gr.id, line_no=idx, po_line_id=po_ln.id, item_id=po_ln.item_id,
+            inventory_type_snapshot=db.get(Item, po_ln.item_id).item_type,
             qty_received=qty, unit_cost=Decimal("0"), line_cost_total=Decimal("0"),
         ))
     write_audit_log(
@@ -706,12 +741,62 @@ def create_goods_receipt(db: Session, payload: GoodsReceiptCreateRequest, actor:
     return gr
 
 
+def consume_packaging(db, gr, ln_in, it, packaging_wh, uom_map, actor, base_minor):
+    """Consume materials by actual received quantity, once per receipt line and BOM row."""
+    pkg_cost_sum = Decimal("0")
+    packaging_snapshot = []
+    qty_rec = ln_in.qty_received
+    # Packaging BOM deduction on receipt date (unless packaging_mode == 'none')
+    if it.item_type == "finished" and it.packaging_mode == "bom":
+        boms = db.execute(
+            select(PackagingBom).where(PackagingBom.finished_item_id == it.id, PackagingBom.is_active.is_(True))
+            .order_by(PackagingBom.consumable_item_id)
+        ).scalars().all()
+        if not boms:
+            raise AppError("PACKAGING_BOM_REQUIRED", f"{it.sku_code} 未设置有效包材配方，不能确认入库", status_code=409)
+        for bom in boms:
+            con_item = db.execute(select(Item).where(Item.id == bom.consumable_item_id)).scalar_one()
+            if con_item.entity_id != gr.entity_id or con_item.item_type != "consumable":
+                raise AppError("INVALID_CONSUMABLE_ITEM", "包材配方必须引用同一主体的耗材", status_code=409)
+            con_dec = uom_map.get(con_item.uom_code, 0)
+            need_pkg = quantize_qty(qty_rec * bom.qty_per_unit, decimal_places=con_dec)
+            if need_pkg > Decimal("0"):
+                pkg_mv, pkg_c = _execute_outbound_fifo(
+                    db,
+                    entity_id=gr.entity_id,
+                    warehouse_id=packaging_wh.id,
+                    item=con_item,
+                    movement_date=gr.receipt_date,
+                    qty=need_pkg,
+                    movement_type="packaging_use",
+                    allow_negative=False,
+                    receipt_cutoff=True,
+                    source_type="goods_receipt",
+                    source_id=str(gr.id),
+                    source_line_id=ln_in.id,
+                    idempotency_key=f"pkg:{ln_in.id}:{bom.id}",
+                    note=f"成品 {it.sku_code} 入库触发耗材领用 · {packaging_wh.name}",
+                    actor=actor,
+                    base_minor=base_minor,
+                )
+                pkg_cost_sum += pkg_c
+                packaging_snapshot.append({
+                    "receipt_line_id": ln_in.id, "bom_id": bom.id, "consumable_item_id": con_item.id,
+                    "qty_per_unit": str(bom.qty_per_unit), "qty_used": str(need_pkg),
+                    "warehouse_id": packaging_wh.id, "movement_id": pkg_mv.id,
+                })
+
+    return pkg_cost_sum, packaging_snapshot
+
+
 def confirm_goods_receipt(
     db: Session, receipt_id: int, actor: CurrentUser, *, packaging_warehouse_id: int | None = None,
 ) -> GoodsReceipt:
     header = db.get(GoodsReceipt, receipt_id)
     if not header:
         raise AppError("RECEIPT_NOT_FOUND", "找不到入库单", status_code=404)
+    if header.po_id is None:
+        raise AppError("RECEIPT_PATH_MISMATCH", "请通过直接入库入口确认", status_code=409)
     po = _lock_receiving_po(db, header.po_id, header.entity_id)
     gr = db.execute(
         select(GoodsReceipt).where(GoodsReceipt.id == receipt_id).with_for_update().execution_options(populate_existing=True)
@@ -753,6 +838,8 @@ def confirm_goods_receipt(
     packaging_wh = wh if packaging_warehouse_id is None else db.get(Warehouse, packaging_warehouse_id)
     if not packaging_wh or packaging_wh.entity_id != entity.id or not packaging_wh.is_active:
         raise AppError("PACKAGING_WAREHOUSE_INVALID", "耗材仓不存在、已停用或不属于当前主体", status_code=409)
+    for wid in sorted({wh.id, packaging_wh.id}):
+        lock_stock(db, entity.id, wid)
     packaging_snapshot = []
 
     finished_cost_sum = quantize_money("0", minor_unit=base_minor)
@@ -785,6 +872,7 @@ def confirm_goods_receipt(
         else:
             consumable_cost_sum += line_cost
 
+        ln_in.inventory_type_snapshot = it.item_type
         ln_in.unit_cost = unit_cost
         ln_in.line_cost_total = line_cost
         db.add(
@@ -793,6 +881,7 @@ def confirm_goods_receipt(
                 entity_id=entity.id,
                 warehouse_id=wh.id,
                 item_id=it.id,
+                inventory_type=it.item_type,
                 receipt_date=gr.receipt_date,
                 source_type="goods_receipt",
                 source_id=str(gr.id),
@@ -808,6 +897,7 @@ def confirm_goods_receipt(
                 entity_id=entity.id,
                 warehouse_id=wh.id,
                 item_id=it.id,
+                inventory_type=it.item_type,
                 movement_date=gr.receipt_date,
                 movement_type="purchase_in",
                 qty_delta=qty_rec,
@@ -822,43 +912,9 @@ def confirm_goods_receipt(
             )
         )
 
-        # Packaging BOM deduction on receipt date (unless packaging_mode == 'none')
-        if it.item_type == "finished" and it.packaging_mode == "bom":
-            boms = db.execute(
-                select(PackagingBom).where(PackagingBom.finished_item_id == it.id, PackagingBom.is_active.is_(True))
-                .order_by(PackagingBom.consumable_item_id)
-            ).scalars().all()
-            if not boms:
-                raise AppError("PACKAGING_BOM_REQUIRED", f"{it.sku_code} 未设置有效包材配方，不能确认入库", status_code=409)
-            for bom in boms:
-                con_item = db.execute(select(Item).where(Item.id == bom.consumable_item_id)).scalar_one()
-                if con_item.entity_id != entity.id or con_item.item_type != "consumable":
-                    raise AppError("INVALID_CONSUMABLE_ITEM", "包材配方必须引用同一主体的耗材", status_code=409)
-                con_dec = uom_map.get(con_item.uom_code, 0)
-                need_pkg = quantize_qty(qty_rec * bom.qty_per_unit, decimal_places=con_dec)
-                if need_pkg > Decimal("0"):
-                    pkg_mv, pkg_c = _execute_outbound_fifo(
-                        db,
-                        entity_id=entity.id,
-                        warehouse_id=packaging_wh.id,
-                        item=con_item,
-                        movement_date=gr.receipt_date,
-                        qty=need_pkg,
-                        movement_type="packaging_use",
-                        allow_negative=False,
-                        receipt_cutoff=True,
-                        source_type="goods_receipt",
-                        source_id=str(gr.id),
-                        note=f"成品 {it.sku_code} 入库触发耗材领用 · {packaging_wh.name}",
-                        actor=actor,
-                        base_minor=base_minor,
-                    )
-                    pkg_cost_sum += pkg_c
-                    packaging_snapshot.append({
-                        "receipt_line_id": ln_in.id, "bom_id": bom.id, "consumable_item_id": con_item.id,
-                        "qty_per_unit": str(bom.qty_per_unit), "qty_used": str(need_pkg),
-                        "warehouse_id": packaging_wh.id, "movement_id": pkg_mv.id,
-                    })
+        pkg_cost, snapshot = consume_packaging(db, gr, ln_in, it, packaging_wh, uom_map, actor, base_minor)
+        pkg_cost_sum += pkg_cost
+        packaging_snapshot.extend(snapshot)
 
     # Update PO status
     all_done = all(ln.qty_received >= ln.qty_ordered for ln in po_lines.values())
@@ -1018,7 +1074,9 @@ def create_stocktake(db: Session, payload: StocktakeCreateRequest, actor: Curren
     uom_map = _get_uom_map(db)
     item_ids = {ln.item_id for ln in payload.lines}
     items = {it.id: it for it in db.execute(select(Item).where(Item.id.in_(item_ids))).scalars().all()}
-    if len(items) != len(item_ids):
+    if len(item_ids) != len(payload.lines):
+        raise AppError("DUPLICATE_STOCKTAKE_ITEM", "同一货品只能盘点一次", status_code=400)
+    if len(items) != len(item_ids) or any(it.entity_id != entity.id or not it.is_active for it in items.values()):
         raise AppError("ITEM_NOT_FOUND", "盘点明细中包含无效货品 ID", status_code=404)
 
     book_rows = dict(
@@ -1046,6 +1104,8 @@ def create_stocktake(db: Session, payload: StocktakeCreateRequest, actor: Curren
         dec_p = uom_map.get(it.uom_code, 0)
         book_qty = quantize_qty(book_rows.get(it.id, Decimal("0")), decimal_places=dec_p)
         actual_qty = quantize_qty(ln.actual_qty, decimal_places=dec_p)
+        if actual_qty < 0 or actual_qty != ln.actual_qty:
+            raise AppError("INVALID_QTY", "实盘数量不得为负或超过计量精度", status_code=400)
         diff_qty = quantize_qty(actual_qty - book_qty, decimal_places=dec_p)
         unit_cost = it.latest_purchase_unit_cost
         diff_cost = quantize_money(diff_qty * unit_cost, minor_unit=base_minor)
@@ -1068,7 +1128,7 @@ def create_stocktake(db: Session, payload: StocktakeCreateRequest, actor: Curren
 
 
 def confirm_stocktake(db: Session, stocktake_id: int, actor: CurrentUser) -> Stocktake:
-    st = db.execute(select(Stocktake).where(Stocktake.id == stocktake_id)).scalar_one_or_none()
+    st = db.execute(select(Stocktake).where(Stocktake.id == stocktake_id).with_for_update()).scalar_one_or_none()
     if not st:
         raise AppError("STOCKTAKE_NOT_FOUND", f"盘点单 ID {stocktake_id} 不存在", status_code=404)
     if st.status != "draft":
@@ -1083,7 +1143,17 @@ def confirm_stocktake(db: Session, stocktake_id: int, actor: CurrentUser) -> Sto
     je_lines: list[JournalLineIn] = []
     mgmt_acc = ledger_service.get_account_by_code(db, "6602")
 
+    lock_stock(db, entity.id, st.warehouse_id)
+    balances = dict(db.execute(select(InventoryMovement.item_id, func.sum(InventoryMovement.qty_delta))
+        .where(InventoryMovement.entity_id == entity.id, InventoryMovement.warehouse_id == st.warehouse_id,
+               InventoryMovement.item_id.in_(items.keys())).group_by(InventoryMovement.item_id)).all())
+    seen = set()
     for ln in lines:
+        if ln.item_id in seen or items[ln.item_id].entity_id != entity.id or not items[ln.item_id].is_active:
+            raise AppError("INVALID_STOCKTAKE_ITEM", "盘点货品无效或重复", status_code=409)
+        seen.add(ln.item_id)
+        if balances.get(ln.item_id, 0) != ln.book_qty:
+            raise AppError("STALE_STOCKTAKE", "盘点后库存发生变化，请重新盘点", status_code=409)
         if ln.diff_qty == Decimal("0"):
             continue
         it = items[ln.item_id]
@@ -1096,6 +1166,7 @@ def confirm_stocktake(db: Session, stocktake_id: int, actor: CurrentUser) -> Sto
                     entity_id=entity.id,
                     warehouse_id=st.warehouse_id,
                     item_id=it.id,
+                    inventory_type=it.item_type,
                     receipt_date=st.stocktake_date,
                     source_type="stocktake_gain",
                     source_id=str(st.id),
@@ -1111,6 +1182,7 @@ def confirm_stocktake(db: Session, stocktake_id: int, actor: CurrentUser) -> Sto
                     entity_id=entity.id,
                     warehouse_id=st.warehouse_id,
                     item_id=it.id,
+                    inventory_type=it.item_type,
                     movement_date=st.stocktake_date,
                     movement_type="stocktake_gain",
                     qty_delta=ln.diff_qty,
@@ -1566,6 +1638,21 @@ def serialize_stocktakes(db: Session, rows: list[Stocktake]) -> list[StocktakeOu
 # ---------------------------------------------------------------------------
 
 CANCELLED_ORDER_STATUSES = {"已取消", "取消", "已关闭", "交易关闭", "退款关闭", "cancelled", "canceled", "closed"}
+OUTBOUND_COLUMNS = ("实际出库数量", "实际发货数量", "出库数量", "发货数量")
+
+
+def sales_dispatch_qty(order, line):
+    # Older files without an outbound column used the sold quantity. Explicit zero means no shipment.
+    actual = line.actual_outbound_qty or Decimal("0")
+    if actual < 0 or actual > line.qty:
+        raise AppError("INVALID_OUTBOUND_QTY", f"{order.order_no} 第 {line.line_no} 行实发数量超出范围", status_code=409)
+    if actual or any(col in (order.raw_31_json or {}) for col in OUTBOUND_COLUMNS):
+        return actual
+    if any(word in order.order_status for word in ("未发货", "待发货", "待付款", "未付款", "待出库", "未出库")):
+        return Decimal("0")
+    return line.qty
+
+
 def _classify_order_dispatch_status(raw_status: str) -> str:
     s = (raw_status or "").strip().lower()
     if any(k in s for k in CANCELLED_ORDER_STATUSES):
@@ -1810,12 +1897,8 @@ def sync_sales_ledger_from_imports(
                     or raw_d.get("数量")
                     or "1"
                 )
-                actual_outbound_raw = (
-                    raw_d.get("实际出库数量")
-                    or raw_d.get("实际发货数量")
-                    or raw_d.get("出库数量")
-                    or raw_d.get("发货数量")
-                )
+                actual_outbound_raw = next((raw_d[k] for k in OUTBOUND_COLUMNS
+                                            if raw_d.get(k) not in (None, "")), None)
                 if qty_raw <= Decimal("0"):
                     continue
                 it = (
@@ -1825,6 +1908,9 @@ def sync_sales_ledger_from_imports(
                 )
                 dp = uom_map.get(it.uom_code, 0) if it else 0
                 qty = quantize_qty(qty_raw, decimal_places=dp)
+                actual = parse_decimal(actual_outbound_raw) if actual_outbound_raw is not None else Decimal("0")
+                if qty != qty_raw or actual != quantize_qty(actual, decimal_places=dp) or not 0 <= actual <= qty:
+                    raise AppError("INVALID_OUTBOUND_QTY", f"{order_no} 第 {idx} 行销售或实发数量无效", status_code=400)
                 amt = quantize_money(
                     parse_decimal(norm.get("amount_normalized") or norm.get("amount") or raw_d.get("实付金额") or raw_d.get("金额") or "0"),
                     minor_unit=base_minor,
@@ -1838,11 +1924,7 @@ def sync_sales_ledger_from_imports(
                         goods_name=goods_name[:255],
                         item_id=it.id if it else None,
                         qty=qty,
-                        actual_outbound_qty=(
-                            quantize_qty(parse_decimal(actual_outbound_raw), decimal_places=dp)
-                            if actual_outbound_raw not in (None, "")
-                            else Decimal("0")
-                        ),
+                        actual_outbound_qty=actual,
                         unit_price=up,
                         line_amount=amt,
                     )
@@ -1853,7 +1935,19 @@ def sync_sales_ledger_from_imports(
 
             order_total = next((first_raw[key] for key in ("订单实付金额", "订单实际金额", "订单总金额") if first_raw.get(key) not in (None, "")), None)
             paid_total = quantize_money(parse_decimal(order_total), minor_unit=base_minor) if order_total is not None else tot_sales
+            ship_dates = set()
+            for _, raw in items_list:
+                raw_date = next((raw[k] for k in ("实际出库日期", "实际出库时间", "出库日期", "出库时间", "发货时间", "发货日期")
+                                 if raw.get(k) not in (None, "")), None)
+                if raw_date is not None:
+                    shipped = _parse_iso_date(raw_date)
+                    if shipped is None:
+                        raise AppError("INVALID_SHIP_DATE", f"{order_no} 出库日期无效", status_code=400)
+                    ship_dates.add(shipped)
+            if len(ship_dates) > 1:
+                raise AppError("MULTIPLE_SHIP_DATES", f"{order_no} 对应多个出库日期，请按出库单分开登记", status_code=409)
             so = SalesOrderLedger(
+                ship_date=next(iter(ship_dates), None),
                 entity_id=eff_entity_id,
                 order_no=order_no[:64],
                 platform=platform[:48],
@@ -1909,7 +2003,10 @@ def dispatch_sales_orders(
     else:
         stmt = stmt.where(SalesOrderLedger.dispatch_status == "pending")
 
-    orders = db.execute(stmt).scalars().all()
+    orders = db.execute(stmt.with_for_update().execution_options(populate_existing=True)).scalars().all()
+    existing = set(db.scalars(select(InventoryMovement.source_id).where(
+        InventoryMovement.entity_id == entity.id, InventoryMovement.source_type == "sales_order",
+        InventoryMovement.source_id.in_([str(order.id) for order in orders]))))
     cogs_acc = ledger_service.get_account_by_code(db, "6401")
     inv_acc = ledger_service.get_account_by_code(db, "1405")
 
@@ -1919,25 +2016,28 @@ def dispatch_sales_orders(
     grand_cogs = quantize_money("0", minor_unit=base_minor)
 
     for so in orders:
-        if so.dispatch_status != "pending":
+        if so.dispatch_status != "pending" or str(so.id) in existing:
             skipped_cnt += 1
             continue
 
-        disp_date = payload.dispatch_date or so.ship_date or so.order_date
-        ledger_service.ensure_period_open(db, entity.id, disp_date)
+        disp_date = so.ship_date or payload.dispatch_date or so.order_date
 
         lines = db.execute(
             select(SalesOrderLedgerLine).where(SalesOrderLedgerLine.sales_order_id == so.id).order_by(SalesOrderLedgerLine.line_no)
         ).scalars().all()
-        if not lines:
+        quantities = [(line, sales_dispatch_qty(so, line)) for line in lines]
+        if not any(q for _, q in quantities):
             skipped_cnt += 1
             continue
+        ledger_service.ensure_period_open(db, entity.id, disp_date)
 
         order_qty = Decimal("0")
         order_cost = quantize_money("0", minor_unit=base_minor)
         has_neg = False
 
-        for ln in lines:
+        for ln, shipped_qty in quantities:
+            if not shipped_qty:
+                continue
             it = db.execute(select(Item).where(Item.id == ln.item_id)).scalar_one_or_none() if ln.item_id else _resolve_item_by_sku(db, entity.id, ln.sku_code)
             if not it:
                 raise AppError(
@@ -1952,7 +2052,9 @@ def dispatch_sales_orders(
                 warehouse_id=wh.id,
                 item=it,
                 movement_date=disp_date,
-                qty=ln.qty,
+                qty=shipped_qty,
+                source_line_id=ln.id,
+                idempotency_key=f"sales_out:{ln.id}",
                 movement_type="outbound",
                 allow_negative=payload.allow_negative,
                 source_type="sales_order",
@@ -1961,7 +2063,7 @@ def dispatch_sales_orders(
                 actor=actor,
                 base_minor=base_minor,
             )
-            order_qty += ln.qty
+            order_qty += shipped_qty
             order_cost += line_cost
             if mv.is_negative_stock:
                 has_neg = True
@@ -2098,8 +2200,9 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
             InventoryMovement.movement_type == "outbound",
         )
     ).scalars().all()
-    movement_map: dict[tuple[int, int], tuple[Decimal, Decimal]] = {}
-    movement_details: dict[tuple[int, int], list[dict]] = {}
+    # Historical movements lack a source line. Preserve the original order and item grouping.
+    movement_map: dict[tuple[int, int, int | None], tuple[Decimal, Decimal]] = {}
+    movement_details: dict[tuple[int, int, int | None], list[dict]] = {}
     movement_ids = [movement.id for movement in movements]
     consumptions = db.execute(select(FifoConsumption).where(FifoConsumption.movement_id.in_(movement_ids))).scalars().all() if movement_ids else []
     lot_ids = {consumption.lot_id for consumption in consumptions}
@@ -2107,10 +2210,10 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
     consumption_map: dict[int, list[FifoConsumption]] = {}
     for consumption in consumptions:
         consumption_map.setdefault(consumption.movement_id, []).append(consumption)
-    invalid_movements: set[tuple[int, int]] = set()
+    invalid_movements: set[tuple[int, int, int | None]] = set()
     for movement in movements:
         order_id = int(movement.source_id or 0)
-        key = (order_id, movement.item_id)
+        key = (order_id, movement.item_id, movement.source_line_id)
         if movement.is_negative_stock or movement.shortage_qty > 0:
             invalid_movements.add(key)
         batches = consumption_map.get(movement.id, [])
@@ -2137,24 +2240,27 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
     lines_map: dict[int, list[SalesOrderLineOut]] = {}
     totals_map: dict[int, dict[str, Decimal | int]] = {}
     cancelled_order_ids = {row.id for row in rows if row.dispatch_status == "skipped_cancelled"}
+    occurrences = Counter((line.sales_order_id, line.item_id, None) for line in lines)
+    legacy_totals = {}
+    for line in lines:
+        group = (line.sales_order_id, line.item_id, None)
+        if occurrences[group] > 1:
+            legacy_totals[group] = legacy_totals.get(group, Decimal("0")) + line.qty
     for ln in lines:
         it = items.get(ln.item_id) if ln.item_id else None
         dp = uom_map.get(it.uom_code, 4) if it else 4
-        movement_qty, fifo_cost = movement_map.get((ln.sales_order_id, ln.item_id or 0), (Decimal("0"), Decimal("0")))
-        same_item_lines = [
-            line for line in lines
-            if line.sales_order_id == ln.sales_order_id and line.item_id == ln.item_id and line.sku_code == ln.sku_code
-        ]
-        same_item_sold_qty = sum((line.qty for line in same_item_lines), Decimal("0")) or Decimal("0")
-        same_item_actual_qty, same_item_cost = movement_map.get((ln.sales_order_id, ln.item_id or 0), (Decimal("0"), Decimal("0")))
-        if len(same_item_lines) > 1 and same_item_sold_qty > 0:
-            movement_qty = same_item_actual_qty * ln.qty / same_item_sold_qty
-            fifo_cost = same_item_cost * ln.qty / same_item_sold_qty
+        line_key = (ln.sales_order_id, ln.item_id, ln.id)
+        legacy_key = (ln.sales_order_id, ln.item_id, None)
+        key = line_key if line_key in movement_map else legacy_key
+        ambiguous = key == legacy_key and key in movement_map and occurrences[legacy_key] > 1
+        movement_qty, fifo_cost = movement_map.get(key, (Decimal("0"), Decimal("0")))
+        if ambiguous:
+            # Keep historical quantities proportional, without inventing batch costs or profit.
+            movement_qty = movement_qty * ln.qty / legacy_totals[legacy_key]
         imported_actual_qty = ln.actual_outbound_qty or Decimal("0")
         actual_qty = imported_actual_qty if imported_actual_qty > 0 else movement_qty
         cost_valid = (actual_qty > 0 and actual_qty <= ln.qty and movement_qty == actual_qty
-                      and (ln.sales_order_id, ln.item_id or 0) not in invalid_movements
-                      and len(same_item_lines) == 1)
+                      and key not in invalid_movements and not ambiguous)
         # Full-order revenue cannot be attributed to a partial shipment without real settlement detail.
         full_line = actual_qty == ln.qty and ln.sales_order_id not in cancelled_order_ids
         gross_profit = ln.line_amount - fifo_cost if cost_valid and full_line else None
@@ -2175,7 +2281,7 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
                 fifo_cost_total=str(quantize_money(fifo_cost, minor_unit=2)) if cost_valid else None,
                 gross_profit=str(quantize_money(gross_profit, minor_unit=2)) if gross_profit is not None else None,
                 gross_margin=str(quantize_price(gross_margin)) if gross_margin is not None else None,
-                outbound_details=movement_details.get((ln.sales_order_id, ln.item_id or 0), []) if len(same_item_lines) == 1 else [],
+                outbound_details=movement_details.get(key, []) if not ambiguous else [],
             )
         )
         totals = totals_map.setdefault(ln.sales_order_id, {"qty": Decimal("0"), "outbound": Decimal("0"), "sku": set(), "cost": Decimal("0"), "profit": Decimal("0"), "complete": True, "cost_complete": True, "error": False})
@@ -2186,7 +2292,7 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
             totals["cost"] = Decimal(totals["cost"]) + fifo_cost
         elif actual_qty > 0 or movement_qty > 0:
             totals["cost_complete"] = False
-        if not ln.item_id or ln.sku_code == "UNKNOWN" or actual_qty > ln.qty or (actual_qty > 0 and not cost_valid):
+        if ambiguous or not ln.item_id or ln.sku_code == "UNKNOWN" or actual_qty > ln.qty or (actual_qty > 0 and not cost_valid):
             totals["error"] = True
         if gross_profit is None:
             totals["complete"] = False

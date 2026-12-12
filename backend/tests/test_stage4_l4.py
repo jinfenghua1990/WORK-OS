@@ -157,6 +157,10 @@ def test_stage4_l4_coffee_po_cost_fifo_negative_outbound_and_stocktake(stage4_cl
     assert gr_pkg.status_code == 200, gr_pkg.text
     assert gr_pkg.json()["status"] == "draft"
     pkg_id = gr_pkg.json()["id"]
+    direct = f"/api/v1/coffee/direct-goods-receipts/{pkg_id}"
+    assert client.patch(direct, json={"note": "错用直接入库"}).status_code == 409
+    assert client.post(direct + "/confirm").status_code == 409
+    assert client.post(direct + "/reverse", json={"reason": "错用直接入库"}).status_code == 409
     gr_pkg = client.post(f"/api/v1/coffee/goods-receipts/{pkg_id}/confirm")
     assert gr_pkg.status_code == 200, gr_pkg.text
     assert gr_pkg.json()["status"] == "posted"

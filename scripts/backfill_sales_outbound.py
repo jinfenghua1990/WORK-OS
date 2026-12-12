@@ -16,6 +16,7 @@ Usage:
 from __future__ import annotations
 
 import calendar
+import hashlib
 import sys
 from collections import defaultdict
 from datetime import date
@@ -29,11 +30,12 @@ from sqlalchemy import func, select
 from app.core.database import SessionLocal
 from app.modules.coffee.models import (
     InventoryMovement,
+    Warehouse,
     Item,
     SalesOrderLedger,
     SalesOrderLedgerLine,
 )
-from app.modules.coffee.service import _execute_outbound_fifo
+from app.modules.coffee.service import _execute_outbound_fifo, sales_dispatch_qty, _check_inventory_period
 from app.modules.foundation.deps import CurrentUser
 from app.modules.foundation.models import Currency, Entity, User
 from app.modules.ledger import service as ledger_service
@@ -65,7 +67,11 @@ def ensure_period(db, entity_id: int, target: date, actor: CurrentUser) -> tuple
 
 def main() -> int:
     with SessionLocal() as db:
-        entity = db.execute(select(Entity).where(Entity.is_active.is_(True))).scalars().first()
+        warehouse = db.get(Warehouse, WAREHOUSE_ID)
+        if not warehouse or not warehouse.is_active:
+            print("ERROR: warehouse unavailable")
+            return 1
+        entity = db.scalar(select(Entity).where(Entity.is_active.is_(True), Entity.id == warehouse.entity_id))
         if not entity:
             print("ERROR: no active entity")
             return 1
@@ -84,11 +90,12 @@ def main() -> int:
         curr = db.execute(select(Currency).where(Currency.code == entity.base_currency)).scalar_one_or_none()
         base_minor = curr.minor_unit if curr else 2
 
-        items = {i.id: i for i in db.execute(select(Item)).scalars().all()}
+        items = {i.id: i for i in db.execute(select(Item).where(Item.entity_id == entity.id)).scalars().all()}
         orders = db.execute(
             select(SalesOrderLedger)
-            .where(SalesOrderLedger.order_status.in_(OUTBOUND_STATUSES))
-            .order_by(SalesOrderLedger.order_date, SalesOrderLedger.id)
+            .where(SalesOrderLedger.entity_id == entity.id, SalesOrderLedger.dispatch_status == "pending",
+                   SalesOrderLedger.order_status.in_(OUTBOUND_STATUSES))
+            .order_by(SalesOrderLedger.order_date, SalesOrderLedger.id).with_for_update()
         ).scalars().all()
 
         print(f"entity      : {entity.name} ({entity.base_currency})")
@@ -99,6 +106,7 @@ def main() -> int:
 
         monthly_cost: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
         monthly_qty: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
+        monthly_ids = defaultdict(list)
         done = skipped = failed = 0
         neg_orders = 0
         total_cost = Decimal("0")
@@ -133,17 +141,23 @@ def main() -> int:
 
             try:
                 with db.begin_nested():
+                    _check_inventory_period(db, entity.id, out_date)
                     for ln in lines:
                         item = items.get(ln.item_id)
-                        if not item or not ln.qty or ln.qty <= Decimal("0"):
+                        qty = sales_dispatch_qty(order, ln)
+                        if not qty:
                             continue
+                        if not item or not item.is_active:
+                            raise ValueError(f"Invalid item: {ln.sku_code}")
                         mv, cost = _execute_outbound_fifo(
                             db,
                             entity_id=entity.id,
                             warehouse_id=WAREHOUSE_ID,
                             item=item,
                             movement_date=out_date,
-                            qty=ln.qty,
+                            qty=qty,
+                            source_line_id=ln.id,
+                            idempotency_key=f"sales_out:{ln.id}",
                             movement_type="outbound",
                             allow_negative=True,
                             source_type="sales_order",
@@ -153,11 +167,15 @@ def main() -> int:
                             base_minor=base_minor,
                             receipt_cutoff=True,
                         )
-                        ln.actual_outbound_qty = ln.qty
                         order_cost += cost
-                        order_qty += ln.qty
+                        order_qty += qty
                         if mv.is_negative_stock:
                             order_neg = True
+                    if not order_qty:
+                        skipped += 1
+                        continue
+                    order.dispatch_status = "dispatched"
+                monthly_ids[ym].append(order.id)
                 monthly_cost[ym] += order_cost
                 monthly_qty[ym] += order_qty
                 total_cost += order_cost
@@ -185,6 +203,10 @@ def main() -> int:
         for ym in sorted(monthly_cost):
             print(f"{ym:<9}{monthly_qty[ym]:>12}{monthly_cost[ym]:>16}")
 
+        if failed:
+            db.rollback()
+            print("No changes saved because order replay failed.")
+            return 2
         if not APPLY:
             db.rollback()
             print("-" * 100)
@@ -206,6 +228,7 @@ def main() -> int:
                 period, created = ensure_period(db, entity.id, entry_date, actor)
                 if created:
                     created_periods.append(period.period_ym)
+                batch = hashlib.sha256(",".join(map(str, monthly_ids[ym])).encode()).hexdigest()[:24]
                 je = ledger_service.create_journal_entry(
                     db,
                     JournalEntryCreateRequest(
@@ -215,7 +238,7 @@ def main() -> int:
                         description=f"{ym} 销售出库成本结转（FIFO）",
                         source_type="sales_cogs",
                         source_id=ym,
-                        idempotency_key=f"cogs:{ym}",
+                        idempotency_key=f"cogs:{entity.id}:{ym}:{batch}",
                         lines=[
                             JournalLineIn(
                                 account_id=cogs_acc.id,
@@ -239,12 +262,14 @@ def main() -> int:
                     auto_post=True,
                     commit=False,
                 )
-                db.commit()
                 posted += 1
-                print(f"POSTED COGS {ym} je={je.entry_no} cost={cost}")
+                print(f"Prepared COGS {ym} je={je.entry_no} cost={cost}")
             except Exception as exc:  # noqa: BLE001
                 db.rollback()
                 print(f"FAIL COGS {ym}: {type(exc).__name__}: {exc}")
+                return 2
+
+        db.commit()
 
         print("-" * 100)
         print(f"done: movements={done} cogs_journals={posted} total_cost={total_cost}")

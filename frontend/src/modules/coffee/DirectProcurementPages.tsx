@@ -219,6 +219,18 @@ export function CoffeePurchaseReceiptsPage({
 
   // Import ERP Receipt Modal
   const [impOpen, setImpOpen] = useState(false);
+  const [packagingWh, setPackagingWh] = useState<number>();
+  const packagingSelector = (
+    <Select
+      aria-label="耗材仓"
+      style={{ width: 210 }}
+      allowClear
+      placeholder="耗材仓（默认同收货仓）"
+      value={packagingWh}
+      onChange={setPackagingWh}
+      options={warehouses.filter(w => w.is_active).map(w => ({ value: w.id, label: w.name }))}
+    />
+  );
   const [impWh, setImpWh] = useState<number>();
   const [impFile, setImpFile] = useState<File | null>(null);
   const [impAutoConfirm, setImpAutoConfirm] = useState(true);
@@ -309,6 +321,7 @@ export function CoffeePurchaseReceiptsPage({
   }, [loadList]);
 
   const openNewForm = () => {
+    setPackagingWh(undefined);
     setEditingId(null);
     setFPlatform("pdd");
     setFOrderNo("");
@@ -327,6 +340,7 @@ export function CoffeePurchaseReceiptsPage({
   };
 
   const openEditForm = async (row: DirectGoodsReceiptDTO) => {
+    setPackagingWh(undefined);
     setEditingId(row.id);
     setFPlatform(row.platform_code || "pdd");
     setFOrderNo(row.platform_order_no || "");
@@ -365,8 +379,8 @@ export function CoffeePurchaseReceiptsPage({
       return;
     }
     const validLines = fLines.filter((l) => l.item_id && Number(l.qty_received) > 0);
-    if (validLines.length === 0) {
-      onNotify("请至少添加一条有效的商品明细（实收数量 > 0）");
+    if (!validLines.length || validLines.length !== fLines.length) {
+      onNotify("请为每行选择商品并填写正数实收数量，或删除空行");
       return;
     }
     setSaving(true);
@@ -404,7 +418,8 @@ export function CoffeePurchaseReceiptsPage({
         ? await coffeeReceiptApi.updateDirectReceipt(editingId, payload)
         : await coffeeReceiptApi.createDirectReceipt(payload);
       if (andConfirm) {
-        const confirmed = await coffeeReceiptApi.confirmDirectReceipt(saved.id);
+        setEditingId(saved.id);
+        const confirmed = await coffeeReceiptApi.confirmDirectReceipt(saved.id, packagingWh);
         onNotify(`入库单 ${confirmed.receipt_no} 已确认入库，库存已按实收数量增加`);
       } else {
         onNotify(`入库单 ${saved.receipt_no} 草稿已保存`);
@@ -420,7 +435,7 @@ export function CoffeePurchaseReceiptsPage({
 
   const handleConfirmRow = async (id: number) => {
     try {
-      const res = await coffeeReceiptApi.confirmDirectReceipt(id);
+      const res = await coffeeReceiptApi.confirmDirectReceipt(id, packagingWh);
       onNotify(`入库单 ${res.receipt_no} 已确认入库`);
       await loadList();
       if (detailRow?.id === id) void openDetail(res);
@@ -567,6 +582,7 @@ export function CoffeePurchaseReceiptsPage({
               <Button
                 icon={<UploadOutlined />}
                 onClick={() => {
+                  setPackagingWh(undefined);
                   setImpWh(warehouses.find((w) => w.is_active)?.id);
                   setImpFile(null);
                   setImpPreview(null);
@@ -792,7 +808,9 @@ export function CoffeePurchaseReceiptsPage({
                     <>
                       <Button size="small" type="link" onClick={() => void openEditForm(r)}>编辑</Button>
                       <Popconfirm
-                        title="确认后按实收数量增加库存，是否继续？"
+                        title="按实收数量入库并按配方扣减耗材？"
+                        description={packagingSelector}
+                        onOpenChange={open => { if (open) setPackagingWh(undefined); }}
                         onConfirm={() => void handleConfirmRow(r.id)}
                       >
                         <Button size="small" type="link">确认入库</Button>
@@ -878,6 +896,7 @@ export function CoffeePurchaseReceiptsPage({
         </div>
 
         <div style={{ fontWeight: 600, marginBottom: 8 }}>2. 收货信息</div>
+        <div style={{ marginBottom: 8 }}>确认入库时扣减耗材　{packagingSelector}</div>
         <div style={{ display: "grid", gridTemplateColumns: "160px 210px 190px 1fr", gap: 10, marginBottom: 14 }}>
           <div>
             <div style={{ fontSize: 12, color: "#595959", marginBottom: 4 }}>到货日期 *</div>
@@ -1015,6 +1034,7 @@ export function CoffeePurchaseReceiptsPage({
                     const prev = await importErpGoodsReceipts({
                       entity_id: entityId,
                       warehouse_id: impWh,
+                      packaging_warehouse_id: impAutoConfirm ? packagingWh : undefined,
                       dry_run: true,
                       auto_confirm: impAutoConfirm,
                       file: impFile,
@@ -1041,6 +1061,7 @@ export function CoffeePurchaseReceiptsPage({
                     const res = await importErpGoodsReceipts({
                       entity_id: entityId,
                       warehouse_id: impWh,
+                      packaging_warehouse_id: impAutoConfirm ? packagingWh : undefined,
                       dry_run: false,
                       auto_confirm: impAutoConfirm,
                       file: impFile,
@@ -1075,6 +1096,7 @@ export function CoffeePurchaseReceiptsPage({
             options={warehouses.filter((w) => w.is_active).map((w) => ({ value: w.id, label: w.name }))}
             onChange={setImpWh}
           />
+          {impAutoConfirm && packagingSelector}
           <input
             type="file"
             accept=".csv,.xlsx"

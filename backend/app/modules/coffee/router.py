@@ -256,7 +256,7 @@ def list_goods_receipts(
     db: Session = Depends(get_db),
     _: CurrentUser = Depends(get_current_user),
 ) -> list[GoodsReceiptOut]:
-    stmt = select(GoodsReceipt).order_by(GoodsReceipt.receipt_date.desc(), GoodsReceipt.id.desc())
+    stmt = select(GoodsReceipt).where(GoodsReceipt.po_id.is_not(None)).order_by(GoodsReceipt.receipt_date.desc(), GoodsReceipt.id.desc())
     if entity_id is not None:
         stmt = stmt.where(GoodsReceipt.entity_id == entity_id)
     return service.serialize_goods_receipts(db, list(db.execute(stmt).scalars().all()))
@@ -388,10 +388,21 @@ def list_sales_orders(
     )
     if entity_id is not None:
         stmt = stmt.where(SalesOrderLedger.entity_id == entity_id)
-    result = service.serialize_sales_orders(db, list(db.execute(stmt).scalars().all()))
-    if dispatch_status:
-        result = [order for order in result if order.dispatch_status == dispatch_status]
-    return result
+    if not dispatch_status:
+        return service.serialize_sales_orders(db, list(db.scalars(stmt)))
+    # Status depends on line quantities and FIFO coverage. Filter before paginating.
+    matches = []
+    page = 0
+    while len(matches) < offset + limit:
+        batch = list(db.scalars(stmt.limit(200).offset(page)))
+        if not batch:
+            break
+        matches.extend(row for row in service.serialize_sales_orders(db, batch)
+                       if row.dispatch_status == dispatch_status)
+        page += len(batch)
+        if len(batch) < 200:
+            break
+    return matches[offset:offset + limit]
 
 
 @router.post("/sales-orders", response_model=SalesOrderLedgerOut)
@@ -535,11 +546,7 @@ def get_direct_goods_receipt(
     gr = db.get(GoodsReceipt, receipt_id)
     if not gr:
         raise AppError("RECEIPT_NOT_FOUND", "入库单不存在", status_code=404)
-    if gr.purchase_source_id:
-        src = db.get(PurchaseSource, gr.purchase_source_id)
-        if src:
-            finance_recon_service.run_conservative_auto_match(db, src, actor.id)
-            db.commit()
+    receipt_service.require_direct_receipt(gr)
     return receipt_service.serialize_direct_goods_receipts(db, [gr], actor=actor)[0]
 
 
@@ -556,10 +563,12 @@ def update_direct_goods_receipt(
 @router.post("/direct-goods-receipts/{receipt_id}/confirm", response_model=DirectGoodsReceiptOut)
 def confirm_direct_goods_receipt(
     receipt_id: int,
+    payload: GoodsReceiptConfirmRequest | None = None,
     db: Session = Depends(get_db),
     actor: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES)),
 ) -> DirectGoodsReceiptOut:
-    return receipt_service.confirm_direct_goods_receipt(db, receipt_id, actor)
+    return receipt_service.confirm_direct_goods_receipt(
+        db, receipt_id, actor, packaging_warehouse_id=payload.packaging_warehouse_id if payload else None)
 
 
 @router.post("/direct-goods-receipts/{receipt_id}/reverse", response_model=DirectGoodsReceiptOut)
@@ -658,9 +667,7 @@ def get_finance_reconciliation(
     src = db.get(PurchaseSource, source_id)
     if not src:
         raise AppError("SOURCE_NOT_FOUND", "采购来源记录不存在", status_code=404)
-    detail = finance_recon_service.build_reconciliation_detail(db, src, actor=actor, auto_refresh=True)
-    db.commit()
-    return detail
+    return finance_recon_service.build_reconciliation_detail(db, src, actor=actor)
 
 
 @router.post("/purchase-sources/{source_id}/finance-reconciliation/refresh", response_model=FinanceReconciliationDetailOut)
@@ -723,6 +730,7 @@ def release_purchase_finance_link(
 async def import_erp_goods_receipts_endpoint(
     entity_id: int = Form(...),
     warehouse_id: int = Form(...),
+    packaging_warehouse_id: int | None = Form(None),
     dry_run: bool = Form(True),
     auto_confirm: bool = Form(True),
     file: UploadFile = File(...),
@@ -734,6 +742,7 @@ async def import_erp_goods_receipts_endpoint(
         db,
         entity_id=entity_id,
         warehouse_id=warehouse_id,
+        packaging_warehouse_id=packaging_warehouse_id,
         raw_bytes=raw_bytes,
         filename=file.filename or "import.csv",
         dry_run=dry_run,
