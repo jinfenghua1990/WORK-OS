@@ -239,7 +239,7 @@ def test_linked_sales_verified_fifo_journal_and_preserved_ids(ctx):
     db.commit()
     plan = service.preview(db, storage, entity.id, b, "preserve")
     assert not plan["can_rebuild"]
-    assert any("FIFO" in msg for msg in plan["blockers"])
+    assert any("库存批次扣减数量或成本与现有库存流水不平" in msg for msg in plan["blockers"])
     with pytest.raises(AppError):
         service.execute(db, storage, entity.id, b, plan["fingerprint"], "确认重建", actor, "preserve")
     assert db.get(JournalEntry, journal.id).total_base_debit == 20
