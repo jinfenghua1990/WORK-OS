@@ -26,6 +26,7 @@ jobs:
         working-directory: backend
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          AUTH_SECRET_KEY: ${{ secrets.AUTH_SECRET_KEY }}
           EXPECTED_NEON_HOST: ${{ vars.NEON_DB_HOST }}
         run: |
           python - <<'PY'
