@@ -29,5 +29,9 @@ if (session === undefined) {
   // Only the standalone Vite dev server serves HTML without a session snapshot.
   void l1Api.me().then(render, () => render(null));
 } else {
-  render(JSON.parse(session));
+  try {
+    render(JSON.parse(session));
+  } catch {
+    render(null);
+  }
 }

@@ -127,6 +127,7 @@ def get_monthly_overview(db: Session, entity_id: int, year: int, month: int) -> 
                 coalesce(sum(total_paid_amount), 0) AS total_paid
             FROM sales_order_ledger
             WHERE entity_id = :eid
+              AND dispatch_status <> 'skipped_cancelled'
               AND order_date >= :start_date
               AND order_date < :end_date
             """
@@ -145,6 +146,7 @@ def get_monthly_overview(db: Session, entity_id: int, year: int, month: int) -> 
                 coalesce(sum(total_paid_amount), 0) AS paid_amount
             FROM sales_order_ledger
             WHERE entity_id = :eid
+              AND dispatch_status <> 'skipped_cancelled'
               AND order_date >= :start_date
               AND order_date < :end_date
             GROUP BY 1, 2
@@ -164,6 +166,7 @@ def get_monthly_overview(db: Session, entity_id: int, year: int, month: int) -> 
                 coalesce(sum(total_paid_amount), 0) AS paid_amount
             FROM sales_order_ledger
             WHERE entity_id = :eid
+              AND dispatch_status <> 'skipped_cancelled'
               AND order_date >= :start_date
               AND order_date < :end_date
             GROUP BY order_date
@@ -300,6 +303,7 @@ def get_monthly_overview(db: Session, entity_id: int, year: int, month: int) -> 
                 coalesce(sum(total_sales_amount), 0) AS amt
             FROM sales_order_ledger
             WHERE entity_id = :eid
+              AND dispatch_status <> 'skipped_cancelled'
               AND order_date >= :trend_start
               AND order_date < :end_date
             GROUP BY 1

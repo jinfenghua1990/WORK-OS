@@ -47,7 +47,18 @@ export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   });
 
   const text = await response.text();
-  const payload = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+  if (response.status === 401 && !url.endsWith("/auth/login")) {
+    window.dispatchEvent(new Event("workos:session-expired"));
+  }
+  let payload: Record<string, unknown> = {};
+  if (text) {
+    try {
+      const decoded = JSON.parse(text);
+      if (decoded !== null && typeof decoded === "object") payload = decoded;
+    } catch {
+      throw new ApiError(response.status, "INVALID_RESPONSE", "服务返回了非 JSON 数据，请检查接口及后端版本");
+    }
+  }
 
   if (!response.ok) {
     const code = typeof payload.code === "string" ? payload.code : `HTTP_${response.status}`;

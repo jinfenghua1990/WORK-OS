@@ -56,6 +56,9 @@ def foundation_status() -> dict[str, object]:
 
 @router.post("/auth/login", response_model=UserOut)
 def login(payload: LoginRequest, request: Request, response: Response, db: Session = Depends(get_db)) -> UserOut:
+    attempts = request.app.state.login_attempts
+    if not attempts.allow(payload.username):
+        raise AppError("LOGIN_THROTTLED", "登录尝试过多，请稍后重试", status_code=429)
     user, roles, raw_token = service.authenticate_user(
         db,
         username=payload.username,
@@ -63,6 +66,7 @@ def login(payload: LoginRequest, request: Request, response: Response, db: Sessi
         ip_address=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
     )
+    attempts.reset(payload.username)
     settings = get_settings()
     response.set_cookie(
         key=SESSION_COOKIE_NAME,

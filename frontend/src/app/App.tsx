@@ -511,8 +511,14 @@ export default function App({ initialUser }: { initialUser: UserProfile | null }
     if (channel) channel.onmessage = (event) => {
       if (event.data !== user.id) setUser(null);
     };
+    const onSessionExpired = () => {
+      setUser(null);
+      channel?.postMessage(null);
+    };
+    window.addEventListener("workos:session-expired", onSessionExpired);
     window.addEventListener("pageshow", resetOnRestore);
     return () => {
+      window.removeEventListener("workos:session-expired", onSessionExpired);
       channel?.close();
       window.removeEventListener("pageshow", resetOnRestore);
     };
