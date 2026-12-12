@@ -18,11 +18,24 @@ export interface SystemMonitorResponse {
   pid: number;
   app_port: number;
   uptime_seconds: number;
+  runtime?: {
+    environment: HealthResponse["app_env"];
+    service: string;
+    server: string;
+    region: string | null;
+    revision: string | null;
+    release: string | null;
+    runtime: string;
+    database: string;
+    storage: string;
+    storage_protocol: string | null;
+  };
   alembic_revision: string | null;
   db: {
     ok: boolean;
     latency_ms: number;
     size: string;
+    version?: string | null;
     connections_active: number;
     connections_idle: number;
     connections_total: number;

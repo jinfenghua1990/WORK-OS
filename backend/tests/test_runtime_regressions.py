@@ -66,3 +66,63 @@ def test_spa_unknown_api_is_json_404():
         assert page.status_code == 200
         assert page.headers["content-type"].startswith("text/html")
         assert page.headers["cache-control"] == "private, no-store"
+
+
+
+def test_authenticated_monitor_shows_production_runtime_without_connection_details(monkeypatch):
+    from app.core.config import get_settings
+    from app.modules.foundation.deps import get_current_user
+
+    monkeypatch.setenv("K_SERVICE", "work-os-production")
+    monkeypatch.setenv("K_REVISION", "work-os-production-00002")
+    monkeypatch.setenv("DEPLOY_REGION", "asia-east1")
+    monkeypatch.setenv("APP_RELEASE_SHA", "abcdef1234567890")
+    monkeypatch.setenv("PORT", "8087")
+    settings = get_settings().model_copy(update={
+        "app_env": "production",
+        "database_url": "postgresql+psycopg://example:secret@private-id.neon.tech/neondb",
+        "storage_backend": "r2",
+    })
+    app = create_app(settings)
+    db = Mock()
+    db.execute.return_value.one.return_value = ("18.1", "42 MB")
+    db.execute.return_value.fetchall.return_value = []
+    db.execute.return_value.scalar.return_value = 0
+    monkeypatch.setattr("app.main.check_db_health", lambda _: (True, "0034_advance_split"))
+    app.dependency_overrides[get_db] = lambda: db
+    with TestClient(app) as client:
+        assert client.get("/api/v1/system/monitor").status_code == 401
+        app.dependency_overrides[get_current_user] = lambda: Mock()
+        response = client.get("/api/v1/system/monitor")
+        assert response.status_code == 200
+        data = response.json()
+        assert data["app_port"] == 8087
+        assert data["db"]["version"] == "18.1"
+        assert data["alembic_revision"] == "0034_advance_split"
+        runtime = data["runtime"]
+        assert runtime["environment"] == "production"
+        assert runtime["server"] == "Google Cloud Run"
+        assert runtime["storage"] == "Cloudflare R2"
+        assert runtime["database"] == "Neon PostgreSQL"
+        assert runtime["revision"] == "work-os-production-00002"
+        assert runtime["release"] == "abcdef1234567890"
+        assert runtime["runtime"].startswith("Python ")
+        assert "private-id" not in response.text and "secret" not in response.text
+
+
+def test_runtime_local_install_does_not_claim_neon_or_cloud_run(monkeypatch):
+    from app.core.config import get_settings
+    from app.main import runtime_details
+
+    for key in ("K_SERVICE", "K_REVISION", "DEPLOY_REGION", "APP_RELEASE_SHA"):
+        monkeypatch.delenv(key, raising=False)
+    settings = get_settings().model_copy(update={
+        "app_env": "development",
+        "database_url": "postgresql+psycopg://example:secret@localhost/workos",
+        "storage_backend": "local",
+    })
+    runtime = runtime_details(settings)
+    assert runtime["environment"] == "development"
+    assert runtime["database"] == "PostgreSQL"
+    assert runtime["server"] != "Google Cloud Run"
+    assert runtime["revision"] is None and runtime["storage_protocol"] is None

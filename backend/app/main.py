@@ -3,6 +3,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from html import escape
 import os
+import platform
+from importlib.metadata import version
 from pathlib import Path
 import shutil
 import time
@@ -11,6 +13,7 @@ from fastapi import Depends, FastAPI, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import select, text
+from sqlalchemy.engine import make_url
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -38,6 +41,25 @@ ROADMAP_STAGES = [
 ]
 
 _STARTED_AT = time.time()
+_UVICORN_VERSION = version("uvicorn")
+_FASTAPI_VERSION = version("fastapi")
+
+
+def runtime_details(settings: Settings) -> dict[str, str | None]:
+    host = (make_url(settings.database_url).host or "").lower().rstrip(".")
+    cloud_run = bool(os.environ.get("K_SERVICE"))
+    return {
+        "environment": settings.app_env,
+        "service": os.environ.get("K_SERVICE") or settings.app_name,
+        "server": "Google Cloud Run" if cloud_run else platform.system(),
+        "region": os.environ.get("DEPLOY_REGION") if cloud_run else None,
+        "revision": os.environ.get("K_REVISION") if cloud_run else None,
+        "release": os.environ.get("APP_RELEASE_SHA") or None,
+        "runtime": f"Python {platform.python_version()} · FastAPI {_FASTAPI_VERSION} · Uvicorn {_UVICORN_VERSION}",
+        "database": "Neon PostgreSQL" if host.endswith(".neon.tech") else "PostgreSQL",
+        "storage": "Cloudflare R2" if settings.storage_backend == "r2" else "本地文件系统",
+        "storage_protocol": "S3-compatible API" if settings.storage_backend == "r2" else None,
+    }
 
 
 def create_app(settings_override: Settings | None = None) -> FastAPI:
@@ -103,12 +125,17 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             latency_ms = round((time.perf_counter() - t0) * 1000, 2)
 
         db_size = "unknown"
+        db_version: str | None = None
         conn_active = 0
         conn_idle = 0
         conn_total = 0
         if db_ok:
             try:
-                db_size = str(db.execute(text("SELECT pg_size_pretty(pg_database_size(current_database()))")).scalar() or "unknown")
+                database_info = db.execute(text(
+                    "SELECT current_setting('server_version'), pg_size_pretty(pg_database_size(current_database()))"
+                )).one()
+                db_version, db_size = database_info
+                db_size = db_size or "unknown"
                 rows = db.execute(
                     text("SELECT state, count(*) FROM pg_stat_activity WHERE datname = current_database() GROUP BY state")
                 ).fetchall()
@@ -160,13 +187,15 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             "status": "ok" if db_ok else "degraded",
             "checked_at": datetime.now(timezone.utc).astimezone().isoformat(),
             "pid": os.getpid(),
-            "app_port": settings.app_port,
+            "app_port": int(os.environ.get("PORT") or settings.app_port),
+            "runtime": runtime_details(settings),
             "uptime_seconds": int(max(0, time.time() - _STARTED_AT)),
             "alembic_revision": revision,
             "db": {
                 "ok": db_ok,
                 "latency_ms": latency_ms,
                 "size": db_size,
+                "version": db_version,
                 "connections_active": conn_active,
                 "connections_idle": conn_idle,
                 "connections_total": conn_total,

@@ -101,6 +101,8 @@ jobs:
             --min=0 --max=1 --cpu-throttling --no-cpu-boost --allow-unauthenticated
           env_vars: |
             APP_ENV=production
+            APP_RELEASE_SHA=${{ github.sha }}
+            DEPLOY_REGION=${{ vars.GCP_REGION }}
             APP_NAME=work-os-production
             APP_HOST=0.0.0.0
             STORAGE_BACKEND=r2
