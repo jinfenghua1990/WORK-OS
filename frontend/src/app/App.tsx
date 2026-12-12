@@ -479,14 +479,59 @@ function AuthenticatedWorkbench({
   );
 }
 
-export default function App({ initialUser }: { initialUser: UserProfile | null }) {
-  const [user, setUser] = useState(initialUser);
+// A new visit starts at login. The tab marker alone never grants access.
+const activeTab = "workos.active-user";
 
-  if (!user) return <LoginView onLoggedIn={setUser} />;
+function resumeOnRefresh(profile: UserProfile | null) {
+  if (!profile) return null;
+  try {
+    const navigation = performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined;
+    return navigation?.type === "reload" && sessionStorage.getItem(activeTab) === String(profile.id)
+      ? profile : null;
+  } catch {
+    return null;
+  }
+}
+
+export default function App({ initialUser }: { initialUser: UserProfile | null }) {
+  const [user, setUser] = useState(() => resumeOnRefresh(initialUser));
+
+  useEffect(() => {
+    try {
+      if (user) sessionStorage.setItem(activeTab, String(user.id));
+      else sessionStorage.removeItem(activeTab);
+    } catch {
+      // When tab storage is unavailable a refresh requires sign-in.
+    }
+    if (!user) return;
+    const resetOnRestore = (event: PageTransitionEvent) => {
+      if (event.persisted) setUser(null);
+    };
+    const channel = typeof BroadcastChannel === "undefined" ? null : new BroadcastChannel("workos.auth");
+    if (channel) channel.onmessage = (event) => {
+      if (event.data !== user.id) setUser(null);
+    };
+    window.addEventListener("pageshow", resetOnRestore);
+    return () => {
+      channel?.close();
+      window.removeEventListener("pageshow", resetOnRestore);
+    };
+  }, [user]);
+
+  function changeUser(next: UserProfile | null) {
+    setUser(next);
+    if (typeof BroadcastChannel !== "undefined") {
+      const channel = new BroadcastChannel("workos.auth");
+      channel.postMessage(next?.id ?? null);
+      channel.close();
+    }
+  }
+
+  if (!user) return <LoginView onLoggedIn={changeUser} />;
 
   return (
     <BrowserRouter>
-      <AuthenticatedWorkbench user={user} onLogout={() => setUser(null)} />
+      <AuthenticatedWorkbench user={user} onLogout={() => changeUser(null)} />
     </BrowserRouter>
   );
 }

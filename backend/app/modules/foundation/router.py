@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.core.errors import AppError
 from app.core.database import get_db
-from app.core.security import SESSION_COOKIE_NAME, SESSION_TTL_HOURS
+from app.core.security import SESSION_COOKIE_NAME
 from app.modules.evidence.models import EvidenceFile, ImportBatch
 from app.modules.foundation import service
 from app.modules.foundation.deps import CurrentUser, get_client_ip, get_current_user, get_session_profile, require_roles
@@ -70,7 +70,6 @@ def login(payload: LoginRequest, request: Request, response: Response, db: Sessi
         httponly=True,
         samesite="lax",
         secure=settings.app_env == "production",
-        max_age=SESSION_TTL_HOURS * 3600,
         path="/",
     )
     return UserOut(

@@ -37,7 +37,7 @@ export function LoginView({ onLoggedIn }: { onLoggedIn: (user: UserProfile) => v
     setLoading(true);
     const timer = window.setTimeout(() => setSlow(true), 500);
     try {
-      const user = await l1Api.login(username, password);
+      const user = await l1Api.login(username.trim(), password);
       onLoggedIn(user);
     } catch (err) {
       setError(err instanceof Error ? err.message : "登录失败");
@@ -67,21 +67,22 @@ export function LoginView({ onLoggedIn }: { onLoggedIn: (user: UserProfile) => v
 
       <section className="login-side">
         <div className="login-box">
-          <h1>进入工作台</h1>
-          <p className="login-hint">使用具名账号登录，权限按岗位隔离。</p>
+          <h1>登录 Work-OS</h1>
+          <p className="login-hint">请使用员工账号登录。</p>
 
           <form onSubmit={handleSubmit} className="login-fields">
             <label htmlFor="studio-username">
               <UserOutlined />
-              具名账号
+              员工账号
             </label>
             <input
               id="studio-username"
               className="studio-input"
               value={username}
               onChange={(e) => setUsername(e.target.value)}
-              placeholder="输入用户名"
+              placeholder="输入员工账号"
               autoComplete="username"
+              autoFocus
               required
             />
 
@@ -100,10 +101,10 @@ export function LoginView({ onLoggedIn }: { onLoggedIn: (user: UserProfile) => v
               required
             />
 
-            {error && <div className="login-error">{error}</div>}
+            {error && <div role="alert" className="login-error">{error}</div>}
 
             <button className="enter-button" type="submit" disabled={loading} aria-busy={loading}>
-              进入工作台
+              登录
               {slow ? <LoadingOutlined spin /> : <ArrowRightOutlined />}
             </button>
           </form>
