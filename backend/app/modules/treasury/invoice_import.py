@@ -105,7 +105,7 @@ def load_batch(db,batch_id,lock=False):
     if not batch or batch.batch_type not in ("invoice_register_input","invoice_register_output"): fail("非发票专用批次")
     return batch
 
-def confirm(db,storage,batch_id,actor):
+def confirm(db,storage,batch_id,actor,*,commit=True):
     batch=load_batch(db,batch_id,True)
     if batch.status=="posted": return {"batch_id":batch.id,"created":0,"duplicates":batch.total_rows,"already_confirmed":True}
     if batch.status!="validated": fail("原件存在异常，不能确认导入")
@@ -139,7 +139,10 @@ def confirm(db,storage,batch_id,actor):
     batch.summary_json={**batch.summary_json,"created":created,"duplicates":duplicates,"outcome_note":"发票台账登记，不产生会计凭证"}
     write_audit_log(db,actor_user_id=actor.id,actor_username=actor.username,action="invoice.import_confirm",
         resource_type="import_batch",resource_id=batch.id,after_snapshot={"created":created,"duplicates":duplicates},ip_address=actor.ip_address)
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     return {"batch_id":batch.id,"created":created,"duplicates":duplicates,"already_confirmed":False}
 
 def list_batches(db,direction):
