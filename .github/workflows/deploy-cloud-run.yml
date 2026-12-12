@@ -17,6 +17,31 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Set up Python for production database migrations
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Verify target Neon project and migrate schema
+        working-directory: backend
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          EXPECTED_NEON_HOST: ${{ vars.NEON_DB_HOST }}
+        run: |
+          python - <<'PY'
+          import os
+          import sys
+          from urllib.parse import urlparse
+
+          actual = urlparse(os.environ["DATABASE_URL"]).hostname
+          expected = os.environ["EXPECTED_NEON_HOST"]
+          if actual != expected:
+              sys.exit("DATABASE_URL does not point to the confirmed production Neon project; refusing migrations")
+          print(f"Verified production Neon endpoint: {actual}")
+          PY
+          python -m pip install --disable-pip-version-check -r requirements.txt
+          python -m alembic upgrade head
+
       - name: Authenticate to Google Cloud with Workload Identity Federation
         uses: google-github-actions/auth@v2
         with:
