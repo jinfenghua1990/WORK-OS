@@ -1,6 +1,7 @@
 """Real PostgreSQL regression tests. Requires an isolated migrated workos_v2_test."""
 import secrets
 from decimal import Decimal
+from datetime import date
 
 import pytest
 from sqlalchemy import select
@@ -11,13 +12,14 @@ from app.core.database import build_engine, build_session_factory
 from app.core.errors import AppError
 from app.core.storage import LocalStorageBackend
 from app.modules.coffee import service as coffee
-from app.modules.coffee.models import SalesOrderLedger, SalesOrderLedgerLine, Item
+from app.modules.coffee.models import (SalesOrderLedger, SalesOrderLedgerLine, Item, Warehouse, InventoryLot, InventoryMovement, FifoConsumption, SalesDispatch)
+from app.modules.coffee.schemas import SalesDispatchBatchRequest
 from app.modules.data_rebuild import service
 from app.modules.evidence import service as evidence
 from app.modules.evidence.models import ImportBatch, ImportRawRow, ImportStagedRow, EvidenceLink
 from app.modules.foundation.deps import CurrentUser, get_current_user
 from app.modules.foundation.models import AuditLog, Currency, Entity, Uom, User
-from app.modules.ledger.models import AccountingPeriod
+from app.modules.ledger.models import Account, AccountingPeriod, JournalEntry
 from app.modules.treasury import invoice_import
 from app.modules.treasury.models import Invoice, InvoiceLine
 from test_invoice_workbook import workbook
@@ -104,25 +106,26 @@ def test_invoice_rebuild_original_preserved_and_rollback(ctx, monkeypatch, direc
     assert db.get(Invoice, new.id) is not None
 
 
+def make_sales_batch(db, storage, entity, actor, token):
+    csv = f"订单号,下单时间,订单状态,货品编码,货品名称,数量,实付金额\n{token},2026-03-02,已完成,SKU-{token},咖啡,2,50\n".encode()
+    ef, _ = evidence.archive_evidence_file(db, storage, data=csv, filename="sales.csv", content_type="text/csv",
+                                           file_category="import_sales_ledger", entity_id=entity.id, actor=actor)
+    batch = ImportBatch(batch_code=f"RB-{token}", entity_id=entity.id, batch_type="sales_ledger",
+                        evidence_file_id=ef.id, status="posted", total_rows=1, valid_rows=1,
+                        summary_json={}, created_by=actor.id)
+    db.add(batch); db.flush()
+    raw = ImportRawRow(batch_id=batch.id, row_number=1, raw_data=evidence._parse_tabular_rows(csv, "sales.csv")[0])
+    db.add(raw); db.flush()
+    db.add(ImportStagedRow(batch_id=batch.id, raw_row_id=raw.id, row_number=1, source_key=token,
+                           normalized_data={"biz_date": "2026-03-02", "amount_normalized": "50"},
+                           validation_status="valid"))
+    db.commit()
+    assert coffee.sync_sales_ledger_from_imports(db, entity_id=entity.id, batch_ids=[batch.id], actor=actor).orders_created == 1
+    return batch.id
+
 def test_sales_rebuild_only_selected_batch_and_dispatch_block(ctx):
     db, storage, entity, actor = ctx
-    def make_batch(token):
-        csv = f"订单号,下单时间,订单状态,货品编码,货品名称,数量,实付金额\n{token},2026-03-02,已完成,SKU-{token},咖啡,2,50\n".encode()
-        ef, _ = evidence.archive_evidence_file(db, storage, data=csv, filename="sales.csv", content_type="text/csv",
-                                               file_category="import_sales_ledger", entity_id=entity.id, actor=actor)
-        batch = ImportBatch(batch_code=f"RB-{token}", entity_id=entity.id, batch_type="sales_ledger",
-                            evidence_file_id=ef.id, status="posted", total_rows=1, valid_rows=1,
-                            summary_json={}, created_by=actor.id)
-        db.add(batch); db.flush()
-        raw = ImportRawRow(batch_id=batch.id, row_number=1, raw_data=evidence._parse_tabular_rows(csv, "sales.csv")[0])
-        db.add(raw); db.flush()
-        db.add(ImportStagedRow(batch_id=batch.id, raw_row_id=raw.id, row_number=1, source_key=token,
-                               normalized_data={"biz_date": "2026-03-02", "amount_normalized": "50"},
-                               validation_status="valid"))
-        db.commit()
-        assert coffee.sync_sales_ledger_from_imports(db, entity_id=entity.id, batch_ids=[batch.id], actor=actor).orders_created == 1
-        return batch.id
-    selected, other = make_batch(secrets.token_hex(5)), make_batch(secrets.token_hex(5))
+    selected, other = (make_sales_batch(db, storage, entity, actor, secrets.token_hex(5)) for _ in range(2))
     old_id = db.scalar(select(SalesOrderLedger.id).where(SalesOrderLedger.import_batch_id == selected))
     other_id = db.scalar(select(SalesOrderLedger.id).where(SalesOrderLedger.import_batch_id == other))
     plan = service.preview(db, storage, entity.id, selected)
@@ -154,3 +157,89 @@ def test_preview_rejects_non_owner():
     app.dependency_overrides[get_current_user] = lambda: CurrentUser(1, "reader", "reader", None, frozenset({"ops_clerk"}), None)
     with TestClient(app) as client:
         assert client.get("/api/v1/system/data-rebuild/batches?entity_id=1").status_code == 403
+
+
+def test_linked_invoice_preserves_id_and_blocks_amount_changes(ctx):
+    db, storage, entity, actor = ctx
+    data = workbook("input", number=f"2026{secrets.token_hex(4)}456", entity_name=entity.name, entity_tax_id=entity.tax_id)
+    b = invoice_import.preview_upload(db, storage, data, "invoice.xlsx", "application/xlsx", entity.id, "input", actor)["batch_id"]
+    invoice_import.confirm(db, storage, b, actor)
+    invoice = db.scalar(select(Invoice).where(Invoice.import_batch_id == b))
+    iid = invoice.id
+    line_ids = list(db.scalars(select(InvoiceLine.id).where(InvoiceLine.invoice_id == iid).order_by(InvoiceLine.id)))
+    attachment = EvidenceLink(evidence_file_id=db.get(ImportBatch, b).evidence_file_id, target_type="invoice",
+                              target_id=str(iid), relation_role="attachment", created_by=actor.id)
+    db.add(attachment)
+    invoice.remark = "wrong description"
+    db.commit()
+    link_id = attachment.id
+    assert not service.preview(db, storage, entity.id, b)["can_rebuild"]
+    plan = service.preview(db, storage, entity.id, b, "preserve")
+    assert plan["can_rebuild"], plan
+    assert plan["changed_rows"] == 1
+    out = service.execute(db, storage, entity.id, b, plan["fingerprint"], "确认重建", actor, "preserve")
+    assert out["removed"] == 0 and out["preserved_ids"] == 1
+    assert db.get(Invoice, iid).remark != "wrong description"
+    assert db.get(EvidenceLink, link_id).target_id == str(iid)
+    assert list(db.scalars(select(InvoiceLine.id).where(InvoiceLine.invoice_id == iid).order_by(InvoiceLine.id))) == line_ids
+    db.get(Invoice, iid).total_amount = Decimal("220")
+    db.commit()
+    plan = service.preview(db, storage, entity.id, b, "preserve")
+    assert not plan["can_rebuild"]
+    assert any("金额" in msg for msg in plan["blockers"])
+
+
+def test_linked_sales_verified_fifo_journal_and_preserved_ids(ctx):
+    db, storage, entity, actor = ctx
+    b = make_sales_batch(db, storage, entity, actor, secrets.token_hex(5))
+    order = db.scalar(select(SalesOrderLedger).where(SalesOrderLedger.import_batch_id == b))
+    line = db.scalar(select(SalesOrderLedgerLine).where(SalesOrderLedgerLine.sales_order_id == order.id))
+    warehouse = Warehouse(entity_id=entity.id, code="RB", name="重建测试仓", warehouse_type="owned")
+    db.add(warehouse)
+    db.add(AccountingPeriod(entity_id=entity.id, period_ym="2026-03", status="open"))
+    for code, name, category, side in (("6401", "主营业务成本", "cost", "debit"), ("1405", "库存商品", "asset", "debit")):
+        if not db.scalar(select(Account.id).where(Account.code == code)):
+            db.add(Account(code=code, name=name, category=category, normal_side=side))
+    db.flush()
+    lot = InventoryLot(lot_no=f"RB-{secrets.token_hex(5)}", entity_id=entity.id, warehouse_id=warehouse.id,
+                       item_id=line.item_id, receipt_date=date(2026, 3, 1), source_type="opening",
+                       unit_cost=Decimal("10"), original_qty=Decimal("5"), remaining_qty=Decimal("5"),
+                       created_by=actor.id)
+    db.add(lot)
+    db.commit()
+    result = coffee.dispatch_sales_orders(db, SalesDispatchBatchRequest(entity_id=entity.id, warehouse_id=warehouse.id,
+                                              sales_order_ids=[order.id], allow_negative=False), actor)
+    assert result.dispatched_count == 1
+    dispatch = db.scalar(select(SalesDispatch).where(SalesDispatch.sales_order_id == order.id))
+    movement = db.scalar(select(InventoryMovement).where(InventoryMovement.source_id == str(order.id), InventoryMovement.source_type == "sales_order"))
+    consumption = db.scalar(select(FifoConsumption).where(FifoConsumption.movement_id == movement.id))
+    journal = db.get(JournalEntry, dispatch.journal_entry_id)
+    assert journal.total_base_debit == 20 and lot.remaining_qty == 3
+    old_ids = order.id, line.id, dispatch.id, movement.id, consumption.id, journal.id
+    # Simulate a legacy summary mismatch, leaving source truth and postings untouched.
+    order.total_sales_amount = Decimal("1")
+    order.total_paid_amount = Decimal("1")
+    line.line_amount = Decimal("1")
+    line.unit_price = Decimal("0.5")
+    dispatch.total_cogs_cost = Decimal("1")
+    db.commit()
+    assert not service.preview(db, storage, entity.id, b)["can_rebuild"]
+    plan = service.preview(db, storage, entity.id, b, "preserve")
+    assert plan["can_rebuild"], plan
+    assert plan["changed_rows"] == 3
+    out = service.execute(db, storage, entity.id, b, plan["fingerprint"], "确认重建", actor, "preserve")
+    assert out["preserved_ids"] == 1 and out["removed"] == 0
+    assert (order.id, line.id, dispatch.id, movement.id, consumption.id, journal.id) == old_ids
+    assert order.total_sales_amount == order.total_paid_amount == 50
+    assert line.line_amount == 50 and line.unit_price == 25
+    assert dispatch.total_cogs_cost == movement.total_cost == consumption.cost_total == journal.total_base_debit == 20
+    assert lot.remaining_qty == 3
+    # Changing the FIFO facts must block, never recalculate a posted journal.
+    movement.total_cost = Decimal("19")
+    db.commit()
+    plan = service.preview(db, storage, entity.id, b, "preserve")
+    assert not plan["can_rebuild"]
+    assert any("FIFO" in msg for msg in plan["blockers"])
+    with pytest.raises(AppError):
+        service.execute(db, storage, entity.id, b, plan["fingerprint"], "确认重建", actor, "preserve")
+    assert db.get(JournalEntry, journal.id).total_base_debit == 20

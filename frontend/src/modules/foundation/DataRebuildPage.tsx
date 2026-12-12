@@ -4,13 +4,16 @@ import { apiFetch } from "../../shared/api/client";
 
 type Entity = { id: number; code: string; name: string; is_active: boolean };
 type Batch = { batch_id: number; batch_code: string; label: string; filename: string; source_rows: number };
+type Mode = "replace" | "preserve";
 type Plan = {
+  mode: Mode; preserved_ids: number; changed_rows: number;
+  changes: { table: string; id: number; fields: string[] }[];
   entity_id: number; batch_id: number; label: string; filename: string;
   raw_rows: number; current_records: number; current_lines: number;
   source_records: number; affected_from: string | null;
   blockers: string[]; can_rebuild: boolean; fingerprint: string;
 };
-type Result = { removed: number; rebuilt: number; duplicates_preserved: number; original_preserved: boolean };
+type Result = { mode: Mode; preserved_ids?: number; changed_rows?: number; removed: number; rebuilt: number; duplicates_preserved: number; original_preserved: boolean };
 const root = "/api/v1/system/data-rebuild";
 
 export default function DataRebuildPage({ isOwner }: { isOwner: boolean }) {
@@ -18,6 +21,7 @@ export default function DataRebuildPage({ isOwner }: { isOwner: boolean }) {
   const [entity, setEntity] = useState<number>();
   const [batches, setBatches] = useState<Batch[]>([]);
   const [batch, setBatch] = useState<number>();
+  const [mode, setMode] = useState<Mode>("preserve");
   const [plan, setPlan] = useState<Plan>();
   const [confirmation, setConfirmation] = useState("");
   const [result, setResult] = useState<Result>();
@@ -54,7 +58,7 @@ export default function DataRebuildPage({ isOwner }: { isOwner: boolean }) {
     resetPreview();
     setLoading(true);
     try {
-      setPlan(await apiFetch<Plan>(root + "/preview", { method: "POST", body: JSON.stringify({ entity_id: entity, batch_id: batch }) }));
+      setPlan(await apiFetch<Plan>(root + "/preview", { method: "POST", body: JSON.stringify({ entity_id: entity, batch_id: batch, mode }) }));
     } catch (e) { setError((e as Error).message); }
     finally { setLoading(false); }
   }
@@ -69,7 +73,7 @@ export default function DataRebuildPage({ isOwner }: { isOwner: boolean }) {
       setResult(await apiFetch<Result>(root + "/execute", {
         method: "POST", body: JSON.stringify({
           entity_id: plan.entity_id, batch_id: plan.batch_id,
-          fingerprint: plan.fingerprint, confirmation,
+          fingerprint: plan.fingerprint, confirmation, mode: plan.mode,
         }),
       }));
     } catch (e) { setError((e as Error).message); }
@@ -84,7 +88,7 @@ export default function DataRebuildPage({ isOwner }: { isOwner: boolean }) {
         <Typography.Paragraph type="secondary">
           选择原始导入批次，重新生成业务记录。不清除原始文件、原始行、商品档案或审计日志。
         </Typography.Paragraph>
-        <Alert type="info" showIcon message="当前支持未关联的取得发票、开具发票、未实际出库的销售订单。已关账、报税、认领或出库等关联记录将被拦截；采购和库存全链路重算尚未开放。" />
+        <Alert type="info" showIcon message="保留关联重建：发票仅恢复核对一致的原始描述；已出库销售核对实发量、实际 FIFO 成本和原凭证后重建订单金额及出库汇总。历史库存和已记账凭证不被重写。" />
         <Space wrap style={{ marginTop: 16 }}>
           <Select<number> placeholder="选择经营主体" style={{ minWidth: 220 }} value={entity} disabled={loading}
             options={entities.map(row => ({ value: row.id, label: row.name + " · " + row.code }))}
@@ -93,6 +97,9 @@ export default function DataRebuildPage({ isOwner }: { isOwner: boolean }) {
             style={{ minWidth: 360, maxWidth: 560 }} value={batch} loading={listing} disabled={!entity || loading}
             options={batches.map(row => ({ value: row.batch_id, label: row.label + " · " + row.filename + " · " + row.batch_code }))}
             onChange={value => { setBatch(value); resetPreview(); }} />
+          <Select<Mode> style={{ minWidth: 180 }} value={mode} disabled={loading}
+            options={[{ value: "preserve", label: "保留关联重建（推荐）" }, { value: "replace", label: "独立批次重建" }]}
+            onChange={value => { setMode(value); resetPreview(); }} />
           <Button type="primary" onClick={() => void preview()} loading={loading} disabled={!batch || !entity}>检查影响范围</Button>
         </Space>
       </Card>
@@ -107,11 +114,19 @@ export default function DataRebuildPage({ isOwner }: { isOwner: boolean }) {
           { key: "source", label: "原始有效单据数", children: plan.source_records },
           { key: "from", label: "影响起始月份", children: plan.affected_from || "未知" },
           { key: "safe", label: "检查结果", children: plan.can_rebuild ? "可执行重建" : "禁止执行" },
+          ...(plan.mode === "preserve" ? [
+            { key: "ids", label: "保留单据 ID", children: plan.preserved_ids },
+            { key: "changes", label: "待修复记录数（含明细）", children: plan.changed_rows },
+          ] : []),
         ]} />
+        {plan.mode === "preserve" && plan.changes.length > 0 && <Typography.Paragraph style={{ marginTop: 12 }}>
+          <strong>拟更新字段（最多显示 20 条）：</strong>
+          <ul>{plan.changes.slice(0, 20).map(row => <li key={row.table + ":" + row.id}>{row.table} #{row.id}: {row.fields.join("、")}</li>)}</ul>
+        </Typography.Paragraph>}
         {plan.blockers.length > 0 ? <Alert style={{ marginTop: 12 }} type="warning" showIcon message="存在以下关联或异常"
           description={<ul>{plan.blockers.map((item, i) => <li key={i}>{item}</li>)}</ul>} /> :
           <Space direction="vertical" style={{ marginTop: 12, width: "100%" }}>
-            <Alert type="warning" showIcon message="仅重建本批次的未关联业务记录；记录 ID 将重新生成。执行失败整体回滚。" />
+            <Alert type="warning" showIcon message={plan.mode === "preserve" ? "保留记录 ID、库存流水、FIFO 批次及历史凭证。不改变出库量或已关联税务金额；不一致则阻止执行。" : "仅重建本批次的未关联业务记录；记录 ID 将重新生成。执行失败整体回滚。"} />
             <Space wrap>
               <Input value={confirmation} onChange={e => setConfirmation(e.target.value)} placeholder="输入 确认重建" disabled={loading} />
               <Button type="primary" danger disabled={confirmation !== "确认重建" || loading} onClick={() => void execute()}>执行重建</Button>
@@ -119,7 +134,7 @@ export default function DataRebuildPage({ isOwner }: { isOwner: boolean }) {
           </Space>}
       </Card>}
       {result && <Alert type="success" showIcon message="业务数据重建完成"
-        description={`原记录 ${result.removed} 条，重新生成 ${result.rebuilt} 条，保留其他批次重复单据 ${result.duplicates_preserved} 条。原始凭证已保留。`} />}
+        description={result.mode === "preserve" ? `已核对 ${result.rebuilt} 条业务单据，保留 ${result.preserved_ids} 个单据 ID，修复 ${result.changed_rows} 条记录（含明细）。未删除原始凭证、库存或财务流水。` : `原记录 ${result.removed} 条，重新生成 ${result.rebuilt} 条，保留其他批次重复单据 ${result.duplicates_preserved} 条。原始凭证已保留。`} />}
     </Space>
   );
 }
