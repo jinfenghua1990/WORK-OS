@@ -487,17 +487,42 @@ function AuthenticatedWorkbench({
   );
 }
 
+const SESSION_HINT_KEY = "workos_v2_session_hint";
+
+function readSessionHint(): boolean {
+  try {
+    return window.localStorage.getItem(SESSION_HINT_KEY) === "1";
+  } catch {
+    return true;
+  }
+}
+
+function writeSessionHint(hasSession: boolean): void {
+  try {
+    if (hasSession) window.localStorage.setItem(SESSION_HINT_KEY, "1");
+    else window.localStorage.removeItem(SESSION_HINT_KEY);
+  } catch {
+    // Session validation remains authoritative when local storage is unavailable.
+  }
+}
+
 export default function App() {
   const [user, setUser] = useState<UserProfile | null>(null);
-  const [checking, setChecking] = useState(true);
+  const [checking, setChecking] = useState(readSessionHint);
 
   useEffect(() => {
+    if (!checking) return;
+    let active = true;
     l1Api
       .me()
-      .then((u) => setUser(u))
-      .catch(() => setUser(null))
-      .finally(() => setChecking(false));
-  }, []);
+      .then((u) => { if (active) setUser(u); })
+      .catch(() => {
+        writeSessionHint(false);
+        if (active) setUser(null);
+      })
+      .finally(() => { if (active) setChecking(false); });
+    return () => { active = false; };
+  }, [checking]);
 
   if (checking) {
     return (
@@ -508,12 +533,18 @@ export default function App() {
   }
 
   if (!user) {
-    return <LoginView onLoggedIn={(u) => setUser(u)} />;
+    return <LoginView onLoggedIn={(u) => {
+      writeSessionHint(true);
+      setUser(u);
+    }} />;
   }
 
   return (
     <BrowserRouter>
-      <AuthenticatedWorkbench user={user} onLogout={() => setUser(null)} />
+      <AuthenticatedWorkbench user={user} onLogout={() => {
+        writeSessionHint(false);
+        setUser(null);
+      }} />
     </BrowserRouter>
   );
 }
