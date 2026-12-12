@@ -54,5 +54,6 @@ jobs:
           d=$(mktemp -d)
           trap 'rm -rf "$d"' EXIT
           printf '%s\n' "$SSH_KEY" > "$d/key"
+          ssh-keygen -y -f "$d/key" | ssh-keygen -lf - -E sha256
           printf '%s\n' "$HOST_KEY" > "$d/known_hosts"
           { printf '%s\n' "$DIGEST"; python3 -c 'import json,os; print(json.dumps({k:os.environ[k] for k in ("DATABASE_URL","AUTH_SECRET_KEY","R2_ENDPOINT_URL","R2_BUCKET","R2_ACCESS_KEY_ID","R2_SECRET_ACCESS_KEY","GHCR_TOKEN")}))'; } | ssh -T -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -i "$d/key" root@2.31.179.75
