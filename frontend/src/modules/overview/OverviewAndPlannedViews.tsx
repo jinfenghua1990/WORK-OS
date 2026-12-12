@@ -62,6 +62,21 @@ export function CockpitPage({ onNavigate }: { onNavigate: (path: string) => void
     return () => window.clearInterval(timer);
   }, [loadMonitor]);
 
+  const runtime = monitor?.runtime;
+  const env = runtime?.environment ?? health?.app_env;
+  const environment = env === "production" ? "正式环境" : env === "test" ? "测试环境" : env === "development" ? "开发环境" : "尚未确认";
+  const storage = runtime?.storage ?? (health?.storage_backend === "r2" ? "Cloudflare R2" : health?.storage_backend === "local" ? "本地文件系统" : "尚未确认");
+  const runtimeFields = [
+    ["运行环境", environment],
+    ["对象存储", [storage, runtime?.storage_protocol].filter(Boolean).join(" · ")],
+    ["数据库", [runtime?.database ?? "PostgreSQL", monitor?.db.version].filter(Boolean).join(" ")],
+    ["数据库结构版本", monitor?.alembic_revision ?? health?.alembic_revision ?? "尚未确认"],
+    ["运行服务器", runtime ? [runtime.server, runtime.service, runtime.region].filter(Boolean).join(" · ") : "尚未确认"],
+    ["运行框架版本", runtime?.runtime ?? "尚未确认"],
+    ["应用版本", runtime?.release ? `Git ${runtime.release.slice(0, 12)}` : health?.app_version ?? "尚未确认"],
+    ...(runtime?.revision ? [["部署修订", runtime.revision]] : []),
+  ];
+
   return (
     <div>
       <div className="wos-page-header">
@@ -74,7 +89,7 @@ export function CockpitPage({ onNavigate }: { onNavigate: (path: string) => void
             </span>
           </div>
           <p className="wos-page-subtitle">
-            真实 PostgreSQL ({health?.alembic_revision ?? "..."}) · 存储后端 {health?.storage_backend ?? "..."}
+            {environment} · {runtime?.database ?? "PostgreSQL"} · {storage}
           </p>
         </div>
         <div className="wos-header-actions">
@@ -156,6 +171,14 @@ export function CockpitPage({ onNavigate }: { onNavigate: (path: string) => void
             </button>
           </div>
         </div>
+        <dl style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(230px, 100%), 1fr))", gap: 12, padding: "4px 16px 12px", margin: 0 }}>
+          {runtimeFields.map(([label, value]) => (
+            <div key={label}>
+              <dt style={{ color: "var(--text-muted)" }}>{label}</dt>
+              <dd style={{ margin: "3px 0 0", fontWeight: 600, overflowWrap: "anywhere" }}>{value}</dd>
+            </div>
+          ))}
+        </dl>
         <div className="kpi-grid-4">
           <div className="card kpi-card">
             <div className="kpi-top">
