@@ -1,35 +1,58 @@
 import { CheckCircleOutlined, CloseOutlined, DownOutlined, LogoutOutlined, RightOutlined, SearchOutlined } from "@ant-design/icons";
-import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
+import { Component, Fragment, lazy, type ReactNode, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { BrowserRouter, Navigate, useLocation, useNavigate } from "react-router-dom";
 import { ALL_NAV_ITEMS, findDomainByPath, findNavItem, NAV_DOMAINS } from "./navigation";
-import { SixStageImportPage } from "../modules/evidence/EvidenceViews";
-import { OriginalArchive } from "../modules/evidence/OriginalArchive";
-import { AuditLogPage, DictionariesPage, MasterDataPage, RbacUsersPage } from "../modules/foundation/FoundationViews";
 import { LoginView } from "../modules/foundation/LoginView";
-import {
-  AccountsAndPeriodsPage,
-  ApprovalsAndClosePage,
-  JournalsPage,
-  SubledgerPage,
-} from "../modules/ledger/LedgerViews";
-import {
-  BankTransactionsPage,
-} from "../modules/treasury/BankTransactionsPage";
-import {
-  OperatingExpensesPage,
-  PersonalAdvancesPage,
-  TaxReconciliationPage,
-} from "../modules/treasury/TreasuryViews";
-import { ExhibitionWorkspace } from "../modules/projects/ExhibitionWorkspace";
-import { MeetingCalendar } from "../modules/projects/MeetingCalendar";
-import { AccountantPackPage } from "../modules/treasury/AccountantPackPage";
-import { InvoiceRegisterPage } from "../modules/treasury/InvoiceRegisterPage";
-import { CoffeeInventoryPage, CoffeeItemArchivePage, CoffeePackagingRecipePage, CoffeeSalesPage, CoffeeWarehouseArchivePage } from "../modules/coffee/CoffeeViews";
-import { CoffeePurchaseReceiptsPage, CoffeeSimpleInventoryPage } from "../modules/coffee/DirectProcurementPages";
-import { FinanceAssignmentPage, ProjectInvoiceInbox, SharedInvoicePage } from "../modules/business_bridge/BusinessBridgePages";
 import { CockpitPage, PlannedStagePage } from "../modules/overview/OverviewAndPlannedViews";
 import { WorkbenchPage } from "../modules/overview/WorkbenchPage";
 import { l1Api, type HealthResponse, type UserProfile } from "../shared/api/l1";
+
+const SixStageImportPage = lazy(() => import("../modules/evidence/EvidenceViews").then(m => ({ default: m.SixStageImportPage })));
+const OriginalArchive = lazy(() => import("../modules/evidence/OriginalArchive").then(m => ({ default: m.OriginalArchive })));
+const AuditLogPage = lazy(() => import("../modules/foundation/FoundationViews").then(m => ({ default: m.AuditLogPage })));
+const DictionariesPage = lazy(() => import("../modules/foundation/FoundationViews").then(m => ({ default: m.DictionariesPage })));
+const MasterDataPage = lazy(() => import("../modules/foundation/FoundationViews").then(m => ({ default: m.MasterDataPage })));
+const RbacUsersPage = lazy(() => import("../modules/foundation/FoundationViews").then(m => ({ default: m.RbacUsersPage })));
+const AccountsAndPeriodsPage = lazy(() => import("../modules/ledger/LedgerViews").then(m => ({ default: m.AccountsAndPeriodsPage })));
+const ApprovalsAndClosePage = lazy(() => import("../modules/ledger/LedgerViews").then(m => ({ default: m.ApprovalsAndClosePage })));
+const JournalsPage = lazy(() => import("../modules/ledger/LedgerViews").then(m => ({ default: m.JournalsPage })));
+const SubledgerPage = lazy(() => import("../modules/ledger/LedgerViews").then(m => ({ default: m.SubledgerPage })));
+const BankTransactionsPage = lazy(() => import("../modules/treasury/BankTransactionsPage").then(m => ({ default: m.BankTransactionsPage })));
+const OperatingExpensesPage = lazy(() => import("../modules/treasury/TreasuryViews").then(m => ({ default: m.OperatingExpensesPage })));
+const PersonalAdvancesPage = lazy(() => import("../modules/treasury/TreasuryViews").then(m => ({ default: m.PersonalAdvancesPage })));
+const TaxReconciliationPage = lazy(() => import("../modules/treasury/TreasuryViews").then(m => ({ default: m.TaxReconciliationPage })));
+const ExhibitionWorkspace = lazy(() => import("../modules/projects/ExhibitionWorkspace").then(m => ({ default: m.ExhibitionWorkspace })));
+const MeetingCalendar = lazy(() => import("../modules/projects/MeetingCalendar").then(m => ({ default: m.MeetingCalendar })));
+const AccountantPackPage = lazy(() => import("../modules/treasury/AccountantPackPage").then(m => ({ default: m.AccountantPackPage })));
+const InvoiceRegisterPage = lazy(() => import("../modules/treasury/InvoiceRegisterPage").then(m => ({ default: m.InvoiceRegisterPage })));
+const CoffeeInventoryPage = lazy(() => import("../modules/coffee/CoffeeViews").then(m => ({ default: m.CoffeeInventoryPage })));
+const CoffeeItemArchivePage = lazy(() => import("../modules/coffee/CoffeeViews").then(m => ({ default: m.CoffeeItemArchivePage })));
+const CoffeePackagingRecipePage = lazy(() => import("../modules/coffee/CoffeeViews").then(m => ({ default: m.CoffeePackagingRecipePage })));
+const CoffeeSalesPage = lazy(() => import("../modules/coffee/CoffeeViews").then(m => ({ default: m.CoffeeSalesPage })));
+const CoffeeWarehouseArchivePage = lazy(() => import("../modules/coffee/CoffeeViews").then(m => ({ default: m.CoffeeWarehouseArchivePage })));
+const CoffeePurchaseReceiptsPage = lazy(() => import("../modules/coffee/DirectProcurementPages").then(m => ({ default: m.CoffeePurchaseReceiptsPage })));
+const CoffeeSimpleInventoryPage = lazy(() => import("../modules/coffee/DirectProcurementPages").then(m => ({ default: m.CoffeeSimpleInventoryPage })));
+const FinanceAssignmentPage = lazy(() => import("../modules/business_bridge/BusinessBridgePages").then(m => ({ default: m.FinanceAssignmentPage })));
+const ProjectInvoiceInbox = lazy(() => import("../modules/business_bridge/BusinessBridgePages").then(m => ({ default: m.ProjectInvoiceInbox })));
+const SharedInvoicePage = lazy(() => import("../modules/business_bridge/BusinessBridgePages").then(m => ({ default: m.SharedInvoicePage })));
+
+// A tab left open across a deployment may reference a retired asset.
+class PageBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <div role="alert">
+        页面未能打开。<button className="btn" onClick={() => window.location.reload()}>刷新重试</button>
+      </div>
+    );
+  }
+}
 
 function CommandPalette({
   open,
@@ -304,8 +327,9 @@ function AuthenticatedWorkbench({
   const handleLogoutClick = async () => {
     try {
       await l1Api.logout();
-    } finally {
       onLogout();
+    } catch {
+      window.alert("退出未完成，请检查网络后重试。");
     }
   };
 
@@ -470,7 +494,11 @@ function AuthenticatedWorkbench({
           </div>
 
           <main className="wos-main">
-            <div className="wos-page-container">{renderPage()}</div>
+            <div className="wos-page-container">
+              <Suspense fallback={<div role="status">{currentItem.label}</div>}>
+                <PageBoundary key={currentItem.path}>{renderPage()}</PageBoundary>
+              </Suspense>
+            </div>
           </main>
         </div>
       </div>
@@ -487,64 +515,14 @@ function AuthenticatedWorkbench({
   );
 }
 
-const SESSION_HINT_KEY = "workos_v2_session_hint";
+export default function App({ initialUser }: { initialUser: UserProfile | null }) {
+  const [user, setUser] = useState(initialUser);
 
-function readSessionHint(): boolean {
-  try {
-    return window.localStorage.getItem(SESSION_HINT_KEY) === "1";
-  } catch {
-    return true;
-  }
-}
-
-function writeSessionHint(hasSession: boolean): void {
-  try {
-    if (hasSession) window.localStorage.setItem(SESSION_HINT_KEY, "1");
-    else window.localStorage.removeItem(SESSION_HINT_KEY);
-  } catch {
-    // Session validation remains authoritative when local storage is unavailable.
-  }
-}
-
-export default function App() {
-  const [user, setUser] = useState<UserProfile | null>(null);
-  const [checking, setChecking] = useState(readSessionHint);
-
-  useEffect(() => {
-    if (!checking) return;
-    let active = true;
-    l1Api
-      .me()
-      .then((u) => { if (active) setUser(u); })
-      .catch(() => {
-        writeSessionHint(false);
-        if (active) setUser(null);
-      })
-      .finally(() => { if (active) setChecking(false); });
-    return () => { active = false; };
-  }, [checking]);
-
-  if (checking) {
-    return (
-      <div style={{ display: "flex", height: "100vh", alignItems: "center", justifyContent: "center", color: "#64748b" }}>
-        正在校验 work-os 服务端会话...
-      </div>
-    );
-  }
-
-  if (!user) {
-    return <LoginView onLoggedIn={(u) => {
-      writeSessionHint(true);
-      setUser(u);
-    }} />;
-  }
+  if (!user) return <LoginView onLoggedIn={setUser} />;
 
   return (
     <BrowserRouter>
-      <AuthenticatedWorkbench user={user} onLogout={() => {
-        writeSessionHint(false);
-        setUser(null);
-      }} />
+      <AuthenticatedWorkbench user={user} onLogout={() => setUser(null)} />
     </BrowserRouter>
   );
 }

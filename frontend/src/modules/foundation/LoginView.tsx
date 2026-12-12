@@ -1,4 +1,4 @@
-import { ArrowRightOutlined, LockOutlined, UserOutlined } from "@ant-design/icons";
+import { ArrowRightOutlined, LoadingOutlined, LockOutlined, UserOutlined } from "@ant-design/icons";
 import { useState, type FormEvent } from "react";
 import { l1Api, type UserProfile } from "../../shared/api/l1";
 import "./login-studio.css";
@@ -28,16 +28,22 @@ export function LoginView({ onLoggedIn }: { onLoggedIn: (user: UserProfile) => v
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
+  const [slow, setSlow] = useState(false);
+
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (loading) return;
     setError(null);
     setLoading(true);
+    const timer = window.setTimeout(() => setSlow(true), 500);
     try {
       const user = await l1Api.login(username, password);
       onLoggedIn(user);
     } catch (err) {
       setError(err instanceof Error ? err.message : "登录失败");
     } finally {
+      window.clearTimeout(timer);
+      setSlow(false);
       setLoading(false);
     }
   };
@@ -96,9 +102,9 @@ export function LoginView({ onLoggedIn }: { onLoggedIn: (user: UserProfile) => v
 
             {error && <div className="login-error">{error}</div>}
 
-            <button className="enter-button" type="submit" disabled={loading}>
-              {loading ? "正在验证会话..." : "进入工作台"}
-              <ArrowRightOutlined />
+            <button className="enter-button" type="submit" disabled={loading} aria-busy={loading}>
+              进入工作台
+              {slow ? <LoadingOutlined spin /> : <ArrowRightOutlined />}
             </button>
           </form>
 

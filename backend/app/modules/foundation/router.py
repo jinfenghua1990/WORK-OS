@@ -11,7 +11,7 @@ from app.core.database import get_db
 from app.core.security import SESSION_COOKIE_NAME, SESSION_TTL_HOURS
 from app.modules.evidence.models import EvidenceFile, ImportBatch
 from app.modules.foundation import service
-from app.modules.foundation.deps import CurrentUser, get_client_ip, get_current_user, require_roles
+from app.modules.foundation.deps import CurrentUser, get_client_ip, get_current_user, get_session_profile, require_roles
 from app.modules.foundation.models import (
     AuditLog,
     BusinessLine,
@@ -98,17 +98,8 @@ def logout(request: Request, response: Response, db: Session = Depends(get_db)) 
 
 
 @router.get("/auth/me", response_model=UserOut)
-def auth_me(current_user: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)) -> UserOut:
-    user = db.execute(select(User).where(User.id == current_user.id)).scalar_one()
-    return UserOut(
-        id=user.id,
-        username=user.username,
-        display_name=user.display_name,
-        email=user.email,
-        is_active=user.is_active,
-        roles=sorted(current_user.roles),
-        created_at=user.created_at,
-    )
+def auth_me(profile: UserOut = Depends(get_session_profile)) -> UserOut:
+    return profile
 
 
 @router.get("/summary")

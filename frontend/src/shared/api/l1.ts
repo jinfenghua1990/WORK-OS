@@ -273,8 +273,12 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
   return (await res.json()) as T;
 }
 
+// The shell and dashboard mount together. Share only the in-flight request.
+let pendingHealth: Promise<HealthResponse> | undefined;
+
 export const l1Api = {
-  health: () => req<HealthResponse>("/api/v1/health"),
+  health: () => pendingHealth ??= req<HealthResponse>("/api/v1/health")
+    .finally(() => { pendingHealth = undefined; }),
   monitor: () => req<SystemMonitorResponse>("/api/v1/system/monitor"),
   roadmap: () => req<{ current_stage: number; stages: RoadmapStage[] }>("/api/v1/meta/roadmap"),
   me: () => req<UserProfile>("/api/v1/foundation/auth/me"),

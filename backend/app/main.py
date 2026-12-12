@@ -1,24 +1,26 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from html import escape
 import os
 from pathlib import Path
 import shutil
 import time
 
-from fastapi import Depends, FastAPI
-from fastapi.responses import FileResponse
+from fastapi import Depends, FastAPI, Request, Response
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
 from app.core.database import check_db_health, get_db
-from app.core.errors import register_exception_handlers
+from app.core.errors import AppError, register_exception_handlers
+from app.core.security import SESSION_COOKIE_NAME
 from app.core.system_models import SystemMeta
 from app.modules import accountant_pack, analytics, coffee, evidence, foundation, ledger, projects, treasury
 from app.modules.business_bridge.router import router as business_bridge_router
-from app.modules.foundation.deps import CurrentUser, get_current_user
+from app.modules.foundation.deps import CurrentUser, get_current_user, get_session_profile
 
 ROADMAP_STAGES = [
     {"stage": 0, "layer": "Core", "title": "全新工程及公共框架", "acceptance": "能稳定运行", "status": "done"},
@@ -194,11 +196,28 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         index_html = frontend_dist / "index.html"
 
         @app.get("/{full_path:path}", include_in_schema=False)
-        def spa_fallback(full_path: str) -> FileResponse:
+        def spa_fallback(full_path: str, request: Request, db: Session = Depends(get_db)) -> Response:
             candidate = (frontend_dist / full_path).resolve()
-            if full_path and frontend_dist.resolve() in candidate.parents and candidate.is_file():
+            if candidate != index_html.resolve() and frontend_dist.resolve() in candidate.parents and candidate.is_file():
                 return FileResponse(candidate)
-            return FileResponse(index_html)
+            # Resolve HttpOnly cookies before the first render. Never cache a user's HTML.
+            profile = "null"
+            invalid_session = False
+            if request.cookies.get(SESSION_COOKIE_NAME):
+                try:
+                    profile = get_session_profile(request, db).model_dump_json()
+                except AppError as exc:
+                    if exc.status_code != 401:
+                        raise
+                    invalid_session = True
+
+            html = index_html.read_text(encoding="utf-8").replace(
+                '<div id="root">', f'<div id="root" data-session="{escape(profile, quote=True)}">', 1
+            )
+            response = HTMLResponse(html, headers={"Cache-Control": "private, no-store", "Vary": "Cookie"})
+            if invalid_session:
+                response.delete_cookie(SESSION_COOKIE_NAME, path="/")
+            return response
 
     return app
 

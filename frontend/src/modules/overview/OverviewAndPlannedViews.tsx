@@ -34,23 +34,28 @@ export function CockpitPage({ onNavigate }: { onNavigate: (path: string) => void
   const [monitor, setMonitor] = useState<SystemMonitorResponse | null>(null);
   const [monitorRefreshing, setMonitorRefreshing] = useState(false);
 
+  const [dataError, setDataError] = useState(false);
+  const [monitorError, setMonitorError] = useState(false);
+
   const loadMonitor = useCallback(async () => {
     setMonitorRefreshing(true);
     try {
       const m = await l1Api.monitor();
       setMonitor(m);
+      setMonitorError(false);
+    } catch {
+      setMonitorError(true);
     } finally {
       setMonitorRefreshing(false);
     }
   }, []);
 
   useEffect(() => {
-    void Promise.all([l1Api.health(), l1Api.summary(), l1Api.roadmap(), l1Api.monitor()]).then(([h, s, r, m]) => {
-      setHealth(h);
-      setSummary(s);
-      setStages(r.stages);
-      setMonitor(m);
-    });
+    const reportError = () => setDataError(true);
+    void l1Api.health().then(setHealth, reportError);
+    void l1Api.summary().then(setSummary, reportError);
+    void l1Api.roadmap().then(r => setStages(r.stages), reportError);
+    void loadMonitor();
     const timer = window.setInterval(() => {
       void loadMonitor();
     }, 30000);
@@ -82,6 +87,7 @@ export function CockpitPage({ onNavigate }: { onNavigate: (path: string) => void
         </div>
       </div>
 
+      {dataError && <p role="alert">部分数据获取失败，请刷新页面重试。</p>}
       <div className="kpi-grid-4">
         <div className="card kpi-card clickable" onClick={() => onNavigate("/foundation/master-data")}>
           <div className="kpi-top">
@@ -92,7 +98,7 @@ export function CockpitPage({ onNavigate }: { onNavigate: (path: string) => void
             {summary ? `${summary.entities} / ${summary.parties}` : "—"}
           </div>
           <div className="kpi-foot">
-            <span>业务线 {summary?.business_lines ?? 4} 条 · 点击建档</span>
+            <span>业务线 {summary?.business_lines ?? "—"} 条 · 点击建档</span>
             <ArrowRightOutlined />
           </div>
         </div>
@@ -128,7 +134,7 @@ export function CockpitPage({ onNavigate }: { onNavigate: (path: string) => void
           </div>
           <div className="kpi-value">{summary ? summary.audit_logs : "—"}</div>
           <div className="kpi-foot">
-            <span>具名账号 {summary?.users ?? 5} 名 · 严禁删改</span>
+            <span>具名账号 {summary?.users ?? "—"} 名 · 严禁删改</span>
             <ArrowRightOutlined />
           </div>
         </div>
@@ -141,9 +147,9 @@ export function CockpitPage({ onNavigate }: { onNavigate: (path: string) => void
             系统运行监控状态
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <span className={`pill ${monitor?.status === "ok" ? "pill-success" : "pill-warning"}`}>
+            <span className={`pill ${!monitorError && monitor?.status === "ok" ? "pill-success" : "pill-warning"}`}>
               <span className="pill-dot" />
-              {monitor ? (monitor.status === "ok" ? "服务在线" : "服务降级") : "检测中"}
+              {monitorError ? "监控更新失败" : monitor ? (monitor.status === "ok" ? "服务在线" : "服务降级") : "检测中"}
             </span>
             <button className="btn" onClick={() => void loadMonitor()} disabled={monitorRefreshing}>
               <ReloadOutlined spin={monitorRefreshing} /> 刷新监控
@@ -179,7 +185,7 @@ export function CockpitPage({ onNavigate }: { onNavigate: (path: string) => void
 
           <div className="card kpi-card">
             <div className="kpi-top">
-              <span>磁盘空间 ({monitor?.disk.drive ?? "D:"})</span>
+              <span>磁盘空间 ({monitor?.disk.drive ?? "—"})</span>
               <span
                 className={`pill ${
                   monitor && monitor.disk.used_pct >= 95

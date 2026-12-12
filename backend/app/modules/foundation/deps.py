@@ -12,6 +12,7 @@ from app.core.database import get_db
 from app.core.errors import AppError
 from app.core.security import SESSION_COOKIE_NAME, hash_session_token
 from app.modules.foundation.models import Role, User, UserRole, UserSession
+from app.modules.foundation.schemas import UserOut
 
 
 @dataclass(frozen=True)
@@ -31,39 +32,48 @@ def get_client_ip(request: Request) -> str | None:
     return request.client.host if request.client else None
 
 
-def get_current_user(request: Request, db: Session = Depends(get_db)) -> CurrentUser:
+def get_session_profile(request: Request, db: Session = Depends(get_db)) -> UserOut:
+    """Resolve the active session and all roles in a single database round trip."""
     raw_token = request.cookies.get(SESSION_COOKIE_NAME)
     if not raw_token:
         raise AppError("UNAUTHORIZED", "请先登录后再访问此接口", status_code=401)
 
-    token_hash = hash_session_token(raw_token)
-    now = datetime.now(timezone.utc)
-    session_row = db.execute(
-        select(UserSession).where(
-            UserSession.token_hash == token_hash,
+    rows = db.execute(
+        select(User.id, User.username, User.display_name, User.email, User.is_active, User.created_at, Role.code)
+        .select_from(UserSession)
+        .join(User, User.id == UserSession.user_id)
+        .outerjoin(UserRole, UserRole.user_id == User.id)
+        .outerjoin(Role, Role.id == UserRole.role_id)
+        .where(
+            UserSession.token_hash == hash_session_token(raw_token),
             UserSession.revoked_at.is_(None),
-            UserSession.expires_at > now,
+            UserSession.expires_at > datetime.now(timezone.utc),
         )
-    ).scalar_one_or_none()
-    if not session_row:
+    ).all()
+    if not rows:
         raise AppError("UNAUTHORIZED", "会话已失效或已退出，请重新登录", status_code=401)
-
-    user = db.execute(select(User).where(User.id == session_row.user_id)).scalar_one_or_none()
-    if not user or not user.is_active:
+    user = rows[0]
+    if not user.is_active:
         raise AppError("UNAUTHORIZED", "账号不可用或已被停用", status_code=401)
+    return UserOut(
+        id=user.id,
+        username=user.username,
+        display_name=user.display_name,
+        email=user.email,
+        is_active=user.is_active,
+        created_at=user.created_at,
+        roles=sorted(row.code for row in rows if row.code is not None),
+    )
 
-    role_codes = db.execute(
-        select(Role.code)
-        .join(UserRole, UserRole.role_id == Role.id)
-        .where(UserRole.user_id == user.id)
-    ).scalars().all()
 
+def get_current_user(request: Request, db: Session = Depends(get_db)) -> CurrentUser:
+    user = get_session_profile(request, db)
     return CurrentUser(
         id=user.id,
         username=user.username,
         display_name=user.display_name,
         email=user.email,
-        roles=frozenset(role_codes),
+        roles=frozenset(user.roles),
         ip_address=get_client_ip(request),
     )
 
