@@ -1,4 +1,4 @@
-name: Deploy Work-OS to Cloud Run
+name: Deploy WORK-OS Production to Cloud Run
 
 on:
   push:
@@ -11,15 +11,17 @@ jobs:
     environment: production
     permissions:
       contents: read
+      id-token: write
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Authenticate to Google Cloud
+      - name: Authenticate to Google Cloud with Workload Identity Federation
         uses: google-github-actions/auth@v2
         with:
-          credentials_json: '${{ secrets.GCP_SA_KEY }}'
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
 
       - name: Set up gcloud
         uses: google-github-actions/setup-gcloud@v2
@@ -27,14 +29,14 @@ jobs:
       - name: Deploy to Cloud Run
         uses: google-github-actions/deploy-cloudrun@v2
         with:
-          service: work-os
-          region: ${{ vars.GCP_REGION || 'asia-east1' }}
+          service: work-os-production
+          region: ${{ vars.GCP_REGION }}
           project_id: ${{ vars.GCP_PROJECT_ID }}
           source: .
           env_vars: |
             APP_ENV=production
             APP_HOST=0.0.0.0
-            STORAGE_BACKEND=${{ vars.STORAGE_BACKEND || 'local' }}
+            STORAGE_BACKEND=r2
             R2_ENDPOINT_URL=${{ vars.R2_ENDPOINT_URL }}
             R2_BUCKET=${{ vars.R2_BUCKET }}
             DATABASE_URL=${{ secrets.DATABASE_URL }}
