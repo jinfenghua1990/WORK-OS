@@ -1,5 +1,7 @@
 name: Deploy WORK-OS CX23 candidate
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read
