@@ -29,6 +29,19 @@ MAIL_CONFIG_PATH = LOCAL_DIR / "accountant_mail_config.json"
 DELIVERY_LOG_PATH = LOCAL_DIR / "accountant_delivery_logs.json"
 
 
+# The historical backfill made inventory movements from ordered quantities,
+# without a dispatch document. Only linked movements belong in verified totals.
+_DISPATCH_DOCUMENT_EXISTS = """
+    EXISTS (
+        SELECT 1 FROM sales_dispatches sd
+        WHERE sd.entity_id = im.entity_id
+          AND CAST(sd.sales_order_id AS text) = im.source_id
+          AND sd.warehouse_id = im.warehouse_id
+          AND sd.dispatch_date = im.movement_date
+    )
+"""
+
+
 def _month_bounds(year: int, month: int) -> tuple[date, date, str]:
     start = date(year, month, 1)
     if month == 12:
@@ -176,7 +189,7 @@ def get_monthly_overview(db: Session, entity_id: int, year: int, month: int) -> 
     # 3. 销售出库按实际流水日期归月；不以订单数量或下单日期代替。
     sku_outbound_rows = db.execute(
         text(
-            """
+            f"""
             SELECT
                 coalesce(nullif(btrim(i.sku_code), ''), '未编码SKU') AS sku_code,
                 max(coalesce(nullif(i.name, ''), '未命名商品')) AS goods_name,
@@ -193,6 +206,7 @@ def get_monthly_overview(db: Session, entity_id: int, year: int, month: int) -> 
               AND im.source_type = 'sales_order'
               AND im.source_id IS NOT NULL
               AND im.qty_delta < 0
+              AND {_DISPATCH_DOCUMENT_EXISTS}
             GROUP BY 1
             ORDER BY sum(-im.qty_delta) DESC, 1
             """
@@ -223,9 +237,18 @@ def get_monthly_overview(db: Session, entity_id: int, year: int, month: int) -> 
             }
         )
 
+    unverified_outbound_count = db.execute(text(f"""
+        SELECT count(*) FROM inventory_movements im
+        WHERE im.entity_id = :eid
+          AND im.movement_date >= :start_date AND im.movement_date < :end_date
+          AND im.movement_type = 'outbound' AND im.qty_delta < 0
+          AND im.source_type = 'sales_order'
+          AND NOT {_DISPATCH_DOCUMENT_EXISTS}
+    """), {"eid": entity_id, "start_date": start_date, "end_date": end_date}).scalar_one()
+
     wh_outbound_rows = db.execute(
         text(
-            """
+            f"""
             SELECT
                 im.id,
                 im.movement_no,
@@ -245,6 +268,7 @@ def get_monthly_overview(db: Session, entity_id: int, year: int, month: int) -> 
               AND im.movement_date >= :start_date
               AND im.movement_date < :end_date
               AND im.qty_delta < 0
+              AND (im.source_type IS DISTINCT FROM 'sales_order' OR {_DISPATCH_DOCUMENT_EXISTS})
             ORDER BY im.movement_date ASC, im.id ASC
             """
         ),
@@ -328,6 +352,21 @@ def get_monthly_overview(db: Session, entity_id: int, year: int, month: int) -> 
         warnings.append({"code": "BANK_DATA_UNCONFIRMED", "message": "本月未读到银行流水，请补原始文件或确认没有流水。"})
     if not sales_summary_row["order_count"]:
         warnings.append({"code": "SALES_DATA_UNCONFIRMED", "message": "本月未读到销售订单，请补销售资料或确认没有销售。"})
+    if unverified_outbound_count:
+        warnings.append({
+            "code": "OUTBOUND_DOCUMENT_MISSING",
+            "message": f"本月有 {unverified_outbound_count} 条销售库存流水缺少对应出库单，未计入出库数量及成本。请用 ERP 实际出库明细核对。",
+        })
+    estimated_journal_count = db.execute(text("""
+        SELECT count(*) FROM journal_entries
+        WHERE entity_id = :eid AND source_type = 'sales_cogs'
+          AND source_id = :period AND status = 'posted'
+    """), {"eid": entity_id, "period": period}).scalar_one()
+    if estimated_journal_count and unverified_outbound_count:
+        warnings.append({
+            "code": "OUTBOUND_COST_JOURNAL_NEEDS_RECONCILIATION",
+            "message": "本月已有批量补录的销售成本凭证过账。月报已排除无单据流水，但账上的凭证尚未调整，请先核对再报送。",
+        })
     if not outbound_skus:
         warnings.append({"code": "OUTBOUND_DATA_UNCONFIRMED", "message": "本月未读到实际销售出库，请补出库单或确认没有出库。"})
     if any(r["sku_code"] == "未编码SKU" for r in outbound_skus):

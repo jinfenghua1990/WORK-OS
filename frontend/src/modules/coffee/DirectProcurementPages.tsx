@@ -20,6 +20,7 @@ import dayjs from "dayjs";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { l1Api, type EntityItem, type PartyItem, type UserProfile } from "../../shared/api/l1";
 import { useLockedTableHeight } from "../../shared/hooks/useLockedTableHeight";
+import { ErpSplitHandle, useErpSplit } from "./ErpSplitHandle";
 import {
   coffeeApi,
   coffeeReceiptApi,
@@ -193,10 +194,11 @@ export function CoffeePurchaseReceiptsPage({
   const [fEvIds, setFEvIds] = useState<number[]>([]);
   const [fLines, setFLines] = useState<DraftLine[]>([{ item_id: undefined, qty_received: "1", unit_cost: "0", note: "" }]);
 
-  // Detail Drawer
+  // Inline detail: keep the latest selection when requests return out of order.
   const [detailRow, setDetailRow] = useState<DirectGoodsReceiptDTO | null>(null);
   const detailIdRef = useRef<number | null>(null);
-  detailIdRef.current = detailRow?.id ?? null;
+  const detailRequest = useRef(0);
+  const listRequest = useRef(0);
   const [detailSource, setDetailSource] = useState<PurchaseSourceDTO | null>(null);
   const [detailMovements, setDetailMovements] = useState<InventoryMovementDTO[]>([]);
   const [detailRecon, setDetailRecon] = useState<FinanceReconciliationDetailDTO | null>(null);
@@ -249,6 +251,7 @@ export function CoffeePurchaseReceiptsPage({
   }, [entityId, onNotify]);
 
   const openDetail = useCallback(async (row: DirectGoodsReceiptDTO) => {
+    const request = ++detailRequest.current;
     detailIdRef.current = row.id;
     setDetailRow(row);
     setDetailLoading(true);
@@ -257,23 +260,26 @@ export function CoffeePurchaseReceiptsPage({
     setDetailMovements([]);
     try {
       const fresh = await coffeeReceiptApi.getDirectReceipt(row.id);
+      if (request !== detailRequest.current) return;
       setDetailRow(fresh);
       const [src, recon, mvs] = await Promise.all([
         fresh.purchase_source_id ? coffeeReceiptApi.purchaseSource(fresh.purchase_source_id) : Promise.resolve(null),
         fresh.purchase_source_id ? coffeeReceiptApi.getFinanceReconciliation(fresh.purchase_source_id) : Promise.resolve(null),
         coffeeReceiptApi.inventoryMovements({ entity_id: fresh.entity_id }),
       ]);
+      if (request !== detailRequest.current) return;
       setDetailSource(src);
       setDetailRecon(recon);
       setDetailMovements(mvs.filter((m) => m.source_id === String(fresh.id)));
     } catch (e) {
-      onNotify(e instanceof Error ? e.message : "读取入库详情失败");
+      if (request === detailRequest.current) onNotify(e instanceof Error ? e.message : "读取入库详情失败");
     } finally {
-      setDetailLoading(false);
+      if (request === detailRequest.current) setDetailLoading(false);
     }
   }, [onNotify]);
 
   const loadList = useCallback(async () => {
+    const request = ++listRequest.current;
     setLoading(true);
     try {
       const res = await coffeeReceiptApi.listDirectReceipts({
@@ -289,18 +295,22 @@ export function CoffeePurchaseReceiptsPage({
         page,
         page_size: 50,
       });
+      if (request !== listRequest.current) return;
       setListData(res);
       if (res.items.length > 0) {
         if (!detailIdRef.current || !res.items.some((x) => x.id === detailIdRef.current)) {
           void openDetail(res.items[0]);
         }
       } else {
+        ++detailRequest.current;
+        detailIdRef.current = null;
         setDetailRow(null);
+        setDetailLoading(false);
       }
     } catch (e) {
-      onNotify(e instanceof Error ? e.message : "读取入库单失败");
+      if (request === listRequest.current) onNotify(e instanceof Error ? e.message : "读取入库单失败");
     } finally {
-      setLoading(false);
+      if (request === listRequest.current) setLoading(false);
     }
   }, [entityId, platformCode, warehouseId, invType, statusFilter, finFilter, search, dateRange, page, onNotify, openDetail]);
 
@@ -540,12 +550,14 @@ export function CoffeePurchaseReceiptsPage({
     window.addEventListener("resize", calc);
     return () => window.removeEventListener("resize", calc);
   }, []);
-  const detailH = Math.max(205, Math.round(modH * 0.36));
-  // header(≈44) + filter bar(≈52) + gaps(≈24) + table head(≈36) + pagination(≈56)
-  const tableBodyH = Math.max(120, modH - 44 - 52 - 24 - 36 - 56 - (detailH + 8));
+  // Leave room for the header, filters, table heading, pagination and divider.
+  const splitHeight = Math.max(275, modH - 224);
+  const split = useErpSplit(splitHeight, 120, 155, splitHeight - Math.max(205, Math.round(modH * 0.36)));
+  const detailH = split.lower;
+  const tableBodyH = split.upper;
 
   return (
-    <div ref={wrapRef} style={{ height: modH, display: "flex", flexDirection: "column", overflow: "hidden" }}>
+    <div ref={wrapRef} className="coffee-erp" style={{ height: modH, display: "flex", flexDirection: "column", overflow: "hidden" }}>
       <div className="wos-page-header" style={{ marginBottom: 0, flex: "none" }}>
         <div className="wos-page-title-row" style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
           <h1 className="wos-page-title" style={{ margin: 0 }}>
@@ -694,14 +706,14 @@ export function CoffeePurchaseReceiptsPage({
         </Space>
       </div>
 
-      <div className="card" style={{ marginTop: 10, flex: "1 1 0", minHeight: 0, overflow: "hidden" }}>
+      <div className="card coffee-erp-panel" style={{ marginTop: 6, flex: "1 1 0", minHeight: 0, overflow: "hidden" }}>
         <Table<DirectGoodsReceiptDTO>
           className="wos-table-compact"
           size="small"
           rowKey="id"
           loading={loading}
           dataSource={listData.items}
-          scroll={{ x: 1360, y: tableBodyH }}
+          scroll={{ x: 1440, y: tableBodyH }}
           pagination={{
             current: page,
             pageSize: 50,
@@ -710,9 +722,7 @@ export function CoffeePurchaseReceiptsPage({
             showTotal: (t) => `共 ${t} 条`,
           }}
           onRow={(r) => ({
-            onMouseDown: (e) => { if (e.detail > 1) e.preventDefault(); },
-            onDoubleClick: () => void openDetail(r),
-            onClick: () => detailRow?.id !== r.id && void openDetail(r),
+            onClick: () => detailIdRef.current !== r.id && void openDetail(r),
           })}
           rowClassName={(r) => (detailRow?.id === r.id ? "ant-table-row-selected" : "")}
           columns={[
@@ -1119,14 +1129,15 @@ export function CoffeePurchaseReceiptsPage({
         )}
       </Modal>
 
+      <ErpSplitHandle split={split} label="调整采购列表与明细高度" />
       {/* 入库单详情固定在列表下方；完整单据信息不挤占商品表格 */}
-      <div className="card" style={{ marginTop: 8, padding: "6px 12px 8px", height: detailH, flex: "none", display: "flex", flexDirection: "column", overflow: "hidden" }}>
+      <div id="coffee-receipt-detail" className="card coffee-erp-panel" style={{ padding: "5px 8px 6px", height: detailH, flex: "none", display: "flex", flexDirection: "column", overflow: "hidden" }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
           <strong style={{ fontSize: 13 }}>
             入库单明细{detailRow ? <> · <span className="mono">{detailRow.receipt_no}</span></> : ""}
           </strong>
           {detailRow && (
-            <span style={{ fontSize: 12, color: "#8c8c8c" }}>点击或双击上方列表行切换明细</span>
+            <span style={{ fontSize: 12, color: "#8c8c8c" }}>单击上方单据切换明细</span>
           )}
         </div>
         <div style={{ flex: 1, minHeight: 0, overflow: "auto" }}>
@@ -1135,8 +1146,9 @@ export function CoffeePurchaseReceiptsPage({
 
 
             <Tabs
+              key={detailRow.id}
               size="small"
-              tabBarStyle={{ marginBottom: 6 }}
+              tabBarStyle={{ marginBottom: 4 }}
               items={[
                 {
                   key: "lines",
@@ -1148,7 +1160,7 @@ export function CoffeePurchaseReceiptsPage({
                       rowKey="id"
                       pagination={false}
                       dataSource={detailRow.lines}
-                      scroll={{ x: 800 }}
+                      scroll={{ x: "max-content" }}
                       columns={[
                         { title: "行号", dataIndex: "line_no", width: 60 },
                         { title: "SKU", dataIndex: "sku_code", width: 140 },
@@ -1217,9 +1229,11 @@ export function CoffeePurchaseReceiptsPage({
                   children: detailRecon ? (
                     <div>
                       <Space style={{ marginBottom: 6 }}>
-                        <Button size="small" icon={<ReloadOutlined />} onClick={() => void refreshRecon()}>
-                          重新核对
-                        </Button>
+                        {canFinance && (
+                          <Button size="small" icon={<ReloadOutlined />} onClick={() => void refreshRecon()}>
+                            重新核对
+                          </Button>
+                        )}
                         {canFinance && (
                           <Button
                             size="small"

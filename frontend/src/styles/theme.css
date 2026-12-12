@@ -2262,3 +2262,107 @@ body,
 .settlement-summary-card.is-clear small { color: #547a63; }
 .settlement-summary-card small { font-size: 12px; }
 @media(max-width: 700px) { .settlement-summary-cards { grid-template-columns: 1fr; } }
+
+/* Compact ERP grids: scoped to Coffee purchasing and sales outbound. */
+.coffee-erp {
+  --erp-grid-line: var(--border-hairline, #d9e0e9);
+  --erp-selected: #e8f1ff;
+}
+.coffee-erp .coffee-erp-panel {
+  border: 1px solid var(--erp-grid-line);
+  border-radius: 3px;
+  box-shadow: none;
+}
+.coffee-erp .wos-table th,
+.coffee-erp .wos-table td,
+.coffee-erp .wos-table-compact .ant-table-thead > tr > th,
+.coffee-erp .wos-table-compact .ant-table-tbody > tr > td {
+  font-size: 12px;
+  line-height: 17px;
+  padding: 3px 7px;
+  white-space: nowrap;
+  border-bottom: 1px solid var(--erp-grid-line);
+  border-inline-end: 1px solid var(--erp-grid-line);
+}
+.coffee-erp .wos-table th,
+.coffee-erp .wos-table-compact .ant-table-thead > tr > th {
+  font-weight: 600;
+}
+.coffee-erp .wos-table tr.selected-row > td,
+.coffee-erp .ant-table-tbody > tr.ant-table-row-selected > td {
+  background: var(--erp-selected);
+}
+.coffee-erp .wos-table-compact .ant-table-pagination.ant-pagination {
+  margin: 5px 8px;
+}
+.coffee-erp .wos-table-compact .ant-table-tbody > tr:has(.ant-table-cell),
+.coffee-erp-sales .wos-table tbody tr {
+  cursor: pointer;
+}
+.coffee-erp-sales .section-card-head,
+.coffee-erp-sales .wos-toolbar {
+  padding: 5px 8px;
+}
+.coffee-erp-sales .section-card-title,
+.coffee-erp-sales .wos-input {
+  font-size: 12px;
+}
+.coffee-erp-pager {
+  padding: 4px 8px;
+  border-top: 1px solid var(--erp-grid-line);
+  display: flex;
+  justify-content: flex-end;
+}
+
+.coffee-erp .coffee-erp-panel,
+.coffee-erp-sales .wos-table-wrap {
+  min-width: 0;
+}
+.coffee-erp-sales .wos-table-wrap {
+  overflow-x: auto;
+}
+.coffee-erp-sales .wos-table {
+  width: max-content;
+  min-width: 100%;
+}
+/* Fixed columns must not use up the whole viewport on narrow screens. */
+@media (max-width: 700px) {
+  .coffee-erp .wos-table-compact .ant-table-cell[class*="ant-table-cell-fix-"] {
+    position: relative !important;
+    inset-inline-start: auto !important;
+    inset-inline-end: auto !important;
+  }
+  .coffee-erp .wos-table-compact .ant-table-cell-fix-left-last::after,
+  .coffee-erp .wos-table-compact .ant-table-cell-fix-right-first::after {
+    display: none;
+  }
+}
+
+.coffee-erp-split {
+  height: 12px;
+  flex: 0 0 12px;
+  cursor: row-resize;
+  touch-action: none;
+  user-select: none;
+  position: relative;
+  display: grid;
+  place-items: center;
+}
+.coffee-erp-split::before {
+  content: "";
+  position: absolute;
+  inset-inline: 0;
+  height: 1px;
+  background: var(--erp-grid-line);
+}
+.coffee-erp-split > span {
+  width: 32px;
+  height: 4px;
+  border-radius: 2px;
+  background: #9ba9bd;
+  z-index: 1;
+}
+.coffee-erp-split:hover > span,
+.coffee-erp-split:focus-visible > span {
+  background: var(--brand-primary);
+}

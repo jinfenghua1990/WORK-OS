@@ -601,7 +601,7 @@ def build_reconciliation_detail(
 
     pending_cnt = sum(1 for lk in links if lk.status == "pending_confirm")
     active_cnt = sum(1 for lk in links if lk.status == "active")
-    if pay_status == "paid" and inv_status == "linked" and pending_cnt == 0:
+    if paid_ref is not None and paid_ref > Decimal("0") and pay_status == "paid" and inv_status == "linked" and pending_cnt == 0:
         overall = "completed"
     elif active_cnt > 0 or pending_cnt > 0:
         overall = "partial"

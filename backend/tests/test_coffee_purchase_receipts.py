@@ -330,8 +330,17 @@ def test_finance_reconciliation_conservative_matching_manual_and_release(pg_clie
     )
     assert adv.status_code == 200, adv.text
 
-    # Refresh reconciliation: Level 1 exact match picks up personal advance + cascaded invoice!
-    recon1 = c.post(f"/api/v1/coffee/purchase-sources/{src_id}/finance-reconciliation/refresh").json()
+    recon_url = f"/api/v1/coffee/purchase-sources/{src_id}/finance-reconciliation"
+    before = c.get(recon_url)
+    assert before.status_code == 200, before.text
+    assert before.json()["links"] == []
+    _login(c, "shenji")
+    assert c.get(recon_url).json()["links"] == []
+    assert c.post(f"{recon_url}/refresh").status_code == 403
+    _login(c)
+
+    # Only an authorized explicit refresh may match the exact reference.
+    recon1 = c.post(f"{recon_url}/refresh").json()
     assert recon1["summary"]["personal_advance_status"] == "linked"
     # 17. Personal advance pending_approval is NOT paid!
     assert recon1["summary"]["expense_status"] == "in_review"

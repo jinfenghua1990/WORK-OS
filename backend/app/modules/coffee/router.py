@@ -658,16 +658,14 @@ def get_finance_reconciliation(
     src = db.get(PurchaseSource, source_id)
     if not src:
         raise AppError("SOURCE_NOT_FOUND", "采购来源记录不存在", status_code=404)
-    detail = finance_recon_service.build_reconciliation_detail(db, src, actor=actor, auto_refresh=True)
-    db.commit()
-    return detail
+    return finance_recon_service.build_reconciliation_detail(db, src, actor=actor)
 
 
 @router.post("/purchase-sources/{source_id}/finance-reconciliation/refresh", response_model=FinanceReconciliationDetailOut)
 def refresh_finance_reconciliation(
     source_id: int,
     db: Session = Depends(get_db),
-    actor: CurrentUser = Depends(get_current_user),
+    actor: CurrentUser = Depends(require_roles(*finance_recon_service.FINANCE_WRITE_ROLES)),
 ) -> FinanceReconciliationDetailOut:
     src = db.get(PurchaseSource, source_id)
     if not src:

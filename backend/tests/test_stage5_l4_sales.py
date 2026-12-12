@@ -160,10 +160,15 @@ def test_stage5_31col_sales_ledger_dedup_status_filter_and_po_cost_dispatch(stag
 
     # 2. Dispatch valid orders -> ONLY 2 orders (6 + 6 = 12 pcs) dispatch; cancelled order (50 pcs) skipped!
     # Cost MUST be 12 * 30.00 = 360.00 (NOT 999 / 888 from CSV!), and stock becomes -2 (negative outbound allowed)
-    disp = client.post(
-        "/api/v1/coffee/sales-orders/dispatch",
-        json={"entity_id": entity_id, "warehouse_id": wh["id"], "allow_negative": True},
-    )
+    url = "/api/v1/coffee/sales-orders/dispatch"
+    base = {"entity_id": entity_id, "warehouse_id": wh["id"], "allow_negative": True}
+    assert client.post(url, json=base).json()["code"] == "SALES_DISPATCH_ORDER_SELECTION_REQUIRED"
+    before = client.get(f"/api/v1/coffee/sales-orders?entity_id={entity_id}").json()
+    selected = [o["id"] for o in before if o["dispatch_status"] != "skipped_cancelled"]
+    assert client.post(url, json={**base, "sales_order_ids": selected}).json()["code"] == "SALES_DISPATCH_FULL_QUANTITY_REQUIRED"
+    assert client.post(url, json={**base, "sales_order_ids": selected, "confirm_full_quantities": True}).json()["code"] == "SALES_DISPATCH_DATE_REQUIRED"
+    disp = client.post(url, json={**base, "sales_order_ids": selected,
+        "confirm_full_quantities": True, "dispatch_date": "2026-02-11"})
     assert disp.status_code == 200, disp.text
     d_data = disp.json()
     assert d_data["dispatched_count"] == 2
@@ -176,7 +181,7 @@ def test_stage5_31col_sales_ledger_dedup_status_filter_and_po_cost_dispatch(stag
     cancelled_id = next(o["id"] for o in all_orders if o["dispatch_status"] == "skipped_cancelled")
     disp_cancel = client.post(
         "/api/v1/coffee/sales-orders/dispatch",
-        json={"entity_id": entity_id, "warehouse_id": wh["id"], "sales_order_ids": [cancelled_id]},
+        json={"entity_id": entity_id, "warehouse_id": wh["id"], "sales_order_ids": [cancelled_id], "confirm_full_quantities": True},
     )
     assert disp_cancel.status_code == 200
     assert disp_cancel.json()["dispatched_count"] == 0
@@ -187,6 +192,45 @@ def test_stage5_31col_sales_ledger_dedup_status_filter_and_po_cost_dispatch(stag
     row = next(s for s in summary if s["item_id"] == item["id"])
     assert row["on_hand_qty"] == "-2"
     assert row["is_negative"] is True
+
+    # A historical movement without a matching document is not verified shipment.
+    from sqlalchemy import select
+    from app.core.errors import AppError
+    from app.modules.accountant_pack.service import get_monthly_overview
+    from app.modules.coffee.models import SalesDispatch, SalesOrderLedger
+    from app.modules.coffee.service import dispatch_sales_orders, serialize_sales_orders
+    from app.modules.coffee.schemas import SalesDispatchBatchRequest
+
+    gen = client.app.dependency_overrides[get_db]()
+    db = next(gen)
+    try:
+        docs = db.execute(select(SalesDispatch).where(SalesDispatch.entity_id == entity_id)
+                          .order_by(SalesDispatch.id)).scalars().all()
+        assert len(docs) == 2
+        monthly = get_monthly_overview(db, entity_id, 2026, 2)
+        assert monthly["summary"]["outbound_qty_total"] == "12.00"
+        doc = docs[0]
+        order = db.get(SalesOrderLedger, doc.sales_order_id)
+        order.dispatch_status = "pending"
+        db.delete(doc)
+        db.flush()
+        monthly = get_monthly_overview(db, entity_id, 2026, 2)
+        assert monthly["summary"]["outbound_qty_total"] == "6.00"
+        assert monthly["summary"]["warehouse_outbound_count"] == 1
+        assert "OUTBOUND_DOCUMENT_MISSING" in {warning["code"] for warning in monthly["warnings"]}
+        hidden = serialize_sales_orders(db, [order])[0]
+        assert hidden.dispatch_status == "error"
+        assert hidden.actual_outbound_qty == "0.0000"
+        assert hidden.gross_profit is None
+        with pytest.raises(AppError) as error:
+            dispatch_sales_orders(db, SalesDispatchBatchRequest(
+                entity_id=entity_id, warehouse_id=wh["id"], sales_order_ids=[order.id],
+                confirm_full_quantities=True,
+            ), actor=None)
+        assert error.value.code == "SALES_DISPATCH_NEEDS_RECONCILIATION"
+    finally:
+        db.rollback()
+        gen.close()
 
     # Trial balance strictly balanced
     tb = client.get(f"/api/v1/ledger/trial-balance?entity_id={entity_id}").json()

@@ -1900,12 +1900,12 @@ def dispatch_sales_orders(
         raise AppError("WAREHOUSE_NOT_FOUND", "出库仓库不存在或不属于当前主体", status_code=404)
 
     stmt = select(SalesOrderLedger).where(SalesOrderLedger.entity_id == entity.id).order_by(SalesOrderLedger.order_date.asc(), SalesOrderLedger.id.asc())
-    if payload.sales_order_ids:
-        stmt = stmt.where(SalesOrderLedger.id.in_(payload.sales_order_ids))
-    else:
-        stmt = stmt.where(SalesOrderLedger.dispatch_status == "pending")
-
-    orders = db.execute(stmt).scalars().all()
+    if not payload.sales_order_ids:
+        raise AppError("SALES_DISPATCH_ORDER_SELECTION_REQUIRED", "请明确选择要确认实际出库的订单，不能按待处理订单批量推算出库。", status_code=422)
+    if not payload.confirm_full_quantities:
+        raise AppError("SALES_DISPATCH_FULL_QUANTITY_REQUIRED", "只有确认所选订单全部按订单数量实际出库后才能使用此操作。", status_code=422)
+    stmt = stmt.where(SalesOrderLedger.id.in_(payload.sales_order_ids))
+    orders = db.execute(stmt.with_for_update()).scalars().all()
     cogs_acc = ledger_service.get_account_by_code(db, "6401")
     inv_acc = ledger_service.get_account_by_code(db, "1405")
 
@@ -1919,7 +1919,19 @@ def dispatch_sales_orders(
             skipped_cnt += 1
             continue
 
-        disp_date = payload.dispatch_date or so.ship_date or so.order_date
+        existing_movement = db.execute(
+            select(InventoryMovement.id).where(
+                InventoryMovement.entity_id == entity.id,
+                InventoryMovement.source_type == "sales_order",
+                InventoryMovement.source_id == str(so.id),
+                InventoryMovement.movement_type == "outbound",
+            ).limit(1)
+        ).scalar_one_or_none()
+        if existing_movement is not None:
+            raise AppError("SALES_DISPATCH_NEEDS_RECONCILIATION", f"订单 {so.order_no} 已有出库流水，请先核对现有流水，避免重复扣库存。", status_code=409)
+        disp_date = payload.dispatch_date or so.ship_date
+        if disp_date is None:
+            raise AppError("SALES_DISPATCH_DATE_REQUIRED", f"订单 {so.order_no} 缺少实际出库日期，不能用下单日期代替。", status_code=422)
         ledger_service.ensure_period_open(db, entity.id, disp_date)
 
         lines = db.execute(
@@ -1956,6 +1968,7 @@ def dispatch_sales_orders(
                 note=f"销售出库 {so.order_no}",
                 actor=actor,
                 base_minor=base_minor,
+                receipt_cutoff=True,
             )
             order_qty += ln.qty
             order_cost += line_cost
@@ -2104,9 +2117,14 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
     for consumption in consumptions:
         consumption_map.setdefault(consumption.movement_id, []).append(consumption)
     invalid_movements: set[tuple[int, int]] = set()
+    unverified_orders: set[int] = set()
+    dispatch_keys = {(d.entity_id, d.sales_order_id, d.warehouse_id, d.dispatch_date) for d in dispatches}
     for movement in movements:
         order_id = int(movement.source_id or 0)
         key = (order_id, movement.item_id)
+        if (movement.entity_id, order_id, movement.warehouse_id, movement.movement_date) not in dispatch_keys:
+            unverified_orders.add(order_id)
+            continue
         if movement.is_negative_stock or movement.shortage_qty > 0:
             invalid_movements.add(key)
         batches = consumption_map.get(movement.id, [])
@@ -2133,22 +2151,25 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
     lines_map: dict[int, list[SalesOrderLineOut]] = {}
     totals_map: dict[int, dict[str, Decimal | int]] = {}
     cancelled_order_ids = {row.id for row in rows if row.dispatch_status == "skipped_cancelled"}
+    item_lines: dict[tuple[int, int | None, str], list[SalesOrderLedgerLine]] = {}
+    for ln in lines:
+        item_lines.setdefault((ln.sales_order_id, ln.item_id, ln.sku_code), []).append(ln)
     for ln in lines:
         it = items.get(ln.item_id) if ln.item_id else None
         dp = uom_map.get(it.uom_code, 4) if it else 4
         movement_qty, fifo_cost = movement_map.get((ln.sales_order_id, ln.item_id or 0), (Decimal("0"), Decimal("0")))
-        same_item_lines = [
-            line for line in lines
-            if line.sales_order_id == ln.sales_order_id and line.item_id == ln.item_id and line.sku_code == ln.sku_code
-        ]
+        same_item_lines = item_lines[(ln.sales_order_id, ln.item_id, ln.sku_code)]
         same_item_sold_qty = sum((line.qty for line in same_item_lines), Decimal("0")) or Decimal("0")
         same_item_actual_qty, same_item_cost = movement_map.get((ln.sales_order_id, ln.item_id or 0), (Decimal("0"), Decimal("0")))
         if len(same_item_lines) > 1 and same_item_sold_qty > 0:
             movement_qty = same_item_actual_qty * ln.qty / same_item_sold_qty
             fifo_cost = same_item_cost * ln.qty / same_item_sold_qty
         imported_actual_qty = ln.actual_outbound_qty or Decimal("0")
-        actual_qty = imported_actual_qty if imported_actual_qty > 0 else movement_qty
-        cost_valid = (actual_qty > 0 and actual_qty <= ln.qty and movement_qty == actual_qty
+        actual_qty = movement_qty if ln.sales_order_id in unverified_orders else (
+            imported_actual_qty if imported_actual_qty > 0 else movement_qty
+        )
+        cost_valid = (ln.sales_order_id not in unverified_orders
+                      and actual_qty > 0 and actual_qty <= ln.qty and movement_qty == actual_qty
                       and (ln.sales_order_id, ln.item_id or 0) not in invalid_movements
                       and len(same_item_lines) == 1)
         # Full-order revenue cannot be attributed to a partial shipment without real settlement detail.
@@ -2214,7 +2235,7 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
             gross_margin=(str(quantize_price((r.total_paid_amount - Decimal(totals_map[r.id]["cost"])) / r.total_paid_amount)) if totals_map.get(r.id, {}).get("complete") and r.total_paid_amount > 0 else None),
             dispatch_status=(
                 "skipped_cancelled" if r.dispatch_status == "skipped_cancelled"
-                else "error" if totals_map.get(r.id, {}).get("error")
+                else "error" if r.id in unverified_orders or totals_map.get(r.id, {}).get("error")
                 else "dispatched" if Decimal(totals_map.get(r.id, {}).get("outbound", 0)) == Decimal(totals_map.get(r.id, {}).get("qty", 0)) and Decimal(totals_map.get(r.id, {}).get("qty", 0)) > 0
                 else "partial" if Decimal(totals_map.get(r.id, {}).get("outbound", 0)) > 0
                 else "pending"
