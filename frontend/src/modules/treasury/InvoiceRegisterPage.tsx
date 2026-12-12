@@ -1,3 +1,4 @@
+import { FileDropZone } from "../../shared/components/FileUpload";
 import { Alert, Button, Checkbox, Input, Modal, Popover, Select, Space, Table, Tag, Tooltip } from "antd";
 import { InfoCircleOutlined } from "@ant-design/icons";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -434,11 +435,11 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
         ]}/>
       </div>
     </div>
-    <Modal open={uploadOpen} title={`导入${title}原件`} onCancel={()=>{if(!uploading)setUploadOpen(false)}} onOk={()=>void upload()} okText="归档并预览" cancelText="取消" confirmLoading={uploading} okButtonProps={{disabled:!file||!uploadEntity}} maskClosable={!uploading} closable={!uploading}>
+    <Modal centered open={uploadOpen} title={`导入${title}原件`} onCancel={()=>{if(!uploading)setUploadOpen(false)}} onOk={()=>void upload()} okText="归档并预览" cancelText="取消" confirmLoading={uploading} okButtonProps={{disabled:!file||!uploadEntity}} maskClosable={!uploading} closable={!uploading}>
       <Alert type="warning" showIcon message={`请核实原表确属${title}，并选择票面本方经营主体。不会自动记账。`}/>
       <div style={{margin:"16px 0"}}>经营主体</div>
       <Select placeholder="必须选择经营主体" value={uploadEntity} onChange={setUploadEntity} style={{width:"100%"}} options={entities.filter(e=>e.is_active).map(e=>({value:e.id,label:e.name}))}/>
-      <div style={{marginTop:16}}><input type="file" accept=".xlsx" onChange={e=>setFile(e.target.files?.[0]??null)} disabled={uploading}/></div>
+      <div style={{marginTop:16}}><FileDropZone accept=".xlsx" disabled={uploading} files={file?[file]:[]} onFiles={files=>setFile(files[0]??null)}/></div>
     </Modal>
     <Modal open={historyOpen} title={`${title}导入批次（最近100批）`} onCancel={()=>setHistoryOpen(false)} footer={null} width={850}>
       <Table<InvoiceImportBatch> size="small" rowKey="batch_id" dataSource={batches} columns={[

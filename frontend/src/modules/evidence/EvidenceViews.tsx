@@ -1,12 +1,12 @@
+import { FileUploadButton } from "../../shared/components/FileUpload";
 import {
   AlertOutlined,
   CheckCircleOutlined,
-  CloudUploadOutlined,
   DownloadOutlined,
   FileProtectOutlined,
   ReloadOutlined,
 } from "@ant-design/icons";
-import { useCallback, useEffect, useMemo, useState, type ChangeEvent } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import {
   l1Api,
@@ -120,9 +120,7 @@ export function SixStageImportPage({ onNotify, onNavigate }: EvidencePageProps) 
     });
   }, [batches, filter]);
 
-  const handleUploadBatch = async (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  const handleUploadBatch = async (file: File) => {
     setBusy(true);
     try {
       const created = await l1Api.uploadImportBatch(file, batchType, true);
@@ -145,7 +143,6 @@ export function SixStageImportPage({ onNotify, onNavigate }: EvidencePageProps) 
       onNotify(err instanceof Error ? err.message : "上传并自动加工失败");
     } finally {
       setBusy(false);
-      e.target.value = "";
     }
   };
 
@@ -210,16 +207,7 @@ export function SixStageImportPage({ onNotify, onNavigate }: EvidencePageProps) 
             <option value="invoice_output">开具销项发票 (invoice_output)</option>
             <option value="sales_ledger">销售明细账 (sales_ledger)</option>
           </select>
-          <label className="btn btn-primary" style={{ cursor: "pointer" }}>
-            <CloudUploadOutlined /> {busy ? "自动加工中..." : "上传原件并自动加工"}
-            <input
-              type="file"
-              accept=".csv,.xlsx,.json"
-              style={{ display: "none" }}
-              onChange={handleUploadBatch}
-              disabled={busy}
-            />
-          </label>
+          <FileUploadButton title="上传原件并自动加工" accept=".csv,.xlsx,.json" disabled={busy} onFiles={files => handleUploadBatch(files[0])} primary>{busy ? "自动加工中..." : "上传原件并自动加工"}</FileUploadButton>
         </div>
       </div>
 

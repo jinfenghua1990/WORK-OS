@@ -2272,3 +2272,16 @@ body,
 .wos-item-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; padding-top: 12px; border-top: 1px solid var(--border-hairline); }
 .wos-item-modal .ant-modal-body { max-height: calc(100dvh - 160px); overflow-y: auto; }
 @media (max-width: 480px) { .wos-item-form { grid-template-columns: minmax(0, 1fr); } }
+
+/* Consistent centered upload surfaces */
+.wos-upload-wrap { width: 100%; min-width: 0; display: grid; gap: 8px; margin: 8px 0; }
+.wos-upload-zone { border: 1px dashed #a8b9cc; border-radius: 10px; padding: 22px 12px; background: #f8fafc; display: flex; align-items: center; flex-direction: column; gap: 8px; text-align: center; color: var(--text-secondary); outline: none; min-width: 0; overflow-wrap: anywhere; }
+.wos-upload-zone strong { color: var(--text-primary); font-size: 14px; }
+.wos-upload-zone span, .wos-upload-zone small { font-size: 12px; }
+.wos-upload-zone .wos-upload-icon { color: #2563eb; font-size: 27px; }
+.wos-upload-zone:focus-visible, .wos-upload-zone.is-dragging { border-color: #2563eb; background: #eff6ff; box-shadow: 0 0 0 2px #dbeafe; }
+.wos-upload-zone.is-disabled { opacity: .6; }
+.wos-upload-files { display: grid; gap: 5px; }
+.wos-upload-files > div { display: flex; align-items: center; gap: 8px; padding: 8px; border: 1px solid var(--border-hairline); border-radius: 6px; }
+.wos-upload-files > div > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wos-upload-files small { margin-left: auto; white-space: nowrap; color: var(--text-muted); }

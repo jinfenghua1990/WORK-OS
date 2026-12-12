@@ -1,3 +1,4 @@
+import { FileDropZone, FileUploadButton } from "../../shared/components/FileUpload";
 import {
   Alert,
   Button,
@@ -830,7 +831,7 @@ export function CoffeePurchaseReceiptsPage({
       </div>
 
       {/* 新建 / 编辑入库单 Modal */}
-      <Modal
+      <Modal centered
         open={formOpen}
         title={editingId ? "编辑采购入库单（草稿）" : "新建采购入库单"}
         width={900}
@@ -984,26 +985,17 @@ export function CoffeePurchaseReceiptsPage({
 
         <div style={{ fontWeight: 600, marginTop: 14, marginBottom: 8 }}>4. 凭证附件（订单/支付/物流/ERP单据）</div>
         <Space wrap>
-          <label className="btn btn-default" style={{ cursor: "pointer", display: "inline-flex", alignItems: "center", gap: 6 }}>
-            <UploadOutlined /> 上传凭证附件
-            <input
-              type="file"
-              style={{ display: "none" }}
-              onChange={async (e) => {
-                const f = e.target.files?.[0];
-                if (!f || !entityId) return;
-                try {
-                  const fid = await uploadEvidenceFile(entityId, f);
-                  setFEvIds((prev) => [...prev, fid]);
-                  onNotify(`附件已归档 (#${fid})`);
-                } catch (err) {
-                  onNotify(err instanceof Error ? err.message : "上传失败");
-                } finally {
-                  e.target.value = "";
-                }
-              }}
-            />
-          </label>
+          <FileUploadButton title="上传凭证附件" disabled={!entityId} multiple onFiles={async files => {
+            if (!entityId) return;
+            const failures: string[] = [];
+            for (const f of files) {
+              try {
+                const fid = await uploadEvidenceFile(entityId, f);
+                setFEvIds(prev => prev.includes(fid) ? prev : [...prev, fid]);
+              } catch (err) { failures.push(f.name + "：" + (err instanceof Error ? err.message : "上传失败")); }
+            }
+            onNotify(failures.length ? failures.join("；") : "附件已归档");
+          }}>上传凭证附件</FileUploadButton>
           {fEvIds.map((fid) => (
             <Tag key={fid} closable onClose={() => setFEvIds((prev) => prev.filter((x) => x !== fid))}>
               凭证 #{fid}
@@ -1014,6 +1006,7 @@ export function CoffeePurchaseReceiptsPage({
 
       {/* 导入 ERP 采购入库单 Modal */}
       <Modal
+        centered
         open={impOpen}
         title="导入 ERP 采购入库单（CSV / Excel）"
         width={920}
@@ -1097,18 +1090,12 @@ export function CoffeePurchaseReceiptsPage({
             onChange={setImpWh}
           />
           {impAutoConfirm && packagingSelector}
-          <input
-            type="file"
-            accept=".csv,.xlsx"
-            onChange={(e) => {
-              setImpFile(e.target.files?.[0] ?? null);
-              setImpPreview(null);
-            }}
-          />
+
           <Checkbox checked={impAutoConfirm} onChange={(e) => setImpAutoConfirm(e.target.checked)}>
             导入后自动确认入库（按实收数量增加库存）
           </Checkbox>
         </Space>
+        <FileDropZone accept=".csv,.xlsx" disabled={impBusy} files={impFile?[impFile]:[]} onFiles={files=>{setImpFile(files[0]??null);setImpPreview(null);}}/>
         {impPreview && (
           <>
             <Space style={{ marginBottom: 8 }}>

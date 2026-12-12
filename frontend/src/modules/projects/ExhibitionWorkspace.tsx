@@ -1,3 +1,4 @@
+import { FileDropZone, FileUploadButton } from "../../shared/components/FileUpload";
 import { Alert, Button, Card, Col, Form, Input, Modal, Row, Select, Space, Table, Tabs, Tag } from "antd";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { apiFetch } from "../../shared/api/client";
@@ -104,7 +105,6 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
   const [ledgerPick,setLedgerPick]=useState<number[]>([]);
   const [notice,setNotice]=useState("");
   const [importing,setImporting]=useState(false);
-  const importInput=useRef<HTMLInputElement|null>(null);
   const [openProjectTabs,setOpenProjectTabs]=useState<number[]>([]);
   const [selected,setSelected]=useState<number>();
   const [entity,setEntity]=useState<number>();
@@ -160,8 +160,6 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
   const [contractPdfFile,setContractPdfFile]=useState<File|null>(null);
   const [pdfNotice,setPdfNotice]=useState("");
   const [contractText,setContractText]=useState("");
-  const [pdfDragging,setPdfDragging]=useState(false);
-  const contractPdfInput=useRef<HTMLInputElement|null>(null);
   const [fundingParties,setFundingParties]=useState<PartyItem[]>([]);
   const [expensePayers,setExpensePayers]=useState<{id:number;name:string}[]>([]);
   const [users,setUsers]=useState<UserProfile[]>([]);
@@ -517,7 +515,7 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
       }
       await loadProjects();
       setNotice(`导入完成：成功 ${created} 个${failed.length?"，失败 "+failed.length+" 个（"+failed.slice(0,3).join("；")+"）":""}。仅导入项目基础资料，预算、费用和会计数据不会通过 CSV 回写。`);
-    }catch(e){setFailure(msg(e))}finally{setImporting(false);if(importInput.current)importInput.current.value="";}
+    }catch(e){setFailure(msg(e))}finally{setImporting(false);}
   }
   const workspaceItems=[
     {key:"ledger",label:"会务清单",closable:false},
@@ -543,8 +541,7 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
         <Button onClick={()=>{setProjectQuery("");setStatusFilter(undefined);setTypeFilter(undefined);setEntityFilter(undefined);setDateFrom("");setDateTo("");setLedgerPick([])}}>重置</Button>
         {mode==="management"&&<>
           <Button type="primary" disabled={!canCreate} onClick={()=>open("project")}>新建项目</Button>
-          <Button loading={importing} disabled={!canCreate} onClick={()=>importInput.current?.click()}>导入</Button>
-          <input ref={importInput} type="file" accept=".csv,text/csv" style={{display:"none"}} onChange={e=>{const file=e.target.files?.[0];if(file)void importLedger(file);}}/>
+          <FileUploadButton title="导入会务清单" accept=".csv,text/csv" disabled={importing||!canCreate} onFiles={files=>importLedger(files[0])}>导入</FileUploadButton>
           <Button onClick={exportLedger}>导出</Button>
         </>}
         <Button onClick={()=>void loadProjects()}>刷新</Button>
@@ -816,7 +813,7 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
         <Alert style={{marginTop:12}} type="info" showIcon message="只创建费用记录并关联这张发票，不生成会计凭证或银行流水。实际公司付款仍按银行流水核对；个人垫付进入现有报销跟进。"/>
       </>}
     </Modal>
-    <Modal open={modal!==null} destroyOnClose width={modal==="project"||modal==="project-edit"?760:modal==="session"||modal==="session-edit"?640:modal==="contract"||modal==="contract-edit"?1120:520} className={modal==="project"||modal==="project-edit"||modal==="contract"||modal==="contract-edit"?"wos-project-modal":undefined} title={({project:"新建会议项目","project-edit":"编辑项目信息",session:"新增场次","session-edit":"编辑场次",release:"撤回领取",link:"项目内归入合同",expense:"费用登记",contract:"新建合同","contract-edit":"编辑合同",funding:"登记认缴投入",payment:"登记待核对收付款",task:"新建任务"} as Record<string,string>)[modal??""]} onCancel={()=>{if(!busy)setModal(null)}} onOk={()=>void save()} confirmLoading={busy} okText={modal==="project"||modal==="project-edit"||modal==="session"||modal==="session-edit"?"保存":"确定"} cancelText="取消">
+    <Modal centered open={modal!==null} destroyOnClose width={modal==="project"||modal==="project-edit"?760:modal==="session"||modal==="session-edit"?640:modal==="contract"||modal==="contract-edit"?1120:520} className={modal==="project"||modal==="project-edit"||modal==="contract"||modal==="contract-edit"?"wos-project-modal":undefined} title={({project:"新建会议项目","project-edit":"编辑项目信息",session:"新增场次","session-edit":"编辑场次",release:"撤回领取",link:"项目内归入合同",expense:"费用登记",contract:"新建合同","contract-edit":"编辑合同",funding:"登记认缴投入",payment:"登记待核对收付款",task:"新建任务"} as Record<string,string>)[modal??""]} onCancel={()=>{if(!busy)setModal(null)}} onOk={()=>void save()} confirmLoading={busy} okText={modal==="project"||modal==="project-edit"||modal==="session"||modal==="session-edit"?"保存":"确定"} cancelText="取消">
       {failure&&<Alert type="error" message={failure}/>}
       <Form form={form} layout="vertical">
         {(modal==="session"||modal==="session-edit")&&<>
@@ -900,12 +897,7 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
             <div className="wos-contract-recognition-hint">粘贴合同文字后，识别到的字段会填入左侧；未识别到的字段可手动补充。</div>
             <Input.TextArea className="wos-contract-recognition-input" value={contractText} placeholder="在此粘贴合同文字……" onChange={e=>{const text=e.target.value;setContractText(text);applyContractText(text)}}/>
             {pdfNotice&&<Alert type="info" showIcon message={pdfNotice} style={{marginTop:10}}/>}
-            <div className={"wos-contract-pdf-import"+(pdfDragging?" is-dragging":"")} onDragOver={e=>{e.preventDefault();setPdfDragging(true)}} onDragLeave={e=>{if(!e.currentTarget.contains(e.relatedTarget as Node|null))setPdfDragging(false)}} onDrop={e=>{e.preventDefault();setPdfDragging(false);const file=e.dataTransfer.files?.[0];if(file)attachContractPdf(file)}}>
-              <input ref={contractPdfInput} type="file" accept="application/pdf,.pdf" hidden onChange={e=>{const file=e.target.files?.[0];e.target.value="";if(file)attachContractPdf(file)}}/>
-              <Button onClick={()=>contractPdfInput.current?.click()}>添加合同 PDF 原件</Button>
-              <span>或将 PDF 拖到此处</span>
-              <span>{contractPdfFile?contractPdfFile.name:"保存合同后归档为原件，不自动识别内容"}</span>
-            </div>
+            <div style={{marginTop:12}}><FileDropZone accept="application/pdf,.pdf" files={contractPdfFile?[contractPdfFile]:[]} disabled={busy} onFiles={files=>{if(files[0])attachContractPdf(files[0]);}}/></div>
             <div className="wos-contract-recognition-footnote">PDF 仅作为合同原件存档；文字识别仅处理你粘贴的内容。</div>
           </aside>
         </div>}
