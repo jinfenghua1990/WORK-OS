@@ -68,19 +68,20 @@ export function LoginView({ onLoggedIn }: { onLoggedIn: (user: UserProfile) => v
       <section className="login-side">
         <div className="login-box">
           <h1>登录 Work-OS</h1>
-          <p className="login-hint">请使用员工账号登录。</p>
+          <p className="login-hint">用户名、姓名、手机号、邮箱均可登录。</p>
 
           <form onSubmit={handleSubmit} className="login-fields">
             <label htmlFor="studio-username">
               <UserOutlined />
-              员工账号
+              登录账号
             </label>
             <input
               id="studio-username"
               className="studio-input"
               value={username}
               onChange={(e) => setUsername(e.target.value)}
-              placeholder="输入员工账号"
+              placeholder="用户名 / 姓名 / 手机号 / 邮箱"
+              maxLength={128}
               autoComplete="username"
               autoFocus
               required

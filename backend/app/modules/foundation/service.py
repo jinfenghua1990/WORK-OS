@@ -10,6 +10,7 @@ from sqlalchemy import delete, func, or_, select, text, update
 from sqlalchemy.orm import Session
 
 from app.core.errors import AppError
+from app.core.login_limits import LoginAttemptLimiter
 from app.core.precision import quantize_tax_rate
 from app.core.security import generate_session_token, hash_password, hash_session_token, session_expiry, verify_password
 from app.modules.foundation.deps import CurrentUser
@@ -95,6 +96,60 @@ def get_user_roles(db: Session, user_id: int) -> list[str]:
     return sorted(rows)
 
 
+def normalize_phone(value: str | None) -> str | None:
+    if not value or not value.strip():
+        return None
+    normalized = re.sub(r"[\s()-]", "", value)
+    if not re.fullmatch(r"\+?[0-9]{5,15}", normalized):
+        raise AppError("INVALID_PHONE", "请输入有效手机号（可包含国际区号）", status_code=422)
+    return normalized
+
+
+def _login_aliases(username: str, display_name: str, email: str | None, phone: str | None) -> set[str]:
+    return {v.strip().lower() for v in (username, display_name, email, phone) if v and v.strip()}
+
+
+def _alias_match(values: set[str]):
+    return or_(*(func.lower(func.btrim(col)).in_(values)
+                 for col in (User.username, User.display_name, User.email, User.phone)))
+
+
+def resolve_login_user(db: Session, identifier: str) -> User | None:
+    identifier = identifier.strip()
+    if not identifier:
+        return None
+    # Existing exact usernames remain usable even if old display names overlap.
+    exact = db.scalar(select(User).where(User.username == identifier))
+    if exact is not None:
+        return exact
+    aliases = {identifier.lower()}
+    try:
+        phone = normalize_phone(identifier)
+        if phone:
+            aliases.add(phone)
+    except AppError:
+        pass
+    matches = db.scalars(select(User).where(_alias_match(aliases)).limit(2)).all()
+    return matches[0] if len(matches) == 1 else None
+
+
+def _validate_login_fields(db: Session, username: str, display_name: str, email: str | None,
+                           phone: str | None, existing: User | None = None) -> None:
+    if not username.strip() or not display_name.strip():
+        raise AppError("INVALID_LOGIN_IDENTIFIER", "用户名和姓名不能为空", status_code=422)
+    values = _login_aliases(username, display_name, email, phone)
+    if existing is not None:
+        # Do not lock out existing users because legacy names/emails are duplicated.
+        values -= _login_aliases(existing.username, existing.display_name, existing.email, existing.phone)
+    if not values:
+        return
+    stmt = select(User.id).where(_alias_match(values))
+    if existing is not None:
+        stmt = stmt.where(User.id != existing.id)
+    if db.scalar(stmt.limit(1)) is not None:
+        raise AppError("DUPLICATE_LOGIN_IDENTIFIER", "用户名、姓名、手机号或邮箱已被其他账户使用，请使用不重复的登录信息", status_code=409)
+
+
 def authenticate_user(
     db: Session,
     *,
@@ -102,10 +157,14 @@ def authenticate_user(
     password: str,
     ip_address: str | None,
     user_agent: str | None,
+    attempts: LoginAttemptLimiter | None = None,
 ) -> tuple[User, list[str], str]:
-    user = db.execute(select(User).where(User.username == username.strip())).scalar_one_or_none()
+    user = resolve_login_user(db, username)
+    account_key = f"account:{user.id}" if user is not None else None
+    if attempts is not None and account_key and not attempts.allow(account_key):
+        raise AppError("LOGIN_THROTTLED", "登录尝试过多，请稍后重试", status_code=429)
     if not user or not user.is_active or not verify_password(password, user.password_hash):
-        raise AppError("INVALID_CREDENTIALS", "用户名或密码错误", status_code=401)
+        raise AppError("INVALID_CREDENTIALS", "登录账号或密码错误", status_code=401)
 
     raw_token, token_hash = generate_session_token()
     sess = UserSession(
@@ -128,6 +187,8 @@ def authenticate_user(
         ip_address=ip_address,
     )
     db.commit()
+    if attempts is not None and account_key:
+        attempts.reset(account_key)
     return user, roles, raw_token
 
 
@@ -152,9 +213,10 @@ def logout_session(db: Session, *, raw_token: str | None, actor: CurrentUser | N
 
 
 def create_user(db: Session, req: UserCreateRequest, actor: CurrentUser) -> tuple[User, list[str]]:
-    exists = db.execute(select(User).where(User.username == req.username.strip())).scalar_one_or_none()
-    if exists:
-        raise AppError("DUPLICATE_USERNAME", f"用户名 {req.username} 已存在", status_code=409)
+    db.execute(text("LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE"))
+    phone = normalize_phone(req.phone)
+    email = req.email.strip() if req.email and req.email.strip() else None
+    _validate_login_fields(db, req.username, req.display_name, email, phone)
 
     role_rows = db.execute(select(Role).where(Role.code.in_(req.roles))).scalars().all()
     if len(role_rows) != len(set(req.roles)):
@@ -163,7 +225,8 @@ def create_user(db: Session, req: UserCreateRequest, actor: CurrentUser) -> tupl
     user = User(
         username=req.username.strip(),
         display_name=req.display_name.strip(),
-        email=req.email,
+        email=email,
+        phone=phone,
         password_hash=hash_password(req.password),
         is_active=True,
     )
@@ -181,7 +244,7 @@ def create_user(db: Session, req: UserCreateRequest, actor: CurrentUser) -> tupl
         action="user.create",
         resource_type="user",
         resource_id=user.id,
-        after_snapshot={"username": user.username, "display_name": user.display_name, "roles": assigned},
+        after_snapshot={"username": user.username, "display_name": user.display_name, "email": user.email, "phone": user.phone, "roles": assigned},
         ip_address=actor.ip_address,
     )
     db.commit()
@@ -190,14 +253,19 @@ def create_user(db: Session, req: UserCreateRequest, actor: CurrentUser) -> tupl
 
 
 def update_user(db: Session, user_id: int, req: UserUpdateRequest, actor: CurrentUser) -> tuple[User, list[str]]:
+    db.execute(text("LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE"))
     user = db.get(User, user_id)
     if not user:
         raise AppError("USER_NOT_FOUND", "账号不存在", status_code=404)
-    before = {"username": user.username, "display_name": user.display_name, "email": user.email,
+    before = {"username": user.username, "display_name": user.display_name, "email": user.email, "phone": user.phone,
               "is_active": user.is_active, "roles": get_user_roles(db, user_id)}
-    duplicate = db.execute(select(User).where(User.username == req.username.strip(), User.id != user_id)).scalar_one_or_none()
-    if duplicate:
-        raise AppError("DUPLICATE_USERNAME", f"用户名 {req.username} 已被占用", status_code=409)
+    phone = normalize_phone(req.phone) if "phone" in req.model_fields_set else user.phone
+    email = req.email.strip() if req.email and req.email.strip() else None
+    # A changed username may not claim a different account's exact username,
+    # even when that value already appeared as one of this account's old aliases.
+    if req.username.strip() != user.username and db.scalar(select(User.id).where(User.username == req.username.strip(), User.id != user_id)) is not None:
+        raise AppError("DUPLICATE_LOGIN_IDENTIFIER", "用户名已被占用", status_code=409)
+    _validate_login_fields(db, req.username, req.display_name, email, phone, user)
     role_rows = db.execute(select(Role).where(Role.code.in_(req.roles))).scalars().all()
     if len(role_rows) != len(set(req.roles)):
         raise AppError("INVALID_ROLE", "包含未定义的 RBAC 角色代码", status_code=400)
@@ -206,7 +274,8 @@ def update_user(db: Session, user_id: int, req: UserUpdateRequest, actor: Curren
 
     user.username = req.username.strip()
     user.display_name = req.display_name.strip()
-    user.email = req.email.strip() if req.email and req.email.strip() else None
+    user.email = email
+    user.phone = phone
     user.is_active = req.is_active
     db.execute(delete(UserRole).where(UserRole.user_id == user_id))
     db.flush()
@@ -225,7 +294,7 @@ def update_user(db: Session, user_id: int, req: UserUpdateRequest, actor: Curren
         resource_id=user_id,
         before_snapshot=before,
         after_snapshot={"username": user.username, "display_name": user.display_name,
-                        "email": user.email, "is_active": user.is_active, "roles": assigned},
+                        "email": user.email, "phone": user.phone, "is_active": user.is_active, "roles": assigned},
         ip_address=actor.ip_address,
     )
     db.commit()

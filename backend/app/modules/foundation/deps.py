@@ -39,7 +39,7 @@ def get_session_profile(request: Request, db: Session = Depends(get_db)) -> User
         raise AppError("UNAUTHORIZED", "请先登录后再访问此接口", status_code=401)
 
     rows = db.execute(
-        select(User.id, User.username, User.display_name, User.email, User.is_active, User.created_at, Role.code)
+        select(User.id, User.username, User.display_name, User.email, User.phone, User.is_active, User.created_at, Role.code)
         .select_from(UserSession)
         .join(User, User.id == UserSession.user_id)
         .outerjoin(UserRole, UserRole.user_id == User.id)
@@ -60,6 +60,7 @@ def get_session_profile(request: Request, db: Session = Depends(get_db)) -> User
         username=user.username,
         display_name=user.display_name,
         email=user.email,
+        phone=user.phone,
         is_active=user.is_active,
         created_at=user.created_at,
         roles=sorted(row.code for row in rows if row.code is not None),

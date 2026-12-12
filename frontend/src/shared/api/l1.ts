@@ -68,6 +68,7 @@ export interface UserProfile {
   username: string;
   display_name: string;
   email: string | null;
+  phone?: string | null;
   is_active: boolean;
   roles: string[];
   created_at: string;
@@ -336,7 +337,7 @@ export const l1Api = {
   }) => req<TaxRateItem>("/api/v1/foundation/tax-rates", { method: "POST", body: JSON.stringify(payload) }),
 
   users: () => req<UserProfile[]>("/api/v1/foundation/users"),
-  updateUser: (id: number, payload: { username: string; display_name: string; email: string | null; is_active: boolean; roles: string[] }) =>
+  updateUser: (id: number, payload: { username: string; display_name: string; email: string | null; phone?: string | null; is_active: boolean; roles: string[] }) =>
     req<UserProfile>(`/api/v1/foundation/users/${id}`, { method: "PATCH", body: JSON.stringify(payload) }),
   resetUserPassword: (id: number, password: string, reason: string) =>
     req<UserProfile>(`/api/v1/foundation/users/${id}/reset-password`, { method: "POST", body: JSON.stringify({ password, reason }) }),
@@ -352,6 +353,7 @@ export const l1Api = {
     username: string;
     display_name: string;
     email?: string;
+    phone?: string;
     password: string;
     roles: string[];
   }) => req<UserProfile>("/api/v1/foundation/users", { method: "POST", body: JSON.stringify(payload) }),
