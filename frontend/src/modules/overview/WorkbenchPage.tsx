@@ -6,7 +6,6 @@ import {
   CalendarOutlined,
   ClusterOutlined,
   ContainerOutlined,
-  DeploymentUnitOutlined,
   FileDoneOutlined,
   FileSearchOutlined,
   FileTextOutlined,
@@ -18,27 +17,8 @@ import {
   StarFilled,
   StarOutlined,
 } from "@ant-design/icons";
+import { canonicalPath } from "../../app/navigation";
 import "./workbench.css";
-
-/** 纸张与文件夹插画，纯 CSS 绘制，零依赖。 */
-function PaperStack() {
-  return (
-    <div className="wb-paper-stack" aria-hidden="true">
-      <i className="wb-file-back" />
-      <i className="wb-paper wb-far" />
-      <i className="wb-paper wb-near">
-        <b />
-        <b />
-        <b />
-      </i>
-      <i className="wb-file-front">
-        <b />
-        <b />
-      </i>
-      <i className="wb-file-clip" />
-    </div>
-  );
-}
 
 type WorkbenchEntry = { path: string; label: string; detail: string; icon: React.ReactNode };
 
@@ -103,15 +83,15 @@ const GROUPS: { key: string; label: string; rows: WorkbenchEntry[] }[] = [
     label: "采购与销售",
     rows: [
       {
-        path: "/coffee/purchase/finished",
-        label: "采购正品",
-        detail: "成品采购、到货建批与运费资本化",
+        path: "/coffee/purchase/receipts",
+        label: "采购入库",
+        detail: "商品到仓、核对与入库",
         icon: <ShoppingCartOutlined />,
       },
       {
-        path: "/coffee/purchase/consumable",
-        label: "采购耗材",
-        detail: "包材耗材采购与到货入库",
+        path: "/coffee/purchase/records",
+        label: "入库记录",
+        detail: "查询入库单、草稿与冲销记录",
         icon: <ShoppingCartOutlined />,
       },
       {
@@ -122,7 +102,7 @@ const GROUPS: { key: string; label: string; rows: WorkbenchEntry[] }[] = [
       },
       {
         path: "/coffee/sales",
-        label: "31列销售明细账",
+        label: "销售明细账",
         detail: "订单事实与销售明细",
         icon: <ShopOutlined />,
       },
@@ -151,16 +131,16 @@ const GROUPS: { key: string; label: string; rows: WorkbenchEntry[] }[] = [
         icon: <ProjectOutlined />,
       },
       {
-        path: "/projects/alsvid",
-        label: "ALSVID 业务对接",
-        detail: "外部系统事件入账",
+        path: "/projects/alsvid/invoices",
+        label: "ALSVID 发票收件箱",
+        detail: "查看与处理业务发票",
         icon: <ClusterOutlined />,
       },
       {
-        path: "/external/boundaries",
-        label: "独立系统边界台账",
-        detail: "跨库直连边界声明",
-        icon: <DeploymentUnitOutlined />,
+        path: "/projects/meetings/calendar",
+        label: "会议日历",
+        detail: "查看会务档期与安排",
+        icon: <CalendarOutlined />,
       },
     ],
   },
@@ -176,7 +156,7 @@ function readPins(): string[] {
     if (raw) {
       const parsed: unknown = JSON.parse(raw);
       if (Array.isArray(parsed)) {
-        return parsed.filter((p): p is string => typeof p === "string");
+        return [...new Set(parsed.filter((p): p is string => typeof p === "string").map(canonicalPath))];
       }
     }
   } catch {
@@ -225,45 +205,12 @@ export function WorkbenchPage({
   );
 
   const sideRows = showRecent ? recentRows : pinnedRows;
-  const today = new Intl.DateTimeFormat("zh-CN", {
-    month: "long",
-    day: "numeric",
-    weekday: "long",
-  }).format(new Date());
-
   return (
     <div className="wb-root">
-      <section className="wb-cover">
-        <div className="wb-cover-copy">
-          <div className="wb-cover-date">
-            <CalendarOutlined />
-            {today}
-          </div>
-          <h1>经营工作台</h1>
-          <div className="wb-cover-actions">
-            <button type="button" className="wb-cover-primary" onClick={() => onNavigate("/ledger/approvals")}>
-              我的待办
-              <ArrowRightOutlined />
-            </button>
-            <button type="button" onClick={() => onNavigate("/evidence/files")}>
-              查看原始凭证
-            </button>
-          </div>
-        </div>
-        <div className="wb-cover-art">
-          <PaperStack />
-        </div>
-      </section>
-
       <section className="wb-card">
         <div className="wb-card-heading">
-          <span className="wb-head-symbol">
-            <BookOutlined />
-          </span>
-          <h2>业务工作簿</h2>
-          <span className="wb-head-count">{ALL_ROWS.length} 个业务入口</span>
+          <h1>经营工作台</h1>
         </div>
-
         <div className="wb-groups">
           {GROUPS.map((group) => (
             <div key={group.key} className="wb-group">

@@ -76,16 +76,16 @@ export const NAV_DOMAINS: NavDomain[] = [
   {
     key: "overview",
     label: "经营总览",
-    tag: "L6 决策层",
+    tag: "",
     icon: ic(CompassOutlined),
-    defaultPath: "/workbench",
+    defaultPath: "/",
     group: "overview",
     sections: [
       {
-        title: "决策与驾驶舱",
+        title: "常用功能",
         items: [
           {
-            path: "/workbench",
+            path: "/",
             label: "经营工作台",
             subtitle: "按业务工作簿组织的日常入口：原始凭证、资金、发票、账簿与常用收藏",
             icon: ic(AppstoreOutlined),
@@ -93,7 +93,7 @@ export const NAV_DOMAINS: NavDomain[] = [
             domainLabel: "经营总览",
           },
           {
-            path: "/",
+            path: "/cockpit",
             label: "经营驾驶舱",
             subtitle: "集团实时营收、资金池余额、今日待办直达与月结就绪度",
             icon: ic(FundProjectionScreenOutlined),
@@ -200,6 +200,14 @@ export const NAV_DOMAINS: NavDomain[] = [
         title: "库存",
         collapsible: true,
         items: [
+          {
+            path: "/coffee/inventory",
+            label: "库存批次",
+            subtitle: "查看批次余量与成本",
+            icon: ic(ContainerOutlined),
+            domainKey: "coffee",
+            domainLabel: "咖啡项目",
+          },
           {
             path: "/coffee/inventory/finished",
             label: "正品库存",
@@ -627,13 +635,27 @@ export const ALL_NAV_ITEMS: NavItem[] = NAV_DOMAINS.flatMap((d) =>
   d.sections.flatMap((s) => s.items),
 );
 
+export function canonicalPath(pathname: string): string {
+  const path = pathname.split("?")[0];
+  switch (path) {
+    case "/workbench":
+      return "/";
+    case "/coffee/procurement":
+    case "/coffee/purchase/finished":
+    case "/coffee/purchase/consumable":
+      return "/coffee/purchase/receipts";
+    default:
+      return path;
+  }
+}
+
 export function findNavItem(pathname: string): NavItem {
-  const clean = pathname.split("?")[0];
+  const clean = canonicalPath(pathname);
   return ALL_NAV_ITEMS.find((item) => item.path === clean) ?? ALL_NAV_ITEMS[0];
 }
 
 export function findDomainByPath(pathname: string): NavDomain {
-  const clean = pathname.split("?")[0];
+  const clean = canonicalPath(pathname);
   return (
     NAV_DOMAINS.find((d) =>
       d.sections.some((s) => s.items.some((i) => i.path === clean)),

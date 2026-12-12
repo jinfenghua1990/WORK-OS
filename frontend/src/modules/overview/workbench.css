@@ -1,207 +1,9 @@
-/*
- * 经营工作台（首页）—— 视觉移植自 D:\Work-OS-V3\frontend-studio（8381）的 Overview。
- *
- * 全部类名加 `wb-` 前缀，与 theme.css 零重名；
- * 不含 :root / body / 元素选择器，只影响本页。
- * 布局为全宽平铺：封面铺满，业务入口按分组平铺成自适应网格。
- */
-
 .wb-root {
   display: flex;
   flex-direction: column;
   gap: 14px;
   width: 100%;
 }
-
-/* ══════════════ 顶部封面 ══════════════ */
-
-.wb-cover {
-  position: relative;
-  isolation: isolate;
-  overflow: hidden;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  min-height: 158px;
-  padding: 18px 24px;
-  border-radius: 11px;
-  color: #fff;
-  background: linear-gradient(107deg, #192a42 15%, #233955 70%, #2f4465);
-  box-shadow: 0 2px 10px rgba(25, 42, 66, 0.16);
-}
-
-.wb-cover-copy {
-  position: relative;
-  z-index: 2;
-  min-width: 0;
-}
-
-.wb-cover-date {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  color: #cbdaeb;
-  font-size: 13px;
-}
-
-.wb-cover-copy h1 {
-  margin: 7px 0 14px;
-  font-size: clamp(25px, 2.1vw, 33px);
-  line-height: 1.25;
-  font-weight: 700;
-  color: #fff;
-  letter-spacing: 0;
-}
-
-.wb-cover-actions {
-  display: flex;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.wb-cover-actions button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  padding: 5px 11px;
-  border-radius: 5px;
-  font-size: 13px;
-  line-height: 20px;
-  cursor: pointer;
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid #77879e;
-  color: #fff;
-  transition: filter 0.14s ease;
-}
-
-.wb-cover-actions button:hover {
-  filter: brightness(1.12);
-}
-
-.wb-cover-actions .wb-cover-primary {
-  background: #f0c879;
-  border-color: #f0c879;
-  color: #2e291e;
-  font-weight: 650;
-}
-
-/* 封面右侧纸张插画 */
-.wb-cover-art {
-  position: absolute;
-  inset: 0 0 0 50%;
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  padding-right: clamp(16px, 7vw, 124px);
-  pointer-events: none;
-  background: repeating-linear-gradient(135deg, transparent 0 34px, rgba(255, 255, 255, 0.03) 34px 35px);
-}
-
-.wb-paper-stack {
-  position: relative;
-  width: 180px;
-  height: 138px;
-  transform: rotate(-8deg);
-}
-
-.wb-paper-stack i {
-  display: block;
-  position: absolute;
-}
-
-.wb-file-back {
-  inset: 34px 5px 5px 8px;
-  border-radius: 6px;
-  background: #ba904c;
-  transform: skew(-4deg);
-  box-shadow: 0 10px 20px rgba(12, 23, 41, 0.32);
-}
-
-.wb-file-back::before {
-  content: "";
-  display: block;
-  position: absolute;
-  top: -7px;
-  left: 0;
-  width: 65px;
-  height: 15px;
-  border-radius: 5px;
-  background: inherit;
-}
-
-.wb-paper {
-  width: 128px;
-  height: 92px;
-  border: 1px solid #bac4d1;
-  border-radius: 4px;
-  box-shadow: 1px 2px 4px rgba(24, 37, 57, 0.15);
-}
-
-.wb-paper.wb-far {
-  top: 15px;
-  left: 35px;
-  background: #c6d3e0;
-  transform: rotate(13deg);
-}
-
-.wb-paper.wb-near {
-  top: 10px;
-  left: 20px;
-  padding: 16px 15px;
-  background: #faf8ee;
-  transform: rotate(-4deg);
-}
-
-.wb-paper.wb-near b {
-  display: block;
-  width: 75%;
-  height: 3px;
-  margin-bottom: 6px;
-  background: #c1c9cb;
-}
-
-.wb-paper.wb-near b:first-child {
-  width: 38%;
-  height: 5px;
-  background: #667b9b;
-}
-
-.wb-file-front {
-  inset: 63px 2px 3px 6px;
-  transform: skew(-5deg);
-  border: 1px solid #e0bc7d;
-  border-radius: 5px 5px 8px 8px;
-  background: linear-gradient(170deg, #f6d697, #daac66);
-  padding: 20px 17px;
-}
-
-.wb-file-front b {
-  display: block;
-  width: 37px;
-  height: 3px;
-  margin-bottom: 4px;
-  background: #835f2f;
-  opacity: 0.8;
-}
-
-.wb-file-front b + b {
-  width: 22px;
-  opacity: 0.48;
-}
-
-.wb-file-clip {
-  right: 20px;
-  top: 59px;
-  width: 10px;
-  height: 27px;
-  border: 2px solid #e7edf1;
-  border-radius: 6px;
-  box-shadow: 1px 1px 2px rgba(88, 70, 37, 0.4);
-  transform: rotate(6deg);
-}
-
-/* ══════════════ 卡片 ══════════════ */
 
 .wb-card {
   background: var(--bg-surface);
@@ -219,6 +21,7 @@
   flex-wrap: wrap;
 }
 
+.wb-card-heading h1,
 .wb-card-heading h2 {
   margin: 0;
   font-size: 17px;
@@ -242,12 +45,6 @@
 .wb-head-symbol.wb-ochre {
   background: #f8efdc;
   color: #866020;
-}
-
-.wb-head-count {
-  margin-left: auto;
-  font-size: 12px;
-  color: var(--text-subtle);
 }
 
 /* ══════════════ 分组平铺 ══════════════ */
@@ -466,19 +263,9 @@
 }
 
 @media (max-width: 620px) {
-  .wb-cover {
-    min-height: 132px;
-    padding: 15px;
-  }
-  .wb-cover-art {
-    display: none;
-  }
   .wb-tiles,
   .wb-saved-grid {
     grid-template-columns: 1fr;
-  }
-  .wb-head-count {
-    display: none;
   }
   .wb-tabs {
     margin-left: 0;

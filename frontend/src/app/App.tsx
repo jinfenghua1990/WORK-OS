@@ -3,10 +3,11 @@ import { Component, Fragment, lazy, type ReactNode, Suspense, useCallback, useEf
 import { BrowserRouter, Navigate, useLocation, useNavigate } from "react-router-dom";
 import { ALL_NAV_ITEMS, findDomainByPath, findNavItem, NAV_DOMAINS } from "./navigation";
 import { LoginView } from "../modules/foundation/LoginView";
-import { CockpitPage, PlannedStagePage } from "../modules/overview/OverviewAndPlannedViews";
 import { WorkbenchPage } from "../modules/overview/WorkbenchPage";
-import { l1Api, type HealthResponse, type UserProfile } from "../shared/api/l1";
+import { l1Api, type UserProfile } from "../shared/api/l1";
 
+const CockpitPage = lazy(() => import("../modules/overview/OverviewAndPlannedViews").then(m => ({ default: m.CockpitPage })));
+const PlannedStagePage = lazy(() => import("../modules/overview/OverviewAndPlannedViews").then(m => ({ default: m.PlannedStagePage })));
 const SixStageImportPage = lazy(() => import("../modules/evidence/EvidenceViews").then(m => ({ default: m.SixStageImportPage })));
 const OriginalArchive = lazy(() => import("../modules/evidence/OriginalArchive").then(m => ({ default: m.OriginalArchive })));
 const AuditLogPage = lazy(() => import("../modules/foundation/FoundationViews").then(m => ({ default: m.AuditLogPage })));
@@ -129,6 +130,10 @@ function CommandPalette({
   );
 }
 
+const appEnv = document.getElementById("root")?.dataset.environment;
+const environment = appEnv === "production" ? "正式环境" :
+  appEnv === "development" || appEnv === "test" ? "测试环境" : "";
+
 function AuthenticatedWorkbench({
   user,
   onLogout,
@@ -139,16 +144,6 @@ function AuthenticatedWorkbench({
   const location = useLocation();
   const navigate = useNavigate();
 
-  const [health, setHealth] = useState<HealthResponse | null>(null);
-  useEffect(() => {
-    let active = true;
-    l1Api.health().then(data => { if (active) setHealth(data); }).catch(() => {
-      if (active) setHealth(null);
-    });
-    return () => { active = false; };
-  }, []);
-  const environment = health?.app_env === "production" ? "正式环境" :
-    health?.app_env === "development" || health?.app_env === "test" ? "测试环境" : "环境未确认";
   const [cmdOpen, setCmdOpen] = useState(false);
   const [openTabs, setOpenTabs] = useState<string[]>(["/"]);
   const [toast, setToast] = useState<string | null>(null);
@@ -179,11 +174,11 @@ function AuthenticatedWorkbench({
 
   useEffect(() => {
     setOpenTabs((prev) =>
-      prev.includes(currentItem.path) ? prev : [...prev, currentItem.path].slice(-8),
+      prev.includes(currentItem.path) ? prev : ["/", ...prev.slice(1).slice(-6), currentItem.path],
     );
   }, [currentItem.path]);
 
-  // 导航到折叠分组内的页面时自动展开（如标签页/搜索直达采购正品）
+  // 导航到折叠分组内的页面时自动展开
   useEffect(() => {
     const domain = NAV_DOMAINS.find((d) => d.sections.some((s) => s.items.some((i) => i.path === currentItem.path)));
     if (!domain) return;
@@ -196,35 +191,23 @@ function AuthenticatedWorkbench({
 
   const goPath = useCallback(
     (path: string) => {
-      const cleanPath = path.split("?")[0];
-      setOpenTabs((prev) => (prev.includes(cleanPath) ? prev : [...prev, cleanPath].slice(-8)));
       navigate(path);
     },
     [navigate],
   );
 
-  useEffect(() => {
-    if (location.pathname === "/coffee/procurement") {
-      navigate("/coffee/purchase/finished", { replace: true });
-    }
-  }, [location.pathname, navigate]);
-
   const closeTab = (path: string) => {
     if (path === "/") return;
-    setOpenTabs((prev) => {
-      const next = prev.filter((p) => p !== path);
-      if (location.pathname === path) {
-        navigate(next[next.length - 1] || "/");
-      }
-      return next.length > 0 ? next : ["/"];
-    });
+    const next = openTabs.filter((p) => p !== path);
+    setOpenTabs(next);
+    if (currentItem.path === path) navigate(next[next.length - 1] || "/");
   };
 
   const renderPage = () => {
     switch (currentItem.path) {
-      case "/":
+      case "/cockpit":
         return <CockpitPage onNavigate={goPath} />;
-      case "/workbench":
+      case "/":
         return <WorkbenchPage onNavigate={goPath} openTabs={openTabs} />;
       case "/foundation/master-data":
         return <MasterDataPage onNotify={showToast} />;
@@ -298,8 +281,6 @@ function AuthenticatedWorkbench({
       case "/coffee/recipes":
         return <CoffeePackagingRecipePage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       case "/coffee/purchase/receipts":
-      case "/coffee/purchase/finished":
-      case "/coffee/purchase/consumable":
         return <CoffeePurchaseReceiptsPage key="receipts" mode="receipts" currentUser={user} onNotify={showToast} />;
       case "/coffee/purchase/records":
         return <CoffeePurchaseReceiptsPage key="records" mode="records" currentUser={user} onNotify={showToast} />;
@@ -327,6 +308,7 @@ function AuthenticatedWorkbench({
   const handleLogoutClick = async () => {
     try {
       await l1Api.logout();
+      navigate("/", { replace: true });
       onLogout();
     } catch {
       window.alert("退出未完成，请检查网络后重试。");
@@ -341,9 +323,8 @@ function AuthenticatedWorkbench({
             <div className="wos-logo-mark">W</div>
             <div className="wos-brand-text">
               <div className="wos-brand-title">
-                Work-OS <span className="wos-brand-ver">2.0</span>
+                Work-OS {environment && <span className="wos-brand-ver">{environment}</span>}
               </div>
-              <div className="wos-brand-sub">阶段 5 · L4 咖啡销售与出库运行中</div>
             </div>
           </div>
 
@@ -399,7 +380,7 @@ function AuthenticatedWorkbench({
                 {currentDomain.icon}
                 <span>{currentDomain.label}</span>
               </div>
-              <span className="wos-side-domain-tag">{currentDomain.tag}</span>
+              {currentDomain.tag && <span className="wos-side-domain-tag">{currentDomain.tag}</span>}
             </div>
 
             {currentDomain.sections.map((sec, idx) => {
@@ -444,20 +425,6 @@ function AuthenticatedWorkbench({
             })}
           </div>
 
-          <div className="wos-sidebar-footer">
-            <div className="wos-sidebar-footer-row">
-              <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>运行环境</span>
-              <span className="mono" style={{ fontWeight: 700, color: "var(--brand-primary)" }}>
-                {environment}
-              </span>
-            </div>
-            <div className="wos-sidebar-footer-row">
-              <span>对象存储</span>
-              <span className="mono" style={{ color: "#059669", fontWeight: 600 }}>
-                {health?.storage_backend === "r2" ? "Cloudflare R2" : health?.storage_backend === "local" ? "本地" : "未确认"}
-              </span>
-            </div>
-          </div>
         </aside>
 
         <div className="wos-workspace-col">
@@ -487,9 +454,6 @@ function AuthenticatedWorkbench({
                   </div>
                 );
               })}
-            </div>
-            <div className="wos-preview-notice">
-              <span>{health?.app_name ?? "WORK-OS"} · {environment}</span>
             </div>
           </div>
 

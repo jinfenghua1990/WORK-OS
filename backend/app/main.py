@@ -217,7 +217,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                     invalid_session = True
 
             html = index_html.read_text(encoding="utf-8").replace(
-                '<div id="root">', f'<div id="root" data-session="{escape(profile, quote=True)}">', 1
+                '<div id="root">',
+                f'<div id="root" data-session="{escape(profile, quote=True)}" data-environment="{settings.app_env}">', 1
             )
             response = HTMLResponse(html, headers={"Cache-Control": "private, no-store", "Vary": "Cookie"})
             if invalid_session:
