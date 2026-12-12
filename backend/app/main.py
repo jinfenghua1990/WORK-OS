@@ -18,6 +18,7 @@ from app.core.errors import register_exception_handlers
 from app.core.system_models import SystemMeta
 from app.modules import accountant_pack, analytics, coffee, evidence, foundation, ledger, projects, treasury
 from app.modules.business_bridge.router import router as business_bridge_router
+from app.modules.foundation.deps import CurrentUser, get_current_user
 
 ROADMAP_STAGES = [
     {"stage": 0, "layer": "Core", "title": "全新工程及公共框架", "acceptance": "能稳定运行", "status": "done"},
@@ -72,7 +73,10 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         }
 
     @app.get("/api/v1/system/monitor", tags=["system"])
-    def system_monitor(db: Session = Depends(get_db)) -> dict[str, object]:
+    def system_monitor(
+        _: CurrentUser = Depends(get_current_user),
+        db: Session = Depends(get_db),
+    ) -> dict[str, object]:
         repo_root = Path(__file__).resolve().parents[2]
         db_ok = False
         revision: str | None = None
