@@ -568,13 +568,14 @@ type UserDraft = {
   username: string;
   display_name: string;
   email: string;
+  phone: string;
   is_active: boolean;
   roles: string[];
 };
 
 export function RbacUsersPage({ onNotify }: NotifyProps) {
   const [creating, setCreating] = useState(false);
-  const [newUser, setNewUser] = useState({username:"", display_name:"", email:"", password:"", role:""});
+  const [newUser, setNewUser] = useState({username:"", display_name:"", email:"", phone:"", password:"", role:""});
   const [users, setUsers] = useState<UserProfile[]>([]);
   const [roles, setRoles] = useState<RoleItem[]>([]);
   const [memberships, setMemberships] = useState<Membership[]>([]);
@@ -627,8 +628,8 @@ export function RbacUsersPage({ onNotify }: NotifyProps) {
     }
     setBusy(true);
     try {
-      const user = await l1Api.createUser({username:newUser.username.trim(), display_name:newUser.display_name.trim(), email:newUser.email.trim()||undefined, password:newUser.password, roles:[newUser.role]});
-      setNewUser({username:"",display_name:"",email:"",password:"",role:""});
+      const user = await l1Api.createUser({username:newUser.username.trim(), display_name:newUser.display_name.trim(), email:newUser.email.trim()||undefined, phone:newUser.phone.trim()||undefined, password:newUser.password, roles:[newUser.role]});
+      setNewUser({username:"",display_name:"",email:"",phone:"",password:"",role:""});
       setCreating(false);
       onNotify(`账号 ${user.username} 已创建，请为其配置业务权限`);
       await reload();
@@ -667,7 +668,7 @@ export function RbacUsersPage({ onNotify }: NotifyProps) {
 
   function beginEdit(u: UserProfile) {
     setEditing(u.id);
-    setDraft({ username: u.username, display_name: u.display_name, email: u.email ?? "", is_active: u.is_active, roles: [...u.roles] });
+    setDraft({ username: u.username, display_name: u.display_name, email: u.email ?? "", phone: u.phone ?? "", is_active: u.is_active, roles: [...u.roles] });
   }
 
   async function saveEdit(u: UserProfile) {
@@ -678,6 +679,7 @@ export function RbacUsersPage({ onNotify }: NotifyProps) {
         username: draft.username.trim(),
         display_name: draft.display_name.trim(),
         email: draft.email.trim() || null,
+        phone: draft.phone.trim() || null,
         is_active: draft.is_active,
         roles: draft.roles,
       });
@@ -727,13 +729,13 @@ export function RbacUsersPage({ onNotify }: NotifyProps) {
       <div className="wos-page-header">
         <div>
           <div className="wos-page-title-row">
-            <h1 className="wos-page-title">具名账号与权限</h1>
+            <h1 className="wos-page-title">账户与权限</h1>
             <span className="pill pill-success">
               <SafetyCertificateOutlined /> 具名操作留痕
             </span>
           </div>
           <p className="wos-page-subtitle">
-            {users.length} 个具名账号 · {roles.length} 级标准角色 · 项目范围授权在账号行内配置，所有写操作以具名账号计入只追加审计流
+            {users.length} 个账户 · {roles.length} 个角色 · 用户名、姓名、手机号、邮箱均可登录，所有操作保留账户审计记录
           </p>
         </div>
         <div><button className="btn btn-primary" onClick={() => setCreating(true)}>新增账号</button>{" "}<button className="btn" onClick={() => void reload()}>
@@ -742,15 +744,16 @@ export function RbacUsersPage({ onNotify }: NotifyProps) {
       </div>
 
       {creating && <div className="card" style={{padding:16,marginBottom:16}}>
-        <h3>新增具名账号</h3>
+        <h3>新增账户</h3>
         <div style={{display:"flex",gap:12,flexWrap:"wrap",alignItems:"end"}}>
           <label>用户名<input className="wos-input" value={newUser.username} onChange={e=>setNewUser({...newUser,username:e.target.value})} placeholder="登录用户名" maxLength={64}/></label>
           <label>姓名<input className="wos-input" value={newUser.display_name} onChange={e=>setNewUser({...newUser,display_name:e.target.value})} placeholder="人员姓名" maxLength={64}/></label>
+          <label>手机号（选填）<input className="wos-input" type="tel" value={newUser.phone} onChange={e=>setNewUser({...newUser,phone:e.target.value})} maxLength={32}/></label>
           <label>邮箱（选填）<input className="wos-input" type="email" value={newUser.email} onChange={e=>setNewUser({...newUser,email:e.target.value})} maxLength={128}/></label>
           <label>初始密码<input className="wos-input" type="password" autoComplete="new-password" value={newUser.password} onChange={e=>setNewUser({...newUser,password:e.target.value})} placeholder="至少 8 位" maxLength={128}/></label>
           <label>角色<select className="wos-input" value={newUser.role} onChange={e=>setNewUser({...newUser,role:e.target.value})}><option value="">请选择角色</option>{roles.map(r=><option key={r.code} value={r.code}>{r.name}</option>)}</select></label>
           <button className="btn btn-primary" disabled={busy} onClick={()=>void createUser()}>保存</button>
-          <button className="btn" disabled={busy} onClick={()=>{setCreating(false);setNewUser({username:"",display_name:"",email:"",password:"",role:""})}}>取消</button>
+          <button className="btn" disabled={busy} onClick={()=>{setCreating(false);setNewUser({username:"",display_name:"",email:"",phone:"",password:"",role:""})}}>取消</button>
         </div>
       </div>}
 
@@ -762,6 +765,7 @@ export function RbacUsersPage({ onNotify }: NotifyProps) {
                 <tr>
                   <th>用户名</th>
                   <th>姓名</th>
+                  <th>手机号</th>
                   <th>邮箱</th>
                   <th>RBAC 角色</th>
                   <th>状态</th>
@@ -774,7 +778,8 @@ export function RbacUsersPage({ onNotify }: NotifyProps) {
                   <tr key={u.id}>
                     <td><input className="wos-input mono" style={{ width: 150 }} value={draft.username} onChange={(e) => setDraft({ ...draft, username: e.target.value })} /></td>
                     <td><input className="wos-input" style={{ width: 120 }} value={draft.display_name} onChange={(e) => setDraft({ ...draft, display_name: e.target.value })} /></td>
-                    <td><input className="wos-input" style={{ width: 190 }} value={draft.email} onChange={(e) => setDraft({ ...draft, email: e.target.value })} /></td>
+                    <td><input className="wos-input" type="tel" style={{ width: 145, minWidth: 0 }} value={draft.phone} onChange={(e) => setDraft({ ...draft, phone: e.target.value })} maxLength={32} /></td>
+                    <td><input className="wos-input" type="email" style={{ width: 190, minWidth: 0 }} value={draft.email} onChange={(e) => setDraft({ ...draft, email: e.target.value })} /></td>
                     <td>
                       <select
                         className="wos-input"
@@ -806,6 +811,7 @@ export function RbacUsersPage({ onNotify }: NotifyProps) {
                   <tr key={u.id}>
                     <td className="mono cell-primary">{u.username}</td>
                     <td className="cell-primary">{u.display_name}</td>
+                    <td style={{ color: "var(--text-secondary)" }}>{u.phone ?? "—"}</td>
                     <td style={{ color: "var(--text-secondary)" }}>{u.email ?? "—"}</td>
                     <td>
                       {u.roles.map((rc) => (

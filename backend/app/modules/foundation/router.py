@@ -57,7 +57,8 @@ def foundation_status() -> dict[str, object]:
 @router.post("/auth/login", response_model=UserOut)
 def login(payload: LoginRequest, request: Request, response: Response, db: Session = Depends(get_db)) -> UserOut:
     attempts = request.app.state.login_attempts
-    if not attempts.allow(payload.username):
+    attempt_key = "identifier:" + payload.username.strip().lower()
+    if not attempts.allow(attempt_key):
         raise AppError("LOGIN_THROTTLED", "登录尝试过多，请稍后重试", status_code=429)
     user, roles, raw_token = service.authenticate_user(
         db,
@@ -65,8 +66,9 @@ def login(payload: LoginRequest, request: Request, response: Response, db: Sessi
         password=payload.password,
         ip_address=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
+        attempts=attempts,
     )
-    attempts.reset(payload.username)
+    attempts.reset(attempt_key)
     settings = get_settings()
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
@@ -81,6 +83,7 @@ def login(payload: LoginRequest, request: Request, response: Response, db: Sessi
         username=user.username,
         display_name=user.display_name,
         email=user.email,
+        phone=user.phone,
         is_active=user.is_active,
         roles=roles,
         created_at=user.created_at,
@@ -128,7 +131,7 @@ def list_roles(_: CurrentUser = Depends(get_current_user), db: Session = Depends
 
 
 @router.get("/users", response_model=list[UserOut])
-def list_users(_: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)) -> list[UserOut]:
+def list_users(actor: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)) -> list[UserOut]:
     users = db.execute(select(User).order_by(User.id)).scalars().all()
     return [
         UserOut(
@@ -136,6 +139,7 @@ def list_users(_: CurrentUser = Depends(get_current_user), db: Session = Depends
             username=u.username,
             display_name=u.display_name,
             email=u.email,
+            phone=u.phone if "owner" in actor.roles or actor.id == u.id else None,
             is_active=u.is_active,
             roles=service.get_user_roles(db, u.id),
             created_at=u.created_at,
@@ -156,6 +160,7 @@ def create_user(
         username=u.username,
         display_name=u.display_name,
         email=u.email,
+        phone=u.phone,
         is_active=u.is_active,
         roles=roles,
         created_at=u.created_at,
@@ -175,6 +180,7 @@ def update_user(
         username=u.username,
         display_name=u.display_name,
         email=u.email,
+        phone=u.phone,
         is_active=u.is_active,
         roles=roles,
         created_at=u.created_at,
@@ -204,6 +210,7 @@ def reset_user_password(
         username=u.username,
         display_name=u.display_name,
         email=u.email,
+        phone=u.phone,
         is_active=u.is_active,
         roles=service.get_user_roles(db, u.id),
         created_at=u.created_at,

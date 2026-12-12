@@ -9,7 +9,7 @@ from app.core.precision import quantize_tax_rate
 
 
 class LoginRequest(BaseModel):
-    username: str = Field(min_length=2, max_length=64)
+    username: str = Field(min_length=1, max_length=128)
     password: str = Field(min_length=8, max_length=128)
 
 
@@ -17,6 +17,7 @@ class UserCreateRequest(BaseModel):
     username: str = Field(min_length=2, max_length=64)
     display_name: str = Field(min_length=1, max_length=64)
     email: str | None = Field(default=None, max_length=128)
+    phone: str | None = Field(default=None, max_length=32)
     password: str = Field(min_length=8, max_length=128)
     roles: list[str] = Field(min_length=1)
 
@@ -25,6 +26,7 @@ class UserUpdateRequest(BaseModel):
     username: str = Field(min_length=2, max_length=64)
     display_name: str = Field(min_length=1, max_length=64)
     email: str | None = Field(default=None, max_length=128)
+    phone: str | None = Field(default=None, max_length=32)
     is_active: bool = True
     roles: list[str] = Field(min_length=1)
 
@@ -39,6 +41,7 @@ class UserOut(BaseModel):
     username: str
     display_name: str
     email: str | None
+    phone: str | None = None
     is_active: bool
     roles: list[str]
     created_at: datetime

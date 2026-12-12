@@ -627,7 +627,7 @@ export const NAV_DOMAINS: NavDomain[] = [
           },
           {
             path: "/foundation/users",
-            label: "具名账号与权限",
+            label: "账户与权限",
             subtitle: "账号、RBAC 角色与项目范围授权统一配置，制单与复核岗位隔离",
             icon: ic(SafetyCertificateOutlined),
             domainKey: "system",
