@@ -1875,10 +1875,11 @@ def sync_sales_ledger_from_imports(
             first_norm, first_raw = items_list[0]
             raw_status = (first_raw.get("订单状态") or first_raw.get("状态") or first_norm.get("status") or "已完成").strip()
             disp_status = _classify_order_dispatch_status(raw_status)
-            order_date = (
-                _parse_iso_date(first_norm.get("biz_date") or first_raw.get("下单时间") or first_raw.get("订单日期"))
-                or datetime.now(timezone.utc).date()
+            order_date = _parse_iso_date(
+                first_norm.get("biz_date") or first_raw.get("下单时间") or first_raw.get("订单日期")
             )
+            if order_date is None:
+                raise AppError("INVALID_ORDER_DATE", f"{order_no} 缺少有效订单日期，请核对原始销售单", status_code=400)
             platform = (first_raw.get("平台") or first_raw.get("渠道") or "").strip()
             shop_name = (first_raw.get("店铺") or first_raw.get("店铺名称") or "").strip()
 

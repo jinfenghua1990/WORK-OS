@@ -8,15 +8,17 @@ import shutil
 import time
 
 from fastapi import Depends, FastAPI, Request, Response
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import select, text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
 from app.core.database import check_db_health, get_db
 from app.core.errors import AppError, register_exception_handlers
 from app.core.security import SESSION_COOKIE_NAME
+from app.core.login_limits import LoginAttemptLimiter
 from app.core.system_models import SystemMeta
 from app.modules import accountant_pack, analytics, coffee, evidence, foundation, ledger, projects, treasury
 from app.modules.business_bridge.router import router as business_bridge_router
@@ -47,12 +49,21 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         openapi_url="/api/openapi.json",
     )
     register_exception_handlers(app)
+    app.state.login_attempts = LoginAttemptLimiter()
 
     @app.get("/api/v1/health", tags=["system"])
-    def health(db: Session = Depends(get_db)) -> dict[str, object]:
-        db_ok, revision = check_db_health(db)
-        meta = db.execute(select(SystemMeta).limit(1)).scalar_one_or_none()
-        return {
+    def health(db: Session = Depends(get_db)) -> JSONResponse:
+        db_ok = False
+        revision = None
+        meta = None
+        try:
+            db_ok, revision = check_db_health(db)
+            meta = db.execute(select(SystemMeta).limit(1)).scalar_one_or_none()
+        except SQLAlchemyError:
+            db.rollback()
+            db_ok = False
+            revision = None
+        return JSONResponse(status_code=200 if db_ok else 503, content={
             "status": "ok" if db_ok else "degraded",
             "app_name": settings.app_name,
             "app_env": settings.app_env,
@@ -64,7 +75,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             "base_currency": meta.base_currency if meta else settings.base_currency,
             "app_port": settings.app_port,
             "stage": 5,
-        }
+        })
 
     @app.get("/api/v1/meta/roadmap", tags=["system"])
     def roadmap() -> dict[str, object]:
@@ -197,14 +208,19 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     if assets_dir.exists():
         app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="frontend-assets")
 
-    if frontend_dist.exists():
-        index_html = frontend_dist / "index.html"
+    index_html = frontend_dist / "index.html"
+    if index_html.is_file():
 
         @app.get("/{full_path:path}", include_in_schema=False)
         def spa_fallback(full_path: str, request: Request, db: Session = Depends(get_db)) -> Response:
+            # Unknown API requests must never look like a successful HTML response.
+            if full_path == "api" or full_path.startswith("api/"):
+                raise AppError("API_NOT_FOUND", "接口不存在", status_code=404)
             candidate = (frontend_dist / full_path).resolve()
             if candidate != index_html.resolve() and frontend_dist.resolve() in candidate.parents and candidate.is_file():
                 return FileResponse(candidate)
+            if full_path.startswith("assets/"):
+                raise AppError("ASSET_NOT_FOUND", "静态资源不存在", status_code=404)
             # Resolve HttpOnly cookies before the first render. Never cache a user's HTML.
             profile = "null"
             invalid_session = False

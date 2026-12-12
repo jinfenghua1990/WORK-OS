@@ -7,6 +7,9 @@ if (-not (Test-Path $PythonExe)) {
     throw "Backend venv not found at $PythonExe"
 }
 
+# Build before stopping the running service; never start with a stale dist.
+& (Join-Path $PSScriptRoot "build-frontend.ps1")
+
 # A leftover backend on 8380 keeps serving stale code and looks like "code changed but nothing happened".
 $listeners = Get-NetTCPConnection -LocalPort 8380 -State Listen -ErrorAction SilentlyContinue
 if ($listeners) {

@@ -1,0 +1,37 @@
+from collections import OrderedDict
+from threading import Lock
+from time import monotonic
+
+
+class LoginAttemptLimiter:
+    """Bounded per-process account throttle; does not trust forwarded IP headers."""
+
+    def __init__(self, limit: int = 10, window: int = 300, capacity: int = 4096):
+        self.limit = limit
+        self.window = window
+        self.capacity = capacity
+        self._attempts: OrderedDict[str, tuple[float, int]] = OrderedDict()
+        self._lock = Lock()
+
+    def allow(self, username: str) -> bool:
+        key = username.strip()
+        with self._lock:
+            now = monotonic()
+            while self._attempts:
+                first = next(iter(self._attempts))
+                if now - self._attempts[first][0] < self.window:
+                    break
+                self._attempts.popitem(last=False)
+            started, count = self._attempts.get(key, (now, 0))
+            if count >= self.limit:
+                return False
+            # Refuse new buckets rather than letting arbitrary usernames evict
+            # an account's active limit. Expired buckets are reclaimed above.
+            if key not in self._attempts and len(self._attempts) >= self.capacity:
+                return False
+            self._attempts[key] = (started, count + 1)
+            return True
+
+    def reset(self, username: str) -> None:
+        with self._lock:
+            self._attempts.pop(username.strip(), None)
