@@ -95,7 +95,7 @@ jobs:
           source: .
           flags: >-
             --service-account=work-os-production@work-os-production.iam.gserviceaccount.com
-            --min=0 --max=1 --cpu-throttling --no-cpu-boost --no-allow-unauthenticated
+            --min=0 --max=1 --cpu-throttling --no-cpu-boost --allow-unauthenticated
           env_vars: |
             APP_ENV=production
             APP_NAME=work-os-production
