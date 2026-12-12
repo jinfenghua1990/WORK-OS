@@ -220,7 +220,7 @@ def _plan(db: Session, storage, entity_id: int, batch_id: int, mode: str = "repl
         if any(r.source_system != "sales_ledger_31" for r in old):
             blockers.append("存在非本批次生成的订单")
         if not preserve and any(r.dispatch_status not in ("pending", "skipped_cancelled") for r in old):
-            blockers.append("存在已实际出库或异常订单，必须先完成库存/FIFO及成本全链路重算")
+            blockers.append("存在已实际出库或异常订单，必须先完成库存、先进先出计价及成本全链路重算")
         if any(r.order_no not in keys for r in old):
             blockers.append("原始资料未包含现有订单号码，禁止丢失记录")
         days.extend(r.order_date for r in old)

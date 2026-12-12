@@ -248,7 +248,7 @@ export const NAV_DOMAINS: NavDomain[] = [
           {
             path: "/coffee/sales",
             label: "31列销售明细账",
-            subtitle: "仅提供订单事实与有效出库数（屏蔽原表自带成本），联动FIFO结转",
+            subtitle: "仅提供订单事实与有效出库数（屏蔽原表自带成本），按先进先出规则结转成本",
             icon: ic(ShopOutlined),
             domainKey: "coffee",
             domainLabel: "咖啡项目",

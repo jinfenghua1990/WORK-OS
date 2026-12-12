@@ -88,7 +88,7 @@ export default function DataRebuildPage({ isOwner }: { isOwner: boolean }) {
         <Typography.Paragraph type="secondary">
           选择原始导入批次，重新生成业务记录。不清除原始文件、原始行、商品档案或审计日志。
         </Typography.Paragraph>
-        <Alert type="info" showIcon message="保留关联重建：发票仅恢复核对一致的原始描述；已出库销售核对实发量、实际 FIFO 成本和原凭证后重建订单金额及出库汇总。历史库存和已记账凭证不被重写。" />
+        <Alert type="info" showIcon message="保留关联重建：发票仅恢复核对一致的原始描述；已出库销售核对实发量、实际出库成本和原凭证后重建订单金额及出库汇总。历史库存和已记账凭证不被重写。" />
         <Space wrap style={{ marginTop: 16 }}>
           <Select<number> placeholder="选择经营主体" style={{ minWidth: 220 }} value={entity} disabled={loading}
             options={entities.map(row => ({ value: row.id, label: row.name + " · " + row.code }))}
@@ -126,7 +126,7 @@ export default function DataRebuildPage({ isOwner }: { isOwner: boolean }) {
         {plan.blockers.length > 0 ? <Alert style={{ marginTop: 12 }} type="warning" showIcon message="存在以下关联或异常"
           description={<ul>{plan.blockers.map((item, i) => <li key={i}>{item}</li>)}</ul>} /> :
           <Space direction="vertical" style={{ marginTop: 12, width: "100%" }}>
-            <Alert type="warning" showIcon message={plan.mode === "preserve" ? "保留记录 ID、库存流水、FIFO 批次及历史凭证。不改变出库量或已关联税务金额；不一致则阻止执行。" : "仅重建本批次的未关联业务记录；记录 ID 将重新生成。执行失败整体回滚。"} />
+            <Alert type="warning" showIcon message={plan.mode === "preserve" ? "保留记录 ID、库存流水、库存批次及历史凭证。不改变出库量或已关联税务金额；不一致则阻止执行。" : "仅重建本批次的未关联业务记录；记录 ID 将重新生成。执行失败整体回滚。"} />
             <Space wrap>
               <Input value={confirmation} onChange={e => setConfirmation(e.target.value)} placeholder="输入 确认重建" disabled={loading} />
               <Button type="primary" danger disabled={confirmation !== "确认重建" || loading} onClick={() => void execute()}>执行重建</Button>
