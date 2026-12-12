@@ -4,7 +4,7 @@ import os
 from logging.config import fileConfig
 
 from alembic import context
-from sqlalchemy import engine_from_config, pool
+from sqlalchemy import engine_from_config, pool, text
 
 from app.core.config import get_settings
 from app.core.database import Base
@@ -58,7 +58,13 @@ def run_migrations_online() -> None:
         context.configure(connection=connection, target_metadata=target_metadata)
 
         with context.begin_transaction():
+            first_install = get_settings().app_env == "production" and connection.scalar(
+                text("SELECT to_regclass('public.users') IS NULL")
+            )
             context.run_migrations()
+            if first_install and connection.scalar(text("SELECT to_regclass('public.users') IS NOT NULL")):
+                if connection.scalar(text("SELECT EXISTS (SELECT 1 FROM public.users)")):
+                    raise RuntimeError("Refusing to initialize production with pre-created users")
 
 
 if context.is_offline_mode():

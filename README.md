@@ -1,6 +1,6 @@
 # work-os
 
-统一项目名：`work-os`。Docker Compose 项目、服务和容器使用 `work-os`；如部署到 Google Cloud Run，使用 Cloud Run 服务名 `work-os`。现有数据库名、目录、端口和版本号不是部署服务名，不随此命名调整。
+本地测试环境使用 `work-os`、本地 PostgreSQL 和本地文件存储。正式环境通过 GitHub `production` 部署到 Cloud Run `work-os-production`，连接 Neon `WORK-OS-Production` 和 R2 `work-os-production`。首次部署仅初始化表结构和基础字典，不创建账号，不同步本地业务数据。
 
 全新构建的多业务经营与集团财务一体化平台（Clean-room Rebuild）。
 
@@ -13,7 +13,7 @@
 
 ## 本机并行开发说明
 - 本机独立 PostgreSQL 监听 `127.0.0.1:5439`（数据库 `workos_v2` / `workos_v2_test`），不接触任何旧数据库。
-- 本机开发与 Docker 正式部署统一对外端口 `8380`（与旧系统 `8082` 彻底隔离无冲突）。
+- 本机开发与本地 Docker 对外使用端口 `8380`。正式 Cloud Run 容器监听 `PORT`，默认 `8080`。
 - 对象存储使用 `StorageBackend` 抽象层，本机默认写入 `.local/storage`，上线切换 `.env` 即可对接 Cloudflare R2。
 
 ## 常用脚本

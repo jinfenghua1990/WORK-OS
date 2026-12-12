@@ -5,8 +5,13 @@ on:
     branches: [main]
   workflow_dispatch:
 
+concurrency:
+  group: work-os-production
+  cancel-in-progress: false
+
 jobs:
   deploy:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: production
     permissions:
@@ -22,26 +27,55 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Verify target Neon project and migrate schema
+      - name: Install migration dependencies
+        working-directory: backend
+        run: python -m pip install --disable-pip-version-check -r requirements.txt
+
+      - name: Check production targets and R2 access, then initialize Neon schema
         working-directory: backend
         env:
+          APP_ENV: production
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           AUTH_SECRET_KEY: ${{ secrets.AUTH_SECRET_KEY }}
           EXPECTED_NEON_HOST: ${{ vars.NEON_DB_HOST }}
+          BUCKET: ${{ vars.R2_BUCKET }}
+          PROJECT: ${{ vars.GCP_PROJECT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          ENDPOINT: ${{ vars.R2_ENDPOINT_URL }}
         run: |
           python - <<'PY'
           import os
           import sys
-          from urllib.parse import urlparse
+          from sqlalchemy.engine import make_url
+          import boto3
+          from botocore.exceptions import ClientError
+          from alembic import command
+          from alembic.config import Config
 
-          actual = urlparse(os.environ["DATABASE_URL"]).hostname
-          expected = os.environ["EXPECTED_NEON_HOST"]
-          if actual != expected:
-              sys.exit("DATABASE_URL does not point to the confirmed production Neon project; refusing migrations")
-          print(f"Verified production Neon endpoint: {actual}")
+          if os.environ["PROJECT"] != "work-os-production" or os.environ["BUCKET"] != "work-os-production":
+              sys.exit("Unexpected production project or bucket")
+          if os.environ["ENDPOINT"].rstrip("/") != "https://6023c5c1a7870ab69144389d71bca0a8.r2.cloudflarestorage.com":
+              sys.exit("Unexpected R2 account")
+          url = make_url(os.environ["DATABASE_URL"].strip())
+          if (url.host != os.environ["EXPECTED_NEON_HOST"]
+                  or url.host != "ep-calm-poetry-bib77h2p-pooler.c-5.ap-southeast-1.aws.neon.tech" or url.database != "neondb"
+                  or {"host", "hostaddr", "service", "dbname"}.intersection(url.query)):
+              sys.exit("Unexpected production Neon database")
+          s3 = boto3.client("s3", region_name="auto", endpoint_url=os.environ["ENDPOINT"],
+              aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"], aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"])
+          try:
+              result = s3.list_objects_v2(Bucket=os.environ["BUCKET"], MaxKeys=1)
+              print("R2 listing succeeded, empty:", result["KeyCount"] == 0)
+          except ClientError as exc:
+              raise SystemExit("R2 listing failed: " + exc.response["Error"]["Code"]) from None
+
+          # DDL uses the direct connection. The application keeps its pooled URL.
+          host = url.host.replace("-pooler.", ".", 1)
+          direct = url.set(host=host, drivername="postgresql+psycopg")
+          os.environ["ALEMBIC_DATABASE_URL"] = direct.render_as_string(hide_password=False)
+          command.upgrade(Config("alembic.ini"), "head")
           PY
-          python -m pip install --disable-pip-version-check -r requirements.txt
-          python -m alembic upgrade head
 
       - name: Authenticate to Google Cloud with Workload Identity Federation
         uses: google-github-actions/auth@v2
@@ -59,8 +93,12 @@ jobs:
           region: ${{ vars.GCP_REGION }}
           project_id: ${{ vars.GCP_PROJECT_ID }}
           source: .
+          flags: >-
+            --service-account=work-os-production@work-os-production.iam.gserviceaccount.com
+            --min=0 --max=1 --cpu-throttling --no-cpu-boost --no-allow-unauthenticated
           env_vars: |
             APP_ENV=production
+            APP_NAME=work-os-production
             APP_HOST=0.0.0.0
             STORAGE_BACKEND=r2
             R2_ENDPOINT_URL=${{ vars.R2_ENDPOINT_URL }}

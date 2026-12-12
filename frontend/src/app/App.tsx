@@ -29,7 +29,7 @@ import { CoffeePurchaseReceiptsPage, CoffeeSimpleInventoryPage } from "../module
 import { FinanceAssignmentPage, ProjectInvoiceInbox, SharedInvoicePage } from "../modules/business_bridge/BusinessBridgePages";
 import { CockpitPage, PlannedStagePage } from "../modules/overview/OverviewAndPlannedViews";
 import { WorkbenchPage } from "../modules/overview/WorkbenchPage";
-import { l1Api, type UserProfile } from "../shared/api/l1";
+import { l1Api, type HealthResponse, type UserProfile } from "../shared/api/l1";
 
 function CommandPalette({
   open,
@@ -116,6 +116,16 @@ function AuthenticatedWorkbench({
   const location = useLocation();
   const navigate = useNavigate();
 
+  const [health, setHealth] = useState<HealthResponse | null>(null);
+  useEffect(() => {
+    let active = true;
+    l1Api.health().then(data => { if (active) setHealth(data); }).catch(() => {
+      if (active) setHealth(null);
+    });
+    return () => { active = false; };
+  }, []);
+  const environment = health?.app_env === "production" ? "正式环境" :
+    health?.app_env === "development" || health?.app_env === "test" ? "测试环境" : "环境未确认";
   const [cmdOpen, setCmdOpen] = useState(false);
   const [openTabs, setOpenTabs] = useState<string[]>(["/"]);
   const [toast, setToast] = useState<string | null>(null);
@@ -412,15 +422,15 @@ function AuthenticatedWorkbench({
 
           <div className="wos-sidebar-footer">
             <div className="wos-sidebar-footer-row">
-              <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>当前实施阶段</span>
+              <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>运行环境</span>
               <span className="mono" style={{ fontWeight: 700, color: "var(--brand-primary)" }}>
-                Stage 5
+                {environment}
               </span>
             </div>
             <div className="wos-sidebar-footer-row">
-              <span>主线服务端口</span>
+              <span>对象存储</span>
               <span className="mono" style={{ color: "#059669", fontWeight: 600 }}>
-                :8380
+                {health?.storage_backend === "r2" ? "Cloudflare R2" : health?.storage_backend === "local" ? "本地" : "未确认"}
               </span>
             </div>
           </div>
@@ -455,7 +465,7 @@ function AuthenticatedWorkbench({
               })}
             </div>
             <div className="wos-preview-notice">
-              <span>work-os 主线（PostgreSQL 实库）</span>
+              <span>{health?.app_name ?? "WORK-OS"} · {environment}</span>
             </div>
           </div>
 
