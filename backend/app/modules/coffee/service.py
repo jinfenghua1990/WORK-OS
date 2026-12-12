@@ -1803,6 +1803,8 @@ def sync_sales_ledger_from_imports(
     *,
     entity_id: int | None,
     actor: CurrentUser,
+    batch_ids: list[int] | None = None,
+    commit: bool = True,
 ) -> SalesSyncResultOut:
     """Materialize confirmed/posted 31-col sales_ledger batches into sales_order_ledger.
     Strictly ignores any external 'cost' columns from the spreadsheet; only extracts order facts & qty.
@@ -1824,6 +1826,8 @@ def sync_sales_ledger_from_imports(
     ).order_by(ImportBatch.id)
     if entity_id:
         stmt = stmt.where(ImportBatch.entity_id == entity_id)
+    if batch_ids is not None:
+        stmt = stmt.where(ImportBatch.id.in_(batch_ids))
     batches = db.execute(stmt).scalars().all()
 
     orders_created = 0
@@ -1976,7 +1980,10 @@ def sync_sales_ledger_from_imports(
             if disp_status == "skipped_cancelled":
                 orders_cancelled += 1
 
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     return SalesSyncResultOut(
         batches_scanned=len(batches),
         orders_created=orders_created,

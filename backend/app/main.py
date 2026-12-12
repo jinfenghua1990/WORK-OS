@@ -22,6 +22,7 @@ from app.core.login_limits import LoginAttemptLimiter
 from app.core.system_models import SystemMeta
 from app.modules import accountant_pack, analytics, coffee, evidence, foundation, ledger, projects, treasury
 from app.modules.business_bridge.router import router as business_bridge_router
+from app.modules.data_rebuild.router import router as data_rebuild_router
 from app.modules.foundation.deps import CurrentUser, get_current_user, get_session_profile
 
 ROADMAP_STAGES = [
@@ -195,6 +196,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         analytics.router,
         accountant_pack.router,
         business_bridge_router,
+        data_rebuild_router,
     ):
         app.include_router(module_router)
 

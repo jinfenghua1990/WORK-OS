@@ -610,6 +610,14 @@ export const NAV_DOMAINS: NavDomain[] = [
             domainLabel: "系统",
           },
           {
+            path: "/foundation/data-rebuild",
+            label: "业务数据重建",
+            subtitle: "保留原始凭证，先检查影响，再按导入批次事务化重建",
+            icon: ic(SwapOutlined),
+            domainKey: "system",
+            domainLabel: "系统",
+          },
+          {
             path: "/foundation/audit",
             label: "不可变审计流",
             subtitle: "敏感操作全链路具名留痕，DB 触发器禁止删改审计日志",

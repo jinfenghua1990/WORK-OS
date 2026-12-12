@@ -10,6 +10,7 @@ const CockpitPage = lazy(() => import("../modules/overview/OverviewAndPlannedVie
 const PlannedStagePage = lazy(() => import("../modules/overview/OverviewAndPlannedViews").then(m => ({ default: m.PlannedStagePage })));
 const SixStageImportPage = lazy(() => import("../modules/evidence/EvidenceViews").then(m => ({ default: m.SixStageImportPage })));
 const OriginalArchive = lazy(() => import("../modules/evidence/OriginalArchive").then(m => ({ default: m.OriginalArchive })));
+const DataRebuildPage = lazy(() => import("../modules/foundation/DataRebuildPage"));
 const AuditLogPage = lazy(() => import("../modules/foundation/FoundationViews").then(m => ({ default: m.AuditLogPage })));
 const DictionariesPage = lazy(() => import("../modules/foundation/FoundationViews").then(m => ({ default: m.DictionariesPage })));
 const MasterDataPage = lazy(() => import("../modules/foundation/FoundationViews").then(m => ({ default: m.MasterDataPage })));
@@ -215,6 +216,8 @@ function AuthenticatedWorkbench({
         return <DictionariesPage onNotify={showToast} />;
       case "/foundation/rbac":
         return <Navigate to="/foundation/audit" replace />;
+      case "/foundation/data-rebuild":
+        return <DataRebuildPage isOwner={user.roles.includes("owner")} />;
       case "/foundation/audit":
         return <AuditLogPage onNotify={showToast} />;
       case "/foundation/users":
