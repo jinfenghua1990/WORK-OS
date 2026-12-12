@@ -2262,3 +2262,13 @@ body,
 .settlement-summary-card.is-clear small { color: #547a63; }
 .settlement-summary-card small { font-size: 12px; }
 @media(max-width: 700px) { .settlement-summary-cards { grid-template-columns: 1fr; } }
+
+/* Keep modal fields inside their own grid tracks; toolbar sizing must not leak into forms. */
+.wos-item-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 12px; min-width: 0; margin-top: 14px; }
+.wos-item-field { display: flex; flex-direction: column; gap: 5px; min-width: 0; color: var(--text-secondary); font-size: 12.5px; }
+.wos-item-field-full, .wos-item-actions { grid-column: 1 / -1; }
+.wos-item-form .wos-input { width: 100%; min-width: 0; max-width: 100%; height: 34px; }
+.wos-item-form .wos-required { color: #dc2626; }
+.wos-item-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; padding-top: 12px; border-top: 1px solid var(--border-hairline); }
+.wos-item-modal .ant-modal-body { max-height: calc(100dvh - 160px); overflow-y: auto; }
+@media (max-width: 480px) { .wos-item-form { grid-template-columns: minmax(0, 1fr); } }
