@@ -709,17 +709,15 @@ export function PersonalAdvancesPage({ onNotify, onNavigate }: TreasuryPageProps
 
   const loadAll = useCallback(async () => {
     try {
-      const [ents, ptys, invs, accs, aps, advs] = await Promise.all([
+      const [ents, ptys, accs, aps, advs] = await Promise.all([
         l1Api.entities(),
         l1Api.parties(),
-        l3Api.inputInvoices({ entity_id: entityId, only_available_for_advance: true, limit: 200 }),
         l2Api.accounts("expense"),
         l2Api.subledgerItems({ entity_id: entityId, item_type: "ap" }),
         l3Api.personalAdvances(entityId),
       ]);
       if (entityId === undefined && ents.length > 0) setEntityId(ents[0].id);
-      setParties(ptys);
-      setAvailInvoices(invs);
+      setParties(ptys.filter(p => p.is_active && p.party_roles.includes("employee") && (p.entity_id == null || p.entity_id === entityId)));
       setExpenseAccounts(accs);
       if (!expAccId && accs.length > 0) setExpAccId(String(accs[0].id));
       setOpenAps(aps.filter((a) => a.status === "open" || a.status === "partial"));
@@ -732,6 +730,20 @@ export function PersonalAdvancesPage({ onNotify, onNavigate }: TreasuryPageProps
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
+
+  useEffect(() => {
+    let current = true;
+    setSelectedInvId("");
+    setTargetApId("");
+    setAvailInvoices([]);
+    if (employeeId && entityId) {
+      l3Api.inputInvoices({ entity_id: entityId, employee_party_id: Number(employeeId),
+        only_available_for_advance: true, limit: 1000 })
+        .then(rows => { if (current) setAvailInvoices(rows); })
+        .catch(error => { if (current) onNotify(error instanceof Error ? error.message : "加载可报销发票失败"); });
+    }
+    return () => { current = false; };
+  }, [employeeId, entityId, advances, onNotify]);
 
   const selectedInvoice = useMemo(
     () => availInvoices.find((i) => String(i.id) === selectedInvId) ?? null,
@@ -758,7 +770,9 @@ export function PersonalAdvancesPage({ onNotify, onNavigate }: TreasuryPageProps
             claim_mode: claimMode,
             expense_account_id: claimMode === "expense" && expAccId ? Number(expAccId) : null,
             target_ap_subledger_id: claimMode === "ap_transfer" && targetApId ? Number(targetApId) : null,
-            amount: selectedInvoice.total_amount,
+            amount: selectedInvoice.advance_amount ?? selectedInvoice.total_amount,
+            business_line_id: selectedInvoice.business_line_id,
+            project_id: selectedInvoice.project_id,
             memo: `报销发票 ${selectedInvoice.invoice_no}`,
           },
         ],
@@ -784,7 +798,7 @@ export function PersonalAdvancesPage({ onNotify, onNavigate }: TreasuryPageProps
             <h1 className="wos-page-title">个人垫付报销（见票报销 · 无票禁建）</h1>
           </div>
           <p className="wos-page-subtitle">
-            强内控红线：个人垫付严禁混入公户银行流水池；每条明细必须勾选进项发票池内未绑定的合规蓝字发票，支持费用报销与供应商应付债权转移，并强制双人审批过账。
+            强内控红线：个人垫付严禁混入公户银行流水池；选择垫付员工后，按发票净额或已登记的个人份额报销，支持费用报销与供应商应付债权转移，并强制双人审批过账。
           </p>
         </div>
         <div className="wos-header-actions">
@@ -852,7 +866,7 @@ export function PersonalAdvancesPage({ onNotify, onNavigate }: TreasuryPageProps
       <Modal open={createOpen} title="新建个人报销单（见票报销 · 无票禁建）" footer={null} onCancel={() => !busy && setCreateOpen(false)} width={600}>
         <form onSubmit={(e) => void handleSubmit(e)} style={{ display: "grid", gap: 10, marginTop: 8 }}>
           <select className="wos-input" required value={employeeId} onChange={(e) => setEmployeeId(e.target.value)}>
-            <option value="">选择垫付员工/往来主体...</option>
+            <option value="">选择垫付员工</option>
             {parties.map((p) => (
               <option key={p.id} value={p.id}>
                 {p.name} ({(p.party_roles || []).join("/") || "往来"})
@@ -860,11 +874,11 @@ export function PersonalAdvancesPage({ onNotify, onNavigate }: TreasuryPageProps
             ))}
           </select>
           <input className="wos-input" type="date" required value={claimDate} onChange={(e) => setClaimDate(e.target.value)} />
-          <select className="wos-input" required value={selectedInvId} onChange={(e) => setSelectedInvId(e.target.value)}>
+          <select className="wos-input" required value={selectedInvId} onChange={(e) => { setSelectedInvId(e.target.value); setTargetApId(""); }}>
             <option value="">必选：勾选进项蓝字发票 ({availInvoices.length}张可用)</option>
             {availInvoices.map((inv) => (
               <option key={inv.id} value={inv.id}>
-                {inv.invoice_no} | {inv.counterparty_name} | {inv.total_amount}
+                {inv.invoice_no} | {inv.counterparty_name} | 可报销 ¥{inv.advance_amount}
               </option>
             ))}
           </select>
@@ -883,7 +897,7 @@ export function PersonalAdvancesPage({ onNotify, onNavigate }: TreasuryPageProps
           ) : (
             <select className="wos-input" required value={targetApId} onChange={(e) => setTargetApId(e.target.value)}>
               <option value="">选择被代付的供应商应付子账...</option>
-              {openAps.map((ap) => (
+              {openAps.filter(ap => ap.party_id === selectedInvoice?.party_id).map((ap) => (
                 <option key={ap.id} value={ap.id}>
                   {ap.item_no} | {ap.party_name} | 余 {ap.remaining_orig_amount}
                 </option>

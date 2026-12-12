@@ -465,7 +465,7 @@ def test_internal_transfer_moves_cash_between_asset_accounts(bank_client) -> Non
 
 
 def test_internal_transfer_validations(bank_client) -> None:
-    client, _ = bank_client
+    client, session_factory = bank_client
     suffix = secrets.token_hex(3).upper()
     ctx = _setup(client, suffix)
     eid, acc = ctx["entity_id"], ctx["accounts"]
@@ -480,7 +480,16 @@ def test_internal_transfer_validations(bank_client) -> None:
             "gl_account_id": acc["1012"],
         },
     )
-    assert usd_account.status_code == 200, usd_account.text
+    assert usd_account.status_code == 400 and usd_account.json()["code"] == "CNY_REQUIRED"
+    # A legacy account must still be rejected when selected for a transfer.
+    legacy = client.post("/api/v1/treasury/bank-accounts", json={
+        "entity_id": eid, "account_code": f"U{suffix}", "account_name": f"历史账户-{suffix}",
+        "currency_code": "CNY", "gl_account_id": acc["1012"],
+    })
+    assert legacy.status_code == 200, legacy.text
+    with session_factory() as db:
+        db.execute(text("update bank_accounts set currency_code='USD' where id=:id"), {"id": legacy.json()["id"]})
+        db.commit()
 
     txs = _import_bank_rows(
         client, eid, suffix,
@@ -501,7 +510,7 @@ def test_internal_transfer_validations(bank_client) -> None:
 
     mismatch = _claim(client, tx["id"], {
         "accounting_mode": "internal_transfer",
-        "counter_bank_account_id": usd_account.json()["id"],
+        "counter_bank_account_id": legacy.json()["id"],
     })
     assert mismatch.status_code == 409
     assert mismatch.json()["code"] == "CURRENCY_MISMATCH"

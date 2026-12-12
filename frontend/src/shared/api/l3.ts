@@ -170,6 +170,7 @@ export interface InvoiceDTO {
   import_batch_id: number | null;
   evidence_file_id: number | null;
   linked_subledger_total: string;
+  advance_amount?: string | null;
   bound_to_advance: boolean;
   red_offset_status?: "none" | "partial" | "full" | "red";
   red_flushed_amount?: string;
@@ -489,10 +490,11 @@ export const l3Api = {
       body: JSON.stringify(payload),
     }),
 
-  inputInvoices: (params?: { entity_id?: number; tax_status?: string; only_available_for_advance?: boolean; limit?: number }) => {
+  inputInvoices: (params?: { entity_id?: number; tax_status?: string; only_available_for_advance?: boolean; employee_party_id?: number; limit?: number }) => {
     const qs = new URLSearchParams();
     if (params?.entity_id) qs.set("entity_id", String(params.entity_id));
     if (params?.tax_status) qs.set("tax_status", params.tax_status);
+    if (params?.employee_party_id) qs.set("employee_party_id", String(params.employee_party_id));
     if (params?.only_available_for_advance) qs.set("only_available_for_advance", "true");
     if (params?.limit) qs.set("limit", String(params.limit));
     const q = qs.toString();
@@ -564,6 +566,8 @@ export const l3Api = {
     memo?: string;
     items: Array<{
       invoice_id: number;
+      project_id?: number | null;
+      business_line_id?: number | null;
       claim_mode: "expense" | "ap_transfer";
       expense_account_id?: number | null;
       target_ap_subledger_id?: number | null;

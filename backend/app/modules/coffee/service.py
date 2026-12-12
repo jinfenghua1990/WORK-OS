@@ -258,6 +258,8 @@ def create_purchase_order(db: Session, payload: PurchaseOrderCreateRequest, acto
         raise AppError("PARTY_NOT_FOUND", f"供应商 ID {payload.supplier_party_id} 不存在", status_code=404)
 
     curr = payload.currency_code.strip().upper()
+    if curr != "CNY":
+        raise AppError("CNY_REQUIRED", "仅支持人民币 CNY", status_code=400)
     rate = quantize_rate(payload.exchange_rate, field_name="exchange_rate")
     if curr == entity.base_currency and rate != Decimal("1.00000000"):
         raise AppError("BASE_CURRENCY_RATE_INVALID", f"本位币({curr})汇率必须为 1.00000000", status_code=400)
@@ -1648,6 +1650,8 @@ def create_sales_order_ledger(
     if dup:
         raise AppError("DUPLICATE_SALES_ORDER", f"销售单号 {order_no} 已存在，防重拦截", status_code=409)
 
+    if payload.currency_code.strip().upper() != "CNY":
+        raise AppError("CNY_REQUIRED", "仅支持人民币", status_code=400)
     dispatch_status = _classify_order_dispatch_status(payload.order_status)
     uom_map = _get_uom_map(db)
     tot_sales = quantize_money("0", minor_unit=base_minor)

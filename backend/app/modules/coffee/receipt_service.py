@@ -1092,6 +1092,8 @@ def import_erp_goods_receipts(
     # Group by 申请单号 (ERP receipt no)
     grouped: dict[str, list[dict[str, str]]] = {}
     for idx, r in enumerate(raw_rows, 2):
+        if (r.get("币种") or r.get("currency") or "CNY").strip().upper() not in ("CNY", "人民币"):
+            raise AppError("CNY_REQUIRED", f"第 {idx} 行非人民币", status_code=400)
         erp_no = r.get("申请单号", "").strip()
         sku = r.get("货品编号", "").strip()
         qty_str = r.get("入库数量", "").strip()

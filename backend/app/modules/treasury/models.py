@@ -347,6 +347,9 @@ class PersonalAdvance(Base):
 
 class PersonalAdvanceItem(Base):
     __tablename__ = "personal_advance_items"
+    expense_split_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("exhibition_expense_payer_splits.id", ondelete="SET NULL"), nullable=True
+    )
     __table_args__ = (
         UniqueConstraint("advance_id", "line_no", name="uq_personal_advance_items_lineno"),
         CheckConstraint("amount > 0", name="ck_personal_advance_items_amt_pos"),

@@ -14,7 +14,6 @@ import { Modal } from "antd";
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import {
   l1Api,
-  type CurrencyItem,
   type EntityItem,
   type EvidenceFileItem,
   type PartyItem,
@@ -476,7 +475,6 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
   const [entityId, setEntityId] = useState<number | null>(null);
   const [accounts, setAccounts] = useState<AccountItem[]>([]);
   const [parties, setParties] = useState<PartyItem[]>([]);
-  const [currencies, setCurrencies] = useState<CurrencyItem[]>([]);
   const [evidenceFiles, setEvidenceFiles] = useState<EvidenceFileItem[]>([]);
   const [journals, setJournals] = useState<JournalEntryItem[]>([]);
   const [trialBalance, setTrialBalance] = useState<TrialBalanceDTO | null>(null);
@@ -496,17 +494,15 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
 
   const loadBase = useCallback(async () => {
     try {
-      const [ents, accs, pts, currs, evs] = await Promise.all([
+      const [ents, accs, pts, evs] = await Promise.all([
         l1Api.entities(),
         l2Api.accounts(),
         l1Api.parties(),
-        l1Api.currencies(),
         l1Api.evidenceFiles(),
       ]);
       setEntities(ents);
       setAccounts(accs);
       setParties(pts);
-      setCurrencies(currs);
       setEvidenceFiles(evs);
       if (ents.length > 0 && entityId === null) setEntityId(ents[0].id);
       if (accs.length >= 2) {
@@ -728,38 +724,10 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
                         </select>
                       </td>
                       <td>
-                        <select
-                          className="wos-input"
-                          style={{ width: 82 }}
-                          value={ln.currency_code}
-                          onChange={(e) =>
-                            setLines((prev) =>
-                              prev.map((x, i) =>
-                                i === idx
-                                  ? { ...x, currency_code: e.target.value, exchange_rate: e.target.value === "CNY" ? "1" : x.exchange_rate }
-                                  : x,
-                              ),
-                            )
-                          }
-                        >
-                          {currencies.map((c) => (
-                            <option key={c.code} value={c.code}>
-                              {c.code}
-                            </option>
-                          ))}
-                        </select>
+                        人民币
                       </td>
                       <td>
-                        <input
-                          className="wos-input mono"
-                          style={{ width: 100 }}
-                          value={ln.exchange_rate}
-                          onChange={(e) =>
-                            setLines((prev) =>
-                              prev.map((x, i) => (i === idx ? { ...x, exchange_rate: e.target.value } : x)),
-                            )
-                          }
-                        />
+                        1
                       </td>
                       <td>
                         <input
@@ -985,7 +953,6 @@ export function SubledgerPage({ onNotify }: LedgerPageProps) {
   const [entities, setEntities] = useState<EntityItem[]>([]);
   const [entityId, setEntityId] = useState<number | null>(null);
   const [parties, setParties] = useState<PartyItem[]>([]);
-  const [currencies, setCurrencies] = useState<CurrencyItem[]>([]);
   const [items, setItems] = useState<SubledgerItemDTO[]>([]);
   const [settlements, setSettlements] = useState<SubledgerSettlementDTO[]>([]);
   const [typeFilter, setTypeFilter] = useState<string>("all");
@@ -997,30 +964,26 @@ export function SubledgerPage({ onNotify }: LedgerPageProps) {
   const [itemType, setItemType] = useState<SubledgerItemDTO["item_type"]>("ar");
   const [partyId, setPartyId] = useState<number>(0);
   const [docDate, setDocDate] = useState(() => new Date().toISOString().slice(0, 10));
-  const [currencyCode, setCurrencyCode] = useState("CNY");
   const [origAmount, setOrigAmount] = useState("");
-  const [exchangeRate, setExchangeRate] = useState("1");
   const [memo, setMemo] = useState("");
   const [autoPostJe, setAutoPostJe] = useState(true);
 
   // Settle form
   const [settleDate, setSettleDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [settleAmt, setSettleAmt] = useState("");
-  const [settleRate, setSettleRate] = useState("1");
   const [settleMemo, setSettleMemo] = useState("");
 
   const loadBase = useCallback(async () => {
     try {
-      const [ents, pts, currs] = await Promise.all([l1Api.entities(), l1Api.parties(), l1Api.currencies()]);
+      const [ents, pts] = await Promise.all([l1Api.entities(), l1Api.parties()]);
       setEntities(ents);
       setParties(pts);
-      setCurrencies(currs);
       if (ents.length > 0 && entityId === null) setEntityId(ents[0].id);
-      if (pts.length > 0 && partyId === 0) setPartyId(pts[0].id);
+
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "加载往来基础数据失败");
     }
-  }, [entityId, onNotify, partyId]);
+  }, [entityId, onNotify]);
 
   const loadSubledger = useCallback(
     async (eid: number) => {
@@ -1046,6 +1009,14 @@ export function SubledgerPage({ onNotify }: LedgerPageProps) {
     if (entityId !== null) void loadSubledger(entityId);
   }, [entityId, loadSubledger]);
 
+  const validParties = useMemo(
+    () => parties.filter(p => p.is_active && (p.entity_id == null || p.entity_id === entityId)),
+    [parties, entityId],
+  );
+  useEffect(() => {
+    if (!validParties.some(p => p.id === partyId)) setPartyId(validParties[0]?.id ?? 0);
+  }, [validParties, partyId]);
+
   const filteredItems = useMemo(
     () => (typeFilter === "all" ? items : items.filter((i) => i.item_type === typeFilter)),
     [items, typeFilter],
@@ -1053,7 +1024,7 @@ export function SubledgerPage({ onNotify }: LedgerPageProps) {
 
   const handleCreateItem = async (e: FormEvent) => {
     e.preventDefault();
-    if (!entityId || !partyId) return;
+    if (!entityId || !validParties.some(p => p.id === partyId)) return onNotify("请选择本主体的往来单位");
     setBusy(true);
     try {
       const created = await l2Api.createSubledgerItem({
@@ -1061,9 +1032,9 @@ export function SubledgerPage({ onNotify }: LedgerPageProps) {
         entity_id: entityId,
         party_id: partyId,
         doc_date: docDate,
-        currency_code: currencyCode,
+        currency_code: "CNY",
         orig_amount: origAmount,
-        exchange_rate: exchangeRate,
+        exchange_rate: "1",
         memo,
         auto_post_journal: autoPostJe,
       });
@@ -1087,11 +1058,11 @@ export function SubledgerPage({ onNotify }: LedgerPageProps) {
       const stl = await l2Api.settleSubledgerItem(settlingItem.id, {
         settlement_date: settleDate,
         settled_orig_amount: settleAmt,
-        settlement_rate: settleRate,
+        settlement_rate: "1",
         memo: settleMemo,
       });
       onNotify(
-        `核销完成 ${stl.settlement_no}！银行本位币 ¥${stl.bank_base_amount} / 账面 ¥${stl.book_base_amount} / 已实现汇兑损益 ¥${stl.realized_fx_diff}`,
+        `核销完成 ${stl.settlement_no}，金额 ¥${stl.bank_base_amount}`,
       );
       setSettlingItem(null);
       await loadSubledger(entityId);
@@ -1107,9 +1078,9 @@ export function SubledgerPage({ onNotify }: LedgerPageProps) {
       <div className="wos-page-header">
         <div>
           <div className="wos-page-title-row">
-            <h1 className="wos-page-title">应收应付往来子账与多币种汇兑核销</h1>
+            <h1 className="wos-page-title">应收应付与核销</h1>
             <span className="pill pill-info">
-              <SwapOutlined /> 自动计算已实现汇兑损益并生成平衡凭证
+              <SwapOutlined /> 人民币核销，自动生成凭证
             </span>
           </div>
           <p className="wos-page-subtitle">
@@ -1143,7 +1114,7 @@ export function SubledgerPage({ onNotify }: LedgerPageProps) {
               <option value="advance_out">预付账款</option>
             </select>
             <select className="wos-input" value={partyId} onChange={(e) => setPartyId(Number(e.target.value))}>
-              {parties.slice(0, 150).map((p) => (
+              {validParties.map((p) => (
                 <option key={p.id} value={p.id}>
                   {p.name}
                 </option>
@@ -1151,36 +1122,16 @@ export function SubledgerPage({ onNotify }: LedgerPageProps) {
             </select>
             <input type="date" className="wos-input" value={docDate} onChange={(e) => setDocDate(e.target.value)} required />
             <div style={{ display: "flex", gap: 6 }}>
-              <select
-                className="wos-input"
-                style={{ width: 90 }}
-                value={currencyCode}
-                onChange={(e) => {
-                  setCurrencyCode(e.target.value);
-                  if (e.target.value === "CNY") setExchangeRate("1");
-                }}
-              >
-                {currencies.map((c) => (
-                  <option key={c.code} value={c.code}>
-                    {c.code}
-                  </option>
-                ))}
-              </select>
+              <span>人民币</span>
               <input
                 className="wos-input mono"
-                placeholder="原币金额"
+                placeholder="金额（元）"
                 value={origAmount}
                 onChange={(e) => setOrigAmount(e.target.value)}
                 required
               />
             </div>
-            <input
-              className="wos-input mono"
-              placeholder="记账汇率 (8位，CNY=1)"
-              value={exchangeRate}
-              onChange={(e) => setExchangeRate(e.target.value)}
-              required
-            />
+
             <input
               className="wos-input"
               style={{ gridColumn: "span 2" }}
@@ -1212,18 +1163,12 @@ export function SubledgerPage({ onNotify }: LedgerPageProps) {
             <input type="date" className="wos-input" value={settleDate} onChange={(e) => setSettleDate(e.target.value)} required />
             <input
               className="wos-input mono"
-              placeholder="本次核销原币"
+              placeholder="本次核销金额（元）"
               value={settleAmt}
               onChange={(e) => setSettleAmt(e.target.value)}
               required
             />
-            <input
-              className="wos-input mono"
-              placeholder="结汇汇率 (8位)"
-              value={settleRate}
-              onChange={(e) => setSettleRate(e.target.value)}
-              required
-            />
+
             <input
               className="wos-input"
               placeholder="核销备注"
@@ -1310,17 +1255,16 @@ export function SubledgerPage({ onNotify }: LedgerPageProps) {
                           it.status === "settled" ? "pill-success" : it.status === "partial" ? "pill-info" : "pill-warning"
                         }`}
                       >
-                        {it.status === "settled" ? "已结清" : it.status === "partial" ? "部分核销" : "未核销"}
+                        {it.status === "settled" ? "已结清" : it.status === "partial" ? "部分核销" : it.status === "cancelled" ? "已取消" : "未核销"}
                       </span>
                     </td>
                     <td className="align-right">
-                      {it.status !== "settled" && (
+                      {(it.status === "open" || it.status === "partial") && it.currency_code === "CNY" && (
                         <button
                           className="btn btn-sm btn-primary"
                           onClick={() => {
                             setSettlingItem(it);
                             setSettleAmt(it.remaining_orig_amount);
-                            setSettleRate(it.exchange_rate);
                             setSettleMemo("");
                           }}
                         >
@@ -1338,7 +1282,7 @@ export function SubledgerPage({ onNotify }: LedgerPageProps) {
 
       <div className="card">
         <div className="section-card-head">
-          <div className="section-card-title">核销与已实现汇兑损益明细 ({settlements.length})</div>
+          <div className="section-card-title">核销记录 ({settlements.length})</div>
         </div>
         <div className="wos-table-wrap">
           <table className="wos-table">
@@ -1349,7 +1293,7 @@ export function SubledgerPage({ onNotify }: LedgerPageProps) {
                 <th className="align-right">核销汇率</th>
                 <th className="align-right">账面本位币</th>
                 <th className="align-right">银行实收/付本位币</th>
-                <th className="align-right">已实现汇兑损益</th>
+                <th className="align-right">凭证状态</th>
               </tr>
             </thead>
             <tbody>
@@ -1371,14 +1315,8 @@ export function SubledgerPage({ onNotify }: LedgerPageProps) {
                     <td className="align-right mono">{s.settlement_rate}</td>
                     <td className="align-right mono-num">¥{s.book_base_amount}</td>
                     <td className="align-right mono-num">¥{s.bank_base_amount}</td>
-                    <td
-                      className="align-right mono-num"
-                      style={{
-                        fontWeight: 600,
-                        color: Number(s.realized_fx_diff) > 0 ? "#059669" : Number(s.realized_fx_diff) < 0 ? "#dc2626" : undefined,
-                      }}
-                    >
-                      {Number(s.realized_fx_diff) > 0 ? `+¥${s.realized_fx_diff} (收益)` : Number(s.realized_fx_diff) < 0 ? `¥${s.realized_fx_diff} (损失)` : "¥0.00"}
+                    <td className="align-right">
+                      {s.journal_status === "reversed" ? "已冲销" : s.journal_status === "posted" ? "已过账" : "待核对"}
                     </td>
                   </tr>
                 ))

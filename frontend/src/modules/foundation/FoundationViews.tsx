@@ -235,7 +235,14 @@ export function MasterDataPage({ onNotify }: NotifyProps) {
                       <tr key={p.id}>
                         <td className="mono cell-primary">{p.code}</td>
                         <td className="cell-primary">{p.name}</td>
-                        <td>{p.party_roles.join(", ")}</td>
+                        <td>{p.party_roles.join(", ")}
+                          {p.party_roles.includes("employee") && (p.employee_user_id ? ` · 账号 #${p.employee_user_id}` :
+                            <button type="button" className="btn" onClick={async () => {
+                              const username = window.prompt("请输入员工的系统登录名")?.trim();
+                              if (!username || !window.confirm(`确认将员工 ${p.name} 绑定至 ${username}？`)) return;
+                              try { await l1Api.bindEmployee(p.id, username); await loadAll(); }
+                              catch (e) { onNotify(e instanceof Error ? e.message : "绑定失败"); }
+                            }}>绑定账号</button>)}</td>
                         <td className="mono">{p.normalized_tax_id || "—"}</td>
                         <td className="mono">{p.default_currency}</td>
                       </tr>

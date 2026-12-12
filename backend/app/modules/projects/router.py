@@ -388,7 +388,7 @@ class ProjectIn(BaseModel):
     city: str = Field(default="", max_length=64)
     venue: str = Field(default="", max_length=200)
     status: Literal["preparing", "executing", "closing", "settled", "archived", "cancelled"] = "preparing"
-    budget_currency: str = Field(default="CNY", min_length=3, max_length=3)
+    budget_currency: str = Field(default="CNY", pattern="^CNY$")
     note: str = ""
 
 
@@ -409,7 +409,7 @@ class ProjectPatch(BaseModel):
     city: str | None = Field(default=None, max_length=64)
     venue: str | None = Field(default=None, max_length=200)
     status: Literal["preparing", "executing", "closing", "settled", "archived", "cancelled"] | None = None
-    budget_currency: str | None = Field(default=None, min_length=3, max_length=3)
+    budget_currency: str | None = Field(default=None, pattern="^CNY$")
     note: str | None = None
 
 
@@ -2306,6 +2306,12 @@ def put_expense_payer_splits(expense_id:int,payload:ExpensePayerSplitsIn,db:Sess
     expense,project=refs.scope(db,user,expense_id,write=True)
     if not payload.splits or sum((to_money(x.amount,"分摊金额") for x in payload.splits),Decimal("0"))!=expense.amount:
         fail("PAYER_SPLIT_TOTAL","各付款份额合计必须等于费用金额")
+    if any(x.amount <= 0 or x.amount != x.amount.quantize(Decimal("0.01")) for x in payload.splits):
+        fail("PAYER_SPLIT_AMOUNT", "分摊金额须为正数并精确到分")
+    refs.guard_expense_advance(db, expense.id)
+    employees = [x.payer_user_id for x in payload.splits if x.payer_type == "employee" and x.reimbursement_intent == "pending"]
+    if len(employees) != len(set(employees)):
+        fail("DUPLICATE_EMPLOYEE_SHARE", "请合并同一垫付人的待报销份额")
     old=db.execute(select(ExhibitionExpensePayerSplit).where(ExhibitionExpensePayerSplit.expense_id==expense.id)
         .with_for_update()).scalars().all()
     if db.execute(select(fin.Link.id).where(fin.Link.expense_id==expense.id).limit(1)).first():

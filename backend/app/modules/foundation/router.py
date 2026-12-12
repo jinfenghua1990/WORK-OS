@@ -6,6 +6,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
+from app.core.errors import AppError
 from app.core.database import get_db
 from app.core.security import SESSION_COOKIE_NAME, SESSION_TTL_HOURS
 from app.modules.evidence.models import EvidenceFile, ImportBatch
@@ -412,3 +413,25 @@ def reset_table_preference(
         db.delete(pref)
         db.commit()
     return {"table_key": table_key, "columns": []}
+
+class EmployeeBinding(BaseModel):
+    username: str = Field(min_length=1, max_length=128)
+
+
+@router.put("/parties/{party_id}/employee", response_model=PartyOut)
+def bind_employee(party_id: int, payload: EmployeeBinding,
+                  actor: CurrentUser = Depends(require_roles("owner", "finance_approver")),
+                  db: Session = Depends(get_db)):
+    party = db.scalar(select(Party).where(Party.id == party_id).with_for_update())
+    user = db.scalar(select(User).where(User.username == payload.username.strip(), User.is_active.is_(True)).with_for_update())
+    if not party or not party.is_active or "employee" not in party.party_roles or not user:
+        raise AppError("INVALID_EMPLOYEE", "请选择有效员工档案和已启用账号", status_code=409)
+    if party.employee_user_id not in (None, user.id) or db.scalar(select(Party.id).where(
+        Party.employee_user_id == user.id, Party.entity_id == party.entity_id, Party.id != party.id)):
+        raise AppError("EMPLOYEE_BOUND", "员工或账号已有绑定，请核对原档案", status_code=409)
+    party.employee_user_id = user.id
+    service.write_audit_log(db, actor_user_id=actor.id, actor_username=actor.username,
+        action="party.employee.bind", resource_type="party", resource_id=party.id,
+        after_snapshot={"employee_user_id": user.id}, ip_address=actor.ip_address)
+    db.commit()
+    return PartyOut.model_validate(party)

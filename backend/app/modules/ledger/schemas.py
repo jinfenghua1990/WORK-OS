@@ -231,6 +231,7 @@ class SubledgerSettleRequest(BaseModel):
 
 
 class SubledgerSettlementOut(BaseModel):
+    journal_status: str | None = None
     id: int
     settlement_no: str
     subledger_item_id: int

@@ -555,9 +555,9 @@ def validate_import_batch(db: Session, *, batch_id: int, actor: CurrentUser) -> 
         # Currency validation
         curr = str(norm.get("currency") or "CNY").strip().upper() or "CNY"
         norm["currency"] = curr
-        if curr not in currencies:
+        if curr != "CNY" or curr not in currencies:
             status = "error"
-            msgs.append(f"未知币种代码: {curr}")
+            msgs.append(f"仅支持人民币 CNY，当前币种: {curr}")
             minor_unit = 2
         else:
             minor_unit = currencies[curr]

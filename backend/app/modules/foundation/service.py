@@ -331,6 +331,8 @@ def reset_password(db: Session, user_id: int, req: PasswordResetRequest, actor: 
 def create_entity(db: Session, req: EntityCreateRequest, actor: CurrentUser) -> Entity:
     if db.execute(select(Entity).where(Entity.code == req.code)).scalar_one_or_none():
         raise AppError("DUPLICATE_ENTITY", f"主体编码 {req.code} 已存在", status_code=409)
+    if req.base_currency != "CNY":
+        raise AppError("CNY_REQUIRED", "仅支持人民币", status_code=400)
     if not db.execute(select(Currency).where(Currency.code == req.base_currency)).scalar_one_or_none():
         raise AppError("INVALID_CURRENCY", f"币种 {req.base_currency} 不存在", status_code=400)
 
@@ -396,6 +398,8 @@ def create_party(db: Session, req: PartyCreateRequest, actor: CurrentUser) -> Pa
         ).scalar_one_or_none()
         if duplicate_tax_id:
             raise AppError("DUPLICATE_PARTY_TAX_ID", f"该税号已登记为「{duplicate_tax_id.name}」", status_code=409)
+    if req.default_currency != "CNY":
+        raise AppError("CNY_REQUIRED", "仅支持人民币", status_code=400)
     if not db.execute(select(Currency).where(Currency.code == req.default_currency)).scalar_one_or_none():
         raise AppError("INVALID_CURRENCY", f"币种 {req.default_currency} 不存在", status_code=400)
 

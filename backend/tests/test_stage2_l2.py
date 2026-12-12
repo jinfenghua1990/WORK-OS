@@ -48,7 +48,7 @@ def _login(client: TestClient, username: str, password: str = "WorkOS2026!") -> 
     return res.json()
 
 
-def test_stage2_l2_journals_dual_approval_fx_settlement_and_hard_close(stage2_client) -> None:
+def test_stage2_l2_journals_dual_approval_cny_settlement_and_hard_close(stage2_client) -> None:
     client, session_factory = stage2_client
     suffix = secrets.token_hex(3).upper()
 
@@ -61,16 +61,17 @@ def test_stage2_l2_journals_dual_approval_fx_settlement_and_hard_close(stage2_cl
     assert ent.status_code == 201, ent.text
     entity_id = ent.json()["id"]
 
-    party = client.post(
-        "/api/v1/foundation/parties",
-        json={
-            "entity_id": entity_id,
-            "code": f"P{suffix}",
-            "name": f"海外咖啡豆客户-{suffix}",
-            "party_roles": ["customer", "supplier"],
-            "default_currency": "USD",
-        },
-    )
+    data = {
+        "entity_id": entity_id,
+        "code": f"P{suffix}",
+        "name": f"海外咖啡豆客户-{suffix}",
+        "party_roles": ["customer", "supplier"],
+        "default_currency": "USD",
+    }
+    rejected = client.post("/api/v1/foundation/parties", json=data)
+    assert rejected.status_code == 400 and rejected.json()["code"] == "CNY_REQUIRED"
+    data["default_currency"] = "CNY"
+    party = client.post("/api/v1/foundation/parties", json=data)
     assert party.status_code == 201, party.text
     party_id = party.json()["id"]
 
@@ -225,55 +226,53 @@ def test_stage2_l2_journals_dual_approval_fx_settlement_and_hard_close(stage2_cl
     assert rev.json()["entry_type"] == "reversal"
     assert rev.json()["status"] == "posted"
 
-    # 5. Multi-currency AR & AP settlements with exact realized FX gain/loss
-    # 5a. AR USD 1000 @ 7.20 -> Book CNY 7200.00
-    ar_item = client.post(
-        "/api/v1/ledger/subledger-items",
-        json={
-            "item_type": "ar",
-            "entity_id": entity_id,
-            "party_id": party_id,
-            "doc_date": "2026-11-10",
-            "due_date": "2026-12-10",
-            "currency_code": "USD",
-            "orig_amount": "1000.00",
-            "exchange_rate": "7.20000000",
-            "memo": "出口咖啡豆应收",
-            "auto_post_journal": True,
-        },
-    )
+    # 5. RMB only, including partial settlement and overpayment checks
+    data = {
+        "item_type": "ar",
+        "entity_id": entity_id,
+        "party_id": party_id,
+        "doc_date": "2026-11-10",
+        "due_date": "2026-12-10",
+        "currency_code": "USD",
+        "orig_amount": "1000.00",
+        "exchange_rate": "1",
+        "memo": "出口咖啡豆应收",
+        "auto_post_journal": True,
+    }
+    rejected = client.post("/api/v1/ledger/subledger-items", json=data)
+    assert rejected.status_code == 400 and rejected.json()["code"] == "CNY_REQUIRED"
+    data["currency_code"] = "CNY"
+    ar_item = client.post("/api/v1/ledger/subledger-items", json=data)
     assert ar_item.status_code == 201, ar_item.text
     ar_id = ar_item.json()["id"]
-    assert ar_item.json()["base_amount"] == "7200.00"
+    assert ar_item.json()["base_amount"] == "1000.00"
 
-    # Partial settle USD 400 @ 7.30 -> bank 2920, book 2880, FX gain +40.00
-    stl1 = client.post(
-        f"/api/v1/ledger/subledger-items/{ar_id}/settle",
-        json={"settlement_date": "2026-11-15", "settled_orig_amount": "400.00", "settlement_rate": "7.30000000"},
-    )
+    data = {"settlement_date": "2026-11-15", "settled_orig_amount": "400.00", "settlement_rate": "7.30000000"}
+    rejected = client.post(f"/api/v1/ledger/subledger-items/{ar_id}/settle", json=data)
+    assert rejected.status_code == 400 and rejected.json()["code"] == "BASE_CURRENCY_RATE_INVALID"
+    data["settlement_rate"] = "1"
+    stl1 = client.post(f"/api/v1/ledger/subledger-items/{ar_id}/settle", json=data)
     assert stl1.status_code == 201, stl1.text
-    assert stl1.json()["bank_base_amount"] == "2920.00"
-    assert stl1.json()["book_base_amount"] == "2880.00"
-    assert stl1.json()["realized_fx_diff"] == "40.00"
+    assert stl1.json()["bank_base_amount"] == "400.00"
+    assert stl1.json()["book_base_amount"] == "400.00"
+    assert stl1.json()["realized_fx_diff"] == "0.00"
 
     # Over-settlement blocked (700 > remaining 600)
     assert (
         client.post(
             f"/api/v1/ledger/subledger-items/{ar_id}/settle",
-            json={"settlement_date": "2026-11-16", "settled_orig_amount": "700.00", "settlement_rate": "7.10000000"},
+            json={"settlement_date": "2026-11-16", "settled_orig_amount": "700.00", "settlement_rate": "1"},
         ).status_code
         == 409
     )
 
-    # Settle remaining USD 600 @ 7.10 -> bank 4260, book 4320, FX loss -60.00
     stl2 = client.post(
         f"/api/v1/ledger/subledger-items/{ar_id}/settle",
-        json={"settlement_date": "2026-11-20", "settled_orig_amount": "600.00", "settlement_rate": "7.10000000"},
+        json={"settlement_date": "2026-11-20", "settled_orig_amount": "600.00", "settlement_rate": "1"},
     )
     assert stl2.status_code == 201, stl2.text
-    assert stl2.json()["realized_fx_diff"] == "-60.00"
+    assert stl2.json()["realized_fx_diff"] == "0.00"
 
-    # 5b. AP USD 500 @ 7.20 -> Book CNY 3600.00; settle @ 7.35 -> bank 3675.00, FX loss -75.00
     ap_item = client.post(
         "/api/v1/ledger/subledger-items",
         json={
@@ -281,21 +280,21 @@ def test_stage2_l2_journals_dual_approval_fx_settlement_and_hard_close(stage2_cl
             "entity_id": entity_id,
             "party_id": party_id,
             "doc_date": "2026-11-12",
-            "currency_code": "USD",
+            "currency_code": "CNY",
             "orig_amount": "500.00",
-            "exchange_rate": "7.20000000",
+            "exchange_rate": "1",
             "memo": "进口生豆应付",
             "auto_post_journal": True,
         },
     ).json()
     stl_ap = client.post(
         f"/api/v1/ledger/subledger-items/{ap_item['id']}/settle",
-        json={"settlement_date": "2026-11-25", "settled_orig_amount": "500.00", "settlement_rate": "7.35000000"},
+        json={"settlement_date": "2026-11-25", "settled_orig_amount": "500.00", "settlement_rate": "1"},
     )
     assert stl_ap.status_code == 201, stl_ap.text
-    assert stl_ap.json()["bank_base_amount"] == "3675.00"
-    assert stl_ap.json()["book_base_amount"] == "3600.00"
-    assert stl_ap.json()["realized_fx_diff"] == "-75.00"
+    assert stl_ap.json()["bank_base_amount"] == "500.00"
+    assert stl_ap.json()["book_base_amount"] == "500.00"
+    assert stl_ap.json()["realized_fx_diff"] == "0.00"
 
     # Trial balance must be strictly balanced
     tb = client.get(f"/api/v1/ledger/trial-balance?entity_id={entity_id}").json()

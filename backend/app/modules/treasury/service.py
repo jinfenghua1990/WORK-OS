@@ -174,6 +174,8 @@ def create_bank_account(db: Session, payload: BankAccountCreateRequest, actor: C
     _get_entity_and_minor(db, payload.entity_id)
     currencies = _get_currency_map(db)
     curr = payload.currency_code.strip().upper()
+    if curr != "CNY":
+        raise AppError("CNY_REQUIRED", "仅支持人民币 CNY", status_code=400)
     if curr not in currencies:
         raise AppError("INVALID_CURRENCY", f"币种代码无效: {curr}", status_code=400)
 
@@ -277,7 +279,7 @@ def update_bank_tx_dimensions(
     payload: BankTxDimensionsUpdateRequest,
     actor: CurrentUser,
 ) -> BankTransaction:
-    tx = db.execute(select(BankTransaction).where(BankTransaction.id == tx_id)).scalar_one_or_none()
+    tx = db.execute(select(BankTransaction).where(BankTransaction.id == tx_id).with_for_update()).scalar_one_or_none()
     if not tx:
         raise AppError("BANK_TX_NOT_FOUND", f"银行流水 ID {tx_id} 不存在", status_code=404)
     if tx.claim_status != "unclaimed":
@@ -592,7 +594,7 @@ def claim_bank_transaction(
     Every mode writes an idempotency key, and no mode posts a final entry without dual approval
     except suspense parking (which recognizes neither revenue nor expense).
     """
-    tx = db.execute(select(BankTransaction).where(BankTransaction.id == tx_id)).scalar_one_or_none()
+    tx = db.execute(select(BankTransaction).where(BankTransaction.id == tx_id).with_for_update()).scalar_one_or_none()
     if not tx:
         raise AppError("BANK_TX_NOT_FOUND", f"银行流水 ID {tx_id} 不存在", status_code=404)
     if tx.claim_status != "unclaimed":
@@ -606,6 +608,9 @@ def claim_bank_transaction(
     ledger_service.ensure_period_open(db, tx.entity_id, tx.tx_date)
     ba = db.execute(select(BankAccount).where(BankAccount.id == tx.bank_account_id)).scalar_one()
 
+    if tx.currency_code != "CNY" or ba.currency_code != "CNY" or entity.base_currency != "CNY":
+        raise AppError("CNY_REQUIRED", "仅支持人民币银行流水和账户", status_code=400)
+    original_party_id = tx.party_id
     if payload.business_line_id is not None:
         tx.business_line_id = payload.business_line_id
     if payload.project_id is not None:
@@ -901,6 +906,8 @@ def claim_bank_transaction(
     if tx.direction == "out" and sl.item_type not in allowed_out:
         raise AppError("BANK_DIRECTION_MISMATCH", "银行支出流水仅可核销应付账款(ap/employee_ap)或预付账款(advance_out)", status_code=409)
 
+    if tx.party_id is not None and tx.party_id != sl.party_id:
+        raise AppError("BANK_PARTY_MISMATCH", "流水往来单位与待核销对象不一致", status_code=409)
     remaining = sl.orig_amount - sl.settled_orig_amount
     if tx.amount > remaining:
         raise AppError(
@@ -931,6 +938,7 @@ def claim_bank_transaction(
             "currency_code": tx.currency_code,
             "subledger_item_id": sl.id,
             "subledger_item_no": sl.item_no,
+            "original_party_id": original_party_id,
             "settlement_rate": str(settle_rate),
             "cash_account_id": ba.gl_account_id,
         },
@@ -959,7 +967,7 @@ def reclassify_bank_transaction(
     The original parking entry stays posted and untouched; a new draft entry reverses the suspense leg
     and posts to the chosen accounts. Only after dual approval is it posted.
     """
-    tx = db.execute(select(BankTransaction).where(BankTransaction.id == tx_id)).scalar_one_or_none()
+    tx = db.execute(select(BankTransaction).where(BankTransaction.id == tx_id).with_for_update()).scalar_one_or_none()
     if not tx:
         raise AppError("BANK_TX_NOT_FOUND", f"银行流水 ID {tx_id} 不存在", status_code=404)
     if tx.claim_status != "claimed_suspense":
@@ -1092,6 +1100,8 @@ def _post_bank_tx_draft(db: Session, tx: BankTransaction, req: ApprovalRequest, 
     """Shared approve path for direct / internal_transfer / reclassify: post the draft entry."""
     p = req.payload_json or {}
     je_id = int(p["journal_entry_id"])
+    if tx.claim_status != "pending_approval" or tx.journal_entry_id != je_id:
+        raise AppError("BANK_DRAFT_CHANGED", "银行流水与待审批凭证不一致", status_code=409)
     ledger_service.post_journal_entry_direct(db, je_id, actor, commit=False)
     tx.claim_status = "claimed_direct" if tx.accounting_mode != "internal_transfer" else "claimed_transfer"
     tx.journal_entry_id = je_id
@@ -1147,13 +1157,13 @@ def _discard_bank_tx_draft(db: Session, tx: BankTransaction, req: ApprovalReques
 
 def _make_draft_handlers(approval_type: str) -> tuple[Any, Any]:
     def on_approve(db: Session, req: ApprovalRequest, actor: CurrentUser) -> None:
-        tx = db.execute(select(BankTransaction).where(BankTransaction.id == int(req.target_id))).scalar_one_or_none()
+        tx = db.execute(select(BankTransaction).where(BankTransaction.id == int(req.target_id)).with_for_update()).scalar_one_or_none()
         if not tx:
             raise AppError("BANK_TX_NOT_FOUND", "关联银行流水不存在", status_code=404)
         _post_bank_tx_draft(db, tx, req, actor)
 
     def on_reject(db: Session, req: ApprovalRequest, actor: CurrentUser) -> None:
-        tx = db.execute(select(BankTransaction).where(BankTransaction.id == int(req.target_id))).scalar_one_or_none()
+        tx = db.execute(select(BankTransaction).where(BankTransaction.id == int(req.target_id)).with_for_update()).scalar_one_or_none()
         if not tx:
             return
         _discard_bank_tx_draft(db, tx, req, actor)
@@ -1162,7 +1172,7 @@ def _make_draft_handlers(approval_type: str) -> tuple[Any, Any]:
 
 
 def _on_approve_bank_settlement(db: Session, req: ApprovalRequest, actor: CurrentUser) -> None:
-    tx = db.execute(select(BankTransaction).where(BankTransaction.id == int(req.target_id))).scalar_one_or_none()
+    tx = db.execute(select(BankTransaction).where(BankTransaction.id == int(req.target_id)).with_for_update()).scalar_one_or_none()
     if not tx:
         raise AppError("BANK_TX_NOT_FOUND", "关联银行流水不存在", status_code=404)
     p = req.payload_json or {}
@@ -1170,6 +1180,14 @@ def _on_approve_bank_settlement(db: Session, req: ApprovalRequest, actor: Curren
     settle_rate = parse_decimal(p.get("settlement_rate", "1.00000000"))
     cash_acc_id = int(p["cash_account_id"])
 
+    sl = db.get(SubledgerItem, sl_id, with_for_update=True)
+    if (tx.claim_status != "pending_approval" or tx.claimed_subledger_item_id != sl_id
+            or tx.subledger_settlement_id or tx.accounting_mode != "subledger"
+            or tx.entity_id != req.entity_id or not sl or sl.entity_id != tx.entity_id
+            or tx.currency_code != sl.currency_code or tx.currency_code != p["currency_code"]
+            or tx.amount != Decimal(p["amount"]) or tx.tx_date.isoformat() != p["tx_date"]
+            or (tx.party_id is not None and tx.party_id != sl.party_id)):
+        raise AppError("BANK_SETTLEMENT_CHANGED", "核销申请与当前流水状态不一致", status_code=409)
     settlement = ledger_service.settle_subledger_item(
         db,
         item_id=sl_id,
@@ -1191,10 +1209,12 @@ def _on_approve_bank_settlement(db: Session, req: ApprovalRequest, actor: Curren
 
 
 def _on_reject_bank_settlement(db: Session, req: ApprovalRequest, actor: CurrentUser) -> None:
-    tx = db.execute(select(BankTransaction).where(BankTransaction.id == int(req.target_id))).scalar_one_or_none()
-    if tx and tx.claim_status == "pending_approval":
+    tx = db.execute(select(BankTransaction).where(BankTransaction.id == int(req.target_id)).with_for_update()).scalar_one_or_none()
+    if tx and tx.claim_status == "pending_approval" and tx.claimed_subledger_item_id == req.payload_json.get("subledger_item_id"):
         tx.claim_status = "unclaimed"
         tx.claimed_subledger_item_id = None
+        tx.accounting_mode = None
+        tx.party_id = req.payload_json.get("original_party_id", tx.party_id)
 
 
 # ---------------------------------------------------------------------------
@@ -1215,6 +1235,8 @@ def create_invoice(
     entity, base_minor = _get_entity_and_minor(db, payload.entity_id)
     currencies = _get_currency_map(db)
     curr = payload.currency_code.strip().upper()
+    if curr != "CNY":
+        raise AppError("CNY_REQUIRED", "仅支持人民币 CNY", status_code=400)
     if curr not in currencies:
         raise AppError("INVALID_CURRENCY", f"币种代码无效: {curr}", status_code=400)
     orig_minor = currencies[curr]
@@ -1280,7 +1302,7 @@ def create_invoice(
     if payload.original_invoice_id is not None:
         if not payload.is_red:
             raise AppError("BLUE_CANNOT_LINK_ORIGINAL", "仅红字发票可关联被红冲原蓝字发票", status_code=400)
-        orig = db.execute(select(Invoice).where(Invoice.id == payload.original_invoice_id)).scalar_one_or_none()
+        orig = db.execute(select(Invoice).where(Invoice.id == payload.original_invoice_id).with_for_update()).scalar_one_or_none()
         if not orig or orig.entity_id != entity.id:
             raise AppError("ORIGINAL_INVOICE_NOT_FOUND", "被红冲原蓝字发票不存在", status_code=404)
         if orig.direction != direction:
@@ -1291,9 +1313,13 @@ def create_invoice(
             )
         if orig.is_red:
             raise AppError("CANNOT_REVERSE_RED_INVOICE", "禁止对红字发票再次红冲", status_code=409)
+        if orig.tax_status == "void" or orig.currency_code != curr:
+            raise AppError("INVALID_ORIGINAL_INVOICE", "原蓝票已作废或币种不一致", status_code=409)
+        if party_id and orig.party_id and party_id != orig.party_id:
+            raise AppError("RED_PARTY_MISMATCH", "红票与原蓝票的往来单位不一致", status_code=409)
         existing_red_sum = db.execute(
             select(func.coalesce(func.sum(func.abs(Invoice.total_amount)), 0)).where(
-                Invoice.original_invoice_id == orig.id
+                Invoice.original_invoice_id == orig.id, Invoice.is_red.is_(True), Invoice.tax_status != "void"
             )
         ).scalar_one()
         existing_red_dec = quantize_money(existing_red_sum, minor_unit=orig_minor)
@@ -1311,9 +1337,11 @@ def create_invoice(
         party_id = party_id or orig.party_id
         counterparty_name = counterparty_name or orig.counterparty_name
 
-    if party_id and not counterparty_name:
-        p = db.execute(select(Party).where(Party.id == party_id)).scalar_one_or_none()
-        if p:
+    if party_id is not None:
+        p = db.get(Party, party_id)
+        if not p or p.entity_id not in (None, entity.id):
+            raise AppError("PARTY_NOT_FOUND", "往来单位不存在或不属于当前主体", status_code=404)
+        if not counterparty_name:
             counterparty_name = p.name
 
     base_excl = quantize_money(tot_excl * rate, minor_unit=base_minor)
@@ -1422,7 +1450,7 @@ def submit_invoice_tax_cert_change(
 
 
 def _on_approve_tax_cert_change(db: Session, req: ApprovalRequest, actor: CurrentUser) -> None:
-    inv = db.execute(select(Invoice).where(Invoice.id == int(req.target_id))).scalar_one_or_none()
+    inv = db.execute(select(Invoice).where(Invoice.id == int(req.target_id)).with_for_update()).scalar_one_or_none()
     if not inv:
         raise AppError("INVOICE_NOT_FOUND", "关联发票不存在", status_code=404)
     p = req.payload_json or {}
@@ -1514,10 +1542,10 @@ def link_invoice_to_subledger(
     actor: CurrentUser,
 ) -> InvoiceSubledgerLink:
     """Link invoice to AR/AP subledger item (M:N). Linking != payment != tax deduction."""
-    inv = db.execute(select(Invoice).where(Invoice.id == invoice_id)).scalar_one_or_none()
+    inv = db.execute(select(Invoice).where(Invoice.id == invoice_id).with_for_update()).scalar_one_or_none()
     if not inv:
         raise AppError("INVOICE_NOT_FOUND", f"发票 ID {invoice_id} 不存在", status_code=404)
-    sl = db.execute(select(SubledgerItem).where(SubledgerItem.id == payload.subledger_item_id)).scalar_one_or_none()
+    sl = db.execute(select(SubledgerItem).where(SubledgerItem.id == payload.subledger_item_id).with_for_update()).scalar_one_or_none()
     if not sl or sl.entity_id != inv.entity_id:
         raise AppError("SUBLEDGER_NOT_FOUND", "目标往来子账不存在或不属于当前主体", status_code=404)
 
@@ -1526,6 +1554,12 @@ def link_invoice_to_subledger(
     if inv.direction == "output" and sl.item_type not in {"ar", "advance_in"}:
         raise AppError("INVOICE_DIRECTION_ISOLATED", "销项发票仅可关联应收/预收往来子账，禁止关联应付子账", status_code=409)
 
+    if inv.tax_status == "void" or sl.status == "cancelled":
+        raise AppError("INACTIVE_LINK_SOURCE", "不能关联作废发票或已取消往来项", status_code=409)
+    if inv.currency_code != "CNY" or sl.currency_code != "CNY":
+        raise AppError("CNY_REQUIRED", "仅支持人民币关联", status_code=409)
+    if inv.party_id and sl.item_type != "employee_ap" and inv.party_id != sl.party_id:
+        raise AppError("INVOICE_PARTY_MISMATCH", "发票与往来项的单位不一致", status_code=409)
     currencies = _get_currency_map(db)
     minor = currencies.get(inv.currency_code, 2)
     amt = quantize_money(payload.linked_amount, minor_unit=minor, field_name="linked_amount")
@@ -1538,12 +1572,31 @@ def link_invoice_to_subledger(
         )
     ).scalar_one()
     already_dec = quantize_money(already, minor_unit=minor)
-    if already_dec + amt > abs(inv.total_amount):
+    ceiling = abs(inv.total_amount) if inv.is_red else _net_blue_amount(db, inv)
+    if already_dec + amt > ceiling:
         raise AppError(
             "OVER_LINK_BLOCKED",
-            f"超额关联拦截：发票总额 {abs(inv.total_amount)}，已关联 {already_dec}，本次 {amt} 超限",
+            f"超额关联拦截：发票可关联净额 {ceiling}，已关联 {already_dec}，本次 {amt} 超限",
             status_code=409,
         )
+
+    # A red invoice is an adjustment to a linked blue invoice, never additional capacity.
+    linked = db.scalar(select(func.sum(InvoiceSubledgerLink.linked_amount))
+        .join(Invoice, Invoice.id == InvoiceSubledgerLink.invoice_id)
+        .where(InvoiceSubledgerLink.subledger_item_id == sl.id,
+               Invoice.is_red == inv.is_red, Invoice.tax_status != "void")) or Decimal("0")
+    if linked + amt > sl.orig_amount:
+        raise AppError("SUBLEDGER_OVER_LINK", "累计关联超过该往来项原始金额", status_code=409)
+    if inv.is_red:
+        blue_linked = db.scalar(select(func.sum(InvoiceSubledgerLink.linked_amount)).where(
+            InvoiceSubledgerLink.subledger_item_id == sl.id,
+            InvoiceSubledgerLink.invoice_id == inv.original_invoice_id)) or Decimal("0")
+        red_linked = db.scalar(select(func.sum(InvoiceSubledgerLink.linked_amount))
+            .join(Invoice, Invoice.id == InvoiceSubledgerLink.invoice_id)
+            .where(InvoiceSubledgerLink.subledger_item_id == sl.id, Invoice.is_red.is_(True),
+                   Invoice.original_invoice_id == inv.original_invoice_id, Invoice.tax_status != "void")) or Decimal("0")
+        if red_linked + amt > blue_linked:
+            raise AppError("RED_LINK_EXCEEDED", "红票超过该往来项已关联的原蓝票金额", status_code=409)
 
     link = InvoiceSubledgerLink(
         invoice_id=inv.id,
@@ -1648,6 +1701,145 @@ def batch_update_invoice_business_line(
 # Operating Expenses & Open-Period Allocations / Recall
 # ---------------------------------------------------------------------------
 
+def _net_blue_amount(db, inv):
+    reds = db.scalar(select(func.sum(func.abs(Invoice.total_amount))).where(
+        Invoice.original_invoice_id == inv.id, Invoice.is_red.is_(True), Invoice.tax_status != "void"
+    )) or Decimal("0")
+    return inv.total_amount - reds
+
+
+def _reserve_invoice(db, invoice_id, entity_id, amount, *, advance_id=None, transfer=False, split_id=None):
+    inv = db.scalar(select(Invoice).where(Invoice.id == invoice_id)
+                    .with_for_update().execution_options(populate_existing=True))
+    if not inv or inv.entity_id != entity_id or inv.direction != "input" or inv.is_red or inv.tax_status == "void":
+        raise AppError("INVALID_INPUT_INVOICE", "须使用本主体有效的取得蓝票", status_code=409)
+    if inv.currency_code != "CNY":
+        raise AppError("CNY_REQUIRED", "仅支持人民币发票", status_code=409)
+    net = _net_blue_amount(db, inv)
+    if amount > net:
+        raise AppError("INVOICE_NET_EXCEEDED", "金额超过扣除红冲后的发票余额", status_code=409)
+    bound = select(PersonalAdvanceItem).where(
+        PersonalAdvanceItem.invoice_id == inv.id, PersonalAdvanceItem.is_active_binding.is_(True))
+    if advance_id is not None:
+        bound = bound.where(PersonalAdvanceItem.advance_id != advance_id)
+    used = Decimal("0")
+    for row in db.scalars(bound):
+        if split_id is None or row.expense_split_id in (None, split_id):
+            raise AppError("INVOICE_ALREADY_BOUND_TO_ADVANCE", "该发票或付款份额已有报销记录", status_code=409)
+        used += row.amount
+    if used + amount > net:
+        raise AppError("INVOICE_NET_EXCEEDED", "累计报销超过发票红冲后的净额", status_code=409)
+    if not transfer and db.scalar(select(OperatingExpense.id).where(OperatingExpense.invoice_id == inv.id).limit(1)):
+        raise AppError("EXPENSE_INVOICE_USED", "发票已登记经营费用，不能再次计费", status_code=409)
+    return inv
+
+
+def _check_supplier(inv, ap):
+    if not inv.party_id or inv.party_id != ap.party_id or ap.currency_code != "CNY":
+        raise AppError("AP_PARTY_MISMATCH", "请先核对发票供应商、应付单位和人民币币种", status_code=409)
+
+
+def _meeting_share(db, inv, employee, business_line_id, project_id):
+    """Resolve the effective employee from the expense, including mixed payments."""
+    from app.modules.business_bridge.models import alloc, classify
+    from app.modules.projects.models import (
+        ExhibitionCostClaim, ExhibitionInvoiceLink, ExhibitionExpense, ExhibitionExpensePayerSplit,
+    )
+    from app.modules.foundation.models import User
+    line = db.scalar(select(BusinessLine.id).where(BusinessLine.code == "exhibition"))
+    if line is None:
+        return None
+    allocations = db.execute(select(alloc).where(alloc.c.invoice_id == inv.id, alloc.c.active.is_(True),
+        alloc.c.business_line_id == line)).mappings().all()
+    if not allocations and business_line_id != line:
+        return None
+    if len(allocations) != 1 or business_line_id != line:
+        raise AppError("ADVANCE_EXHIBITION_SCOPE", "请核对会务发票归属", status_code=409)
+    allocation = allocations[0]
+    claims = db.execute(select(classify).where(classify.c.allocation_id == allocation["id"],
+        classify.c.active.is_(True))).mappings().all()
+    if len(claims) != 1:
+        raise AppError("ADVANCE_EXHIBITION_UNCLAIMED", "请核对会务发票的有效领取记录", status_code=409)
+    claim = claims[0]
+    link = db.scalar(select(ExhibitionInvoiceLink).where(ExhibitionInvoiceLink.claim_id == claim["id"]))
+    if (link.project_id if link else None) != project_id:
+        raise AppError("ADVANCE_EXHIBITION_PROJECT", "报销所属会议与发票领取项目不一致", status_code=409)
+    payer = link or db.get(ExhibitionCostClaim, claim["id"])
+    if link and link.expense_id:
+        payer = db.get(ExhibitionExpense, link.expense_id)
+    uid = employee.employee_user_id
+    user = db.get(User, uid) if uid else None
+    if not user or not user.is_active or not payer:
+        raise AppError("PAYER_MISMATCH", "请核对员工账号绑定及会务付款人", status_code=409)
+    share_id = None
+    if payer.payer_type == "mixed":
+        shares = db.scalars(select(ExhibitionExpensePayerSplit).where(
+            ExhibitionExpensePayerSplit.expense_id == payer.id,
+            ExhibitionExpensePayerSplit.payer_type == "employee",
+            ExhibitionExpensePayerSplit.payer_user_id == uid,
+            ExhibitionExpensePayerSplit.reimbursement_intent == "pending")).all()
+        if len(shares) != 1:
+            raise AppError("PAYER_MISMATCH", "请核对该员工唯一的待报销份额", status_code=409)
+        payer = shares[0]
+        share_id = payer.id
+    intent = payer.reimbursement_status if isinstance(payer, ExhibitionExpense) else payer.reimbursement_intent
+    if payer.payer_type != "employee" or payer.payer_user_id != uid or intent != "pending":
+        raise AppError("PAYER_MISMATCH", "只允许登记的待报销垫付人领取", status_code=409)
+    cap = min(claim["net"] + claim["tax"], allocation["net"] + allocation["tax"])
+    amount = getattr(payer, "amount", cap)
+    if amount > cap:
+        raise AppError("ADVANCE_EXHIBITION_AMOUNT", "付款份额超过发票已分配金额", status_code=409)
+    return share_id, amount
+
+
+def advance_options(db, rows, employee_id, limit):
+    """Return only the remaining CNY amount payable to the selected employee."""
+    from app.modules.business_bridge.models import alloc, classify
+    from app.modules.projects.models import ExhibitionInvoiceLink
+    employee = db.get(Party, employee_id) if employee_id else None
+    if employee_id and (not employee or not employee.is_active or "employee" not in employee.party_roles):
+        return []
+    ids = [row.id for row in rows]
+    project_map = dict(db.execute(select(alloc.c.invoice_id, ExhibitionInvoiceLink.project_id)
+        .select_from(alloc).join(classify, classify.c.allocation_id == alloc.c.id)
+        .join(ExhibitionInvoiceLink, ExhibitionInvoiceLink.claim_id == classify.c.id)
+        .where(alloc.c.invoice_id.in_(ids), alloc.c.active.is_(True), classify.c.active.is_(True))).all())
+    line = db.scalar(select(BusinessLine.id).where(BusinessLine.code == "exhibition"))
+    meeting = set(db.scalars(select(alloc.c.invoice_id).where(alloc.c.invoice_id.in_(ids),
+        alloc.c.business_line_id == line, alloc.c.active.is_(True)))) if line else set()
+    bound = {}
+    for item in db.scalars(select(PersonalAdvanceItem).where(
+            PersonalAdvanceItem.invoice_id.in_(ids), PersonalAdvanceItem.is_active_binding.is_(True))):
+        bound.setdefault(item.invoice_id, []).append(item)
+    result = []
+    for row in rows:
+        if row.is_red or row.currency_code != "CNY" or row.tax_status == "void":
+            continue
+        if employee and employee.entity_id not in (None, row.entity_id):
+            continue
+        used = bound.get(row.id, [])
+        available = Decimal(row.total_amount) - Decimal(row.red_flushed_amount) - sum(x.amount for x in used)
+        if available <= 0:
+            continue
+        if row.id in meeting and employee:
+            row.business_line_id = line
+            row.project_id = project_map.get(row.id)
+            try:
+                share_id, amount = _meeting_share(db, row, employee, line, row.project_id)
+            except AppError:
+                continue
+            if amount > available or any(x.expense_split_id in (None, share_id) for x in used):
+                continue
+            available = amount
+        elif used:
+            continue
+        row.advance_amount = str(quantize_money(available, minor_unit=2))
+        result.append(row)
+        if len(result) == limit:
+            break
+    return result
+
+
 def create_operating_expense(
     db: Session,
     payload: OperatingExpenseCreateRequest,
@@ -1670,6 +1862,8 @@ def create_operating_expense(
 
     currencies = _get_currency_map(db)
     curr = payload.currency_code.strip().upper()
+    if curr != "CNY":
+        raise AppError("CNY_REQUIRED", "仅支持人民币 CNY", status_code=400)
     if curr not in currencies:
         raise AppError("INVALID_CURRENCY", f"币种代码无效: {curr}", status_code=400)
     minor = currencies[curr]
@@ -1677,6 +1871,10 @@ def create_operating_expense(
     if amt <= Decimal("0"):
         raise AppError("INVALID_AMOUNT", "费用金额必须大于 0", status_code=400)
 
+    if payload.invoice_id is not None:
+        invoice = _reserve_invoice(db, payload.invoice_id, entity.id, amt)
+        if payload.party_id and invoice.party_id and invoice.party_id != payload.party_id:
+            raise AppError("EXPENSE_PARTY_MISMATCH", "费用往来单位与发票不一致", status_code=409)
     exp_no = _gen_no("EXP", payload.expense_date)
     je = ledger_service.create_journal_entry(
         db,
@@ -1986,7 +2184,7 @@ def create_personal_advance(
     ledger_service.ensure_period_open(db, entity.id, payload.claim_date)
 
     emp = db.execute(select(Party).where(Party.id == payload.employee_party_id)).scalar_one_or_none()
-    if not emp:
+    if not emp or not emp.is_active or "employee" not in emp.party_roles or emp.entity_id not in (None, entity.id):
         raise AppError("PARTY_NOT_FOUND", f"员工往来单位 ID {payload.employee_party_id} 不存在", status_code=404)
 
     if not payload.items:
@@ -1998,6 +2196,8 @@ def create_personal_advance(
 
     currencies = _get_currency_map(db)
     curr = payload.currency_code.strip().upper()
+    if curr != "CNY":
+        raise AppError("CNY_REQUIRED", "仅支持人民币 CNY", status_code=400)
     if curr not in currencies:
         raise AppError("INVALID_CURRENCY", f"币种代码无效: {curr}", status_code=400)
     minor = currencies[curr]
@@ -2032,51 +2232,8 @@ def create_personal_advance(
         if inv.is_red or inv.tax_status == "void":
             raise AppError("INVALID_INVOICE_FOR_ADVANCE", f"发票 {inv.invoice_no} 为红票或已作废，不可用于个人报销", status_code=409)
 
-        # Exhibition claim is the authoritative meeting ownership; financial reimbursement
-        # cannot override it or a split allocation. Other business lines keep existing behavior.
-        from app.modules.business_bridge.models import alloc as biz_alloc, classify as biz_classify
-        from app.modules.projects.models import ExhibitionTargetLink
-        ex_line=db.execute(select(BusinessLine.id).where(BusinessLine.code=="exhibition")).scalar_one_or_none()
-        selected_line=it.business_line_id or inv.business_line_id
-        ex_alloc=db.execute(select(biz_alloc).where(biz_alloc.c.invoice_id==inv.id,
-            biz_alloc.c.active.is_(True),biz_alloc.c.business_line_id==ex_line)).mappings().first() if ex_line else None
-        if ex_line is not None and (selected_line==ex_line or ex_alloc):
-            if selected_line!=ex_line or not ex_alloc:
-                raise AppError("ADVANCE_EXHIBITION_SCOPE","先确认发票会务业务归属，禁止跨业务报销",status_code=409)
-            project_claims=db.execute(select(ExhibitionTargetLink.project_id).select_from(biz_classify)
-                .join(ExhibitionTargetLink,ExhibitionTargetLink.target_id==biz_classify.c.target_id)
-                .where(biz_classify.c.allocation_id==ex_alloc["id"],biz_classify.c.active.is_(True))).scalars().all()
-            project_id=it.project_id or inv.project_id
-            from app.modules.projects.models import ExhibitionCostTarget, ExhibitionCostClaim
-            cost_dest=db.execute(select(ExhibitionCostClaim,ExhibitionCostTarget).select_from(biz_classify)
-                .join(ExhibitionCostTarget,ExhibitionCostTarget.target_id==biz_classify.c.target_id)
-                .join(ExhibitionCostClaim,ExhibitionCostClaim.claim_id==biz_classify.c.id)
-                .where(biz_classify.c.allocation_id==ex_alloc["id"],biz_classify.c.active.is_(True))).first()
-            if not project_claims:
-                if not cost_dest:
-                    raise AppError("ADVANCE_EXHIBITION_UNCLAIMED","请先在会务项目或团队/个人费用档案领取发票",status_code=409)
-                meta,_target=cost_dest
-                if meta.reimbursement_intent!="pending" or meta.payer_type!="employee" or not meta.payer_user_id:
-                    raise AppError("ADVANCE_EXHIBITION_NOT_REIMBURSABLE","该发票未登记为个人垫付待报销",status_code=409)
-            if (project_claims and (len(project_claims)!=1 or project_claims[0]!=project_id)) or (not project_claims and project_id is not None):
-                raise AppError("ADVANCE_EXHIBITION_PROJECT","报销所属会议必须与已领取的发票一致",status_code=409)
-            requested_amt=Decimal(str(it.amount if it.amount is not None else inv.total_amount))
-            if requested_amt>ex_alloc["net"]+ex_alloc["tax"]:
-                raise AppError("ADVANCE_EXHIBITION_AMOUNT","报销金额不得超过会务发票已分配金额",status_code=409)
-
-        already_bound = db.execute(
-            select(PersonalAdvanceItem).where(
-                PersonalAdvanceItem.invoice_id == inv.id,
-                PersonalAdvanceItem.is_active_binding.is_(True),
-            )
-        ).scalar_one_or_none()
-        if already_bound:
-            raise AppError(
-                "INVOICE_ALREADY_BOUND_TO_ADVANCE",
-                f"防重复报销拦截：进项发票 {inv.invoice_no} 已被其他报销单绑定，禁止重复报销",
-                status_code=409,
-            )
-
+        share = _meeting_share(db, inv, emp, it.business_line_id or inv.business_line_id, it.project_id or inv.project_id)
+        split_id = share[0] if share else None
         line_amt = quantize_money(it.amount if it.amount is not None else inv.total_amount, minor_unit=minor, field_name="amount")
         if line_amt <= Decimal("0") or line_amt > inv.total_amount:
             raise AppError(
@@ -2087,6 +2244,9 @@ def create_personal_advance(
 
         exp_acc_id = it.expense_account_id
         target_ap_id = it.target_ap_subledger_id
+        if share and line_amt != share[1]:
+            raise AppError("ADVANCE_EXHIBITION_AMOUNT", "报销金额须等于待报销份额", status_code=409)
+        inv = _reserve_invoice(db, inv.id, entity.id, line_amt, transfer=it.claim_mode == "ap_transfer", split_id=split_id)
         if it.claim_mode == "expense":
             if exp_acc_id is None:
                 exp_acc_id = ledger_service.get_account_by_code(db, "6602").id
@@ -2104,6 +2264,7 @@ def create_personal_advance(
                 raise AppError("INVALID_TARGET_AP", f"第 {idx} 行目标子账不是有效的供应商应付(ap)", status_code=400)
             if ap_item.status not in {"open", "partial"}:
                 raise AppError("TARGET_AP_CLOSED", f"目标供应商应付 {ap_item.item_no} 已结清或不可转移", status_code=409)
+            _check_supplier(inv, ap_item)
             rem_ap = ap_item.orig_amount - ap_item.settled_orig_amount
             if line_amt > rem_ap:
                 raise AppError("OVER_AP_TRANSFER", f"债权转移金额 {line_amt} 超过供应商应付余额 {rem_ap}", status_code=409)
@@ -2121,6 +2282,7 @@ def create_personal_advance(
                 project_id=it.project_id or inv.project_id,
                 amount=line_amt,
                 is_active_binding=True,
+                expense_split_id=split_id,
                 memo=it.memo.strip() or f"垫付发票 {inv.invoice_no}",
             )
         )
@@ -2201,7 +2363,19 @@ def _on_approve_personal_advance(db: Session, req: ApprovalRequest, actor: Curre
     minor = currencies.get(adv.currency_code, 2)
 
     je_lines: list[JournalLineIn] = []
-    for it in items:
+    employee = db.get(Party, adv.employee_party_id)
+    if not employee or not employee.is_active or "employee" not in employee.party_roles or employee.entity_id not in (None, adv.entity_id):
+        raise AppError("EMPLOYEE_INVALID", "员工归属或状态发生变化", status_code=409)
+    from app.modules.business_bridge.router import lock_invoice_families
+    lock_invoice_families(db, [item.invoice_id for item in items])
+    for it in sorted(items, key=lambda row: row.invoice_id):
+        if not it.is_active_binding:
+            raise AppError("INVOICE_RELEASED", "报销发票已解除绑定", status_code=409)
+        inv = _reserve_invoice(db, it.invoice_id, adv.entity_id, it.amount,
+                               advance_id=adv.id, transfer=it.claim_mode == "ap_transfer", split_id=it.expense_split_id)
+        share = _meeting_share(db, inv, employee, it.business_line_id, it.project_id)
+        if (share and share != (it.expense_split_id, it.amount)) or (not share and it.expense_split_id):
+            raise AppError("PAYER_SHARE_CHANGED", "垫付份额已变化，请重新核对", status_code=409)
         amt = quantize_money(it.amount, minor_unit=minor)
         if it.claim_mode == "expense":
             je_lines.append(
@@ -2219,7 +2393,10 @@ def _on_approve_personal_advance(db: Session, req: ApprovalRequest, actor: Curre
             )
         else:
             # Creditor transfer: Dr Supplier AP (2202), settling supplier AP without duplicating expense
-            ap_item = db.execute(select(SubledgerItem).where(SubledgerItem.id == it.target_ap_subledger_id)).scalar_one()
+            ap_item = db.execute(select(SubledgerItem).where(SubledgerItem.id == it.target_ap_subledger_id).with_for_update()).scalar_one()
+            _check_supplier(inv, ap_item)
+            if ap_item.status not in {"open", "partial"} or ap_item.entity_id != adv.entity_id:
+                raise AppError("TARGET_AP_CLOSED", "应付单状态已变化", status_code=409)
             rem = quantize_money(ap_item.orig_amount - ap_item.settled_orig_amount, minor_unit=minor)
             if amt > rem:
                 raise AppError("OVER_AP_TRANSFER", f"供应商应付 {ap_item.item_no} 余额不足，无法完成债权转移", status_code=409)
@@ -2647,6 +2824,8 @@ def sync_from_posted_imports(
                 ).scalar_one_or_none()
                 if not ba:
                     curr = (norm.get("currency") or raw_d.get("币种") or "CNY").strip().upper()
+                    if curr != "CNY":
+                        raise AppError("CNY_REQUIRED", "仅支持人民币 CNY", status_code=400)
                     if curr not in currencies:
                         curr = "CNY"
                     ba = BankAccount(
@@ -2699,6 +2878,8 @@ def sync_from_posted_imports(
                     direction = "in" if raw_amt > Decimal("0") else "out"
 
                 curr = (norm.get("currency") or raw_d.get("币种") or ba.currency_code).strip().upper()
+                if curr != "CNY":
+                    raise AppError("CNY_REQUIRED", "仅支持人民币 CNY", status_code=400)
                 if curr not in currencies:
                     curr = "CNY"
                 amt = quantize_money(abs(raw_amt), minor_unit=currencies[curr])

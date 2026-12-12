@@ -171,6 +171,7 @@ class TaxRate(Base):
 
 class Party(Base):
     __tablename__ = "parties"
+    employee_user_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=True)
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
     entity_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("entities.id"), nullable=True, index=True)

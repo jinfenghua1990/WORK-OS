@@ -117,6 +117,7 @@ export interface SubledgerItemDTO {
 }
 
 export interface SubledgerSettlementDTO {
+  journal_status: string | null;
   id: number;
   settlement_no: string;
   subledger_item_id: number;

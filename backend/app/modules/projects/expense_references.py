@@ -182,12 +182,24 @@ def candidates(db,user,expense_id):
     return {"invoices":result,"contracts":contracts,"payments":payments}
 
 
+def guard_expense_advance(db, expense_id):
+    from app.modules.business_bridge.router import lock_invoice_families, guard_reimbursement
+    invoices = db.scalars(select(Invoice).join(alloc, alloc.c.invoice_id == Invoice.id)
+        .join(classify, classify.c.allocation_id == alloc.c.id)
+        .join(ExhibitionInvoiceLink, ExhibitionInvoiceLink.claim_id == classify.c.id)
+        .where(ExhibitionInvoiceLink.expense_id == expense_id)).all()
+    lock_invoice_families(db, [inv.id for inv in invoices])
+    for inv in invoices:
+        guard_reimbursement(db, inv)
+
+
 def set_invoice(db,user,expense,project,claim_id,contract_id):
     # All writers use the expense row lock. The canonical claim has a unique link.
     existing=db.execute(select(ExhibitionInvoiceLink).where(
         ExhibitionInvoiceLink.expense_id==expense.id).with_for_update()).scalars().all()
     if len(existing)==1 and existing[0].claim_id==claim_id:
         return
+    guard_expense_advance(db, expense.id)
     if existing and (fin.active_links(db,"expense",expense.id) or fin.expense_payment_ids(db,expense)):
         fail("EXPENSE_REFERENCE_IN_USE","先解除已核对财务关联，才能更换发票")
     if claim_id is None:

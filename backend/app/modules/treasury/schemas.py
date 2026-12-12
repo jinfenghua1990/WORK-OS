@@ -322,6 +322,7 @@ class InvoiceOut(StrictDecimalModel):
     import_batch_id: int | None
     evidence_file_id: int | None
     linked_subledger_total: str = "0.00"
+    advance_amount: str | None = None
     bound_to_advance: bool = False
     red_offset_status: str = "none"
     red_flushed_amount: str = "0.00"

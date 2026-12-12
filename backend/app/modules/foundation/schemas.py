@@ -134,6 +134,7 @@ class PartyCreateRequest(BaseModel):
 
 
 class PartyOut(BaseModel):
+    employee_user_id: int | None = None
     model_config = ConfigDict(from_attributes=True)
     id: int
     entity_id: int | None

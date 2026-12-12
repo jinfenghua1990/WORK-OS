@@ -430,6 +430,8 @@ def _build_journal_lines_models(
 
     for idx, ln in enumerate(lines_in, start=1):
         curr = ln.currency_code.strip().upper()
+        if curr != "CNY":
+            raise AppError("CNY_REQUIRED", "仅支持人民币 CNY", status_code=400)
         if curr not in currencies:
             raise AppError("INVALID_CURRENCY", f"第 {idx} 行币种代码无效: {curr}", status_code=400)
         orig_minor = currencies[curr]
@@ -635,7 +637,7 @@ def _post_journal_entry_internal(db: Session, entry: JournalEntry, actor: Curren
 
 
 def submit_journal_for_approval(db: Session, entry_id: int, note: str, actor: CurrentUser) -> ApprovalRequest:
-    entry = db.execute(select(JournalEntry).where(JournalEntry.id == entry_id)).scalar_one_or_none()
+    entry = db.execute(select(JournalEntry).where(JournalEntry.id == entry_id).with_for_update().execution_options(populate_existing=True)).scalar_one_or_none()
     if not entry:
         raise AppError("JOURNAL_NOT_FOUND", f"凭证 ID {entry_id} 不存在", status_code=404)
     if entry.status != "draft":
@@ -697,7 +699,7 @@ def submit_journal_for_approval(db: Session, entry_id: int, note: str, actor: Cu
 
 
 def delete_draft_journal_entry(db: Session, entry_id: int, actor: CurrentUser) -> None:
-    entry = db.execute(select(JournalEntry).where(JournalEntry.id == entry_id)).scalar_one_or_none()
+    entry = db.execute(select(JournalEntry).where(JournalEntry.id == entry_id).with_for_update().execution_options(populate_existing=True)).scalar_one_or_none()
     if not entry:
         raise AppError("JOURNAL_NOT_FOUND", f"凭证 ID {entry_id} 不存在", status_code=404)
     if entry.status != "draft":
@@ -734,7 +736,7 @@ def post_journal_entry_direct(
     *,
     commit: bool = True,
 ) -> JournalEntry:
-    entry = db.execute(select(JournalEntry).where(JournalEntry.id == entry_id)).scalar_one_or_none()
+    entry = db.execute(select(JournalEntry).where(JournalEntry.id == entry_id).with_for_update().execution_options(populate_existing=True)).scalar_one_or_none()
     if not entry:
         raise AppError("JOURNAL_NOT_FOUND", f"凭证 ID {entry_id} 不存在", status_code=404)
     if entry.entry_type in {"manual", "opening"}:
@@ -750,6 +752,19 @@ def post_journal_entry_direct(
     return entry
 
 
+def _sync_employee_payment(db, item):
+    if item.item_type != "employee_ap":
+        return
+    from app.modules.treasury.models import PersonalAdvance
+    advance = db.scalar(select(PersonalAdvance).where(
+        PersonalAdvance.employee_subledger_item_id == item.id,
+        PersonalAdvance.entity_id == item.entity_id).with_for_update())
+    if advance and advance.status in ("posted", "settled"):
+        if advance.total_amount != item.orig_amount or item.party_id != advance.employee_party_id:
+            raise AppError("EMPLOYEE_AP_MISMATCH", "员工应付与报销单不一致", status_code=409)
+        advance.status = "settled" if item.status == "settled" else "posted"
+
+
 def reverse_journal_entry(
     db: Session,
     *,
@@ -759,13 +774,39 @@ def reverse_journal_entry(
     actor: CurrentUser,
     commit: bool = True,
 ) -> JournalEntry:
-    orig = db.execute(select(JournalEntry).where(JournalEntry.id == entry_id)).scalar_one_or_none()
+    orig = db.execute(select(JournalEntry).where(JournalEntry.id == entry_id).with_for_update().execution_options(populate_existing=True)).scalar_one_or_none()
     if not orig:
         raise AppError("JOURNAL_NOT_FOUND", f"凭证 ID {entry_id} 不存在", status_code=404)
     if orig.status != "posted":
         raise AppError("CANNOT_REVERSE_JOURNAL", f"仅已过账(posted)凭证允许红字冲销（当前：{orig.status}）", status_code=409)
 
     ensure_period_open(db, orig.entity_id, reversal_date)
+    if orig.entry_type == "reversal" or orig.source_type == "personal_advance":
+        raise AppError("REVERSAL_SOURCE_REQUIRED", "不能单独冲销反向凭证或员工垫付原凭证，须先核对关联应付", status_code=409)
+    settlement = db.scalar(select(SubledgerSettlement).where(SubledgerSettlement.journal_entry_id == orig.id))
+    if settlement:
+        from app.modules.treasury.models import BankTransaction
+        if reversal_date < settlement.settlement_date:
+            raise AppError("INVALID_REVERSAL_DATE", "冲销日期不能早于核销日", status_code=409)
+        tx = db.scalar(select(BankTransaction).where(BankTransaction.subledger_settlement_id == settlement.id).with_for_update())
+        if tx:
+            ensure_period_open(db, tx.entity_id, tx.tx_date)
+            approval = db.scalar(select(ApprovalRequest).where(
+                ApprovalRequest.approval_type == "bank_settlement",
+                ApprovalRequest.target_id == str(tx.id), ApprovalRequest.status == "approved",
+                ApprovalRequest.entity_id == tx.entity_id).order_by(ApprovalRequest.id.desc()).limit(1))
+            if approval and approval.payload_json.get("subledger_item_id") == settlement.subledger_item_id:
+                tx.party_id = approval.payload_json.get("original_party_id", tx.party_id)
+            tx.claim_status = "unclaimed"
+            tx.accounting_mode = tx.subledger_settlement_id = tx.claimed_subledger_item_id = None
+            tx.journal_entry_id = tx.claimed_by = tx.claimed_at = None
+        item = db.scalar(select(SubledgerItem).where(SubledgerItem.id == settlement.subledger_item_id).with_for_update())
+        if not item or item.status == "cancelled" or item.settled_orig_amount < settlement.settled_orig_amount or item.settled_base_amount < settlement.book_base_amount:
+            raise AppError("SETTLEMENT_MISMATCH", "已核销金额不符，请先核对往来余额", status_code=409)
+        item.settled_orig_amount -= settlement.settled_orig_amount
+        item.settled_base_amount -= settlement.book_base_amount
+        item.status = "partial" if item.settled_orig_amount else "open"
+        _sync_employee_payment(db, item)
     orig_lines = db.execute(
         select(JournalLine).where(JournalLine.entry_id == orig.id).order_by(JournalLine.line_no)
     ).scalars().all()
@@ -839,7 +880,7 @@ def reverse_journal_entry(
 # ---------------------------------------------------------------------------
 
 def approve_request(db: Session, request_id: int, note: str, actor: CurrentUser) -> ApprovalRequest:
-    req = db.execute(select(ApprovalRequest).where(ApprovalRequest.id == request_id)).scalar_one_or_none()
+    req = db.execute(select(ApprovalRequest).where(ApprovalRequest.id == request_id).with_for_update().execution_options(populate_existing=True)).scalar_one_or_none()
     if not req:
         raise AppError("APPROVAL_NOT_FOUND", f"审批单 ID {request_id} 不存在", status_code=404)
     if req.status != "pending":
@@ -912,7 +953,7 @@ def approve_request(db: Session, request_id: int, note: str, actor: CurrentUser)
 
 
 def reject_request(db: Session, request_id: int, note: str, actor: CurrentUser) -> ApprovalRequest:
-    req = db.execute(select(ApprovalRequest).where(ApprovalRequest.id == request_id)).scalar_one_or_none()
+    req = db.execute(select(ApprovalRequest).where(ApprovalRequest.id == request_id).with_for_update().execution_options(populate_existing=True)).scalar_one_or_none()
     if not req:
         raise AppError("APPROVAL_NOT_FOUND", f"审批单 ID {request_id} 不存在", status_code=404)
     if req.status != "pending":
@@ -974,11 +1015,13 @@ def create_subledger_item(
     ensure_period_open(db, entity.id, payload.doc_date)
 
     party = db.execute(select(Party).where(Party.id == payload.party_id)).scalar_one_or_none()
-    if not party:
-        raise AppError("PARTY_NOT_FOUND", f"往来单位 ID {payload.party_id} 不存在", status_code=404)
+    if not party or not party.is_active or party.entity_id not in (None, entity.id):
+        raise AppError("PARTY_NOT_FOUND", "请选择本主体有效的往来单位", status_code=404)
 
     currencies = _get_currency_map(db)
     curr = payload.currency_code.strip().upper()
+    if curr != "CNY":
+        raise AppError("CNY_REQUIRED", "仅支持人民币 CNY", status_code=400)
     if curr not in currencies:
         raise AppError("INVALID_CURRENCY", f"币种代码无效: {curr}", status_code=400)
     orig_minor = currencies[curr]
@@ -1097,7 +1140,7 @@ def settle_subledger_item(
     commit: bool = True,
 ) -> SubledgerSettlement:
     """Settle AR/AP item (full or partial), compute exact realized FX gain/loss, and post balanced JE."""
-    item = db.execute(select(SubledgerItem).where(SubledgerItem.id == item_id)).scalar_one_or_none()
+    item = db.execute(select(SubledgerItem).where(SubledgerItem.id == item_id).with_for_update().execution_options(populate_existing=True)).scalar_one_or_none()
     if not item:
         raise AppError("SUBLEDGER_NOT_FOUND", f"往来子账 ID {item_id} 不存在", status_code=404)
     if item.status not in {"open", "partial"}:
@@ -1105,6 +1148,8 @@ def settle_subledger_item(
 
     entity, base_minor = _get_entity_and_base_minor(db, item.entity_id)
     ensure_period_open(db, item.entity_id, payload.settlement_date)
+    if item.currency_code != "CNY" or entity.base_currency != "CNY":
+        raise AppError("CNY_REQUIRED", "仅支持人民币核销", status_code=400)
 
     currencies = _get_currency_map(db)
     orig_minor = currencies.get(item.currency_code, 2)
@@ -1287,6 +1332,7 @@ def settle_subledger_item(
     item.settled_orig_amount = quantize_money(item.settled_orig_amount + settled_orig, minor_unit=orig_minor)
     item.settled_base_amount = quantize_money(item.settled_base_amount + book_base, minor_unit=base_minor)
     item.status = "settled" if item.settled_orig_amount >= item.orig_amount else "partial"
+    _sync_employee_payment(db, item)
 
     write_audit_log(
         db,
@@ -1450,6 +1496,8 @@ def serialize_subledger_items(db: Session, items: list[SubledgerItem]) -> list[S
 def serialize_settlements(db: Session, rows: list[SubledgerSettlement]) -> list[dict[str, Any]]:
     if not rows:
         return []
+    statuses = dict(db.execute(select(JournalEntry.id, JournalEntry.status).where(
+        JournalEntry.id.in_([r.journal_entry_id for r in rows]))).all())
     currencies = _get_currency_map(db)
     entity_ids = {r.entity_id for r in rows}
     entities = {en.id: en for en in db.execute(select(Entity).where(Entity.id.in_(entity_ids))).scalars().all()}
@@ -1461,6 +1509,7 @@ def serialize_settlements(db: Session, rows: list[SubledgerSettlement]) -> list[
             {
                 "id": r.id,
                 "settlement_no": r.settlement_no,
+                "journal_status": statuses.get(r.journal_entry_id),
                 "subledger_item_id": r.subledger_item_id,
                 "entity_id": r.entity_id,
                 "settlement_date": r.settlement_date,

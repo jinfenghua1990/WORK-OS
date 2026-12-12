@@ -440,6 +440,7 @@ def list_input_invoices(
     period_ym: str | None = None,
     tax_status: str | None = None,
     only_available_for_advance: bool = False,
+    employee_party_id: int | None = None,
     limit: int = Query(default=200, ge=1, le=1000),
     db: Session = Depends(get_db),
     _: CurrentUser = Depends(require_roles(*FINANCE_READ_ROLES)),
@@ -456,9 +457,20 @@ def list_input_invoices(
         stmt = stmt.where(Invoice.period_ym == period_ym)
     if tax_status:
         stmt = stmt.where(Invoice.tax_status == tax_status)
-    rows = service.serialize_invoices(db, list(db.execute(stmt).scalars().all()))
     if only_available_for_advance:
-        rows = [r for r in rows if (not r.is_red) and r.tax_status != "void" and (not r.bound_to_advance)]
+        stmt = stmt.limit(None).where(Invoice.is_red.is_(False), Invoice.tax_status != "void", Invoice.currency_code == "CNY")
+        result = []
+        offset = 0
+        while len(result) < limit:
+            batch = list(db.scalars(stmt.limit(200).offset(offset)))
+            if not batch:
+                break
+            result.extend(service.advance_options(db, service.serialize_invoices(db, batch), employee_party_id, limit - len(result)))
+            if len(batch) < 200:
+                break
+            offset += len(batch)
+        return result
+    rows = service.serialize_invoices(db, list(db.execute(stmt).scalars().all()))
     return rows
 
 

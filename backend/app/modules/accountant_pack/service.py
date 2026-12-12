@@ -98,7 +98,7 @@ def get_monthly_overview(db: Session, entity_id: int, year: int, month: int) -> 
         else:
             bank_out_amt += amt
             bank_out_count += 1
-        if str(r["claim_status"] or "") in ("claimed", "posted"):
+        if str(r["claim_status"] or "") in ("claimed", "posted", "claimed_direct", "claimed_transfer", "claimed_subledger"):
             bank_claimed_count += 1
         acct_label = " · ".join(
             [x for x in [r["bank_name"], r["account_number_mask"]] if x]
@@ -217,7 +217,7 @@ def get_monthly_overview(db: Session, entity_id: int, year: int, month: int) -> 
                 "goods_name": str(r["goods_name"]),
                 "order_count": int(r["order_count"] or 0),
                 "total_qty": _dec_str(qty, 2),
-                "avg_unit_price": _dec_str(avg_price, 2),
+                "avg_unit_price": _dec_str(avg_price, 6),
                 "total_amount": _dec_str(amt, 2),
                 "cost_provisional": bool(r["provisional_cost_count"]),
             }
@@ -260,7 +260,7 @@ def get_monthly_overview(db: Session, entity_id: int, year: int, month: int) -> 
             "sku_code": str(r["sku_code"] or "—"),
             "item_name": str(r["item_name"] or "—"),
             "qty": _dec_str(abs(Decimal(r["qty_delta"] or 0)), 2),
-            "unit_cost": _dec_str(r["unit_cost"], 4),
+            "unit_cost": _dec_str(r["unit_cost"], 6),
             "total_cost": _dec_str(abs(Decimal(r["total_cost"] or 0)), 2),
             "note": str(r["note"] or "—"),
         }

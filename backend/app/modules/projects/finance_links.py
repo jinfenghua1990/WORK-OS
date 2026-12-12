@@ -125,7 +125,7 @@ def split_record(db, split_id, expense_id=None, lock=False):
 
 
 def split_proxy(expense,split):
-    return SimpleNamespace(**{**{c:getattr(expense,c) for c in ("id","project_id","entity_id","business_line_id","contract_id")},
+    return SimpleNamespace(expense_split_id=split.id, **{**{c:getattr(expense,c) for c in ("id","project_id","entity_id","business_line_id","contract_id")},
         "amount":split.amount,"payer_type":split.payer_type,"payer_user_id":split.payer_user_id,
         "reimbursement_status":"self_paid" if split.reimbursement_intent=="self_paid" else "pending"})
 
@@ -252,6 +252,8 @@ def advance_check(db, target, project, item, advance):
     party = db.get(Party,advance.employee_party_id)
     if not party or not party.is_active or party.entity_id not in (None,entity) or "employee" not in party.party_roles:
         fail("ADVANCE_EMPLOYEE_INVALID", "报销往来单位不是本主体有效员工")
+    if party.employee_user_id != target.payer_user_id or item.expense_split_id != getattr(target, "expense_split_id", None):
+        fail("ADVANCE_PAYER_MISMATCH", "报销人与实际垫付人或付款份额不符")
     return inv, party
 
 

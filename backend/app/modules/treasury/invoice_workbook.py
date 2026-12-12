@@ -101,6 +101,9 @@ def parse_workbook(data:bytes,direction:str,entity_name:str,entity_tax_id:str|No
     errors=[]; grouped=defaultdict(list); invoices=[]; seen=set()
     raw=[{"sheet":"发票基础信息","source_row":i,"fields":json_row(r)} for i,r in base]+[
          {"sheet":"信息汇总表","source_row":i,"fields":json_row(r)} for i,r in detail]
+    for i,r in base + detail:
+        if txt(pick(r, "币种", "货币代码", "currency")).upper() not in ("", "人民币", "CNY"):
+            errors.append(f"第{i}行非人民币，无法登记")
     for i,r in detail:
         try: grouped[identity(r)].append((i,r))
         except ValueError as exc: errors.append(f"信息汇总表第{i}行：{exc}")

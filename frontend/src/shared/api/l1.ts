@@ -115,6 +115,7 @@ export interface BusinessLineItem {
 }
 
 export interface PartyItem {
+  employee_user_id?: number | null;
   id: number;
   entity_id: number | null;
   code: string;
@@ -294,6 +295,7 @@ export const l1Api = {
   }) => req<EntityItem>("/api/v1/foundation/entities", { method: "POST", body: JSON.stringify(payload) }),
 
   businessLines: () => req<BusinessLineItem[]>("/api/v1/foundation/business-lines"),
+  bindEmployee: (id: number, username: string) => req<PartyItem>(`/api/v1/foundation/parties/${id}/employee`, { method: "PUT", body: JSON.stringify({ username }) }),
   parties: () => req<PartyItem[]>("/api/v1/foundation/parties"),
   createParty: (payload: {
     entity_id?: number;
