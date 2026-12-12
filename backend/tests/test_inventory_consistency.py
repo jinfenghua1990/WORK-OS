@@ -85,8 +85,11 @@ def test_imported_shipped_qty_and_repeat_dispatch(stock):
                   json={"note": "出库核对", "acknowledge_warnings": True}).is_success
     sync = c.post(API + f"/sales-orders/sync-from-imports?entity_id={eid}")
     assert sync.json()["orders_created"] == 2, sync.text
+    sales = c.get(API + f"/sales-orders?entity_id={eid}").json()
+    order_ids = [row["id"] for row in sales]
     for expected in (1, 0):
-        result = c.post(API + "/sales-orders/dispatch", json=dict(entity_id=eid, warehouse_id=wh, allow_negative=False))
+        result = c.post(API + "/sales-orders/dispatch", json=dict(
+            entity_id=eid, warehouse_id=wh, sales_order_ids=order_ids, allow_negative=False))
         assert result.is_success, result.text
         assert result.json()["dispatched_count"] == expected
         if expected:
@@ -142,7 +145,10 @@ def test_duplicate_sku_lines_and_fifo_rounding(stock):
         entity_id=eid, order_no=secrets.token_hex(6), order_date="2026-12-09",
         lines=[dict(sku_code=it["sku_code"], qty="1", unit_price="2.00") for _ in range(3)]))
     assert so.is_success, so.text
-    dispatch = c.post(API + "/sales-orders/dispatch", json=dict(entity_id=eid, warehouse_id=wh))
+    dispatch = c.post(API + "/sales-orders/dispatch", json=dict(
+        entity_id=eid, warehouse_id=wh, sales_order_ids=[so.json()["id"]],
+        confirm_full_quantities=True, dispatch_date="2026-12-10"))
+    assert dispatch.is_success, dispatch.text
     assert dispatch.json()["total_cogs_cost"] == "1.00"
     order = c.get(API + f"/sales-orders?entity_id={eid}").json()[0]
     assert order["gross_profit"] == "5.00"
@@ -171,33 +177,34 @@ def test_erp_invalid_and_atomic_confirm(stock):
     assert c.get(API + f"/lots?entity_id={eid}").json() == []
 
 
-def test_backfill_does_not_repeat_or_leak_when_journal_fails(stock, monkeypatch):
+def test_estimated_backfill_stays_blocked_and_manually_confirmed_dispatch_is_atomic(stock, monkeypatch):
     import runpy
     from pathlib import Path
-    from contextlib import contextmanager
+    from app.core.errors import AppError
+    from app.modules.coffee.service import ledger_service
 
-    from app.core.database import get_db
     c, eid, wh, it = stock
     receive(stock, 5, 3)
     result = c.post(API + "/sales-orders", json=dict(
         entity_id=eid, order_no=secrets.token_hex(6), order_date="2026-12-09",
         lines=[dict(sku_code=it["sku_code"], qty="2", unit_price="7")]))
-    assert result.is_success
-    module = runpy.run_path(str(Path(__file__).resolve().parents[2] / "scripts/backfill_sales_outbound.py"))
-    execute = module["main"]
-    execute.__globals__.update(WAREHOUSE_ID=wh, APPLY=True,
-                              SessionLocal=contextmanager(c.app.dependency_overrides[get_db]))
+    assert result.is_success, result.text
+    execute = runpy.run_path(str(Path(__file__).resolve().parents[2] / "scripts/backfill_sales_outbound.py"))["main"]
+    execute.__globals__.update(WAREHOUSE_ID=wh, APPLY=True)
+    assert execute() == 2
+    assert c.get(API + f"/lots?entity_id={eid}").json()[0]["remaining_qty"] == "5"
+
+    payload = dict(entity_id=eid, warehouse_id=wh, sales_order_ids=[result.json()["id"]],
+                   confirm_full_quantities=True, dispatch_date="2026-12-10")
     with monkeypatch.context() as patch:
         def fail(*args, **kwargs):
-            raise RuntimeError("Simulated journal failure")
-
-        patch.setattr(module["ledger_service"], "create_journal_entry", fail)
-        assert execute() == 2
+            raise AppError("TEST_JOURNAL_FAILURE", "Synthetic journal failure", status_code=409)
+        patch.setattr(ledger_service, "create_journal_entry", fail)
+        failed = c.post(API + "/sales-orders/dispatch", json=payload)
+        assert failed.status_code == 409 and failed.json()["code"] == "TEST_JOURNAL_FAILURE"
     assert c.get(API + f"/lots?entity_id={eid}").json()[0]["remaining_qty"] == "5"
-    assert execute() == 0
-    assert execute() == 0
-    result = c.post(API + "/sales-orders/dispatch", json=dict(entity_id=eid, warehouse_id=wh))
-    assert result.json()["dispatched_count"] == 0
+    assert c.post(API + "/sales-orders/dispatch", json=payload).json()["dispatched_count"] == 1
+    assert c.post(API + "/sales-orders/dispatch", json=payload).json()["dispatched_count"] == 0
     assert c.get(API + f"/lots?entity_id={eid}").json()[0]["remaining_qty"] == "3"
 
 

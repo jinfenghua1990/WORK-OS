@@ -34,7 +34,7 @@ jobs:
           env_vars: |
             APP_ENV=production
             APP_HOST=0.0.0.0
-            STORAGE_BACKEND=${{ vars.STORAGE_BACKEND || 'local' }}
+            STORAGE_BACKEND=r2
             R2_ENDPOINT_URL=${{ vars.R2_ENDPOINT_URL }}
             R2_BUCKET=${{ vars.R2_BUCKET }}
             DATABASE_URL=${{ secrets.DATABASE_URL }}

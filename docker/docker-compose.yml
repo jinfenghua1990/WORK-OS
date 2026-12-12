@@ -3,7 +3,7 @@ services:
   work-os:
     build:
       context: ..
-      dockerfile: docker/Dockerfile
+      dockerfile: Dockerfile
     container_name: work-os
     restart: unless-stopped
     env_file:

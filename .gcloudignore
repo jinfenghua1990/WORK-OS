@@ -1,0 +1,13 @@
+.git
+.gitignore
+.local
+.env
+.env.*
+**/.local
+**/.env
+**/.env.*
+**/.venv
+**/node_modules
+**/dist
+**/__pycache__
+**/.pytest_cache

@@ -9,6 +9,7 @@ from typing import Any
 from sqlalchemy import delete, func, or_, select, text, update
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.errors import AppError
 from app.core.precision import quantize_tax_rate
 from app.core.security import generate_session_token, hash_password, hash_session_token, session_expiry, verify_password
@@ -103,6 +104,8 @@ def authenticate_user(
     ip_address: str | None,
     user_agent: str | None,
 ) -> tuple[User, list[str], str]:
+    if get_settings().app_env == "production" and password == "WorkOS2026!":
+        raise AppError("INVALID_CREDENTIALS", "Invalid credentials", status_code=401)
     user = db.execute(select(User).where(User.username == username.strip())).scalar_one_or_none()
     if not user or not user.is_active or not verify_password(password, user.password_hash):
         raise AppError("INVALID_CREDENTIALS", "用户名或密码错误", status_code=401)

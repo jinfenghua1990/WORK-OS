@@ -10,7 +10,7 @@ Dry run executes the full simulation and rolls back, so the reported cost is rea
 
 Usage:
     backend/.venv/Scripts/python.exe scripts/backfill_sales_outbound.py            # dry run
-    backend/.venv/Scripts/python.exe scripts/backfill_sales_outbound.py --apply    # write
+    # Historical approximation only: writes are disabled until real dispatch data is reconciled.
 """
 
 from __future__ import annotations
@@ -66,6 +66,9 @@ def ensure_period(db, entity_id: int, target: date, actor: CurrentUser) -> tuple
 
 
 def main() -> int:
+    if APPLY:
+        print("Refusing to post estimated outbound: reconcile against ERP dispatch details first.")
+        return 2
     with SessionLocal() as db:
         warehouse = db.get(Warehouse, WAREHOUSE_ID)
         if not warehouse or not warehouse.is_active:

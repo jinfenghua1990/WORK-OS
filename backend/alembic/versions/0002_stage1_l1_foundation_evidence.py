@@ -6,6 +6,8 @@ Create Date: 2026-12-09
 """
 from __future__ import annotations
 
+import os
+
 from alembic import op
 import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
@@ -346,7 +348,9 @@ def upgrade() -> None:
         ("linyue", "林悦", "linyue@workos.local", "3132333435363738393a3b3c3d3e3f40", "ops_clerk"),
         ("shenji", "审计只读", "audit@workos.local", "4142434445464748494a4b4c4d4e4f50", "viewer"),
     ]
-    for username, display_name, email, salt_hex, role_code in bootstrap_users:
+    for username, display_name, email, salt_hex, role_code in (
+        [] if os.environ.get('APP_ENV', '').strip().lower() == 'production' else bootstrap_users
+    ):
         pw_hash = hash_password("WorkOS2026!", salt_hex=salt_hex)
         user_id = conn.execute(
             sa.text(

@@ -674,7 +674,7 @@ def get_finance_reconciliation(
 def refresh_finance_reconciliation(
     source_id: int,
     db: Session = Depends(get_db),
-    actor: CurrentUser = Depends(get_current_user),
+    actor: CurrentUser = Depends(require_roles(*finance_recon_service.FINANCE_WRITE_ROLES)),
 ) -> FinanceReconciliationDetailOut:
     src = db.get(PurchaseSource, source_id)
     if not src:

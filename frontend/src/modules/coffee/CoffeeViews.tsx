@@ -8,7 +8,7 @@
   ShopOutlined,
   ShoppingCartOutlined,
 } from "@ant-design/icons";
-import { Modal } from "antd";
+import { Modal, Pagination } from "antd";
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { l1Api, type EntityItem, type PartyItem, type UomItem, type UserProfile } from "../../shared/api/l1";
 import {
@@ -25,6 +25,7 @@ import {
   type WarehouseDTO,
 } from "../../shared/api/coffee";
 import { ConfigurableTable } from "../../shared/components/ConfigurableTable";
+import { ErpSplitHandle, useErpSplit } from "./ErpSplitHandle";
 
 interface CoffeePageProps {
   currentUser: UserProfile;
@@ -1460,6 +1461,17 @@ export function CoffeeSalesPage({ onNotify }: CoffeePageProps) {
   const [entityId, setEntityId] = useState<number | undefined>(undefined);
   const [orders, setOrders] = useState<SalesOrderLedgerDTO[]>([]);
   const [selectedOrderId, setSelectedOrderId] = useState<number | null>(null);
+  const [salesPage, setSalesPage] = useState(1);
+  const [viewportHeight, setViewportHeight] = useState(() => window.innerHeight);
+  useEffect(() => {
+    const resize = () => setViewportHeight(window.innerHeight);
+    window.addEventListener("resize", resize);
+    return () => window.removeEventListener("resize", resize);
+  }, []);
+  const split = useErpSplit(
+    Math.max(250, Math.min(620, Math.round(viewportHeight * 0.59))),
+    135, 115, Math.min(360, Math.round(viewportHeight * 0.35)),
+  );
   const [statusFilter, setStatusFilter] = useState<string>("");
   const [busy, setBusy] = useState(false);
   const [search, setSearch] = useState("");
@@ -1519,7 +1531,16 @@ export function CoffeeSalesPage({ onNotify }: CoffeePageProps) {
     const url = URL.createObjectURL(new Blob(["\ufeff",csv],{type:"text/csv;charset=utf-8"}));
     const link = document.createElement("a"); link.href=url; link.download="销售订单.csv"; link.click(); URL.revokeObjectURL(url);
   };
-  const selectedOrder = orders.find((order) => order.id === selectedOrderId) ?? null;
+  useEffect(() => {
+    setSalesPage(1);
+    setSelectedOrderId(null);
+    setExpandedLine(null);
+  }, [search, dateFrom, dateTo, platform, shop, statusFilter, sortBy]);
+
+  const pageSize = 50;
+  const currentSalesPage = Math.min(salesPage, Math.max(1, Math.ceil(filteredOrders.length / pageSize)));
+  const visibleOrders = filteredOrders.slice((currentSalesPage - 1) * pageSize, currentSalesPage * pageSize);
+  const selectedOrder = visibleOrders.find((order) => order.id === selectedOrderId) ?? visibleOrders[0] ?? null;
 
   const renderStatus = (order: SalesOrderLedgerDTO) => {
     if (order.dispatch_status === "skipped_cancelled") return <span className="pill pill-neutral">已取消</span>;
@@ -1530,14 +1551,14 @@ export function CoffeeSalesPage({ onNotify }: CoffeePageProps) {
   };
 
   return (
-    <div>
+    <div className="coffee-erp coffee-erp-sales">
       <div className="wos-page-header">
         <div>
           <div className="wos-page-title-row">
             <ShopOutlined style={{ fontSize: 18, color: "var(--brand-primary)" }} />
-            <h1 className="wos-page-title">销售订单</h1>
+            <h1 className="wos-page-title">销售出库</h1>
           </div>
-          <p className="wos-page-subtitle">销量不等于出库量。缺少 ERP 实际出库明细时不按下单数量推算；部分出库只显示已核对的 FIFO 成本，不提前显示整单毛利。</p>
+          <p className="wos-page-subtitle">销量不等于出库量。未登记销售出库时不按下单数量推算；部分出库只显示已核对的 FIFO 成本，不提前显示整单毛利。</p>
         </div>
         <div className="wos-header-actions">
           <button className="btn" disabled={busy} onClick={() => void handleSync()}>
@@ -1548,9 +1569,9 @@ export function CoffeeSalesPage({ onNotify }: CoffeePageProps) {
         </div>
       </div>
 
-      <div className="card">
+      <div className="card coffee-erp-panel">
         <div className="wos-toolbar">
-          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+          <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
             <strong>销售订单总表</strong>
             <input className="wos-input" placeholder="订单号 / SKU / 商品" value={search} onChange={e=>setSearch(e.target.value)}/>
             <input className="wos-input" type="date" aria-label="开始日期" value={dateFrom} onChange={e=>setDateFrom(e.target.value)}/>
@@ -1570,11 +1591,13 @@ export function CoffeeSalesPage({ onNotify }: CoffeePageProps) {
         </div>
         <ConfigurableTable
           tableKey="coffee_sales_orders"
-          rows={filteredOrders}
+          rows={visibleOrders}
+          scrollHeight={split.upper}
+          hint="单击订单查看下方明细"
           rowKey={(order) => order.id}
           emptyText="暂无ERP销售订单，请先导入销售订单数据"
           onRowClick={(order) => {setSelectedOrderId(order.id);setExpandedLine(null)}}
-          rowClassName={(order) => order.id === selectedOrderId ? "is-selected" : ""}
+          rowClassName={(order) => order.id === selectedOrder?.id ? "selected-row" : ""}
           columns={[
             { key: "order_no", label: "ERP订单编号", render: (order) => <span className="mono cell-primary">{order.order_no}</span> },
             { key: "order_date", label: "销售日期", render: (order) => <span className="mono">{order.order_date}</span> },
@@ -1593,14 +1616,24 @@ export function CoffeeSalesPage({ onNotify }: CoffeePageProps) {
             { key: "gross_margin", label: "毛利率", align: "right", render: (order) => order.gross_margin === null ? "—" : `${(Number(order.gross_margin) * 100).toFixed(2)}%` },
           ]}
         />
+        {filteredOrders.length > 0 && (
+          <div className="coffee-erp-pager">
+            <Pagination size="small" current={currentSalesPage} pageSize={pageSize}
+              total={filteredOrders.length} showSizeChanger={false} showTotal={(total) => `共 ${total} 单`}
+              onChange={(next) => { setSalesPage(next); setSelectedOrderId(null); setExpandedLine(null); }} />
+          </div>
+        )}
       </div>
 
-      <div className="card" style={{ marginTop: 16 }}>
+      <ErpSplitHandle split={split} label="调整销售列表与明细高度" />
+      <div className="card coffee-erp-panel">
         <div className="section-card-head"><div className="section-card-title">销售商品明细{selectedOrder ? ` · ${selectedOrder.order_no}` : ""}</div></div>
         {selectedOrder ? (
           <ConfigurableTable
             tableKey="coffee_sales_order_lines"
             rows={selectedOrder.lines}
+            scrollHeight={split.lower}
+            hint="单击商品查看出库和 FIFO 批次"
             rowKey={(line) => line.id}
             onRowClick={(line) => setExpandedLine(expandedLine===line.id?null:line.id)}
             emptyText="该订单没有商品明细"

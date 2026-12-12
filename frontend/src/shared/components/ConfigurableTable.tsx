@@ -26,6 +26,8 @@ interface ConfigurableTableProps<T> {
   loading?: boolean;
   /** Optional fixed max height for the scroll area; defaults to the global CSS rule. */
   maxHeight?: number | string;
+  /** Optional fixed scroll area for a resizable master/detail layout. */
+  scrollHeight?: number;
   onRowClick?: (row: T) => void;
   onRowDoubleClick?: (row: T) => void;
   rowClassName?: (row: T) => string;
@@ -72,6 +74,7 @@ export function ConfigurableTable<T>({
   emptyText = "暂无数据",
   loading = false,
   maxHeight,
+  scrollHeight,
   onRowClick,
   onRowDoubleClick,
   rowClassName,
@@ -286,7 +289,8 @@ export function ConfigurableTable<T>({
         </div>
       </div>
 
-      <div className="wos-table-wrap" style={maxHeight !== undefined ? { maxHeight } : undefined}>
+      <div className="wos-table-wrap" style={scrollHeight !== undefined ? { height: scrollHeight, maxHeight: scrollHeight }
+          : maxHeight !== undefined ? { maxHeight } : undefined}>
         <table className="wos-table">
           <thead>
             <tr>

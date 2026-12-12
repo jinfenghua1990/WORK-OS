@@ -1,6 +1,7 @@
 """Conservative read-only reconciliation between Coffee PurchaseSources and public Treasury records."""
 from __future__ import annotations
 
+import re
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -172,6 +173,12 @@ def _invoice_available_amount(db, inv, exclude_source_id=None):
     return Decimal("0") if inv.is_red else _available(db, "invoice", inv, exclude_source_id)
 
 
+def _has_order_reference(note: str | None, order_no: str) -> bool:
+    # An order identifier can touch Chinese prose, but cannot be part of
+    # a longer ASCII platform identifier (e.g. 1234 is not 12345).
+    return re.search(rf"(?<![A-Za-z0-9_-]){re.escape(order_no)}(?![A-Za-z0-9_-])", note or "") is not None
+
+
 def run_conservative_auto_match(db: Session, source: PurchaseSource, actor_id: int) -> None:
     """Level 1 exact match on platform_order_no; Level 2 candidate match -> pending_confirm."""
     order_no = (source.platform_order_no or "").strip()
@@ -190,6 +197,7 @@ def run_conservative_auto_match(db: Session, source: PurchaseSource, actor_id: i
                 )
             ).scalars().all()
         )
+    pa_exact = [pa for pa in pa_exact if _has_order_reference(pa.memo, order_no)]
     if len(pa_exact) == 1:
         pa = pa_exact[0]
         _upsert_auto_link(
@@ -272,6 +280,7 @@ def run_conservative_auto_match(db: Session, source: PurchaseSource, actor_id: i
                 )
             ).scalars().all()
         )
+        oe_exact = [oe for oe in oe_exact if _has_order_reference(oe.description, order_no)]
         mode_oe = "exact" if len(oe_exact) == 1 else "candidate"
         status_oe = "active" if len(oe_exact) == 1 else "pending_confirm"
         for oe in oe_exact[:5]:
@@ -304,6 +313,7 @@ def run_conservative_auto_match(db: Session, source: PurchaseSource, actor_id: i
                 )
             ).scalars().all()
         )
+        inv_exact = [inv for inv in inv_exact if _has_order_reference(inv.remark, order_no)]
         for inv in inv_exact[:5]:
             avail = _invoice_available_amount(db, inv, exclude_source_id=source.id)
             if avail <= Decimal("0"):
@@ -347,6 +357,7 @@ def run_conservative_auto_match(db: Session, source: PurchaseSource, actor_id: i
                 )
             ).scalars().all()
         )
+    bt_exact = [bt for bt in bt_exact if _has_order_reference(bt.raw_summary, order_no)]
     if len(bt_exact) == 1:
         bt = bt_exact[0]
         _upsert_auto_link(
@@ -638,7 +649,7 @@ def build_reconciliation_detail(
 
     pending_cnt = sum(1 for lk in links if lk.status == "pending_confirm")
     active_cnt = sum(1 for lk in links if lk.status == "active")
-    if pay_status == "paid" and inv_status == "linked" and pending_cnt == 0:
+    if paid_ref is not None and paid_ref > Decimal("0") and pay_status == "paid" and inv_status == "linked" and pending_cnt == 0:
         overall = "completed"
     elif active_cnt > 0 or pending_cnt > 0:
         overall = "partial"
