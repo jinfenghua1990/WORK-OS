@@ -75,7 +75,7 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate }: CoffeePageProps)
 
   const handleCreateItem = async (e: FormEvent) => {
     e.preventDefault();
-    if (!entityId) return;
+    if (!entityId || busy) return;
     setBusy(true);
     try {
       await coffeeApi.createItem({
@@ -146,40 +146,57 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate }: CoffeePageProps)
                   ),
                 },
                 { key: "uom_code", label: "单位", render: (i) => <span className="mono">{i.uom_code}</span> },
-                { key: "packaging_mode", label: "包装模式", render: (i) => <span className="mono">{i.packaging_mode}</span> },
+                { key: "packaging_mode", label: "耗材扣减方式", render: (i) => i.packaging_mode === "bom" ? "按配方扣减" : i.packaging_mode === "none" ? "不扣减耗材" : i.packaging_mode },
                 { key: "latest_cost", label: "最新采购单价 (6位)", align: "right", render: (i) => <span className="mono-num">{i.latest_purchase_unit_cost}</span> },
                 { key: "safety_stock_qty", label: "安全库存", align: "right", render: (i) => <span className="mono-num">{i.safety_stock_qty}</span> },
               ]}
             />
       </div>
 
-      <Modal open={createOpen} title="新增货品 / 耗材" footer={null} onCancel={() => !busy && setCreateOpen(false)} width={600}>
-        <form onSubmit={(e) => void handleCreateItem(e)} style={{ display: "grid", gap: 10, marginTop: 8 }}>
-          <input className="wos-input" required placeholder="SKU 编码" value={sku} onChange={(e) => setSku(e.target.value)} />
-          <input className="wos-input" required placeholder="货品 / 耗材名称" value={name} onChange={(e) => setName(e.target.value)} />
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8 }}>
+      <Modal open={createOpen} title="新增货品 / 耗材" footer={null} onCancel={() => !busy && setCreateOpen(false)} width={600} centered className="wos-item-modal">
+        <form onSubmit={(e) => void handleCreateItem(e)} className="wos-item-form">
+          <label className="wos-item-field wos-item-field-full">
+            <span>货品编码（SKU） <span className="wos-required">*</span></span>
+            <input className="wos-input" required placeholder="请输入货品编码" value={sku} onChange={(e) => setSku(e.target.value)} />
+          </label>
+          <label className="wos-item-field wos-item-field-full">
+            <span>货品名称 <span className="wos-required">*</span></span>
+            <input className="wos-input" required placeholder="请输入货品或耗材名称" value={name} onChange={(e) => setName(e.target.value)} />
+          </label>
+          <label className="wos-item-field">
+            <span>货品类型</span>
             <select className="wos-input" value={itemType} onChange={(e) => setItemType(e.target.value as "finished" | "gift" | "consumable")}>
-              <option value="finished">咖啡成品</option>
+              <option value="finished">正品</option>
               <option value="gift">赠品</option>
-              <option value="consumable">包材耗材</option>
+              <option value="consumable">耗材</option>
             </select>
-            <select className="wos-input" value={uomCode} onChange={(e) => setUomCode(e.target.value)}>
+          </label>
+          <label className="wos-item-field">
+            <span>计量单位</span>
+            <select className="wos-input" value={uomCode} onChange={(e) => setUomCode(e.target.value)} required>
               {uoms.map((u) => (
-                <option key={u.code} value={u.code}>{u.code} ({u.name})</option>
+                <option key={u.code} value={u.code}>{u.name} ({u.code})</option>
               ))}
             </select>
-            <select className="wos-input" value={pkgMode} onChange={(e) => setPkgMode(e.target.value as "bom" | "none")} disabled={itemType === "consumable"}>
-              <option value="bom">BOM 扣耗材</option>
-              <option value="none">mode=none</option>
+          </label>
+          <label className="wos-item-field wos-item-field-full">
+            <span>耗材扣减方式</span>
+            <select className="wos-input" value={itemType === "finished" ? pkgMode : "none"} onChange={(e) => setPkgMode(e.target.value as "bom" | "none")} disabled={itemType !== "finished"}>
+              <option value="bom">按预包装配方自动扣减</option>
+              <option value="none">不扣减耗材</option>
             </select>
-          </div>
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-            <input className="wos-input" placeholder="参考采购单价" value={refCost} onChange={(e) => setRefCost(e.target.value)} />
-            <input className="wos-input" placeholder="安全库存" value={safetyQty} onChange={(e) => setSafetyQty(e.target.value)} />
-          </div>
-          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 6 }}>
-            <button type="button" className="btn" onClick={() => setCreateOpen(false)}>取消</button>
-            <button type="submit" className="btn btn-primary" disabled={busy}><PlusOutlined /> 确认新增</button>
+          </label>
+          <label className="wos-item-field">
+            <span>参考采购单价（元）</span>
+            <input className="wos-input" type="number" min="0" step="0.000001" required value={refCost} onChange={(e) => setRefCost(e.target.value)} />
+          </label>
+          <label className="wos-item-field">
+            <span>安全库存</span>
+            <input className="wos-input" type="number" min="0" step="any" required value={safetyQty} onChange={(e) => setSafetyQty(e.target.value)} />
+          </label>
+          <div className="wos-item-actions">
+            <button type="button" className="btn" disabled={busy} onClick={() => setCreateOpen(false)}>取消</button>
+            <button type="submit" className="btn btn-primary" disabled={busy || !entityId || !uoms.some(u => u.code === uomCode)}><PlusOutlined /> {busy ? "正在新增…" : "确认新增"}</button>
           </div>
         </form>
       </Modal>
