@@ -20,7 +20,7 @@ MODULES = (
     Module("04","银行流水与核销","treasury",("business_bridge","ledger"),"contract_only","treasury/bank"),
     Module("05","展会档案与合同","projects",("business_bridge",),"contract_only","projects/exhibitions"),
     Module("06","咖啡主档与采购到货","coffee",("business_bridge","ledger"),"contract_only","coffee/procurement"),
-    Module("07","FIFO库存与耗材","coffee",("06","ledger"),"contract_only","coffee/inventory"),
+    Module("07","库存与耗材","coffee",("06","ledger"),"contract_only","coffee/inventory"),
     Module("08","销售出库与成本结转","coffee",("07","evidence","ledger"),"contract_only","coffee/sales"),
     Module("09","ALSVID财务接口","projects",("business_bridge","ledger"),"contract_only","external/alsvid"),
     Module("10","项目利润与经营总览","analytics",("04","05","06","07","08","09","ledger"),"contract_only","analytics"),

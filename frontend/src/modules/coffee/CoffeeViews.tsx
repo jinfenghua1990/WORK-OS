@@ -771,7 +771,7 @@ export function CoffeeProcurementPage({
           </div>
           <p className="wos-page-subtitle">
             {purchaseType === "finished"
-              ? "正品/成品采购：运费关税分摊计入成本，到货入库按有效单价建 FIFO 批次，并按 BOM 自动扣减包材耗材。"
+              ? "正品/成品采购：运费关税分摊计入成本，到货入库按有效单价建立库存批次，并按 BOM 自动扣减包材耗材。"
               : "包材耗材采购：纸箱、袋、贴纸等单独建单，到货入库按有效单价建批次并计入耗材库存成本。"}
           </p>
         </div>
@@ -1060,7 +1060,7 @@ export function CoffeeInventoryPage({
   inventoryType,
 }: CoffeePageProps & { inventoryType?: "finished" | "consumable" }) {
   const typeLabel = inventoryType === "finished" ? "正品" : inventoryType === "consumable" ? "耗材" : "";
-  const pageTitle = inventoryType ? `${typeLabel}库存` : "FIFO 库存批次、负库存出库与盘点";
+  const pageTitle = inventoryType ? `${typeLabel}库存` : "库存批次、负库存出库与盘点";
   const [entityId, setEntityId] = useState<number | undefined>(undefined);
   const [warehouses, setWarehouses] = useState<WarehouseDTO[]>([]);
   const [items, setItems] = useState<CoffeeItemDTO[]>([]);
@@ -1137,7 +1137,7 @@ export function CoffeeInventoryPage({
       onNotify(
         mv.is_negative_stock
           ? `负库存出库完成 (${mv.movement_no})：缺口 ${mv.shortage_qty}，已按采购单成本暂估 ${mv.total_cost}`
-          : `FIFO 出库完成 (${mv.movement_no})：结转成本 ${mv.total_cost}`,
+          : `出库完成 (${mv.movement_no})：结转成本 ${mv.total_cost}`,
       );
       setOutQty("");
       setOutNote("");
@@ -1215,7 +1215,7 @@ export function CoffeeInventoryPage({
           <p className="wos-page-subtitle">
             {inventoryType
               ? `${typeLabel}库存：按仓库 × SKU 实时结存；成本来自采购单，支持负库存出库（-库存出库）与仓库盘点。`
-              : "成本严格来自采购单；当前支持负库存出库（-库存出库），正库存优先按 FIFO 扣减，缺口按采购单最新单价暂估并标红提示。"}
+              : "成本严格来自采购单；当前支持负库存出库（-库存出库），正库存优先按先进先出规则扣减，缺口按采购单最新单价暂估并标红提示。"}
           </p>
         </div>
         <div className="wos-header-actions">
@@ -1237,7 +1237,7 @@ export function CoffeeInventoryPage({
           <div className="kpi-foot">允许先出库后补采购入库</div>
         </div>
         <div className="card kpi-card">
-          <div className="kpi-top"><span>FIFO 成本批次</span></div>
+          <div className="kpi-top"><span>库存成本批次</span></div>
           <div className="kpi-value">{scopedLots.length}</div>
           <div className="kpi-foot">6 位小数单价不可变批次</div>
         </div>
@@ -1280,7 +1280,7 @@ export function CoffeeInventoryPage({
             {[
               ["summary", `当前库存 (${scopedSummary.length})`],
               ["movements", `出入库流水 (${scopedMovements.length})`],
-              ["lots", `FIFO 批次 (${scopedLots.length})`],
+              ["lots", `库存批次 (${scopedLots.length})`],
               ["stocktakes", `仓库盘点 (${scopedStocktakes.length})`],
             ].map(([k, lbl]) => (
               <button
@@ -1375,7 +1375,7 @@ export function CoffeeInventoryPage({
             tableKey="coffee_lots"
             rows={scopedLots}
             rowKey={(l) => l.id}
-            emptyText="暂无 FIFO 批次"
+            emptyText="暂无 库存批次"
             columns={[
               { key: "lot_no", label: "批次号", render: (l) => <span className="mono">{l.lot_no}</span> },
               { key: "receipt_date", label: "入库日期", render: (l) => <span className="mono">{l.receipt_date}</span> },
@@ -1537,7 +1537,7 @@ export function CoffeeSalesPage({ onNotify }: CoffeePageProps) {
             <ShopOutlined style={{ fontSize: 18, color: "var(--brand-primary)" }} />
             <h1 className="wos-page-title">销售订单</h1>
           </div>
-          <p className="wos-page-subtitle">销量不等于出库量。缺少 ERP 实际出库明细时不按下单数量推算；部分出库只显示已核对的 FIFO 成本，不提前显示整单毛利。</p>
+          <p className="wos-page-subtitle">销量不等于出库量。缺少 ERP 实际出库明细时不按下单数量推算；部分出库只显示已核对的出库成本，不提前显示整单毛利。</p>
         </div>
         <div className="wos-header-actions">
           <button className="btn" disabled={busy} onClick={() => void handleSync()}>
@@ -1611,14 +1611,14 @@ export function CoffeeSalesPage({ onNotify }: CoffeePageProps) {
               { key: "unit_price", label: "实际成交单价", align: "right", render: (line) => <span className="mono-num">{line.unit_price}</span> },
               { key: "line_amount", label: "实际成交金额", align: "right", render: (line) => <span className="mono-num">{line.line_amount}</span> },
               { key: "actual_outbound_qty", label: "实际出库数量", align: "right", render: (line) => <span className="mono-num">{Number(line.actual_outbound_qty) > 0 ? line.actual_outbound_qty : "—"}</span> },
-              { key: "fifo_unit_cost", label: "FIFO单位成本", align: "right", render: (line) => line.fifo_unit_cost ?? "待出库" },
-              { key: "fifo_cost_total", label: "FIFO出库成本", align: "right", render: (line) => line.fifo_cost_total ?? "待出库" },
+              { key: "fifo_unit_cost", label: "出库单位成本", align: "right", render: (line) => line.fifo_unit_cost ?? "待出库" },
+              { key: "fifo_cost_total", label: "出库成本", align: "right", render: (line) => line.fifo_cost_total ?? "待出库" },
               { key: "gross_profit", label: "商品毛利", align: "right", render: (line) => line.gross_profit ?? (Number(line.actual_outbound_qty) > 0 && Number(line.actual_outbound_qty) < Number(line.qty) ? "待全部出库" : "待核对") },
               { key: "gross_margin", label: "毛利率", align: "right", render: (line) => line.gross_margin === null ? "—" : `${(Number(line.gross_margin) * 100).toFixed(2)}%` },
             ]}
           />
-        ) : <div style={{ padding: 24, color: "var(--text-muted)" }}>选择上方订单查看SKU明细、实际出库数量及FIFO成本。</div>}
-        {selectedOrder?.lines.filter(line=>line.id===expandedLine).map(line=><div key={line.id} style={{padding:"12px 16px"}}><strong>{line.sku_code} 出库及 FIFO 批次</strong>{line.outbound_details?.length ? line.outbound_details.map(detail=><div key={detail.movement_no} style={{marginTop:8}}>{detail.date} · {detail.movement_no} · 出库 {detail.quantity}{detail.cost_error&&" · 成本异常"}{detail.batches.map(batch=><div key={batch.lot_id} style={{paddingLeft:16}}>批次 #{batch.lot_id} · 入库 {batch.receipt_date ?? "—"} · 数量 {batch.quantity} · 单位成本 {batch.unit_cost} · 成本 {batch.cost}</div>)}</div>) : <div>暂无可追溯出库批次</div>}</div>)}
+        ) : <div style={{ padding: 24, color: "var(--text-muted)" }}>选择上方订单查看SKU明细、实际出库数量及出库成本。</div>}
+        {selectedOrder?.lines.filter(line=>line.id===expandedLine).map(line=><div key={line.id} style={{padding:"12px 16px"}}><strong>{line.sku_code} 出库及 库存批次</strong>{line.outbound_details?.length ? line.outbound_details.map(detail=><div key={detail.movement_no} style={{marginTop:8}}>{detail.date} · {detail.movement_no} · 出库 {detail.quantity}{detail.cost_error&&" · 成本异常"}{detail.batches.map(batch=><div key={batch.lot_id} style={{paddingLeft:16}}>批次 #{batch.lot_id} · 入库 {batch.receipt_date ?? "—"} · 数量 {batch.quantity} · 单位成本 {batch.unit_cost} · 成本 {batch.cost}</div>)}</div>) : <div>暂无可追溯出库批次</div>}</div>)}
       </div>
     </div>
   );

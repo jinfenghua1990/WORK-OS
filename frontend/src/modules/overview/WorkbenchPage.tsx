@@ -96,7 +96,7 @@ const GROUPS: { key: string; label: string; rows: WorkbenchEntry[] }[] = [
       },
       {
         path: "/coffee/inventory",
-        label: "FIFO 库存批次",
+        label: "库存批次",
         detail: "批次余量与成本",
         icon: <ContainerOutlined />,
       },

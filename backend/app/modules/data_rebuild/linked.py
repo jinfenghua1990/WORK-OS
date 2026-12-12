@@ -205,7 +205,7 @@ def sales_patches(db: Session, entity_id: int, batch_id: int, old, children, sou
                     or lot.item_id != mv.item_id or lot.receipt_date > mv.movement_date
                     or lot.inventory_type != mv.inventory_type or part.unit_cost != lot.unit_cost
                     or part.qty_consumed <= 0 or part.cost_total < 0 for part, lot in consumption)):
-                    errors.append(f"{prefix} 第 {row.line_no} 行 FIFO 数量或成本与现有库存流水不平")
+                    errors.append(f"{prefix} 第 {row.line_no} 行 库存批次扣减数量或成本与现有库存流水不平")
                 for part, lot in consumption:
                     if lot.id not in checked_lots:
                         checked_lots.add(lot.id)
@@ -213,7 +213,7 @@ def sales_patches(db: Session, entity_id: int, batch_id: int, old, children, sou
                                               .where(FifoConsumption.lot_id == lot.id)) or ZERO
                         dependencies.append({"lot_id": lot.id, "total_consumed": allocated})
                         if allocated + lot.remaining_qty != lot.original_qty:
-                            errors.append(f"{prefix} FIFO 批次 {lot.lot_no} 原始量、扣减量与剩余量不平")
+                            errors.append(f"{prefix} 库存批次 {lot.lot_no} 原始量、扣减量与剩余量不平")
                 actual_qty += -mv.qty_delta
                 total_cost += cost
             if actual_qty != expected_qty:

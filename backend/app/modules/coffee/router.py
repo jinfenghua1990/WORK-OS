@@ -80,7 +80,7 @@ def coffee_status(db: Session = Depends(get_db)) -> dict[str, object]:
         "layer": "L4",
         "stage": 4,
         "status": "active",
-        "summary": "咖啡货品/耗材、仓库、采购成本与费用分摊、到货入库 FIFO、负库存出库与盘点",
+        "summary": "咖啡货品/耗材、仓库、采购成本与费用分摊、到货入库与先进先出计价、负库存出库与盘点",
         "counts": {
             "warehouses": db.execute(select(func.count(Warehouse.id))).scalar_one(),
             "items": db.execute(select(func.count(Item.id))).scalar_one(),
