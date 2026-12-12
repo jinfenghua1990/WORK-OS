@@ -1,6 +1,7 @@
 export interface HealthResponse {
   status: string;
   app_name: string;
+  app_env: "development" | "test" | "production";
   app_version: string;
   schema_epoch: string;
   db_ok: boolean;

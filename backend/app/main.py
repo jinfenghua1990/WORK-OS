@@ -52,6 +52,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         return {
             "status": "ok" if db_ok else "degraded",
             "app_name": settings.app_name,
+            "app_env": settings.app_env,
             "app_version": meta.app_version if meta else settings.app_version,
             "schema_epoch": meta.schema_epoch if meta else "unknown",
             "db_ok": db_ok,

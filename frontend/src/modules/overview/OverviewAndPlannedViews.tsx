@@ -65,11 +65,11 @@ export function CockpitPage({ onNavigate }: { onNavigate: (path: string) => void
             <h1 className="wos-page-title">work-os 经营驾驶舱</h1>
             <span className="pill pill-success">
               <span className="pill-dot" />
-              阶段 1 (L1 系统底座) 实时运行中 · 干净空库起账
+              {health?.db_ok ? "数据库已连接" : "数据库状态未确认"}
             </span>
           </div>
           <p className="wos-page-subtitle">
-            真实 PostgreSQL ({health?.alembic_revision ?? "..."}) · 存储后端 {health?.storage_backend ?? "..."} · 0 条旧库历史表、0 条模拟交易数据
+            真实 PostgreSQL ({health?.alembic_revision ?? "..."}) · 存储后端 {health?.storage_backend ?? "..."}
           </p>
         </div>
         <div className="wos-header-actions">
@@ -153,12 +153,12 @@ export function CockpitPage({ onNavigate }: { onNavigate: (path: string) => void
         <div className="kpi-grid-4">
           <div className="card kpi-card">
             <div className="kpi-top">
-              <span>API 服务 ({monitor?.app_port ?? 8380})</span>
+              <span>API 服务 ({monitor?.app_port ?? "—"})</span>
               <span className="pill pill-info">PID {monitor?.pid ?? "—"}</span>
             </div>
             <div className="kpi-value">{monitor ? formatUptime(monitor.uptime_seconds) : "—"}</div>
             <div className="kpi-foot">
-              <span>运行时长 · 端口 {monitor?.app_port ?? 8380} 监听中</span>
+              <span>运行时长 · {monitor ? `端口 ${monitor.app_port} 监听中` : "端口未确认"}</span>
             </div>
           </div>
 

@@ -10,8 +10,6 @@ from alembic import op
 import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 
-from app.core.security import hash_password
-
 revision = "0002_stage1_l1_foundation"
 down_revision = "0001_stage0_baseline"
 branch_labels = None
@@ -337,37 +335,7 @@ def upgrade() -> None:
         """
     )
 
-    # Seed named bootstrap accounts (password: WorkOS2026!) so RBAC & named audit work immediately
-    conn = op.get_bind()
-    bootstrap_users = [
-        ("jinfenghua", "金丰华", "owner@workos.local", "0102030405060708090a0b0c0d0e0f10", "owner"),
-        ("limin", "李敏", "limin@workos.local", "1112131415161718191a1b1c1d1e1f20", "finance_approver"),
-        ("chenhang", "陈航", "chenhang@workos.local", "2122232425262728292a2b2c2d2e2f30", "finance_clerk"),
-        ("linyue", "林悦", "linyue@workos.local", "3132333435363738393a3b3c3d3e3f40", "ops_clerk"),
-        ("shenji", "审计只读", "audit@workos.local", "4142434445464748494a4b4c4d4e4f50", "viewer"),
-    ]
-    for username, display_name, email, salt_hex, role_code in bootstrap_users:
-        pw_hash = hash_password("WorkOS2026!", salt_hex=salt_hex)
-        user_id = conn.execute(
-            sa.text(
-                """
-                INSERT INTO users (username, display_name, email, password_hash, is_active)
-                VALUES (:u, :dn, :em, :pw, true)
-                RETURNING id
-                """
-            ),
-            {"u": username, "dn": display_name, "em": email, "pw": pw_hash},
-        ).scalar_one()
-        conn.execute(
-            sa.text(
-                """
-                INSERT INTO user_roles (user_id, role_id)
-                SELECT :uid, id FROM roles WHERE code = :rc
-                """
-            ),
-            {"uid": user_id, "rc": role_code},
-        )
-
+    # Provision real users separately. A fresh database has no login credentials.
     op.execute(
         """
         UPDATE system_meta
