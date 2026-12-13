@@ -92,12 +92,26 @@ class RawDatabase:
         # Commit completed. If the caller rolls back DB01 later, objects are retained as
         # potentially unreferenced evidence; there is deliberately no automatic cleanup.
 
-    def read_chunk(self, key):
+    def read_chunks(self, keys):
+        """Fetch at most eight immutable chunks in a single database round trip."""
+        keys = list(dict.fromkeys(keys))
+        if not keys:
+            return {}
+        if len(keys) > 8:
+            raise ValueError("Raw chunk read exceeds bounded group size")
         with self.engine.connect() as conn:
-            row = conn.execute(select(chunks).where(chunks.c.sha256 == key)).one_or_none()
-        if row is None or digest(serialize(row.payload)) != key:
-            raise RuntimeError("Raw evidence missing or checksum mismatch")
-        envelope = row.payload
-        if envelope["batch_id"] != row.batch_id or envelope["batch_token"] != row.batch_token:
-            raise RuntimeError("Raw evidence metadata mismatch")
-        return envelope
+            rows = conn.execute(select(chunks).where(chunks.c.sha256.in_(keys))).all()
+        result = {}
+        for row in rows:
+            envelope = row.payload
+            if digest(serialize(envelope)) != row.sha256:
+                raise RuntimeError("Raw evidence checksum mismatch")
+            if envelope["batch_id"] != row.batch_id or envelope["batch_token"] != row.batch_token:
+                raise RuntimeError("Raw evidence metadata mismatch")
+            result[row.sha256] = envelope
+        if set(result) != set(keys):
+            raise RuntimeError("Raw evidence missing")
+        return result
+
+    def read_chunk(self, key):
+        return self.read_chunks([key])[key]
