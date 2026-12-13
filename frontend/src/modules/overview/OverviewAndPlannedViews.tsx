@@ -10,6 +10,7 @@ import {
 } from "@ant-design/icons";
 import { useCallback, useEffect, useState } from "react";
 import type { NavItem } from "../../app/navigation";
+import { DatabaseCapacityPanel } from "./DatabaseCapacity";
 import {
   l1Api,
   type HealthResponse,
@@ -179,6 +180,7 @@ export function CockpitPage({ onNavigate }: { onNavigate: (path: string) => void
             </div>
           ))}
         </dl>
+        <DatabaseCapacityPanel report={monitor?.capacity} stale={monitorError} />
         <div className="kpi-grid-4">
           <div className="card kpi-card">
             <div className="kpi-top">
