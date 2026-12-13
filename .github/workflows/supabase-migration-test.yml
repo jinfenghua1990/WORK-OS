@@ -43,6 +43,7 @@ jobs:
                       "PGCONNECT_TIMEOUT":"15","PGOPTIONS":"-c timezone=UTC -c DateStyle=ISO,MDY" + (" -c default_transaction_read_only=on" if readonly else "")}
           source = env(DIRECT, urllib.parse.unquote(SOURCE_URL.username), urllib.parse.unquote(SOURCE_URL.password), "neondb", True)
           target = env(DST, "postgres."+REF, os.environ["SUPABASE_PASSWORD"], "postgres")
+          target["PGSSLROOTCERT"] = "/backup/supabase-ca.crt"
           keys = ["PGHOST","PGPORT","PGUSER","PGPASSWORD","PGDATABASE","PGSSLMODE","PGSSLROOTCERT","PGCONNECT_TIMEOUT","PGOPTIONS"]
           
           def run(label, args, db=None, stdin=None):
@@ -90,6 +91,8 @@ jobs:
           
           with tempfile.TemporaryDirectory(prefix="workos-migrate-") as tmp:
               folder=pathlib.Path(tmp)
+              subprocess.run(["curl","--fail","--silent","--show-error","--proto","=https","--tlsv1.2","--output",str(folder/"supabase-ca.crt"),"https://supabase-downloads.s3-ap-southeast-1.amazonaws.com/prod/ssl/prod-ca-2021.crt"],check=True,env=BASE)
+              subprocess.run(["openssl","x509","-in",str(folder/"supabase-ca.crt"),"-noout"],check=True,env=BASE)
               subprocess.run(["docker","pull",IMAGE],check=True,env=BASE,stdout=subprocess.DEVNULL)
               print("GitHub runner TCP+TLS+authentication and SELECT 1 (includes container startup):",flush=True)
               print("Neon direct ms:",probe(source),flush=True)
