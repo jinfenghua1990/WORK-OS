@@ -247,9 +247,17 @@ export const NAV_DOMAINS: NavDomain[] = [
         items: [
           {
             path: "/coffee/sales",
-            label: "31列销售明细账",
-            subtitle: "仅提供订单事实与有效出库数（屏蔽原表自带成本），按先进先出规则结转成本",
+            label: "销售单",
+            subtitle: "按ERP销售单汇总，点击查看商品明细、实际出库及FIFO成本",
             icon: ic(ShopOutlined),
+            domainKey: "coffee",
+            domainLabel: "咖啡项目",
+          },
+          {
+            path: "/coffee/sales/details",
+            label: "销售单明细",
+            subtitle: "同一销售数据的全部商品明细，按日期、店铺及订单筛选和导出",
+            icon: ic(FileTextOutlined),
             domainKey: "coffee",
             domainLabel: "咖啡项目",
           },

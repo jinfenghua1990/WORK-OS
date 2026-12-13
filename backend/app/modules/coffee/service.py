@@ -1813,7 +1813,7 @@ def build_imported_sales_order(
     if order_date is None:
         raise AppError("INVALID_ORDER_DATE", f"{order_no} 缺少有效订单日期，请核对原始销售单", status_code=400)
     platform = (first_raw.get("平台") or first_raw.get("渠道") or "").strip()
-    shop_name = (first_raw.get("店铺") or first_raw.get("店铺名称") or "").strip()
+    shop_name = (first_raw.get("店铺") or first_raw.get("店铺名称") or first_raw.get("销售渠道") or "").strip()
 
     # Keep the original source fields for audit; FIFO calculations never use imported cost fields.
     sanitized_raw = dict(first_raw)
@@ -2332,7 +2332,7 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
             entity_id=r.entity_id,
             order_no=r.order_no,
             platform=r.platform,
-            shop_name=r.shop_name,
+            shop_name=r.shop_name or str(r.raw_31_json.get("销售渠道") or "").strip(),
             order_status=r.order_status,
             order_date=r.order_date,
             pay_date=r.pay_date,

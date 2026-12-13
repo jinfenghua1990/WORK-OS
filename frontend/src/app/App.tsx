@@ -298,7 +298,9 @@ function AuthenticatedWorkbench({
       case "/coffee/inventory/movements":
         return <CoffeeSimpleInventoryPage key="inv-mov" mode="movements" currentUser={user} onNotify={showToast} />;
       case "/coffee/sales":
-        return <CoffeeSalesPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
+        return <CoffeeSalesPage key="sales-orders" currentUser={user} onNotify={showToast} onNavigate={goPath} />;
+      case "/coffee/sales/details":
+        return <CoffeeSalesPage key="sales-details" currentUser={user} onNotify={showToast} onNavigate={goPath} detailMode />;
       case "/treasury/accountant-pack":
         return <AccountantPackPage onNavigate={goPath} />;
       case "/treasury/tax-recon":
