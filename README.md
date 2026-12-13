@@ -1,10 +1,10 @@
 # work-os
 
-本地测试环境使用 `work-os`、本地 PostgreSQL 和本地文件存储。正式环境通过 GitHub `production` 部署到 Cloud Run `work-os-production`，连接 Neon `WORK-OS-Production` 和 R2 `work-os-production`。首次部署仅初始化表结构和基础字典，不创建账号，不同步本地业务数据。
+本地测试环境使用 `work-os`、本地 PostgreSQL 和本地文件存储。历史正式部署配置为 Cloud Run `work-os-production` + Neon `WORK-OS-Production` + R2 `work-os-production`；此处仅记录旧配置，不代表最新运行状态已经核实。
 
 全新构建的多业务经营与集团财务一体化平台（Clean-room Rebuild）。
 
-**已确认的后续架构：** Supabase 东京双库（01 正式业务数据；02 原始凭证解析明细）+ Cloudflare R2 原始文件 + Neon 灾备。当前线上仍使用上述现有配置，双库迁移待实施。详见[双库冻结规范](docs/01-ARCHITECTURE.md#5-双-supabase-数据库架构2026-12-13-冻结后续开发强制遵守)。
+**已确认的后续架构：** Google Cloud Run（正式程序运行，东京优先）+ Supabase 东京双库（Business / Originals）+ Cloudflare R2（原件）。Windows 本机开发测试优先，GitHub 管理版本及规范，群晖 NAS 用于备份；Neon 暂停使用，CX23 优先运行 ALSVID。双库迁移、正式切换与全链路验收仍需实际验证。详见[双库冻结规范](docs/01-ARCHITECTURE.md#5-双-supabase-数据库架构2026-12-13-冻结后续开发强制遵守)及[正式基础设施组合](docs/01-ARCHITECTURE.md#6-正式基础设施组合2026-12-14-确认)。
 
 ## 关键文档
 - [开发执行规则](AGENTS.md)
