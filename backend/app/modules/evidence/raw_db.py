@@ -53,11 +53,11 @@ def target_url(settings=None):
 @lru_cache(maxsize=4)
 def _engine(url, pool_size, overflow):
     return create_engine(url, pool_pre_ping=True, pool_size=pool_size, max_overflow=overflow,
-                         pool_timeout=15, hide_parameters=True)
+                         pool_timeout=15, hide_parameters=True, connect_args={"connect_timeout": 5})
 
 
-def get_raw_engine():
-    settings = get_settings()
+def get_raw_engine(settings=None):
+    settings = settings or get_settings()
     return _engine(target_url(settings), settings.raw_db_pool_size, settings.raw_db_max_overflow)
 
 
