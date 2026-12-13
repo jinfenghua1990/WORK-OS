@@ -409,3 +409,44 @@ def test_original_consistency_and_unreferenced_candidates(ctx, monkeypatch):
     result = audit_batch(db, storage, batch, ef)
     assert "FILE_UNAVAILABLE_OR_CORRUPT" in result["issues"]
     assert db.get(ImportRawRow, raw.id) is not None
+
+
+def test_db02_write_failure_rolls_back_new_business_import(ctx, monkeypatch):
+    from app.modules.evidence.raw_db import RawDatabase
+    from app.modules.coffee import receipt_service
+    from app.modules.coffee.models import GoodsReceipt
+    db, storage, entity, actor = ctx
+    monkeypatch.setattr(get_settings(), "raw_db_enabled", True)
+    token = secrets.token_hex(8)
+    warehouse = Warehouse(entity_id=entity.id, code="FAIL", name="故障测试仓", warehouse_type="owned")
+    db.add(warehouse)
+    db.commit()
+    data = ("申请单号,货品编号,入库数量,采购总金额,入库日期,往来单位\n"
+            f"{token},SKU-{token},2,24,2026-03-01,供应商\n").encode()
+    def offline(*args, **kwargs):
+        raise RuntimeError("simulated DB02 unavailable")
+    with monkeypatch.context() as patch:
+        patch.setattr(RawDatabase, "put_chunks", offline)
+        with pytest.raises(AppError) as exc:
+            receipt_service.import_erp_goods_receipts(db, entity_id=entity.id, warehouse_id=warehouse.id,
+                raw_bytes=data, filename="receipt.csv", dry_run=False, auto_confirm=False,
+                actor=actor, storage=storage)
+        assert exc.value.code == "RAW_ARCHIVE_WRITE_FAILED"
+        db.rollback()
+        assert db.scalar(select(GoodsReceipt.id).where(GoodsReceipt.entity_id == entity.id)) is None
+        assert db.scalar(select(ImportBatch.id).where(ImportBatch.entity_id == entity.id)) is None
+    result = receipt_service.import_erp_goods_receipts(db, entity_id=entity.id, warehouse_id=warehouse.id,
+        raw_bytes=data, filename="receipt.csv", dry_run=False, auto_confirm=False, actor=actor, storage=storage)
+    assert result["created"] == 1
+    receipt = db.scalar(select(GoodsReceipt).where(GoodsReceipt.entity_id == entity.id))
+    assert receipt.status == "draft"
+    batch = db.get(ImportBatch, result["import_batch_id"])
+    from app.modules.evidence.consistency import audit_batch
+    ef = db.get(EvidenceFile, batch.evidence_file_id)
+    with monkeypatch.context() as patch:
+        patch.setattr(RawDatabase, "read_chunks", offline)
+        report = audit_batch(db, storage, batch, ef)
+        assert report["status"] != "verified"
+        assert "RAW_DATABASE_UNAVAILABLE_OR_CORRUPT" in report["issues"]
+        assert db.get(GoodsReceipt, receipt.id).status == "draft"
+    assert audit_batch(db, storage, batch, ef)["status"] == "verified"
