@@ -121,6 +121,7 @@ class ImportRawRow(Base):
     )
     row_number: Mapped[int] = mapped_column(Integer, nullable=False)
     raw_data: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    raw_archive_ref: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 
