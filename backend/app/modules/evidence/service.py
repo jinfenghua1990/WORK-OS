@@ -11,7 +11,7 @@ from decimal import Decimal
 from typing import Any
 
 from openpyxl import load_workbook
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, func
 from sqlalchemy.orm import Session
 
 from app.core.errors import AppError
@@ -86,11 +86,13 @@ def archive_evidence_file(
     file_category: str,
     entity_id: int | None,
     actor: CurrentUser,
+    commit: bool = True,
 ) -> tuple[EvidenceFile, bool]:
     if not data:
         raise AppError("EMPTY_FILE", "禁止归档空文件", status_code=400)
 
     stored = storage.put_bytes(data, content_type=content_type or "application/octet-stream")
+    db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended("evidence:" + stored.sha256, 0))))
     existing = db.execute(select(EvidenceFile).where(EvidenceFile.sha256 == stored.sha256)).scalar_one_or_none()
     if existing:
         write_audit_log(
@@ -103,7 +105,8 @@ def archive_evidence_file(
             after_snapshot={"sha256": existing.sha256, "attempted_filename": filename},
             ip_address=actor.ip_address,
         )
-        db.commit()
+        if commit:
+            db.commit()
         return existing, True
 
     row = EvidenceFile(
@@ -136,8 +139,9 @@ def archive_evidence_file(
         },
         ip_address=actor.ip_address,
     )
-    db.commit()
-    db.refresh(row)
+    if commit:
+        db.commit()
+        db.refresh(row)
     return row, False
 
 
@@ -268,6 +272,8 @@ def process_archived_evidence_file(
     auto_process: bool = True,
 ) -> ImportBatch:
     """Create a processing batch directly on top of an immutable archived evidence file."""
+    if batch_type == "erp_goods_receipt" or evidence_file.file_category == "erp_goods_receipt":
+        raise AppError("RECEIPT_DEDICATED_WORKFLOW", "采购入库原件必须在采购入库专用页面处理", status_code=409)
     archived_type = infer_batch_type(evidence_file.file_category, "")
     if archived_type in {"invoice_input", "invoice_output"} and batch_type != archived_type:
         raise AppError("EVIDENCE_DIRECTION_CONFLICT", "取得和开具发票原件不得跨方向加工", status_code=409)
