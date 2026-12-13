@@ -58,14 +58,60 @@ export default function StorageArchitecturePage() {
     <Space direction="vertical" size={12} style={{ width: "100%" }}>
       <Card size="small">
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
-          <Title level={4} style={{ margin: 0 }}>系统存储架构</Title>
+          <Title level={4} style={{ margin: 0 }}>系统架构</Title>
           <Tag color="blue">已确认目标架构</Tag>
         </div>
         <Paragraph type="secondary" style={{ margin: "8px 0 12px" }}>
-          WORK-OS-Production · 日本东京双库 · 本地开发优先
+          Google Cloud Run + Supabase 东京双库 + Cloudflare R2 · 本地开发优先
         </Paragraph>
         <Alert showIcon type="info" message="本页为已确认的架构配置说明，不是实时运行监控。"
-          description="项目授权及实例状态曾核对；实际 SQL 读写、双库代码适配、迁移、连接切换和容量监控仍需单独验收。当前不显示未实测的运行状态、容量或延迟。" />
+          description="项目授权及实例状态曾核对；Cloud Run 区域、实际 SQL 读写、双库代码适配、迁移、连接切换和容量监控仍需单独验收。当前不显示未实测的运行状态、容量或延迟。" />
+      </Card>
+
+      <Card size="small" title="基础设施 · 正式运行拓扑">
+        <div style={{ textAlign: "center", maxWidth: 960, margin: "0 auto" }}>
+          <div style={{ border: "1px solid var(--border, #dbe2ea)", borderRadius: 8, padding: 10, display: "inline-block", minWidth: 160 }}>
+            <DesktopOutlined style={{ marginRight: 8 }} /><Text strong>用户浏览器</Text>
+          </div>
+          <div style={{ padding: 8 }}><ArrowDownOutlined /></div>
+          <Card size="small" style={{ borderColor: "#91caff", background: "#f0f5ff", maxWidth: 480, margin: "0 auto" }}>
+            <Title level={5} style={{ margin: "0 0 6px", color: "#1d39c4" }}><CloudOutlined /> Google Cloud Run</Title>
+            <Text>WORK-OS 前端 + FastAPI 后端 + API</Text>
+            <div style={{ marginTop: 6 }}><Tag color="blue">正式程序运行中心</Tag><Tag>东京优先 · 区域待验证</Tag></div>
+          </Card>
+          <div style={{ padding: 8 }}><ArrowDownOutlined /> 后端按需访问（独立连接）</div>
+          <Row gutter={[12, 12]} justify="center">
+            {[layers[2], layers[1], layers[0]].map(layer => (
+              <Col xs={24} md={8} key={layer.name}>
+                <Card size="small" style={{ height: "100%", borderTop: "3px solid " + layer.color }}>
+                  <Text strong>{layer.icon} {layer.name}</Text>
+                  <div style={{ marginTop: 6 }}><Tag color={layer.color}>{layer.role}</Tag></div>
+                  <Text type="secondary">{layer.purpose}</Text>
+                </Card>
+              </Col>
+            ))}
+          </Row>
+        </div>
+        <Paragraph type="secondary" style={{ margin: "12px 0 0" }}>此图描述正式目标运行关系；用户只访问 WORK-OS，后端按用途读取对应数据库或对象存储，不要求三者串行连接。</Paragraph>
+      </Card>
+
+      <Card size="small" title="开发、版本与备份">
+        <Row gutter={[12, 12]}>
+          {[
+            { name: "Windows 本机", role: "开发 / 测试", detail: "本地优先 · 8380 · 隔离验证后发布" },
+            { name: "GitHub", role: "代码 / 规范", detail: "版本记录、架构规则及受控发布" },
+            { name: "群晖 NAS", role: "数据备份", detail: "本地备份 · 可选恢复或备用部署" },
+            { name: "Hetzner CX23", role: "ALSVID 优先", detail: "不作为 WORK-OS 默认运行入口" },
+            { name: "Neon", role: "暂停使用", detail: "保留旧库 · 不作为目标运行依赖" },
+          ].map(resource => (
+            <Col xs={24} sm={12} lg={8} key={resource.name}>
+              <Card size="small" style={{ height: "100%" }}>
+                <Text strong>{resource.name}</Text><div style={{ margin: "6px 0" }}><Tag>{resource.role}</Tag></div>
+                <Text type="secondary">{resource.detail}</Text>
+              </Card>
+            </Col>
+          ))}
+        </Row>
       </Card>
 
       <Card size="small" title="数据流向 · 导入与加工">
