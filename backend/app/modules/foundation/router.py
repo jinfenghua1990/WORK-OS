@@ -22,6 +22,7 @@ from app.modules.foundation.models import (
     TaxRate,
     Uom,
     User,
+    UserRole,
     UserTablePreference,
 )
 from app.modules.foundation.schemas import (
@@ -113,15 +114,20 @@ def foundation_summary(
     _: CurrentUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, int]:
-    return {
-        "users": db.execute(select(func.count(User.id))).scalar_one(),
-        "entities": db.execute(select(func.count(Entity.id))).scalar_one(),
-        "business_lines": db.execute(select(func.count(BusinessLine.id))).scalar_one(),
-        "parties": db.execute(select(func.count(Party.id))).scalar_one(),
-        "evidence_files": db.execute(select(func.count(EvidenceFile.id))).scalar_one(),
-        "import_batches": db.execute(select(func.count(ImportBatch.id))).scalar_one(),
-        "audit_logs": db.execute(select(func.count(AuditLog.id))).scalar_one(),
+    models = {
+        "users": User,
+        "entities": Entity,
+        "business_lines": BusinessLine,
+        "parties": Party,
+        "evidence_files": EvidenceFile,
+        "import_batches": ImportBatch,
+        "audit_logs": AuditLog,
     }
+    counts = db.execute(select(*(
+        select(func.count(model.id)).scalar_subquery().label(name)
+        for name, model in models.items()
+    ))).mappings().one()
+    return dict(counts)
 
 
 @router.get("/roles", response_model=list[RoleOut])
@@ -132,7 +138,17 @@ def list_roles(_: CurrentUser = Depends(get_current_user), db: Session = Depends
 
 @router.get("/users", response_model=list[UserOut])
 def list_users(actor: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)) -> list[UserOut]:
-    users = db.execute(select(User).order_by(User.id)).scalars().all()
+    rows = db.execute(
+        select(User, Role.code)
+        .outerjoin(UserRole, UserRole.user_id == User.id)
+        .outerjoin(Role, Role.id == UserRole.role_id)
+        .order_by(User.id, Role.code)
+    ).all()
+    users = {}
+    for user, role_code in rows:
+        _, roles = users.setdefault(user.id, (user, []))
+        if role_code is not None:
+            roles.append(role_code)
     return [
         UserOut(
             id=u.id,
@@ -141,10 +157,10 @@ def list_users(actor: CurrentUser = Depends(get_current_user), db: Session = Dep
             email=u.email,
             phone=u.phone if "owner" in actor.roles or actor.id == u.id else None,
             is_active=u.is_active,
-            roles=service.get_user_roles(db, u.id),
+            roles=sorted(roles),
             created_at=u.created_at,
         )
-        for u in users
+        for u, roles in users.values()
     ]
 
 
@@ -267,9 +283,10 @@ def list_parties(
     _: CurrentUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> list[PartyOut]:
-    rows = db.execute(select(Party).order_by(Party.id.desc())).scalars().all()
+    stmt = select(Party).order_by(Party.id.desc())
     if role:
-        rows = [r for r in rows if role in (r.party_roles or [])]
+        stmt = stmt.where(Party.party_roles.contains([role]))
+    rows = db.execute(stmt).scalars().all()
     return [PartyOut.model_validate(r) for r in rows]
 
 

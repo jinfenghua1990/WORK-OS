@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import json
+import logging
+
 from fastapi.testclient import TestClient
 import pytest
 
@@ -17,7 +20,8 @@ def test_settings_rejects_sqlite() -> None:
         )
 
 
-def test_health_and_roadmap_against_postgres_test_db() -> None:
+def test_health_and_roadmap_against_postgres_test_db(caplog) -> None:
+    caplog.set_level(logging.INFO, logger="uvicorn.error")
     settings = get_settings()
     test_db_url = settings.test_database_url or settings.database_url
     assert "workos_v2_test" in test_db_url
@@ -47,6 +51,17 @@ def test_health_and_roadmap_against_postgres_test_db() -> None:
             assert body["base_currency"] == "CNY"
             assert body["stage"] == 5
 
+            def latest_metrics(path):
+                records = []
+                for record in caplog.records:
+                    if record.name == "uvicorn.error" and record.message.startswith("{"):
+                        entry = json.loads(record.message)
+                        if entry.get("event") == "work_os.request_performance" and entry["route"] == path:
+                            records.append(entry)
+                return records[-1]
+
+            assert latest_metrics("/api/v1/health")["sql_count"] == 2
+
             roadmap_res = client.get("/api/v1/meta/roadmap")
             assert roadmap_res.status_code == 200
             assert len(roadmap_res.json()["stages"]) == 9
@@ -57,6 +72,11 @@ def test_health_and_roadmap_against_postgres_test_db() -> None:
             )
             try:
                 monitor_res = client.get("/api/v1/system/monitor")
+                assert latest_metrics("/api/v1/system/monitor")["sql_count"] == 6
+                for endpoint in ("summary", "users", "parties"):
+                    path = f"/api/v1/foundation/{endpoint}"
+                    assert client.get(path).status_code == 200
+                    assert latest_metrics(path)["sql_count"] == 1
             finally:
                 del app.dependency_overrides[get_current_user]
             assert monitor_res.status_code == 200

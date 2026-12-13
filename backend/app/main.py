@@ -22,6 +22,7 @@ from app.core.database import check_db_health, get_db
 from app.core.errors import AppError, register_exception_handlers
 from app.core.security import SESSION_COOKIE_NAME
 from app.core.login_limits import LoginAttemptLimiter
+from app.core.performance import RequestPerformanceMiddleware
 from app.core.system_models import SystemMeta
 from app.modules import accountant_pack, analytics, coffee, evidence, foundation, ledger, projects, treasury
 from app.modules.business_bridge.router import router as business_bridge_router
@@ -72,6 +73,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         openapi_url="/api/openapi.json",
     )
     register_exception_handlers(app)
+    if settings.request_performance_logging:
+        app.add_middleware(RequestPerformanceMiddleware)
     app.state.login_attempts = LoginAttemptLimiter()
 
     @app.get("/api/v1/health", tags=["system"])
@@ -121,7 +124,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         try:
             db_ok, revision = check_db_health(db)
             latency_ms = round((time.perf_counter() - t0) * 1000, 2)
-        except Exception:
+        except SQLAlchemyError:
+            db.rollback()
             latency_ms = round((time.perf_counter() - t0) * 1000, 2)
 
         db_size = "unknown"
@@ -146,8 +150,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                         conn_active += cnt
                     elif state == "idle":
                         conn_idle += cnt
-            except Exception:
-                pass
+            except SQLAlchemyError:
+                db.rollback()
 
         usage = shutil.disk_usage(repo_root)
         total_gb = round(usage.total / (1024**3), 2)
@@ -161,27 +165,27 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         latest_audit_at: str | None = None
         if db_ok:
             try:
-                import_batches_total = int(db.execute(text("SELECT count(*) FROM import_batches")).scalar() or 0)
-                import_batches_attention = int(
-                    db.execute(
-                        text("SELECT count(*) FROM import_batches WHERE status NOT IN ('posted', 'dedup_archived')")
-                    ).scalar()
-                    or 0
-                )
-            except Exception:
-                pass
+                totals = db.execute(text(
+                    "SELECT count(*), count(*) FILTER (WHERE status NOT IN ('posted', 'dedup_archived')) "
+                    "FROM import_batches"
+                )).one()
+                import_batches_total, import_batches_attention = map(int, totals)
+            except SQLAlchemyError:
+                db.rollback()
             try:
                 pending_approvals = int(
                     db.execute(text("SELECT count(*) FROM approval_requests WHERE status = 'pending'")).scalar() or 0
                 )
-            except Exception:
-                pass
+            except SQLAlchemyError:
+                db.rollback()
             try:
-                audit_logs_total = int(db.execute(text("SELECT count(*) FROM audit_logs")).scalar() or 0)
-                latest_ts = db.execute(text("SELECT max(created_at) FROM audit_logs")).scalar()
+                audit_logs_total, latest_ts = db.execute(text(
+                    "SELECT count(*), max(created_at) FROM audit_logs"
+                )).one()
+                audit_logs_total = int(audit_logs_total)
                 latest_audit_at = latest_ts.isoformat() if latest_ts is not None else None
-            except Exception:
-                pass
+            except SQLAlchemyError:
+                db.rollback()
 
         return {
             "status": "ok" if db_ok else "degraded",
