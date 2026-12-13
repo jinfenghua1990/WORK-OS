@@ -1,0 +1,141 @@
+import {
+  ArrowDownOutlined, ArrowRightOutlined, CloudOutlined, DatabaseOutlined,
+  DesktopOutlined, FileSearchOutlined, SafetyCertificateOutlined,
+} from "@ant-design/icons";
+import { Alert, Card, Col, Row, Space, Tag, Typography } from "antd";
+
+const { Text, Title, Paragraph } = Typography;
+
+// Confirmed target architecture, not a live health or capacity probe.
+// Keep in sync with AGENTS.md and docs/01-ARCHITECTURE.md §5.
+const layers = [
+  {
+    name: "Cloudflare R2", role: "原始文件库", step: "01",
+    icon: <CloudOutlined />, color: "#d97706", background: "#fffbeb",
+    purpose: "永久保存完整原件与附件",
+    content: "Excel / CSV / PDF / 合同 / 发票附件",
+    detail: "原件不可覆盖 · SHA-256 校验",
+  },
+  {
+    name: "Supabase Originals", role: "原始数据层", step: "02",
+    icon: <DatabaseOutlined />, color: "#0369a1", background: "#f0f9ff",
+    purpose: "原样保存完整解析行",
+    content: "银行流水、进销项发票、采购、销售原始明细",
+    detail: "保留原字段、原值、顺序及来源",
+    project: "WORK-OS-Production-Originals", projectId: "zkklsljbsnxxdjaydbxt",
+  },
+  {
+    name: "Supabase Business", role: "正式业务层", step: "03",
+    icon: <DatabaseOutlined />, color: "#047857", background: "#ecfdf5",
+    purpose: "去重、转换、计算及财务核算",
+    content: "采购、销售、库存、银行流水、会务及财务",
+    detail: "日常业务唯一优先读取来源",
+    project: "WORK-OS-Production-Business", projectId: "moltgkfigzzpnpcbhmxt",
+  },
+  {
+    name: "WORK-OS", role: "日常业务界面", step: "04",
+    icon: <DesktopOutlined />, color: "#4338ca", background: "#eef2ff",
+    purpose: "经营管理与财务核对",
+    content: "业务列表、库存、成本、利润和报表",
+    detail: "正常查询无需串行访问三层存储",
+  },
+];
+
+const reads = [
+  { action: "日常业务查询", source: "Business", detail: "银行流水、采购、销售、库存、利润", color: "green" },
+  { action: "原始明细核验 / 重新计算", source: "Originals", detail: "按批次读取原始解析行、追溯来源", color: "blue" },
+  { action: "查看 / 下载原件", source: "R2", detail: "Excel、PDF、合同附件；必要时重新解析", color: "gold" },
+];
+
+const warnings = [
+  { value: "70%", color: "gold", label: "容量提醒" },
+  { value: "80%", color: "orange", label: "规划扩容" },
+  { value: "90%", color: "red", label: "紧急处理" },
+];
+
+export default function StorageArchitecturePage() {
+  return (
+    <Space direction="vertical" size={12} style={{ width: "100%" }}>
+      <Card size="small">
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+          <Title level={4} style={{ margin: 0 }}>系统存储架构</Title>
+          <Tag color="blue">已确认目标架构</Tag>
+        </div>
+        <Paragraph type="secondary" style={{ margin: "8px 0 12px" }}>
+          WORK-OS-Production · 日本东京双库 · 本地开发优先
+        </Paragraph>
+        <Alert showIcon type="info" message="本页为已确认的架构配置说明，不是实时运行监控。"
+          description="项目授权及实例状态曾核对；实际 SQL 读写、双库代码适配、迁移、连接切换和容量监控仍需单独验收。当前不显示未实测的运行状态、容量或延迟。" />
+      </Card>
+
+      <Card size="small" title="数据流向 · 导入与加工">
+        <Row gutter={[12, 12]} align="stretch">
+          {layers.map((layer, index) => (
+            <Col xs={24} sm={12} xl={6} key={layer.step} style={{ display: "flex", flexDirection: "column" }}>
+              <div style={{ border: "1px solid var(--border, #dbe2ea)", borderTop: "3px solid " + layer.color, borderRadius: 8, padding: 14, flex: 1, minWidth: 0 }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
+                  <span style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", width: 36, height: 36, borderRadius: 8, background: layer.background, color: layer.color, fontSize: 20 }}>{layer.icon}</span>
+                  <Text type="secondary">{layer.step} {index < layers.length - 1 && <ArrowRightOutlined />}</Text>
+                </div>
+                <Title level={5} style={{ margin: "0 0 4px", overflowWrap: "anywhere" }}>{layer.name}</Title>
+                <Tag style={{ marginBottom: 10 }} color={layer.color}>{layer.role}</Tag>
+                <Paragraph strong style={{ marginBottom: 6 }}>{layer.purpose}</Paragraph>
+                <Paragraph type="secondary" style={{ marginBottom: 8 }}>{layer.content}</Paragraph>
+                <Text type="secondary" style={{ fontSize: 12 }}>{layer.detail}</Text>
+                {layer.project && (
+                  <div style={{ borderTop: "1px solid var(--border, #dbe2ea)", paddingTop: 8, marginTop: 10, overflowWrap: "anywhere" }}>
+                    <Text type="secondary" style={{ fontSize: 11 }}>项目名称</Text>
+                    <div>{layer.project}</div>
+                    <Text type="secondary" style={{ fontSize: 11 }}>项目 ID · 东京</Text>
+                    <div><Text code style={{ fontSize: 11, whiteSpace: "normal", overflowWrap: "anywhere" }}>{layer.projectId}</Text></div>
+                  </div>
+                )}
+              </div>
+              {index < layers.length - 1 && <div style={{ textAlign: "center", color: layer.color, paddingTop: 8, fontSize: 12 }}><ArrowDownOutlined /> {["解析原件", "校验 / 去重 / 加工", "提供业务查询"][index]}</div>}
+            </Col>
+          ))}
+        </Row>
+        <Paragraph type="secondary" style={{ margin: "12px 0 0" }}>
+          以上是逻辑数据流，实际由 WORK-OS 后端进行文件解析、数据库读写与校验，并非数据库之间直接互连。禁止跨库 SQL JOIN 或外键。
+        </Paragraph>
+      </Card>
+
+      <Card size="small" title={<Space><FileSearchOutlined />日常读取路径</Space>}>
+        <Row gutter={[12, 12]}>
+          {reads.map(row => (
+            <Col xs={24} md={8} key={row.source}>
+              <Card size="small" style={{ height: "100%" }}>
+                <Text strong>{row.action}</Text>
+                <div style={{ margin: "10px 0" }}><Text>WORK-OS 后端 </Text><ArrowRightOutlined /><Tag color={row.color} style={{ marginLeft: 8 }}>{row.source}</Tag></div>
+                <Text type="secondary">{row.detail}</Text>
+              </Card>
+            </Col>
+          ))}
+        </Row>
+      </Card>
+
+      <Row gutter={[12, 12]}>
+        <Col xs={24} xl={14}>
+          <Card size="small" title={<Space><SafetyCertificateOutlined />执行原则</Space>} style={{ height: "100%" }}>
+            <div style={{ display: "grid", gap: 8 }}>
+              {[
+                "R2 原件与 Originals 原始行不可被业务操作覆盖或删除。",
+                "Business 保存必要来源引用；正常查询不串行读取三层。",
+                "仅通过后端稳定引用与批次校验跨库追溯；缺失原始数据须阻断重算。",
+                "两库连接独立；旧 Supabase 不再作为目标库，不擅自删除历史数据。",
+                "本地先验证，正式切换前备份、核对及验收；R2 配置保持不变。",
+              ].map(rule => <div key={rule}><SafetyCertificateOutlined style={{ color: "#047857", marginRight: 8 }} />{rule}</div>)}
+            </div>
+          </Card>
+        </Col>
+        <Col xs={24} xl={10}>
+          <Card size="small" title="容量预警规划 · 非实时" style={{ height: "100%" }}>
+            <Paragraph type="secondary">Business 与 Originals 分别统计使用量（含索引），不得将两库容量合并使用。</Paragraph>
+            <Space wrap>{warnings.map(item => <Tag key={item.value} color={item.color}>{item.value} {item.label}</Tag>)}</Space>
+            <div style={{ marginTop: 12 }}><Text type="secondary">当前使用量：未接入实时检测 · 阈值按实际项目限额计算。</Text></div>
+          </Card>
+        </Col>
+      </Row>
+    </Space>
+  );
+}
