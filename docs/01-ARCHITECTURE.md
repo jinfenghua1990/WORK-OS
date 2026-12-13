@@ -78,6 +78,25 @@ L1 系统基础层 (foundation + evidence) ──▶ 认证 / RBAC / 审计 / �
 | Cloudflare R2 | 不可变的原始 Excel、CSV、PDF、图片和合同附件，按 SHA-256 校验，不将文件二进制放入数据库 |
 | Neon | 后续数据库灾备；分别覆盖两个 Supabase 数据库及一致性恢复，不作为日常业务读取来源 |
 
+### 正式项目绑定及数据读取路径（2026-12-14 确认）
+
+组织：`WORK-OS-Production`。两个新项目已通过授权查询确认，区域均为东京（`ap-northeast-1`），PostgreSQL 17.12，查询时状态均为 ACTIVE_HEALTHY。后续必须按项目 ID 精确识别，不得混用或继续连接以前绑定的 Supabase 项目。
+
+| 角色 | 项目名称 | 项目 ID |
+| --- | --- | --- |
+| 01 / Business（正式业务库） | `WORK-OS-Production-Business` | `moltgkfigzzpnpcbhmxt` |
+| 02 / Originals（原始凭证库） | `WORK-OS-Production-Originals` | `zkklsljbsnxxdjaydbxt` |
+
+逻辑导入及加工路径：**Cloudflare R2 → Supabase Originals → Supabase Business → WORK-OS 界面**。由 WORK-OS 后端解析、读取、校验和写入，而非数据库彼此直接访问。R2 继续保存完整 Excel、CSV、PDF、合同、发票及其他附件原件；Originals 保存未加工的完整解析行；Business 保存标准化、去重、转换、计算后的正式业务数据及必要来源引用。原件和原始行均不得因日常业务操作被修改或删除。
+
+| 操作 | 后端读取来源 |
+| --- | --- |
+| 日常银行流水、采购、销售、库存、财务及利润查询 | Business |
+| 查看原始导入明细、核验、受控重新计算 | Originals |
+| 查看或下载完整文件、附件，必要时从原件重新解析 | R2 |
+
+常规业务查询不得串行访问三层存储。两个数据库分别设置容量预警，以本地 WORK-OS 开发和隔离验证为主；保留现有 R2 配置，不将附件迁至 Supabase Storage，不将 Supabase 与 GitHub 绑定。旧库停止作为目标连接，但不得未经授权删除。项目授权与实例状态已核对；SQL 读写、双库代码适配、本地连接切换、迁移及真实环境验收尚未确认完成。不得在仓库提交数据库密码、连接密钥或其他凭证。
+
 ### 强制规则
 
 1. **业务计算与原始事实分离**：01 是已确认业务数据和财务计算的唯一权威；02 是原始解析内容的权威，R2 中完整原文件是最终事实源。字段映射、去重、修正、换算及财务计算只能写入独立的加工层，不能覆盖 02 或 R2 原件。两库不是互为镜像，也不是随机分配记录。
