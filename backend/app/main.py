@@ -58,7 +58,8 @@ def runtime_details(settings: Settings) -> dict[str, str | None]:
         "revision": os.environ.get("K_REVISION") if cloud_run else None,
         "release": os.environ.get("APP_RELEASE_SHA") or None,
         "runtime": f"Python {platform.python_version()} · FastAPI {_FASTAPI_VERSION} · Uvicorn {_UVICORN_VERSION}",
-        "database": "Neon PostgreSQL" if host.endswith(".neon.tech") else "PostgreSQL",
+        "database": ("Neon PostgreSQL" if host.endswith(".neon.tech") else
+                     "Supabase PostgreSQL" if host.endswith((".supabase.co", ".pooler.supabase.com")) else "PostgreSQL"),
         "storage": "Cloudflare R2" if settings.storage_backend == "r2" else "本地文件系统",
         "storage_protocol": "S3-compatible API" if settings.storage_backend == "r2" else None,
     }
