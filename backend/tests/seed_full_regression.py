@@ -26,7 +26,7 @@ def main():
                 role_id = db.scalar(select(Role.id).where(Role.code == role))
                 if role_id is None:
                     raise RuntimeError("Test role not initialized")
-                user = User(username=username, display_name=username, password_hash=hash_password("WorkOS2026!"))
+                user = User(username=username, display_name={"linyue": "林悦"}.get(username, username), password_hash=hash_password("WorkOS2026!"))
                 db.add(user)
                 db.flush()
                 db.add(UserRole(user_id=user.id, role_id=role_id))
