@@ -1,0 +1,68 @@
+name: Full isolated WORK-OS regression
+on:
+  push:
+    branches: ["test/dual-supabase-20261213"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  full-regression:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: workos
+          POSTGRES_PASSWORD: test-only
+          POSTGRES_DB: workos_v2_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U workos -d workos_v2_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+      raw-postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: workos
+          POSTGRES_PASSWORD: test-only
+          POSTGRES_DB: workos_raw_test
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U workos -d workos_raw_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      APP_ENV: test
+      DATABASE_URL: postgresql+psycopg://workos:test-only@127.0.0.1:5432/workos_v2_test
+      RAW_TEST_DATABASE_URL: postgresql+psycopg://workos:test-only@127.0.0.1:5433/workos_raw_test
+      AUTH_SECRET_KEY: test-only-not-a-production-secret
+      STORAGE_BACKEND: local
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r backend/requirements.txt
+      - name: Migrate both isolated databases and run all tests
+        working-directory: backend
+        run: |
+          python -m alembic upgrade head
+          python -m alembic -c alembic-evidence.ini upgrade head
+          PYTHONPATH=. python tests/seed_full_regression.py
+          python -m pytest -q

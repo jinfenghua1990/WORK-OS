@@ -75,7 +75,6 @@ export function AccountantPackPage({ onNavigate }: { onNavigate: (path: string) 
         <Space size="large" wrap>
           <span>销售订单：{display("SALES_DATA_UNCONFIRMED", pack.summary.sales_order_count)}</span>
           <span>销售总额：{display("SALES_DATA_UNCONFIRMED", pack.summary.sales_amount)}</span>
-          <span>实付总额：{display("SALES_DATA_UNCONFIRMED", pack.summary.paid_amount)}</span>
           <span>实际出库：{display("OUTBOUND_DATA_UNCONFIRMED", pack.summary.outbound_qty_total)}</span>
         </Space>
       </Card>

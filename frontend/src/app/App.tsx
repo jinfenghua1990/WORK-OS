@@ -4,6 +4,7 @@ import { BrowserRouter, Navigate, useLocation, useNavigate } from "react-router-
 import { ALL_NAV_ITEMS, findDomainByPath, findNavItem, NAV_DOMAINS } from "./navigation";
 import { LoginView } from "../modules/foundation/LoginView";
 import { WorkbenchPage } from "../modules/overview/WorkbenchPage";
+import { DatabaseCapacityNotice } from "../modules/overview/DatabaseCapacity";
 import { l1Api, type UserProfile } from "../shared/api/l1";
 
 const CockpitPage = lazy(() => import("../modules/overview/OverviewAndPlannedViews").then(m => ({ default: m.CockpitPage })));
@@ -358,6 +359,7 @@ function AuthenticatedWorkbench({
         </div>
 
         <div className="wos-top-controls">
+          {user.roles.includes("owner") && <DatabaseCapacityNotice onNavigate={() => goPath("/cockpit")} />}
           <button className="wos-search-trigger" onClick={() => setCmdOpen(true)}>
             <SearchOutlined />
             <span>搜索</span>

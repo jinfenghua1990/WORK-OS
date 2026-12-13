@@ -1,0 +1,20 @@
+[Unit]
+Description=WORK-OS dual database and original file backup
+Wants=network-online.target
+After=network-online.target
+RequiresMountsFor=/srv/workos-backup /mnt/workos-disaster-backup
+
+[Service]
+Type=oneshot
+User=workos-ops
+Group=workos-ops
+UMask=0077
+WorkingDirectory=/opt/work-os/backend
+EnvironmentFile=/etc/work-os/ops.env
+ExecStart=/opt/work-os/.venv/bin/python -m app.ops.backup_dual --destination /srv/workos-backup --mirror-destination /mnt/workos-disaster-backup
+TimeoutStartSec=55min
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/srv/workos-backup /mnt/workos-disaster-backup

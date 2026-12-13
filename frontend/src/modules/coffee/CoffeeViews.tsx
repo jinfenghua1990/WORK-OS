@@ -1529,7 +1529,7 @@ export function CoffeeSalesPage({ onNotify, detailMode = false }: CoffeePageProp
       && (!dateFrom || date >= dateFrom) && (!dateTo || date <= dateTo)
       && (!platform || order.platform === platform) && (!shop || order.shop_name === shop)
       && (!statusFilter || order.dispatch_status === statusFilter);
-  }).sort((a,b) => sortBy === "amount_desc" ? Number(b.total_paid_amount)-Number(a.total_paid_amount) : sortBy === "date_asc" ? a.order_date.localeCompare(b.order_date) : b.order_date.localeCompare(a.order_date));
+  }).sort((a,b) => sortBy === "amount_desc" ? Number(b.total_sales_amount)-Number(a.total_sales_amount) : sortBy === "date_asc" ? a.order_date.localeCompare(b.order_date) : b.order_date.localeCompare(a.order_date));
   // Both views use the exact same filtered order set. SKU search matches orders,
   // then keeps all their lines so the detail and order totals can be reconciled.
   const flatLines = filteredOrders.flatMap(order =>
@@ -1540,16 +1540,16 @@ export function CoffeeSalesPage({ onNotify, detailMode = false }: CoffeePageProp
     qty: sum(filteredOrders.map(o => o.total_qty), 4),
     outbound: sum(filteredOrders.map(o => o.actual_outbound_qty), 4),
     lineAmount: sum(flatLines.map(r => r.line.line_amount)),
-    paid: sum(filteredOrders.map(o => o.total_paid_amount)),
+    orderAmount: sum(filteredOrders.map(o => o.total_sales_amount)),
     difference: sum(filteredOrders.map(o => o.amount_difference ?? "0")),
     cost: filteredOrders.every(o => o.fifo_cost_total !== null) ? sum(filteredOrders.map(o => o.fifo_cost_total ?? "0")) : null,
     profit: filteredOrders.every(o => o.gross_profit !== null) ? sum(filteredOrders.map(o => o.gross_profit ?? "0")) : null,
   };
   const exportOrders = () => {
     const rows = detailMode
-      ? [["订单编号","明细行号","统计销售日期","平台","店铺","订单状态","SKU","商品名称","销售数量","成交单价","明细成交金额","订单实付差额（仅首行）","实际出库数量","出库单位成本","出库成本","商品毛利","毛利率","出库状态","来源批次"],
+      ? [["订单编号","明细行号","统计销售日期","平台","店铺","订单状态","SKU","商品名称","销售数量","成交单价","明细成交金额","订单与明细差额（仅首行）","实际出库数量","出库单位成本","出库成本","商品毛利","毛利率","出库状态","来源批次"],
         ...flatLines.map(({order:o,line:l,first}) => [o.order_no,String(l.line_no),o.actual_sales_date||o.order_date,o.platform,o.shop_name,o.order_status,l.sku_code,l.goods_name,l.qty,l.unit_price,l.line_amount,first ? o.amount_difference??"" : "",l.actual_outbound_qty,l.fifo_unit_cost??"",l.fifo_cost_total??"",l.gross_profit??"",l.gross_margin===null?"":(Number(l.gross_margin)*100).toFixed(2)+"%",o.dispatch_status,String(o.import_batch_id??"")])]
-      : [["订单编号","统计销售日期","平台","店铺","商品种类","销售数量","明细销售金额","实际销售金额","金额差异","出库数量","出库成本","订单毛利","出库状态"], ...filteredOrders.map(o=>[o.order_no,o.actual_sales_date||o.order_date,o.platform,o.shop_name,String(o.sku_count),o.total_qty,o.total_sales_amount,o.total_paid_amount,o.amount_difference??"",o.actual_outbound_qty,o.fifo_cost_total??"",o.gross_profit??"",o.dispatch_status])];
+      : [["订单编号","统计销售日期","平台","店铺","商品种类","销售数量","订单金额","订单与明细差额","出库数量","出库成本","订单毛利","出库状态"], ...filteredOrders.map(o=>[o.order_no,o.actual_sales_date||o.order_date,o.platform,o.shop_name,String(o.sku_count),o.total_qty,o.total_sales_amount,o.amount_difference??"",o.actual_outbound_qty,o.fifo_cost_total??"",o.gross_profit??"",o.dispatch_status])];
     const csv = rows.map(row=>row.map(value=>'"'+String(value).replace(/"/g,'""')+'"').join(",")).join("\r\n");
     const url = URL.createObjectURL(new Blob(["\ufeff",csv],{type:"text/csv;charset=utf-8"}));
     const link = document.createElement("a"); link.href=url; link.download=detailMode?"销售单明细.csv":"销售单.csv"; link.click(); URL.revokeObjectURL(url);
@@ -1606,7 +1606,7 @@ export function CoffeeSalesPage({ onNotify, detailMode = false }: CoffeePageProp
         <div style={{ padding: "8px 16px", display: "flex", gap: 16, flexWrap: "wrap" }}>
           <span>销售单 {filteredOrders.length} 单 · 明细 {flatLines.length} 行</span>
           <span>销量 {summary.qty} · 实际出库 {summary.outbound}</span>
-          <span>明细金额 ¥{summary.lineAmount} · 实付 ¥{summary.paid} · 差额 ¥{summary.difference}</span>
+          <span>订单金额 ¥{summary.orderAmount} · 明细金额 ¥{summary.lineAmount} · 差额 ¥{summary.difference}</span>
           <span>出库成本 {summary.cost === null ? "待核对" : "¥" + summary.cost} · 订单毛利 {summary.profit === null ? "待核对" : "¥" + summary.profit}</span>
         </div>
         {search.trim() && <div style={{padding:"0 16px 8px",color:"var(--text-muted)"}}>SKU / 商品搜索按匹配订单保留全部明细，两页统计口径一致。</div>}
@@ -1629,7 +1629,7 @@ export function CoffeeSalesPage({ onNotify, detailMode = false }: CoffeePageProp
               { key: "qty", label: "销售数量", align: "right", render: ({line}) => line.qty },
               { key: "unit_price", label: "实际成交单价", align: "right", render: ({line}) => line.unit_price },
               { key: "line_amount", label: "明细成交金额", align: "right", render: ({line}) => line.line_amount },
-              { key: "amount_difference", label: "订单实付差额（仅首行）", align: "right", render: ({order,first}) => first ? order.amount_difference ?? "—" : "—" },
+              { key: "amount_difference", label: "订单与明细差额（仅首行）", align: "right", render: ({order,first}) => first ? order.amount_difference ?? "—" : "—" },
               { key: "actual_outbound_qty", label: "实际出库数量", align: "right", render: ({line}) => line.actual_outbound_qty },
               { key: "fifo_unit_cost", label: "出库单位成本", align: "right", render: ({line}) => line.fifo_unit_cost ?? "待核对" },
               { key: "fifo_cost_total", label: "出库成本", align: "right", render: ({line}) => line.fifo_cost_total ?? "待核对" },
@@ -1654,11 +1654,10 @@ export function CoffeeSalesPage({ onNotify, detailMode = false }: CoffeePageProp
             { key: "sales_source", label: "销售来源", render: (order) => order.sales_source || "—" },
             { key: "total_qty", label: "销售总数量", align: "right", render: (order) => <span className="mono-num">{order.total_qty}</span> },
             { key: "sku_count", label: "SKU种类", align: "right", render: (order) => <span className="mono-num">{order.sku_count}</span> },
-            { key: "total_sales_amount", label: "销售总金额", align: "right", render: (order) => <span className="mono-num">{order.total_sales_amount}</span> },
-            { key: "total_paid_amount", label: "实际销售金额", align: "right", render: (order) => <span className="mono-num">{order.total_paid_amount}</span> },
+            { key: "total_sales_amount", label: "订单金额", align: "right", render: (order) => <span className="mono-num">{order.total_sales_amount}</span> },
             { key: "actual_outbound_qty", label: "实际出库数量", align: "right", render: (order) => <span className="mono-num">{Number(order.actual_outbound_qty) > 0 ? order.actual_outbound_qty : "—"}</span> },
             { key: "fifo_cost_total", label: "出库成本", align: "right", render: (order) => order.fifo_cost_total ?? "待核对" },
-            { key: "amount_difference", label: "金额差异", align: "right", render: (order) => Number(order.amount_difference ?? 0) === 0 ? "—" : <span title="订单实付与商品明细合计的差额">{order.amount_difference}</span> },
+            { key: "amount_difference", label: "金额差异", align: "right", render: (order) => Number(order.amount_difference ?? 0) === 0 ? "—" : <span title="订单金额与商品明细合计的差额">{order.amount_difference}</span> },
             { key: "dispatch_status", label: "出库状态", render: renderStatus },
             { key: "gross_profit", label: "销售毛利", align: "right", render: (order) => order.gross_profit === null ? (order.dispatch_status === "partial" ? "待全部出库" : "待核对") : <span className="mono-num">{order.gross_profit}</span> },
             { key: "gross_margin", label: "毛利率", align: "right", render: (order) => order.gross_margin === null ? "—" : `${(Number(order.gross_margin) * 100).toFixed(2)}%` },

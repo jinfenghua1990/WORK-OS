@@ -67,10 +67,31 @@ def test_health_and_roadmap_against_postgres_test_db(caplog) -> None:
             assert len(roadmap_res.json()["stages"]) == 9
 
             assert client.get("/api/v1/system/monitor").status_code == 401
+            assert client.get("/api/v1/system/database-capacity").status_code == 401
+            assert client.get("/api/v1/system/capacity-trend").status_code == 401
+            assert client.get("/api/v1/evidence/consistency/batches").status_code == 401
+            assert client.get("/api/v1/evidence/consistency/unreferenced-chunks").status_code == 401
             app.dependency_overrides[get_current_user] = lambda: CurrentUser(
                 1, "monitor", "Monitor", None, frozenset(), None
             )
             try:
+                assert client.get("/api/v1/evidence/consistency/batches").status_code == 403
+                assert client.get("/api/v1/evidence/consistency/unreferenced-chunks").status_code == 403
+                capacity_res = client.get("/api/v1/system/database-capacity")
+                assert capacity_res.status_code == 200
+                cap = capacity_res.json()
+                assert cap["business"]["used_bytes"] > 0
+                if settings.raw_test_database_url:
+                    assert cap["raw"]["used_bytes"] > 0
+                else:
+                    assert cap["raw"]["level"] == "not_configured"
+                assert cap["business"]["budget_bytes"] == 500_000_000
+                assert cap["thresholds"] == [70, 80, 90]
+                trend = client.get("/api/v1/system/capacity-trend")
+                assert trend.status_code == 200
+                assert trend.json()["status"] == "ok"
+                assert trend.json()["business"]["status"] == "insufficient"
+                assert trend.headers["Cache-Control"] == "no-store"
                 monitor_res = client.get("/api/v1/system/monitor")
                 assert latest_metrics("/api/v1/system/monitor")["sql_count"] == 6
                 for endpoint in ("summary", "users", "parties"):
@@ -83,6 +104,11 @@ def test_health_and_roadmap_against_postgres_test_db(caplog) -> None:
             mon = monitor_res.json()
             assert mon["status"] == "ok"
             assert mon["db"]["ok"] is True
+            assert mon["capacity"]["business"]["used_bytes"] > 0
+            if settings.raw_test_database_url:
+                assert mon["capacity"]["raw"]["used_bytes"] > 0
+            else:
+                assert mon["capacity"]["raw"]["level"] == "not_configured"
             assert mon["db"]["latency_ms"] >= 0
             assert mon["disk"]["free_gb"] > 0
             assert mon["uptime_seconds"] >= 0
