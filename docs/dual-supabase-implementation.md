@@ -32,3 +32,4 @@
 - CI 独立恢复演练在隔离 PostgreSQL 18 双库及本地对象目录生成银行、发票、ERP 入库样本；先备份 DB01，再备份 DB02 与原件，校验备份文件哈希，恢复到新建库，核对全部表记录指纹和原始批次的完整性。原模拟数据库与正式业务数据不互通。
 - 正式备份命令从 backend 运行 `python -m app.ops.backup_dual --destination /path/to/existing/secure-backups`，须预先配置专用只读 BACKUP_DB01_URL、BACKUP_DB02_URL，以及 R2_BACKUP_ACCESS_KEY_ID、R2_BACKUP_SECRET_ACCESS_KEY、BACKUP_EXPECTED_R2_BUCKET、BACKUP_EXPECTED_R2_ENDPOINT 和上述生产目标信息。需要匹配 PostgreSQL 版本的 pg_dump。仅备份应用 public schema 及原始库 workos_evidence schema，R2 对象按内容哈希逐一校验。写入新目录，失败保留未完成目录，不覆盖或删除旧备份。只在原始库/R2 不可变、无删除窗口内运行；先备份 DB01 后原始库和原件，不等同跨库原子快照。恢复必须另在隔离环境验证；manifest 不会声称正式恢复通过。
 - 实际正式备份、定时任务、加密离机备份与 RPO 60 分钟/RTO 4 小时验收尚未执行；备份目录存储须限制权限并采用加密磁盘。供应商账户、全局角色、授权及非应用 schema 的单独恢复预案仍需确认。未验证正式源数据前不允许启用正式双库写入。
+- 双库发布在迁移后、部署前，从实际应用连接执行权限预检：DB01 关键业务表需要读写权限；DB02 私有 schema 需要 USAGE、原始分块表需要 SELECT/INSERT，并禁止 UPDATE/DELETE/TRUNCATE 及 schema CREATE。使用迁移管理员作原始库应用账号会被拒绝；应提前建立专用 append-only 角色并授权。正式账号权限及实际连接尚未验证。
