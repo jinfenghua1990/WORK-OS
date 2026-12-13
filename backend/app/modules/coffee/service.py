@@ -61,6 +61,7 @@ from app.modules.coffee.schemas import (
     WarehouseCreateRequest,
     WarehouseOut,
 )
+from app.modules.evidence.raw_payloads import RawPayloadReader
 from app.modules.evidence.models import EvidenceFile, ImportBatch, ImportRawRow, ImportStagedRow
 from app.modules.foundation.deps import CurrentUser
 from app.modules.foundation.models import Currency, Entity, Party, Uom
@@ -1910,6 +1911,7 @@ def sync_sales_ledger_from_imports(
     actor: CurrentUser,
     batch_ids: list[int] | None = None,
     commit: bool = True,
+    storage=None,
 ) -> SalesSyncResultOut:
     """Materialize confirmed/posted 31-col sales_ledger batches into sales_order_ledger.
     Strictly ignores any external 'cost' columns from the spreadsheet; only extracts order facts & qty.
@@ -1941,6 +1943,7 @@ def sync_sales_ledger_from_imports(
     lines_created = 0
     unmatched_skus: set[str] = set()
 
+    reader = RawPayloadReader(storage)
     for batch in batches:
         eff_entity_id = batch.entity_id or default_entity.id
         staged_rows = db.execute(
@@ -1957,7 +1960,7 @@ def sync_sales_ledger_from_imports(
         grouped: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = {}
         for staged, raw in staged_rows:
             norm = staged.normalized_data or {}
-            raw_d = raw.raw_data or {}
+            raw_d = reader.read(raw) or {}
             order_no = (
                 staged.source_key
                 or norm.get("source_key")
