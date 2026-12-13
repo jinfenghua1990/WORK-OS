@@ -33,3 +33,26 @@ def test_db02_only_and_idempotent_reference(raw_db):
         assert conn.scalar(text("SELECT to_regclass('workos_evidence.workos_raw_payload_chunks')")) is None
     ref["sha256"]="0"*64
     with pytest.raises(AppError): RawPayloadReader(raw_db=raw_db).read(obj)
+
+
+def test_production_raw_role_is_append_only(raw_db):
+    from app.core.deployment_targets import check_raw_runtime_permissions, check_business_runtime_permissions
+    with engine.connect() as business:
+        check_business_runtime_permissions(business)
+    role = "raw_drill_" + secrets.token_hex(6)
+    # This is a disposable test-only role. Roll back creation and grants at test end.
+    with raw_db.engine.connect() as conn:
+        tx = conn.begin()
+        try:
+            conn.execute(text(f'CREATE ROLE "{role}" NOLOGIN'))
+            conn.execute(text(f'GRANT USAGE ON SCHEMA workos_evidence TO "{role}"'))
+            conn.execute(text(f'GRANT SELECT, INSERT ON workos_evidence.workos_raw_payload_chunks TO "{role}"'))
+            conn.execute(text(f'SET LOCAL ROLE "{role}"'))
+            check_raw_runtime_permissions(conn)
+            conn.execute(text("RESET ROLE"))
+            conn.execute(text(f'GRANT DELETE ON workos_evidence.workos_raw_payload_chunks TO "{role}"'))
+            conn.execute(text(f'SET LOCAL ROLE "{role}"'))
+            with pytest.raises(RuntimeError):
+                check_raw_runtime_permissions(conn)
+        finally:
+            tx.rollback()
