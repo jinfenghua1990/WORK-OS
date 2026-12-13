@@ -2791,7 +2791,11 @@ def sync_from_posted_imports(
         stmt = stmt.where(ImportBatch.entity_id == entity_id)
     batches = db.execute(stmt).scalars().all()
 
+    # Serialize synchronization across workers; both old and new source keys remain stable.
+    db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended("bank-import-sync", 0))))
     seen_bank_keys: set[tuple[int, str]] = set()
+    seen_bank_identities: set[tuple[int, str]] = set()
+    from app.modules.evidence.bank_identity import bank_identity
 
     bank_accounts_created = 0
     bank_tx_created = 0
@@ -2817,7 +2821,14 @@ def sync_from_posted_imports(
         if batch.batch_type == "bank_statement":
             for staged, raw in staged_rows:
                 norm = staged.normalized_data or {}
+                if norm.get("dedup_skipped"):
+                    bank_tx_skipped += 1
+                    continue
                 raw_d = reader.read(raw) or {}
+                identity = bank_identity(norm, raw_d)
+                if identity and (eff_entity_id, identity) in seen_bank_identities:
+                    bank_tx_skipped += 1
+                    continue
                 acct_ref = (norm.get("account") or raw_d.get("账户") or "DEFAULT").strip()
                 ba = db.execute(
                     select(BankAccount).where(
@@ -2851,13 +2862,15 @@ def sync_from_posted_imports(
                     bank_tx_skipped += 1
                     continue
                 dup = db.execute(
-                    select(BankTransaction.id).where(
+                    select(BankTransaction.import_batch_id).where(
                         BankTransaction.entity_id == eff_entity_id,
                         BankTransaction.source_system == "import",
                         BankTransaction.source_key == source_key,
                     )
-                ).scalar_one_or_none()
-                if dup:
+                ).first()
+                if dup is not None:
+                    if identity and dup[0] == batch.id:
+                        seen_bank_identities.add((eff_entity_id, identity))
                     seen_bank_keys.add((eff_entity_id, source_key))
                     bank_tx_skipped += 1
                     continue
@@ -2908,6 +2921,8 @@ def sync_from_posted_imports(
                     )
                 )
                 seen_bank_keys.add((eff_entity_id, source_key))
+                if identity:
+                    seen_bank_identities.add((eff_entity_id, identity))
                 bank_tx_created += 1
 
 
