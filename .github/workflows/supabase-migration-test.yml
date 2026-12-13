@@ -39,14 +39,14 @@ jobs:
               raise SystemExit("Source override detected; refused.")
           def env(host,user,pw,db,readonly=False):
               return {**BASE,"PGHOST":host,"PGPORT":"5432","PGUSER":user,"PGPASSWORD":pw,
-                      "PGDATABASE":db,"PGSSLMODE":"verify-full","PGSSLROOTCERT":"system",
+                      "PGDATABASE":db,"PGSSLMODE":"verify-full","PGSSLROOTCERT":"/run/pg-ca.pem",
                       "PGCONNECT_TIMEOUT":"15","PGOPTIONS":"-c timezone=UTC -c DateStyle=ISO,MDY" + (" -c default_transaction_read_only=on" if readonly else "")}
           source = env(DIRECT, urllib.parse.unquote(SOURCE_URL.username), urllib.parse.unquote(SOURCE_URL.password), "neondb", True)
           target = env(DST, "postgres."+REF, os.environ["SUPABASE_PASSWORD"], "postgres")
           keys = ["PGHOST","PGPORT","PGUSER","PGPASSWORD","PGDATABASE","PGSSLMODE","PGSSLROOTCERT","PGCONNECT_TIMEOUT","PGOPTIONS"]
           
           def run(label, args, db=None, stdin=None):
-              cmd=["docker","run","--rm","-i","--network","host","--user",f"{os.getuid()}:{os.getgid()}","-v",str(folder)+":/backup"]
+              cmd=["docker","run","--rm","-i","--network","host","-v","/etc/ssl/certs/ca-certificates.crt:/run/pg-ca.pem:ro","--user",f"{os.getuid()}:{os.getgid()}","-v",str(folder)+":/backup"]
               if db:
                   for key in keys: cmd.extend(["-e",key])
               p=subprocess.run(cmd+[IMAGE]+args,env=db or BASE,input=stdin,text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
