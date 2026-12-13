@@ -26,3 +26,9 @@
 - 单批超过 10,000 行或 30,000,000 字节时返回未确认或已发现异常，不标记通过。无法访问原件或原始库也不标记通过。巡检不写业务数据，不代替财务对账或全量生产验收。
 - GET /api/v1/evidence/consistency/unreferenced-chunks 以分块 SHA-256 分页核对同批次引用，仅返回候选；DB02 先于 DB01 提交，正在进行的导入也可能产生暂时未引用分块。禁止把候选直接当作垃圾删除，未建立跨库原子快照。
 - 原始行批量读取每组最多 8 个分块，保持内容校验与行号校验，减少跨区域 SQL 往返；原始凭证分类统计改为一次聚合查询。
+
+## P0 部署与恢复保障（测试分支）
+- Cloud Run 生产发布仍默认 Neon；未经显式切换核准不允许使用 Supabase。双库发布设置 DB_PROVIDER=supabase、RAW_DB_ENABLED=true、DUAL_DB_CUTOVER_APPROVED=true，以及两套不同的 SUPABASE_BUSINESS_PROJECT_REF、SUPABASE_RAW_PROJECT_REF。应用连接为 DATABASE_URL、RAW_DATABASE_URL；迁移连接为 DATABASE_MIGRATION_URL、RAW_MIGRATION_DATABASE_URL。应用与对应迁移 URL 必须指向同一项目、不同项目必须独立、必须要求 TLS，使用直连或 session pooler 5432；禁止连接参数覆盖目标。先验证全部目标，再迁移 DB02 和 DB01。切换前必须完成正式数据核验、备份恢复及停写窗口。CX23 采用相同项目引用及应用连接，部署前在受控发布环境使用 `python -m app.core.deployment_targets` 检查；迁移凭证不放在长期运行的容器中。现有 compose 已从 .env 读取两库应用连接，无须更换 compose 文件。
+- CI 独立恢复演练在隔离 PostgreSQL 18 双库及本地对象目录生成银行、发票、ERP 入库样本；先备份 DB01，再备份 DB02 与原件，校验备份文件哈希，恢复到新建库，核对全部表记录指纹和原始批次的完整性。原模拟数据库与正式业务数据不互通。
+- 正式备份命令从 backend 运行 `python -m app.ops.backup_dual --destination /path/to/existing/secure-backups`，须预先配置专用只读 BACKUP_DB01_URL、BACKUP_DB02_URL，以及 R2_BACKUP_ACCESS_KEY_ID、R2_BACKUP_SECRET_ACCESS_KEY、BACKUP_EXPECTED_R2_BUCKET、BACKUP_EXPECTED_R2_ENDPOINT 和上述生产目标信息。需要匹配 PostgreSQL 版本的 pg_dump。仅备份应用 public schema 及原始库 workos_evidence schema，R2 对象按内容哈希逐一校验。写入新目录，失败保留未完成目录，不覆盖或删除旧备份。只在原始库/R2 不可变、无删除窗口内运行；先备份 DB01 后原始库和原件，不等同跨库原子快照。恢复必须另在隔离环境验证；manifest 不会声称正式恢复通过。
+- 实际正式备份、定时任务、加密离机备份与 RPO 60 分钟/RTO 4 小时验收尚未执行；备份目录存储须限制权限并采用加密磁盘。供应商账户、全局角色、授权及非应用 schema 的单独恢复预案仍需确认。未验证正式源数据前不允许启用正式双库写入。
