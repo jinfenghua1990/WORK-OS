@@ -21,6 +21,20 @@ from app.modules.evidence.raw_payloads import RawPayloadReader, prepare_payloads
 from app.modules.evidence.original_view import summarize_raw
 
 
+def parse_original_rows(db, batch, ef, data):
+    """Use the same parser as the original import entry point."""
+    filename = (batch.summary_json or {}).get("uploaded_filename") or ef.original_filename
+    if batch.batch_type.startswith("invoice_register_"):
+        from app.modules.treasury import invoice_import
+        entity = invoice_import.entity_for(db, batch.entity_id)
+        direction = batch.batch_type.removeprefix("invoice_register_")
+        return invoice_import.parse(data, direction, entity)["raw_rows"]
+    if batch.batch_type == "erp_goods_receipt":
+        from app.modules.coffee.receipt_service import _parse_erp_rows
+        return _parse_erp_rows(data, filename)
+    return evidence._parse_tabular_rows(data, filename)
+
+
 def change_batch(db, storage, batch_id: int, *, apply: bool = False, restore: bool = False):
     stmt = select(ImportBatch).where(ImportBatch.id == batch_id)
     if apply:
@@ -42,16 +56,9 @@ def change_batch(db, storage, batch_id: int, *, apply: bool = False, restore: bo
     if [row.row_number for row in rows] != list(range(1, len(rows)+1)):
         raise RuntimeError("Non-contiguous original row numbers; refusing archive")
     reader = RawPayloadReader(storage)
-    original = [reader.read(row) for row in rows]
+    original = list(reader.iter_rows(rows))
     ef, data = evidence.download_evidence_bytes(db, storage, batch.evidence_file_id)
-    if batch.batch_type.startswith("invoice_register_"):
-        from app.modules.treasury import invoice_import
-        entity = invoice_import.entity_for(db, batch.entity_id)
-        direction = batch.batch_type.removeprefix("invoice_register_")
-        parsed = invoice_import.parse(data, direction, entity)["raw_rows"]
-    else:
-        filename = (batch.summary_json or {}).get("uploaded_filename") or ef.original_filename
-        parsed = evidence._parse_tabular_rows(data, filename)
+    parsed = parse_original_rows(db, batch, ef, data)
     if original != parsed:
         raise RuntimeError("Original rows differ from the verified original file; refusing archive/restore")
     result["original_verified"] = True
@@ -66,7 +73,7 @@ def change_batch(db, storage, batch_id: int, *, apply: bool = False, restore: bo
         row.raw_data = payload
         row.raw_archive_ref = ref
     checked = RawPayloadReader(storage)
-    if [checked.read(row) for row in rows] != original:
+    if list(checked.iter_rows(rows)) != original:
         raise RuntimeError("Round-trip verification failed")
     if batch.batch_type == "bank_statement":
         grid=bank_display_grid(data,ef.original_filename)
