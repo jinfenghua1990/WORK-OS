@@ -302,3 +302,36 @@ def test_dual_bank_display_uses_only_business_db(ctx, monkeypatch):
     monkeypatch.setattr(RawPayloadReader,"read",blocked)
     monkeypatch.setattr(storage,"get_bytes",blocked)
     assert _bank_original_rows(db,[tx],storage)==original
+
+@pytest.mark.parametrize("archived", [False, True])
+def test_erp_receipt_original_archived_on_import_only(ctx, monkeypatch, archived):
+    from app.modules.coffee import receipt_service
+    from app.modules.coffee.models import GoodsReceipt
+    from app.modules.evidence.models import EvidenceFile
+    from app.modules.evidence.raw_payloads import RawPayloadReader
+
+    monkeypatch.setattr(get_settings(), "raw_db_enabled", archived)
+    db, storage, entity, actor = ctx
+    warehouse = Warehouse(entity_id=entity.id, code="ER", name="采购凭证测试", warehouse_type="owned")
+    db.add(warehouse)
+    db.commit()
+    number = secrets.token_hex(8)
+    data = ("申请单号,货品编号,入库数量,采购总金额,入库日期,往来单位\n"
+            f"{number},SKU-{number},2,24,2026-03-01,供应商\n").encode()
+    kwargs = dict(entity_id=entity.id, warehouse_id=warehouse.id, raw_bytes=data,
+                  filename="receipt.csv", auto_confirm=False, actor=actor, storage=storage)
+    assert receipt_service.import_erp_goods_receipts(db, dry_run=True, **kwargs)["new_count"] == 1
+    assert db.scalar(select(EvidenceFile).where(EvidenceFile.entity_id == entity.id)) is None
+    result = receipt_service.import_erp_goods_receipts(db, dry_run=False, **kwargs)
+    assert result["created"] == 1
+    ev = db.get(EvidenceFile, result["evidence_file_id"])
+    assert storage.get_bytes(ev.object_key, expected_sha256=ev.sha256) == data
+    receipt = db.scalar(select(GoodsReceipt).where(GoodsReceipt.entity_id == entity.id))
+    assert receipt.evidence_file_id == ev.id and receipt.status == "draft"
+    raw = db.scalar(select(ImportRawRow).where(ImportRawRow.batch_id == result["import_batch_id"]))
+    assert (raw.raw_archive_ref is not None) == archived
+    assert RawPayloadReader(storage).read(raw)["申请单号"] == number
+    assert db.scalar(select(EvidenceLink.id).where(EvidenceLink.evidence_file_id == ev.id,
+                  EvidenceLink.target_type == "goods_receipt", EvidenceLink.target_id == str(receipt.id)))
+    again = receipt_service.import_erp_goods_receipts(db, dry_run=False, **kwargs)
+    assert again["created"] == 0 and again["import_batch_id"] == result["import_batch_id"]
