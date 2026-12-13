@@ -14,6 +14,7 @@ from app.modules.ledger.schemas import ApprovalRequestOut
 from app.modules.treasury import service, invoice_import as invoice_import_service, invoice_preview
 from app.modules.evidence.router import get_storage
 from app.modules.evidence.models import ImportRawRow
+from app.modules.evidence.raw_payloads import RawPayloadReader
 from app.core.storage import StorageBackend
 from app.modules.foundation.models import Entity
 from app.modules.treasury.models import (
@@ -287,6 +288,7 @@ def invoice_register(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=100),
     db: Session = Depends(get_db),
+    storage: StorageBackend = Depends(get_storage),
     _: CurrentUser = Depends(require_roles(*FINANCE_READ_ROLES)),
 ) -> dict[str, object]:
     # A populated legacy dimension is NOT equivalent to a confirmed allocation.
@@ -326,11 +328,12 @@ def invoice_register(
     batch_ids = sorted({inv.import_batch_id for inv in rows if inv.import_batch_id is not None})
     if batch_ids:
         raw_rows = db.execute(
-            select(ImportRawRow).where(ImportRawRow.batch_id.in_(batch_ids)).order_by(ImportRawRow.row_number)
+            select(ImportRawRow).where(ImportRawRow.batch_id.in_(batch_ids)).order_by(ImportRawRow.batch_id, ImportRawRow.row_number)
         ).scalars().all()
         grouped_raw: dict[tuple[int, str], dict[str, object]] = {}
+        reader = RawPayloadReader(storage)
         for raw_row in raw_rows:
-            payload = raw_row.raw_data or {}
+            payload = reader.read(raw_row) or {}
             fields = payload.get("fields", payload) if isinstance(payload, dict) else None
             if not isinstance(fields, dict):
                 continue
