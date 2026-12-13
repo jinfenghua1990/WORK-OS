@@ -1,5 +1,7 @@
 name: Verify WORK-OS
 on:
+  push:
+    branches: ['test/raw-evidence-archive-20261213']
   pull_request:
   workflow_call:
   workflow_dispatch:
