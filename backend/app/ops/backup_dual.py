@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 
@@ -73,7 +74,7 @@ def dump_db(url, path, schemas):
     return {"file": path.name, "size": path.stat().st_size, "sha256": sha256_file(path)}
 
 
-def copy_originals(client, bucket, root):
+def copy_originals(client, bucket, root, previous_root=None):
     """Verify immutable content-addressed keys and sizes while streaming."""
     objects = []
     for page in client.get_paginator("list_objects_v2").paginate(Bucket=bucket):
@@ -84,6 +85,15 @@ def copy_originals(client, bucket, root):
                 raise RuntimeError("Unexpected object key; backup not marked complete")
             path = root / key
             path.parent.mkdir(parents=True, exist_ok=True)
+            previous = previous_root / key if previous_root is not None else None
+            if previous is not None and previous.is_file() and not previous.is_symlink():
+                if previous.stat().st_size == item["Size"] and sha256_file(previous) == sha:
+                    try:
+                        os.link(previous, path)
+                        objects.append({"key": key, "size": item["Size"], "sha256": sha})
+                        continue
+                    except OSError:
+                        pass  # Re-fetch if the filesystem does not support hard links.
             response = client.get_object(Bucket=bucket, Key=key)
             body = response["Body"]
             try:
@@ -98,7 +108,69 @@ def copy_originals(client, bucket, root):
     return objects
 
 
+def latest_objects(destination):
+    for manifest in sorted(destination.glob("workos-*/manifest.json"), reverse=True):
+        root = manifest.parent / "objects"
+        if root.is_dir():
+            return root
+    return None
+
+
+def separate_filesystem(source, destination):
+    return source.stat().st_dev != destination.stat().st_dev
+
+
+def mirror_backup(source, destination):
+    """Verify independent copy on a different filesystem; no remote deletion."""
+    source, destination = Path(source).resolve(), Path(destination).resolve()
+    if not destination.is_dir() or not separate_filesystem(source, destination):
+        raise ValueError("Mirror destination must be a separate mounted filesystem")
+    final = destination / source.name
+    if final.exists():
+        raise RuntimeError("Mirror backup already exists")
+    manifest = json.loads((source / "manifest.json").read_text(encoding="utf-8"))
+    staging = Path(tempfile.mkdtemp(prefix=".workos-incomplete-", dir=destination))
+    previous = latest_objects(destination)
+    def copy_file(src, dest, size, sha, reusable=None):
+        if src.is_symlink() or src.stat().st_size != size or sha256_file(src) != sha:
+            raise RuntimeError("Primary backup checksum mismatch")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if reusable is not None and reusable.is_file() and not reusable.is_symlink() and reusable.stat().st_size == size and sha256_file(reusable) == sha:
+            try:
+                os.link(reusable, dest)
+                return
+            except OSError:
+                pass
+        shutil.copyfile(src, dest)
+        if dest.stat().st_size != size or sha256_file(dest) != sha:
+            raise RuntimeError("Mirror backup checksum mismatch")
+    for entry in manifest["databases"]:
+        if entry["file"] not in ("business.dump", "raw.dump"):
+            raise RuntimeError("Unexpected database file")
+        copy_file(source / entry["file"], staging / entry["file"], entry["size"], entry["sha256"])
+    (staging / "objects").mkdir()
+    for entry in manifest["originals"]:
+        key, sha = entry["key"], entry["sha256"]
+        if not re.fullmatch(r"[0-9a-f]{64}", sha) or key != sharded_object_key(sha):
+            raise RuntimeError("Unexpected object key")
+        copy_file(source / "objects" / key, staging / "objects" / key, entry["size"], sha,
+                  previous / key if previous is not None else None)
+    shutil.copyfile(source / "manifest.json", staging / "manifest.json")
+    staging.rename(final)
+    return final
+
+
 def backup(destination, env=os.environ):
+    import fcntl
+    destination = Path(destination).resolve()
+    if not destination.is_dir():
+        raise ValueError("Backup destination must be an existing directory")
+    with (destination / ".backup.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return _backup(destination, env)
+
+
+def _backup(destination, env):
     urls, endpoint, bucket = targets(env)
     destination = Path(destination).resolve()
     if not destination.is_dir():
@@ -115,7 +187,8 @@ def backup(destination, env=os.environ):
                           aws_secret_access_key=env["R2_BACKUP_SECRET_ACCESS_KEY"])
     objects_root = staging / "objects"
     objects_root.mkdir()
-    originals = copy_originals(client, bucket, objects_root)
+    previous = latest_objects(destination)
+    originals = copy_originals(client, bucket, objects_root, previous)
     manifest = {"schema": 1, "started_at": started.isoformat(),
                 "completed_at": datetime.now(timezone.utc).isoformat(), "databases": [business, raw],
                 "originals": originals, "restoration_verified": False,
@@ -131,11 +204,14 @@ def backup(destination, env=os.environ):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--destination", required=True, type=Path)
+    ap.add_argument("--mirror-destination", type=Path)
     args = ap.parse_args()
     try:
         result = backup(args.destination)
+        if args.mirror_destination:
+            mirror_backup(result, args.mirror_destination)
     except Exception as exc:
         # Do not print provider exception contents, SQL/connection credentials, or file names.
-        raise SystemExit(f"Backup failed ({type(exc).__name__}); no completed backup published.") from None
+        raise SystemExit(f"Backup or mirror failed ({type(exc).__name__}); verify completed snapshots independently.") from None
     print("Backup captured and object checksums verified:", result.name,
           "(restore into an isolated environment still required)")

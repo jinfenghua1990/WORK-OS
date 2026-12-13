@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { l1Api, type CapacityLevel, type DatabaseCapacity, type DatabaseCapacityReport } from "../../shared/api/l1";
+import { l1Api, type CapacityLevel, type DatabaseCapacity, type DatabaseCapacityReport, type CapacityTrend, type CapacityTrendReport } from "../../shared/api/l1";
 
 const levels: Record<CapacityLevel, { label: string; pill: string; color: string; rank: number }> = {
   normal: { label: "正常", pill: "pill-success", color: "#16a34a", rank: 0 },
@@ -12,7 +12,16 @@ const levels: Record<CapacityLevel, { label: string; pill: string; color: string
 
 const mb = (bytes: number | null) => bytes === null ? "—" : `${(bytes / 1_000_000).toFixed(2)} MB`;
 
-function Gauge({ title, value, raw }: { title: string; value: DatabaseCapacity; raw?: boolean }) {
+function Trend({ trend }: { trend?: CapacityTrend | null }) {
+  if (!trend) return null;
+  const label = trend.status === "estimated" ? `日均增长约 ${mb(trend.growth_bytes_per_day)} · 预计 ${trend.days_to_budget} 天达到预算` :
+    trend.status === "at_capacity" ? "容量记录已达到预算" :
+    trend.status === "not_growing" ? "近期未见持续增长，无法估计用尽时间" :
+    trend.status === "stale" ? "容量历史记录超过48小时未更新" : "积累至少7天有效容量记录后提供预测";
+  return <small style={{ color: "var(--text-muted)" }}>{label} · {trend.samples} 个日样本{trend.last_observed_at ? " · " + new Date(trend.last_observed_at).toLocaleDateString("zh-CN") : ""}</small>;
+}
+
+function Gauge({ title, value, raw, trend }: { title: string; value: DatabaseCapacity; raw?: boolean; trend?: CapacityTrend | null }) {
   const status = levels[value.level];
   return (
     <div className="card kpi-card">
@@ -27,24 +36,41 @@ function Gauge({ title, value, raw }: { title: string; value: DatabaseCapacity; 
       </div>
       {raw && <small style={{ color: "var(--text-muted)" }}>{value.configured ? (value.enabled ? "双库写入已启用" : "已配置，双库写入未启用") : "原始凭证库尚未连接"}</small>}
       {value.level === "unknown" && <small role="alert">无法读取实际容量，不表示空间充足。</small>}
+      <Trend trend={trend} />
     </div>
   );
 }
 
 export function DatabaseCapacityPanel({ report, stale }: { report?: DatabaseCapacityReport; stale: boolean }) {
+  const [trends, setTrends] = useState<CapacityTrendReport>();
+  useEffect(() => {
+    let active = true;
+    let pending = false;
+    const refresh = async () => {
+      if (pending || document.visibilityState === "hidden") return;
+      pending = true;
+      try { const result = await l1Api.capacityTrend(); if (active) setTrends(result); }
+      catch { if (active) setTrends(undefined); }
+      finally { pending = false; }
+    };
+    void refresh();
+    const timer = window.setInterval(() => void refresh(), 900_000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, []);
   return (
     <div style={{ padding: "12px 16px" }}>
       <div className="section-card-title">双数据库容量预警</div>
       {stale ? <p role="alert">容量监控更新失败，以下如有数据仅为上次测量。</p> : null}
       {report ? <>
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(260px,100%),1fr))", gap: 12, marginTop: 10 }}>
-          <Gauge title="01 · 业务数据库" value={report.business} />
-          <Gauge title="02 · 原始凭证数据库" value={report.raw} raw />
+          <Gauge title="01 · 业务数据库" value={report.business} trend={trends?.business} />
+          <Gauge title="02 · 原始凭证数据库" value={report.raw} raw trend={trends?.raw} />
         </div>
         <p style={{ margin: "10px 0 0", color: "var(--text-muted)", fontSize: 12 }}>
           测量时间 {new Date(report.checked_at).toLocaleString("zh-CN")} · 70% 提醒 / 80% 预警 / 90% 紧急告警。
-          容量为 PostgreSQL 实测估算，预算可配置，不等同供应商计费额度。
+          容量为 PostgreSQL 实测估算，预算可配置，不等同供应商计费额度。预测基于过去30天有效日样本，并非保证。
         </p>
+        {(!trends || trends.status !== "ok") && <small>容量趋势尚未读取，请确认后台采样任务。</small>}
         {(levels[report.business.level].rank > 0 || levels[report.raw.level].rank > 0) && <div role="status" style={{ marginTop: 8 }}>
           空间不足时：先检查业务库重复字段、索引及可重建缓存；原始库按批准后的历史批次规划归档或扩容。
           保留原始凭证，不自动删除业务数据。

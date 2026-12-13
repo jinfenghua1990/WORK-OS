@@ -133,6 +133,12 @@ def test_readonly_backup_object_copy_rejects_corrupt_and_unexpected_keys(tmp_pat
     root = tmp_path / "good"
     assert copy_originals(FakeR2(), "test", root) == [{"key": key, "size": len(data), "sha256": sha}]
     assert (root / key).read_bytes() == data
+    # An already verified immutable file is reused without another R2 GET.
+    reuse = FakeR2()
+    reuse.get_object = lambda **kw: pytest.fail("unnecessary object download")
+    other = tmp_path / "reuse"
+    assert copy_originals(reuse, "test", other, root)[0]["sha256"] == sha
+    assert (other / key).read_bytes() == data
     with pytest.raises(RuntimeError):
         copy_originals(FakeR2(b"x" * len(data)), "test", tmp_path / "corrupt")
     with pytest.raises(RuntimeError):

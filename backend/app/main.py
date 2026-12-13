@@ -121,6 +121,14 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         return JSONResponse(content=capacity_report(settings, read_business_size(db)),
                             headers={"Cache-Control": "no-store"})
 
+    @app.get("/api/v1/system/capacity-trend", tags=["system"])
+    def capacity_trend(
+        _: CurrentUser = Depends(get_current_user),
+        db: Session = Depends(get_db),
+    ) -> JSONResponse:
+        from app.core.capacity_trend import trend_report
+        return JSONResponse(content=trend_report(db, settings), headers={"Cache-Control": "no-store"})
+
     @app.get("/api/v1/system/monitor", tags=["system"])
     def system_monitor(
         _: CurrentUser = Depends(get_current_user),

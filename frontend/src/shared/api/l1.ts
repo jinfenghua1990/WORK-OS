@@ -33,6 +33,21 @@ export interface DatabaseCapacityReport {
   raw: DatabaseCapacity;
 }
 
+export interface CapacityTrend {
+  status: "insufficient" | "stale" | "at_capacity" | "not_growing" | "estimated";
+  samples: number;
+  last_observed_at: string | null;
+  last_used_bytes: number | null;
+  growth_bytes_per_day: number | null;
+  days_to_budget: number | null;
+}
+
+export interface CapacityTrendReport {
+  status: "ok" | "unavailable";
+  business: CapacityTrend | null;
+  raw: CapacityTrend | null;
+}
+
 export interface SystemMonitorResponse {
   status: string;
   checked_at: string;
@@ -317,6 +332,7 @@ export const l1Api = {
     .finally(() => { pendingHealth = undefined; }),
   monitor: () => req<SystemMonitorResponse>("/api/v1/system/monitor"),
   databaseCapacity: () => req<DatabaseCapacityReport>("/api/v1/system/database-capacity", { cache: "no-store" }),
+  capacityTrend: () => req<CapacityTrendReport>("/api/v1/system/capacity-trend", { cache: "no-store" }),
   roadmap: () => req<{ current_stage: number; stages: RoadmapStage[] }>("/api/v1/meta/roadmap"),
   me: () => req<UserProfile>("/api/v1/foundation/auth/me"),
   login: (username: string, password: string) =>

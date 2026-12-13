@@ -56,3 +56,20 @@ def test_production_raw_role_is_append_only(raw_db):
                 check_raw_runtime_permissions(conn)
         finally:
             tx.rollback()
+
+
+def test_daily_capacity_samples_are_idempotent():
+    from datetime import datetime, timezone
+    from app.core.capacity_trend import record_capacity
+    key, other = secrets.token_hex(32), secrets.token_hex(32)
+    now = datetime.now(timezone.utc)
+    with engine.connect() as conn:
+        tx = conn.begin()
+        try:
+            record_capacity(conn, key, 123, now)
+            record_capacity(conn, key, 999, now)
+            record_capacity(conn, other, 456, now)
+            assert conn.scalar(text("SELECT used_bytes FROM ops_capacity_samples WHERE target_key=:key"), {"key": key}) == 123
+            assert conn.scalar(text("SELECT used_bytes FROM ops_capacity_samples WHERE target_key=:key"), {"key": other}) == 456
+        finally:
+            tx.rollback()
