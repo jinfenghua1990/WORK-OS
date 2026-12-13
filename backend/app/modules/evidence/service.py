@@ -19,6 +19,7 @@ from app.core.precision import parse_decimal, quantize_money
 from app.core.storage import StorageBackend
 from app.modules.evidence.raw_payloads import RawPayloadReader, prepare_payloads
 from app.modules.evidence.original_view import summarize_raw
+from app.modules.evidence.bank_projection import BANK_DISPLAY_KEY, BANK_HEADERS_KEY, bank_display_grid, bank_display_cells
 from app.modules.evidence.models import (
     EvidenceFile,
     EvidenceLink,
@@ -457,12 +458,21 @@ def map_import_batch(
         resolved_mapping = _infer_mapping(list(reader.read(raw_rows[0]).keys()))
 
     db.execute(delete(ImportStagedRow).where(ImportStagedRow.batch_id == batch.id))
+    bank_grid=None
+    if batch.batch_type == "bank_statement":
+        from app.core.config import get_settings
+        from app.core.storage import get_storage_backend
+        ef, data=download_evidence_bytes(db, storage or get_storage_backend(get_settings()), batch.evidence_file_id)
+        bank_grid=bank_display_grid(data, ef.original_filename)
+        batch.summary_json={**(batch.summary_json or {}), BANK_HEADERS_KEY:bank_grid[0]}
 
     for rr in raw_rows:
         norm: dict[str, Any] = {}
         payload = reader.read(rr)
         for target_field, src_col in resolved_mapping.items():
             norm[target_field] = payload.get(src_col, "")
+        if bank_grid is not None:
+            norm[BANK_DISPLAY_KEY] = bank_display_cells(bank_grid, rr.row_number, payload)
         src_key = str(norm.get("source_key", "")).strip() or None
         db.add(
             ImportStagedRow(
