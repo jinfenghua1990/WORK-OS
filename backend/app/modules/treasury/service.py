@@ -13,6 +13,7 @@ from app.core.errors import AppError
 from app.core.precision import parse_decimal, quantize_money, quantize_rate, quantize_tax_rate
 from app.core.storage import StorageBackend
 from app.modules.evidence.raw_payloads import RawPayloadReader
+from app.modules.evidence.bank_projection import BANK_DISPLAY_KEY, BANK_HEADERS_KEY
 from app.modules.evidence.models import EvidenceFile, EvidenceLink, ImportBatch, ImportRawRow, ImportStagedRow
 from app.modules.foundation.deps import CurrentUser
 from app.modules.foundation.models import BusinessLine, Currency, Entity, Party
@@ -3143,14 +3144,24 @@ def _bank_original_rows(
     ):
         norm = staged.normalized_data or {}
         key = str(staged.source_key or norm.get("source_key") or f"batch{staged.batch_id}:r{staged.row_number}").strip()[:128]
-        by_key.setdefault((staged.batch_id, key), raw)
+        by_key.setdefault((staged.batch_id, key), (raw, norm))
     result = {}
     grids = {}
     reader = RawPayloadReader(storage)
     for tx in rows:
         batch = batches.get(tx.import_batch_id)
-        raw = by_key.get((tx.import_batch_id, tx.source_key))
-        if not batch or not raw or batch.evidence_file_id != tx.evidence_file_id:
+        entry = by_key.get((tx.import_batch_id, tx.source_key))
+        if not batch or not entry or batch.evidence_file_id != tx.evidence_file_id:
+            continue
+        raw, norm = entry
+        cells = norm.get(BANK_DISPLAY_KEY)
+        headers = (batch.summary_json or {}).get(BANK_HEADERS_KEY)
+        if BANK_DISPLAY_KEY in norm:
+            if isinstance(cells, list) and isinstance(headers, list) and headers:
+                source_file=evidence_files.get(batch.evidence_file_id)
+                result[tx.id]=(headers + [""] * max(0,len(cells)-len(headers)),cells,
+                               batch.batch_code,source_file.original_filename if source_file else "")
+            # A None display means no safe original presentation was found at import.
             continue
         if batch.evidence_file_id not in grids:
             try:
