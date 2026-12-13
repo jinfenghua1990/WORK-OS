@@ -1,0 +1,141 @@
+"""Read-only dual Supabase + R2 backup, with an explicit completion manifest.
+
+Run only on a trusted host with pg_dump, read-only database/R2 credentials and
+sufficient encrypted disk storage. This command does not restore or delete anything.
+"""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+import boto3
+
+from app.core.deployment_targets import same_database, supabase_url
+from app.core.storage import sharded_object_key
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while block := f.read(1024 * 1024):
+            h.update(block)
+    return h.hexdigest()
+
+
+def targets(env):
+    if env.get("APP_ENV") != "production" or env.get("RAW_DB_ENABLED") != "true":
+        raise ValueError("Dual production backup requires explicitly enabled dual databases")
+    refs = [env.get("SUPABASE_BUSINESS_PROJECT_REF"), env.get("SUPABASE_RAW_PROJECT_REF")]
+    if not all(refs) or refs[0] == refs[1]:
+        raise ValueError("Two distinct configured project refs are required")
+    pairs = [("DATABASE_URL", "BACKUP_DB01_URL"), ("RAW_DATABASE_URL", "BACKUP_DB02_URL")]
+    urls = []
+    for ref, (app, backup) in zip(refs, pairs, strict=True):
+        source = supabase_url(env.get(app), ref)
+        readonly = supabase_url(env.get(backup), ref)
+        if not same_database(source, readonly):
+            raise ValueError("Backup database differs from application target")
+        urls.append(readonly)
+    endpoint = env.get("R2_ENDPOINT_URL", "").rstrip("/")
+    bucket = env.get("R2_BUCKET")
+    if (not re.fullmatch(r"https://[0-9a-f]+\.r2\.cloudflarestorage\.com", endpoint)
+            or not bucket or bucket != env.get("BACKUP_EXPECTED_R2_BUCKET")
+            or endpoint != env.get("BACKUP_EXPECTED_R2_ENDPOINT", "").rstrip("/")):
+        raise ValueError("Unexpected R2 backup target")
+    if not env.get("R2_BACKUP_ACCESS_KEY_ID") or not env.get("R2_BACKUP_SECRET_ACCESS_KEY"):
+        raise ValueError("Dedicated read-only R2 backup credentials are required")
+    return urls, endpoint, bucket
+
+
+def dump_db(url, path, schemas):
+    # Do not put credentials in argv or stdout; ignore ambient PG routing variables.
+    child = {k: v for k, v in os.environ.items() if not k.upper().startswith("PG")}
+    child.update(PGPASSWORD=url.password or "", PGSSLMODE=url.query["sslmode"],
+                 PGOPTIONS="-c default_transaction_read_only=on")
+    if url.query.get("channel_binding"):
+        child["PGCHANNELBINDING"] = url.query["channel_binding"]
+    args = ["pg_dump", "--format=custom", "--host", url.host, "--port", str(url.port or 5432),
+            "--username", url.username or "", "--dbname", url.database, "--no-password",
+            "--file", str(path)]
+    for schema in schemas:
+        args += ["--schema", schema]
+    try:
+        subprocess.run(args, env=child, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.CalledProcessError):
+        raise RuntimeError("PostgreSQL backup failed; incomplete directory retained") from None
+    return {"file": path.name, "size": path.stat().st_size, "sha256": sha256_file(path)}
+
+
+def copy_originals(client, bucket, root):
+    """Verify immutable content-addressed keys and sizes while streaming."""
+    objects = []
+    for page in client.get_paginator("list_objects_v2").paginate(Bucket=bucket):
+        for item in page.get("Contents", []):
+            key = item["Key"]
+            sha = key.rsplit("/", 1)[-1]
+            if not re.fullmatch(r"[0-9a-f]{64}", sha) or key != sharded_object_key(sha):
+                raise RuntimeError("Unexpected object key; backup not marked complete")
+            path = root / key
+            path.parent.mkdir(parents=True, exist_ok=True)
+            response = client.get_object(Bucket=bucket, Key=key)
+            body = response["Body"]
+            try:
+                with path.open("xb") as out:
+                    while block := body.read(1024 * 1024):
+                        out.write(block)
+            finally:
+                body.close()
+            if path.stat().st_size != item["Size"] or sha256_file(path) != sha:
+                raise RuntimeError("Original file size or SHA-256 mismatch")
+            objects.append({"key": key, "size": item["Size"], "sha256": sha})
+    return objects
+
+
+def backup(destination, env=os.environ):
+    urls, endpoint, bucket = targets(env)
+    destination = Path(destination).resolve()
+    if not destination.is_dir():
+        raise ValueError("Backup destination must be an existing directory")
+    started = datetime.now(timezone.utc)
+    staging = Path(tempfile.mkdtemp(prefix=".workos-incomplete-", dir=destination))
+    # DB01 snapshot is captured first. DB02 and R2 are append-only, so later snapshots
+    # contain any immutable originals already referenced by the DB01 snapshot.
+    # This requires the maintenance policy to prohibit original deletes throughout.
+    business = dump_db(urls[0], staging / "business.dump", ["public"])
+    raw = dump_db(urls[1], staging / "raw.dump", ["public", "workos_evidence"])
+    client = boto3.client("s3", endpoint_url=endpoint, region_name="auto",
+                          aws_access_key_id=env["R2_BACKUP_ACCESS_KEY_ID"],
+                          aws_secret_access_key=env["R2_BACKUP_SECRET_ACCESS_KEY"])
+    objects_root = staging / "objects"
+    objects_root.mkdir()
+    originals = copy_originals(client, bucket, objects_root)
+    manifest = {"schema": 1, "started_at": started.isoformat(),
+                "completed_at": datetime.now(timezone.utc).isoformat(), "databases": [business, raw],
+                "originals": originals, "restoration_verified": False,
+                "cross_database_atomic_snapshot": False}
+    (staging / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    final = destination / ("workos-" + started.strftime("%Y%m%dT%H%M%S%fZ"))
+    if final.exists():
+        raise RuntimeError("Backup destination already exists")
+    staging.rename(final)
+    return final
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--destination", required=True, type=Path)
+    args = ap.parse_args()
+    try:
+        result = backup(args.destination)
+    except Exception as exc:
+        # Do not print provider exception contents, SQL/connection credentials, or file names.
+        raise SystemExit(f"Backup failed ({type(exc).__name__}); no completed backup published.") from None
+    print("Backup captured and object checksums verified:", result.name,
+          "(restore into an isolated environment still required)")
