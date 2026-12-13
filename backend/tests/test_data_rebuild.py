@@ -16,7 +16,7 @@ from app.modules.coffee.models import (SalesOrderLedger, SalesOrderLedgerLine, I
 from app.modules.coffee.schemas import SalesDispatchBatchRequest
 from app.modules.data_rebuild import service
 from app.modules.evidence import service as evidence
-from app.modules.evidence.models import ImportBatch, ImportRawRow, ImportStagedRow, EvidenceLink
+from app.modules.evidence.models import ImportBatch, ImportRawRow, ImportStagedRow, EvidenceLink, EvidenceFile
 from app.modules.foundation.deps import CurrentUser, get_current_user
 from app.modules.foundation.models import AuditLog, Currency, Entity, Uom, User
 from app.modules.ledger.models import Account, AccountingPeriod, JournalEntry
@@ -71,6 +71,8 @@ def test_invoice_rebuild_original_preserved_and_rollback(ctx, monkeypatch, direc
     rows = list(db.scalars(select(ImportRawRow).where(ImportRawRow.batch_id == batch_id)))
     assert all((row.raw_archive_ref is not None) == archived for row in rows)
     assert all(RawPayloadReader(storage).read(row) for row in rows)
+    from app.modules.evidence.consistency import audit_batch
+    assert audit_batch(db, storage, batch, db.get(EvidenceFile, evidence_id))["status"] == "verified"
     from app.modules.business_bridge.router import raw_invoice_fields_for
     expected=raw_invoice_fields_for(db, [original], storage)[(batch_id, original.invoice_no)]
     assert expected
@@ -331,6 +333,8 @@ def test_erp_receipt_original_archived_on_import_only(ctx, monkeypatch, archived
     raw = db.scalar(select(ImportRawRow).where(ImportRawRow.batch_id == result["import_batch_id"]))
     assert (raw.raw_archive_ref is not None) == archived
     assert RawPayloadReader(storage).read(raw)["申请单号"] == number
+    from app.modules.evidence.consistency import audit_batch
+    assert audit_batch(db, storage, db.get(ImportBatch, result["import_batch_id"]), ev)["status"] == "verified"
     assert db.scalar(select(EvidenceLink.id).where(EvidenceLink.evidence_file_id == ev.id,
                   EvidenceLink.target_type == "goods_receipt", EvidenceLink.target_id == str(receipt.id)))
     again = receipt_service.import_erp_goods_receipts(db, dry_run=False, **kwargs)
@@ -367,3 +371,41 @@ def test_bank_composite_identity_across_imports(ctx, monkeypatch):
     # Missing seconds must never silently auto-deduplicate a repeated serial.
     incomplete = upload(row("04").replace("12:00:04", "") * 2)
     assert incomplete.error_rows == 1
+
+
+def test_original_consistency_and_unreferenced_candidates(ctx, monkeypatch):
+    from app.modules.evidence.consistency import audit_batch, audit_batches, unreferenced_chunks
+    from app.modules.evidence.raw_payloads import prepare_payloads
+    monkeypatch.setattr(get_settings(), "raw_db_enabled", True)
+    db, storage, entity, actor = ctx
+    token = secrets.token_hex(8)
+    data = f"交易日期,交易时间,流水号,本方账户,收支方向,金额\n2026-03-01,12:00:01,{token},001,收入,12.30\n".encode()
+    batch, ef, _ = evidence.create_import_batch_from_upload(db, storage, data=data,
+        filename="bank.csv", content_type="text/csv", batch_type="bank_statement", entity_id=entity.id, actor=actor)
+    report = audit_batch(db, storage, batch, ef)
+    assert report["status"] == "verified" and report["archived_rows"] == 1
+    assert audit_batches(db, storage, after_id=batch.id - 1, limit=1)["items"][0]["status"] == "verified"
+    raw = db.scalar(select(ImportRawRow).where(ImportRawRow.batch_id == batch.id))
+    ref = raw.raw_archive_ref
+    raw.raw_archive_ref = {**ref, "batch_token": "0" * 64}
+    db.flush()
+    result = audit_batch(db, storage, batch, ef)
+    assert result["status"] == "inconsistent" and "RAW_BATCH_TOKEN_MISMATCH" in result["issues"]
+    db.rollback()
+    assert audit_batch(db, storage, batch, ef)["status"] == "verified"
+
+    # A deliberately unreferenced, append-only test chunk is only a candidate.
+    extra = prepare_payloads(batch.id, [{"test": token}], enabled=True,
+        batch_code=batch.batch_code, file_sha256=ef.sha256)[0][1]["sha256"]
+    before = f"{int(extra, 16) - 1:064x}"
+    result = unreferenced_chunks(db, after_sha=before, limit=1)
+    assert result["read_only"] and result["scanned_chunks"] == 1
+    assert result["candidates"] == [{"batch_id": batch.id, "sha256": extra}]
+    before = f"{int(ref['sha256'], 16) - 1:064x}"
+    assert not unreferenced_chunks(db, after_sha=before, limit=1)["candidates"]
+
+    # Missing original is reported; the audit never clears the business references.
+    storage._resolve_key(ef.object_key).unlink()
+    result = audit_batch(db, storage, batch, ef)
+    assert "FILE_UNAVAILABLE_OR_CORRUPT" in result["issues"]
+    assert db.get(ImportRawRow, raw.id) is not None
