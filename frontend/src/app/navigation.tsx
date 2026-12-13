@@ -599,6 +599,19 @@ export const NAV_DOMAINS: NavDomain[] = [
     group: "system",
     sections: [
       {
+        title: "系统架构",
+        items: [
+          {
+            path: "/foundation/storage-architecture",
+            label: "存储架构",
+            subtitle: "R2、Originals、Business 数据流向、项目绑定及容量预警规划",
+            icon: ic(ApartmentOutlined),
+            domainKey: "system",
+            domainLabel: "系统",
+          },
+        ],
+      },
+      {
         title: "主数据与权限内控",
         items: [
           {
