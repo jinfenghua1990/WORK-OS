@@ -4,7 +4,10 @@
 
 全新构建的多业务经营与集团财务一体化平台（Clean-room Rebuild）。
 
+**已确认的后续架构：** Supabase 东京双库（01 正式业务数据；02 原始凭证解析明细）+ Cloudflare R2 原始文件 + Neon 灾备。当前线上仍使用上述现有配置，双库迁移待实施。详见[双库冻结规范](docs/01-ARCHITECTURE.md#5-双-supabase-数据库架构2026-12-13-冻结后续开发强制遵守)。
+
 ## 关键文档
+- [开发执行规则](AGENTS.md)
 - [01-系统架构冻结规范](docs/01-ARCHITECTURE.md)
 - [02-数据库设计冻结规范](docs/02-DATABASE-DESIGN.md)
 - [03-业务与财务核心规则](docs/03-BUSINESS-RULES.md)
