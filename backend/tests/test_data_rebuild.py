@@ -335,3 +335,35 @@ def test_erp_receipt_original_archived_on_import_only(ctx, monkeypatch, archived
                   EvidenceLink.target_type == "goods_receipt", EvidenceLink.target_id == str(receipt.id)))
     again = receipt_service.import_erp_goods_receipts(db, dry_run=False, **kwargs)
     assert again["created"] == 0 and again["import_batch_id"] == result["import_batch_id"]
+
+def test_bank_composite_identity_across_imports(ctx, monkeypatch):
+    from app.modules.treasury import service as treasury
+    from app.modules.treasury.models import BankTransaction
+    monkeypatch.setattr(get_settings(), "raw_db_enabled", True)
+    db, storage, entity, actor = ctx
+    if not db.scalar(select(Account.id).where(Account.code == "1002")):
+        db.add(Account(code="1002", name="银行存款", category="asset", normal_side="debit"))
+        db.commit()
+    serial = secrets.token_hex(8)
+    header = "交易日期,交易时间,流水号,本方账户,收支方向,金额,币种,摘要\n"
+    def row(second, account="001", amount="12.30"):
+        return f"2026-03-01,12:00:{second},{serial},{account},收入,{amount},CNY,测试\n"
+    def upload(body):
+        return evidence.create_import_batch_from_upload(db, storage, data=(header+body).encode(),
+             filename="bank.csv", content_type="text/csv", batch_type="bank_statement",
+             entity_id=entity.id, actor=actor)[0]
+    first = upload(row("01") + row("02") + row("01", "002") + row("01", amount="12.300"))
+    evidence.confirm_and_post_import_batch(db, batch_id=first.id, note=None,
+                                          acknowledge_warnings=True, actor=actor)
+    second = upload(row("01") + row("03"))
+    evidence.confirm_and_post_import_batch(db, batch_id=second.id, note=None,
+                                          acknowledge_warnings=True, actor=actor)
+    result = treasury.sync_from_posted_imports(db, entity_id=entity.id, actor=actor)
+    assert result.bank_transactions_created == 4
+    transactions = list(db.scalars(select(BankTransaction).where(BankTransaction.entity_id == entity.id)))
+    assert len(transactions) == 4 and len({tx.source_key for tx in transactions}) == 4
+    assert all(tx.source_key.startswith("bank:v2:") for tx in transactions)
+    assert treasury.sync_from_posted_imports(db, entity_id=entity.id, actor=actor).bank_transactions_created == 0
+    # Missing seconds must never silently auto-deduplicate a repeated serial.
+    incomplete = upload(row("04").replace("12:00:04", "") * 2)
+    assert incomplete.error_rows == 1
