@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from app.core.errors import AppError
 from app.core.precision import parse_decimal, quantize_money, quantize_rate, quantize_tax_rate
 from app.core.storage import StorageBackend
+from app.modules.evidence.raw_payloads import RawPayloadReader
 from app.modules.evidence.models import EvidenceFile, EvidenceLink, ImportBatch, ImportRawRow, ImportStagedRow
 from app.modules.foundation.deps import CurrentUser
 from app.modules.foundation.models import BusinessLine, Currency, Entity, Party
@@ -2799,6 +2800,7 @@ def sync_from_posted_imports(
     red_linked = 0
     parties_created = 0
 
+    reader = RawPayloadReader()
     for batch in batches:
         eff_entity_id = batch.entity_id or default_entity.id
         staged_rows = db.execute(
@@ -2814,7 +2816,7 @@ def sync_from_posted_imports(
         if batch.batch_type == "bank_statement":
             for staged, raw in staged_rows:
                 norm = staged.normalized_data or {}
-                raw_d = raw.raw_data or {}
+                raw_d = reader.read(raw) or {}
                 acct_ref = (norm.get("account") or raw_d.get("账户") or "DEFAULT").strip()
                 ba = db.execute(
                     select(BankAccount).where(
@@ -3144,6 +3146,7 @@ def _bank_original_rows(
         by_key.setdefault((staged.batch_id, key), raw)
     result = {}
     grids = {}
+    reader = RawPayloadReader(storage)
     for tx in rows:
         batch = batches.get(tx.import_batch_id)
         raw = by_key.get((tx.import_batch_id, tx.source_key))
@@ -3161,7 +3164,7 @@ def _bank_original_rows(
         index = raw.row_number - 1
         if headers and 0 <= index < len(original):
             cells, parsed = original[index]
-            if parsed == raw.raw_data:
+            if parsed == reader.read(raw):
                 # Extra cells without a header must still remain visible.
                 source_file = evidence_files.get(batch.evidence_file_id)
                 result[tx.id] = (
