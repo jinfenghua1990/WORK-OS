@@ -68,10 +68,14 @@ def test_health_and_roadmap_against_postgres_test_db(caplog) -> None:
 
             assert client.get("/api/v1/system/monitor").status_code == 401
             assert client.get("/api/v1/system/database-capacity").status_code == 401
+            assert client.get("/api/v1/evidence/consistency/batches").status_code == 401
+            assert client.get("/api/v1/evidence/consistency/unreferenced-chunks").status_code == 401
             app.dependency_overrides[get_current_user] = lambda: CurrentUser(
                 1, "monitor", "Monitor", None, frozenset(), None
             )
             try:
+                assert client.get("/api/v1/evidence/consistency/batches").status_code == 403
+                assert client.get("/api/v1/evidence/consistency/unreferenced-chunks").status_code == 403
                 capacity_res = client.get("/api/v1/system/database-capacity")
                 assert capacity_res.status_code == 200
                 cap = capacity_res.json()
