@@ -17,6 +17,8 @@ from sqlalchemy.orm import Session
 from app.core.errors import AppError
 from app.core.precision import parse_decimal, quantize_money
 from app.core.storage import StorageBackend
+from app.modules.evidence.raw_payloads import RawPayloadReader, prepare_payloads
+from app.modules.evidence.original_view import summarize_raw
 from app.modules.evidence.models import (
     EvidenceFile,
     EvidenceLink,
@@ -293,6 +295,7 @@ def process_archived_evidence_file(
             "deduplicated_evidence": deduplicated_evidence,
             "uploaded_filename": effective_filename,
             "auto_processed": auto_process,
+            "original_summary": summarize_raw(rows, batch_type),
         },
         created_by=actor.id,
     )
@@ -309,8 +312,8 @@ def process_archived_evidence_file(
         )
     )
 
-    for idx, raw_dict in enumerate(rows, start=1):
-        db.add(ImportRawRow(batch_id=batch.id, row_number=idx, raw_data=raw_dict))
+    for idx, (raw_dict, ref) in enumerate(prepare_payloads(batch.id, rows, storage, batch_code=batch.batch_code, file_sha256=evidence_file.sha256), start=1):
+        db.add(ImportRawRow(batch_id=batch.id, row_number=idx, raw_data=raw_dict, raw_archive_ref=ref))
 
     write_audit_log(
         db,
@@ -339,6 +342,7 @@ def process_archived_evidence_file(
             column_mapping=None,
             source_system=source_system or batch_type,
             actor=actor,
+            storage=storage,
         )
         batch = validate_import_batch(db, batch_id=batch.id, actor=actor)
 
@@ -420,6 +424,7 @@ def map_import_batch(
     column_mapping: dict[str, str] | None,
     source_system: str,
     actor: CurrentUser,
+    storage: StorageBackend | None = None,
 ) -> ImportBatch:
     """Stage 3: Map immutable raw rows into staged rows according to template or auto-detected headers."""
     batch = db.execute(select(ImportBatch).where(ImportBatch.id == batch_id)).scalar_one_or_none()
@@ -447,15 +452,17 @@ def map_import_batch(
     if column_mapping:
         resolved_mapping.update(column_mapping)
 
+    reader = RawPayloadReader(storage)
     if not resolved_mapping:
-        resolved_mapping = _infer_mapping(list(raw_rows[0].raw_data.keys()))
+        resolved_mapping = _infer_mapping(list(reader.read(raw_rows[0]).keys()))
 
     db.execute(delete(ImportStagedRow).where(ImportStagedRow.batch_id == batch.id))
 
     for rr in raw_rows:
         norm: dict[str, Any] = {}
+        payload = reader.read(rr)
         for target_field, src_col in resolved_mapping.items():
-            norm[target_field] = rr.raw_data.get(src_col, "")
+            norm[target_field] = payload.get(src_col, "")
         src_key = str(norm.get("source_key", "")).strip() or None
         db.add(
             ImportStagedRow(
