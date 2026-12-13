@@ -11,6 +11,7 @@ from app.modules.foundation.service import write_audit_log
 from app.modules.evidence import service as evidence
 from app.modules.evidence.raw_payloads import RawPayloadReader, prepare_payloads
 from app.modules.evidence.original_view import summarize_raw
+from app.modules.evidence.invoice_projection import DISPLAY_KEY, project_invoice_rows
 from app.modules.evidence.models import EvidenceFile, EvidenceLink, ImportBatch, ImportRawRow, ImportStagedRow
 from app.modules.treasury import service
 from app.modules.treasury.models import Invoice, InvoiceLine
@@ -90,12 +91,13 @@ def preview_upload(db,storage,data,filename,content_type,entity_id,direction,act
         row=ImportRawRow(batch_id=batch.id,row_number=idx,raw_data=inline,raw_archive_ref=ref)
         db.add(row);db.flush()
         if raw["sheet"]=="发票基础信息": raw_index[raw["source_row"]]=(row.id,idx)
+    displays=project_invoice_rows(parsed["raw_rows"])
     for r in records:
         if r["row"] not in raw_index:
             fail(f"发票 {r['invoice_no']} 缺少对应的原始行，无法建立预览批次")
         raw_id,idx=raw_index[r["row"]]
         db.add(ImportStagedRow(batch_id=batch.id,raw_row_id=raw_id,row_number=idx,source_system="invoice_register",
-             source_key=r["invoice_no"],normalized_data=r,validation_status="error" if r["status"]=="conflict" else "valid",validation_messages=[]))
+             source_key=r["invoice_no"],normalized_data={**r,DISPLAY_KEY:displays.get(r["invoice_no"],{})},validation_status="error" if r["status"]=="conflict" else "valid",validation_messages=[]))
     write_audit_log(db,actor_user_id=actor.id,actor_username=actor.username,action="invoice.import_preview",
         resource_type="import_batch",resource_id=batch.id,after_snapshot={"direction":direction,"total":len(records),"errors":len(errors)},ip_address=actor.ip_address)
     db.commit()
