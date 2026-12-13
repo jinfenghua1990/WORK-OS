@@ -85,7 +85,7 @@ def test_authenticated_monitor_shows_production_runtime_without_connection_detai
     })
     app = create_app(settings)
     db = Mock()
-    db.execute.return_value.one.return_value = ("18.1", "42 MB")
+    db.execute.return_value.one.side_effect = [("18.1", "42 MB"), (0, 0), (0, None)]
     db.execute.return_value.fetchall.return_value = []
     db.execute.return_value.scalar.return_value = 0
     monkeypatch.setattr("app.main.check_db_health", lambda _: (True, "0034_advance_split"))

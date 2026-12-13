@@ -28,6 +28,13 @@ class Settings(BaseSettings):
 
     database_url: str = Field(...)
     test_database_url: str | None = None
+    # Defaults match SQLAlchemy's existing pool behavior.
+    db_pool_size: int = Field(default=5, ge=1, le=50)
+    db_max_overflow: int = Field(default=10, ge=0, le=50)
+    db_pool_timeout: float = Field(default=30, gt=0, le=120)
+    db_pool_recycle: int = Field(default=-1, ge=-1)
+    db_pool_use_lifo: bool = False
+    request_performance_logging: bool = True
 
     storage_backend: Literal["local", "r2"] = "local"
     local_storage_root: Path = Path("./.local/storage")
