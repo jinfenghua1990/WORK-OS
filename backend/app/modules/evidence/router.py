@@ -11,6 +11,7 @@ from app.core.database import get_db
 from app.core.errors import AppError
 from app.core.storage import StorageBackend, get_storage_backend
 from app.modules.evidence import service
+from app.modules.evidence.raw_payloads import RawPayloadReader
 from app.modules.evidence.original_view import original_grid, summarize_raw
 from app.modules.evidence.models import (
     EvidenceFile,
@@ -133,6 +134,7 @@ def archive_batches(
     limit: int = Query(default=50, ge=1, le=100),
     actor: CurrentUser = Depends(get_current_user),
     db: Session = Depends(get_db),
+    storage: StorageBackend = Depends(get_storage),
 ) -> dict:
     """One entry per import batch, plus files which have no batch."""
     from sqlalchemy import func
@@ -158,19 +160,21 @@ def archive_batches(
     total = db.execute(select(func.count()).select_from(stmt.subquery())).scalar_one()
     pairs = db.execute(stmt.order_by(func.coalesce(ImportBatch.created_at, EvidenceFile.created_at).desc(),
                                       EvidenceFile.id.desc(), ImportBatch.id.desc()).offset(offset).limit(limit)).all()
-    ids = [b.id for _, b in pairs if b]
+    ids = [b.id for _, b in pairs if b and "original_summary" not in (b.summary_json or {})]
     raw_by_batch: dict[int, list[dict]] = {}
     if ids:
-        for batch_id, raw in db.execute(select(ImportRawRow.batch_id, ImportRawRow.raw_data)
-                                         .where(ImportRawRow.batch_id.in_(ids)).order_by(ImportRawRow.row_number)):
-            raw_by_batch.setdefault(batch_id, []).append(raw)
+        reader = RawPayloadReader(storage)
+        for row in db.scalars(select(ImportRawRow).where(ImportRawRow.batch_id.in_(ids))
+                              .order_by(ImportRawRow.batch_id, ImportRawRow.row_number)):
+            raw_by_batch.setdefault(row.batch_id, []).append(reader.read(row))
     items = []
     for file, batch in pairs:
         item = EvidenceFileOut.model_validate(file)
         summary = None
         if batch:
             item.processing = _to_processing_info(batch)
-            if batch.id in raw_by_batch:
+            summary = (batch.summary_json or {}).get("original_summary")
+            if summary is None and batch.id in raw_by_batch:
                 summary = summarize_raw(raw_by_batch[batch.id], batch.batch_type)
         items.append({"file": item, "batch": ImportBatchOut.model_validate(batch) if batch else None, "original_summary": summary})
     _audit_evidence_read(db, actor, "evidence.archive_list", category, {"offset": offset, "limit": limit})
@@ -391,6 +395,7 @@ def get_import_batch_detail(
     limit: int = Query(default=200, ge=1, le=1000),
     _: CurrentUser = Depends(get_current_user),
     db: Session = Depends(get_db),
+    storage: StorageBackend = Depends(get_storage),
 ) -> ImportBatchDetailOut:
     batch = db.execute(select(ImportBatch).where(ImportBatch.id == batch_id)).scalar_one_or_none()
     if not batch:
@@ -402,10 +407,11 @@ def get_import_batch_detail(
     staged_rows = db.execute(
         select(ImportStagedRow).where(ImportStagedRow.batch_id == batch.id).order_by(ImportStagedRow.row_number).limit(limit)
     ).scalars().all()
+    reader = RawPayloadReader(storage)
     return ImportBatchDetailOut(
         batch=ImportBatchOut.model_validate(batch),
         evidence_file=EvidenceFileOut.model_validate(ef),
-        raw_rows=[ImportRawRowOut.model_validate(r) for r in raw_rows],
+        raw_rows=[ImportRawRowOut(id=r.id, row_number=r.row_number, raw_data=reader.read(r)) for r in raw_rows],
         staged_rows=[ImportStagedRowOut.model_validate(r) for r in staged_rows],
     )
 
@@ -416,6 +422,7 @@ def map_import_batch(
     payload: ImportMapRequest,
     actor: CurrentUser = Depends(require_roles(*WRITE_ROLES)),
     db: Session = Depends(get_db),
+    storage: StorageBackend = Depends(get_storage),
 ) -> ImportBatchOut:
     batch = service.map_import_batch(
         db,
@@ -424,6 +431,7 @@ def map_import_batch(
         column_mapping=payload.column_mapping,
         source_system=payload.source_system,
         actor=actor,
+        storage=storage,
     )
     return ImportBatchOut.model_validate(batch)
 
