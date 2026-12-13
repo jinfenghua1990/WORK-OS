@@ -7,7 +7,7 @@ import json
 
 from sqlalchemy import BigInteger, CheckConstraint, Column, MetaData, String, Table, create_engine, select
 from sqlalchemy.dialects.postgresql import JSONB, insert
-from sqlalchemy.engine import make_url
+from app.core.deployment_targets import checked_url, same_database, supabase_project
 from app.core.config import get_settings
 
 metadata = MetaData()
@@ -33,17 +33,11 @@ def target_url(settings=None):
         raw, business = settings.raw_database_url, settings.database_url
     if not raw:
         raise RuntimeError("Raw evidence database has not been configured")
-    a, b = make_url(raw), make_url(business)
-    # Compare actual DB endpoints without passwords, drivers or query parameters.
-    def identity(u):
-        host = (u.host or "").lower()
-        # Supabase shared pooler addresses encode the project in the username.
-        if host.endswith(".pooler.supabase.com") and u.username and "." in u.username:
-            return ("supabase-project", u.username.rsplit(".", 1)[1], u.database)
-        if host.startswith("db.") and host.endswith(".supabase.co"):
-            return ("supabase-project", host.split(".")[1], u.database)
-        return (host, u.port or 5432, u.database)
-    if identity(a) == identity(b):
+    try:
+        a, b = checked_url(raw), checked_url(business)
+    except ValueError as exc:
+        raise RuntimeError("Invalid database routing configuration") from exc
+    if same_database(a, b) or (supabase_project(a) and supabase_project(a) == supabase_project(b)):
         raise RuntimeError("Raw evidence and business database must be distinct")
     if settings.app_env == "test" and a.database != "workos_raw_test":
         raise RuntimeError("Tests may only connect to workos_raw_test")
