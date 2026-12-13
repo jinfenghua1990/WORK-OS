@@ -474,9 +474,8 @@ def map_import_batch(
         bank_grid=bank_display_grid(data, ef.original_filename)
         batch.summary_json={**(batch.summary_json or {}), BANK_HEADERS_KEY:bank_grid[0]}
 
-    for rr in raw_rows:
+    for rr, payload in zip(raw_rows, reader.iter_rows(raw_rows), strict=True):
         norm: dict[str, Any] = {}
-        payload = reader.read(rr)
         for target_field, src_col in resolved_mapping.items():
             norm[target_field] = payload.get(src_col, "")
         if bank_grid is not None:
