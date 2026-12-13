@@ -18,6 +18,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
+from app.core.capacity import capacity_report, read_business_size
 from app.core.database import check_db_health, get_db
 from app.core.errors import AppError, register_exception_handlers
 from app.core.security import SESSION_COOKIE_NAME
@@ -111,6 +112,14 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             "layers": ["L1 系统基础", "L2 财务引擎", "L3 财务业务", "L4 咖啡业务", "L5 项目及外部", "L6 经营分析"],
         }
 
+    @app.get("/api/v1/system/database-capacity", tags=["system"])
+    def database_capacity(
+        _: CurrentUser = Depends(get_current_user),
+        db: Session = Depends(get_db),
+    ) -> JSONResponse:
+        return JSONResponse(content=capacity_report(settings, read_business_size(db)),
+                            headers={"Cache-Control": "no-store"})
+
     @app.get("/api/v1/system/monitor", tags=["system"])
     def system_monitor(
         _: CurrentUser = Depends(get_current_user),
@@ -129,6 +138,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             latency_ms = round((time.perf_counter() - t0) * 1000, 2)
 
         db_size = "unknown"
+        db_size_bytes: int | None = None
         db_version: str | None = None
         conn_active = 0
         conn_idle = 0
@@ -136,9 +146,9 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         if db_ok:
             try:
                 database_info = db.execute(text(
-                    "SELECT current_setting('server_version'), pg_size_pretty(pg_database_size(current_database()))"
+                    "SELECT current_setting('server_version'), pg_size_pretty(n), n FROM (SELECT pg_database_size(current_database()) AS n) AS capacity"
                 )).one()
-                db_version, db_size = database_info
+                db_version, db_size, db_size_bytes = database_info
                 db_size = db_size or "unknown"
                 rows = db.execute(
                     text("SELECT state, count(*) FROM pg_stat_activity WHERE datname = current_database() GROUP BY state")
@@ -204,6 +214,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 "connections_idle": conn_idle,
                 "connections_total": conn_total,
             },
+            "capacity": capacity_report(settings, db_size_bytes),
             "disk": {
                 "drive": repo_root.drive or str(repo_root),
                 "free_gb": free_gb,
