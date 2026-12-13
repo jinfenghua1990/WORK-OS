@@ -52,7 +52,7 @@ jobs:
         working-directory: backend
         run: |
           python -m compileall -q app
-          if grep -R -n --include='*.py' '\\.raw_data' app/ | grep -vE 'app/modules/evidence/(raw_payloads|archive_admin)\\.py:'; then exit 1; fi
+          if grep -R -n --include='*.py' '\.raw_data' app/ | grep -vE 'app/modules/evidence/(raw_payloads|archive_admin)\.py:'; then exit 1; fi
           python -m pytest -q tests/test_runtime_regressions.py tests/test_precision.py tests/test_invoice_workbook.py tests/test_business_bridge_rules.py tests/test_request_performance.py tests/test_raw_payload_archive.py
       - name: Migrate isolated PostgreSQL and verify data rebuild
         working-directory: backend
