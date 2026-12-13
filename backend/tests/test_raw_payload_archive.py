@@ -85,3 +85,27 @@ def test_bounded_bulk_read_keeps_order_and_checks_hash():
     store.values[key]["rows"][0][1]["index"] = -1
     with pytest.raises(AppError):
         list(RawPayloadReader(raw_db=store).iter_rows(rows))
+
+
+def test_deployment_guard_preserves_neon_and_requires_dual_cutover():
+    from app.core.deployment_targets import production_targets, NEON_HOST
+    legacy = {"DATABASE_URL": f"postgresql+psycopg://user:password@{NEON_HOST}/neondb?sslmode=require",
+              "EXPECTED_NEON_HOST": NEON_HOST}
+    assert production_targets(legacy)["provider"] == "neon"
+    def pooled(ref):
+        return f"postgresql+psycopg://app.{ref}:password@region.pooler.supabase.com:5432/postgres?sslmode=require"
+    def direct(ref):
+        return f"postgresql+psycopg://migration:password@db.{ref}.supabase.co:5432/postgres?sslmode=require"
+    env = dict(DB_PROVIDER="supabase", RAW_DB_ENABLED="true", DUAL_DB_CUTOVER_APPROVED="true",
+               SUPABASE_BUSINESS_PROJECT_REF="project1", SUPABASE_RAW_PROJECT_REF="project2",
+               DATABASE_URL=pooled("project1"), RAW_DATABASE_URL=pooled("project2"),
+               DATABASE_MIGRATION_URL=direct("project1"), RAW_MIGRATION_DATABASE_URL=direct("project2"))
+    assert production_targets(env)["raw_enabled"]
+    for patch in ({"DUAL_DB_CUTOVER_APPROVED": ""}, {"RAW_DB_ENABLED": "false"},
+                  {"RAW_DATABASE_URL": pooled("project1")}, {"RAW_MIGRATION_DATABASE_URL": direct("project1")},
+                  {"RAW_DATABASE_URL": pooled("project2") + "&host=other.example"},
+                  {"RAW_DATABASE_URL": pooled("project2").replace("sslmode=require", "sslmode=disable")},
+                  {"RAW_DATABASE_URL": pooled("project2").replace(":5432", ":6543")},
+                  {"SUPABASE_RAW_PROJECT_REF": "project1"}):
+        with pytest.raises(ValueError):
+            production_targets({**env, **patch})
