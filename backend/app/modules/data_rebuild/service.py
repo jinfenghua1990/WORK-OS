@@ -19,6 +19,7 @@ from app.modules.coffee import service as coffee
 from app.modules.data_rebuild import linked
 from app.modules.coffee.models import CoffeePurchaseFinanceLink, InventoryMovement, SalesDispatch, SalesOrderLedger, SalesOrderLedgerLine
 from app.modules.evidence import service as evidence
+from app.modules.evidence.raw_payloads import RawPayloadReader
 from app.modules.evidence.models import EvidenceFile, EvidenceLink, ImportBatch, ImportRawRow, ImportStagedRow
 from app.modules.foundation.models import Entity
 from app.modules.foundation.service import write_audit_log
@@ -119,7 +120,7 @@ def list_batches(db: Session, entity_id: int) -> list[dict]:
     } for b, f in rows]
 
 
-def _source_sales(db: Session, batch: ImportBatch) -> tuple[set[str], list[date], list[str], list]:
+def _source_sales(db: Session, batch: ImportBatch, storage=None) -> tuple[set[str], list[date], list[str], list]:
     keys: set[str] = set()
     dates: list[date] = []
     blockers: list[str] = []
@@ -131,8 +132,9 @@ def _source_sales(db: Session, batch: ImportBatch) -> tuple[set[str], list[date]
         .order_by(ImportStagedRow.row_number)
     ).all()
     snapshot = []
+    reader = RawPayloadReader(storage)
     for staged, raw in rows:
-        norm, rr = staged.normalized_data or {}, raw.raw_data or {}
+        norm, rr = staged.normalized_data or {}, reader.read(raw) or {}
         key = str(staged.source_key or norm.get("source_key") or rr.get("订单号") or
                   rr.get("网店订单号") or rr.get("单据编号") or "").strip()
         if not key or len(key) > 64:
@@ -206,13 +208,14 @@ def _plan(db: Session, storage, entity_id: int, batch_id: int, mode: str = "repl
         target_types = ("invoice", "invoice_line")
         line_fk = line.invoice_id
     else:
-        keys, source_days, source_blockers, source_snapshot = _source_sales(db, batch)
+        keys, source_days, source_blockers, source_snapshot = _source_sales(db, batch, storage)
         # Raw rows are immutable; compare them against the archived original before
         # using the previously approved mapping to regenerate order facts.
         source_filename = (batch.summary_json or {}).get("uploaded_filename") or ef.original_filename
         original_rows = evidence._parse_tabular_rows(data, source_filename)
-        archived_rows = list(db.scalars(select(ImportRawRow.raw_data).where(
-            ImportRawRow.batch_id == batch.id).order_by(ImportRawRow.row_number)))
+        reader = RawPayloadReader(storage)
+        archived_rows = [reader.read(row) for row in db.scalars(select(ImportRawRow).where(
+            ImportRawRow.batch_id == batch.id).order_by(ImportRawRow.row_number))]
         if original_rows != archived_rows:
             blockers.append("归档原始行与原始文件不一致，禁止自动重建")
         days.extend(source_days)
@@ -354,7 +357,7 @@ def execute(db: Session, storage, entity_id: int, batch_id: int, fingerprint: st
             covered = result["created"] + result["duplicates"]
         else:
             result = coffee.sync_sales_ledger_from_imports(db, entity_id=entity_id, actor=actor,
-                                                          batch_ids=[batch_id], commit=False)
+                                                          batch_ids=[batch_id], commit=False, storage=storage)
             regenerated = result.orders_created
             covered = result.orders_created + result.orders_skipped_duplicate
         key_col = Invoice.invoice_no if is_invoice else SalesOrderLedger.order_no
