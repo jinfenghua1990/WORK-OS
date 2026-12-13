@@ -109,3 +109,60 @@ def test_deployment_guard_preserves_neon_and_requires_dual_cutover():
                   {"SUPABASE_RAW_PROJECT_REF": "project1"}):
         with pytest.raises(ValueError):
             production_targets({**env, **patch})
+
+
+def test_readonly_backup_object_copy_rejects_corrupt_and_unexpected_keys(tmp_path):
+    import hashlib
+    import io
+    from app.core.storage import sharded_object_key
+    from app.ops.backup_dual import copy_originals
+    data = b"immutable original"
+    sha = hashlib.sha256(data).hexdigest()
+    key = sharded_object_key(sha)
+    class FakeR2:
+        def __init__(self, payload=data, object_key=key):
+            self.payload = payload
+            self.key = object_key
+        def get_paginator(self, action):
+            assert action == "list_objects_v2"
+            return self
+        def paginate(self, **kwargs):
+            return [{"Contents": [{"Key": self.key, "Size": len(data)}]}]
+        def get_object(self, **kwargs):
+            return {"Body": io.BytesIO(self.payload)}
+    root = tmp_path / "good"
+    assert copy_originals(FakeR2(), "test", root) == [{"key": key, "size": len(data), "sha256": sha}]
+    assert (root / key).read_bytes() == data
+    with pytest.raises(RuntimeError):
+        copy_originals(FakeR2(b"x" * len(data)), "test", tmp_path / "corrupt")
+    with pytest.raises(RuntimeError):
+        copy_originals(FakeR2(object_key="../escape"), "test", tmp_path / "bad")
+
+
+def test_backup_completion_manifest_only_after_all_steps(tmp_path, monkeypatch):
+    import json
+    from app.ops import backup_dual
+    order = []
+    monkeypatch.setattr(backup_dual, "targets", lambda env: (["database1", "database2"], "https://example.invalid", "test"))
+    def dump(url, path, schemas):
+        order.append(url)
+        path.write_bytes(url.encode())
+        return {"file": path.name, "size": path.stat().st_size, "sha256": backup_dual.sha256_file(path)}
+    monkeypatch.setattr(backup_dual, "dump_db", dump)
+    monkeypatch.setattr(backup_dual.boto3, "client", lambda *a, **kw: object())
+    def failed(*args):
+        order.append("originals")
+        raise RuntimeError("missing object")
+    monkeypatch.setattr(backup_dual, "copy_originals", failed)
+    env = {"R2_BACKUP_ACCESS_KEY_ID": "test", "R2_BACKUP_SECRET_ACCESS_KEY": "test"}
+    with pytest.raises(RuntimeError):
+        backup_dual.backup(tmp_path, env)
+    assert order == ["database1", "database2", "originals"]
+    assert not list(tmp_path.glob("workos-*"))
+    assert not list(tmp_path.glob(".workos-incomplete-*/manifest.json"))
+    monkeypatch.setattr(backup_dual, "copy_originals", lambda *a: [])
+    result = backup_dual.backup(tmp_path, env)
+    manifest = json.loads((result / "manifest.json").read_text())
+    assert manifest["restoration_verified"] is False
+    assert len(manifest["databases"]) == 2
+    assert (result / "business.dump").is_file() and (result / "raw.dump").is_file()
