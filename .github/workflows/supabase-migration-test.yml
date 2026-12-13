@@ -1,0 +1,127 @@
+name: Supabase isolated migration test
+on:
+  push:
+    branches: [test/supabase-migration-20261213]
+    paths: ['.github/workflows/supabase-migration-test.yml']
+permissions:
+  contents: read
+concurrency:
+  group: work-os-supabase-test
+  cancel-in-progress: false
+jobs:
+  migrate:
+    if: github.ref == 'refs/heads/test/supabase-migration-20261213'
+    environment: production
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Copy public schema only and verify integrity
+        env:
+          NEON_URL: ${{ secrets.DATABASE_URL }}
+          SUPABASE_PASSWORD: ${{ secrets.SUPABASE_TEST_PASSWORD }}
+        run: |
+          python3 - <<'PYCODE'
+          import os, subprocess, tempfile, pathlib, urllib.parse, hashlib, re, time
+          from contextlib import contextmanager
+          
+          POOL = "ep-calm-poetry-bib77h2p-pooler.c-5.ap-southeast-1.aws.neon.tech"
+          DIRECT = POOL.replace("-pooler.", ".")
+          DST = "aws-1-ap-northeast-1.pooler.supabase.com"
+          REF = "ldtxfnvfotjuxvmhozqb"
+          IMAGE = "postgres:18"
+          BASE = {k:v for k,v in os.environ.items() if not k.startswith("PG") and k not in ("NEON_URL","SUPABASE_PASSWORD")}
+          SOURCE_URL = urllib.parse.urlsplit(os.environ["NEON_URL"].strip())
+          if SOURCE_URL.hostname != POOL or SOURCE_URL.path != "/neondb" or SOURCE_URL.port not in (None,5432):
+              raise SystemExit("Unexpected source target; refused.")
+          if not SOURCE_URL.username or not SOURCE_URL.password or not os.environ["SUPABASE_PASSWORD"]:
+              raise SystemExit("Missing migration credentials.")
+          if {"host","hostaddr","service","dbname"} & urllib.parse.parse_qs(SOURCE_URL.query).keys():
+              raise SystemExit("Source override detected; refused.")
+          def env(host,user,pw,db,readonly=False):
+              return {**BASE,"PGHOST":host,"PGPORT":"5432","PGUSER":user,"PGPASSWORD":pw,
+                      "PGDATABASE":db,"PGSSLMODE":"verify-full","PGSSLROOTCERT":"system",
+                      "PGCONNECT_TIMEOUT":"15","PGOPTIONS":"-c timezone=UTC -c DateStyle=ISO,MDY" + (" -c default_transaction_read_only=on" if readonly else "")}
+          source = env(DIRECT, urllib.parse.unquote(SOURCE_URL.username), urllib.parse.unquote(SOURCE_URL.password), "neondb", True)
+          target = env(DST, "postgres."+REF, os.environ["SUPABASE_PASSWORD"], "postgres")
+          keys = ["PGHOST","PGPORT","PGUSER","PGPASSWORD","PGDATABASE","PGSSLMODE","PGSSLROOTCERT","PGCONNECT_TIMEOUT","PGOPTIONS"]
+          
+          def run(label, args, db=None, stdin=None):
+              cmd=["docker","run","--rm","-i","--network","host","--user",f"{os.getuid()}:{os.getgid()}","-v",str(folder)+":/backup"]
+              if db:
+                  for key in keys: cmd.extend(["-e",key])
+              p=subprocess.run(cmd+[IMAGE]+args,env=db or BASE,input=stdin,text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+              if p.returncode:
+                  err=p.stderr.lower()
+                  hints=[("password authentication failed","authentication failed"),("authentication failed","authentication failed"),("certificate","TLS certificate check failed"),("permission denied","database permission denied"),("unrecognized configuration parameter","version-specific setting rejected"),("already exists","target object already exists"),("could not translate host","DNS lookup failed"),("timeout","connection timeout"),("could not connect","connection failed"),("unsupported version","client version incompatibility"),("relation","relation/DDL error"),("syntax error","SQL syntax rejected")]
+                  hint=next((h for needle,h in hints if needle in err),"database/client error")
+                  raise SystemExit(f"{label}: FAIL ({hint}; exit {p.returncode}); raw DB errors suppressed.")
+              return p.stdout.strip()
+          def sql(label,db,q):
+              return run(label,["psql","-X","-qAt","-F","\t","-v","ON_ERROR_STOP=1"],db,q)
+          def target_guard():
+              i=sql("target identity",target,"SELECT current_database(), current_user, current_setting('server_version_num');")
+              parts=i.split("\t")
+              if len(parts)!=3 or parts[0]!="postgres" or parts[1]!="postgres" or not parts[2].startswith("17"):
+                  raise SystemExit("Unexpected destination; refused.")
+              if sql("target emptiness",target,"SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind IN ('r','p','S','v','m','f');")!="0":
+                  raise SystemExit("Target public schema is not empty; refusing overwrite.")
+          def manifest(db):
+              q=r"""
+          SELECT format('SELECT %L, count(*), md5(coalesce(string_agg(md5(to_jsonb(t)::text), '','' ORDER BY md5(to_jsonb(t)::text) COLLATE "C"), '''')) FROM %I.%I t;', tablename, schemaname, tablename)
+          FROM pg_tables WHERE schemaname='public' ORDER BY tablename
+          \gexec
+          """
+              out=sql("table hash verification",db,q)
+              return {line.split("\t")[0]:tuple(line.split("\t")[1:]) for line in out.splitlines() if line.count("\t")==2}
+          def sequences(db):
+              q=r"""
+          SELECT format('SELECT %L, last_value, is_called FROM %I.%I;', sequencename,schemaname,sequencename)
+          FROM pg_sequences WHERE schemaname='public' ORDER BY sequencename
+          \gexec
+          """
+              return sql("sequence verification",db,q)
+          def probe(db):
+              measures=[]
+              for _ in range(5):
+                  t=time.monotonic()
+                  if sql("connection probe",db,"SELECT 1;")!="1": raise SystemExit("Probe returned incorrect value.")
+                  measures.append(round((time.monotonic()-t)*1000))
+              return measures
+          
+          with tempfile.TemporaryDirectory(prefix="workos-migrate-") as tmp:
+              folder=pathlib.Path(tmp)
+              subprocess.run(["docker","pull",IMAGE],check=True,env=BASE,stdout=subprocess.DEVNULL)
+              print("GitHub runner TCP+TLS+authentication and SELECT 1 (includes container startup):",flush=True)
+              print("Neon direct ms:",probe(source),flush=True)
+              print("Supabase session pooler ms:",probe(target),flush=True)
+              if not sql("source identity",source,"SELECT current_database(), current_setting('server_version_num');").startswith("neondb\t18"):
+                  raise SystemExit("Source identity/version unexpected.")
+              target_guard()
+              before=manifest(source)
+              if len(before)!=86: raise SystemExit(f"Expected 86 source tables, found {len(before)}.")
+              seq_before=sequences(source)
+              print("Source verified:",len(before),"tables,",len(seq_before.splitlines()),"sequences; source read only.",flush=True)
+              run("consistent source dump",["pg_dump","--format=custom","--schema=public","--no-owner","--no-privileges","--file","/backup/neon-public.dump"],source)
+              archive=folder/"neon-public.dump"
+              with archive.open("rb") as f: digest=hashlib.file_digest(f,"sha256").hexdigest()
+              print("Consistent dump bytes:",archive.stat().st_size,"SHA256:",digest,flush=True)
+              toc=run("archive listing",["pg_restore","--list","/backup/neon-public.dump"])
+              filtered="\n".join(";"+x if re.match(r"^\d+;\s+\d+\s+\d+\s+(?:SCHEMA - public\b|COMMENT - SCHEMA public\b)",x) else x for x in toc.splitlines())+"\n"
+              (folder/"restore.list").write_text(filtered,encoding="utf-8")
+              target_guard()
+              run("atomic restore to test database only",["pg_restore","--exit-on-error","--single-transaction","--no-owner","--no-privileges","--use-list","/backup/restore.list","--dbname=postgres","/backup/neon-public.dump"],target)
+              print("RESTORE COMMITTED to WORK-OS-TEST; source and production services unchanged.",flush=True)
+              copied=manifest(target)
+              seq_copy=sequences(target)
+              after=manifest(source)
+              seq_after=sequences(source)
+              print("Target business tables:",len(copied),"row count:",sum(int(x[0]) for x in copied.values()),flush=True)
+              print("Target sequences:",len(seq_copy.splitlines()),flush=True)
+              if before==copied==after and seq_before==seq_copy==seq_after:
+                  print("PASS: all table row counts, row hashes and sequence states equal source before and after.",flush=True)
+              else:
+                  changed=sum(not(before.get(k)==after.get(k)==copied.get(k)) for k in set(before)|set(after)|set(copied))
+                  print("REVIEW: differing/changed tables:",changed,"sequence states equal:",seq_before==seq_copy==seq_after,flush=True)
+                  raise SystemExit("Do not cut over; source may have changed during copy.")
+              print("Temporary dump is removed with the runner. Existing Neon backup branch retained. No Cloud Run/CX23/R2 updates.",flush=True)
+          PYCODE
