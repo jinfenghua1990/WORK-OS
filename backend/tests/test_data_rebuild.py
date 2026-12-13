@@ -72,7 +72,13 @@ def test_invoice_rebuild_original_preserved_and_rollback(ctx, monkeypatch, direc
     assert all((row.raw_archive_ref is not None) == archived for row in rows)
     assert all(RawPayloadReader(storage).read(row) for row in rows)
     from app.modules.business_bridge.router import raw_invoice_fields_for
-    assert raw_invoice_fields_for(db, [original], storage)[(batch_id, original.invoice_no)]
+    expected=raw_invoice_fields_for(db, [original], storage)[(batch_id, original.invoice_no)]
+    assert expected
+    with monkeypatch.context() as patch:
+        def unavailable(*args, **kwargs):
+            raise RuntimeError("DB02 offline")
+        patch.setattr(RawPayloadReader, "read", unavailable)
+        assert raw_invoice_fields_for(db, [original], storage)[(batch_id, original.invoice_no)] == expected
     plan = service.preview(db, storage, entity.id, batch_id)
     assert plan["can_rebuild"], plan
 
@@ -140,7 +146,13 @@ def test_sales_rebuild_only_selected_batch_and_dispatch_block(ctx, archived):
         from app.modules.evidence.raw_payloads import RawPayloadReader
         row = db.scalar(select(ImportRawRow).where(ImportRawRow.batch_id == selected))
         raw_id, original = row.id, row.raw_data.copy()
-        assert change_batch(db, storage, selected)["applied"] is False
+        preview = change_batch(db, storage, selected)
+        assert preview["applied"] is False and preview["original_verified"] and preview["original_json_bytes"] > 0
+        row.raw_data = {"订单号":"corrupt"}
+        db.flush()
+        with pytest.raises(RuntimeError, match="differ"):
+            change_batch(db, storage, selected, apply=True)
+        db.rollback()
         assert change_batch(db, storage, selected, apply=True)["applied"]
         db.commit()
         assert db.get(ImportRawRow, raw_id).raw_data == {}
@@ -267,3 +279,26 @@ def test_linked_sales_verified_fifo_journal_and_preserved_ids(ctx):
     with pytest.raises(AppError):
         service.execute(db, storage, entity.id, b, plan["fingerprint"], "确认重建", actor, "preserve")
     assert db.get(JournalEntry, journal.id).total_base_debit == 20
+
+
+def test_dual_bank_display_uses_only_business_db(ctx, monkeypatch):
+    from types import SimpleNamespace
+    from app.modules.evidence.raw_payloads import RawPayloadReader
+    from app.modules.treasury.service import _bank_original_rows
+    db, storage, entity, actor=ctx
+    token=secrets.token_hex(5)
+    monkeypatch.setattr(get_settings(),"raw_db_enabled",True)
+    data=f"交易日期,收支方向,金额,币种,流水号,摘要\n2026-12-01,收入,12.30,CNY,{token},测试\n".encode()
+    batch, ef, _ = evidence.create_import_batch_from_upload(
+        db,storage,data=data,filename="bank.csv",content_type="text/csv",
+        batch_type="bank_statement",entity_id=entity.id,actor=actor)
+    staged=db.scalar(select(ImportStagedRow).where(ImportStagedRow.batch_id==batch.id))
+    assert staged.normalized_data["bank_display_v1"]
+    tx=SimpleNamespace(id=1,import_batch_id=batch.id,source_key=staged.source_key,evidence_file_id=ef.id)
+    original=_bank_original_rows(db,[tx],storage)
+    assert original[1][1][2]=="12.30"
+    def blocked(*args,**kwargs):
+        raise RuntimeError("DB02 and R2 unavailable")
+    monkeypatch.setattr(RawPayloadReader,"read",blocked)
+    monkeypatch.setattr(storage,"get_bytes",blocked)
+    assert _bank_original_rows(db,[tx],storage)==original
