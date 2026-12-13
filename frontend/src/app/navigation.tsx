@@ -603,8 +603,8 @@ export const NAV_DOMAINS: NavDomain[] = [
         items: [
           {
             path: "/foundation/storage-architecture",
-            label: "存储架构",
-            subtitle: "R2、Originals、Business 数据流向、项目绑定及容量预警规划",
+            label: "系统架构",
+            subtitle: "Cloud Run 运行拓扑、Supabase 双库、R2 数据流向、开发备份及容量预警规划",
             icon: ic(ApartmentOutlined),
             domainKey: "system",
             domainLabel: "系统",
