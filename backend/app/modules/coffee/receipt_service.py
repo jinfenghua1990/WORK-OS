@@ -1248,6 +1248,7 @@ def import_erp_goods_receipts(
     from app.modules.evidence.service import archive_evidence_file
     from app.modules.evidence.models import EvidenceLink, ImportBatch, ImportRawRow
     from app.modules.evidence.raw_payloads import prepare_payloads
+    from app.modules.evidence.original_view import summarize_raw
     import secrets
 
     storage = storage or get_storage_backend(get_settings())
@@ -1267,7 +1268,9 @@ def import_erp_goods_receipts(
         batch = ImportBatch(batch_code=f"GRI-{secrets.token_hex(16)}", entity_id=entity_id,
                             batch_type="erp_goods_receipt", evidence_file_id=ev_id,
                             status="posted", total_rows=len(raw_rows), valid_rows=len(raw_rows), error_rows=0,
-                            summary_json={"headers": list(raw_rows[0]), "dedicated_workflow": True},
+                            summary_json={"headers": list(raw_rows[0]), "dedicated_workflow": True,
+                                          "uploaded_filename": filename,
+                                          "original_summary": summarize_raw(raw_rows, "erp_goods_receipt")},
                             created_by=actor.id, confirmed_by=actor.id, confirmed_at=now,
                             posted_by=actor.id, posted_at=now)
         db.add(batch)
