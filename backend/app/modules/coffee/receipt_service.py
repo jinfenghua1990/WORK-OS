@@ -1157,6 +1157,7 @@ def import_erp_goods_receipts(
     auto_confirm: bool,
     actor: CurrentUser,
     packaging_warehouse_id: int | None = None,
+    storage=None,
 ) -> dict[str, object]:
     wh = db.get(Warehouse, warehouse_id)
     if not wh or wh.entity_id != entity_id or not wh.is_active:
@@ -1253,15 +1254,45 @@ def import_erp_goods_receipts(
             "items": preview_items,
         }
 
-    # Archive original file in EvidenceFile (dedup by sha256)
-    import hashlib
-    from app.modules.evidence.models import EvidenceFile
+    # Persist the exact file and immutable parsed rows before creating derived receipts.
+    # Keep DB01 writes in the same transaction as inventory; do not release ERP locks.
+    from app.core.config import get_settings
+    from app.core.storage import get_storage_backend
+    from app.modules.evidence.service import archive_evidence_file
+    from app.modules.evidence.models import EvidenceLink, ImportBatch, ImportRawRow
+    from app.modules.evidence.raw_payloads import prepare_payloads
+    from app.modules.evidence.original_view import summarize_raw
+    import secrets
 
-    sha = hashlib.sha256(raw_bytes).hexdigest()
-    ev = db.execute(
-        select(EvidenceFile).where(EvidenceFile.entity_id == entity_id, EvidenceFile.sha256 == sha)
-    ).scalar_one_or_none()
-    ev_id = ev.id if ev else None
+    storage = storage or get_storage_backend(get_settings())
+    mime = ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            if filename.lower().endswith(".xlsx") else "text/csv")
+    ev, _ = archive_evidence_file(db, storage, data=raw_bytes, filename=filename,
+                                  content_type=mime, file_category="erp_goods_receipt",
+                                  entity_id=entity_id, actor=actor, commit=False)
+    if ev.entity_id != entity_id:
+        raise AppError("EVIDENCE_INVALID", "原件已归属其他经营主体，禁止跨主体引用", status_code=409)
+    ev_id = ev.id
+    batch = db.scalar(select(ImportBatch).where(
+        ImportBatch.entity_id == entity_id, ImportBatch.evidence_file_id == ev_id,
+        ImportBatch.batch_type == "erp_goods_receipt").order_by(ImportBatch.id))
+    if batch is None:
+        now = datetime.now(timezone.utc)
+        batch = ImportBatch(batch_code=f"GRI-{secrets.token_hex(16)}", entity_id=entity_id,
+                            batch_type="erp_goods_receipt", evidence_file_id=ev_id,
+                            status="posted", total_rows=len(raw_rows), valid_rows=len(raw_rows), error_rows=0,
+                            summary_json={"headers": list(raw_rows[0]), "dedicated_workflow": True,
+                                          "uploaded_filename": filename,
+                                          "original_summary": summarize_raw(raw_rows, "erp_goods_receipt")},
+                            created_by=actor.id, confirmed_by=actor.id, confirmed_at=now,
+                            posted_by=actor.id, posted_at=now)
+        db.add(batch)
+        db.flush()
+        db.add(EvidenceLink(evidence_file_id=ev_id, target_type="import_batch",
+                            target_id=str(batch.id), relation_role="source_file", created_by=actor.id))
+        for idx, (inline, ref) in enumerate(prepare_payloads(batch.id, raw_rows, storage,
+                batch_code=batch.batch_code, file_sha256=ev.sha256), 1):
+            db.add(ImportRawRow(batch_id=batch.id, row_number=idx, raw_data=inline, raw_archive_ref=ref))
 
     uom_map = _uom_map(db)
     created_cnt = 0
@@ -1313,6 +1344,8 @@ def import_erp_goods_receipts(
         )
         db.add(gr)
         db.flush()
+        db.add(EvidenceLink(evidence_file_id=ev_id, target_type="goods_receipt",
+                            target_id=str(gr.id), relation_role="source_file", created_by=actor.id))
 
         for idx, r in enumerate(rows, 1):
             sku = r.get("货品编号", "").strip()
@@ -1374,6 +1407,8 @@ def import_erp_goods_receipts(
     db.commit()
     return {
         "dry_run": False,
+        "evidence_file_id": ev_id,
+        "import_batch_id": batch.id,
         "total_rows": len(raw_rows),
         "receipt_count": len(grouped),
         "new_count": new_count,
@@ -1382,3 +1417,4 @@ def import_erp_goods_receipts(
         "confirmed": confirmed_cnt,
         "items": preview_items,
     }
+

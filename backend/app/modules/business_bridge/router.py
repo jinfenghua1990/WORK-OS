@@ -11,7 +11,7 @@ from app.modules.foundation.models import BusinessLine, Entity, User
 from app.modules.foundation.service import write_audit_log
 from app.modules.ledger.models import AccountingPeriod
 from app.modules.ledger.service import ensure_period_open
-from app.modules.evidence.models import ImportRawRow
+from app.modules.evidence.invoice_projection import invoice_display_fields
 from app.modules.treasury.models import Invoice, InvoiceLine
 from .models import scope, targets, alloc, classify, revisions
 from .rules import validate_splits, state
@@ -218,36 +218,8 @@ def finance_view(db,inv):
         "allocations":views}
 
 
-def raw_invoice_fields_for(db, invoices):
-    """Project archived source cells for invoice list views without changing the source archive."""
-    batch_ids=sorted({inv.import_batch_id for inv in invoices if inv.import_batch_id is not None})
-    if not batch_ids:return {}
-    grouped:dict[tuple[int,str],dict[str,dict[str,object]]]={}
-    for raw in db.execute(select(ImportRawRow).where(ImportRawRow.batch_id.in_(batch_ids))
-            .order_by(ImportRawRow.row_number)).scalars():
-        payload=raw.raw_data or {}
-        fields=payload.get("fields",payload) if isinstance(payload,dict) else None
-        if not isinstance(fields,dict):continue
-        number=str(fields.get("数电发票号码") or "").strip()
-        if number in {"","-","--","—","——","/"}:number=str(fields.get("发票号码") or "").strip()
-        if not number:continue
-        kind="base" if payload.get("sheet")=="发票基础信息" else "detail"
-        bucket=grouped.setdefault((raw.batch_id,number),{"base":{},"detail":{}})[kind]
-        for name,value in fields.items():
-            text="" if value is None else str(value).strip()
-            if not text:continue
-            if kind=="base":bucket[name]=text
-            else:
-                values=bucket.setdefault(name,[])
-                if text not in values:values.append(text)
-    result={}
-    for key,parts in grouped.items():
-        merged={str(k):str(v) for k,v in parts["base"].items()}
-        for name,values in parts["detail"].items():
-            joined=" / ".join(values) if isinstance(values,list) else str(values)
-            merged[f"明细{name}" if name in {"金额","税额","价税合计"} else name]=joined
-        result[key]=merged
-    return result
+def raw_invoice_fields_for(db, invoices, storage=None):
+    return invoice_display_fields(db, invoices, storage)
 
 def claimed_exists():
     return select(classify.c.id).select_from(classify).join(alloc,classify.c.allocation_id==alloc.c.id).where(

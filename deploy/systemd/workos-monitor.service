@@ -1,0 +1,19 @@
+[Unit]
+Description=WORK-OS independent capacity and health monitoring
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=workos-ops
+Group=workos-ops
+UMask=0077
+WorkingDirectory=/opt/work-os/backend
+EnvironmentFile=/etc/work-os/ops.env
+ExecStart=/opt/work-os/.venv/bin/python -m app.ops.monitor --state-file /var/lib/workos-ops/monitor.json
+StateDirectory=workos-ops
+TimeoutStartSec=3min
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true

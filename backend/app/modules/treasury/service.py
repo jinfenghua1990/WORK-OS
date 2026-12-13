@@ -12,6 +12,8 @@ from sqlalchemy.orm import Session
 from app.core.errors import AppError
 from app.core.precision import parse_decimal, quantize_money, quantize_rate, quantize_tax_rate
 from app.core.storage import StorageBackend
+from app.modules.evidence.raw_payloads import RawPayloadReader
+from app.modules.evidence.bank_projection import BANK_DISPLAY_KEY, BANK_HEADERS_KEY
 from app.modules.evidence.models import EvidenceFile, EvidenceLink, ImportBatch, ImportRawRow, ImportStagedRow
 from app.modules.foundation.deps import CurrentUser
 from app.modules.foundation.models import BusinessLine, Currency, Entity, Party
@@ -2789,7 +2791,11 @@ def sync_from_posted_imports(
         stmt = stmt.where(ImportBatch.entity_id == entity_id)
     batches = db.execute(stmt).scalars().all()
 
+    # Serialize synchronization across workers; both old and new source keys remain stable.
+    db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended("bank-import-sync", 0))))
     seen_bank_keys: set[tuple[int, str]] = set()
+    seen_bank_identities: set[tuple[int, str]] = set()
+    from app.modules.evidence.bank_identity import bank_identity
 
     bank_accounts_created = 0
     bank_tx_created = 0
@@ -2799,6 +2805,7 @@ def sync_from_posted_imports(
     red_linked = 0
     parties_created = 0
 
+    reader = RawPayloadReader()
     for batch in batches:
         eff_entity_id = batch.entity_id or default_entity.id
         staged_rows = db.execute(
@@ -2814,7 +2821,14 @@ def sync_from_posted_imports(
         if batch.batch_type == "bank_statement":
             for staged, raw in staged_rows:
                 norm = staged.normalized_data or {}
-                raw_d = raw.raw_data or {}
+                if norm.get("dedup_skipped"):
+                    bank_tx_skipped += 1
+                    continue
+                raw_d = reader.read(raw) or {}
+                identity = bank_identity(norm, raw_d)
+                if identity and (eff_entity_id, identity) in seen_bank_identities:
+                    bank_tx_skipped += 1
+                    continue
                 acct_ref = (norm.get("account") or raw_d.get("账户") or "DEFAULT").strip()
                 ba = db.execute(
                     select(BankAccount).where(
@@ -2848,13 +2862,15 @@ def sync_from_posted_imports(
                     bank_tx_skipped += 1
                     continue
                 dup = db.execute(
-                    select(BankTransaction.id).where(
+                    select(BankTransaction.import_batch_id).where(
                         BankTransaction.entity_id == eff_entity_id,
                         BankTransaction.source_system == "import",
                         BankTransaction.source_key == source_key,
                     )
-                ).scalar_one_or_none()
-                if dup:
+                ).first()
+                if dup is not None:
+                    if identity and dup[0] == batch.id:
+                        seen_bank_identities.add((eff_entity_id, identity))
                     seen_bank_keys.add((eff_entity_id, source_key))
                     bank_tx_skipped += 1
                     continue
@@ -2905,6 +2921,8 @@ def sync_from_posted_imports(
                     )
                 )
                 seen_bank_keys.add((eff_entity_id, source_key))
+                if identity:
+                    seen_bank_identities.add((eff_entity_id, identity))
                 bank_tx_created += 1
 
 
@@ -3141,13 +3159,24 @@ def _bank_original_rows(
     ):
         norm = staged.normalized_data or {}
         key = str(staged.source_key or norm.get("source_key") or f"batch{staged.batch_id}:r{staged.row_number}").strip()[:128]
-        by_key.setdefault((staged.batch_id, key), raw)
+        by_key.setdefault((staged.batch_id, key), (raw, norm))
     result = {}
     grids = {}
+    reader = RawPayloadReader(storage)
     for tx in rows:
         batch = batches.get(tx.import_batch_id)
-        raw = by_key.get((tx.import_batch_id, tx.source_key))
-        if not batch or not raw or batch.evidence_file_id != tx.evidence_file_id:
+        entry = by_key.get((tx.import_batch_id, tx.source_key))
+        if not batch or not entry or batch.evidence_file_id != tx.evidence_file_id:
+            continue
+        raw, norm = entry
+        cells = norm.get(BANK_DISPLAY_KEY)
+        headers = (batch.summary_json or {}).get(BANK_HEADERS_KEY)
+        if BANK_DISPLAY_KEY in norm:
+            if isinstance(cells, list) and isinstance(headers, list) and headers:
+                source_file=evidence_files.get(batch.evidence_file_id)
+                result[tx.id]=(headers + [""] * max(0,len(cells)-len(headers)),cells,
+                               batch.batch_code,source_file.original_filename if source_file else "")
+            # A None display means no safe original presentation was found at import.
             continue
         if batch.evidence_file_id not in grids:
             try:
@@ -3161,7 +3190,7 @@ def _bank_original_rows(
         index = raw.row_number - 1
         if headers and 0 <= index < len(original):
             cells, parsed = original[index]
-            if parsed == raw.raw_data:
+            if parsed == reader.read(raw):
                 # Extra cells without a header must still remain visible.
                 source_file = evidence_files.get(batch.evidence_file_id)
                 result[tx.id] = (

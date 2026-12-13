@@ -85,7 +85,7 @@ def test_authenticated_monitor_shows_production_runtime_without_connection_detai
     })
     app = create_app(settings)
     db = Mock()
-    db.execute.return_value.one.side_effect = [("18.1", "42 MB"), (0, 0), (0, None)]
+    db.execute.return_value.one.side_effect = [("18.1", "42 MB", 42_000_000), (0, 0), (0, None)]
     db.execute.return_value.fetchall.return_value = []
     db.execute.return_value.scalar.return_value = 0
     monkeypatch.setattr("app.main.check_db_health", lambda _: (True, "0034_advance_split"))
@@ -98,6 +98,8 @@ def test_authenticated_monitor_shows_production_runtime_without_connection_detai
         data = response.json()
         assert data["app_port"] == 8087
         assert data["db"]["version"] == "18.1"
+        assert data["capacity"]["business"]["used_bytes"] == 42_000_000
+        assert data["capacity"]["business"]["used_pct"] == 8.4
         assert data["alembic_revision"] == "0034_advance_split"
         runtime = data["runtime"]
         assert runtime["environment"] == "production"
