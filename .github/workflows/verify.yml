@@ -68,9 +68,38 @@ jobs:
           python -m compileall -q app
           if grep -R -n -E --include='*.py' '\.raw_data([^[:alnum:]_]|$)' app/ | grep -vE 'app/modules/evidence/(raw_payloads|archive_admin)\.py:'; then exit 1; fi
           python -m pytest -q tests/test_runtime_regressions.py tests/test_precision.py tests/test_invoice_workbook.py tests/test_business_bridge_rules.py tests/test_request_performance.py tests/test_raw_payload_archive.py tests/test_database_capacity.py
-      - name: Migrate isolated PostgreSQL and verify data rebuild
+      - name: Migrate isolated PostgreSQL
         working-directory: backend
         run: |
           python -m alembic upgrade head
           python -m alembic -c alembic-evidence.ini upgrade head
+      - name: Exercise backup and restore of both databases and local originals
+        working-directory: backend
+        env:
+          RAW_DB_ENABLED: "true"
+          PYTHONPATH: .
+          DB01_CONTAINER: ${{ job.services.postgres.id }}
+          DB02_CONTAINER: ${{ job.services['raw-postgres'].id }}
+        run: |
+          set -euo pipefail
+          test -n "$DB01_CONTAINER" && test -n "$DB02_CONTAINER"
+          test "$DB01_CONTAINER" != "$DB02_CONTAINER"
+          drill=$(mktemp -d)
+          python tests/dual_backup_drill.py seed --objects "$drill/source-objects" --manifest "$drill/manifest.json"
+          # No writers run during these snapshots. DB01 first, then immutable DB02 and files.
+          docker exec "$DB01_CONTAINER" pg_dump -U workos -Fc -d workos_v2_test > "$drill/business.dump"
+          docker exec "$DB02_CONTAINER" pg_dump -U workos -Fc -d workos_raw_test > "$drill/raw.dump"
+          tar -C "$drill/source-objects" -cf "$drill/objects.tar" .
+          (cd "$drill" && sha256sum business.dump raw.dump objects.tar > SHA256SUMS && sha256sum -c SHA256SUMS)
+          # Restore only into newly-created isolated databases; never overwrite the sources.
+          docker exec "$DB01_CONTAINER" createdb -U workos workos_v2_restore_test
+          docker exec "$DB02_CONTAINER" createdb -U workos workos_raw_restore_test
+          docker exec -i "$DB01_CONTAINER" pg_restore -U workos --exit-on-error -d workos_v2_restore_test < "$drill/business.dump"
+          docker exec -i "$DB02_CONTAINER" pg_restore -U workos --exit-on-error -d workos_raw_restore_test < "$drill/raw.dump"
+          mkdir "$drill/restored-objects"
+          tar -C "$drill/restored-objects" -xf "$drill/objects.tar"
+          python tests/dual_backup_drill.py verify --objects "$drill/restored-objects" --manifest "$drill/manifest.json"
+      - name: Verify data rebuild and fault protection
+        working-directory: backend
+        run: |
           python -m pytest -q tests/test_data_rebuild.py tests/test_login_identifiers.py tests/test_health_and_db.py tests/test_dual_raw_database.py
