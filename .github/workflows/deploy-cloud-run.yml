@@ -58,7 +58,8 @@ jobs:
           python - <<'PY'
           import os
           import sys
-          from app.core.deployment_targets import production_targets
+          from app.core.deployment_targets import production_targets, check_raw_runtime_permissions, check_business_runtime_permissions
+          from sqlalchemy import create_engine
           import boto3
           from botocore.exceptions import ClientError
           from alembic import command
@@ -87,6 +88,18 @@ jobs:
               command.upgrade(Config("alembic-evidence.ini"), "head")
           os.environ["ALEMBIC_DATABASE_URL"] = targets["business_migration"].render_as_string(hide_password=False)
           command.upgrade(Config("alembic.ini"), "head")
+          if targets["raw_enabled"]:
+              # Check the actual runtime role after migration using only read-only privilege queries.
+              for url, check in (
+                    (os.environ["DATABASE_URL"], check_business_runtime_permissions),
+                    (os.environ["RAW_DATABASE_URL"], check_raw_runtime_permissions)):
+                  engine = create_engine(url, hide_parameters=True)
+                  try:
+                      with engine.connect() as conn:
+                          check(conn)
+                  finally:
+                      engine.dispose()
+              print("Dual application role checks passed")
           PY
 
       - name: Authenticate to Google Cloud with Workload Identity Federation
