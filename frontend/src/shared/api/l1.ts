@@ -12,6 +12,27 @@ export interface HealthResponse {
   stage: number;
 }
 
+export type CapacityLevel = "normal" | "notice" | "warning" | "critical" | "unknown" | "not_configured";
+
+export interface DatabaseCapacity {
+  level: CapacityLevel;
+  configured: boolean;
+  enabled: boolean;
+  used_bytes: number | null;
+  budget_bytes: number;
+  used_pct: number | null;
+  remaining_bytes: number | null;
+}
+
+export interface DatabaseCapacityReport {
+  checked_at: string;
+  measurement: "pg_database_size";
+  budget_unit: "decimal_mb";
+  thresholds: number[];
+  business: DatabaseCapacity;
+  raw: DatabaseCapacity;
+}
+
 export interface SystemMonitorResponse {
   status: string;
   checked_at: string;
@@ -40,6 +61,7 @@ export interface SystemMonitorResponse {
     connections_idle: number;
     connections_total: number;
   };
+  capacity?: DatabaseCapacityReport;
   disk: {
     drive: string;
     free_gb: number;
@@ -294,6 +316,7 @@ export const l1Api = {
   health: () => pendingHealth ??= req<HealthResponse>("/api/v1/health")
     .finally(() => { pendingHealth = undefined; }),
   monitor: () => req<SystemMonitorResponse>("/api/v1/system/monitor"),
+  databaseCapacity: () => req<DatabaseCapacityReport>("/api/v1/system/database-capacity", { cache: "no-store" }),
   roadmap: () => req<{ current_stage: number; stages: RoadmapStage[] }>("/api/v1/meta/roadmap"),
   me: () => req<UserProfile>("/api/v1/foundation/auth/me"),
   login: (username: string, password: string) =>
