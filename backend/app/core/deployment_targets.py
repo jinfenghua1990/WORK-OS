@@ -83,6 +83,34 @@ def production_targets(env):
             "raw_migration": raw_migration.set(drivername="postgresql+psycopg")}
 
 
+def check_raw_runtime_permissions(connection):
+    """Require append-only DB02 app privileges; reject an owner/admin runtime role."""
+    from sqlalchemy import text
+    checks = connection.execute(text("""
+        SELECT has_schema_privilege('workos_evidence', 'USAGE'),
+               has_table_privilege('workos_evidence.workos_raw_payload_chunks', 'SELECT'),
+               has_table_privilege('workos_evidence.workos_raw_payload_chunks', 'INSERT'),
+               has_table_privilege('workos_evidence.workos_raw_payload_chunks', 'UPDATE'),
+               has_table_privilege('workos_evidence.workos_raw_payload_chunks', 'DELETE'),
+               has_table_privilege('workos_evidence.workos_raw_payload_chunks', 'TRUNCATE'),
+               has_schema_privilege('workos_evidence', 'CREATE')
+    """)).one()
+    if not all(checks[:3]) or any(checks[3:]):
+        raise RuntimeError("DB02 app role must have schema USAGE and table SELECT/INSERT only")
+
+
+def check_business_runtime_permissions(connection):
+    """Block deployment if essential business tables cannot be accessed."""
+    from sqlalchemy import text
+    allowed = connection.execute(text("""
+        SELECT has_table_privilege('public.users', 'SELECT') AND bool_and(has_table_privilege(t, p))
+        FROM unnest(ARRAY['public.import_batches','public.import_raw_rows','public.invoices','public.goods_receipts']) AS tables(t)
+        CROSS JOIN unnest(ARRAY['SELECT','INSERT','UPDATE']) AS privileges(p)
+    """)).scalar_one()
+    if not allowed:
+        raise RuntimeError("DB01 runtime role lacks required application privileges")
+
+
 if __name__ == "__main__":
     try:
         result = production_targets(os.environ)
