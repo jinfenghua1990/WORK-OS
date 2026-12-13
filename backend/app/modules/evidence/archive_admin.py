@@ -12,7 +12,11 @@ from sqlalchemy import select
 from app.core.config import get_settings
 from app.core.database import SessionLocal
 from app.core.storage import get_storage_backend
-from app.modules.evidence.models import EvidenceFile, ImportBatch, ImportRawRow
+from app.modules.evidence.models import ImportBatch, ImportRawRow, ImportStagedRow
+from app.modules.evidence.invoice_projection import DISPLAY_KEY, project_invoice_rows
+from app.modules.evidence.bank_projection import BANK_DISPLAY_KEY, BANK_HEADERS_KEY, bank_display_grid, bank_display_cells
+from app.modules.evidence import service as evidence
+from app.modules.evidence.raw_db import serialize
 from app.modules.evidence.raw_payloads import RawPayloadReader, prepare_payloads
 from app.modules.evidence.original_view import summarize_raw
 
@@ -31,22 +35,32 @@ def change_batch(db, storage, batch_id: int, *, apply: bool = False, restore: bo
     refs = sum(row.raw_archive_ref is not None for row in rows)
     result = {"batch_id": batch_id, "raw_rows": len(rows), "archived_rows": refs,
               "requested": "restore" if restore else "archive", "applied": False}
-    if not apply or not rows:
+    if not rows:
         return result
-    if restore and not refs or not restore and refs == len(rows):
-        return result
-    if not restore and refs:
+    if not restore and 0 < refs < len(rows):
         raise RuntimeError("Mixed archive state: restore the batch before re-archiving")
     if [row.row_number for row in rows] != list(range(1, len(rows)+1)):
         raise RuntimeError("Non-contiguous original row numbers; refusing archive")
     reader = RawPayloadReader(storage)
     original = [reader.read(row) for row in rows]
+    ef, data = evidence.download_evidence_bytes(db, storage, batch.evidence_file_id)
+    if batch.batch_type.startswith("invoice_register_"):
+        from app.modules.treasury import invoice_import
+        entity = invoice_import.entity_for(db, batch.entity_id)
+        direction = batch.batch_type.removeprefix("invoice_register_")
+        parsed = invoice_import.parse(data, direction, entity)["raw_rows"]
+    else:
+        filename = (batch.summary_json or {}).get("uploaded_filename") or ef.original_filename
+        parsed = evidence._parse_tabular_rows(data, filename)
+    if original != parsed:
+        raise RuntimeError("Original rows differ from the verified original file; refusing archive/restore")
+    result["original_verified"] = True
+    result["original_json_bytes"] = sum(len(serialize(row).encode("utf-8")) for row in original)
+    if not apply or (restore and not refs) or (not restore and refs == len(rows)):
+        return result
     if restore:
         prepared = [(payload, None) for payload in original]
     else:
-        ef = db.get(EvidenceFile, batch.evidence_file_id)
-        if ef is None:
-            raise RuntimeError("Original evidence file missing")
         prepared = prepare_payloads(batch_id, original, storage, enabled=True, batch_code=batch.batch_code, file_sha256=ef.sha256)
     for row, (payload, ref) in zip(rows, prepared, strict=True):
         row.raw_data = payload
@@ -54,6 +68,18 @@ def change_batch(db, storage, batch_id: int, *, apply: bool = False, restore: bo
     checked = RawPayloadReader(storage)
     if [checked.read(row) for row in rows] != original:
         raise RuntimeError("Round-trip verification failed")
+    if batch.batch_type == "bank_statement":
+        grid=bank_display_grid(data,ef.original_filename)
+        batch.summary_json={**(batch.summary_json or {}),BANK_HEADERS_KEY:grid[0]}
+        by_number={row.row_number:payload for row,payload in zip(rows,original)}
+        for staged in db.scalars(select(ImportStagedRow).where(ImportStagedRow.batch_id == batch_id)):
+            if staged.row_number in by_number:
+                staged.normalized_data={**staged.normalized_data,BANK_DISPLAY_KEY:bank_display_cells(grid,staged.row_number,by_number[staged.row_number])}
+    if batch.batch_type.startswith("invoice_register_"):
+        displays = project_invoice_rows(original)
+        for staged in db.scalars(select(ImportStagedRow).where(ImportStagedRow.batch_id == batch_id)):
+            if staged.source_key in displays:
+                staged.normalized_data = {**staged.normalized_data, DISPLAY_KEY: displays[staged.source_key]}
     batch.summary_json = {**(batch.summary_json or {}), "original_summary": summarize_raw(original, batch.batch_type)}
     db.flush()
     result["applied"] = True
