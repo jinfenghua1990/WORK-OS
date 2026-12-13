@@ -43,6 +43,30 @@ jobs:
                   print("GCP_STEP_FAIL:",args[0],args[1],args[2],reason,flush=True)
                   raise SystemExit(p.returncode)
               return p
+          def benchmark_logs(job):
+              filt='resource.type="cloud_run_job" AND resource.labels.job_name="'+job+'" AND resource.labels.location="'+region+'"'
+              log=call(["logging","read",filt,"--project="+project,"--limit=100","--freshness=1d","--format=json"],allow=True)
+              if log.returncode:
+                  err=log.stderr.lower()
+                  reason=next((x for x in ["permission_denied","permission denied","logging.logentries.list","unauthenticated","not found","invalid argument"] if x in err),"logging read failed")
+                  print("Cloud Logging read error:",reason,flush=True)
+                  return None
+              entries=json.loads(log.stdout)
+              found=[]
+              for entry in entries:
+                  payload=entry.get("textPayload") or (entry.get("jsonPayload") or {}).get("message","")
+                  if isinstance(payload,str) and payload.startswith("BENCH_RESULT "):
+                      data=json.loads(payload[len("BENCH_RESULT "):])
+                      if isinstance(data,dict) and ("database" in data or "business_count_match" in data or "error" in data):
+                          found.append("BENCH_RESULT "+json.dumps(data))
+              print("Cloud Logging entries:",len(entries),"benchmark records:",len(found),flush=True)
+              return found
+          previous=benchmark_logs("work-os-db-bench-49088781291")
+          if previous is None: raise SystemExit("Existing deployment identity cannot read Cloud Logging; no new job started")
+          if previous:
+              for line in reversed(previous): print(line,flush=True)
+              if len(previous)>=3: raise SystemExit(0)
+              if any('"error"' in x and '"database"' not in x for x in previous): raise SystemExit(1)
           revision=call(["run","services","describe","work-os-production",*base,"--format=value(status.latestReadyRevisionName)"]).stdout.strip()
           if not revision.startswith("work-os-production-"): raise SystemExit("Unexpected revision")
           image=call(["run","revisions","describe",revision,*base,"--format=value(status.imageDigest)"]).stdout.strip()
@@ -63,12 +87,7 @@ jobs:
                   print("Cloud Run execution status:",p.returncode,flush=True)
                   found=[]
                   for _ in range(5):
-                      log=call(["run","jobs","logs","read",name,*base,"--limit=100","--format=json"],allow=True)
-                      if log.returncode==0:
-                          try:
-                              entries=json.loads(log.stdout)
-                              found=[x.get("textPayload","") for x in entries if x.get("textPayload","").startswith("BENCH_RESULT ")]
-                          except Exception: pass
+                      found=benchmark_logs(name) or []
                       if len(found)>=3 or any('"error"' in x and '"database"' not in x for x in found): break
                       time.sleep(5)
                   for line in reversed(found): print(line,flush=True)
