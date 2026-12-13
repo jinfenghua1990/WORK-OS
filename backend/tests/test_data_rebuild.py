@@ -53,7 +53,9 @@ def invoke(db, storage, entity_id, batch_id, plan, actor):
 
 
 @pytest.mark.parametrize("direction", ["input", "output"])
-def test_invoice_rebuild_original_preserved_and_rollback(ctx, monkeypatch, direction):
+@pytest.mark.parametrize("archived", [False, True])
+def test_invoice_rebuild_original_preserved_and_rollback(ctx, monkeypatch, direction, archived):
+    monkeypatch.setattr(get_settings(), "raw_db_enabled", archived)
     db, storage, entity, actor = ctx
     data = workbook(direction, number=f"2026{secrets.token_hex(4)}123", entity_name=entity.name, entity_tax_id=entity.tax_id)
     draft = invoice_import.preview_upload(db, storage, data, "invoice.xlsx", "application/xlsx", entity.id, direction, actor)
@@ -65,6 +67,12 @@ def test_invoice_rebuild_original_preserved_and_rollback(ctx, monkeypatch, direc
     evidence_id = batch.evidence_file_id
     raw = list(db.scalars(select(ImportRawRow.id).where(ImportRawRow.batch_id == batch_id).order_by(ImportRawRow.id)))
     assert raw
+    from app.modules.evidence.raw_payloads import RawPayloadReader
+    rows = list(db.scalars(select(ImportRawRow).where(ImportRawRow.batch_id == batch_id)))
+    assert all((row.raw_archive_ref is not None) == archived for row in rows)
+    assert all(RawPayloadReader(storage).read(row) for row in rows)
+    from app.modules.business_bridge.router import raw_invoice_fields_for
+    assert raw_invoice_fields_for(db, [original], storage)[(batch_id, original.invoice_no)]
     plan = service.preview(db, storage, entity.id, batch_id)
     assert plan["can_rebuild"], plan
 
@@ -123,9 +131,25 @@ def make_sales_batch(db, storage, entity, actor, token):
     assert coffee.sync_sales_ledger_from_imports(db, entity_id=entity.id, batch_ids=[batch.id], actor=actor).orders_created == 1
     return batch.id
 
-def test_sales_rebuild_only_selected_batch_and_dispatch_block(ctx):
+@pytest.mark.parametrize("archived", [False, True])
+def test_sales_rebuild_only_selected_batch_and_dispatch_block(ctx, archived):
     db, storage, entity, actor = ctx
     selected, other = (make_sales_batch(db, storage, entity, actor, secrets.token_hex(5)) for _ in range(2))
+    if archived:
+        from app.modules.evidence.archive_admin import change_batch
+        from app.modules.evidence.raw_payloads import RawPayloadReader
+        row = db.scalar(select(ImportRawRow).where(ImportRawRow.batch_id == selected))
+        raw_id, original = row.id, row.raw_data.copy()
+        assert change_batch(db, storage, selected)["applied"] is False
+        assert change_batch(db, storage, selected, apply=True)["applied"]
+        db.commit()
+        assert db.get(ImportRawRow, raw_id).raw_data == {}
+        assert RawPayloadReader(storage).read(db.get(ImportRawRow, raw_id)) == original
+        assert change_batch(db, storage, selected, apply=True, restore=True)["applied"]
+        db.commit()
+        assert db.get(ImportRawRow, raw_id).raw_data == original
+        assert change_batch(db, storage, selected, apply=True)["applied"]
+        db.commit()
     old_id = db.scalar(select(SalesOrderLedger.id).where(SalesOrderLedger.import_batch_id == selected))
     other_id = db.scalar(select(SalesOrderLedger.id).where(SalesOrderLedger.import_batch_id == other))
     plan = service.preview(db, storage, entity.id, selected)
