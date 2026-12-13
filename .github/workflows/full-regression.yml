@@ -64,4 +64,5 @@ jobs:
         run: |
           python -m alembic upgrade head
           python -m alembic -c alembic-evidence.ini upgrade head
+          PYTHONPATH=. python tests/seed_full_regression.py
           python -m pytest -q
