@@ -68,6 +68,7 @@ def test_health_and_roadmap_against_postgres_test_db(caplog) -> None:
 
             assert client.get("/api/v1/system/monitor").status_code == 401
             assert client.get("/api/v1/system/database-capacity").status_code == 401
+            assert client.get("/api/v1/system/capacity-trend").status_code == 401
             assert client.get("/api/v1/evidence/consistency/batches").status_code == 401
             assert client.get("/api/v1/evidence/consistency/unreferenced-chunks").status_code == 401
             app.dependency_overrides[get_current_user] = lambda: CurrentUser(
@@ -86,6 +87,11 @@ def test_health_and_roadmap_against_postgres_test_db(caplog) -> None:
                     assert cap["raw"]["level"] == "not_configured"
                 assert cap["business"]["budget_bytes"] == 500_000_000
                 assert cap["thresholds"] == [70, 80, 90]
+                trend = client.get("/api/v1/system/capacity-trend")
+                assert trend.status_code == 200
+                assert trend.json()["status"] == "ok"
+                assert trend.json()["business"]["status"] == "insufficient"
+                assert trend.headers["Cache-Control"] == "no-store"
                 monitor_res = client.get("/api/v1/system/monitor")
                 assert latest_metrics("/api/v1/system/monitor")["sql_count"] == 6
                 for endpoint in ("summary", "users", "parties"):

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import date, datetime
 
-from sqlalchemy import Date, DateTime, Integer, String, func
+from sqlalchemy import BigInteger, CheckConstraint, Date, DateTime, Integer, String, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
@@ -25,3 +25,16 @@ class SystemMeta(Base):
         onupdate=func.now(),
         nullable=False,
     )
+
+
+class OpsCapacitySample(Base):
+    """One non-business capacity observation per project and UTC day."""
+
+    __tablename__ = "ops_capacity_samples"
+    __table_args__ = (CheckConstraint("used_bytes >= 0", name="ops_capacity_nonnegative"),)
+
+    target_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    sample_day: Mapped[date] = mapped_column(Date, primary_key=True)
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    used_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+

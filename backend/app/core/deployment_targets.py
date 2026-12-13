@@ -103,7 +103,8 @@ def check_business_runtime_permissions(connection):
     """Block deployment if essential business tables cannot be accessed."""
     from sqlalchemy import text
     allowed = connection.execute(text("""
-        SELECT has_table_privilege('public.users', 'SELECT') AND bool_and(has_table_privilege(t, p))
+        SELECT has_table_privilege('public.users', 'SELECT')
+               AND has_table_privilege('public.ops_capacity_samples', 'SELECT') AND bool_and(has_table_privilege(t, p))
         FROM unnest(ARRAY['public.import_batches','public.import_raw_rows','public.invoices','public.goods_receipts']) AS tables(t)
         CROSS JOIN unnest(ARRAY['SELECT','INSERT','UPDATE']) AS privileges(p)
     """)).scalar_one()
