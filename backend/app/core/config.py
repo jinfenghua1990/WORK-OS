@@ -36,6 +36,12 @@ class Settings(BaseSettings):
     db_pool_use_lifo: bool = False
     request_performance_logging: bool = True
 
+    # Raw evidence DB is independent of the business DB. Opt-in after both schemas are deployed.
+    raw_database_url: str | None = None
+    raw_test_database_url: str | None = None
+    raw_db_enabled: bool = False
+    raw_db_pool_size: int = Field(default=2, ge=1, le=20)
+    raw_db_max_overflow: int = Field(default=2, ge=0, le=20)
     storage_backend: Literal["local", "r2"] = "local"
     local_storage_root: Path = Path("./.local/storage")
 
@@ -48,7 +54,7 @@ class Settings(BaseSettings):
     base_currency: str = "CNY"
     auth_secret_key: str = Field(min_length=16)
 
-    @field_validator("database_url", "test_database_url")
+    @field_validator("database_url", "test_database_url", "raw_database_url", "raw_test_database_url")
     @classmethod
     def reject_non_postgres(cls, value: str | None) -> str | None:
         if value is None:
@@ -68,6 +74,8 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_storage_config(self) -> "Settings":
+        if self.raw_db_enabled and not (self.raw_test_database_url if self.app_env == "test" else self.raw_database_url):
+            raise ValueError("RAW_DB_ENABLED requires a distinct raw evidence database URL")
         if self.storage_backend == "r2":
             missing = [
                 name
