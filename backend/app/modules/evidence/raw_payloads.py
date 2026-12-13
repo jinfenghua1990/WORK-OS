@@ -61,6 +61,48 @@ class RawPayloadReader:
         self.raw_db = raw_db
         self.cache = OrderedDict()
 
+    def iter_rows(self, rows):
+        """Preserve original order while fetching up to eight chunks per round trip."""
+        pending = []
+        keys = set()
+
+        def flush():
+            try:
+                missing = keys.difference(self.cache)
+                if missing:
+                    if self.raw_db is None:
+                        self.raw_db = RawDatabase()
+                    for key, payload in self.raw_db.read_chunks(sorted(missing)).items():
+                        if payload.get("version") != 2 or digest(serialize(payload)) != key:
+                            raise ValueError("Raw reference hash mismatch")
+                        self.cache[key] = payload
+                    # Keep every chunk required by this group in the bounded cache.
+                    for key in list(self.cache):
+                        if len(self.cache) <= MAX_CACHE_CHUNKS:
+                            break
+                        if key not in keys:
+                            del self.cache[key]
+            except Exception as exc:
+                raise AppError("RAW_ARCHIVE_READ_FAILED", "原始凭证库缺失或校验失败，已停止读取与重建", status_code=503) from exc
+            for row in pending:
+                yield self.read(row)
+
+        for row in rows:
+            ref = row.raw_archive_ref
+            key = ref.get("sha256") if isinstance(ref, dict) else None
+            if key is not None and (not isinstance(key, str) or len(key) != 64 or any(c not in "0123456789abcdef" for c in key)):
+                raise AppError("RAW_ARCHIVE_READ_FAILED", "原始凭证引用无效", status_code=503)
+            if pending and (len(pending) >= MAX_ROWS * MAX_CACHE_CHUNKS or
+                            key is not None and key not in keys and len(keys) >= MAX_CACHE_CHUNKS):
+                yield from flush()
+                pending.clear()
+                keys.clear()
+            pending.append(row)
+            if key is not None:
+                keys.add(key)
+        if pending:
+            yield from flush()
+
     def read(self, row):
         ref = row.raw_archive_ref
         if ref is None:
