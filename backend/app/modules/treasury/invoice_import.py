@@ -9,6 +9,8 @@ from app.core.errors import AppError
 from app.modules.foundation.models import Entity
 from app.modules.foundation.service import write_audit_log
 from app.modules.evidence import service as evidence
+from app.modules.evidence.raw_payloads import RawPayloadReader, prepare_payloads
+from app.modules.evidence.original_view import summarize_raw
 from app.modules.evidence.models import EvidenceFile, EvidenceLink, ImportBatch, ImportRawRow, ImportStagedRow
 from app.modules.treasury import service
 from app.modules.treasury.models import Invoice, InvoiceLine
@@ -79,12 +81,13 @@ def preview_upload(db,storage,data,filename,content_type,entity_id,direction,act
     batch=ImportBatch(batch_code=f"INV-{uuid4().hex[:24]}",entity_id=entity_id,batch_type=f"invoice_register_{direction}",
         evidence_file_id=ef.id,status="uploaded" if errors else "validated",total_rows=len(records),
         valid_rows=sum(r["status"]!="conflict" for r in records),error_rows=len(errors),
-        summary_json={"direction":direction,"invoice_register_v1":True,"errors":errors},created_by=actor.id)
+        summary_json={"direction":direction,"invoice_register_v1":True,"errors":errors,"original_summary":summarize_raw(parsed["raw_rows"],f"invoice_register_{direction}")},created_by=actor.id)
     db.add(batch);db.flush()
     db.add(EvidenceLink(evidence_file_id=ef.id,target_type="import_batch",target_id=str(batch.id),relation_role="source_file",created_by=actor.id))
     raw_index={}
-    for idx,raw in enumerate(parsed["raw_rows"],1):
-        row=ImportRawRow(batch_id=batch.id,row_number=idx,raw_data=raw)
+    prepared=prepare_payloads(batch.id,parsed["raw_rows"],storage,batch_code=batch.batch_code,file_sha256=ef.sha256)
+    for idx,(raw,(inline,ref)) in enumerate(zip(parsed["raw_rows"],prepared),1):
+        row=ImportRawRow(batch_id=batch.id,row_number=idx,raw_data=inline,raw_archive_ref=ref)
         db.add(row);db.flush()
         if raw["sheet"]=="发票基础信息": raw_index[raw["source_row"]]=(row.id,idx)
     for r in records:
@@ -114,7 +117,11 @@ def confirm(db,storage,batch_id,actor,*,commit=True):
     if direction not in ("input","output"): fail("批次方向信息缺失，无法确认")
     ef,data=evidence.download_evidence_bytes(db,storage,batch.evidence_file_id)
     if ef.entity_id not in (None,entity.id) or evidence.infer_batch_type(ef.file_category,"")!=f"invoice_{direction}": fail("原件主体或方向已冲突")
-    records,errors=classify(db,entity.id,direction,parse(data,direction,entity))
+    parsed=parse(data,direction,entity)
+    reader=RawPayloadReader(storage)
+    raw_rows=list(db.scalars(select(ImportRawRow).where(ImportRawRow.batch_id==batch.id).order_by(ImportRawRow.row_number)))
+    if [reader.read(row) for row in raw_rows]!=parsed["raw_rows"]: fail("原始行与完整原件不一致，禁止确认")
+    records,errors=classify(db,entity.id,direction,parsed)
     if errors: fail("；".join(errors[:10]))
     created=0; duplicates=0
     # Blue first; a red invoice with explicit reference must resolve without over-reversal.
