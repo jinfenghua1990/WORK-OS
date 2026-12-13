@@ -66,3 +66,22 @@ def test_distinct_database_guard():
     assert target_url(settings)==settings.raw_database_url
     settings.database_url="postgresql://postgres:pwd@db.project2.supabase.co/postgres"
     with pytest.raises(RuntimeError): target_url(settings)
+
+
+def test_bounded_bulk_read_keeps_order_and_checks_hash():
+    class BulkStore(MemoryStore):
+        calls = []
+        def read_chunks(self, keys):
+            self.calls.append(len(keys))
+            return {key: self.values[key] for key in keys}
+        def read_chunk(self, key):
+            raise AssertionError("Bulk reader must not fall back to a round trip per chunk")
+    store = BulkStore()
+    raw = [{"index": i} for i in range(MAX_ROWS * 8 + 1)]
+    rows = make_rows(123, prepare(store, raw))
+    assert list(RawPayloadReader(raw_db=store).iter_rows(rows)) == raw
+    assert store.calls == [8, 1]
+    key = rows[0].raw_archive_ref["sha256"]
+    store.values[key]["rows"][0][1]["index"] = -1
+    with pytest.raises(AppError):
+        list(RawPayloadReader(raw_db=store).iter_rows(rows))
