@@ -71,6 +71,8 @@ def test_invoice_rebuild_original_preserved_and_rollback(ctx, monkeypatch, direc
     rows = list(db.scalars(select(ImportRawRow).where(ImportRawRow.batch_id == batch_id)))
     assert all((row.raw_archive_ref is not None) == archived for row in rows)
     assert all(RawPayloadReader(storage).read(row) for row in rows)
+    from app.modules.business_bridge.router import raw_invoice_fields_for
+    assert raw_invoice_fields_for(db, [original], storage)[(batch_id, original.invoice_no)]
     plan = service.preview(db, storage, entity.id, batch_id)
     assert plan["can_rebuild"], plan
 
