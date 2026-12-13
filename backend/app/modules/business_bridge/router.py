@@ -12,6 +12,7 @@ from app.modules.foundation.service import write_audit_log
 from app.modules.ledger.models import AccountingPeriod
 from app.modules.ledger.service import ensure_period_open
 from app.modules.evidence.models import ImportRawRow
+from app.modules.evidence.raw_payloads import RawPayloadReader
 from app.modules.treasury.models import Invoice, InvoiceLine
 from .models import scope, targets, alloc, classify, revisions
 from .rules import validate_splits, state
@@ -211,14 +212,15 @@ def finance_view(db,inv):
         "allocations":views}
 
 
-def raw_invoice_fields_for(db, invoices):
+def raw_invoice_fields_for(db, invoices, storage=None):
     """Project archived source cells for invoice list views without changing the source archive."""
     batch_ids=sorted({inv.import_batch_id for inv in invoices if inv.import_batch_id is not None})
     if not batch_ids:return {}
     grouped:dict[tuple[int,str],dict[str,dict[str,object]]]={}
+    reader=RawPayloadReader(storage)
     for raw in db.execute(select(ImportRawRow).where(ImportRawRow.batch_id.in_(batch_ids))
             .order_by(ImportRawRow.row_number)).scalars():
-        payload=raw.raw_data or {}
+        payload=reader.read(raw) or {}
         fields=payload.get("fields",payload) if isinstance(payload,dict) else None
         if not isinstance(fields,dict):continue
         number=str(fields.get("数电发票号码") or "").strip()
