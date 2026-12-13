@@ -122,7 +122,7 @@ def confirm(db,storage,batch_id,actor,*,commit=True):
     parsed=parse(data,direction,entity)
     reader=RawPayloadReader(storage)
     raw_rows=list(db.scalars(select(ImportRawRow).where(ImportRawRow.batch_id==batch.id).order_by(ImportRawRow.row_number)))
-    if [reader.read(row) for row in raw_rows]!=parsed["raw_rows"]: fail("原始行与完整原件不一致，禁止确认")
+    if list(reader.iter_rows(raw_rows))!=parsed["raw_rows"]: fail("原始行与完整原件不一致，禁止确认")
     records,errors=classify(db,entity.id,direction,parsed)
     if errors: fail("；".join(errors[:10]))
     created=0; duplicates=0
