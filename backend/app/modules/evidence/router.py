@@ -147,10 +147,12 @@ def archive_batches(
     if not actor.roles.intersection(CONFIRM_ROLES):
         stmt = stmt.where(EvidenceFile.file_category != CONTRACT_CATEGORY)
     if category == "all":
-        counts = {}
-        for name, values in groups.items():
-            counts[name] = db.execute(select(func.count()).select_from(stmt.where(EvidenceFile.file_category.in_(values)).subquery())).scalar_one()
-        counts["other"] = db.execute(select(func.count()).select_from(stmt.where(EvidenceFile.file_category.not_in(tuple(c for group in groups.values() for c in group))).subquery())).scalar_one()
+        # One conditional aggregate instead of four sequential cross-region queries.
+        clauses = [func.count().filter(EvidenceFile.file_category.in_(values)).label(name)
+                   for name, values in groups.items()]
+        clauses.append(func.count().filter(EvidenceFile.file_category.not_in(
+            tuple(c for group in groups.values() for c in group))).label("other"))
+        counts = dict(db.execute(stmt.with_only_columns(*clauses, maintain_column_froms=True)).mappings().one())
         _audit_evidence_read(db, actor, "evidence.archive_list", category)
         return {"total": sum(counts.values()), "items": [], "category_counts": counts}
     if category in groups:
@@ -164,9 +166,10 @@ def archive_batches(
     raw_by_batch: dict[int, list[dict]] = {}
     if ids:
         reader = RawPayloadReader(storage)
-        for row in db.scalars(select(ImportRawRow).where(ImportRawRow.batch_id.in_(ids))
-                              .order_by(ImportRawRow.batch_id, ImportRawRow.row_number)):
-            raw_by_batch.setdefault(row.batch_id, []).append(reader.read(row))
+        rows = list(db.scalars(select(ImportRawRow).where(ImportRawRow.batch_id.in_(ids))
+                                .order_by(ImportRawRow.batch_id, ImportRawRow.row_number)))
+        for row, payload in zip(rows, reader.iter_rows(rows), strict=True):
+            raw_by_batch.setdefault(row.batch_id, []).append(payload)
     items = []
     for file, batch in pairs:
         item = EvidenceFileOut.model_validate(file)
@@ -179,6 +182,29 @@ def archive_batches(
         items.append({"file": item, "batch": ImportBatchOut.model_validate(batch) if batch else None, "original_summary": summary})
     _audit_evidence_read(db, actor, "evidence.archive_list", category, {"offset": offset, "limit": limit})
     return {"total": total, "items": items}
+
+
+@router.get("/consistency/batches")
+def check_original_consistency(
+    after_id: int = Query(default=0, ge=0),
+    limit: int = Query(default=3, ge=1, le=5),
+    _: CurrentUser = Depends(require_roles("owner")),
+    db: Session = Depends(get_db),
+    storage: StorageBackend = Depends(get_storage),
+) -> dict:
+    from app.modules.evidence.consistency import audit_batches
+    return audit_batches(db, storage, after_id=after_id, limit=limit)
+
+
+@router.get("/consistency/unreferenced-chunks")
+def check_unreferenced_chunks(
+    after_sha: str = Query(default="", pattern=r"^(|[0-9a-f]{64})$"),
+    limit: int = Query(default=100, ge=1, le=200),
+    _: CurrentUser = Depends(require_roles("owner")),
+    db: Session = Depends(get_db),
+) -> dict:
+    from app.modules.evidence.consistency import unreferenced_chunks
+    return unreferenced_chunks(db, after_sha=after_sha, limit=limit)
 
 
 @router.get("/files/{file_id}/original-grid")
@@ -411,7 +437,8 @@ def get_import_batch_detail(
     return ImportBatchDetailOut(
         batch=ImportBatchOut.model_validate(batch),
         evidence_file=EvidenceFileOut.model_validate(ef),
-        raw_rows=[ImportRawRowOut(id=r.id, row_number=r.row_number, raw_data=reader.read(r)) for r in raw_rows],
+        raw_rows=[ImportRawRowOut(id=r.id, row_number=r.row_number, raw_data=payload)
+                  for r, payload in zip(raw_rows, reader.iter_rows(raw_rows), strict=True)],
         staged_rows=[ImportStagedRowOut.model_validate(r) for r in staged_rows],
     )
 
