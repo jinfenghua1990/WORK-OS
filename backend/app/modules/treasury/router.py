@@ -13,8 +13,7 @@ from app.modules.ledger import service as ledger_service
 from app.modules.ledger.schemas import ApprovalRequestOut
 from app.modules.treasury import service, invoice_import as invoice_import_service, invoice_preview
 from app.modules.evidence.router import get_storage
-from app.modules.evidence.models import ImportRawRow
-from app.modules.evidence.raw_payloads import RawPayloadReader
+from app.modules.evidence.invoice_projection import invoice_display_fields
 from app.core.storage import StorageBackend
 from app.modules.foundation.models import Entity
 from app.modules.treasury.models import (
@@ -323,51 +322,7 @@ def invoice_register(
     total = db.execute(select(func.count(Invoice.id)).where(*filters)).scalar_one()
     rows = db.execute(select(Invoice).where(*filters).order_by(Invoice.issue_date.desc(), Invoice.id.desc())
                       .offset((page - 1) * page_size).limit(page_size)).scalars().all()
-    # Read-only projection of archived Excel cells. Raw evidence stays untouched.
-    raw_fields_by_invoice: dict[tuple[int, str], dict[str, str]] = {}
-    batch_ids = sorted({inv.import_batch_id for inv in rows if inv.import_batch_id is not None})
-    if batch_ids:
-        raw_rows = db.execute(
-            select(ImportRawRow).where(ImportRawRow.batch_id.in_(batch_ids)).order_by(ImportRawRow.batch_id, ImportRawRow.row_number)
-        ).scalars().all()
-        grouped_raw: dict[tuple[int, str], dict[str, object]] = {}
-        reader = RawPayloadReader(storage)
-        for raw_row in raw_rows:
-            payload = reader.read(raw_row) or {}
-            fields = payload.get("fields", payload) if isinstance(payload, dict) else None
-            if not isinstance(fields, dict):
-                continue
-            number = str(fields.get("数电发票号码") or "").strip()
-            if number in {"", "-", "--", "—", "——", "/"}:
-                number = str(fields.get("发票号码") or "").strip()
-            if not number:
-                continue
-            key = (raw_row.batch_id, number)
-            aggregate = grouped_raw.setdefault(key, {"base": {}, "detail": {}})
-            kind = "base" if payload.get("sheet") == "发票基础信息" else "detail"
-            bucket = aggregate[kind]
-            for name, value in fields.items():
-                text = "" if value is None else str(value).strip()
-                if not text:
-                    continue
-                if kind == "base":
-                    bucket[name] = text
-                else:
-                    values = bucket.setdefault(name, [])
-                    if text not in values:
-                        values.append(text)
-        for key, aggregate in grouped_raw.items():
-            base = aggregate["base"]
-            detail = aggregate["detail"]
-            merged = {str(k): str(v) for k, v in base.items()}
-            for name, values in detail.items():
-                joined = " / ".join(values) if isinstance(values, list) else str(values)
-                # Keep totals from the invoice header and expose line amounts separately.
-                if name in {"金额", "税额", "价税合计"}:
-                    merged[f"明细{name}"] = joined
-                else:
-                    merged[name] = joined
-            raw_fields_by_invoice[key] = merged
+    raw_fields_by_invoice = invoice_display_fields(db, rows, storage)
     items=[]
     for inv, dto in zip(rows,service.serialize_invoices(db,list(rows))):
         a=allocations(db,inv.id)
