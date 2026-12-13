@@ -36,6 +36,8 @@ class Settings(BaseSettings):
     db_pool_use_lifo: bool = False
     request_performance_logging: bool = True
 
+    # Opt-in after storage and rebuild compatibility have been verified.
+    raw_payload_archive_enabled: bool = False
     storage_backend: Literal["local", "r2"] = "local"
     local_storage_root: Path = Path("./.local/storage")
 
