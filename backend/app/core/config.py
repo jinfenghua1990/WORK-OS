@@ -60,7 +60,7 @@ class Settings(BaseSettings):
     @field_validator("database_url", "test_database_url", "raw_database_url", "raw_test_database_url")
     @classmethod
     def reject_non_postgres(cls, value: str | None) -> str | None:
-        if value is None:
+        if value is None or not value.strip():
             return None
         normalized = value.strip().lower()
         if "sqlite" in normalized or not normalized.startswith("postgresql"):
