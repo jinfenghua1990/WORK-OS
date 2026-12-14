@@ -93,3 +93,35 @@ def test_health_and_roadmap_against_postgres_test_db(caplog) -> None:
                 assert mod_res.json()["module"] == prefix
     finally:
         test_engine.dispose()
+
+
+def test_architecture_monitor_is_owner_only_and_never_fakes_dual_database() -> None:
+    from app.core.architecture_monitor import matches_project, BUSINESS_REF, ORIGINALS_REF
+    from sqlalchemy.engine import make_url
+
+    assert matches_project(make_url(f"postgresql://postgres.{BUSINESS_REF}:test@aws-0-ap-northeast-1.pooler.supabase.com/postgres"), BUSINESS_REF)
+    assert not matches_project(make_url(f"postgresql://postgres.{ORIGINALS_REF}:test@aws-0-ap-northeast-1.pooler.supabase.com/postgres"), BUSINESS_REF)
+    assert not matches_project(make_url(f"postgresql://postgres:test@db.{BUSINESS_REF}.supabase.co/postgres?host=other"), BUSINESS_REF)
+    settings = get_settings()
+    app = create_app(settings)
+    with TestClient(app) as client:
+        assert client.get("/api/v1/system/architecture").status_code == 401
+        app.dependency_overrides[get_current_user] = lambda: CurrentUser(
+            1, "clerk", "Clerk", None, frozenset({"ops_clerk"}), None
+        )
+        assert client.get("/api/v1/system/architecture").status_code == 403
+        assert client.get("/api/v1/system/build").status_code == 200
+        app.dependency_overrides[get_current_user] = lambda: CurrentUser(
+            1, "owner", "Owner", None, frozenset({"owner"}), None
+        )
+        response = client.get("/api/v1/system/architecture")
+        assert response.status_code == 200
+        data = response.json()
+        rows = {item["key"]: item for item in data["services"]}
+        assert set(rows) == {"run", "business", "originals", "r2"}
+        assert rows["originals"]["status"] == "unconfigured"
+        assert rows["business"]["status"] == "mismatch"
+        assert rows["r2"]["status"] == "unconfigured"
+        assert data["healthy"] is False
+        assert "test-only-not-a-production-secret" not in response.text
+        assert client.get("/api/v1/system/architecture").json()["checked_at"] == data["checked_at"]
