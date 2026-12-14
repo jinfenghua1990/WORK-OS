@@ -1,4 +1,4 @@
-import { ArrowRightOutlined, CloudOutlined, DatabaseOutlined, DesktopOutlined, ReloadOutlined, ExportOutlined } from "@ant-design/icons";
+import { ArrowRightOutlined, ArrowLeftOutlined, CloudOutlined, DatabaseOutlined, DesktopOutlined, ReloadOutlined, ExportOutlined } from "@ant-design/icons";
 import { Alert, Button, Card, Col, Descriptions, Modal, Progress, Row, Space, Table, Tag, Typography } from "antd";
 import { useCallback, useEffect, useState } from "react";
 import { apiFetch } from "../../shared/api/client";
@@ -19,10 +19,10 @@ interface Snapshot {
   healthy: boolean; services: Service[]; cache_seconds: number;
 }
 const definitions = [
-  { key: "run", label: "Google Cloud Run", role: "程序运行中心", color: "#4338ca", icon: <CloudOutlined />, link: "https://console.cloud.google.com/run" },
-  { key: "business", label: "Supabase Business", role: "正式业务库", color: "#047857", icon: <DatabaseOutlined />, link: "https://supabase.com/dashboard" },
-  { key: "originals", label: "Supabase Originals", role: "原始数据库", color: "#0369a1", icon: <DatabaseOutlined />, link: "https://supabase.com/dashboard" },
   { key: "r2", label: "Cloudflare R2", role: "原始文件库", color: "#d97706", icon: <CloudOutlined />, link: "https://dash.cloudflare.com/" },
+  { key: "originals", label: "Supabase Originals", role: "原始数据库", color: "#0369a1", icon: <DatabaseOutlined />, link: "https://supabase.com/dashboard" },
+  { key: "business", label: "Supabase Business", role: "正式业务库", color: "#047857", icon: <DatabaseOutlined />, link: "https://supabase.com/dashboard" },
+  { key: "run", label: "Google Cloud Run", role: "程序运行中心", color: "#4338ca", icon: <CloudOutlined />, link: "https://console.cloud.google.com/run" },
 ] as const;
 const statusLabels: Record<Status, [string, string]> = {
   ok: ["green", "正常"], error: ["red", "异常"], unconfigured: ["default", "未配置"],
@@ -78,7 +78,7 @@ export default function StorageArchitecturePage() {
   }, [refresh]);
   const rows = definitions.map(def => ({ ...def, ...(snapshot?.services.find(item => item.key === def.key) || blank(def.key)) }));
   const detail = rows.find(item => item.key === selected);
-  const run = rows[0];
+  const run = rows.find(item => item.key === "run")!;
   const top = [
     ["当前前端版本", __WORKOS_BUILD_VERSION__ || unknown],
     ["后端部署提交", snapshot?.backend_version || unknown],
@@ -104,20 +104,20 @@ export default function StorageArchitecturePage() {
       <Alert showIcon type="info" message="拓扑表示已确认的目标架构；运行状态来自当前应用只读检测。未知容量、区域和发布时间不填入推测值。" />
       <Card className="arch-panel arch-topology" size="small" title="基础设施 · 正式运行拓扑">
         <Row align="middle" justify="center" gutter={[12, 12]}>
-          <Col xs={24} md={5}><Card className="arch-browser" size="small" style={{ textAlign: "center" }}><DesktopOutlined /> 用户浏览器</Card></Col>
-          <Col xs={24} md={1} style={{ textAlign: "center" }}><ArrowRightOutlined /></Col>
+          <Col xs={24} md={8}><Space direction="vertical" size={6} style={{ width: "100%" }}>
+            {rows.filter(item => item.key !== "run").map(item => <Card key={item.key} className={`arch-service arch-${item.key}`} size="small">
+              <div style={{ display: "flex", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}><Text strong style={{ color: item.color }}>{item.icon} {item.label}</Text>{badge(item.status)}</div>
+            </Card>)}
+          </Space></Col>
+          <Col xs={24} md={1} style={{ textAlign: "center" }}><ArrowLeftOutlined /></Col>
           <Col xs={24} md={8}><Card className="arch-service arch-run" size="small" style={{ textAlign: "center" }}>
             <Title level={5} style={{ margin: "0 0 6px", color: run.color }}>{run.icon} {run.label}</Title>
             <div>WORK-OS 前端 + FastAPI 后端 + API</div><div style={{ marginTop: 8 }}>{badge(run.status)}</div>
           </Card></Col>
-          <Col xs={24} md={1} style={{ textAlign: "center" }}><ArrowRightOutlined /></Col>
-          <Col xs={24} md={8}><Space direction="vertical" size={6} style={{ width: "100%" }}>
-            {rows.slice(1).map(item => <Card key={item.key} className={`arch-service arch-${item.key}`} size="small">
-              <div style={{ display: "flex", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}><Text strong style={{ color: item.color }}>{item.icon} {item.label}</Text>{badge(item.status)}</div>
-            </Card>)}
-          </Space></Col>
+          <Col xs={24} md={1} style={{ textAlign: "center" }}><ArrowLeftOutlined /></Col>
+          <Col xs={24} md={5}><Card className="arch-browser" size="small" style={{ textAlign: "center" }}><DesktopOutlined /> 用户浏览器</Card></Col>
         </Row>
-        <Paragraph type="secondary" style={{ margin: "12px 0 0" }}>后端独立访问数据层；不要求三个存储服务串行连接。</Paragraph>
+        <Paragraph type="secondary" style={{ margin: "12px 0 0" }}>按原始文件、原始数据库、业务数据库、程序运行中心的顺序展示。箭头表示应用访问方向（由右向左）；后端独立访问各数据层，并非串行连接。</Paragraph>
       </Card>
       <Card className="arch-panel arch-runtime" size="small" title="基础设施运行明细" extra={<Text type="secondary">最后检测：{chinaTime(snapshot?.checked_at)}（北京时间）</Text>}>
         <Table rowKey="key" size="small" pagination={false} dataSource={rows} scroll={{ x: 1420 }}
