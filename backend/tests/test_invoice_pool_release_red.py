@@ -5,11 +5,39 @@ without losing history, a red invoice follows its blue invoice, and an unlinked
 red invoice can never enter a project archive.
 """
 import secrets
+from types import SimpleNamespace
+from decimal import Decimal
 
+import pytest
 from sqlalchemy import text
-from test_stage2_l2 import stage2_client, _login
+from app.modules.foundation import service as foundation_service
+from app.modules.foundation.schemas import UserCreateRequest
+from test_stage2_l2 import stage2_client, _login as authenticate
 
 BASE = "/api/v1/business-bridge"
+
+
+@pytest.fixture()
+def pool_client(stage2_client):
+    # Isolated test DB only; do not rely on pre-existing user accounts.
+    client, sessions = stage2_client
+    test_users = {}
+    suffix = secrets.token_hex(6)
+    actor = SimpleNamespace(id=None, username="invoice-pool-test", ip_address=None)
+    with sessions() as db:
+        for label, role in (("test_owner", "owner"), ("test_reader", "viewer")):
+            username = f"{label}-{suffix}"
+            password = secrets.token_urlsafe(24)
+            user, _ = foundation_service.create_user(db, UserCreateRequest(
+                username=username, display_name=username, password=password, roles=[role]), actor)
+            test_users[label] = (username, password, user.id)
+    client.invoice_pool_test_users = test_users
+    return client, sessions
+
+
+def _login(client, label):
+    username, password, _ = client.invoice_pool_test_users[label]
+    return authenticate(client, username, password)
 
 
 def _setup(c, token):
@@ -21,7 +49,7 @@ def _setup(c, token):
     p = c.post("/api/v1/ledger/periods", json={"entity_id": eid, "period_ym": "2026-12", "is_opening": True})
     assert p.status_code == 201, p.text
     lines = {x["code"]: x["id"] for x in c.get("/api/v1/foundation/business-lines").json()}
-    users = {x["username"]: x["id"] for x in c.get("/api/v1/foundation/users").json()}
+    users = {label: data[2] for label, data in c.invoice_pool_test_users.items()}
     return eid, lines, users
 
 
@@ -55,9 +83,9 @@ def _pool(c, q, claim="unclaimed"):
     return r.json()
 
 
-def test_release_returns_invoice_to_pool_and_keeps_history(stage2_client):
-    c, sessions = stage2_client
-    _login(c, "jinfenghua")
+def test_release_returns_invoice_to_pool_and_keeps_history(pool_client):
+    c, sessions = pool_client
+    _login(c, "test_owner")
     token = secrets.token_hex(4)
     eid, lines, users = _setup(c, token)
     ex = lines["exhibition"]
@@ -98,9 +126,9 @@ def test_release_returns_invoice_to_pool_and_keeps_history(stage2_client):
     assert len(hist["items"]) == 2 and [x["active"] for x in hist["items"]] == [True, False]
 
 
-def test_release_requires_reason_and_permission(stage2_client):
-    c, _ = stage2_client
-    _login(c, "jinfenghua")
+def test_release_requires_reason_and_permission(pool_client):
+    c, _ = pool_client
+    _login(c, "test_owner")
     token = secrets.token_hex(4)
     eid, lines, users = _setup(c, token)
     ex = lines["exhibition"]
@@ -116,27 +144,27 @@ def test_release_requires_reason_and_permission(stage2_client):
     assert blank.status_code == 422 and blank.json()["code"] == "REASON"
 
     # No membership: cannot touch this pool at all.
-    _login(c, "linyue")
+    _login(c, "test_reader")
     denied = c.post(BASE + f"/project/allocations/{aid}/release", json={**q, "reason": "越权撤回"})
     assert denied.status_code == 403, denied.text
 
     # Read-only membership can look but not release.
-    _login(c, "jinfenghua")
-    c.put(BASE + "/admin/memberships", json={"user_id": users["linyue"], "entity_id": eid,
+    _login(c, "test_owner")
+    c.put(BASE + "/admin/memberships", json={"user_id": users["test_reader"], "entity_id": eid,
                                              "business_line_id": ex, "can_classify": False})
-    _login(c, "linyue")
+    _login(c, "test_reader")
     denied = c.post(BASE + f"/project/allocations/{aid}/release", json={**q, "reason": "只读撤回"})
     assert denied.status_code == 403, denied.text
 
     # Finance may always release, with a reason.
-    _login(c, "jinfenghua")
+    _login(c, "test_owner")
     ok = c.post(BASE + f"/project/allocations/{aid}/release", json={**q, "reason": "财务纠正"})
     assert ok.status_code == 200, ok.text
 
 
-def test_red_invoice_follows_blue_claim(stage2_client):
-    c, _ = stage2_client
-    _login(c, "jinfenghua")
+def test_red_invoice_follows_blue_claim(pool_client):
+    c, _ = pool_client
+    _login(c, "test_owner")
     token = secrets.token_hex(4)
     eid, lines, users = _setup(c, token)
     ex = lines["exhibition"]
@@ -166,9 +194,9 @@ def test_red_invoice_follows_blue_claim(stage2_client):
     assert refused.status_code == 409, refused.text
 
 
-def test_unlinked_red_invoice_is_blocked_not_claimable(stage2_client):
-    c, _ = stage2_client
-    _login(c, "jinfenghua")
+def test_unlinked_red_invoice_is_blocked_not_claimable(pool_client):
+    c, _ = pool_client
+    _login(c, "test_owner")
     token = secrets.token_hex(4)
     eid, lines, users = _setup(c, token)
     ex = lines["exhibition"]
@@ -187,9 +215,9 @@ def test_unlinked_red_invoice_is_blocked_not_claimable(stage2_client):
     assert r.status_code == 422 and r.json()["code"] == "RED_NOT_LINKED"
 
 
-def test_red_invoice_cannot_switch_business_line(stage2_client):
-    c, _ = stage2_client
-    _login(c, "jinfenghua")
+def test_red_invoice_cannot_switch_business_line(pool_client):
+    c, _ = pool_client
+    _login(c, "test_owner")
     token = secrets.token_hex(4)
     eid, lines, users = _setup(c, token)
     cof, ex = lines["coffee"], lines["exhibition"]
@@ -205,9 +233,9 @@ def test_red_invoice_cannot_switch_business_line(stage2_client):
     assert _allocate(c, red, [{"business_line_id": cof, "net": "-80", "tax": "-10.4"}])["allocations"]
 
 
-def test_finance_list_filters_by_line_and_claim_status(stage2_client):
-    c, _ = stage2_client
-    _login(c, "jinfenghua")
+def test_finance_list_filters_by_line_and_claim_status(pool_client):
+    c, _ = pool_client
+    _login(c, "test_owner")
     token = secrets.token_hex(4)
     eid, lines, users = _setup(c, token)
     cof, ex = lines["coffee"], lines["exhibition"]
@@ -242,9 +270,9 @@ def test_finance_list_filters_by_line_and_claim_status(stage2_client):
     assert row["allocations"][0]["claim_targets"][0]["claimed_at"]
 
 
-def test_claim_never_touches_invoice_or_ledger(stage2_client):
-    c, sessions = stage2_client
-    _login(c, "jinfenghua")
+def test_claim_never_touches_invoice_or_ledger(pool_client):
+    c, sessions = pool_client
+    _login(c, "test_owner")
     token = secrets.token_hex(4)
     eid, lines, users = _setup(c, token)
     ex = lines["exhibition"]
@@ -269,9 +297,9 @@ def test_claim_never_touches_invoice_or_ledger(stage2_client):
         assert db.execute(text("select count(*) from journal_lines")).scalar_one() == journal_lines
 
 
-def test_output_invoice_is_claimable_only_inside_meeting_project(stage2_client):
-    c, _ = stage2_client
-    _login(c, "jinfenghua")
+def test_output_invoice_is_claimable_only_inside_meeting_project(pool_client):
+    c, _ = pool_client
+    _login(c, "test_owner")
     token = secrets.token_hex(4)
     eid, lines, users = _setup(c, token)
     ex = lines["exhibition"]
@@ -296,9 +324,9 @@ def test_output_invoice_is_claimable_only_inside_meeting_project(stage2_client):
     assert c.get(BASE + "/project/archive", params={**q, "target_id": tid}).json()["count"] == 1
 
 
-def test_shared_allocation_never_asks_a_project_to_claim(stage2_client):
-    c, _ = stage2_client
-    _login(c, "jinfenghua")
+def test_shared_allocation_never_asks_a_project_to_claim(pool_client):
+    c, _ = pool_client
+    _login(c, "test_owner")
     token = secrets.token_hex(4)
     eid, lines, users = _setup(c, token)
     shared, ex = lines["shared"], lines["exhibition"]
@@ -322,9 +350,9 @@ def test_shared_allocation_never_asks_a_project_to_claim(stage2_client):
     assert token + "SH" not in {x["invoice_no"] for x in c.get(BASE + "/finance/invoices", params=params).json()}
 
 
-def test_paged_finance_list_supports_shared_scope_search_and_pages(stage2_client):
-    c, _ = stage2_client
-    _login(c, "jinfenghua")
+def test_paged_finance_list_supports_shared_scope_search_and_pages(pool_client):
+    c, _ = pool_client
+    _login(c, "test_owner")
     token = secrets.token_hex(4)
     eid, lines, users = _setup(c, token)
     shared = lines["shared"]
@@ -351,3 +379,27 @@ def test_paged_finance_list_supports_shared_scope_search_and_pages(stage2_client
     assert c.get(url, params={**q, "year": 2026}).json()["total"] == 3
     assert c.get(url, params={**q, "year": 2025}).json()["total"] == 0
     assert c.get(url, params={**q, "assignment": "assigned"}).json()["total"] == 3
+
+
+
+def test_coffee_output_view_is_separate_and_read_only(pool_client):
+    c, _ = pool_client
+    _login(c, "test_owner")
+    token = secrets.token_hex(4)
+    eid, lines, _ = _setup(c, token)
+    coffee = lines["coffee"]
+    q = {"entity_id": eid, "business_line_id": coffee}
+    r = c.post("/api/v1/treasury/invoices/output", json={
+        "entity_id": eid, "invoice_no": token + "COFOUT", "issue_date": "2026-12-08",
+        "counterparty_name": "咖啡客户",
+        "lines": [{"item_name": "咖啡", "amount_excl_tax": "100", "tax_amount": "13", "tax_rate": "0.13"}]})
+    assert r.status_code in (200, 201), r.text
+    oid = r.json()["id"]
+    _allocate(c, oid, [{"business_line_id": coffee, "net": "100", "tax": "13"}])
+    assert all(x["invoice_id"] != oid for x in _pool(c, q))
+    response = c.get(BASE + "/project/inbox", params={**q, "direction": "output", "claim": "all"})
+    assert response.status_code == 200, response.text
+    row = next(x for x in response.json() if x["invoice_id"] == oid)
+    assert row["claim_status"] == "not_required"
+    assert Decimal(str(row["net"])) == Decimal("100")
+    assert c.get(BASE + "/project/inbox", params={**q, "direction": "output", "claim": "unclaimed"}).status_code == 422

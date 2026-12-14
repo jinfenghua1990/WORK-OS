@@ -610,6 +610,7 @@ class FinanceCheckSummaryOut(StrictDecimalModel):
     expense_status: str
     invoice_status: str
     payment_status: str
+    personal_payment_status: str = "unknown"
     overall_status: str
     pending_confirm_count: int = 0
     matched_count: int = 0
@@ -649,6 +650,9 @@ class DirectGoodsReceiptListOut(StrictDecimalModel):
     draft_count: int
     posted_count: int
     incomplete_finance_count: int
+    missing_invoice_count: int = 0
+    missing_personal_payment_count: int = 0
+    unknown_personal_payment_count: int = 0
     page: int
     page_size: int
 

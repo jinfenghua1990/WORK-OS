@@ -286,6 +286,7 @@ def test_finance_reconciliation_conservative_matching_manual_and_release(pg_clie
     assert recon0["summary"]["personal_advance_status"] == "unlinked"
     assert recon0["summary"]["invoice_status"] == "unobtained"
     assert recon0["summary"]["payment_status"] == "unlinked"
+    assert recon0["summary"]["personal_payment_status"] == "unknown"
     assert recon0["summary"]["overall_status"] == "incomplete"
 
     # Create real public treasury Input Invoice (120.00) + second Input Invoice (80.00)
@@ -336,6 +337,7 @@ def test_finance_reconciliation_conservative_matching_manual_and_release(pg_clie
     # 17. Personal advance pending_approval is NOT paid!
     assert recon1["summary"]["expense_status"] == "in_review"
     assert recon1["summary"]["payment_status"] == "unpaid"
+    assert recon1["summary"]["personal_payment_status"] == "unpaid"
     # 19. Partial invoice (120 < 200) -> partial
     assert recon1["summary"]["invoice_status"] == "partial"
 

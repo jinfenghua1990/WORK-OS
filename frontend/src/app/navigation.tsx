@@ -253,11 +253,25 @@ export const NAV_DOMAINS: NavDomain[] = [
             domainKey: "coffee",
             domainLabel: "咖啡项目",
           },
+        ],
+      },
+      {
+        title: "发票收件箱",
+        collapsible: true,
+        items: [
           {
-            path: "/coffee/invoices",
-            label: "咖啡发票收件箱",
-            subtitle: "咖啡业务线专属发票收件箱：接收待归属发票并直接分配到本项目",
-            icon: ic(InboxOutlined),
+            path: "/coffee/invoices-in",
+            label: "取得发票（采购进项）",
+            subtitle: "接收会计发票池分配给咖啡业务的取得发票，领取后用于采购核对",
+            icon: ic(FileDoneOutlined),
+            domainKey: "coffee",
+            domainLabel: "咖啡项目",
+          },
+          {
+            path: "/coffee/invoices-out",
+            label: "开具发票（销售销项）",
+            subtitle: "接收会计发票池分配给咖啡业务的开具发票；不与销售出库单强制关联",
+            icon: ic(FileTextOutlined),
             domainKey: "coffee",
             domainLabel: "咖啡项目",
           },
@@ -521,11 +535,11 @@ export const NAV_DOMAINS: NavDomain[] = [
   },
   {
     key: "evidence",
-    label: "财务原始凭证",
+    label: "原始凭证",
     tag: "L1 凭证池",
     icon: ic(FileProtectOutlined),
     defaultPath: "/evidence/files",
-    group: "finance",
+    group: "system",
     sections: [
       {
         title: "原始凭证归档",
@@ -536,7 +550,7 @@ export const NAV_DOMAINS: NavDomain[] = [
             subtitle: "统一收件留档（SHA-256 防篡改），表格类原件自动解析、校验与跨文件自动去重",
             icon: ic(FileSearchOutlined),
             domainKey: "evidence",
-            domainLabel: "财务原始凭证",
+            domainLabel: "原始凭证",
           },
           {
             path: "/evidence/bank",
@@ -544,7 +558,7 @@ export const NAV_DOMAINS: NavDomain[] = [
             subtitle: "按导入批次查看完整原始凭证",
             icon: ic(FileSearchOutlined),
             domainKey: "evidence",
-            domainLabel: "财务原始凭证",
+            domainLabel: "原始凭证",
           },
           {
             path: "/evidence/input",
@@ -552,7 +566,7 @@ export const NAV_DOMAINS: NavDomain[] = [
             subtitle: "按导入批次查看完整原始凭证",
             icon: ic(FileSearchOutlined),
             domainKey: "evidence",
-            domainLabel: "财务原始凭证",
+            domainLabel: "原始凭证",
           },
           {
             path: "/evidence/output",
@@ -560,7 +574,7 @@ export const NAV_DOMAINS: NavDomain[] = [
             subtitle: "按导入批次查看完整原始凭证",
             icon: ic(FileSearchOutlined),
             domainKey: "evidence",
-            domainLabel: "财务原始凭证",
+            domainLabel: "原始凭证",
           },
           {
             path: "/evidence/other",
@@ -568,7 +582,7 @@ export const NAV_DOMAINS: NavDomain[] = [
             subtitle: "按导入批次查看完整原始凭证",
             icon: ic(FileSearchOutlined),
             domainKey: "evidence",
-            domainLabel: "财务原始凭证",
+            domainLabel: "原始凭证",
           },
           {
             path: "/evidence/imports",
@@ -576,7 +590,7 @@ export const NAV_DOMAINS: NavDomain[] = [
             subtitle: "基于原始凭证自动映射与去重，全量重复自动归档跳过，异常高亮后一键确认入库",
             icon: ic(CloudUploadOutlined),
             domainKey: "evidence",
-            domainLabel: "财务原始凭证",
+            domainLabel: "原始凭证",
           },
         ],
       },
@@ -664,6 +678,8 @@ export function canonicalPath(pathname: string): string {
     case "/coffee/inventory":
     case "/coffee/inventory/":
       return "/coffee/inventory/finished";
+    case "/coffee/invoices":
+      return "/coffee/invoices-in";
     case "/coffee/procurement":
     case "/coffee/purchase/finished":
     case "/coffee/purchase/consumable":

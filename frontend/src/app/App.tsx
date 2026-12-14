@@ -265,7 +265,11 @@ function AuthenticatedWorkbench({
       case "/shared/invoices":
         return <SharedInvoicePage currentUser={user} onNavigate={goPath} />;
       case "/coffee/invoices":
-        return <ProjectInvoiceInbox businessCode="coffee" />;
+        return <Navigate to="/coffee/invoices-in" replace />;
+      case "/coffee/invoices-in":
+        return <ProjectInvoiceInbox key="coffee-input" businessCode="coffee" initialDirection="input" />;
+      case "/coffee/invoices-out":
+        return <ProjectInvoiceInbox key="coffee-output" businessCode="coffee" initialDirection="output" />;
       case "/projects/exhibitions": {
         const focusId = Number(new URLSearchParams(location.search).get("project"));
         return <ExhibitionWorkspace key={`meetings-${focusId > 0 ? focusId : 0}`} currentUser={user} initialProjectId={focusId > 0 ? focusId : undefined} />;

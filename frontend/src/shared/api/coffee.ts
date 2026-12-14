@@ -437,6 +437,7 @@ export interface FinanceCheckSummaryDTO {
   expense_status: string;
   invoice_status: string;
   payment_status: string;
+  personal_payment_status?: "paid" | "partial" | "unpaid" | "not_required" | "unknown";
   overall_status: "completed" | "partial" | "incomplete";
   pending_confirm_count: number;
   matched_count: number;
@@ -476,6 +477,9 @@ export interface DirectGoodsReceiptListDTO {
   draft_count: number;
   posted_count: number;
   incomplete_finance_count: number;
+  missing_invoice_count?: number;
+  missing_personal_payment_count?: number;
+  unknown_personal_payment_count?: number;
   page: number;
   page_size: number;
 }

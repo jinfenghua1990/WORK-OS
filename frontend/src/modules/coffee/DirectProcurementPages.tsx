@@ -83,6 +83,13 @@ const payStatusText: Record<string, string> = {
   paid: "已付款",
   unlinked: "未关联",
 };
+const personalPayStatusLabel: Record<string, { text: string; color: string }> = {
+  paid: { text: "已付个人", color: "green" },
+  partial: { text: "部分支付", color: "orange" },
+  unpaid: { text: "缺支付到个人", color: "red" },
+  not_required: { text: "不适用", color: "default" },
+  unknown: { text: "待核实付款人或金额", color: "orange" },
+};
 const linkKindLabel: Record<string, string> = {
   personal_advance: "个人垫付",
   operating_expense: "报销/费用",
@@ -310,6 +317,7 @@ export function CoffeePurchaseReceiptsPage({
         setDetailRow(null);
       }
     } catch (e) {
+      setListData(prev => ({ ...prev, missing_invoice_count: undefined, missing_personal_payment_count: undefined, unknown_personal_payment_count: undefined }));
       onNotify(e instanceof Error ? e.message : "读取入库单失败");
     } finally {
       setLoading(false);
@@ -573,6 +581,17 @@ export function CoffeePurchaseReceiptsPage({
             <Tag color={listData.incomplete_finance_count ? "orange" : "green"} style={{ marginInlineEnd: 0 }}>
               财务未完成 {listData.incomplete_finance_count}
             </Tag>
+            <Tooltip title="当前筛选范围内已入库采购订单，未取得、部分取得或待确认发票均计入；按采购订单去重">
+              <Tag style={{ marginInlineEnd: 0 }} color={listData.missing_invoice_count === undefined ? "default" : listData.missing_invoice_count ? "red" : "green"}>
+                缺发票 {loading ? "…" : listData.missing_invoice_count ?? "—"}
+              </Tag>
+            </Tooltip>
+            <Tooltip title="仅统计已确认个人垫付且未足额支付给个人的采购订单，不计公司直接付款">
+              <Tag style={{ marginInlineEnd: 0 }} color={listData.missing_personal_payment_count === undefined ? "default" : listData.missing_personal_payment_count ? "orange" : "green"}>
+                缺支付到个人 {loading ? "…" : listData.missing_personal_payment_count ?? "—"}
+              </Tag>
+            </Tooltip>
+            {!!listData.unknown_personal_payment_count && <Tag color="orange" style={{ marginInlineEnd: 0 }}>付款待核实 {loading ? "…" : listData.unknown_personal_payment_count}</Tag>}
           </Space>
         </div>
         <div className="wos-header-actions">
@@ -717,7 +736,7 @@ export function CoffeePurchaseReceiptsPage({
           rowKey="id"
           loading={loading}
           dataSource={listData.items}
-          scroll={{ x: 1360, y: tableBodyH }}
+          scroll={{ x: 1610, y: tableBodyH }}
           pagination={{
             current: page,
             pageSize: 50,
@@ -795,6 +814,26 @@ export function CoffeePurchaseReceiptsPage({
                     {fs.pending_confirm_count > 0 && <Tag color="orange">待确认 {fs.pending_confirm_count}</Tag>}
                   </Space>
                 );
+              },
+            },
+            {
+              title: "取得发票",
+              width: 115,
+              render: (_, r) => {
+                if (r.status !== "posted") return "—";
+                const status = r.finance_summary?.invoice_status;
+                return <Tag color={status === "linked" ? "green" : !status ? "default" : status === "unobtained" ? "red" : "orange"}>
+                  {status ? invStatusText[status] ?? status : "待核实"}
+                </Tag>;
+              },
+            },
+            {
+              title: "支付到个人",
+              width: 135,
+              render: (_, r) => {
+                if (r.status !== "posted") return "—";
+                const status = personalPayStatusLabel[r.finance_summary?.personal_payment_status ?? "unknown"];
+                return <Tag color={status.color}>{status.text}</Tag>;
               },
             },
             {
@@ -1266,6 +1305,7 @@ export function CoffeePurchaseReceiptsPage({
                           { item: "报销申请", status: expStatusText[detailRecon.summary.expense_status] ?? detailRecon.summary.expense_status },
                           { item: "取得发票", status: invStatusText[detailRecon.summary.invoice_status] ?? detailRecon.summary.invoice_status },
                           { item: "实际付款", status: payStatusText[detailRecon.summary.payment_status] ?? detailRecon.summary.payment_status },
+                          { item: "支付到个人", status: personalPayStatusLabel[detailRecon.summary.personal_payment_status ?? "unknown"].text },
                         ]}
                         columns={[
                           { title: "核对项", dataIndex: "item", width: 180 },
@@ -1273,7 +1313,7 @@ export function CoffeePurchaseReceiptsPage({
                             title: "当前状态（来自公共财务真实数据）",
                             dataIndex: "status",
                             render: (v: string) => (
-                              <Tag color={v.includes("已") ? "green" : v.includes("待") || v.includes("审") || v.includes("部分") ? "orange" : "red"}>
+                              <Tag color={v === "不适用" ? "default" : v.includes("已") ? "green" : v.includes("待") || v.includes("审") || v.includes("部分") ? "orange" : "red"}>
                                 {v}
                               </Tag>
                             ),
