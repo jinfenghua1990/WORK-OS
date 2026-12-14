@@ -24,6 +24,7 @@ export interface SystemMonitorResponse {
     server: string;
     region: string | null;
     revision: string | null;
+    release_version?: string | null;
     release: string | null;
     runtime: string;
     database: string;

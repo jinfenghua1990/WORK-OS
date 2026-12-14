@@ -73,7 +73,7 @@ export function CockpitPage({ onNavigate }: { onNavigate: (path: string) => void
     ["数据库结构版本", monitor?.alembic_revision ?? health?.alembic_revision ?? "尚未确认"],
     ["运行服务器", runtime ? [runtime.server, runtime.service, runtime.region].filter(Boolean).join(" · ") : "尚未确认"],
     ["运行框架版本", runtime?.runtime ?? "尚未确认"],
-    ["应用版本", runtime?.release ? `Git ${runtime.release.slice(0, 12)}` : health?.app_version ?? "尚未确认"],
+    ["应用版本", runtime?.release_version ?? (runtime?.release ? `Git ${runtime.release.slice(0, 12)}` : health?.app_version ?? "尚未确认")],
     ...(runtime?.revision ? [["部署修订", runtime.revision]] : []),
   ];
 

@@ -11,6 +11,7 @@ const PlannedStagePage = lazy(() => import("../modules/overview/OverviewAndPlann
 const SixStageImportPage = lazy(() => import("../modules/evidence/EvidenceViews").then(m => ({ default: m.SixStageImportPage })));
 const OriginalArchive = lazy(() => import("../modules/evidence/OriginalArchive").then(m => ({ default: m.OriginalArchive })));
 const DataRebuildPage = lazy(() => import("../modules/foundation/DataRebuildPage"));
+import SystemUpdatePage from "../modules/foundation/SystemUpdatePage";
 const StorageArchitecturePage = lazy(() => import("../modules/foundation/StorageArchitecturePage"));
 const AuditLogPage = lazy(() => import("../modules/foundation/FoundationViews").then(m => ({ default: m.AuditLogPage })));
 const DictionariesPage = lazy(() => import("../modules/foundation/FoundationViews").then(m => ({ default: m.DictionariesPage })));
@@ -217,6 +218,8 @@ function AuthenticatedWorkbench({
         return <DictionariesPage onNotify={showToast} />;
       case "/foundation/rbac":
         return <Navigate to="/foundation/audit" replace />;
+      case "/foundation/system-update":
+        return <SystemUpdatePage />;
       case "/foundation/storage-architecture":
         return <StorageArchitecturePage />;
       case "/foundation/data-rebuild":

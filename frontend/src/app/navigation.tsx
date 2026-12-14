@@ -3,6 +3,7 @@ import {
   AccountBookOutlined,
   AlertOutlined,
   ApartmentOutlined,
+  SyncOutlined,
   AppstoreOutlined,
   AuditOutlined,
   BankOutlined,
@@ -599,13 +600,21 @@ export const NAV_DOMAINS: NavDomain[] = [
     group: "system",
     sections: [
       {
-        title: "系统架构",
+        title: "系统设置",
         items: [
           {
             path: "/foundation/storage-architecture",
             label: "系统架构",
             subtitle: "Cloud Run 运行拓扑、Supabase 双库、R2 数据流向、开发备份及容量预警规划",
             icon: ic(ApartmentOutlined),
+            domainKey: "system",
+            domainLabel: "系统",
+          },
+          {
+            path: "/foundation/system-update",
+            label: "系统更新",
+            subtitle: "查看当前页面版本，检查已部署的更新",
+            icon: ic(SyncOutlined),
             domainKey: "system",
             domainLabel: "系统",
           },

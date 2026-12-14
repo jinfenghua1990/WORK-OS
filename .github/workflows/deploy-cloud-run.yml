@@ -89,6 +89,9 @@ jobs:
       - name: Set up gcloud
         uses: google-github-actions/setup-gcloud@v2
 
+      - name: Stamp release in Beijing time
+        run: echo "RELEASE_VERSION=$(TZ=Asia/Shanghai date +v%Y.%m.%d.%H%M%S)" >> "$GITHUB_ENV"
+
       - name: Deploy to Cloud Run
         uses: google-github-actions/deploy-cloudrun@v2
         with:
@@ -101,6 +104,7 @@ jobs:
             --min=0 --max=1 --cpu-throttling --no-cpu-boost --allow-unauthenticated
           env_vars: |
             APP_ENV=production
+            APP_RELEASE_VERSION=${{ env.RELEASE_VERSION }}
             APP_RELEASE_SHA=${{ github.sha }}
             DEPLOY_REGION=${{ vars.GCP_REGION }}
             APP_NAME=work-os-production

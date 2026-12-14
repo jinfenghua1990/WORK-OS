@@ -126,3 +126,18 @@ def test_runtime_local_install_does_not_claim_neon_or_cloud_run(monkeypatch):
     assert runtime["database"] == "PostgreSQL"
     assert runtime["server"] != "Google Cloud Run"
     assert runtime["revision"] is None and runtime["storage_protocol"] is None
+
+
+def test_release_check_tracks_deployment_without_cache(monkeypatch):
+    monkeypatch.delenv("APP_RELEASE_VERSION", raising=False)
+    app = create_app()
+    app.dependency_overrides[get_db] = lambda: Mock()
+    with TestClient(app) as client:
+        assert client.get("/api/v1/system/version").json() == {"version": None}
+        version = "v2026.12.14.090001"
+        monkeypatch.setenv("APP_RELEASE_VERSION", version)
+        response = client.get("/api/v1/system/version")
+        assert response.headers["cache-control"] == "no-store"
+        assert response.json() == {"version": version}
+        if (Path(__file__).resolve().parents[2] / "frontend/dist/index.html").exists():
+            assert f'data-version="{version}"' in client.get("/").text

@@ -3,6 +3,11 @@ on:
   pull_request:
   workflow_call:
   workflow_dispatch:
+    inputs:
+      full:
+        description: Run all backend tests with isolated fixtures
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -56,3 +61,10 @@ jobs:
         run: |
           python -m alembic upgrade head
           python -m pytest -q tests/test_data_rebuild.py tests/test_login_identifiers.py tests/test_health_and_db.py
+
+      - name: Full regression on disposable PostgreSQL
+        if: github.event_name == 'workflow_dispatch' && inputs.full
+        working-directory: backend
+        run: |
+          PYTHONPATH=. python tests/seed_full_regression.py
+          python -m pytest -q --tb=short

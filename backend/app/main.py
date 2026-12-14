@@ -55,6 +55,7 @@ def runtime_details(settings: Settings) -> dict[str, str | None]:
         "server": "Google Cloud Run" if cloud_run else platform.system(),
         "region": os.environ.get("DEPLOY_REGION") if cloud_run else None,
         "revision": os.environ.get("K_REVISION") if cloud_run else None,
+        "release_version": os.getenv("APP_RELEASE_VERSION") or None,
         "release": os.environ.get("APP_RELEASE_SHA") or None,
         "runtime": f"Python {platform.python_version()} · FastAPI {_FASTAPI_VERSION} · Uvicorn {_UVICORN_VERSION}",
         "database": "Neon PostgreSQL" if host.endswith(".neon.tech") else "PostgreSQL",
@@ -76,6 +77,13 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     if settings.request_performance_logging:
         app.add_middleware(RequestPerformanceMiddleware)
     app.state.login_attempts = LoginAttemptLimiter()
+
+    @app.get("/api/v1/system/version", tags=["system"])
+    def deployed_version() -> JSONResponse:
+        return JSONResponse(
+            {"version": os.getenv("APP_RELEASE_VERSION") or None},
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.get("/api/v1/health", tags=["system"])
     def health(db: Session = Depends(get_db)) -> JSONResponse:
@@ -267,9 +275,10 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                         raise
                     invalid_session = True
 
+            version = escape(os.getenv("APP_RELEASE_VERSION", ""), quote=True)
             html = index_html.read_text(encoding="utf-8").replace(
                 '<div id="root">',
-                f'<div id="root" data-session="{escape(profile, quote=True)}" data-environment="{settings.app_env}">', 1
+                f'<div id="root" data-session="{escape(profile, quote=True)}" data-environment="{settings.app_env}" data-version="{version}">', 1
             )
             response = HTMLResponse(html, headers={"Cache-Control": "private, no-store", "Vary": "Cookie"})
             if invalid_session:
