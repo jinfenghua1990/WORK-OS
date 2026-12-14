@@ -81,7 +81,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     @app.get("/api/v1/system/version", tags=["system"])
     def deployed_version() -> JSONResponse:
         return JSONResponse(
-            {"version": os.getenv("APP_RELEASE_VERSION") or None},
+            {"version": os.getenv("APP_RELEASE_VERSION") or None,
+             "commit": (os.getenv("APP_RELEASE_SHA") or "")[:12] or None},
             headers={"Cache-Control": "no-store"},
         )
 
