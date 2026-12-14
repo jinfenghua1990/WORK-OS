@@ -6,7 +6,7 @@ GROUPS = {
     "bank": ("bank_statement", "import_bank_statement"),
     "input": ("invoice_input", "import_invoice_input"),
     "output": ("invoice_output", "import_invoice_output"),
-    "purchase": ("purchase_inbound", "purchase_order_archive"),
+    "purchase": ("purchase_inbound", "purchase_order_archive", "erp_goods_receipt"),
     "sales_ledger": ("sales_ledger", "import_sales_ledger"),
     "sale": ("sales_outbound",),
     "items": ("item_archive", "consumable_archive"),

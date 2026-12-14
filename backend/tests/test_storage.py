@@ -46,6 +46,7 @@ def test_categorized_archive_path_and_backup_guard():
     assert object_digest(sharded_object_key(digest)) == digest
     assert object_digest(f"intake-manifests/company-windows/2026-12-14/{digest}.json") == digest
     assert "/采购入库单/待核验/" in archive_key("purchase_order_archive", "../../", "x.xlsx", digest)
+    assert archive_key("erp_goods_receipt", None, "采购.xlsx", digest) == "原始凭证/采购入库单/待核验/采购.xlsx"
     assert "/取得发票/跨期间/" in archive_key("invoice_input", "MIXED", "x.xlsx", digest)
     assert "/银行流水/历史初始化/" in archive_key("bank_statement", "INIT", "x.xlsx", digest)
     assert archive_key("item_archive", None, "goods.xlsx", digest) == "原始凭证/货品档案/goods.xlsx"
