@@ -6,6 +6,7 @@ from typing import Literal
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import make_url
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_ENV_FILE = REPO_ROOT / ".env"
@@ -65,7 +66,11 @@ class Settings(BaseSettings):
         normalized = value.strip().lower()
         if "sqlite" in normalized or not normalized.startswith("postgresql"):
             raise ValueError("Work-OS 2.0 only supports PostgreSQL; SQLite and non-PostgreSQL URLs are prohibited.")
-        return value.strip()
+        url = make_url(value.strip())
+        rootcert = url.query.get("sslrootcert")
+        if rootcert and rootcert != "system" and not Path(rootcert).is_file():
+            url = url.update_query_dict({"sslrootcert": "system"})
+        return url.render_as_string(hide_password=False)
 
     @field_validator("base_currency")
     @classmethod
