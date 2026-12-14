@@ -125,7 +125,7 @@ def list_items(
     db: Session = Depends(get_db),
     _: CurrentUser = Depends(get_current_user),
 ) -> list[ItemOut]:
-    stmt = select(Item).order_by(Item.entity_id, Item.item_type, Item.sku_code)
+    stmt = select(Item).where(Item.is_active.is_(True)).order_by(Item.entity_id, Item.item_type, Item.sku_code)
     if entity_id is not None:
         stmt = stmt.where(Item.entity_id == entity_id)
     if item_type:
@@ -141,6 +141,13 @@ def create_item(
 ) -> ItemOut:
     it = service.create_item(db, payload, actor)
     return service.serialize_items(db, [it])[0]
+
+
+@router.delete("/items/{item_id}")
+def delete_item(item_id: int, entity_id: int, db: Session = Depends(get_db),
+                actor: CurrentUser = Depends(require_roles("owner"))):
+    service.delete_item(db, entity_id, item_id, actor)
+    return {"ok": True}
 
 
 @router.post("/items/import")

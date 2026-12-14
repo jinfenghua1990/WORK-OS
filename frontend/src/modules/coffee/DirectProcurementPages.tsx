@@ -154,7 +154,7 @@ export function CoffeePurchaseReceiptsPage({
   const canWrite = currentUser.roles.some((r) => writeRoles.includes(r));
   const canFinance = currentUser.roles.some((r) => financeWriteRoles.includes(r));
 
-  const [entities, setEntities] = useState<EntityItem[]>([]);
+  const [, setEntities] = useState<EntityItem[]>([]);
   const [entityId, setEntityId] = useState<number>();
   const [platforms, setPlatforms] = useState<PlatformOptionDTO[]>([]);
   const [warehouses, setWarehouses] = useState<WarehouseDTO[]>([]);
@@ -621,16 +621,6 @@ export function CoffeePurchaseReceiptsPage({
 
       <div className="card" style={{ padding: "8px 12px", marginTop: 10, flex: "none" }}>
         <Space size={[6, 6]} wrap align="center">
-          <Select
-            style={{ width: 170 }}
-            placeholder="经营主体"
-            value={entityId}
-            options={entities.map((e) => ({ value: e.id, label: e.name }))}
-            onChange={(v) => {
-              setEntityId(v);
-              setPage(1);
-            }}
-          />
           <Select
             allowClear
             style={{ width: 120 }}
@@ -1485,7 +1475,7 @@ export function CoffeeSimpleInventoryPage({
   onNotify: (msg: string) => void;
 }) {
   const canWrite = currentUser.roles.some((r) => writeRoles.includes(r));
-  const [entities, setEntities] = useState<EntityItem[]>([]);
+  const [, setEntities] = useState<EntityItem[]>([]);
   const [entityId, setEntityId] = useState<number>();
   const [warehouses, setWarehouses] = useState<WarehouseDTO[]>([]);
   const [items, setItems] = useState<CoffeeItemDTO[]>([]);
@@ -1620,12 +1610,6 @@ export function CoffeeSimpleInventoryPage({
 
       <div className="card" style={{ padding: "8px 12px", marginTop: 10, flex: "none" }}>
         <Space wrap>
-          <Select
-            style={{ width: 180 }}
-            value={entityId}
-            options={entities.map((e) => ({ value: e.id, label: e.name }))}
-            onChange={setEntityId}
-          />
           <Select
             allowClear
             style={{ width: 160 }}

@@ -27,7 +27,6 @@ export function MasterDataPage({ onNotify }: NotifyProps) {
   const [lines, setLines] = useState<BusinessLineItem[]>([]);
   const [loading, setLoading] = useState(false);
 
-  const [entCode, setEntCode] = useState("");
   const [entName, setEntName] = useState("");
   const [entTaxId, setEntTaxId] = useState("");
   const [entType, setEntType] = useState<"general" | "small_scale">("general");
@@ -59,17 +58,22 @@ export function MasterDataPage({ onNotify }: NotifyProps) {
 
   const handleCreateEntity = async (ev: FormEvent) => {
     ev.preventDefault();
+    const normalizedTaxId = entTaxId.replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+    if (normalizedTaxId.length < 2 || normalizedTaxId.length > 32) {
+      onNotify("请输入有效的纳税人识别号（2-32位）");
+      return;
+    }
     try {
       await l1Api.createEntity({
-        code: entCode,
+        code: normalizedTaxId,
         name: entName,
-        tax_id: entTaxId || undefined,
+        tax_id: normalizedTaxId,
         taxpayer_type: entType,
         base_currency: "CNY",
       });
-      setEntCode("");
       setEntName("");
       setEntTaxId("");
+      setEntityModalOpen(false);
       onNotify("已新建经营主体并写入只追加审计日志");
       await loadAll();
     } catch (err) {
@@ -175,10 +179,9 @@ export function MasterDataPage({ onNotify }: NotifyProps) {
               <table className="wos-table">
                 <thead>
                   <tr>
-                    <th>编码</th>
+                    <th>税号</th>
                     <th>经营主体名称</th>
                     <th>纳税类型</th>
-                    <th>归一化税号</th>
                     <th>本位币</th>
                     <th>状态</th>
                   </tr>
@@ -186,17 +189,16 @@ export function MasterDataPage({ onNotify }: NotifyProps) {
                 <tbody>
                   {entities.length === 0 ? (
                     <tr>
-                      <td colSpan={6} style={{ textAlign: "center", color: "var(--text-muted)", padding: 24 }}>
-                        当前为空库，请在上方表单新增您的真实法人主体（如：浙江柴本网络科技有限公司）
+                      <td colSpan={5} style={{ textAlign: "center", color: "var(--text-muted)", padding: 24 }}>
+                        当前为空库，请点击右上角「新增主体」添加您的真实法人主体（如：浙江柴本网络科技有限公司）
                       </td>
                     </tr>
                   ) : (
                     entities.map((e) => (
                       <tr key={e.id}>
-                        <td className="mono cell-primary">{e.code}</td>
+                        <td className="mono cell-primary">{e.tax_id || e.code}</td>
                         <td className="cell-primary">{e.name}</td>
                         <td>{e.taxpayer_type === "general" ? "一般纳税人" : "小规模纳税人"}</td>
-                        <td className="mono">{e.tax_id || "—"}</td>
                         <td className="mono">{e.base_currency}</td>
                         <td>
                           <span className="pill pill-success">启用</span>
@@ -282,15 +284,11 @@ export function MasterDataPage({ onNotify }: NotifyProps) {
 
       <Modal open={entityModalOpen} title="新增经营主体" footer={null} onCancel={() => setEntityModalOpen(false)} width={520}>
         <form
-          onSubmit={async (e) => {
-            await handleCreateEntity(e);
-            setEntityModalOpen(false);
-          }}
+          onSubmit={handleCreateEntity}
           style={{ display: "grid", gap: 10, marginTop: 8 }}
         >
-          <input className="wos-input" placeholder="主体编码 (如 CBWL)" value={entCode} onChange={(e) => setEntCode(e.target.value)} required />
           <input className="wos-input" placeholder="主体名称 (如 浙江柴本网络科技)" value={entName} onChange={(e) => setEntName(e.target.value)} required />
-          <input className="wos-input" placeholder="纳税人识别号（可选）" value={entTaxId} onChange={(e) => setEntTaxId(e.target.value)} />
+          <input className="wos-input" placeholder="纳税人识别号 / 统一社会信用代码（作为唯一标识）" value={entTaxId} onChange={(e) => setEntTaxId(e.target.value)} required />
           <select className="wos-input" value={entType} onChange={(e) => setEntType(e.target.value as "general" | "small_scale")}>
             <option value="general">一般纳税人 (13%)</option>
             <option value="small_scale">小规模纳税人</option>

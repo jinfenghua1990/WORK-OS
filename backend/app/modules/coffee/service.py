@@ -218,9 +218,9 @@ def create_item_external_mapping(
 def create_packaging_bom(db: Session, payload: PackagingBomCreateRequest, actor: CurrentUser) -> PackagingBom:
     fin = db.execute(select(Item).where(Item.id == payload.finished_item_id)).scalar_one_or_none()
     con = db.execute(select(Item).where(Item.id == payload.consumable_item_id)).scalar_one_or_none()
-    if not fin or fin.entity_id != payload.entity_id or fin.item_type != "finished":
+    if not fin or not fin.is_active or fin.entity_id != payload.entity_id or fin.item_type != "finished":
         raise AppError("INVALID_FINISHED_ITEM", "成品档案无效或不属于成品类型(finished)", status_code=400)
-    if not con or con.entity_id != payload.entity_id or con.item_type != "consumable":
+    if not con or not con.is_active or con.entity_id != payload.entity_id or con.item_type != "consumable":
         raise AppError("INVALID_CONSUMABLE_ITEM", "耗材档案无效或不属于耗材类型(consumable)", status_code=400)
 
     con_dec = _get_uom_decimals(db, con.uom_code)
@@ -1664,13 +1664,31 @@ def _classify_order_dispatch_status(raw_status: str) -> str:
     return "pending"
 
 
+def delete_item(db: Session, entity_id: int, item_id: int, actor: CurrentUser):
+    item = db.scalar(select(Item).where(Item.id == item_id, Item.entity_id == entity_id,
+                                        Item.is_active.is_(True)).with_for_update())
+    if not item:
+        raise AppError("ITEM_NOT_FOUND", "档案不存在或已删除", status_code=404)
+    # Include cascading references such as BOM and external SKU mappings.
+    for table in Item.metadata.tables.values():
+        for fk in table.foreign_keys:
+            if fk.target_fullname == "items.id" and db.scalar(select(select(fk.parent).where(fk.parent == item_id).exists())):
+                raise AppError("ITEM_IN_USE", "档案已关联单据、库存、配方或外部编码，无法删除", status_code=409)
+    item.is_active = False
+    write_audit_log(db, actor_user_id=actor.id, actor_username=actor.username,
+                    action="coffee.item.delete", resource_type="item", resource_id=item.id,
+                    before_snapshot={"sku_code": item.sku_code, "name": item.name, "is_active": True},
+                    after_snapshot={"is_active": False}, ip_address=actor.ip_address)
+    db.commit()
+
+
 def _resolve_item_by_sku(db: Session, entity_id: int, sku_code: str) -> Item | None:
     sku = (sku_code or "").strip()
     if not sku:
         return None
     it = db.execute(select(Item).where(Item.entity_id == entity_id, Item.sku_code == sku)).scalar_one_or_none()
     if it:
-        return it
+        return it if it.is_active else None
     mapping = db.execute(
         select(ItemExternalMapping).where(
             ItemExternalMapping.entity_id == entity_id,

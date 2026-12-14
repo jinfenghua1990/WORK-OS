@@ -229,6 +229,7 @@ export const coffeeApi = {
     const q = qs.toString();
     return req<CoffeeItemDTO[]>(q ? `/api/v1/coffee/items?${q}` : "/api/v1/coffee/items");
   },
+  deleteItem: (id: number, entityId: number) => req<{ok:boolean}>(`/api/v1/coffee/items/${id}?entity_id=${entityId}`, {method:"DELETE"}),
   createItem: (payload: {
     entity_id: number;
     sku_code: string;

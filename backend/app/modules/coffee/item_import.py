@@ -15,7 +15,7 @@ from app.modules.evidence.models import EvidenceLink
 
 BARCODE = ("条形码", "条码", "barcode", "商品条码", "货品条码")
 NAME = ("货品名称", "名称", "商品名称", "耗材名称", "name")
-SKU = ("SKU", "SKU编码", "货品编码", "货品编号", "耗材编码", "耗材编号", "sku_code")
+SKU = ("SKU", "SKU编码", "货品编码", "货品编号", "耗材编码", "耗材编号", "sku_code", "编码")
 
 def parse_items(data, filename, *, allow_missing_barcode=False):
     if not data:
@@ -70,7 +70,7 @@ def import_archive(db, actor, data, filename, entity_id, item_type, uom_code, co
     sku_map = {x.sku_code: x for x in existing}
     barcode_map = {}
     for x in existing:
-        if x.barcode:
+        if x.barcode and x.is_active and (x.item_type == "consumable") == (item_type == "consumable"):
             barcode_map.setdefault(x.barcode, []).append(x)
     seen = {}
     seen_skus = set()
@@ -84,7 +84,7 @@ def import_archive(db, actor, data, filename, entity_id, item_type, uom_code, co
         elif s in sku_map or b in barcode_map:
             match = sku_map.get(s)
             matches = barcode_map.get(b,[])
-            if match and match.name == n and match.item_type == item_type and match.barcode == b and all(x.id == match.id for x in matches):
+            if match and match.is_active and match.name == n and match.item_type == item_type and match.barcode == b and all(x.id == match.id for x in matches):
                 status = "duplicate"
             elif not match and len(matches)==1 and matches[0].name == n and matches[0].item_type == item_type:
                 status = "duplicate"

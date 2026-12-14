@@ -375,7 +375,7 @@ export function ApprovalsAndClosePage({ currentUser, onNotify }: LedgerPageProps
               >
                 {entities.map((en) => (
                   <option key={en.id} value={en.id}>
-                    {en.code} · {en.name}
+                    {en.name}
                   </option>
                 ))}
               </select>
@@ -609,7 +609,7 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
           >
             {entities.map((en) => (
               <option key={en.id} value={en.id}>
-                {en.code} · {en.name}
+                {en.name}
               </option>
             ))}
           </select>
@@ -1092,7 +1092,7 @@ export function SubledgerPage({ onNotify }: LedgerPageProps) {
           <select className="wos-input" value={entityId ?? ""} onChange={(e) => setEntityId(Number(e.target.value))}>
             {entities.map((en) => (
               <option key={en.id} value={en.id}>
-                {en.code} · {en.name}
+                {en.name}
               </option>
             ))}
           </select>
@@ -1444,7 +1444,7 @@ export function AccountsAndPeriodsPage({ onNotify, onNavigate }: LedgerPageProps
           <select className="wos-input" value={entityId ?? ""} onChange={(e) => setEntityId(Number(e.target.value))}>
             {entities.map((en) => (
               <option key={en.id} value={en.id}>
-                {en.code} · {en.name}
+                {en.name}
               </option>
             ))}
           </select>

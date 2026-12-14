@@ -337,7 +337,6 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
     const claimedNet=items.filter(r=>r.claim_status==="claimed").reduce((s,r)=>s+Number(r.net),0);
     const pool=<>
         <Space className="wos-invoice-claim-toolbar" style={{marginBottom:6}} wrap>
-          {scopes.length>1&&<Select placeholder="选择经营主体" style={{width:200}} value={entity} options={scopes.map(s=>({value:s.entity_id,label:s.entity_name}))} onChange={v=>{setEntity(v);setTargetId(undefined);setCoffeeRow(null);setCursor(0)}}/>}
           {!salesReadOnly&&<><Select value={claimFilter} style={{width:170}} onChange={v=>{setClaimFilter(v);setCursor(0)}}
             options={[{value:"unclaimed",label:"待领取"},{value:"claimed",label:"已领取"},{value:"blocked_red",label:"待关联原蓝票"},{value:"all",label:"全部"}]}/>
           <Tag color="orange">待领取 {items.filter(r=>r.claim_status==="unclaimed").length}</Tag>

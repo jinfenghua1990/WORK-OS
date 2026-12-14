@@ -1,17 +1,24 @@
-import { ArrowRightOutlined, ArrowLeftOutlined, CloudOutlined, DatabaseOutlined, DesktopOutlined, ReloadOutlined, ExportOutlined } from "@ant-design/icons";
-import { Alert, Button, Card, Col, Descriptions, Modal, Progress, Row, Space, Table, Tag, Typography } from "antd";
+import { CloudOutlined, DatabaseOutlined, ReloadOutlined, ExportOutlined } from "@ant-design/icons";
+import { Alert, Button, Card, Col, Progress, Row, Space, Table, Tag, Typography } from "antd";
 import { useCallback, useEffect, useState } from "react";
 import { apiFetch } from "../../shared/api/client";
 import "./storage-architecture.css";
 
 declare const __WORKOS_BUILD_VERSION__: string | null;
-const { Text, Title, Paragraph } = Typography;
+const { Text, Title } = Typography;
 type Status = "ok" | "error" | "unconfigured" | "unverified" | "mismatch";
 type ServiceKey = "run" | "business" | "originals" | "r2";
+interface BackupTarget {
+  target?: string | null;
+  strategy?: string | null;
+  status?: string | null;
+  last_backup_at?: string | null;
+}
 interface Service {
   key: ServiceKey; status: Status; name: string | null; region: string | null;
   version: string | null; used_bytes: number | null; quota_bytes: number | null;
   checked_at: string | null; latency_ms: number | null; details: Record<string, string | null>;
+  backup_target?: BackupTarget | null;
 }
 interface Snapshot {
   environment: string; build: { version: string | null; built_at: string | null };
@@ -37,6 +44,12 @@ const chinaTime = (value: string | null | undefined) => {
     hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
   }).format(date);
 };
+const splitChinaTime = (value: string | null | undefined) => {
+  const formatted = chinaTime(value);
+  if (formatted === unknown) return [unknown, null] as const;
+  const [datePart, timePart] = formatted.split(" ");
+  return [datePart || formatted, timePart || null] as const;
+};
 const size = (value: number | null) => {
   if (value === null) return unknown;
   return value >= 1e9 ? (value / 1e9).toFixed(2) + " GB" : (value / 1e6).toFixed(2) + " MB";
@@ -49,6 +62,25 @@ function usage(service: Service) {
   return <Progress size="small" percent={Math.min(percent, 100)} format={() => percent + "%"}
     strokeColor={percent >= 90 ? "#cf1322" : percent >= 70 ? "#d48806" : "#389e0d"} />;
 }
+function buildMergedDetails(item: Service) {
+  const details = item.details || {};
+  const detailEntries = Object.entries(details);
+  const targetRegion = details["目标区域"];
+  const regionDisplay = targetRegion && item.region && targetRegion.includes(item.region)
+    ? targetRegion
+    : (item.region || targetRegion || unknown);
+  const rows: Array<[string, string]> = [
+    ["项目", item.name || unknown],
+    ["区域", regionDisplay],
+    ["规格", item.version || unknown],
+  ];
+  for (const [label, value] of detailEntries) {
+    if (label === "目标项目" && value && value === item.name) continue;
+    if (label === "目标区域" && value && value === regionDisplay) continue;
+    rows.push([label, value || unknown]);
+  }
+  return rows;
+}
 function blank(key: ServiceKey): Service {
   return { key, status: "unverified", name: null, region: null, version: null, used_bytes: null,
     quota_bytes: null, checked_at: null, latency_ms: null, details: {} };
@@ -58,7 +90,6 @@ export default function StorageArchitecturePage() {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(false);
-  const [selected, setSelected] = useState<ServiceKey | null>(null);
   const refresh = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
     try {
@@ -77,8 +108,6 @@ export default function StorageArchitecturePage() {
     return () => { controller.abort(); window.clearInterval(timer); window.removeEventListener("focus", tick); };
   }, [refresh]);
   const rows = definitions.map(def => ({ ...def, ...(snapshot?.services.find(item => item.key === def.key) || blank(def.key)) }));
-  const detail = rows.find(item => item.key === selected);
-  const run = rows.find(item => item.key === "run")!;
   const top = [
     ["当前前端版本", __WORKOS_BUILD_VERSION__ || unknown],
     ["后端部署提交", snapshot?.backend_version || unknown],
@@ -102,80 +131,117 @@ export default function StorageArchitecturePage() {
       </Card>
       {error && <Alert showIcon type="warning" message="无法读取当前架构状态，请检查管理员权限或接口连通性。所有运行状态均已标为未检测。" />}
       <Alert showIcon type="info" message="拓扑表示已确认的目标架构；运行状态来自当前应用只读检测。未知容量、区域和发布时间不填入推测值。" />
-      <Card className="arch-panel arch-topology" size="small" title="基础设施 · 正式运行拓扑">
-        <Row align="middle" justify="center" gutter={[12, 12]}>
-          <Col xs={24} md={8}><Space direction="vertical" size={6} style={{ width: "100%" }}>
-            {rows.filter(item => item.key !== "run").map(item => <Card key={item.key} className={`arch-service arch-${item.key}`} size="small">
-              <div style={{ display: "flex", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}><Text strong style={{ color: item.color }}>{item.icon} {item.label}</Text>{badge(item.status)}</div>
-            </Card>)}
-          </Space></Col>
-          <Col xs={24} md={1} style={{ textAlign: "center" }}><ArrowLeftOutlined /></Col>
-          <Col xs={24} md={8}><Card className="arch-service arch-run" size="small" style={{ textAlign: "center" }}>
-            <Title level={5} style={{ margin: "0 0 6px", color: run.color }}>{run.icon} {run.label}</Title>
-            <div>WORK-OS 前端 + FastAPI 后端 + API</div><div style={{ marginTop: 8 }}>{badge(run.status)}</div>
-          </Card></Col>
-          <Col xs={24} md={1} style={{ textAlign: "center" }}><ArrowLeftOutlined /></Col>
-          <Col xs={24} md={5}><Card className="arch-browser" size="small" style={{ textAlign: "center" }}><DesktopOutlined /> 用户浏览器</Card></Col>
-        </Row>
-        <Paragraph type="secondary" style={{ margin: "12px 0 0" }}>按原始文件、原始数据库、业务数据库、程序运行中心的顺序展示。箭头表示应用访问方向（由右向左）；后端独立访问各数据层，并非串行连接。</Paragraph>
-      </Card>
       <Card className="arch-panel arch-runtime" size="small" title="基础设施运行明细" extra={<Text type="secondary">最后检测：{chinaTime(snapshot?.checked_at)}（北京时间）</Text>}>
-        <Table rowKey="key" size="small" pagination={false} dataSource={rows} scroll={{ x: 1990 }}
+        <Table rowKey="key" size="small" pagination={false} dataSource={rows} scroll={{ x: 1080 }}
           rowClassName={record => `arch-row-${record.key}`}
-          onRow={record => ({ onDoubleClick: () => setSelected(record.key) })}
           columns={[
-            { title: "服务名称", key: "label", width: 180, render: (_, item) => <Text strong>{<span style={{ color: item.color, marginRight: 6 }}>{item.icon}</span>}{item.label}</Text> },
-            { title: "服务用途", dataIndex: "role", width: 120 },
-            { title: "运行状态", key: "status", width: 110, render: (_, item) => badge(item.status) },
-            { title: "检测耗时", key: "latency", width: 112, render: (_, item) => <Text strong className="arch-latency">{item.latency_ms === null ? unknown : item.latency_ms + " ms"}</Text> },
-            { title: "项目 / 服务名称", key: "name", width: 240, render: (_, item) => item.name || unknown },
-            { title: "部署区域", key: "region", width: 120, render: (_, item) => item.region || unknown },
-            { title: "版本 / 规格", key: "version", width: 170, render: (_, item) => item.version || unknown },
-            { title: "已用容量", key: "used", width: 100, render: (_, item) => item.key === "run" ? "—" : size(item.used_bytes) },
-            { title: "容量额度", key: "quota", width: 100, render: (_, item) => item.key === "run" ? "—" : size(item.quota_bytes) },
-            { title: "使用率", key: "usage", width: 120, render: (_, item) => usage(item) },
-            { title: "最后检测", key: "checked", width: 175, render: (_, item) => chinaTime(item.checked_at) },
-            { title: "检测明细", key: "details", width: 320, render: (_, item) => <div className="arch-table-detail-cell">{Object.keys(item.details).length ? Object.entries(item.details).map(([label, value]) => <div key={label}><span>{label}：</span><Text>{value || unknown}</Text></div>) : <Text type="secondary">暂无其他检测明细</Text>}</div> },
-            { title: "操作", key: "action", width: 120, render: (_, item) => <Space size={4}><Button type="link" size="small" onClick={() => setSelected(item.key)}>明细</Button><a href={item.link} target="_blank" rel="noreferrer" aria-label={item.label + " 管理"}><ExportOutlined /></a></Space> },
+            {
+              title: "服务信息",
+              key: "label",
+              width: 205,
+              render: (_, item) => (
+                <div className="arch-service-cell">
+                  <span className="arch-service-icon" style={{ color: item.color }}>{item.icon}</span>
+                  <div className="arch-stack-cell">
+                    <Text strong className="arch-service-title">{item.label}</Text>
+                    <Text type="secondary" className="arch-service-role">{item.role}</Text>
+                  </div>
+                </div>
+              ),
+            },
+            {
+              title: "状态 / 耗时",
+              key: "status",
+              width: 110,
+              render: (_, item) => (
+                <div className="arch-stack-cell">
+                  <div>{badge(item.status)}</div>
+                  <div className="arch-kv-row">
+                    <span>耗时：</span>
+                    <Text strong className="arch-latency">{item.latency_ms === null ? unknown : item.latency_ms + " ms"}</Text>
+                  </div>
+                </div>
+              ),
+            },
+            {
+              title: "容量使用",
+              key: "capacity",
+              width: 150,
+              render: (_, item) => item.key === "run" ? (
+                <Text type="secondary">—</Text>
+              ) : (
+                <div className="arch-table-detail-cell">
+                  <div><span>已用：</span><Text>{size(item.used_bytes)}</Text></div>
+                  <div><span>额度：</span><Text>{size(item.quota_bytes)}</Text></div>
+                  <div className="arch-usage-row"><span>使用率：</span>{usage(item)}</div>
+                </div>
+              ),
+            },
+            {
+              title: "最后检测",
+              key: "checked",
+              width: 102,
+              render: (_, item) => {
+                const [datePart, timePart] = splitChinaTime(item.checked_at);
+                return (
+                  <div className="arch-stack-cell arch-time-stack">
+                    <Text>{datePart}</Text>
+                    {timePart && <Text type="secondary">{timePart}</Text>}
+                  </div>
+                );
+              },
+            },
+            {
+              title: "环境与检测明细",
+              key: "details",
+              width: 340,
+              render: (_, item) => (
+                <div className="arch-table-detail-cell">
+                  {buildMergedDetails(item).map(([label, value]) => (
+                    <div key={label}>
+                      <span>{label}：</span>
+                      <Text strong={label === "项目"}>{value}</Text>
+                    </div>
+                  ))}
+                </div>
+              ),
+            },
+            {
+              title: "备份目标",
+              key: "backup",
+              width: 185,
+              render: (_, item) => {
+                const backup = item.backup_target;
+                if (!backup || (!backup.target && !backup.strategy && !backup.status)) {
+                  return (
+                    <div className="arch-table-detail-cell arch-backup-cell">
+                      <div><span>目标：</span><Text type="secondary">未配置</Text></div>
+                      <div><span>状态：</span><Tag style={{ marginInlineEnd: 0 }}>待接入</Tag></div>
+                    </div>
+                  );
+                }
+                return (
+                  <div className="arch-table-detail-cell arch-backup-cell">
+                    <div><span>目标：</span><Text strong>{backup.target || unknown}</Text></div>
+                    {backup.strategy && <div><span>策略：</span><Text>{backup.strategy}</Text></div>}
+                    <div><span>状态：</span><Tag color={backup.status === "ok" ? "green" : "default"} style={{ marginInlineEnd: 0 }}>{backup.status || "待接入"}</Tag></div>
+                  </div>
+                );
+              },
+            },
+            {
+              title: "操作",
+              key: "action",
+              width: 78,
+              render: (_, item) => (
+                <a href={item.link} target="_blank" rel="noreferrer" aria-label={item.label + " 管理"}>
+                  控制台 <ExportOutlined />
+                </a>
+              ),
+            },
           ]} />
-        <Text type="secondary" style={{ fontSize: 12 }}>每项服务占一行，检测耗时及明细与服务名称横向对齐；双击服务行可查看独立详情；容量预警：70% 黄色、90% 红色。仅在额度和用量均已获取时计算。</Text>
+        <Text type="secondary" style={{ fontSize: 12 }}>每项服务占一行，运行与环境明细全部直接展示并预留右侧备份目标列；容量预警：70% 黄色、90% 红色。仅在额度和用量均已获取时计算。</Text>
       </Card>
-      <Card className="arch-panel arch-development" size="small" title="开发、版本与备份">
-        <Row gutter={[12, 12]}>
-          {[
-            ["Windows 本机", "开发 / 测试", "本地开发环境 · 8380"],
-            ["GitHub", "代码 / 版本", "jinfenghua1990/WORK-OS"],
-            ["群晖 NAS", "数据备份", "备份与恢复规划 · 状态未检测"],
-          ].map(([name, role, desc], i) => <Col xs={24} md={8} key={name}><Card className={`arch-dev arch-dev-${i}`} size="small"><Text strong>{name}</Text><Tag style={{ marginLeft: 8 }}>{role}</Tag><div><Text type="secondary">{desc}</Text></div></Card></Col>)}
-        </Row>
-      </Card>
-      <Card className="arch-panel arch-flow" size="small" title="数据流向 · 导入与加工">
-        <Row align="middle" gutter={[8, 8]}>
-          {[
-            ["Cloudflare R2", "完整原件及附件", "#d97706"],
-            ["Supabase Originals", "原样解析、追溯", "#0369a1"],
-            ["Supabase Business", "去重、计算、核算", "#047857"],
-            ["WORK-OS", "业务查询、财务报表", "#4338ca"],
-          ].map(([name, desc, color], i) => <Col xs={24} md={6} key={name}>
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <Card className={`arch-service arch-${["r2", "originals", "business", "run"][i]}`} size="small" style={{ flex: 1, minWidth: 0 }}><Text strong style={{ color }}>{name}</Text><div><Text type="secondary">{desc}</Text></div></Card>
-              {i < 3 && <ArrowRightOutlined style={{ color }} />}
-            </div>
-          </Col>)}
-        </Row>
-        <Paragraph type="secondary" style={{ margin: "12px 0 0" }}>逻辑流向，不代表双库已经完成切换。原始凭证不可覆盖；日常查询优先 Business，核验与重算按需读取 Originals，原件查看读取 R2。</Paragraph>
-      </Card>
-      <Modal open={!!detail} title={detail?.label + " · 运行明细"} onCancel={() => setSelected(null)} footer={<Button onClick={() => setSelected(null)}>关闭</Button>} width={640}>
-        {detail && <Descriptions bordered size="small" column={1} items={[
-          { key: "status", label: "状态", children: badge(detail.status) },
-          { key: "name", label: "实际项目 / 服务", children: detail.name || unknown },
-          { key: "region", label: "区域", children: detail.region || unknown },
-          { key: "version", label: "版本 / 规格", children: detail.version || unknown },
-          { key: "latency", label: "检测耗时", children: detail.latency_ms === null ? unknown : detail.latency_ms + " ms" },
-          { key: "checked", label: "最后检测", children: chinaTime(detail.checked_at) },
-          ...Object.entries(detail.details).map(([key, value]) => ({ key, label: key, children: value || unknown })),
-        ]} />}
-      </Modal>
     </Space>
   );
 }

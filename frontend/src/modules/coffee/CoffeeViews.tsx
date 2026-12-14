@@ -27,7 +27,23 @@ interface CoffeePageProps {
 // ============================================================================
 // 1. 货品档案 (/coffee/items)
 // ============================================================================
-export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport }: CoffeePageProps & {initialImport?:string|null}) {
+export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport, currentUser }: CoffeePageProps & {initialImport?:string|null}) {
+  const removeItem = (item: CoffeeItemDTO) => Modal.confirm({
+    title: "确认删除" + (item.item_type === "consumable" ? "耗材" : "货品") + "档案？",
+    content: item.name + "（" + item.sku_code + "）将从列表移除，编码保留。已被引用的档案无法删除。",
+    okText: "确认删除", cancelText: "取消", okButtonProps: {danger:true},
+    async onOk() {
+      setBusy(true);
+      try {
+        await coffeeApi.deleteItem(item.id, item.entity_id);
+        setItems(previous => previous.filter(row => row.id !== item.id));
+        onNotify("档案已删除");
+      } catch (error) {
+        onNotify(error instanceof Error ? error.message : "删除失败");
+      } finally { setBusy(false); }
+    },
+  });
+  const [entitiesLoaded, setEntitiesLoaded] = useState(false);
   const [entityId, setEntityId] = useState<number | undefined>(undefined);
   const [uoms, setUoms] = useState<UomItem[]>([]);
   const [items, setItems] = useState<CoffeeItemDTO[]>([]);
@@ -51,16 +67,25 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport }: C
   const [refCost, setRefCost] = useState("0");
   const [safetyQty, setSafetyQty] = useState("10");
 
-  const loadAll = useCallback(async () => {
+  const loadAll = useCallback(async (targetEntityId?: number) => {
     try {
-      const [ents, uList, its, bm] = await Promise.all([
+      const [ents, uList] = await Promise.all([
         l1Api.entities(),
         l1Api.uoms(),
-        coffeeApi.items(entityId),
-        coffeeApi.boms(entityId),
       ]);
-      if (entityId === undefined && ents.length > 0) setEntityId(ents[0].id);
+      setEntitiesLoaded(true);
       setUoms(uList);
+      const resolvedEntityId = targetEntityId ?? entityId ?? ents[0]?.id;
+      if (resolvedEntityId !== entityId) setEntityId(resolvedEntityId);
+      if (!resolvedEntityId) {
+        setItems([]);
+        setBomCount(0);
+        return;
+      }
+      const [its, bm] = await Promise.all([
+        coffeeApi.items(resolvedEntityId),
+        coffeeApi.boms(resolvedEntityId),
+      ]);
       setItems(its);
       setBomCount(bm.length);
     } catch (err) {
@@ -84,13 +109,17 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport }: C
     try {
       const result = await coffeeApi.importItems(importFile,entityId,importType,importUom,confirm);
       setPreview(result);
-      if(confirm){onNotify("已导入 "+result.imported+" 条货品，重复 "+result.counts.duplicate+" 条");setImportOpen(false);await loadAll();}
+      if(confirm){onNotify("已导入 "+result.imported+" 条货品，重复 "+result.counts.duplicate+" 条");setImportOpen(false);await loadAll(entityId);}
     } catch(e) {setImportError(e instanceof Error?e.message:"货品导入失败");}
     finally{setBusy(false);}
   };
   const handleCreateItem = async (e: FormEvent) => {
     e.preventDefault();
-    if (!entityId || busy) return;
+    if (!entityId) {
+      onNotify("请先在「系统 → 客商与主体主数据」新增经营主体");
+      return;
+    }
+    if (busy) return;
     setBusy(true);
     try {
       await coffeeApi.createItem({
@@ -107,13 +136,15 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport }: C
       setSku("");
       setName("");
       setCreateOpen(false);
-      await loadAll();
+      await loadAll(entityId);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "新建货品失败");
     } finally {
       setBusy(false);
     }
   };
+
+  const noEntityTip = !entityId ? "请先在「系统 → 客商与主体主数据」新增经营主体" : undefined;
 
   return (
     <div>
@@ -132,16 +163,31 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport }: C
             预包装配方 ({bomCount})
           </button>
           <button className="btn" onClick={() => onNavigate?.("/coffee/warehouses")}>仓库档案</button>
-          <button className="btn" onClick={() => void loadAll()}>
+          <button className="btn" onClick={() => void loadAll(entityId)}>
             <ReloadOutlined /> 刷新
           </button>
-          <button className="btn" disabled={!entityId||busy} onClick={()=>openImport("goods")}>导入货品</button>
-          <button className="btn" disabled={!entityId||busy} onClick={()=>openImport("consumable")}>导入耗材</button>
-          <button className="btn btn-primary" onClick={() => {setItemType(archiveTab==="consumable"?"consumable":"finished");setCreateOpen(true);}}>
+          <button className="btn" disabled={!entityId||busy} title={noEntityTip} onClick={()=>openImport("goods")}>导入货品</button>
+          <button className="btn" disabled={!entityId||busy} title={noEntityTip} onClick={()=>openImport("consumable")}>导入耗材</button>
+          <button className="btn btn-primary" disabled={!entityId||busy} title={noEntityTip} onClick={() => {setItemType(archiveTab==="consumable"?"consumable":"finished");setCreateOpen(true);}}>
             <PlusOutlined /> {archiveTab==="consumable"?"新增耗材":"新增货品"}
           </button>
         </div>
       </div>
+      {entitiesLoaded && !entityId && (
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message="尚未配置经营主体，暂无法导入或新增货品"
+          action={
+            onNavigate ? (
+              <Button size="small" type="link" onClick={() => onNavigate("/foundation/master-data")}>
+                前往新增主体
+              </Button>
+            ) : undefined
+          }
+        />
+      )}
 
       <div className="card">
             <Tabs activeKey={archiveTab} onChange={v=>setArchiveTab(v==="consumable"?"consumable":"goods")} items={[
@@ -171,6 +217,8 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport }: C
                 { key: "packaging_mode", label: "耗材扣减方式", render: (i) => i.packaging_mode === "bom" ? "按配方扣减" : i.packaging_mode === "none" ? "不扣减耗材" : i.packaging_mode },
                 { key: "latest_cost", label: "最新采购单价 (6位)", align: "right", render: (i) => <span className="mono-num">{i.latest_purchase_unit_cost}</span> },
                 { key: "safety_stock_qty", label: "安全库存", align: "right", render: (i) => <span className="mono-num">{i.safety_stock_qty}</span> },
+                ...(currentUser.roles.includes("owner") ? [{key:"delete", label:"操作", locked:true,
+                  render:(i:CoffeeItemDTO)=><Button type="link" danger size="small" disabled={busy} onClick={()=>removeItem(i)}>删除</Button>}] : []),
               ]}
             />
       </div>
@@ -247,21 +295,18 @@ const warehouseTypeNames: Record<WarehouseDTO["warehouse_type"], string> = {
 
 export function CoffeeWarehouseArchivePage({ onNotify }: CoffeePageProps) {
   const [entities, setEntities] = useState<EntityItem[]>([]);
-  const [chosenEntity, setChosenEntity] = useState<number>();
   const [warehouses, setWarehouses] = useState<WarehouseDTO[]>([]);
   const [code, setCode] = useState("");
   const [name, setName] = useState("");
   const [kind, setKind] = useState<WarehouseDTO["warehouse_type"]>("owned");
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
-  const [loading, setLoading] = useState(true);
   const [createOpen, setCreateOpen] = useState(false);
-  const entityId = chosenEntity ?? entities.find((x) => x.is_active)?.id;
+  const entityId = entities.find((x) => x.is_active)?.id ?? entities[0]?.id;
 
   const loadEntities = useCallback(async () => {
     try { setEntities(await l1Api.entities()); }
     catch (err) { onNotify(err instanceof Error ? err.message : "加载经营主体失败"); }
-    finally { setLoading(false); }
   }, [onNotify]);
   useEffect(() => { void loadEntities(); }, [loadEntities]);
   useEffect(() => {
@@ -299,11 +344,6 @@ export function CoffeeWarehouseArchivePage({ onNotify }: CoffeePageProps) {
           <div className="wos-page-title-row"><ContainerOutlined /><h1 className="wos-page-title">仓库档案</h1></div>
         </div>
         <div className="wos-header-actions">
-          <select className="wos-input" aria-label="经营主体" value={entityId ?? ""} disabled={loading}
-            onChange={(e) => setChosenEntity(Number(e.target.value))}>
-            <option value="" disabled>{loading ? "加载主体…" : "请选择经营主体"}</option>
-            {entities.filter((x) => x.is_active).map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
-          </select>
           <button className="btn btn-primary" disabled={!entityId} onClick={() => setCreateOpen(true)}>
             <PlusOutlined /> 新建仓库
           </button>
@@ -311,7 +351,7 @@ export function CoffeeWarehouseArchivePage({ onNotify }: CoffeePageProps) {
       </div>
       <div className="card">
         <ConfigurableTable tableKey="coffee_warehouses" rows={warehouses.filter((w) => w.entity_id === entityId)} rowKey={(w) => w.id}
-          emptyText="该主体暂无仓库"
+          emptyText="暂无仓库"
           columns={[
             { key: "code", label: "仓库编码", render: (w) => <span className="mono cell-primary">{w.code}</span> },
             { key: "name", label: "仓库名称", render: (w) => w.name },

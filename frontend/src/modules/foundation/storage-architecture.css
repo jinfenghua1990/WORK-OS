@@ -58,16 +58,16 @@
   box-shadow: 0 2px 5px #253a5010;
 }
 .wos-architecture .arch-run, .wos-architecture .arch-row-run {
-  --arch-bg: #eef0ff; --arch-border: #c8cff3; --arch-accent: #6255c7;
+  --arch-bg: #dfe4ff; --arch-row-tint: #f5f6ff; --arch-border: #a5b4fc; --arch-accent: #4f46e5;
 }
 .wos-architecture .arch-business, .wos-architecture .arch-row-business {
-  --arch-bg: #edf8f3; --arch-border: #c1e4d4; --arch-accent: #168265;
+  --arch-bg: #ccf5e4; --arch-row-tint: #f2fcf7; --arch-border: #6ee7b7; --arch-accent: #059669;
 }
 .wos-architecture .arch-originals, .wos-architecture .arch-row-originals {
-  --arch-bg: #edf6ff; --arch-border: #c5def3; --arch-accent: #287eb8;
+  --arch-bg: #d4ecff; --arch-row-tint: #f2f9ff; --arch-border: #7dd3fc; --arch-accent: #0284c7;
 }
 .wos-architecture .arch-r2, .wos-architecture .arch-row-r2 {
-  --arch-bg: #fff7e9; --arch-border: #f0d8ae; --arch-accent: #c77c14;
+  --arch-bg: #ffe7c2; --arch-row-tint: #fffaf0; --arch-border: #fdba74; --arch-accent: #d97706;
 }
 .wos-architecture .arch-browser.ant-card {
   color: #455970;
@@ -82,12 +82,12 @@
 .wos-architecture .arch-runtime .ant-table-tbody > tr > td {
   border-bottom-color: #e8edf4;
 }
-.wos-architecture .arch-runtime .ant-table-tbody > tr:nth-child(even) > td {
-  background-color: #f8fafc;
+.wos-architecture .arch-runtime .ant-table-tbody > tr[class*="arch-row-"] > td {
+  background-color: var(--arch-row-tint, #ffffff);
 }
 .wos-architecture .arch-runtime .ant-table-tbody > tr > td:first-child {
   background-color: var(--arch-bg);
-  box-shadow: inset 3px 0 var(--arch-accent);
+  box-shadow: inset 4px 0 var(--arch-accent);
 }
 .wos-architecture .arch-runtime .ant-table-tbody > tr:hover > td {
   background-color: #edf3fa;
@@ -258,11 +258,50 @@
 }
 
 /* Infrastructure runtime: one aligned table row per service. */
-.wos-architecture .arch-runtime .ant-table-tbody > tr[class*="arch-row-"] > td { vertical-align:middle; padding-top:12px; padding-bottom:12px; }
-.wos-architecture .arch-latency { white-space:nowrap; font-variant-numeric:tabular-nums; }
-.wos-architecture .arch-table-detail-cell { display:flex; flex-direction:column; gap:3px; font-size:12px; line-height:1.6; overflow-wrap:anywhere; }
-.wos-architecture .arch-table-detail-cell > div > span:first-child { color:#64748b; }
-.wos-architecture .arch-table-detail-cell > div > .ant-typography { color:#253b56; }
+.wos-architecture .arch-runtime .ant-table-thead > tr > th {
+  padding: 10px 10px;
+  white-space: nowrap;
+}
+.wos-architecture .arch-runtime .ant-table-tbody > tr[class*="arch-row-"] > td {
+  vertical-align: middle;
+  padding: 16px 10px;
+}
+.wos-architecture .arch-stack-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.wos-architecture .arch-service-cell {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.wos-architecture .arch-service-icon {
+  width: 38px;
+  height: 38px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 22px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.78);
+  border: 1px solid var(--arch-border);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
+}
+.wos-architecture .arch-service-title { font-size: 13px; }
+.wos-architecture .arch-service-role { font-size: 12px; }
+.wos-architecture .arch-kv-row > span:first-child { color: #64748b; }
+.wos-architecture .arch-time-stack { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.wos-architecture .arch-latency { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.wos-architecture .arch-table-detail-cell { display: flex; flex-direction: column; gap: 4px; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.wos-architecture .arch-table-detail-cell > div > span:first-child { color: #64748b; }
+.wos-architecture .arch-table-detail-cell > div > .ant-typography { color: #253b56; }
+.wos-architecture .arch-usage-row { display: flex; align-items: center; gap: 4px; }
+.wos-architecture .arch-usage-row .ant-progress { flex: 1; min-width: 64px; margin: 0; }
+.wos-architecture .arch-backup-cell { min-width: 130px; }
 
 /* Only R2 contains the immediate upload/drop control. */
 .wos-architecture .evidence-quick-upload { width:100%; min-width:0; }

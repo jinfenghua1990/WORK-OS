@@ -154,7 +154,7 @@ export default function DataRebuildPage({ isOwner }: { isOwner: boolean }) {
         <Alert type="info" showIcon message="保留关联重建：发票仅恢复核对一致的原始描述；已出库销售核对实发量、实际出库成本和原凭证后重建订单金额及出库汇总。历史库存和已记账凭证不被重写。" />
         <Space wrap style={{ marginTop: 16 }}>
           <Select<number> placeholder="选择经营主体" style={{ minWidth: 220 }} value={entity} disabled={loading}
-            options={entities.map(row => ({ value: row.id, label: row.name + " · " + row.code }))}
+            options={entities.map(row => ({ value: row.id, label: row.name }))}
             onChange={value => { setEntity(value); setBatch(undefined); setBatches([]); resetPreview(); }} />
           <Select<number> placeholder="选择已确认的原始批次" showSearch optionFilterProp="label"
             style={{ minWidth: 360, maxWidth: 560 }} value={batch} loading={listing} disabled={!entity || loading}

@@ -3,6 +3,7 @@ import react from "@vitejs/plugin-react";
 import path from "node:path";
 
 export default defineConfig(({ command }) => {
+  const apiTarget = process.env.WORK_OS_API_TARGET ?? "https://work-os-production-552146977781.asia-northeast1.run.app";
   const builtAt = command === "build" ? new Date() : null;
   const shanghai = builtAt ? new Date(builtAt.getTime() + 8 * 3600000).toISOString() : null;
   const metadata = { version: shanghai ? shanghai.slice(0, 10).replaceAll("-", ".") + "." + shanghai.slice(11, 19).replaceAll(":", "") : null, built_at: builtAt?.toISOString() ?? null };
@@ -20,7 +21,7 @@ export default defineConfig(({ command }) => {
     strictPort: true,
     proxy: {
       "/api": {
-        target: "http://127.0.0.1:8380",
+        target: apiTarget,
         changeOrigin: true,
       },
     },
