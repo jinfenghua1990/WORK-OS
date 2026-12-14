@@ -36,7 +36,7 @@ ROADMAP_STAGES = [
     {"stage": 3, "layer": "L3", "title": "银行、发票、报销", "acceptance": "实际文件导入正确", "status": "done"},
     {"stage": 4, "layer": "L4", "title": "咖啡采购与库存", "acceptance": "先进先出计价、耗材扣减正确", "status": "done"},
     {"stage": 5, "layer": "L4", "title": "咖啡销售", "acceptance": "销售导入、防重、成本正确", "status": "active"},
-    {"stage": 6, "layer": "L5", "title": "会务项目", "acceptance": "预算、费用、利润正确", "status": "planned"},
+    {"stage": 6, "layer": "L5", "title": "会务项目", "acceptance": "预算、费用、利润正确", "status": "active"},
     {"stage": 7, "layer": "L5", "title": "ALSVID 对接", "acceptance": "接口及财务关联正确", "status": "planned"},
     {"stage": 8, "layer": "L6", "title": "经营分析", "acceptance": "各模块数据汇总核平", "status": "planned"},
 ]
