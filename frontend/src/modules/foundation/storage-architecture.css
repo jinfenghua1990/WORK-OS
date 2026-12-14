@@ -1,0 +1,112 @@
+/* Storage architecture only. Service palette is independent of actual health. */
+.wos-architecture {
+  background: #f1f5f9;
+  padding: 8px;
+  border-radius: 10px;
+  box-sizing: border-box;
+}
+.wos-architecture .arch-overview.ant-card {
+  background: linear-gradient(112deg, #edf3ff 0%, #f6f8ff 48%, #fff 100%);
+  border: 1px solid #dce6f4;
+  border-radius: 10px;
+  box-shadow: 0 2px 8px #233c6210;
+}
+.wos-architecture .arch-metric {
+  height: 100%;
+  padding: 8px 10px;
+  border: 1px solid #dfe7f3;
+  border-radius: 6px;
+  background: #ffffffd9;
+  box-sizing: border-box;
+}
+.wos-architecture .arch-panel.ant-card {
+  border: 1px solid #dfe6ef;
+  border-radius: 8px;
+  box-shadow: 0 2px 6px #243a5610;
+}
+.wos-architecture .arch-panel > .ant-card-head {
+  background: #f6f8fc;
+  border-bottom: 1px solid #e1e8f0;
+  border-radius: 8px 8px 0 0;
+}
+.wos-architecture .arch-panel > .ant-card-head .ant-card-head-title {
+  color: #253b56;
+  padding-left: 9px;
+  position: relative;
+}
+.wos-architecture .arch-panel > .ant-card-head .ant-card-head-title::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 3px;
+  height: 14px;
+  border-radius: 2px;
+  background: #6479bf;
+}
+.wos-architecture .arch-topology > .ant-card-body {
+  background-color: #fbfcff;
+  background-image: radial-gradient(#cbd7e577 0.65px, transparent 0.65px);
+  background-size: 12px 12px;
+}
+.wos-architecture .arch-service.ant-card {
+  border: 1px solid var(--arch-border);
+  border-left: 3px solid var(--arch-accent);
+  border-radius: 7px;
+  background: var(--arch-bg);
+  box-shadow: 0 2px 5px #253a5010;
+}
+.wos-architecture .arch-run, .wos-architecture .arch-row-run {
+  --arch-bg: #eef0ff; --arch-border: #c8cff3; --arch-accent: #6255c7;
+}
+.wos-architecture .arch-business, .wos-architecture .arch-row-business {
+  --arch-bg: #edf8f3; --arch-border: #c1e4d4; --arch-accent: #168265;
+}
+.wos-architecture .arch-originals, .wos-architecture .arch-row-originals {
+  --arch-bg: #edf6ff; --arch-border: #c5def3; --arch-accent: #287eb8;
+}
+.wos-architecture .arch-r2, .wos-architecture .arch-row-r2 {
+  --arch-bg: #fff7e9; --arch-border: #f0d8ae; --arch-accent: #c77c14;
+}
+.wos-architecture .arch-browser.ant-card {
+  color: #455970;
+  background: #f0f4f9;
+  border: 1px solid #d3dfed;
+}
+.wos-architecture .arch-runtime .ant-table-thead > tr > th {
+  background: #eaf0f7;
+  color: #344b65;
+  border-bottom: 1px solid #d8e2ed;
+}
+.wos-architecture .arch-runtime .ant-table-tbody > tr > td {
+  border-bottom-color: #e8edf4;
+}
+.wos-architecture .arch-runtime .ant-table-tbody > tr:nth-child(even) > td {
+  background-color: #f8fafc;
+}
+.wos-architecture .arch-runtime .ant-table-tbody > tr > td:first-child {
+  background-color: var(--arch-bg);
+  box-shadow: inset 3px 0 var(--arch-accent);
+}
+.wos-architecture .arch-runtime .ant-table-tbody > tr:hover > td {
+  background-color: #edf3fa;
+}
+.wos-architecture .arch-runtime .ant-table-tbody > tr:hover > td:first-child {
+  background-color: var(--arch-bg);
+}
+.wos-architecture .arch-dev.ant-card {
+  border-radius: 7px;
+  border-color: #dce5ef;
+  border-left: 3px solid #7c92b3;
+  background: #f4f8fd;
+}
+.wos-architecture .arch-dev-1.ant-card { background: #f4f5f8; border-left-color: #788398; }
+.wos-architecture .arch-dev-2.ant-card { background: #f0f8f7; border-left-color: #53958d; }
+.wos-architecture .arch-flow > .ant-card-body {
+  background: #fcfdff;
+}
+@media (max-width: 767px) {
+  .wos-architecture { padding: 4px; }
+  .wos-architecture .arch-metric { padding: 6px; }
+}
