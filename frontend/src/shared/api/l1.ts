@@ -363,11 +363,12 @@ export const l1Api = {
   archiveBatches: (category: string, offset: number, limit = 50) => req<{total: number; items: ArchiveBatchItem[]; category_counts?: Record<string,number>}>(`/api/v1/evidence/archive-batches?category=${encodeURIComponent(category)}&offset=${offset}&limit=${limit}`),
   originalGrid: (id: number, sheet: number, offset: number, limit = 100) => req<OriginalGrid>(`/api/v1/evidence/files/${id}/original-grid?sheet=${sheet}&offset=${offset}&limit=${limit}`),
   evidenceFiles: () => req<EvidenceFileItem[]>("/api/v1/evidence/files"),
-  uploadEvidence: (file: File, fileCategory: string, autoProcess = true) => {
+  uploadEvidence: (file: File, fileCategory: string, autoProcess = true, requireR2 = false) => {
     const fd = new FormData();
     fd.append("file", file);
     fd.append("file_category", fileCategory);
     fd.append("auto_process", autoProcess ? "true" : "false");
+    if (requireR2) fd.append("require_r2", "true");
     return req<{ file: EvidenceFileItem; deduplicated: boolean; auto_processed_batch: ImportBatchItem | null }>(
       "/api/v1/evidence/files/upload",
       {
