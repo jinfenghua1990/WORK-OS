@@ -398,6 +398,13 @@ export const l1Api = {
     }),
   originalGrid: (id: number, sheet: number, offset: number, limit = 100) => req<OriginalGrid>(`/api/v1/evidence/files/${id}/original-grid?sheet=${sheet}&offset=${offset}&limit=${limit}`),
   evidenceFiles: () => req<EvidenceFileItem[]>("/api/v1/evidence/files"),
+  previewEvidencePeriod: (file: File, fileCategory: string) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    fd.append("file_category", fileCategory);
+    return req<{period_code: string; period_source: string; period_start: string; period_end: string; period_rows: number}>(
+      "/api/v1/evidence/files/period-preview", {method:"POST", body:fd});
+  },
   uploadEvidence: (file: File, fileCategory: string, autoProcess = true, requireR2 = false, periodCode?: string) => {
     const fd = new FormData();
     fd.append("file", file);

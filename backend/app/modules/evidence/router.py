@@ -256,6 +256,19 @@ def get_original_grid(
     return result
 
 
+@router.post("/files/period-preview")
+async def preview_evidence_period(
+    file: UploadFile = File(...),
+    file_category: str = Form(...),
+    _: CurrentUser = Depends(require_roles(*WRITE_ROLES)),
+) -> dict:
+    """Read-only period inference; never archive or create an import batch."""
+    from app.modules.evidence.periods import inspect_upload, kind_for
+    if not kind_for(file_category):
+        raise AppError("PERIOD_REQUIRED", "非结构化附件请人工选择业务期间", status_code=422)
+    return inspect_upload(await file.read(), file.filename or "unnamed.bin", file_category)
+
+
 @router.post("/files/upload", response_model=EvidenceUploadResponse, status_code=201)
 async def upload_evidence_file(
     file: UploadFile = File(...),
@@ -279,6 +292,17 @@ async def upload_evidence_file(
     data = await file.read()
     filename = file.filename or "unnamed.bin"
     period_metadata = None
+    if file_category == "auto":
+        if not require_r2:
+            raise AppError("R2_REQUIRED", "自动识别入口只允许 R2 归档", status_code=409)
+        from app.modules.evidence.periods import detect_category
+        from app.modules.foundation.models import Entity
+        entities = db.scalars(select(Entity).where(Entity.is_active.is_(True))).all()
+        file_category, detected_entity = detect_category(data, filename, entities)
+        if detected_entity is not None:
+            if entity_id is not None and entity_id != detected_entity:
+                raise AppError("EVIDENCE_ENTITY_CONFLICT", "文件所属主体与指定主体不一致", status_code=409)
+            entity_id = detected_entity
     if require_r2 or period_code is not None:
         from app.modules.evidence.periods import inspect_upload
         period_metadata = inspect_upload(data, filename, file_category, period_code)

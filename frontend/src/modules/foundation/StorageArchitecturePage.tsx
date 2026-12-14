@@ -120,30 +120,14 @@ export default function StorageArchitecturePage() {
         <Paragraph type="secondary" style={{ margin: "12px 0 0" }}>按原始文件、原始数据库、业务数据库、程序运行中心的顺序展示。箭头表示应用访问方向（由右向左）；后端独立访问各数据层，并非串行连接。</Paragraph>
       </Card>
       <Card className="arch-panel arch-runtime" size="small" title="基础设施运行明细" extra={<Text type="secondary">最后检测：{chinaTime(snapshot?.checked_at)}（北京时间）</Text>}>
-        <Table rowKey="key" size="small" pagination={false} dataSource={rows} scroll={{ x: 1420 }}
+        <Table rowKey="key" size="small" pagination={false} dataSource={rows} scroll={{ x: 1990 }}
           rowClassName={record => `arch-row-${record.key}`}
-          expandable={{
-            showExpandColumn: false,
-            expandedRowKeys: rows.map(item => item.key),
-            rowExpandable: () => true,
-            expandedRowRender: item => (
-              <div className={"arch-inline-details arch-" + item.key}>
-                <div className="arch-inline-heading">检测明细</div>
-                <div className="arch-inline-grid">
-                  <div><span>检测耗时</span><strong>{item.latency_ms === null ? unknown : item.latency_ms + " ms"}</strong></div>
-                  {Object.entries(item.details).map(([label, value]) => (
-                    <div key={label}><span>{label}</span><strong>{value || unknown}</strong></div>
-                  ))}
-                  {Object.keys(item.details).length === 0 && <div><span>连接说明</span><strong>尚未取得检测结果</strong></div>}
-                </div>
-              </div>
-            ),
-          }}
           onRow={record => ({ onDoubleClick: () => setSelected(record.key) })}
           columns={[
             { title: "服务名称", key: "label", width: 180, render: (_, item) => <Text strong>{<span style={{ color: item.color, marginRight: 6 }}>{item.icon}</span>}{item.label}</Text> },
             { title: "服务用途", dataIndex: "role", width: 120 },
             { title: "运行状态", key: "status", width: 110, render: (_, item) => badge(item.status) },
+            { title: "检测耗时", key: "latency", width: 112, render: (_, item) => <Text strong className="arch-latency">{item.latency_ms === null ? unknown : item.latency_ms + " ms"}</Text> },
             { title: "项目 / 服务名称", key: "name", width: 240, render: (_, item) => item.name || unknown },
             { title: "部署区域", key: "region", width: 120, render: (_, item) => item.region || unknown },
             { title: "版本 / 规格", key: "version", width: 170, render: (_, item) => item.version || unknown },
@@ -151,9 +135,10 @@ export default function StorageArchitecturePage() {
             { title: "容量额度", key: "quota", width: 100, render: (_, item) => item.key === "run" ? "—" : size(item.quota_bytes) },
             { title: "使用率", key: "usage", width: 120, render: (_, item) => usage(item) },
             { title: "最后检测", key: "checked", width: 175, render: (_, item) => chinaTime(item.checked_at) },
+            { title: "检测明细", key: "details", width: 320, render: (_, item) => <div className="arch-table-detail-cell">{Object.keys(item.details).length ? Object.entries(item.details).map(([label, value]) => <div key={label}><span>{label}：</span><Text>{value || unknown}</Text></div>) : <Text type="secondary">暂无其他检测明细</Text>}</div> },
             { title: "操作", key: "action", width: 120, render: (_, item) => <Space size={4}><Button type="link" size="small" onClick={() => setSelected(item.key)}>明细</Button><a href={item.link} target="_blank" rel="noreferrer" aria-label={item.label + " 管理"}><ExportOutlined /></a></Space> },
           ]} />
-        <Text type="secondary" style={{ fontSize: 12 }}>检测明细直接展示，双击服务行可查看独立详情；容量预警：70% 黄色、90% 红色。仅在额度和用量均已获取时计算。</Text>
+        <Text type="secondary" style={{ fontSize: 12 }}>每项服务占一行，检测耗时及明细与服务名称横向对齐；双击服务行可查看独立详情；容量预警：70% 黄色、90% 红色。仅在额度和用量均已获取时计算。</Text>
       </Card>
       <Card className="arch-panel arch-development" size="small" title="开发、版本与备份">
         <Row gutter={[12, 12]}>

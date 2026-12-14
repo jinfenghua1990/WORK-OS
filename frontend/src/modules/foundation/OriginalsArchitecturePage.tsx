@@ -1,5 +1,5 @@
-import { useEffect, useState, type ChangeEvent } from "react";
-import { Alert, Button, Card, Col, Input, Modal, Row, Select, Space, Table, Tag, Typography } from "antd";
+import { useEffect, useRef, useState } from "react";
+import { Alert, Button, Card, Col, Input, Modal, Row, Select, Space, Table, Tag, Typography, Upload } from "antd";
 import { ArrowRightOutlined, CloudUploadOutlined, ReloadOutlined, FileTextOutlined, CloudOutlined, DatabaseOutlined, ApartmentOutlined, DesktopOutlined, CheckCircleFilled, ClockCircleOutlined, ExclamationCircleFilled } from "@ant-design/icons";
 import { l1Api, type ArchiveBatchItem, type EvidenceFileItem, type EvidenceRemovalPlan } from "../../shared/api/l1";
 import { OriginalFileModal } from "../evidence/OriginalArchive";
@@ -56,8 +56,6 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner }: { onN
   const [period, setPeriod] = useState("all");
   const [search, setSearch] = useState("");
   const [status, setStatus] = useState("all");
-  const [uploadPeriod, setUploadPeriod] = useState<string | undefined>();
-  const [uploadYear, setUploadYear] = useState(currentYear);
   const filters = {year, period, search, status};
   const [page, setPage] = useState(1);
   const [refresh, setRefresh] = useState(0);
@@ -68,11 +66,11 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner }: { onN
   const [error, setError] = useState("");
   const [selected, setSelected] = useState<EvidenceFileItem | null>(null);
   const [traceId, setTraceId] = useState<string | null>(null);
-  const [uploadOpen, setUploadOpen] = useState(false);
-  const [uploadType, setUploadType] = useState("bank_statement");
-  const [uploadFile, setUploadFile] = useState<File | null>(null);
+  const uploadLock = useRef(false);
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState("");
+  const [uploadName, setUploadName] = useState("");
+  const [uploadSuccess, setUploadSuccess] = useState(false);
   const [notice, setNotice] = useState("");
   const [uploaded, setUploaded] = useState<EvidenceFileItem | null>(null);
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
@@ -96,7 +94,7 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner }: { onN
     setRemoveBusy(true); setRemoveError("");
     try {
       const result = await l1Api.executeEvidenceRemoval(removePlan, removeReason.trim(), removeConfirm);
-      setNotice("已撤销 " + result.removed_files + " 份文件及 " + result.removed_batches + " 个未入库批次；原件备份仍保留。");
+      setUploadSuccess(false); setNotice("已撤销 " + result.removed_files + " 份文件及 " + result.removed_batches + " 个未入库批次；原件备份仍保留。");
       setRemoveOpen(false); setRemovePlan(null); setSelectedKeys([]); setTraceId(null); setUploaded(null); setSelected(null); setPage(1); setRefresh(v => v + 1);
     } catch (e) { setRemoveError(e instanceof Error ? e.message : "撤销失败"); setRemovePlan(null); }
     finally { setRemoveBusy(false); }
@@ -141,31 +139,30 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner }: { onN
     { label: "入库 / 去重归档", done: posted || dedup, failed: false },
   ];
   const stageCount = progress.filter(step => step.done).length;
-  const openUpload = () => {
-    setUploadType(category === "input" ? "invoice_input" : category === "output" ? "invoice_output" : category === "other" ? "sales_ledger" : "bank_statement");
-    setUploadYear(Math.max(2026, year));
-    setUploadPeriod(period === "INIT" || /^\d{4}-\d{2}$/.test(period) ? period : undefined);
-    setUploadFile(null); setUploadError(""); setUploadOpen(true);
-  };
-  const selectFile = (e: ChangeEvent<HTMLInputElement>) => { setUploadFile(e.target.files?.[0] ?? null); setUploadError(""); };
-  const importFile = async () => {
-    if (!uploadFile || uploading) return;
-    if (!uploadPeriod) { setUploadError("请选择历史初始化或自然月"); return; }
-    if (uploadFile.size === 0) { setUploadError("不能导入空文件"); return; }
-    if (uploadType === "sales_ledger" && !/\.xlsx$/i.test(uploadFile.name)) { setUploadError("销售单明细账仅接收规定的 XLSX 原始文件；业务导入仍需专用格式校验。"); return; }
-    setUploading(true); setUploadError(""); setNotice("");
+  const importFile = async (file: File) => {
+    if (uploadLock.current) return;
+    uploadLock.current = true;
+    setUploading(true); setUploadName(file.name); setUploadError(""); setNotice(""); setUploadSuccess(false);
     try {
-      const result = await l1Api.uploadEvidence(uploadFile, uploadType, false, true, uploadPeriod);
+      const result = await l1Api.uploadEvidence(file, "auto", false, true);
       const original = result.file;
       const actual = uploadTypes.find(t => t.value === original.file_category.replace(/^import_/, ""));
-      setCategory(actual?.category ?? "other"); setYear(uploadPeriod === "INIT" ? 2026 : Number(uploadPeriod.slice(0,4))); setPeriod(uploadPeriod); setSearch(""); setStatus("all"); setPage(1); setTraceId(null); setUploaded(original);
+      const actualPeriod = original.period_code;
+      setCategory(actual?.category ?? "other");
+      setYear(actualPeriod === "INIT" ? 2026 : actualPeriod && /^\d{4}-\d{2}$/.test(actualPeriod) ? Number(actualPeriod.slice(0,4)) : currentYear);
+      setPeriod(actualPeriod === "INIT" || (actualPeriod && /^\d{4}-\d{2}$/.test(actualPeriod)) ? actualPeriod : "UNVERIFIED");
+      setSearch(""); setStatus("all"); setPage(1); setTraceId(null); setUploaded(original);
       setRefresh(v => v + 1);
-      setNotice(original.storage_backend !== "r2"
-        ? "发现历史重复原件记录，其归档位置仍为 " + original.storage_backend + "，需核实迁移，未标为 R2 已归档。"
-        : (result.deduplicated ? "复用已归档原件 #" : "已归档到 R2，原件 #") + original.id + "；本次只归档，不自动入账。后续加工使用原件，不需再次上传。");
-      setUploadOpen(false); setUploadFile(null);
-    } catch (e) { setUploadError(e instanceof Error ? e.message : "R2 导入失败"); }
-    finally { setUploading(false); }
+      if (original.storage_backend !== "r2") {
+        setUploadError("发现历史重复记录，实际归档位置为 " + original.storage_backend + "，需核实迁移。");
+      } else {
+        setUploadSuccess(true);
+        setNotice((result.deduplicated ? "文件已存在，未重复归档" : "导入成功") + " · " + original.original_filename + " · " +
+          (actual?.label ?? original.file_category) + " · " + periodLabel(original) + " · " + rangeLabel(original) +
+          " · " + numberText(original.period_rows) + " 行（R2 原件归档，尚未业务入账）");
+      }
+    } catch (e) { setUploadError(e instanceof Error ? e.message : "导入失败"); }
+    finally { uploadLock.current = false; setUploading(false); }
   };
   return <Space className="wos-architecture" direction="vertical" size={12} style={{ width: "100%" }}>
     <Card className="arch-overview" size="small">
@@ -186,7 +183,8 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner }: { onN
       <Alert showIcon type="info" style={{marginTop:10}} message="历史初始化截至 2026-10-31；2026-11 起按自然月归档。旧文件跨期或日期无法识别时保留原件并提示核验，不能直接重复导入。日期范围并不等于资料完整。" />
     </Card>
     <Card className="arch-panel arch-topology" size="small" title="原始凭证数据流向" extra={<Text type="secondary">点击下方任意批次，追踪同一原件</Text>}>
-      {notice && <Alert type="info" showIcon closable onClose={() => setNotice("")} message={notice} style={{ marginBottom: 12 }} />}
+      {notice && <Alert type={uploadSuccess ? "success" : "info"} showIcon closable onClose={() => setNotice("")} message={notice} style={{ marginBottom: 12 }} />}
+      {uploadError && <Alert type="error" showIcon closable onClose={() => setUploadError("")} message={uploadName + " · 导入未完成"} description={uploadError} style={{marginBottom:12}} />}
       <div className="evidence-trace-banner">
         <div className="evidence-file-icon"><FileTextOutlined /></div>
         <div className="evidence-file-info">
@@ -231,7 +229,14 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner }: { onN
                 : <><Tag>业务引用未验证</Tag><span>{activeBatch?.posted_at ? "入库 " + fmt(activeBatch.posted_at) : "等待实际引用证据"}</span></>}
               </div>
               <div className="evidence-flow-actions">
-                {key === "r2" ? <Space wrap size={6}><Button type="primary" icon={<CloudUploadOutlined />} onClick={openUpload} disabled={uploading}>导入文件</Button>{activeFile && <Button onClick={() => setSelected(activeFile)}>原件</Button>}</Space>
+                {key === "r2" ? <div className="evidence-quick-upload">
+                  <Upload.Dragger accept=".xlsx,.csv,.json" multiple={false} disabled={uploading} showUploadList={false}
+                    beforeUpload={file => { void importFile(file); return Upload.LIST_IGNORE; }}>
+                    <div className="evidence-drop-title"><CloudUploadOutlined /> {uploading ? "正在识别并归档…" : "点击上传 / 拖入文件"}</div>
+                    <Text type="secondary" className="evidence-drop-caption">{uploading ? uploadName : "自动识别类型及期间"}</Text>
+                  </Upload.Dragger>
+                  {activeFile && <Button size="small" type="link" onClick={() => setSelected(activeFile)}>查看原件</Button>}
+                </div>
                 : key === "originals" && activeFile ? <Button onClick={() => setSelected(activeFile)}>查看原表</Button>
                 : key === "business" && activeBatch && !activeBatch.batch_type.startsWith("invoice_register_") ? <Button onClick={() => onNavigate("/evidence/imports?batch=" + activeBatch.id)}>查看加工</Button>
                 : <Text type="secondary">{key === "run" ? "以业务引用记录为准" : "按原件编号追溯"}</Text>}
@@ -305,17 +310,6 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner }: { onN
             <Input.TextArea value={removeReason} onChange={e => setRemoveReason(e.target.value)} placeholder="删除原因（必填）" maxLength={500} rows={2} disabled={removeBusy}/>
             <Input value={removeConfirm} onChange={e => setRemoveConfirm(e.target.value)} placeholder="输入：确认撤销导入" disabled={removeBusy}/></>}
         </>}
-      </Space>
-    </Modal>
-    <Modal open={uploadOpen} title="导入原始文件 · Cloudflare R2" onCancel={() => { if (!uploading) setUploadOpen(false); }}
-      onOk={() => void importFile()} okText="确认归档" confirmLoading={uploading} closable={!uploading} maskClosable={!uploading}
-      cancelButtonProps={{ disabled: uploading }} okButtonProps={{ disabled: !uploadFile || !uploadPeriod }}>
-      <Space direction="vertical" size={12} style={{ width: "100%" }}>
-        <Alert showIcon type="info" message="原文件只归档至 R2，保留 SHA-256 与来源记录；不直接写入业务表、不重复上传。后续解析、复核须使用原有业务流程。" />
-        <div><Text strong>凭证分类</Text><Select style={{ width: "100%", marginTop: 4 }} value={uploadType} onChange={setUploadType} options={uploadTypes} disabled={uploading} /></div>
-        <div><Text strong>业务期间（必选）</Text><Space wrap style={{marginTop:4}}><Select value={uploadYear} options={yearOptions.filter(y=>y.value>=2026)} onChange={v=>{setUploadYear(v);setUploadPeriod(undefined);}} disabled={uploading} style={{width:110}}/><Select value={uploadPeriod} placeholder="选择自然月或历史初始化" style={{width:230}} disabled={uploading} onChange={setUploadPeriod} options={[...(uploadYear===2026?[{value:"INIT",label:"历史初始化（截至2026-10-31）"}]:[]),...monthOptions(uploadYear)]}/></Space></div>
-        <div><Text strong>选择原始文件</Text><div style={{ marginTop: 6 }}><input type="file" onChange={selectFile} disabled={uploading} aria-label="选择原始文件" /></div></div>
-        {uploadError && <Alert type="error" showIcon message={uploadError} />}
       </Space>
     </Modal>
     <OriginalFileModal file={selected} onClose={() => setSelected(null)} />

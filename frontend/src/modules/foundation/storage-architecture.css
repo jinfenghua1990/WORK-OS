@@ -256,3 +256,23 @@
   .wos-architecture .evidence-actual-track { grid-template-columns:1fr; }
   .wos-architecture .evidence-track-line { display:none; }
 }
+
+/* Infrastructure runtime: one aligned table row per service. */
+.wos-architecture .arch-runtime .ant-table-tbody > tr[class*="arch-row-"] > td { vertical-align:middle; padding-top:12px; padding-bottom:12px; }
+.wos-architecture .arch-latency { white-space:nowrap; font-variant-numeric:tabular-nums; }
+.wos-architecture .arch-table-detail-cell { display:flex; flex-direction:column; gap:3px; font-size:12px; line-height:1.6; overflow-wrap:anywhere; }
+.wos-architecture .arch-table-detail-cell > div > span:first-child { color:#64748b; }
+.wos-architecture .arch-table-detail-cell > div > .ant-typography { color:#253b56; }
+
+/* Only R2 contains the immediate upload/drop control. */
+.wos-architecture .evidence-quick-upload { width:100%; min-width:0; }
+.wos-architecture .evidence-quick-upload .ant-upload-wrapper .ant-upload-drag {
+  border:1px dashed #c77c14; background:#fff8eb; border-radius:8px;
+}
+.wos-architecture .evidence-quick-upload .ant-upload-wrapper .ant-upload-drag:hover {
+  border-color:#a85d0c; background:#fff2d9;
+}
+.wos-architecture .evidence-quick-upload .ant-upload-wrapper .ant-upload-btn { padding:10px 5px !important; }
+.wos-architecture .evidence-drop-title { color:#925607; font-weight:600; font-size:13px; }
+.wos-architecture .evidence-drop-caption { font-size:11px; overflow-wrap:anywhere; }
+.wos-architecture .evidence-quick-upload > .ant-btn { padding-left:0; }
