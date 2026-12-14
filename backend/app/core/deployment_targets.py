@@ -1,0 +1,121 @@
+"""Production deployment target guard. No connections, writes, or credential output."""
+from __future__ import annotations
+
+import os
+import re
+
+from sqlalchemy.engine import make_url
+
+NEON_HOST = "ep-calm-poetry-bib77h2p-pooler.c-5.ap-southeast-1.aws.neon.tech"
+APPROVED_SUPABASE_PROJECTS = ("moltgkfigzzpnpcbhmxt", "zkklsljbsnxxdjaydbxt")
+ROUTING_PARAMS = {"host", "hostaddr", "port", "service", "servicefile", "dbname", "database", "user", "password", "options"}
+
+
+def checked_url(value):
+    if not value:
+        raise ValueError("Required database URL is missing")
+    try:
+        url = make_url(value.strip())
+    except Exception:
+        raise ValueError("Invalid database URL") from None
+    if not url.drivername.startswith("postgresql") or not url.host or not url.database:
+        raise ValueError("Invalid PostgreSQL target")
+    if ROUTING_PARAMS.intersection(k.lower() for k in url.query):
+        raise ValueError("Database URL contains forbidden connection overrides")
+    return url
+
+
+def supabase_project(url):
+    host = (url.host or "").lower()
+    direct = re.fullmatch(r"db\.([a-z0-9]+)\.supabase\.co", host)
+    if direct:
+        return direct.group(1)
+    if host.endswith(".pooler.supabase.com") and url.username:
+        return url.username.rsplit(".", 1)[1] if "." in url.username else None
+    return None
+
+
+def same_database(a, b):
+    x, y = supabase_project(a), supabase_project(b)
+    if x or y:
+        return bool(x and y and x == y and a.database == b.database)
+    return ((a.host or "").lower(), a.port or 5432, a.database) == ((b.host or "").lower(), b.port or 5432, b.database)
+
+
+def supabase_url(value, expected, *, migration=False):
+    url = checked_url(value)
+    if not expected or supabase_project(url) != expected or url.database != "postgres":
+        raise ValueError("Unexpected Supabase project or database")
+    if url.query.get("sslmode") not in ("require", "verify-ca", "verify-full"):
+        raise ValueError("Supabase production connections must require TLS")
+    if url.port not in (None, 5432):
+        raise ValueError("Production requires a direct or session connection until transaction pooling is separately verified")
+    return url
+
+
+def production_targets(env):
+    """Return validated app/migration URLs. Callers must never log the returned values."""
+    provider = (env.get("DB_PROVIDER") or "neon").strip().lower()
+    flag = (env.get("RAW_DB_ENABLED") or "false").strip().lower()
+    if flag not in ("true", "false"):
+        raise ValueError("RAW_DB_ENABLED must be explicitly true or false")
+    if provider == "neon":
+        url = checked_url(env.get("DATABASE_URL"))
+        if flag != "false" or url.host != NEON_HOST or url.host != env.get("EXPECTED_NEON_HOST") or url.database != "neondb":
+            raise ValueError("Unexpected legacy Neon target or dual-database flag")
+        return {"provider": "neon", "business_migration": url.set(host=url.host.replace("-pooler.", ".", 1), drivername="postgresql+psycopg"),
+                "raw_enabled": False}
+    if provider != "supabase":
+        raise ValueError("Unknown production database provider")
+    if flag != "true" or env.get("DUAL_DB_CUTOVER_APPROVED") != "true":
+        raise ValueError("Dual Supabase deployment requires explicit cutover approval")
+    business_ref = env.get("SUPABASE_BUSINESS_PROJECT_REF")
+    raw_ref = env.get("SUPABASE_RAW_PROJECT_REF")
+    if (business_ref, raw_ref) != APPROVED_SUPABASE_PROJECTS:
+        raise ValueError("Production Supabase projects do not match the approved Business and Originals targets")
+    business = supabase_url(env.get("DATABASE_URL"), business_ref)
+    raw = supabase_url(env.get("RAW_DATABASE_URL"), raw_ref)
+    migration = supabase_url(env.get("DATABASE_MIGRATION_URL"), business_ref, migration=True)
+    raw_migration = supabase_url(env.get("RAW_MIGRATION_DATABASE_URL"), raw_ref, migration=True)
+    if not same_database(business, migration) or not same_database(raw, raw_migration):
+        raise ValueError("Migration target does not match application database")
+    return {"provider": provider, "raw_enabled": True,
+            "business_migration": migration.set(drivername="postgresql+psycopg"),
+            "raw_migration": raw_migration.set(drivername="postgresql+psycopg")}
+
+
+def check_raw_runtime_permissions(connection):
+    """Require append-only DB02 app privileges; reject an owner/admin runtime role."""
+    from sqlalchemy import text
+    checks = connection.execute(text("""
+        SELECT has_schema_privilege('workos_evidence', 'USAGE'),
+               has_table_privilege('workos_evidence.workos_raw_payload_chunks', 'SELECT'),
+               has_table_privilege('workos_evidence.workos_raw_payload_chunks', 'INSERT'),
+               has_table_privilege('workos_evidence.workos_raw_payload_chunks', 'UPDATE'),
+               has_table_privilege('workos_evidence.workos_raw_payload_chunks', 'DELETE'),
+               has_table_privilege('workos_evidence.workos_raw_payload_chunks', 'TRUNCATE'),
+               has_schema_privilege('workos_evidence', 'CREATE')
+    """)).one()
+    if not all(checks[:3]) or any(checks[3:]):
+        raise RuntimeError("DB02 app role must have schema USAGE and table SELECT/INSERT only")
+
+
+def check_business_runtime_permissions(connection):
+    """Block deployment if essential business tables cannot be accessed."""
+    from sqlalchemy import text
+    allowed = connection.execute(text("""
+        SELECT has_table_privilege('public.users', 'SELECT')
+               AND has_table_privilege('public.ops_capacity_samples', 'SELECT') AND bool_and(has_table_privilege(t, p))
+        FROM unnest(ARRAY['public.import_batches','public.import_raw_rows','public.invoices','public.goods_receipts']) AS tables(t)
+        CROSS JOIN unnest(ARRAY['SELECT','INSERT','UPDATE']) AS privileges(p)
+    """)).scalar_one()
+    if not allowed:
+        raise RuntimeError("DB01 runtime role lacks required application privileges")
+
+
+if __name__ == "__main__":
+    try:
+        result = production_targets(os.environ)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+    print("Production target validation passed:", result["provider"], "dual DB:", result["raw_enabled"])

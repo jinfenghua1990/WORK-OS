@@ -61,6 +61,7 @@ from app.modules.coffee.schemas import (
     WarehouseCreateRequest,
     WarehouseOut,
 )
+from app.modules.evidence.raw_payloads import RawPayloadReader
 from app.modules.evidence.models import EvidenceFile, ImportBatch, ImportRawRow, ImportStagedRow
 from app.modules.foundation.deps import CurrentUser
 from app.modules.foundation.models import Currency, Entity, Party, Uom
@@ -1805,7 +1806,7 @@ def build_imported_sales_order(
 ) -> tuple[SalesOrderLedger | None, list[SalesOrderLedgerLine]]:
     """One canonical ERP import parser. Preview is read-only when create_items=False."""
     first_norm, first_raw = items_list[0]
-    raw_status = (first_raw.get("订单状态") or first_raw.get("状态") or first_norm.get("status") or "已完成").strip()
+    raw_status = (first_raw.get("订单状态") or first_raw.get("状态") or first_norm.get("status") or "待核对").strip()
     disp_status = _classify_order_dispatch_status(raw_status)
     order_date = _parse_iso_date(
         first_norm.get("biz_date") or first_raw.get("下单时间") or first_raw.get("订单日期")
@@ -1821,7 +1822,7 @@ def build_imported_sales_order(
     tot_sales = quantize_money("0", minor_unit=base_minor)
     line_models: list[SalesOrderLedgerLine] = []
     for idx, (norm, raw_d) in enumerate(items_list, start=1):
-        sku = (raw_d.get("货品编码") or raw_d.get("SKU") or raw_d.get("商家编码") or raw_d.get("sku_code") or "").strip()
+        sku = (raw_d.get("货品编码") or raw_d.get("货品编号") or raw_d.get("SKU") or raw_d.get("商家编码") or raw_d.get("sku_code") or "").strip()
         goods_name = (raw_d.get("货品名称") or raw_d.get("商品名称") or norm.get("summary") or "").strip()
         qty_raw = parse_decimal(
             raw_d.get("销售数量")
@@ -1847,10 +1848,7 @@ def build_imported_sales_order(
         actual = parse_decimal(actual_outbound_raw) if actual_outbound_raw is not None else Decimal("0")
         if qty != qty_raw or actual != quantize_qty(actual, decimal_places=dp) or not 0 <= actual <= qty:
             raise AppError("INVALID_OUTBOUND_QTY", f"{order_no} 第 {idx} 行销售或实发数量无效", status_code=400)
-        amt = quantize_money(
-            parse_decimal(norm.get("amount_normalized") or norm.get("amount") or raw_d.get("实付金额") or raw_d.get("金额") or "0"),
-            minor_unit=base_minor,
-        )
+        amt = _source_sales_line_amount(raw_d, norm, base_minor)
         up = quantize_price(amt / qty) if qty > Decimal("0") else Decimal("0")
         tot_sales += amt
         line_models.append(
@@ -1891,7 +1889,7 @@ def build_imported_sales_order(
         order_status=raw_status[:48],
         order_date=order_date,
         currency_code="CNY",
-        total_sales_amount=tot_sales,
+        total_sales_amount=_source_order_amount(first_raw, tot_sales, base_minor),
         total_paid_amount=paid_total,
         dispatch_status=disp_status,
         import_batch_id=batch_id,
@@ -1903,6 +1901,19 @@ def build_imported_sales_order(
     return so, line_models
 
 
+def _source_order_amount(raw: dict, fallback: Decimal, minor_unit: int) -> Decimal:
+    value = next((raw[key] for key in ("订单金额", "订单总金额") if raw.get(key) not in (None, "")), None)
+    return fallback if value is None else quantize_money(parse_decimal(value), minor_unit=minor_unit)
+
+
+def _source_sales_line_amount(raw: dict, norm: dict, minor_unit: int) -> Decimal:
+    allocated = raw.get("分摊后金额")
+    value = allocated if allocated not in (None, "") else (
+        norm.get("amount_normalized") or norm.get("amount") or raw.get("实付金额") or raw.get("金额") or "0"
+    )
+    return quantize_money(parse_decimal(value), minor_unit=minor_unit)
+
+
 def sync_sales_ledger_from_imports(
     db: Session,
     *,
@@ -1910,6 +1921,7 @@ def sync_sales_ledger_from_imports(
     actor: CurrentUser,
     batch_ids: list[int] | None = None,
     commit: bool = True,
+    storage=None,
 ) -> SalesSyncResultOut:
     """Materialize confirmed/posted 31-col sales_ledger batches into sales_order_ledger.
     Strictly ignores any external 'cost' columns from the spreadsheet; only extracts order facts & qty.
@@ -1941,6 +1953,7 @@ def sync_sales_ledger_from_imports(
     lines_created = 0
     unmatched_skus: set[str] = set()
 
+    reader = RawPayloadReader(storage)
     for batch in batches:
         eff_entity_id = batch.entity_id or default_entity.id
         staged_rows = db.execute(
@@ -1957,11 +1970,12 @@ def sync_sales_ledger_from_imports(
         grouped: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = {}
         for staged, raw in staged_rows:
             norm = staged.normalized_data or {}
-            raw_d = raw.raw_data or {}
+            raw_d = reader.read(raw) or {}
             order_no = (
                 staged.source_key
                 or norm.get("source_key")
                 or raw_d.get("订单号")
+                or raw_d.get("订单编号")
                 or raw_d.get("网店订单号")
                 or raw_d.get("单据编号")
                 or ""
@@ -2346,9 +2360,9 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
             actual_sales_date=_parse_iso_date(str(r.raw_31_json.get("实际销售日期") or r.raw_31_json.get("销售日期") or "")) or r.pay_date,
             sales_source=str(r.raw_31_json.get("销售来源") or r.raw_31_json.get("来源") or r.platform or ""),
             fifo_cost_total=str(quantize_money(Decimal(totals_map[r.id]['cost']), minor_unit=2)) if totals_map.get(r.id, {}).get('cost_complete') and totals_map[r.id]['outbound'] > 0 else None,
-            amount_difference=str(quantize_money(r.total_paid_amount - r.total_sales_amount, minor_unit=2)),
-            gross_profit=(str(quantize_money(r.total_paid_amount - Decimal(totals_map[r.id]["cost"]), minor_unit=2)) if totals_map.get(r.id, {}).get("complete") else None),
-            gross_margin=(str(quantize_price((r.total_paid_amount - Decimal(totals_map[r.id]["cost"])) / r.total_paid_amount)) if totals_map.get(r.id, {}).get("complete") and r.total_paid_amount > 0 else None),
+            amount_difference=str(quantize_money(r.total_sales_amount - sum((Decimal(line.line_amount) for line in lines_map.get(r.id, [])), Decimal("0")), minor_unit=2)),
+            gross_profit=(str(quantize_money(r.total_sales_amount - Decimal(totals_map[r.id]["cost"]), minor_unit=2)) if totals_map.get(r.id, {}).get("complete") else None),
+            gross_margin=(str(quantize_price((r.total_sales_amount - Decimal(totals_map[r.id]["cost"])) / r.total_sales_amount)) if totals_map.get(r.id, {}).get("complete") and r.total_sales_amount > 0 else None),
             dispatch_status=(
                 "skipped_cancelled" if r.dispatch_status == "skipped_cancelled"
                 else "error" if totals_map.get(r.id, {}).get("error")
