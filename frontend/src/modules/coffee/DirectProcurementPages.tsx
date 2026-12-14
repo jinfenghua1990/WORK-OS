@@ -14,6 +14,7 @@ import {
   Tabs,
   Tag,
   Tooltip,
+  Upload,
 } from "antd";
 import { PlusOutlined, ReloadOutlined, UploadOutlined } from "@ant-design/icons";
 import dayjs from "dayjs";
@@ -1126,14 +1127,19 @@ export function CoffeePurchaseReceiptsPage({
             onChange={setImpWh}
           />
           {impAutoConfirm && packagingSelector}
-          <input
-            type="file"
+          <Upload.Dragger
             accept=".csv,.xlsx"
-            onChange={(e) => {
-              setImpFile(e.target.files?.[0] ?? null);
+            multiple={false}
+            showUploadList={false}
+            beforeUpload={(file) => {
+              setImpFile(file);
               setImpPreview(null);
+              return Upload.LIST_IGNORE;
             }}
-          />
+            style={{ width: 300 }}
+          >
+            <p style={{ margin: 0 }}>{impFile?.name ?? "拖入 CSV / Excel 文件，或点击选择"}</p>
+          </Upload.Dragger>
           <Checkbox checked={impAutoConfirm} onChange={(e) => setImpAutoConfirm(e.target.checked)}>
             导入后自动确认入库（按实收数量增加库存）
           </Checkbox>
