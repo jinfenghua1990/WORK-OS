@@ -13,6 +13,7 @@ import {
 } from "@ant-design/icons";
 import { Modal } from "antd";
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { localTodayISO } from "../../shared/utils/date";
 import {
   l1Api,
   type BusinessLineItem,
@@ -80,7 +81,7 @@ function InvoicePoolBase({
   const [showCreate, setShowCreate] = useState(false);
 
   const [invoiceNo, setInvoiceNo] = useState("");
-  const [issueDate, setIssueDate] = useState(new Date().toISOString().slice(0, 10));
+  const [issueDate, setIssueDate] = useState(localTodayISO());
   const [counterparty, setCounterparty] = useState("");
   const [isRed, setIsRed] = useState(false);
   const [origId, setOrigId] = useState("");
@@ -158,7 +159,7 @@ function InvoicePoolBase({
     try {
       const req = await l3Api.submitInvoiceTaxCertChange(inv.id, {
         to_status: toStatus,
-        event_date: new Date().toISOString().slice(0, 10),
+        event_date: localTodayISO(),
         tax_period_ym: inv.period_ym,
         note: `申请变更税务状态 -> ${toStatus}`,
       });
@@ -436,14 +437,6 @@ function InvoicePoolBase({
   );
 }
 
-export function InputInvoicesPage({ onNotify }: TreasuryPageProps) {
-  return <InvoicePoolBase direction="input" onNotify={onNotify} />;
-}
-
-export function OutputInvoicesPage({ onNotify }: TreasuryPageProps) {
-  return <InvoicePoolBase direction="output" onNotify={onNotify} />;
-}
-
 // ============================================================================
 // 4. 费用归集与分摊 (/treasury/expenses)
 // ============================================================================
@@ -454,7 +447,7 @@ export function OperatingExpensesPage({ onNotify }: TreasuryPageProps) {
   const [expenses, setExpenses] = useState<OperatingExpenseDTO[]>([]);
   const [busy, setBusy] = useState(false);
 
-  const [expDate, setExpDate] = useState(new Date().toISOString().slice(0, 10));
+  const [expDate, setExpDate] = useState(localTodayISO());
   const [accId, setAccId] = useState("");
   const [amt, setAmt] = useState("");
   const [desc, setDesc] = useState("");
@@ -699,7 +692,7 @@ export function PersonalAdvancesPage({ onNotify, onNavigate }: TreasuryPageProps
   const [busy, setBusy] = useState(false);
 
   const [employeeId, setEmployeeId] = useState("");
-  const [claimDate, setClaimDate] = useState(new Date().toISOString().slice(0, 10));
+  const [claimDate, setClaimDate] = useState(localTodayISO());
   const [selectedInvId, setSelectedInvId] = useState("");
   const [claimMode, setClaimMode] = useState<"expense" | "ap_transfer">("expense");
   const [expAccId, setExpAccId] = useState("");

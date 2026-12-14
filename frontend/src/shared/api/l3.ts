@@ -339,12 +339,15 @@ export interface ImportSyncResultDTO {
   parties_created: number;
 }
 
+import { notifyIfSessionExpired } from "./client";
+
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     credentials: "include",
     ...init,
     headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
   });
+  notifyIfSessionExpired(res.status, url);
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
     try {
@@ -381,7 +384,9 @@ export interface InvoiceImportBatch {
 export const l3Api = {
   previewInvoiceImport: async (direction:"input"|"output",file:File,entityId:number) => {
     const fd=new FormData(); fd.append("file",file); fd.append("entity_id",String(entityId));
-    const res=await fetch(`/api/v1/treasury/invoice-import/${direction}/preview`,{method:"POST",credentials:"include",body:fd});
+    const previewUrl = `/api/v1/treasury/invoice-import/${direction}/preview`;
+    const res = await fetch(previewUrl, { method: "POST", credentials: "include", body: fd });
+    notifyIfSessionExpired(res.status, previewUrl);
     const result=await res.json();
     if(!res.ok)throw new Error(result.message||"导入预览失败");
     return result as InvoiceImportPreview;

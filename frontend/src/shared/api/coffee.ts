@@ -188,12 +188,15 @@ export interface StocktakeDTO {
   created_at: string;
 }
 
+import { notifyIfSessionExpired } from "./client";
+
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     credentials: "include",
     ...init,
     headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
   });
+  notifyIfSessionExpired(res.status, url);
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
     try {
