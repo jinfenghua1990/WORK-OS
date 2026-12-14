@@ -2,7 +2,7 @@ import {
   ArrowDownOutlined, ArrowRightOutlined, CloudOutlined, DatabaseOutlined,
   DesktopOutlined, FileSearchOutlined, SafetyCertificateOutlined,
 } from "@ant-design/icons";
-import { Alert, Button, Card, Col, Row, Space, Table, Tag, Typography } from "antd";
+import { Alert, Button, Card, Col, Row, Select, Space, Table, Tag, Typography } from "antd";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import dayjs from "dayjs";
 import { l1Api, type EntityItem, type EvidenceFileItem } from "../../shared/api/l1";
@@ -266,6 +266,8 @@ export default function StorageArchitecturePage({ onNavigate }: { onNavigate?: (
           以上是逻辑数据流，实际由 WORK-OS 后端进行文件解析、数据库读写与校验，并非数据库之间直接互连。禁止跨库 SQL JOIN 或外键。
         </Paragraph>
       </Card>
+
+      <OriginalFileTrace onNavigate={onNavigate} />
 
       <Card size="small" title={<Space><FileSearchOutlined />日常读取路径</Space>}>
         <Row gutter={[12, 12]}>
