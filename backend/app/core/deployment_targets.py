@@ -25,7 +25,7 @@ def checked_url(value):
         raise ValueError("Database URL contains forbidden connection overrides")
     rootcert = url.query.get("sslrootcert")
     if rootcert and rootcert != "system" and not Path(rootcert).is_file():
-        url = url.update_query_dict({"sslrootcert": "system"})
+        url = url.update_query_dict({"sslmode": "require"}).difference_update_query(["sslrootcert"])
     return url
 
 
@@ -83,7 +83,7 @@ def production_targets(env):
     raw_migration = supabase_url(env.get("RAW_MIGRATION_DATABASE_URL"), raw_ref, migration=True)
     if not same_database(business, migration) or not same_database(raw, raw_migration):
         raise ValueError("Migration target does not match application database")
-    return {"provider": provider, "raw_enabled": True,
+    return {"provider": provider, "raw_enabled": True, "business": business, "raw": raw,
             "business_migration": migration.set(drivername="postgresql+psycopg"),
             "raw_migration": raw_migration.set(drivername="postgresql+psycopg")}
 
