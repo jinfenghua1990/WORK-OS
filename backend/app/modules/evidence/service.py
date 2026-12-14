@@ -6,7 +6,7 @@ from hashlib import sha256
 import json
 import re
 import secrets
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any
 
@@ -83,6 +83,9 @@ def archive_evidence_file(
     file_category: str,
     entity_id: int | None,
     actor: CurrentUser,
+    period_ym: str | None = None,
+    period_start: date | None = None,
+    period_end: date | None = None,
 ) -> tuple[EvidenceFile, bool]:
     if not data:
         raise AppError("EMPTY_FILE", "禁止归档空文件", status_code=400)
@@ -90,6 +93,28 @@ def archive_evidence_file(
     stored = storage.put_bytes(data, content_type=content_type or "application/octet-stream")
     existing = db.execute(select(EvidenceFile).where(EvidenceFile.sha256 == stored.sha256)).scalar_one_or_none()
     if existing:
+        if existing.entity_id is not None and entity_id is not None and existing.entity_id != entity_id:
+            raise AppError("EVIDENCE_ENTITY_CONFLICT", "相同原件已归档至不同经营主体，请先人工核对", status_code=409)
+        if existing.file_category.removeprefix("import_") != file_category.removeprefix("import_"):
+            raise AppError(
+                "EVIDENCE_CATEGORY_CONFLICT",
+                f"该文件已按「{existing.file_category}」归档，不能自动改为「{file_category}」",
+                status_code=409,
+            )
+        if existing.period_ym and period_ym and existing.period_ym != period_ym:
+            raise AppError("EVIDENCE_PERIOD_CONFLICT", "相同原件已归档到其他月份，请先核对原档案", status_code=409)
+        if existing.period_start and period_start and existing.period_start != period_start:
+            raise AppError("EVIDENCE_RANGE_CONFLICT", "相同原件已登记不同的数据开始日期，请先核对原档案", status_code=409)
+        if existing.period_end and period_end and existing.period_end != period_end:
+            raise AppError("EVIDENCE_RANGE_CONFLICT", "相同原件已登记不同的数据结束日期，请先核对原档案", status_code=409)
+        if existing.entity_id is None and entity_id is not None:
+            existing.entity_id = entity_id
+        if existing.period_ym is None and period_ym:
+            existing.period_ym = period_ym
+            existing.period_start = period_start
+            existing.period_end = period_end
+        if (entity_id is not None and existing.entity_id == entity_id) or (period_ym and existing.period_ym == period_ym):
+            db.flush()
         write_audit_log(
             db,
             actor_user_id=actor.id,
@@ -97,7 +122,14 @@ def archive_evidence_file(
             action="evidence.upload_dedup",
             resource_type="evidence_file",
             resource_id=existing.id,
-            after_snapshot={"sha256": existing.sha256, "attempted_filename": filename},
+            after_snapshot={
+                "sha256": existing.sha256,
+                "attempted_filename": filename,
+                "period_ym": period_ym,
+                "period_start": period_start.isoformat() if period_start else None,
+                "period_end": period_end.isoformat() if period_end else None,
+                "entity_id": entity_id,
+            },
             ip_address=actor.ip_address,
         )
         db.commit()
@@ -112,6 +144,9 @@ def archive_evidence_file(
         content_type=(content_type or "application/octet-stream")[:128],
         byte_size=stored.byte_size,
         file_category=file_category[:40],
+        period_ym=period_ym,
+        period_start=period_start,
+        period_end=period_end,
         uploaded_by=actor.id,
         verified_at=datetime.now(timezone.utc),
     )
@@ -130,6 +165,9 @@ def archive_evidence_file(
             "byte_size": row.byte_size,
             "category": row.file_category,
             "storage_backend": row.storage_backend,
+            "period_ym": row.period_ym,
+            "period_start": row.period_start.isoformat() if row.period_start else None,
+            "period_end": row.period_end.isoformat() if row.period_end else None,
         },
         ip_address=actor.ip_address,
     )

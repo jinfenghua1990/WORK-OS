@@ -2,7 +2,10 @@ import {
   ArrowDownOutlined, ArrowRightOutlined, CloudOutlined, DatabaseOutlined,
   DesktopOutlined, FileSearchOutlined, SafetyCertificateOutlined,
 } from "@ant-design/icons";
-import { Alert, Card, Col, Row, Space, Tag, Typography } from "antd";
+import { Alert, Button, Card, Col, Row, Space, Table, Tag, Typography } from "antd";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import dayjs from "dayjs";
+import { l1Api, type EntityItem, type EvidenceFileItem } from "../../shared/api/l1";
 
 const { Text, Title, Paragraph } = Typography;
 
@@ -53,7 +56,126 @@ const warnings = [
   { value: "90%", color: "red", label: "紧急处理" },
 ];
 
-export default function StorageArchitecturePage() {
+function formatBeijingTime(value: string) {
+  return new Intl.DateTimeFormat("zh-CN", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }).format(new Date(value));
+}
+
+function OriginalFileTrace({ onNavigate }: { onNavigate?: (path: string) => void }) {
+  const [files, setFiles] = useState<EvidenceFileItem[]>([]);
+  const [entities, setEntities] = useState<EntityItem[]>([]);
+  const [entityId, setEntityId] = useState<number | undefined>();
+  const [month, setMonth] = useState(dayjs().format("YYYY-MM"));
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState("");
+
+  const reload = useCallback(async () => {
+    setLoading(true);
+    const [filesResult, entitiesResult] = await Promise.allSettled([l1Api.evidenceFiles(200), l1Api.entities()]);
+    if (filesResult.status === "fulfilled") {
+      setFiles(filesResult.value);
+      setLoadError("");
+    } else {
+      setLoadError(filesResult.reason instanceof Error ? filesResult.reason.message : "原始文件台账读取失败");
+    }
+    if (entitiesResult.status === "fulfilled") {
+      setEntities(entitiesResult.value.filter((item) => item.is_active));
+      setEntityId((current) => current ?? entitiesResult.value.find((item) => item.is_active)?.id);
+    }
+    setLoading(false);
+  }, []);
+
+  useEffect(() => { void reload(); }, [reload]);
+
+  const required = [
+    { value: "bank_statement", label: "银行流水" },
+    { value: "invoice_input", label: "取得发票" },
+    { value: "invoice_output", label: "开具发票" },
+    { value: "purchase_order", label: "采购订单" },
+    { value: "purchase_inbound", label: "采购入库" },
+    { value: "sales_ledger", label: "销售单明细" },
+    { value: "sales_outbound", label: "销售出库" },
+  ];
+  const normalize = (value: string) => value.replace(/^import_/, "");
+  const monthlyRows = useMemo(() => required.map((item) => {
+    const matching = files.filter((file) => normalize(file.file_category) === item.value && file.period_ym === month && (entityId === undefined || file.entity_id === entityId));
+    const first = dayjs(month + "-01").startOf("month");
+    const endExclusive = first.add(1, "month").valueOf();
+    const startMs = first.valueOf();
+    const intervals = matching.filter((file) => file.period_start && file.period_end).map((file) => ({
+      start: Date.parse(file.period_start + "T00:00:00Z"),
+      end: Date.parse(file.period_end + "T00:00:00Z") + 86400000,
+    })).sort((x, y) => x.start - y.start);
+    let cursor = startMs;
+    let covered = 0;
+    for (const interval of intervals) {
+      const left = Math.max(startMs, interval.start);
+      const right = Math.min(endExclusive, interval.end);
+      if (right <= cursor) continue;
+      const from = Math.max(cursor, left);
+      if (right > from) { covered += (right - from) / 86400000; cursor = right; }
+      if (cursor >= endExclusive) break;
+    }
+    const total = first.daysInMonth();
+    const complete = cursor >= endExclusive;
+    return {
+      key: item.value,
+      label: item.label,
+      count: matching.length,
+      coverage: Math.round(covered),
+      total,
+      complete,
+      status: matching.length === 0 ? "待上传" : complete ? "申报范围已覆盖 · 待解析核验" : "范围不完整",
+    };
+  }), [files, month, entityId]);
+
+  const columns = [
+    { title: "原始文件", dataIndex: "original_filename", key: "name" },
+    { title: "所属公司", dataIndex: "entity_id", key: "entity", render: (value: number | null) => entities.find((item) => item.id === value)?.name ?? "未指定" },
+    { title: "上传入口", dataIndex: "file_category", key: "category", render: (value: string) => required.find((item) => item.value === normalize(value))?.label ?? value },
+    { title: "数据期间", key: "period", render: (_: unknown, row: EvidenceFileItem) => row.period_ym ? row.period_ym + " · " + row.period_start + " ～ " + row.period_end : "非月度资料" },
+    { title: "上传时间（北京时间）", dataIndex: "created_at", key: "created", render: (value: string) => formatBeijingTime(value) },
+    { title: "原始行数", key: "rows", render: (_: unknown, row: EvidenceFileItem) => row.processing?.total_rows ?? "待解析" },
+    { title: "Cloudflare R2", key: "r2", render: (_: unknown, row: EvidenceFileItem) => row.storage_backend === "r2" ? <Tag color="success">已归档</Tag> : <Tag color="warning">非 R2：{row.storage_backend}</Tag> },
+    { title: "Supabase Originals", key: "originals", render: (_: unknown, row: EvidenceFileItem) => row.processing ? <Tag color="warning">旧单库批次存在</Tag> : <Tag>待接入 / 待解析</Tag> },
+    { title: "Supabase Business", key: "business", render: () => <Tag>待接入 / 待加工</Tag> },
+    { title: "WORK-OS 引用", key: "usage", render: () => <Tag>待建立业务引用</Tag> },
+  ];
+
+  return (
+    <Space direction="vertical" size={12} style={{ width: "100%" }}>
+      <Card size="small" title="月度数据完整性监控">
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+          <Text type="secondary">按上传时登记的申报范围检查覆盖；实际文件内部日期和行数仍需后续解析核验。</Text>
+          <Space wrap>
+            <Select value={entityId} onChange={setEntityId} placeholder="选择公司主体" style={{ minWidth: 180 }} options={entities.map((item) => ({ value: item.id, label: item.name }))} allowClear />
+            <input className="wos-input" type="month" value={month} onChange={(event) => setMonth(event.target.value)} />
+            <Button onClick={() => onNavigate?.("/evidence/files")}>上传原始文件</Button>
+          </Space>
+        </div>
+        <Table size="small" style={{ marginTop: 10 }} pagination={false} rowKey="key" dataSource={monthlyRows} columns={[
+          { title: "资料类型", dataIndex: "label", key: "label" },
+          { title: "应覆盖期间", key: "period", render: () => month + "-01 ～ " + dayjs(month + "-01").endOf("month").format("YYYY-MM-DD") },
+          { title: "文件数", dataIndex: "count", key: "count" },
+          { title: "申报范围覆盖", key: "coverage", render: (_: unknown, row: (typeof monthlyRows)[number]) => <Space><Text>{row.coverage}/{row.total} 天</Text><Tag color={row.count === 0 ? "default" : row.complete ? "blue" : "warning"}>{row.status}</Tag></Space> },
+        ]} />
+      </Card>
+      <Card size="small" title="原始文件加工追踪">
+        <Alert type="info" showIcon message="每份原件都沿 R2 → Originals → Business → WORK-OS 追踪。"
+          description="目前页面只把已实测的 R2 归档状态和旧单库历史批次如实展示；双 Supabase 接入未验收前，不会将待接入状态标成已入库或已加工。" />
+        {loadError && <Alert style={{ marginTop: 8 }} type="warning" message={loadError} />}
+        <Table
+          style={{ marginTop: 10 }} size="small" loading={loading} rowKey="id"
+          dataSource={files.filter((file) => (file.period_ym === month || !file.period_ym) && (entityId === undefined || file.entity_id === entityId))}
+          columns={columns as never} pagination={{ pageSize: 10, showSizeChanger: false }} scroll={{ x: 1200 }}
+          onRow={(record) => ({ onDoubleClick: () => onNavigate?.("/evidence/files?file=" + record.id), style: { cursor: "pointer" } })}
+          locale={{ emptyText: "当前月份暂无原始文件" }}
+        />
+      </Card>
+    </Space>
+  );
+}
+
+export default function StorageArchitecturePage({ onNavigate }: { onNavigate?: (path: string) => void }) {
   return (
     <Space direction="vertical" size={12} style={{ width: "100%" }}>
       <Card size="small">
@@ -101,7 +223,6 @@ export default function StorageArchitecturePage() {
             { name: "Windows 本机", role: "开发 / 测试", detail: "本地优先 · 8380 · 隔离验证后发布" },
             { name: "GitHub", role: "代码 / 规范", detail: "版本记录、架构规则及受控发布" },
             { name: "群晖 NAS", role: "数据备份", detail: "本地备份 · 可选恢复或备用部署" },
-            { name: "Hetzner CX23", role: "ALSVID 优先", detail: "不作为 WORK-OS 默认运行入口" },
             { name: "Neon", role: "暂停使用", detail: "保留旧库 · 不作为目标运行依赖" },
           ].map(resource => (
             <Col xs={24} sm={12} lg={8} key={resource.name}>

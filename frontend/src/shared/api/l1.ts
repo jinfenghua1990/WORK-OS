@@ -210,6 +210,9 @@ export interface EvidenceFileItem {
   content_type: string;
   byte_size: number;
   file_category: string;
+  period_ym?: string | null;
+  period_start?: string | null;
+  period_end?: string | null;
   uploaded_by: number;
   verified_at: string | null;
   created_at: string;
@@ -362,12 +365,20 @@ export const l1Api = {
 
   archiveBatches: (category: string, offset: number, limit = 50) => req<{total: number; items: ArchiveBatchItem[]; category_counts?: Record<string,number>}>(`/api/v1/evidence/archive-batches?category=${encodeURIComponent(category)}&offset=${offset}&limit=${limit}`),
   originalGrid: (id: number, sheet: number, offset: number, limit = 100) => req<OriginalGrid>(`/api/v1/evidence/files/${id}/original-grid?sheet=${sheet}&offset=${offset}&limit=${limit}`),
-  evidenceFiles: () => req<EvidenceFileItem[]>("/api/v1/evidence/files"),
-  uploadEvidence: (file: File, fileCategory: string, autoProcess = true) => {
+  evidenceFiles: (limit = 200) => req<EvidenceFileItem[]>(`/api/v1/evidence/files?limit=${limit}`),
+  uploadEvidence: (file: File, fileCategory: string, autoProcess = true, archive?: {
+    entity_id?: number; period_ym?: string; period_start?: string; period_end?: string; require_period?: boolean; r2_only?: boolean;
+  }) => {
     const fd = new FormData();
     fd.append("file", file);
     fd.append("file_category", fileCategory);
     fd.append("auto_process", autoProcess ? "true" : "false");
+    if (archive?.entity_id) fd.append("entity_id", String(archive.entity_id));
+    if (archive?.period_ym) fd.append("period_ym", archive.period_ym);
+    if (archive?.period_start) fd.append("period_start", archive.period_start);
+    if (archive?.period_end) fd.append("period_end", archive.period_end);
+    if (archive?.require_period) fd.append("require_period", "true");
+    if (archive?.r2_only) fd.append("r2_only", "true");
     return req<{ file: EvidenceFileItem; deduplicated: boolean; auto_processed_batch: ImportBatchItem | null }>(
       "/api/v1/evidence/files/upload",
       {

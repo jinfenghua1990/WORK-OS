@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 from sqlalchemy import (
     BigInteger,
     Boolean,
     CheckConstraint,
+    Date,
     DateTime,
     ForeignKey,
     Identity,
@@ -36,6 +37,9 @@ class EvidenceFile(Base):
     content_type: Mapped[str] = mapped_column(String(128), default="application/octet-stream", nullable=False)
     byte_size: Mapped[int] = mapped_column(BigInteger, nullable=False)
     file_category: Mapped[str] = mapped_column(String(40), default="general", nullable=False, index=True)
+    period_ym: Mapped[str | None] = mapped_column(String(7), nullable=True, index=True)
+    period_start: Mapped[date | None] = mapped_column(Date, nullable=True)
+    period_end: Mapped[date | None] = mapped_column(Date, nullable=True)
     uploaded_by: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=False)
     verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)

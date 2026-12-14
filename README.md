@@ -4,7 +4,7 @@
 
 全新构建的多业务经营与集团财务一体化平台（Clean-room Rebuild）。
 
-**已确认的后续架构：** Google Cloud Run（正式程序运行，东京优先）+ Supabase 东京双库（Business / Originals）+ Cloudflare R2（原件）。Windows 本机开发测试优先，GitHub 管理版本及规范，群晖 NAS 用于备份；Neon 暂停使用，CX23 优先运行 ALSVID。双库迁移、正式切换与全链路验收仍需实际验证。详见[双库冻结规范](docs/01-ARCHITECTURE.md#5-双-supabase-数据库架构2026-12-13-冻结后续开发强制遵守)及[正式基础设施组合](docs/01-ARCHITECTURE.md#6-正式基础设施组合2026-12-14-确认)。
+**已确认的后续架构：** Google Cloud Run（正式程序运行，东京优先）+ Supabase 东京双库（Business / Originals）+ Cloudflare R2（原件）。Windows 本机开发测试优先，GitHub 管理版本及规范，群晖 NAS 用于备份；Neon 暂停使用。双库迁移、正式切换与全链路验收仍需实际验证。详见[双库冻结规范](docs/01-ARCHITECTURE.md#5-双-supabase-数据库架构2026-12-13-冻结后续开发强制遵守)及[正式基础设施组合](docs/01-ARCHITECTURE.md#6-正式基础设施组合2026-12-14-确认)。
 
 ## 关键文档
 - [开发执行规则](AGENTS.md)
@@ -13,6 +13,7 @@
 - [03-业务与财务核心规则](docs/03-BUSINESS-RULES.md)
 - [04-阶段开发与验收路线](docs/04-ROADMAP.md)
 - [财务原始凭证与银行流水页面规范](docs/PATCH-03-10-IMPLEMENTATION.md#财务原始凭证与银行流水页面展示规范新增冻结要求)
+- [原始凭证统一上传与 R2 归档规范](docs/05-ORIGINAL-EVIDENCE-UPLOAD-CENTER.md)
 
 ## 本机并行开发说明
 - 本机独立 PostgreSQL 监听 `127.0.0.1:5439`（数据库 `workos_v2` / `workos_v2_test`），不接触任何旧数据库。

@@ -9,7 +9,7 @@ import { l1Api, type UserProfile } from "../shared/api/l1";
 const CockpitPage = lazy(() => import("../modules/overview/OverviewAndPlannedViews").then(m => ({ default: m.CockpitPage })));
 const PlannedStagePage = lazy(() => import("../modules/overview/OverviewAndPlannedViews").then(m => ({ default: m.PlannedStagePage })));
 const SixStageImportPage = lazy(() => import("../modules/evidence/EvidenceViews").then(m => ({ default: m.SixStageImportPage })));
-const OriginalArchive = lazy(() => import("../modules/evidence/OriginalArchive").then(m => ({ default: m.OriginalArchive })));
+const OriginalEvidenceUploadPage = lazy(() => import("../modules/evidence/OriginalEvidenceUploadPage"));
 const DataRebuildPage = lazy(() => import("../modules/foundation/DataRebuildPage"));
 const StorageArchitecturePage = lazy(() => import("../modules/foundation/StorageArchitecturePage"));
 const AuditLogPage = lazy(() => import("../modules/foundation/FoundationViews").then(m => ({ default: m.AuditLogPage })));
@@ -220,7 +220,7 @@ function AuthenticatedWorkbench({
       case "/foundation/rbac":
         return <Navigate to="/foundation/audit" replace />;
       case "/foundation/storage-architecture":
-        return <StorageArchitecturePage />;
+        return <StorageArchitecturePage onNavigate={goPath} />;
       case "/foundation/data-rebuild":
         return <DataRebuildPage isOwner={user.roles.includes("owner")} />;
       case "/foundation/audit":
@@ -230,15 +230,12 @@ function AuthenticatedWorkbench({
       case "/foundation/business-scope":
         return <Navigate to="/foundation/users" replace />;
       case "/evidence/files":
-        return <OriginalArchive key="all" onNotify={showToast} onNavigate={goPath} />;
+        return <OriginalEvidenceUploadPage onNotify={showToast} />;
       case "/evidence/bank":
-        return <OriginalArchive key="bank" category="bank" onNotify={showToast} onNavigate={goPath} />;
       case "/evidence/input":
-        return <OriginalArchive key="input" category="input" onNotify={showToast} onNavigate={goPath} />;
       case "/evidence/output":
-        return <OriginalArchive key="output" category="output" onNotify={showToast} onNavigate={goPath} />;
       case "/evidence/other":
-        return <OriginalArchive key="other" category="other" onNotify={showToast} onNavigate={goPath} />;
+        return <Navigate to="/evidence/files" replace />;
 
       case "/evidence/imports":
         return <SixStageImportPage onNotify={showToast} onNavigate={goPath} />;

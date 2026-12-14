@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+from datetime import date
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Form, Query, Response, UploadFile
@@ -46,6 +48,9 @@ router = APIRouter(prefix="/api/v1/evidence", tags=["evidence"])
 WRITE_ROLES = ("owner", "finance_approver", "finance_clerk", "ops_clerk")
 CONFIRM_ROLES = ("owner", "finance_approver", "finance_clerk")
 CONTRACT_CATEGORY = "conference_contract"
+MONTHLY_ARCHIVE_CATEGORIES = {"sales_ledger", "sales_outbound", "purchase_order", "purchase_inbound", "bank_statement", "invoice_input", "invoice_output"}
+CENTRAL_ARCHIVE_CATEGORIES = MONTHLY_ARCHIVE_CATEGORIES | {"contract_archive", "bank_receipt", "tax_return", "general"}
+MAX_CENTRAL_ARCHIVE_BYTES = 50 * 1024 * 1024
 CONTRACT_TARGET = "conference_contract_attachment"
 
 
@@ -205,13 +210,43 @@ async def upload_evidence_file(
     file_category: str = Form(default="general"),
     entity_id: int | None = Form(default=None),
     auto_process: bool = Form(default=True),
+    period_ym: str | None = Form(default=None),
+    period_start: date | None = Form(default=None),
+    period_end: date | None = Form(default=None),
+    require_period: bool = Form(default=False),
+    r2_only: bool = Form(default=False),
     actor: CurrentUser = Depends(require_roles(*WRITE_ROLES)),
     db: Session = Depends(get_db),
     storage: StorageBackend = Depends(get_storage),
 ) -> EvidenceUploadResponse:
     if file_category == CONTRACT_CATEGORY:
         raise AppError("CONTRACT_ATTACHMENT_ROUTE", "请从具体会议合同上传附件", status_code=422)
+    if r2_only:
+        if file_category not in CENTRAL_ARCHIVE_CATEGORIES:
+            raise AppError("EVIDENCE_CATEGORY_INVALID", "请选择系统预留的原始凭证上传入口", status_code=422)
+        if storage.backend_name != "r2":
+            raise AppError("R2_STORAGE_REQUIRED", "原始凭证统一入口只允许写入 Cloudflare R2；当前环境未连接 R2，已阻止上传", status_code=503)
+        if auto_process:
+            raise AppError("ARCHIVE_ONLY_UPLOAD", "原始凭证入口只负责 R2 原件归档，不允许上传时自动解析或加工", status_code=422)
+        if file_category in MONTHLY_ARCHIVE_CATEGORIES and not require_period:
+            raise AppError("EVIDENCE_PERIOD_REQUIRED", "该上传入口必须登记所属月份和申报范围", status_code=422)
+        if file_category in MONTHLY_ARCHIVE_CATEGORIES and entity_id is None:
+            raise AppError("EVIDENCE_ENTITY_REQUIRED", "月度原始资料必须选择所属公司主体", status_code=422)
+    if require_period:
+        if not period_ym or not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", period_ym):
+            raise AppError("INVALID_EVIDENCE_PERIOD", "请选择有效的数据所属月份", status_code=422)
+        if period_start is None or period_end is None:
+            raise AppError("EVIDENCE_PERIOD_RANGE_REQUIRED", "月度原始资料必须登记数据开始和结束日期", status_code=422)
+    if period_ym:
+        if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", period_ym):
+            raise AppError("INVALID_EVIDENCE_PERIOD", "数据所属月份格式应为 YYYY-MM", status_code=422)
+        if period_start is None or period_end is None or period_start > period_end:
+            raise AppError("INVALID_EVIDENCE_PERIOD_RANGE", "数据期间起止日期不完整或顺序错误", status_code=422)
+        if period_start.strftime("%Y-%m") != period_ym or period_end.strftime("%Y-%m") != period_ym:
+            raise AppError("EVIDENCE_PERIOD_CROSS_MONTH", "原始文件申报范围不能超出所选月份", status_code=422)
     data = await file.read()
+    if r2_only and len(data) > MAX_CENTRAL_ARCHIVE_BYTES:
+        raise AppError("EVIDENCE_FILE_TOO_LARGE", "原始文件单文件不得超过 50 MB", status_code=413)
     filename = file.filename or "unnamed.bin"
     ef, deduplicated = service.archive_evidence_file(
         db,
@@ -222,6 +257,9 @@ async def upload_evidence_file(
         file_category=file_category,
         entity_id=entity_id,
         actor=actor,
+        period_ym=period_ym,
+        period_start=period_start,
+        period_end=period_end,
     )
 
     auto_batch: ImportBatch | None = None

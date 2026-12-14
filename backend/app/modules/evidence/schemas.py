@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -31,6 +31,9 @@ class EvidenceFileOut(BaseModel):
     content_type: str
     byte_size: int
     file_category: str
+    period_ym: str | None = None
+    period_start: date | None = None
+    period_end: date | None = None
     uploaded_by: int
     verified_at: datetime | None
     created_at: datetime
