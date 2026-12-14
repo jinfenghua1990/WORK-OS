@@ -1,0 +1,10 @@
+[Unit]
+Description=WORK-OS checks every fifteen minutes
+
+[Timer]
+OnCalendar=*-*-* *:00/15:00
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

@@ -4,14 +4,16 @@ import { BrowserRouter, Navigate, useLocation, useNavigate } from "react-router-
 import { ALL_NAV_ITEMS, findDomainByPath, findNavItem, NAV_DOMAINS } from "./navigation";
 import { LoginView } from "../modules/foundation/LoginView";
 import { WorkbenchPage } from "../modules/overview/WorkbenchPage";
+import { DatabaseCapacityNotice } from "../modules/overview/DatabaseCapacity";
 import { l1Api, type UserProfile } from "../shared/api/l1";
 
 const CockpitPage = lazy(() => import("../modules/overview/OverviewAndPlannedViews").then(m => ({ default: m.CockpitPage })));
 const PlannedStagePage = lazy(() => import("../modules/overview/OverviewAndPlannedViews").then(m => ({ default: m.PlannedStagePage })));
 const SixStageImportPage = lazy(() => import("../modules/evidence/EvidenceViews").then(m => ({ default: m.SixStageImportPage })));
-const OriginalEvidenceUploadPage = lazy(() => import("../modules/evidence/OriginalEvidenceUploadPage"));
+const MonthlyEvidenceOverview = lazy(() => import("../modules/evidence/MonthlyEvidenceOverview"));
 const DataRebuildPage = lazy(() => import("../modules/foundation/DataRebuildPage"));
 const StorageArchitecturePage = lazy(() => import("../modules/foundation/StorageArchitecturePage"));
+const OriginalsArchitecturePage = lazy(() => import("../modules/foundation/OriginalsArchitecturePage"));
 const AuditLogPage = lazy(() => import("../modules/foundation/FoundationViews").then(m => ({ default: m.AuditLogPage })));
 const DictionariesPage = lazy(() => import("../modules/foundation/FoundationViews").then(m => ({ default: m.DictionariesPage })));
 const MasterDataPage = lazy(() => import("../modules/foundation/FoundationViews").then(m => ({ default: m.MasterDataPage })));
@@ -217,25 +219,18 @@ function AuthenticatedWorkbench({
         return <MasterDataPage onNotify={showToast} />;
       case "/foundation/dictionaries":
         return <DictionariesPage onNotify={showToast} />;
-      case "/foundation/rbac":
-        return <Navigate to="/foundation/audit" replace />;
       case "/foundation/storage-architecture":
-        return <StorageArchitecturePage onNavigate={goPath} />;
+        return <StorageArchitecturePage />;
       case "/foundation/data-rebuild":
         return <DataRebuildPage isOwner={user.roles.includes("owner")} />;
       case "/foundation/audit":
         return <AuditLogPage onNotify={showToast} />;
       case "/foundation/users":
         return <RbacUsersPage onNotify={showToast} />;
-      case "/foundation/business-scope":
-        return <Navigate to="/foundation/users" replace />;
       case "/evidence/files":
-        return <OriginalEvidenceUploadPage onNotify={showToast} />;
-      case "/evidence/bank":
-      case "/evidence/input":
-      case "/evidence/output":
-      case "/evidence/other":
-        return <Navigate to="/evidence/files" replace />;
+        return <MonthlyEvidenceOverview onNavigate={goPath} />;
+      case "/evidence/upload":
+        return <OriginalsArchitecturePage key={location.pathname + location.search} initialSearch={location.search} legacyPath={location.pathname} onNavigate={goPath} isOwner={user.roles.includes("owner")} />;
 
       case "/evidence/imports":
         return <SixStageImportPage onNotify={showToast} onNavigate={goPath} />;
@@ -261,8 +256,10 @@ function AuthenticatedWorkbench({
         return <FinanceAssignmentPage currentUser={user} />;
       case "/shared/invoices":
         return <SharedInvoicePage currentUser={user} onNavigate={goPath} />;
-      case "/coffee/invoices":
-        return <ProjectInvoiceInbox businessCode="coffee" />;
+      case "/coffee/invoices-in":
+        return <ProjectInvoiceInbox key="coffee-input" businessCode="coffee" initialDirection="input" />;
+      case "/coffee/invoices-out":
+        return <ProjectInvoiceInbox key="coffee-output" businessCode="coffee" initialDirection="output" />;
       case "/projects/exhibitions": {
         const focusId = Number(new URLSearchParams(location.search).get("project"));
         return <ExhibitionWorkspace key={`meetings-${focusId > 0 ? focusId : 0}`} currentUser={user} initialProjectId={focusId > 0 ? focusId : undefined} />;
@@ -280,7 +277,7 @@ function AuthenticatedWorkbench({
       case "/projects/alsvid/invoices":
         return <ProjectInvoiceInbox businessCode="alsvid" />;
       case "/coffee/items":
-        return <CoffeeItemArchivePage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
+        return <CoffeeItemArchivePage key={location.search} initialImport={new URLSearchParams(location.search).get("import")} currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       case "/coffee/warehouses":
         return <CoffeeWarehouseArchivePage currentUser={user} onNotify={showToast} />;
       case "/coffee/recipes":
@@ -355,6 +352,7 @@ function AuthenticatedWorkbench({
         </div>
 
         <div className="wos-top-controls">
+          {user.roles.includes("owner") && <DatabaseCapacityNotice onNavigate={() => goPath("/cockpit")} />}
           <button className="wos-search-trigger" onClick={() => setCmdOpen(true)}>
             <SearchOutlined />
             <span>搜索</span>

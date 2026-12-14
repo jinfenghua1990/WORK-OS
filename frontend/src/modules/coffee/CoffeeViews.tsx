@@ -6,7 +6,7 @@
   ReloadOutlined,
   ShopOutlined,
 } from "@ant-design/icons";
-import { Modal } from "antd";
+import { Modal, Alert, Button, Select, Table, Tabs, Upload } from "antd";
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { l1Api, type EntityItem, type UomItem, type UserProfile } from "../../shared/api/l1";
 import {
@@ -27,13 +27,36 @@ interface CoffeePageProps {
 // ============================================================================
 // 1. 货品档案 (/coffee/items)
 // ============================================================================
-export function CoffeeItemArchivePage({ onNotify, onNavigate }: CoffeePageProps) {
+export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport, currentUser }: CoffeePageProps & {initialImport?:string|null}) {
+  const removeItem = (item: CoffeeItemDTO) => Modal.confirm({
+    title: "确认删除" + (item.item_type === "consumable" ? "耗材" : "货品") + "档案？",
+    content: item.name + "（" + item.sku_code + "）将从列表移除，编码保留。已被引用的档案无法删除。",
+    okText: "确认删除", cancelText: "取消", okButtonProps: {danger:true},
+    async onOk() {
+      setBusy(true);
+      try {
+        await coffeeApi.deleteItem(item.id, item.entity_id);
+        setItems(previous => previous.filter(row => row.id !== item.id));
+        onNotify("档案已删除");
+      } catch (error) {
+        onNotify(error instanceof Error ? error.message : "删除失败");
+      } finally { setBusy(false); }
+    },
+  });
+  const [entitiesLoaded, setEntitiesLoaded] = useState(false);
   const [entityId, setEntityId] = useState<number | undefined>(undefined);
   const [uoms, setUoms] = useState<UomItem[]>([]);
   const [items, setItems] = useState<CoffeeItemDTO[]>([]);
   const [bomCount, setBomCount] = useState(0);
   const [busy, setBusy] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
+  const [archiveTab,setArchiveTab] = useState<"goods"|"consumable">(initialImport==="consumable"?"consumable":"goods");
+  const [importOpen,setImportOpen] = useState(initialImport==="goods"||initialImport==="consumable");
+  const [importFile,setImportFile] = useState<File|null>(null);
+  const [importType,setImportType] = useState<"finished"|"gift"|"consumable">(initialImport==="consumable"?"consumable":"finished");
+  const [importUom,setImportUom] = useState("pcs");
+  const [preview,setPreview] = useState<Awaited<ReturnType<typeof coffeeApi.importItems>>|null>(null);
+  const [importError,setImportError] = useState("");
 
   // Item form
   const [sku, setSku] = useState("");
@@ -44,16 +67,25 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate }: CoffeePageProps)
   const [refCost, setRefCost] = useState("0");
   const [safetyQty, setSafetyQty] = useState("10");
 
-  const loadAll = useCallback(async () => {
+  const loadAll = useCallback(async (targetEntityId?: number) => {
     try {
-      const [ents, uList, its, bm] = await Promise.all([
+      const [ents, uList] = await Promise.all([
         l1Api.entities(),
         l1Api.uoms(),
-        coffeeApi.items(entityId),
-        coffeeApi.boms(entityId),
       ]);
-      if (entityId === undefined && ents.length > 0) setEntityId(ents[0].id);
+      setEntitiesLoaded(true);
       setUoms(uList);
+      const resolvedEntityId = targetEntityId ?? entityId ?? ents[0]?.id;
+      if (resolvedEntityId !== entityId) setEntityId(resolvedEntityId);
+      if (!resolvedEntityId) {
+        setItems([]);
+        setBomCount(0);
+        return;
+      }
+      const [its, bm] = await Promise.all([
+        coffeeApi.items(resolvedEntityId),
+        coffeeApi.boms(resolvedEntityId),
+      ]);
       setItems(its);
       setBomCount(bm.length);
     } catch (err) {
@@ -65,9 +97,29 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate }: CoffeePageProps)
     void loadAll();
   }, [loadAll]);
 
+  useEffect(()=>{if(uoms.length&&!uoms.some(u=>u.code===importUom))setImportUom(uoms[0].code);},[uoms,importUom]);
+  const openImport = (kind:"goods"|"consumable") => {
+    setArchiveTab(kind);setImportType(kind==="goods"?"finished":"consumable");setImportOpen(true);
+    setImportFile(null);setPreview(null);setImportError("");
+    setImportUom(uoms.find(u=>u.code==="pcs")?.code??uoms[0]?.code??"pcs");
+  };
+  const doImport = async (confirm:boolean) => {
+    if (!entityId || !importFile || busy) return;
+    setBusy(true);setImportError("");
+    try {
+      const result = await coffeeApi.importItems(importFile,entityId,importType,importUom,confirm);
+      setPreview(result);
+      if(confirm){onNotify("已导入 "+result.imported+" 条货品，重复 "+result.counts.duplicate+" 条");setImportOpen(false);await loadAll(entityId);}
+    } catch(e) {setImportError(e instanceof Error?e.message:"货品导入失败");}
+    finally{setBusy(false);}
+  };
   const handleCreateItem = async (e: FormEvent) => {
     e.preventDefault();
-    if (!entityId || busy) return;
+    if (!entityId) {
+      onNotify("请先在「系统 → 客商与主体主数据」新增经营主体");
+      return;
+    }
+    if (busy) return;
     setBusy(true);
     try {
       await coffeeApi.createItem({
@@ -84,13 +136,15 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate }: CoffeePageProps)
       setSku("");
       setName("");
       setCreateOpen(false);
-      await loadAll();
+      await loadAll(entityId);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "新建货品失败");
     } finally {
       setBusy(false);
     }
   };
+
+  const noEntityTip = !entityId ? "请先在「系统 → 客商与主体主数据」新增经营主体" : undefined;
 
   return (
     <div>
@@ -109,23 +163,45 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate }: CoffeePageProps)
             预包装配方 ({bomCount})
           </button>
           <button className="btn" onClick={() => onNavigate?.("/coffee/warehouses")}>仓库档案</button>
-          <button className="btn" onClick={() => void loadAll()}>
+          <button className="btn" onClick={() => void loadAll(entityId)}>
             <ReloadOutlined /> 刷新
           </button>
-          <button className="btn btn-primary" onClick={() => setCreateOpen(true)}>
-            <PlusOutlined /> 新增货品
+          <button className="btn" disabled={!entityId||busy} title={noEntityTip} onClick={()=>openImport("goods")}>导入货品</button>
+          <button className="btn" disabled={!entityId||busy} title={noEntityTip} onClick={()=>openImport("consumable")}>导入耗材</button>
+          <button className="btn btn-primary" disabled={!entityId||busy} title={noEntityTip} onClick={() => {setItemType(archiveTab==="consumable"?"consumable":"finished");setCreateOpen(true);}}>
+            <PlusOutlined /> {archiveTab==="consumable"?"新增耗材":"新增货品"}
           </button>
         </div>
       </div>
+      {entitiesLoaded && !entityId && (
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message="尚未配置经营主体，暂无法导入或新增货品"
+          action={
+            onNavigate ? (
+              <Button size="small" type="link" onClick={() => onNavigate("/foundation/master-data")}>
+                前往新增主体
+              </Button>
+            ) : undefined
+          }
+        />
+      )}
 
       <div className="card">
+            <Tabs activeKey={archiveTab} onChange={v=>setArchiveTab(v==="consumable"?"consumable":"goods")} items={[
+              {key:"goods",label:"货品 ("+items.filter(i=>i.item_type!=="consumable").length+")"},
+              {key:"consumable",label:"耗材 ("+items.filter(i=>i.item_type==="consumable").length+")"}
+            ]}/>
             <ConfigurableTable
               tableKey="coffee_items"
-              rows={items}
+              rows={items.filter(i=>archiveTab==="consumable"?i.item_type==="consumable":i.item_type!=="consumable")}
               rowKey={(i) => i.id}
               emptyText="暂无货品或耗材"
               columns={[
                 { key: "sku_code", label: "SKU 编码", render: (i) => <span className="mono cell-primary">{i.sku_code}</span> },
+                { key: "barcode", label: "条形码", render: (i) => <span className="mono">{i.barcode || "—"}</span> },
                 { key: "name", label: "名称", render: (i) => i.name },
                 {
                   key: "item_type",
@@ -141,10 +217,27 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate }: CoffeePageProps)
                 { key: "packaging_mode", label: "耗材扣减方式", render: (i) => i.packaging_mode === "bom" ? "按配方扣减" : i.packaging_mode === "none" ? "不扣减耗材" : i.packaging_mode },
                 { key: "latest_cost", label: "最新采购单价 (6位)", align: "right", render: (i) => <span className="mono-num">{i.latest_purchase_unit_cost}</span> },
                 { key: "safety_stock_qty", label: "安全库存", align: "right", render: (i) => <span className="mono-num">{i.safety_stock_qty}</span> },
+                ...(currentUser.roles.includes("owner") ? [{key:"delete", label:"操作", locked:true,
+                  render:(i:CoffeeItemDTO)=><Button type="link" danger size="small" disabled={busy} onClick={()=>removeItem(i)}>删除</Button>}] : []),
               ]}
             />
       </div>
 
+      <Modal open={importOpen} title={importType==="consumable"?"导入耗材档案":"导入货品档案"} width={850} onCancel={()=>{if(!busy)setImportOpen(false);}} footer={[
+        <Button key="preview" disabled={!importFile||busy||!entityId||!uoms.some(u=>u.code===importUom)} onClick={()=>void doImport(false)}>预览校验</Button>,
+        <Button key="confirm" type="primary" loading={busy} disabled={!preview||!preview.counts.new||!!preview.counts.invalid||!!preview.counts.conflict} onClick={()=>void doImport(true)}>确认导入</Button>
+      ]}>
+        <Alert type="info" showIcon message={importType==="consumable"?"支持 XLSX / CSV，填写耗材名称及条形码或耗材编码。仅新增耗材，不改变库存或成本。":"支持 XLSX / CSV，填写条形码、货品名称；没有 SKU 列时以条形码作为 SKU。仅新增货品，不改变库存或成本。"} />
+        <div style={{display:"flex",gap:8,margin:"12px 0"}}>{importType==="consumable"?<span style={{alignSelf:"center"}}>类型：耗材</span>:<Select<"finished"|"gift"|"consumable"> value={importType} disabled={busy} onChange={v=>{setImportType(v);setPreview(null);}} options={[{value:"finished",label:"正品"},{value:"gift",label:"赠品"}]}/> }
+          <Select value={importUom} disabled={busy} onChange={v=>{setImportUom(v);setPreview(null);}} options={uoms.map(u=>({value:u.code,label:u.name}))}/></div>
+        <Upload.Dragger disabled={busy} accept=".xlsx,.csv" showUploadList={false} beforeUpload={file=>{setImportFile(file);setPreview(null);setImportError("");return Upload.LIST_IGNORE;}}><p>{importFile?.name??(importType==="consumable"?"点击或拖入耗材档案":"点击或拖入货品档案")}</p></Upload.Dragger>
+        {importError&&<Alert type="error" showIcon message={importError}/>}
+        {preview&&<><p>新增 {preview.counts.new} · 重复 {preview.counts.duplicate} · 冲突 {preview.counts.conflict} · 无效 {preview.counts.invalid}</p>
+          <Table size="small" rowKey="row" dataSource={preview.rows} pagination={{pageSize:15}} columns={[
+            {title:"行号",dataIndex:"row"},{title:"条形码",dataIndex:"barcode"},{title:"货品名称",dataIndex:"name"},{title:"SKU",dataIndex:"sku"},
+            {title:"校验结果",dataIndex:"status",render:(v:string)=>(({new:"新增",duplicate:"重复跳过",conflict:"冲突",invalid:"无效"} as Record<string,string>)[v]??v)}
+          ]}/></>}
+      </Modal>
       <Modal open={createOpen} title="新增货品 / 耗材" footer={null} onCancel={() => !busy && setCreateOpen(false)} width={600} centered className="wos-item-modal">
         <form onSubmit={(e) => void handleCreateItem(e)} className="wos-item-form">
           <label className="wos-item-field wos-item-field-full">
@@ -202,21 +295,18 @@ const warehouseTypeNames: Record<WarehouseDTO["warehouse_type"], string> = {
 
 export function CoffeeWarehouseArchivePage({ onNotify }: CoffeePageProps) {
   const [entities, setEntities] = useState<EntityItem[]>([]);
-  const [chosenEntity, setChosenEntity] = useState<number>();
   const [warehouses, setWarehouses] = useState<WarehouseDTO[]>([]);
   const [code, setCode] = useState("");
   const [name, setName] = useState("");
   const [kind, setKind] = useState<WarehouseDTO["warehouse_type"]>("owned");
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
-  const [loading, setLoading] = useState(true);
   const [createOpen, setCreateOpen] = useState(false);
-  const entityId = chosenEntity ?? entities.find((x) => x.is_active)?.id;
+  const entityId = entities.find((x) => x.is_active)?.id ?? entities[0]?.id;
 
   const loadEntities = useCallback(async () => {
     try { setEntities(await l1Api.entities()); }
     catch (err) { onNotify(err instanceof Error ? err.message : "加载经营主体失败"); }
-    finally { setLoading(false); }
   }, [onNotify]);
   useEffect(() => { void loadEntities(); }, [loadEntities]);
   useEffect(() => {
@@ -254,11 +344,6 @@ export function CoffeeWarehouseArchivePage({ onNotify }: CoffeePageProps) {
           <div className="wos-page-title-row"><ContainerOutlined /><h1 className="wos-page-title">仓库档案</h1></div>
         </div>
         <div className="wos-header-actions">
-          <select className="wos-input" aria-label="经营主体" value={entityId ?? ""} disabled={loading}
-            onChange={(e) => setChosenEntity(Number(e.target.value))}>
-            <option value="" disabled>{loading ? "加载主体…" : "请选择经营主体"}</option>
-            {entities.filter((x) => x.is_active).map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
-          </select>
           <button className="btn btn-primary" disabled={!entityId} onClick={() => setCreateOpen(true)}>
             <PlusOutlined /> 新建仓库
           </button>
@@ -266,7 +351,7 @@ export function CoffeeWarehouseArchivePage({ onNotify }: CoffeePageProps) {
       </div>
       <div className="card">
         <ConfigurableTable tableKey="coffee_warehouses" rows={warehouses.filter((w) => w.entity_id === entityId)} rowKey={(w) => w.id}
-          emptyText="该主体暂无仓库"
+          emptyText="暂无仓库"
           columns={[
             { key: "code", label: "仓库编码", render: (w) => <span className="mono cell-primary">{w.code}</span> },
             { key: "name", label: "仓库名称", render: (w) => w.name },
@@ -315,12 +400,21 @@ export function CoffeePackagingRecipePage({ onNotify, onNavigate }: CoffeePagePr
 
   const loadAll = useCallback(async () => {
     try {
-      const [ents, its, bm] = await Promise.all([
-        l1Api.entities(),
+      if (entityId === undefined) {
+        const ents = await l1Api.entities();
+        const resolvedId = ents[0]?.id;
+        if (resolvedId !== undefined) {
+          setEntityId(resolvedId);
+          return;
+        }
+        setItems([]);
+        setBoms([]);
+        return;
+      }
+      const [its, bm] = await Promise.all([
         coffeeApi.items(entityId),
         coffeeApi.boms(entityId),
       ]);
-      if (entityId === undefined && ents.length > 0) setEntityId(ents[0].id);
       setItems(its);
       setBoms(bm);
     } catch (err) {
@@ -386,7 +480,11 @@ export function CoffeePackagingRecipePage({ onNotify, onNavigate }: CoffeePagePr
 
   const handleCreateBom = async (e: FormEvent) => {
     e.preventDefault();
-    if (!entityId || !finId || !conId) return;
+    if (!entityId) {
+      onNotify("请先在「系统 → 客商与主体主数据」新增经营主体");
+      return;
+    }
+    if (!finId || !conId) return;
     setBusy(true);
     try {
       await coffeeApi.createBom({
@@ -592,17 +690,17 @@ export function CoffeeSalesPage({ onNotify, detailMode = false }: CoffeePageProp
 
   const loadAll = useCallback(async () => {
     try {
-      const [entities, rows] = await Promise.all([
-        l1Api.entities(),
-        coffeeApi.salesOrders(entityId, statusFilter || undefined),
-      ]);
-      const activeEntityId = entityId ?? entities[0]?.id;
-      if (entityId === undefined && activeEntityId !== undefined) setEntityId(activeEntityId);
-      if (activeEntityId !== undefined && entityId === undefined) {
-        setOrders(await coffeeApi.salesOrders(activeEntityId, statusFilter || undefined));
-      } else {
-        setOrders(rows);
+      if (entityId === undefined) {
+        const entities = await l1Api.entities();
+        const activeEntityId = entities[0]?.id;
+        if (activeEntityId !== undefined) {
+          setEntityId(activeEntityId);
+          return;
+        }
+        setOrders([]);
+        return;
       }
+      setOrders(await coffeeApi.salesOrders(entityId, statusFilter || undefined));
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "加载销售订单失败");
     }
@@ -632,7 +730,7 @@ export function CoffeeSalesPage({ onNotify, detailMode = false }: CoffeePageProp
       && (!dateFrom || date >= dateFrom) && (!dateTo || date <= dateTo)
       && (!platform || order.platform === platform) && (!shop || order.shop_name === shop)
       && (!statusFilter || order.dispatch_status === statusFilter);
-  }).sort((a,b) => sortBy === "amount_desc" ? Number(b.total_paid_amount)-Number(a.total_paid_amount) : sortBy === "date_asc" ? a.order_date.localeCompare(b.order_date) : b.order_date.localeCompare(a.order_date));
+  }).sort((a,b) => sortBy === "amount_desc" ? Number(b.total_sales_amount)-Number(a.total_sales_amount) : sortBy === "date_asc" ? a.order_date.localeCompare(b.order_date) : b.order_date.localeCompare(a.order_date));
   // Both views use the exact same filtered order set. SKU search matches orders,
   // then keeps all their lines so the detail and order totals can be reconciled.
   const flatLines = filteredOrders.flatMap(order =>
@@ -643,16 +741,16 @@ export function CoffeeSalesPage({ onNotify, detailMode = false }: CoffeePageProp
     qty: sum(filteredOrders.map(o => o.total_qty), 4),
     outbound: sum(filteredOrders.map(o => o.actual_outbound_qty), 4),
     lineAmount: sum(flatLines.map(r => r.line.line_amount)),
-    paid: sum(filteredOrders.map(o => o.total_paid_amount)),
+    orderAmount: sum(filteredOrders.map(o => o.total_sales_amount)),
     difference: sum(filteredOrders.map(o => o.amount_difference ?? "0")),
     cost: filteredOrders.every(o => o.fifo_cost_total !== null) ? sum(filteredOrders.map(o => o.fifo_cost_total ?? "0")) : null,
     profit: filteredOrders.every(o => o.gross_profit !== null) ? sum(filteredOrders.map(o => o.gross_profit ?? "0")) : null,
   };
   const exportOrders = () => {
     const rows = detailMode
-      ? [["订单编号","明细行号","统计销售日期","平台","店铺","订单状态","SKU","商品名称","销售数量","成交单价","明细成交金额","订单实付差额（仅首行）","实际出库数量","出库单位成本","出库成本","商品毛利","毛利率","出库状态","来源批次"],
+      ? [["订单编号","明细行号","统计销售日期","平台","店铺","订单状态","SKU","商品名称","销售数量","成交单价","明细成交金额","订单与明细差额（仅首行）","实际出库数量","出库单位成本","出库成本","商品毛利","毛利率","出库状态","来源批次"],
         ...flatLines.map(({order:o,line:l,first}) => [o.order_no,String(l.line_no),o.actual_sales_date||o.order_date,o.platform,o.shop_name,o.order_status,l.sku_code,l.goods_name,l.qty,l.unit_price,l.line_amount,first ? o.amount_difference??"" : "",l.actual_outbound_qty,l.fifo_unit_cost??"",l.fifo_cost_total??"",l.gross_profit??"",l.gross_margin===null?"":(Number(l.gross_margin)*100).toFixed(2)+"%",o.dispatch_status,String(o.import_batch_id??"")])]
-      : [["订单编号","统计销售日期","平台","店铺","商品种类","销售数量","明细销售金额","实际销售金额","金额差异","出库数量","出库成本","订单毛利","出库状态"], ...filteredOrders.map(o=>[o.order_no,o.actual_sales_date||o.order_date,o.platform,o.shop_name,String(o.sku_count),o.total_qty,o.total_sales_amount,o.total_paid_amount,o.amount_difference??"",o.actual_outbound_qty,o.fifo_cost_total??"",o.gross_profit??"",o.dispatch_status])];
+      : [["订单编号","统计销售日期","平台","店铺","商品种类","销售数量","订单金额","订单与明细差额","出库数量","出库成本","订单毛利","出库状态"], ...filteredOrders.map(o=>[o.order_no,o.actual_sales_date||o.order_date,o.platform,o.shop_name,String(o.sku_count),o.total_qty,o.total_sales_amount,o.amount_difference??"",o.actual_outbound_qty,o.fifo_cost_total??"",o.gross_profit??"",o.dispatch_status])];
     const csv = rows.map(row=>row.map(value=>'"'+String(value).replace(/"/g,'""')+'"').join(",")).join("\r\n");
     const url = URL.createObjectURL(new Blob(["\ufeff",csv],{type:"text/csv;charset=utf-8"}));
     const link = document.createElement("a"); link.href=url; link.download=detailMode?"销售单明细.csv":"销售单.csv"; link.click(); URL.revokeObjectURL(url);
@@ -709,7 +807,7 @@ export function CoffeeSalesPage({ onNotify, detailMode = false }: CoffeePageProp
         <div style={{ padding: "8px 16px", display: "flex", gap: 16, flexWrap: "wrap" }}>
           <span>销售单 {filteredOrders.length} 单 · 明细 {flatLines.length} 行</span>
           <span>销量 {summary.qty} · 实际出库 {summary.outbound}</span>
-          <span>明细金额 ¥{summary.lineAmount} · 实付 ¥{summary.paid} · 差额 ¥{summary.difference}</span>
+          <span>订单金额 ¥{summary.orderAmount} · 明细金额 ¥{summary.lineAmount} · 差额 ¥{summary.difference}</span>
           <span>出库成本 {summary.cost === null ? "待核对" : "¥" + summary.cost} · 订单毛利 {summary.profit === null ? "待核对" : "¥" + summary.profit}</span>
         </div>
         {search.trim() && <div style={{padding:"0 16px 8px",color:"var(--text-muted)"}}>SKU / 商品搜索按匹配订单保留全部明细，两页统计口径一致。</div>}
@@ -732,7 +830,7 @@ export function CoffeeSalesPage({ onNotify, detailMode = false }: CoffeePageProp
               { key: "qty", label: "销售数量", align: "right", render: ({line}) => line.qty },
               { key: "unit_price", label: "实际成交单价", align: "right", render: ({line}) => line.unit_price },
               { key: "line_amount", label: "明细成交金额", align: "right", render: ({line}) => line.line_amount },
-              { key: "amount_difference", label: "订单实付差额（仅首行）", align: "right", render: ({order,first}) => first ? order.amount_difference ?? "—" : "—" },
+              { key: "amount_difference", label: "订单与明细差额（仅首行）", align: "right", render: ({order,first}) => first ? order.amount_difference ?? "—" : "—" },
               { key: "actual_outbound_qty", label: "实际出库数量", align: "right", render: ({line}) => line.actual_outbound_qty },
               { key: "fifo_unit_cost", label: "出库单位成本", align: "right", render: ({line}) => line.fifo_unit_cost ?? "待核对" },
               { key: "fifo_cost_total", label: "出库成本", align: "right", render: ({line}) => line.fifo_cost_total ?? "待核对" },
@@ -757,11 +855,10 @@ export function CoffeeSalesPage({ onNotify, detailMode = false }: CoffeePageProp
             { key: "sales_source", label: "销售来源", render: (order) => order.sales_source || "—" },
             { key: "total_qty", label: "销售总数量", align: "right", render: (order) => <span className="mono-num">{order.total_qty}</span> },
             { key: "sku_count", label: "SKU种类", align: "right", render: (order) => <span className="mono-num">{order.sku_count}</span> },
-            { key: "total_sales_amount", label: "销售总金额", align: "right", render: (order) => <span className="mono-num">{order.total_sales_amount}</span> },
-            { key: "total_paid_amount", label: "实际销售金额", align: "right", render: (order) => <span className="mono-num">{order.total_paid_amount}</span> },
+            { key: "total_sales_amount", label: "订单金额", align: "right", render: (order) => <span className="mono-num">{order.total_sales_amount}</span> },
             { key: "actual_outbound_qty", label: "实际出库数量", align: "right", render: (order) => <span className="mono-num">{Number(order.actual_outbound_qty) > 0 ? order.actual_outbound_qty : "—"}</span> },
             { key: "fifo_cost_total", label: "出库成本", align: "right", render: (order) => order.fifo_cost_total ?? "待核对" },
-            { key: "amount_difference", label: "金额差异", align: "right", render: (order) => Number(order.amount_difference ?? 0) === 0 ? "—" : <span title="订单实付与商品明细合计的差额">{order.amount_difference}</span> },
+            { key: "amount_difference", label: "金额差异", align: "right", render: (order) => Number(order.amount_difference ?? 0) === 0 ? "—" : <span title="订单金额与商品明细合计的差额">{order.amount_difference}</span> },
             { key: "dispatch_status", label: "出库状态", render: renderStatus },
             { key: "gross_profit", label: "销售毛利", align: "right", render: (order) => order.gross_profit === null ? (order.dispatch_status === "partial" ? "待全部出库" : "待核对") : <span className="mono-num">{order.gross_profit}</span> },
             { key: "gross_margin", label: "毛利率", align: "right", render: (order) => order.gross_margin === null ? "—" : `${(Number(order.gross_margin) * 100).toFixed(2)}%` },

@@ -1,0 +1,317 @@
+/* Storage architecture only. Service palette is independent of actual health. */
+.wos-architecture {
+  background: #f1f5f9;
+  padding: 8px;
+  border-radius: 10px;
+  box-sizing: border-box;
+}
+.wos-architecture .arch-overview.ant-card {
+  background: linear-gradient(112deg, #edf3ff 0%, #f6f8ff 48%, #fff 100%);
+  border: 1px solid #dce6f4;
+  border-radius: 10px;
+  box-shadow: 0 2px 8px #233c6210;
+}
+.wos-architecture .arch-metric {
+  height: 100%;
+  padding: 8px 10px;
+  border: 1px solid #dfe7f3;
+  border-radius: 6px;
+  background: #ffffffd9;
+  box-sizing: border-box;
+}
+.wos-architecture .arch-panel.ant-card {
+  border: 1px solid #dfe6ef;
+  border-radius: 8px;
+  box-shadow: 0 2px 6px #243a5610;
+}
+.wos-architecture .arch-panel > .ant-card-head {
+  background: #f6f8fc;
+  border-bottom: 1px solid #e1e8f0;
+  border-radius: 8px 8px 0 0;
+}
+.wos-architecture .arch-panel > .ant-card-head .ant-card-head-title {
+  color: #253b56;
+  padding-left: 9px;
+  position: relative;
+}
+.wos-architecture .arch-panel > .ant-card-head .ant-card-head-title::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 3px;
+  height: 14px;
+  border-radius: 2px;
+  background: #6479bf;
+}
+.wos-architecture .arch-topology > .ant-card-body {
+  background-color: #fbfcff;
+  background-image: radial-gradient(#cbd7e577 0.65px, transparent 0.65px);
+  background-size: 12px 12px;
+}
+.wos-architecture .arch-service.ant-card {
+  border: 1px solid var(--arch-border);
+  border-left: 3px solid var(--arch-accent);
+  border-radius: 7px;
+  background: var(--arch-bg);
+  box-shadow: 0 2px 5px #253a5010;
+}
+.wos-architecture .arch-run, .wos-architecture .arch-row-run {
+  --arch-bg: #dfe4ff; --arch-row-tint: #f5f6ff; --arch-border: #a5b4fc; --arch-accent: #4f46e5;
+}
+.wos-architecture .arch-business, .wos-architecture .arch-row-business {
+  --arch-bg: #ccf5e4; --arch-row-tint: #f2fcf7; --arch-border: #6ee7b7; --arch-accent: #059669;
+}
+.wos-architecture .arch-originals, .wos-architecture .arch-row-originals {
+  --arch-bg: #d4ecff; --arch-row-tint: #f2f9ff; --arch-border: #7dd3fc; --arch-accent: #0284c7;
+}
+.wos-architecture .arch-r2, .wos-architecture .arch-row-r2 {
+  --arch-bg: #ffe7c2; --arch-row-tint: #fffaf0; --arch-border: #fdba74; --arch-accent: #d97706;
+}
+.wos-architecture .arch-browser.ant-card {
+  color: #455970;
+  background: #f0f4f9;
+  border: 1px solid #d3dfed;
+}
+.wos-architecture .arch-runtime .ant-table-thead > tr > th {
+  background: #eaf0f7;
+  color: #344b65;
+  border-bottom: 1px solid #d8e2ed;
+}
+.wos-architecture .arch-runtime .ant-table-tbody > tr > td {
+  border-bottom-color: #e8edf4;
+}
+.wos-architecture .arch-runtime .ant-table-tbody > tr[class*="arch-row-"] > td {
+  background-color: var(--arch-row-tint, #ffffff);
+}
+.wos-architecture .arch-runtime .ant-table-tbody > tr > td:first-child {
+  background-color: var(--arch-bg);
+  box-shadow: inset 4px 0 var(--arch-accent);
+}
+.wos-architecture .arch-runtime .ant-table-tbody > tr:hover > td {
+  background-color: #edf3fa;
+}
+.wos-architecture .arch-runtime .ant-table-tbody > tr:hover > td:first-child {
+  background-color: var(--arch-bg);
+}
+.wos-architecture .arch-dev.ant-card {
+  border-radius: 7px;
+  border-color: #dce5ef;
+  border-left: 3px solid #7c92b3;
+  background: #f4f8fd;
+}
+.wos-architecture .arch-dev-1.ant-card { background: #f4f5f8; border-left-color: #788398; }
+.wos-architecture .arch-dev-2.ant-card { background: #f0f8f7; border-left-color: #53958d; }
+.wos-architecture .arch-flow > .ant-card-body {
+  background: #fcfdff;
+}
+@media (max-width: 767px) {
+  .wos-architecture { padding: 4px; }
+  .wos-architecture .arch-metric { padding: 6px; }
+}
+
+/* Always-visible detail rows, kept compact and responsive. */
+.wos-architecture .arch-runtime .ant-table-expanded-row > td {
+  padding: 0 !important;
+  background: #fff !important;
+  box-shadow: none !important;
+}
+.wos-architecture .arch-inline-details {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 8px 12px;
+  border-left: 3px solid var(--arch-accent);
+  border-bottom: 1px solid #e0e8f1;
+  background: var(--arch-bg);
+}
+.wos-architecture .arch-inline-heading {
+  color: var(--arch-accent);
+  font-weight: 600;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.wos-architecture .arch-inline-grid {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 6px 16px;
+}
+.wos-architecture .arch-inline-grid > div { min-width: 0; }
+.wos-architecture .arch-inline-grid span {
+  display: block;
+  color: #52657b;
+  font-size: 11px;
+}
+.wos-architecture .arch-inline-grid strong {
+  display: block;
+  color: #253b56;
+  font-size: 12px;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+/* Original evidence: the target route is dashed until verified, never simulated as live. */
+.wos-architecture .evidence-flow-focus { display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin-bottom:12px; }
+.wos-architecture .evidence-flow-grid { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:24px; }
+.wos-architecture .evidence-flow-unit { position:relative; min-width:0; }
+.wos-architecture .evidence-flow-node { height:100%; min-height:184px; }
+.wos-architecture .evidence-flow-node .ant-card-body { display:flex; flex-direction:column; min-height:184px; }
+.wos-architecture .evidence-flow-step { font-size:11px; font-weight:600; color:var(--arch-accent); }
+.wos-architecture .evidence-flow-status { margin-top:10px; font-size:12px; line-height:1.7; overflow-wrap:anywhere; }
+.wos-architecture .evidence-flow-actions { margin-top:auto; padding-top:10px; }
+.wos-architecture .evidence-flow-connector { position:absolute; top:48%; right:-25px; width:25px; display:flex; justify-content:center; align-items:center; color:#8795a8; }
+.wos-architecture .evidence-flow-dash { width:15px; border-top:2px dashed #8795a8; }
+.wos-architecture .evidence-flow-connector span:not(.anticon) { position:absolute; top:18px; font-size:9px; white-space:nowrap; }
+.wos-architecture .evidence-actual-flow { margin-top:14px; background:#fff; border:1px solid #dce5ef; border-radius:7px; padding:10px 12px; }
+.wos-architecture .evidence-actual-steps { display:flex; flex-wrap:wrap; align-items:center; gap:10px; margin-top:8px; }
+.wos-architecture .evidence-actual-step { display:flex; gap:6px; align-items:center; color:#64748b; font-size:12px; }
+.wos-architecture .evidence-actual-dot { display:inline-grid; place-items:center; width:20px; height:20px; border-radius:50%; background:#eef2f6; color:#64748b; }
+.wos-architecture .evidence-actual-step.is-done { color:#16794e; }
+.wos-architecture .evidence-actual-step.is-done .evidence-actual-dot { background:#d9f3e5; color:#16794e; }
+.wos-architecture .arch-runtime .ant-table-tbody > tr.evidence-trace-selected > td { background:#e9f2ff; }
+@media(max-width:1100px) {
+  .wos-architecture .evidence-flow-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .wos-architecture .evidence-flow-unit:nth-child(2) .evidence-flow-connector { display:none; }
+}
+@media(max-width:600px) {
+  .wos-architecture .evidence-flow-grid { grid-template-columns:1fr; gap:20px; }
+  .wos-architecture .evidence-flow-connector, .wos-architecture .evidence-flow-unit:nth-child(2) .evidence-flow-connector { display:flex; top:auto; right:50%; bottom:-19px; transform:rotate(90deg); }
+  .wos-architecture .evidence-flow-connector span:not(.anticon) { display:none; }
+}
+
+/* Single-file trace dashboard: provider colors identify stages, not health. */
+.wos-architecture .evidence-trace-banner {
+  display:flex; align-items:center; gap:14px; padding:14px 16px; margin-bottom:18px;
+  background:linear-gradient(105deg,#fff 0%,#f0f5fc 100%); border:1px solid #dce6f2; border-radius:10px;
+}
+.wos-architecture .evidence-file-icon {
+  width:48px; height:48px; flex:none; display:grid; place-items:center; background:#e6eefb;
+  color:#365b9c; border-radius:10px; font-size:25px;
+}
+.wos-architecture .evidence-file-info { flex:1; min-width:0; }
+.wos-architecture .evidence-file-name { font-size:16px; font-weight:650; color:#1d3555; overflow-wrap:anywhere; margin:3px 0 6px; }
+.wos-architecture .evidence-file-progress { text-align:center; padding-left:14px; border-left:1px solid #dce5f0; min-width:92px; }
+.wos-architecture .evidence-file-progress strong { display:block; color:#304e78; font-size:26px; line-height:1.1; font-variant-numeric:tabular-nums; }
+.wos-architecture .evidence-file-progress span { display:block; color:#61738b; font-size:11px; margin-top:5px; }
+.wos-architecture .evidence-flow-polished { gap:34px; }
+.wos-architecture .evidence-flow-polished .evidence-flow-node.ant-card {
+  border:1px solid var(--arch-border); border-top:4px solid var(--arch-accent);
+  border-radius:11px; background:linear-gradient(165deg,var(--arch-bg),#fff 88%); box-shadow:0 5px 14px #253a5010;
+}
+.wos-architecture .evidence-flow-polished .evidence-flow-node.ant-card { display:flex; flex-direction:column; }
+.wos-architecture .evidence-flow-polished .evidence-flow-node > .ant-card-body { flex:1; min-height:390px; padding:20px 16px 16px; box-sizing:border-box; }
+.wos-architecture .evidence-node-top { display:flex; justify-content:space-between; align-items:center; gap:6px; }
+.wos-architecture .evidence-node-icon {
+  width:54px; height:54px; display:grid; place-items:center; flex:none; font-size:28px;
+  border-radius:10px; background:var(--arch-bg); border:1px solid var(--arch-border); color:var(--arch-accent);
+}
+.wos-architecture .evidence-node-title { font-size:20px; font-weight:650; line-height:1.5; color:#253b56; margin-top:14px; }
+.wos-architecture .evidence-provider { font-size:12px; color:var(--arch-accent); overflow-wrap:anywhere; }
+.wos-architecture .evidence-node-description { font-size:12px; margin-top:3px; min-height:36px; }
+.wos-architecture .evidence-node-metrics { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:9px; margin:16px 0 16px; }
+.wos-architecture .evidence-stage-metric { padding:12px 8px; border-radius:8px; background:#ffffffcf; border:1px solid var(--arch-border); min-width:0; }
+.wos-architecture .evidence-stage-metric span { display:block; font-size:11px; color:#596c83; overflow-wrap:anywhere; }
+.wos-architecture .evidence-stage-metric strong { display:block; font-size:22px; line-height:1.45; font-weight:650; font-variant-numeric:tabular-nums; color:#233d58; overflow-wrap:anywhere; }
+.wos-architecture .evidence-stage-metric small { font-size:10px; }
+.wos-architecture .evidence-stage-wide { grid-column:1/-1; }
+.wos-architecture .evidence-stage-metric .evidence-result-word { font-size:17px; }
+.wos-architecture .evidence-metric-error .evidence-stage-metric { border-color:#f1c2bc; background:#fff5f3; }
+.wos-architecture .evidence-metric-error strong { color:#ba3527; }
+.wos-architecture .evidence-node-meta { margin-top:auto; font-size:11px; line-height:1.6; color:#596c83; }
+.wos-architecture .evidence-node-meta > span:not(.ant-tag) { display:block; margin-top:4px; overflow-wrap:anywhere; }
+.wos-architecture .evidence-flow-polished .evidence-flow-actions { margin-top:0; min-height:49px; padding-top:14px; }
+.wos-architecture .evidence-flow-polished .evidence-flow-connector { right:-34px; width:34px; top:45%; }
+.wos-architecture .evidence-flow-polished .evidence-flow-dash { flex:1; }
+.wos-architecture .evidence-actual-header { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:6px; }
+.wos-architecture .evidence-actual-track { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); margin-top:12px; gap:10px; }
+.wos-architecture .evidence-track-item { display:flex; align-items:center; min-width:0; gap:7px; color:#65758a; }
+.wos-architecture .evidence-track-mark { display:grid; place-items:center; width:30px; height:30px; flex:none; border-radius:50%; background:#eef2f6; font-size:18px; }
+.wos-architecture .evidence-track-item.is-done .evidence-track-mark { background:#e0f5e9; color:#198554; }
+.wos-architecture .evidence-track-item.is-failed .evidence-track-mark { background:#fff0ed; color:#bd3428; }
+.wos-architecture .evidence-track-text { min-width:0; }
+.wos-architecture .evidence-track-text strong, .wos-architecture .evidence-track-text span { display:block; font-size:12px; overflow-wrap:anywhere; }
+.wos-architecture .evidence-track-text span { font-size:11px; color:#65758a; }
+.wos-architecture .evidence-track-line { display:flex; align-items:center; min-width:12px; flex:1; color:#a0adbd; }
+.wos-architecture .evidence-track-line::before { content:""; flex:1; border-top:2px dashed currentColor; }
+.wos-architecture .evidence-track-line.is-linked { color:#2c9a65; }
+.wos-architecture .evidence-track-line.is-linked::before { border-top-style:solid; }
+.wos-architecture .evidence-flow-legend { display:flex; flex-wrap:wrap; align-items:center; gap:12px; margin:12px 0 2px; font-size:11px; color:#64748b; }
+.wos-architecture .evidence-flow-legend > span { display:inline-flex; align-items:center; gap:5px; }
+.wos-architecture .legend-line { width:22px; border-top:2px dashed #a0adbd; }
+.wos-architecture .legend-line.is-linked { border-top:2px solid #2c9a65; }
+.wos-architecture .legend-error { width:8px; height:8px; border-radius:50%; background:#bd3428; }
+@media(max-width:1100px) {
+  .wos-architecture .evidence-actual-track { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .wos-architecture .evidence-track-item:nth-child(2) .evidence-track-line { visibility:hidden; }
+}
+@media(max-width:600px) {
+  .wos-architecture .evidence-trace-banner { padding:10px; gap:8px; flex-wrap:wrap; }
+  .wos-architecture .evidence-file-progress { border-left:0; padding-left:0; min-width:64px; }
+  .wos-architecture .evidence-flow-polished .evidence-flow-connector { right:50%; top:auto; bottom:-22px; }
+  .wos-architecture .evidence-flow-polished { gap:25px; }
+  .wos-architecture .evidence-flow-polished .evidence-flow-node > .ant-card-body { min-height:330px; padding:16px; }
+  .wos-architecture .evidence-actual-track { grid-template-columns:1fr; }
+  .wos-architecture .evidence-track-line { display:none; }
+}
+
+/* Infrastructure runtime: one aligned table row per service. */
+.wos-architecture .arch-runtime .ant-table-thead > tr > th {
+  padding: 10px 10px;
+  white-space: nowrap;
+}
+.wos-architecture .arch-runtime .ant-table-tbody > tr[class*="arch-row-"] > td {
+  vertical-align: middle;
+  padding: 16px 10px;
+}
+.wos-architecture .arch-stack-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.wos-architecture .arch-service-cell {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.wos-architecture .arch-service-icon {
+  width: 38px;
+  height: 38px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 22px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.78);
+  border: 1px solid var(--arch-border);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
+}
+.wos-architecture .arch-service-title { font-size: 13px; }
+.wos-architecture .arch-service-role { font-size: 12px; }
+.wos-architecture .arch-kv-row > span:first-child { color: #64748b; }
+.wos-architecture .arch-time-stack { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.wos-architecture .arch-latency { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.wos-architecture .arch-table-detail-cell { display: flex; flex-direction: column; gap: 4px; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.wos-architecture .arch-table-detail-cell > div > span:first-child { color: #64748b; }
+.wos-architecture .arch-table-detail-cell > div > .ant-typography { color: #253b56; }
+.wos-architecture .arch-usage-row { display: flex; align-items: center; gap: 4px; }
+.wos-architecture .arch-usage-row .ant-progress { flex: 1; min-width: 64px; margin: 0; }
+.wos-architecture .arch-backup-cell { min-width: 130px; }
+
+/* Only R2 contains the immediate upload/drop control. */
+.wos-architecture .evidence-quick-upload { width:100%; min-width:0; }
+.wos-architecture .evidence-quick-upload .ant-upload-wrapper .ant-upload-drag {
+  border:1px dashed #c77c14; background:#fff8eb; border-radius:8px;
+}
+.wos-architecture .evidence-quick-upload .ant-upload-wrapper .ant-upload-drag:hover {
+  border-color:#a85d0c; background:#fff2d9;
+}
+.wos-architecture .evidence-quick-upload .ant-upload-wrapper .ant-upload-btn { padding:10px 5px !important; }
+.wos-architecture .evidence-drop-title { color:#925607; font-weight:600; font-size:13px; }
+.wos-architecture .evidence-drop-caption { font-size:11px; overflow-wrap:anywhere; }
+.wos-architecture .evidence-quick-upload > .ant-btn { padding-left:0; }

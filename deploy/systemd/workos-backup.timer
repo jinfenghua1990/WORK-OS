@@ -1,0 +1,10 @@
+[Unit]
+Description=WORK-OS hourly backup
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

@@ -446,8 +446,8 @@ def build_monthly_workbook_bytes(overview: dict[str, Any]) -> tuple[bytes, str]:
         ("银行流水", "净现金流", s["bank_net_amount"]),
         ("银行流水", "已认领入账笔数", s["bank_claimed_count"]),
         ("咖啡销售", "销售订单数", s["sales_order_count"]),
-        ("咖啡销售", "销售总额", s["sales_amount"]),
-        ("咖啡销售", "实付总额", s["paid_amount"]),
+        ("咖啡销售", "订单金额合计", s["sales_amount"]),
+
         ("出库明细", "出库 SKU 数", s["outbound_sku_count"]),
         ("出库明细", "出库商品总件数", s["outbound_qty_total"]),
         ("出库明细", "出库成本合计", s["outbound_amount_total"]),
@@ -478,7 +478,7 @@ def build_monthly_workbook_bytes(overview: dict[str, Any]) -> tuple[bytes, str]:
 
     # Sheet 3: 销售金额汇总
     ws_sales = wb.create_sheet("03_销售金额汇总")
-    _style_sheet_header(ws_sales, ["平台", "店铺", "订单数", "销售总额", "实付总额"])
+    _style_sheet_header(ws_sales, ["平台", "店铺", "订单数", "订单金额合计"])
     for item in overview["sales_by_platform"]:
         ws_sales.append(
             [
@@ -486,7 +486,7 @@ def build_monthly_workbook_bytes(overview: dict[str, Any]) -> tuple[bytes, str]:
                 item["shop_name"],
                 item["order_count"],
                 float(item["sales_amount"]),
-                float(item["paid_amount"]),
+
             ]
         )
     _autofit_columns(ws_sales)
@@ -550,8 +550,8 @@ def _read_local_mail_config() -> dict[str, Any]:
             data = json.loads(MAIL_CONFIG_PATH.read_text(encoding="utf-8"))
             if isinstance(data, dict):
                 return data
-        except Exception:
-            pass
+        except Exception as exc:
+            logging.getLogger(__name__).warning("读取本地邮件配置失败: %s", exc)
     return {}
 
 
@@ -623,8 +623,8 @@ def list_delivery_logs(limit: int = 20) -> list[dict[str, Any]]:
         items = json.loads(DELIVERY_LOG_PATH.read_text(encoding="utf-8"))
         if isinstance(items, list):
             return list(reversed(items[-limit:]))
-    except Exception:
-        pass
+    except Exception as exc:
+        logging.getLogger(__name__).warning("读取投递日志失败: %s", exc)
     return []
 
 
@@ -636,7 +636,8 @@ def _append_delivery_log(entry: dict[str, Any]) -> None:
             loaded = json.loads(DELIVERY_LOG_PATH.read_text(encoding="utf-8"))
             if isinstance(loaded, list):
                 items = loaded
-        except Exception:
+        except Exception as exc:
+            logging.getLogger(__name__).warning("解析历史投递日志失败，将重置列表: %s", exc)
             items = []
     items.append(entry)
     DELIVERY_LOG_PATH.write_text(json.dumps(items[-100:], ensure_ascii=False, indent=2), encoding="utf-8")
@@ -677,7 +678,7 @@ def send_monthly_email(
         f"您好，附件为 {ent['name']} {period} 的会计月度需求数据包（{filename}），数据摘要如下：",
         "",
         f"1. 银行流水：共 {s['bank_count']} 笔（收入 {s['bank_in_count']} 笔 {s['bank_in_amount']} 元；支出 {s['bank_out_count']} 笔 {s['bank_out_amount']} 元；净额 {s['bank_net_amount']} 元）",
-        f"2. 销售金额：共 {s['sales_order_count']} 单，销售总额 {s['sales_amount']} 元，实付总额 {s['paid_amount']} 元",
+        f"2. 销售金额：共 {s['sales_order_count']} 单，订单金额合计 {s['sales_amount']} 元",
         f"3. 出库明细：涉及 {s['outbound_sku_count']} 个 SKU，出库总数量 {s['outbound_qty_total']} 件，成本合计 {s['outbound_amount_total']} 元",
     ]
     if note and note.strip():

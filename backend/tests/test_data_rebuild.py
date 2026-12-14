@@ -16,7 +16,7 @@ from app.modules.coffee.models import (SalesOrderLedger, SalesOrderLedgerLine, I
 from app.modules.coffee.schemas import SalesDispatchBatchRequest
 from app.modules.data_rebuild import service
 from app.modules.evidence import service as evidence
-from app.modules.evidence.models import ImportBatch, ImportRawRow, ImportStagedRow, EvidenceLink
+from app.modules.evidence.models import ImportBatch, ImportRawRow, ImportStagedRow, EvidenceLink, EvidenceFile
 from app.modules.foundation.deps import CurrentUser, get_current_user
 from app.modules.foundation.models import AuditLog, Currency, Entity, Uom, User
 from app.modules.ledger.models import Account, AccountingPeriod, JournalEntry
@@ -53,7 +53,9 @@ def invoke(db, storage, entity_id, batch_id, plan, actor):
 
 
 @pytest.mark.parametrize("direction", ["input", "output"])
-def test_invoice_rebuild_original_preserved_and_rollback(ctx, monkeypatch, direction):
+@pytest.mark.parametrize("archived", [False, True])
+def test_invoice_rebuild_original_preserved_and_rollback(ctx, monkeypatch, direction, archived):
+    monkeypatch.setattr(get_settings(), "raw_db_enabled", archived)
     db, storage, entity, actor = ctx
     data = workbook(direction, number=f"2026{secrets.token_hex(4)}123", entity_name=entity.name, entity_tax_id=entity.tax_id)
     draft = invoice_import.preview_upload(db, storage, data, "invoice.xlsx", "application/xlsx", entity.id, direction, actor)
@@ -65,6 +67,20 @@ def test_invoice_rebuild_original_preserved_and_rollback(ctx, monkeypatch, direc
     evidence_id = batch.evidence_file_id
     raw = list(db.scalars(select(ImportRawRow.id).where(ImportRawRow.batch_id == batch_id).order_by(ImportRawRow.id)))
     assert raw
+    from app.modules.evidence.raw_payloads import RawPayloadReader
+    rows = list(db.scalars(select(ImportRawRow).where(ImportRawRow.batch_id == batch_id)))
+    assert all((row.raw_archive_ref is not None) == archived for row in rows)
+    assert all(RawPayloadReader(storage).read(row) for row in rows)
+    from app.modules.evidence.consistency import audit_batch
+    assert audit_batch(db, storage, batch, db.get(EvidenceFile, evidence_id))["status"] == "verified"
+    from app.modules.business_bridge.router import raw_invoice_fields_for
+    expected=raw_invoice_fields_for(db, [original], storage)[(batch_id, original.invoice_no)]
+    assert expected
+    with monkeypatch.context() as patch:
+        def unavailable(*args, **kwargs):
+            raise RuntimeError("DB02 offline")
+        patch.setattr(RawPayloadReader, "read", unavailable)
+        assert raw_invoice_fields_for(db, [original], storage)[(batch_id, original.invoice_no)] == expected
     plan = service.preview(db, storage, entity.id, batch_id)
     assert plan["can_rebuild"], plan
 
@@ -123,9 +139,31 @@ def make_sales_batch(db, storage, entity, actor, token):
     assert coffee.sync_sales_ledger_from_imports(db, entity_id=entity.id, batch_ids=[batch.id], actor=actor).orders_created == 1
     return batch.id
 
-def test_sales_rebuild_only_selected_batch_and_dispatch_block(ctx):
+@pytest.mark.parametrize("archived", [False, True])
+def test_sales_rebuild_only_selected_batch_and_dispatch_block(ctx, archived):
     db, storage, entity, actor = ctx
     selected, other = (make_sales_batch(db, storage, entity, actor, secrets.token_hex(5)) for _ in range(2))
+    if archived:
+        from app.modules.evidence.archive_admin import change_batch
+        from app.modules.evidence.raw_payloads import RawPayloadReader
+        row = db.scalar(select(ImportRawRow).where(ImportRawRow.batch_id == selected))
+        raw_id, original = row.id, row.raw_data.copy()
+        preview = change_batch(db, storage, selected)
+        assert preview["applied"] is False and preview["original_verified"] and preview["original_json_bytes"] > 0
+        row.raw_data = {"订单号":"corrupt"}
+        db.flush()
+        with pytest.raises(RuntimeError, match="differ"):
+            change_batch(db, storage, selected, apply=True)
+        db.rollback()
+        assert change_batch(db, storage, selected, apply=True)["applied"]
+        db.commit()
+        assert db.get(ImportRawRow, raw_id).raw_data == {}
+        assert RawPayloadReader(storage).read(db.get(ImportRawRow, raw_id)) == original
+        assert change_batch(db, storage, selected, apply=True, restore=True)["applied"]
+        db.commit()
+        assert db.get(ImportRawRow, raw_id).raw_data == original
+        assert change_batch(db, storage, selected, apply=True)["applied"]
+        db.commit()
     old_id = db.scalar(select(SalesOrderLedger.id).where(SalesOrderLedger.import_batch_id == selected))
     other_id = db.scalar(select(SalesOrderLedger.id).where(SalesOrderLedger.import_batch_id == other))
     plan = service.preview(db, storage, entity.id, selected)
@@ -243,3 +281,172 @@ def test_linked_sales_verified_fifo_journal_and_preserved_ids(ctx):
     with pytest.raises(AppError):
         service.execute(db, storage, entity.id, b, plan["fingerprint"], "确认重建", actor, "preserve")
     assert db.get(JournalEntry, journal.id).total_base_debit == 20
+
+
+def test_dual_bank_display_uses_only_business_db(ctx, monkeypatch):
+    from types import SimpleNamespace
+    from app.modules.evidence.raw_payloads import RawPayloadReader
+    from app.modules.treasury.service import _bank_original_rows
+    db, storage, entity, actor=ctx
+    token=secrets.token_hex(5)
+    monkeypatch.setattr(get_settings(),"raw_db_enabled",True)
+    data=f"交易日期,收支方向,金额,币种,流水号,摘要\n2026-12-01,收入,12.30,CNY,{token},测试\n".encode()
+    batch, ef, _ = evidence.create_import_batch_from_upload(
+        db,storage,data=data,filename="bank.csv",content_type="text/csv",
+        batch_type="bank_statement",entity_id=entity.id,actor=actor)
+    staged=db.scalar(select(ImportStagedRow).where(ImportStagedRow.batch_id==batch.id))
+    assert staged.normalized_data["bank_display_v1"]
+    tx=SimpleNamespace(id=1,import_batch_id=batch.id,source_key=staged.source_key,evidence_file_id=ef.id)
+    original=_bank_original_rows(db,[tx],storage)
+    assert original[1][1][2]=="12.30"
+    def blocked(*args,**kwargs):
+        raise RuntimeError("DB02 and R2 unavailable")
+    monkeypatch.setattr(RawPayloadReader,"read",blocked)
+    monkeypatch.setattr(storage,"get_bytes",blocked)
+    assert _bank_original_rows(db,[tx],storage)==original
+
+@pytest.mark.parametrize("archived", [False, True])
+def test_erp_receipt_original_archived_on_import_only(ctx, monkeypatch, archived):
+    from app.modules.coffee import receipt_service
+    from app.modules.coffee.models import GoodsReceipt
+    from app.modules.evidence.models import EvidenceFile
+    from app.modules.evidence.raw_payloads import RawPayloadReader
+
+    monkeypatch.setattr(get_settings(), "raw_db_enabled", archived)
+    db, storage, entity, actor = ctx
+    warehouse = Warehouse(entity_id=entity.id, code="ER", name="采购凭证测试", warehouse_type="owned")
+    db.add(warehouse)
+    db.commit()
+    number = secrets.token_hex(8)
+    data = ("申请单号,货品编号,入库数量,采购总金额,入库日期,往来单位\n"
+            f"{number},SKU-{number},2,24,2026-03-01,供应商\n").encode()
+    kwargs = dict(entity_id=entity.id, warehouse_id=warehouse.id, raw_bytes=data,
+                  filename="receipt.csv", auto_confirm=False, actor=actor, storage=storage)
+    assert receipt_service.import_erp_goods_receipts(db, dry_run=True, **kwargs)["new_count"] == 1
+    assert db.scalar(select(EvidenceFile).where(EvidenceFile.entity_id == entity.id)) is None
+    result = receipt_service.import_erp_goods_receipts(db, dry_run=False, **kwargs)
+    assert result["created"] == 1
+    ev = db.get(EvidenceFile, result["evidence_file_id"])
+    assert storage.get_bytes(ev.object_key, expected_sha256=ev.sha256) == data
+    receipt = db.scalar(select(GoodsReceipt).where(GoodsReceipt.entity_id == entity.id))
+    assert receipt.evidence_file_id == ev.id and receipt.status == "draft"
+    raw = db.scalar(select(ImportRawRow).where(ImportRawRow.batch_id == result["import_batch_id"]))
+    assert (raw.raw_archive_ref is not None) == archived
+    assert RawPayloadReader(storage).read(raw)["申请单号"] == number
+    from app.modules.evidence.consistency import audit_batch
+    assert audit_batch(db, storage, db.get(ImportBatch, result["import_batch_id"]), ev)["status"] == "verified"
+    assert db.scalar(select(EvidenceLink.id).where(EvidenceLink.evidence_file_id == ev.id,
+                  EvidenceLink.target_type == "goods_receipt", EvidenceLink.target_id == str(receipt.id)))
+    again = receipt_service.import_erp_goods_receipts(db, dry_run=False, **kwargs)
+    assert again["created"] == 0 and again["import_batch_id"] == result["import_batch_id"]
+
+def test_bank_composite_identity_across_imports(ctx, monkeypatch):
+    from app.modules.treasury import service as treasury
+    from app.modules.treasury.models import BankTransaction
+    monkeypatch.setattr(get_settings(), "raw_db_enabled", True)
+    db, storage, entity, actor = ctx
+    if not db.scalar(select(Account.id).where(Account.code == "1002")):
+        db.add(Account(code="1002", name="银行存款", category="asset", normal_side="debit"))
+        db.commit()
+    serial = secrets.token_hex(8)
+    header = "交易日期,交易时间,流水号,本方账户,收支方向,金额,币种,摘要\n"
+    def row(second, account="001", amount="12.30"):
+        return f"2026-03-01,12:00:{second},{serial},{account},收入,{amount},CNY,测试\n"
+    def upload(body):
+        return evidence.create_import_batch_from_upload(db, storage, data=(header+body).encode(),
+             filename="bank.csv", content_type="text/csv", batch_type="bank_statement",
+             entity_id=entity.id, actor=actor)[0]
+    first = upload(row("01") + row("02") + row("01", "002") + row("01", amount="12.300"))
+    evidence.confirm_and_post_import_batch(db, batch_id=first.id, note=None,
+                                          acknowledge_warnings=True, actor=actor)
+    second = upload(row("01") + row("03"))
+    evidence.confirm_and_post_import_batch(db, batch_id=second.id, note=None,
+                                          acknowledge_warnings=True, actor=actor)
+    result = treasury.sync_from_posted_imports(db, entity_id=entity.id, actor=actor)
+    assert result.bank_transactions_created == 4
+    transactions = list(db.scalars(select(BankTransaction).where(BankTransaction.entity_id == entity.id)))
+    assert len(transactions) == 4 and len({tx.source_key for tx in transactions}) == 4
+    assert all(tx.source_key.startswith("bank:v2:") for tx in transactions)
+    assert treasury.sync_from_posted_imports(db, entity_id=entity.id, actor=actor).bank_transactions_created == 0
+    # Missing seconds must never silently auto-deduplicate a repeated serial.
+    incomplete = upload(row("04").replace("12:00:04", "") * 2)
+    assert incomplete.error_rows == 1
+
+
+def test_original_consistency_and_unreferenced_candidates(ctx, monkeypatch):
+    from app.modules.evidence.consistency import audit_batch, audit_batches, unreferenced_chunks
+    from app.modules.evidence.raw_payloads import prepare_payloads
+    monkeypatch.setattr(get_settings(), "raw_db_enabled", True)
+    db, storage, entity, actor = ctx
+    token = secrets.token_hex(8)
+    data = f"交易日期,交易时间,流水号,本方账户,收支方向,金额\n2026-03-01,12:00:01,{token},001,收入,12.30\n".encode()
+    batch, ef, _ = evidence.create_import_batch_from_upload(db, storage, data=data,
+        filename="bank.csv", content_type="text/csv", batch_type="bank_statement", entity_id=entity.id, actor=actor)
+    report = audit_batch(db, storage, batch, ef)
+    assert report["status"] == "verified" and report["archived_rows"] == 1
+    assert audit_batches(db, storage, after_id=batch.id - 1, limit=1)["items"][0]["status"] == "verified"
+    raw = db.scalar(select(ImportRawRow).where(ImportRawRow.batch_id == batch.id))
+    ref = raw.raw_archive_ref
+    raw.raw_archive_ref = {**ref, "batch_token": "0" * 64}
+    db.flush()
+    result = audit_batch(db, storage, batch, ef)
+    assert result["status"] == "inconsistent" and "RAW_BATCH_TOKEN_MISMATCH" in result["issues"]
+    db.rollback()
+    assert audit_batch(db, storage, batch, ef)["status"] == "verified"
+
+    # A deliberately unreferenced, append-only test chunk is only a candidate.
+    extra = prepare_payloads(batch.id, [{"test": token}], enabled=True,
+        batch_code=batch.batch_code, file_sha256=ef.sha256)[0][1]["sha256"]
+    before = f"{int(extra, 16) - 1:064x}"
+    result = unreferenced_chunks(db, after_sha=before, limit=1)
+    assert result["read_only"] and result["scanned_chunks"] == 1
+    assert result["candidates"] == [{"batch_id": batch.id, "sha256": extra}]
+    before = f"{int(ref['sha256'], 16) - 1:064x}"
+    assert not unreferenced_chunks(db, after_sha=before, limit=1)["candidates"]
+
+    # Missing original is reported; the audit never clears the business references.
+    storage._resolve_key(ef.object_key).unlink()
+    result = audit_batch(db, storage, batch, ef)
+    assert "FILE_UNAVAILABLE_OR_CORRUPT" in result["issues"]
+    assert db.get(ImportRawRow, raw.id) is not None
+
+
+def test_db02_write_failure_rolls_back_new_business_import(ctx, monkeypatch):
+    from app.modules.evidence.raw_db import RawDatabase
+    from app.modules.coffee import receipt_service
+    from app.modules.coffee.models import GoodsReceipt
+    db, storage, entity, actor = ctx
+    monkeypatch.setattr(get_settings(), "raw_db_enabled", True)
+    token = secrets.token_hex(8)
+    warehouse = Warehouse(entity_id=entity.id, code="FAIL", name="故障测试仓", warehouse_type="owned")
+    db.add(warehouse)
+    db.commit()
+    data = ("申请单号,货品编号,入库数量,采购总金额,入库日期,往来单位\n"
+            f"{token},SKU-{token},2,24,2026-03-01,供应商\n").encode()
+    def offline(*args, **kwargs):
+        raise RuntimeError("simulated DB02 unavailable")
+    with monkeypatch.context() as patch:
+        patch.setattr(RawDatabase, "put_chunks", offline)
+        with pytest.raises(AppError) as exc:
+            receipt_service.import_erp_goods_receipts(db, entity_id=entity.id, warehouse_id=warehouse.id,
+                raw_bytes=data, filename="receipt.csv", dry_run=False, auto_confirm=False,
+                actor=actor, storage=storage)
+        assert exc.value.code == "RAW_ARCHIVE_WRITE_FAILED"
+        db.rollback()
+        assert db.scalar(select(GoodsReceipt.id).where(GoodsReceipt.entity_id == entity.id)) is None
+        assert db.scalar(select(ImportBatch.id).where(ImportBatch.entity_id == entity.id)) is None
+    result = receipt_service.import_erp_goods_receipts(db, entity_id=entity.id, warehouse_id=warehouse.id,
+        raw_bytes=data, filename="receipt.csv", dry_run=False, auto_confirm=False, actor=actor, storage=storage)
+    assert result["created"] == 1
+    receipt = db.scalar(select(GoodsReceipt).where(GoodsReceipt.entity_id == entity.id))
+    assert receipt.status == "draft"
+    batch = db.get(ImportBatch, result["import_batch_id"])
+    from app.modules.evidence.consistency import audit_batch
+    ef = db.get(EvidenceFile, batch.evidence_file_id)
+    with monkeypatch.context() as patch:
+        patch.setattr(RawDatabase, "read_chunks", offline)
+        report = audit_batch(db, storage, batch, ef)
+        assert report["status"] != "verified"
+        assert "RAW_DATABASE_UNAVAILABLE_OR_CORRUPT" in report["issues"]
+        assert db.get(GoodsReceipt, receipt.id).status == "draft"
+    assert audit_batch(db, storage, batch, ef)["status"] == "verified"

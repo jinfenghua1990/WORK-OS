@@ -12,6 +12,7 @@ import {
 } from "@ant-design/icons";
 import { Modal } from "antd";
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { localTodayISO } from "../../shared/utils/date";
 import {
   l1Api,
   type EntityItem,
@@ -374,7 +375,7 @@ export function ApprovalsAndClosePage({ currentUser, onNotify }: LedgerPageProps
               >
                 {entities.map((en) => (
                   <option key={en.id} value={en.id}>
-                    {en.code} · {en.name}
+                    {en.name}
                   </option>
                 ))}
               </select>
@@ -484,7 +485,7 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
 
   // Create form state
   const [entryType, setEntryType] = useState<"manual" | "opening">("manual");
-  const [entryDate, setEntryDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [entryDate, setEntryDate] = useState(() => localTodayISO());
   const [description, setDescription] = useState("");
   const [evidenceFileId, setEvidenceFileId] = useState<string>("");
   const [lines, setLines] = useState<DraftLineState[]>([
@@ -608,7 +609,7 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
           >
             {entities.map((en) => (
               <option key={en.id} value={en.id}>
-                {en.code} · {en.name}
+                {en.name}
               </option>
             ))}
           </select>
@@ -963,13 +964,13 @@ export function SubledgerPage({ onNotify }: LedgerPageProps) {
   // Create form
   const [itemType, setItemType] = useState<SubledgerItemDTO["item_type"]>("ar");
   const [partyId, setPartyId] = useState<number>(0);
-  const [docDate, setDocDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [docDate, setDocDate] = useState(() => localTodayISO());
   const [origAmount, setOrigAmount] = useState("");
   const [memo, setMemo] = useState("");
   const [autoPostJe, setAutoPostJe] = useState(true);
 
   // Settle form
-  const [settleDate, setSettleDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [settleDate, setSettleDate] = useState(() => localTodayISO());
   const [settleAmt, setSettleAmt] = useState("");
   const [settleMemo, setSettleMemo] = useState("");
 
@@ -1091,7 +1092,7 @@ export function SubledgerPage({ onNotify }: LedgerPageProps) {
           <select className="wos-input" value={entityId ?? ""} onChange={(e) => setEntityId(Number(e.target.value))}>
             {entities.map((en) => (
               <option key={en.id} value={en.id}>
-                {en.code} · {en.name}
+                {en.name}
               </option>
             ))}
           </select>
@@ -1443,7 +1444,7 @@ export function AccountsAndPeriodsPage({ onNotify, onNavigate }: LedgerPageProps
           <select className="wos-input" value={entityId ?? ""} onChange={(e) => setEntityId(Number(e.target.value))}>
             {entities.map((en) => (
               <option key={en.id} value={en.id}>
-                {en.code} · {en.name}
+                {en.name}
               </option>
             ))}
           </select>

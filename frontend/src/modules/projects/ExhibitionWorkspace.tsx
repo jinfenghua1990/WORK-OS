@@ -98,7 +98,6 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
   const [projectQuery,setProjectQuery]=useState("");
   const [statusFilter,setStatusFilter]=useState<string>();
   const [typeFilter,setTypeFilter]=useState<string>();
-  const [entityFilter,setEntityFilter]=useState<number>();
   const [dateFrom,setDateFrom]=useState("");
   const [dateTo,setDateTo]=useState("");
   const [ledgerPick,setLedgerPick]=useState<number[]>([]);
@@ -173,7 +172,7 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
   const loadProjects=useCallback(async()=>{
     try {setProjects(await read<Project[]>(base+"/projects"));}catch(e){setFailure(msg(e))}
   },[]);
-  useEffect(()=>{void loadProjects();read<Scope[]>(bridge+"/project/scopes").then(s=>{const list=s.filter(x=>x.business_line_code==="exhibition");setScopes(list);if(list.length===1)setEntity(list[0].entity_id)}).catch(e=>setFailure(msg(e)));l1Api.users().then(items=>setUsers(items.filter(u=>u.is_active))).catch(()=>{})},[loadProjects]);
+  useEffect(()=>{void loadProjects();read<Scope[]>(bridge+"/project/scopes").then(s=>{const list=s.filter(x=>x.business_line_code==="exhibition");setScopes(list);if(list.length>0)setEntity(list[0].entity_id)}).catch(e=>setFailure(msg(e)));l1Api.users().then(items=>setUsers(items.filter(u=>u.is_active))).catch(()=>{})},[loadProjects]);
   // 从会议日历弹窗进来时直接定位到指定项目，不显示会务清单列表
   const focusedProject=useRef<number|undefined>(undefined);
   useEffect(()=>{
@@ -257,7 +256,9 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
   }
   function open(kind:string,initial:Row={}){
     form.resetFields();
-    form.setFieldsValue(kind==="project"?{project_kind:"meeting_offline",...(scopes.filter(s=>owner||s.can_classify).length===1?{entity_id:scopes.filter(s=>owner||s.can_classify)[0].entity_id}:{}),...initial}:kind==="contract"?{contract_no:detail?.project_no,...initial}:initial);
+    const writableScopes=scopes.filter(s=>owner||s.can_classify);
+    const defaultEntityId=writableScopes[0]?.entity_id??scopes[0]?.entity_id;
+    form.setFieldsValue(kind==="project"?{project_kind:"meeting_offline",...(defaultEntityId!==undefined?{entity_id:defaultEntityId}:{}),...initial}:kind==="contract"?{contract_no:detail?.project_no,...initial}:initial);
     if(kind==="contract"||kind==="contract-edit"){setContractPdfFile(null);setPdfNotice("");setContractText("");}
     setModal(kind);
     if(kind==="funding"&&canFinance){setFundingParties([]);l1Api.parties().then(items=>setFundingParties(items.filter(p=>p.is_active&&(p.entity_id==null||p.entity_id===detail?.entity_id)))).catch(e=>setFailure(msg(e)))}
@@ -444,8 +445,8 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
     const rangeStart=start||end;
     const rangeEnd=end||start;
     const inRange=(!dateFrom&&!dateTo)||!!rangeStart&&!!rangeEnd&&(!dateFrom||rangeEnd>=dateFrom)&&(!dateTo||rangeStart<=dateTo);
-    return matchesText&&inRange&&(!statusFilter||projectStatusView(p).key===statusFilter)&&(!typeFilter||p.project_type===typeFilter)&&(!entityFilter||p.entity_id===entityFilter);
-  }),[projects,projectQuery,statusFilter,typeFilter,entityFilter,dateFrom,dateTo]);
+    return matchesText&&inRange&&(!statusFilter||projectStatusView(p).key===statusFilter)&&(!typeFilter||p.project_type===typeFilter);
+  }),[projects,projectQuery,statusFilter,typeFilter,dateFrom,dateTo]);
   const ledgerTotals=useMemo(()=>({
     count:visibleProjects.length,
     contract:currencyTotals(visibleProjects,p=>p.budget_currency,p=>p.contract_income??"0"),
@@ -529,18 +530,17 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
     {!team&&!embedded&&openProjectTabs.length>0&&<Tabs className="conference-workspace-tabs" type="editable-card" hideAdd activeKey={selected?String(selected):"ledger"} items={workspaceItems}
       onChange={key=>{if(key==="ledger"){setSelected(undefined);setDetail(null);setTab(mode==="settlement"?"operating-report":"overview")}else{setSelected(Number(key));setTab(mode==="settlement"?"operating-report":"overview")}}}
       onEdit={(targetKey,action)=>{if(action==="remove"&&typeof targetKey==="string")closeProjectTab(targetKey)}} />}
-    {team?<Space style={{margin:"12px 0"}}>{scopes.length>1&&<Select style={{width:280}} placeholder="选择经营主体" value={entity} onChange={setEntity} options={scopes.map(s=>({value:s.entity_id,label:s.entity_name}))}/>}<Button onClick={()=>void reload()}>刷新</Button>{entity&&teamTab==="expenses"&&(owner||scopes.some(s=>s.entity_id===entity&&s.can_classify))&&<Button type="primary" onClick={()=>open("expense",{payer_type:"company",reimbursement_status:"none",category:"other"})}>登记团队费用</Button>}</Space>:detail?null:<Card size="small" style={{marginTop:8}} title={mode==="management"?"会务清单":"选择项目查看结算"}>
+    {team?<Space style={{margin:"12px 0"}}><Button onClick={()=>void reload()}>刷新</Button>{entity&&teamTab==="expenses"&&(owner||scopes.some(s=>s.entity_id===entity&&s.can_classify))&&<Button type="primary" onClick={()=>open("expense",{payer_type:"company",reimbursement_status:"none",category:"other"})}>登记团队费用</Button>}</Space>:detail?null:<Card size="small" style={{marginTop:8}} title={mode==="management"?"会务清单":"选择项目查看结算"}>
       {notice&&<Alert type="success" showIcon closable onClose={()=>setNotice("")} message={notice} style={{marginBottom:12}}/>}
       <Space wrap style={{marginBottom:12}}>
         <Select allowClear value={typeFilter} onChange={setTypeFilter} placeholder="项目类型" style={{width:140}} options={[{value:"meeting",label:"会议"},{value:"activity",label:"活动"},{value:"exhibition",label:"历史会务"}]}/>
         <Select allowClear value={statusFilter} onChange={setStatusFilter} placeholder="项目状态" style={{width:140}} options={projectStatusOptions}/>
-        {scopes.length>1&&<Select allowClear value={entityFilter} onChange={setEntityFilter} placeholder="经营主体" style={{width:240}} options={scopes.map(s=>({value:s.entity_id,label:s.entity_name}))}/>}
         <span>时间范围</span>
         <Input type="date" value={dateFrom} onChange={e=>setDateFrom(e.target.value)} style={{width:150}}/>
         <span>~</span>
         <Input type="date" value={dateTo} onChange={e=>setDateTo(e.target.value)} style={{width:150}}/>
         <Input.Search allowClear value={projectQuery} onChange={e=>setProjectQuery(e.target.value)} placeholder="会议编号 / 项目名称 / 关键词" style={{width:260}}/>
-        <Button onClick={()=>{setProjectQuery("");setStatusFilter(undefined);setTypeFilter(undefined);setEntityFilter(undefined);setDateFrom("");setDateTo("");setLedgerPick([])}}>重置</Button>
+        <Button onClick={()=>{setProjectQuery("");setStatusFilter(undefined);setTypeFilter(undefined);setDateFrom("");setDateTo("");setLedgerPick([])}}>重置</Button>
         {mode==="management"&&<>
           <Button type="primary" disabled={!canCreate} onClick={()=>open("project")}>新建项目</Button>
           <Button loading={importing} disabled={!canCreate} onClick={()=>importInput.current?.click()}>导入</Button>
@@ -858,7 +858,7 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
           <div className="wos-form-section">
             <div className="wos-form-section-title">项目档案</div>
             <Row gutter={16}>
-              {modal==="project"&&<Col span={24}><Form.Item name="entity_id" label="经营主体" hidden={scopes.filter(s=>owner||s.can_classify).length===1} rules={[{required:true,message:"请选择经营主体"}]}><Select placeholder="请选择经营主体" options={scopes.filter(s=>owner||s.can_classify).map(s=>({value:s.entity_id,label:s.entity_name}))}/></Form.Item></Col>}
+              {modal==="project"&&<Col span={24}><Form.Item name="entity_id" label="经营主体" hidden rules={[{required:true,message:"请选择经营主体"}]}><Select placeholder="请选择经营主体" options={scopes.filter(s=>owner||s.can_classify).map(s=>({value:s.entity_id,label:s.entity_name}))}/></Form.Item></Col>}
               <Col span={12}><Form.Item name="project_no" label="会议编号" rules={modal==="project-edit"?[{required:true,message:"请输入会议编号"}]:[]} extra={modal==="project"?"留空按日期自动生成":undefined}><Input maxLength={32} placeholder="ZH-YYYYMMDD"/></Form.Item></Col>
               <Col span={12}><Form.Item name="contract_amount" label="合同金额（含税）"><Input placeholder="选填，自动生成收入主合同"/></Form.Item></Col>
             </Row>

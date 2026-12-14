@@ -6,17 +6,27 @@ from hashlib import sha256
 import json
 import re
 import secrets
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
+from zipfile import BadZipFile
+from openpyxl.utils.exceptions import InvalidFileException
 
 from openpyxl import load_workbook
-from sqlalchemy import delete, select
+from sqlalchemy import delete, insert, select, func
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.errors import AppError
 from app.core.precision import parse_decimal, quantize_money
-from app.core.storage import StorageBackend
+from app.core.storage import R2StorageBackend, StorageBackend
+from app.core.archive_layout import archive_key
+from app.core.storage import ArchiveKeyConflict
+from app.modules.evidence.sales_template import SALES_HEADERS, read_sales_workbook
+from app.modules.evidence.raw_payloads import RawPayloadReader, prepare_payloads
+from app.modules.evidence.original_view import summarize_raw
+from app.modules.evidence.bank_identity import bank_identity, projected_identity
+from app.modules.evidence.bank_projection import BANK_DISPLAY_KEY, BANK_HEADERS_KEY, bank_display_grid, bank_display_cells
 from app.modules.evidence.models import (
     EvidenceFile,
     EvidenceLink,
@@ -30,15 +40,16 @@ from app.modules.foundation.models import Currency, Entity
 from app.modules.foundation.service import write_audit_log
 
 AUTO_FIELD_CANDIDATES: dict[str, list[str]] = {
-    "biz_date": ["交易日期", "开票日期", "业务日期", "单据日期", "下单时间", "日期", "tx_date", "biz_date", "date"],
+    "biz_date": ["交易日期", "交易时间", "交易日期时间", "开票日期", "业务日期", "单据日期", "下单时间", "日期", "tx_date", "biz_date", "date"],
     "counterparty": ["往来单位", "对手方", "销方名称", "购方名称", "客户名称", "供应商", "counterparty", "party"],
     "summary": ["摘要", "商品名称", "货品名称", "备注", "summary", "memo"],
     "direction": ["收支方向", "方向", "借贷方向", "direction", "type"],
     "amount": ["金额", "价税合计", "实付金额", "含税金额", "应收金额", "小计", "amount", "total_amount"],
     "tax_amount": ["税额", "tax_amount"],
     "currency": ["币种", "currency"],
-    "account": ["账户", "银行账户", "account"],
-    "source_key": ["流水号", "银行流水号", "发票号码", "订单号", "订单编号", "网店订单号", "单据编号", "source_key", "id"],
+    "account": ["本方账户", "本方账号", "本方银行账号", "交易账号", "账户", "银行账户", "account"],
+    "tx_time": ["交易时间", "交易日期时间", "记账时间", "tx_time"],
+    "source_key": ["流水号", "银行流水号", "交易流水号", "发票号码", "订单号", "订单编号", "网店订单号", "单据编号", "source_key", "id"],
 }
 
 TABULAR_EXTENSIONS = (".csv", ".xlsx", ".json")
@@ -83,45 +94,27 @@ def archive_evidence_file(
     file_category: str,
     entity_id: int | None,
     actor: CurrentUser,
-    period_ym: str | None = None,
-    period_start: date | None = None,
-    period_end: date | None = None,
-    row_count: int | None = None,
-    sheet_count: int | None = None,
-    column_count: int | None = None,
+    period_metadata: dict | None = None,
+    commit: bool = True,
 ) -> tuple[EvidenceFile, bool]:
     if not data:
         raise AppError("EMPTY_FILE", "禁止归档空文件", status_code=400)
 
-    stored = storage.put_bytes(data, content_type=content_type or "application/octet-stream")
-    existing = db.execute(select(EvidenceFile).where(EvidenceFile.sha256 == stored.sha256)).scalar_one_or_none()
+    digest = sha256(data).hexdigest()
+    db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended("evidence:" + digest, 0))))
+    existing = db.execute(select(EvidenceFile).where(EvidenceFile.sha256 == digest)).scalar_one_or_none()
     if existing:
-        if existing.entity_id is not None and entity_id is not None and existing.entity_id != entity_id:
-            raise AppError("EVIDENCE_ENTITY_CONFLICT", "相同原件已归档至不同经营主体，请先人工核对", status_code=409)
-        if existing.file_category.removeprefix("import_") != file_category.removeprefix("import_"):
-            raise AppError(
-                "EVIDENCE_CATEGORY_CONFLICT",
-                f"该文件已按「{existing.file_category}」归档，不能自动改为「{file_category}」",
-                status_code=409,
-            )
-        if existing.period_ym and period_ym and existing.period_ym != period_ym:
-            raise AppError("EVIDENCE_PERIOD_CONFLICT", "相同原件已归档到其他月份，请先核对原档案", status_code=409)
-        if existing.period_start and period_start and existing.period_start != period_start:
-            raise AppError("EVIDENCE_RANGE_CONFLICT", "相同原件已登记不同的数据开始日期，请先核对原档案", status_code=409)
-        if existing.period_end and period_end and existing.period_end != period_end:
-            raise AppError("EVIDENCE_RANGE_CONFLICT", "相同原件已登记不同的数据结束日期，请先核对原档案", status_code=409)
-        if existing.entity_id is None and entity_id is not None:
-            existing.entity_id = entity_id
-        if existing.period_ym is None and period_ym:
-            existing.period_ym = period_ym
-            existing.period_start = period_start
-            existing.period_end = period_end
-        if existing.row_count is None and row_count is not None:
-            existing.row_count = row_count
-            existing.sheet_count = sheet_count
-            existing.column_count = column_count
-        if (entity_id is not None and existing.entity_id == entity_id) or (period_ym and existing.period_ym == period_ym) or (row_count is not None and existing.row_count == row_count):
-            db.flush()
+        if period_metadata and (
+            existing.period_code != period_metadata["period_code"]
+            or existing.file_category.removeprefix("import_") != file_category.removeprefix("import_")
+        ):
+            raise AppError("PERIOD_DUPLICATE_CONFLICT", "相同文件已归档到其他或待核验期间/分类，请核对旧原件，不重复导入", status_code=409)
+        if isinstance(storage, R2StorageBackend) and existing.storage_backend == "r2":
+            # Keep the registered key and filename. Re-upload can restore a
+            # missing object at that exact key, never replace a different file.
+            storage.put_archive_bytes(data, object_key=existing.object_key, content_type=existing.content_type)
+        elif existing.storage_backend == storage.backend_name:
+            storage.put_bytes(data, content_type=content_type or "application/octet-stream")
         write_audit_log(
             db,
             actor_user_id=actor.id,
@@ -129,21 +122,26 @@ def archive_evidence_file(
             action="evidence.upload_dedup",
             resource_type="evidence_file",
             resource_id=existing.id,
-            after_snapshot={
-                "sha256": existing.sha256,
-                "attempted_filename": filename,
-                "period_ym": period_ym,
-                "period_start": period_start.isoformat() if period_start else None,
-                "period_end": period_end.isoformat() if period_end else None,
-                "entity_id": entity_id,
-                "row_count": row_count,
-                "sheet_count": sheet_count,
-                "column_count": column_count,
-            },
+            after_snapshot={"sha256": existing.sha256, "attempted_filename": filename},
             ip_address=actor.ip_address,
         )
-        db.commit()
+        if commit:
+            db.commit()
         return existing, True
+
+    mime = content_type or "application/octet-stream"
+    if isinstance(storage, R2StorageBackend):
+        period_code = (period_metadata or {}).get("period_code")
+        key = archive_key(file_category, period_code, filename, digest)
+        try:
+            if db.scalar(select(EvidenceFile.id).where(EvidenceFile.object_key == key).limit(1)) is not None:
+                raise ArchiveKeyConflict(key)
+            stored = storage.put_archive_bytes(data, object_key=key, content_type=mime)
+        except ArchiveKeyConflict:
+            key = archive_key(file_category, period_code, filename, digest, disambiguate=True)
+            stored = storage.put_archive_bytes(data, object_key=key, content_type=mime)
+    else:
+        stored = storage.put_bytes(data, content_type=mime)
 
     row = EvidenceFile(
         entity_id=entity_id,
@@ -154,14 +152,9 @@ def archive_evidence_file(
         content_type=(content_type or "application/octet-stream")[:128],
         byte_size=stored.byte_size,
         file_category=file_category[:40],
-        period_ym=period_ym,
-        period_start=period_start,
-        period_end=period_end,
-        row_count=row_count,
-        sheet_count=sheet_count,
-        column_count=column_count,
         uploaded_by=actor.id,
         verified_at=datetime.now(timezone.utc),
+        **(period_metadata or {}),
     )
     db.add(row)
     db.flush()
@@ -178,17 +171,14 @@ def archive_evidence_file(
             "byte_size": row.byte_size,
             "category": row.file_category,
             "storage_backend": row.storage_backend,
-            "period_ym": row.period_ym,
-            "period_start": row.period_start.isoformat() if row.period_start else None,
-            "period_end": row.period_end.isoformat() if row.period_end else None,
-            "row_count": row.row_count,
-            "sheet_count": row.sheet_count,
-            "column_count": row.column_count,
+            "period_code": row.period_code,
+            "period_source": row.period_source,
         },
         ip_address=actor.ip_address,
     )
-    db.commit()
-    db.refresh(row)
+    if commit:
+        db.commit()
+        db.refresh(row)
     return row, False
 
 
@@ -252,6 +242,12 @@ def create_evidence_link(
     db.commit()
     db.refresh(link)
     return link
+
+
+def _parse_import_rows(data: bytes, filename: str, batch_type: str) -> list[dict[str, Any]]:
+    if batch_type == "sales_ledger" and get_settings().app_env == "production":
+        return read_sales_workbook(data, filename)
+    return _parse_tabular_rows(data, filename)
 
 
 def _parse_tabular_rows(data: bytes, filename: str) -> list[dict[str, Any]]:
@@ -319,15 +315,36 @@ def process_archived_evidence_file(
     auto_process: bool = True,
 ) -> ImportBatch:
     """Create a processing batch directly on top of an immutable archived evidence file."""
+    if batch_type == "archive_raw":
+        if auto_process:
+            raise AppError("RAW_ARCHIVE_ONLY", "原始解析批次不能直接进入业务加工", status_code=409)
+        if not is_tabular_filename(evidence_file.original_filename):
+            raise AppError("NON_TABULAR_EVIDENCE", "该原件无需表格解析", status_code=422)
+        db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended("archive-parse:" + evidence_file.sha256, 0))))
+        existing = db.scalar(select(ImportBatch).where(
+            ImportBatch.evidence_file_id == evidence_file.id, ImportBatch.batch_type == "archive_raw",
+        ).order_by(ImportBatch.id).limit(1))
+        if existing is not None:
+            db.commit()
+            return existing
+    if batch_type == "erp_goods_receipt" or evidence_file.file_category == "erp_goods_receipt":
+        raise AppError("RECEIPT_DEDICATED_WORKFLOW", "采购入库原件必须在采购入库专用页面处理", status_code=409)
     archived_type = infer_batch_type(evidence_file.file_category, "")
-    if archived_type in {"invoice_input", "invoice_output"} and batch_type != archived_type:
+    if archived_type in {"invoice_input", "invoice_output"} and batch_type not in {archived_type, "archive_raw"}:
         raise AppError("EVIDENCE_DIRECTION_CONFLICT", "取得和开具发票原件不得跨方向加工", status_code=409)
     data = raw_bytes
     if data is None:
         _, data = download_evidence_bytes(db, storage, evidence_file.id)
 
     effective_filename = uploaded_filename or evidence_file.original_filename
-    rows = _parse_tabular_rows(data, effective_filename)
+    if batch_type == "archive_raw":
+        from app.modules.evidence.archive_parse import parse_original
+        try:
+            rows = parse_original(data, effective_filename, evidence_file.file_category)
+        except (OSError, ValueError, BadZipFile, InvalidFileException) as exc:
+            raise AppError("ARCHIVE_PARSE_FAILED", "原件已保存，但无法读取表格内容", status_code=422) from exc
+    else:
+        rows = _parse_import_rows(data, effective_filename, batch_type)
     if not rows:
         raise AppError("EMPTY_IMPORT_ROWS", "文件中未解析到任何有效数据行", status_code=400)
 
@@ -347,6 +364,12 @@ def process_archived_evidence_file(
             "deduplicated_evidence": deduplicated_evidence,
             "uploaded_filename": effective_filename,
             "auto_processed": auto_process,
+            "original_summary": (
+                {"record_count": len(rows), "date_start": evidence_file.period_start.isoformat() if evidence_file.period_start else None,
+                 "date_end": evidence_file.period_end.isoformat() if evidence_file.period_end else None,
+                 "amounts": {}}
+                if batch_type == "archive_raw" else summarize_raw(rows, batch_type)
+            ),
         },
         created_by=actor.id,
     )
@@ -363,8 +386,12 @@ def process_archived_evidence_file(
         )
     )
 
-    for idx, raw_dict in enumerate(rows, start=1):
-        db.add(ImportRawRow(batch_id=batch.id, row_number=idx, raw_data=raw_dict))
+    payloads = prepare_payloads(batch.id, rows, storage, batch_code=batch.batch_code, file_sha256=evidence_file.sha256)
+    for start in range(0, len(payloads), 1000):
+        db.execute(insert(ImportRawRow), [
+            {"batch_id": batch.id, "row_number": idx, "raw_data": raw_dict, "raw_archive_ref": ref}
+            for idx, (raw_dict, ref) in enumerate(payloads[start:start + 1000], start=start + 1)
+        ])
 
     write_audit_log(
         db,
@@ -393,6 +420,7 @@ def process_archived_evidence_file(
             column_mapping=None,
             source_system=source_system or batch_type,
             actor=actor,
+            storage=storage,
         )
         batch = validate_import_batch(db, batch_id=batch.id, actor=actor)
 
@@ -412,7 +440,7 @@ def create_import_batch_from_upload(
     auto_process: bool = True,
 ) -> tuple[ImportBatch, EvidenceFile, bool]:
     """Archive original file (SHA-256), store immutable raw rows, and optionally auto-map/validate/dedup."""
-    rows = _parse_tabular_rows(data, filename)
+    rows = _parse_import_rows(data, filename, batch_type)
     if not rows:
         raise AppError("EMPTY_IMPORT_ROWS", "文件中未解析到任何有效数据行", status_code=400)
 
@@ -474,11 +502,14 @@ def map_import_batch(
     column_mapping: dict[str, str] | None,
     source_system: str,
     actor: CurrentUser,
+    storage: StorageBackend | None = None,
 ) -> ImportBatch:
     """Stage 3: Map immutable raw rows into staged rows according to template or auto-detected headers."""
     batch = db.execute(select(ImportBatch).where(ImportBatch.id == batch_id)).scalar_one_or_none()
     if not batch:
         raise AppError("BATCH_NOT_FOUND", f"导入批次 {batch_id} 不存在", status_code=404)
+    if batch.batch_type == "archive_raw":
+        raise AppError("RAW_ARCHIVE_ONLY", "原始解析批次不能直接进入业务加工", status_code=409)
     if batch.batch_type.startswith("invoice_register_"):
         raise AppError("INVOICE_DEDICATED_WORKFLOW", "发票专用批次必须在发票税务页面确认，不能使用通用加工", status_code=409)
     if batch.status not in {"uploaded", "mapped", "validated"}:
@@ -501,16 +532,38 @@ def map_import_batch(
     if column_mapping:
         resolved_mapping.update(column_mapping)
 
+    reader = RawPayloadReader(storage)
+    headers = tuple(reader.read(raw_rows[0]).keys())
     if not resolved_mapping:
-        resolved_mapping = _infer_mapping(list(raw_rows[0].raw_data.keys()))
+        resolved_mapping = _infer_mapping(list(headers))
+    if batch.batch_type == "sales_ledger" and (
+        set(headers) == set(SALES_HEADERS) or get_settings().app_env == "production"
+    ):
+        if set(headers) != set(SALES_HEADERS):
+            raise AppError("INVALID_SALES_TEMPLATE", "请从原版《销售单明细账》重新上传", status_code=422)
+        resolved_mapping = {"biz_date": "下单时间", "summary": "货品名称", "amount": "分摊后金额", "source_key": "订单编号"}
 
     db.execute(delete(ImportStagedRow).where(ImportStagedRow.batch_id == batch.id))
+    bank_grid=None
+    if batch.batch_type == "bank_statement":
+        from app.core.config import get_settings
+        from app.core.storage import get_storage_backend
+        ef, data=download_evidence_bytes(db, storage or get_storage_backend(get_settings()), batch.evidence_file_id)
+        bank_grid=bank_display_grid(data, ef.original_filename)
+        batch.summary_json={**(batch.summary_json or {}), BANK_HEADERS_KEY:bank_grid[0]}
 
-    for rr in raw_rows:
+    for rr, payload in zip(raw_rows, reader.iter_rows(raw_rows), strict=True):
         norm: dict[str, Any] = {}
         for target_field, src_col in resolved_mapping.items():
-            norm[target_field] = rr.raw_data.get(src_col, "")
+            norm[target_field] = payload.get(src_col, "")
+        if bank_grid is not None:
+            norm[BANK_DISPLAY_KEY] = bank_display_cells(bank_grid, rr.row_number, payload)
         src_key = str(norm.get("source_key", "")).strip() or None
+        if batch.batch_type == "bank_statement":
+            key = bank_identity(norm, payload)
+            if key:
+                src_key = key
+                norm["bank_identity_v2"] = key
         db.add(
             ImportStagedRow(
                 batch_id=batch.id,
@@ -569,10 +622,10 @@ def validate_import_batch(db: Session, *, batch_id: int, actor: CurrentUser) -> 
 
     # Existing posted source keys of the same batch_type for cross-batch automatic deduplication
     entity_filter = []
-    if batch.batch_type in {"invoice_input", "invoice_output"}:
+    if batch.batch_type in {"invoice_input", "invoice_output", "bank_statement"}:
         entity_filter.append(ImportBatch.entity_id == batch.entity_id)
     posted_rows = db.execute(
-        select(ImportStagedRow.source_key, ImportStagedRow.normalized_data)
+        select(ImportStagedRow.source_key, ImportStagedRow.normalized_data, ImportBatch.summary_json)
         .join(ImportBatch, ImportBatch.id == ImportStagedRow.batch_id)
         .where(
             ImportBatch.status == "posted",
@@ -583,8 +636,17 @@ def validate_import_batch(db: Session, *, batch_id: int, actor: CurrentUser) -> 
         )
     ).all()
     posted_keys = {
-        sk for sk, nd in posted_rows if sk and not bool((nd or {}).get("dedup_skipped"))
+        sk for sk, nd, _ in posted_rows if sk and not bool((nd or {}).get("dedup_skipped"))
     }
+
+    incomplete_bank_serials = set()
+    if batch.batch_type == "bank_statement":
+        incomplete_bank_serials = {str((nd or {}).get("source_key") or sk).strip()
+                                   for sk, nd, summary in posted_rows
+                                   if not (nd or {}).get("dedup_skipped") and not projected_identity(nd, summary)}
+        posted_keys.update(k for sk, nd, summary in posted_rows
+                           if not (nd or {}).get("dedup_skipped")
+                           and (k := projected_identity(nd, summary)))
 
     seen_in_batch: set[str] = set()
     valid_count = 0
@@ -660,10 +722,25 @@ def validate_import_batch(db: Session, *, batch_id: int, actor: CurrentUser) -> 
             status = "error"
             msgs.append("方向隔离拦截：销项发票批次禁止混入进项方向记录")
 
+        if batch.batch_type == "bank_statement" and not norm.get("bank_identity_v2") and status != "error":
+            status = "warning"
+            has_non_dedup_warning = True
+            msgs.append("缺少完整交易秒级时间、本方账户、流水号或收支方向；旧式流水号需人工核对")
+        elif batch.batch_type == "bank_statement" and str(norm.get("source_key") or "").strip() in incomplete_bank_serials and status != "error":
+            status = "warning"
+            has_non_dedup_warning = True
+            msgs.append("历史同流水号记录缺少完整判重字段，请核对是否重复")
+
         # Automatic deduplication on source_key (within batch or against posted batches)
         is_dedup = False
         if row.source_key:
-            if row.source_key in seen_in_batch or row.source_key in posted_keys:
+            collision = row.source_key in posted_keys or (
+                batch.batch_type != "sales_ledger" and row.source_key in seen_in_batch
+            )
+            if collision and batch.batch_type == "bank_statement" and not norm.get("bank_identity_v2"):
+                status = "error"
+                msgs.append("同流水号存在记录，但缺少完整判重字段，禁止自动跳过；请补齐并重新映射")
+            elif collision:
                 is_dedup = True
                 norm["dedup_skipped"] = True
                 dedup_skipped_count += 1

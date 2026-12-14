@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-import re
-from datetime import date
 from urllib.parse import quote
+from datetime import date
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, Form, Query, Response, UploadFile
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -13,7 +14,8 @@ from app.core.database import get_db
 from app.core.errors import AppError
 from app.core.storage import StorageBackend, get_storage_backend
 from app.modules.evidence import service
-from app.modules.evidence.original_view import original_grid
+from app.core.archive_layout import GROUPS
+from app.modules.evidence.raw_payloads import RawPayloadReader
 from app.modules.evidence.original_view import original_grid, summarize_raw
 from app.modules.evidence.models import (
     EvidenceFile,
@@ -49,9 +51,6 @@ router = APIRouter(prefix="/api/v1/evidence", tags=["evidence"])
 WRITE_ROLES = ("owner", "finance_approver", "finance_clerk", "ops_clerk")
 CONFIRM_ROLES = ("owner", "finance_approver", "finance_clerk")
 CONTRACT_CATEGORY = "conference_contract"
-MONTHLY_ARCHIVE_CATEGORIES = {"sales_ledger", "sales_outbound", "purchase_order", "purchase_inbound", "bank_statement", "invoice_input", "invoice_output"}
-CENTRAL_ARCHIVE_CATEGORIES = MONTHLY_ARCHIVE_CATEGORIES | {"contract_archive", "bank_receipt", "tax_return", "general"}
-MAX_CENTRAL_ARCHIVE_BYTES = 50 * 1024 * 1024
 CONTRACT_TARGET = "conference_contract_attachment"
 
 
@@ -132,29 +131,191 @@ def _audit_evidence_read(db: Session, actor: CurrentUser, action: str, resource_
     db.commit()
 
 
+class EvidenceRemovalScope(BaseModel):
+    file_ids: list[int] = Field(min_length=1, max_length=20)
+
+
+class EvidenceRemovalExecute(EvidenceRemovalScope):
+    fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
+    confirmation: str = Field(max_length=32)
+    reason: str = Field(min_length=1, max_length=500)
+
+
+@router.post("/removal/preview")
+def preview_evidence_removal(payload: EvidenceRemovalScope, db: Session = Depends(get_db),
+                             _: CurrentUser = Depends(require_roles("owner"))) -> dict:
+    from app.modules.evidence import removal
+    return removal.preview(db, payload.file_ids)
+
+
+@router.post("/removal/execute")
+def execute_evidence_removal(payload: EvidenceRemovalExecute, db: Session = Depends(get_db),
+                             actor: CurrentUser = Depends(require_roles("owner"))) -> dict:
+    from app.modules.evidence import removal
+    return removal.execute(db, payload.file_ids, payload.fingerprint, payload.confirmation, payload.reason, actor)
+
+
+def _monthly_progress_data(db: Session, actor: CurrentUser, year: int) -> tuple[dict, dict]:
+    from app.core.archive_layout import archive_group
+    stmt = select(EvidenceFile.id, EvidenceFile.file_category, EvidenceFile.period_code,
+                  EvidenceFile.period_source, EvidenceFile.storage_backend,
+                  ImportBatch.batch_type, ImportBatch.status, ImportBatch.error_rows).outerjoin(
+        ImportBatch, ImportBatch.evidence_file_id == EvidenceFile.id)
+    if not actor.roles.intersection(CONFIRM_ROLES):
+        stmt = stmt.where(EvidenceFile.file_category != CONTRACT_CATEGORY)
+    periods = {}
+    seen = {}
+    for file_id, category, code, source, storage, batch_type, status, errors in db.execute(stmt):
+        group = archive_group(category)
+        if group == "items":
+            continue
+        if code == "INIT" and year == 2026:
+            key = code
+        elif code and code.startswith(f"{year}-"):
+            key = code
+        elif code in (None, "MIXED"):
+            key = code or "UNVERIFIED"
+        else:
+            continue
+        v = seen.setdefault((key, group, file_id), {"verified": source in ("validated_upload", "legacy_raw") and storage == "r2",
+                                "processed": False, "error": False})
+        if batch_type != "archive_raw" and status:
+            v["processed"] |= status in ("posted", "dedup_archived")
+            v["error"] |= bool(errors) or status == "rejected"
+    for (key, group, _), v in seen.items():
+        cell = periods.setdefault(key, {}).setdefault(group, {"files": 0, "verified": 0, "processed": 0, "errors": 0})
+        cell["files"] += 1
+        cell["verified"] += int(v["verified"])
+        cell["processed"] += int(v["processed"])
+        cell["errors"] += int(v["error"] and not v["processed"])
+    from hashlib import sha256
+    import json
+    from app.modules.foundation.models import AuditLog
+    required = ("bank", "input", "output")
+    # Compare the precise set of source files, not just the number of files.
+    fingerprints = {}
+    for code in (["INIT"] if year == 2026 else []) + [f"{year}-{m:02}" for m in range(1, 13)]:
+        facts = sorted((group, fid, v["verified"]) for (key, group, fid), v in seen.items()
+                       if key == code and group in required)
+        fingerprints[code] = sha256(json.dumps(facts, separators=(",", ":")).encode()).hexdigest()
+    audits = db.scalars(select(AuditLog).where(
+        AuditLog.action == "evidence.monthly_confirm",
+        AuditLog.resource_type == "evidence_period",
+        AuditLog.resource_id.in_(list(fingerprints)),
+    ).order_by(AuditLog.id.desc())).all()
+    reviews = {}
+    for audit in audits:
+        if audit.resource_id in reviews:
+            continue
+        snapshot = audit.after_snapshot or {}
+        reviews[audit.resource_id] = {
+            "valid": snapshot.get("fingerprint") == fingerprints[audit.resource_id],
+            "no_activity": snapshot.get("no_activity", []),
+            "confirmed_at": audit.created_at.isoformat(),
+            "confirmed_by": audit.actor_username,
+        }
+    return {"year": year, "periods": periods, "reviews": reviews,
+            "can_confirm": bool(actor.roles.intersection({"owner", "finance_approver"}))}, fingerprints
+
+
+@router.get("/monthly-progress")
+def monthly_progress(
+    year: int = Query(ge=2026, le=2100),
+    actor: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    return _monthly_progress_data(db, actor, year)[0]
+
+
+class MonthlyEvidenceConfirmation(BaseModel):
+    no_activity: list[str] = Field(default_factory=list, max_length=3)
+
+
+@router.post("/monthly-progress/{period}/confirm")
+def confirm_monthly_evidence(
+    period: str, payload: MonthlyEvidenceConfirmation,
+    actor: CurrentUser = Depends(require_roles("owner", "finance_approver")),
+    db: Session = Depends(get_db),
+) -> dict:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from app.modules.evidence.periods import bounds
+    _, end = bounds(period)
+    if end >= datetime.now(ZoneInfo("Asia/Shanghai")).date():
+        raise AppError("PERIOD_NOT_ENDED", "期间尚未结束，不能确认整月凭证完整", status_code=422)
+    year = 2026 if period == "INIT" else int(period[:4])
+    required = {"bank", "input", "output"}
+    no_activity = set(payload.no_activity)
+    if not no_activity.issubset(required):
+        raise AppError("INVALID_CATEGORY", "无发生类别不正确", status_code=422)
+    data, fingerprints = _monthly_progress_data(db, actor, year)
+    cells = data["periods"].get(period, {})
+    for group in required:
+        cell = cells.get(group, {})
+        count = cell.get("files", 0)
+        if group in no_activity:
+            if count:
+                raise AppError("MONTHLY_NO_ACTIVITY_CONFLICT", "已有归档文件，不能标记为无发生", status_code=422)
+        elif not count or cell.get("verified") != count:
+            raise AppError("MONTHLY_EVIDENCE_INCOMPLETE", "财务凭证缺失或尚未核验，请补齐或明确选择无发生", status_code=422)
+    write_audit_log(db, actor_user_id=actor.id, actor_username=actor.username,
+                    action="evidence.monthly_confirm", resource_type="evidence_period", resource_id=period,
+                    after_snapshot={"fingerprint": fingerprints[period], "no_activity": sorted(no_activity)},
+                    ip_address=actor.ip_address)
+    db.commit()
+    return {"confirmed": True}
+
+
 @router.get("/archive-batches")
 def archive_batches(
     category: str = "all",
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=50, ge=1, le=100),
+    year: int | None = Query(default=None, ge=1900, le=2100),
+    period: str = Query(default="all", max_length=16),
+    search: str = Query(default="", max_length=160),
+    status: str = Query(default="all", max_length=24),
     actor: CurrentUser = Depends(get_current_user),
     db: Session = Depends(get_db),
+    storage: StorageBackend = Depends(get_storage),
 ) -> dict:
     """One entry per import batch, plus files which have no batch."""
-    from sqlalchemy import func
-    groups = {
-        "bank": ("bank_statement", "import_bank_statement"),
-        "input": ("invoice_input", "import_invoice_input"),
-        "output": ("invoice_output", "import_invoice_output"),
-    }
+    from sqlalchemy import func, or_, and_
+    from app.modules.evidence.periods import bounds
+    groups = GROUPS
     stmt = select(EvidenceFile, ImportBatch).outerjoin(ImportBatch, ImportBatch.evidence_file_id == EvidenceFile.id)
     if not actor.roles.intersection(CONFIRM_ROLES):
         stmt = stmt.where(EvidenceFile.file_category != CONTRACT_CATEGORY)
+    if period == "UNVERIFIED":
+        stmt = stmt.where(EvidenceFile.period_code.is_(None))
+    elif period in ("INIT", "MIXED"):
+        stmt = stmt.where(EvidenceFile.period_code == period)
+    elif period != "all":
+        bounds(period)  # validate input
+        stmt = stmt.where(EvidenceFile.period_code == period)
+    elif year is not None:
+        year_start, year_end = date(year, 1, 1), date(year, 12, 31)
+        clauses = [and_(EvidenceFile.period_start <= year_end, EvidenceFile.period_end >= year_start),
+                   EvidenceFile.period_code.like(f"{year}-%"), EvidenceFile.period_code.is_(None)]
+        if year == 2026:
+            clauses.append(EvidenceFile.period_code == "INIT")
+        stmt = stmt.where(or_(*clauses))
+    if search.strip():
+        stmt = stmt.where(func.lower(EvidenceFile.original_filename).contains(search.strip().lower(), autoescape=True))
+    if status != "all":
+        if status == "unprocessed":
+            stmt = stmt.where(ImportBatch.id.is_(None))
+        elif status in {"uploaded", "mapped", "validated", "confirmed", "posted", "dedup_archived", "rejected"}:
+            stmt = stmt.where(ImportBatch.status == status)
+        else:
+            raise AppError("INVALID_FILTER", "无效的加工状态", status_code=422)
     if category == "all":
-        counts = {}
-        for name, values in groups.items():
-            counts[name] = db.execute(select(func.count()).select_from(stmt.where(EvidenceFile.file_category.in_(values)).subquery())).scalar_one()
-        counts["other"] = db.execute(select(func.count()).select_from(stmt.where(EvidenceFile.file_category.not_in(tuple(c for group in groups.values() for c in group))).subquery())).scalar_one()
+        # One conditional aggregate instead of four sequential cross-region queries.
+        clauses = [func.count().filter(EvidenceFile.file_category.in_(values)).label(name)
+                   for name, values in groups.items()]
+        clauses.append(func.count().filter(EvidenceFile.file_category.not_in(
+            tuple(c for group in groups.values() for c in group))).label("other"))
+        counts = dict(db.execute(stmt.with_only_columns(*clauses, maintain_column_froms=True)).mappings().one())
         _audit_evidence_read(db, actor, "evidence.archive_list", category)
         return {"total": sum(counts.values()), "items": [], "category_counts": counts}
     if category in groups:
@@ -164,23 +325,49 @@ def archive_batches(
     total = db.execute(select(func.count()).select_from(stmt.subquery())).scalar_one()
     pairs = db.execute(stmt.order_by(func.coalesce(ImportBatch.created_at, EvidenceFile.created_at).desc(),
                                       EvidenceFile.id.desc(), ImportBatch.id.desc()).offset(offset).limit(limit)).all()
-    ids = [b.id for _, b in pairs if b]
+    ids = [b.id for _, b in pairs if b and "original_summary" not in (b.summary_json or {})]
     raw_by_batch: dict[int, list[dict]] = {}
     if ids:
-        for batch_id, raw in db.execute(select(ImportRawRow.batch_id, ImportRawRow.raw_data)
-                                         .where(ImportRawRow.batch_id.in_(ids)).order_by(ImportRawRow.row_number)):
-            raw_by_batch.setdefault(batch_id, []).append(raw)
+        reader = RawPayloadReader(storage)
+        rows = list(db.scalars(select(ImportRawRow).where(ImportRawRow.batch_id.in_(ids))
+                                .order_by(ImportRawRow.batch_id, ImportRawRow.row_number)))
+        for row, payload in zip(rows, reader.iter_rows(rows), strict=True):
+            raw_by_batch.setdefault(row.batch_id, []).append(payload)
     items = []
     for file, batch in pairs:
         item = EvidenceFileOut.model_validate(file)
         summary = None
         if batch:
             item.processing = _to_processing_info(batch)
-            if batch.id in raw_by_batch:
+            summary = (batch.summary_json or {}).get("original_summary")
+            if summary is None and batch.id in raw_by_batch:
                 summary = summarize_raw(raw_by_batch[batch.id], batch.batch_type)
         items.append({"file": item, "batch": ImportBatchOut.model_validate(batch) if batch else None, "original_summary": summary})
     _audit_evidence_read(db, actor, "evidence.archive_list", category, {"offset": offset, "limit": limit})
     return {"total": total, "items": items}
+
+
+@router.get("/consistency/batches")
+def check_original_consistency(
+    after_id: int = Query(default=0, ge=0),
+    limit: int = Query(default=3, ge=1, le=5),
+    _: CurrentUser = Depends(require_roles("owner")),
+    db: Session = Depends(get_db),
+    storage: StorageBackend = Depends(get_storage),
+) -> dict:
+    from app.modules.evidence.consistency import audit_batches
+    return audit_batches(db, storage, after_id=after_id, limit=limit)
+
+
+@router.get("/consistency/unreferenced-chunks")
+def check_unreferenced_chunks(
+    after_sha: str = Query(default="", pattern=r"^(|[0-9a-f]{64})$"),
+    limit: int = Query(default=100, ge=1, le=200),
+    _: CurrentUser = Depends(require_roles("owner")),
+    db: Session = Depends(get_db),
+) -> dict:
+    from app.modules.evidence.consistency import unreferenced_chunks
+    return unreferenced_chunks(db, after_sha=after_sha, limit=limit)
 
 
 @router.get("/files/{file_id}/original-grid")
@@ -205,68 +392,62 @@ def get_original_grid(
     return result
 
 
+@router.post("/files/period-preview")
+async def preview_evidence_period(
+    file: UploadFile = File(...),
+    file_category: str = Form(...),
+    _: CurrentUser = Depends(require_roles(*WRITE_ROLES)),
+) -> dict:
+    """Read-only period inference; never archive or create an import batch."""
+    from app.modules.evidence.periods import inspect_upload, kind_for
+    if not kind_for(file_category):
+        raise AppError("PERIOD_REQUIRED", "非结构化附件请人工选择业务期间", status_code=422)
+    return inspect_upload(await file.read(), file.filename or "unnamed.bin", file_category)
+
+
 @router.post("/files/upload", response_model=EvidenceUploadResponse, status_code=201)
 async def upload_evidence_file(
     file: UploadFile = File(...),
     file_category: str = Form(default="general"),
     entity_id: int | None = Form(default=None),
     auto_process: bool = Form(default=True),
-    period_ym: str | None = Form(default=None),
-    period_start: date | None = Form(default=None),
-    period_end: date | None = Form(default=None),
-    require_period: bool = Form(default=False),
-    r2_only: bool = Form(default=False),
+    require_r2: bool = Form(default=False),
     actor: CurrentUser = Depends(require_roles(*WRITE_ROLES)),
     db: Session = Depends(get_db),
     storage: StorageBackend = Depends(get_storage),
+    period_code: Annotated[str | None, Form()] = None,
 ) -> EvidenceUploadResponse:
     if file_category == CONTRACT_CATEGORY:
         raise AppError("CONTRACT_ATTACHMENT_ROUTE", "请从具体会议合同上传附件", status_code=422)
-    if r2_only:
-        if file_category not in CENTRAL_ARCHIVE_CATEGORIES:
-            raise AppError("EVIDENCE_CATEGORY_INVALID", "请选择系统预留的原始凭证上传入口", status_code=422)
+    if require_r2:
         if storage.backend_name != "r2":
-            raise AppError("R2_STORAGE_REQUIRED", "原始凭证统一入口只允许写入 Cloudflare R2；当前环境未连接 R2，已阻止上传", status_code=503)
-        if auto_process:
-            raise AppError("ARCHIVE_ONLY_UPLOAD", "原始凭证入口只负责 R2 原件归档，不允许上传时自动解析或加工", status_code=422)
-        if file_category in MONTHLY_ARCHIVE_CATEGORIES and not require_period:
-            raise AppError("EVIDENCE_PERIOD_REQUIRED", "该上传入口必须登记所属月份和申报范围", status_code=422)
-        if file_category in MONTHLY_ARCHIVE_CATEGORIES and entity_id is None:
-            raise AppError("EVIDENCE_ENTITY_REQUIRED", "月度原始资料必须选择所属公司主体", status_code=422)
-    if require_period:
-        if not period_ym or not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", period_ym):
-            raise AppError("INVALID_EVIDENCE_PERIOD", "请选择有效的数据所属月份", status_code=422)
-        if period_start is None or period_end is None:
-            raise AppError("EVIDENCE_PERIOD_RANGE_REQUIRED", "月度原始资料必须登记数据开始和结束日期", status_code=422)
-    if period_ym:
-        if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", period_ym):
-            raise AppError("INVALID_EVIDENCE_PERIOD", "数据所属月份格式应为 YYYY-MM", status_code=422)
-        if period_start is None or period_end is None or period_start > period_end:
-            raise AppError("INVALID_EVIDENCE_PERIOD_RANGE", "数据期间起止日期不完整或顺序错误", status_code=422)
-        if period_start.strftime("%Y-%m") != period_ym or period_end.strftime("%Y-%m") != period_ym:
-            raise AppError("EVIDENCE_PERIOD_CROSS_MONTH", "原始文件申报范围不能超出所选月份", status_code=422)
+            raise AppError("R2_REQUIRED", "当前未配置 R2 原件库，不能从原始凭证架构导入", status_code=409)
+        # The R2 architecture entry archives only. Existing dedicated processing
+        # and confirmation paths remain responsible for subsequent business writes.
+        auto_process = False
     data = await file.read()
-    if r2_only and len(data) > MAX_CENTRAL_ARCHIVE_BYTES:
-        raise AppError("EVIDENCE_FILE_TOO_LARGE", "原始文件单文件不得超过 50 MB", status_code=413)
     filename = file.filename or "unnamed.bin"
-    row_count: int | None = None
-    sheet_count: int | None = None
-    column_count: int | None = None
-    if r2_only and filename.lower().endswith((".xlsx", ".csv", ".json")):
-        try:
-            first_sheet = original_grid(data, filename, sheet_index=0, offset=0, limit=1)
-            sheet_names = first_sheet.get("sheets") or ["Sheet1"]
-            sheet_count = len(sheet_names)
-            counts = [first_sheet.get("total_rows", 0)]
-            column_count = first_sheet.get("column_count")
-            for sheet_index in range(1, sheet_count):
-                sheet_info = original_grid(data, filename, sheet_index=sheet_index, offset=0, limit=1)
-                counts.append(sheet_info.get("total_rows", 0))
-                column_count = max(column_count or 0, sheet_info.get("column_count") or 0)
-            row_count = sum(counts)
-        except Exception:
-            # Keep the immutable original even if structural inspection is unsupported.
-            row_count = sheet_count = column_count = None
+    period_metadata = None
+    expected = file_category.removeprefix("auto:") if file_category.startswith("auto:") else None
+    if file_category == "auto" or expected is not None:
+        if not require_r2:
+            raise AppError("R2_REQUIRED", "自动识别入口只允许 R2 归档", status_code=409)
+        from app.modules.evidence.periods import detect_category
+        from app.modules.foundation.models import Entity
+        entities = db.scalars(select(Entity).where(Entity.is_active.is_(True))).all()
+        file_category, detected_entity = detect_category(data, filename, entities)
+        if expected is not None and expected != file_category:
+            raise AppError("CATEGORY_MISMATCH", "文件与所选凭证类型不符，请核对上传行", status_code=422)
+        if detected_entity is not None:
+            if entity_id is not None and entity_id != detected_entity:
+                raise AppError("EVIDENCE_ENTITY_CONFLICT", "文件所属主体与指定主体不一致", status_code=409)
+            entity_id = detected_entity
+    if require_r2 or period_code is not None:
+        from app.modules.evidence.periods import inspect_upload
+        period_metadata = inspect_upload(data, filename, file_category, period_code)
+    if not require_r2 and period_code is None and get_settings().app_env == "production":
+        if service.infer_batch_type(file_category, filename) == "sales_ledger":
+            service.read_sales_workbook(data, filename)
     ef, deduplicated = service.archive_evidence_file(
         db,
         storage,
@@ -276,17 +457,21 @@ async def upload_evidence_file(
         file_category=file_category,
         entity_id=entity_id,
         actor=actor,
-        period_ym=period_ym,
-        period_start=period_start,
-        period_end=period_end,
-        row_count=row_count,
-        sheet_count=sheet_count,
-        column_count=column_count,
+        period_metadata=period_metadata,
     )
 
     auto_batch: ImportBatch | None = None
     inferred_type = service.infer_batch_type(file_category, filename)
-    if auto_process and service.is_tabular_filename(filename) and inferred_type is not None:
+    archive_parse_error = None
+    if require_r2 and service.is_tabular_filename(filename):
+        try:
+            auto_batch = service.process_archived_evidence_file(
+                db, storage, evidence_file=ef, batch_type="archive_raw", actor=actor, raw_bytes=data, auto_process=False,
+            )
+        except AppError as exc:
+            db.rollback()
+            archive_parse_error = exc.message
+    elif auto_process and service.is_tabular_filename(filename) and inferred_type is not None:
         auto_batch = service.process_archived_evidence_file(
             db,
             storage,
@@ -306,8 +491,24 @@ async def upload_evidence_file(
     return EvidenceUploadResponse(
         file=ef_out,
         deduplicated=deduplicated,
+        archive_parse_error=archive_parse_error,
         auto_processed_batch=ImportBatchOut.model_validate(auto_batch) if auto_batch is not None else None,
     )
+
+
+@router.post("/files/{file_id}/parse-original", response_model=ImportBatchOut)
+def parse_archived_original(
+    file_id: int, actor: CurrentUser = Depends(require_roles(*WRITE_ROLES)),
+    db: Session = Depends(get_db), storage: StorageBackend = Depends(get_storage),
+) -> ImportBatchOut:
+    ef = db.get(EvidenceFile, file_id)
+    if not ef or ef.file_category == CONTRACT_CATEGORY:
+        raise AppError("EVIDENCE_NOT_FOUND", "找不到可解析的原件", status_code=404)
+    if ef.storage_backend != "r2" or storage.backend_name != "r2":
+        raise AppError("R2_REQUIRED", "只解析已归档的 R2 原件", status_code=409)
+    return ImportBatchOut.model_validate(service.process_archived_evidence_file(
+        db, storage, evidence_file=ef, batch_type="archive_raw", actor=actor, auto_process=False,
+    ))
 
 
 @router.post("/files/{file_id}/process", response_model=ImportBatchOut, status_code=201)
@@ -326,6 +527,8 @@ def process_evidence_file(
     if not service.is_tabular_filename(ef.original_filename):
         raise AppError("NON_TABULAR_EVIDENCE", "仅 .csv / .xlsx / .json 表格类原始凭证支持自动加工", status_code=400)
     resolved_type = payload.batch_type or service.infer_batch_type(ef.file_category, ef.original_filename)
+    if resolved_type == "archive_raw":
+        raise AppError("RAW_ARCHIVE_ONLY", "请使用原件解析入口", status_code=409)
     if not resolved_type:
         raise AppError("UNKNOWN_BATCH_TYPE", "无法自动识别业务类型，请指定银行流水/进项/销项/销售明细分类", status_code=400)
     batch = service.process_archived_evidence_file(
@@ -451,6 +654,7 @@ def get_import_batch_detail(
     limit: int = Query(default=200, ge=1, le=1000),
     _: CurrentUser = Depends(get_current_user),
     db: Session = Depends(get_db),
+    storage: StorageBackend = Depends(get_storage),
 ) -> ImportBatchDetailOut:
     batch = db.execute(select(ImportBatch).where(ImportBatch.id == batch_id)).scalar_one_or_none()
     if not batch:
@@ -462,10 +666,12 @@ def get_import_batch_detail(
     staged_rows = db.execute(
         select(ImportStagedRow).where(ImportStagedRow.batch_id == batch.id).order_by(ImportStagedRow.row_number).limit(limit)
     ).scalars().all()
+    reader = RawPayloadReader(storage)
     return ImportBatchDetailOut(
         batch=ImportBatchOut.model_validate(batch),
         evidence_file=EvidenceFileOut.model_validate(ef),
-        raw_rows=[ImportRawRowOut.model_validate(r) for r in raw_rows],
+        raw_rows=[ImportRawRowOut(id=r.id, row_number=r.row_number, raw_data=payload)
+                  for r, payload in zip(raw_rows, reader.iter_rows(raw_rows), strict=True)],
         staged_rows=[ImportStagedRowOut.model_validate(r) for r in staged_rows],
     )
 
@@ -476,6 +682,7 @@ def map_import_batch(
     payload: ImportMapRequest,
     actor: CurrentUser = Depends(require_roles(*WRITE_ROLES)),
     db: Session = Depends(get_db),
+    storage: StorageBackend = Depends(get_storage),
 ) -> ImportBatchOut:
     batch = service.map_import_batch(
         db,
@@ -484,6 +691,7 @@ def map_import_batch(
         column_mapping=payload.column_mapping,
         source_system=payload.source_system,
         actor=actor,
+        storage=storage,
     )
     return ImportBatchOut.model_validate(batch)
 

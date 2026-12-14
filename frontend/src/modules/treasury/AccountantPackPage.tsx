@@ -20,6 +20,7 @@ export function AccountantPackPage({ onNavigate }: { onNavigate: (path: string) 
   const [month, setMonth] = useState(dayjs().subtract(1, "month").startOf("month"));
   const [pack, setPack] = useState<Pack>();
   const [entitiesError, setEntitiesError] = useState("");
+  const [entitiesLoading, setEntitiesLoading] = useState(true);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const [refresh, setRefresh] = useState(0);
@@ -27,17 +28,22 @@ export function AccountantPackPage({ onNavigate }: { onNavigate: (path: string) 
 
   useEffect(() => {
     let active = true;
+    setEntitiesLoading(true);
+    setEntitiesError("");
     void l1Api.entities().then((rows) => {
       if (!active) return;
-      setEntities(rows);
-      setEntity((current) => current ?? rows[0]?.id);
-      if (!rows.length) setEntitiesError("没有可用的经营主体。");
-    }).catch((err: Error) => { if (active) setEntitiesError(err.message); });
+      const available = rows.filter(item => item.is_active);
+      setEntities(available);
+      setEntity(current => available.length === 1 ? available[0].id : available.some(item => item.id === current) ? current : undefined);
+      if (!available.length) setEntitiesError("当前数据库尚未配置有效经营主体，无法生成月度财务资料。请在系统主数据中核实或初始化真实公司。");
+    }).catch((err: Error) => {
+      if (active) { setEntities([]); setEntity(undefined); setEntitiesError(err.message); }
+    }).finally(() => { if (active) setEntitiesLoading(false); });
     return () => { active = false; };
-  }, []);
+  }, [refresh]);
 
   useEffect(() => {
-    if (entity === undefined) return;
+    if (entity === undefined) { setPack(undefined); setLoading(false); return; }
     let active = true;
     setPack(undefined);
     setError("");
@@ -60,14 +66,16 @@ export function AccountantPackPage({ onNavigate }: { onNavigate: (path: string) 
   return <Space direction="vertical" size="middle" style={{ width: "100%" }}>
     <h1 className="wos-page-title">本月处理清单</h1>
     <Space wrap>
-      <Select aria-label="经营主体" placeholder="选择主体" style={{ minWidth: 200 }} value={entity}
-        options={entities.map((item) => ({ value: item.id, label: item.name }))} onChange={setEntity} />
+      {entities.length > 1 && <Select aria-label="经营主体" placeholder="选择主体" style={{ minWidth: 200 }} value={entity}
+        options={entities.map((item) => ({ value: item.id, label: item.name }))} onChange={setEntity} />}
       <DatePicker aria-label="报送月份" picker="month" value={month} allowClear={false}
         onChange={(next) => { if (next) setMonth(next.startOf("month")); }} />
-      <Button loading={loading} disabled={entity === undefined} onClick={() => setRefresh((v) => v + 1)}>重新读取</Button>
+      <Button loading={loading || entitiesLoading} onClick={() => setRefresh((v) => v + 1)}>重新读取</Button>
       <Button disabled={!pack || loading} href={pack && !loading ? "/api/v1/accountant-pack/export?" + params : undefined}>下载月度资料</Button>
     </Space>
-    {(entitiesError || error) && <Alert showIcon type="error" message="读取失败" description={entitiesError || error} />}
+    {entitiesError && <Alert showIcon type="warning" message="经营主体待核实" description={entitiesError}
+      action={<Button size="small" onClick={() => onNavigate("/foundation/master-data")}>查看主数据</Button>} />}
+    {error && !entitiesError && <Alert showIcon type="error" message="读取失败" description={error} />}
     {warnings.map((w) => <Alert key={w.code} showIcon type="warning" message={w.message}
       action={followUp[w.code] && <Button size="small" onClick={() => onNavigate(followUp[w.code][1])}>{followUp[w.code][0]}</Button>} />)}
     {pack && <>
@@ -75,7 +83,6 @@ export function AccountantPackPage({ onNavigate }: { onNavigate: (path: string) 
         <Space size="large" wrap>
           <span>销售订单：{display("SALES_DATA_UNCONFIRMED", pack.summary.sales_order_count)}</span>
           <span>销售总额：{display("SALES_DATA_UNCONFIRMED", pack.summary.sales_amount)}</span>
-          <span>实付总额：{display("SALES_DATA_UNCONFIRMED", pack.summary.paid_amount)}</span>
           <span>实际出库：{display("OUTBOUND_DATA_UNCONFIRMED", pack.summary.outbound_qty_total)}</span>
         </Space>
       </Card>

@@ -17,7 +17,7 @@ import {
   ContainerOutlined,
   DatabaseOutlined,
   FileDoneOutlined,
-  FileProtectOutlined,
+  FileSearchOutlined,
   FileTextOutlined,
   FundProjectionScreenOutlined,
   InboxOutlined,
@@ -252,11 +252,25 @@ export const NAV_DOMAINS: NavDomain[] = [
             domainKey: "coffee",
             domainLabel: "咖啡项目",
           },
+        ],
+      },
+      {
+        title: "发票收件箱",
+        collapsible: true,
+        items: [
           {
-            path: "/coffee/invoices",
-            label: "咖啡发票收件箱",
-            subtitle: "咖啡业务线专属发票收件箱：接收待归属发票并直接分配到本项目",
-            icon: ic(InboxOutlined),
+            path: "/coffee/invoices-in",
+            label: "取得发票（采购进项）",
+            subtitle: "接收会计发票池分配给咖啡业务的取得发票，领取后用于采购核对",
+            icon: ic(FileDoneOutlined),
+            domainKey: "coffee",
+            domainLabel: "咖啡项目",
+          },
+          {
+            path: "/coffee/invoices-out",
+            label: "开具发票（销售销项）",
+            subtitle: "接收会计发票池分配给咖啡业务的开具发票；不与销售出库单强制关联",
+            icon: ic(FileTextOutlined),
             domainKey: "coffee",
             domainLabel: "咖啡项目",
           },
@@ -519,34 +533,11 @@ export const NAV_DOMAINS: NavDomain[] = [
     ],
   },
   {
-    key: "evidence",
-    label: "原始凭证",
-    tag: "L1 原始文件库",
-    icon: ic(FileProtectOutlined),
-    defaultPath: "/evidence/files",
-    group: "system",
-    sections: [
-      {
-        title: "原始文件库",
-        items: [
-          {
-            path: "/evidence/files",
-            label: "原始文件上传",
-            subtitle: "统一上传入口：原件只归档至 Cloudflare R2，不自动解析、不直接进入业务计算",
-            icon: ic(CloudUploadOutlined),
-            domainKey: "evidence",
-            domainLabel: "原始凭证",
-          },
-        ],
-      },
-    ],
-  },
-  {
     key: "system",
     label: "系统",
     tag: "L1 底座",
     icon: ic(DatabaseOutlined),
-    defaultPath: "/foundation/master-data",
+    defaultPath: "/foundation/storage-architecture",
     group: "system",
     sections: [
       {
@@ -557,6 +548,36 @@ export const NAV_DOMAINS: NavDomain[] = [
             label: "系统架构",
             subtitle: "Cloud Run 运行拓扑、Supabase 双库、R2 数据流向、开发备份及容量预警规划",
             icon: ic(ApartmentOutlined),
+            domainKey: "system",
+            domainLabel: "系统",
+          },
+        ],
+      },
+      {
+        title: "原始凭证",
+        collapsible: true,
+        items: [
+          {
+            path: "/evidence/files",
+            label: "原始凭证总览",
+            subtitle: "统一收件留档（SHA-256 防篡改），表格类原件自动解析、校验与跨文件自动去重",
+            icon: ic(FileSearchOutlined),
+            domainKey: "system",
+            domainLabel: "系统",
+          },
+          {
+            path: "/evidence/upload",
+            label: "原始凭证导入",
+            subtitle: "按凭证类型 TAB 上传及管理原件",
+            icon: ic(FileSearchOutlined),
+            domainKey: "system",
+            domainLabel: "系统",
+          },
+          {
+            path: "/evidence/imports",
+            label: "自动加工与入账复核",
+            subtitle: "基于原始凭证自动映射与去重，全量重复自动归档跳过，异常高亮后一键确认入库",
+            icon: ic(CloudUploadOutlined),
             domainKey: "system",
             domainLabel: "系统",
           },
@@ -618,6 +639,12 @@ export const ALL_NAV_ITEMS: NavItem[] = NAV_DOMAINS.flatMap((d) =>
 export function canonicalPath(pathname: string): string {
   const path = pathname.split("?")[0];
   switch (path) {
+    case "/foundation/originals-architecture":
+    case "/evidence/bank":
+    case "/evidence/input":
+    case "/evidence/output":
+    case "/evidence/other":
+      return "/evidence/upload";
     case "/workbench":
       return "/";
     case "/coffee/inventory":

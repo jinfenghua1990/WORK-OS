@@ -70,7 +70,7 @@ class AuditLogOut(BaseModel):
 
 
 class EntityCreateRequest(BaseModel):
-    code: str = Field(min_length=2, max_length=32)
+    code: str | None = Field(default=None, min_length=2, max_length=32)
     name: str = Field(min_length=1, max_length=128)
     tax_id: str | None = Field(default=None, max_length=64)
     taxpayer_type: Literal["general", "small_scale"] = "general"
@@ -78,8 +78,8 @@ class EntityCreateRequest(BaseModel):
 
     @field_validator("code")
     @classmethod
-    def clean_code(cls, v: str) -> str:
-        return v.strip().upper()
+    def clean_code(cls, v: str | None) -> str | None:
+        return v.strip().upper() if v is not None else None
 
     @field_validator("base_currency")
     @classmethod

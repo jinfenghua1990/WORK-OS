@@ -6,6 +6,7 @@ from typing import Literal
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import make_url
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_ENV_FILE = REPO_ROOT / ".env"
@@ -35,7 +36,16 @@ class Settings(BaseSettings):
     db_pool_recycle: int = Field(default=-1, ge=-1)
     db_pool_use_lifo: bool = False
     request_performance_logging: bool = True
+    # Internal decimal-MB budgets; configurable, not a provider quota.
+    db_capacity_mb: int = Field(default=500, ge=1, le=1000000)
+    raw_db_capacity_mb: int = Field(default=500, ge=1, le=1000000)
 
+    # Raw evidence DB is independent of the business DB. Opt-in after both schemas are deployed.
+    raw_database_url: str | None = None
+    raw_test_database_url: str | None = None
+    raw_db_enabled: bool = False
+    raw_db_pool_size: int = Field(default=2, ge=1, le=20)
+    raw_db_max_overflow: int = Field(default=2, ge=0, le=20)
     storage_backend: Literal["local", "r2"] = "local"
     local_storage_root: Path = Path("./.local/storage")
 
@@ -48,15 +58,19 @@ class Settings(BaseSettings):
     base_currency: str = "CNY"
     auth_secret_key: str = Field(min_length=16)
 
-    @field_validator("database_url", "test_database_url")
+    @field_validator("database_url", "test_database_url", "raw_database_url", "raw_test_database_url")
     @classmethod
     def reject_non_postgres(cls, value: str | None) -> str | None:
-        if value is None:
+        if value is None or not value.strip():
             return None
         normalized = value.strip().lower()
         if "sqlite" in normalized or not normalized.startswith("postgresql"):
             raise ValueError("Work-OS 2.0 only supports PostgreSQL; SQLite and non-PostgreSQL URLs are prohibited.")
-        return value.strip()
+        url = make_url(value.strip())
+        rootcert = url.query.get("sslrootcert")
+        if rootcert and rootcert != "system" and not Path(rootcert).is_file():
+            url = url.update_query_dict({"sslmode": "require"}).difference_update_query(["sslrootcert"])
+        return url.render_as_string(hide_password=False)
 
     @field_validator("base_currency")
     @classmethod
@@ -68,6 +82,8 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_storage_config(self) -> "Settings":
+        if self.raw_db_enabled and not (self.raw_test_database_url if self.app_env == "test" else self.raw_database_url):
+            raise ValueError("RAW_DB_ENABLED requires a distinct raw evidence database URL")
         if self.storage_backend == "r2":
             missing = [
                 name

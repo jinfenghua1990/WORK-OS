@@ -1,11 +1,12 @@
 import {
   AlertOutlined,
   CheckCircleOutlined,
+  CloudUploadOutlined,
   DownloadOutlined,
   FileProtectOutlined,
   ReloadOutlined,
 } from "@ant-design/icons";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState, type ChangeEvent } from "react";
 import { useSearchParams } from "react-router-dom";
 import {
   l1Api,
@@ -67,6 +68,7 @@ export function SixStageImportPage({ onNotify, onNavigate }: EvidencePageProps) 
   const [selectedId, setSelectedId] = useState<number | null>(requestedBatchId);
   const [filter, setFilter] = useState<BatchFilter>("all");
   const [detail, setDetail] = useState<ImportBatchDetail | null>(null);
+  const [batchType, setBatchType] = useState("bank_statement");
   const [busy, setBusy] = useState(false);
 
   const loadBatches = useCallback(async () => {
@@ -118,6 +120,35 @@ export function SixStageImportPage({ onNotify, onNavigate }: EvidencePageProps) 
     });
   }, [batches, filter]);
 
+  const handleUploadBatch = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setBusy(true);
+    try {
+      const created = await l1Api.uploadImportBatch(file, batchType, true);
+      const s = created.summary_json || {};
+      const eff = Number(s.effective_new_rows ?? 0);
+      const dedup = Number(s.dedup_skipped_rows ?? 0);
+      if (created.status === "dedup_archived") {
+        onNotify(
+          `原件已归档；自动加工发现全部 ${dedup} 条已在历史批次入账，已自动去重归档（批次 ${created.batch_code}）`,
+        );
+      } else {
+        onNotify(
+          `自动加工完成（${created.batch_code}）：共 ${created.total_rows} 条，有效新增 ${eff} 条 / 自动去重跳过 ${dedup} 条 / 错误 ${created.error_rows} 条`,
+        );
+      }
+      await loadBatches();
+      setSelectedId(created.id);
+      await loadDetail(created.id);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "上传并自动加工失败");
+    } finally {
+      setBusy(false);
+      e.target.value = "";
+    }
+  };
+
   const runAction = async (fn: () => Promise<unknown>, okMsg: string) => {
     if (!detail) return;
     setBusy(true);
@@ -156,21 +187,39 @@ export function SixStageImportPage({ onNotify, onNavigate }: EvidencePageProps) 
         <div>
           <div className="wos-page-title-row">
             <h1 className="wos-page-title">原始凭证自动加工与入账复核</h1>
-            <span className="pill pill-info">仅处理已归档原件 · 上传入口已统一</span>
+            <span className="pill pill-info">上传即自动解析 · 映射 · 校验 · 跨批去重</span>
           </div>
           <p className="wos-page-subtitle">
-            原始文件统一在「原始凭证 → 原始文件上传」归档至 R2；本页仅查看已有加工批次，不提供第二个上传入口。
+            100% 重复文件自动归档跳过不干扰待办；常规新增数据一键确认入库（仍严格保留第 5 段人工复核审计签名）
           </p>
         </div>
         <div className="wos-header-actions">
           {onNavigate && (
             <button className="btn" onClick={() => onNavigate("/evidence/files")}>
-              <FileProtectOutlined /> 返回原始文件上传
+              <FileProtectOutlined /> 返回原件中心
             </button>
           )}
-          <button className="btn" disabled={busy} onClick={() => void loadBatches()}>
-            <ReloadOutlined /> 刷新加工批次
-          </button>
+          <select
+            className="wos-input"
+            style={{ minWidth: 150 }}
+            value={batchType}
+            onChange={(e) => setBatchType(e.target.value)}
+          >
+            <option value="bank_statement">银行流水 (bank_statement)</option>
+            <option value="invoice_input">取得进项发票 (invoice_input)</option>
+            <option value="invoice_output">开具销项发票 (invoice_output)</option>
+            <option value="sales_ledger">销售明细账 (sales_ledger)</option>
+          </select>
+          <label className="btn btn-primary" style={{ cursor: "pointer" }}>
+            <CloudUploadOutlined /> {busy ? "自动加工中..." : "上传原件并自动加工"}
+            <input
+              type="file"
+              accept=".csv,.xlsx,.json"
+              style={{ display: "none" }}
+              onChange={handleUploadBatch}
+              disabled={busy}
+            />
+          </label>
         </div>
       </div>
 
@@ -269,7 +318,7 @@ export function SixStageImportPage({ onNotify, onNavigate }: EvidencePageProps) 
         <div className="card">
           {!currentBatch ? (
             <div style={{ padding: 36, textAlign: "center", color: "var(--text-muted)" }}>
-              请先在「原始凭证 → 原始文件上传」完成 R2 原件归档，再由授权流程创建加工批次。
+              请选择左侧批次或点击右上角上传原始文件开始自动加工
             </div>
           ) : (
             <div>

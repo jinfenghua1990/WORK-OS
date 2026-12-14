@@ -1,294 +1,247 @@
-import {
-  ArrowDownOutlined, ArrowRightOutlined, CloudOutlined, DatabaseOutlined,
-  DesktopOutlined, FileSearchOutlined, SafetyCertificateOutlined,
-} from "@ant-design/icons";
-import { Alert, Button, Card, Col, Row, Select, Space, Table, Tag, Typography } from "antd";
-import { useCallback, useEffect, useMemo, useState } from "react";
-import dayjs from "dayjs";
-import { coverageFor, monthlyArchiveFiles } from "../evidence/monthlyCoverage";
-import { l1Api, type EntityItem, type EvidenceFileItem } from "../../shared/api/l1";
+import { CloudOutlined, DatabaseOutlined, ReloadOutlined, ExportOutlined } from "@ant-design/icons";
+import { Alert, Button, Card, Col, Progress, Row, Space, Table, Tag, Typography } from "antd";
+import { useCallback, useEffect, useState } from "react";
+import { apiFetch } from "../../shared/api/client";
+import "./storage-architecture.css";
 
-const { Text, Title, Paragraph } = Typography;
-
-// Confirmed target architecture, not a live health or capacity probe.
-// Keep in sync with AGENTS.md and docs/01-ARCHITECTURE.md §5.
-const layers = [
-  {
-    name: "Cloudflare R2", role: "原始文件库", step: "01",
-    icon: <CloudOutlined />, color: "#d97706", background: "#fffbeb",
-    purpose: "永久保存完整原件与附件",
-    content: "Excel / CSV / PDF / 合同 / 发票附件",
-    detail: "原件不可覆盖 · SHA-256 校验",
-  },
-  {
-    name: "Supabase Originals", role: "原始数据层", step: "02",
-    icon: <DatabaseOutlined />, color: "#0369a1", background: "#f0f9ff",
-    purpose: "原样保存完整解析行",
-    content: "银行流水、进销项发票、采购、销售原始明细",
-    detail: "保留原字段、原值、顺序及来源",
-    project: "WORK-OS-Production-Originals", projectId: "zkklsljbsnxxdjaydbxt",
-  },
-  {
-    name: "Supabase Business", role: "正式业务层", step: "03",
-    icon: <DatabaseOutlined />, color: "#047857", background: "#ecfdf5",
-    purpose: "去重、转换、计算及财务核算",
-    content: "采购、销售、库存、银行流水、会务及财务",
-    detail: "日常业务唯一优先读取来源",
-    project: "WORK-OS-Production-Business", projectId: "moltgkfigzzpnpcbhmxt",
-  },
-  {
-    name: "WORK-OS", role: "日常业务界面", step: "04",
-    icon: <DesktopOutlined />, color: "#4338ca", background: "#eef2ff",
-    purpose: "经营管理与财务核对",
-    content: "业务列表、库存、成本、利润和报表",
-    detail: "正常查询无需串行访问三层存储",
-  },
-];
-
-const reads = [
-  { action: "日常业务查询", source: "Business", detail: "银行流水、采购、销售、库存、利润", color: "green" },
-  { action: "原始明细核验 / 重新计算", source: "Originals", detail: "按批次读取原始解析行、追溯来源", color: "blue" },
-  { action: "查看 / 下载原件", source: "R2", detail: "Excel、PDF、合同附件；必要时重新解析", color: "gold" },
-];
-
-const warnings = [
-  { value: "70%", color: "gold", label: "容量提醒" },
-  { value: "80%", color: "orange", label: "规划扩容" },
-  { value: "90%", color: "red", label: "紧急处理" },
-];
-
-function formatBeijingTime(value: string) {
-  return new Intl.DateTimeFormat("zh-CN", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }).format(new Date(value));
+declare const __WORKOS_BUILD_VERSION__: string | null;
+const { Text, Title } = Typography;
+type Status = "ok" | "error" | "unconfigured" | "unverified" | "mismatch";
+type ServiceKey = "run" | "business" | "originals" | "r2";
+interface BackupTarget {
+  target?: string | null;
+  strategy?: string | null;
+  status?: string | null;
+  last_backup_at?: string | null;
+}
+interface Service {
+  key: ServiceKey; status: Status; name: string | null; region: string | null;
+  version: string | null; used_bytes: number | null; quota_bytes: number | null;
+  checked_at: string | null; latency_ms: number | null; details: Record<string, string | null>;
+  backup_target?: BackupTarget | null;
+}
+interface Snapshot {
+  environment: string; build: { version: string | null; built_at: string | null };
+  backend_version: string | null; published_at: string | null; checked_at: string;
+  healthy: boolean; services: Service[]; cache_seconds: number;
+}
+const definitions = [
+  { key: "r2", label: "Cloudflare R2", role: "原始文件库", color: "#d97706", icon: <CloudOutlined />, link: "https://dash.cloudflare.com/" },
+  { key: "originals", label: "Supabase Originals", role: "原始数据库", color: "#0369a1", icon: <DatabaseOutlined />, link: "https://supabase.com/dashboard" },
+  { key: "business", label: "Supabase Business", role: "正式业务库", color: "#047857", icon: <DatabaseOutlined />, link: "https://supabase.com/dashboard" },
+  { key: "run", label: "Google Cloud Run", role: "程序运行中心", color: "#4338ca", icon: <CloudOutlined />, link: "https://console.cloud.google.com/run" },
+] as const;
+const statusLabels: Record<Status, [string, string]> = {
+  ok: ["green", "正常"], error: ["red", "异常"], unconfigured: ["default", "未配置"],
+  unverified: ["default", "未检测"], mismatch: ["orange", "目标不匹配"],
+};
+const unknown = "未获取";
+const chinaTime = (value: string | null | undefined) => {
+  if (!value) return unknown;
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? unknown : new Intl.DateTimeFormat("zh-CN", {
+    timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+  }).format(date);
+};
+const splitChinaTime = (value: string | null | undefined) => {
+  const formatted = chinaTime(value);
+  if (formatted === unknown) return [unknown, null] as const;
+  const [datePart, timePart] = formatted.split(" ");
+  return [datePart || formatted, timePart || null] as const;
+};
+const size = (value: number | null) => {
+  if (value === null) return unknown;
+  return value >= 1e9 ? (value / 1e9).toFixed(2) + " GB" : (value / 1e6).toFixed(2) + " MB";
+};
+const badge = (status: Status) => <Tag color={statusLabels[status][0]}>{statusLabels[status][1]}</Tag>;
+function usage(service: Service) {
+  if (service.key === "run") return <Text type="secondary">—</Text>;
+  if (service.used_bytes === null || !service.quota_bytes) return <Text type="secondary">{unknown}</Text>;
+  const percent = Math.round(service.used_bytes / service.quota_bytes * 1000) / 10;
+  return <Progress size="small" percent={Math.min(percent, 100)} format={() => percent + "%"}
+    strokeColor={percent >= 90 ? "#cf1322" : percent >= 70 ? "#d48806" : "#389e0d"} />;
+}
+function buildMergedDetails(item: Service) {
+  const details = item.details || {};
+  const detailEntries = Object.entries(details);
+  const targetRegion = details["目标区域"];
+  const regionDisplay = targetRegion && item.region && targetRegion.includes(item.region)
+    ? targetRegion
+    : (item.region || targetRegion || unknown);
+  const rows: Array<[string, string]> = [
+    ["项目", item.name || unknown],
+    ["区域", regionDisplay],
+    ["规格", item.version || unknown],
+  ];
+  for (const [label, value] of detailEntries) {
+    if (label === "目标项目" && value && value === item.name) continue;
+    if (label === "目标区域" && value && value === regionDisplay) continue;
+    rows.push([label, value || unknown]);
+  }
+  return rows;
+}
+function blank(key: ServiceKey): Service {
+  return { key, status: "unverified", name: null, region: null, version: null, used_bytes: null,
+    quota_bytes: null, checked_at: null, latency_ms: null, details: {} };
 }
 
-function OriginalFileTrace({ onNavigate }: { onNavigate?: (path: string) => void }) {
-  const [files, setFiles] = useState<EvidenceFileItem[]>([]);
-  const [entities, setEntities] = useState<EntityItem[]>([]);
-  const [entityId, setEntityId] = useState<number | undefined>();
-  const [month, setMonth] = useState(dayjs().format("YYYY-MM"));
+export default function StorageArchitecturePage() {
+  const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [loading, setLoading] = useState(false);
-  const [loadError, setLoadError] = useState("");
-
-  const reload = useCallback(async () => {
+  const [error, setError] = useState(false);
+  const refresh = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
-    const [filesResult, entitiesResult] = await Promise.allSettled([l1Api.evidenceFiles(200), l1Api.entities()]);
-    if (filesResult.status === "fulfilled") {
-      setFiles(filesResult.value);
-      setLoadError("");
-    } else {
-      setLoadError(filesResult.reason instanceof Error ? filesResult.reason.message : "原始文件台账读取失败");
-    }
-    if (entitiesResult.status === "fulfilled") {
-      setEntities(entitiesResult.value.filter((item) => item.is_active));
-      setEntityId((current) => current ?? entitiesResult.value.find((item) => item.is_active)?.id);
-    }
-    setLoading(false);
+    try {
+      const data = await apiFetch<Snapshot>("/api/v1/system/architecture", { signal, cache: "no-store" });
+      if (!signal?.aborted) { setSnapshot(data); setError(false); }
+    } catch {
+      if (!signal?.aborted) { setError(true); setSnapshot(null); }
+    } finally { if (!signal?.aborted) setLoading(false); }
   }, []);
-
-  useEffect(() => { void reload(); }, [reload]);
-
-  const required = [
-    { value: "bank_statement", label: "银行流水" },
-    { value: "invoice_input", label: "取得发票" },
-    { value: "invoice_output", label: "开具发票" },
-    { value: "purchase_order", label: "采购订单" },
-    { value: "purchase_inbound", label: "采购入库" },
-    { value: "sales_ledger", label: "销售单明细" },
-    { value: "sales_outbound", label: "销售出库" },
+  useEffect(() => {
+    const controller = new AbortController();
+    const tick = () => { if (document.visibilityState === "visible") void refresh(controller.signal); };
+    tick();
+    const timer = window.setInterval(tick, 60000);
+    window.addEventListener("focus", tick);
+    return () => { controller.abort(); window.clearInterval(timer); window.removeEventListener("focus", tick); };
+  }, [refresh]);
+  const rows = definitions.map(def => ({ ...def, ...(snapshot?.services.find(item => item.key === def.key) || blank(def.key)) }));
+  const top = [
+    ["当前前端版本", __WORKOS_BUILD_VERSION__ || unknown],
+    ["后端部署提交", snapshot?.backend_version || unknown],
+    ["构建时间（北京时间）", chinaTime(snapshot?.build.built_at)],
+    ["最近成功发布时间", chinaTime(snapshot?.published_at)],
+    ["运行环境", snapshot?.environment || unknown],
+    ["正式访问地址", "work-os.alsvidbike.com"],
   ];
-  const normalize = (value: string) => value.replace(/^import_/, "");
-  const monthlyRows = useMemo(() => required.map((item) => {
-    const matching = monthlyArchiveFiles(files, item.value, month, entityId);
-    const { coveredDays: covered, totalDays: total, complete } = coverageFor(files, item.value, month, entityId);
-    return {
-      key: item.value,
-      label: item.label,
-      count: matching.length,
-      coverage: Math.round(covered),
-      total,
-      complete,
-      status: entityId === undefined ? "请选择公司主体" : matching.length === 0 ? "待上传" : complete ? "申报范围已覆盖 · 待解析核验" : "范围不完整",
-    };
-  }), [files, month, entityId]);
-
-  const columns = [
-    { title: "原始文件", dataIndex: "original_filename", key: "name" },
-    { title: "所属公司", dataIndex: "entity_id", key: "entity", render: (value: number | null) => entities.find((item) => item.id === value)?.name ?? "未指定" },
-    { title: "上传入口", dataIndex: "file_category", key: "category", render: (value: string) => required.find((item) => item.value === normalize(value))?.label ?? value },
-    { title: "数据期间", key: "period", render: (_: unknown, row: EvidenceFileItem) => row.period_ym ? row.period_ym + " · " + row.period_start + " ～ " + row.period_end : "非月度资料" },
-    { title: "上传时间（北京时间）", dataIndex: "created_at", key: "created", render: (value: string) => formatBeijingTime(value) },
-    { title: "原始行数", key: "rows", render: (_: unknown, row: EvidenceFileItem) => row.row_count ?? "待识别" },
-    { title: "工作表数", dataIndex: "sheet_count", key: "sheets", render: (value: number | null) => value ?? "—" },
-    { title: "Cloudflare R2", key: "r2", render: (_: unknown, row: EvidenceFileItem) => row.storage_backend === "r2" ? <Tag color="success">已归档</Tag> : <Tag color="warning">非 R2：{row.storage_backend}</Tag> },
-    { title: "Supabase Originals", key: "originals", render: (_: unknown, row: EvidenceFileItem) => row.processing ? <Tag color="warning">旧单库批次存在</Tag> : <Tag>待接入 / 待解析</Tag> },
-    { title: "Supabase Business", key: "business", render: () => <Tag>待接入 / 待加工</Tag> },
-    { title: "WORK-OS 引用", key: "usage", render: () => <Tag>待建立业务引用</Tag> },
-  ];
-
   return (
-    <Space direction="vertical" size={12} style={{ width: "100%" }}>
-      <Card size="small" title="月度数据完整性监控">
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
-          <Text type="secondary">按上传时登记的申报范围检查覆盖；实际文件内部日期和行数仍需后续解析核验。</Text>
-          <Space wrap>
-            <Select value={entityId} onChange={setEntityId} placeholder="选择公司主体" style={{ minWidth: 180 }} options={entities.map((item) => ({ value: item.id, label: item.name }))} allowClear />
-            <input className="wos-input" type="month" value={month} onChange={(event) => setMonth(event.target.value)} />
-            <Button onClick={() => onNavigate?.("/evidence/files")}>上传原始文件</Button>
-          </Space>
+    <Space className="wos-architecture" direction="vertical" size={12} style={{ width: "100%" }}>
+      <Card className="arch-overview" size="small">
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+          <div><Title level={4} style={{ margin: 0 }}>系统架构</Title><Text type="secondary">基础设施 · 运行状态 · 容量及数据流向</Text></div>
+          <Space>{snapshot ? <Tag color={snapshot.healthy ? "green" : "orange"}>{snapshot.healthy ? "核心服务正常" : "目标架构尚未全部验证"}</Tag> : <Tag>未检测</Tag>}
+            <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void refresh()}>刷新检测</Button></Space>
         </div>
-        <Table size="small" style={{ marginTop: 10 }} pagination={false} rowKey="key" dataSource={monthlyRows} columns={[
-          { title: "资料类型", dataIndex: "label", key: "label" },
-          { title: "应覆盖期间", key: "period", render: () => month + "-01 ～ " + dayjs(month + "-01").endOf("month").format("YYYY-MM-DD") },
-          { title: "文件数", dataIndex: "count", key: "count" },
-          { title: "申报范围覆盖", key: "coverage", render: (_: unknown, row: (typeof monthlyRows)[number]) => <Space><Text>{row.coverage}/{row.total} 天</Text><Tag color={row.count === 0 ? "default" : row.complete ? "blue" : "warning"}>{row.status}</Tag></Space> },
-        ]} />
-      </Card>
-      <Card size="small" title="原始文件加工追踪">
-        <Alert type="info" showIcon message="每份原件都沿 R2 → Originals → Business → WORK-OS 追踪。"
-          description="目前页面只把已实测的 R2 归档状态和旧单库历史批次如实展示；双 Supabase 接入未验收前，不会将待接入状态标成已入库或已加工。" />
-        {loadError && <Alert style={{ marginTop: 8 }} type="warning" message={loadError} />}
-        <Table
-          style={{ marginTop: 10 }} size="small" loading={loading} rowKey="id"
-          dataSource={files.filter((file) => (file.period_ym === month || !file.period_ym) && (entityId === undefined || file.entity_id === entityId))}
-          columns={columns as never} pagination={{ pageSize: 10, showSizeChanger: false }} scroll={{ x: 1200 }}
-          onRow={(record) => ({ onDoubleClick: () => onNavigate?.("/evidence/files?file=" + record.id), style: { cursor: "pointer" } })}
-          locale={{ emptyText: "当前月份暂无原始文件" }}
-        />
-      </Card>
-    </Space>
-  );
-}
-
-export default function StorageArchitecturePage({ onNavigate }: { onNavigate?: (path: string) => void }) {
-  return (
-    <Space direction="vertical" size={12} style={{ width: "100%" }}>
-      <Card size="small">
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
-          <Title level={4} style={{ margin: 0 }}>系统架构</Title>
-          <Tag color="blue">已确认目标架构</Tag>
-        </div>
-        <Paragraph type="secondary" style={{ margin: "8px 0 12px" }}>
-          Google Cloud Run + Supabase 东京双库 + Cloudflare R2 · 本地开发优先
-        </Paragraph>
-        <Alert showIcon type="info" message="本页为已确认的架构配置说明，不是实时运行监控。"
-          description="项目授权及实例状态曾核对；Cloud Run 区域、实际 SQL 读写、双库代码适配、迁移、连接切换和容量监控仍需单独验收。当前不显示未实测的运行状态、容量或延迟。" />
-      </Card>
-
-      <Card size="small" title="基础设施 · 正式运行拓扑">
-        <div style={{ textAlign: "center", maxWidth: 960, margin: "0 auto" }}>
-          <div style={{ border: "1px solid var(--border, #dbe2ea)", borderRadius: 8, padding: 10, display: "inline-block", minWidth: 160 }}>
-            <DesktopOutlined style={{ marginRight: 8 }} /><Text strong>用户浏览器</Text>
-          </div>
-          <div style={{ padding: 8 }}><ArrowDownOutlined /></div>
-          <Card size="small" style={{ borderColor: "#91caff", background: "#f0f5ff", maxWidth: 480, margin: "0 auto" }}>
-            <Title level={5} style={{ margin: "0 0 6px", color: "#1d39c4" }}><CloudOutlined /> Google Cloud Run</Title>
-            <Text>WORK-OS 前端 + FastAPI 后端 + API</Text>
-            <div style={{ marginTop: 6 }}><Tag color="blue">正式程序运行中心</Tag><Tag>东京优先 · 区域待验证</Tag></div>
-          </Card>
-          <div style={{ padding: 8 }}><ArrowDownOutlined /> 后端按需访问（独立连接）</div>
-          <Row gutter={[12, 12]} justify="center">
-            {[layers[2], layers[1], layers[0]].map(layer => (
-              <Col xs={24} md={8} key={layer.name}>
-                <Card size="small" style={{ height: "100%", borderTop: "3px solid " + layer.color }}>
-                  <Text strong>{layer.icon} {layer.name}</Text>
-                  <div style={{ marginTop: 6 }}><Tag color={layer.color}>{layer.role}</Tag></div>
-                  <Text type="secondary">{layer.purpose}</Text>
-                </Card>
-              </Col>
-            ))}
-          </Row>
-        </div>
-        <Paragraph type="secondary" style={{ margin: "12px 0 0" }}>此图描述正式目标运行关系；用户只访问 WORK-OS，后端按用途读取对应数据库或对象存储，不要求三者串行连接。</Paragraph>
-      </Card>
-
-      <Card size="small" title="开发、版本与备份">
-        <Row gutter={[12, 12]}>
-          {[
-            { name: "Windows 本机", role: "开发 / 测试", detail: "本地优先 · 8380 · 隔离验证后发布" },
-            { name: "GitHub", role: "代码 / 规范", detail: "版本记录、架构规则及受控发布" },
-            { name: "群晖 NAS", role: "数据备份", detail: "本地备份 · 可选恢复或备用部署" },
-            { name: "Neon", role: "暂停使用", detail: "保留旧库 · 不作为目标运行依赖" },
-          ].map(resource => (
-            <Col xs={24} sm={12} lg={8} key={resource.name}>
-              <Card size="small" style={{ height: "100%" }}>
-                <Text strong>{resource.name}</Text><div style={{ margin: "6px 0" }}><Tag>{resource.role}</Tag></div>
-                <Text type="secondary">{resource.detail}</Text>
-              </Card>
-            </Col>
-          ))}
+        <Row gutter={[16, 12]} style={{ marginTop: 16 }}>
+          {top.map(([label, value]) => <Col xs={12} md={8} xl={4} key={label}><div className="arch-metric"><Text type="secondary" style={{ fontSize: 12 }}>{label}</Text>
+            <div style={{ overflowWrap: "anywhere" }}>{label === "正式访问地址" ? <a href="https://work-os.alsvidbike.com" target="_blank" rel="noreferrer">{value} <ExportOutlined /></a> : <Text strong>{value}</Text>}</div></div></Col>)}
         </Row>
       </Card>
-
-      <Card size="small" title="数据流向 · 导入与加工">
-        <Row gutter={[12, 12]} align="stretch">
-          {layers.map((layer, index) => (
-            <Col xs={24} sm={12} xl={6} key={layer.step} style={{ display: "flex", flexDirection: "column" }}>
-              <div style={{ border: "1px solid var(--border, #dbe2ea)", borderTop: "3px solid " + layer.color, borderRadius: 8, padding: 14, flex: 1, minWidth: 0 }}>
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
-                  <span style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", width: 36, height: 36, borderRadius: 8, background: layer.background, color: layer.color, fontSize: 20 }}>{layer.icon}</span>
-                  <Text type="secondary">{layer.step} {index < layers.length - 1 && <ArrowRightOutlined />}</Text>
-                </div>
-                <Title level={5} style={{ margin: "0 0 4px", overflowWrap: "anywhere" }}>{layer.name}</Title>
-                <Tag style={{ marginBottom: 10 }} color={layer.color}>{layer.role}</Tag>
-                <Paragraph strong style={{ marginBottom: 6 }}>{layer.purpose}</Paragraph>
-                <Paragraph type="secondary" style={{ marginBottom: 8 }}>{layer.content}</Paragraph>
-                <Text type="secondary" style={{ fontSize: 12 }}>{layer.detail}</Text>
-                {layer.project && (
-                  <div style={{ borderTop: "1px solid var(--border, #dbe2ea)", paddingTop: 8, marginTop: 10, overflowWrap: "anywhere" }}>
-                    <Text type="secondary" style={{ fontSize: 11 }}>项目名称</Text>
-                    <div>{layer.project}</div>
-                    <Text type="secondary" style={{ fontSize: 11 }}>项目 ID · 东京</Text>
-                    <div><Text code style={{ fontSize: 11, whiteSpace: "normal", overflowWrap: "anywhere" }}>{layer.projectId}</Text></div>
+      {error && <Alert showIcon type="warning" message="无法读取当前架构状态，请检查管理员权限或接口连通性。所有运行状态均已标为未检测。" />}
+      <Alert showIcon type="info" message="拓扑表示已确认的目标架构；运行状态来自当前应用只读检测。未知容量、区域和发布时间不填入推测值。" />
+      <Card className="arch-panel arch-runtime" size="small" title="基础设施运行明细" extra={<Text type="secondary">最后检测：{chinaTime(snapshot?.checked_at)}（北京时间）</Text>}>
+        <Table rowKey="key" size="small" pagination={false} dataSource={rows} scroll={{ x: 1080 }}
+          rowClassName={record => `arch-row-${record.key}`}
+          columns={[
+            {
+              title: "服务信息",
+              key: "label",
+              width: 205,
+              render: (_, item) => (
+                <div className="arch-service-cell">
+                  <span className="arch-service-icon" style={{ color: item.color }}>{item.icon}</span>
+                  <div className="arch-stack-cell">
+                    <Text strong className="arch-service-title">{item.label}</Text>
+                    <Text type="secondary" className="arch-service-role">{item.role}</Text>
                   </div>
-                )}
-              </div>
-              {index < layers.length - 1 && <div style={{ textAlign: "center", color: layer.color, paddingTop: 8, fontSize: 12 }}><ArrowDownOutlined /> {["解析原件", "校验 / 去重 / 加工", "提供业务查询"][index]}</div>}
-            </Col>
-          ))}
-        </Row>
-        <Paragraph type="secondary" style={{ margin: "12px 0 0" }}>
-          以上是逻辑数据流，实际由 WORK-OS 后端进行文件解析、数据库读写与校验，并非数据库之间直接互连。禁止跨库 SQL JOIN 或外键。
-        </Paragraph>
+                </div>
+              ),
+            },
+            {
+              title: "状态 / 耗时",
+              key: "status",
+              width: 110,
+              render: (_, item) => (
+                <div className="arch-stack-cell">
+                  <div>{badge(item.status)}</div>
+                  <div className="arch-kv-row">
+                    <span>耗时：</span>
+                    <Text strong className="arch-latency">{item.latency_ms === null ? unknown : item.latency_ms + " ms"}</Text>
+                  </div>
+                </div>
+              ),
+            },
+            {
+              title: "容量使用",
+              key: "capacity",
+              width: 150,
+              render: (_, item) => item.key === "run" ? (
+                <Text type="secondary">—</Text>
+              ) : (
+                <div className="arch-table-detail-cell">
+                  <div><span>已用：</span><Text>{size(item.used_bytes)}</Text></div>
+                  <div><span>额度：</span><Text>{size(item.quota_bytes)}</Text></div>
+                  <div className="arch-usage-row"><span>使用率：</span>{usage(item)}</div>
+                </div>
+              ),
+            },
+            {
+              title: "最后检测",
+              key: "checked",
+              width: 102,
+              render: (_, item) => {
+                const [datePart, timePart] = splitChinaTime(item.checked_at);
+                return (
+                  <div className="arch-stack-cell arch-time-stack">
+                    <Text>{datePart}</Text>
+                    {timePart && <Text type="secondary">{timePart}</Text>}
+                  </div>
+                );
+              },
+            },
+            {
+              title: "环境与检测明细",
+              key: "details",
+              width: 340,
+              render: (_, item) => (
+                <div className="arch-table-detail-cell">
+                  {buildMergedDetails(item).map(([label, value]) => (
+                    <div key={label}>
+                      <span>{label}：</span>
+                      <Text strong={label === "项目"}>{value}</Text>
+                    </div>
+                  ))}
+                </div>
+              ),
+            },
+            {
+              title: "备份目标",
+              key: "backup",
+              width: 185,
+              render: (_, item) => {
+                const backup = item.backup_target;
+                if (!backup || (!backup.target && !backup.strategy && !backup.status)) {
+                  return (
+                    <div className="arch-table-detail-cell arch-backup-cell">
+                      <div><span>目标：</span><Text type="secondary">未配置</Text></div>
+                      <div><span>状态：</span><Tag style={{ marginInlineEnd: 0 }}>待接入</Tag></div>
+                    </div>
+                  );
+                }
+                return (
+                  <div className="arch-table-detail-cell arch-backup-cell">
+                    <div><span>目标：</span><Text strong>{backup.target || unknown}</Text></div>
+                    {backup.strategy && <div><span>策略：</span><Text>{backup.strategy}</Text></div>}
+                    <div><span>状态：</span><Tag color={backup.status === "ok" ? "green" : "default"} style={{ marginInlineEnd: 0 }}>{backup.status || "待接入"}</Tag></div>
+                  </div>
+                );
+              },
+            },
+            {
+              title: "操作",
+              key: "action",
+              width: 78,
+              render: (_, item) => (
+                <a href={item.link} target="_blank" rel="noreferrer" aria-label={item.label + " 管理"}>
+                  控制台 <ExportOutlined />
+                </a>
+              ),
+            },
+          ]} />
+        <Text type="secondary" style={{ fontSize: 12 }}>每项服务占一行，运行与环境明细全部直接展示并预留右侧备份目标列；容量预警：70% 黄色、90% 红色。仅在额度和用量均已获取时计算。</Text>
       </Card>
-
-      <OriginalFileTrace onNavigate={onNavigate} />
-
-      <Card size="small" title={<Space><FileSearchOutlined />日常读取路径</Space>}>
-        <Row gutter={[12, 12]}>
-          {reads.map(row => (
-            <Col xs={24} md={8} key={row.source}>
-              <Card size="small" style={{ height: "100%" }}>
-                <Text strong>{row.action}</Text>
-                <div style={{ margin: "10px 0" }}><Text>WORK-OS 后端 </Text><ArrowRightOutlined /><Tag color={row.color} style={{ marginLeft: 8 }}>{row.source}</Tag></div>
-                <Text type="secondary">{row.detail}</Text>
-              </Card>
-            </Col>
-          ))}
-        </Row>
-      </Card>
-
-      <Row gutter={[12, 12]}>
-        <Col xs={24} xl={14}>
-          <Card size="small" title={<Space><SafetyCertificateOutlined />执行原则</Space>} style={{ height: "100%" }}>
-            <div style={{ display: "grid", gap: 8 }}>
-              {[
-                "R2 原件与 Originals 原始行不可被业务操作覆盖或删除。",
-                "Business 保存必要来源引用；正常查询不串行读取三层。",
-                "仅通过后端稳定引用与批次校验跨库追溯；缺失原始数据须阻断重算。",
-                "两库连接独立；旧 Supabase 不再作为目标库，不擅自删除历史数据。",
-                "本地先验证，正式切换前备份、核对及验收；R2 配置保持不变。",
-              ].map(rule => <div key={rule}><SafetyCertificateOutlined style={{ color: "#047857", marginRight: 8 }} />{rule}</div>)}
-            </div>
-          </Card>
-        </Col>
-        <Col xs={24} xl={10}>
-          <Card size="small" title="容量预警规划 · 非实时" style={{ height: "100%" }}>
-            <Paragraph type="secondary">Business 与 Originals 分别统计使用量（含索引），不得将两库容量合并使用。</Paragraph>
-            <Space wrap>{warnings.map(item => <Tag key={item.value} color={item.color}>{item.value} {item.label}</Tag>)}</Space>
-            <div style={{ marginTop: 12 }}><Text type="secondary">当前使用量：未接入实时检测 · 阈值按实际项目限额计算。</Text></div>
-          </Card>
-        </Col>
-      </Row>
     </Space>
   );
 }

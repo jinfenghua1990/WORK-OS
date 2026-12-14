@@ -31,19 +31,19 @@ class EvidenceFileOut(BaseModel):
     content_type: str
     byte_size: int
     file_category: str
-    period_ym: str | None = None
-    period_start: date | None = None
-    period_end: date | None = None
-    row_count: int | None = None
-    sheet_count: int | None = None
-    column_count: int | None = None
     uploaded_by: int
     verified_at: datetime | None
     created_at: datetime
     processing: EvidenceProcessingInfo | None = None
+    period_code: str | None = None
+    period_source: str | None = None
+    period_start: date | None = None
+    period_end: date | None = None
+    period_rows: int | None = None
 
 
 class EvidenceUploadResponse(BaseModel):
+    archive_parse_error: str | None = None
     file: EvidenceFileOut
     deduplicated: bool
     auto_processed_batch: ImportBatchOut | None = None

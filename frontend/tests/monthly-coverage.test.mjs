@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { coverageFor } from "../src/modules/evidence/monthlyCoverage.ts";
 
 function file(a,b,entity=1,storage="r2",month="2026-12",category="sales_ledger") {
-  return { period_ym:month, period_start:month+"-"+String(a).padStart(2,"0"), period_end:month+"-"+String(b).padStart(2,"0"), file_category:category, entity_id:entity, storage_backend:storage };
+  return { period_code:month, period_start:month+"-"+String(a).padStart(2,"0"), period_end:month+"-"+String(b).padStart(2,"0"), file_category:category, entity_id:entity, storage_backend:storage };
 }
 const cases=[
   ["empty",[],0,false,1],["full month",[file(1,31)],31,true,1],
@@ -24,3 +24,6 @@ for(const [name,files,days,complete,entity] of cases) test(name,()=>{
   assert.equal(result.coveredDays,days);assert.equal(result.complete,complete);assert.equal(result.totalDays,31);
 });
 test("leap February",()=>{const r=coverageFor([file(1,29,1,"r2","2028-02")],"sales_ledger","2028-02",1);assert.equal(r.coveredDays,29);assert.equal(r.complete,true);});
+test("invalid calendar dates", () => {
+  assert.equal(coverageFor([file(1,30,1,"r2","2026-02")],"sales_ledger","2026-02",1).coveredDays,0);
+});

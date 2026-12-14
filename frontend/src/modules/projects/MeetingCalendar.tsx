@@ -103,11 +103,11 @@ export function MeetingCalendar({ currentUser }: { currentUser: UserProfile }) {
   const [anchor, setAnchor] = useState<Dayjs>(dayjs().startOf("day"));
   const [followToday, setFollowToday] = useState(true);
   const [selected, setSelected] = useState<Dayjs>(dayjs());
-  const [entityId, setEntityId] = useState<number | undefined>();
+  const [entityId] = useState<number | undefined>();
   const [projectType, setProjectType] = useState<string>("meeting");
   const [data, setData] = useState<CalendarResp | null>(null);
   const [sessions, setSessions] = useState<Record<number, MeetingSession[] | null>>({});
-  const [scopes, setScopes] = useState<Scope[]>([]);
+  const [, setScopes] = useState<Scope[]>([]);
   const [detail, setDetail] = useState<Meeting | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
@@ -252,14 +252,6 @@ export function MeetingCalendar({ currentUser }: { currentUser: UserProfile }) {
         <Button onClick={() => { setFollowToday(false); setAnchor(from.add(7, "day")); }}>下一周</Button>
         <Button onClick={() => { const today = dayjs(); setFollowToday(true); setAnchor(today.startOf("day")); setSelected(today); }}>今天</Button>
         <span className="meeting-range-label">显示 {from.format("YYYY-MM-DD")} 至 {to.format("YYYY-MM-DD")} · {followToday ? "自动跟随今天" : "手动浏览"}</span>
-        {new Set(scopes.map(s => s.entity_id)).size > 1 && <Select
-          allowClear
-          style={{ width: 200 }}
-          placeholder="全部经营主体"
-          value={entityId}
-          onChange={(value) => setEntityId(value)}
-          options={Array.from(new Map(scopes.map(s => [s.entity_id, s])).values()).map((s) => ({ value: s.entity_id, label: s.entity_name }))}
-        />}
         <Select
           style={{ width: 120 }}
           value={projectType}

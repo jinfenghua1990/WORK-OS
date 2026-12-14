@@ -1,18 +1,24 @@
 type PeriodFile = {
   file_category: string;
-  period_ym?: string | null;
+  period_code?: string | null;
   period_start?: string | null;
   period_end?: string | null;
   entity_id: number | null;
   storage_backend: string;
 };
 
+function day(value: string | null | undefined) {
+  if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return NaN;
+  const ms = Date.parse(value + "T00:00:00Z");
+  return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === value ? ms : NaN;
+}
+
 const DAY_MS = 86400000;
 
 export function monthlyArchiveFiles<T extends PeriodFile>(files: T[], category: string, month: string, entityId?: number): T[] {
   if (entityId === undefined) return [];
   return files.filter(file => file.storage_backend === "r2" && file.entity_id === entityId &&
-    file.period_ym === month && file.file_category.replace(/^import_/, "") === category);
+    file.period_code === month && file.file_category.replace(/^import_/, "") === category);
 }
 
 export function coverageFor(files: PeriodFile[], category: string, month: string, entityId?: number) {
@@ -24,8 +30,8 @@ export function coverageFor(files: PeriodFile[], category: string, month: string
   const ranges = monthlyArchiveFiles(files, category, month, entityId)
     .filter(file => file.period_start && file.period_end)
     .map(file => ({
-      start: Date.parse(file.period_start + "T00:00:00Z"),
-      end: Date.parse(file.period_end + "T00:00:00Z") + DAY_MS,
+      start: day(file.period_start),
+      end: day(file.period_end) + DAY_MS,
     }))
     .filter(r => Number.isFinite(r.start) && Number.isFinite(r.end) && r.start >= start && r.end <= end && r.end > r.start)
     .sort((a, b) => a.start - b.start);
