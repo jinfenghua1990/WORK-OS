@@ -17,7 +17,6 @@ import {
   ContainerOutlined,
   DatabaseOutlined,
   FileDoneOutlined,
-  FileProtectOutlined,
   FileSearchOutlined,
   FileTextOutlined,
   FundProjectionScreenOutlined,
@@ -201,14 +200,6 @@ export const NAV_DOMAINS: NavDomain[] = [
         collapsible: true,
         items: [
           {
-            path: "/coffee/inventory",
-            label: "库存批次",
-            subtitle: "查看批次余量与成本",
-            icon: ic(ContainerOutlined),
-            domainKey: "coffee",
-            domainLabel: "咖啡项目",
-          },
-          {
             path: "/coffee/inventory/finished",
             label: "正品库存",
             subtitle: "咖啡正品按仓库 × SKU 实时结存与简单出库",
@@ -247,17 +238,39 @@ export const NAV_DOMAINS: NavDomain[] = [
         items: [
           {
             path: "/coffee/sales",
-            label: "31列销售明细账",
-            subtitle: "仅提供订单事实与有效出库数（屏蔽原表自带成本），按先进先出规则结转成本",
+            label: "销售单",
+            subtitle: "按ERP销售单汇总，点击查看商品明细、实际出库及FIFO成本",
             icon: ic(ShopOutlined),
             domainKey: "coffee",
             domainLabel: "咖啡项目",
           },
           {
-            path: "/coffee/invoices",
-            label: "咖啡发票收件箱",
-            subtitle: "咖啡业务线专属发票收件箱：接收待归属发票并直接分配到本项目",
-            icon: ic(InboxOutlined),
+            path: "/coffee/sales/details",
+            label: "销售单明细",
+            subtitle: "同一销售数据的全部商品明细，按日期、店铺及订单筛选和导出",
+            icon: ic(FileTextOutlined),
+            domainKey: "coffee",
+            domainLabel: "咖啡项目",
+          },
+        ],
+      },
+      {
+        title: "发票收件箱",
+        collapsible: true,
+        items: [
+          {
+            path: "/coffee/invoices-in",
+            label: "取得发票（采购进项）",
+            subtitle: "接收会计发票池分配给咖啡业务的取得发票，领取后用于采购核对",
+            icon: ic(FileDoneOutlined),
+            domainKey: "coffee",
+            domainLabel: "咖啡项目",
+          },
+          {
+            path: "/coffee/invoices-out",
+            label: "开具发票（销售销项）",
+            subtitle: "接收会计发票池分配给咖啡业务的开具发票；不与销售出库单强制关联",
+            icon: ic(FileTextOutlined),
             domainKey: "coffee",
             domainLabel: "咖啡项目",
           },
@@ -520,76 +533,56 @@ export const NAV_DOMAINS: NavDomain[] = [
     ],
   },
   {
-    key: "evidence",
-    label: "财务原始凭证",
-    tag: "L1 凭证池",
-    icon: ic(FileProtectOutlined),
-    defaultPath: "/evidence/files",
-    group: "finance",
+    key: "system",
+    label: "系统",
+    tag: "L1 底座",
+    icon: ic(DatabaseOutlined),
+    defaultPath: "/foundation/storage-architecture",
+    group: "system",
     sections: [
       {
-        title: "原始凭证归档",
+        title: "系统架构",
+        items: [
+          {
+            path: "/foundation/storage-architecture",
+            label: "系统架构",
+            subtitle: "Cloud Run 运行拓扑、Supabase 双库、R2 数据流向、开发备份及容量预警规划",
+            icon: ic(ApartmentOutlined),
+            domainKey: "system",
+            domainLabel: "系统",
+          },
+        ],
+      },
+      {
+        title: "原始凭证",
+        collapsible: true,
         items: [
           {
             path: "/evidence/files",
             label: "原始凭证总览",
             subtitle: "统一收件留档（SHA-256 防篡改），表格类原件自动解析、校验与跨文件自动去重",
             icon: ic(FileSearchOutlined),
-            domainKey: "evidence",
-            domainLabel: "财务原始凭证",
+            domainKey: "system",
+            domainLabel: "系统",
           },
           {
-            path: "/evidence/bank",
-            label: "银行流水原件",
-            subtitle: "按导入批次查看完整原始凭证",
+            path: "/evidence/upload",
+            label: "原始凭证导入",
+            subtitle: "按凭证类型 TAB 上传及管理原件",
             icon: ic(FileSearchOutlined),
-            domainKey: "evidence",
-            domainLabel: "财务原始凭证",
-          },
-          {
-            path: "/evidence/input",
-            label: "取得发票（进项）",
-            subtitle: "按导入批次查看完整原始凭证",
-            icon: ic(FileSearchOutlined),
-            domainKey: "evidence",
-            domainLabel: "财务原始凭证",
-          },
-          {
-            path: "/evidence/output",
-            label: "开具发票（销项）",
-            subtitle: "按导入批次查看完整原始凭证",
-            icon: ic(FileSearchOutlined),
-            domainKey: "evidence",
-            domainLabel: "财务原始凭证",
-          },
-          {
-            path: "/evidence/other",
-            label: "其他原始凭证",
-            subtitle: "按导入批次查看完整原始凭证",
-            icon: ic(FileSearchOutlined),
-            domainKey: "evidence",
-            domainLabel: "财务原始凭证",
+            domainKey: "system",
+            domainLabel: "系统",
           },
           {
             path: "/evidence/imports",
             label: "自动加工与入账复核",
             subtitle: "基于原始凭证自动映射与去重，全量重复自动归档跳过，异常高亮后一键确认入库",
             icon: ic(CloudUploadOutlined),
-            domainKey: "evidence",
-            domainLabel: "财务原始凭证",
+            domainKey: "system",
+            domainLabel: "系统",
           },
         ],
       },
-    ],
-  },
-  {
-    key: "system",
-    label: "系统",
-    tag: "L1 底座",
-    icon: ic(DatabaseOutlined),
-    defaultPath: "/foundation/master-data",
-    group: "system",
-    sections: [
       {
         title: "主数据与权限内控",
         items: [
@@ -646,8 +639,17 @@ export const ALL_NAV_ITEMS: NavItem[] = NAV_DOMAINS.flatMap((d) =>
 export function canonicalPath(pathname: string): string {
   const path = pathname.split("?")[0];
   switch (path) {
+    case "/foundation/originals-architecture":
+    case "/evidence/bank":
+    case "/evidence/input":
+    case "/evidence/output":
+    case "/evidence/other":
+      return "/evidence/upload";
     case "/workbench":
       return "/";
+    case "/coffee/inventory":
+    case "/coffee/inventory/":
+      return "/coffee/inventory/finished";
     case "/coffee/procurement":
     case "/coffee/purchase/finished":
     case "/coffee/purchase/consumable":

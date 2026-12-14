@@ -85,7 +85,7 @@ def test_authenticated_monitor_shows_production_runtime_without_connection_detai
     })
     app = create_app(settings)
     db = Mock()
-    db.execute.return_value.one.return_value = ("18.1", "42 MB")
+    db.execute.return_value.one.side_effect = [("18.1", "42 MB", 42_000_000), (0, 0), (0, None)]
     db.execute.return_value.fetchall.return_value = []
     db.execute.return_value.scalar.return_value = 0
     monkeypatch.setattr("app.main.check_db_health", lambda _: (True, "0034_advance_split"))
@@ -98,6 +98,8 @@ def test_authenticated_monitor_shows_production_runtime_without_connection_detai
         data = response.json()
         assert data["app_port"] == 8087
         assert data["db"]["version"] == "18.1"
+        assert data["capacity"]["business"]["used_bytes"] == 42_000_000
+        assert data["capacity"]["business"]["used_pct"] == 8.4
         assert data["alembic_revision"] == "0034_advance_split"
         runtime = data["runtime"]
         assert runtime["environment"] == "production"
@@ -126,3 +128,120 @@ def test_runtime_local_install_does_not_claim_neon_or_cloud_run(monkeypatch):
     assert runtime["database"] == "PostgreSQL"
     assert runtime["server"] != "Google Cloud Run"
     assert runtime["revision"] is None and runtime["storage_protocol"] is None
+
+
+def test_architecture_r2_upload_rejects_local_and_parses_original_without_auto_posting(monkeypatch):
+    import asyncio
+    from datetime import datetime, timezone
+    from io import BytesIO
+    from types import SimpleNamespace
+    from fastapi import UploadFile
+    from app.modules.evidence.router import upload_evidence_file
+    from app.modules.evidence import service as evidence_service
+
+    archive = Mock(return_value=(SimpleNamespace(
+        id=1, entity_id=None, sha256="a" * 64, storage_backend="r2",
+        object_key="originals/aa/aa/" + "a" * 64, original_filename="bank.csv",
+        content_type="text/csv", byte_size=5, file_category="bank_statement",
+        uploaded_by=1, verified_at=None, created_at=datetime.now(timezone.utc),
+    ), False))
+    now = datetime.now(timezone.utc)
+    process = Mock(return_value=SimpleNamespace(
+        id=8, batch_code="RAW-TEST", entity_id=None, batch_type="archive_raw",
+        evidence_file_id=1, template_id=None, status="uploaded",
+        total_rows=1, valid_rows=0, error_rows=0, summary_json={}, created_by=1,
+        confirmed_by=None, confirmed_at=None, posted_by=None, posted_at=None,
+        rejected_reason=None, created_at=now, updated_at=now,
+    ))
+    monkeypatch.setattr(evidence_service, "archive_evidence_file", archive)
+    monkeypatch.setattr(evidence_service, "process_archived_evidence_file", process)
+    kwargs = dict(file_category="bank_statement", entity_id=None, auto_process=True,
+                  require_r2=True, period_code="2026-11", actor=Mock(), db=Mock())
+    with pytest.raises(AppError) as exc:
+        asyncio.run(upload_evidence_file(
+            file=UploadFile(BytesIO("交易日期,金额\n2026-11-15,1\n".encode()), filename="bank.csv"),
+            storage=SimpleNamespace(backend_name="local"), **kwargs))
+    assert exc.value.code == "R2_REQUIRED"
+    archive.assert_not_called()
+    result = asyncio.run(upload_evidence_file(
+        file=UploadFile(BytesIO("交易日期,金额\n2026-11-15,1\n".encode()), filename="bank.csv"),
+        storage=SimpleNamespace(backend_name="r2"), **kwargs))
+    assert result.file.storage_backend == "r2"
+    assert result.auto_processed_batch.batch_type == "archive_raw"
+    assert result.auto_processed_batch.status == "uploaded"
+    assert result.archive_parse_error is None
+    archive.assert_called_once()
+    process.assert_called_once()
+    assert process.call_args.kwargs["auto_process"] is False
+
+    process.side_effect = AppError("ARCHIVE_PARSE_FAILED", "cannot parse")
+    failed = asyncio.run(upload_evidence_file(
+        file=UploadFile(BytesIO("\u4ea4\u6613\u65e5\u671f,\u91d1\u989d\n2026-11-15,1\n".encode()), filename="bank.csv"),
+        storage=SimpleNamespace(backend_name="r2"), **kwargs))
+    assert failed.file.id == result.file.id and failed.auto_processed_batch is None
+    assert failed.archive_parse_error == "cannot parse"
+    kwargs["db"].rollback.assert_called_once()
+
+
+def test_original_period_policy_rejects_mixed_or_missing_dates():
+    from app.modules.evidence.periods import inspect_upload, inferred_code
+    from datetime import date
+    def check(text, period):
+        return inspect_upload(text.encode(), "bank.csv", "bank_statement", period)
+    result = check("交易日期,金额\n2026-10-31,1\n", "INIT")
+    assert result["period_end"] == date(2026,10,31)
+    result = check("交易日期,金额\n2026-11-30,1\n", "2026-11")
+    assert result["period_rows"] == 1
+    for data, code in [
+        ("交易日期,金额\n2026-11-01,1\n", "INIT"),
+        ("交易日期,金额\n2026-10-31,1\n2026-11-01,2\n", "2026-11"),
+        ("交易日期,金额\n2026-12-01,1\n", "2026-11"),
+        ("交易日期,金额\n,1\n", "2026-11"),
+        ("交易日期,金额\n2026-10-31,1\n", "2026-10"),
+    ]:
+        with pytest.raises(AppError):
+            check(data, code)
+    assert inferred_code(date(2026,10,31),date(2026,11,1)) == "MIXED"
+    assert inferred_code(date(2026,1,1),date(2026,10,31)) == "INIT"
+
+
+def test_period_auto_inference_uses_file_dates_and_blocks_mixed():
+    from app.modules.evidence.periods import inspect_upload
+    def read(body, code=None):
+        return inspect_upload(body.encode(), "bank.csv", "bank_statement", code)
+    assert read("交易日期,金额\n2026-10-31,1\n")["period_code"] == "INIT"
+    assert read("交易日期,金额\n2026-11-02,1\n2026-11-29,2\n")["period_code"] == "2026-11"
+    assert read("交易日期,金额\n2026-12-01,1\n")["period_code"] == "2026-12"
+    for body in ["交易日期,金额\n2026-10-31,1\n2026-11-01,2\n", "交易日期,金额\n2026-11-30,1\n2026-12-01,2\n", "交易日期,金额\n,1\n"]:
+        with pytest.raises(AppError):
+            read(body)
+    with pytest.raises(AppError):
+        read("交易日期,金额\n2026-11-30,1\n", "2026-12")
+
+
+def test_quick_import_detects_types_from_contents():
+    from types import SimpleNamespace
+    from io import BytesIO
+    from openpyxl import Workbook
+    from app.modules.evidence.periods import detect_category, inspect_upload
+    from test_invoice_workbook import workbook
+    entity = SimpleNamespace(id=42, name="本公司", tax_id="A")
+    bank = "交易日期,流水号,金额\n2026-11-20,ABC,10\n".encode()
+    assert detect_category(bank, "任意.csv", []) == ("bank_statement", None)
+    assert inspect_upload(bank, "任意.csv", "bank_statement")["period_code"] == "2026-11"
+    assert detect_category(workbook("input"), "任意.xlsx", [entity]) == ("invoice_input", 42)
+    assert detect_category(workbook("output"), "任意.xlsx", [entity]) == ("invoice_output", 42)
+    wb = Workbook()
+    wb.active.append(["订单号","下单时间","销售渠道","货品编码","分摊后金额"])
+    wb.active.append(["A","2026-11-20","店铺","SKU1",40.7])
+    buf = BytesIO()
+    wb.save(buf)
+    with pytest.raises(AppError, match="原版"):
+        detect_category(buf.getvalue(), "任意.xlsx", [])
+    from test_sales_original_template import workbook as sales_workbook
+    assert detect_category(sales_workbook([40.7]), "任意.xlsx", []) == ("sales_ledger", None)
+    assert inspect_upload(sales_workbook([40.7]), "任意.xlsx", "sales_ledger")["period_code"] == "2026-11"
+    with pytest.raises(AppError):
+        detect_category(workbook("input"), "销项.xlsx", [])
+    with pytest.raises(AppError):
+        detect_category(b"x,y\n1,2\n", "销售单.csv", [])

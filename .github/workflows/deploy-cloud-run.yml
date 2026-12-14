@@ -34,13 +34,20 @@ jobs:
         working-directory: backend
         run: python -m pip install --disable-pip-version-check -r requirements.txt
 
-      - name: Check production targets and R2 access, then initialize Neon schema
+      - name: Check production targets and R2 access, then migrate approved schemas
         working-directory: backend
         env:
           APP_ENV: production
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL: ${{ secrets.SUPABASE_BUSINESS_DATABASE_URL }}
           AUTH_SECRET_KEY: ${{ secrets.AUTH_SECRET_KEY }}
-          EXPECTED_NEON_HOST: ${{ vars.NEON_DB_HOST }}
+          DB_PROVIDER: supabase
+          RAW_DB_ENABLED: "true"
+          DUAL_DB_CUTOVER_APPROVED: "true"
+          SUPABASE_BUSINESS_PROJECT_REF: moltgkfigzzpnpcbhmxt
+          SUPABASE_RAW_PROJECT_REF: zkklsljbsnxxdjaydbxt
+          RAW_DATABASE_URL: ${{ secrets.SUPABASE_ORIGINALS_DATABASE_URL }}
+          DATABASE_MIGRATION_URL: ${{ secrets.SUPABASE_BUSINESS_MIGRATION_URL }}
+          RAW_MIGRATION_DATABASE_URL: ${{ secrets.SUPABASE_ORIGINALS_MIGRATION_URL }}
           BUCKET: ${{ vars.R2_BUCKET }}
           PROJECT: ${{ vars.GCP_PROJECT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -50,7 +57,8 @@ jobs:
           python - <<'PY'
           import os
           import sys
-          from sqlalchemy.engine import make_url
+          from app.core.deployment_targets import production_targets, check_raw_runtime_permissions, check_business_runtime_permissions
+          from sqlalchemy import create_engine
           import boto3
           from botocore.exceptions import ClientError
           from alembic import command
@@ -60,11 +68,10 @@ jobs:
               sys.exit("Unexpected production project or bucket")
           if os.environ["ENDPOINT"].rstrip("/") != "https://6023c5c1a7870ab69144389d71bca0a8.r2.cloudflarestorage.com":
               sys.exit("Unexpected R2 account")
-          url = make_url(os.environ["DATABASE_URL"].strip())
-          if (url.host != os.environ["EXPECTED_NEON_HOST"]
-                  or url.host != "ep-calm-poetry-bib77h2p-pooler.c-5.ap-southeast-1.aws.neon.tech" or url.database != "neondb"
-                  or {"host", "hostaddr", "service", "dbname"}.intersection(url.query)):
-              sys.exit("Unexpected production Neon database")
+          try:
+              targets = production_targets(os.environ)
+          except ValueError as exc:
+              sys.exit(str(exc))
           s3 = boto3.client("s3", region_name="auto", endpoint_url=os.environ["ENDPOINT"],
               aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"], aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"])
           try:
@@ -73,11 +80,25 @@ jobs:
           except ClientError as exc:
               raise SystemExit("R2 listing failed: " + exc.response["Error"]["Code"]) from None
 
-          # DDL uses the direct connection. The application keeps its pooled URL.
-          host = url.host.replace("-pooler.", ".", 1)
-          direct = url.set(host=host, drivername="postgresql+psycopg")
-          os.environ["ALEMBIC_DATABASE_URL"] = direct.render_as_string(hide_password=False)
+          # Gate both targets before any migration. DB02 first; an idempotent
+          # schema upgrade must succeed before the new application can publish references.
+          if targets["raw_enabled"]:
+              os.environ["RAW_ALEMBIC_DATABASE_URL"] = targets["raw_migration"].render_as_string(hide_password=False)
+              command.upgrade(Config("alembic-evidence.ini"), "head")
+          os.environ["ALEMBIC_DATABASE_URL"] = targets["business_migration"].render_as_string(hide_password=False)
           command.upgrade(Config("alembic.ini"), "head")
+          if targets["raw_enabled"]:
+              # Check the actual runtime role after migration using only read-only privilege queries.
+              for url, check in (
+                    (targets["business"], check_business_runtime_permissions),
+                    (targets["raw"], check_raw_runtime_permissions)):
+                  engine = create_engine(url, hide_parameters=True)
+                  try:
+                      with engine.connect() as conn:
+                          check(conn)
+                  finally:
+                      engine.dispose()
+              print("Dual application role checks passed")
           PY
 
       - name: Authenticate to Google Cloud with Workload Identity Federation
@@ -108,8 +129,11 @@ jobs:
             STORAGE_BACKEND=r2
             R2_ENDPOINT_URL=${{ vars.R2_ENDPOINT_URL }}
             R2_BUCKET=${{ vars.R2_BUCKET }}
-            DATABASE_URL=${{ secrets.DATABASE_URL }}
+            DATABASE_URL=${{ secrets.SUPABASE_BUSINESS_DATABASE_URL }}
+            RAW_DB_ENABLED=true
+            RAW_DATABASE_URL=${{ secrets.SUPABASE_ORIGINALS_DATABASE_URL }}
             AUTH_SECRET_KEY=${{ secrets.AUTH_SECRET_KEY }}
             R2_ACCESS_KEY_ID=${{ secrets.R2_ACCESS_KEY_ID }}
             R2_SECRET_ACCESS_KEY=${{ secrets.R2_SECRET_ACCESS_KEY }}
             R2_REGION=auto
+

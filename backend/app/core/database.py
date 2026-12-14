@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 from collections.abc import Generator
+from time import perf_counter
 
-from sqlalchemy import Engine, MetaData, create_engine, text
+from sqlalchemy import Engine, MetaData, create_engine, event, text
+from sqlalchemy.pool import QueuePool
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from app.core.config import Settings, get_settings
+from app.core.performance import current_metrics
 
 NAMING_CONVENTION = {
     "ix": "ix_%(column_0_label)s",
@@ -22,9 +25,64 @@ class Base(DeclarativeBase):
     metadata = MetaData(naming_convention=NAMING_CONVENTION)
 
 
+class TimedQueuePool(QueuePool):
+    """Measure checkout including queue wait, pre-ping and new connections."""
+
+    def connect(self):
+        metrics = current_metrics.get()
+        if metrics is None:
+            return super().connect()
+        started = perf_counter()
+        metrics.acquisition_count += 1
+        try:
+            return super().connect()
+        except BaseException:
+            metrics.acquisition_errors += 1
+            raise
+        finally:
+            metrics.acquisition_seconds += perf_counter() - started
+
+
+def _record_sql(context, failed: bool = False) -> None:
+    if context is None:
+        return
+    measurement = getattr(context, "_work_os_sql_measurement", None)
+    if measurement is not None:
+        metrics, started = measurement
+        context._work_os_sql_measurement = None
+        metrics.record_sql(perf_counter() - started, failed)
+
+
 def build_engine(database_url: str) -> Engine:
-    """Create a SQLAlchemy 2 PostgreSQL engine."""
-    return create_engine(database_url, pool_pre_ping=True, future=True)
+    """Create a PostgreSQL engine without weakening stale-connection checks."""
+    settings = get_settings()
+    result = create_engine(
+        database_url,
+        poolclass=TimedQueuePool,
+        pool_pre_ping=True,
+        pool_size=settings.db_pool_size,
+        max_overflow=settings.db_max_overflow,
+        pool_timeout=settings.db_pool_timeout,
+        pool_recycle=settings.db_pool_recycle,
+        pool_use_lifo=settings.db_pool_use_lifo,
+        future=True,
+    )
+
+    @event.listens_for(result, "before_cursor_execute")
+    def before_cursor_execute(conn, cursor, statement, parameters, context, executemany):
+        metrics = current_metrics.get()
+        if metrics is not None:
+            context._work_os_sql_measurement = (metrics, perf_counter())
+
+    @event.listens_for(result, "after_cursor_execute")
+    def after_cursor_execute(conn, cursor, statement, parameters, context, executemany):
+        _record_sql(context)
+
+    @event.listens_for(result, "handle_error")
+    def handle_error(exception_context):
+        _record_sql(exception_context.execution_context, failed=True)
+
+    return result
 
 
 def build_session_factory(engine: Engine) -> sessionmaker[Session]:
@@ -47,8 +105,7 @@ def get_db() -> Generator[Session, None, None]:
 
 
 def check_db_health(db: Session) -> tuple[bool, str | None]:
-    """Verify PostgreSQL connectivity and fetch current Alembic revision."""
-    db.execute(text("SELECT 1"))
+    """Fetch the Alembic revision; successful execution also verifies connectivity."""
     revision = db.execute(
         text(
             "SELECT version_num FROM alembic_version LIMIT 1"

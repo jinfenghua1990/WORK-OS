@@ -165,8 +165,8 @@ def test_evidence_sha256_dedup_and_six_stage_import_state_machine(stage1_client)
     # 2. Six-stage import using real Desktop\数据 standard CSV column headers
     csv_text = (
         "交易日期,收支方向,金额,账户,流水号,币种,摘要\n"
-        f"2026-12-08,收入,10000.00,1394,BK_{suffix}_01,CNY,天猫结算回款\n"
-        f"2026-12-08,支出,1700.236,1394,BK_{suffix}_02,CNY,尾差预警测试\n"
+        f"2026-12-08 12:00:01,收入,10000.00,1394,BK_{suffix}_01,CNY,天猫结算回款\n"
+        f"2026-12-08 12:00:02,支出,1700.236,1394,BK_{suffix}_02,CNY,尾差预警测试\n"
     ).encode("utf-8-sig")
 
     up = client.post(
@@ -230,8 +230,8 @@ def test_evidence_sha256_dedup_and_six_stage_import_state_machine(stage1_client)
     # 2b. Re-uploading duplicate source_key + filename year mismatch triggers auto-dedup & cross-year warning
     dup_csv = (
         "交易日期,收支方向,金额,账户,流水号,币种,摘要\n"
-        f"2026-12-08,收入,10000.00,1394,BK_{suffix}_01,CNY,重复回款自动去重\n"
-        f"2026-12-08,支出,-50.00,1394,BK_{suffix}_NEW,CNY,新负数红冲测试\n"
+        f"2026-12-08 12:00:01,收入,10000.00,1394,BK_{suffix}_01,CNY,重复回款自动去重\n"
+        f"2026-12-08 12:00:03,支出,-50.00,1394,BK_{suffix}_NEW,CNY,新负数红冲测试\n"
     ).encode("utf-8-sig")
     dup_up = client.post(
         "/api/v1/evidence/import-batches/upload",
@@ -396,3 +396,4 @@ def test_original_archive_batch_summary_and_original_grid(stage1_client) -> None
     downloaded = client.get(f"/api/v1/evidence/files/{file_id}/download")
     assert downloaded.status_code == 200
     assert downloaded.content == original
+

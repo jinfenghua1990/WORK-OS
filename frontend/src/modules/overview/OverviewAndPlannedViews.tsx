@@ -10,6 +10,7 @@ import {
 } from "@ant-design/icons";
 import { useCallback, useEffect, useState } from "react";
 import type { NavItem } from "../../app/navigation";
+import { DatabaseCapacityPanel } from "./DatabaseCapacity";
 import {
   l1Api,
   type HealthResponse,
@@ -179,6 +180,7 @@ export function CockpitPage({ onNavigate }: { onNavigate: (path: string) => void
             </div>
           ))}
         </dl>
+        <DatabaseCapacityPanel report={monitor?.capacity} stale={monitorError} />
         <div className="kpi-grid-4">
           <div className="card kpi-card">
             <div className="kpi-top">
@@ -313,7 +315,6 @@ const PATH_STAGE_MAP: Record<string, string> = {
   "/treasury/expenses": "阶段 3（L3 费用归集与分摊）",
   "/treasury/advances": "阶段 3（L3 见票报销 · 无票禁建）",
   "/treasury/tax-recon": "阶段 3（L3 13% 一般纳税人总池未开票滚存）",
-  "/coffee/inventory": "阶段 4（L4 咖啡采购入库与 库存批次）",
   "/coffee/purchase/finished": "阶段 4（L4 采购正品与运费分摊）",
   "/coffee/purchase/consumable": "阶段 4（L4 采购耗材与到货入库）",
   "/coffee/items": "阶段 4（L4 货品档案：成品 / 耗材 / 仓库主档）",

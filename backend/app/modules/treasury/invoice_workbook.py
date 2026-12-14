@@ -9,7 +9,7 @@ from openpyxl import load_workbook
 
 MAX_ROWS = 100_000
 MAX_BYTES = 30 * 1024 * 1024
-PLACEHOLDERS = {"", "-", "--", "—", "——", "/", "—"}
+PLACEHOLDERS = {"", "-", "--", "—", "——", "/"}
 
 def txt(value):
     return "" if value is None else str(value).strip()

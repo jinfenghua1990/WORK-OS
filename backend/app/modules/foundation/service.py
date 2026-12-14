@@ -398,17 +398,25 @@ def reset_password(db: Session, user_id: int, req: PasswordResetRequest, actor: 
 
 
 def create_entity(db: Session, req: EntityCreateRequest, actor: CurrentUser) -> Entity:
-    if db.execute(select(Entity).where(Entity.code == req.code)).scalar_one_or_none():
-        raise AppError("DUPLICATE_ENTITY", f"主体编码 {req.code} 已存在", status_code=409)
+    normalized_tax_id = normalize_tax_id(req.tax_id)
+    entity_code = (req.code or normalized_tax_id or "").strip().upper()
+    if len(entity_code) < 2 or len(entity_code) > 32:
+        raise AppError("INVALID_ENTITY_TAX_ID", "请提供有效的纳税人识别号（2-32位）", status_code=400)
+    if db.execute(select(Entity).where(Entity.code == entity_code)).scalar_one_or_none():
+        raise AppError("DUPLICATE_ENTITY", f"税号/主体标识 {entity_code} 已存在", status_code=409)
+    if normalized_tax_id:
+        duplicate_tax = db.execute(select(Entity).where(Entity.tax_id == normalized_tax_id)).scalar_one_or_none()
+        if duplicate_tax:
+            raise AppError("DUPLICATE_ENTITY_TAX_ID", f"税号 {normalized_tax_id} 已登记为「{duplicate_tax.name}」", status_code=409)
     if req.base_currency != "CNY":
         raise AppError("CNY_REQUIRED", "仅支持人民币", status_code=400)
     if not db.execute(select(Currency).where(Currency.code == req.base_currency)).scalar_one_or_none():
         raise AppError("INVALID_CURRENCY", f"币种 {req.base_currency} 不存在", status_code=400)
 
     entity = Entity(
-        code=req.code,
+        code=entity_code,
         name=req.name.strip(),
-        tax_id=normalize_tax_id(req.tax_id),
+        tax_id=normalized_tax_id,
         taxpayer_type=req.taxpayer_type,
         base_currency=req.base_currency,
         created_by=actor.id,

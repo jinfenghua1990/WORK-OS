@@ -286,6 +286,7 @@ def test_finance_reconciliation_conservative_matching_manual_and_release(pg_clie
     assert recon0["summary"]["personal_advance_status"] == "unlinked"
     assert recon0["summary"]["invoice_status"] == "unobtained"
     assert recon0["summary"]["payment_status"] == "unlinked"
+    assert recon0["summary"]["personal_payment_status"] == "unknown"
     assert recon0["summary"]["overall_status"] == "incomplete"
 
     # Create real public treasury Input Invoice (120.00) + second Input Invoice (80.00)
@@ -314,6 +315,12 @@ def test_finance_reconciliation_conservative_matching_manual_and_release(pg_clie
     )
     assert inv1.status_code == 200, inv1.text
     inv1_id = inv1.json()["id"]
+    coffee_line = next(x["id"] for x in c.get("/api/v1/foundation/business-lines").json() if x["code"] == "coffee")
+    def allocate_coffee(invoice_id, net, tax):
+        result = c.put(f"/api/v1/business-bridge/finance/invoices/{invoice_id}/allocations", json={
+            "version": 0, "reason": "测试会计分配", "splits": [{"business_line_id": coffee_line, "net": net, "tax": tax}]})
+        assert result.status_code == 200, result.text
+    allocate_coffee(inv1_id, "106.19", "13.81")
 
     # Create personal advance (draft -> pending_approval) referencing inv1 and order_no
     adv = c.post(
@@ -336,6 +343,7 @@ def test_finance_reconciliation_conservative_matching_manual_and_release(pg_clie
     # 17. Personal advance pending_approval is NOT paid!
     assert recon1["summary"]["expense_status"] == "in_review"
     assert recon1["summary"]["payment_status"] == "unpaid"
+    assert recon1["summary"]["personal_payment_status"] == "unpaid"
     # 19. Partial invoice (120 < 200) -> partial
     assert recon1["summary"]["invoice_status"] == "partial"
 
@@ -355,6 +363,7 @@ def test_finance_reconciliation_conservative_matching_manual_and_release(pg_clie
             "lines": [{"item_name": "咖啡胶囊", "tax_rate": "0.13", "amount_excl_tax": "70.80", "tax_amount": "9.20"}],
         },
     ).json()
+    allocate_coffee(inv2.json()["id"], "70.80", "9.20")
     lk2 = c.post(
         f"/api/v1/coffee/purchase-sources/{src_id}/finance-links",
         json={"link_kind": "invoice", "target_id": inv2["id"], "linked_amount": "80.00", "match_basis": "分批补开发票"},

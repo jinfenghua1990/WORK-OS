@@ -11,10 +11,11 @@ from app.modules.foundation.models import BusinessLine, Entity, User
 from app.modules.foundation.service import write_audit_log
 from app.modules.ledger.models import AccountingPeriod
 from app.modules.ledger.service import ensure_period_open
-from app.modules.evidence.models import ImportRawRow
+from app.modules.evidence.invoice_projection import invoice_display_fields
 from app.modules.treasury.models import Invoice, InvoiceLine
 from .models import scope, targets, alloc, classify, revisions
 from .rules import validate_splits, state
+from app.modules.coffee.invoice_pool import coffee_lines, coffee_requires_claim, coffee_cap_expression, coffee_used_expression, coffee_pool_view
 
 router = APIRouter(prefix="/api/v1/business-bridge", tags=["business-bridge"])
 FINANCE = ("owner","finance_approver","finance_clerk")
@@ -166,9 +167,14 @@ def allocation_view(db,a,blocked=False):
             "claimed_at":child["created_at"].isoformat() if child["created_at"] else None,
             "claimed_by_name":getattr(owner,"display_name",None) if owner else None})
     claim_status="blocked_red" if blocked else ("claimed" if children else "unclaimed")
-    return {**money_dict(a),"business_line_code":line.code,"business_line_name":line.name,
+    view={**money_dict(a),"business_line_code":line.code,"business_line_name":line.name,
         "classification_status":status,"classifications":[money_dict(x) for x in children],
         "claim_status":claim_status,"claim_targets":claimed}
+    if line.code=="coffee":
+        inv=invoice(db,a["invoice_id"])
+        if inv.direction=="input":
+            view.update(coffee_pool_view(db,inv))
+    return view
 
 def red_blocked(inv):
     """A red invoice without its blue invoice cannot enter a project archive."""
@@ -190,10 +196,11 @@ def finance_view(db,inv):
     if inv.direction=="output" and not any(v["business_line_code"]=="exhibition" for v in views): claim_status="not_required"
     elif red_blocked(inv): claim_status="blocked_red"
     elif not views: claim_status="unassigned_business"
-    elif shared_only: claim_status="not_required"
-    elif status=="assigned" and all(v["claim_targets"] or v["business_line_code"]=="shared" or (inv.direction=="output" and v["business_line_code"]!="exhibition") for v in views): claim_status="claimed"
+    elif shared_only or (views and all(v["business_line_code"]=="shared" or (v["business_line_code"]=="coffee" and v["claim_status"]=="not_required") for v in views)): claim_status="not_required"
+    elif status=="assigned" and all((v["claim_status"] in {"claimed","not_required"} if v["business_line_code"]=="coffee" else bool(v["claim_targets"]) or v["business_line_code"]=="shared" or (inv.direction=="output" and v["business_line_code"]!="exhibition")) for v in views): claim_status="claimed"
     else: claim_status="available"
     first=claims[0] if claims else None
+    purchase_refs=[p for v in views for p in v.get("coffee_purchase_links",[])]
     return {"id":inv.id,"entity_id":inv.entity_id,"invoice_no":inv.invoice_no,"invoice_type":inv.invoice_type,"direction":inv.direction,
         "issue_date":inv.issue_date,"counterparty_name":inv.counterparty_name,"currency":inv.currency_code,
         "item_summary":item_summary,"is_red":inv.is_red,"original_invoice_no":inv.original_invoice_no,
@@ -204,43 +211,15 @@ def finance_view(db,inv):
         "business_line_name":"/".join(dict.fromkeys([v["business_line_name"] for v in views])) or None,
         "claim_status":claim_status,
         "claimed_project_id":first["target_id"] if first else None,
-        "claimed_project_code":first["code"] if first else None,
-        "claimed_project_name":first["name"] if first else None,
+        "claimed_project_code":first["code"] if first else (" / ".join(p["order_no"] for p in purchase_refs) or None),
+        "claimed_project_name":first["name"] if first else ("咖啡采购" if purchase_refs else None),
         "claimed_at":first["claimed_at"] if first else None,
         "claimed_by_name":first["claimed_by_name"] if first else None,
         "allocations":views}
 
 
-def raw_invoice_fields_for(db, invoices):
-    """Project archived source cells for invoice list views without changing the source archive."""
-    batch_ids=sorted({inv.import_batch_id for inv in invoices if inv.import_batch_id is not None})
-    if not batch_ids:return {}
-    grouped:dict[tuple[int,str],dict[str,dict[str,object]]]={}
-    for raw in db.execute(select(ImportRawRow).where(ImportRawRow.batch_id.in_(batch_ids))
-            .order_by(ImportRawRow.row_number)).scalars():
-        payload=raw.raw_data or {}
-        fields=payload.get("fields",payload) if isinstance(payload,dict) else None
-        if not isinstance(fields,dict):continue
-        number=str(fields.get("数电发票号码") or "").strip()
-        if number in {"","-","--","—","——","/"}:number=str(fields.get("发票号码") or "").strip()
-        if not number:continue
-        kind="base" if payload.get("sheet")=="发票基础信息" else "detail"
-        bucket=grouped.setdefault((raw.batch_id,number),{"base":{},"detail":{}})[kind]
-        for name,value in fields.items():
-            text="" if value is None else str(value).strip()
-            if not text:continue
-            if kind=="base":bucket[name]=text
-            else:
-                values=bucket.setdefault(name,[])
-                if text not in values:values.append(text)
-    result={}
-    for key,parts in grouped.items():
-        merged={str(k):str(v) for k,v in parts["base"].items()}
-        for name,values in parts["detail"].items():
-            joined=" / ".join(values) if isinstance(values,list) else str(values)
-            merged[f"明细{name}" if name in {"金额","税额","价税合计"} else name]=joined
-        result[key]=merged
-    return result
+def raw_invoice_fields_for(db, invoices, storage=None):
+    return invoice_display_fields(db, invoices, storage)
 
 def claimed_exists():
     return select(classify.c.id).select_from(classify).join(alloc,classify.c.allocation_id==alloc.c.id).where(
@@ -315,11 +294,15 @@ def finance_conditions(direction,entity_id=None,assignment="all",business_line_i
     blocked=and_(Invoice.is_red.is_(True),Invoice.original_invoice_id.is_(None))
     shared_lines=select(BusinessLine.id).where(BusinessLine.code=="shared")
     meeting_lines=select(BusinessLine.id).where(BusinessLine.code=="exhibition")
-    requires_claim=or_(and_(Invoice.direction=="input",alloc.c.business_line_id.notin_(shared_lines)),and_(Invoice.direction=="output",alloc.c.business_line_id.in_(meeting_lines)))
+    generic_requires_claim=or_(and_(Invoice.direction=="input",alloc.c.business_line_id.notin_(shared_lines),
+            alloc.c.business_line_id.notin_(coffee_lines())),and_(Invoice.direction=="output",alloc.c.business_line_id.in_(meeting_lines)))
+    coffee_required=coffee_requires_claim()
+    requires_claim=or_(generic_requires_claim,coffee_required)
     nonshared=select(alloc.c.id).where(alloc.c.invoice_id==Invoice.id,alloc.c.active.is_(True),requires_claim).exists()
+    generic_unclaimed=~select(classify.c.id).where(classify.c.allocation_id==alloc.c.id,classify.c.active.is_(True)).exists()
     unclaimed_nonshared=select(alloc.c.id).where(alloc.c.invoice_id==Invoice.id,alloc.c.active.is_(True),
-        requires_claim,
-        ~select(classify.c.id).where(classify.c.allocation_id==alloc.c.id,classify.c.active.is_(True)).exists()).exists()
+        or_(and_(generic_requires_claim,generic_unclaimed),
+            and_(coffee_required,coffee_used_expression()<coffee_cap_expression()))).exists()
     meeting=select(alloc.c.id).where(alloc.c.invoice_id==Invoice.id,alloc.c.active.is_(True),
         alloc.c.business_line_id.in_(meeting_lines)).exists()
     claimable=or_(Invoice.direction=="input",and_(Invoice.direction=="output",meeting))
@@ -404,6 +387,15 @@ def replace_allocations(db, inv, p, u):
     if before==after and inv.business_line_id==mirror:
         return
     guard_reimbursement(db,inv)
+    # A live coffee purchase association is protected exactly like a project claim.
+    from app.modules.coffee.models import CoffeePurchaseFinanceLink
+    coffee_ids=set(db.scalars(coffee_lines()).all())
+    old_coffee=[(x["business_line_id"], x["net"], x["tax"]) for x in old if x["business_line_id"] in coffee_ids]
+    new_coffee=[(x["business_line_id"], x["net"], x["tax"]) for x in data if x["business_line_id"] in coffee_ids]
+    if old_coffee and old_coffee!=new_coffee and db.execute(select(CoffeePurchaseFinanceLink.id).where(
+            CoffeePurchaseFinanceLink.target_id==inv.id,CoffeePurchaseFinanceLink.link_kind=="invoice",
+            CoffeePurchaseFinanceLink.status=="active")).first():
+        fail("COFFEE_PURCHASE_LINKED","已有咖啡采购领取，请先解除采购财务关联，再调整会计分配")
     # Do not erase a project's work silently. Finance must first ask that project to revoke its own classifications.
     if any(classifications(db,a["id"]) for a in old):fail("CLASSIFIED","已有项目分类，请先由项目撤回内部分类")
     db.execute(update(alloc).where(alloc.c.invoice_id==inv.id,alloc.c.active.is_(True)).values(active=False))
@@ -431,7 +423,8 @@ def inbox(entity_id:int,business_line_id:int,claim:str=Query("all",pattern="^(al
     # 公共分摊由财务直接归属，不进入任何项目的发票池。
     line_code=active_line(db,business_line_id).code
     if line_code=="shared":return []
-    if direction=="output" and line_code!="exhibition":fail("OUTPUT_CLAIM_SCOPE","仅会务会议开放单独的开具发票归属池",422)
+    coffee_sales_read_only = direction == "output" and line_code == "coffee" and claim == "all"
+    if direction=="output" and line_code!="exhibition" and not coffee_sales_read_only:fail("OUTPUT_CLAIM_SCOPE","咖啡销项仅支持全部归属发票只读查看，其他业务仅会务开放销项领取",422)
     q=select(alloc).join(Invoice,Invoice.id==alloc.c.invoice_id).where(Invoice.entity_id==entity_id,
       Invoice.direction==direction,
       alloc.c.business_line_id==business_line_id,alloc.c.active.is_(True),alloc.c.id>after_id)
@@ -443,9 +436,14 @@ def inbox(entity_id:int,business_line_id:int,claim:str=Query("all",pattern="^(al
         q=q.where(~private)
     taken=select(classify.c.id).where(classify.c.allocation_id==alloc.c.id,classify.c.active.is_(True)).exists()
     blocked=and_(Invoice.is_red.is_(True),Invoice.original_invoice_id.is_(None))
-    if claim=="claimed": q=q.where(taken,~blocked)
-    elif claim=="unclaimed": q=q.where(~taken,~blocked)
-    elif claim=="blocked_red": q=q.where(blocked)
+    if line_code=="coffee" and direction=="input":
+        if claim=="claimed": q=q.where(coffee_requires_claim(),coffee_used_expression()>=coffee_cap_expression())
+        elif claim=="unclaimed": q=q.where(coffee_requires_claim(),coffee_used_expression()<coffee_cap_expression())
+        elif claim=="blocked_red": q=q.where(blocked)
+    else:
+        if claim=="claimed": q=q.where(taken,~blocked)
+        elif claim=="unclaimed": q=q.where(~taken,~blocked)
+        elif claim=="blocked_red": q=q.where(blocked)
     page=rows(db,q.order_by(alloc.c.id).limit(limit))
     # 红冲状态与「发票税务」台账同口径：蓝票按被有效红票冲减的金额判定部分/全额红冲。
     red_refs:dict[int,list[tuple[str,Decimal]]]={}
@@ -463,6 +461,8 @@ def inbox(entity_id:int,business_line_id:int,claim:str=Query("all",pattern="^(al
         item_summary="；".join([x["item_name"] for x in lines if x["item_name"]]) or i.remark or "—"
         tax_rates=sorted(set(str(x["tax_rate"]) for x in lines if x["tax_rate"] is not None))
         view=allocation_view(db,a,red_blocked(i))
+        if coffee_sales_read_only:
+            view["claim_status"] = "not_required"
         refs=red_refs.get(i.id,[])
         flushed=sum((x[1] for x in refs),Decimal("0"))
         if i.is_red:
@@ -486,6 +486,65 @@ def inbox(entity_id:int,business_line_id:int,claim:str=Query("all",pattern="^(al
             "red_flushed_amount":str(red_flushed),"red_offset_invoice_nos":[x[0] for x in refs],
             "is_red":i.is_red,"original_invoice_no":i.original_invoice_no,"version":version(db,i.id)})
     return result
+
+
+@router.get("/project/coffee-purchase-sources")
+def list_coffee_claim_sources(entity_id:int,business_line_id:int,search:str=Query("",max_length=120),
+        db:Session=Depends(get_db),u:CurrentUser=Depends(get_current_user)):
+    check_scope(db,u,entity_id,business_line_id)
+    if active_line(db,business_line_id).code!="coffee":
+        fail("LINE_INVALID","仅咖啡业务可领取到采购订单",422)
+    from app.modules.coffee.models import PurchaseSource, GoodsReceipt
+    posted=select(GoodsReceipt.id).where(GoodsReceipt.purchase_source_id==PurchaseSource.id,
+        GoodsReceipt.entity_id==entity_id,GoodsReceipt.status=="posted").exists()
+    q=select(PurchaseSource).where(PurchaseSource.entity_id==entity_id,posted)
+    if search.strip():
+        q=q.where(or_(PurchaseSource.platform_order_no.contains(search.strip(),autoescape=True),
+            PurchaseSource.supplier_name.contains(search.strip(),autoescape=True)))
+    return [{"id":p.id,"order_no":p.platform_order_no,"platform_code":p.platform_code,
+        "supplier_name":p.supplier_name,"paid_amount":str(p.paid_amount) if p.paid_amount is not None else None}
+        for p in db.scalars(q.order_by(PurchaseSource.id.desc()).limit(80)).all()]
+
+
+class CoffeePurchaseClaim(BaseModel):
+    entity_id:int
+    business_line_id:int
+    allocation_id:int
+    purchase_source_id:int
+    amount:str=Field(min_length=1,max_length=40)
+    reason:str=Field(min_length=1,max_length=500)
+
+
+@router.post("/project/coffee-purchase-claims")
+def claim_coffee_purchase(p:CoffeePurchaseClaim,db:Session=Depends(get_db),u:CurrentUser=Depends(get_current_user)):
+    check_scope(db,u,p.entity_id,p.business_line_id,True)
+    if active_line(db,p.business_line_id).code!="coffee":
+        fail("LINE_INVALID","仅咖啡业务可领取到采购订单",422)
+    if not p.reason.strip():fail("REASON","请填写领取原因",422)
+    a=db.execute(select(alloc).where(alloc.c.id==p.allocation_id)).mappings().first()
+    if not a:fail("ALLOC_NOT_FOUND","分配不存在",404)
+    inv=invoice(db,a["invoice_id"],True)
+    a=db.execute(select(alloc).where(alloc.c.id==p.allocation_id,alloc.c.active.is_(True)).with_for_update()).mappings().first()
+    if not a or a["business_line_id"]!=p.business_line_id or inv.entity_id!=p.entity_id or inv.direction!="input":
+        fail("SCOPE_MISMATCH","取得发票未分配到该咖啡经营主体",409)
+    from app.modules.coffee.models import PurchaseSource, GoodsReceipt
+    from app.modules.coffee.finance_recon_service import create_manual_finance_link
+    from app.modules.coffee.schemas import FinanceLinkCreateRequest
+    source=db.get(PurchaseSource,p.purchase_source_id)
+    if not source or source.entity_id!=p.entity_id or not db.execute(select(GoodsReceipt.id).where(
+        GoodsReceipt.purchase_source_id==source.id,GoodsReceipt.entity_id==p.entity_id,GoodsReceipt.status=="posted")).first():
+        fail("PURCHASE_SOURCE_INVALID","请选择当前主体实际已入库的采购订单",422)
+    # Amount is the absolute total for this order-invoice pair, not an additive request.
+    # The same submission is therefore idempotent.
+    try:
+        req=FinanceLinkCreateRequest(link_kind="invoice",target_id=inv.id,linked_amount=p.amount,
+                                     match_basis=p.reason.strip())
+    except (ValueError, AppError):
+        fail("INVALID_AMOUNT","请输入有效的正数含税领取金额，精确到分",422)
+    rec=create_manual_finance_link(db,source,req,u,project_claim=True)
+    return {"ok":True,"link_id":rec.id,"allocation_id":p.allocation_id,"source_id":source.id,
+            "order_no":source.platform_order_no,"amount":rec.linked_amount}
+
 
 @router.get("/project/targets")
 def list_targets(entity_id:int,business_line_id:int,db:Session=Depends(get_db),u:CurrentUser=Depends(get_current_user)):
@@ -597,6 +656,7 @@ def claim_batch_impl(p:Claim,db:Session,u:CurrentUser,*,cost_claim=False,commit=
     if not tgt: fail("TARGET_SCOPE","领取目标不属于该项目或主体",422)
     line=active_line(db,p.business_line_id)
     if line.code=="shared": fail("SHARED","公司公共不需要项目领取",422)
+    if line.code=="coffee": fail("COFFEE_PURCHASE_REQUIRED","咖啡取得发票请在收件箱选择实际采购订单领取",422)
     if not p.reason.strip(): fail("REASON","请填写领取原因",422)
 
     ids=list(dict.fromkeys(p.allocation_ids))

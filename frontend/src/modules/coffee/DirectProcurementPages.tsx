@@ -84,6 +84,13 @@ const payStatusText: Record<string, string> = {
   paid: "已付款",
   unlinked: "未关联",
 };
+const personalPayStatusLabel: Record<string, { text: string; color: string }> = {
+  paid: { text: "已付个人", color: "green" },
+  partial: { text: "部分支付", color: "orange" },
+  unpaid: { text: "缺支付到个人", color: "red" },
+  not_required: { text: "不适用", color: "default" },
+  unknown: { text: "待核实付款人或金额", color: "orange" },
+};
 const linkKindLabel: Record<string, string> = {
   personal_advance: "个人垫付",
   operating_expense: "报销/费用",
@@ -148,7 +155,7 @@ export function CoffeePurchaseReceiptsPage({
   const canWrite = currentUser.roles.some((r) => writeRoles.includes(r));
   const canFinance = currentUser.roles.some((r) => financeWriteRoles.includes(r));
 
-  const [entities, setEntities] = useState<EntityItem[]>([]);
+  const [, setEntities] = useState<EntityItem[]>([]);
   const [entityId, setEntityId] = useState<number>();
   const [platforms, setPlatforms] = useState<PlatformOptionDTO[]>([]);
   const [warehouses, setWarehouses] = useState<WarehouseDTO[]>([]);
@@ -220,6 +227,7 @@ export function CoffeePurchaseReceiptsPage({
 
   // Import ERP Receipt Modal
   const [impOpen, setImpOpen] = useState(false);
+  const [impItemType, setImpItemType] = useState<"finished" | "consumable">("finished");
   const [packagingWh, setPackagingWh] = useState<number>();
   const packagingSelector = (
     <Select
@@ -311,6 +319,7 @@ export function CoffeePurchaseReceiptsPage({
         setDetailRow(null);
       }
     } catch (e) {
+      setListData(prev => ({ ...prev, missing_invoice_count: undefined, missing_personal_payment_count: undefined, unknown_personal_payment_count: undefined }));
       onNotify(e instanceof Error ? e.message : "读取入库单失败");
     } finally {
       setLoading(false);
@@ -574,6 +583,17 @@ export function CoffeePurchaseReceiptsPage({
             <Tag color={listData.incomplete_finance_count ? "orange" : "green"} style={{ marginInlineEnd: 0 }}>
               财务未完成 {listData.incomplete_finance_count}
             </Tag>
+            <Tooltip title="当前筛选范围内已入库采购订单，未取得、部分取得或待确认发票均计入；按采购订单去重">
+              <Tag style={{ marginInlineEnd: 0 }} color={listData.missing_invoice_count === undefined ? "default" : listData.missing_invoice_count ? "red" : "green"}>
+                缺发票 {loading ? "…" : listData.missing_invoice_count ?? "—"}
+              </Tag>
+            </Tooltip>
+            <Tooltip title="仅统计已确认个人垫付且未足额支付给个人的采购订单，不计公司直接付款">
+              <Tag style={{ marginInlineEnd: 0 }} color={listData.missing_personal_payment_count === undefined ? "default" : listData.missing_personal_payment_count ? "orange" : "green"}>
+                缺支付到个人 {loading ? "…" : listData.missing_personal_payment_count ?? "—"}
+              </Tag>
+            </Tooltip>
+            {!!listData.unknown_personal_payment_count && <Tag color="orange" style={{ marginInlineEnd: 0 }}>付款待核实 {loading ? "…" : listData.unknown_personal_payment_count}</Tag>}
           </Space>
         </div>
         <div className="wos-header-actions">
@@ -587,6 +607,7 @@ export function CoffeePurchaseReceiptsPage({
                   setImpWh(warehouses.find((w) => w.is_active)?.id);
                   setImpFile(null);
                   setImpPreview(null);
+                  setImpItemType("finished");
                   setImpAutoConfirm(true);
                   setImpOpen(true);
                 }}
@@ -603,16 +624,6 @@ export function CoffeePurchaseReceiptsPage({
 
       <div className="card" style={{ padding: "8px 12px", marginTop: 10, flex: "none" }}>
         <Space size={[6, 6]} wrap align="center">
-          <Select
-            style={{ width: 170 }}
-            placeholder="经营主体"
-            value={entityId}
-            options={entities.map((e) => ({ value: e.id, label: e.name }))}
-            onChange={(v) => {
-              setEntityId(v);
-              setPage(1);
-            }}
-          />
           <Select
             allowClear
             style={{ width: 120 }}
@@ -718,7 +729,7 @@ export function CoffeePurchaseReceiptsPage({
           rowKey="id"
           loading={loading}
           dataSource={listData.items}
-          scroll={{ x: 1360, y: tableBodyH }}
+          scroll={{ x: 1610, y: tableBodyH }}
           pagination={{
             current: page,
             pageSize: 50,
@@ -796,6 +807,26 @@ export function CoffeePurchaseReceiptsPage({
                     {fs.pending_confirm_count > 0 && <Tag color="orange">待确认 {fs.pending_confirm_count}</Tag>}
                   </Space>
                 );
+              },
+            },
+            {
+              title: "取得发票",
+              width: 115,
+              render: (_, r) => {
+                if (r.status !== "posted") return "—";
+                const status = r.finance_summary?.invoice_status;
+                return <Tag color={status === "linked" ? "green" : !status ? "default" : status === "unobtained" ? "red" : "orange"}>
+                  {status ? invStatusText[status] ?? status : "待核实"}
+                </Tag>;
+              },
+            },
+            {
+              title: "支付到个人",
+              width: 135,
+              render: (_, r) => {
+                if (r.status !== "posted") return "—";
+                const status = personalPayStatusLabel[r.finance_summary?.personal_payment_status ?? "unknown"];
+                return <Tag color={status.color}>{status.text}</Tag>;
               },
             },
             {
@@ -1027,9 +1058,10 @@ export function CoffeePurchaseReceiptsPage({
                     const prev = await importErpGoodsReceipts({
                       entity_id: entityId,
                       warehouse_id: impWh,
-                      packaging_warehouse_id: impAutoConfirm ? packagingWh : undefined,
+                      packaging_warehouse_id: impAutoConfirm && impItemType === "finished" ? packagingWh : undefined,
                       dry_run: true,
                       auto_confirm: impAutoConfirm,
+                      item_type: impItemType,
                       file: impFile,
                     });
                     setImpPreview(prev);
@@ -1054,9 +1086,10 @@ export function CoffeePurchaseReceiptsPage({
                     const res = await importErpGoodsReceipts({
                       entity_id: entityId,
                       warehouse_id: impWh,
-                      packaging_warehouse_id: impAutoConfirm ? packagingWh : undefined,
+                      packaging_warehouse_id: impAutoConfirm && impItemType === "finished" ? packagingWh : undefined,
                       dry_run: false,
                       auto_confirm: impAutoConfirm,
+                      item_type: impItemType,
                       file: impFile,
                     });
                     onNotify(`导入完成：新增 ${res.created} 张入库单，确认入库 ${res.confirmed} 张，跳过重复 ${res.duplicate_count} 张`);
@@ -1079,9 +1112,10 @@ export function CoffeePurchaseReceiptsPage({
           type="info"
           showIcon
           style={{ marginBottom: 12 }}
-          message="支持 ERP 导出的采购入库单明细（申请单号, 入库类型, 审核状态, 往来单位, 创建时间, 货品编号, 货品名称, 入库数量, 1688采购订单, 采购总金额），按申请单号自动聚合，未建档 SKU 自动建档。"
+          message="支持 ERP 入库明细，或 WORK-OS 采购明细（采购订单号、采购渠道、供应商／工厂、入库时间、SKU、货品名称、到货数量、入库金额）。采购明细按采购订单号聚合；入库单号为空时自动生成稳定单号。导入前请选择正品或耗材类型，系统会拦截已建档为其他类型的 SKU。"
         />
         <Space wrap style={{ marginBottom: 12 }}>
+          <Select value={impItemType} style={{width:150}} onChange={v=>{setImpItemType(v);setImpPreview(null);}} options={[{value:"finished",label:"正品采购"},{value:"consumable",label:"耗材采购"}]}/>
           <Select
             style={{ width: 220 }}
             placeholder="选择收货仓库（必填）"
@@ -1089,13 +1123,17 @@ export function CoffeePurchaseReceiptsPage({
             options={warehouses.filter((w) => w.is_active).map((w) => ({ value: w.id, label: w.name }))}
             onChange={setImpWh}
           />
-          {impAutoConfirm && packagingSelector}
-
+          {impAutoConfirm && impItemType === "finished" && packagingSelector}
           <Checkbox checked={impAutoConfirm} onChange={(e) => setImpAutoConfirm(e.target.checked)}>
             导入后自动确认入库（按实收数量增加库存）
           </Checkbox>
         </Space>
-        <FileDropZone accept=".csv,.xlsx" disabled={impBusy} files={impFile?[impFile]:[]} onFiles={files=>{setImpFile(files[0]??null);setImpPreview(null);}}/>
+        <FileDropZone accept=".csv,.xlsx" disabled={impBusy} files={impFile?[impFile]:[]} onFiles={([file]) => {
+          setImpFile(file ?? null);
+          setImpPreview(null);
+          if (file && /耗材/.test(file.name)) setImpItemType("consumable");
+          else if (file && /正品|货品/.test(file.name)) setImpItemType("finished");
+        }}/>
         {impPreview && (
           <>
             <Space style={{ marginBottom: 8 }}>
@@ -1253,6 +1291,7 @@ export function CoffeePurchaseReceiptsPage({
                           { item: "报销申请", status: expStatusText[detailRecon.summary.expense_status] ?? detailRecon.summary.expense_status },
                           { item: "取得发票", status: invStatusText[detailRecon.summary.invoice_status] ?? detailRecon.summary.invoice_status },
                           { item: "实际付款", status: payStatusText[detailRecon.summary.payment_status] ?? detailRecon.summary.payment_status },
+                          { item: "支付到个人", status: personalPayStatusLabel[detailRecon.summary.personal_payment_status ?? "unknown"].text },
                         ]}
                         columns={[
                           { title: "核对项", dataIndex: "item", width: 180 },
@@ -1260,7 +1299,7 @@ export function CoffeePurchaseReceiptsPage({
                             title: "当前状态（来自公共财务真实数据）",
                             dataIndex: "status",
                             render: (v: string) => (
-                              <Tag color={v.includes("已") ? "green" : v.includes("待") || v.includes("审") || v.includes("部分") ? "orange" : "red"}>
+                              <Tag color={v === "不适用" ? "default" : v.includes("已") ? "green" : v.includes("待") || v.includes("审") || v.includes("部分") ? "orange" : "red"}>
                                 {v}
                               </Tag>
                             ),
@@ -1432,7 +1471,7 @@ export function CoffeeSimpleInventoryPage({
   onNotify: (msg: string) => void;
 }) {
   const canWrite = currentUser.roles.some((r) => writeRoles.includes(r));
-  const [entities, setEntities] = useState<EntityItem[]>([]);
+  const [, setEntities] = useState<EntityItem[]>([]);
   const [entityId, setEntityId] = useState<number>();
   const [warehouses, setWarehouses] = useState<WarehouseDTO[]>([]);
   const [items, setItems] = useState<CoffeeItemDTO[]>([]);
@@ -1461,9 +1500,16 @@ export function CoffeeSimpleInventoryPage({
   useEffect(() => {
     l1Api.entities().then((es) => {
       setEntities(es);
-      if (es.length > 0 && !entityId) setEntityId(es[0].id);
-    }).catch(() => {});
-  }, []);
+      if (es.length > 0) {
+        setEntityId((prev) => prev ?? es[0].id);
+      } else {
+        setLoading(false);
+      }
+    }).catch((e) => {
+      setLoading(false);
+      onNotify(e instanceof Error ? e.message : "加载经营主体失败");
+    });
+  }, [onNotify]);
 
   useEffect(() => {
     if (!entityId) return;
@@ -1567,12 +1613,6 @@ export function CoffeeSimpleInventoryPage({
 
       <div className="card" style={{ padding: "8px 12px", marginTop: 10, flex: "none" }}>
         <Space wrap>
-          <Select
-            style={{ width: 180 }}
-            value={entityId}
-            options={entities.map((e) => ({ value: e.id, label: e.name }))}
-            onChange={setEntityId}
-          />
           <Select
             allowClear
             style={{ width: 160 }}

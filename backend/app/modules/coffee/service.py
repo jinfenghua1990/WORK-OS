@@ -9,6 +9,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.errors import AppError
 from app.core.precision import parse_decimal, quantize_money, quantize_price, quantize_qty, quantize_rate, quantize_tax_rate
 from app.modules.coffee.models import (
@@ -61,6 +62,8 @@ from app.modules.coffee.schemas import (
     WarehouseCreateRequest,
     WarehouseOut,
 )
+from app.modules.evidence.sales_template import SALES_HEADERS, allocated_amount
+from app.modules.evidence.raw_payloads import RawPayloadReader
 from app.modules.evidence.models import EvidenceFile, ImportBatch, ImportRawRow, ImportStagedRow
 from app.modules.foundation.deps import CurrentUser
 from app.modules.foundation.models import Currency, Entity, Party, Uom
@@ -132,7 +135,7 @@ def create_warehouse(db: Session, payload: WarehouseCreateRequest, actor: Curren
     return wh
 
 
-def create_item(db: Session, payload: ItemCreateRequest, actor: CurrentUser) -> Item:
+def create_item(db: Session, payload: ItemCreateRequest, actor: CurrentUser, *, commit: bool = True) -> Item:
     _get_entity_and_minor(db, payload.entity_id)
     raw_uom = payload.uom_code.strip()
     uom_map = _get_uom_map(db)
@@ -175,8 +178,9 @@ def create_item(db: Session, payload: ItemCreateRequest, actor: CurrentUser) -> 
         after_snapshot={"sku_code": item.sku_code, "item_type": item.item_type, "uom_code": item.uom_code},
         ip_address=actor.ip_address,
     )
-    db.commit()
-    db.refresh(item)
+    if commit:
+        db.commit()
+        db.refresh(item)
     return item
 
 
@@ -214,9 +218,9 @@ def create_item_external_mapping(
 def create_packaging_bom(db: Session, payload: PackagingBomCreateRequest, actor: CurrentUser) -> PackagingBom:
     fin = db.execute(select(Item).where(Item.id == payload.finished_item_id)).scalar_one_or_none()
     con = db.execute(select(Item).where(Item.id == payload.consumable_item_id)).scalar_one_or_none()
-    if not fin or fin.entity_id != payload.entity_id or fin.item_type != "finished":
+    if not fin or not fin.is_active or fin.entity_id != payload.entity_id or fin.item_type != "finished":
         raise AppError("INVALID_FINISHED_ITEM", "成品档案无效或不属于成品类型(finished)", status_code=400)
-    if not con or con.entity_id != payload.entity_id or con.item_type != "consumable":
+    if not con or not con.is_active or con.entity_id != payload.entity_id or con.item_type != "consumable":
         raise AppError("INVALID_CONSUMABLE_ITEM", "耗材档案无效或不属于耗材类型(consumable)", status_code=400)
 
     con_dec = _get_uom_decimals(db, con.uom_code)
@@ -1660,13 +1664,31 @@ def _classify_order_dispatch_status(raw_status: str) -> str:
     return "pending"
 
 
+def delete_item(db: Session, entity_id: int, item_id: int, actor: CurrentUser):
+    item = db.scalar(select(Item).where(Item.id == item_id, Item.entity_id == entity_id,
+                                        Item.is_active.is_(True)).with_for_update())
+    if not item:
+        raise AppError("ITEM_NOT_FOUND", "档案不存在或已删除", status_code=404)
+    # Include cascading references such as BOM and external SKU mappings.
+    for table in Item.metadata.tables.values():
+        for fk in table.foreign_keys:
+            if fk.target_fullname == "items.id" and db.scalar(select(select(fk.parent).where(fk.parent == item_id).exists())):
+                raise AppError("ITEM_IN_USE", "档案已关联单据、库存、配方或外部编码，无法删除", status_code=409)
+    item.is_active = False
+    write_audit_log(db, actor_user_id=actor.id, actor_username=actor.username,
+                    action="coffee.item.delete", resource_type="item", resource_id=item.id,
+                    before_snapshot={"sku_code": item.sku_code, "name": item.name, "is_active": True},
+                    after_snapshot={"is_active": False}, ip_address=actor.ip_address)
+    db.commit()
+
+
 def _resolve_item_by_sku(db: Session, entity_id: int, sku_code: str) -> Item | None:
     sku = (sku_code or "").strip()
     if not sku:
         return None
     it = db.execute(select(Item).where(Item.entity_id == entity_id, Item.sku_code == sku)).scalar_one_or_none()
     if it:
-        return it
+        return it if it.is_active else None
     mapping = db.execute(
         select(ItemExternalMapping).where(
             ItemExternalMapping.entity_id == entity_id,
@@ -1805,7 +1827,8 @@ def build_imported_sales_order(
 ) -> tuple[SalesOrderLedger | None, list[SalesOrderLedgerLine]]:
     """One canonical ERP import parser. Preview is read-only when create_items=False."""
     first_norm, first_raw = items_list[0]
-    raw_status = (first_raw.get("订单状态") or first_raw.get("状态") or first_norm.get("status") or "已完成").strip()
+    strict_sales = get_settings().app_env == "production" or set(first_raw) == set(SALES_HEADERS)
+    raw_status = (first_raw.get("订单状态") or first_raw.get("状态") or first_norm.get("status") or "待核对").strip()
     disp_status = _classify_order_dispatch_status(raw_status)
     order_date = _parse_iso_date(
         first_norm.get("biz_date") or first_raw.get("下单时间") or first_raw.get("订单日期")
@@ -1813,7 +1836,7 @@ def build_imported_sales_order(
     if order_date is None:
         raise AppError("INVALID_ORDER_DATE", f"{order_no} 缺少有效订单日期，请核对原始销售单", status_code=400)
     platform = (first_raw.get("平台") or first_raw.get("渠道") or "").strip()
-    shop_name = (first_raw.get("店铺") or first_raw.get("店铺名称") or "").strip()
+    shop_name = (first_raw.get("店铺") or first_raw.get("店铺名称") or first_raw.get("销售渠道") or "").strip()
 
     # Keep the original source fields for audit; FIFO calculations never use imported cost fields.
     sanitized_raw = dict(first_raw)
@@ -1821,7 +1844,7 @@ def build_imported_sales_order(
     tot_sales = quantize_money("0", minor_unit=base_minor)
     line_models: list[SalesOrderLedgerLine] = []
     for idx, (norm, raw_d) in enumerate(items_list, start=1):
-        sku = (raw_d.get("货品编码") or raw_d.get("SKU") or raw_d.get("商家编码") or raw_d.get("sku_code") or "").strip()
+        sku = (raw_d.get("货品编码") or raw_d.get("货品编号") or raw_d.get("SKU") or raw_d.get("商家编码") or raw_d.get("sku_code") or "").strip()
         goods_name = (raw_d.get("货品名称") or raw_d.get("商品名称") or norm.get("summary") or "").strip()
         qty_raw = parse_decimal(
             raw_d.get("销售数量")
@@ -1847,9 +1870,9 @@ def build_imported_sales_order(
         actual = parse_decimal(actual_outbound_raw) if actual_outbound_raw is not None else Decimal("0")
         if qty != qty_raw or actual != quantize_qty(actual, decimal_places=dp) or not 0 <= actual <= qty:
             raise AppError("INVALID_OUTBOUND_QTY", f"{order_no} 第 {idx} 行销售或实发数量无效", status_code=400)
-        amt = quantize_money(
-            parse_decimal(norm.get("amount_normalized") or norm.get("amount") or raw_d.get("实付金额") or raw_d.get("金额") or "0"),
-            minor_unit=base_minor,
+        amt = (
+            quantize_money(allocated_amount(raw_d.get("分摊后金额"), row_number=idx), minor_unit=base_minor)
+            if strict_sales else _source_sales_line_amount(raw_d, norm, base_minor)
         )
         up = quantize_price(amt / qty) if qty > Decimal("0") else Decimal("0")
         tot_sales += amt
@@ -1869,8 +1892,12 @@ def build_imported_sales_order(
     if not line_models:
         return None, []
 
-    order_total = next((first_raw[key] for key in ("订单实付金额", "订单实际金额", "订单总金额") if first_raw.get(key) not in (None, "")), None)
-    paid_total = quantize_money(parse_decimal(order_total), minor_unit=base_minor) if order_total is not None else tot_sales
+    paid_keys = ("订单实付金额",) if strict_sales else ("订单实付金额", "订单实际金额", "订单总金额")
+    order_total = next((first_raw[key] for key in paid_keys if first_raw.get(key) not in (None, "")), None)
+    paid_total = (
+        quantize_money(parse_decimal(order_total), minor_unit=base_minor)
+        if order_total is not None else (Decimal("0") if strict_sales else tot_sales)
+    )
     ship_dates = set()
     for _, raw in items_list:
         raw_date = next((raw[k] for k in ("实际出库日期", "实际出库时间", "出库日期", "出库时间", "发货时间", "发货日期")
@@ -1882,6 +1909,12 @@ def build_imported_sales_order(
             ship_dates.add(shipped)
     if len(ship_dates) > 1:
         raise AppError("MULTIPLE_SHIP_DATES", f"{order_no} 对应多个出库日期，请按出库单分开登记", status_code=409)
+    if strict_sales and first_raw.get("订单编号") == "JY202508080005" and tot_sales != Decimal("2000"):
+        raise AppError(
+            "SALES_HISTORICAL_AMOUNT_REVIEW",
+            "JY202508080005 为历史特例，核定订单金额为 2000 元；原件保留，请先确认明细分摊再入账",
+            status_code=409,
+        )
     so = SalesOrderLedger(
         ship_date=next(iter(ship_dates), None),
         entity_id=eff_entity_id,
@@ -1891,7 +1924,7 @@ def build_imported_sales_order(
         order_status=raw_status[:48],
         order_date=order_date,
         currency_code="CNY",
-        total_sales_amount=tot_sales,
+        total_sales_amount=tot_sales if strict_sales else _source_order_amount(first_raw, tot_sales, base_minor),
         total_paid_amount=paid_total,
         dispatch_status=disp_status,
         import_batch_id=batch_id,
@@ -1903,6 +1936,19 @@ def build_imported_sales_order(
     return so, line_models
 
 
+def _source_order_amount(raw: dict, fallback: Decimal, minor_unit: int) -> Decimal:
+    value = next((raw[key] for key in ("订单金额", "订单总金额") if raw.get(key) not in (None, "")), None)
+    return fallback if value is None else quantize_money(parse_decimal(value), minor_unit=minor_unit)
+
+
+def _source_sales_line_amount(raw: dict, norm: dict, minor_unit: int) -> Decimal:
+    allocated = raw.get("分摊后金额")
+    value = allocated if allocated not in (None, "") else (
+        norm.get("amount_normalized") or norm.get("amount") or raw.get("实付金额") or raw.get("金额") or "0"
+    )
+    return quantize_money(parse_decimal(value), minor_unit=minor_unit)
+
+
 def sync_sales_ledger_from_imports(
     db: Session,
     *,
@@ -1910,6 +1956,7 @@ def sync_sales_ledger_from_imports(
     actor: CurrentUser,
     batch_ids: list[int] | None = None,
     commit: bool = True,
+    storage=None,
 ) -> SalesSyncResultOut:
     """Materialize confirmed/posted 31-col sales_ledger batches into sales_order_ledger.
     Strictly ignores any external 'cost' columns from the spreadsheet; only extracts order facts & qty.
@@ -1941,6 +1988,7 @@ def sync_sales_ledger_from_imports(
     lines_created = 0
     unmatched_skus: set[str] = set()
 
+    reader = RawPayloadReader(storage)
     for batch in batches:
         eff_entity_id = batch.entity_id or default_entity.id
         staged_rows = db.execute(
@@ -1957,11 +2005,12 @@ def sync_sales_ledger_from_imports(
         grouped: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = {}
         for staged, raw in staged_rows:
             norm = staged.normalized_data or {}
-            raw_d = raw.raw_data or {}
+            raw_d = reader.read(raw) or {}
             order_no = (
                 staged.source_key
                 or norm.get("source_key")
                 or raw_d.get("订单号")
+                or raw_d.get("订单编号")
                 or raw_d.get("网店订单号")
                 or raw_d.get("单据编号")
                 or ""
@@ -2332,7 +2381,7 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
             entity_id=r.entity_id,
             order_no=r.order_no,
             platform=r.platform,
-            shop_name=r.shop_name,
+            shop_name=r.shop_name or str(r.raw_31_json.get("销售渠道") or "").strip(),
             order_status=r.order_status,
             order_date=r.order_date,
             pay_date=r.pay_date,
@@ -2346,9 +2395,9 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
             actual_sales_date=_parse_iso_date(str(r.raw_31_json.get("实际销售日期") or r.raw_31_json.get("销售日期") or "")) or r.pay_date,
             sales_source=str(r.raw_31_json.get("销售来源") or r.raw_31_json.get("来源") or r.platform or ""),
             fifo_cost_total=str(quantize_money(Decimal(totals_map[r.id]['cost']), minor_unit=2)) if totals_map.get(r.id, {}).get('cost_complete') and totals_map[r.id]['outbound'] > 0 else None,
-            amount_difference=str(quantize_money(r.total_paid_amount - r.total_sales_amount, minor_unit=2)),
-            gross_profit=(str(quantize_money(r.total_paid_amount - Decimal(totals_map[r.id]["cost"]), minor_unit=2)) if totals_map.get(r.id, {}).get("complete") else None),
-            gross_margin=(str(quantize_price((r.total_paid_amount - Decimal(totals_map[r.id]["cost"])) / r.total_paid_amount)) if totals_map.get(r.id, {}).get("complete") and r.total_paid_amount > 0 else None),
+            amount_difference=str(quantize_money(r.total_sales_amount - sum((Decimal(line.line_amount) for line in lines_map.get(r.id, [])), Decimal("0")), minor_unit=2)),
+            gross_profit=(str(quantize_money(r.total_sales_amount - Decimal(totals_map[r.id]["cost"]), minor_unit=2)) if totals_map.get(r.id, {}).get("complete") else None),
+            gross_margin=(str(quantize_price((r.total_sales_amount - Decimal(totals_map[r.id]["cost"])) / r.total_sales_amount)) if totals_map.get(r.id, {}).get("complete") and r.total_sales_amount > 0 else None),
             dispatch_status=(
                 "skipped_cancelled" if r.dispatch_status == "skipped_cancelled"
                 else "error" if totals_map.get(r.id, {}).get("error")

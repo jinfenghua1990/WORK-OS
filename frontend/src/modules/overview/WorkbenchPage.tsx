@@ -95,9 +95,9 @@ const GROUPS: { key: string; label: string; rows: WorkbenchEntry[] }[] = [
         icon: <ShoppingCartOutlined />,
       },
       {
-        path: "/coffee/inventory",
-        label: "库存批次",
-        detail: "批次余量与成本",
+        path: "/coffee/inventory/finished",
+        label: "正品库存",
+        detail: "按仓库和 SKU 查看正品结存",
         icon: <ContainerOutlined />,
       },
       {
@@ -148,7 +148,7 @@ const GROUPS: { key: string; label: string; rows: WorkbenchEntry[] }[] = [
 
 const ALL_ROWS = GROUPS.flatMap((g) => g.rows);
 const PIN_STORAGE_KEY = "wos-workbench-pins";
-const DEFAULT_PINS = ["/evidence/imports", "/treasury/bank", "/coffee/inventory"];
+const DEFAULT_PINS = ["/evidence/imports", "/treasury/bank", "/coffee/inventory/finished"];
 
 function readPins(): string[] {
   try {

@@ -37,6 +37,12 @@ export class ApiError extends Error {
   }
 }
 
+export function notifyIfSessionExpired(status: number, url: string): void {
+  if (status === 401 && !url.endsWith("/auth/login")) {
+    window.dispatchEvent(new Event("workos:session-expired"));
+  }
+}
+
 export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, {
     ...init,
@@ -47,9 +53,7 @@ export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   });
 
   const text = await response.text();
-  if (response.status === 401 && !url.endsWith("/auth/login")) {
-    window.dispatchEvent(new Event("workos:session-expired"));
-  }
+  notifyIfSessionExpired(response.status, url);
   let payload: Record<string, unknown> = {};
   if (text) {
     try {

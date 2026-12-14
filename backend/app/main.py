@@ -18,15 +18,18 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
+from app.core.architecture_monitor import ArchitectureMonitor, build_metadata
+from app.core.capacity import capacity_report, read_business_size
 from app.core.database import check_db_health, get_db
 from app.core.errors import AppError, register_exception_handlers
 from app.core.security import SESSION_COOKIE_NAME
 from app.core.login_limits import LoginAttemptLimiter
+from app.core.performance import RequestPerformanceMiddleware
 from app.core.system_models import SystemMeta
 from app.modules import accountant_pack, analytics, coffee, evidence, foundation, ledger, projects, treasury
 from app.modules.business_bridge.router import router as business_bridge_router
 from app.modules.data_rebuild.router import router as data_rebuild_router
-from app.modules.foundation.deps import CurrentUser, get_current_user, get_session_profile
+from app.modules.foundation.deps import CurrentUser, get_current_user, get_session_profile, require_roles
 
 ROADMAP_STAGES = [
     {"stage": 0, "layer": "Core", "title": "全新工程及公共框架", "acceptance": "能稳定运行", "status": "done"},
@@ -35,7 +38,7 @@ ROADMAP_STAGES = [
     {"stage": 3, "layer": "L3", "title": "银行、发票、报销", "acceptance": "实际文件导入正确", "status": "done"},
     {"stage": 4, "layer": "L4", "title": "咖啡采购与库存", "acceptance": "先进先出计价、耗材扣减正确", "status": "done"},
     {"stage": 5, "layer": "L4", "title": "咖啡销售", "acceptance": "销售导入、防重、成本正确", "status": "active"},
-    {"stage": 6, "layer": "L5", "title": "会务项目", "acceptance": "预算、费用、利润正确", "status": "planned"},
+    {"stage": 6, "layer": "L5", "title": "会务项目", "acceptance": "预算、费用、利润正确", "status": "active"},
     {"stage": 7, "layer": "L5", "title": "ALSVID 对接", "acceptance": "接口及财务关联正确", "status": "planned"},
     {"stage": 8, "layer": "L6", "title": "经营分析", "acceptance": "各模块数据汇总核平", "status": "planned"},
 ]
@@ -56,7 +59,8 @@ def runtime_details(settings: Settings) -> dict[str, str | None]:
         "revision": os.environ.get("K_REVISION") if cloud_run else None,
         "release": os.environ.get("APP_RELEASE_SHA") or None,
         "runtime": f"Python {platform.python_version()} · FastAPI {_FASTAPI_VERSION} · Uvicorn {_UVICORN_VERSION}",
-        "database": "Neon PostgreSQL" if host.endswith(".neon.tech") else "PostgreSQL",
+        "database": ("Neon PostgreSQL" if host.endswith(".neon.tech") else
+                     "Supabase PostgreSQL" if host.endswith((".supabase.co", ".pooler.supabase.com")) else "PostgreSQL"),
         "storage": "Cloudflare R2" if settings.storage_backend == "r2" else "本地文件系统",
         "storage_protocol": "S3-compatible API" if settings.storage_backend == "r2" else None,
     }
@@ -72,7 +76,18 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         openapi_url="/api/openapi.json",
     )
     register_exception_handlers(app)
+    if settings.request_performance_logging:
+        app.add_middleware(RequestPerformanceMiddleware)
     app.state.login_attempts = LoginAttemptLimiter()
+    architecture_monitor = ArchitectureMonitor()
+
+    @app.get("/api/v1/system/architecture", tags=["system"])
+    def architecture_status(_: CurrentUser = Depends(require_roles("owner")), db: Session = Depends(get_db)) -> JSONResponse:
+        return JSONResponse(architecture_monitor.read(settings, db), headers={"Cache-Control": "private, no-store"})
+
+    @app.get("/api/v1/system/build", tags=["system"])
+    def current_build(_: CurrentUser = Depends(get_current_user)) -> JSONResponse:
+        return JSONResponse(build_metadata(), headers={"Cache-Control": "private, no-store"})
 
     @app.get("/api/v1/health", tags=["system"])
     def health(db: Session = Depends(get_db)) -> JSONResponse:
@@ -108,6 +123,22 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             "layers": ["L1 系统基础", "L2 财务引擎", "L3 财务业务", "L4 咖啡业务", "L5 项目及外部", "L6 经营分析"],
         }
 
+    @app.get("/api/v1/system/database-capacity", tags=["system"])
+    def database_capacity(
+        _: CurrentUser = Depends(get_current_user),
+        db: Session = Depends(get_db),
+    ) -> JSONResponse:
+        return JSONResponse(content=capacity_report(settings, read_business_size(db)),
+                            headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/v1/system/capacity-trend", tags=["system"])
+    def capacity_trend(
+        _: CurrentUser = Depends(get_current_user),
+        db: Session = Depends(get_db),
+    ) -> JSONResponse:
+        from app.core.capacity_trend import trend_report
+        return JSONResponse(content=trend_report(db, settings), headers={"Cache-Control": "no-store"})
+
     @app.get("/api/v1/system/monitor", tags=["system"])
     def system_monitor(
         _: CurrentUser = Depends(get_current_user),
@@ -121,10 +152,12 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         try:
             db_ok, revision = check_db_health(db)
             latency_ms = round((time.perf_counter() - t0) * 1000, 2)
-        except Exception:
+        except SQLAlchemyError:
+            db.rollback()
             latency_ms = round((time.perf_counter() - t0) * 1000, 2)
 
         db_size = "unknown"
+        db_size_bytes: int | None = None
         db_version: str | None = None
         conn_active = 0
         conn_idle = 0
@@ -132,9 +165,9 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         if db_ok:
             try:
                 database_info = db.execute(text(
-                    "SELECT current_setting('server_version'), pg_size_pretty(pg_database_size(current_database()))"
+                    "SELECT current_setting('server_version'), pg_size_pretty(n), n FROM (SELECT pg_database_size(current_database()) AS n) AS capacity"
                 )).one()
-                db_version, db_size = database_info
+                db_version, db_size, db_size_bytes = database_info
                 db_size = db_size or "unknown"
                 rows = db.execute(
                     text("SELECT state, count(*) FROM pg_stat_activity WHERE datname = current_database() GROUP BY state")
@@ -146,8 +179,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                         conn_active += cnt
                     elif state == "idle":
                         conn_idle += cnt
-            except Exception:
-                pass
+            except SQLAlchemyError:
+                db.rollback()
 
         usage = shutil.disk_usage(repo_root)
         total_gb = round(usage.total / (1024**3), 2)
@@ -161,27 +194,27 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         latest_audit_at: str | None = None
         if db_ok:
             try:
-                import_batches_total = int(db.execute(text("SELECT count(*) FROM import_batches")).scalar() or 0)
-                import_batches_attention = int(
-                    db.execute(
-                        text("SELECT count(*) FROM import_batches WHERE status NOT IN ('posted', 'dedup_archived')")
-                    ).scalar()
-                    or 0
-                )
-            except Exception:
-                pass
+                totals = db.execute(text(
+                    "SELECT count(*), count(*) FILTER (WHERE status NOT IN ('posted', 'dedup_archived')) "
+                    "FROM import_batches"
+                )).one()
+                import_batches_total, import_batches_attention = map(int, totals)
+            except SQLAlchemyError:
+                db.rollback()
             try:
                 pending_approvals = int(
                     db.execute(text("SELECT count(*) FROM approval_requests WHERE status = 'pending'")).scalar() or 0
                 )
-            except Exception:
-                pass
+            except SQLAlchemyError:
+                db.rollback()
             try:
-                audit_logs_total = int(db.execute(text("SELECT count(*) FROM audit_logs")).scalar() or 0)
-                latest_ts = db.execute(text("SELECT max(created_at) FROM audit_logs")).scalar()
+                audit_logs_total, latest_ts = db.execute(text(
+                    "SELECT count(*), max(created_at) FROM audit_logs"
+                )).one()
+                audit_logs_total = int(audit_logs_total)
                 latest_audit_at = latest_ts.isoformat() if latest_ts is not None else None
-            except Exception:
-                pass
+            except SQLAlchemyError:
+                db.rollback()
 
         return {
             "status": "ok" if db_ok else "degraded",
@@ -200,6 +233,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 "connections_idle": conn_idle,
                 "connections_total": conn_total,
             },
+            "capacity": capacity_report(settings, db_size_bytes),
             "disk": {
                 "drive": repo_root.drive or str(repo_root),
                 "free_gb": free_gb,

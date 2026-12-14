@@ -188,12 +188,15 @@ export interface StocktakeDTO {
   created_at: string;
 }
 
+import { notifyIfSessionExpired } from "./client";
+
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     credentials: "include",
     ...init,
     headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
   });
+  notifyIfSessionExpired(res.status, url);
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
     try {
@@ -226,6 +229,7 @@ export const coffeeApi = {
     const q = qs.toString();
     return req<CoffeeItemDTO[]>(q ? `/api/v1/coffee/items?${q}` : "/api/v1/coffee/items");
   },
+  deleteItem: (id: number, entityId: number) => req<{ok:boolean}>(`/api/v1/coffee/items/${id}?entity_id=${entityId}`, {method:"DELETE"}),
   createItem: (payload: {
     entity_id: number;
     sku_code: string;
@@ -237,6 +241,18 @@ export const coffeeApi = {
     latest_purchase_unit_cost: string;
     safety_stock_qty: string;
   }) => req<CoffeeItemDTO>("/api/v1/coffee/items", { method: "POST", body: JSON.stringify(payload) }),
+
+  importItems: async (file: File, entityId: number, itemType: string, uom: string, confirm: boolean) => {
+    const fd = new FormData();
+    fd.append("file",file); fd.append("entity_id",String(entityId)); fd.append("item_type",itemType);
+    fd.append("uom_code",uom); fd.append("confirm",String(confirm));
+    const url = "/api/v1/coffee/items/import";
+    const res = await fetch(url,{method:"POST",credentials:"include",body:fd});
+    notifyIfSessionExpired(res.status,url);
+    const result = await res.json();
+    if(!res.ok) throw new Error(typeof result.message==="string"?result.message:typeof result.detail==="string"?result.detail:"货品导入失败");
+    return result as {rows:{row:number;barcode:string;name:string;sku:string;status:string}[];counts:Record<string,number>;imported:number};
+  },
 
   boms: (entityId?: number) =>
     req<PackagingBomDTO[]>(entityId ? `/api/v1/coffee/packaging-boms?entity_id=${entityId}` : "/api/v1/coffee/packaging-boms"),
@@ -437,6 +453,7 @@ export interface FinanceCheckSummaryDTO {
   expense_status: string;
   invoice_status: string;
   payment_status: string;
+  personal_payment_status?: "paid" | "partial" | "unpaid" | "not_required" | "unknown";
   overall_status: "completed" | "partial" | "incomplete";
   pending_confirm_count: number;
   matched_count: number;
@@ -476,6 +493,9 @@ export interface DirectGoodsReceiptListDTO {
   draft_count: number;
   posted_count: number;
   incomplete_finance_count: number;
+  missing_invoice_count?: number;
+  missing_personal_payment_count?: number;
+  unknown_personal_payment_count?: number;
   page: number;
   page_size: number;
 }
@@ -659,6 +679,7 @@ export async function importErpGoodsReceipts(params: {
   packaging_warehouse_id?: number;
   dry_run: boolean;
   auto_confirm: boolean;
+  item_type?: "finished" | "gift" | "consumable";
   file: File;
 }): Promise<ErpReceiptImportResultDTO> {
   const fd = new FormData();
@@ -667,6 +688,7 @@ export async function importErpGoodsReceipts(params: {
   fd.append("dry_run", String(params.dry_run));
   if (params.packaging_warehouse_id) fd.append("packaging_warehouse_id", String(params.packaging_warehouse_id));
   fd.append("auto_confirm", String(params.auto_confirm));
+  fd.append("item_type", params.item_type ?? "finished");
   fd.append("file", params.file);
   const res = await fetch("/api/v1/coffee/direct-goods-receipts/import", {
     method: "POST",

@@ -806,6 +806,16 @@ def list_direct_goods_receipts(
     incomplete_finance_count = sum(
         1 for r in serialized if not r.finance_summary or r.finance_summary.overall_status != "completed"
     )
+    # Counts cover all matching posted receipts, deduplicated by purchase source.
+    # Draft/reversed receipts are not current purchase obligations.
+    finance_sources = {r.purchase_source_id: r.finance_summary for r in serialized
+                       if r.status == "posted" and r.purchase_source_id is not None}
+    missing_invoice_count = sum(1 for summary in finance_sources.values()
+                                if summary is not None and summary.invoice_status != "linked")
+    missing_personal_payment_count = sum(1 for summary in finance_sources.values()
+                                         if summary is not None and summary.personal_payment_status in {"unpaid", "partial"})
+    unknown_personal_payment_count = sum(1 for summary in finance_sources.values()
+                                         if summary is None or summary.personal_payment_status == "unknown")
     total = len(serialized)
     start = (page - 1) * page_size
     return DirectGoodsReceiptListOut(
@@ -814,6 +824,9 @@ def list_direct_goods_receipts(
         draft_count=draft_count,
         posted_count=posted_count,
         incomplete_finance_count=incomplete_finance_count,
+        missing_invoice_count=missing_invoice_count,
+        missing_personal_payment_count=missing_personal_payment_count,
+        unknown_personal_payment_count=unknown_personal_payment_count,
         page=page,
         page_size=page_size,
     )
@@ -1133,6 +1146,47 @@ def _parse_erp_rows(raw_bytes: bytes, filename: str) -> list[dict[str, str]]:
     return [{(k or "").strip(): (v or "").strip() for k, v in r.items()} for r in reader if any((v or "").strip() for v in r.values())]
 
 
+def _normalize_procurement_rows(rows: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Accept the confirmed WORK-OS procurement detail workbook as well as ERP exports."""
+    if not rows or "采购订单号" not in rows[0]:
+        return rows
+
+    def pick(row: dict[str, str], *keys: str) -> str:
+        for key in keys:
+            value = (row.get(key) or "").strip()
+            if value:
+                return value
+        return ""
+
+    normalized: list[dict[str, str]] = []
+    for row in rows:
+        order_no = pick(row, "采购订单号")
+        sku = pick(row, "SKU", "货品编号", "耗材编码")
+        # The confirmed workbook has no receipt number. Use a stable order-based key so
+        # all SKU lines in one purchase order form one receipt and repeat imports dedupe.
+        receipt_no = pick(row, "入库单号") or (f"PUR-{order_no}" if order_no else "")
+        normalized.append(
+            {
+                "申请单号": receipt_no,
+                "入库类型": "采购入库",
+                "审核状态": "已收货",
+                "往来单位": pick(row, "供应商／工厂", "供应商/工厂", "供应商", "工厂"),
+                "创建时间": pick(row, "入库时间（北京时间）", "入库时间", "到货时间"),
+                "入库日期": pick(row, "入库时间（北京时间）", "入库时间", "到货时间"),
+                "货品编号": sku,
+                "货品名称": pick(row, "货品名称", "商品名称", "耗材名称"),
+                "入库数量": pick(row, "到货数量", "入库数量", "实收数量"),
+                "1688采购订单": order_no,
+                "采购总金额": pick(row, "入库金额", "采购总金额", "订单金额"),
+                "采购渠道": pick(row, "采购渠道", "平台"),
+                "下单时间": pick(row, "下单时间（北京时间）", "下单时间", "订单日期"),
+                "入库仓库": pick(row, "入库仓库", "收货仓库"),
+                "币种": pick(row, "币种") or "CNY",
+            }
+        )
+    return normalized
+
+
 def import_erp_goods_receipts(
     db: Session,
     *,
@@ -1144,18 +1198,24 @@ def import_erp_goods_receipts(
     auto_confirm: bool,
     actor: CurrentUser,
     packaging_warehouse_id: int | None = None,
+    item_type: str = "finished",
+    storage=None,
 ) -> dict[str, object]:
+    if item_type not in ("finished", "gift", "consumable"):
+        raise AppError("ITEM_TYPE_INVALID", "商品类型无效", status_code=400)
     wh = db.get(Warehouse, warehouse_id)
     if not wh or wh.entity_id != entity_id or not wh.is_active:
         raise AppError("WAREHOUSE_INVALID", "请选择有效的收货仓库", status_code=400)
 
-    raw_rows = _parse_erp_rows(raw_bytes, filename)
+    source_rows = _parse_erp_rows(raw_bytes, filename)
+    raw_rows = _normalize_procurement_rows(source_rows)
     if not raw_rows:
         raise AppError("EMPTY_FILE", "导入文件中没有数据行", status_code=400)
 
     # Group by 申请单号 (ERP receipt no)
     grouped: dict[str, list[dict[str, str]]] = {}
     dates = {}
+    order_dates = {}
     uoms = _uom_map(db)
     item_uoms = dict(db.execute(select(Item.sku_code, Item.uom_code).where(Item.entity_id == entity_id)).all())
     for idx, r in enumerate(raw_rows, 2):
@@ -1179,6 +1239,14 @@ def import_erp_goods_receipts(
         day = inventory._parse_iso_date(r.get("入库日期") or r.get("入库时间") or r.get("创建时间"))
         if not day or dates.setdefault(erp_no, day) != day:
             raise AppError("INVALID_RECEIPT_DATE", f"第 {idx} 行入库日期缺失、无效或同单冲突", status_code=400)
+        order_day_text = r.get("下单时间", "").strip()
+        if order_day_text:
+            order_day = inventory._parse_iso_date(order_day_text)
+            if not order_day or order_dates.setdefault(erp_no, order_day) != order_day:
+                raise AppError("INVALID_ORDER_DATE", f"第 {idx} 行下单日期无效或同单冲突", status_code=400)
+        input_warehouse = r.get("入库仓库", "").strip()
+        if input_warehouse and input_warehouse != wh.name:
+            raise AppError("WAREHOUSE_MISMATCH", f"第 {idx} 行仓库为「{input_warehouse}」，请在导入窗口选择同名收货仓", status_code=400)
         grouped.setdefault(erp_no, []).append(r)
 
     if not dry_run:
@@ -1194,6 +1262,23 @@ def import_erp_goods_receipts(
             )
         ).scalars().all()
     )
+
+    sku_codes = {r.get("货品编号", "").strip() for r in raw_rows if r.get("货品编号", "").strip()}
+    existing_item_types = dict(
+        db.execute(
+            select(Item.sku_code, Item.item_type).where(
+                Item.entity_id == entity_id,
+                Item.sku_code.in_(sku_codes),
+            )
+        ).all()
+    )
+    type_conflicts = [sku for sku, existing_type in existing_item_types.items() if existing_type != item_type]
+    if type_conflicts:
+        raise AppError(
+            "ITEM_TYPE_MISMATCH",
+            f"以下 SKU 已建档为其他商品类型，不能并入「{item_type}」采购：{', '.join(sorted(type_conflicts)[:8])}。请先核对货品档案。",
+            status_code=409,
+        )
 
     preview_items: list[dict[str, object]] = []
     new_count = 0
@@ -1211,6 +1296,11 @@ def import_erp_goods_receipts(
         primary_order = order_nos[0] if order_nos else f"ERP-{erp_no}"
         party_name = first.get("往来单位", "").strip()
         plat = _detect_platform(party_name, order_nos[0] if order_nos else "")
+        source_channel = (first.get("采购渠道") or "").strip().lower()
+        if source_channel in ("taobao", "淘宝", "天猫"):
+            plat = "taobao"
+        elif source_channel in ("1688", "alibaba"):
+            plat = "1688"
         total_qty = sum((Decimal(r.get("入库数量", "0") or "0") for r in rows), Decimal("0"))
         total_amt = sum((Decimal(r.get("采购总金额", "0") or "0") for r in rows), Decimal("0"))
         preview_items.append(
@@ -1240,15 +1330,45 @@ def import_erp_goods_receipts(
             "items": preview_items,
         }
 
-    # Archive original file in EvidenceFile (dedup by sha256)
-    import hashlib
-    from app.modules.evidence.models import EvidenceFile
+    # Persist the exact file and immutable parsed rows before creating derived receipts.
+    # Keep DB01 writes in the same transaction as inventory; do not release ERP locks.
+    from app.core.config import get_settings
+    from app.core.storage import get_storage_backend
+    from app.modules.evidence.service import archive_evidence_file
+    from app.modules.evidence.models import EvidenceLink, ImportBatch, ImportRawRow
+    from app.modules.evidence.raw_payloads import prepare_payloads
+    from app.modules.evidence.original_view import summarize_raw
+    import secrets
 
-    sha = hashlib.sha256(raw_bytes).hexdigest()
-    ev = db.execute(
-        select(EvidenceFile).where(EvidenceFile.entity_id == entity_id, EvidenceFile.sha256 == sha)
-    ).scalar_one_or_none()
-    ev_id = ev.id if ev else None
+    storage = storage or get_storage_backend(get_settings())
+    mime = ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            if filename.lower().endswith(".xlsx") else "text/csv")
+    ev, _ = archive_evidence_file(db, storage, data=raw_bytes, filename=filename,
+                                  content_type=mime, file_category="erp_goods_receipt",
+                                  entity_id=entity_id, actor=actor, commit=False)
+    if ev.entity_id != entity_id:
+        raise AppError("EVIDENCE_INVALID", "原件已归属其他经营主体，禁止跨主体引用", status_code=409)
+    ev_id = ev.id
+    batch = db.scalar(select(ImportBatch).where(
+        ImportBatch.entity_id == entity_id, ImportBatch.evidence_file_id == ev_id,
+        ImportBatch.batch_type == "erp_goods_receipt").order_by(ImportBatch.id))
+    if batch is None:
+        now = datetime.now(timezone.utc)
+        batch = ImportBatch(batch_code=f"GRI-{secrets.token_hex(16)}", entity_id=entity_id,
+                            batch_type="erp_goods_receipt", evidence_file_id=ev_id,
+                            status="posted", total_rows=len(raw_rows), valid_rows=len(raw_rows), error_rows=0,
+                            summary_json={"headers": list(source_rows[0]), "dedicated_workflow": True,
+                                          "uploaded_filename": filename,
+                                          "original_summary": summarize_raw(source_rows, "erp_goods_receipt")},
+                            created_by=actor.id, confirmed_by=actor.id, confirmed_at=now,
+                            posted_by=actor.id, posted_at=now)
+        db.add(batch)
+        db.flush()
+        db.add(EvidenceLink(evidence_file_id=ev_id, target_type="import_batch",
+                            target_id=str(batch.id), relation_role="source_file", created_by=actor.id))
+        for idx, (inline, ref) in enumerate(prepare_payloads(batch.id, source_rows, storage,
+                batch_code=batch.batch_code, file_sha256=ev.sha256), 1):
+            db.add(ImportRawRow(batch_id=batch.id, row_number=idx, raw_data=inline, raw_archive_ref=ref))
 
     uom_map = _uom_map(db)
     created_cnt = 0
@@ -1263,6 +1383,11 @@ def import_erp_goods_receipts(
         primary_order = order_nos[0] if order_nos else f"ERP-{erp_no}"
         party_name = first.get("往来单位", "").strip()
         plat = _detect_platform(party_name, order_nos[0] if order_nos else "")
+        source_channel = (first.get("采购渠道") or "").strip().lower()
+        if source_channel in ("taobao", "淘宝", "天猫"):
+            plat = "taobao"
+        elif source_channel in ("1688", "alibaba"):
+            plat = "1688"
         total_amt = sum((Decimal(r.get("采购总金额", "0") or "0") for r in rows), Decimal("0"))
 
         src, _ = get_or_create_purchase_source(
@@ -1271,8 +1396,8 @@ def import_erp_goods_receipts(
             src_in=PurchaseSourceIn(
                 platform_code=plat,
                 platform_order_no=primary_order,
-                order_date=rec_date,
-                paid_at=rec_date,
+                order_date=order_dates.get(erp_no, rec_date),
+                paid_at=None,
                 supplier_name=party_name,
                 paid_amount=quantize_money(total_amt) if total_amt > Decimal("0") else None,
                 evidence_file_ids=[ev_id] if ev_id else [],
@@ -1300,6 +1425,8 @@ def import_erp_goods_receipts(
         )
         db.add(gr)
         db.flush()
+        db.add(EvidenceLink(evidence_file_id=ev_id, target_type="goods_receipt",
+                            target_id=str(gr.id), relation_role="source_file", created_by=actor.id))
 
         for idx, r in enumerate(rows, 1):
             sku = r.get("货品编号", "").strip()
@@ -1310,12 +1437,18 @@ def import_erp_goods_receipts(
             it = db.execute(
                 select(Item).where(Item.entity_id == entity_id, Item.sku_code == sku)
             ).scalar_one_or_none()
+            if it and it.item_type != item_type:
+                raise AppError(
+                    "ITEM_TYPE_MISMATCH",
+                    f"SKU {sku} 已建档为「{it.item_type}」，本次选择「{item_type}」。请先核对货品档案类型，系统不会跨类型合并。",
+                    status_code=409,
+                )
             if not it:
                 it = Item(
                     entity_id=entity_id,
                     sku_code=sku,
                     name=name,
-                    item_type="finished",
+                    item_type=item_type,
                     uom_code="pcs",
                     packaging_mode="none",
                     latest_purchase_unit_cost=quantize_price(amt_raw / qty_raw) if qty_raw > 0 and amt_raw > 0 else Decimal("0"),
@@ -1361,6 +1494,8 @@ def import_erp_goods_receipts(
     db.commit()
     return {
         "dry_run": False,
+        "evidence_file_id": ev_id,
+        "import_batch_id": batch.id,
         "total_rows": len(raw_rows),
         "receipt_count": len(grouped),
         "new_count": new_count,
@@ -1369,3 +1504,4 @@ def import_erp_goods_receipts(
         "confirmed": confirmed_cnt,
         "items": preview_items,
     }
+
