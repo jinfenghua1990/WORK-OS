@@ -351,7 +351,16 @@ async def upload_evidence_file(
 
     auto_batch: ImportBatch | None = None
     inferred_type = service.infer_batch_type(file_category, filename)
-    if auto_process and service.is_tabular_filename(filename) and inferred_type is not None:
+    archive_parse_error = None
+    if require_r2 and service.is_tabular_filename(filename):
+        try:
+            auto_batch = service.process_archived_evidence_file(
+                db, storage, evidence_file=ef, batch_type="archive_raw", actor=actor, raw_bytes=data, auto_process=False,
+            )
+        except AppError as exc:
+            db.rollback()
+            archive_parse_error = exc.message
+    elif auto_process and service.is_tabular_filename(filename) and inferred_type is not None:
         auto_batch = service.process_archived_evidence_file(
             db,
             storage,
@@ -371,8 +380,24 @@ async def upload_evidence_file(
     return EvidenceUploadResponse(
         file=ef_out,
         deduplicated=deduplicated,
+        archive_parse_error=archive_parse_error,
         auto_processed_batch=ImportBatchOut.model_validate(auto_batch) if auto_batch is not None else None,
     )
+
+
+@router.post("/files/{file_id}/parse-original", response_model=ImportBatchOut)
+def parse_archived_original(
+    file_id: int, actor: CurrentUser = Depends(require_roles(*WRITE_ROLES)),
+    db: Session = Depends(get_db), storage: StorageBackend = Depends(get_storage),
+) -> ImportBatchOut:
+    ef = db.get(EvidenceFile, file_id)
+    if not ef or ef.file_category == CONTRACT_CATEGORY:
+        raise AppError("EVIDENCE_NOT_FOUND", "找不到可解析的原件", status_code=404)
+    if ef.storage_backend != "r2" or storage.backend_name != "r2":
+        raise AppError("R2_REQUIRED", "只解析已归档的 R2 原件", status_code=409)
+    return ImportBatchOut.model_validate(service.process_archived_evidence_file(
+        db, storage, evidence_file=ef, batch_type="archive_raw", actor=actor, auto_process=False,
+    ))
 
 
 @router.post("/files/{file_id}/process", response_model=ImportBatchOut, status_code=201)
@@ -391,6 +416,8 @@ def process_evidence_file(
     if not service.is_tabular_filename(ef.original_filename):
         raise AppError("NON_TABULAR_EVIDENCE", "仅 .csv / .xlsx / .json 表格类原始凭证支持自动加工", status_code=400)
     resolved_type = payload.batch_type or service.infer_batch_type(ef.file_category, ef.original_filename)
+    if resolved_type == "archive_raw":
+        raise AppError("RAW_ARCHIVE_ONLY", "请使用原件解析入口", status_code=409)
     if not resolved_type:
         raise AppError("UNKNOWN_BATCH_TYPE", "无法自动识别业务类型，请指定银行流水/进项/销项/销售明细分类", status_code=400)
     batch = service.process_archived_evidence_file(

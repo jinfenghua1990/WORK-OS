@@ -49,3 +49,22 @@ def test_categorized_archive_path_and_backup_guard():
     for invalid in (f"archive/by-category/bank/../{digest}--x.xlsx", f"archive/by-category/input/INIT/{digest}--..", "../../../../secret"):
         with pytest.raises(RuntimeError):
             object_digest(invalid)
+
+
+
+def test_original_parse_preserves_every_worksheet_and_position():
+    from io import BytesIO
+    from openpyxl import Workbook
+    from app.modules.evidence.archive_parse import parse_original
+
+    wb = Workbook()
+    wb.active.append(["code", "code", None, "amount"])
+    wb.active.append(["001", "002", None, 0])
+    detail = wb.create_sheet("details")
+    detail.append(["=1+1"])
+    target = BytesIO()
+    wb.save(target)
+    rows = parse_original(target.getvalue(), "original.xlsx", "invoice_input")
+    assert rows[1]["row"] == 2
+    assert rows[1]["cells"] == ["001", "002", "", "0"]
+    assert rows[2] == {"sheet": "details", "row": 1, "cells": ["=1+1"]}

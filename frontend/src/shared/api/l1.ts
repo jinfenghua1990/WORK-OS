@@ -454,7 +454,7 @@ export const l1Api = {
     fd.append("auto_process", autoProcess ? "true" : "false");
     if (requireR2) fd.append("require_r2", "true");
     if (periodCode) fd.append("period_code", periodCode);
-    return req<{ file: EvidenceFileItem; deduplicated: boolean; auto_processed_batch: ImportBatchItem | null }>(
+    return req<{ file: EvidenceFileItem; deduplicated: boolean; auto_processed_batch: ImportBatchItem | null; archive_parse_error?: string | null }>(
       "/api/v1/evidence/files/upload",
       {
         method: "POST",
@@ -462,6 +462,8 @@ export const l1Api = {
       },
     );
   },
+  parseOriginal: (fileId: number) =>
+    req<ImportBatchItem>("/api/v1/evidence/files/" + fileId + "/parse-original", { method: "POST" }),
   processEvidenceFile: (fileId: number, batchType?: string) =>
     req<ImportBatchItem>(`/api/v1/evidence/files/${fileId}/process`, {
       method: "POST",
