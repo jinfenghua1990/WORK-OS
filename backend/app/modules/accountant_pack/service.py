@@ -623,8 +623,8 @@ def list_delivery_logs(limit: int = 20) -> list[dict[str, Any]]:
         items = json.loads(DELIVERY_LOG_PATH.read_text(encoding="utf-8"))
         if isinstance(items, list):
             return list(reversed(items[-limit:]))
-    except Exception:
-        pass
+    except Exception as exc:
+        logging.getLogger(__name__).warning("读取投递日志失败: %s", exc)
     return []
 
 
@@ -636,7 +636,8 @@ def _append_delivery_log(entry: dict[str, Any]) -> None:
             loaded = json.loads(DELIVERY_LOG_PATH.read_text(encoding="utf-8"))
             if isinstance(loaded, list):
                 items = loaded
-        except Exception:
+        except Exception as exc:
+            logging.getLogger(__name__).warning("解析历史投递日志失败，将重置列表: %s", exc)
             items = []
     items.append(entry)
     DELIVERY_LOG_PATH.write_text(json.dumps(items[-100:], ensure_ascii=False, indent=2), encoding="utf-8")

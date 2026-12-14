@@ -677,8 +677,6 @@ export function canonicalPath(pathname: string): string {
     case "/coffee/inventory":
     case "/coffee/inventory/":
       return "/coffee/inventory/finished";
-    case "/coffee/invoices":
-      return "/coffee/invoices-in";
     case "/coffee/procurement":
     case "/coffee/purchase/finished":
     case "/coffee/purchase/consumable":

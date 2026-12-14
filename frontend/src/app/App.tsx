@@ -218,8 +218,6 @@ function AuthenticatedWorkbench({
         return <MasterDataPage onNotify={showToast} />;
       case "/foundation/dictionaries":
         return <DictionariesPage onNotify={showToast} />;
-      case "/foundation/rbac":
-        return <Navigate to="/foundation/audit" replace />;
       case "/foundation/storage-architecture":
         return <StorageArchitecturePage />;
       case "/foundation/originals-architecture":
@@ -230,8 +228,6 @@ function AuthenticatedWorkbench({
         return <AuditLogPage onNotify={showToast} />;
       case "/foundation/users":
         return <RbacUsersPage onNotify={showToast} />;
-      case "/foundation/business-scope":
-        return <Navigate to="/foundation/users" replace />;
       case "/evidence/files":
         return <OriginalArchive key="all" onNotify={showToast} onNavigate={goPath} />;
       case "/evidence/bank":
@@ -267,8 +263,6 @@ function AuthenticatedWorkbench({
         return <FinanceAssignmentPage currentUser={user} />;
       case "/shared/invoices":
         return <SharedInvoicePage currentUser={user} onNavigate={goPath} />;
-      case "/coffee/invoices":
-        return <Navigate to="/coffee/invoices-in" replace />;
       case "/coffee/invoices-in":
         return <ProjectInvoiceInbox key="coffee-input" businessCode="coffee" initialDirection="input" />;
       case "/coffee/invoices-out":
