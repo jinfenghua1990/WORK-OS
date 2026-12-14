@@ -431,7 +431,8 @@ def inbox(entity_id:int,business_line_id:int,claim:str=Query("all",pattern="^(al
     # 公共分摊由财务直接归属，不进入任何项目的发票池。
     line_code=active_line(db,business_line_id).code
     if line_code=="shared":return []
-    if direction=="output" and line_code!="exhibition":fail("OUTPUT_CLAIM_SCOPE","仅会务会议开放单独的开具发票归属池",422)
+    coffee_sales_read_only = direction == "output" and line_code == "coffee" and claim == "all"
+    if direction=="output" and line_code!="exhibition" and not coffee_sales_read_only:fail("OUTPUT_CLAIM_SCOPE","咖啡销项仅支持全部归属发票只读查看，其他业务仅会务开放销项领取",422)
     q=select(alloc).join(Invoice,Invoice.id==alloc.c.invoice_id).where(Invoice.entity_id==entity_id,
       Invoice.direction==direction,
       alloc.c.business_line_id==business_line_id,alloc.c.active.is_(True),alloc.c.id>after_id)
@@ -463,6 +464,8 @@ def inbox(entity_id:int,business_line_id:int,claim:str=Query("all",pattern="^(al
         item_summary="；".join([x["item_name"] for x in lines if x["item_name"]]) or i.remark or "—"
         tax_rates=sorted(set(str(x["tax_rate"]) for x in lines if x["tax_rate"] is not None))
         view=allocation_view(db,a,red_blocked(i))
+        if coffee_sales_read_only:
+            view["claim_status"] = "not_required"
         refs=red_refs.get(i.id,[])
         flushed=sum((x[1] for x in refs),Decimal("0"))
         if i.is_red:

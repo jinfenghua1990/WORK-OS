@@ -351,3 +351,27 @@ def test_paged_finance_list_supports_shared_scope_search_and_pages(stage2_client
     assert c.get(url, params={**q, "year": 2026}).json()["total"] == 3
     assert c.get(url, params={**q, "year": 2025}).json()["total"] == 0
     assert c.get(url, params={**q, "assignment": "assigned"}).json()["total"] == 3
+
+
+
+def test_coffee_output_view_is_separate_and_read_only(stage2_client):
+    c, _ = stage2_client
+    _login(c, "jinfenghua")
+    token = secrets.token_hex(4)
+    eid, lines, _ = _setup(c, token)
+    coffee = lines["coffee"]
+    q = {"entity_id": eid, "business_line_id": coffee}
+    r = c.post("/api/v1/treasury/invoices/output", json={
+        "entity_id": eid, "invoice_no": token + "COFOUT", "issue_date": "2026-12-08",
+        "counterparty_name": "咖啡客户",
+        "lines": [{"item_name": "咖啡", "amount_excl_tax": "100", "tax_amount": "13", "tax_rate": "0.13"}]})
+    assert r.status_code in (200, 201), r.text
+    oid = r.json()["id"]
+    _allocate(c, oid, [{"business_line_id": coffee, "net": "100", "tax": "13"}])
+    assert all(x["invoice_id"] != oid for x in _pool(c, q))
+    response = c.get(BASE + "/project/inbox", params={**q, "direction": "output", "claim": "all"})
+    assert response.status_code == 200, response.text
+    row = next(x for x in response.json() if x["invoice_id"] == oid)
+    assert row["claim_status"] == "not_required"
+    assert float(row["net"]) == 100.0
+    assert c.get(BASE + "/project/inbox", params={**q, "direction": "output", "claim": "unclaimed"}).status_code == 422

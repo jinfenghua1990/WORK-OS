@@ -20,7 +20,7 @@ type Classification=Money&{target_id:number};
 type Allocation=Money&{id:number;business_line_id:number;business_line_code?:string;business_line_name?:string;classification_status:string;classifications:Classification[];claim_status?:"claimed"|"unclaimed"|"blocked_red";claim_targets?:ClaimTarget[]};
 type Invoice=Money&{id:number;entity_id:number;invoice_no:string;invoice_type?:string;direction:string;issue_date:string;counterparty_name:string;currency:string;item_summary?:string;raw_invoice_fields?:Record<string,string>;total:string;remaining_net:string;remaining_tax:string;version:number;assignment_status:string;legacy_business_line_id:number|null;allocations:Allocation[];is_red?:boolean;original_invoice_no?:string|null;red_offset_status?:"none"|"partial"|"full"|"red";red_offset_invoice_nos?:string[];business_line_name?:string|null;claim_status?:"unassigned_business"|"available"|"claimed"|"blocked_red"|"not_required";claimed_project_code?:string|null;claimed_project_name?:string|null;claimed_at?:string|null;claimed_by_name?:string|null};
 type ClaimTarget={claim_id?:number;target_id:number;code:string|null;name:string|null;kind:string|null;net:string;tax:string;account_id?:number|null;payer_type?:string;payer_user_id?:number|null;payer_user_name?:string|null;reimbursement_intent?:string;claimed_at?:string|null;claimed_by_name?:string|null};
-type InboxRow=Allocation&{invoice_id:number;invoice_no:string;direction:string;issue_date:string;counterparty_name:string;currency:string;entity_id:number;entity_name?:string;item_summary:string;tax_rates:string[];tax_status?:string;red_offset_status?:"none"|"partial"|"full"|"red";red_flushed_amount?:string;red_offset_invoice_nos?:string[];assignment_status:string;version:number;claim_status:"claimed"|"unclaimed"|"blocked_red";claim_targets:ClaimTarget[];is_red?:boolean;original_invoice_no?:string|null};
+type InboxRow=Allocation&{invoice_id:number;invoice_no:string;direction:string;issue_date:string;counterparty_name:string;currency:string;entity_id:number;entity_name?:string;item_summary:string;tax_rates:string[];tax_status?:string;red_offset_status?:"none"|"partial"|"full"|"red";red_flushed_amount?:string;red_offset_invoice_nos?:string[];assignment_status:string;version:number;claim_status:"claimed"|"unclaimed"|"blocked_red"|"not_required";claim_targets:ClaimTarget[];is_red?:boolean;original_invoice_no?:string|null};
 type Scope={entity_id:number;entity_name:string;business_line_id:number;business_line_code:string;business_line_name:string;can_classify:boolean};
 type Target={id:number;code:string;name:string;kind:string;meeting_address?:string};
 type EditRow=Money&{target:number|undefined};
@@ -240,7 +240,8 @@ export function SharedInvoicePage({currentUser,onNavigate}:{currentUser:UserProf
 export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCode:"coffee"|"exhibition"|"alsvid";initialDirection?:"input"|"output"}){
     const [scopes,setScopes]=useState<Scope[]>([]);
     const [entity,setEntity]=useState<number>();
-    const direction:"input"|"output"=businessCode==="exhibition"?(initialDirection??"input"):"input";
+    const direction:"input"|"output"=businessCode==="alsvid"?"input":(initialDirection??"input");
+    const salesReadOnly=businessCode==="coffee"&&direction==="output";
     const [claimFilter,setClaimFilter]=useState<"unclaimed"|"claimed"|"all"|"blocked_red">("unclaimed");
     const [items,setItems]=useState<InboxRow[]>([]);
     const [targets,setTargets]=useState<Target[]>([]);
@@ -255,7 +256,7 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
     const selected=scopes.find(s=>s.entity_id===entity&&s.business_line_code===businessCode);
     const line=selected?.business_line_id;
     const query="entity_id="+entity+"&business_line_id="+line;
-    const invoiceQuery=query+"&direction="+(businessCode==="exhibition"?direction:"input");
+    const invoiceQuery=query+"&direction="+direction;
     useEffect(()=>{setEntity(undefined);setScopes([]);setTargetId(undefined);setPick([]);
         get<Scope[]>("/project/scopes").then(s=>{const list=s.filter(x=>x.business_line_code===businessCode);setScopes(list);setEntity(list.length===1?list[0].entity_id:undefined)}).catch(e=>setFailure(err(e)))},[businessCode]);
     const reload=useCallback(async(claimOverride?:string)=>{
@@ -263,13 +264,13 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
         setItems([]);setPick([]);if(!entity||!line){setBusy(false);return;}
         setBusy(true);setFailure("");
         try{const [rows,targetRows]=await Promise.all([
-            get<InboxRow[]>("/project/inbox?"+invoiceQuery+"&claim="+(claimOverride??claimFilter)+"&after_id="+cursor),
-            get<Target[]>("/project/targets?"+query),
+            get<InboxRow[]>("/project/inbox?"+invoiceQuery+"&claim="+(salesReadOnly?"all":(claimOverride??claimFilter))+"&after_id="+cursor),
+            salesReadOnly?Promise.resolve([] as Target[]):get<Target[]>("/project/targets?"+query),
         ]);
             if(generation===listGeneration.current){setItems(rows);setTargets(targetRows)}}
         catch(e){if(generation===listGeneration.current)setFailure(err(e))}
         finally{if(generation===listGeneration.current)setBusy(false)}
-    },[entity,line,invoiceQuery,cursor,claimFilter,query]);
+    },[entity,line,invoiceQuery,cursor,claimFilter,query,salesReadOnly]);
     useEffect(()=>{void reload()},[reload]);
     const meetings=targets.filter(t=>businessCode==="exhibition"?t.kind==="meeting":t.kind!=="contract");
     const meetingLabel=(t:Target)=>[t.code,t.name,t.meeting_address?`地点：${t.meeting_address}`:""].filter(Boolean).join(" · ");
@@ -284,7 +285,7 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
     const pool=<>
         <Space className="wos-invoice-claim-toolbar" style={{marginBottom:6}} wrap>
           {scopes.length>1&&<Select placeholder="选择经营主体" style={{width:200}} value={entity} options={scopes.map(s=>({value:s.entity_id,label:s.entity_name}))} onChange={v=>{setEntity(v);setTargetId(undefined);setCursor(0)}}/>}
-          <Select value={claimFilter} style={{width:170}} onChange={v=>{setClaimFilter(v);setCursor(0)}}
+          {!salesReadOnly&&<><Select value={claimFilter} style={{width:170}} onChange={v=>{setClaimFilter(v);setCursor(0)}}
             options={[{value:"unclaimed",label:"待领取"},{value:"claimed",label:"已领取"},{value:"blocked_red",label:"待关联原蓝票"},{value:"all",label:"全部"}]}/>
           <Tag color="orange">待领取 {items.filter(r=>r.claim_status==="unclaimed").length}</Tag>
           <Tag color="green">已领取 {items.filter(r=>r.claim_status==="claimed").length}</Tag>
@@ -294,7 +295,8 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
             options={meetings.map(t=>({value:t.id,label:meetingLabel(t)}))}/>
           <Button type="primary" disabled={!targetId||!pick.length} onClick={()=>{setEditingClaim(null);setFailure("");setClaimOpen(true)}}>领取选中到项目</Button>
           {!!pick.length&&<span className="muted">已选 {pick.length} 张，未税 {picked.reduce((s,r)=>s+Number(r.net),0).toFixed(2)}</span>}
-          <span className="muted">来源：发票税务的业务归属状态；项目领取只建立业务归属，不生成会计凭证</span>
+          <span className="muted">来源：发票税务的业务归属状态；项目领取只建立业务归属，不生成会计凭证</span></>}
+          {salesReadOnly&&<span className="muted">仅查看财务已归属咖啡业务的销项发票（归属金额）；无需领取，不关联或修改销售出库单。</span>}
         </Space>
         <SharedInvoiceTable<InboxRow>
           rowKey="id"
@@ -303,10 +305,10 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
           emptyText="当前范围暂无发票"
           counterpartyTitle={direction==="input"?"销售方":"购买方"}
           resolveEntityName={r=>r.entity_name||entityName(r.entity_id)}
-          rowSelection={{selectedRowKeys:pick,preserveSelectedRowKeys:true,onChange:k=>setPick(k as number[]),
+          rowSelection={salesReadOnly?undefined:{selectedRowKeys:pick,preserveSelectedRowKeys:true,onChange:k=>setPick(k as number[]),
             getCheckboxProps:r=>({disabled:r.claim_status!=="unclaimed",name:r.invoice_no})}}
           onRowDoubleClick={r=>void openFace(r)}
-          leadingColumns={[
+          leadingColumns={salesReadOnly?[]:[
             {title:"领取状态",width:92,fixed:"left",render:(_,r)=>r.claim_status==="claimed"?<Tag color="green">已领取</Tag>
               :r.claim_status==="blocked_red"?<Tag color="volcano">待关联原蓝票</Tag>:<Tag color="orange">待领取</Tag>},
             {title:"领取到",width:145,ellipsis:{showTitle:false},render:(_,r)=>r.claim_targets.length
@@ -325,13 +327,13 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
     return <div className="wos-project-invoice-inbox">
       <div className="wos-page-header">
         <div className="wos-page-title-row" style={{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap"}}>
-          <h1 className="wos-page-title" style={{margin:0}}>{businessCode==="exhibition"?(direction==="input"?"取得发票":"开具发票"):"发票池"}</h1>
+          <h1 className="wos-page-title" style={{margin:0}}>{businessCode==="coffee"?(direction==="input"?"采购进项发票":"销售销项发票"):businessCode==="exhibition"?(direction==="input"?"取得发票":"开具发票"):"发票池"}</h1>
           <Space size={4} wrap>
-            <Tag color="default" style={{marginInlineEnd:0}}>会务项目发票池</Tag>
+            <Tag color="default" style={{marginInlineEnd:0}}>{businessCode==="coffee"?"咖啡项目":businessCode==="exhibition"?"会务项目发票池":"自行车项目发票池"}</Tag>
             <Tag color="blue" style={{marginInlineEnd:0}}>共 {items.length}</Tag>
-            <Tag color="orange" style={{marginInlineEnd:0}}>待领取 {items.filter(r=>r.claim_status==="unclaimed").length}</Tag>
+            {!salesReadOnly&&<><Tag color="orange" style={{marginInlineEnd:0}}>待领取 {items.filter(r=>r.claim_status==="unclaimed").length}</Tag>
             <Tag color="green" style={{marginInlineEnd:0}}>已领取 {items.filter(r=>r.claim_status==="claimed").length}</Tag>
-            <Tag color={pick.length?"blue":"default"} style={{marginInlineEnd:0}}>选 {pick.length}</Tag>
+            <Tag color={pick.length?"blue":"default"} style={{marginInlineEnd:0}}>选 {pick.length}</Tag></>}
             {scopes.length>1&&selected&&<Tag color="blue" style={{marginInlineEnd:0}}>{selected.entity_name}</Tag>}
           </Space>
         </div>
@@ -346,7 +348,7 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
       <div className="card" style={{padding:"6px 8px",marginTop:8}}>
         {pool}
       </div>
-      <InvoiceClaimModal
+      {!salesReadOnly&&<InvoiceClaimModal
         open={claimOpen}
         entityId={entity}
         businessLineId={line}
@@ -371,7 +373,7 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
           setNotice(msg);setClaimFilter("claimed");setCursor(0);
           await reload("claimed");
         }}
-      />
+      />}
       {face&&<InvoicePreview data={face.data} loading={face.loading} error={face.error} close={()=>setFace(null)}
         project={face.row.claim_targets.map(c=>`${c.code??""} ${c.name??""}`.trim()).filter(Boolean).join("、")||"未领取"}
         actions={<Button size="small" type="primary" onClick={()=>setFace(null)}>关闭</Button>}/>}

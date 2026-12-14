@@ -194,6 +194,14 @@ export const NAV_DOMAINS: NavDomain[] = [
             domainKey: "coffee",
             domainLabel: "咖啡项目",
           },
+          {
+            path: "/coffee/invoices-in",
+            label: "采购进项发票",
+            subtitle: "采购取得发票：由财务分配至咖啡项目后领取及核对",
+            icon: ic(FileDoneOutlined),
+            domainKey: "coffee",
+            domainLabel: "咖啡项目",
+          },
         ],
       },
       {
@@ -254,10 +262,10 @@ export const NAV_DOMAINS: NavDomain[] = [
             domainLabel: "咖啡项目",
           },
           {
-            path: "/coffee/invoices",
-            label: "咖啡发票收件箱",
-            subtitle: "咖啡业务线专属发票收件箱：接收待归属发票并直接分配到本项目",
-            icon: ic(InboxOutlined),
+            path: "/coffee/invoices-out",
+            label: "销售销项发票",
+            subtitle: "查看已归属咖啡业务的开具发票；不与销售出库单强制关联",
+            icon: ic(FileTextOutlined),
             domainKey: "coffee",
             domainLabel: "咖啡项目",
           },
@@ -664,6 +672,8 @@ export function canonicalPath(pathname: string): string {
     case "/coffee/inventory":
     case "/coffee/inventory/":
       return "/coffee/inventory/finished";
+    case "/coffee/invoices":
+      return "/coffee/invoices-in";
     case "/coffee/procurement":
     case "/coffee/purchase/finished":
     case "/coffee/purchase/consumable":
