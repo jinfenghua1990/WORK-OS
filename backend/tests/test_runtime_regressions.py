@@ -130,7 +130,7 @@ def test_runtime_local_install_does_not_claim_neon_or_cloud_run(monkeypatch):
     assert runtime["revision"] is None and runtime["storage_protocol"] is None
 
 
-def test_architecture_r2_upload_rejects_local_and_never_auto_posts(monkeypatch):
+def test_architecture_r2_upload_rejects_local_and_parses_original_without_auto_posting(monkeypatch):
     import asyncio
     from datetime import datetime, timezone
     from io import BytesIO
@@ -145,7 +145,14 @@ def test_architecture_r2_upload_rejects_local_and_never_auto_posts(monkeypatch):
         content_type="text/csv", byte_size=5, file_category="bank_statement",
         uploaded_by=1, verified_at=None, created_at=datetime.now(timezone.utc),
     ), False))
-    process = Mock()
+    now = datetime.now(timezone.utc)
+    process = Mock(return_value=SimpleNamespace(
+        id=8, batch_code="RAW-TEST", entity_id=None, batch_type="archive_raw",
+        evidence_file_id=1, template_id=None, status="uploaded",
+        total_rows=1, valid_rows=0, error_rows=0, summary_json={}, created_by=1,
+        confirmed_by=None, confirmed_at=None, posted_by=None, posted_at=None,
+        rejected_reason=None, created_at=now, updated_at=now,
+    ))
     monkeypatch.setattr(evidence_service, "archive_evidence_file", archive)
     monkeypatch.setattr(evidence_service, "process_archived_evidence_file", process)
     kwargs = dict(file_category="bank_statement", entity_id=None, auto_process=True,
@@ -160,9 +167,20 @@ def test_architecture_r2_upload_rejects_local_and_never_auto_posts(monkeypatch):
         file=UploadFile(BytesIO("交易日期,金额\n2026-11-15,1\n".encode()), filename="bank.csv"),
         storage=SimpleNamespace(backend_name="r2"), **kwargs))
     assert result.file.storage_backend == "r2"
-    assert result.auto_processed_batch is None
+    assert result.auto_processed_batch.batch_type == "archive_raw"
+    assert result.auto_processed_batch.status == "uploaded"
+    assert result.archive_parse_error is None
     archive.assert_called_once()
-    process.assert_not_called()
+    process.assert_called_once()
+    assert process.call_args.kwargs["auto_process"] is False
+
+    process.side_effect = AppError("ARCHIVE_PARSE_FAILED", "cannot parse")
+    failed = asyncio.run(upload_evidence_file(
+        file=UploadFile(BytesIO("\u4ea4\u6613\u65e5\u671f,\u91d1\u989d\n2026-11-15,1\n".encode()), filename="bank.csv"),
+        storage=SimpleNamespace(backend_name="r2"), **kwargs))
+    assert failed.file.id == result.file.id and failed.auto_processed_batch is None
+    assert failed.archive_parse_error == "cannot parse"
+    kwargs["db"].rollback.assert_called_once()
 
 
 def test_original_period_policy_rejects_mixed_or_missing_dates():
