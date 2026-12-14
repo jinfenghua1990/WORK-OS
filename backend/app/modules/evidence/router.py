@@ -174,6 +174,8 @@ def archive_batches(
         "bank": ("bank_statement", "import_bank_statement"),
         "input": ("invoice_input", "import_invoice_input"),
         "output": ("invoice_output", "import_invoice_output"),
+        "purchase": ("purchase_inbound",),
+        "sale": ("sales_outbound",),
     }
     stmt = select(EvidenceFile, ImportBatch).outerjoin(ImportBatch, ImportBatch.evidence_file_id == EvidenceFile.id)
     if not actor.roles.intersection(CONFIRM_ROLES):
@@ -322,13 +324,16 @@ async def upload_evidence_file(
     data = await file.read()
     filename = file.filename or "unnamed.bin"
     period_metadata = None
-    if file_category == "auto":
+    expected = file_category.removeprefix("auto:") if file_category.startswith("auto:") else None
+    if file_category == "auto" or expected is not None:
         if not require_r2:
             raise AppError("R2_REQUIRED", "自动识别入口只允许 R2 归档", status_code=409)
         from app.modules.evidence.periods import detect_category
         from app.modules.foundation.models import Entity
         entities = db.scalars(select(Entity).where(Entity.is_active.is_(True))).all()
         file_category, detected_entity = detect_category(data, filename, entities)
+        if expected is not None and expected != file_category:
+            raise AppError("CATEGORY_MISMATCH", "文件与所选凭证类型不符，请核对上传行", status_code=422)
         if detected_entity is not None:
             if entity_id is not None and entity_id != detected_entity:
                 raise AppError("EVIDENCE_ENTITY_CONFLICT", "文件所属主体与指定主体不一致", status_code=409)

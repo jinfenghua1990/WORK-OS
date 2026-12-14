@@ -17,6 +17,8 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
+from app.core.deployment_targets import supabase_project
+from app.modules.evidence.raw_db import get_raw_engine
 
 BUSINESS_REF = "moltgkfigzzpnpcbhmxt"
 ORIGINALS_REF = "zkklsljbsnxxdjaydbxt"
@@ -58,14 +60,11 @@ def row(key: str, status: str, **fields) -> dict:
 
 
 def matches_project(url, ref: str) -> bool:
-    # Supabase direct hosts identify their project; pooler hosts use postgres.<ref>.
+    # Pooler usernames use <application role>.<ref>.
     # Reject routing overrides rather than inferring a target from a misleading URL.
     if {"host", "hostaddr", "service", "dbname", "user"}.intersection(url.query):
         return False
-    host = (url.host or "").lower().rstrip(".")
-    if host == f"db.{ref}.supabase.co":
-        return True
-    return host.endswith(".pooler.supabase.com") and (url.username or "") == f"postgres.{ref}"
+    return supabase_project(url) == ref
 
 
 def probe_business(db: Session) -> dict:
@@ -105,6 +104,34 @@ def probe_business(db: Session) -> dict:
         result.update(status="error", details={"目标项目": BUSINESS_NAME, "连接说明": "数据库只读检测失败"})
     result["latency_ms"] = round((perf_counter() - start) * 1000, 1)
     result["checked_at"] = now_iso()
+    return result
+
+
+def probe_originals(settings: Settings) -> dict:
+    details = {"目标项目": ORIGINALS_NAME, "目标项目 ref": ORIGINALS_REF, "目标区域": "东京 ap-northeast-1"}
+    if not settings.raw_db_enabled:
+        return row("originals", "unconfigured", details={**details, "连接说明": "独立原始库未启用"})
+    start = perf_counter()
+    result = row("originals", "error", details=details)
+    try:
+        engine = get_raw_engine(settings)
+        if not matches_project(engine.url, ORIGINALS_REF):
+            result["status"] = "mismatch"
+            details["连接说明"] = "原始库连接未匹配目标项目"
+        else:
+            with engine.connect() as conn:
+                conn.execute(text("SET LOCAL statement_timeout = '3000ms'"))
+                version, size = conn.execute(text(
+                    "SELECT current_setting('server_version'), pg_database_size(current_database())"
+                )).one()
+                conn.execute(text("SELECT sha256 FROM workos_evidence.workos_raw_payload_chunks LIMIT 0"))
+            result.update(status="ok", name=ORIGINALS_NAME, region="ap-northeast-1",
+                          version=f"PostgreSQL {version}", used_bytes=int(size),
+                          quota_bytes=quota("ORIGINALS_DB_QUOTA_BYTES"))
+            details["连接说明"] = "独立原始库连接及原始数据表只读检测成功"
+    except Exception:
+        details["连接说明"] = "原始库连接配置或数据表只读检测失败"
+    result.update(latency_ms=round((perf_counter() - start) * 1000, 1), checked_at=now_iso())
     return result
 
 
@@ -159,10 +186,7 @@ class ArchitectureMonitor:
                                "Revision": os.environ.get("K_REVISION") if cloud_run else None,
                                "提交": sha, "CPU / 内存": None})
             business = probe_business(db)
-            # Current repository has only one application engine. A separate management
-            # connection would not prove the Originals data path has been implemented.
-            originals = row("originals", "unconfigured", details={
-                "目标项目": ORIGINALS_NAME, "目标项目 ref": ORIGINALS_REF, "目标区域": "东京 ap-northeast-1", "连接说明": "当前代码尚未接入独立 Originals 应用连接；不复用 Business 冒充双库"})
+            originals = probe_originals(settings)
             r2 = probe_r2(settings)
             rows = [run, business, originals, r2]
             self._cached = {"environment": settings.app_env, "build": build,
