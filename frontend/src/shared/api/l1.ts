@@ -255,6 +255,25 @@ export interface ArchiveBatchItem {
   batch: ImportBatchItem | null;
   original_summary: { record_count: number; date_start: string | null; date_end: string | null; amounts: Record<string, Record<string, string | null>> } | null;
 }
+export interface EvidenceRemovalPlan {
+  file_ids: number[];
+  files: { id: number; filename: string; storage_backend: string; batch_count: number }[];
+  batch_count: number;
+  raw_rows: number;
+  staged_rows: number;
+  link_count: number;
+  can_remove: boolean;
+  blockers: string[];
+  original_object_retained: boolean;
+  fingerprint: string;
+}
+export interface EvidenceRemovalResult {
+  removed_files: number;
+  removed_batches: number;
+  removed_raw_rows: number;
+  removed_staged_rows: number;
+  original_object_retained: boolean;
+}
 export interface OriginalGrid {
   sheets: string[]; sheet_index: number; total_rows: number; column_count: number; offset: number; rows: string[][];
 }
@@ -361,6 +380,13 @@ export const l1Api = {
   auditLogs: (limit = 60) => req<AuditLogItem[]>(`/api/v1/foundation/audit-logs?limit=${limit}`),
 
   archiveBatches: (category: string, offset: number, limit = 50) => req<{total: number; items: ArchiveBatchItem[]; category_counts?: Record<string,number>}>(`/api/v1/evidence/archive-batches?category=${encodeURIComponent(category)}&offset=${offset}&limit=${limit}`),
+  previewEvidenceRemoval: (fileIds: number[]) => req<EvidenceRemovalPlan>("/api/v1/evidence/removal/preview", {
+    method: "POST", body: JSON.stringify({file_ids: fileIds}),
+  }),
+  executeEvidenceRemoval: (plan: EvidenceRemovalPlan, reason: string, confirmation: string) =>
+    req<EvidenceRemovalResult>("/api/v1/evidence/removal/execute", {
+      method: "POST", body: JSON.stringify({file_ids: plan.file_ids, fingerprint: plan.fingerprint, reason, confirmation}),
+    }),
   originalGrid: (id: number, sheet: number, offset: number, limit = 100) => req<OriginalGrid>(`/api/v1/evidence/files/${id}/original-grid?sheet=${sheet}&offset=${offset}&limit=${limit}`),
   evidenceFiles: () => req<EvidenceFileItem[]>("/api/v1/evidence/files"),
   uploadEvidence: (file: File, fileCategory: string, autoProcess = true, requireR2 = false) => {

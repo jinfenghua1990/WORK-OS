@@ -1,7 +1,7 @@
 import { useEffect, useState, type ChangeEvent } from "react";
-import { Alert, Button, Card, Col, Modal, Row, Select, Space, Table, Tag, Typography } from "antd";
+import { Alert, Button, Card, Col, Input, Modal, Row, Select, Space, Table, Tag, Typography } from "antd";
 import { ArrowRightOutlined, CloudUploadOutlined, ReloadOutlined, FileTextOutlined, CloudOutlined, DatabaseOutlined, ApartmentOutlined, DesktopOutlined, CheckCircleFilled, ClockCircleOutlined, ExclamationCircleFilled } from "@ant-design/icons";
-import { l1Api, type ArchiveBatchItem, type EvidenceFileItem } from "../../shared/api/l1";
+import { l1Api, type ArchiveBatchItem, type EvidenceFileItem, type EvidenceRemovalPlan } from "../../shared/api/l1";
 import { OriginalFileModal } from "../evidence/OriginalArchive";
 import "./storage-architecture.css";
 
@@ -45,7 +45,7 @@ const numberText = (value: unknown) => typeof value === "number" && Number.isFin
 function Metric({ label, value }: { label: string; value: unknown }) {
   return <div className="evidence-stage-metric"><span>{label}</span><strong>{numberText(value)}</strong></div>;
 }
-export default function OriginalsArchitecturePage({ onNavigate }: { onNavigate: (path: string) => void }) {
+export default function OriginalsArchitecturePage({ onNavigate, isOwner }: { onNavigate: (path: string) => void; isOwner: boolean }) {
   const [category, setCategory] = useState("bank");
   const [page, setPage] = useState(1);
   const [refresh, setRefresh] = useState(0);
@@ -63,6 +63,32 @@ export default function OriginalsArchitecturePage({ onNavigate }: { onNavigate: 
   const [uploadError, setUploadError] = useState("");
   const [notice, setNotice] = useState("");
   const [uploaded, setUploaded] = useState<EvidenceFileItem | null>(null);
+  const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
+  const [removeOpen, setRemoveOpen] = useState(false);
+  const [removePlan, setRemovePlan] = useState<EvidenceRemovalPlan | null>(null);
+  const [removeBusy, setRemoveBusy] = useState(false);
+  const [removeError, setRemoveError] = useState("");
+  const [removeReason, setRemoveReason] = useState("");
+  const [removeConfirm, setRemoveConfirm] = useState("");
+  const selectedFileIds = [...new Set(rows.filter(r => selectedKeys.includes(traceKey(r))).map(r => r.file.id))];
+  useEffect(() => { setSelectedKeys([]); }, [category, page, refresh]);
+  const previewRemove = async () => {
+    if (!isOwner || !selectedFileIds.length) return;
+    setRemoveOpen(true); setRemovePlan(null); setRemoveError(""); setRemoveReason(""); setRemoveConfirm(""); setRemoveBusy(true);
+    try { setRemovePlan(await l1Api.previewEvidenceRemoval(selectedFileIds)); }
+    catch (e) { setRemoveError(e instanceof Error ? e.message : "预览失败"); }
+    finally { setRemoveBusy(false); }
+  };
+  const confirmRemove = async () => {
+    if (!removePlan?.can_remove || removeConfirm !== "确认撤销导入" || !removeReason.trim() || removeBusy) return;
+    setRemoveBusy(true); setRemoveError("");
+    try {
+      const result = await l1Api.executeEvidenceRemoval(removePlan, removeReason.trim(), removeConfirm);
+      setNotice("已撤销 " + result.removed_files + " 份文件及 " + result.removed_batches + " 个未入库批次；原件备份仍保留。");
+      setRemoveOpen(false); setRemovePlan(null); setSelectedKeys([]); setTraceId(null); setUploaded(null); setSelected(null); setPage(1); setRefresh(v => v + 1);
+    } catch (e) { setRemoveError(e instanceof Error ? e.message : "撤销失败"); setRemovePlan(null); }
+    finally { setRemoveBusy(false); }
+  };
   useEffect(() => {
     let ignore = false;
     setCounts(null);
@@ -211,9 +237,11 @@ export default function OriginalsArchitecturePage({ onNavigate }: { onNavigate: 
     <Card className="arch-panel arch-runtime" size="small" title="原始文件清单 · 单击追踪，双击查看原件" extra={<Space wrap>
       <Select value={category} options={categories} onChange={choose} style={{ width: 220 }} />
       <Button size="small" onClick={() => onNavigate("/evidence/" + category)}>进入分类归档</Button>
+      {isOwner && <Button danger size="small" disabled={!selectedFileIds.length || selectedFileIds.length > 20 || busy} onClick={() => void previewRemove()}>删除 / 撤销导入（{selectedFileIds.length}）</Button>}
     </Space>}>
       {error && <Alert type="error" showIcon message={error} />}
       <Table<ArchiveBatchItem> size="small" loading={busy} rowKey={traceKey} dataSource={rows}
+        rowSelection={isOwner ? { selectedRowKeys: selectedKeys, onChange: keys => setSelectedKeys(keys.map(String)), getCheckboxProps: r => ({ disabled: r.file.file_category === "conference_contract" }) } : undefined}
         scroll={{ x: 1450 }} pagination={{ current: page, total, pageSize, showSizeChanger: false, onChange: setPage }}
         locale={{ emptyText: error ? "读取失败" : "暂无归档记录" }}
         rowClassName={r => trace && traceKey(r) === traceKey(trace) ? "evidence-trace-selected" : ""}
@@ -232,6 +260,24 @@ export default function OriginalsArchitecturePage({ onNavigate }: { onNavigate: 
         ]} />
       <Text type="secondary">双击打开原文件；加工记录显示实际批次状态，不代表已迁移至目标双库。归档数量按原件及批次记录统计。</Text>
     </Card>
+    <Modal open={removeOpen} title="删除错误原始凭证 · 影响预览" width={660}
+      onCancel={() => { if (!removeBusy) setRemoveOpen(false); }} onOk={() => void confirmRemove()}
+      okText="确认撤销" confirmLoading={removeBusy} okButtonProps={{ danger: true, disabled: !removePlan?.can_remove || !removeReason.trim() || removeConfirm !== "确认撤销导入" }}
+      cancelButtonProps={{ disabled: removeBusy }} maskClosable={!removeBusy} closable={!removeBusy}>
+      <Space direction="vertical" size={10} style={{width:"100%"}}>
+        <Alert type="warning" showIcon message="本阶段仅支持撤销未确认、未入库、无下游引用的导入。原件备份保留在存储中，原始行和加工记录从有效数据中删除；已参与业务计算的文件暂时阻断，不能只删原件。" />
+        {removeBusy && !removePlan && <Text>正在检查影响范围…</Text>}
+        {removeError && <Alert type="error" showIcon message={removeError} />}
+        {removePlan && <>
+          <Text strong>文件 {removePlan.files.length} 份 · 批次 {removePlan.batch_count} · 原始行 {removePlan.raw_rows} · 加工行 {removePlan.staged_rows}</Text>
+          <div style={{maxHeight:160,overflow:"auto"}}>{removePlan.files.map(f => <div key={f.id}>#{f.id} · {f.filename}（{f.batch_count} 个批次）</div>)}</div>
+          {!removePlan.can_remove ? <Alert type="error" showIcon message="禁止删除：存在未解决影响" description={<div>{removePlan.blockers.map(b => <div key={b}>{b}</div>)}</div>} />
+          : <><Alert type="success" showIcon message="影响检查通过，允许事务化撤销" />
+            <Input.TextArea value={removeReason} onChange={e => setRemoveReason(e.target.value)} placeholder="删除原因（必填）" maxLength={500} rows={2} disabled={removeBusy}/>
+            <Input value={removeConfirm} onChange={e => setRemoveConfirm(e.target.value)} placeholder="输入：确认撤销导入" disabled={removeBusy}/></>}
+        </>}
+      </Space>
+    </Modal>
     <Modal open={uploadOpen} title="导入原始文件 · Cloudflare R2" onCancel={() => { if (!uploading) setUploadOpen(false); }}
       onOk={() => void importFile()} okText="确认归档" confirmLoading={uploading} closable={!uploading} maskClosable={!uploading}
       cancelButtonProps={{ disabled: uploading }} okButtonProps={{ disabled: !uploadFile }}>

@@ -223,7 +223,7 @@ function AuthenticatedWorkbench({
       case "/foundation/storage-architecture":
         return <StorageArchitecturePage />;
       case "/foundation/originals-architecture":
-        return <OriginalsArchitecturePage onNavigate={goPath} />;
+        return <OriginalsArchitecturePage onNavigate={goPath} isOwner={user.roles.includes("owner")} />;
       case "/foundation/data-rebuild":
         return <DataRebuildPage isOwner={user.roles.includes("owner")} />;
       case "/foundation/audit":

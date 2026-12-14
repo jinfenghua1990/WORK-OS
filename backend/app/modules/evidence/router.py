@@ -3,6 +3,7 @@ from __future__ import annotations
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Form, Query, Response, UploadFile
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -124,6 +125,30 @@ def _audit_evidence_read(db: Session, actor: CurrentUser, action: str, resource_
                     resource_type="evidence_file", resource_id=resource_id, after_snapshot=details,
                     ip_address=actor.ip_address)
     db.commit()
+
+
+class EvidenceRemovalScope(BaseModel):
+    file_ids: list[int] = Field(min_length=1, max_length=20)
+
+
+class EvidenceRemovalExecute(EvidenceRemovalScope):
+    fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
+    confirmation: str = Field(max_length=32)
+    reason: str = Field(min_length=1, max_length=500)
+
+
+@router.post("/removal/preview")
+def preview_evidence_removal(payload: EvidenceRemovalScope, db: Session = Depends(get_db),
+                             _: CurrentUser = Depends(require_roles("owner"))) -> dict:
+    from app.modules.evidence import removal
+    return removal.preview(db, payload.file_ids)
+
+
+@router.post("/removal/execute")
+def execute_evidence_removal(payload: EvidenceRemovalExecute, db: Session = Depends(get_db),
+                             actor: CurrentUser = Depends(require_roles("owner"))) -> dict:
+    from app.modules.evidence import removal
+    return removal.execute(db, payload.file_ids, payload.fingerprint, payload.confirmation, payload.reason, actor)
 
 
 @router.get("/archive-batches")
