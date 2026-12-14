@@ -277,7 +277,7 @@ function AuthenticatedWorkbench({
       case "/projects/alsvid/invoices":
         return <ProjectInvoiceInbox businessCode="alsvid" />;
       case "/coffee/items":
-        return <CoffeeItemArchivePage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
+        return <CoffeeItemArchivePage key={location.search} initialImport={new URLSearchParams(location.search).get("import")} currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       case "/coffee/warehouses":
         return <CoffeeWarehouseArchivePage currentUser={user} onNotify={showToast} />;
       case "/coffee/recipes":

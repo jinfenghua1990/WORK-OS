@@ -426,7 +426,8 @@ export const l1Api = {
   roles: () => req<RoleItem[]>("/api/v1/foundation/roles"),
   auditLogs: (limit = 60) => req<AuditLogItem[]>(`/api/v1/foundation/audit-logs?limit=${limit}`),
 
-  monthlyEvidenceProgress: (year: number) => req<{year:number; periods:Record<string, Record<string, {files:number; verified:number; processed:number; errors:number}>>}>(`/api/v1/evidence/monthly-progress?year=${year}`),
+  monthlyEvidenceProgress: (year: number) => req<{year:number; periods:Record<string, Record<string, {files:number; verified:number; processed:number; errors:number}>>; reviews:Record<string,{valid:boolean; no_activity:string[]; confirmed_at:string; confirmed_by:string}>; can_confirm:boolean}>(`/api/v1/evidence/monthly-progress?year=${year}`),
+  confirmMonthlyEvidence: (period:string,noActivity:string[]) => req<{confirmed:boolean}>(`/api/v1/evidence/monthly-progress/${encodeURIComponent(period)}/confirm`,{method:"POST",body:JSON.stringify({no_activity:noActivity})}),
   archiveBatches: (category: string, offset: number, limit = 50, filters?: {year: number; period: string; search: string; status: string}) => {
     const params = new URLSearchParams({category, offset: String(offset), limit: String(limit)});
     if (filters) { params.set("year", String(filters.year)); params.set("period", filters.period); params.set("search", filters.search); params.set("status", filters.status); }

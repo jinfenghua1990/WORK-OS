@@ -20,3 +20,8 @@ def test_item_import_reads_excel_number_format_and_explicit_sku():
     wb.close()
     assert parse_items(buf.getvalue(), "items.xlsx") == [
         {"row": 2, "barcode": "000123", "name": "咖啡", "sku": "ABC"}]
+
+
+def test_consumable_without_barcode_uses_explicit_code():
+    assert parse_items("耗材编码,耗材名称\nBOX001,包装盒\n".encode(), "items.csv", allow_missing_barcode=True) == [
+        {"row": 2, "barcode": "", "name": "包装盒", "sku": "BOX001"}]

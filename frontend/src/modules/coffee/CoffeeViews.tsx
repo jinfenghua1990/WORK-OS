@@ -6,7 +6,7 @@
   ReloadOutlined,
   ShopOutlined,
 } from "@ant-design/icons";
-import { Modal, Alert, Button, Select, Table, Upload } from "antd";
+import { Modal, Alert, Button, Select, Table, Tabs, Upload } from "antd";
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { l1Api, type EntityItem, type UomItem, type UserProfile } from "../../shared/api/l1";
 import {
@@ -27,16 +27,17 @@ interface CoffeePageProps {
 // ============================================================================
 // 1. 货品档案 (/coffee/items)
 // ============================================================================
-export function CoffeeItemArchivePage({ onNotify, onNavigate }: CoffeePageProps) {
+export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport }: CoffeePageProps & {initialImport?:string|null}) {
   const [entityId, setEntityId] = useState<number | undefined>(undefined);
   const [uoms, setUoms] = useState<UomItem[]>([]);
   const [items, setItems] = useState<CoffeeItemDTO[]>([]);
   const [bomCount, setBomCount] = useState(0);
   const [busy, setBusy] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
-  const [importOpen,setImportOpen] = useState(false);
+  const [archiveTab,setArchiveTab] = useState<"goods"|"consumable">(initialImport==="consumable"?"consumable":"goods");
+  const [importOpen,setImportOpen] = useState(initialImport==="goods"||initialImport==="consumable");
   const [importFile,setImportFile] = useState<File|null>(null);
-  const [importType,setImportType] = useState<"finished"|"gift"|"consumable">("finished");
+  const [importType,setImportType] = useState<"finished"|"gift"|"consumable">(initialImport==="consumable"?"consumable":"finished");
   const [importUom,setImportUom] = useState("pcs");
   const [preview,setPreview] = useState<Awaited<ReturnType<typeof coffeeApi.importItems>>|null>(null);
   const [importError,setImportError] = useState("");
@@ -71,6 +72,12 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate }: CoffeePageProps)
     void loadAll();
   }, [loadAll]);
 
+  useEffect(()=>{if(uoms.length&&!uoms.some(u=>u.code===importUom))setImportUom(uoms[0].code);},[uoms,importUom]);
+  const openImport = (kind:"goods"|"consumable") => {
+    setArchiveTab(kind);setImportType(kind==="goods"?"finished":"consumable");setImportOpen(true);
+    setImportFile(null);setPreview(null);setImportError("");
+    setImportUom(uoms.find(u=>u.code==="pcs")?.code??uoms[0]?.code??"pcs");
+  };
   const doImport = async (confirm:boolean) => {
     if (!entityId || !importFile || busy) return;
     setBusy(true);setImportError("");
@@ -128,17 +135,22 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate }: CoffeePageProps)
           <button className="btn" onClick={() => void loadAll()}>
             <ReloadOutlined /> 刷新
           </button>
-          <button className="btn" disabled={!entityId} onClick={()=>{setImportOpen(true);setImportFile(null);setPreview(null);setImportError("");setImportUom(uoms.find(u=>u.code==="pcs")?.code??uoms[0]?.code??"pcs");}}>导入货品档案</button>
-          <button className="btn btn-primary" onClick={() => setCreateOpen(true)}>
-            <PlusOutlined /> 新增货品
+          <button className="btn" disabled={!entityId||busy} onClick={()=>openImport("goods")}>导入货品</button>
+          <button className="btn" disabled={!entityId||busy} onClick={()=>openImport("consumable")}>导入耗材</button>
+          <button className="btn btn-primary" onClick={() => {setItemType(archiveTab==="consumable"?"consumable":"finished");setCreateOpen(true);}}>
+            <PlusOutlined /> {archiveTab==="consumable"?"新增耗材":"新增货品"}
           </button>
         </div>
       </div>
 
       <div className="card">
+            <Tabs activeKey={archiveTab} onChange={v=>setArchiveTab(v==="consumable"?"consumable":"goods")} items={[
+              {key:"goods",label:"货品 ("+items.filter(i=>i.item_type!=="consumable").length+")"},
+              {key:"consumable",label:"耗材 ("+items.filter(i=>i.item_type==="consumable").length+")"}
+            ]}/>
             <ConfigurableTable
               tableKey="coffee_items"
-              rows={items}
+              rows={items.filter(i=>archiveTab==="consumable"?i.item_type==="consumable":i.item_type!=="consumable")}
               rowKey={(i) => i.id}
               emptyText="暂无货品或耗材"
               columns={[
@@ -163,14 +175,14 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate }: CoffeePageProps)
             />
       </div>
 
-      <Modal open={importOpen} title="导入货品档案" width={850} onCancel={()=>{if(!busy)setImportOpen(false);}} footer={[
-        <Button key="preview" disabled={!importFile||busy||!entityId} onClick={()=>void doImport(false)}>预览校验</Button>,
+      <Modal open={importOpen} title={importType==="consumable"?"导入耗材档案":"导入货品档案"} width={850} onCancel={()=>{if(!busy)setImportOpen(false);}} footer={[
+        <Button key="preview" disabled={!importFile||busy||!entityId||!uoms.some(u=>u.code===importUom)} onClick={()=>void doImport(false)}>预览校验</Button>,
         <Button key="confirm" type="primary" loading={busy} disabled={!preview||!preview.counts.new||!!preview.counts.invalid||!!preview.counts.conflict} onClick={()=>void doImport(true)}>确认导入</Button>
       ]}>
-        <Alert type="info" showIcon message="支持 XLSX / CSV，包含条形码、货品名称；没有 SKU 列时以条形码作为 SKU。仅新增，不覆盖已有档案，不改变库存或成本。" />
-        <div style={{display:"flex",gap:8,margin:"12px 0"}}><Select<"finished"|"gift"|"consumable"> value={importType} disabled={busy} onChange={v=>{setImportType(v);setPreview(null);}} options={[{value:"finished",label:"正品"},{value:"gift",label:"赠品"},{value:"consumable",label:"耗材"}]}/>
+        <Alert type="info" showIcon message={importType==="consumable"?"支持 XLSX / CSV，填写耗材名称及条形码或耗材编码。仅新增耗材，不改变库存或成本。":"支持 XLSX / CSV，填写条形码、货品名称；没有 SKU 列时以条形码作为 SKU。仅新增货品，不改变库存或成本。"} />
+        <div style={{display:"flex",gap:8,margin:"12px 0"}}>{importType==="consumable"?<span style={{alignSelf:"center"}}>类型：耗材</span>:<Select<"finished"|"gift"|"consumable"> value={importType} disabled={busy} onChange={v=>{setImportType(v);setPreview(null);}} options={[{value:"finished",label:"正品"},{value:"gift",label:"赠品"}]}/> }
           <Select value={importUom} disabled={busy} onChange={v=>{setImportUom(v);setPreview(null);}} options={uoms.map(u=>({value:u.code,label:u.name}))}/></div>
-        <Upload.Dragger disabled={busy} accept=".xlsx,.csv" showUploadList={false} beforeUpload={file=>{setImportFile(file);setPreview(null);setImportError("");return Upload.LIST_IGNORE;}}><p>{importFile?.name??"点击或拖入货品档案"}</p></Upload.Dragger>
+        <Upload.Dragger disabled={busy} accept=".xlsx,.csv" showUploadList={false} beforeUpload={file=>{setImportFile(file);setPreview(null);setImportError("");return Upload.LIST_IGNORE;}}><p>{importFile?.name??(importType==="consumable"?"点击或拖入耗材档案":"点击或拖入货品档案")}</p></Upload.Dragger>
         {importError&&<Alert type="error" showIcon message={importError}/>}
         {preview&&<><p>新增 {preview.counts.new} · 重复 {preview.counts.duplicate} · 冲突 {preview.counts.conflict} · 无效 {preview.counts.invalid}</p>
           <Table size="small" rowKey="row" dataSource={preview.rows} pagination={{pageSize:15}} columns={[

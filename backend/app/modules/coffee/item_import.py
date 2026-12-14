@@ -14,10 +14,10 @@ from app.modules.evidence import service as evidence
 from app.modules.evidence.models import EvidenceLink
 
 BARCODE = ("条形码", "条码", "barcode", "商品条码", "货品条码")
-NAME = ("货品名称", "名称", "商品名称", "name")
-SKU = ("SKU", "SKU编码", "货品编码", "货品编号", "sku_code")
+NAME = ("货品名称", "名称", "商品名称", "耗材名称", "name")
+SKU = ("SKU", "SKU编码", "货品编码", "货品编号", "耗材编码", "耗材编号", "sku_code")
 
-def parse_items(data, filename):
+def parse_items(data, filename, *, allow_missing_barcode=False):
     if not data:
         raise AppError("ITEM_IMPORT_EMPTY", "文件为空", status_code=422)
     try:
@@ -52,8 +52,8 @@ def parse_items(data, filename):
     def index(choices):
         return next((header.index(c) for c in choices if c in header), None)
     b, n, s = index(BARCODE), index(NAME), index(SKU)
-    if b is None or n is None:
-        raise AppError("ITEM_IMPORT_HEADER", "文件必须包含条形码与货品名称两列", status_code=422)
+    if n is None or (b is None and (not allow_missing_barcode or s is None)):
+        raise AppError("ITEM_IMPORT_HEADER", "文件须包含名称及条形码（耗材可使用耗材编码）", status_code=422)
     def get(row, i):
         return row[i] if i is not None and i < len(row) else ""
     return [{"row": i, "barcode": get(row,b), "name": get(row,n),
@@ -74,19 +74,19 @@ def import_archive(db, actor, data, filename, entity_id, item_type, uom_code, co
             barcode_map.setdefault(x.barcode, []).append(x)
     seen = {}
     seen_skus = set()
-    rows = parse_items(data, filename)
+    rows = parse_items(data, filename, allow_missing_barcode=item_type=="consumable")
     for row in rows:
         b,n,s = row["barcode"],row["name"],row["sku"]
-        if not b or not n or not s or len(b)>64 or len(s)>64 or len(n)>255:
+        if (not b and item_type!="consumable") or not n or not s or len(b)>64 or len(s)>64 or len(n)>255:
             status = "invalid"
-        elif b in seen:
-            status = "duplicate" if seen[b] == (s,n) else "conflict"
+        elif (b or s) in seen:
+            status = "duplicate" if seen[b or s] == (s,n) else "conflict"
         elif s in sku_map or b in barcode_map:
             match = sku_map.get(s)
             matches = barcode_map.get(b,[])
-            if match and match.name == n and match.barcode == b and all(x.id == match.id for x in matches):
+            if match and match.name == n and match.item_type == item_type and match.barcode == b and all(x.id == match.id for x in matches):
                 status = "duplicate"
-            elif not match and len(matches)==1 and matches[0].name == n:
+            elif not match and len(matches)==1 and matches[0].name == n and matches[0].item_type == item_type:
                 status = "duplicate"
             else:
                 status = "conflict"
@@ -94,7 +94,7 @@ def import_archive(db, actor, data, filename, entity_id, item_type, uom_code, co
             status = "conflict"
         else:
             status = "new"
-        seen.setdefault(b,(s,n))
+        seen.setdefault(b or s,(s,n))
         seen_skus.add(s)
         row["status"] = status
     counts = {k:sum(r["status"] == k for r in rows) for k in ("new","duplicate","conflict","invalid")}
@@ -109,11 +109,12 @@ def import_archive(db, actor, data, filename, entity_id, item_type, uom_code, co
     storage = get_storage_backend(settings)
     if settings.app_env == "production" and storage.backend_name != "r2":
         raise AppError("R2_REQUIRED", "正式环境必须归档至 R2", status_code=409)
+    category = "consumable_archive" if item_type == "consumable" else "item_archive"
     original, _ = evidence.archive_evidence_file(
         db, storage, data=data, filename=filename, content_type="application/octet-stream",
-        file_category="item_archive", entity_id=entity_id, actor=actor,
+        file_category=category, entity_id=entity_id, actor=actor,
         period_metadata={"period_code":None,"period_source":"master_data"}, commit=False)
-    if original.file_category != "item_archive" or original.entity_id != entity_id:
+    if original.file_category != category or original.entity_id != entity_id:
         raise AppError("ITEM_IMPORT_SOURCE_CONFLICT", "相同文件已归档至其他主体或分类", status_code=409)
     for row in rows:
         if row["status"] != "new":

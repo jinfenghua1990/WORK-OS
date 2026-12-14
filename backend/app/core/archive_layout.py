@@ -9,7 +9,7 @@ GROUPS = {
     "purchase": ("purchase_inbound", "purchase_order_archive"),
     "sales_ledger": ("sales_ledger", "import_sales_ledger"),
     "sale": ("sales_outbound",),
-    "items": ("item_archive",),
+    "items": ("item_archive", "consumable_archive"),
 }
 
 

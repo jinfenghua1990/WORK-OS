@@ -41,7 +41,7 @@ const pageSize = 50;
 const currentYear = Number(new Intl.DateTimeFormat("en", {year:"numeric", timeZone:"Asia/Shanghai"}).format(new Date()));
 const yearOptions = Array.from({length: Math.max(2027, currentYear + 1) - 2020 + 1}, (_, i) => ({value:Math.max(2027,currentYear+1)-i,label:String(Math.max(2027,currentYear+1)-i)+" 年"}));
 const monthOptions = (year: number) => Array.from({length:12}, (_, i) => i+1).filter(m => year > 2026 || (year === 2026 && m >= 11)).map(m => ({value:year+"-"+String(m).padStart(2,"0"),label:m+" 月"}));
-const periodLabel = (file: EvidenceFileItem) => file.file_category === "item_archive" ? "主数据" : file.period_code === "INIT" ? "历史初始化" : file.period_code === "MIXED" ? "跨期间 · 待核对" : file.period_code ?? "待核验";
+const periodLabel = (file: EvidenceFileItem) => ["item_archive","consumable_archive"].includes(file.file_category) ? "主数据" : file.period_code === "INIT" ? "历史初始化" : file.period_code === "MIXED" ? "跨期间 · 待核对" : file.period_code ?? "待核验";
 const rangeLabel = (file?: EvidenceFileItem | null) => file?.period_start && file.period_end ? file.period_start + " ～ " + file.period_end : "未核实";
 const numberText = (value: unknown) => typeof value === "number" && Number.isFinite(value)
   ? value.toLocaleString("zh-CN") : typeof value === "string" && /^\d+$/.test(value) ? value : "—";
@@ -195,7 +195,7 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, initial
     <Card className="arch-panel arch-runtime" size="small" title={categories.find(c=>c.value===category)?.label + " · 上传原件"}>
       {notice && <Alert type={uploadSuccess ? "success" : "info"} showIcon closable onClose={() => setNotice("")} message={notice} style={{ marginBottom: 12 }} />}
       {uploadError && <Alert type="error" showIcon closable onClose={() => setUploadError("")} message={uploadName + "：有待处理的问题"} description={uploadError} style={{marginBottom:12}} />}
-      {category === "items" ? <Space><Text>货品档案属于主数据，不按自然月统计。</Text><Button type="primary" onClick={()=>onNavigate("/coffee/items")}>进入货品档案导入</Button></Space> :
+      {category === "items" ? <Space><Text>货品档案属于主数据，不按自然月统计。</Text><Button type="primary" onClick={()=>onNavigate("/coffee/items?import=goods")}>导入货品</Button><Button onClick={()=>onNavigate("/coffee/items?import=consumable")}>导入耗材</Button></Space> :
         uploadTypes.filter(t => t.category === category).map(t => <div key={t.value} style={{marginBottom:8}}>
           <Upload.Dragger disabled={uploading} showUploadList={false}
             beforeUpload={file => { void importFile(file, t.value); return Upload.LIST_IGNORE; }}>
@@ -226,15 +226,15 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, initial
     </Space>}>
       {error && <Alert type="error" showIcon message={error} />}
       <Table<ArchiveBatchItem> size="small" loading={busy} rowKey={traceKey} dataSource={rows}
-        rowSelection={isOwner ? { selectedRowKeys: selectedKeys, onChange: keys => setSelectedKeys(keys.map(String)), getCheckboxProps: r => ({ disabled: ["conference_contract","item_archive"].includes(r.file.file_category) }) } : undefined}
+        rowSelection={isOwner ? { selectedRowKeys: selectedKeys, onChange: keys => setSelectedKeys(keys.map(String)), getCheckboxProps: r => ({ disabled: ["conference_contract","item_archive","consumable_archive"].includes(r.file.file_category) }) } : undefined}
         scroll={{ x: 1600 }} pagination={{ current: page, total, pageSize, showSizeChanger: false, onChange: setPage }}
         locale={{ emptyText: error ? "读取失败" : "暂无归档记录" }}
         rowClassName={r => trace && traceKey(r) === traceKey(trace) ? "evidence-trace-selected" : ""}
         onRow={r => ({ onClick: () => { setTraceId(traceKey(r)); setUploaded(null); }, onDoubleClick: () => setSelected(r.file), style: { cursor: "pointer" } })}
         columns={[
           { title: "原始文件", width: 230, render: (_, r) => <><Text strong>{r.file.original_filename}</Text><div><Text type="secondary">文件 #{r.file.id} · {r.batch?.batch_code ?? "仅归档"}</Text></div></> },
-          { title: "凭证分类", width: 155, render: (_, r) => { const type = r.file.file_category.replace(/^import_/, ""); if(type === "item_archive") return "货品档案"; return uploadTypes.find(t => t.value === type)?.label ?? (type === "purchase_order_archive" ? "采购订单原件" : "其他原始凭证"); } },
-          { title: "归属期间", width: 150, render: (_, r) => <><Tag color={r.file.file_category === "item_archive" ? "blue" : r.file.period_code === "MIXED" || !r.file.period_code ? "orange" : "blue"}>{periodLabel(r.file)}</Tag>{r.file.period_source === "declared_only" && <Tag>日期未核实</Tag>}</> },
+          { title: "凭证分类", width: 155, render: (_, r) => { const type = r.file.file_category.replace(/^import_/, ""); if(type === "item_archive") return "货品档案"; if(type === "consumable_archive") return "耗材档案"; return uploadTypes.find(t => t.value === type)?.label ?? (type === "purchase_order_archive" ? "采购订单原件" : "其他原始凭证"); } },
+          { title: "归属期间", width: 150, render: (_, r) => <><Tag color={["item_archive","consumable_archive"].includes(r.file.file_category) ? "blue" : r.file.period_code === "MIXED" || !r.file.period_code ? "orange" : "blue"}>{periodLabel(r.file)}</Tag>{r.file.period_source === "declared_only" && <Tag>日期未核实</Tag>}</> },
           { title: "导入时间（北京）", width: 160, render: (_, r) => fmt(r.file.created_at) },
           { title: "原始日期范围", width: 200, render: (_, r) => r.original_summary?.date_start && r.original_summary.date_end ? r.original_summary.date_start + " ～ " + r.original_summary.date_end : rangeLabel(r.file) },
           { title: "原始记录数", width: 100, render: (_, r) => r.original_summary?.record_count ?? r.file.period_rows ?? r.batch?.total_rows ?? "未获取" },
@@ -243,7 +243,7 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, initial
           { title: "业务加工", width: 145, render: (_, r) => { const status = r.batch?.status; const item = status ? labels[status] : null; if (r.batch?.batch_type === "archive_raw") return <Tag>已解析，未入账</Tag>; return <Tag color={item?.[0] ?? "default"}>{item?.[1] ?? status ?? "未加工"}</Tag>; } },
           { title: "WORK-OS 引用", width: 130, render: (_, r) => r.batch ? <Tag color="blue">已关联批次 #{r.batch.id}</Tag> : <Tag>未引用</Tag> },
           { title: "异常 / 重复", width: 125, render: (_, r) => r.batch ? <>{r.batch.error_rows} / {String(r.batch.summary_json.dedup_skipped_rows ?? r.batch.summary_json.duplicates ?? "—")}</> : "—" },
-          { title: "明细", width: 160, render: (_, r) => <Space size={4}><Button type="link" size="small" onClick={() => setSelected(r.file)}>原件</Button>{isOwner && !r.batch && r.file.file_category !== "item_archive" && r.file.storage_backend === "r2" &&
+          { title: "明细", width: 160, render: (_, r) => <Space size={4}><Button type="link" size="small" onClick={() => setSelected(r.file)}>原件</Button>{isOwner && !r.batch && !["item_archive","consumable_archive"].includes(r.file.file_category) && r.file.storage_backend === "r2" &&
             /\.(xlsx|csv|json)$/i.test(r.file.original_filename) && <Button type="link" size="small" loading={parsing === r.file.id} disabled={parsing !== null} onClick={e => { e.stopPropagation(); void retryParse(r.file); }}>解析原件</Button>}{r.batch && r.batch.batch_type !== "archive_raw" && !r.batch.batch_type.startsWith("invoice_register_") && <Button type="link" size="small" onClick={() => onNavigate("/evidence/imports?batch=" + r.batch!.id)}>加工</Button>}</Space> },
         ]} />
       <Text type="secondary">双击打开原文件；加工记录显示实际批次状态，不代表已迁移至目标双库。归档数量按原件及批次记录统计。</Text>

@@ -155,12 +155,7 @@ def execute_evidence_removal(payload: EvidenceRemovalExecute, db: Session = Depe
     return removal.execute(db, payload.file_ids, payload.fingerprint, payload.confirmation, payload.reason, actor)
 
 
-@router.get("/monthly-progress")
-def monthly_progress(
-    year: int = Query(ge=2026, le=2100),
-    actor: CurrentUser = Depends(get_current_user),
-    db: Session = Depends(get_db),
-) -> dict:
+def _monthly_progress_data(db: Session, actor: CurrentUser, year: int) -> tuple[dict, dict]:
     from app.core.archive_layout import archive_group
     stmt = select(EvidenceFile.id, EvidenceFile.file_category, EvidenceFile.period_code,
                   EvidenceFile.period_source, EvidenceFile.storage_backend,
@@ -193,7 +188,82 @@ def monthly_progress(
         cell["verified"] += int(v["verified"])
         cell["processed"] += int(v["processed"])
         cell["errors"] += int(v["error"] and not v["processed"])
-    return {"year": year, "periods": periods}
+    from hashlib import sha256
+    import json
+    from app.modules.foundation.models import AuditLog
+    required = ("bank", "input", "output")
+    # Compare the precise set of source files, not just the number of files.
+    fingerprints = {}
+    for code in (["INIT"] if year == 2026 else []) + [f"{year}-{m:02}" for m in range(1, 13)]:
+        facts = sorted((group, fid, v["verified"]) for (key, group, fid), v in seen.items()
+                       if key == code and group in required)
+        fingerprints[code] = sha256(json.dumps(facts, separators=(",", ":")).encode()).hexdigest()
+    audits = db.scalars(select(AuditLog).where(
+        AuditLog.action == "evidence.monthly_confirm",
+        AuditLog.resource_type == "evidence_period",
+        AuditLog.resource_id.in_(list(fingerprints)),
+    ).order_by(AuditLog.id.desc())).all()
+    reviews = {}
+    for audit in audits:
+        if audit.resource_id in reviews:
+            continue
+        snapshot = audit.after_snapshot or {}
+        reviews[audit.resource_id] = {
+            "valid": snapshot.get("fingerprint") == fingerprints[audit.resource_id],
+            "no_activity": snapshot.get("no_activity", []),
+            "confirmed_at": audit.created_at.isoformat(),
+            "confirmed_by": audit.actor_username,
+        }
+    return {"year": year, "periods": periods, "reviews": reviews,
+            "can_confirm": bool(actor.roles.intersection({"owner", "finance_approver"}))}, fingerprints
+
+
+@router.get("/monthly-progress")
+def monthly_progress(
+    year: int = Query(ge=2026, le=2100),
+    actor: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    return _monthly_progress_data(db, actor, year)[0]
+
+
+class MonthlyEvidenceConfirmation(BaseModel):
+    no_activity: list[str] = Field(default_factory=list, max_length=3)
+
+
+@router.post("/monthly-progress/{period}/confirm")
+def confirm_monthly_evidence(
+    period: str, payload: MonthlyEvidenceConfirmation,
+    actor: CurrentUser = Depends(require_roles("owner", "finance_approver")),
+    db: Session = Depends(get_db),
+) -> dict:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from app.modules.evidence.periods import bounds
+    _, end = bounds(period)
+    if end >= datetime.now(ZoneInfo("Asia/Shanghai")).date():
+        raise AppError("PERIOD_NOT_ENDED", "期间尚未结束，不能确认整月凭证完整", status_code=422)
+    year = 2026 if period == "INIT" else int(period[:4])
+    required = {"bank", "input", "output"}
+    no_activity = set(payload.no_activity)
+    if not no_activity.issubset(required):
+        raise AppError("INVALID_CATEGORY", "无发生类别不正确", status_code=422)
+    data, fingerprints = _monthly_progress_data(db, actor, year)
+    cells = data["periods"].get(period, {})
+    for group in required:
+        cell = cells.get(group, {})
+        count = cell.get("files", 0)
+        if group in no_activity:
+            if count:
+                raise AppError("MONTHLY_NO_ACTIVITY_CONFLICT", "已有归档文件，不能标记为无发生", status_code=422)
+        elif not count or cell.get("verified") != count:
+            raise AppError("MONTHLY_EVIDENCE_INCOMPLETE", "财务凭证缺失或尚未核验，请补齐或明确选择无发生", status_code=422)
+    write_audit_log(db, actor_user_id=actor.id, actor_username=actor.username,
+                    action="evidence.monthly_confirm", resource_type="evidence_period", resource_id=period,
+                    after_snapshot={"fingerprint": fingerprints[period], "no_activity": sorted(no_activity)},
+                    ip_address=actor.ip_address)
+    db.commit()
+    return {"confirmed": True}
 
 
 @router.get("/archive-batches")
