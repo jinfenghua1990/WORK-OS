@@ -83,7 +83,7 @@ def production_targets(env):
     raw_migration = supabase_url(env.get("RAW_MIGRATION_DATABASE_URL"), raw_ref, migration=True)
     if not same_database(business, migration) or not same_database(raw, raw_migration):
         raise ValueError("Migration target does not match application database")
-    return {"provider": provider, "raw_enabled": True,
+    return {"provider": provider, "raw_enabled": True, "business": business, "raw": raw,
             "business_migration": migration.set(drivername="postgresql+psycopg"),
             "raw_migration": raw_migration.set(drivername="postgresql+psycopg")}
 

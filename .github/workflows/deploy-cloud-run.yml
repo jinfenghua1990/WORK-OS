@@ -90,8 +90,8 @@ jobs:
           if targets["raw_enabled"]:
               # Check the actual runtime role after migration using only read-only privilege queries.
               for url, check in (
-                    (os.environ["DATABASE_URL"], check_business_runtime_permissions),
-                    (os.environ["RAW_DATABASE_URL"], check_raw_runtime_permissions)):
+                    (targets["business"], check_business_runtime_permissions),
+                    (targets["raw"], check_raw_runtime_permissions)):
                   engine = create_engine(url, hide_parameters=True)
                   try:
                       with engine.connect() as conn:
