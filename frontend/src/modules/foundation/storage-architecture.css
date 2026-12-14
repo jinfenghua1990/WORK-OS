@@ -256,3 +256,10 @@
   .wos-architecture .evidence-actual-track { grid-template-columns:1fr; }
   .wos-architecture .evidence-track-line { display:none; }
 }
+
+/* Infrastructure runtime: one aligned table row per service. */
+.wos-architecture .arch-runtime .ant-table-tbody > tr[class*="arch-row-"] > td { vertical-align:middle; padding-top:12px; padding-bottom:12px; }
+.wos-architecture .arch-latency { white-space:nowrap; font-variant-numeric:tabular-nums; }
+.wos-architecture .arch-table-detail-cell { display:flex; flex-direction:column; gap:3px; font-size:12px; line-height:1.6; overflow-wrap:anywhere; }
+.wos-architecture .arch-table-detail-cell > div > span:first-child { color:#64748b; }
+.wos-architecture .arch-table-detail-cell > div > .ant-typography { color:#253b56; }
