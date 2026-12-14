@@ -227,6 +227,7 @@ export function CoffeePurchaseReceiptsPage({
 
   // Import ERP Receipt Modal
   const [impOpen, setImpOpen] = useState(false);
+  const [impItemType, setImpItemType] = useState<"finished" | "consumable">("finished");
   const [packagingWh, setPackagingWh] = useState<number>();
   const packagingSelector = (
     <Select
@@ -606,6 +607,7 @@ export function CoffeePurchaseReceiptsPage({
                   setImpWh(warehouses.find((w) => w.is_active)?.id);
                   setImpFile(null);
                   setImpPreview(null);
+                  setImpItemType("finished");
                   setImpAutoConfirm(true);
                   setImpOpen(true);
                 }}
@@ -1064,9 +1066,10 @@ export function CoffeePurchaseReceiptsPage({
                     const prev = await importErpGoodsReceipts({
                       entity_id: entityId,
                       warehouse_id: impWh,
-                      packaging_warehouse_id: impAutoConfirm ? packagingWh : undefined,
+                      packaging_warehouse_id: impAutoConfirm && impItemType === "finished" ? packagingWh : undefined,
                       dry_run: true,
                       auto_confirm: impAutoConfirm,
+                      item_type: impItemType,
                       file: impFile,
                     });
                     setImpPreview(prev);
@@ -1091,9 +1094,10 @@ export function CoffeePurchaseReceiptsPage({
                     const res = await importErpGoodsReceipts({
                       entity_id: entityId,
                       warehouse_id: impWh,
-                      packaging_warehouse_id: impAutoConfirm ? packagingWh : undefined,
+                      packaging_warehouse_id: impAutoConfirm && impItemType === "finished" ? packagingWh : undefined,
                       dry_run: false,
                       auto_confirm: impAutoConfirm,
+                      item_type: impItemType,
                       file: impFile,
                     });
                     onNotify(`导入完成：新增 ${res.created} 张入库单，确认入库 ${res.confirmed} 张，跳过重复 ${res.duplicate_count} 张`);
@@ -1116,9 +1120,10 @@ export function CoffeePurchaseReceiptsPage({
           type="info"
           showIcon
           style={{ marginBottom: 12 }}
-          message="支持 ERP 导出的采购入库单明细（申请单号, 入库类型, 审核状态, 往来单位, 创建时间, 货品编号, 货品名称, 入库数量, 1688采购订单, 采购总金额），按申请单号自动聚合，未建档 SKU 自动建档。"
+          message="支持 ERP 入库明细，或 WORK-OS 采购明细（采购订单号、采购渠道、供应商／工厂、入库时间、SKU、货品名称、到货数量、入库金额）。采购明细按采购订单号聚合；入库单号为空时自动生成稳定单号。导入前请选择正品或耗材类型，系统会拦截已建档为其他类型的 SKU。"
         />
         <Space wrap style={{ marginBottom: 12 }}>
+          <Select value={impItemType} style={{width:150}} onChange={v=>{setImpItemType(v);setImpPreview(null);}} options={[{value:"finished",label:"正品采购"},{value:"consumable",label:"耗材采购"}]}/>
           <Select
             style={{ width: 220 }}
             placeholder="选择收货仓库（必填）"
@@ -1126,7 +1131,7 @@ export function CoffeePurchaseReceiptsPage({
             options={warehouses.filter((w) => w.is_active).map((w) => ({ value: w.id, label: w.name }))}
             onChange={setImpWh}
           />
-          {impAutoConfirm && packagingSelector}
+          {impAutoConfirm && impItemType === "finished" && packagingSelector}
           <Upload.Dragger
             accept=".csv,.xlsx"
             multiple={false}
@@ -1134,6 +1139,8 @@ export function CoffeePurchaseReceiptsPage({
             beforeUpload={(file) => {
               setImpFile(file);
               setImpPreview(null);
+              if (/耗材/.test(file.name)) setImpItemType("consumable");
+              else if (/正品|货品/.test(file.name)) setImpItemType("finished");
               return Upload.LIST_IGNORE;
             }}
             style={{ width: 300 }}
@@ -1510,9 +1517,16 @@ export function CoffeeSimpleInventoryPage({
   useEffect(() => {
     l1Api.entities().then((es) => {
       setEntities(es);
-      if (es.length > 0 && !entityId) setEntityId(es[0].id);
-    }).catch(() => {});
-  }, []);
+      if (es.length > 0) {
+        setEntityId((prev) => prev ?? es[0].id);
+      } else {
+        setLoading(false);
+      }
+    }).catch((e) => {
+      setLoading(false);
+      onNotify(e instanceof Error ? e.message : "加载经营主体失败");
+    });
+  }, [onNotify]);
 
   useEffect(() => {
     if (!entityId) return;

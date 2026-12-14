@@ -400,12 +400,21 @@ export function CoffeePackagingRecipePage({ onNotify, onNavigate }: CoffeePagePr
 
   const loadAll = useCallback(async () => {
     try {
-      const [ents, its, bm] = await Promise.all([
-        l1Api.entities(),
+      if (entityId === undefined) {
+        const ents = await l1Api.entities();
+        const resolvedId = ents[0]?.id;
+        if (resolvedId !== undefined) {
+          setEntityId(resolvedId);
+          return;
+        }
+        setItems([]);
+        setBoms([]);
+        return;
+      }
+      const [its, bm] = await Promise.all([
         coffeeApi.items(entityId),
         coffeeApi.boms(entityId),
       ]);
-      if (entityId === undefined && ents.length > 0) setEntityId(ents[0].id);
       setItems(its);
       setBoms(bm);
     } catch (err) {
@@ -471,7 +480,11 @@ export function CoffeePackagingRecipePage({ onNotify, onNavigate }: CoffeePagePr
 
   const handleCreateBom = async (e: FormEvent) => {
     e.preventDefault();
-    if (!entityId || !finId || !conId) return;
+    if (!entityId) {
+      onNotify("请先在「系统 → 客商与主体主数据」新增经营主体");
+      return;
+    }
+    if (!finId || !conId) return;
     setBusy(true);
     try {
       await coffeeApi.createBom({
@@ -677,17 +690,17 @@ export function CoffeeSalesPage({ onNotify, detailMode = false }: CoffeePageProp
 
   const loadAll = useCallback(async () => {
     try {
-      const [entities, rows] = await Promise.all([
-        l1Api.entities(),
-        coffeeApi.salesOrders(entityId, statusFilter || undefined),
-      ]);
-      const activeEntityId = entityId ?? entities[0]?.id;
-      if (entityId === undefined && activeEntityId !== undefined) setEntityId(activeEntityId);
-      if (activeEntityId !== undefined && entityId === undefined) {
-        setOrders(await coffeeApi.salesOrders(activeEntityId, statusFilter || undefined));
-      } else {
-        setOrders(rows);
+      if (entityId === undefined) {
+        const entities = await l1Api.entities();
+        const activeEntityId = entities[0]?.id;
+        if (activeEntityId !== undefined) {
+          setEntityId(activeEntityId);
+          return;
+        }
+        setOrders([]);
+        return;
       }
+      setOrders(await coffeeApi.salesOrders(entityId, statusFilter || undefined));
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "加载销售订单失败");
     }

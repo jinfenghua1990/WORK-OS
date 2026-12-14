@@ -311,7 +311,7 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
     const query="entity_id="+entity+"&business_line_id="+line;
     const invoiceQuery=query+"&direction="+direction;
     useEffect(()=>{setEntity(undefined);setScopes([]);setTargetId(undefined);setPick([]);
-        get<Scope[]>("/project/scopes").then(s=>{const list=s.filter(x=>x.business_line_code===businessCode);setScopes(list);setEntity(list.length===1?list[0].entity_id:undefined)}).catch(e=>setFailure(err(e)))},[businessCode]);
+        get<Scope[]>("/project/scopes").then(s=>{const list=s.filter(x=>x.business_line_code===businessCode);setScopes(list);setEntity(list[0]?.entity_id)}).catch(e=>setFailure(err(e)))},[businessCode]);
     const reload=useCallback(async(claimOverride?:string)=>{
         const generation=++listGeneration.current;
         setItems([]);setPick([]);if(!entity||!line){setBusy(false);return;}

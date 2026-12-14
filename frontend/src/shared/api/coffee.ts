@@ -679,6 +679,7 @@ export async function importErpGoodsReceipts(params: {
   packaging_warehouse_id?: number;
   dry_run: boolean;
   auto_confirm: boolean;
+  item_type?: "finished" | "gift" | "consumable";
   file: File;
 }): Promise<ErpReceiptImportResultDTO> {
   const fd = new FormData();
@@ -687,6 +688,7 @@ export async function importErpGoodsReceipts(params: {
   fd.append("dry_run", String(params.dry_run));
   if (params.packaging_warehouse_id) fd.append("packaging_warehouse_id", String(params.packaging_warehouse_id));
   fd.append("auto_confirm", String(params.auto_confirm));
+  fd.append("item_type", params.item_type ?? "finished");
   fd.append("file", params.file);
   const res = await fetch("/api/v1/coffee/direct-goods-receipts/import", {
     method: "POST",

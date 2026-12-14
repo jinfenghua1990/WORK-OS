@@ -98,7 +98,6 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
   const [projectQuery,setProjectQuery]=useState("");
   const [statusFilter,setStatusFilter]=useState<string>();
   const [typeFilter,setTypeFilter]=useState<string>();
-  const [entityFilter,setEntityFilter]=useState<number>();
   const [dateFrom,setDateFrom]=useState("");
   const [dateTo,setDateTo]=useState("");
   const [ledgerPick,setLedgerPick]=useState<number[]>([]);
@@ -173,7 +172,7 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
   const loadProjects=useCallback(async()=>{
     try {setProjects(await read<Project[]>(base+"/projects"));}catch(e){setFailure(msg(e))}
   },[]);
-  useEffect(()=>{void loadProjects();read<Scope[]>(bridge+"/project/scopes").then(s=>{const list=s.filter(x=>x.business_line_code==="exhibition");setScopes(list);if(list.length===1)setEntity(list[0].entity_id)}).catch(e=>setFailure(msg(e)));l1Api.users().then(items=>setUsers(items.filter(u=>u.is_active))).catch(()=>{})},[loadProjects]);
+  useEffect(()=>{void loadProjects();read<Scope[]>(bridge+"/project/scopes").then(s=>{const list=s.filter(x=>x.business_line_code==="exhibition");setScopes(list);if(list.length>0)setEntity(list[0].entity_id)}).catch(e=>setFailure(msg(e)));l1Api.users().then(items=>setUsers(items.filter(u=>u.is_active))).catch(()=>{})},[loadProjects]);
   // 从会议日历弹窗进来时直接定位到指定项目，不显示会务清单列表
   const focusedProject=useRef<number|undefined>(undefined);
   useEffect(()=>{
@@ -257,7 +256,9 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
   }
   function open(kind:string,initial:Row={}){
     form.resetFields();
-    form.setFieldsValue(kind==="project"?{project_kind:"meeting_offline",...(scopes.filter(s=>owner||s.can_classify).length===1?{entity_id:scopes.filter(s=>owner||s.can_classify)[0].entity_id}:{}),...initial}:kind==="contract"?{contract_no:detail?.project_no,...initial}:initial);
+    const writableScopes=scopes.filter(s=>owner||s.can_classify);
+    const defaultEntityId=writableScopes[0]?.entity_id??scopes[0]?.entity_id;
+    form.setFieldsValue(kind==="project"?{project_kind:"meeting_offline",...(defaultEntityId!==undefined?{entity_id:defaultEntityId}:{}),...initial}:kind==="contract"?{contract_no:detail?.project_no,...initial}:initial);
     if(kind==="contract"||kind==="contract-edit"){setContractPdfFile(null);setPdfNotice("");setContractText("");}
     setModal(kind);
     if(kind==="funding"&&canFinance){setFundingParties([]);l1Api.parties().then(items=>setFundingParties(items.filter(p=>p.is_active&&(p.entity_id==null||p.entity_id===detail?.entity_id)))).catch(e=>setFailure(msg(e)))}
@@ -444,8 +445,8 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
     const rangeStart=start||end;
     const rangeEnd=end||start;
     const inRange=(!dateFrom&&!dateTo)||!!rangeStart&&!!rangeEnd&&(!dateFrom||rangeEnd>=dateFrom)&&(!dateTo||rangeStart<=dateTo);
-    return matchesText&&inRange&&(!statusFilter||projectStatusView(p).key===statusFilter)&&(!typeFilter||p.project_type===typeFilter)&&(!entityFilter||p.entity_id===entityFilter);
-  }),[projects,projectQuery,statusFilter,typeFilter,entityFilter,dateFrom,dateTo]);
+    return matchesText&&inRange&&(!statusFilter||projectStatusView(p).key===statusFilter)&&(!typeFilter||p.project_type===typeFilter);
+  }),[projects,projectQuery,statusFilter,typeFilter,dateFrom,dateTo]);
   const ledgerTotals=useMemo(()=>({
     count:visibleProjects.length,
     contract:currencyTotals(visibleProjects,p=>p.budget_currency,p=>p.contract_income??"0"),
@@ -539,7 +540,7 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
         <span>~</span>
         <Input type="date" value={dateTo} onChange={e=>setDateTo(e.target.value)} style={{width:150}}/>
         <Input.Search allowClear value={projectQuery} onChange={e=>setProjectQuery(e.target.value)} placeholder="会议编号 / 项目名称 / 关键词" style={{width:260}}/>
-        <Button onClick={()=>{setProjectQuery("");setStatusFilter(undefined);setTypeFilter(undefined);setEntityFilter(undefined);setDateFrom("");setDateTo("");setLedgerPick([])}}>重置</Button>
+        <Button onClick={()=>{setProjectQuery("");setStatusFilter(undefined);setTypeFilter(undefined);setDateFrom("");setDateTo("");setLedgerPick([])}}>重置</Button>
         {mode==="management"&&<>
           <Button type="primary" disabled={!canCreate} onClick={()=>open("project")}>新建项目</Button>
           <Button loading={importing} disabled={!canCreate} onClick={()=>importInput.current?.click()}>导入</Button>

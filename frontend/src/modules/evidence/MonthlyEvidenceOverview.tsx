@@ -2,6 +2,19 @@ import { useEffect, useState } from "react";
 import { Alert, Button, Card, Checkbox, Modal, Select, Space, Table, Tag } from "antd";
 import { l1Api } from "../../shared/api/l1";
 const columns = [["bank","银行流水"],["input","取得发票"],["output","开具发票"],["purchase","采购入库"],["sale","销售出库"],["sales_ledger","销售明细账"],["other","其他凭证"]] as const;
+const CATEGORY_GROUPS: Record<string, readonly string[]> = {
+  bank: ["bank_statement", "import_bank_statement"],
+  input: ["invoice_input", "import_invoice_input"],
+  output: ["invoice_output", "import_invoice_output"],
+  purchase: ["purchase_inbound", "purchase_order_archive"],
+  sales_ledger: ["sales_ledger", "import_sales_ledger"],
+  sale: ["sales_outbound"],
+  items: ["item_archive", "consumable_archive"],
+};
+const categoryGroup = (category: string) =>
+  Object.entries(CATEGORY_GROUPS).find(([, values]) => values.includes(category))?.[0] ?? "other";
+const periodKey = (period?: string | null) =>
+  period === "INIT" || period === "MIXED" || (period && /^\d{4}-(0[1-9]|1[0-2])$/.test(period)) ? period : "UNVERIFIED";
 type Progress = Awaited<ReturnType<typeof l1Api.monthlyEvidenceProgress>>;
 const core = ["bank","input","output"];
 export default function MonthlyEvidenceOverview({onNavigate}:{onNavigate:(path:string)=>void}) {
@@ -19,8 +32,9 @@ export default function MonthlyEvidenceOverview({onNavigate}:{onNavigate:(path:s
     l1Api.monthlyEvidenceProgress(year).then(r=>{if(alive)setProgress(r);}).catch(e=>{if(alive)setError(e instanceof Error?e.message:"读取月度进度失败");}).finally(()=>{if(alive)setLoading(false);});
     return ()=>{alive=false;};
   },[year,refresh]);
-  useEffect(()=>{if(!uploadTarget){setDetailFiles([]);return;}let alive=true;l1Api.evidenceFiles().then(files=>{if(alive)setDetailFiles(files.filter(f=>f.period_code===uploadTarget.period&&((uploadTarget.category==="bank"&&f.file_category.includes("bank"))||(uploadTarget.category==="input"&&f.file_category.includes("input"))||(uploadTarget.category==="output"&&f.file_category.includes("output"))||(uploadTarget.category==="purchase"&&f.file_category.includes("purchase"))||(uploadTarget.category==="sale"&&f.file_category.includes("sales_outbound"))||(uploadTarget.category==="sales_ledger"&&f.file_category.includes("sales_ledger"))||(uploadTarget.category==="other"&&!/(bank|input|output|purchase|sales_outbound|sales_ledger)/.test(f.file_category)))));}).catch(()=>{if(alive)setDetailFiles([]);});return()=>{alive=false;}},[uploadTarget]);
-  const periods = [...(year===2026?["INIT"]:[]), ...Array.from({length:12},(_,i)=>year+"-"+String(i+1).padStart(2,"0")).filter(p=>p>="2026-11"),"MIXED","UNVERIFIED"].reverse();
+  useEffect(()=>{if(!uploadTarget){setDetailFiles([]);return;}let alive=true;l1Api.evidenceFiles().then(files=>{if(alive)setDetailFiles(files.filter(f=>periodKey(f.period_code)===uploadTarget.period&&categoryGroup(f.file_category)===uploadTarget.category));}).catch(()=>{if(alive)setDetailFiles([]);});return()=>{alive=false;}},[uploadTarget]);
+  const months = Array.from({length:12},(_,i)=>year+"-"+String(i+1).padStart(2,"0")).filter(p=>p>="2026-11").reverse();
+  const periods = [...months, ...(year===2026?["INIT"]:[]), "MIXED", "UNVERIFIED"];
   const go=(period:string,category:string)=>onNavigate("/evidence/upload?"+new URLSearchParams({year:String(year),period,category}).toString());
   const label=(p:string)=>p==="INIT"?"历史初始化（截至 2026-10-31）":p==="MIXED"?"跨期间":p==="UNVERIFIED"?"期间待核验":Number(p.slice(-2))+" 月";
   const future=(p:string)=>/^\d{4}-\d{2}$/.test(p)&&p>nowPeriod;
