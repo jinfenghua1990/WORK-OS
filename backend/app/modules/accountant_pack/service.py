@@ -550,8 +550,8 @@ def _read_local_mail_config() -> dict[str, Any]:
             data = json.loads(MAIL_CONFIG_PATH.read_text(encoding="utf-8"))
             if isinstance(data, dict):
                 return data
-        except Exception:
-            pass
+        except Exception as exc:
+            logging.getLogger(__name__).warning("读取本地邮件配置失败: %s", exc)
     return {}
 
 
