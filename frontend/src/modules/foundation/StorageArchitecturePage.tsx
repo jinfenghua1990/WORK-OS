@@ -5,6 +5,7 @@ import {
 import { Alert, Button, Card, Col, Row, Select, Space, Table, Tag, Typography } from "antd";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import dayjs from "dayjs";
+import { coverageFor, monthlyArchiveFiles } from "../evidence/monthlyCoverage";
 import { l1Api, type EntityItem, type EvidenceFileItem } from "../../shared/api/l1";
 
 const { Text, Title, Paragraph } = Typography;
@@ -97,26 +98,8 @@ function OriginalFileTrace({ onNavigate }: { onNavigate?: (path: string) => void
   ];
   const normalize = (value: string) => value.replace(/^import_/, "");
   const monthlyRows = useMemo(() => required.map((item) => {
-    const matching = files.filter((file) => normalize(file.file_category) === item.value && file.period_ym === month && (entityId === undefined || file.entity_id === entityId));
-    const first = dayjs(month + "-01").startOf("month");
-    const endExclusive = first.add(1, "month").valueOf();
-    const startMs = first.valueOf();
-    const intervals = matching.filter((file) => file.period_start && file.period_end).map((file) => ({
-      start: Date.parse(file.period_start + "T00:00:00Z"),
-      end: Date.parse(file.period_end + "T00:00:00Z") + 86400000,
-    })).sort((x, y) => x.start - y.start);
-    let cursor = startMs;
-    let covered = 0;
-    for (const interval of intervals) {
-      const left = Math.max(startMs, interval.start);
-      const right = Math.min(endExclusive, interval.end);
-      if (right <= cursor) continue;
-      const from = Math.max(cursor, left);
-      if (right > from) { covered += (right - from) / 86400000; cursor = right; }
-      if (cursor >= endExclusive) break;
-    }
-    const total = first.daysInMonth();
-    const complete = cursor >= endExclusive;
+    const matching = monthlyArchiveFiles(files, item.value, month, entityId);
+    const { coveredDays: covered, totalDays: total, complete } = coverageFor(files, item.value, month, entityId);
     return {
       key: item.value,
       label: item.label,
@@ -124,7 +107,7 @@ function OriginalFileTrace({ onNavigate }: { onNavigate?: (path: string) => void
       coverage: Math.round(covered),
       total,
       complete,
-      status: matching.length === 0 ? "待上传" : complete ? "申报范围已覆盖 · 待解析核验" : "范围不完整",
+      status: entityId === undefined ? "请选择公司主体" : matching.length === 0 ? "待上传" : complete ? "申报范围已覆盖 · 待解析核验" : "范围不完整",
     };
   }), [files, month, entityId]);
 

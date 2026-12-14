@@ -40,6 +40,8 @@ jobs:
         working-directory: frontend
         run: |
           npm ci
+          TZ=Asia/Shanghai node --experimental-strip-types --test tests/monthly-coverage.test.mjs
+          TZ=America/Los_Angeles node --experimental-strip-types --test tests/monthly-coverage.test.mjs
           npm run build
       - uses: actions/setup-python@v5
         with:
@@ -50,7 +52,7 @@ jobs:
         working-directory: backend
         run: |
           python -m compileall -q app
-          python -m pytest -q tests/test_runtime_regressions.py tests/test_precision.py tests/test_invoice_workbook.py tests/test_business_bridge_rules.py tests/test_request_performance.py
+          python -m pytest -q tests/test_runtime_regressions.py tests/test_precision.py tests/test_invoice_workbook.py tests/test_business_bridge_rules.py tests/test_request_performance.py tests/test_original_evidence_view.py tests/test_storage.py
       - name: Migrate isolated PostgreSQL and verify data rebuild
         working-directory: backend
         run: |

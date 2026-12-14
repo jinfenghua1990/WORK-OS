@@ -5,6 +5,7 @@ import { CloudUploadOutlined, DownloadOutlined, FileSearchOutlined, ReloadOutlin
 import dayjs from "dayjs";
 import { l1Api, type EntityItem, type EvidenceFileItem } from "../../shared/api/l1";
 import { OriginalFileModal } from "./OriginalArchive";
+import { coverageFor, monthlyArchiveFiles } from "./monthlyCoverage";
 
 const { Text, Title } = Typography;
 
@@ -31,7 +32,6 @@ const CATEGORIES: ArchiveCategory[] = [
 
 const MONTHLY_CATEGORIES = CATEGORIES.filter((item) => item.monthly);
 const PAGE_SIZE = 200;
-const DAY_MS = 24 * 60 * 60 * 1000;
 
 function categoryOf(value: string) {
   const normalized = value.replace(/^import_/, "");
@@ -46,47 +46,6 @@ function formatBytes(value: number) {
   if (value < 1024) return value + " B";
   if (value < 1024 * 1024) return (value / 1024).toFixed(1) + " KB";
   return (value / (1024 * 1024)).toFixed(2) + " MB";
-}
-
-function coverageFor(files: EvidenceFileItem[], category: string, month: string, entityId?: number) {
-  const first = dayjs(month + "-01").startOf("month");
-  const nextMonth = first.add(1, "month");
-  const startMs = Date.UTC(first.year(), first.month(), 1);
-  const endMs = Date.UTC(nextMonth.year(), nextMonth.month(), 1);
-  const ranges = files
-    .filter((file) => file.period_ym === month && file.period_start && file.period_end && categoryOf(file.file_category)?.value === category && (entityId === undefined || file.entity_id === entityId))
-    .map((file) => ({
-      start: Date.parse(file.period_start + "T00:00:00Z"),
-      end: Date.parse(file.period_end + "T00:00:00Z") + DAY_MS,
-    }))
-    .filter((range) => Number.isFinite(range.start) && Number.isFinite(range.end))
-    .sort((a, b) => a.start - b.start);
-
-  let cursor = startMs;
-  let coveredDays = 0;
-  for (const range of ranges) {
-    const rangeStart = Math.max(startMs, range.start);
-    const rangeEnd = Math.min(endMs, range.end);
-    if (rangeEnd <= cursor) continue;
-    const coveredFrom = Math.max(cursor, rangeStart);
-    if (rangeEnd > coveredFrom) {
-      coveredDays += (rangeEnd - coveredFrom) / DAY_MS;
-      cursor = rangeEnd;
-    }
-    if (cursor >= endMs) break;
-  }
-
-  const totalDays = (endMs - startMs) / DAY_MS;
-  const starts = ranges.map((range) => range.start).filter((value) => value >= startMs && value < endMs);
-  const ends = ranges.map((range) => range.end - DAY_MS).filter((value) => value >= startMs && value < endMs);
-  return {
-    coveredDays: Math.round(coveredDays),
-    totalDays,
-    complete: cursor >= endMs,
-    rangeLabel: ranges.length
-      ? dayjs(Math.min(...starts)).format("YYYY-MM-DD") + " ～ " + dayjs(Math.max(...ends)).format("YYYY-MM-DD")
-      : "—",
-  };
 }
 
 export function OriginalEvidenceUploadPage({ onNotify }: { onNotify: (message: string) => void }) {
@@ -206,7 +165,7 @@ export function OriginalEvidenceUploadPage({ onNotify }: { onNotify: (message: s
   }
 
   const monthlyRows = useMemo(() => MONTHLY_CATEGORIES.map((item) => {
-    const matching = files.filter((file) => categoryOf(file.file_category)?.value === item.value && file.period_ym === month && (entityId === undefined || file.entity_id === entityId));
+    const matching = monthlyArchiveFiles(files, item.value, month, entityId);
     const coverage = coverageFor(files, item.value, month, entityId);
     return {
       key: item.value,
@@ -217,7 +176,7 @@ export function OriginalEvidenceUploadPage({ onNotify }: { onNotify: (message: s
       range: coverage.rangeLabel,
       rowCountLabel: matching.length === 0 ? "—" : matching.every((file) => file.row_count != null) ? matching.reduce((sum, file) => sum + (file.row_count ?? 0), 0) : "部分待识别",
       complete: coverage.complete,
-      status: matching.length === 0 ? "待上传" : coverage.complete ? "已覆盖申报范围 · 待解析核验" : "范围不完整",
+      status: entityId === undefined ? "请选择公司主体" : matching.length === 0 ? "待上传" : coverage.complete ? "已覆盖申报范围 · 待解析核验" : "范围不完整",
     };
   }), [files, month, entityId]);
 
