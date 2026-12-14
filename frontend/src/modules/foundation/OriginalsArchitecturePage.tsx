@@ -1,6 +1,6 @@
 import { useEffect, useState, type ChangeEvent } from "react";
 import { Alert, Button, Card, Col, Modal, Row, Select, Space, Table, Tag, Typography } from "antd";
-import { ArrowRightOutlined, CloudUploadOutlined, ReloadOutlined } from "@ant-design/icons";
+import { ArrowRightOutlined, CloudUploadOutlined, ReloadOutlined, FileTextOutlined, CloudOutlined, DatabaseOutlined, ApartmentOutlined, DesktopOutlined, CheckCircleFilled, ClockCircleOutlined, ExclamationCircleFilled } from "@ant-design/icons";
 import { l1Api, type ArchiveBatchItem, type EvidenceFileItem } from "../../shared/api/l1";
 import { OriginalFileModal } from "../evidence/OriginalArchive";
 import "./storage-architecture.css";
@@ -38,6 +38,13 @@ const fmt = (value: string) => {
   return Number.isNaN(d.getTime()) ? "未获取" : d.toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false });
 };
 const pageSize = 30;
+const stageIcons = [CloudOutlined, DatabaseOutlined, ApartmentOutlined, DesktopOutlined];
+const stageLabels = ["原件归档", "原始数据", "业务加工", "业务应用"];
+const numberText = (value: unknown) => typeof value === "number" && Number.isFinite(value)
+  ? value.toLocaleString("zh-CN") : typeof value === "string" && /^\d+$/.test(value) ? value : "—";
+function Metric({ label, value }: { label: string; value: unknown }) {
+  return <div className="evidence-stage-metric"><span>{label}</span><strong>{numberText(value)}</strong></div>;
+}
 export default function OriginalsArchitecturePage({ onNavigate }: { onNavigate: (path: string) => void }) {
   const [category, setCategory] = useState("bank");
   const [page, setPage] = useState(1);
@@ -83,12 +90,17 @@ export default function OriginalsArchitecturePage({ onNavigate }: { onNavigate: 
   const posted = activeBatch?.status === "posted";
   const dedup = activeBatch?.status === "dedup_archived";
   const processed = !!activeBatch && ["mapped", "validated", "confirmed", "posted", "dedup_archived"].includes(activeBatch.status);
+  const duplicateCount = activeBatch?.summary_json.dedup_skipped_rows ?? activeBatch?.summary_json.duplicates;
+  const dateRange = trace?.original_summary?.date_start && trace?.original_summary?.date_end
+    ? trace.original_summary.date_start + " ～ " + trace.original_summary.date_end : "未识别";
+  const hasErrors = !!activeBatch && (activeBatch.error_rows > 0 || activeBatch.status === "rejected");
   const progress = [
-    { label: "R2 原件归档记录", done: archived },
-    { label: "当前库原始行", done: rawKnown },
-    { label: "当前库加工", done: processed },
-    { label: "批次已入库 / 去重归档", done: posted || dedup },
+    { label: "R2 归档记录", done: archived, failed: false },
+    { label: "原始行记录", done: rawKnown, failed: false },
+    { label: "加工与校验", done: processed && !hasErrors, failed: hasErrors },
+    { label: "入库 / 去重归档", done: posted || dedup, failed: false },
   ];
+  const stageCount = progress.filter(step => step.done).length;
   const openUpload = () => {
     setUploadType(category === "input" ? "invoice_input" : category === "output" ? "invoice_output" : category === "other" ? "sales_ledger" : "bank_statement");
     setUploadFile(null); setUploadError(""); setUploadOpen(true);
@@ -97,7 +109,7 @@ export default function OriginalsArchitecturePage({ onNavigate }: { onNavigate: 
   const importFile = async () => {
     if (!uploadFile || uploading) return;
     if (uploadFile.size === 0) { setUploadError("不能导入空文件"); return; }
-    if (uploadType === "sales_ledger" && !/\\.xlsx$/i.test(uploadFile.name)) { setUploadError("销售单明细账仅接收规定的 XLSX 原始文件；业务导入仍需专用格式校验。"); return; }
+    if (uploadType === "sales_ledger" && !/\.xlsx$/i.test(uploadFile.name)) { setUploadError("销售单明细账仅接收规定的 XLSX 原始文件；业务导入仍需专用格式校验。"); return; }
     setUploading(true); setUploadError(""); setNotice("");
     try {
       const result = await l1Api.uploadEvidence(uploadFile, uploadType, false, true);
@@ -121,42 +133,71 @@ export default function OriginalsArchitecturePage({ onNavigate }: { onNavigate: 
     </Card>
     <Card className="arch-panel arch-topology" size="small" title="原始凭证数据流向" extra={<Text type="secondary">点击下方任意批次，追踪同一原件</Text>}>
       {notice && <Alert type="info" showIcon closable onClose={() => setNotice("")} message={notice} style={{ marginBottom: 12 }} />}
-      <div className="evidence-flow-focus">
-        <Text strong>当前追踪：</Text>
-        {activeFile ? <><Text>{activeFile.original_filename}</Text><Tag>文件 #{activeFile.id}</Tag>{activeBatch && <Tag>{activeBatch.batch_code}</Tag>}</> : <Text type="secondary">{busy ? "正在读取记录" : "请选择原始凭证"}</Text>}
+      <div className="evidence-trace-banner">
+        <div className="evidence-file-icon"><FileTextOutlined /></div>
+        <div className="evidence-file-info">
+          <Text type="secondary">当前追踪的原始文件</Text>
+          <div className="evidence-file-name">{activeFile?.original_filename ?? (busy ? "正在读取记录" : "请选择下方原始文件")}</div>
+          <Space size={[6, 4]} wrap>{activeFile && <Tag>文件 #{activeFile.id}</Tag>}{activeBatch && <Tag>{activeBatch.batch_code}</Tag>}<Text type="secondary">数据范围：{dateRange}</Text></Space>
+        </div>
+        <div className="evidence-file-progress"><strong>{activeFile ? stageCount + "/4" : "—"}</strong><span>当前记录阶段</span></div>
       </div>
-      <div className="evidence-flow-grid">
-        {flow.map(([key, name, desc], i) => <div className="evidence-flow-unit" key={key}>
-          <Card className={"arch-service evidence-flow-node arch-" + key} size="small">
-            <div className="evidence-flow-step">0{i + 1} · {["原始文件", "原始数据", "业务加工", "应用引用"][i]}</div>
-            <Title level={5} style={{ margin: "4px 0" }}>{name}</Title>
-            <Text type="secondary">{desc}</Text>
-            <div className="evidence-flow-status">
-              {key === "r2" ? <><Tag color={archived ? "green" : "default"}>{activeFile ? archived ? "R2 归档记录" : "非 R2 归档记录" : "未选择原件"}</Tag>
-                <div>{activeFile ? (activeFile.byte_size / 1024).toFixed(1) + " KB · " + fmt(activeFile.created_at) : "—"}</div></>
-              : key === "originals" ? <><Tag color="default">独立落库未验证</Tag><div>当前库原始行：{rawCount ?? "未核实"}</div></>
-              : key === "business" ? <><Tag color="default">目标库未验证</Tag><div>当前批次：{batchState?.[1] ?? "未加工"}</div><div>有效行：{activeBatch?.valid_rows ?? "—"} · 异常：{activeBatch?.error_rows ?? "—"}</div></>
-              : <><Tag color={posted ? "blue" : "default"}>{posted ? "批次已入库" : dedup ? "去重归档" : "待入库 / 未核实"}</Tag><div>实际业务引用：未核实</div></>}
-            </div>
-            <div className="evidence-flow-actions">
-              {key === "r2" ? <Space wrap size={4}><Button type="primary" size="small" icon={<CloudUploadOutlined />} onClick={openUpload}>导入文件</Button>{activeFile && <Button size="small" onClick={() => setSelected(activeFile)}>原件</Button>}</Space>
-              : key === "originals" && activeFile ? <Button size="small" onClick={() => setSelected(activeFile)}>查看原表</Button>
-              : key === "business" && activeBatch && !activeBatch.batch_type.startsWith("invoice_register_") ? <Button size="small" onClick={() => onNavigate("/evidence/imports?batch=" + activeBatch.id)}>查看加工</Button>
-              : key === "run" ? <Text type="secondary">业务引用需独立验证</Text> : <Text type="secondary">按原件编号追溯</Text>}
-            </div>
-          </Card>
-          {i < flow.length - 1 && <div className="evidence-flow-connector" aria-label="目标链路尚未验证"><div className="evidence-flow-dash" /><ArrowRightOutlined /><span>待验证</span></div>}
-        </div>)}
+      <div className="evidence-flow-grid evidence-flow-polished">
+        {flow.map(([key, name, desc], i) => {
+          const Icon = stageIcons[i];
+          return <div className="evidence-flow-unit" key={key}>
+            <Card className={"arch-service evidence-flow-node arch-" + key} size="small">
+              <div className="evidence-node-top">
+                <div className="evidence-node-icon"><Icon /></div>
+                <span className="evidence-flow-step">STAGE 0{i + 1}</span>
+              </div>
+              <div className="evidence-node-title">{stageLabels[i]}</div>
+              <Text strong className="evidence-provider">{name}</Text>
+              <Text type="secondary" className="evidence-node-description">{desc}</Text>
+              <div className="evidence-node-metrics">
+                {key === "r2" ? <>
+                  <Metric label="所选原件" value={activeFile ? 1 : null} />
+                  <div className="evidence-stage-metric"><span>文件大小</span><strong>{activeFile ? (activeFile.byte_size / 1024).toFixed(1) : "—"}{activeFile && <small> KB</small>}</strong></div>
+                </> : key === "originals" ? <>
+                  <Metric label="当前库原始行" value={rawCount} />
+                  <Metric label="批次总行数" value={activeBatch?.total_rows} />
+                </> : key === "business" ? <>
+                  <Metric label="校验有效行" value={activeBatch?.valid_rows} />
+                  <Metric label="重复行" value={duplicateCount} />
+                  <div className={hasErrors ? "evidence-metric-error" : ""}><Metric label="异常行" value={activeBatch?.error_rows} /></div>
+                </> : <>
+                  <div className="evidence-stage-metric evidence-stage-wide"><span>当前批次结果</span><strong className="evidence-result-word">{posted ? "已入库" : dedup ? "去重归档" : activeBatch ? batchState?.[1] ?? activeBatch.status : "未核实"}</strong></div>
+                  <div className="evidence-stage-metric evidence-stage-wide"><span>实际业务引用</span><strong className="evidence-result-word">未核实</strong></div>
+                </>}
+              </div>
+              <div className="evidence-node-meta">
+                {key === "r2" ? <><Tag color={archived ? "green" : "default"}>{uploading ? "正在上传" : activeFile ? archived ? "R2 归档记录" : "非 R2 归档记录" : "未选择原件"}</Tag><span>{activeFile ? "归档 " + fmt(activeFile.created_at) : "唯一文件导入节点"}</span></>
+                : key === "originals" ? <><Tag>独立落库未验证</Tag><span>当前库记录不代表 Originals 已接通</span></>
+                : key === "business" ? <><Tag color={hasErrors ? "red" : batchState?.[0] ?? "default"}>{batchState?.[1] ?? "未加工"}</Tag><span>目标业务库尚未验证</span></>
+                : <><Tag>业务引用未验证</Tag><span>{activeBatch?.posted_at ? "入库 " + fmt(activeBatch.posted_at) : "等待实际引用证据"}</span></>}
+              </div>
+              <div className="evidence-flow-actions">
+                {key === "r2" ? <Space wrap size={6}><Button type="primary" icon={<CloudUploadOutlined />} onClick={openUpload} disabled={uploading}>导入文件</Button>{activeFile && <Button onClick={() => setSelected(activeFile)}>原件</Button>}</Space>
+                : key === "originals" && activeFile ? <Button onClick={() => setSelected(activeFile)}>查看原表</Button>
+                : key === "business" && activeBatch && !activeBatch.batch_type.startsWith("invoice_register_") ? <Button onClick={() => onNavigate("/evidence/imports?batch=" + activeBatch.id)}>查看加工</Button>
+                : <Text type="secondary">{key === "run" ? "以业务引用记录为准" : "按原件编号追溯"}</Text>}
+              </div>
+            </Card>
+            {i < flow.length - 1 && <div className="evidence-flow-connector" aria-label="目标链路尚未验证"><div className="evidence-flow-dash" /><ArrowRightOutlined /><span>待验证</span></div>}
+          </div>;
+        })}
       </div>
       <div className="evidence-actual-flow">
-        <Text strong>当前系统实际记录（非双库迁移进度）</Text>
-        <div className="evidence-actual-steps">
-          {progress.map((step, i) => <div key={step.label} className={"evidence-actual-step" + (step.done ? " is-done" : "")}>
-            <span className="evidence-actual-dot">{step.done ? "✓" : "·"}</span><span>{step.label}</span>{i < progress.length - 1 && <ArrowRightOutlined />}
+        <div className="evidence-actual-header"><Text strong>实际处理轨迹</Text><Text type="secondary">依据当前应用的记录，非双库迁移进度</Text></div>
+        <div className="evidence-actual-track">
+          {progress.map((step, i) => <div key={step.label} className={"evidence-track-item" + (step.failed ? " is-failed" : step.done ? " is-done" : "")}>
+            <div className="evidence-track-mark">{step.failed ? <ExclamationCircleFilled /> : step.done ? <CheckCircleFilled /> : <ClockCircleOutlined />}</div>
+            <div className="evidence-track-text"><strong>{step.label}</strong><span>{step.failed ? "有异常" : step.done ? "已有记录" : "待核实"}</span></div>
+            {i < progress.length - 1 && <div className={"evidence-track-line" + (step.done && progress[i + 1].done ? " is-linked" : "")}><ArrowRightOutlined /></div>}
           </div>)}
         </div>
       </div>
-      <Alert type="info" showIcon style={{ marginTop: 12 }} message="虚线表示目标链路尚未验证；绿色节点仅表示所选原件已有相应实际记录。导入只在 R2 节点进行原件归档，后续加工仍使用现有复核流程，未接通的 Supabase 数据库不显示已流转。" />
+      <div className="evidence-flow-legend"><span><i className="legend-line is-linked" />已有相邻阶段记录</span><span><i className="legend-line" />链路待验证</span><span><i className="legend-error" />异常需处理</span><Text type="secondary">R2 归档不等于双库落库或业务已引用。</Text></div>
     </Card>
     <Card className="arch-panel" size="small" title="原始凭证分类">
       <Row gutter={[12, 8]}>
@@ -167,24 +208,25 @@ export default function OriginalsArchitecturePage({ onNavigate }: { onNavigate: 
         </Col>)}
       </Row>
     </Card>
-    <Card className="arch-panel arch-runtime" size="small" title="原件与加工批次明细" extra={<Space wrap>
+    <Card className="arch-panel arch-runtime" size="small" title="原始文件清单 · 单击追踪，双击查看原件" extra={<Space wrap>
       <Select value={category} options={categories} onChange={choose} style={{ width: 220 }} />
       <Button size="small" onClick={() => onNavigate("/evidence/" + category)}>进入分类归档</Button>
     </Space>}>
       {error && <Alert type="error" showIcon message={error} />}
       <Table<ArchiveBatchItem> size="small" loading={busy} rowKey={traceKey} dataSource={rows}
-        scroll={{ x: 1280 }} pagination={{ current: page, total, pageSize, showSizeChanger: false, onChange: setPage }}
+        scroll={{ x: 1450 }} pagination={{ current: page, total, pageSize, showSizeChanger: false, onChange: setPage }}
         locale={{ emptyText: error ? "读取失败" : "暂无归档记录" }}
         rowClassName={r => trace && traceKey(r) === traceKey(trace) ? "evidence-trace-selected" : ""}
         onRow={r => ({ onClick: () => { setTraceId(traceKey(r)); setUploaded(null); }, onDoubleClick: () => setSelected(r.file), style: { cursor: "pointer" } })}
         columns={[
           { title: "原始文件", width: 230, render: (_, r) => <><Text strong>{r.file.original_filename}</Text><div><Text type="secondary">文件 #{r.file.id} · {r.batch?.batch_code ?? "仅归档"}</Text></div></> },
-          { title: "导入时间（北京）", width: 160, render: (_, r) => fmt(r.batch?.created_at ?? r.file.created_at) },
+          { title: "导入时间（北京）", width: 160, render: (_, r) => fmt(r.file.created_at) },
           { title: "原始日期范围", width: 200, render: (_, r) => r.original_summary?.date_start && r.original_summary.date_end ? r.original_summary.date_start + " ～ " + r.original_summary.date_end : "未识别" },
           { title: "原始记录数", width: 100, render: (_, r) => r.original_summary?.record_count ?? r.batch?.total_rows ?? "未获取" },
           { title: "原件归档", width: 120, render: (_, r) => <><Tag color={r.file.storage_backend === "r2" ? "blue" : "default"}>{r.file.storage_backend === "r2" ? "R2 归档记录" : r.file.storage_backend || "未识别"}</Tag><div>{(r.file.byte_size / 1024).toFixed(1)} KB</div></> },
           { title: "原始数据", width: 140, render: (_, r) => r.original_summary ? <Tag color="blue">有原始行记录</Tag> : <Tag>原始行未核实</Tag> },
           { title: "业务加工", width: 145, render: (_, r) => { const status = r.batch?.status; const item = status ? labels[status] : null; return <Tag color={item?.[0] ?? "default"}>{item?.[1] ?? status ?? "未加工"}</Tag>; } },
+          { title: "WORK-OS 引用", width: 130, render: () => <Tag>未核实</Tag> },
           { title: "异常 / 重复", width: 125, render: (_, r) => r.batch ? <>{r.batch.error_rows} / {String(r.batch.summary_json.dedup_skipped_rows ?? r.batch.summary_json.duplicates ?? "—")}</> : "—" },
           { title: "明细", width: 160, render: (_, r) => <Space size={4}><Button type="link" size="small" onClick={() => setSelected(r.file)}>原件</Button>{r.batch && !r.batch.batch_type.startsWith("invoice_register_") && <Button type="link" size="small" onClick={() => onNavigate("/evidence/imports?batch=" + r.batch!.id)}>加工</Button>}</Space> },
         ]} />

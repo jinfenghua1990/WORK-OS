@@ -181,3 +181,76 @@
   .wos-architecture .evidence-flow-connector, .wos-architecture .evidence-flow-unit:nth-child(2) .evidence-flow-connector { display:flex; top:auto; right:50%; bottom:-19px; transform:rotate(90deg); }
   .wos-architecture .evidence-flow-connector span:not(.anticon) { display:none; }
 }
+
+/* Single-file trace dashboard: provider colors identify stages, not health. */
+.wos-architecture .evidence-trace-banner {
+  display:flex; align-items:center; gap:14px; padding:14px 16px; margin-bottom:18px;
+  background:linear-gradient(105deg,#fff 0%,#f0f5fc 100%); border:1px solid #dce6f2; border-radius:10px;
+}
+.wos-architecture .evidence-file-icon {
+  width:48px; height:48px; flex:none; display:grid; place-items:center; background:#e6eefb;
+  color:#365b9c; border-radius:10px; font-size:25px;
+}
+.wos-architecture .evidence-file-info { flex:1; min-width:0; }
+.wos-architecture .evidence-file-name { font-size:16px; font-weight:650; color:#1d3555; overflow-wrap:anywhere; margin:3px 0 6px; }
+.wos-architecture .evidence-file-progress { text-align:center; padding-left:14px; border-left:1px solid #dce5f0; min-width:92px; }
+.wos-architecture .evidence-file-progress strong { display:block; color:#304e78; font-size:26px; line-height:1.1; font-variant-numeric:tabular-nums; }
+.wos-architecture .evidence-file-progress span { display:block; color:#61738b; font-size:11px; margin-top:5px; }
+.wos-architecture .evidence-flow-polished { gap:34px; }
+.wos-architecture .evidence-flow-polished .evidence-flow-node.ant-card {
+  border:1px solid var(--arch-border); border-top:4px solid var(--arch-accent);
+  border-radius:11px; background:linear-gradient(165deg,var(--arch-bg),#fff 88%); box-shadow:0 5px 14px #253a5010;
+}
+.wos-architecture .evidence-flow-polished .ant-card-body { min-height:310px; padding:14px; box-sizing:border-box; }
+.wos-architecture .evidence-node-top { display:flex; justify-content:space-between; align-items:center; gap:6px; }
+.wos-architecture .evidence-node-icon {
+  width:42px; height:42px; display:grid; place-items:center; flex:none; font-size:24px;
+  border-radius:10px; background:var(--arch-bg); border:1px solid var(--arch-border); color:var(--arch-accent);
+}
+.wos-architecture .evidence-node-title { font-size:18px; font-weight:650; line-height:1.5; color:#253b56; margin-top:10px; }
+.wos-architecture .evidence-provider { font-size:12px; color:var(--arch-accent); overflow-wrap:anywhere; }
+.wos-architecture .evidence-node-description { font-size:12px; margin-top:3px; min-height:36px; }
+.wos-architecture .evidence-node-metrics { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; margin:9px 0 12px; }
+.wos-architecture .evidence-stage-metric { padding:7px 8px; border-radius:6px; background:#ffffffcf; border:1px solid var(--arch-border); min-width:0; }
+.wos-architecture .evidence-stage-metric span { display:block; font-size:11px; color:#596c83; overflow-wrap:anywhere; }
+.wos-architecture .evidence-stage-metric strong { display:block; font-size:22px; line-height:1.45; font-weight:650; font-variant-numeric:tabular-nums; color:#233d58; overflow-wrap:anywhere; }
+.wos-architecture .evidence-stage-metric small { font-size:10px; }
+.wos-architecture .evidence-stage-wide { grid-column:1/-1; }
+.wos-architecture .evidence-stage-metric .evidence-result-word { font-size:17px; }
+.wos-architecture .evidence-metric-error .evidence-stage-metric { border-color:#f1c2bc; background:#fff5f3; }
+.wos-architecture .evidence-metric-error strong { color:#ba3527; }
+.wos-architecture .evidence-node-meta { margin-top:auto; font-size:11px; line-height:1.6; color:#596c83; }
+.wos-architecture .evidence-node-meta > span:not(.ant-tag) { display:block; margin-top:4px; overflow-wrap:anywhere; }
+.wos-architecture .evidence-flow-polished .evidence-flow-actions { margin-top:0; min-height:43px; }
+.wos-architecture .evidence-flow-polished .evidence-flow-connector { right:-34px; width:34px; top:45%; }
+.wos-architecture .evidence-flow-polished .evidence-flow-dash { flex:1; }
+.wos-architecture .evidence-actual-header { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:6px; }
+.wos-architecture .evidence-actual-track { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); margin-top:12px; gap:10px; }
+.wos-architecture .evidence-track-item { display:flex; align-items:center; min-width:0; gap:7px; color:#65758a; }
+.wos-architecture .evidence-track-mark { display:grid; place-items:center; width:30px; height:30px; flex:none; border-radius:50%; background:#eef2f6; font-size:18px; }
+.wos-architecture .evidence-track-item.is-done .evidence-track-mark { background:#e0f5e9; color:#198554; }
+.wos-architecture .evidence-track-item.is-failed .evidence-track-mark { background:#fff0ed; color:#bd3428; }
+.wos-architecture .evidence-track-text { min-width:0; }
+.wos-architecture .evidence-track-text strong, .wos-architecture .evidence-track-text span { display:block; font-size:12px; overflow-wrap:anywhere; }
+.wos-architecture .evidence-track-text span { font-size:11px; color:#65758a; }
+.wos-architecture .evidence-track-line { display:flex; align-items:center; min-width:12px; flex:1; color:#a0adbd; }
+.wos-architecture .evidence-track-line::before { content:""; flex:1; border-top:2px dashed currentColor; }
+.wos-architecture .evidence-track-line.is-linked { color:#2c9a65; }
+.wos-architecture .evidence-track-line.is-linked::before { border-top-style:solid; }
+.wos-architecture .evidence-flow-legend { display:flex; flex-wrap:wrap; align-items:center; gap:12px; margin:12px 0 2px; font-size:11px; color:#64748b; }
+.wos-architecture .evidence-flow-legend > span { display:inline-flex; align-items:center; gap:5px; }
+.wos-architecture .legend-line { width:22px; border-top:2px dashed #a0adbd; }
+.wos-architecture .legend-line.is-linked { border-top:2px solid #2c9a65; }
+.wos-architecture .legend-error { width:8px; height:8px; border-radius:50%; background:#bd3428; }
+@media(max-width:1100px) {
+  .wos-architecture .evidence-actual-track { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .wos-architecture .evidence-track-item:nth-child(2) .evidence-track-line { visibility:hidden; }
+}
+@media(max-width:600px) {
+  .wos-architecture .evidence-trace-banner { padding:10px; gap:8px; flex-wrap:wrap; }
+  .wos-architecture .evidence-file-progress { border-left:0; padding-left:0; min-width:64px; }
+  .wos-architecture .evidence-flow-polished .evidence-flow-connector { right:50%; top:auto; bottom:-22px; }
+  .wos-architecture .evidence-flow-polished { gap:25px; }
+  .wos-architecture .evidence-actual-track { grid-template-columns:1fr; }
+  .wos-architecture .evidence-track-line { display:none; }
+}
