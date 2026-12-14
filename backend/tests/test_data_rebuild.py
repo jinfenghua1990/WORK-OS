@@ -291,3 +291,23 @@ def test_remove_posted_sales_blocks_entire_selection(ctx):
     assert db.get(EvidenceFile, oid) is not None
     assert db.get(EvidenceFile, fid) is not None
     assert db.scalar(select(SalesOrderLedger.id).where(SalesOrderLedger.import_batch_id == bid)) is not None
+
+
+def test_period_filter_and_archive_metadata(ctx):
+    from datetime import date
+    from app.modules.evidence import periods
+    from app.modules.evidence.router import archive_batches
+    db, storage, entity, actor = ctx
+    token = secrets.token_hex(5)
+    data = f"交易日期,流水号,金额\n2026-11-15,{token},10\n".encode()
+    meta = periods.inspect_upload(data, "bank.csv", "bank_statement", "2026-11")
+    ef, _ = evidence.archive_evidence_file(db, storage, data=data, filename=f"bank-{token}.csv",
+        content_type="text/csv", file_category="bank_statement", entity_id=entity.id, actor=actor,
+        period_metadata=meta)
+    assert ef.period_start == date(2026,11,15)
+    res = archive_batches(category="records", offset=0, limit=50, year=2026, period="2026-11",
+                          search=token,status="all",actor=actor,db=db)
+    assert res["total"] == 1 and res["items"][0]["file"].period_code == "2026-11"
+    res = archive_batches(category="records", offset=0, limit=50, year=2026, period="2026-12",
+                          search=token,status="all",actor=actor,db=db)
+    assert res["total"] == 0

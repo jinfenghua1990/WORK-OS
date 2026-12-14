@@ -147,17 +147,39 @@ def test_architecture_r2_upload_rejects_local_and_never_auto_posts(monkeypatch):
     monkeypatch.setattr(evidence_service, "archive_evidence_file", archive)
     monkeypatch.setattr(evidence_service, "process_archived_evidence_file", process)
     kwargs = dict(file_category="bank_statement", entity_id=None, auto_process=True,
-                  require_r2=True, actor=Mock(), db=Mock())
+                  require_r2=True, period_code="2026-11", actor=Mock(), db=Mock())
     with pytest.raises(AppError) as exc:
         asyncio.run(upload_evidence_file(
-            file=UploadFile(BytesIO(b"x,y\n1"), filename="bank.csv"),
+            file=UploadFile(BytesIO("交易日期,金额\n2026-11-15,1\n".encode()), filename="bank.csv"),
             storage=SimpleNamespace(backend_name="local"), **kwargs))
     assert exc.value.code == "R2_REQUIRED"
     archive.assert_not_called()
     result = asyncio.run(upload_evidence_file(
-        file=UploadFile(BytesIO(b"x,y\n1"), filename="bank.csv"),
+        file=UploadFile(BytesIO("交易日期,金额\n2026-11-15,1\n".encode()), filename="bank.csv"),
         storage=SimpleNamespace(backend_name="r2"), **kwargs))
     assert result.file.storage_backend == "r2"
     assert result.auto_processed_batch is None
     archive.assert_called_once()
     process.assert_not_called()
+
+
+def test_original_period_policy_rejects_mixed_or_missing_dates():
+    from app.modules.evidence.periods import inspect_upload, inferred_code
+    from datetime import date
+    def check(text, period):
+        return inspect_upload(text.encode(), "bank.csv", "bank_statement", period)
+    result = check("交易日期,金额\n2026-10-31,1\n", "INIT")
+    assert result["period_end"] == date(2026,10,31)
+    result = check("交易日期,金额\n2026-11-30,1\n", "2026-11")
+    assert result["period_rows"] == 1
+    for data, code in [
+        ("交易日期,金额\n2026-11-01,1\n", "INIT"),
+        ("交易日期,金额\n2026-10-31,1\n2026-11-01,2\n", "2026-11"),
+        ("交易日期,金额\n2026-12-01,1\n", "2026-11"),
+        ("交易日期,金额\n,1\n", "2026-11"),
+        ("交易日期,金额\n2026-10-31,1\n", "2026-10"),
+    ]:
+        with pytest.raises(AppError):
+            check(data, code)
+    assert inferred_code(date(2026,10,31),date(2026,11,1)) == "MIXED"
+    assert inferred_code(date(2026,1,1),date(2026,10,31)) == "INIT"

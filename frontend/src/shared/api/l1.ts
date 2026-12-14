@@ -214,6 +214,11 @@ export interface EvidenceFileItem {
   verified_at: string | null;
   created_at: string;
   processing?: EvidenceProcessingInfo | null;
+  period_code?: string | null;
+  period_source?: string | null;
+  period_start?: string | null;
+  period_end?: string | null;
+  period_rows?: number | null;
 }
 
 export interface ImportBatchItem {
@@ -379,7 +384,11 @@ export const l1Api = {
   roles: () => req<RoleItem[]>("/api/v1/foundation/roles"),
   auditLogs: (limit = 60) => req<AuditLogItem[]>(`/api/v1/foundation/audit-logs?limit=${limit}`),
 
-  archiveBatches: (category: string, offset: number, limit = 50) => req<{total: number; items: ArchiveBatchItem[]; category_counts?: Record<string,number>}>(`/api/v1/evidence/archive-batches?category=${encodeURIComponent(category)}&offset=${offset}&limit=${limit}`),
+  archiveBatches: (category: string, offset: number, limit = 50, filters?: {year: number; period: string; search: string; status: string}) => {
+    const params = new URLSearchParams({category, offset: String(offset), limit: String(limit)});
+    if (filters) { params.set("year", String(filters.year)); params.set("period", filters.period); params.set("search", filters.search); params.set("status", filters.status); }
+    return req<{total: number; items: ArchiveBatchItem[]; category_counts?: Record<string,number>}>("/api/v1/evidence/archive-batches?" + params.toString());
+  },
   previewEvidenceRemoval: (fileIds: number[]) => req<EvidenceRemovalPlan>("/api/v1/evidence/removal/preview", {
     method: "POST", body: JSON.stringify({file_ids: fileIds}),
   }),
@@ -389,12 +398,13 @@ export const l1Api = {
     }),
   originalGrid: (id: number, sheet: number, offset: number, limit = 100) => req<OriginalGrid>(`/api/v1/evidence/files/${id}/original-grid?sheet=${sheet}&offset=${offset}&limit=${limit}`),
   evidenceFiles: () => req<EvidenceFileItem[]>("/api/v1/evidence/files"),
-  uploadEvidence: (file: File, fileCategory: string, autoProcess = true, requireR2 = false) => {
+  uploadEvidence: (file: File, fileCategory: string, autoProcess = true, requireR2 = false, periodCode?: string) => {
     const fd = new FormData();
     fd.append("file", file);
     fd.append("file_category", fileCategory);
     fd.append("auto_process", autoProcess ? "true" : "false");
     if (requireR2) fd.append("require_r2", "true");
+    if (periodCode) fd.append("period_code", periodCode);
     return req<{ file: EvidenceFileItem; deduplicated: boolean; auto_processed_batch: ImportBatchItem | null }>(
       "/api/v1/evidence/files/upload",
       {
