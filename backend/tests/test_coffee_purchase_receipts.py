@@ -315,6 +315,12 @@ def test_finance_reconciliation_conservative_matching_manual_and_release(pg_clie
     )
     assert inv1.status_code == 200, inv1.text
     inv1_id = inv1.json()["id"]
+    coffee_line = next(x["id"] for x in c.get("/api/v1/foundation/business-lines").json() if x["code"] == "coffee")
+    def allocate_coffee(invoice_id, net, tax):
+        result = c.put(f"/api/v1/business-bridge/finance/invoices/{invoice_id}/allocations", json={
+            "version": 0, "reason": "测试会计分配", "splits": [{"business_line_id": coffee_line, "net": net, "tax": tax}]})
+        assert result.status_code == 200, result.text
+    allocate_coffee(inv1_id, "106.19", "13.81")
 
     # Create personal advance (draft -> pending_approval) referencing inv1 and order_no
     adv = c.post(
@@ -357,6 +363,7 @@ def test_finance_reconciliation_conservative_matching_manual_and_release(pg_clie
             "lines": [{"item_name": "咖啡胶囊", "tax_rate": "0.13", "amount_excl_tax": "70.80", "tax_amount": "9.20"}],
         },
     ).json()
+    allocate_coffee(inv2.json()["id"], "70.80", "9.20")
     lk2 = c.post(
         f"/api/v1/coffee/purchase-sources/{src_id}/finance-links",
         json={"link_kind": "invoice", "target_id": inv2["id"], "linked_amount": "80.00", "match_basis": "分批补开发票"},
