@@ -426,6 +426,7 @@ export const l1Api = {
   roles: () => req<RoleItem[]>("/api/v1/foundation/roles"),
   auditLogs: (limit = 60) => req<AuditLogItem[]>(`/api/v1/foundation/audit-logs?limit=${limit}`),
 
+  monthlyEvidenceProgress: (year: number) => req<{year:number; periods:Record<string, Record<string, {files:number; verified:number; processed:number; errors:number}>>}>(`/api/v1/evidence/monthly-progress?year=${year}`),
   archiveBatches: (category: string, offset: number, limit = 50, filters?: {year: number; period: string; search: string; status: string}) => {
     const params = new URLSearchParams({category, offset: String(offset), limit: String(limit)});
     if (filters) { params.set("year", String(filters.year)); params.set("period", filters.period); params.set("search", filters.search); params.set("status", filters.status); }

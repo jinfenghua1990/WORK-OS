@@ -17,7 +17,6 @@ import {
   ContainerOutlined,
   DatabaseOutlined,
   FileDoneOutlined,
-  FileProtectOutlined,
   FileSearchOutlined,
   FileTextOutlined,
   FundProjectionScreenOutlined,
@@ -552,14 +551,6 @@ export const NAV_DOMAINS: NavDomain[] = [
             domainKey: "system",
             domainLabel: "系统",
           },
-          {
-            path: "/foundation/originals-architecture",
-            label: "原始凭证架构",
-            subtitle: "原件归档、原始行、业务加工及入账链路追踪",
-            icon: ic(FileProtectOutlined),
-            domainKey: "system",
-            domainLabel: "系统",
-          },
         ],
       },
       {
@@ -575,33 +566,9 @@ export const NAV_DOMAINS: NavDomain[] = [
             domainLabel: "系统",
           },
           {
-            path: "/evidence/bank",
-            label: "银行流水原件",
-            subtitle: "按导入批次查看完整原始凭证",
-            icon: ic(FileSearchOutlined),
-            domainKey: "system",
-            domainLabel: "系统",
-          },
-          {
-            path: "/evidence/input",
-            label: "取得发票（进项）",
-            subtitle: "按导入批次查看完整原始凭证",
-            icon: ic(FileSearchOutlined),
-            domainKey: "system",
-            domainLabel: "系统",
-          },
-          {
-            path: "/evidence/output",
-            label: "开具发票（销项）",
-            subtitle: "按导入批次查看完整原始凭证",
-            icon: ic(FileSearchOutlined),
-            domainKey: "system",
-            domainLabel: "系统",
-          },
-          {
-            path: "/evidence/other",
-            label: "其他原始凭证",
-            subtitle: "按导入批次查看完整原始凭证",
+            path: "/evidence/upload",
+            label: "原始凭证导入",
+            subtitle: "按凭证类型 TAB 上传及管理原件",
             icon: ic(FileSearchOutlined),
             domainKey: "system",
             domainLabel: "系统",
@@ -672,6 +639,12 @@ export const ALL_NAV_ITEMS: NavItem[] = NAV_DOMAINS.flatMap((d) =>
 export function canonicalPath(pathname: string): string {
   const path = pathname.split("?")[0];
   switch (path) {
+    case "/foundation/originals-architecture":
+    case "/evidence/bank":
+    case "/evidence/input":
+    case "/evidence/output":
+    case "/evidence/other":
+      return "/evidence/upload";
     case "/workbench":
       return "/";
     case "/coffee/inventory":

@@ -135,7 +135,7 @@ def create_warehouse(db: Session, payload: WarehouseCreateRequest, actor: Curren
     return wh
 
 
-def create_item(db: Session, payload: ItemCreateRequest, actor: CurrentUser) -> Item:
+def create_item(db: Session, payload: ItemCreateRequest, actor: CurrentUser, *, commit: bool = True) -> Item:
     _get_entity_and_minor(db, payload.entity_id)
     raw_uom = payload.uom_code.strip()
     uom_map = _get_uom_map(db)
@@ -178,8 +178,9 @@ def create_item(db: Session, payload: ItemCreateRequest, actor: CurrentUser) -> 
         after_snapshot={"sku_code": item.sku_code, "item_type": item.item_type, "uom_code": item.uom_code},
         ip_address=actor.ip_address,
     )
-    db.commit()
-    db.refresh(item)
+    if commit:
+        db.commit()
+        db.refresh(item)
     return item
 
 

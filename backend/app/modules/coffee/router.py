@@ -143,6 +143,23 @@ def create_item(
     return service.serialize_items(db, [it])[0]
 
 
+@router.post("/items/import")
+async def import_items(
+    file: UploadFile = File(...),
+    entity_id: int = Form(...),
+    item_type: str = Form("finished"),
+    uom_code: str = Form("pcs"),
+    confirm: bool = Form(False),
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES)),
+) -> dict:
+    from app.modules.coffee.item_import import import_archive
+    data = await file.read(10 * 1024 * 1024 + 1)
+    if len(data) > 10 * 1024 * 1024:
+        raise AppError("ITEM_IMPORT_TOO_LARGE", "货品档案文件不能超过 10 MB", status_code=422)
+    return import_archive(db, actor, data, file.filename or "", entity_id, item_type, uom_code, confirm)
+
+
 @router.get("/item-mappings", response_model=list[ItemExternalMappingOut])
 def list_item_mappings(
     entity_id: int | None = None,

@@ -155,6 +155,47 @@ def execute_evidence_removal(payload: EvidenceRemovalExecute, db: Session = Depe
     return removal.execute(db, payload.file_ids, payload.fingerprint, payload.confirmation, payload.reason, actor)
 
 
+@router.get("/monthly-progress")
+def monthly_progress(
+    year: int = Query(ge=2026, le=2100),
+    actor: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    from app.core.archive_layout import archive_group
+    stmt = select(EvidenceFile.id, EvidenceFile.file_category, EvidenceFile.period_code,
+                  EvidenceFile.period_source, EvidenceFile.storage_backend,
+                  ImportBatch.batch_type, ImportBatch.status, ImportBatch.error_rows).outerjoin(
+        ImportBatch, ImportBatch.evidence_file_id == EvidenceFile.id)
+    if not actor.roles.intersection(CONFIRM_ROLES):
+        stmt = stmt.where(EvidenceFile.file_category != CONTRACT_CATEGORY)
+    periods = {}
+    seen = {}
+    for file_id, category, code, source, storage, batch_type, status, errors in db.execute(stmt):
+        group = archive_group(category)
+        if group == "items":
+            continue
+        if code == "INIT" and year == 2026:
+            key = code
+        elif code and code.startswith(f"{year}-"):
+            key = code
+        elif code in (None, "MIXED"):
+            key = code or "UNVERIFIED"
+        else:
+            continue
+        v = seen.setdefault((key, group, file_id), {"verified": source in ("validated_upload", "legacy_raw") and storage == "r2",
+                                "processed": False, "error": False})
+        if batch_type != "archive_raw" and status:
+            v["processed"] |= status in ("posted", "dedup_archived")
+            v["error"] |= bool(errors) or status == "rejected"
+    for (key, group, _), v in seen.items():
+        cell = periods.setdefault(key, {}).setdefault(group, {"files": 0, "verified": 0, "processed": 0, "errors": 0})
+        cell["files"] += 1
+        cell["verified"] += int(v["verified"])
+        cell["processed"] += int(v["processed"])
+        cell["errors"] += int(v["error"] and not v["processed"])
+    return {"year": year, "periods": periods}
+
+
 @router.get("/archive-batches")
 def archive_batches(
     category: str = "all",

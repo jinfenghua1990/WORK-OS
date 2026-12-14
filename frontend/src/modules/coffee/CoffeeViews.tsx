@@ -6,7 +6,7 @@
   ReloadOutlined,
   ShopOutlined,
 } from "@ant-design/icons";
-import { Modal } from "antd";
+import { Modal, Alert, Button, Select, Table, Upload } from "antd";
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { l1Api, type EntityItem, type UomItem, type UserProfile } from "../../shared/api/l1";
 import {
@@ -34,6 +34,12 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate }: CoffeePageProps)
   const [bomCount, setBomCount] = useState(0);
   const [busy, setBusy] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
+  const [importOpen,setImportOpen] = useState(false);
+  const [importFile,setImportFile] = useState<File|null>(null);
+  const [importType,setImportType] = useState<"finished"|"gift"|"consumable">("finished");
+  const [importUom,setImportUom] = useState("pcs");
+  const [preview,setPreview] = useState<Awaited<ReturnType<typeof coffeeApi.importItems>>|null>(null);
+  const [importError,setImportError] = useState("");
 
   // Item form
   const [sku, setSku] = useState("");
@@ -65,6 +71,16 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate }: CoffeePageProps)
     void loadAll();
   }, [loadAll]);
 
+  const doImport = async (confirm:boolean) => {
+    if (!entityId || !importFile || busy) return;
+    setBusy(true);setImportError("");
+    try {
+      const result = await coffeeApi.importItems(importFile,entityId,importType,importUom,confirm);
+      setPreview(result);
+      if(confirm){onNotify("已导入 "+result.imported+" 条货品，重复 "+result.counts.duplicate+" 条");setImportOpen(false);await loadAll();}
+    } catch(e) {setImportError(e instanceof Error?e.message:"货品导入失败");}
+    finally{setBusy(false);}
+  };
   const handleCreateItem = async (e: FormEvent) => {
     e.preventDefault();
     if (!entityId || busy) return;
@@ -112,6 +128,7 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate }: CoffeePageProps)
           <button className="btn" onClick={() => void loadAll()}>
             <ReloadOutlined /> 刷新
           </button>
+          <button className="btn" disabled={!entityId} onClick={()=>{setImportOpen(true);setImportFile(null);setPreview(null);setImportError("");setImportUom(uoms.find(u=>u.code==="pcs")?.code??uoms[0]?.code??"pcs");}}>导入货品档案</button>
           <button className="btn btn-primary" onClick={() => setCreateOpen(true)}>
             <PlusOutlined /> 新增货品
           </button>
@@ -126,6 +143,7 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate }: CoffeePageProps)
               emptyText="暂无货品或耗材"
               columns={[
                 { key: "sku_code", label: "SKU 编码", render: (i) => <span className="mono cell-primary">{i.sku_code}</span> },
+                { key: "barcode", label: "条形码", render: (i) => <span className="mono">{i.barcode || "—"}</span> },
                 { key: "name", label: "名称", render: (i) => i.name },
                 {
                   key: "item_type",
@@ -145,6 +163,21 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate }: CoffeePageProps)
             />
       </div>
 
+      <Modal open={importOpen} title="导入货品档案" width={850} onCancel={()=>{if(!busy)setImportOpen(false);}} footer={[
+        <Button key="preview" disabled={!importFile||busy||!entityId} onClick={()=>void doImport(false)}>预览校验</Button>,
+        <Button key="confirm" type="primary" loading={busy} disabled={!preview||!preview.counts.new||!!preview.counts.invalid||!!preview.counts.conflict} onClick={()=>void doImport(true)}>确认导入</Button>
+      ]}>
+        <Alert type="info" showIcon message="支持 XLSX / CSV，包含条形码、货品名称；没有 SKU 列时以条形码作为 SKU。仅新增，不覆盖已有档案，不改变库存或成本。" />
+        <div style={{display:"flex",gap:8,margin:"12px 0"}}><Select<"finished"|"gift"|"consumable"> value={importType} disabled={busy} onChange={v=>{setImportType(v);setPreview(null);}} options={[{value:"finished",label:"正品"},{value:"gift",label:"赠品"},{value:"consumable",label:"耗材"}]}/>
+          <Select value={importUom} disabled={busy} onChange={v=>{setImportUom(v);setPreview(null);}} options={uoms.map(u=>({value:u.code,label:u.name}))}/></div>
+        <Upload.Dragger disabled={busy} accept=".xlsx,.csv" showUploadList={false} beforeUpload={file=>{setImportFile(file);setPreview(null);setImportError("");return Upload.LIST_IGNORE;}}><p>{importFile?.name??"点击或拖入货品档案"}</p></Upload.Dragger>
+        {importError&&<Alert type="error" showIcon message={importError}/>}
+        {preview&&<><p>新增 {preview.counts.new} · 重复 {preview.counts.duplicate} · 冲突 {preview.counts.conflict} · 无效 {preview.counts.invalid}</p>
+          <Table size="small" rowKey="row" dataSource={preview.rows} pagination={{pageSize:15}} columns={[
+            {title:"行号",dataIndex:"row"},{title:"条形码",dataIndex:"barcode"},{title:"货品名称",dataIndex:"name"},{title:"SKU",dataIndex:"sku"},
+            {title:"校验结果",dataIndex:"status",render:(v:string)=>(({new:"新增",duplicate:"重复跳过",conflict:"冲突",invalid:"无效"} as Record<string,string>)[v]??v)}
+          ]}/></>}
+      </Modal>
       <Modal open={createOpen} title="新增货品 / 耗材" footer={null} onCancel={() => !busy && setCreateOpen(false)} width={600} centered className="wos-item-modal">
         <form onSubmit={(e) => void handleCreateItem(e)} className="wos-item-form">
           <label className="wos-item-field wos-item-field-full">

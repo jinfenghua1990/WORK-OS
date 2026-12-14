@@ -241,6 +241,18 @@ export const coffeeApi = {
     safety_stock_qty: string;
   }) => req<CoffeeItemDTO>("/api/v1/coffee/items", { method: "POST", body: JSON.stringify(payload) }),
 
+  importItems: async (file: File, entityId: number, itemType: string, uom: string, confirm: boolean) => {
+    const fd = new FormData();
+    fd.append("file",file); fd.append("entity_id",String(entityId)); fd.append("item_type",itemType);
+    fd.append("uom_code",uom); fd.append("confirm",String(confirm));
+    const url = "/api/v1/coffee/items/import";
+    const res = await fetch(url,{method:"POST",credentials:"include",body:fd});
+    notifyIfSessionExpired(res.status,url);
+    const result = await res.json();
+    if(!res.ok) throw new Error(typeof result.message==="string"?result.message:typeof result.detail==="string"?result.detail:"货品导入失败");
+    return result as {rows:{row:number;barcode:string;name:string;sku:string;status:string}[];counts:Record<string,number>;imported:number};
+  },
+
   boms: (entityId?: number) =>
     req<PackagingBomDTO[]>(entityId ? `/api/v1/coffee/packaging-boms?entity_id=${entityId}` : "/api/v1/coffee/packaging-boms"),
   createBom: (payload: {
