@@ -183,3 +183,17 @@ def test_original_period_policy_rejects_mixed_or_missing_dates():
             check(data, code)
     assert inferred_code(date(2026,10,31),date(2026,11,1)) == "MIXED"
     assert inferred_code(date(2026,1,1),date(2026,10,31)) == "INIT"
+
+
+def test_period_auto_inference_uses_file_dates_and_blocks_mixed():
+    from app.modules.evidence.periods import inspect_upload
+    def read(body, code=None):
+        return inspect_upload(body.encode(), "bank.csv", "bank_statement", code)
+    assert read("交易日期,金额\n2026-10-31,1\n")["period_code"] == "INIT"
+    assert read("交易日期,金额\n2026-11-02,1\n2026-11-29,2\n")["period_code"] == "2026-11"
+    assert read("交易日期,金额\n2026-12-01,1\n")["period_code"] == "2026-12"
+    for body in ["交易日期,金额\n2026-10-31,1\n2026-11-01,2\n", "交易日期,金额\n2026-11-30,1\n2026-12-01,2\n", "交易日期,金额\n,1\n"]:
+        with pytest.raises(AppError):
+            read(body)
+    with pytest.raises(AppError):
+        read("交易日期,金额\n2026-11-30,1\n", "2026-12")

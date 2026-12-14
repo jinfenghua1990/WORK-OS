@@ -78,11 +78,13 @@ def inferred_code(start, end):
     return "MIXED"
 
 
-def inspect_upload(data, filename, category, code):
-    first, last = bounds(code)
+def inspect_upload(data, filename, category, code=None):
     kind = kind_for(category)
     if not kind:
+        bounds(code)
         return {"period_code": code, "period_source": "declared_only"}
+    if code is not None:
+        bounds(code)
     if not data:
         raise AppError("EMPTY_FILE", "不能导入空文件", status_code=422)
     try:
@@ -113,6 +115,11 @@ def inspect_upload(data, filename, category, code):
     start, end = dates["period_start"], dates["period_end"]
     if not start or not end or dates["missing"]:
         raise AppError("PERIOD_DATE_MISSING", f"没有有效业务日期或有 {dates['missing']} 行日期无法识别，禁止归入已核验期间", status_code=422)
+    if code is None:
+        code = inferred_code(start, end)
+        if code == "MIXED":
+            raise AppError("PERIOD_OUT_OF_RANGE", f"实际日期 {start} 至 {end} 跨越多个管理期间，请按历史初始化或自然月分别导出原件", status_code=422)
+    first, last = bounds(code)
     if (first and start < first) or end > last:
         raise AppError("PERIOD_OUT_OF_RANGE", f"实际日期 {start} 至 {end} 超出所选期间 {code}，请重新导出该期间原件", status_code=422)
     dates.pop("missing")

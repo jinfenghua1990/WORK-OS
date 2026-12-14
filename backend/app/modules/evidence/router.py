@@ -256,6 +256,19 @@ def get_original_grid(
     return result
 
 
+@router.post("/files/period-preview")
+async def preview_evidence_period(
+    file: UploadFile = File(...),
+    file_category: str = Form(...),
+    _: CurrentUser = Depends(require_roles(*WRITE_ROLES)),
+) -> dict:
+    """Read-only period inference; never archive or create an import batch."""
+    from app.modules.evidence.periods import inspect_upload, kind_for
+    if not kind_for(file_category):
+        raise AppError("PERIOD_REQUIRED", "非结构化附件请人工选择业务期间", status_code=422)
+    return inspect_upload(await file.read(), file.filename or "unnamed.bin", file_category)
+
+
 @router.post("/files/upload", response_model=EvidenceUploadResponse, status_code=201)
 async def upload_evidence_file(
     file: UploadFile = File(...),

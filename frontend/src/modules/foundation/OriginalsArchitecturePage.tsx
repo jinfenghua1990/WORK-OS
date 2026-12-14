@@ -41,6 +41,8 @@ const pageSize = 50;
 const currentYear = Number(new Intl.DateTimeFormat("en", {year:"numeric", timeZone:"Asia/Shanghai"}).format(new Date()));
 const yearOptions = Array.from({length: Math.max(2027, currentYear + 1) - 2020 + 1}, (_, i) => ({value:Math.max(2027,currentYear+1)-i,label:String(Math.max(2027,currentYear+1)-i)+" 年"}));
 const monthOptions = (year: number) => Array.from({length:12}, (_, i) => i+1).filter(m => year > 2026 || (year === 2026 && m >= 11)).map(m => ({value:year+"-"+String(m).padStart(2,"0"),label:m+" 月"}));
+const automaticPeriodTypes = new Set(["bank_statement","invoice_input","invoice_output","sales_ledger"]);
+type PeriodPreview = {period_code:string; period_source:string; period_start:string; period_end:string; period_rows:number};
 const periodLabel = (file: EvidenceFileItem) => file.period_code === "INIT" ? "历史初始化" : file.period_code === "MIXED" ? "跨期间 · 待核对" : file.period_code ?? "待核验";
 const rangeLabel = (file?: EvidenceFileItem | null) => file?.period_start && file.period_end ? file.period_start + " ～ " + file.period_end : "未核实";
 const stageIcons = [CloudOutlined, DatabaseOutlined, ApartmentOutlined, DesktopOutlined];
@@ -73,6 +75,22 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner }: { onN
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState("");
+  const [periodPreview, setPeriodPreview] = useState<PeriodPreview | null>(null);
+  const [previewBusy, setPreviewBusy] = useState(false);
+  const [previewError, setPreviewError] = useState("");
+  const autoPeriod = automaticPeriodTypes.has(uploadType);
+  useEffect(() => {
+    let active = true;
+    setPeriodPreview(null); setPreviewError(""); setPreviewBusy(false);
+    if (uploadOpen && uploadFile && autoPeriod) {
+      setPreviewBusy(true);
+      l1Api.previewEvidencePeriod(uploadFile, uploadType)
+        .then(result => { if (active) setPeriodPreview(result); })
+        .catch(e => { if (active) setPreviewError(e instanceof Error ? e.message : "无法识别业务期间"); })
+        .finally(() => { if (active) setPreviewBusy(false); });
+    }
+    return () => { active = false; };
+  }, [uploadOpen, uploadFile, uploadType, autoPeriod]);
   const [notice, setNotice] = useState("");
   const [uploaded, setUploaded] = useState<EvidenceFileItem | null>(null);
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
@@ -145,20 +163,23 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner }: { onN
     setUploadType(category === "input" ? "invoice_input" : category === "output" ? "invoice_output" : category === "other" ? "sales_ledger" : "bank_statement");
     setUploadYear(Math.max(2026, year));
     setUploadPeriod(period === "INIT" || /^\d{4}-\d{2}$/.test(period) ? period : undefined);
-    setUploadFile(null); setUploadError(""); setUploadOpen(true);
+    setUploadFile(null); setUploadError(""); setPeriodPreview(null); setPreviewError(""); setUploadOpen(true);
   };
-  const selectFile = (e: ChangeEvent<HTMLInputElement>) => { setUploadFile(e.target.files?.[0] ?? null); setUploadError(""); };
+  const selectFile = (e: ChangeEvent<HTMLInputElement>) => { setUploadFile(e.target.files?.[0] ?? null); setUploadError(""); setPeriodPreview(null); setPreviewError(""); };
+  const changeUploadType = (value: string) => { setUploadType(value); setPeriodPreview(null); setPreviewError(""); setUploadError(""); };
   const importFile = async () => {
     if (!uploadFile || uploading) return;
-    if (!uploadPeriod) { setUploadError("请选择历史初始化或自然月"); return; }
+    const chosenPeriod = autoPeriod ? periodPreview?.period_code : uploadPeriod;
+    if (previewBusy || !chosenPeriod) { setUploadError(autoPeriod ? "请先完成文件日期识别" : "请选择历史初始化或自然月"); return; }
     if (uploadFile.size === 0) { setUploadError("不能导入空文件"); return; }
     if (uploadType === "sales_ledger" && !/\.xlsx$/i.test(uploadFile.name)) { setUploadError("销售单明细账仅接收规定的 XLSX 原始文件；业务导入仍需专用格式校验。"); return; }
     setUploading(true); setUploadError(""); setNotice("");
     try {
-      const result = await l1Api.uploadEvidence(uploadFile, uploadType, false, true, uploadPeriod);
+      const result = await l1Api.uploadEvidence(uploadFile, uploadType, false, true, chosenPeriod);
       const original = result.file;
       const actual = uploadTypes.find(t => t.value === original.file_category.replace(/^import_/, ""));
-      setCategory(actual?.category ?? "other"); setYear(uploadPeriod === "INIT" ? 2026 : Number(uploadPeriod.slice(0,4))); setPeriod(uploadPeriod); setSearch(""); setStatus("all"); setPage(1); setTraceId(null); setUploaded(original);
+      const actualPeriod = original.period_code ?? chosenPeriod;
+      setCategory(actual?.category ?? "other"); setYear(actualPeriod === "INIT" ? 2026 : Number(actualPeriod.slice(0,4))); setPeriod(actualPeriod); setSearch(""); setStatus("all"); setPage(1); setTraceId(null); setUploaded(original);
       setRefresh(v => v + 1);
       setNotice(original.storage_backend !== "r2"
         ? "发现历史重复原件记录，其归档位置仍为 " + original.storage_backend + "，需核实迁移，未标为 R2 已归档。"
@@ -309,12 +330,23 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner }: { onN
     </Modal>
     <Modal open={uploadOpen} title="导入原始文件 · Cloudflare R2" onCancel={() => { if (!uploading) setUploadOpen(false); }}
       onOk={() => void importFile()} okText="确认归档" confirmLoading={uploading} closable={!uploading} maskClosable={!uploading}
-      cancelButtonProps={{ disabled: uploading }} okButtonProps={{ disabled: !uploadFile || !uploadPeriod }}>
+      cancelButtonProps={{ disabled: uploading }} okButtonProps={{ disabled: !uploadFile || previewBusy || (autoPeriod ? !periodPreview : !uploadPeriod) }}>
       <Space direction="vertical" size={12} style={{ width: "100%" }}>
         <Alert showIcon type="info" message="原文件只归档至 R2，保留 SHA-256 与来源记录；不直接写入业务表、不重复上传。后续解析、复核须使用原有业务流程。" />
-        <div><Text strong>凭证分类</Text><Select style={{ width: "100%", marginTop: 4 }} value={uploadType} onChange={setUploadType} options={uploadTypes} disabled={uploading} /></div>
-        <div><Text strong>业务期间（必选）</Text><Space wrap style={{marginTop:4}}><Select value={uploadYear} options={yearOptions.filter(y=>y.value>=2026)} onChange={v=>{setUploadYear(v);setUploadPeriod(undefined);}} disabled={uploading} style={{width:110}}/><Select value={uploadPeriod} placeholder="选择自然月或历史初始化" style={{width:230}} disabled={uploading} onChange={setUploadPeriod} options={[...(uploadYear===2026?[{value:"INIT",label:"历史初始化（截至2026-10-31）"}]:[]),...monthOptions(uploadYear)]}/></Space></div>
+        <div><Text strong>凭证分类</Text><Select style={{ width: "100%", marginTop: 4 }} value={uploadType} onChange={changeUploadType} options={uploadTypes} disabled={uploading} /></div>
         <div><Text strong>选择原始文件</Text><div style={{ marginTop: 6 }}><input type="file" onChange={selectFile} disabled={uploading} aria-label="选择原始文件" /></div></div>
+        {autoPeriod ? <div>
+          <Text strong>业务期间（自动识别）</Text>
+          <div style={{marginTop:6}}>
+            {previewBusy ? <Alert type="info" showIcon message="正在读取原始表格日期…" />
+            : previewError ? <Alert type="error" showIcon message={previewError} />
+            : periodPreview ? <Alert type="success" showIcon
+                message={periodPreview.period_code === "INIT" ? "历史初始化（截至2026-10-31）" : periodPreview.period_code + " 月度数据"}
+                description={<>实际日期：{periodPreview.period_start} ～ {periodPreview.period_end}<br/>识别记录：{periodPreview.period_rows.toLocaleString("zh-CN")} 行（不代表整月资料齐全）</>} />
+            : <Text type="secondary">选择文件后自动识别日期范围和归属期间，无需手动填写。</Text>}
+          </div>
+        </div> : <div><Text strong>业务期间（附件人工选择）</Text><Space wrap style={{marginTop:4}}><Select value={uploadYear} options={yearOptions.filter(y=>y.value>=2026)} onChange={v=>{setUploadYear(v);setUploadPeriod(undefined);}} disabled={uploading} style={{width:110}}/><Select value={uploadPeriod} placeholder="选择自然月或历史初始化" style={{width:230}} disabled={uploading} onChange={setUploadPeriod} options={[...(uploadYear===2026?[{value:"INIT",label:"历史初始化（截至2026-10-31）"}]:[]),...monthOptions(uploadYear)]}/></Space><div><Text type="secondary">非结构化附件的日期不自动认定为已核实。</Text></div></div>}
+        <Text type="secondary">导入时间由服务器自动记录，按北京时间展示，与业务期间分开。</Text>
         {uploadError && <Alert type="error" showIcon message={uploadError} />}
       </Space>
     </Modal>
