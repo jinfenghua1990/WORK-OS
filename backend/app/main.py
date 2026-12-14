@@ -78,6 +78,13 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         app.add_middleware(RequestPerformanceMiddleware)
     app.state.login_attempts = LoginAttemptLimiter()
 
+    from app.core.architecture import snapshot
+    from app.modules.foundation.deps import require_roles
+
+    @app.get("/api/v1/system/architecture", tags=["system"])
+    def architecture(_: CurrentUser = Depends(require_roles("owner"))) -> JSONResponse:
+        return JSONResponse(snapshot(settings), headers={"Cache-Control": "no-store"})
+
     @app.get("/api/v1/system/version", tags=["system"])
     def deployed_version() -> JSONResponse:
         return JSONResponse(

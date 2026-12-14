@@ -2,11 +2,37 @@ import {
   ArrowDownOutlined, ArrowRightOutlined, CloudOutlined, DatabaseOutlined,
   DesktopOutlined, FileSearchOutlined, SafetyCertificateOutlined,
 } from "@ant-design/icons";
-import { Alert, Card, Col, Row, Space, Tag, Typography } from "antd";
+import { Alert, Button, Card, Col, Row, Space, Tag, Typography } from "antd";
+
+import { useQuery } from "@tanstack/react-query";
+import { apiFetch, systemApi } from "../../shared/api/client";
+import ReleasePanel, { client } from "./SystemUpdatePage";
+
+type Check = { address?: string; status: string; ms?: number; bytes?: number; version?: string; region?: string; percent?: number; checked?: string };
+type Snapshot = { limits?: string; primary: string; service?: string; region?: string; revision?: string; business: Check; originals: Check; r2: Check };
+function color(check?: Check) {
+  if (!check || check.status === "未配置") return "#929baa";
+  if (check.status === "正常") return "#278052";
+  return check.percent != null ? "#bd7800" : "#cb3535";
+}
+function Connection({ check }: { check?: Check }) {
+  return <div style={{marginTop:8}}>
+    <Tag color={color(check)}>{check?.status ?? "未验证"}</Tag>
+    {check?.ms != null && <Text type="secondary">{check.ms} ms</Text>}
+    {check?.address && <div>{check.address}</div>}
+    {check?.version && <div>PostgreSQL {check.version}</div>}
+    {check?.region && <div>区域 {check.region}</div>}
+    {check?.checked && <>
+      <div>{check.bytes == null ? "容量未知" : (check.bytes / 1048576).toFixed(2) + " MiB"}
+        {check.percent != null ? " · " + check.percent + "%" : " · 未计算占比"}</div>
+      <Text type="secondary">北京 {new Date(check.checked).toLocaleString("zh-CN", { timeZone:"Asia/Shanghai", hour12:false })}</Text>
+    </>}
+  </div>;
+}
 
 const { Text, Title, Paragraph } = Typography;
 
-// Confirmed target architecture, not a live health or capacity probe.
+// Keep the target topology separate from live checks.
 // Keep in sync with AGENTS.md and docs/01-ARCHITECTURE.md §5.
 const layers = [
   {
@@ -53,22 +79,40 @@ const warnings = [
   { value: "90%", color: "red", label: "紧急处理" },
 ];
 
-export default function StorageArchitecturePage() {
+export default function StorageArchitecturePage({ owner }: { owner: boolean }) {
+  const health = useQuery({ queryKey:["architecture-health"], queryFn: () => systemApi.getHealth(), retry:false, refetchInterval:300000 }, client);
+  const checks = useQuery({
+    queryKey:["architecture", owner], enabled:owner, retry:false, refetchInterval:300000,
+    queryFn: () => apiFetch<Snapshot>("/api/v1/system/architecture", {cache:"no-store"}),
+  }, client);
+  const live = owner && !checks.isError ? checks.data : undefined;
+  const services = [live?.business, live?.originals, live?.r2];
+  const ok = health.data?.db_ok && health.data.status === "ok";
+  const env = health.data?.app_env;
+  const status = health.isError ? "检测失败" : !health.data ? "检测中" : ok ? "正常" : "异常";
   return (
     <Space direction="vertical" size={12} style={{ width: "100%" }}>
       <Card size="small">
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
           <Title level={4} style={{ margin: 0 }}>系统架构</Title>
-          <Tag color="blue">已确认目标架构</Tag>
+          <Space wrap>
+            <Tag>{env === "production" ? "Production 正式环境" : env === "development" ? "本地开发环境" : env ?? "环境待确认"}</Tag>
+            <Tag color={health.isError || !health.data ? "default" : ok ? "success" : "error"}>应用与主库 · {status}</Tag>
+            <Button size="small" loading={health.isFetching || checks.isFetching} onClick={() => {
+              void health.refetch();
+              if (owner) void checks.refetch();
+            }}>重新检测</Button>
+          </Space>
         </div>
-        <Paragraph type="secondary" style={{ margin: "8px 0 12px" }}>
-          Google Cloud Run + Supabase 东京双库 + Cloudflare R2 · 本地开发优先
+        <Paragraph type="secondary" style={{ margin: "8px 0 0" }}>
+          目标架构 · Google Cloud Run + Supabase 东京双库 + Cloudflare R2
         </Paragraph>
-        <Alert showIcon type="info" message="本页为已确认的架构配置说明，不是实时运行监控。"
-          description="项目授权及实例状态曾核对；Cloud Run 区域、实际 SQL 读写、双库代码适配、迁移、连接切换和容量监控仍需单独验收。当前不显示未实测的运行状态、容量或延迟。" />
+        {live && <Alert style={{marginTop:10}} showIcon type={live.primary === "Supabase Business" ? "info" : "warning"}
+          message={"当前业务库配置为 " + live.primary + "。下方连通性检测仅验证访问，不代表数据迁移已完成。"} />}
+        {owner && checks.isError && <Alert type="error" message="基础设施检测失败，请稍后重试" />}
       </Card>
-
-      <Card size="small" title="基础设施 · 正式运行拓扑">
+      <ReleasePanel owner={owner} />
+      <Card size="small" title="基础设施 · 目标拓扑与连接检测">
         <div style={{ textAlign: "center", maxWidth: 960, margin: "0 auto" }}>
           <div style={{ border: "1px solid var(--border, #dbe2ea)", borderRadius: 8, padding: 10, display: "inline-block", minWidth: 160 }}>
             <DesktopOutlined style={{ marginRight: 8 }} /><Text strong>用户浏览器</Text>
@@ -77,16 +121,19 @@ export default function StorageArchitecturePage() {
           <Card size="small" style={{ borderColor: "#91caff", background: "#f0f5ff", maxWidth: 480, margin: "0 auto" }}>
             <Title level={5} style={{ margin: "0 0 6px", color: "#1d39c4" }}><CloudOutlined /> Google Cloud Run</Title>
             <Text>WORK-OS 前端 + FastAPI 后端 + API</Text>
-            <div style={{ marginTop: 6 }}><Tag color="blue">正式程序运行中心</Tag><Tag>东京优先 · 区域待验证</Tag></div>
+            <div style={{ marginTop: 6 }}><Tag color="blue">正式程序运行中心</Tag><Tag>{live?.region ?? "区域未验证"}</Tag></div>
+            {live?.service && <div>{live.service} · {live.revision}<br/>{live.limits ?? "CPU / 内存限额未读取"}</div>}
           </Card>
           <div style={{ padding: 8 }}><ArrowDownOutlined /> 后端按需访问（独立连接）</div>
           <Row gutter={[12, 12]} justify="center">
-            {[layers[2], layers[1], layers[0]].map(layer => (
+            {[layers[2], layers[1], layers[0]].map((layer, i) => (
               <Col xs={24} md={8} key={layer.name}>
-                <Card size="small" style={{ height: "100%", borderTop: "3px solid " + layer.color }}>
+                <div style={{color:color(services[i]),fontSize:20}}><ArrowDownOutlined /></div>
+                <Card size="small" style={{ height: "calc(100% - 32px)", borderTop: "3px solid " + layer.color }}>
                   <Text strong>{layer.icon} {layer.name}</Text>
                   <div style={{ marginTop: 6 }}><Tag color={layer.color}>{layer.role}</Tag></div>
                   <Text type="secondary">{layer.purpose}</Text>
+                  {owner && <Connection check={services[i]} />}
                 </Card>
               </Col>
             ))}
@@ -102,7 +149,6 @@ export default function StorageArchitecturePage() {
             { name: "GitHub", role: "代码 / 规范", detail: "版本记录、架构规则及受控发布" },
             { name: "群晖 NAS", role: "数据备份", detail: "本地备份 · 可选恢复或备用部署" },
             { name: "Hetzner CX23", role: "ALSVID 优先", detail: "不作为 WORK-OS 默认运行入口" },
-            { name: "Neon", role: "暂停使用", detail: "保留旧库 · 不作为目标运行依赖" },
           ].map(resource => (
             <Col xs={24} sm={12} lg={8} key={resource.name}>
               <Card size="small" style={{ height: "100%" }}>
@@ -175,10 +221,10 @@ export default function StorageArchitecturePage() {
           </Card>
         </Col>
         <Col xs={24} xl={10}>
-          <Card size="small" title="容量预警规划 · 非实时" style={{ height: "100%" }}>
+          <Card size="small" title="容量预警规则" style={{ height: "100%" }}>
             <Paragraph type="secondary">Business 与 Originals 分别统计使用量（含索引），不得将两库容量合并使用。</Paragraph>
             <Space wrap>{warnings.map(item => <Tag key={item.value} color={item.color}>{item.value} {item.label}</Tag>)}</Space>
-            <div style={{ marginTop: 12 }}><Text type="secondary">当前使用量：未接入实时检测 · 阈值按实际项目限额计算。</Text></div>
+            <div style={{ marginTop: 12 }}><Text type="secondary">按各服务配置的独立限额计算，缺少限额或完整用量时不判定预警。</Text></div>
           </Card>
         </Col>
       </Row>

@@ -11,7 +11,7 @@ const PlannedStagePage = lazy(() => import("../modules/overview/OverviewAndPlann
 const SixStageImportPage = lazy(() => import("../modules/evidence/EvidenceViews").then(m => ({ default: m.SixStageImportPage })));
 const OriginalArchive = lazy(() => import("../modules/evidence/OriginalArchive").then(m => ({ default: m.OriginalArchive })));
 const DataRebuildPage = lazy(() => import("../modules/foundation/DataRebuildPage"));
-import SystemUpdatePage, { UpdateNotice } from "../modules/foundation/SystemUpdatePage";
+import { UpdateNotice } from "../modules/foundation/SystemUpdatePage";
 const StorageArchitecturePage = lazy(() => import("../modules/foundation/StorageArchitecturePage"));
 const AuditLogPage = lazy(() => import("../modules/foundation/FoundationViews").then(m => ({ default: m.AuditLogPage })));
 const DictionariesPage = lazy(() => import("../modules/foundation/FoundationViews").then(m => ({ default: m.DictionariesPage })));
@@ -218,10 +218,8 @@ function AuthenticatedWorkbench({
         return <DictionariesPage onNotify={showToast} />;
       case "/foundation/rbac":
         return <Navigate to="/foundation/audit" replace />;
-      case "/foundation/system-update":
-        return <SystemUpdatePage owner={user.roles.includes("owner")} />;
       case "/foundation/storage-architecture":
-        return <StorageArchitecturePage />;
+        return <StorageArchitecturePage owner={user.roles.includes("owner")} />;
       case "/foundation/data-rebuild":
         return <DataRebuildPage isOwner={user.roles.includes("owner")} />;
       case "/foundation/audit":
@@ -367,7 +365,7 @@ function AuthenticatedWorkbench({
             <span className="wos-kbd">Ctrl K</span>
           </button>
 
-          <UpdateNotice onOpen={() => goPath("/foundation/system-update")} />
+          <UpdateNotice onOpen={() => goPath("/foundation/storage-architecture")} />
           <span className="wos-role-pill" title={`角色: ${user.roles.join(", ")}`}>
             <span className="wos-role-dot" />
             {user.display_name} · {user.roles[0] ?? "user"}
