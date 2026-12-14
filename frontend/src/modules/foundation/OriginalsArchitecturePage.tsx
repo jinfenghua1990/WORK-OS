@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Alert, Button, Card, Col, Input, Modal, Row, Select, Space, Table, Tag, Typography, Upload } from "antd";
-import { ArrowRightOutlined, CloudUploadOutlined, ReloadOutlined, FileTextOutlined, CloudOutlined, DatabaseOutlined, ApartmentOutlined, DesktopOutlined, CheckCircleFilled, ClockCircleOutlined, ExclamationCircleFilled } from "@ant-design/icons";
+import { ArrowRightOutlined, CloudUploadOutlined, ReloadOutlined, CheckCircleFilled, ClockCircleOutlined, ExclamationCircleFilled } from "@ant-design/icons";
 import { l1Api, type ArchiveBatchItem, type EvidenceFileItem, type EvidenceRemovalPlan } from "../../shared/api/l1";
 import { OriginalFileModal } from "../evidence/OriginalArchive";
 import "./storage-architecture.css";
@@ -10,18 +10,16 @@ const categories = [
   { value: "bank", label: "银行流水" },
   { value: "input", label: "取得发票" },
   { value: "output", label: "开具发票" },
+  { value: "purchase", label: "采购入库单" },
+  { value: "sale", label: "销售出库单" },
   { value: "other", label: "其他原始凭证（含销售明细）" },
-];
-const flow = [
-  ["r2", "Cloudflare R2", "原件及附件归档"],
-  ["originals", "Supabase Originals", "原始数据留存"],
-  ["business", "Supabase Business", "映射、校验、去重及核算"],
-  ["run", "WORK-OS", "业务使用与追溯"],
 ];
 const uploadTypes = [
   { value: "bank_statement", label: "银行流水", category: "bank" },
   { value: "invoice_input", label: "取得发票", category: "input" },
   { value: "invoice_output", label: "开具发票", category: "output" },
+  { value: "purchase_inbound", label: "采购入库单", category: "purchase" },
+  { value: "sales_outbound", label: "销售出库单", category: "sale" },
   { value: "sales_ledger", label: "销售单明细账", category: "other" },
   { value: "bank_receipt", label: "银行回单", category: "other" },
   { value: "tax_return", label: "税务回执", category: "other" },
@@ -43,13 +41,8 @@ const yearOptions = Array.from({length: Math.max(2027, currentYear + 1) - 2020 +
 const monthOptions = (year: number) => Array.from({length:12}, (_, i) => i+1).filter(m => year > 2026 || (year === 2026 && m >= 11)).map(m => ({value:year+"-"+String(m).padStart(2,"0"),label:m+" 月"}));
 const periodLabel = (file: EvidenceFileItem) => file.period_code === "INIT" ? "历史初始化" : file.period_code === "MIXED" ? "跨期间 · 待核对" : file.period_code ?? "待核验";
 const rangeLabel = (file?: EvidenceFileItem | null) => file?.period_start && file.period_end ? file.period_start + " ～ " + file.period_end : "未核实";
-const stageIcons = [CloudOutlined, DatabaseOutlined, ApartmentOutlined, DesktopOutlined];
-const stageLabels = ["原件归档", "原始数据", "业务加工", "业务应用"];
 const numberText = (value: unknown) => typeof value === "number" && Number.isFinite(value)
   ? value.toLocaleString("zh-CN") : typeof value === "string" && /^\d+$/.test(value) ? value : "—";
-function Metric({ label, value }: { label: string; value: unknown }) {
-  return <div className="evidence-stage-metric"><span>{label}</span><strong>{numberText(value)}</strong></div>;
-}
 export default function OriginalsArchitecturePage({ onNavigate, isOwner }: { onNavigate: (path: string) => void; isOwner: boolean }) {
   const [category, setCategory] = useState("records");
   const [year, setYear] = useState(currentYear);
@@ -118,7 +111,7 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner }: { onN
   const resetTrace = () => { setPage(1); setTraceId(null); setUploaded(null); setSelectedKeys([]); };
   const choose = (value: string) => { setCategory(value); resetTrace(); };
   const changeYear = (value: number) => { setYear(value); setPeriod("all"); resetTrace(); };
-  const trace = rows.find(r => traceKey(r) === traceId) ?? (uploaded ? rows.find(r => r.file.id === uploaded.id) : rows[0]);
+  const trace = rows.find(r => traceKey(r) === traceId) ?? (uploaded ? rows.find(r => r.file.id === uploaded.id) : undefined);
   const activeFile = trace?.file ?? uploaded;
   const activeBatch = trace?.batch;
   const archived = activeFile?.storage_backend === "r2";
@@ -139,12 +132,16 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner }: { onN
     { label: "入库 / 去重归档", done: posted || dedup, failed: false },
   ];
   const stageCount = progress.filter(step => step.done).length;
-  const importFile = async (file: File) => {
+  const importFile = async (file: File, kind = "auto") => {
+    const manual = kind === "purchase_inbound" || kind === "sales_outbound";
+    if (manual && (period === "all" || period === "UNVERIFIED")) {
+      setUploadName(file.name); setUploadError("请先在上方选择归档月份或历史初始化"); return;
+    }
     if (uploadLock.current) return;
     uploadLock.current = true;
     setUploading(true); setUploadName(file.name); setUploadError(""); setNotice(""); setUploadSuccess(false);
     try {
-      const result = await l1Api.uploadEvidence(file, "auto", false, true);
+      const result = await l1Api.uploadEvidence(file, manual || kind === "auto" ? kind : "auto:" + kind, false, true, manual ? period : undefined);
       const original = result.file;
       const actual = uploadTypes.find(t => t.value === original.file_category.replace(/^import_/, ""));
       const actualPeriod = original.period_code;
@@ -182,70 +179,32 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner }: { onN
       </Space>
       <Alert showIcon type="info" style={{marginTop:10}} message="历史初始化截至 2026-10-31；2026-11 起按自然月归档。旧文件跨期或日期无法识别时保留原件并提示核验，不能直接重复导入。日期范围并不等于资料完整。" />
     </Card>
-    <Card className="arch-panel arch-topology" size="small" title="原始凭证数据流向" extra={<Text type="secondary">点击下方任意批次，追踪同一原件</Text>}>
+    <Card className="arch-panel arch-runtime" size="small" title="原件归档 · 上传明细" extra={
+      <Upload disabled={uploading} accept=".xlsx,.csv,.json" showUploadList={false} beforeUpload={file => { void importFile(file); return Upload.LIST_IGNORE; }}>
+        <Button size="small" loading={uploading}>自动识别上传</Button>
+      </Upload>}>
       {notice && <Alert type={uploadSuccess ? "success" : "info"} showIcon closable onClose={() => setNotice("")} message={notice} style={{ marginBottom: 12 }} />}
       {uploadError && <Alert type="error" showIcon closable onClose={() => setUploadError("")} message={uploadName + " · 导入未完成"} description={uploadError} style={{marginBottom:12}} />}
-      <div className="evidence-trace-banner">
-        <div className="evidence-file-icon"><FileTextOutlined /></div>
-        <div className="evidence-file-info">
-          <Text type="secondary">当前追踪的原始文件</Text>
-          <div className="evidence-file-name">{activeFile?.original_filename ?? (busy ? "正在读取记录" : "请选择下方原始文件")}</div>
-          <Space size={[6, 4]} wrap>{activeFile && <><Tag>文件 #{activeFile.id}</Tag><Tag color={activeFile.period_code==="MIXED" || !activeFile.period_code ? "orange":"blue"}>{periodLabel(activeFile)}</Tag></>}{activeBatch && <Tag>{activeBatch.batch_code}</Tag>}<Text type="secondary">数据范围：{dateRange}</Text></Space>
-        </div>
-        <div className="evidence-file-progress"><strong>{activeFile ? stageCount + "/4" : "—"}</strong><span>当前记录阶段</span></div>
-      </div>
-      <div className="evidence-flow-grid evidence-flow-polished">
-        {flow.map(([key, name, desc], i) => {
-          const Icon = stageIcons[i];
-          return <div className="evidence-flow-unit" key={key}>
-            <Card className={"arch-service evidence-flow-node arch-" + key} size="small">
-              <div className="evidence-node-top">
-                <div className="evidence-node-icon"><Icon /></div>
-                <span className="evidence-flow-step">STAGE 0{i + 1}</span>
-              </div>
-              <div className="evidence-node-title">{stageLabels[i]}</div>
-              <Text strong className="evidence-provider">{name}</Text>
-              <Text type="secondary" className="evidence-node-description">{desc}</Text>
-              <div className="evidence-node-metrics">
-                {key === "r2" ? <>
-                  <Metric label="所选原件" value={activeFile ? 1 : null} />
-                  <div className="evidence-stage-metric"><span>文件大小</span><strong>{activeFile ? (activeFile.byte_size / 1024).toFixed(1) : "—"}{activeFile && <small> KB</small>}</strong></div>
-                </> : key === "originals" ? <>
-                  <Metric label="当前库原始行" value={rawCount} />
-                  <Metric label="批次总行数" value={activeBatch?.total_rows} />
-                </> : key === "business" ? <>
-                  <Metric label="校验有效行" value={activeBatch?.valid_rows} />
-                  <Metric label="重复行" value={duplicateCount} />
-                  <div className={hasErrors ? "evidence-metric-error" : ""}><Metric label="异常行" value={activeBatch?.error_rows} /></div>
-                </> : <>
-                  <div className="evidence-stage-metric evidence-stage-wide"><span>当前批次结果</span><strong className="evidence-result-word">{posted ? "已入库" : dedup ? "去重归档" : activeBatch ? batchState?.[1] ?? activeBatch.status : "未核实"}</strong></div>
-                  <div className="evidence-stage-metric evidence-stage-wide"><span>实际业务引用</span><strong className="evidence-result-word">未核实</strong></div>
-                </>}
-              </div>
-              <div className="evidence-node-meta">
-                {key === "r2" ? <><Tag color={archived ? "green" : "default"}>{uploading ? "正在上传" : activeFile ? archived ? "R2 归档记录" : "非 R2 归档记录" : "未选择原件"}</Tag><span>{activeFile ? "归档 " + fmt(activeFile.created_at) : "唯一文件导入节点"}</span></>
-                : key === "originals" ? <><Tag>独立落库未验证</Tag><span>当前库记录不代表 Originals 已接通</span></>
-                : key === "business" ? <><Tag color={hasErrors ? "red" : batchState?.[0] ?? "default"}>{batchState?.[1] ?? "未加工"}</Tag><span>目标业务库尚未验证</span></>
-                : <><Tag>业务引用未验证</Tag><span>{activeBatch?.posted_at ? "入库 " + fmt(activeBatch.posted_at) : "等待实际引用证据"}</span></>}
-              </div>
-              <div className="evidence-flow-actions">
-                {key === "r2" ? <div className="evidence-quick-upload">
-                  <Upload.Dragger accept=".xlsx,.csv,.json" multiple={false} disabled={uploading} showUploadList={false}
-                    beforeUpload={file => { void importFile(file); return Upload.LIST_IGNORE; }}>
-                    <div className="evidence-drop-title"><CloudUploadOutlined /> {uploading ? "正在识别并归档…" : "点击上传 / 拖入文件"}</div>
-                    <Text type="secondary" className="evidence-drop-caption">{uploading ? uploadName : "自动识别类型及期间"}</Text>
-                  </Upload.Dragger>
-                  {activeFile && <Button size="small" type="link" onClick={() => setSelected(activeFile)}>查看原件</Button>}
-                </div>
-                : key === "originals" && activeFile ? <Button onClick={() => setSelected(activeFile)}>查看原表</Button>
-                : key === "business" && activeBatch && !activeBatch.batch_type.startsWith("invoice_register_") ? <Button onClick={() => onNavigate("/evidence/imports?batch=" + activeBatch.id)}>查看加工</Button>
-                : <Text type="secondary">{key === "run" ? "以业务引用记录为准" : "按原件编号追溯"}</Text>}
-              </div>
-            </Card>
-            {i < flow.length - 1 && <div className="evidence-flow-connector" aria-label="目标链路尚未验证"><div className="evidence-flow-dash" /><ArrowRightOutlined /><span>待验证</span></div>}
-          </div>;
-        })}
-      </div>
+      <Table size="small" rowKey="value" pagination={false} scroll={{ x: 650 }} dataSource={uploadTypes.slice(0,5)}
+        columns={[
+          { title: "凭证类型", render: (_, t) => <Text strong>{t.label}</Text> },
+          { title: "归档方式", render: (_, t) => ["purchase","sale"].includes(t.category) ? "按上方所选期间归档原件" : "自动核验类型及期间" },
+          { title: "归档记录", render: (_, t) => counts?.[t.category] ?? "—" },
+          { title: "操作", width: 200, render: (_, t) => <Space>
+            <Upload disabled={uploading} showUploadList={false}
+              accept={["purchase","sale"].includes(t.category) ? ".pdf,.jpg,.jpeg,.png,.xlsx,.csv" : t.category === "bank" ? ".xlsx,.csv,.json" : ".xlsx"}
+              beforeUpload={file => { void importFile(file, t.value); return Upload.LIST_IGNORE; }}>
+              <Button size="small" disabled={uploading} icon={<CloudUploadOutlined />}>上传</Button>
+            </Upload>
+            <Button type="link" size="small" onClick={() => choose(t.category)}>查看明细</Button>
+          </Space> }
+        ]} />
+      {activeFile && <>
+      <Space wrap style={{marginTop:10}}>
+        <Text strong>{activeFile.original_filename}</Text><Tag>{periodLabel(activeFile)}</Tag>
+        <Text>{dateRange}</Text><Text>原始行 {numberText(rawCount)} · 重复行 {numberText(duplicateCount)}</Text>
+        <Tag>{batchState?.[1] ?? "仅归档"}</Tag><Text>{stageCount}/4</Text>
+      </Space>
       <div className="evidence-actual-flow">
         <div className="evidence-actual-header"><Text strong>实际处理轨迹</Text><Text type="secondary">依据当前应用的记录，非双库迁移进度</Text></div>
         <div className="evidence-actual-track">
@@ -256,20 +215,11 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner }: { onN
           </div>)}
         </div>
       </div>
-      <div className="evidence-flow-legend"><span><i className="legend-line is-linked" />已有相邻阶段记录</span><span><i className="legend-line" />链路待验证</span><span><i className="legend-error" />异常需处理</span><Text type="secondary">R2 归档不等于双库落库或业务已引用。</Text></div>
-    </Card>
-    <Card className="arch-panel" size="small" title="原始凭证分类">
-      <Row gutter={[12, 8]}>
-        {categories.map(c => <Col xs={12} md={6} key={c.value}>
-          <Button type={category === c.value ? "primary" : "default"} block style={{ height: "auto", padding: 12, textAlign: "left" }} onClick={() => choose(c.value)}>
-            <div>{c.label}</div><div style={{ fontSize: 22, fontWeight: 600 }}>{counts?.[c.value] ?? "—"}</div><div style={{ fontSize: 12 }}>归档记录</div>
-          </Button>
-        </Col>)}
-      </Row>
+      </>}
     </Card>
     <Card className="arch-panel arch-runtime" size="small" title="原始文件清单 · 单击追踪，双击查看原件" extra={<Space wrap>
       <Select value={category} options={[{value:"records",label:"全部凭证"},...categories]} onChange={choose} style={{ width: 220 }} />
-      <Button size="small" onClick={() => onNavigate(category === "records" ? "/evidence/files" : "/evidence/" + category)}>进入分类归档</Button>
+      <Button size="small" onClick={() => onNavigate(["records","purchase","sale"].includes(category) ? "/evidence/files" : "/evidence/" + category)}>进入分类归档</Button>
       {isOwner && <Button danger size="small" disabled={!selectedFileIds.length || selectedFileIds.length > 20 || busy} onClick={() => void previewRemove()}>删除 / 撤销导入（{selectedFileIds.length}）</Button>}
     </Space>}>
       {error && <Alert type="error" showIcon message={error} />}
