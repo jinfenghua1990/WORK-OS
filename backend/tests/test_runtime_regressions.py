@@ -126,3 +126,38 @@ def test_runtime_local_install_does_not_claim_neon_or_cloud_run(monkeypatch):
     assert runtime["database"] == "PostgreSQL"
     assert runtime["server"] != "Google Cloud Run"
     assert runtime["revision"] is None and runtime["storage_protocol"] is None
+
+
+def test_architecture_r2_upload_rejects_local_and_never_auto_posts(monkeypatch):
+    import asyncio
+    from datetime import datetime, timezone
+    from io import BytesIO
+    from types import SimpleNamespace
+    from fastapi import UploadFile
+    from app.modules.evidence.router import upload_evidence_file
+    from app.modules.evidence import service as evidence_service
+
+    archive = Mock(return_value=(SimpleNamespace(
+        id=1, entity_id=None, sha256="a" * 64, storage_backend="r2",
+        object_key="originals/aa/aa/" + "a" * 64, original_filename="bank.csv",
+        content_type="text/csv", byte_size=5, file_category="bank_statement",
+        uploaded_by=1, verified_at=None, created_at=datetime.now(timezone.utc),
+    ), False))
+    process = Mock()
+    monkeypatch.setattr(evidence_service, "archive_evidence_file", archive)
+    monkeypatch.setattr(evidence_service, "process_archived_evidence_file", process)
+    kwargs = dict(file_category="bank_statement", entity_id=None, auto_process=True,
+                  require_r2=True, actor=Mock(), db=Mock())
+    with pytest.raises(AppError) as exc:
+        asyncio.run(upload_evidence_file(
+            file=UploadFile(BytesIO(b"x,y\n1"), filename="bank.csv"),
+            storage=SimpleNamespace(backend_name="local"), **kwargs))
+    assert exc.value.code == "R2_REQUIRED"
+    archive.assert_not_called()
+    result = asyncio.run(upload_evidence_file(
+        file=UploadFile(BytesIO(b"x,y\n1"), filename="bank.csv"),
+        storage=SimpleNamespace(backend_name="r2"), **kwargs))
+    assert result.file.storage_backend == "r2"
+    assert result.auto_processed_batch is None
+    archive.assert_called_once()
+    process.assert_not_called()
