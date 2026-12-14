@@ -83,12 +83,18 @@ def archive_evidence_file(
     file_category: str,
     entity_id: int | None,
     actor: CurrentUser,
+    period_metadata: dict | None = None,
 ) -> tuple[EvidenceFile, bool]:
     if not data:
         raise AppError("EMPTY_FILE", "禁止归档空文件", status_code=400)
 
+    existing = db.execute(select(EvidenceFile).where(EvidenceFile.sha256 == sha256(data).hexdigest())).scalar_one_or_none()
+    if existing and period_metadata:
+        if (existing.period_code != period_metadata["period_code"]
+                or infer_batch_type(existing.file_category, "") != infer_batch_type(file_category, "")
+                or existing.file_category.removeprefix("import_") != file_category.removeprefix("import_")):
+            raise AppError("PERIOD_DUPLICATE_CONFLICT", "相同文件已归档到其他或待核验期间/分类，请核对旧原件，不重复导入", status_code=409)
     stored = storage.put_bytes(data, content_type=content_type or "application/octet-stream")
-    existing = db.execute(select(EvidenceFile).where(EvidenceFile.sha256 == stored.sha256)).scalar_one_or_none()
     if existing:
         write_audit_log(
             db,
@@ -114,6 +120,7 @@ def archive_evidence_file(
         file_category=file_category[:40],
         uploaded_by=actor.id,
         verified_at=datetime.now(timezone.utc),
+        **(period_metadata or {}),
     )
     db.add(row)
     db.flush()
@@ -130,6 +137,8 @@ def archive_evidence_file(
             "byte_size": row.byte_size,
             "category": row.file_category,
             "storage_backend": row.storage_backend,
+            "period_code": row.period_code,
+            "period_source": row.period_source,
         },
         ip_address=actor.ip_address,
     )

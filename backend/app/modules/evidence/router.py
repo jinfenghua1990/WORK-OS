@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 from urllib.parse import quote
+from datetime import date
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, Form, Query, Response, UploadFile
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -126,16 +129,45 @@ def _audit_evidence_read(db: Session, actor: CurrentUser, action: str, resource_
     db.commit()
 
 
+class EvidenceRemovalScope(BaseModel):
+    file_ids: list[int] = Field(min_length=1, max_length=20)
+
+
+class EvidenceRemovalExecute(EvidenceRemovalScope):
+    fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
+    confirmation: str = Field(max_length=32)
+    reason: str = Field(min_length=1, max_length=500)
+
+
+@router.post("/removal/preview")
+def preview_evidence_removal(payload: EvidenceRemovalScope, db: Session = Depends(get_db),
+                             _: CurrentUser = Depends(require_roles("owner"))) -> dict:
+    from app.modules.evidence import removal
+    return removal.preview(db, payload.file_ids)
+
+
+@router.post("/removal/execute")
+def execute_evidence_removal(payload: EvidenceRemovalExecute, db: Session = Depends(get_db),
+                             actor: CurrentUser = Depends(require_roles("owner"))) -> dict:
+    from app.modules.evidence import removal
+    return removal.execute(db, payload.file_ids, payload.fingerprint, payload.confirmation, payload.reason, actor)
+
+
 @router.get("/archive-batches")
 def archive_batches(
     category: str = "all",
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=50, ge=1, le=100),
+    year: int | None = Query(default=None, ge=1900, le=2100),
+    period: str = Query(default="all", max_length=16),
+    search: str = Query(default="", max_length=160),
+    status: str = Query(default="all", max_length=24),
     actor: CurrentUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict:
     """One entry per import batch, plus files which have no batch."""
-    from sqlalchemy import func
+    from sqlalchemy import func, or_, and_
+    from app.modules.evidence.periods import bounds
     groups = {
         "bank": ("bank_statement", "import_bank_statement"),
         "input": ("invoice_input", "import_invoice_input"),
@@ -144,6 +176,31 @@ def archive_batches(
     stmt = select(EvidenceFile, ImportBatch).outerjoin(ImportBatch, ImportBatch.evidence_file_id == EvidenceFile.id)
     if not actor.roles.intersection(CONFIRM_ROLES):
         stmt = stmt.where(EvidenceFile.file_category != CONTRACT_CATEGORY)
+    if period == "UNVERIFIED":
+        stmt = stmt.where(or_(EvidenceFile.period_code.is_(None), EvidenceFile.period_source == "declared_only"))
+    elif period == "INIT":
+        stmt = stmt.where(or_(EvidenceFile.period_code == "INIT",
+                              and_(EvidenceFile.period_code == "MIXED", EvidenceFile.period_start <= date(2026, 10, 31))))
+    elif period != "all":
+        first, last = bounds(period)
+        stmt = stmt.where(or_(EvidenceFile.period_code == period,
+                              and_(EvidenceFile.period_start <= last, EvidenceFile.period_end >= first)))
+    elif year is not None:
+        year_start, year_end = date(year, 1, 1), date(year, 12, 31)
+        clauses = [and_(EvidenceFile.period_start <= year_end, EvidenceFile.period_end >= year_start),
+                   EvidenceFile.period_code.like(f"{year}-%")]
+        if year == 2026:
+            clauses.append(EvidenceFile.period_code == "INIT")
+        stmt = stmt.where(or_(*clauses))
+    if search.strip():
+        stmt = stmt.where(func.lower(EvidenceFile.original_filename).contains(search.strip().lower(), autoescape=True))
+    if status != "all":
+        if status == "unprocessed":
+            stmt = stmt.where(ImportBatch.id.is_(None))
+        elif status in {"uploaded", "mapped", "validated", "confirmed", "posted", "dedup_archived", "rejected"}:
+            stmt = stmt.where(ImportBatch.status == status)
+        else:
+            raise AppError("INVALID_FILTER", "无效的加工状态", status_code=422)
     if category == "all":
         counts = {}
         for name, values in groups.items():
@@ -209,6 +266,7 @@ async def upload_evidence_file(
     actor: CurrentUser = Depends(require_roles(*WRITE_ROLES)),
     db: Session = Depends(get_db),
     storage: StorageBackend = Depends(get_storage),
+    period_code: Annotated[str | None, Form()] = None,
 ) -> EvidenceUploadResponse:
     if file_category == CONTRACT_CATEGORY:
         raise AppError("CONTRACT_ATTACHMENT_ROUTE", "请从具体会议合同上传附件", status_code=422)
@@ -220,6 +278,10 @@ async def upload_evidence_file(
         auto_process = False
     data = await file.read()
     filename = file.filename or "unnamed.bin"
+    period_metadata = None
+    if require_r2 or period_code is not None:
+        from app.modules.evidence.periods import inspect_upload
+        period_metadata = inspect_upload(data, filename, file_category, period_code)
     ef, deduplicated = service.archive_evidence_file(
         db,
         storage,
@@ -229,6 +291,7 @@ async def upload_evidence_file(
         file_category=file_category,
         entity_id=entity_id,
         actor=actor,
+        period_metadata=period_metadata,
     )
 
     auto_batch: ImportBatch | None = None

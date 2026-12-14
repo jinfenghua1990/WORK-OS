@@ -243,3 +243,71 @@ def test_linked_sales_verified_fifo_journal_and_preserved_ids(ctx):
     with pytest.raises(AppError):
         service.execute(db, storage, entity.id, b, plan["fingerprint"], "确认重建", actor, "preserve")
     assert db.get(JournalEntry, journal.id).total_base_debit == 20
+
+
+def test_remove_selected_unposted_evidence_atomically(ctx):
+    from app.modules.evidence import removal
+    from app.modules.evidence.models import EvidenceFile
+    db, storage, entity, actor = ctx
+    token = secrets.token_hex(5)
+    data = f"流水号,金额\n{token},12\n".encode()
+    ef, _ = evidence.archive_evidence_file(db, storage, data=data, filename="wrong.csv",
+        content_type="text/csv", file_category="bank_statement", entity_id=entity.id, actor=actor)
+    batch = evidence.process_archived_evidence_file(db, storage, evidence_file=ef,
+        batch_type="bank_statement", actor=actor, auto_process=False)
+    other, _ = evidence.archive_evidence_file(db, storage, data=b"other-" + data, filename="keep.csv",
+        content_type="text/csv", file_category="general", entity_id=entity.id, actor=actor)
+    fid, bid, oid, key, digest = ef.id, batch.id, other.id, ef.object_key, ef.sha256
+    plan = removal.preview(db, [fid])
+    assert plan["can_remove"], plan
+    assert plan["raw_rows"] == 1 and plan["batch_count"] == 1
+    with pytest.raises(AppError):
+        removal.execute(db, [fid], "0"*64, "确认撤销导入", "wrong", actor)
+    assert db.get(EvidenceFile, fid) is not None
+    plan = removal.preview(db, [fid])
+    result = removal.execute(db, [fid], plan["fingerprint"], "确认撤销导入", "误传测试", actor)
+    assert result["removed_files"] == 1 and result["removed_batches"] == 1
+    db.expire_all()
+    assert db.get(EvidenceFile, fid) is None and db.get(ImportBatch, bid) is None
+    assert db.scalar(select(ImportRawRow.id).where(ImportRawRow.batch_id == bid)) is None
+    assert db.get(EvidenceFile, oid) is not None
+    assert storage.get_bytes(key, expected_sha256=digest) == data
+    assert db.scalar(select(AuditLog.id).where(AuditLog.action == "evidence.cancel_import", AuditLog.resource_id == str(fid)))
+
+
+def test_remove_posted_sales_blocks_entire_selection(ctx):
+    from app.modules.evidence import removal
+    from app.modules.evidence.models import EvidenceFile
+    db, storage, entity, actor = ctx
+    bid = make_sales_batch(db, storage, entity, actor, secrets.token_hex(5))
+    fid = db.get(ImportBatch, bid).evidence_file_id
+    other, _ = evidence.archive_evidence_file(db, storage, data=secrets.token_bytes(16), filename="wrong.bin",
+        content_type="application/octet-stream", file_category="general", entity_id=entity.id, actor=actor)
+    oid = other.id
+    plan = removal.preview(db, [fid, oid])
+    assert not plan["can_remove"]
+    with pytest.raises(AppError):
+        removal.execute(db, [fid, oid], plan["fingerprint"], "确认撤销导入", "误传测试", actor)
+    assert db.get(EvidenceFile, oid) is not None
+    assert db.get(EvidenceFile, fid) is not None
+    assert db.scalar(select(SalesOrderLedger.id).where(SalesOrderLedger.import_batch_id == bid)) is not None
+
+
+def test_period_filter_and_archive_metadata(ctx):
+    from datetime import date
+    from app.modules.evidence import periods
+    from app.modules.evidence.router import archive_batches
+    db, storage, entity, actor = ctx
+    token = secrets.token_hex(5)
+    data = f"交易日期,流水号,金额\n2026-11-15,{token},10\n".encode()
+    meta = periods.inspect_upload(data, "bank.csv", "bank_statement", "2026-11")
+    ef, _ = evidence.archive_evidence_file(db, storage, data=data, filename=f"bank-{token}.csv",
+        content_type="text/csv", file_category="bank_statement", entity_id=entity.id, actor=actor,
+        period_metadata=meta)
+    assert ef.period_start == date(2026,11,15)
+    res = archive_batches(category="records", offset=0, limit=50, year=2026, period="2026-11",
+                          search=token,status="all",actor=actor,db=db)
+    assert res["total"] == 1 and res["items"][0]["file"].period_code == "2026-11"
+    res = archive_batches(category="records", offset=0, limit=50, year=2026, period="2026-12",
+                          search=token,status="all",actor=actor,db=db)
+    assert res["total"] == 0
