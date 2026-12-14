@@ -193,7 +193,7 @@ def archive_batches(
             clauses.append(EvidenceFile.period_code == "INIT")
         stmt = stmt.where(or_(*clauses))
     if search.strip():
-        stmt = stmt.where(EvidenceFile.original_filename.ilike("%" + search.strip().replace("\\\\", "\\\\\\\\").replace("%", "\\\\%").replace("_", "\\\\_") + "%", escape="\\\\"))
+        stmt = stmt.where(func.lower(EvidenceFile.original_filename).contains(search.strip().lower(), autoescape=True))
     if status != "all":
         if status == "unprocessed":
             stmt = stmt.where(ImportBatch.id.is_(None))
