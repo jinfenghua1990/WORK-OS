@@ -205,12 +205,19 @@ async def upload_evidence_file(
     file_category: str = Form(default="general"),
     entity_id: int | None = Form(default=None),
     auto_process: bool = Form(default=True),
+    require_r2: bool = Form(default=False),
     actor: CurrentUser = Depends(require_roles(*WRITE_ROLES)),
     db: Session = Depends(get_db),
     storage: StorageBackend = Depends(get_storage),
 ) -> EvidenceUploadResponse:
     if file_category == CONTRACT_CATEGORY:
         raise AppError("CONTRACT_ATTACHMENT_ROUTE", "请从具体会议合同上传附件", status_code=422)
+    if require_r2:
+        if storage.backend_name != "r2":
+            raise AppError("R2_REQUIRED", "当前未配置 R2 原件库，不能从原始凭证架构导入", status_code=409)
+        # The R2 architecture entry archives only. Existing dedicated processing
+        # and confirmation paths remain responsible for subsequent business writes.
+        auto_process = False
     data = await file.read()
     filename = file.filename or "unnamed.bin"
     ef, deduplicated = service.archive_evidence_file(
