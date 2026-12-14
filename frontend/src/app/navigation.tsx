@@ -521,11 +521,11 @@ export const NAV_DOMAINS: NavDomain[] = [
   },
   {
     key: "evidence",
-    label: "财务原始凭证",
+    label: "原始凭证",
     tag: "L1 凭证池",
     icon: ic(FileProtectOutlined),
     defaultPath: "/evidence/files",
-    group: "finance",
+    group: "system",
     sections: [
       {
         title: "原始凭证归档",
@@ -536,7 +536,7 @@ export const NAV_DOMAINS: NavDomain[] = [
             subtitle: "统一收件留档（SHA-256 防篡改），表格类原件自动解析、校验与跨文件自动去重",
             icon: ic(FileSearchOutlined),
             domainKey: "evidence",
-            domainLabel: "财务原始凭证",
+            domainLabel: "原始凭证",
           },
           {
             path: "/evidence/bank",
@@ -544,7 +544,7 @@ export const NAV_DOMAINS: NavDomain[] = [
             subtitle: "按导入批次查看完整原始凭证",
             icon: ic(FileSearchOutlined),
             domainKey: "evidence",
-            domainLabel: "财务原始凭证",
+            domainLabel: "原始凭证",
           },
           {
             path: "/evidence/input",
@@ -552,7 +552,7 @@ export const NAV_DOMAINS: NavDomain[] = [
             subtitle: "按导入批次查看完整原始凭证",
             icon: ic(FileSearchOutlined),
             domainKey: "evidence",
-            domainLabel: "财务原始凭证",
+            domainLabel: "原始凭证",
           },
           {
             path: "/evidence/output",
@@ -560,7 +560,7 @@ export const NAV_DOMAINS: NavDomain[] = [
             subtitle: "按导入批次查看完整原始凭证",
             icon: ic(FileSearchOutlined),
             domainKey: "evidence",
-            domainLabel: "财务原始凭证",
+            domainLabel: "原始凭证",
           },
           {
             path: "/evidence/other",
@@ -568,7 +568,7 @@ export const NAV_DOMAINS: NavDomain[] = [
             subtitle: "按导入批次查看完整原始凭证",
             icon: ic(FileSearchOutlined),
             domainKey: "evidence",
-            domainLabel: "财务原始凭证",
+            domainLabel: "原始凭证",
           },
           {
             path: "/evidence/imports",
@@ -576,7 +576,7 @@ export const NAV_DOMAINS: NavDomain[] = [
             subtitle: "基于原始凭证自动映射与去重，全量重复自动归档跳过，异常高亮后一键确认入库",
             icon: ic(CloudUploadOutlined),
             domainKey: "evidence",
-            domainLabel: "财务原始凭证",
+            domainLabel: "原始凭证",
           },
         ],
       },
