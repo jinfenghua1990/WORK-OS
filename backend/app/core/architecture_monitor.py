@@ -75,6 +75,17 @@ def probe_business(db: Session) -> dict:
         bind = db.get_bind()
         url = make_url(bind.engine.url if hasattr(bind, "engine") else bind.url)
         matched = matches_project(url, BUSINESS_REF)
+        host = (url.host or "").lower().rstrip(".")
+        if matched:
+            provider = "Supabase Business"
+        elif host.endswith(".neon.tech"):
+            provider = "Neon（历史数据库）"
+        elif host.endswith(".supabase.co") or host.endswith(".pooler.supabase.com"):
+            provider = "Supabase（非目标项目或身份未确认）"
+        elif host in {"localhost", "127.0.0.1", "::1"}:
+            provider = "本地 PostgreSQL"
+        else:
+            provider = "其他 PostgreSQL（供应商未确认）"
         # Use the application's existing session/engine, not a management API connection.
         with db.begin_nested():
             db.execute(text("SET LOCAL statement_timeout = '3000ms'"))
@@ -82,12 +93,12 @@ def probe_business(db: Session) -> dict:
                 "SELECT current_setting('server_version'), pg_database_size(current_database())"
             )).one()
         result.update(status="ok" if matched else "mismatch",
-                      name=BUSINESS_NAME if matched else "当前应用数据库（非目标或无法确认）",
+                      name=BUSINESS_NAME if matched else provider,
                       region="ap-northeast-1" if matched else None,
                       version=f"PostgreSQL {version}", used_bytes=int(size),
                       quota_bytes=quota("BUSINESS_DB_QUOTA_BYTES") if matched else None,
-                      details={"目标项目": BUSINESS_NAME, "连接校验": "目标匹配" if matched else "当前连接未匹配冻结的 Business 项目",
-                               "项目 ref": BUSINESS_REF if matched else None,
+                      details={"当前连接": provider, "目标项目": BUSINESS_NAME, "目标区域": "东京 ap-northeast-1", "连接校验": "目标匹配" if matched else "当前连接未匹配冻结的 Business 项目",
+                               "目标项目 ref": BUSINESS_REF,
                                "连接说明": "应用数据库 SQL 只读检测成功"})
     except Exception:
         # Never return exception text: driver errors can contain connection credentials.
@@ -151,7 +162,7 @@ class ArchitectureMonitor:
             # Current repository has only one application engine. A separate management
             # connection would not prove the Originals data path has been implemented.
             originals = row("originals", "unconfigured", details={
-                "目标项目": ORIGINALS_NAME, "连接说明": "当前代码尚未接入独立 Originals 应用连接；不复用 Business 冒充双库"})
+                "目标项目": ORIGINALS_NAME, "目标项目 ref": ORIGINALS_REF, "目标区域": "东京 ap-northeast-1", "连接说明": "当前代码尚未接入独立 Originals 应用连接；不复用 Business 冒充双库"})
             r2 = probe_r2(settings)
             rows = [run, business, originals, r2]
             self._cached = {"environment": settings.app_env, "build": build,

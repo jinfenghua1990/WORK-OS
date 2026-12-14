@@ -110,3 +110,45 @@
   .wos-architecture { padding: 4px; }
   .wos-architecture .arch-metric { padding: 6px; }
 }
+
+/* Always-visible detail rows, kept compact and responsive. */
+.wos-architecture .arch-runtime .ant-table-expanded-row > td {
+  padding: 0 !important;
+  background: #fff !important;
+  box-shadow: none !important;
+}
+.wos-architecture .arch-inline-details {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 8px 12px;
+  border-left: 3px solid var(--arch-accent);
+  border-bottom: 1px solid #e0e8f1;
+  background: var(--arch-bg);
+}
+.wos-architecture .arch-inline-heading {
+  color: var(--arch-accent);
+  font-weight: 600;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.wos-architecture .arch-inline-grid {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 6px 16px;
+}
+.wos-architecture .arch-inline-grid > div { min-width: 0; }
+.wos-architecture .arch-inline-grid span {
+  display: block;
+  color: #52657b;
+  font-size: 11px;
+}
+.wos-architecture .arch-inline-grid strong {
+  display: block;
+  color: #253b56;
+  font-size: 12px;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}

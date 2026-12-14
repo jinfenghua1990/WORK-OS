@@ -122,6 +122,23 @@ export default function StorageArchitecturePage() {
       <Card className="arch-panel arch-runtime" size="small" title="基础设施运行明细" extra={<Text type="secondary">最后检测：{chinaTime(snapshot?.checked_at)}（北京时间）</Text>}>
         <Table rowKey="key" size="small" pagination={false} dataSource={rows} scroll={{ x: 1420 }}
           rowClassName={record => `arch-row-${record.key}`}
+          expandable={{
+            showExpandColumn: false,
+            expandedRowKeys: rows.map(item => item.key),
+            rowExpandable: () => true,
+            expandedRowRender: item => (
+              <div className={"arch-inline-details arch-" + item.key}>
+                <div className="arch-inline-heading">检测明细</div>
+                <div className="arch-inline-grid">
+                  <div><span>检测耗时</span><strong>{item.latency_ms === null ? unknown : item.latency_ms + " ms"}</strong></div>
+                  {Object.entries(item.details).map(([label, value]) => (
+                    <div key={label}><span>{label}</span><strong>{value || unknown}</strong></div>
+                  ))}
+                  {Object.keys(item.details).length === 0 && <div><span>连接说明</span><strong>尚未取得检测结果</strong></div>}
+                </div>
+              </div>
+            ),
+          }}
           onRow={record => ({ onDoubleClick: () => setSelected(record.key) })}
           columns={[
             { title: "服务名称", key: "label", width: 180, render: (_, item) => <Text strong>{<span style={{ color: item.color, marginRight: 6 }}>{item.icon}</span>}{item.label}</Text> },
@@ -136,7 +153,7 @@ export default function StorageArchitecturePage() {
             { title: "最后检测", key: "checked", width: 175, render: (_, item) => chinaTime(item.checked_at) },
             { title: "操作", key: "action", width: 120, render: (_, item) => <Space size={4}><Button type="link" size="small" onClick={() => setSelected(item.key)}>明细</Button><a href={item.link} target="_blank" rel="noreferrer" aria-label={item.label + " 管理"}><ExportOutlined /></a></Space> },
           ]} />
-        <Text type="secondary" style={{ fontSize: 12 }}>双击服务行查看实际检测信息；容量预警：70% 黄色、90% 红色。仅在额度和用量均已获取时计算。</Text>
+        <Text type="secondary" style={{ fontSize: 12 }}>检测明细直接展示，双击服务行可查看独立详情；容量预警：70% 黄色、90% 红色。仅在额度和用量均已获取时计算。</Text>
       </Card>
       <Card className="arch-panel arch-development" size="small" title="开发、版本与备份">
         <Row gutter={[12, 12]}>
