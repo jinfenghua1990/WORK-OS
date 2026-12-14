@@ -218,7 +218,11 @@ def test_quick_import_detects_types_from_contents():
     wb.active.append(["A","2026-11-20","店铺","SKU1",40.7])
     buf = BytesIO()
     wb.save(buf)
-    assert detect_category(buf.getvalue(), "任意.xlsx", []) == ("sales_ledger", None)
+    with pytest.raises(AppError, match="原版"):
+        detect_category(buf.getvalue(), "任意.xlsx", [])
+    from test_sales_original_template import workbook as sales_workbook
+    assert detect_category(sales_workbook([40.7]), "任意.xlsx", []) == ("sales_ledger", None)
+    assert inspect_upload(sales_workbook([40.7]), "任意.xlsx", "sales_ledger")["period_code"] == "2026-11"
     with pytest.raises(AppError):
         detect_category(workbook("input"), "销项.xlsx", [])
     with pytest.raises(AppError):

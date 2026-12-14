@@ -7,6 +7,7 @@ from datetime import date
 from io import BytesIO
 from app.core.errors import AppError
 from app.modules.evidence.original_view import date_text, pick
+from app.modules.evidence.sales_template import read_sales_workbook
 
 CUTOFF = date(2026, 10, 31)
 START = date(2026, 11, 1)
@@ -102,11 +103,12 @@ def inspect_upload(data, filename, category, code=None):
                 wb.close()
         else:
             from app.modules.evidence.service import _parse_tabular_rows
-            if kind == "sales_ledger" and not filename.lower().endswith(".xlsx"):
-                raise ValueError("销售单明细账只接受约定的 XLSX 格式")
-            if not filename.lower().endswith((".csv", ".xlsx", ".json")):
-                raise ValueError("必须使用支持的表格原件")
-            rows = _parse_tabular_rows(data, filename)
+            if kind == "sales_ledger":
+                rows = read_sales_workbook(data, filename)
+            else:
+                if not filename.lower().endswith((".csv", ".xlsx", ".json")):
+                    raise ValueError("必须使用支持的表格原件")
+                rows = _parse_tabular_rows(data, filename)
         dates = record_dates(rows, kind)
     except AppError:
         raise
@@ -166,7 +168,7 @@ def detect_category(data, filename, entities):
         sales = bool(headers.intersection(("订单号", "网店订单号", "订单编号", "单据编号"))) and bool(
             headers.intersection(FIELDS["sales_ledger"])) and "分摊后金额" in headers and bool(
             headers.intersection(("销售渠道", "店铺", "店铺名称"))) and bool(
-            headers.intersection(("货品编码", "SKU", "商家编码", "sku_code")))
+            headers.intersection(("货品编号", "货品编码", "SKU", "商家编码", "sku_code")))
         bank = bool(headers.intersection(("交易日期", "交易时间", "记账日期", "交易日", "tx_date"))) and bool(
             headers.intersection(("流水号", "银行流水号", "交易流水号", "交易序号", "交易参考号", "收支方向", "借贷方向",
                                   "收入金额", "支出金额", "借方发生额", "贷方发生额", "贷方金额", "借方金额"))) and bool(
@@ -174,6 +176,7 @@ def detect_category(data, filename, entities):
         if sales and not bank:
             if not filename.lower().endswith(".xlsx"):
                 raise AppError("UNSUPPORTED_SALES_FORMAT", "销售单明细账仅接受约定的 XLSX 文件", status_code=422)
+            read_sales_workbook(data, filename)
             return "sales_ledger", None
         if bank and not sales:
             return "bank_statement", None

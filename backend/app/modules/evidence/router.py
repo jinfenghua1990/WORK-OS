@@ -341,6 +341,9 @@ async def upload_evidence_file(
     if require_r2 or period_code is not None:
         from app.modules.evidence.periods import inspect_upload
         period_metadata = inspect_upload(data, filename, file_category, period_code)
+    if not require_r2 and period_code is None and get_settings().app_env == "production":
+        if service.infer_batch_type(file_category, filename) == "sales_ledger":
+            service.read_sales_workbook(data, filename)
     ef, deduplicated = service.archive_evidence_file(
         db,
         storage,

@@ -14,9 +14,11 @@ from openpyxl import load_workbook
 from sqlalchemy import delete, select, func
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.errors import AppError
 from app.core.precision import parse_decimal, quantize_money
 from app.core.storage import StorageBackend
+from app.modules.evidence.sales_template import SALES_HEADERS, read_sales_workbook
 from app.modules.evidence.raw_payloads import RawPayloadReader, prepare_payloads
 from app.modules.evidence.original_view import summarize_raw
 from app.modules.evidence.bank_identity import bank_identity, projected_identity
@@ -219,6 +221,12 @@ def create_evidence_link(
     return link
 
 
+def _parse_import_rows(data: bytes, filename: str, batch_type: str) -> list[dict[str, Any]]:
+    if batch_type == "sales_ledger" and get_settings().app_env == "production":
+        return read_sales_workbook(data, filename)
+    return _parse_tabular_rows(data, filename)
+
+
 def _parse_tabular_rows(data: bytes, filename: str) -> list[dict[str, Any]]:
     lower = filename.lower()
     if lower.endswith(".json"):
@@ -294,7 +302,7 @@ def process_archived_evidence_file(
         _, data = download_evidence_bytes(db, storage, evidence_file.id)
 
     effective_filename = uploaded_filename or evidence_file.original_filename
-    rows = _parse_tabular_rows(data, effective_filename)
+    rows = _parse_import_rows(data, effective_filename, batch_type)
     if not rows:
         raise AppError("EMPTY_IMPORT_ROWS", "文件中未解析到任何有效数据行", status_code=400)
 
@@ -381,7 +389,7 @@ def create_import_batch_from_upload(
     auto_process: bool = True,
 ) -> tuple[ImportBatch, EvidenceFile, bool]:
     """Archive original file (SHA-256), store immutable raw rows, and optionally auto-map/validate/dedup."""
-    rows = _parse_tabular_rows(data, filename)
+    rows = _parse_import_rows(data, filename, batch_type)
     if not rows:
         raise AppError("EMPTY_IMPORT_ROWS", "文件中未解析到任何有效数据行", status_code=400)
 
@@ -472,8 +480,15 @@ def map_import_batch(
         resolved_mapping.update(column_mapping)
 
     reader = RawPayloadReader(storage)
+    headers = tuple(reader.read(raw_rows[0]).keys())
     if not resolved_mapping:
-        resolved_mapping = _infer_mapping(list(reader.read(raw_rows[0]).keys()))
+        resolved_mapping = _infer_mapping(list(headers))
+    if batch.batch_type == "sales_ledger" and (
+        set(headers) == set(SALES_HEADERS) or get_settings().app_env == "production"
+    ):
+        if set(headers) != set(SALES_HEADERS):
+            raise AppError("INVALID_SALES_TEMPLATE", "请从原版《销售单明细账》重新上传", status_code=422)
+        resolved_mapping = {"biz_date": "下单时间", "summary": "货品名称", "amount": "分摊后金额", "source_key": "订单编号"}
 
     db.execute(delete(ImportStagedRow).where(ImportStagedRow.batch_id == batch.id))
     bank_grid=None
@@ -666,7 +681,9 @@ def validate_import_batch(db: Session, *, batch_id: int, actor: CurrentUser) -> 
         # Automatic deduplication on source_key (within batch or against posted batches)
         is_dedup = False
         if row.source_key:
-            collision = row.source_key in seen_in_batch or row.source_key in posted_keys
+            collision = row.source_key in posted_keys or (
+                batch.batch_type != "sales_ledger" and row.source_key in seen_in_batch
+            )
             if collision and batch.batch_type == "bank_statement" and not norm.get("bank_identity_v2"):
                 status = "error"
                 msgs.append("同流水号存在记录，但缺少完整判重字段，禁止自动跳过；请补齐并重新映射")
