@@ -21,6 +21,7 @@ from app.core.errors import AppError
 from app.core.precision import parse_decimal, quantize_money
 from app.core.storage import R2StorageBackend, StorageBackend
 from app.core.archive_layout import archive_key
+from app.core.storage import ArchiveKeyConflict
 from app.modules.evidence.sales_template import SALES_HEADERS, read_sales_workbook
 from app.modules.evidence.raw_payloads import RawPayloadReader, prepare_payloads
 from app.modules.evidence.original_view import summarize_raw
@@ -130,8 +131,15 @@ def archive_evidence_file(
 
     mime = content_type or "application/octet-stream"
     if isinstance(storage, R2StorageBackend):
-        key = archive_key(file_category, (period_metadata or {}).get("period_code"), filename, digest)
-        stored = storage.put_archive_bytes(data, object_key=key, content_type=mime)
+        period_code = (period_metadata or {}).get("period_code")
+        key = archive_key(file_category, period_code, filename, digest)
+        try:
+            if db.scalar(select(EvidenceFile.id).where(EvidenceFile.object_key == key).limit(1)) is not None:
+                raise ArchiveKeyConflict(key)
+            stored = storage.put_archive_bytes(data, object_key=key, content_type=mime)
+        except ArchiveKeyConflict:
+            key = archive_key(file_category, period_code, filename, digest, disambiguate=True)
+            stored = storage.put_archive_bytes(data, object_key=key, content_type=mime)
     else:
         stored = storage.put_bytes(data, content_type=mime)
 

@@ -22,7 +22,15 @@ import boto3
 
 from app.core.deployment_targets import same_database, supabase_url
 from app.core.storage import sharded_object_key
-from app.core.archive_layout import GROUPS, archive_filename, archive_period
+from app.core.archive_layout import (
+    ALLOWED_CN_CATEGORY_DIRS,
+    ALLOWED_CN_ITEM_DIRS,
+    ARCHIVE_ROOT,
+    GROUPS,
+    archive_filename,
+    archive_period,
+    is_valid_cn_period_dir,
+)
 
 
 def sha256_file(path):
@@ -77,8 +85,12 @@ def dump_db(url, path, schemas):
     return {"file": path.name, "size": path.stat().st_size, "sha256": sha256_file(path)}
 
 
-def object_digest(key: str) -> str:
-    """Validate supported key layouts before using keys as filesystem paths."""
+def object_digest(key: str) -> str | None:
+    """Validate supported key layouts before using keys as filesystem paths.
+
+    Returns the expected SHA-256 digest when encoded in the key, or None for
+    human-readable Chinese archive keys (which are still validated for path safety).
+    """
     leaf = key.rsplit("/", 1)[-1]
     if re.fullmatch(r"[0-9a-f]{64}", leaf) and key == sharded_object_key(leaf):
         return leaf
@@ -90,6 +102,11 @@ def object_digest(key: str) -> str:
                 and sep and re.fullmatch(r"[0-9a-f]{64}", digest)
                 and filename == archive_filename(filename)):
             return digest
+    if parts[0] == ARCHIVE_ROOT and leaf == archive_filename(leaf) and leaf not in ("", ".", ".."):
+        if len(parts) == 3 and parts[1] in ALLOWED_CN_ITEM_DIRS:
+            return None
+        if len(parts) == 4 and parts[1] in ALLOWED_CN_CATEGORY_DIRS and is_valid_cn_period_dir(parts[2]):
+            return None
     manifest = re.fullmatch(r"intake-manifests/company-windows/[0-9]{4}-[0-9]{2}-[0-9]{2}/([0-9a-f]{64})\.json", key)
     if manifest:
         return manifest[1]
@@ -106,7 +123,7 @@ def copy_originals(client, bucket, root, previous_root=None):
             path = root / key
             path.parent.mkdir(parents=True, exist_ok=True)
             previous = previous_root / key if previous_root is not None else None
-            if previous is not None and previous.is_file() and not previous.is_symlink():
+            if sha is not None and previous is not None and previous.is_file() and not previous.is_symlink():
                 if previous.stat().st_size == item["Size"] and sha256_file(previous) == sha:
                     try:
                         os.link(previous, path)
@@ -115,6 +132,8 @@ def copy_originals(client, bucket, root, previous_root=None):
                     except OSError:
                         pass  # Re-fetch if the filesystem does not support hard links.
             response = client.get_object(Bucket=bucket, Key=key)
+            if sha is None:
+                sha = response.get("Metadata", {}).get("sha256")
             body = response["Body"]
             try:
                 with path.open("xb") as out:
@@ -122,9 +141,10 @@ def copy_originals(client, bucket, root, previous_root=None):
                         out.write(block)
             finally:
                 body.close()
-            if path.stat().st_size != item["Size"] or sha256_file(path) != sha:
+            actual_sha = sha256_file(path)
+            if path.stat().st_size != item["Size"] or actual_sha != sha:
                 raise RuntimeError("Original file size or SHA-256 mismatch")
-            objects.append({"key": key, "size": item["Size"], "sha256": sha})
+            objects.append({"key": key, "size": item["Size"], "sha256": actual_sha})
     return objects
 
 
@@ -171,7 +191,8 @@ def mirror_backup(source, destination):
     (staging / "objects").mkdir()
     for entry in manifest["originals"]:
         key, sha = entry["key"], entry["sha256"]
-        if object_digest(key) != sha:
+        encoded = object_digest(key)
+        if not re.fullmatch(r"[0-9a-f]{64}", sha) or (encoded is not None and encoded != sha):
             raise RuntimeError("Unexpected object key")
         copy_file(source / "objects" / key, staging / "objects" / key, entry["size"], sha,
                   previous / key if previous is not None else None)

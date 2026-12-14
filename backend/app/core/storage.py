@@ -11,6 +11,10 @@ from botocore.exceptions import ClientError
 from app.core.config import Settings
 
 
+class ArchiveKeyConflict(RuntimeError):
+    """An immutable R2 key already contains different bytes."""
+
+
 @dataclass(frozen=True)
 class StoredObject:
     """Immutable metadata returned after archiving an evidence file."""
@@ -186,7 +190,7 @@ class R2StorageBackend:
         response = self.client.get_object(Bucket=self.bucket, Key=object_key)
         data: bytes = response["Body"].read()
         if expected_sha256 and compute_sha256(data) != expected_sha256:
-            raise RuntimeError(f"R2 evidence integrity verification failed for {object_key}")
+            raise ArchiveKeyConflict(f"R2 evidence integrity verification failed for {object_key}")
         return data
 
 

@@ -39,14 +39,26 @@ def test_categorized_archive_path_and_backup_guard():
 
     digest = "ab" * 32
     key = archive_key("import_sales_ledger", "2026-11", r"C:\uploads\sales.xlsx", digest)
-    assert key == f"archive/by-category/sales_ledger/2026-11/{digest}--sales.xlsx"
-    assert object_digest(key) == object_digest(sharded_object_key(digest)) == digest
+    assert key == "原始凭证/销售单明细账/2026-11/sales.xlsx"
+    assert object_digest(key) is None
+    assert archive_key("import_sales_ledger", "2026-11", "sales.xlsx", digest, disambiguate=True) == f"原始凭证/销售单明细账/2026-11/sales__{digest[:8]}.xlsx"
+    assert object_digest(f"archive/by-category/sales_ledger/2026-11/{digest}--sales.xlsx") == digest
+    assert object_digest(sharded_object_key(digest)) == digest
     assert object_digest(f"intake-manifests/company-windows/2026-12-14/{digest}.json") == digest
-    assert "/purchase/UNVERIFIED/" in archive_key("purchase_order_archive", "../../", "x.xlsx", digest)
-    assert "/input/MIXED/" in archive_key("invoice_input", "MIXED", "x.xlsx", digest)
-    assert "/bank/INIT/" in archive_key("bank_statement", "INIT", "x.xlsx", digest)
+    assert "/采购入库单/待核验/" in archive_key("purchase_order_archive", "../../", "x.xlsx", digest)
+    assert "/取得发票/跨期间/" in archive_key("invoice_input", "MIXED", "x.xlsx", digest)
+    assert "/银行流水/历史初始化/" in archive_key("bank_statement", "INIT", "x.xlsx", digest)
+    assert archive_key("item_archive", None, "goods.xlsx", digest) == "原始凭证/货品档案/goods.xlsx"
+    assert archive_key("consumable_archive", None, "cons.xlsx", digest) == "原始凭证/耗材档案/cons.xlsx"
+    assert object_digest("原始凭证/货品档案/goods.xlsx") is None
     assert archive_key("sales_ledger", "INIT", "中" * 120 + ".xlsx", digest).endswith(".xlsx")
-    for invalid in (f"archive/by-category/bank/../{digest}--x.xlsx", f"archive/by-category/input/INIT/{digest}--..", "../../../../secret"):
+    for invalid in (
+        f"archive/by-category/bank/../{digest}--x.xlsx",
+        f"archive/by-category/input/INIT/{digest}--..",
+        "原始凭证/银行流水/../x.xlsx",
+        "原始凭证/银行流水/历史初始化/..",
+        "../../../../secret",
+    ):
         with pytest.raises(RuntimeError):
             object_digest(invalid)
 
@@ -68,3 +80,32 @@ def test_original_parse_preserves_every_worksheet_and_position():
     assert rows[1]["row"] == 2
     assert rows[1]["cells"] == ["001", "002", "", "0"]
     assert rows[2] == {"sheet": "details", "row": 1, "cells": ["=1+1"]}
+
+def test_chinese_archive_mirror(tmp_path, monkeypatch):
+    import json
+    from io import BytesIO
+    from app.core.archive_layout import archive_key
+    from app.ops import backup_dual as backup
+
+    data = b"original"
+    digest = compute_sha256(data)
+    key = archive_key("bank_statement", "INIT", "银行" * 80 + ".xlsx", digest, disambiguate=True)
+    assert backup.object_digest(key) is None
+
+    class Bucket:
+        def get_paginator(self, operation):
+            return self
+
+        def paginate(self, **kwargs):
+            yield {"Contents": [{"Key": key, "Size": len(data)}]}
+
+        def get_object(self, **kwargs):
+            return {"Body": BytesIO(data), "Metadata": {"sha256": digest}}
+
+    source, mirror = tmp_path / "primary", tmp_path / "mirror"
+    mirror.mkdir()
+    originals = backup.copy_originals(Bucket(), "test", source / "objects")
+    (source / "manifest.json").write_text(json.dumps({"databases": [], "originals": originals}))
+    monkeypatch.setattr(backup, "separate_filesystem", lambda *_: True)
+    result = backup.mirror_backup(source, mirror)
+    assert (result / "objects" / key).read_bytes() == data
