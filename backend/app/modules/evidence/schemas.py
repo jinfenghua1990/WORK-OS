@@ -43,6 +43,7 @@ class EvidenceFileOut(BaseModel):
 
 
 class EvidenceUploadResponse(BaseModel):
+    archive_parse_error: str | None = None
     file: EvidenceFileOut
     deduplicated: bool
     auto_processed_batch: ImportBatchOut | None = None

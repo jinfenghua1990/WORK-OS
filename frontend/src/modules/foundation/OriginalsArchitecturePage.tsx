@@ -66,6 +66,18 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner }: { onN
   const [uploadName, setUploadName] = useState("");
   const [uploadSuccess, setUploadSuccess] = useState(false);
   const [notice, setNotice] = useState("");
+  const [parsing, setParsing] = useState<number | null>(null);
+  const retryParse = async (file: EvidenceFileItem) => {
+    setParsing(file.id); setUploadError(""); setNotice("");
+    try {
+      const batch = await l1Api.parseOriginal(file.id);
+      setUploadSuccess(true); setNotice("原件已解析：" + batch.total_rows + " 原始行，未入账");
+      setRefresh(r => r + 1);
+    } catch (e) {
+      setUploadName(file.original_filename);
+      setUploadError(e instanceof Error ? e.message : "原件已保留，解析失败");
+    } finally { setParsing(null); }
+  };
   const [uploaded, setUploaded] = useState<EvidenceFileItem | null>(null);
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
   const [removeOpen, setRemoveOpen] = useState(false);
@@ -153,11 +165,14 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner }: { onN
       setRefresh(v => v + 1);
       if (original.storage_backend !== "r2") {
         setUploadError("发现历史重复记录，实际归档位置为 " + original.storage_backend + "，需核实迁移。");
+      } else if (result.archive_parse_error) {
+        setUploadError("原件已经保存到 R2，不需要重新上传。" + result.archive_parse_error);
       } else {
         setUploadSuccess(true);
         setNotice((result.deduplicated ? "文件已存在，未重复归档" : "导入成功") + " · " + original.original_filename + " · " +
           (actual?.label ?? original.file_category) + " · " + periodLabel(original) + " · " + rangeLabel(original) +
-          " · " + numberText(original.period_rows) + " 行（R2 原件归档，尚未业务入账）");
+          " · " + numberText(original.period_rows) + " 行（R2 原件归档，尚未业务入账）" +
+          (result.auto_processed_batch?.batch_type === "archive_raw" ? "，已解析原始行 " + result.auto_processed_batch.total_rows : ""));
       }
     } catch (e) { setUploadError(e instanceof Error ? e.message : "导入失败"); }
     finally { uploadLock.current = false; setUploading(false); }
@@ -185,7 +200,7 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner }: { onN
         <Button size="small" loading={uploading}>自动识别上传</Button>
       </Upload>}>
       {notice && <Alert type={uploadSuccess ? "success" : "info"} showIcon closable onClose={() => setNotice("")} message={notice} style={{ marginBottom: 12 }} />}
-      {uploadError && <Alert type="error" showIcon closable onClose={() => setUploadError("")} message={uploadName + " · 导入未完成"} description={uploadError} style={{marginBottom:12}} />}
+      {uploadError && <Alert type="error" showIcon closable onClose={() => setUploadError("")} message={uploadName + "：有待处理的问题"} description={uploadError} style={{marginBottom:12}} />}
       <Table size="small" rowKey="value" pagination={false} scroll={{ x: 650 }} dataSource={uploadTypes.slice(0,6)}
         columns={[
           { title: "凭证类型", render: (_, t) => <Text strong>{t.label}</Text> },
@@ -239,10 +254,11 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner }: { onN
           { title: "原始记录数", width: 100, render: (_, r) => r.original_summary?.record_count ?? r.file.period_rows ?? r.batch?.total_rows ?? "未获取" },
           { title: "原件归档", width: 120, render: (_, r) => <><Tag color={r.file.storage_backend === "r2" ? "blue" : "default"}>{r.file.storage_backend === "r2" ? "R2 归档记录" : r.file.storage_backend || "未识别"}</Tag><div>{(r.file.byte_size / 1024).toFixed(1)} KB</div></> },
           { title: "原始数据", width: 140, render: (_, r) => r.original_summary ? <Tag color="blue">有原始行记录</Tag> : <Tag>原始行未核实</Tag> },
-          { title: "业务加工", width: 145, render: (_, r) => { const status = r.batch?.status; const item = status ? labels[status] : null; return <Tag color={item?.[0] ?? "default"}>{item?.[1] ?? status ?? "未加工"}</Tag>; } },
+          { title: "业务加工", width: 145, render: (_, r) => { const status = r.batch?.status; const item = status ? labels[status] : null; if (r.batch?.batch_type === "archive_raw") return <Tag>已解析，未入账</Tag>; return <Tag color={item?.[0] ?? "default"}>{item?.[1] ?? status ?? "未加工"}</Tag>; } },
           { title: "WORK-OS 引用", width: 130, render: (_, r) => r.batch ? <Tag color="blue">已关联批次 #{r.batch.id}</Tag> : <Tag>未引用</Tag> },
           { title: "异常 / 重复", width: 125, render: (_, r) => r.batch ? <>{r.batch.error_rows} / {String(r.batch.summary_json.dedup_skipped_rows ?? r.batch.summary_json.duplicates ?? "—")}</> : "—" },
-          { title: "明细", width: 160, render: (_, r) => <Space size={4}><Button type="link" size="small" onClick={() => setSelected(r.file)}>原件</Button>{r.batch && !r.batch.batch_type.startsWith("invoice_register_") && <Button type="link" size="small" onClick={() => onNavigate("/evidence/imports?batch=" + r.batch!.id)}>加工</Button>}</Space> },
+          { title: "明细", width: 160, render: (_, r) => <Space size={4}><Button type="link" size="small" onClick={() => setSelected(r.file)}>原件</Button>{isOwner && !r.batch && r.file.storage_backend === "r2" &&
+            /\.(xlsx|csv|json)$/i.test(r.file.original_filename) && <Button type="link" size="small" loading={parsing === r.file.id} disabled={parsing !== null} onClick={e => { e.stopPropagation(); void retryParse(r.file); }}>解析原件</Button>}{r.batch && r.batch.batch_type !== "archive_raw" && !r.batch.batch_type.startsWith("invoice_register_") && <Button type="link" size="small" onClick={() => onNavigate("/evidence/imports?batch=" + r.batch!.id)}>加工</Button>}</Space> },
         ]} />
       <Text type="secondary">双击打开原文件；加工记录显示实际批次状态，不代表已迁移至目标双库。归档数量按原件及批次记录统计。</Text>
     </Card>

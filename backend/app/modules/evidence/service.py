@@ -9,9 +9,11 @@ import secrets
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
+from zipfile import BadZipFile
+from openpyxl.utils.exceptions import InvalidFileException
 
 from openpyxl import load_workbook
-from sqlalchemy import delete, select, func
+from sqlalchemy import delete, insert, select, func
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -305,17 +307,36 @@ def process_archived_evidence_file(
     auto_process: bool = True,
 ) -> ImportBatch:
     """Create a processing batch directly on top of an immutable archived evidence file."""
+    if batch_type == "archive_raw":
+        if auto_process:
+            raise AppError("RAW_ARCHIVE_ONLY", "原始解析批次不能直接进入业务加工", status_code=409)
+        if not is_tabular_filename(evidence_file.original_filename):
+            raise AppError("NON_TABULAR_EVIDENCE", "该原件无需表格解析", status_code=422)
+        db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended("archive-parse:" + evidence_file.sha256, 0))))
+        existing = db.scalar(select(ImportBatch).where(
+            ImportBatch.evidence_file_id == evidence_file.id, ImportBatch.batch_type == "archive_raw",
+        ).order_by(ImportBatch.id).limit(1))
+        if existing is not None:
+            db.commit()
+            return existing
     if batch_type == "erp_goods_receipt" or evidence_file.file_category == "erp_goods_receipt":
         raise AppError("RECEIPT_DEDICATED_WORKFLOW", "采购入库原件必须在采购入库专用页面处理", status_code=409)
     archived_type = infer_batch_type(evidence_file.file_category, "")
-    if archived_type in {"invoice_input", "invoice_output"} and batch_type != archived_type:
+    if archived_type in {"invoice_input", "invoice_output"} and batch_type not in {archived_type, "archive_raw"}:
         raise AppError("EVIDENCE_DIRECTION_CONFLICT", "取得和开具发票原件不得跨方向加工", status_code=409)
     data = raw_bytes
     if data is None:
         _, data = download_evidence_bytes(db, storage, evidence_file.id)
 
     effective_filename = uploaded_filename or evidence_file.original_filename
-    rows = _parse_import_rows(data, effective_filename, batch_type)
+    if batch_type == "archive_raw":
+        from app.modules.evidence.archive_parse import parse_original
+        try:
+            rows = parse_original(data, effective_filename, evidence_file.file_category)
+        except (OSError, ValueError, BadZipFile, InvalidFileException) as exc:
+            raise AppError("ARCHIVE_PARSE_FAILED", "原件已保存，但无法读取表格内容", status_code=422) from exc
+    else:
+        rows = _parse_import_rows(data, effective_filename, batch_type)
     if not rows:
         raise AppError("EMPTY_IMPORT_ROWS", "文件中未解析到任何有效数据行", status_code=400)
 
@@ -335,7 +356,12 @@ def process_archived_evidence_file(
             "deduplicated_evidence": deduplicated_evidence,
             "uploaded_filename": effective_filename,
             "auto_processed": auto_process,
-            "original_summary": summarize_raw(rows, batch_type),
+            "original_summary": (
+                {"record_count": len(rows), "date_start": evidence_file.period_start.isoformat() if evidence_file.period_start else None,
+                 "date_end": evidence_file.period_end.isoformat() if evidence_file.period_end else None,
+                 "amounts": {}}
+                if batch_type == "archive_raw" else summarize_raw(rows, batch_type)
+            ),
         },
         created_by=actor.id,
     )
@@ -352,8 +378,12 @@ def process_archived_evidence_file(
         )
     )
 
-    for idx, (raw_dict, ref) in enumerate(prepare_payloads(batch.id, rows, storage, batch_code=batch.batch_code, file_sha256=evidence_file.sha256), start=1):
-        db.add(ImportRawRow(batch_id=batch.id, row_number=idx, raw_data=raw_dict, raw_archive_ref=ref))
+    payloads = prepare_payloads(batch.id, rows, storage, batch_code=batch.batch_code, file_sha256=evidence_file.sha256)
+    for start in range(0, len(payloads), 1000):
+        db.execute(insert(ImportRawRow), [
+            {"batch_id": batch.id, "row_number": idx, "raw_data": raw_dict, "raw_archive_ref": ref}
+            for idx, (raw_dict, ref) in enumerate(payloads[start:start + 1000], start=start + 1)
+        ])
 
     write_audit_log(
         db,
@@ -470,6 +500,8 @@ def map_import_batch(
     batch = db.execute(select(ImportBatch).where(ImportBatch.id == batch_id)).scalar_one_or_none()
     if not batch:
         raise AppError("BATCH_NOT_FOUND", f"导入批次 {batch_id} 不存在", status_code=404)
+    if batch.batch_type == "archive_raw":
+        raise AppError("RAW_ARCHIVE_ONLY", "原始解析批次不能直接进入业务加工", status_code=409)
     if batch.batch_type.startswith("invoice_register_"):
         raise AppError("INVOICE_DEDICATED_WORKFLOW", "发票专用批次必须在发票税务页面确认，不能使用通用加工", status_code=409)
     if batch.status not in {"uploaded", "mapped", "validated"}:
