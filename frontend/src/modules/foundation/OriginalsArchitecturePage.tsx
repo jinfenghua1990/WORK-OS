@@ -12,7 +12,8 @@ const categories = [
   { value: "output", label: "开具发票" },
   { value: "purchase", label: "采购入库单" },
   { value: "sale", label: "销售出库单" },
-  { value: "other", label: "其他原始凭证（含销售明细）" },
+  { value: "sales_ledger", label: "销售单明细账" },
+  { value: "other", label: "其他原始凭证" },
 ];
 const uploadTypes = [
   { value: "bank_statement", label: "银行流水", category: "bank" },
@@ -20,7 +21,7 @@ const uploadTypes = [
   { value: "invoice_output", label: "开具发票", category: "output" },
   { value: "purchase_inbound", label: "采购入库单", category: "purchase" },
   { value: "sales_outbound", label: "销售出库单", category: "sale" },
-  { value: "sales_ledger", label: "销售单明细账", category: "other" },
+  { value: "sales_ledger", label: "销售单明细账", category: "sales_ledger" },
   { value: "bank_receipt", label: "银行回单", category: "other" },
   { value: "tax_return", label: "税务回执", category: "other" },
   { value: "general", label: "其他原始凭证", category: "other" },
@@ -147,7 +148,7 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner }: { onN
       const actualPeriod = original.period_code;
       setCategory(actual?.category ?? "other");
       setYear(actualPeriod === "INIT" ? 2026 : actualPeriod && /^\d{4}-\d{2}$/.test(actualPeriod) ? Number(actualPeriod.slice(0,4)) : currentYear);
-      setPeriod(actualPeriod === "INIT" || (actualPeriod && /^\d{4}-\d{2}$/.test(actualPeriod)) ? actualPeriod : "UNVERIFIED");
+      setPeriod(actualPeriod === "INIT" || actualPeriod === "MIXED" || (actualPeriod && /^\d{4}-\d{2}$/.test(actualPeriod)) ? actualPeriod : "UNVERIFIED");
       setSearch(""); setStatus("all"); setPage(1); setTraceId(null); setUploaded(original);
       setRefresh(v => v + 1);
       if (original.storage_backend !== "r2") {
@@ -173,11 +174,11 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner }: { onN
         <Text strong>年度</Text><Select value={year} options={yearOptions} onChange={changeYear} style={{width:116}} />
         <Text strong>期间</Text><Select value={period} style={{width:200}} onChange={v => {setPeriod(v);resetTrace();}} options={[
           {value:"all",label:"全部期间"}, ...(year===2026 ? [{value:"INIT",label:"历史初始化（截至10月31日）"}] : []),
-          ...monthOptions(year), {value:"UNVERIFIED",label:"日期 / 期间待核验"}]} />
+          ...monthOptions(year), {value:"MIXED",label:"跨期间"}, {value:"UNVERIFIED",label:"日期 / 期间待核验"}]} />
         <Select value={status} style={{width:126}} onChange={v=>{setStatus(v);resetTrace();}} options={[{value:"all",label:"全部加工状态"},{value:"unprocessed",label:"仅归档"}, ...Object.entries(labels).map(([value,label])=>({value,label:label[1]}))]} />
         <Input.Search allowClear placeholder="搜索原始文件名" maxLength={160} onSearch={v=>{setSearch(v);resetTrace();}} style={{width:200}} />
       </Space>
-      <Alert showIcon type="info" style={{marginTop:10}} message="历史初始化截至 2026-10-31；2026-11 起按自然月归档。旧文件跨期或日期无法识别时保留原件并提示核验，不能直接重复导入。日期范围并不等于资料完整。" />
+      <Alert showIcon type="info" style={{marginTop:10}} message="R2 与系统按同一规则归档：凭证类型 → 归档期间。历史初始化截至 2026-10-31；2026-11 起按自然月，跨期或未核实的文件单独存放。归档不等于入账。" />
     </Card>
     <Card className="arch-panel arch-runtime" size="small" title="原件归档 · 上传明细" extra={
       <Upload disabled={uploading} accept=".xlsx,.csv,.json" showUploadList={false} beforeUpload={file => { void importFile(file); return Upload.LIST_IGNORE; }}>
@@ -185,7 +186,7 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner }: { onN
       </Upload>}>
       {notice && <Alert type={uploadSuccess ? "success" : "info"} showIcon closable onClose={() => setNotice("")} message={notice} style={{ marginBottom: 12 }} />}
       {uploadError && <Alert type="error" showIcon closable onClose={() => setUploadError("")} message={uploadName + " · 导入未完成"} description={uploadError} style={{marginBottom:12}} />}
-      <Table size="small" rowKey="value" pagination={false} scroll={{ x: 650 }} dataSource={uploadTypes.slice(0,5)}
+      <Table size="small" rowKey="value" pagination={false} scroll={{ x: 650 }} dataSource={uploadTypes.slice(0,6)}
         columns={[
           { title: "凭证类型", render: (_, t) => <Text strong>{t.label}</Text> },
           { title: "归档方式", render: (_, t) => ["purchase","sale"].includes(t.category) ? "按上方所选期间归档原件" : "自动核验类型及期间" },
@@ -219,7 +220,7 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner }: { onN
     </Card>
     <Card className="arch-panel arch-runtime" size="small" title="原始文件清单 · 单击追踪，双击查看原件" extra={<Space wrap>
       <Select value={category} options={[{value:"records",label:"全部凭证"},...categories]} onChange={choose} style={{ width: 220 }} />
-      <Button size="small" onClick={() => onNavigate(["records","purchase","sale"].includes(category) ? "/evidence/files" : "/evidence/" + category)}>进入分类归档</Button>
+      <Button size="small" onClick={() => onNavigate(["records","purchase","sale","sales_ledger"].includes(category) ? "/evidence/files" : "/evidence/" + category)}>进入分类归档</Button>
       {isOwner && <Button danger size="small" disabled={!selectedFileIds.length || selectedFileIds.length > 20 || busy} onClick={() => void previewRemove()}>删除 / 撤销导入（{selectedFileIds.length}）</Button>}
     </Space>}>
       {error && <Alert type="error" showIcon message={error} />}
@@ -231,6 +232,7 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner }: { onN
         onRow={r => ({ onClick: () => { setTraceId(traceKey(r)); setUploaded(null); }, onDoubleClick: () => setSelected(r.file), style: { cursor: "pointer" } })}
         columns={[
           { title: "原始文件", width: 230, render: (_, r) => <><Text strong>{r.file.original_filename}</Text><div><Text type="secondary">文件 #{r.file.id} · {r.batch?.batch_code ?? "仅归档"}</Text></div></> },
+          { title: "凭证分类", width: 155, render: (_, r) => { const type = r.file.file_category.replace(/^import_/, ""); return uploadTypes.find(t => t.value === type)?.label ?? (type === "purchase_order_archive" ? "采购订单原件" : "其他原始凭证"); } },
           { title: "归属期间", width: 150, render: (_, r) => <><Tag color={r.file.period_code === "MIXED" || !r.file.period_code ? "orange" : "blue"}>{periodLabel(r.file)}</Tag>{r.file.period_source === "declared_only" && <Tag>日期未核实</Tag>}</> },
           { title: "导入时间（北京）", width: 160, render: (_, r) => fmt(r.file.created_at) },
           { title: "原始日期范围", width: 200, render: (_, r) => r.original_summary?.date_start && r.original_summary.date_end ? r.original_summary.date_start + " ～ " + r.original_summary.date_end : rangeLabel(r.file) },

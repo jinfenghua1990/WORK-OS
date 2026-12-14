@@ -14,6 +14,7 @@ from app.core.database import get_db
 from app.core.errors import AppError
 from app.core.storage import StorageBackend, get_storage_backend
 from app.modules.evidence import service
+from app.core.archive_layout import GROUPS
 from app.modules.evidence.raw_payloads import RawPayloadReader
 from app.modules.evidence.original_view import original_grid, summarize_raw
 from app.modules.evidence.models import (
@@ -170,29 +171,21 @@ def archive_batches(
     """One entry per import batch, plus files which have no batch."""
     from sqlalchemy import func, or_, and_
     from app.modules.evidence.periods import bounds
-    groups = {
-        "bank": ("bank_statement", "import_bank_statement"),
-        "input": ("invoice_input", "import_invoice_input"),
-        "output": ("invoice_output", "import_invoice_output"),
-        "purchase": ("purchase_inbound",),
-        "sale": ("sales_outbound",),
-    }
+    groups = GROUPS
     stmt = select(EvidenceFile, ImportBatch).outerjoin(ImportBatch, ImportBatch.evidence_file_id == EvidenceFile.id)
     if not actor.roles.intersection(CONFIRM_ROLES):
         stmt = stmt.where(EvidenceFile.file_category != CONTRACT_CATEGORY)
     if period == "UNVERIFIED":
-        stmt = stmt.where(or_(EvidenceFile.period_code.is_(None), EvidenceFile.period_source == "declared_only"))
-    elif period == "INIT":
-        stmt = stmt.where(or_(EvidenceFile.period_code == "INIT",
-                              and_(EvidenceFile.period_code == "MIXED", EvidenceFile.period_start <= date(2026, 10, 31))))
+        stmt = stmt.where(EvidenceFile.period_code.is_(None))
+    elif period in ("INIT", "MIXED"):
+        stmt = stmt.where(EvidenceFile.period_code == period)
     elif period != "all":
-        first, last = bounds(period)
-        stmt = stmt.where(or_(EvidenceFile.period_code == period,
-                              and_(EvidenceFile.period_start <= last, EvidenceFile.period_end >= first)))
+        bounds(period)  # validate input
+        stmt = stmt.where(EvidenceFile.period_code == period)
     elif year is not None:
         year_start, year_end = date(year, 1, 1), date(year, 12, 31)
         clauses = [and_(EvidenceFile.period_start <= year_end, EvidenceFile.period_end >= year_start),
-                   EvidenceFile.period_code.like(f"{year}-%")]
+                   EvidenceFile.period_code.like(f"{year}-%"), EvidenceFile.period_code.is_(None)]
         if year == 2026:
             clauses.append(EvidenceFile.period_code == "INIT")
         stmt = stmt.where(or_(*clauses))

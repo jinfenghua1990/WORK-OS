@@ -17,7 +17,8 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.core.errors import AppError
 from app.core.precision import parse_decimal, quantize_money
-from app.core.storage import StorageBackend
+from app.core.storage import R2StorageBackend, StorageBackend
+from app.core.archive_layout import archive_key
 from app.modules.evidence.sales_template import SALES_HEADERS, read_sales_workbook
 from app.modules.evidence.raw_payloads import RawPayloadReader, prepare_payloads
 from app.modules.evidence.original_view import summarize_raw
@@ -96,16 +97,21 @@ def archive_evidence_file(
     if not data:
         raise AppError("EMPTY_FILE", "禁止归档空文件", status_code=400)
 
-    existing = db.execute(select(EvidenceFile).where(EvidenceFile.sha256 == sha256(data).hexdigest())).scalar_one_or_none()
-    if existing and period_metadata:
-        if (existing.period_code != period_metadata["period_code"]
-                or infer_batch_type(existing.file_category, "") != infer_batch_type(file_category, "")
-                or existing.file_category.removeprefix("import_") != file_category.removeprefix("import_")):
-            raise AppError("PERIOD_DUPLICATE_CONFLICT", "相同文件已归档到其他或待核验期间/分类，请核对旧原件，不重复导入", status_code=409)
-    stored = storage.put_bytes(data, content_type=content_type or "application/octet-stream")
-    db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended("evidence:" + stored.sha256, 0))))
-    existing = db.execute(select(EvidenceFile).where(EvidenceFile.sha256 == stored.sha256)).scalar_one_or_none()
+    digest = sha256(data).hexdigest()
+    db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended("evidence:" + digest, 0))))
+    existing = db.execute(select(EvidenceFile).where(EvidenceFile.sha256 == digest)).scalar_one_or_none()
     if existing:
+        if period_metadata and (
+            existing.period_code != period_metadata["period_code"]
+            or existing.file_category.removeprefix("import_") != file_category.removeprefix("import_")
+        ):
+            raise AppError("PERIOD_DUPLICATE_CONFLICT", "相同文件已归档到其他或待核验期间/分类，请核对旧原件，不重复导入", status_code=409)
+        if isinstance(storage, R2StorageBackend) and existing.storage_backend == "r2":
+            # Keep the registered key and filename. Re-upload can restore a
+            # missing object at that exact key, never replace a different file.
+            storage.put_archive_bytes(data, object_key=existing.object_key, content_type=existing.content_type)
+        elif existing.storage_backend == storage.backend_name:
+            storage.put_bytes(data, content_type=content_type or "application/octet-stream")
         write_audit_log(
             db,
             actor_user_id=actor.id,
@@ -119,6 +125,13 @@ def archive_evidence_file(
         if commit:
             db.commit()
         return existing, True
+
+    mime = content_type or "application/octet-stream"
+    if isinstance(storage, R2StorageBackend):
+        key = archive_key(file_category, (period_metadata or {}).get("period_code"), filename, digest)
+        stored = storage.put_archive_bytes(data, object_key=key, content_type=mime)
+    else:
+        stored = storage.put_bytes(data, content_type=mime)
 
     row = EvidenceFile(
         entity_id=entity_id,

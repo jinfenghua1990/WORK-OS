@@ -164,6 +164,24 @@ class R2StorageBackend:
             deduplicated=False,
         )
 
+    def put_archive_bytes(self, data: bytes, *, object_key: str, content_type: str) -> StoredObject:
+        """Write a categorized original without replacing an existing object."""
+        if not data:
+            raise ValueError("Cannot archive empty file")
+        digest = compute_sha256(data)
+        try:
+            self.client.put_object(
+                Bucket=self.bucket, Key=object_key, Body=data, ContentType=content_type,
+                Metadata={"sha256": digest}, IfNoneMatch="*",
+            )
+            duplicate = False
+        except ClientError as exc:
+            if exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode") != 412:
+                raise
+            self.get_bytes(object_key, expected_sha256=digest)
+            duplicate = True
+        return StoredObject(digest, self.backend_name, object_key, len(data), duplicate)
+
     def get_bytes(self, object_key: str, *, expected_sha256: str | None = None) -> bytes:
         response = self.client.get_object(Bucket=self.bucket, Key=object_key)
         data: bytes = response["Body"].read()
