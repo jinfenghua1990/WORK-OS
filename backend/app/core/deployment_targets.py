@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import re
+from pathlib import Path
 
 from sqlalchemy.engine import make_url
 
@@ -22,6 +23,9 @@ def checked_url(value):
         raise ValueError("Invalid PostgreSQL target")
     if ROUTING_PARAMS.intersection(k.lower() for k in url.query):
         raise ValueError("Database URL contains forbidden connection overrides")
+    rootcert = url.query.get("sslrootcert")
+    if rootcert and rootcert != "system" and not Path(rootcert).is_file():
+        url = url.update_query_dict({"sslrootcert": "system"})
     return url
 
 
