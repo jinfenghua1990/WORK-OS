@@ -28,3 +28,24 @@ def test_local_storage_put_dedupe_and_integrity(tmp_path: Path) -> None:
 
     with pytest.raises(RuntimeError):
         backend.get_bytes(first.object_key, expected_sha256="0" * 64)
+
+
+
+def test_categorized_archive_path_and_backup_guard():
+    import pytest
+    from app.core.archive_layout import archive_key
+    from app.core.storage import sharded_object_key
+    from app.ops.backup_dual import object_digest
+
+    digest = "ab" * 32
+    key = archive_key("import_sales_ledger", "2026-11", r"C:\uploads\sales.xlsx", digest)
+    assert key == f"archive/by-category/sales_ledger/2026-11/{digest}--sales.xlsx"
+    assert object_digest(key) == object_digest(sharded_object_key(digest)) == digest
+    assert object_digest(f"intake-manifests/company-windows/2026-12-14/{digest}.json") == digest
+    assert "/purchase/UNVERIFIED/" in archive_key("purchase_order_archive", "../../", "x.xlsx", digest)
+    assert "/input/MIXED/" in archive_key("invoice_input", "MIXED", "x.xlsx", digest)
+    assert "/bank/INIT/" in archive_key("bank_statement", "INIT", "x.xlsx", digest)
+    assert archive_key("sales_ledger", "INIT", "中" * 120 + ".xlsx", digest).endswith(".xlsx")
+    for invalid in (f"archive/by-category/bank/../{digest}--x.xlsx", f"archive/by-category/input/INIT/{digest}--..", "../../../../secret"):
+        with pytest.raises(RuntimeError):
+            object_digest(invalid)

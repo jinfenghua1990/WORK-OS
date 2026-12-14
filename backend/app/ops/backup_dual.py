@@ -22,6 +22,7 @@ import boto3
 
 from app.core.deployment_targets import same_database, supabase_url
 from app.core.storage import sharded_object_key
+from app.core.archive_layout import GROUPS, archive_filename, archive_period
 
 
 def sha256_file(path):
@@ -76,15 +77,32 @@ def dump_db(url, path, schemas):
     return {"file": path.name, "size": path.stat().st_size, "sha256": sha256_file(path)}
 
 
+def object_digest(key: str) -> str:
+    """Validate supported key layouts before using keys as filesystem paths."""
+    leaf = key.rsplit("/", 1)[-1]
+    if re.fullmatch(r"[0-9a-f]{64}", leaf) and key == sharded_object_key(leaf):
+        return leaf
+    parts = key.split("/")
+    if len(parts) == 5 and parts[:2] == ["archive", "by-category"]:
+        group, period = parts[2:4]
+        digest, sep, filename = leaf.partition("--")
+        if (group in {*GROUPS, "other"} and archive_period(period) == period
+                and sep and re.fullmatch(r"[0-9a-f]{64}", digest)
+                and filename == archive_filename(filename)):
+            return digest
+    manifest = re.fullmatch(r"intake-manifests/company-windows/[0-9]{4}-[0-9]{2}-[0-9]{2}/([0-9a-f]{64})\.json", key)
+    if manifest:
+        return manifest[1]
+    raise RuntimeError("Unexpected object key; backup not marked complete")
+
+
 def copy_originals(client, bucket, root, previous_root=None):
     """Verify immutable content-addressed keys and sizes while streaming."""
     objects = []
     for page in client.get_paginator("list_objects_v2").paginate(Bucket=bucket):
         for item in page.get("Contents", []):
             key = item["Key"]
-            sha = key.rsplit("/", 1)[-1]
-            if not re.fullmatch(r"[0-9a-f]{64}", sha) or key != sharded_object_key(sha):
-                raise RuntimeError("Unexpected object key; backup not marked complete")
+            sha = object_digest(key)
             path = root / key
             path.parent.mkdir(parents=True, exist_ok=True)
             previous = previous_root / key if previous_root is not None else None
@@ -153,7 +171,7 @@ def mirror_backup(source, destination):
     (staging / "objects").mkdir()
     for entry in manifest["originals"]:
         key, sha = entry["key"], entry["sha256"]
-        if not re.fullmatch(r"[0-9a-f]{64}", sha) or key != sharded_object_key(sha):
+        if object_digest(key) != sha:
             raise RuntimeError("Unexpected object key")
         copy_file(source / "objects" / key, staging / "objects" / key, entry["size"], sha,
                   previous / key if previous is not None else None)
