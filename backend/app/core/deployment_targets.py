@@ -25,7 +25,7 @@ def checked_url(value):
         raise ValueError("Database URL contains forbidden connection overrides")
     rootcert = url.query.get("sslrootcert")
     if rootcert and rootcert != "system" and not Path(rootcert).is_file():
-        url = url.update_query_dict({"sslrootcert": "system"})
+        url = url.update_query_dict({"sslmode": "require"}).difference_update_query(["sslrootcert"])
     return url
 
 

@@ -69,7 +69,7 @@ class Settings(BaseSettings):
         url = make_url(value.strip())
         rootcert = url.query.get("sslrootcert")
         if rootcert and rootcert != "system" and not Path(rootcert).is_file():
-            url = url.update_query_dict({"sslrootcert": "system"})
+            url = url.update_query_dict({"sslmode": "require"}).difference_update_query(["sslrootcert"])
         return url.render_as_string(hide_password=False)
 
     @field_validator("base_currency")
