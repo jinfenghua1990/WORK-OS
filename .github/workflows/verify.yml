@@ -1,7 +1,7 @@
 name: Verify WORK-OS
 on:
   push:
-    branches: ["test/dual-supabase-20261213"]
+    branches: ["test/dual-supabase-20261213", "test/supabase-credentials-20261214"]
   pull_request:
   workflow_call:
   workflow_dispatch:

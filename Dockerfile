@@ -20,6 +20,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 COPY backend/requirements.txt ./backend/requirements.txt
 RUN pip install --no-cache-dir -r ./backend/requirements.txt
 
+COPY deploy/certs/supabase-ca.crt /opt/work-os/certs/supabase-ca.crt
 COPY backend/app/ ./backend/app/
 COPY --from=frontend-builder /build/frontend/dist ./frontend/dist
 
