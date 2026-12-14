@@ -65,7 +65,7 @@ function StatusPill({ cls, label }: { cls: string; label: string }) {
 // ============================================================================
 // 2 & 3. 进项发票池 (/treasury/invoices-in) & 销项开票台账 (/treasury/invoices-out)
 // ============================================================================
-function InvoicePoolBase({
+export function InvoicePoolBase({
   direction,
   onNotify,
 }: {
