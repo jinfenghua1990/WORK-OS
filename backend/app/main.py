@@ -18,6 +18,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
+from app.core.architecture_monitor import ArchitectureMonitor, build_metadata
 from app.core.database import check_db_health, get_db
 from app.core.errors import AppError, register_exception_handlers
 from app.core.security import SESSION_COOKIE_NAME
@@ -27,7 +28,7 @@ from app.core.system_models import SystemMeta
 from app.modules import accountant_pack, analytics, coffee, evidence, foundation, ledger, projects, treasury
 from app.modules.business_bridge.router import router as business_bridge_router
 from app.modules.data_rebuild.router import router as data_rebuild_router
-from app.modules.foundation.deps import CurrentUser, get_current_user, get_session_profile
+from app.modules.foundation.deps import CurrentUser, get_current_user, get_session_profile, require_roles
 
 ROADMAP_STAGES = [
     {"stage": 0, "layer": "Core", "title": "全新工程及公共框架", "acceptance": "能稳定运行", "status": "done"},
@@ -76,6 +77,15 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     if settings.request_performance_logging:
         app.add_middleware(RequestPerformanceMiddleware)
     app.state.login_attempts = LoginAttemptLimiter()
+    architecture_monitor = ArchitectureMonitor()
+
+    @app.get("/api/v1/system/architecture", tags=["system"])
+    def architecture_status(_: CurrentUser = Depends(require_roles("owner")), db: Session = Depends(get_db)) -> JSONResponse:
+        return JSONResponse(architecture_monitor.read(settings, db), headers={"Cache-Control": "private, no-store"})
+
+    @app.get("/api/v1/system/build", tags=["system"])
+    def current_build(_: CurrentUser = Depends(get_current_user)) -> JSONResponse:
+        return JSONResponse(build_metadata(), headers={"Cache-Control": "private, no-store"})
 
     @app.get("/api/v1/health", tags=["system"])
     def health(db: Session = Depends(get_db)) -> JSONResponse:
