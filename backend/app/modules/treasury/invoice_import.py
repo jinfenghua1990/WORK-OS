@@ -1,10 +1,11 @@
 """Dedicated tax invoice import using V2's immutable evidence + batch + invoice tables."""
 from __future__ import annotations
+from collections import Counter, defaultdict
 from datetime import datetime,timezone
 from decimal import Decimal
 from hashlib import sha256
 from uuid import uuid4
-from sqlalchemy import select
+from sqlalchemy import select, func
 from app.core.errors import AppError
 from app.modules.foundation.models import Entity
 from app.modules.foundation.service import write_audit_log
@@ -36,15 +37,31 @@ def parse(data,direction,entity):
 def classify(db,entity_id,direction,parsed):
     # Existing number/code/amount/date/details all have to agree for an automatic duplicate.
     errors=list(parsed["errors"])
-    records=[]
+    records = []
+    numbers = {item["invoice_no"] for item in parsed["invoices"]}
+    existing = {inv.invoice_no: inv for inv in db.scalars(select(Invoice).where(
+        Invoice.entity_id == entity_id, Invoice.direction == direction, Invoice.invoice_no.in_(numbers)
+    ))} if numbers else {}
+    lines_by_invoice = defaultdict(list)
+    if existing:
+        for line in db.scalars(select(InvoiceLine).where(InvoiceLine.invoice_id.in_([inv.id for inv in existing.values()]))):
+            lines_by_invoice[line.invoice_id].append(line)
     for item in parsed["invoices"]:
-        old=db.execute(select(Invoice).where(Invoice.entity_id==entity_id,Invoice.direction==direction,
-                                  Invoice.invoice_no==item["invoice_no"])).scalar_one_or_none()
-        state="new"
+        old = existing.get(item["invoice_no"])
+        state = "new"
         if old:
-            old_lines=db.execute(select(InvoiceLine).where(InvoiceLine.invoice_id==old.id).order_by(InvoiceLine.line_no)).scalars().all()
-            comparable=[(l.item_name,l.tax_rate,l.amount_excl_tax,l.tax_amount) for l in old_lines]
-            incoming=[(l["item_name"],Decimal(l["tax_rate"]),Decimal(l["amount_excl_tax"]),Decimal(l["tax_amount"])) for l in item["lines"]]
+            old_lines = lines_by_invoice[old.id]
+            # Match the complete set of lines, keeping multiplicity even when exports reorder them.
+            comparable = Counter(
+                (l.item_name, l.tax_rate, l.amount_excl_tax, l.tax_amount, l.spec, l.unit, l.quantity, l.unit_price)
+                for l in old_lines
+            )
+            incoming = Counter(
+                (l["item_name"], Decimal(l["tax_rate"]), Decimal(l["amount_excl_tax"]), Decimal(l["tax_amount"]),
+                 l.get("spec"), l.get("unit"), Decimal(l["quantity"]) if l.get("quantity") is not None else None,
+                 Decimal(l["unit_price"]) if l.get("unit_price") is not None else None)
+                for l in item["lines"]
+            )
             if (old.invoice_code==item["invoice_code"] and old.issue_date.isoformat()==item["issue_date"]
                 and old.counterparty_name==item["counterparty_name"] and old.amount_excl_tax==Decimal(item["net"])
                 and old.tax_amount==Decimal(item["tax"]) and old.total_amount==Decimal(item["gross"])
@@ -73,16 +90,51 @@ def preview_upload(db,storage,data,filename,content_type,entity_id,direction,act
                     file_category=category,entity_id=entity_id,actor=actor)
     if ef.entity_id not in (None,entity_id) or evidence.infer_batch_type(ef.file_category,"")!=f"invoice_{direction}":
         fail("归档主体或方向冲突")
+    return _preview_file(db, storage, ef, data, entity, direction, actor)
+
+
+def preview_archived(db, storage, file_id, actor):
+    # Process the existing immutable object without invoking the upload or archive writer.
+    from app.modules.evidence.periods import detect_category
+    ef = db.get(EvidenceFile, file_id)
+    if not ef or ef.file_category.removeprefix("import_") not in ("invoice_input", "invoice_output"):
+        fail("请选择已归档的取得或开具发票")
+    if not ef.original_filename.lower().endswith(".xlsx") or ef.byte_size > MAX_BYTES:
+        fail("仅支持不超过30MB的税务双表 Excel")
+    direction = ef.file_category.split("_")[-1]
+    db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(f"invoice-preview:{file_id}", 0))))
+    existing = db.scalar(select(ImportBatch).where(
+        ImportBatch.evidence_file_id == file_id,
+        ImportBatch.batch_type == f"invoice_register_{direction}",
+        ImportBatch.status != "rejected",
+    ).order_by(ImportBatch.id.desc()).limit(1))
+    if existing:
+        return read_preview(db, existing.id)
+    _, data = evidence.download_evidence_bytes(db, storage, file_id)
+    entity_id = ef.entity_id
+    if entity_id is None:
+        entities = db.scalars(select(Entity).where(Entity.is_active.is_(True))).all()
+        category, entity_id = detect_category(data, ef.original_filename, entities)
+        if category != f"invoice_{direction}" or entity_id is None:
+            fail("原件主体或发票方向无法核实")
+    return _preview_file(db, storage, ef, data, entity_for(db, entity_id), direction, actor)
+
+
+def _preview_file(db, storage, ef, data, entity, direction, actor):
+    entity_id = entity.id
     parsed=parse(data,direction,entity)
     if ef.entity_id is None and parsed["errors"]:
         fail("历史无主体原件必须全部通过本方名称与金额核验后才能建立专用批次")
     records,errors=classify(db,entity_id,direction,parsed)
     if not records:
         fail("文件中未解析到可登记的发票，请先修正错误后重新上传")
+    duplicates = sum(r["status"] == "duplicate" for r in records)
+    status = "uploaded" if errors else "dedup_archived" if duplicates == len(records) else "validated"
     batch=ImportBatch(batch_code=f"INV-{uuid4().hex[:24]}",entity_id=entity_id,batch_type=f"invoice_register_{direction}",
-        evidence_file_id=ef.id,status="uploaded" if errors else "validated",total_rows=len(records),
+        evidence_file_id=ef.id,status=status,total_rows=len(records),
         valid_rows=sum(r["status"]!="conflict" for r in records),error_rows=len(errors),
-        summary_json={"direction":direction,"invoice_register_v1":True,"errors":errors,"original_summary":summarize_raw(parsed["raw_rows"],f"invoice_register_{direction}")},created_by=actor.id)
+        summary_json={"direction":direction,"invoice_register_v1":True,
+                      "duplicates":duplicates,"errors":errors,"original_summary":summarize_raw(parsed["raw_rows"],f"invoice_register_{direction}")},created_by=actor.id)
     db.add(batch);db.flush()
     db.add(EvidenceLink(evidence_file_id=ef.id,target_type="import_batch",target_id=str(batch.id),relation_role="source_file",created_by=actor.id))
     raw_index={}
@@ -96,8 +148,10 @@ def preview_upload(db,storage,data,filename,content_type,entity_id,direction,act
         if r["row"] not in raw_index:
             fail(f"发票 {r['invoice_no']} 缺少对应的原始行，无法建立预览批次")
         raw_id,idx=raw_index[r["row"]]
+        # JSONB must preserve exact quantities and unit prices for later comparisons.
+        lines = [{k: str(v) if isinstance(v, Decimal) else v for k,v in line.items()} for line in r["lines"]]
         db.add(ImportStagedRow(batch_id=batch.id,raw_row_id=raw_id,row_number=idx,source_system="invoice_register",
-             source_key=r["invoice_no"],normalized_data={**r,DISPLAY_KEY:displays.get(r["invoice_no"],{})},validation_status="error" if r["status"]=="conflict" else "valid",validation_messages=[]))
+             source_key=r["invoice_no"],normalized_data={**r,"lines":lines,DISPLAY_KEY:displays.get(r["invoice_no"],{})},validation_status="error" if r["status"]=="conflict" else "valid",validation_messages=[]))
     write_audit_log(db,actor_user_id=actor.id,actor_username=actor.username,action="invoice.import_preview",
         resource_type="import_batch",resource_id=batch.id,after_snapshot={"direction":direction,"total":len(records),"errors":len(errors)},ip_address=actor.ip_address)
     db.commit()
@@ -112,7 +166,7 @@ def load_batch(db,batch_id,lock=False):
 
 def confirm(db,storage,batch_id,actor,*,commit=True):
     batch=load_batch(db,batch_id,True)
-    if batch.status=="posted": return {"batch_id":batch.id,"created":0,"duplicates":batch.total_rows,"already_confirmed":True}
+    if batch.status in ("posted", "dedup_archived"): return {"batch_id":batch.id,"created":0,"duplicates":batch.total_rows,"already_confirmed":True}
     if batch.status!="validated": fail("原件存在异常，不能确认导入")
     entity=entity_for(db,batch.entity_id,True)
     direction=(batch.summary_json or {}).get("direction")
@@ -143,8 +197,18 @@ def confirm(db,storage,batch_id,actor,*,commit=True):
         inv=service.create_invoice(db,direction=direction,payload=payload,actor=actor,commit=False)
         inv.import_batch_id=batch.id;inv.source_system="invoice_register"
         db.flush();created+=1
+    # Confirmation can encounter invoices posted after this batch was previewed.
+    outcomes = {r["invoice_no"]: r["status"] for r in records}
+    for staged in db.scalars(select(ImportStagedRow).where(ImportStagedRow.batch_id == batch.id)):
+        if staged.source_key in outcomes:
+            staged.normalized_data = {**staged.normalized_data, "status": outcomes[staged.source_key]}
     timestamp=datetime.now(timezone.utc)
-    batch.status="posted";batch.confirmed_by=actor.id;batch.confirmed_at=timestamp;batch.posted_by=actor.id;batch.posted_at=timestamp
+    batch.status = "posted" if created else "dedup_archived"
+    batch.confirmed_by = actor.id
+    batch.confirmed_at = timestamp
+    if created:
+        batch.posted_by = actor.id
+        batch.posted_at = timestamp
     batch.summary_json={**batch.summary_json,"created":created,"duplicates":duplicates,"outcome_note":"发票台账登记，不产生会计凭证"}
     write_audit_log(db,actor_user_id=actor.id,actor_username=actor.username,action="invoice.import_confirm",
         resource_type="import_batch",resource_id=batch.id,after_snapshot={"created":created,"duplicates":duplicates},ip_address=actor.ip_address)
@@ -164,4 +228,8 @@ def read_preview(db,batch_id):
     b=load_batch(db,batch_id)
     ef=db.get(EvidenceFile,b.evidence_file_id)
     records=db.execute(select(ImportStagedRow).where(ImportStagedRow.batch_id==b.id).order_by(ImportStagedRow.row_number)).scalars().all()
-    return response(b,ef,[r.normalized_data for r in records],b.summary_json.get("errors",[]))
+    items = [r.normalized_data for r in records]
+    errors = b.summary_json.get("errors", [])
+    if b.status == "validated":
+        items, errors = classify(db, b.entity_id, b.summary_json["direction"], {"invoices": items, "errors": errors})
+    return response(b, ef, items, errors)

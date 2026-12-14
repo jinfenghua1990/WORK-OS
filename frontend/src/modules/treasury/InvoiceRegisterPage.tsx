@@ -449,10 +449,10 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
     </Modal>
     <Modal open={!!importPreview} title={`${title} · 导入复核`} width={1100} maskClosable={!uploading} closable={!uploading} onCancel={()=>{if(!uploading)setImportPreview(null)}} footer={<Space>
       <Button disabled={uploading} onClick={()=>setImportPreview(null)}>关闭</Button>
-      {canWrite&&importPreview?.status!=="posted"&&<Button type="primary" loading={uploading} disabled={importPreview?.status!=="validated"||!!importPreview?.errors.length} onClick={()=>void commitImport()}>确认登记发票（不记账）</Button>}
+      {canWrite&&importPreview?.status!=="posted"&&importPreview?.status!=="dedup_archived"&&<Button type="primary" loading={uploading} disabled={importPreview?.status!=="validated"||!!importPreview?.errors.length} onClick={()=>void commitImport()}>确认登记发票（不记账）</Button>}
     </Space>}>
       {importPreview&&<>
-        <Space wrap><Tag>{importPreview.filename}</Tag><Tag>{entityName(importPreview.entity_id)}</Tag><Tag color="blue">{importPreview.status==="posted"?"预览新增":"待登记"} {importPreview.new_count} 张</Tag><Tag>重复 {importPreview.duplicate_count} 张</Tag></Space>
+        <Space wrap><Tag>{importPreview.filename}</Tag><Tag>{entityName(importPreview.entity_id)}</Tag>{importPreview.status==="dedup_archived"?<Tag color="green">全量去重</Tag>:<Tag color="blue">{importPreview.status==="posted"?"已登记":"待登记"} {importPreview.new_count} 张</Tag>}<Tag>重复 {importPreview.duplicate_count} 张</Tag></Space>
         {!!importPreview?.errors.length&&<Alert style={{margin:"12px 0"}} type="error" showIcon message="发现异常，禁止确认" description={<div style={{maxHeight:180,overflow:"auto"}}>{importPreview.errors.map((e,i)=><div key={i}>{e}</div>)}</div>}/>}
         {importError&&<Alert type="error" showIcon message={importError}/>}
         <Table<InvoiceImportRecord> size="small" rowKey="row" dataSource={importPreview.invoices} scroll={{x:950}} pagination={{pageSize:20}} columns={[
