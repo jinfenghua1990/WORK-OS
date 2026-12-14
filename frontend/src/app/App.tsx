@@ -28,7 +28,6 @@ const ExhibitionWorkspace = lazy(() => import("../modules/projects/ExhibitionWor
 const MeetingCalendar = lazy(() => import("../modules/projects/MeetingCalendar").then(m => ({ default: m.MeetingCalendar })));
 const AccountantPackPage = lazy(() => import("../modules/treasury/AccountantPackPage").then(m => ({ default: m.AccountantPackPage })));
 const InvoiceRegisterPage = lazy(() => import("../modules/treasury/InvoiceRegisterPage").then(m => ({ default: m.InvoiceRegisterPage })));
-const CoffeeInventoryPage = lazy(() => import("../modules/coffee/CoffeeViews").then(m => ({ default: m.CoffeeInventoryPage })));
 const CoffeeItemArchivePage = lazy(() => import("../modules/coffee/CoffeeViews").then(m => ({ default: m.CoffeeItemArchivePage })));
 const CoffeePackagingRecipePage = lazy(() => import("../modules/coffee/CoffeeViews").then(m => ({ default: m.CoffeePackagingRecipePage })));
 const CoffeeSalesPage = lazy(() => import("../modules/coffee/CoffeeViews").then(m => ({ default: m.CoffeeSalesPage })));
@@ -206,6 +205,9 @@ function AuthenticatedWorkbench({
   };
 
   const renderPage = () => {
+    if (location.pathname.replace(/\/$/, "") === "/coffee/inventory") {
+      return <Navigate replace to={{ pathname: "/coffee/inventory/finished", search: location.search, hash: location.hash }} />;
+    }
     switch (currentItem.path) {
       case "/cockpit":
         return <CockpitPage onNavigate={goPath} />;
@@ -290,8 +292,6 @@ function AuthenticatedWorkbench({
         return <CoffeePurchaseReceiptsPage key="receipts" mode="receipts" currentUser={user} onNotify={showToast} />;
       case "/coffee/purchase/records":
         return <CoffeePurchaseReceiptsPage key="records" mode="records" currentUser={user} onNotify={showToast} />;
-      case "/coffee/inventory":
-        return <CoffeeInventoryPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       case "/coffee/inventory/finished":
         return <CoffeeSimpleInventoryPage key="inv-fin" mode="finished" currentUser={user} onNotify={showToast} />;
       case "/coffee/inventory/gift":

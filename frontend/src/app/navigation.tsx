@@ -201,14 +201,6 @@ export const NAV_DOMAINS: NavDomain[] = [
         collapsible: true,
         items: [
           {
-            path: "/coffee/inventory",
-            label: "库存批次",
-            subtitle: "查看批次余量与成本",
-            icon: ic(ContainerOutlined),
-            domainKey: "coffee",
-            domainLabel: "咖啡项目",
-          },
-          {
             path: "/coffee/inventory/finished",
             label: "正品库存",
             subtitle: "咖啡正品按仓库 × SKU 实时结存与简单出库",
@@ -669,6 +661,9 @@ export function canonicalPath(pathname: string): string {
   switch (path) {
     case "/workbench":
       return "/";
+    case "/coffee/inventory":
+    case "/coffee/inventory/":
+      return "/coffee/inventory/finished";
     case "/coffee/procurement":
     case "/coffee/purchase/finished":
     case "/coffee/purchase/consumable":
