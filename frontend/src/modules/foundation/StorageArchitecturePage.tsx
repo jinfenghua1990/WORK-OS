@@ -2,7 +2,7 @@ import {
   ArrowDownOutlined, ArrowRightOutlined, CloudOutlined, DatabaseOutlined,
   DesktopOutlined, FileSearchOutlined, SafetyCertificateOutlined,
 } from "@ant-design/icons";
-import { Alert, Button, Card, Col, Row, Select, Space, Table, Tag, Typography } from "antd";
+import { Alert, Button, Card, Col, Row, Space, Table, Tag, Typography } from "antd";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import dayjs from "dayjs";
 import { l1Api, type EntityItem, type EvidenceFileItem } from "../../shared/api/l1";
@@ -134,7 +134,8 @@ function OriginalFileTrace({ onNavigate }: { onNavigate?: (path: string) => void
     { title: "上传入口", dataIndex: "file_category", key: "category", render: (value: string) => required.find((item) => item.value === normalize(value))?.label ?? value },
     { title: "数据期间", key: "period", render: (_: unknown, row: EvidenceFileItem) => row.period_ym ? row.period_ym + " · " + row.period_start + " ～ " + row.period_end : "非月度资料" },
     { title: "上传时间（北京时间）", dataIndex: "created_at", key: "created", render: (value: string) => formatBeijingTime(value) },
-    { title: "原始行数", key: "rows", render: (_: unknown, row: EvidenceFileItem) => row.processing?.total_rows ?? "待解析" },
+    { title: "原始行数", key: "rows", render: (_: unknown, row: EvidenceFileItem) => row.row_count ?? "待识别" },
+    { title: "工作表数", dataIndex: "sheet_count", key: "sheets", render: (value: number | null) => value ?? "—" },
     { title: "Cloudflare R2", key: "r2", render: (_: unknown, row: EvidenceFileItem) => row.storage_backend === "r2" ? <Tag color="success">已归档</Tag> : <Tag color="warning">非 R2：{row.storage_backend}</Tag> },
     { title: "Supabase Originals", key: "originals", render: (_: unknown, row: EvidenceFileItem) => row.processing ? <Tag color="warning">旧单库批次存在</Tag> : <Tag>待接入 / 待解析</Tag> },
     { title: "Supabase Business", key: "business", render: () => <Tag>待接入 / 待加工</Tag> },
@@ -266,8 +267,6 @@ export default function StorageArchitecturePage({ onNavigate }: { onNavigate?: (
           以上是逻辑数据流，实际由 WORK-OS 后端进行文件解析、数据库读写与校验，并非数据库之间直接互连。禁止跨库 SQL JOIN 或外键。
         </Paragraph>
       </Card>
-
-      <OriginalFileTrace onNavigate={onNavigate} />
 
       <Card size="small" title={<Space><FileSearchOutlined />日常读取路径</Space>}>
         <Row gutter={[12, 12]}>

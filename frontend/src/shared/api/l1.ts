@@ -213,6 +213,9 @@ export interface EvidenceFileItem {
   period_ym?: string | null;
   period_start?: string | null;
   period_end?: string | null;
+  row_count?: number | null;
+  sheet_count?: number | null;
+  column_count?: number | null;
   uploaded_by: number;
   verified_at: string | null;
   created_at: string;

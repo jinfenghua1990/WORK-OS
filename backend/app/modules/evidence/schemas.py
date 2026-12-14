@@ -34,6 +34,9 @@ class EvidenceFileOut(BaseModel):
     period_ym: str | None = None
     period_start: date | None = None
     period_end: date | None = None
+    row_count: int | None = None
+    sheet_count: int | None = None
+    column_count: int | None = None
     uploaded_by: int
     verified_at: datetime | None
     created_at: datetime

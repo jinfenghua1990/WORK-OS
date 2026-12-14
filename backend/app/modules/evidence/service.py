@@ -86,6 +86,9 @@ def archive_evidence_file(
     period_ym: str | None = None,
     period_start: date | None = None,
     period_end: date | None = None,
+    row_count: int | None = None,
+    sheet_count: int | None = None,
+    column_count: int | None = None,
 ) -> tuple[EvidenceFile, bool]:
     if not data:
         raise AppError("EMPTY_FILE", "禁止归档空文件", status_code=400)
@@ -113,7 +116,11 @@ def archive_evidence_file(
             existing.period_ym = period_ym
             existing.period_start = period_start
             existing.period_end = period_end
-        if (entity_id is not None and existing.entity_id == entity_id) or (period_ym and existing.period_ym == period_ym):
+        if existing.row_count is None and row_count is not None:
+            existing.row_count = row_count
+            existing.sheet_count = sheet_count
+            existing.column_count = column_count
+        if (entity_id is not None and existing.entity_id == entity_id) or (period_ym and existing.period_ym == period_ym) or (row_count is not None and existing.row_count == row_count):
             db.flush()
         write_audit_log(
             db,
@@ -129,6 +136,9 @@ def archive_evidence_file(
                 "period_start": period_start.isoformat() if period_start else None,
                 "period_end": period_end.isoformat() if period_end else None,
                 "entity_id": entity_id,
+                "row_count": row_count,
+                "sheet_count": sheet_count,
+                "column_count": column_count,
             },
             ip_address=actor.ip_address,
         )
@@ -147,6 +157,9 @@ def archive_evidence_file(
         period_ym=period_ym,
         period_start=period_start,
         period_end=period_end,
+        row_count=row_count,
+        sheet_count=sheet_count,
+        column_count=column_count,
         uploaded_by=actor.id,
         verified_at=datetime.now(timezone.utc),
     )
@@ -168,6 +181,9 @@ def archive_evidence_file(
             "period_ym": row.period_ym,
             "period_start": row.period_start.isoformat() if row.period_start else None,
             "period_end": row.period_end.isoformat() if row.period_end else None,
+            "row_count": row.row_count,
+            "sheet_count": row.sheet_count,
+            "column_count": row.column_count,
         },
         ip_address=actor.ip_address,
     )

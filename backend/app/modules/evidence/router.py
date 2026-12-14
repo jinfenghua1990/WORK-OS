@@ -13,6 +13,7 @@ from app.core.database import get_db
 from app.core.errors import AppError
 from app.core.storage import StorageBackend, get_storage_backend
 from app.modules.evidence import service
+from app.modules.evidence.original_view import original_grid
 from app.modules.evidence.original_view import original_grid, summarize_raw
 from app.modules.evidence.models import (
     EvidenceFile,
@@ -248,6 +249,24 @@ async def upload_evidence_file(
     if r2_only and len(data) > MAX_CENTRAL_ARCHIVE_BYTES:
         raise AppError("EVIDENCE_FILE_TOO_LARGE", "原始文件单文件不得超过 50 MB", status_code=413)
     filename = file.filename or "unnamed.bin"
+    row_count: int | None = None
+    sheet_count: int | None = None
+    column_count: int | None = None
+    if r2_only and filename.lower().endswith((".xlsx", ".csv", ".json")):
+        try:
+            first_sheet = original_grid(data, filename, sheet_index=0, offset=0, limit=1)
+            sheet_names = first_sheet.get("sheets") or ["Sheet1"]
+            sheet_count = len(sheet_names)
+            counts = [first_sheet.get("total_rows", 0)]
+            column_count = first_sheet.get("column_count")
+            for sheet_index in range(1, sheet_count):
+                sheet_info = original_grid(data, filename, sheet_index=sheet_index, offset=0, limit=1)
+                counts.append(sheet_info.get("total_rows", 0))
+                column_count = max(column_count or 0, sheet_info.get("column_count") or 0)
+            row_count = sum(counts)
+        except Exception:
+            # Keep the immutable original even if structural inspection is unsupported.
+            row_count = sheet_count = column_count = None
     ef, deduplicated = service.archive_evidence_file(
         db,
         storage,
@@ -260,6 +279,9 @@ async def upload_evidence_file(
         period_ym=period_ym,
         period_start=period_start,
         period_end=period_end,
+        row_count=row_count,
+        sheet_count=sheet_count,
+        column_count=column_count,
     )
 
     auto_batch: ImportBatch | None = None

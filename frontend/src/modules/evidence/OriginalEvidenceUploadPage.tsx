@@ -215,6 +215,7 @@ export function OriginalEvidenceUploadPage({ onNotify }: { onNotify: (message: s
       coverage: coverage.coveredDays,
       totalDays: coverage.totalDays,
       range: coverage.rangeLabel,
+      rowCountLabel: matching.length === 0 ? "—" : matching.every((file) => file.row_count != null) ? matching.reduce((sum, file) => sum + (file.row_count ?? 0), 0) : "部分待识别",
       complete: coverage.complete,
       status: matching.length === 0 ? "待上传" : coverage.complete ? "已覆盖申报范围 · 待解析核验" : "范围不完整",
     };
@@ -269,9 +270,15 @@ export function OriginalEvidenceUploadPage({ onNotify }: { onNotify: (message: s
       render: (value: number) => formatBytes(value),
     },
     {
-      title: "原始行数",
+      title: "原始行数（含表头）",
       key: "rows",
-      render: (_: unknown, record: EvidenceFileItem) => record.processing?.total_rows ?? "待解析",
+      render: (_: unknown, record: EvidenceFileItem) => record.row_count ?? "待识别",
+    },
+    {
+      title: "工作表数",
+      dataIndex: "sheet_count",
+      key: "sheets",
+      render: (value: number | null) => value ?? "—",
     },
     {
       title: "R2",
@@ -324,16 +331,16 @@ export function OriginalEvidenceUploadPage({ onNotify }: { onNotify: (message: s
           type={r2Ready ? "info" : "warning"}
           showIcon
           message="本页面只归档原件，不直接使用数据库内容"
-          description="文件二进制只写入 R2。数据库仅登记文件 ID、SHA-256、对象键、分类、申报期间和上传人等索引；上传不会解析原始行、写入 Supabase Originals 或触发 Supabase Business 计算。"
+          description="文件二进制只写入 R2。数据库仅登记文件 ID、SHA-256、对象键、分类、申报期间、工作表数和行数等索引元数据；表格只做内存中的只读结构计数，不保存原始行、不写入 Supabase Originals，也不触发 Supabase Business 计算。PDF、图片等非表格文件不做行数统计。"
         />
       </Card>
 
       <Row gutter={[12, 12]}>
         <Col xs={24} sm={8}>
-          <Card size="small"><Text type="secondary">已登记原始文件</Text><Title level={3} style={{ margin: "4px 0 0" }}>{files.length}</Title></Card>
+          <Card size="small"><Text type="secondary">最近加载文件</Text><Title level={3} style={{ margin: "4px 0 0" }}>{files.length}</Title></Card>
         </Col>
         <Col xs={24} sm={8}>
-          <Card size="small"><Text type="secondary">R2 原件</Text><Title level={3} style={{ margin: "4px 0 0" }}>{files.filter((file) => file.storage_backend === "r2").length}</Title></Card>
+          <Card size="small"><Text type="secondary">R2 原件（最近加载）</Text><Title level={3} style={{ margin: "4px 0 0" }}>{files.filter((file) => file.storage_backend === "r2").length}</Title></Card>
         </Col>
         <Col xs={24} sm={8}>
           <Card size="small"><Text type="secondary">当前月份</Text><Title level={3} style={{ margin: "4px 0 0" }}>{month}</Title></Card>
@@ -423,6 +430,7 @@ export function OriginalEvidenceUploadPage({ onNotify }: { onNotify: (message: s
             { title: "应覆盖期间", key: "expected", render: () => month + "-01 ～ " + dayjs(month + "-01").endOf("month").format("YYYY-MM-DD") },
             { title: "文件数", dataIndex: "count", key: "count" },
             { title: "已登记范围", dataIndex: "range", key: "range" },
+            { title: "原始行数", dataIndex: "rowCountLabel", key: "rowCount" },
             {
               title: "申报范围覆盖",
               key: "coverage",
@@ -446,7 +454,7 @@ export function OriginalEvidenceUploadPage({ onNotify }: { onNotify: (message: s
 
       <Card size="small" title="原始文件台账">
         <div className="wos-toolbar" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
-          <Text type="secondary">双击文件行或点击「查看」可预览 R2 原件；本页不会自动解析或加工。</Text>
+          <Text type="secondary">展示最近 200 份文件。双击文件行或点击「查看」可预览 R2 原件；上传时只做只读结构计数，不保存原始数据行。</Text>
           <Select
             value={filterCategory}
             style={{ minWidth: 180 }}
