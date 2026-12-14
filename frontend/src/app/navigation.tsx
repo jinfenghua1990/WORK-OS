@@ -194,14 +194,6 @@ export const NAV_DOMAINS: NavDomain[] = [
             domainKey: "coffee",
             domainLabel: "咖啡项目",
           },
-          {
-            path: "/coffee/invoices-in",
-            label: "采购进项发票",
-            subtitle: "采购取得发票：由财务分配至咖啡项目后领取及核对",
-            icon: ic(FileDoneOutlined),
-            domainKey: "coffee",
-            domainLabel: "咖啡项目",
-          },
         ],
       },
       {
@@ -261,10 +253,24 @@ export const NAV_DOMAINS: NavDomain[] = [
             domainKey: "coffee",
             domainLabel: "咖啡项目",
           },
+        ],
+      },
+      {
+        title: "发票收件箱",
+        collapsible: true,
+        items: [
+          {
+            path: "/coffee/invoices-in",
+            label: "取得发票（采购进项）",
+            subtitle: "接收会计发票池分配给咖啡业务的取得发票，领取后用于采购核对",
+            icon: ic(FileDoneOutlined),
+            domainKey: "coffee",
+            domainLabel: "咖啡项目",
+          },
           {
             path: "/coffee/invoices-out",
-            label: "销售销项发票",
-            subtitle: "查看已归属咖啡业务的开具发票；不与销售出库单强制关联",
+            label: "开具发票（销售销项）",
+            subtitle: "接收会计发票池分配给咖啡业务的开具发票；不与销售出库单强制关联",
             icon: ic(FileTextOutlined),
             domainKey: "coffee",
             domainLabel: "咖啡项目",

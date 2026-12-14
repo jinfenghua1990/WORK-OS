@@ -397,6 +397,18 @@ def run_conservative_auto_match(db: Session, source: PurchaseSource, actor_id: i
     db.flush()
 
 
+def personal_payment_status(*, is_personal: bool, payer_known: bool,
+                            expected_amount: Decimal | None, settled_amount: Decimal) -> str:
+    """Do not confuse generic supplier payments with personal reimbursement."""
+    if not is_personal:
+        return "not_required" if payer_known else "unknown"
+    if settled_amount <= 0:
+        return "unpaid"
+    if expected_amount is None or expected_amount <= 0:
+        return "unknown"
+    return "paid" if settled_amount >= expected_amount else "partial"
+
+
 def build_reconciliation_detail(
     db: Session,
     source: PurchaseSource,
@@ -426,6 +438,9 @@ def build_reconciliation_detail(
     inv_pending = False
     pay_active_total = Decimal("0")
     pay_pending = False
+    personal_paid_total = Decimal("0")
+    payer = db.get(Party, source.payer_party_id) if source.payer_party_id else None
+    personal_payer_id = payer.id if payer and ("employee" in payer.party_roles or payer.employee_user_id is not None) else None
 
     # Preload party names if needed
     party_ids: set[int] = set()
@@ -467,6 +482,12 @@ def build_reconciliation_detail(
     posted = set(db.scalars(select(JournalEntry.id).where(
         JournalEntry.id.in_([bt.journal_entry_id for bt in bt_map.values()]),
         JournalEntry.status == "posted", JournalEntry.entity_id == source.entity_id)))
+    active_personal_payers = {pa_map[lk.target_id].employee_party_id for lk in links
+                              if lk.link_kind == "personal_advance" and lk.status == "active"
+                              and lk.target_id in pa_map and pa_map[lk.target_id].status != "rejected"
+                              and (source.payer_party_id is None or pa_map[lk.target_id].employee_party_id == source.payer_party_id)}
+    if personal_payer_id is not None:
+        active_personal_payers.add(personal_payer_id)
     active_blues = {lk.target_id for lk in links if lk.link_kind == "invoice" and lk.status == "active"
                     and lk.target_id in inv_map and not inv_map[lk.target_id].is_red}
 
@@ -480,6 +501,9 @@ def build_reconciliation_detail(
             else:
                 pa_statuses.append(pa.status)
                 exp_statuses.append(pa.status)
+                if pa.status != "rejected" and (source.payer_party_id is None or pa.employee_party_id == source.payer_party_id):
+                    if pa.status == "settled":
+                        personal_paid_total += min(lk.linked_amount if lk.linked_amount is not None else pa.total_amount, pa.total_amount)
                 if pa.status == "settled":
                     pay_active_total += min(lk.linked_amount if lk.linked_amount is not None else pa.total_amount, pa.total_amount)
             if can_read:
@@ -570,7 +594,10 @@ def build_reconciliation_detail(
             elif (bt.claim_status in {"claimed_direct", "claimed_subledger"}
                   and bt.journal_entry_id in posted and bt.direction == "out"
                   and bt.claimed_subledger_item_id not in settled_items):
-                pay_active_total += min(lk.linked_amount if lk.linked_amount is not None else bt.amount, bt.amount)
+                actual_amount = min(lk.linked_amount if lk.linked_amount is not None else bt.amount, bt.amount)
+                pay_active_total += actual_amount
+                if bt.party_id in active_personal_payers:
+                    personal_paid_total += actual_amount
             else:
                 pay_pending = True
             if can_read:
@@ -636,6 +663,13 @@ def build_reconciliation_detail(
     else:
         pay_status = "unlinked"
 
+    personal_pay_status = personal_payment_status(
+        is_personal=bool(active_personal_payers),
+        payer_known=payer is not None,
+        expected_amount=paid_ref,
+        settled_amount=personal_paid_total,
+    )
+
     pending_cnt = sum(1 for lk in links if lk.status == "pending_confirm")
     active_cnt = sum(1 for lk in links if lk.status == "active")
     if pay_status == "paid" and inv_status == "linked" and pending_cnt == 0:
@@ -652,6 +686,7 @@ def build_reconciliation_detail(
             expense_status=exp_status,
             invoice_status=inv_status,
             payment_status=pay_status,
+            personal_payment_status=personal_pay_status,
             overall_status=overall,
             pending_confirm_count=pending_cnt,
             matched_count=active_cnt,

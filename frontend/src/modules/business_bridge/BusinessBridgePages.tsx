@@ -327,9 +327,9 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
     return <div className="wos-project-invoice-inbox">
       <div className="wos-page-header">
         <div className="wos-page-title-row" style={{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap"}}>
-          <h1 className="wos-page-title" style={{margin:0}}>{businessCode==="coffee"?(direction==="input"?"采购进项发票":"销售销项发票"):businessCode==="exhibition"?(direction==="input"?"取得发票":"开具发票"):"发票池"}</h1>
+          <h1 className="wos-page-title" style={{margin:0}}>{businessCode==="coffee"?(direction==="input"?"取得发票（采购进项）":"开具发票（销售销项）"):businessCode==="exhibition"?(direction==="input"?"取得发票":"开具发票"):"发票池"}</h1>
           <Space size={4} wrap>
-            <Tag color="default" style={{marginInlineEnd:0}}>{businessCode==="coffee"?"咖啡项目":businessCode==="exhibition"?"会务项目发票池":"自行车项目发票池"}</Tag>
+            <Tag color="default" style={{marginInlineEnd:0}}>{businessCode==="coffee"?"咖啡发票收件箱":businessCode==="exhibition"?"会务项目发票池":"自行车项目发票池"}</Tag>
             <Tag color="blue" style={{marginInlineEnd:0}}>共 {items.length}</Tag>
             {!salesReadOnly&&<><Tag color="orange" style={{marginInlineEnd:0}}>待领取 {items.filter(r=>r.claim_status==="unclaimed").length}</Tag>
             <Tag color="green" style={{marginInlineEnd:0}}>已领取 {items.filter(r=>r.claim_status==="claimed").length}</Tag>
@@ -375,7 +375,7 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
         }}
       />}
       {face&&<InvoicePreview data={face.data} loading={face.loading} error={face.error} close={()=>setFace(null)}
-        project={face.row.claim_targets.map(c=>`${c.code??""} ${c.name??""}`.trim()).filter(Boolean).join("、")||"未领取"}
+        project={face.row.claim_targets.map(c=>`${c.code??""} ${c.name??""}`.trim()).filter(Boolean).join("、")||(salesReadOnly?"无需领取":"未领取")}
         actions={<Button size="small" type="primary" onClick={()=>setFace(null)}>关闭</Button>}/>}
     </div>
 }

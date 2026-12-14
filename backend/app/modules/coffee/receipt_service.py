@@ -806,6 +806,16 @@ def list_direct_goods_receipts(
     incomplete_finance_count = sum(
         1 for r in serialized if not r.finance_summary or r.finance_summary.overall_status != "completed"
     )
+    # Counts cover all matching posted receipts, deduplicated by purchase source.
+    # Draft/reversed receipts are not current purchase obligations.
+    finance_sources = {r.purchase_source_id: r.finance_summary for r in serialized
+                       if r.status == "posted" and r.purchase_source_id is not None}
+    missing_invoice_count = sum(1 for summary in finance_sources.values()
+                                if summary is not None and summary.invoice_status != "linked")
+    missing_personal_payment_count = sum(1 for summary in finance_sources.values()
+                                         if summary is not None and summary.personal_payment_status in {"unpaid", "partial"})
+    unknown_personal_payment_count = sum(1 for summary in finance_sources.values()
+                                         if summary is None or summary.personal_payment_status == "unknown")
     total = len(serialized)
     start = (page - 1) * page_size
     return DirectGoodsReceiptListOut(
@@ -814,6 +824,9 @@ def list_direct_goods_receipts(
         draft_count=draft_count,
         posted_count=posted_count,
         incomplete_finance_count=incomplete_finance_count,
+        missing_invoice_count=missing_invoice_count,
+        missing_personal_payment_count=missing_personal_payment_count,
+        unknown_personal_payment_count=unknown_personal_payment_count,
         page=page,
         page_size=page_size,
     )
