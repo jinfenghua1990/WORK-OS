@@ -23,6 +23,7 @@ from app.modules.treasury.models import (
 from app.modules.ledger.models import JournalEntry
 
 from .models import CoffeePurchaseFinanceLink, GoodsReceipt, PurchaseSource
+from .invoice_pool import coffee_invoice_cap
 from .schemas import (
     FinanceCandidateOut,
     FinanceCheckSummaryOut,
@@ -100,8 +101,13 @@ def _upsert_auto_link(
 ) -> None:
     model = {"invoice": Invoice, "bank_tx": BankTransaction, "personal_advance": PersonalAdvance,
              "operating_expense": OperatingExpense}[link_kind]
+    if link_kind == "invoice":
+        from app.modules.business_bridge.router import lock_invoice_families
+        lock_invoice_families(db, [target_id])
     target = db.get(model, target_id, with_for_update=True, populate_existing=True)
     if not target or target.currency_code != "CNY" or source.currency_code != "CNY":
+        return
+    if link_kind == "invoice" and coffee_invoice_cap(db, target) <= 0:
         return
     if status == "active" and (not linked_amount or linked_amount > _available(db, link_kind, target, source.id)):
         status, match_mode = "pending_confirm", "candidate"
@@ -147,13 +153,7 @@ def _available(db, kind, target, exclude_source_id=None):
     if target.currency_code != "CNY":
         return Decimal("0")
     if kind == "invoice":
-        if target.tax_status == "void":
-            return Decimal("0")
-        total = abs(target.total_amount)
-        if not target.is_red:
-            total -= db.scalar(select(func.sum(func.abs(Invoice.total_amount))).where(
-                Invoice.original_invoice_id == target.id, Invoice.is_red.is_(True),
-                Invoice.tax_status != "void")) or Decimal("0")
+        total = coffee_invoice_cap(db, target)
     elif kind == "personal_advance":
         total = target.total_amount if target.status != "rejected" else Decimal("0")
     else:
@@ -564,7 +564,10 @@ def build_reconciliation_detail(
                     if inv.original_invoice_id not in active_blues:
                         inv_active_total -= abs(eff_amt)
                 else:
-                    inv_active_total += min(eff_amt, _invoice_available_amount(db, inv, source.id))
+                    eligible = _invoice_available_amount(db, inv, source.id)
+                    if eligible <= 0 and coffee_invoice_cap(db, inv) <= 0 and inv.tax_status != "void":
+                        inv_pending = True
+                    inv_active_total += min(eff_amt, eligible)
             if can_read:
                 out_links.append(
                     FinanceLinkRecordOut(
@@ -755,10 +758,14 @@ def search_finance_candidates(
                 )
             )
     elif kind == "invoice":
+        from app.modules.business_bridge.models import alloc
+        from .invoice_pool import coffee_lines
         q = select(Invoice).where(
             Invoice.entity_id == eid,
             Invoice.direction == "input",
-            Invoice.tax_status != "void",
+            Invoice.tax_status != "void", Invoice.is_red.is_(False),
+            select(alloc.c.id).where(alloc.c.invoice_id == Invoice.id, alloc.c.active.is_(True),
+                alloc.c.business_line_id.in_(coffee_lines())).exists(),
         ).order_by(Invoice.id.desc())
         if kw:
             q = q.where(
@@ -768,6 +775,9 @@ def search_finance_candidates(
             )
         rows = db.execute(q.limit(30)).scalars().all()
         for r in rows:
+            available = _invoice_available_amount(db, r, source.id)
+            if available <= 0:
+                continue
             out.append(
                 FinanceCandidateOut(
                     link_kind="invoice",
@@ -775,7 +785,7 @@ def search_finance_candidates(
                     doc_no=r.invoice_no,
                     doc_date=r.issue_date.isoformat(),
                     party_name=r.counterparty_name,
-                    amount=str(quantize_money(r.total_amount)),
+                    amount=str(quantize_money(available)),
                     live_status=r.tax_status,
                     live_status_label=_inv_status_label(r),
                     memo=r.remark,
@@ -817,8 +827,18 @@ def create_manual_finance_link(
     source: PurchaseSource,
     payload: FinanceLinkCreateRequest,
     actor: CurrentUser,
+    *,
+    project_claim: bool = False,
 ) -> FinanceLinkRecordOut:
-    _require_finance_write(actor)
+    if project_claim:
+        from app.modules.business_bridge.router import check_scope
+        from .invoice_pool import coffee_lines
+        line_id = db.scalar(coffee_lines())
+        if payload.link_kind != "invoice" or line_id is None:
+            raise AppError("FORBIDDEN", "仅咖啡项目取得发票可通过收件箱领取", status_code=403)
+        check_scope(db, actor, source.entity_id, line_id, True)
+    else:
+        _require_finance_write(actor)
     eid = source.entity_id
     kind = payload.link_kind
     tid = payload.target_id
@@ -841,13 +861,26 @@ def create_manual_finance_link(
         if linked_amt is None:
             linked_amt = Decimal(target.amount)
     elif kind == "invoice":
+        from app.modules.business_bridge.router import lock_invoice_families
+        lock_invoice_families(db, [tid])
         target = db.get(Invoice, tid, with_for_update=True, populate_existing=True)
         if not target or target.entity_id != eid or target.direction != "input":
             raise AppError("TARGET_NOT_FOUND", "取得发票不存在或不属于当前经营主体", status_code=404)
         if target.tax_status == "void":
             raise AppError("VOID_INVOICE", "作废发票不可关联", status_code=409)
+        if source.currency_code != "CNY" or target.currency_code != "CNY":
+            raise AppError("CURRENCY_UNSUPPORTED", "咖啡采购发票核对仅支持人民币", status_code=409)
+        if target.is_red:
+            raise AppError("RED_INVOICE_LINK", "红票随原蓝票冲减，不单独领取到采购订单", status_code=409)
+        if coffee_invoice_cap(db, target) <= 0:
+            raise AppError("COFFEE_INVOICE_NOT_ALLOCATED", "发票未分配到咖啡业务或已无可用金额，请先在会计发票池核对", status_code=409)
         if linked_amt is None:
-            linked_amt = abs(target.total_amount)
+            existing_amount = db.scalar(select(CoffeePurchaseFinanceLink.linked_amount).where(
+                CoffeePurchaseFinanceLink.purchase_source_id == source.id,
+                CoffeePurchaseFinanceLink.link_kind == "invoice",
+                CoffeePurchaseFinanceLink.target_id == tid,
+                CoffeePurchaseFinanceLink.status != "released"))
+            linked_amt = existing_amount if existing_amount is not None else _available(db, kind, target, source.id)
     elif kind == "bank_tx":
         target = db.get(BankTransaction, tid, with_for_update=True, populate_existing=True)
         if not target or target.entity_id != eid or target.direction != "out":
@@ -909,7 +942,7 @@ def create_manual_finance_link(
         ip_address=actor.ip_address,
     )
     db.commit()
-    detail = build_reconciliation_detail(db, source, actor, auto_refresh=False)
+    detail = build_reconciliation_detail(db, source, None if project_claim else actor, auto_refresh=False)
     for rec in detail.links:
         if rec.id == lk.id:
             return rec
@@ -924,6 +957,10 @@ def release_finance_link(
     actor: CurrentUser,
 ) -> None:
     _require_finance_write(actor)
+    candidate = db.get(CoffeePurchaseFinanceLink, link_id)
+    if candidate and candidate.purchase_source_id == source.id and candidate.link_kind == "invoice":
+        from app.modules.business_bridge.router import lock_invoice_families
+        lock_invoice_families(db, [candidate.target_id])
     lk = db.execute(
         select(CoffeePurchaseFinanceLink)
         .where(

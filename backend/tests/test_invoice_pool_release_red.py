@@ -246,10 +246,11 @@ def test_finance_list_filters_by_line_and_claim_status(pool_client):
     _allocate(c, a, [{"business_line_id": ex, "net": "100", "tax": "13"}])
     _allocate(c, b, [{"business_line_id": cof, "net": "100", "tax": "13"}])
 
-    q = {"entity_id": eid, "business_line_id": cof}
+    q = {"entity_id": eid, "business_line_id": ex}
     aid = _pool(c, q)[0]["id"]
     tid = _target(c, q, "ZH-" + token)
-    c.post(BASE + "/project/claims", json={**q, "target_id": tid, "allocation_ids": [aid], "reason": "归集"})
+    claimed = c.post(BASE + "/project/claims", json={**q, "target_id": tid, "allocation_ids": [aid], "reason": "归集"})
+    assert claimed.status_code == 200, claimed.text
 
     def numbers(params):
         r = c.get(BASE + "/finance/invoices", params={"direction": "input", "entity_id": eid, **params})
@@ -258,10 +259,10 @@ def test_finance_list_filters_by_line_and_claim_status(pool_client):
 
     assert numbers({"business_line_id": cof}) == {token + "F2"}
     assert numbers({"business_line_id": ex}) == {token + "F1"}
-    assert numbers({"claim_status": "claimed"}) == {token + "F2"}
-    assert numbers({"claim_status": "available"}) == {token + "F1"}
+    assert numbers({"claim_status": "claimed"}) == {token + "F1"}
+    assert numbers({"claim_status": "available"}) == {token + "F2"}
     assert numbers({"claim_status": "unassigned_business"}) == {token + "F3"}
-    assert numbers({"target_id": tid}) == {token + "F2"}
+    assert numbers({"target_id": tid}) == {token + "F1"}
 
     row = next(x for x in c.get(BASE + "/finance/invoices",
                                 params={"direction": "input", "entity_id": eid, "claim_status": "claimed"}).json())
@@ -403,3 +404,96 @@ def test_coffee_output_view_is_separate_and_read_only(pool_client):
     assert row["claim_status"] == "not_required"
     assert Decimal(str(row["net"])) == Decimal("100")
     assert c.get(BASE + "/project/inbox", params={**q, "direction": "output", "claim": "unclaimed"}).status_code == 422
+
+
+def test_coffee_allocation_claims_real_purchase_and_updates_receipt(pool_client):
+    from test_coffee_purchase_receipts import _setup_entity_wh_items
+    client, _ = pool_client
+    _login(client, "test_owner")
+    token = secrets.token_hex(4)
+    ctx = _setup_entity_wh_items(client, token)
+    eid = ctx["entity_id"]
+    lines = {x["code"]: x["id"] for x in client.get("/api/v1/foundation/business-lines").json()}
+    q = {"entity_id": eid, "business_line_id": lines["coffee"]}
+
+    def purchase(suffix, amount):
+        result = client.post("/api/v1/coffee/direct-goods-receipts", json={
+            "entity_id": eid, "warehouse_id": ctx["wh"]["id"], "receipt_date": "2026-12-10",
+            "source": {"platform_code": "pdd", "platform_order_no": "PDD-" + token + suffix,
+                       "paid_amount": amount},
+            "lines": [{"item_id": ctx["fin"]["id"], "qty_received": "1", "unit_cost": amount}]})
+        assert result.status_code == 200, result.text
+        receipt = result.json()
+        posted = client.post(f"/api/v1/coffee/direct-goods-receipts/{receipt['id']}/confirm")
+        assert posted.status_code == 200, posted.text
+        return receipt["purchase_source_id"]
+
+    one, two = purchase("-1", "40.00"), purchase("-2", "27.80")
+    iid = _invoice(client, eid, token + "COFIN", "100", "13")
+    assert _pool(client, q) == []
+    manual = client.post(f"/api/v1/coffee/purchase-sources/{one}/finance-links", json={
+        "link_kind":"invoice", "target_id":iid, "linked_amount":"40", "match_basis":"尚未分配"})
+    assert manual.status_code == 409, manual.text
+    _allocate(client, iid, [{"business_line_id":lines["coffee"],"net":"60","tax":"7.80"},
+                           {"business_line_id":lines["exhibition"],"net":"40","tax":"5.20"}])
+    row = _pool(client, q)[0]
+    assert row["invoice_id"] == iid
+    assert Decimal(row["coffee_available_amount"]) == Decimal("67.80")
+    options = client.get(BASE + "/project/coffee-purchase-sources", params={**q,"search":token})
+    assert options.status_code == 200, options.text
+    assert {x["id"] for x in options.json()} == {one, two}
+
+    def claim(source_id, amount):
+        return client.post(BASE + "/project/coffee-purchase-claims", json={
+            **q, "allocation_id":row["id"], "purchase_source_id":source_id,
+            "amount":amount, "reason":"领取至采购订单"})
+
+    _login(client, "test_reader")
+    denied = claim(one, "40.00")
+    assert denied.status_code == 403, denied.text
+    _login(client, "test_owner")
+    first = claim(one, "40.00")
+    assert first.status_code == 200, first.text
+    same = claim(one, "40.00")
+    assert same.status_code == 200 and same.json()["link_id"] == first.json()["link_id"], same.text
+    pending = _pool(client, q)[0]
+    assert Decimal(pending["coffee_available_amount"]) == Decimal("27.80")
+    assert len(pending["coffee_purchase_links"]) == 1
+    too_much = claim(two, "27.81")
+    assert too_much.status_code == 409, too_much.text
+    second = claim(two, "27.80")
+    assert second.status_code == 200, second.text
+    assert _pool(client, q) == []
+    claimed = _pool(client, q, claim="claimed")[0]
+    assert Decimal(claimed["coffee_linked_amount"]) == Decimal("67.80")
+    assert {x["source_id"] for x in claimed["coffee_purchase_links"]} == {one, two}
+    for source in (one, two):
+        recon = client.get(f"/api/v1/coffee/purchase-sources/{source}/finance-reconciliation")
+        assert recon.status_code == 200, recon.text
+        assert recon.json()["summary"]["invoice_status"] == "linked"
+        assert recon.json()["summary"]["payment_status"] != "paid"
+    receipts = client.get("/api/v1/coffee/direct-goods-receipts", params={"entity_id":eid})
+    assert receipts.status_code == 200, receipts.text
+    assert receipts.json()["missing_invoice_count"] == 0
+
+    finance = client.get(BASE + f"/finance/invoices/{iid}").json()
+    assert finance["allocations"][0]["invoice_id"] == iid
+    coffee = next(a for a in finance["allocations"] if a["business_line_code"]=="coffee")
+    assert coffee["claim_status"]=="claimed"
+    refused = client.put(BASE + f"/finance/invoices/{iid}/allocations",json={
+        "version":finance["version"],"reason":"尝试撤回已领取归属","splits":[]})
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["code"]=="COFFEE_PURCHASE_LINKED"
+
+    release = client.post(f"/api/v1/coffee/purchase-sources/{one}/finance-links/{first.json()['link_id']}/release",
+        json={"reason":"测试撤回关联"})
+    assert release.status_code == 200, release.text
+    again = _pool(client,q)[0]
+    assert Decimal(again["coffee_available_amount"]) == Decimal("40.00")
+    assert client.get("/api/v1/coffee/direct-goods-receipts",params={"entity_id":eid}).json()["missing_invoice_count"] == 1
+    rid = _invoice(client, eid, token + "COFRED", "-10", "-1.30", red=True, original_id=iid)
+    _allocate(client, rid, [{"business_line_id":lines["coffee"],"net":"-10","tax":"-1.30"}])
+    adjusted = next(x for x in _pool(client,q,claim="all") if x["invoice_id"]==iid)
+    assert Decimal(adjusted["coffee_available_amount"]) == Decimal("28.70")
+    red = next(x for x in _pool(client,q,claim="all") if x["invoice_id"]==rid)
+    assert red["claim_status"]=="not_required"
