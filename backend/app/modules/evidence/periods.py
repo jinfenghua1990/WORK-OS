@@ -81,6 +81,38 @@ def inferred_code(start, end):
 
 def inspect_upload(data, filename, category, code=None):
     kind = kind_for(category)
+    if not kind and category in ("purchase_inbound_finished", "purchase_inbound_consumable"):
+        if code is not None:
+            bounds(code)
+        if not data:
+            raise AppError("EMPTY_FILE", "不能导入空文件", status_code=422)
+        try:
+            from app.modules.coffee.receipt_service import _normalize_procurement_rows, _parse_erp_rows
+            from app.modules.coffee.service import _parse_iso_date
+            norm_rows = _normalize_procurement_rows(_parse_erp_rows(data, filename))
+            valid_dates = [
+                d for d in (
+                    _parse_iso_date(r.get("入库日期") or r.get("入库时间") or r.get("创建时间"))
+                    for r in norm_rows
+                ) if d is not None
+            ]
+        except AppError:
+            valid_dates = []
+        except Exception:
+            valid_dates = []
+        if valid_dates:
+            start, end = min(valid_dates), max(valid_dates)
+            resolved = code or inferred_code(start, end)
+            return {
+                "period_start": start,
+                "period_end": end,
+                "period_rows": len(norm_rows),
+                "period_code": resolved,
+                "period_source": "validated_upload",
+            }
+        if code is not None:
+            return {"period_code": code, "period_source": "declared_only"}
+        raise AppError("PERIOD_PARSE_FAILED", "无法解析采购入库单日期，请核对文件格式或手动选择期间", status_code=422)
     if not kind:
         bounds(code)
         return {"period_code": code, "period_source": "declared_only"}

@@ -220,19 +220,22 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, roles =
         return { ok: false, error: `${file.name}：${msg}` };
       }
     }
-    const manual = !["auto","bank_statement","invoice_input","invoice_output","sales_ledger"].includes(uploadKind);
+    const autoDetectedTypes = ["auto","bank_statement","invoice_input","invoice_output","sales_ledger"];
+    const isPurchaseAuto = ["purchase_inbound_finished","purchase_inbound_consumable"].includes(uploadKind);
+    const manual = !autoDetectedTypes.includes(uploadKind) && !isPurchaseAuto;
     if (manual && !(period === "INIT" || /^\d{4}-\d{2}$/.test(period))) {
       const msg = "请在文件清单中选择归档月份或历史初始化";
       if (!isBatch) { setUploadName(file.name); setUploadError(msg); }
       return { ok: false, error: `${file.name}：${msg}` };
     }
     try {
-      const periodCode = uploadKind === "sales_ledger" ? undefined
+      const periodCode = uploadKind === "sales_ledger" || isPurchaseAuto ? undefined
         : period === "INIT" || /^\d{4}-\d{2}$/.test(period) ? period : undefined;
-      const result = await l1Api.uploadEvidence(file, manual || uploadKind === "auto" ? uploadKind : "auto:" + uploadKind, false, true, periodCode);
+      const uploadCategoryArg = uploadKind === "auto" ? "auto" : autoDetectedTypes.includes(uploadKind) ? "auto:" + uploadKind : uploadKind;
+      const result = await l1Api.uploadEvidence(file, uploadCategoryArg, isPurchaseAuto, true, periodCode);
       const original = result.file;
       const normalizedKind = original.file_category.replace(/^import_/, "");
-      if (["sales_ledger", "bank_statement", "invoice_input", "invoice_output"].includes(normalizedKind)
+      if (["sales_ledger", "bank_statement", "invoice_input", "invoice_output", "purchase_inbound_finished", "purchase_inbound_consumable"].includes(normalizedKind)
           && (!result.auto_processed_batch || result.auto_processed_batch.batch_type === "archive_raw")) {
         result.archive_parse_error ||= "未生成业务批次，请查看处理状态。";
       }
@@ -382,7 +385,7 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, roles =
             <div className="library-drop">
               <span className="library-cloud"><CloudUploadOutlined /></span>
               <div><strong>{uploading?(uploadName || "正在上传并核验…"):categoryUploadTypes.length>1?t.label:"拖放文件到这里（支持一次多选）"}</strong>
-                <small>{["bank_statement","sales_ledger","invoice_input","invoice_output"].includes(t.value)?"自动识别类型及归属期间":"按所选期间归档"}</small>
+                <small>{["bank_statement","sales_ledger","invoice_input","invoice_output"].includes(t.value)?"自动识别类型及归属期间":["purchase_inbound_finished","purchase_inbound_consumable"].includes(t.value)?"自动识别归属期间并入库":"按所选期间归档"}</small>
               </div>
               <span className="library-choose">选择文件</span>
             </div>

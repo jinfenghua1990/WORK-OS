@@ -437,6 +437,7 @@ async def upload_evidence_file(
 ) -> EvidenceUploadResponse:
     if file_category == CONTRACT_CATEGORY:
         raise AppError("CONTRACT_ATTACHMENT_ROUTE", "请从具体会议合同上传附件", status_code=422)
+    requested_auto_process = auto_process
     if require_r2:
         if storage.backend_name != "r2":
             raise AppError("R2_REQUIRED", "当前未配置 R2 原件库，不能从原始凭证架构导入", status_code=409)
@@ -498,6 +499,47 @@ async def upload_evidence_file(
                 if preview["status"] == "validated" and not preview.get("errors"):
                     invoice_import.confirm(db, storage, preview["batch_id"], actor)
                 auto_batch = db.get(ImportBatch, preview["batch_id"])
+            elif normalized_cat in ("purchase_inbound_finished", "purchase_inbound_consumable") and requested_auto_process:
+                from app.modules.coffee import receipt_service
+                from app.modules.coffee.models import Warehouse
+                from app.modules.foundation.models import Entity
+                target_entity_id = ef.entity_id
+                if target_entity_id is None:
+                    target_entity_id = db.scalar(
+                        select(Entity.id).where(Entity.is_active.is_(True)).order_by(Entity.id).limit(1)
+                    )
+                if target_entity_id is not None:
+                    norm_rows = receipt_service._normalize_procurement_rows(receipt_service._parse_erp_rows(data, filename))
+                    wh_names = list(dict.fromkeys([r.get("入库仓库", "").strip() for r in norm_rows if r.get("入库仓库", "").strip()]))
+                    wh_stmt = select(Warehouse).where(Warehouse.entity_id == target_entity_id, Warehouse.is_active.is_(True))
+                    if len(wh_names) == 1:
+                        wh = db.scalar(wh_stmt.where(Warehouse.name == wh_names[0]).limit(1))
+                    elif not wh_names:
+                        wh = db.scalar(wh_stmt.order_by(Warehouse.id).limit(1))
+                    else:
+                        raise AppError("WAREHOUSE_AMBIGUOUS", f"文件包含多个收货仓库（{'、'.join(wh_names)}），请在采购入库页面分仓导入", status_code=400)
+                    if wh is None:
+                        raise AppError("WAREHOUSE_NOT_FOUND", f"找不到匹配的收货仓库：{'、'.join(wh_names) or '无可用仓库'}", status_code=400)
+                    receipt_service.import_erp_goods_receipts(
+                        db,
+                        entity_id=target_entity_id,
+                        warehouse_id=wh.id,
+                        raw_bytes=data,
+                        filename=filename,
+                        dry_run=False,
+                        auto_confirm=True,
+                        item_type=("consumable" if normalized_cat == "purchase_inbound_consumable" else "finished"),
+                        actor=actor,
+                        storage=storage,
+                    )
+                    receipt_batch = db.scalar(
+                        select(ImportBatch).where(
+                            ImportBatch.evidence_file_id == ef.id,
+                            ImportBatch.batch_type == "erp_goods_receipt",
+                        ).order_by(ImportBatch.id.desc()).limit(1)
+                    )
+                    if receipt_batch is not None:
+                        auto_batch = receipt_batch
         except AppError as exc:
             db.rollback()
             archive_parse_error = exc.message
