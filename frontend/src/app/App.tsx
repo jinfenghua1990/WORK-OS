@@ -481,22 +481,10 @@ function AuthenticatedWorkbench({
   );
 }
 
-// A new visit starts at login. The tab marker alone never grants access.
 const activeTab = "workos.active-user";
 
-function resumeOnRefresh(profile: UserProfile | null) {
-  if (!profile) return null;
-  try {
-    const navigation = performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined;
-    return navigation?.type === "reload" && sessionStorage.getItem(activeTab) === String(profile.id)
-      ? profile : null;
-  } catch {
-    return null;
-  }
-}
-
 export default function App({ initialUser }: { initialUser: UserProfile | null }) {
-  const [user, setUser] = useState(() => resumeOnRefresh(initialUser));
+  const [user, setUser] = useState<UserProfile | null>(initialUser);
 
   useEffect(() => {
     try {

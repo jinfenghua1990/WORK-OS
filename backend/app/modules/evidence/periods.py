@@ -177,8 +177,8 @@ def detect_category(data, filename, entities):
             headers.intersection(("货品编号", "货品编码", "SKU", "商家编码", "sku_code")))
         bank = bool(headers.intersection(("交易日期", "交易时间", "记账日期", "交易日", "tx_date"))) and bool(
             headers.intersection(("流水号", "银行流水号", "交易流水号", "交易序号", "交易参考号", "收支方向", "借贷方向",
-                                  "收入金额", "支出金额", "借方发生额", "贷方发生额", "贷方金额", "借方金额"))) and bool(
-            headers.intersection(("金额", "交易金额", "amount", "收入金额", "支出金额", "贷方发生额", "借方发生额", "借方金额", "贷方金额")))
+                                  "收入金额", "支出金额", "汇入金额", "汇出金额", "借方发生额", "贷方发生额", "贷方金额", "借方金额"))) and bool(
+            headers.intersection(("金额", "交易金额", "amount", "收入金额", "支出金额", "汇入金额", "汇出金额", "贷方发生额", "借方发生额", "借方金额", "贷方金额")))
         if sales and not bank:
             if not filename.lower().endswith(".xlsx"):
                 raise AppError("UNSUPPORTED_SALES_FORMAT", "销售单明细账仅接受约定的 XLSX 文件", status_code=422)
