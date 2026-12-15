@@ -855,6 +855,7 @@ export function CoffeeSalesPage({ onNotify, detailMode = false }: CoffeePageProp
         {detailMode ? (
           <ConfigurableTable
             tableKey="coffee_sales_all_lines"
+            defaultPageSize={0}
             rows={pageLines}
             rowKey={({line}) => line.id}
             emptyText={loading ? "正在读取销售单明细…" : scopeReady ? "没有符合条件的销售单明细" : "读取失败，请刷新重试"}
@@ -883,6 +884,7 @@ export function CoffeeSalesPage({ onNotify, detailMode = false }: CoffeePageProp
           />
         ) : <ConfigurableTable
           tableKey="coffee_sales_orders"
+          defaultPageSize={0}
           rows={pageOrders}
           rowKey={(order) => order.id}
           emptyText={loading ? "正在读取销售单…" : scopeReady ? "没有符合条件的销售单" : "读取失败，请刷新重试"}
