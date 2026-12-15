@@ -8,6 +8,17 @@ import { loadArchiveRows, originalsOnly } from "../evidence/processing";
 import MonthlyEvidenceOverview from "../evidence/MonthlyEvidenceOverview";
 import "./archive-library.css";
 
+function postedSummary(batch: NonNullable<ArchiveBatchItem["batch"]>) {
+  const sync = batch.summary_json?.business_sync as Record<string, number> | undefined;
+  if (sync && batch.batch_type === "sales_ledger") {
+    return "销售单入库 " + sync.orders_created + " 单，明细 " + sync.lines_created + " 行，跳过重复 " + sync.orders_skipped_duplicate + " 单";
+  }
+  if (sync && batch.batch_type === "bank_statement") {
+    return "银行流水入库 " + sync.bank_transactions_created + " 条，跳过重复 " + sync.bank_transactions_skipped + " 条";
+  }
+  return "已入库";
+}
+
 function fileSize(bytes: number) {
   return bytes >= 1048576 ? (bytes / 1048576).toFixed(1)+" MB" : (bytes / 1024).toFixed(1)+" KB";
 }
@@ -237,7 +248,7 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, roles =
         const batch = result.auto_processed_batch;
         const statusSuffix = batch && batch.batch_type !== "archive_raw"
           ? (batch.status === "posted"
-            ? "，已自动校验并入库"
+            ? "，" + postedSummary(batch)
             : batch.status === "dedup_archived"
               ? "，已自动全量去重归档"
               : "，已自动校验（含异常或预警，可点文件名查看详情）")
@@ -255,7 +266,7 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, roles =
     try {
       const batch = await l1Api.processEvidenceFile(file.id, kind);
       setUploadSuccess(batch.status === "posted" || batch.status === "dedup_archived");
-      setNotice(file.original_filename + " · " + (batch.status === "posted" ? "已入库" :
+      setNotice(file.original_filename + " · " + (batch.status === "posted" ? postedSummary(batch) :
         batch.status === "dedup_archived" ? "已去重" : "请查看批次明细并核对预警或错误"));
     } catch (e) { setUploadError(e instanceof Error ? e.message : "业务入库失败"); }
     finally { setResuming(null); setRefresh(n => n + 1); }
@@ -365,7 +376,7 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, roles =
               else if (b.status === "validated" || b.status === "confirmed") { color = "orange"; text = "待核对"; }
               else if (b.status === "uploaded" || b.status === "mapped") { color = "blue"; text = "处理中"; }
               const tag = <Tag color={color} style={{marginInlineEnd:0,cursor:canOpen?"pointer":"default"}} onClick={canOpen ? (e)=>{e.stopPropagation();setDetailBatchId(b.id);} : undefined}>{text}</Tag>;
-              return canOpen ? <Tooltip title="点击查看批次明细">{tag}</Tooltip> : tag;
+              return canOpen ? <Tooltip title={b.status === "posted" ? postedSummary(b) + " · 点击查看批次明细" : "点击查看批次明细"}>{tag}</Tooltip> : tag;
             }},
             {title:"导入时间（北京）",width:168,render:(_,r)=>fmt(r.file.created_at)},
             {title:"操作",width:108,align:"center",render:(_,r)=><Space size={6}>

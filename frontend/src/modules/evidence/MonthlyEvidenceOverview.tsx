@@ -52,12 +52,13 @@ export default function MonthlyEvidenceOverview({year, period, category, refresh
       return <span className="library-state done"><CheckCircleFilled/>无发生</span>;
     if (!c?.files) return <span className="library-state empty"><MinusCircleOutlined/>{future(p)?"未开始":"未上传"}</span>;
     const done = c.processed === c.files;
-    const warn = c.verified !== c.files;
+    const pending = [...core, "sales_ledger"].includes(k) && !done;
+    const warn = c.verified !== c.files || pending;
     const state = c.errors ? "error" : done ? "done" : warn ? "warn" : "saved";
     return <Tooltip title={`已入库或去重 ${c.processed} / ${c.files} 份`}>
       <span className={"library-state "+state}>
         {c.errors ? <ExclamationCircleFilled/> : done ? <CheckCircleFilled/> : warn ? <ClockCircleFilled/> : <FolderFilled/>}
-        {c.errors ? "异常" : done ? "已加工" : warn ? "待核验" : "已归档"} {c.files}
+        {c.errors ? "异常" : done ? "已加工" : pending ? "待入库" : warn ? "待核验" : "已归档"} {pending && !c.errors ? c.files - c.processed : c.files}
       </span>
     </Tooltip>;
   };

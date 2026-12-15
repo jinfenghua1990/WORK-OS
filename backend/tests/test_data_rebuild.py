@@ -122,6 +122,49 @@ def test_invoice_rebuild_original_preserved_and_rollback(ctx, monkeypatch, direc
     assert db.get(Invoice, new.id) is not None
 
 
+def test_r2_sales_upload_recovery_with_multiple_lines_and_replay(ctx):
+    from io import BytesIO
+    from openpyxl import Workbook
+    from app.modules.evidence.sales_template import SALES_HEADERS, SALES_SHEET
+
+    db, storage, entity, actor = ctx
+    storage.backend_name = "r2"  # Keep bytes in the isolated fixture.
+    token = secrets.token_hex(5)
+    book = Workbook()
+    sheet = book.active
+    sheet.title = SALES_SHEET
+    sheet.append(SALES_HEADERS)
+    for order, amount in ((1, "12.34"), (1, "1.00"), (2, "5.00")):
+        row = {"下单时间": "2026-11-10", "订单编号": f"{token}-{order}", "销售渠道": "测试店",
+               "货品编号": token, "货品名称": "咖啡", "数量": "1", "分摊后金额": amount}
+        sheet.append([row.get(col, "") for col in SALES_HEADERS])
+    data = BytesIO()
+    book.save(data)
+    ef, _ = evidence.archive_evidence_file(
+        db, storage, data=data.getvalue(), filename="sales-202611.xlsx", content_type="application/xlsx",
+        file_category="sales_ledger", entity_id=entity.id, actor=actor,
+    )
+    raw = evidence.process_archived_evidence_file(
+        db, storage, evidence_file=ef, batch_type="archive_raw", actor=actor, auto_process=False,
+    )
+    assert raw.total_rows == 3
+    for _ in range(2):
+        batch = evidence.process_archived_evidence_file(
+            db, storage, evidence_file=ef, batch_type="sales_ledger", actor=actor,
+        )
+        assert batch.status == "posted"
+        assert batch.summary_json["business_sync"]["orders_created"] == 2
+        assert batch.summary_json["business_sync"]["lines_created"] == 3
+    orders = db.scalars(select(SalesOrderLedger).where(SalesOrderLedger.entity_id == entity.id)).all()
+    assert len(orders) == 2
+    assert sum(o.total_sales_amount for o in orders) == Decimal("18.34")
+    lines = db.scalars(select(SalesOrderLedgerLine).where(
+        SalesOrderLedgerLine.sales_order_id.in_([o.id for o in orders]))).all()
+    assert len(lines) == 3
+    assert len({line.item_id for line in lines}) == 1
+    assert len(db.scalars(select(ImportBatch).where(ImportBatch.evidence_file_id == ef.id)).all()) == 2
+
+
 def make_sales_batch(db, storage, entity, actor, token):
     csv = f"订单号,下单时间,订单状态,货品编码,货品名称,数量,实付金额\n{token},2026-03-02,已完成,SKU-{token},咖啡,2,50\n".encode()
     ef, _ = evidence.archive_evidence_file(db, storage, data=csv, filename="sales.csv", content_type="text/csv",

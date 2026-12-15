@@ -324,12 +324,21 @@ export const coffeeApi = {
   confirmStocktake: (id: number) =>
     req<StocktakeDTO>(`/api/v1/coffee/stocktakes/${id}/confirm`, { method: "POST" }),
 
-  salesOrders: (entityId?: number, dispatchStatus?: string) => {
-    const qs = new URLSearchParams();
+  salesOrders: async (entityId?: number, dispatchStatus?: string) => {
+    // Both detail totals and CSV exports need all pages, not the API's first 200 orders.
+    const limit = 1000;
+    const qs = new URLSearchParams({limit: String(limit)});
     if (entityId) qs.set("entity_id", String(entityId));
     if (dispatchStatus) qs.set("dispatch_status", dispatchStatus);
-    const q = qs.toString();
-    return req<SalesOrderLedgerDTO[]>(q ? `/api/v1/coffee/sales-orders?${q}` : "/api/v1/coffee/sales-orders");
+    const orders = new Map<number, SalesOrderLedgerDTO>();
+    for (let offset = 0; ; offset += limit) {
+      qs.set("offset", String(offset));
+      const page = await req<SalesOrderLedgerDTO[]>("/api/v1/coffee/sales-orders?" + qs);
+      const previous = orders.size;
+      for (const order of page) orders.set(order.id, order);
+      if (page.length < limit) return [...orders.values()];
+      if (orders.size === previous) throw new Error("销售单分页未更新，请刷新后重试");
+    }
   },
   syncSalesFromImports: (entityId?: number) =>
     req<SalesSyncResultDTO>(
