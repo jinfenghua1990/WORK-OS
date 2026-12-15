@@ -54,11 +54,19 @@ def optional_decimal(value, scale="0.000001"):
     if not n.is_finite() or abs(n)>=Decimal("10000000000000000"): return None
     return n.quantize(Decimal(scale))
 
-def tax_rate(value,tax):
+def tax_rate(value, tax, net=None):
     s=txt(value)
     if s in ("免税","不征税","零税率","0%","0.00%"):
         if tax != 0: raise ValueError("免税/不征税行税额非零")
         return Decimal(0)
+    if s in ("***", "＊＊＊", "*"):
+        if net is None or net == 0:
+            if tax != 0: raise ValueError("差额征税行未税金额为零但税额非零")
+            return Decimal(0)
+        eff = (abs(tax) / abs(net)).quantize(Decimal("0.000001"))
+        if not eff.is_finite() or eff < 0 or eff > 1:
+            raise ValueError("差额征税行推算税率超出有效范围")
+        return eff
     try: n=Decimal(s[:-1])/100 if s.endswith("%") else Decimal(s)
     except Exception as exc: raise ValueError("税率缺失或无效") from exc
     if not n.is_finite() or n<0 or n>1 or n!=n.quantize(Decimal(".000001")): raise ValueError("税率超出有效范围")
@@ -137,7 +145,7 @@ def parse_workbook(data:bytes,direction:str,entity_name:str,entity_tax_id:str|No
                 name=pick(d,"货物或应税劳务名称","货物或应税劳务、服务名称","项目名称","商品名称")
                 if not name: raise ValueError(f"明细{j}缺少货物或服务名称")
                 if pick(d,"价税合计") and n+t!=amount(d.get("价税合计"),f"明细{j}价税合计"): raise ValueError(f"明细{j}价税不平")
-                rate=tax_rate(d.get("税率"),t)
+                rate=tax_rate(d.get("税率"), t, n)
                 raw_lines.append({"item_name":name[:255],"tax_rate":str(rate),"amount_excl_tax":str(n),"tax_amount":str(t),
                                   "spec":(pick(d,"规格型号") or None) if pick(d,"规格型号") not in PLACEHOLDERS else None,
                                   "unit":(pick(d,"单位") or None) if pick(d,"单位") not in PLACEHOLDERS else None,

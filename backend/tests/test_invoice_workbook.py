@@ -50,3 +50,24 @@ def test_red_and_exempt_tax():
     assert r["invoices"][0]["is_red"]
     assert r["invoices"][0]["original_invoice_no"]=="123"
     assert r["invoices"][0]["lines"][0]["tax_rate"]=="0"
+
+
+def test_differential_tax_star_rate():
+    wb = Workbook()
+    b = wb.active
+    b.title = "发票基础信息"
+    b.append(["数电发票号码", "开票日期", "销方名称", "购买方名称", "金额", "税额", "价税合计", "是否正数发票", "备注"])
+    b.append(["26422000004497435946", "2026-12-15 12:57:05", "旅行社", "本公司", "3115.46", "4.54", "3120.00", "是", "扣除额:2964"])
+    d = wb.create_sheet("信息汇总表")
+    d.append(["数电发票号码", "货物或应税劳务名称", "金额", "税率", "税额", "价税合计"])
+    d.append(["26422000004497435946", "*生产生活服务*旅游服务", "3115.46", "***", "4.54", "3120.00"])
+    buf = BytesIO()
+    wb.save(buf)
+    r = parse_workbook(buf.getvalue(), "input", "本公司")
+    assert r["errors"] == []
+    assert len(r["invoices"]) == 1
+    inv = r["invoices"][0]
+    assert inv["net"] == "3115.46"
+    assert inv["tax"] == "4.54"
+    assert inv["gross"] == "3120.00"
+    assert inv["lines"][0]["tax_rate"] == "0.001457"
