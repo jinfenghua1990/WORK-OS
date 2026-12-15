@@ -391,6 +391,7 @@ export const l3Api = {
     if(!res.ok)throw new Error(result.message||"导入预览失败");
     return result as InvoiceImportPreview;
   },
+  previewArchivedInvoice: (fileId:number) => req<InvoiceImportPreview>(`/api/v1/treasury/invoice-import/archived/${fileId}`, {method:"POST"}),
   invoiceImportBatches: (direction:"input"|"output")=>req<InvoiceImportBatch[]>(`/api/v1/treasury/invoice-import/${direction}/batches`),
   invoiceImportBatch: (id:number)=>req<InvoiceImportPreview>(`/api/v1/treasury/invoice-import/batch/${id}`),
   confirmInvoiceImport: (id:number)=>req<{created:number;duplicates:number;already_confirmed:boolean}>(`/api/v1/treasury/invoice-import/${id}/confirm`,{method:"POST"}),

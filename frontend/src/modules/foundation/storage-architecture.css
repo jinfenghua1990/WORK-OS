@@ -315,3 +315,94 @@
 .wos-architecture .evidence-drop-title { color:#925607; font-weight:600; font-size:13px; }
 .wos-architecture .evidence-drop-caption { font-size:11px; overflow-wrap:anywhere; }
 .wos-architecture .evidence-quick-upload > .ant-btn { padding-left:0; }
+
+/* Originals upload & archive page: compact horizontal dropzone & clean status hierarchy */
+.wos-architecture .originals-tab-count {
+  margin-left: 4px;
+  font-size: 11px;
+  color: #64748b;
+  font-variant-numeric: tabular-nums;
+}
+.wos-architecture .originals-upload-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.wos-architecture .originals-compact-dragger.ant-upload-wrapper .ant-upload-drag {
+  border: 1px dashed #bfd0e6;
+  background: #f8fbff;
+  border-radius: 8px;
+  transition: border-color 0.2s, background-color 0.2s;
+}
+.wos-architecture .originals-compact-dragger.ant-upload-wrapper .ant-upload-drag:hover {
+  border-color: #3b82f6;
+  background: #eff6ff;
+}
+.wos-architecture .originals-compact-dragger.ant-upload-wrapper .ant-upload-btn {
+  padding: 10px 14px !important;
+}
+.wos-architecture .originals-compact-dragger-inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  text-align: left;
+}
+.wos-architecture .originals-compact-dragger-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.wos-architecture .originals-compact-dragger-icon {
+  font-size: 22px;
+  color: #2563eb;
+  flex: none;
+}
+.wos-architecture .originals-compact-dragger-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.wos-architecture .originals-items-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  border: 1px dashed #d5e0ec;
+  border-radius: 8px;
+  background: #f8fafc;
+}
+.wos-architecture .originals-cell-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  line-height: 1.4;
+}
+.wos-architecture .originals-archive-ok {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: #15803d;
+  font-weight: 500;
+}
+.wos-architecture .originals-archive-warn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: #b45309;
+  font-weight: 500;
+}
+.wos-architecture .originals-time-stack {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+@media (max-width: 960px) {
+  .wos-architecture .originals-upload-grid {
+    grid-template-columns: 1fr;
+  }
+}

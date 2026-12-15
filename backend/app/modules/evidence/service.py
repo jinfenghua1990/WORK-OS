@@ -315,6 +315,21 @@ def process_archived_evidence_file(
     auto_process: bool = True,
 ) -> ImportBatch:
     """Create a processing batch directly on top of an immutable archived evidence file."""
+    if auto_process and batch_type in {"sales_ledger", "invoice_input", "invoice_output", "bank_statement"}:
+        lock_key = f"evidence-process:{batch_type}:{evidence_file.id}"
+        db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(lock_key, 0))))
+        existing = db.scalar(select(ImportBatch).where(
+            ImportBatch.evidence_file_id == evidence_file.id,
+            ImportBatch.batch_type == batch_type,
+            ImportBatch.status != "rejected",
+        ).order_by(ImportBatch.id.desc()).limit(1))
+        if existing is not None:
+            if existing.status == "uploaded":
+                existing = map_import_batch(db, batch_id=existing.id, template_id=None, column_mapping=None,
+                                            source_system=batch_type, actor=actor, storage=storage)
+            if existing.status == "mapped":
+                return validate_import_batch(db, batch_id=existing.id, actor=actor)
+            return existing
     if batch_type == "archive_raw":
         if auto_process:
             raise AppError("RAW_ARCHIVE_ONLY", "原始解析批次不能直接进入业务加工", status_code=409)
@@ -423,6 +438,17 @@ def process_archived_evidence_file(
             storage=storage,
         )
         batch = validate_import_batch(db, batch_id=batch.id, actor=actor)
+        if batch.status == "validated" and batch.error_rows == 0:
+            unacked_warnings = db.scalar(
+                select(func.count()).select_from(ImportStagedRow).where(
+                    ImportStagedRow.batch_id == batch.id,
+                    ImportStagedRow.validation_status == "warning",
+                    ImportStagedRow.user_acknowledged.is_(False),
+                )
+            ) or 0
+            if unacked_warnings == 0:
+                confirm_import_batch(db, batch_id=batch.id, note="上传自动校验通过并确认入库", actor=actor)
+                batch = post_import_batch(db, batch_id=batch.id, actor=actor)
 
     return batch
 
@@ -546,7 +572,6 @@ def map_import_batch(
     db.execute(delete(ImportStagedRow).where(ImportStagedRow.batch_id == batch.id))
     bank_grid=None
     if batch.batch_type == "bank_statement":
-        from app.core.config import get_settings
         from app.core.storage import get_storage_backend
         ef, data=download_evidence_bytes(db, storage or get_storage_backend(get_settings()), batch.evidence_file_id)
         bank_grid=bank_display_grid(data, ef.original_filename)

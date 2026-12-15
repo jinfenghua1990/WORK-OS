@@ -9,8 +9,6 @@ import { l1Api, type UserProfile } from "../shared/api/l1";
 
 const CockpitPage = lazy(() => import("../modules/overview/OverviewAndPlannedViews").then(m => ({ default: m.CockpitPage })));
 const PlannedStagePage = lazy(() => import("../modules/overview/OverviewAndPlannedViews").then(m => ({ default: m.PlannedStagePage })));
-const SixStageImportPage = lazy(() => import("../modules/evidence/EvidenceViews").then(m => ({ default: m.SixStageImportPage })));
-const MonthlyEvidenceOverview = lazy(() => import("../modules/evidence/MonthlyEvidenceOverview"));
 const DataRebuildPage = lazy(() => import("../modules/foundation/DataRebuildPage"));
 const StorageArchitecturePage = lazy(() => import("../modules/foundation/StorageArchitecturePage"));
 const OriginalsArchitecturePage = lazy(() => import("../modules/foundation/OriginalsArchitecturePage"));
@@ -36,6 +34,8 @@ const CoffeeSalesPage = lazy(() => import("../modules/coffee/CoffeeViews").then(
 const CoffeeWarehouseArchivePage = lazy(() => import("../modules/coffee/CoffeeViews").then(m => ({ default: m.CoffeeWarehouseArchivePage })));
 const CoffeePurchaseReceiptsPage = lazy(() => import("../modules/coffee/DirectProcurementPages").then(m => ({ default: m.CoffeePurchaseReceiptsPage })));
 const CoffeeSimpleInventoryPage = lazy(() => import("../modules/coffee/DirectProcurementPages").then(m => ({ default: m.CoffeeSimpleInventoryPage })));
+const CoffeeTurnoverAnalyticsPage = lazy(() => import("../modules/coffee/CoffeeAnalyticsPages").then(m => ({ default: m.CoffeeTurnoverAnalyticsPage })));
+const CoffeeCostProfitAnalyticsPage = lazy(() => import("../modules/coffee/CoffeeAnalyticsPages").then(m => ({ default: m.CoffeeCostProfitAnalyticsPage })));
 const FinanceAssignmentPage = lazy(() => import("../modules/business_bridge/BusinessBridgePages").then(m => ({ default: m.FinanceAssignmentPage })));
 const ProjectInvoiceInbox = lazy(() => import("../modules/business_bridge/BusinessBridgePages").then(m => ({ default: m.ProjectInvoiceInbox })));
 const SharedInvoicePage = lazy(() => import("../modules/business_bridge/BusinessBridgePages").then(m => ({ default: m.SharedInvoicePage })));
@@ -228,12 +228,7 @@ function AuthenticatedWorkbench({
       case "/foundation/users":
         return <RbacUsersPage onNotify={showToast} />;
       case "/evidence/files":
-        return <MonthlyEvidenceOverview onNavigate={goPath} />;
-      case "/evidence/upload":
-        return <OriginalsArchitecturePage key={location.pathname + location.search} initialSearch={location.search} legacyPath={location.pathname} onNavigate={goPath} isOwner={user.roles.includes("owner")} />;
-
-      case "/evidence/imports":
-        return <SixStageImportPage onNotify={showToast} onNavigate={goPath} />;
+        return <OriginalsArchitecturePage key={location.pathname + location.search} initialSearch={location.search} legacyPath={location.pathname} onNavigate={goPath} isOwner={user.roles.includes("owner")} roles={user.roles} onNotify={showToast} />;
       case "/ledger/approvals":
         return <ApprovalsAndClosePage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       case "/ledger/journals":
@@ -298,6 +293,10 @@ function AuthenticatedWorkbench({
         return <CoffeeSalesPage key="sales-orders" currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       case "/coffee/sales/details":
         return <CoffeeSalesPage key="sales-details" currentUser={user} onNotify={showToast} onNavigate={goPath} detailMode />;
+      case "/coffee/analytics/turnover":
+        return <CoffeeTurnoverAnalyticsPage currentUser={user} onNotify={showToast} />;
+      case "/coffee/analytics/profit":
+        return <CoffeeCostProfitAnalyticsPage currentUser={user} onNotify={showToast} />;
       case "/treasury/accountant-pack":
         return <AccountantPackPage onNavigate={goPath} />;
       case "/treasury/tax-recon":

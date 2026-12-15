@@ -623,6 +623,21 @@ export function CoffeePurchaseReceiptsPage({
       </div>
 
       <div className="card" style={{ padding: "8px 12px", marginTop: 10, flex: "none" }}>
+        <Tabs
+          size="small"
+          style={{ marginBottom: 6 }}
+          activeKey={invType ?? "all"}
+          onChange={(k) => {
+            setInvType(k === "all" ? undefined : k);
+            setPage(1);
+          }}
+          items={[
+            { key: "all", label: "全部" },
+            { key: "finished", label: "正品" },
+            { key: "gift", label: "赠品" },
+            { key: "consumable", label: "耗材" },
+          ]}
+        />
         <Space size={[6, 6]} wrap align="center">
           <Select
             allowClear
@@ -632,21 +647,6 @@ export function CoffeePurchaseReceiptsPage({
             options={platforms.map((p) => ({ value: p.code, label: p.label }))}
             onChange={(v) => {
               setPlatformCode(v);
-              setPage(1);
-            }}
-          />
-          <Select
-            allowClear
-            style={{ width: 105 }}
-            placeholder="商品类型"
-            value={invType}
-            options={[
-              { value: "finished", label: "正品" },
-              { value: "gift", label: "赠品" },
-              { value: "consumable", label: "耗材" },
-            ]}
-            onChange={(v) => {
-              setInvType(v);
               setPage(1);
             }}
           />

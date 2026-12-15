@@ -39,19 +39,20 @@ def test_categorized_archive_path_and_backup_guard():
 
     digest = "ab" * 32
     key = archive_key("import_sales_ledger", "2026-11", r"C:\uploads\sales.xlsx", digest)
-    assert key == "原始凭证/销售单明细账/2026-11/sales.xlsx"
+    assert key == "原始凭证/销售出库单原件/2026-11/sales.xlsx"
     assert object_digest(key) is None
-    assert archive_key("import_sales_ledger", "2026-11", "sales.xlsx", digest, disambiguate=True) == f"原始凭证/销售单明细账/2026-11/sales__{digest[:8]}.xlsx"
+    assert archive_key("import_sales_ledger", "2026-11", "sales.xlsx", digest, disambiguate=True) == f"原始凭证/销售出库单原件/2026-11/sales__{digest[:8]}.xlsx"
     assert object_digest(f"archive/by-category/sales_ledger/2026-11/{digest}--sales.xlsx") == digest
     assert object_digest(sharded_object_key(digest)) == digest
     assert object_digest(f"intake-manifests/company-windows/2026-12-14/{digest}.json") == digest
-    assert "/采购入库单/待核验/" in archive_key("purchase_order_archive", "../../", "x.xlsx", digest)
-    assert archive_key("erp_goods_receipt", None, "采购.xlsx", digest) == "原始凭证/采购入库单/待核验/采购.xlsx"
-    assert "/取得发票/跨期间/" in archive_key("invoice_input", "MIXED", "x.xlsx", digest)
+    assert "/正品-采购入库单/待核验/" in archive_key("purchase_order_archive", "../../", "x.xlsx", digest)
+    assert archive_key("erp_goods_receipt", None, "采购.xlsx", digest) == "原始凭证/正品-采购入库单/待核验/采购.xlsx"
+    assert "/税务发票-取得/跨期间/" in archive_key("invoice_input", "MIXED", "x.xlsx", digest)
     assert "/银行流水/历史初始化/" in archive_key("bank_statement", "INIT", "x.xlsx", digest)
-    assert archive_key("item_archive", None, "goods.xlsx", digest) == "原始凭证/货品档案/goods.xlsx"
+    assert archive_key("item_archive", None, "goods.xlsx", digest) == "原始凭证/正品档案/goods.xlsx"
     assert archive_key("consumable_archive", None, "cons.xlsx", digest) == "原始凭证/耗材档案/cons.xlsx"
-    assert object_digest("原始凭证/货品档案/goods.xlsx") is None
+    assert object_digest("原始凭证/正品档案/goods.xlsx") is None
+    assert object_digest("原始凭证/耗材档案/cons.xlsx") is None
     assert archive_key("sales_ledger", "INIT", "中" * 120 + ".xlsx", digest).endswith(".xlsx")
     for invalid in (
         f"archive/by-category/bank/../{digest}--x.xlsx",

@@ -12,7 +12,6 @@ import {
   CheckCircleOutlined,
   ClusterOutlined,
   CoffeeOutlined,
-  CloudUploadOutlined,
   CompassOutlined,
   ContainerOutlined,
   DatabaseOutlined,
@@ -144,7 +143,7 @@ export const NAV_DOMAINS: NavDomain[] = [
     group: "business",
     sections: [
       {
-        title: "档案",
+        title: "基础档案",
         collapsible: true,
         items: [
           {
@@ -174,7 +173,7 @@ export const NAV_DOMAINS: NavDomain[] = [
         ],
       },
       {
-        title: "采购",
+        title: "采购管理",
         collapsible: true,
         items: [
           {
@@ -196,7 +195,7 @@ export const NAV_DOMAINS: NavDomain[] = [
         ],
       },
       {
-        title: "库存",
+        title: "库存管理",
         collapsible: true,
         items: [
           {
@@ -234,7 +233,8 @@ export const NAV_DOMAINS: NavDomain[] = [
         ],
       },
       {
-        title: "销售",
+        title: "销售管理",
+        collapsible: true,
         items: [
           {
             path: "/coffee/sales",
@@ -271,6 +271,28 @@ export const NAV_DOMAINS: NavDomain[] = [
             label: "开具发票（销售销项）",
             subtitle: "接收会计发票池分配给咖啡业务的开具发票；不与销售出库单强制关联",
             icon: ic(FileTextOutlined),
+            domainKey: "coffee",
+            domainLabel: "咖啡项目",
+          },
+        ],
+      },
+      {
+        title: "经营分析",
+        collapsible: true,
+        items: [
+          {
+            path: "/coffee/analytics/turnover",
+            label: "库存周转",
+            subtitle: "正品与耗材消耗速度、库存周转及预计可用天数",
+            icon: ic(BarChartOutlined),
+            domainKey: "coffee",
+            domainLabel: "咖啡项目",
+          },
+          {
+            path: "/coffee/analytics/profit",
+            label: "成本与利润",
+            subtitle: "采购金额分析、SKU 自动成本核算与销售毛利汇总",
+            icon: ic(PieChartOutlined),
             domainKey: "coffee",
             domainLabel: "咖啡项目",
           },
@@ -559,25 +581,9 @@ export const NAV_DOMAINS: NavDomain[] = [
         items: [
           {
             path: "/evidence/files",
-            label: "原始凭证总览",
-            subtitle: "统一收件留档（SHA-256 防篡改），表格类原件自动解析、校验与跨文件自动去重",
+            label: "原始凭证中心",
+            subtitle: "按月查看归档情况、导入文件和核对原件",
             icon: ic(FileSearchOutlined),
-            domainKey: "system",
-            domainLabel: "系统",
-          },
-          {
-            path: "/evidence/upload",
-            label: "原始凭证导入",
-            subtitle: "按凭证类型 TAB 上传及管理原件",
-            icon: ic(FileSearchOutlined),
-            domainKey: "system",
-            domainLabel: "系统",
-          },
-          {
-            path: "/evidence/imports",
-            label: "自动加工与入账复核",
-            subtitle: "基于原始凭证自动映射与去重，全量重复自动归档跳过，异常高亮后一键确认入库",
-            icon: ic(CloudUploadOutlined),
             domainKey: "system",
             domainLabel: "系统",
           },
@@ -644,7 +650,11 @@ export function canonicalPath(pathname: string): string {
     case "/evidence/input":
     case "/evidence/output":
     case "/evidence/other":
-      return "/evidence/upload";
+    case "/evidence/upload":
+    case "/evidence/imports":
+    case "/evidence/review":
+    case "/evidence/history":
+      return "/evidence/files";
     case "/workbench":
       return "/";
     case "/coffee/inventory":

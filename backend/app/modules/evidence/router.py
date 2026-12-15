@@ -167,7 +167,7 @@ def _monthly_progress_data(db: Session, actor: CurrentUser, year: int) -> tuple[
     seen = {}
     for file_id, category, code, source, storage, batch_type, status, errors in db.execute(stmt):
         group = archive_group(category)
-        if group == "items":
+        if group.startswith("items_"):
             continue
         if code == "INIT" and year == 2026:
             key = code
@@ -275,6 +275,7 @@ def archive_batches(
     period: str = Query(default="all", max_length=16),
     search: str = Query(default="", max_length=160),
     status: str = Query(default="all", max_length=24),
+    processing: bool = False,
     actor: CurrentUser = Depends(get_current_user),
     db: Session = Depends(get_db),
     storage: StorageBackend = Depends(get_storage),
@@ -309,25 +310,38 @@ def archive_batches(
             stmt = stmt.where(ImportBatch.status == status)
         else:
             raise AppError("INVALID_FILTER", "无效的加工状态", status_code=422)
-    if category == "all":
-        # One conditional aggregate instead of four sequential cross-region queries.
-        clauses = [func.count().filter(EvidenceFile.file_category.in_(values)).label(name)
+    if category == "all" and not processing:
+        # A raw parse and a business batch still refer to one original.
+        file_count = func.count(EvidenceFile.id.distinct())
+        clauses = [file_count.filter(EvidenceFile.file_category.in_(values)).label(name)
                    for name, values in groups.items()]
-        clauses.append(func.count().filter(EvidenceFile.file_category.not_in(
+        clauses.append(file_count.filter(EvidenceFile.file_category.not_in(
             tuple(c for group in groups.values() for c in group))).label("other"))
         counts = dict(db.execute(stmt.with_only_columns(*clauses, maintain_column_froms=True)).mappings().one())
         _audit_evidence_read(db, actor, "evidence.archive_list", category)
-        return {"total": sum(counts.values()), "items": [], "category_counts": counts}
-    if category in groups:
+        return {"total": sum(counts.values()), "items": [], "category_counts": counts, "counts_by_file": True}
+    if processing:
+        stmt = stmt.where(EvidenceFile.file_category.not_in(("item_archive", "consumable_archive", CONTRACT_CATEGORY, "erp_goods_receipt")))
+    if category == "purchase":
+        stmt = stmt.where(EvidenceFile.file_category.in_(GROUPS["purchase_finished"] + GROUPS["purchase_consumable"]))
+    elif category == "purchase_finished":
+        stmt = stmt.where(EvidenceFile.file_category.in_(GROUPS["purchase_finished"]))
+    elif category == "purchase_consumable":
+        stmt = stmt.where(EvidenceFile.file_category.in_(GROUPS["purchase_consumable"]))
+    elif category == "items_finished":
+        stmt = stmt.where(EvidenceFile.file_category == "item_archive")
+    elif category == "items_consumable":
+        stmt = stmt.where(EvidenceFile.file_category == "consumable_archive")
+    elif category in groups:
         stmt = stmt.where(EvidenceFile.file_category.in_(groups[category]))
     elif category == "other":
-        stmt = stmt.where(EvidenceFile.file_category.not_in(tuple(c for group in groups.values() for c in group)))
+        stmt = stmt.where(EvidenceFile.file_category.not_in(tuple(c for group in groups.values() for c in group) + ("item_archive", "consumable_archive")))
     total = db.execute(select(func.count()).select_from(stmt.subquery())).scalar_one()
     pairs = db.execute(stmt.order_by(func.coalesce(ImportBatch.created_at, EvidenceFile.created_at).desc(),
                                       EvidenceFile.id.desc(), ImportBatch.id.desc()).offset(offset).limit(limit)).all()
     ids = [b.id for _, b in pairs if b and "original_summary" not in (b.summary_json or {})]
     raw_by_batch: dict[int, list[dict]] = {}
-    if ids:
+    if ids and not processing:
         reader = RawPayloadReader(storage)
         rows = list(db.scalars(select(ImportRawRow).where(ImportRawRow.batch_id.in_(ids))
                                 .order_by(ImportRawRow.batch_id, ImportRawRow.row_number)))
@@ -344,7 +358,7 @@ def archive_batches(
                 summary = summarize_raw(raw_by_batch[batch.id], batch.batch_type)
         items.append({"file": item, "batch": ImportBatchOut.model_validate(batch) if batch else None, "original_summary": summary})
     _audit_evidence_read(db, actor, "evidence.archive_list", category, {"offset": offset, "limit": limit})
-    return {"total": total, "items": items}
+    return {"total": total, "items": items, "processing": processing}
 
 
 @router.get("/consistency/batches")
@@ -422,8 +436,7 @@ async def upload_evidence_file(
     if require_r2:
         if storage.backend_name != "r2":
             raise AppError("R2_REQUIRED", "当前未配置 R2 原件库，不能从原始凭证架构导入", status_code=409)
-        # The R2 architecture entry archives only. Existing dedicated processing
-        # and confirmation paths remain responsible for subsequent business writes.
+        # R2 processing is selected explicitly below. Do not use filename guesses.
         auto_process = False
     data = await file.read()
     filename = file.filename or "unnamed.bin"
@@ -465,9 +478,16 @@ async def upload_evidence_file(
     archive_parse_error = None
     if require_r2 and service.is_tabular_filename(filename):
         try:
-            auto_batch = service.process_archived_evidence_file(
+            raw_batch = service.process_archived_evidence_file(
                 db, storage, evidence_file=ef, batch_type="archive_raw", actor=actor, raw_bytes=data, auto_process=False,
             )
+            auto_batch = raw_batch
+            normalized_cat = file_category.removeprefix("import_")
+            if normalized_cat in ("sales_ledger", "bank_statement", "invoice_input", "invoice_output"):
+                auto_batch = service.process_archived_evidence_file(
+                    db, storage, evidence_file=ef, batch_type=normalized_cat, actor=actor, raw_bytes=data,
+                    uploaded_filename=filename, source_system=normalized_cat, auto_process=True,
+                )
         except AppError as exc:
             db.rollback()
             archive_parse_error = exc.message

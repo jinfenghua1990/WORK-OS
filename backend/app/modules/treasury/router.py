@@ -242,6 +242,16 @@ def list_postable_accounts(
 # Input & Output Invoices (Strict Direction Isolation Endpoints)
 # ---------------------------------------------------------------------------
 
+@router.post("/invoice-import/archived/{file_id}")
+def preview_archived_invoice(
+    file_id: int,
+    db: Session = Depends(get_db),
+    storage: StorageBackend = Depends(get_storage),
+    actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES)),
+):
+    return invoice_import_service.preview_archived(db, storage, file_id, actor)
+
+
 @router.post("/invoice-import/{direction}/preview")
 async def invoice_import_preview(
     direction: Literal["input","output"],

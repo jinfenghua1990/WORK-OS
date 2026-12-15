@@ -84,7 +84,10 @@ def inspect_upload(data, filename, category, code=None):
     if not kind:
         bounds(code)
         return {"period_code": code, "period_source": "declared_only"}
-    if code is not None:
+    # Sales ledger originals are classified by their own dates; ignore stale
+    # period selections from the upload screen so November is never tagged INIT.
+    infer_sales_period = kind == "sales_ledger"
+    if code is not None and not infer_sales_period:
         bounds(code)
     if not data:
         raise AppError("EMPTY_FILE", "不能导入空文件", status_code=422)
@@ -117,10 +120,13 @@ def inspect_upload(data, filename, category, code=None):
     start, end = dates["period_start"], dates["period_end"]
     if not start or not end or dates["missing"]:
         raise AppError("PERIOD_DATE_MISSING", f"没有有效业务日期或有 {dates['missing']} 行日期无法识别，禁止归入已核验期间", status_code=422)
-    if code is None:
+    if infer_sales_period or code is None:
         code = inferred_code(start, end)
-        if code == "MIXED":
-            raise AppError("PERIOD_OUT_OF_RANGE", f"实际日期 {start} 至 {end} 跨越多个管理期间，请按历史初始化或自然月分别导出原件", status_code=422)
+    # R2 originals must remain archivable even when a source file spans periods.
+    # MIXED is a review label; it does not represent a business posting period.
+    if code == "MIXED":
+        dates.pop("missing")
+        return {**dates, "period_code": code, "period_source": "validated_upload"}
     first, last = bounds(code)
     if (first and start < first) or end > last:
         raise AppError("PERIOD_OUT_OF_RANGE", f"实际日期 {start} 至 {end} 超出所选期间 {code}，请重新导出该期间原件", status_code=422)

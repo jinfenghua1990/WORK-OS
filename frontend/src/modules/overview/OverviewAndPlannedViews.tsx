@@ -97,7 +97,7 @@ export function CockpitPage({ onNavigate }: { onNavigate: (path: string) => void
           <button className="btn" onClick={() => onNavigate("/foundation/master-data")}>
             <DatabaseOutlined /> 配置主体与客商
           </button>
-          <button className="btn btn-primary" onClick={() => onNavigate("/evidence/imports")}>
+          <button className="btn btn-primary" onClick={() => onNavigate("/evidence/files")}>
             <CloudUploadOutlined /> 进入六段式导入管道
           </button>
         </div>
@@ -131,7 +131,7 @@ export function CockpitPage({ onNavigate }: { onNavigate: (path: string) => void
           </div>
         </div>
 
-        <div className="card kpi-card clickable" onClick={() => onNavigate("/evidence/imports")}>
+        <div className="card kpi-card clickable" onClick={() => onNavigate("/evidence/files")}>
           <div className="kpi-top">
             <span>六段式导入批次</span>
             <span className="pill pill-info">人工确认门禁</span>
@@ -348,7 +348,7 @@ export function PlannedStagePage({
           <button className="btn" onClick={() => onNavigate("/evidence/files")}>
             <FileProtectOutlined /> 前往原件中心
           </button>
-          <button className="btn btn-primary" onClick={() => onNavigate("/evidence/imports")}>
+          <button className="btn btn-primary" onClick={() => onNavigate("/evidence/files")}>
             <CloudUploadOutlined /> 前往六段式导入
           </button>
         </div>
