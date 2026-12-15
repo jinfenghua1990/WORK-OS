@@ -142,7 +142,7 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, roles =
     setBusy(true); setError(""); setRows([]); setTotal(0);
     // Keep older outbound originals accessible without offering another upload type.
     const groups = category === "other" ? ["other", "sale"] : [category];
-    Promise.all(groups.map(group => loadArchiveRows(group, group === "items" ? undefined : filters))).then(pages => {
+    Promise.all(groups.map(group => loadArchiveRows(group, group.startsWith("items_") ? undefined : filters))).then(pages => {
       const items = pages.flat();
       if (ignore) return;
       const bizMap: Record<number, NonNullable<ArchiveBatchItem["batch"]>> = {};
@@ -187,6 +187,22 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, roles =
     // periods. Keep them on the raw archive path even if dropped on another tab.
     const uploadKind = kind === "sales_ledger" || /销售单明细账.*\.xlsx$/i.test(file.name)
       ? "sales_ledger" : kind;
+    if (uploadKind === "item_archive" || uploadKind === "consumable_archive") {
+      const fileType = uploadKind === "consumable_archive" ? "consumable" : "finished";
+      const api = await import("../../shared/api/coffee");
+      setUploadName(file.name); setUploadError(""); setUploading(true);
+      try {
+        const entities = await l1Api.entities();
+        if (!entities.length) throw new Error("请先在系统主数据中设置经营主体");
+        const uoms = await l1Api.uoms();
+        const result = await api.coffeeApi.importItems(file, entities[0].id, fileType, uoms.find(u => u.code === "pcs")?.code ?? uoms[0]?.code ?? "pcs", true);
+        setUploadSuccess(true); setCategory(category); setPeriod("all"); setShowUpload(false);
+        setNotice(`已导入${fileType === "consumable" ? "耗材" : "正品"}档案 ${result.imported} 条，重复 ${result.counts.duplicate} 条`);
+        setRefresh(v => v + 1);
+      } catch (e) { setUploadError(e instanceof Error ? e.message : "档案导入失败"); }
+      finally { setUploading(false); }
+      return;
+    }
     const manual = !["auto","bank_statement","invoice_input","invoice_output","sales_ledger"].includes(uploadKind);
     if (manual && !(period === "INIT" || /^\d{4}-\d{2}$/.test(period))) {
       setUploadName(file.name); setUploadError("请在文件清单中选择归档月份或历史初始化"); return;
@@ -217,7 +233,8 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, roles =
           // Keep validated state if warnings require manual acknowledgment or role lacks review permission.
         }
       }
-      const actual = uploadTypes.find(t => t.value === normalizedKind);
+      const actual = uploadTypes.find(t => t.value === normalizedKind)
+        ?? (normalizedKind === "purchase_order_archive" ? uploadTypes.find(t => t.value === "purchase_inbound_finished") : undefined);
       const actualPeriod = original.period_code;
       setCategory(actual?.category ?? "other");
       setYear(actualPeriod === "INIT" ? 2026 : actualPeriod && /^\d{4}-\d{2}$/.test(actualPeriod) ? Number(actualPeriod.slice(0,4)) : currentYear);
@@ -246,6 +263,7 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, roles =
     finally { uploadLock.current = false; setUploading(false); }
   };
   const categoryUploadTypes = uploadTypes.filter(t => t.category === category);
+  const isItemCategory = category.startsWith("items_");
   const categoryName = categories.find(c => c.value === category)?.label;
   const showTrace = (row: ArchiveBatchItem) => setTraceId(traceKey(row));
   const recordCount = (row: ArchiveBatchItem) =>
@@ -257,12 +275,12 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, roles =
       <h1 className="wos-page-title">原始凭证中心</h1>
       <Space wrap size={6}>
         <Select aria-label="业务年度" value={year} options={yearOptions} onChange={changeYear} style={{width:116}} />
-        {year >= 2026 && <Button icon={expanded ? <UpOutlined/> : <DownOutlined/>}
+      {year >= 2026 && !isItemCategory && <Button icon={expanded ? <UpOutlined/> : <DownOutlined/>}
           onClick={() => setExpanded(v=>!v)}>{expanded ? "收起总览" : "展开总览"}</Button>}
         <Button icon={<ReloadOutlined />} loading={busy} onClick={()=>setRefresh(v=>v+1)}>刷新</Button>
       </Space>
     </header>
-    {expanded && year >= 2026 && <MonthlyEvidenceOverview key={year} year={year} period={period} category={category}
+    {expanded && year >= 2026 && !isItemCategory && <MonthlyEvidenceOverview key={year} year={year} period={period} category={category}
       refresh={refresh} onRefresh={()=>setRefresh(v=>v+1)} onSelect={selectCell} />}
     </section>
     <section className="library-panel library-list" aria-label="凭证明细">
@@ -279,7 +297,7 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, roles =
         <header className="library-toolbar">
           <div className="library-heading"><h2>{categoryName}</h2><span>{busy ? "读取中…" : total+" 份文件"}</span></div>
           <div className="library-filters">
-            {category !== "items" && <>
+            {!isItemCategory && <>
               <Select aria-label="期间" value={period} style={{width:146}} popupMatchSelectWidth={240}
                 onChange={v => {setPeriod(v);resetTrace();}} options={[
                   {value:"all",label:"全部期间"}, ...(year===2026 ? [{value:"INIT",label:"历史初始化"}] : []),
@@ -290,9 +308,8 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, roles =
           </div>
         </header>
       {showUpload && <section className="library-upload">
-        {category==="items" ? <Space wrap>
-          <Button type="primary" onClick={()=>onNavigate("/coffee/items?import=goods")}>导入货品</Button>
-          <Button onClick={()=>onNavigate("/coffee/items?import=consumable")}>导入耗材</Button>
+        {isItemCategory ? <Space wrap>
+          <Button type="primary" onClick={()=>onNavigate(category==="items_finished"?"/coffee/items?import=goods":"/coffee/items?import=consumable")}>导入{category==="items_finished"?"正品":"耗材"}</Button>
         </Space> : <div className={categoryUploadTypes.length>1?"library-multiple":"library-single"}>
           {categoryUploadTypes.map(t=><Upload.Dragger key={t.value} disabled={uploading} showUploadList={false}
             beforeUpload={file=>{void importFile(file,t.value);return Upload.LIST_IGNORE;}}>
@@ -322,7 +339,7 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, roles =
             {title:"原始文件",render:(_,r)=><div className="library-file">
               <FileGlyph name={r.file.original_filename} />
               <button className="library-name" title={r.file.original_filename+" · 查看详情"} onClick={()=>showTrace(r)}>{r.file.original_filename}</button>
-              {(category==="other" || category==="items") && <span className="library-subtype">{subCategoryLabel(r.file.file_category)}</span>}
+          {(category==="other" || isItemCategory) && <span className="library-subtype">{subCategoryLabel(r.file.file_category)}</span>}
             </div>},
             {title:"归属期间",width:"21%",render:(_,r)=><span className={r.file.period_code==="MIXED" || r.file.period_source==="declared_only" ? "library-warning":""}>
               {periodLabel(r.file,r.original_summary)}{r.file.period_source==="declared_only" && " · 日期未核实"}
@@ -359,7 +376,7 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, roles =
         <div className="library-file"><FileGlyph name={activeFile.original_filename}/><strong>{activeFile.original_filename}</strong></div>
         <dl>
           <dt>归属期间</dt><dd>{selectedPeriod}</dd>
-          {category !== "items" && <><dt>原始日期</dt><dd>{dateRange}</dd></>}
+          {!category.startsWith("items_") && <><dt>原始日期</dt><dd>{dateRange}</dd></>}
           <dt>记录数</dt><dd>{trace && numberText(recordCount(trace))}</dd>
           <dt>文件大小</dt><dd>{fileSize(activeFile.byte_size)}</dd>
           <dt>导入时间</dt><dd>{fmt(activeFile.created_at)}</dd>

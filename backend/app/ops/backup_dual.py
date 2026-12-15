@@ -103,7 +103,7 @@ def object_digest(key: str) -> str | None:
                 and filename == archive_filename(filename)):
             return digest
     if parts[0] == ARCHIVE_ROOT and leaf == archive_filename(leaf) and leaf not in ("", ".", ".."):
-        if len(parts) == 3 and parts[1] in ALLOWED_CN_ITEM_DIRS:
+        if len(parts) == 4 and parts[1] == "货品档案" and parts[2] in ALLOWED_CN_ITEM_DIRS:
             return None
         if len(parts) == 4 and parts[1] in ALLOWED_CN_CATEGORY_DIRS and is_valid_cn_period_dir(parts[2]):
             return None

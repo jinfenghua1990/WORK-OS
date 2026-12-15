@@ -167,7 +167,7 @@ def _monthly_progress_data(db: Session, actor: CurrentUser, year: int) -> tuple[
     seen = {}
     for file_id, category, code, source, storage, batch_type, status, errors in db.execute(stmt):
         group = archive_group(category)
-        if group == "items":
+        if group.startswith("items_"):
             continue
         if code == "INIT" and year == 2026:
             key = code
@@ -321,8 +321,12 @@ def archive_batches(
         _audit_evidence_read(db, actor, "evidence.archive_list", category)
         return {"total": sum(counts.values()), "items": [], "category_counts": counts, "counts_by_file": True}
     if processing:
-        stmt = stmt.where(EvidenceFile.file_category.not_in((*groups["items"], CONTRACT_CATEGORY, "erp_goods_receipt")))
-    if category in groups:
+        stmt = stmt.where(EvidenceFile.file_category.not_in(("item_archive", "consumable_archive", CONTRACT_CATEGORY, "erp_goods_receipt")))
+    if category == "items_finished":
+        stmt = stmt.where(EvidenceFile.file_category == "item_archive")
+    elif category == "items_consumable":
+        stmt = stmt.where(EvidenceFile.file_category == "consumable_archive")
+    elif category in groups:
         stmt = stmt.where(EvidenceFile.file_category.in_(groups[category]))
     elif category == "other":
         stmt = stmt.where(EvidenceFile.file_category.not_in(tuple(c for group in groups.values() for c in group)))

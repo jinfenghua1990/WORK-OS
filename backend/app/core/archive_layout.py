@@ -27,7 +27,6 @@ CATEGORY_DIR_LABELS = {
 }
 
 ITEM_CATEGORY_DIR_LABELS = {
-    "item_archive": "货品档案",
     "item_archive": "正品档案",
     "consumable_archive": "耗材档案",
 }
@@ -86,7 +85,7 @@ def archive_key(
         name = f"{stem}__{digest[:8]}{dot}{ext}"
     cat_dir = archive_category_dir(category)
     if category in ITEM_CATEGORY_DIR_LABELS:
-        return f"{ARCHIVE_ROOT}/{cat_dir}/{name}"
+        return f"{ARCHIVE_ROOT}/\u8d27\u54c1\u6863\u6848/{cat_dir}/{name}"
     return f"{ARCHIVE_ROOT}/{cat_dir}/{archive_period_dir(period)}/{name}"
 
 
