@@ -2,7 +2,15 @@ import { useEffect, useState } from "react";
 import { Alert, Button, Card, Checkbox, Modal, Space, Table, Tag, Tooltip } from "antd";
 import { CheckCircleFilled, ClockCircleFilled, ExclamationCircleFilled, MinusCircleOutlined, FolderFilled } from "@ant-design/icons";
 import { l1Api } from "../../shared/api/l1";
-const columns = [["bank","银行流水"],["input","取得发票"],["output","开具发票"],["purchase","采购入库"],["sales_ledger","销售单明细账"],["other","其他凭证"]] as const;
+const columns = [
+  ["bank", "银行流水"],
+  ["input", "税务发票-取得"],
+  ["output", "税务发票-开具"],
+  ["purchase_finished", "正品-采购入库单"],
+  ["purchase_consumable", "耗材-采购入库单"],
+  ["sales_ledger", "销售出库单原件"],
+  ["other", "其他凭证"],
+] as const;
 type Progress = Awaited<ReturnType<typeof l1Api.monthlyEvidenceProgress>>;
 const core = ["bank","input","output"];
 interface OverviewProps {

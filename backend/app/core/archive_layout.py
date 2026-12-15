@@ -6,10 +6,11 @@ GROUPS = {
     "bank": ("bank_statement", "import_bank_statement"),
     "input": ("invoice_input", "import_invoice_input"),
     "output": ("invoice_output", "import_invoice_output"),
-    "purchase": ("purchase_inbound", "purchase_order_archive", "erp_goods_receipt"),
-    "sales_ledger": ("sales_ledger", "import_sales_ledger"),
-    "sale": ("sales_outbound",),
-    "items": ("item_archive", "consumable_archive"),
+    "purchase_finished": ("purchase_inbound", "purchase_inbound_finished", "purchase_order_archive", "erp_goods_receipt"),
+    "purchase_consumable": ("purchase_inbound_consumable",),
+    "sales_ledger": ("sales_ledger", "import_sales_ledger", "sales_outbound"),
+    "items_finished": ("item_archive",),
+    "items_consumable": ("consumable_archive",),
 }
 
 
@@ -17,16 +18,17 @@ ARCHIVE_ROOT = "原始凭证"
 
 CATEGORY_DIR_LABELS = {
     "bank": "银行流水",
-    "input": "取得发票",
-    "output": "开具发票",
-    "purchase": "采购入库单",
-    "sales_ledger": "销售单明细账",
-    "sale": "销售出库单",
+    "input": "税务发票-取得",
+    "output": "税务发票-开具",
+    "purchase_finished": "正品-采购入库单",
+    "purchase_consumable": "耗材-采购入库单",
+    "sales_ledger": "销售出库单原件",
     "other": "其他原始凭证",
 }
 
 ITEM_CATEGORY_DIR_LABELS = {
     "item_archive": "货品档案",
+    "item_archive": "正品档案",
     "consumable_archive": "耗材档案",
 }
 
