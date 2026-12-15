@@ -171,8 +171,11 @@ def test_architecture_r2_upload_rejects_local_and_parses_original_without_auto_p
     assert result.auto_processed_batch.status == "uploaded"
     assert result.archive_parse_error is None
     archive.assert_called_once()
-    process.assert_called_once()
-    assert process.call_args.kwargs["auto_process"] is False
+    assert process.call_count == 2
+    assert process.call_args_list[0].kwargs["batch_type"] == "archive_raw"
+    assert process.call_args_list[0].kwargs["auto_process"] is False
+    assert process.call_args_list[1].kwargs["batch_type"] == "bank_statement"
+    assert process.call_args_list[1].kwargs["auto_process"] is True
 
     process.side_effect = AppError("ARCHIVE_PARSE_FAILED", "cannot parse")
     failed = asyncio.run(upload_evidence_file(
@@ -212,9 +215,10 @@ def test_period_auto_inference_uses_file_dates_and_blocks_mixed():
     assert read("交易日期,金额\n2026-10-31,1\n")["period_code"] == "INIT"
     assert read("交易日期,金额\n2026-11-02,1\n2026-11-29,2\n")["period_code"] == "2026-11"
     assert read("交易日期,金额\n2026-12-01,1\n")["period_code"] == "2026-12"
-    for body in ["交易日期,金额\n2026-10-31,1\n2026-11-01,2\n", "交易日期,金额\n2026-11-30,1\n2026-12-01,2\n", "交易日期,金额\n,1\n"]:
-        with pytest.raises(AppError):
-            read(body)
+    for body in ["交易日期,金额\n2026-10-31,1\n2026-11-01,2\n", "交易日期,金额\n2026-11-30,1\n2026-12-01,2\n"]:
+        assert read(body)["period_code"] == "MIXED"
+    with pytest.raises(AppError):
+        read("交易日期,金额\n,1\n")
     with pytest.raises(AppError):
         read("交易日期,金额\n2026-11-30,1\n", "2026-12")
 
