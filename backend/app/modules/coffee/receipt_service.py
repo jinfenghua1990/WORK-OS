@@ -17,6 +17,7 @@ from app.modules.foundation.service import write_audit_log
 from . import service as inventory
 from .finance_recon_service import build_reconciliation_detail, run_conservative_auto_match
 from .models import (
+    CoffeePurchaseFinanceLink,
     FifoConsumption,
     GoodsReceipt,
     GoodsReceiptLine,
@@ -626,6 +627,7 @@ def serialize_direct_goods_receipts(
     rows: list[GoodsReceipt],
     *,
     actor: CurrentUser | None = None,
+    finance_summaries: dict | None = None,
 ) -> list[DirectGoodsReceiptOut]:
     if not rows:
         return []
@@ -682,9 +684,12 @@ def serialize_direct_goods_receipts(
         if itype not in types_by_r.setdefault(ln.receipt_id, []):
             types_by_r[ln.receipt_id].append(itype)
 
-    fin_by_src = {}
-    for sid, src in src_map.items():
-        fin_by_src[sid] = build_reconciliation_detail(db, src, actor=actor, auto_refresh=False).summary
+    fin_by_src = finance_summaries
+    if fin_by_src is None:
+        fin_by_src = {
+            sid: build_reconciliation_detail(db, src, actor=actor, auto_refresh=False).summary
+            for sid, src in src_map.items()
+        }
 
     out: list[DirectGoodsReceiptOut] = []
     for r in rows:
@@ -792,34 +797,74 @@ def list_direct_goods_receipts(
             )
         )
 
-    rows = db.execute(
-        select(GoodsReceipt).where(*filters).order_by(GoodsReceipt.receipt_date.desc(), GoodsReceipt.id.desc())
-    ).scalars().all()
-    serialized = serialize_direct_goods_receipts(db, list(rows), actor=actor)
-    if finance_status:
-        serialized = [
-            r for r in serialized if (r.finance_summary and r.finance_summary.overall_status == finance_status)
-        ]
-
-    draft_count = sum(1 for r in serialized if r.status == "draft")
-    posted_count = sum(1 for r in serialized if r.status == "posted")
-    incomplete_finance_count = sum(
-        1 for r in serialized if not r.finance_summary or r.finance_summary.overall_status != "completed"
+    # Summaries cover the full filtered result, but only load item lines and
+    # other receipt details for the visible page. Finance state is derived, so
+    # evaluate it once per matching purchase source before applying that filter.
+    groups = db.execute(
+        select(GoodsReceipt.purchase_source_id, GoodsReceipt.status, func.count())
+        .where(*filters)
+        .group_by(GoodsReceipt.purchase_source_id, GoodsReceipt.status)
+    ).all()
+    source_ids = {source_id for source_id, _, _ in groups}
+    sources = (
+        db.scalars(select(PurchaseSource).where(PurchaseSource.id.in_(source_ids))).all()
+        if source_ids
+        else []
     )
-    # Counts cover all matching posted receipts, deduplicated by purchase source.
-    # Draft/reversed receipts are not current purchase obligations.
-    finance_sources = {r.purchase_source_id: r.finance_summary for r in serialized
-                       if r.status == "posted" and r.purchase_source_id is not None}
-    missing_invoice_count = sum(1 for summary in finance_sources.values()
-                                if summary is not None and summary.invoice_status != "linked")
-    missing_personal_payment_count = sum(1 for summary in finance_sources.values()
-                                         if summary is not None and summary.personal_payment_status in {"unpaid", "partial"})
-    unknown_personal_payment_count = sum(1 for summary in finance_sources.values()
-                                         if summary is None or summary.personal_payment_status == "unknown")
-    total = len(serialized)
+    links_by_source: dict[int, list[CoffeePurchaseFinanceLink]] = {}
+    if source_ids:
+        links = db.scalars(
+            select(CoffeePurchaseFinanceLink)
+            .where(
+                CoffeePurchaseFinanceLink.purchase_source_id.in_(source_ids),
+                CoffeePurchaseFinanceLink.status != "released",
+            )
+            .order_by(CoffeePurchaseFinanceLink.id)
+        ).all()
+        for link in links:
+            links_by_source.setdefault(link.purchase_source_id, []).append(link)
+    finance_summaries = {
+        src.id: build_reconciliation_detail(
+            db, src, actor=actor, auto_refresh=False, preloaded_links=links_by_source.get(src.id, [])
+        ).summary
+        for src in sources
+    }
+    if finance_status:
+        matching_source_ids = {
+            sid for sid, summary in finance_summaries.items() if summary.overall_status == finance_status
+        }
+        filters.append(GoodsReceipt.purchase_source_id.in_(matching_source_ids))
+        groups = [group for group in groups if group[0] in matching_source_ids]
+
+    total = sum(count for _, _, count in groups)
+    draft_count = sum(count for _, state, count in groups if state == "draft")
+    posted_count = sum(count for _, state, count in groups if state == "posted")
+    incomplete_finance_count = sum(
+        count for sid, _, count in groups
+        if sid not in finance_summaries or finance_summaries[sid].overall_status != "completed"
+    )
+    finance_sources = {
+        sid: finance_summaries.get(sid) for sid, state, _ in groups if state == "posted"
+    }
+    missing_invoice_count = sum(
+        1 for summary in finance_sources.values() if summary is not None and summary.invoice_status != "linked"
+    )
+    missing_personal_payment_count = sum(
+        1 for summary in finance_sources.values()
+        if summary is not None and summary.personal_payment_status in {"unpaid", "partial"}
+    )
+    unknown_personal_payment_count = sum(
+        1 for summary in finance_sources.values() if summary is None or summary.personal_payment_status == "unknown"
+    )
     start = (page - 1) * page_size
+    rows = db.scalars(
+        select(GoodsReceipt).where(*filters)
+        .order_by(GoodsReceipt.receipt_date.desc(), GoodsReceipt.id.desc())
+        .offset(start).limit(page_size)
+    ).all()
+    serialized = serialize_direct_goods_receipts(db, list(rows), actor=actor, finance_summaries=finance_summaries)
     return DirectGoodsReceiptListOut(
-        items=serialized[start : start + page_size],
+        items=serialized,
         total=total,
         draft_count=draft_count,
         posted_count=posted_count,
