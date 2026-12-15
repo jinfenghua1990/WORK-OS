@@ -80,7 +80,7 @@ def _check_evidence_ids(db: Session, ids: list[int], entity_id: int) -> list[int
         if eid in seen:
             continue
         ev = db.get(EvidenceFile, eid)
-        if not ev or ev.entity_id != entity_id:
+        if not ev or ev.entity_id not in (None, entity_id):
             raise AppError("EVIDENCE_INVALID", f"附件 #{eid} 不存在或不属于当前经营主体", status_code=409)
         seen.add(eid)
         clean.append(eid)

@@ -686,10 +686,13 @@ def validate_import_batch(db: Session, *, batch_id: int, actor: CurrentUser) -> 
     ef = db.execute(select(EvidenceFile).where(EvidenceFile.id == batch.evidence_file_id)).scalar_one_or_none()
     filename_for_year = str((batch.summary_json or {}).get("uploaded_filename") or (ef.original_filename if ef else ""))
     file_year: str | None = None
+    file_year_min: int | None = None
+    file_year_max: int | None = None
     if filename_for_year:
-        ym = re.search(r"(20\d{2})", filename_for_year)
-        if ym:
-            file_year = ym.group(1)
+        years_found = [int(y) for y in re.findall(r"(20\d{2})", filename_for_year)]
+        if years_found:
+            file_year_min, file_year_max = min(years_found), max(years_found)
+            file_year = str(file_year_min) if file_year_min == file_year_max else f"{file_year_min}-{file_year_max}"
 
     currencies = {c.code: c.minor_unit for c in db.execute(select(Currency)).scalars().all()}
     staged_rows = db.execute(
@@ -780,9 +783,9 @@ def validate_import_batch(db: Session, *, batch_id: int, actor: CurrentUser) -> 
 
         # Filename year vs document date cross-year warning
         biz_date = str(norm.get("biz_date", "")).strip()
-        if file_year and biz_date:
+        if file_year and file_year_min is not None and file_year_max is not None and biz_date:
             dm = re.match(r"^(20\d{2})", biz_date)
-            if dm and dm.group(1) != file_year:
+            if dm and not (file_year_min <= int(dm.group(1)) <= file_year_max):
                 cross_year_dates.append(biz_date)
                 if status != "error":
                     status = "warning"
