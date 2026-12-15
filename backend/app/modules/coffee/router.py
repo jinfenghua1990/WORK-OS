@@ -752,26 +752,33 @@ def release_purchase_finance_link(
 
 @router.post("/direct-goods-receipts/import")
 async def import_erp_goods_receipts_endpoint(
-    entity_id: int = Form(...),
-    warehouse_id: int = Form(...),
-    packaging_warehouse_id: int | None = Form(None),
-    item_type: str = Form("finished"),
-    dry_run: bool = Form(True),
-    auto_confirm: bool = Form(True),
-    file: UploadFile = File(...),
-    db: Session = Depends(get_db),
     actor: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES)),
-) -> dict[str, object]:
-    raw_bytes = await file.read()
+):
+    raise AppError("ORIGINAL_REQUIRED", "请先在原始凭证中心上传采购原件，再从原件发起加工", status_code=409)
+
+
+@router.post("/direct-goods-receipts/process-original/{file_id}")
+def process_receipt_original(
+    file_id: int, entity_id: int = Form(...), warehouse_id: int = Form(...),
+    packaging_warehouse_id: int | None = Form(None), dry_run: bool = Form(True),
+    auto_confirm: bool = Form(True), db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES)),
+):
+    from app.core.config import get_settings
+    from app.core.storage import get_storage_backend
+    from app.modules.evidence.service import download_evidence_bytes
+    storage = get_storage_backend(get_settings())
+    ef, data = download_evidence_bytes(db, storage, file_id)
+    kind = {"purchase_inbound_finished": "finished", "purchase_inbound_consumable": "consumable"}.get(ef.file_category)
+    from app.modules.foundation.models import Entity
+    from sqlalchemy import select
+    active = db.scalars(select(Entity.id).where(Entity.is_active.is_(True)).limit(2)).all()
+    owner_id = ef.entity_id if ef.entity_id is not None else (active[0] if len(active) == 1 else None)
+    if storage.backend_name != "r2" or ef.storage_backend != "r2" or not kind or owner_id != entity_id:
+        raise AppError("INVALID_ORIGINAL", "请选择本主体已存入 R2 的正品或耗材采购原件", status_code=409)
     return receipt_service.import_erp_goods_receipts(
-        db,
-        entity_id=entity_id,
-        warehouse_id=warehouse_id,
-        packaging_warehouse_id=packaging_warehouse_id,
-        item_type=item_type,
-        raw_bytes=raw_bytes,
-        filename=file.filename or "import.csv",
-        dry_run=dry_run,
-        auto_confirm=auto_confirm,
-        actor=actor,
+        db, entity_id=entity_id, warehouse_id=warehouse_id,
+        packaging_warehouse_id=packaging_warehouse_id, item_type=kind,
+        raw_bytes=data, filename=ef.original_filename, dry_run=dry_run,
+        auto_confirm=auto_confirm, actor=actor, storage=storage,
     )

@@ -450,12 +450,13 @@ export const l1Api = {
     return req<{period_code: string; period_source: string; period_start: string; period_end: string; period_rows: number}>(
       "/api/v1/evidence/files/period-preview", {method:"POST", body:fd});
   },
-  uploadEvidence: (file: File, fileCategory: string, autoProcess = true, requireR2 = false, periodCode?: string) => {
+  uploadEvidence: (file: File, fileCategory: string, autoProcess = true, requireR2 = false, periodCode?: string, entityId?: number) => {
     const fd = new FormData();
     fd.append("file", file);
     fd.append("file_category", fileCategory);
     fd.append("auto_process", autoProcess ? "true" : "false");
     if (requireR2) fd.append("require_r2", "true");
+    if (entityId !== undefined) fd.append("entity_id", String(entityId));
     if (periodCode) fd.append("period_code", periodCode);
     return req<{ file: EvidenceFileItem; deduplicated: boolean; auto_processed_batch: ImportBatchItem | null; archive_parse_error?: string | null }>(
       "/api/v1/evidence/files/upload",

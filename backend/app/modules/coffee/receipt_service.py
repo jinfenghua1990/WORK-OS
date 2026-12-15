@@ -1357,11 +1357,12 @@ def import_erp_goods_receipts(
         else None
     )
     ev_category = "purchase_inbound_consumable" if item_type == "consumable" else "purchase_inbound_finished"
-    ev, _ = archive_evidence_file(db, storage, data=raw_bytes, filename=filename,
-                                  content_type=mime, file_category=ev_category,
-                                  entity_id=entity_id, actor=actor,
-                                  period_metadata=period_meta, commit=False)
-    if ev.entity_id != entity_id:
+    from hashlib import sha256
+    from app.modules.evidence.models import EvidenceFile
+    ev = db.scalar(select(EvidenceFile).where(EvidenceFile.sha256 == sha256(raw_bytes).hexdigest()))
+    if ev is None or ev.storage_backend != "r2" or ev.file_category != ev_category:
+        raise AppError("ORIGINAL_REQUIRED", "请先将对应分类的采购原件上传至 R2", status_code=409)
+    if ev.entity_id not in (None, entity_id):
         raise AppError("EVIDENCE_INVALID", "原件已归属其他经营主体，禁止跨主体引用", status_code=409)
     ev_id = ev.id
     batch = db.scalar(select(ImportBatch).where(

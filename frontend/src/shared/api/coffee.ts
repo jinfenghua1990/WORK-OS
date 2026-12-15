@@ -682,6 +682,7 @@ export interface ErpReceiptImportResultDTO {
   items: ErpReceiptImportPreviewItemDTO[];
 }
 
+const receiptOriginals = new WeakMap<File, number>();
 export async function importErpGoodsReceipts(params: {
   entity_id: number;
   warehouse_id: number;
@@ -691,22 +692,25 @@ export async function importErpGoodsReceipts(params: {
   item_type?: "finished" | "gift" | "consumable";
   file: File;
 }): Promise<ErpReceiptImportResultDTO> {
+  const { l1Api } = await import("./l1");
+  let originalId = receiptOriginals.get(params.file);
+  if (!originalId) {
+    const kind = params.item_type === "consumable" ? "purchase_inbound_consumable" : "purchase_inbound_finished";
+    const uploaded = await l1Api.uploadEvidence(params.file, kind, false, true, undefined, params.entity_id);
+    if (uploaded.file.storage_backend !== "r2") throw new Error("原件未存入 R2");
+    originalId = uploaded.file.id;
+    receiptOriginals.set(params.file, originalId);
+  }
   const fd = new FormData();
   fd.append("entity_id", String(params.entity_id));
   fd.append("warehouse_id", String(params.warehouse_id));
-  fd.append("dry_run", String(params.dry_run));
   if (params.packaging_warehouse_id) fd.append("packaging_warehouse_id", String(params.packaging_warehouse_id));
+  fd.append("dry_run", String(params.dry_run));
   fd.append("auto_confirm", String(params.auto_confirm));
-  fd.append("item_type", params.item_type ?? "finished");
-  fd.append("file", params.file);
-  const res = await fetch("/api/v1/coffee/direct-goods-receipts/import", {
-    method: "POST",
-    credentials: "include",
-    body: fd,
+  const res = await fetch("/api/v1/coffee/direct-goods-receipts/process-original/" + originalId, {
+    method: "POST", credentials: "include", body: fd,
   });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.message || err.detail || `导入失败 (${res.status})`);
-  }
-  return res.json();
+  const result = await res.json();
+  if (!res.ok) throw new Error(result.message || result.detail || "采购加工失败");
+  return result as ErpReceiptImportResultDTO;
 }
