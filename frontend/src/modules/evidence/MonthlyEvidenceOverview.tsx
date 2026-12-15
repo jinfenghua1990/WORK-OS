@@ -8,7 +8,7 @@ const columns = [
   ["output", "税务发票-开具"],
   ["purchase_finished", "正品-采购入库单"],
   ["purchase_consumable", "耗材-采购入库单"],
-  ["sales_ledger", "销售出库单原件"],
+  ["sales_ledger", "销售单明细账原件"],
   ["other", "其他凭证"],
 ] as const;
 type Progress = Awaited<ReturnType<typeof l1Api.monthlyEvidenceProgress>>;

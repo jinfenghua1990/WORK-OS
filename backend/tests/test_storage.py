@@ -39,9 +39,10 @@ def test_categorized_archive_path_and_backup_guard():
 
     digest = "ab" * 32
     key = archive_key("import_sales_ledger", "2026-11", r"C:\uploads\sales.xlsx", digest)
-    assert key == "原始凭证/销售出库单原件/2026-11/sales.xlsx"
+    assert key == "原始凭证/销售单明细账原件/2026-11/sales.xlsx"
     assert object_digest(key) is None
-    assert archive_key("import_sales_ledger", "2026-11", "sales.xlsx", digest, disambiguate=True) == f"原始凭证/销售出库单原件/2026-11/sales__{digest[:8]}.xlsx"
+    assert object_digest("原始凭证/销售出库单原件/2026-11/legacy.xlsx") is None
+    assert archive_key("import_sales_ledger", "2026-11", "sales.xlsx", digest, disambiguate=True) == f"原始凭证/销售单明细账原件/2026-11/sales__{digest[:8]}.xlsx"
     assert object_digest(f"archive/by-category/sales_ledger/2026-11/{digest}--sales.xlsx") == digest
     assert object_digest(sharded_object_key(digest)) == digest
     assert object_digest(f"intake-manifests/company-windows/2026-12-14/{digest}.json") == digest

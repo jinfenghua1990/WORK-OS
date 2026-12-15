@@ -22,7 +22,7 @@ CATEGORY_DIR_LABELS = {
     "output": "税务发票-开具",
     "purchase_finished": "正品-采购入库单",
     "purchase_consumable": "耗材-采购入库单",
-    "sales_ledger": "销售出库单原件",
+    "sales_ledger": "销售单明细账原件",
     "other": "其他原始凭证",
 }
 
@@ -37,7 +37,8 @@ PERIOD_DIR_LABELS = {
     "UNVERIFIED": "待核验",
 }
 
-ALLOWED_CN_CATEGORY_DIRS = frozenset(CATEGORY_DIR_LABELS.values())
+LEGACY_CN_CATEGORY_DIRS = frozenset({"销售出库单原件"})
+ALLOWED_CN_CATEGORY_DIRS = frozenset(CATEGORY_DIR_LABELS.values()) | LEGACY_CN_CATEGORY_DIRS
 ALLOWED_CN_ITEM_DIRS = frozenset(ITEM_CATEGORY_DIR_LABELS.values())
 
 
