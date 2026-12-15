@@ -282,7 +282,7 @@ def archive_batches(
     storage: StorageBackend = Depends(get_storage),
 ) -> dict:
     """One entry per import batch, plus files which have no batch."""
-    from sqlalchemy import func, or_, and_
+    from sqlalchemy import func, or_, and_, false
     from app.modules.evidence.periods import bounds
     groups = GROUPS
     stmt = select(EvidenceFile, ImportBatch).outerjoin(ImportBatch, ImportBatch.evidence_file_id == EvidenceFile.id)
@@ -340,6 +340,12 @@ def archive_batches(
         stmt = stmt.where(EvidenceFile.file_category.in_(groups[category]))
     elif category == "other":
         stmt = stmt.where(EvidenceFile.file_category.not_in(tuple(c for group in groups.values() for c in group) + ("item_archive", "consumable_archive")))
+    elif category == "sale":
+        # Legacy alias kept empty so unrefreshed clients requesting category=sale
+        # neither error nor leak unfiltered files; sales_outbound now belongs to sales_ledger.
+        stmt = stmt.where(false())
+    elif category != "all":
+        raise AppError("INVALID_FILTER", "无效的凭证分类", status_code=422)
     total = db.execute(select(func.count()).select_from(stmt.subquery())).scalar_one()
     pairs = db.execute(stmt.order_by(func.coalesce(ImportBatch.created_at, EvidenceFile.created_at).desc(),
                                       EvidenceFile.id.desc(), ImportBatch.id.desc()).offset(offset).limit(limit)).all()

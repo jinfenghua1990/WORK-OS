@@ -298,3 +298,50 @@ def test_r2_post_does_not_commit_on_business_failure(monkeypatch):
     with pytest.raises(RuntimeError, match="failed"):
         evidence.post_import_batch(db, batch_id=1, actor=Mock(), storage=Mock(backend_name="r2"))
     db.commit.assert_not_called()
+
+
+def test_archive_batches_category_filter_blocks_legacy_sale_and_unknown(monkeypatch):
+    import importlib
+
+    from sqlalchemy.dialects import postgresql
+
+    from app.core.errors import AppError
+    evidence_router = importlib.import_module("app.modules.evidence.router")
+
+    monkeypatch.setattr(evidence_router, "_audit_evidence_read", Mock())
+    actor = Mock(roles={"owner"})
+    storage = Mock()
+
+    with pytest.raises(AppError) as exc:
+        evidence_router.archive_batches(
+            category="unknown_category", offset=0, limit=50, year=None,
+            period="all", search="", status="all", processing=False,
+            actor=actor, db=Mock(), storage=storage,
+        )
+    assert exc.value.status_code == 422
+
+    def _run_with_capture(category: str):
+        captured = []
+
+        def _execute(stmt):
+            captured.append(str(stmt.compile(dialect=postgresql.dialect())))
+            return Mock(scalar_one=Mock(return_value=0), all=Mock(return_value=[]))
+
+        db = Mock()
+        db.execute.side_effect = _execute
+        res = evidence_router.archive_batches(
+            category=category, offset=0, limit=50, year=None,
+            period="all", search="", status="all", processing=False,
+            actor=actor, db=db, storage=storage,
+        )
+        return res, captured
+
+    sale_res, sale_sqls = _run_with_capture("sale")
+    assert sale_res["total"] == 0
+    assert sale_res["items"] == []
+    assert any(("false" in sql.lower() or "0 = 1" in sql) for sql in sale_sqls)
+
+    other_res, other_sqls = _run_with_capture("other")
+    assert other_res["total"] == 0
+    assert other_res["items"] == []
+    assert any("not in" in sql.lower() for sql in other_sqls)

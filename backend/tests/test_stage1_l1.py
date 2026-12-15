@@ -383,6 +383,13 @@ def test_original_archive_batch_summary_and_original_grid(stage1_client) -> None
 
     archive = client.get("/api/v1/evidence/archive-batches?category=bank").json()
     item = next(row for row in archive["items"] if row["batch"] and row["batch"]["id"] == batch_id)
+
+    other_archive = client.get("/api/v1/evidence/archive-batches?category=other").json()
+    assert all(row["file"]["id"] != file_id for row in other_archive["items"])
+    sale_archive = client.get("/api/v1/evidence/archive-batches?category=sale").json()
+    assert sale_archive["total"] == 0
+    assert sale_archive["items"] == []
+    assert client.get("/api/v1/evidence/archive-batches?category=unknown_category").status_code == 422
     assert item["original_summary"]["record_count"] == 1
     assert item["original_summary"]["date_start"] == "2026-12-01"
     assert item["original_summary"]["date_end"] == "2026-12-01"

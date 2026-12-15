@@ -153,10 +153,7 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, roles =
   useEffect(() => {
     let ignore = false;
     setBusy(true); setError(""); setRows([]); setTotal(0);
-    // Keep older outbound originals accessible without offering another upload type.
-    const groups = category === "other" ? ["other", "sale"] : [category];
-    Promise.all(groups.map(group => loadArchiveRows(group, group.startsWith("items_") ? undefined : filters))).then(pages => {
-      const items = pages.flat();
+    loadArchiveRows(category, category.startsWith("items_") ? undefined : filters).then(items => {
       if (ignore) return;
       const bizMap: Record<number, NonNullable<ArchiveBatchItem["batch"]>> = {};
       for (const item of items) {

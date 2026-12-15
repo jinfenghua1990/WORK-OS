@@ -40,14 +40,7 @@ export default function MonthlyEvidenceOverview({year, period, category, refresh
   const confirm=async()=>{if(!reviewPeriod||reviewBusy)return;setReviewBusy(true);setReviewError("");try{await l1Api.confirmMonthlyEvidence(reviewPeriod,noActivity);setReviewPeriod(null);onRefresh();}catch(e){setReviewError(e instanceof Error?e.message:"确认失败");}finally{setReviewBusy(false);}};
   const cell=(p:string,k:string)=>{
     if (!data) return "—";
-    let c = data[p]?.[k];
-    const legacy = k === "other" ? data[p]?.sale : undefined;
-    if (legacy) c = {
-      files: (c?.files ?? 0) + legacy.files,
-      verified: (c?.verified ?? 0) + legacy.verified,
-      processed: (c?.processed ?? 0) + legacy.processed,
-      errors: (c?.errors ?? 0) + legacy.errors,
-    };
+    const c = data[p]?.[k];
     if (progress?.reviews[p]?.valid && progress.reviews[p].no_activity.includes(k))
       return <span className="library-state done"><CheckCircleFilled/>无发生</span>;
     if (!c?.files) return <span className="library-state empty"><MinusCircleOutlined/>{future(p)?"未开始":"未上传"}</span>;

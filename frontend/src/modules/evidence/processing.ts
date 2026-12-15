@@ -14,7 +14,7 @@ export async function loadArchiveRows(group: string, filters?: Parameters<typeof
     const page = await l1Api.archiveBatches(group, rows.length, 100, filters, group === "all");
     if (group === "all" && !page.processing) {
       // Legacy servers only return counts for "all".
-      const groups = [...Object.values(categories).map(c => c.group), "purchase_finished", "purchase_consumable", "sale", "items_finished", "items_consumable", "other"];
+      const groups = [...Object.values(categories).map(c => c.group), "purchase_finished", "purchase_consumable", "items_finished", "items_consumable", "other"];
       const pages = await Promise.all(groups.map(category => loadArchiveRows(category)));
       return pages.flat();
     }
