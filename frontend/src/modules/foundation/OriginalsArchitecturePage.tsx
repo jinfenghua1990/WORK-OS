@@ -251,7 +251,7 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, roles =
       return { ok: false, error: `${file.name}：${msg}` };
     }
     try {
-      const periodCode = uploadKind === "sales_ledger" || isPurchaseAuto ? undefined
+      const periodCode = autoDetectedTypes.includes(uploadKind) || isPurchaseAuto ? undefined
         : period === "INIT" || /^\d{4}-\d{2}$/.test(period) ? period : undefined;
       const uploadCategoryArg = uploadKind === "auto" ? "auto" : autoDetectedTypes.includes(uploadKind) ? "auto:" + uploadKind : uploadKind;
       const result = await l1Api.uploadEvidence(file, uploadCategoryArg, isPurchaseAuto, true, periodCode);

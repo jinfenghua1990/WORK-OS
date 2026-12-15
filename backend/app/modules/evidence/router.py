@@ -13,9 +13,9 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.errors import AppError
-from app.core.storage import StorageBackend, get_storage_backend
+from app.core.storage import StorageBackend, compute_sha256, get_storage_backend
 from app.modules.evidence import service
-from app.core.archive_layout import GROUPS
+from app.core.archive_layout import CATEGORY_DIR_LABELS, GROUPS, archive_group
 from app.modules.evidence.raw_payloads import RawPayloadReader
 from app.modules.evidence.original_view import original_grid, summarize_raw
 from app.modules.evidence.models import (
@@ -430,6 +430,50 @@ async def preview_evidence_period(
     return inspect_upload(await file.read(), file.filename or "unnamed.bin", file_category)
 
 
+def _check_period_overlap(
+    db: Session,
+    *,
+    file_category: str,
+    period_metadata: dict | None,
+    file_sha256: str,
+) -> None:
+    if not period_metadata:
+        return
+    start = period_metadata.get("period_start")
+    end = period_metadata.get("period_end")
+    if start is None or end is None:
+        return
+    group = archive_group(file_category)
+    if group not in {"bank", "input", "output", "sales_ledger"}:
+        return
+    raw_conflicts = db.scalars(
+        select(EvidenceFile)
+        .where(
+            EvidenceFile.file_category.in_(GROUPS[group]),
+            EvidenceFile.sha256 != file_sha256,
+            EvidenceFile.period_start.is_not(None),
+            EvidenceFile.period_end.is_not(None),
+            EvidenceFile.period_start <= end,
+            EvidenceFile.period_end >= start,
+        )
+        .order_by(EvidenceFile.period_start, EvidenceFile.id)
+        .limit(3)
+    ).all()
+    conflicts = list(raw_conflicts) if isinstance(raw_conflicts, (list, tuple)) else []
+    if not conflicts:
+        return
+    label = CATEGORY_DIR_LABELS.get(group, file_category)
+    conflict_desc = "、".join(
+        f"{c.original_filename}（{c.period_start} ～ {c.period_end}）" for c in conflicts
+    )
+    raise AppError(
+        "PERIOD_OVERLAP",
+        f"检测到时间范围重叠：已有「{label}」原件 {conflict_desc} 与本次文件日期（{start} ～ {end}）存在重合。"
+        "为保证该时间段原件唯一性，请先在原始凭证中心删除重叠的旧文件后再重新导入。",
+        status_code=409,
+    )
+
+
 @router.post("/files/upload", response_model=EvidenceUploadResponse, status_code=201)
 async def upload_evidence_file(
     file: UploadFile = File(...),
@@ -454,7 +498,8 @@ async def upload_evidence_file(
     filename = file.filename or "unnamed.bin"
     period_metadata = None
     expected = file_category.removeprefix("auto:") if file_category.startswith("auto:") else None
-    if file_category == "auto" or expected is not None:
+    is_auto_route = (file_category == "auto" or expected is not None)
+    if is_auto_route:
         if not require_r2:
             raise AppError("R2_REQUIRED", "自动识别入口只允许 R2 归档", status_code=409)
         from app.modules.evidence.periods import detect_category
@@ -469,7 +514,13 @@ async def upload_evidence_file(
             entity_id = detected_entity
     if require_r2 or period_code is not None:
         from app.modules.evidence.periods import inspect_upload
-        period_metadata = inspect_upload(data, filename, file_category, period_code)
+        period_metadata = inspect_upload(data, filename, file_category, None if is_auto_route else period_code)
+        _check_period_overlap(
+            db,
+            file_category=file_category,
+            period_metadata=period_metadata,
+            file_sha256=compute_sha256(data),
+        )
     if not require_r2 and period_code is None and get_settings().app_env == "production":
         if service.infer_batch_type(file_category, filename) == "sales_ledger":
             service.read_sales_workbook(data, filename)

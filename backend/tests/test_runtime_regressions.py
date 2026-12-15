@@ -410,3 +410,40 @@ def test_evidence_removal_execute_purges_unreferenced_storage_after_commit(monke
     assert res_warn["deleted_storage_objects"] == 0
     assert len(res_warn["storage_delete_warnings"]) == 2
     assert "r2 down" in res_warn["storage_delete_warnings"][0]
+
+
+def test_check_period_overlap_blocks_overlapping_and_allows_disjoint_or_same_sha():
+    import importlib
+    from datetime import date
+
+    from app.core.errors import AppError
+
+    evidence_router = importlib.import_module("app.modules.evidence.router")
+    meta = {"period_start": date(2026, 1, 5), "period_end": date(2026, 10, 31)}
+
+    conflict = Mock(
+        original_filename="开具-2026.xlsx",
+        period_start=date(2026, 1, 5),
+        period_end=date(2026, 12, 7),
+    )
+    db_conflict = Mock()
+    db_conflict.scalars.return_value.all.return_value = [conflict]
+    with pytest.raises(AppError) as exc:
+        evidence_router._check_period_overlap(
+            db_conflict, file_category="invoice_output", period_metadata=meta, file_sha256="a" * 64,
+        )
+    assert exc.value.status_code == 409
+    assert exc.value.code == "PERIOD_OVERLAP"
+    assert "开具-2026.xlsx" in exc.value.message
+
+    db_clean = Mock()
+    db_clean.scalars.return_value.all.return_value = []
+    evidence_router._check_period_overlap(
+        db_clean, file_category="invoice_output", period_metadata=meta, file_sha256="a" * 64,
+    )
+
+    db_purchase = Mock()
+    evidence_router._check_period_overlap(
+        db_purchase, file_category="purchase_inbound_finished", period_metadata=meta, file_sha256="a" * 64,
+    )
+    db_purchase.scalars.assert_not_called()
