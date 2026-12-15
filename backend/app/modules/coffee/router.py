@@ -630,6 +630,7 @@ def list_inventory_movements_v2(
     item_id: int | None = None,
     inventory_type: str | None = None,
     movement_type: str | None = None,
+    receipt_id: int | None = Query(default=None, ge=1),
     limit: int = Query(default=200, ge=1, le=500),
     db: Session = Depends(get_db),
     _: CurrentUser = Depends(get_current_user),
@@ -645,6 +646,11 @@ def list_inventory_movements_v2(
         stmt = stmt.where(InventoryMovement.inventory_type == inventory_type)
     if movement_type:
         stmt = stmt.where(InventoryMovement.movement_type == movement_type)
+    if receipt_id is not None:
+        stmt = stmt.where(
+            InventoryMovement.source_id == str(receipt_id),
+            InventoryMovement.source_type.in_(("goods_receipt", "goods_receipt_reversal", "goods_receipt_packaging")),
+        )
     return service.serialize_movements(db, list(db.execute(stmt).scalars().all()))
 
 

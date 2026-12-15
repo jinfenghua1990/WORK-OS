@@ -6,8 +6,8 @@
   ReloadOutlined,
   ShopOutlined,
 } from "@ant-design/icons";
-import { Modal, Alert, Button, Select, Table, Tabs, Upload } from "antd";
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { Modal, Alert, Button, Pagination, Select, Table, Tabs, Upload } from "antd";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { l1Api, type EntityItem, type UomItem, type UserProfile } from "../../shared/api/l1";
 import {
   coffeeApi,
@@ -674,6 +674,8 @@ export function CoffeePackagingRecipePage({ onNotify, onNavigate }: CoffeePagePr
   );
 }
 
+const SALES_FIRST_PAGE_SIZE = 50;
+
 export function CoffeeSalesPage({ onNotify, detailMode = false }: CoffeePageProps & { detailMode?: boolean }) {
   const [entityId, setEntityId] = useState<number | undefined>(undefined);
   const [orders, setOrders] = useState<SalesOrderLedgerDTO[]>([]);
@@ -688,27 +690,57 @@ export function CoffeeSalesPage({ onNotify, detailMode = false }: CoffeePageProp
   const [sortBy, setSortBy] = useState("date_desc");
   const [expandedLine, setExpandedLine] = useState<number | null>(null);
 
+  const [page, setPage] = useState(1);
+  const [scopeReady, setScopeReady] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const activeRequest = useRef<AbortController | null>(null);
+
   const loadAll = useCallback(async () => {
+    activeRequest.current?.abort();
+    const controller = new AbortController();
+    activeRequest.current = controller;
+    const { signal } = controller;
+    setLoading(true);
+    setScopeReady(false);
+    setPage(1);
+    setOrders([]);
+    setSelectedOrderId(null);
+    setExpandedLine(null);
     try {
       if (entityId === undefined) {
         const entities = await l1Api.entities();
-        const activeEntityId = entities[0]?.id;
-        if (activeEntityId !== undefined) {
-          setEntityId(activeEntityId);
+        if (signal.aborted) return;
+        if (entities[0]?.id !== undefined) {
+          setEntityId(entities[0].id);
           return;
         }
-        setOrders([]);
+        setScopeReady(true);
         return;
       }
-      setOrders(await coffeeApi.salesOrders(entityId, statusFilter || undefined));
+      const firstPage = await coffeeApi.salesOrdersPage(entityId, statusFilter || undefined, 0, SALES_FIRST_PAGE_SIZE, signal);
+      if (signal.aborted) return;
+      setOrders(firstPage);
+      if (firstPage.length === SALES_FIRST_PAGE_SIZE) {
+        const all = await coffeeApi.salesOrders(entityId, statusFilter || undefined, { firstPage, signal });
+        if (signal.aborted) return;
+        setOrders(all);
+      }
+      setScopeReady(true);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : "加载销售订单失败");
+      if (!signal.aborted) onNotify(err instanceof Error ? err.message : "加载销售订单失败");
+    } finally {
+      if (!signal.aborted) setLoading(false);
     }
   }, [entityId, statusFilter, onNotify]);
 
   useEffect(() => {
     void loadAll();
+    return () => activeRequest.current?.abort();
   }, [loadAll]);
+
+  useEffect(() => {
+    setPage(1);
+  }, [search, dateFrom, dateTo, platform, shop, sortBy, detailMode]);
 
   const handleSync = async () => {
     setBusy(true);
@@ -733,20 +765,27 @@ export function CoffeeSalesPage({ onNotify, detailMode = false }: CoffeePageProp
   }).sort((a,b) => sortBy === "amount_desc" ? Number(b.total_sales_amount)-Number(a.total_sales_amount) : sortBy === "date_asc" ? a.order_date.localeCompare(b.order_date) : b.order_date.localeCompare(a.order_date));
   // Both views use the exact same filtered order set. SKU search matches orders,
   // then keeps all their lines so the detail and order totals can be reconciled.
-  const flatLines = filteredOrders.flatMap(order =>
+  const hasScopeFilters = !!(search.trim() || dateFrom || dateTo || platform || shop || sortBy !== "date_desc");
+  const displayOrders = scopeReady || !hasScopeFilters ? filteredOrders : [];
+  const pageOrders = displayOrders.slice((page - 1) * SALES_FIRST_PAGE_SIZE, page * SALES_FIRST_PAGE_SIZE);
+  const toLines = (rows: SalesOrderLedgerDTO[]) => rows.flatMap(order =>
     order.lines.map((line, index) => ({ order, line, first: index === 0 })),
   );
+  const pageLines = detailMode ? toLines(pageOrders) : [];
+  const lineCount = filteredOrders.reduce((n, o) => n + o.lines.length, 0);
   const sum = (values: string[], precision = 2) => values.reduce((n, v) => n + Number(v), 0).toFixed(precision);
   const summary = {
     qty: sum(filteredOrders.map(o => o.total_qty), 4),
     outbound: sum(filteredOrders.map(o => o.actual_outbound_qty), 4),
-    lineAmount: sum(flatLines.map(r => r.line.line_amount)),
+    lineAmount: sum(filteredOrders.flatMap(o => o.lines.map(l => l.line_amount))),
     orderAmount: sum(filteredOrders.map(o => o.total_sales_amount)),
     difference: sum(filteredOrders.map(o => o.amount_difference ?? "0")),
     cost: filteredOrders.every(o => o.fifo_cost_total !== null) ? sum(filteredOrders.map(o => o.fifo_cost_total ?? "0")) : null,
     profit: filteredOrders.every(o => o.gross_profit !== null) ? sum(filteredOrders.map(o => o.gross_profit ?? "0")) : null,
   };
   const exportOrders = () => {
+    if (!scopeReady) return;
+    const flatLines = detailMode ? toLines(filteredOrders) : [];
     const rows = detailMode
       ? [["订单编号","明细行号","统计销售日期","平台","店铺","订单状态","SKU","商品名称","销售数量","成交单价","明细成交金额","订单与明细差额（仅首行）","实际出库数量","出库单位成本","出库成本","商品毛利","毛利率","出库状态","来源批次"],
         ...flatLines.map(({order:o,line:l,first}) => [o.order_no,String(l.line_no),o.actual_sales_date||o.order_date,o.platform,o.shop_name,o.order_status,l.sku_code,l.goods_name,l.qty,l.unit_price,l.line_amount,first ? o.amount_difference??"" : "",l.actual_outbound_qty,l.fifo_unit_cost??"",l.fifo_cost_total??"",l.gross_profit??"",l.gross_margin===null?"":(Number(l.gross_margin)*100).toFixed(2)+"%",o.dispatch_status,String(o.import_batch_id??"")])]
@@ -780,7 +819,7 @@ export function CoffeeSalesPage({ onNotify, detailMode = false }: CoffeePageProp
             <CloudSyncOutlined /> 同步ERP销售数据
           </button>}
           <button className="btn" onClick={() => void loadAll()}><ReloadOutlined /> 刷新</button>
-          <button className="btn" onClick={exportOrders}>导出</button>
+          <button className="btn" disabled={!scopeReady} onClick={exportOrders}>导出</button>
         </div>
       </div>
 
@@ -804,19 +843,22 @@ export function CoffeeSalesPage({ onNotify, detailMode = false }: CoffeePageProp
             </select>
           </div>
         </div>
-        <div style={{ padding: "8px 16px", display: "flex", gap: 16, flexWrap: "wrap" }}>
-          <span>销售单 {filteredOrders.length} 单 · 明细 {flatLines.length} 行</span>
+        {!scopeReady ? <div role="status" style={{ padding: "8px 16px" }}>
+          {loading ? (hasScopeFilters ? "正在读取完整数据以应用筛选…" : "首批订单先显示，正在读取完整汇总…") : "全量数据读取失败，请刷新后再查看汇总或导出。"}
+        </div> : <div style={{ padding: "8px 16px", display: "flex", gap: 16, flexWrap: "wrap" }}>
+          <span>销售单 {filteredOrders.length} 单 · 明细 {lineCount} 行</span>
           <span>销量 {summary.qty} · 实际出库 {summary.outbound}</span>
           <span>订单金额 ¥{summary.orderAmount} · 明细金额 ¥{summary.lineAmount} · 差额 ¥{summary.difference}</span>
           <span>出库成本 {summary.cost === null ? "待核对" : "¥" + summary.cost} · 订单毛利 {summary.profit === null ? "待核对" : "¥" + summary.profit}</span>
-        </div>
+        </div>}
         {search.trim() && <div style={{padding:"0 16px 8px",color:"var(--text-muted)"}}>SKU / 商品搜索按匹配订单保留全部明细，两页统计口径一致。</div>}
         {detailMode ? (
           <ConfigurableTable
             tableKey="coffee_sales_all_lines"
-            rows={flatLines}
+            defaultPageSize={0}
+            rows={pageLines}
             rowKey={({line}) => line.id}
-            emptyText="暂无销售单明细，请在销售单入口同步ERP数据"
+            emptyText={loading ? "正在读取销售单明细…" : scopeReady ? "没有符合条件的销售单明细" : "读取失败，请刷新重试"}
             columns={[
               { key: "order_no", label: "ERP订单编号", render: ({order}) => <span className="mono cell-primary">{order.order_no}</span> },
               { key: "line_no", label: "明细行号", align: "right", render: ({line}) => line.line_no },
@@ -842,9 +884,10 @@ export function CoffeeSalesPage({ onNotify, detailMode = false }: CoffeePageProp
           />
         ) : <ConfigurableTable
           tableKey="coffee_sales_orders"
-          rows={filteredOrders}
+          defaultPageSize={0}
+          rows={pageOrders}
           rowKey={(order) => order.id}
-          emptyText="暂无ERP销售订单，请先导入销售订单数据"
+          emptyText={loading ? "正在读取销售单…" : scopeReady ? "没有符合条件的销售单" : "读取失败，请刷新重试"}
           onRowClick={(order) => {setSelectedOrderId(order.id);setExpandedLine(null)}}
           rowClassName={(order) => order.id === selectedOrderId ? "is-selected" : ""}
           columns={[
@@ -864,6 +907,12 @@ export function CoffeeSalesPage({ onNotify, detailMode = false }: CoffeePageProp
             { key: "gross_margin", label: "毛利率", align: "right", render: (order) => order.gross_margin === null ? "—" : `${(Number(order.gross_margin) * 100).toFixed(2)}%` },
           ]}
         />}
+        {displayOrders.length > SALES_FIRST_PAGE_SIZE &&
+          <div style={{ display: "flex", justifyContent: "flex-end", padding: "8px 16px" }}>
+            <Pagination current={page} pageSize={SALES_FIRST_PAGE_SIZE} total={displayOrders.length}
+              showSizeChanger={false} showTotal={(total) => `共 ${total} 单`} size="small"
+              onChange={(next) => { setPage(next); setSelectedOrderId(null); setExpandedLine(null); }} />
+          </div>}
       </div>
 
       {!detailMode && <div className="card" style={{ marginTop: 16 }}>

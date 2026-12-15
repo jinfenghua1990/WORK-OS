@@ -415,18 +415,22 @@ def build_reconciliation_detail(
     actor: CurrentUser | None = None,
     *,
     auto_refresh: bool = False,
+    preloaded_links: list[CoffeePurchaseFinanceLink] | None = None,
 ) -> FinanceReconciliationDetailOut:
     if auto_refresh and actor is not None:
         run_conservative_auto_match(db, source, actor.id)
+        preloaded_links = None
 
-    links = db.execute(
-        select(CoffeePurchaseFinanceLink)
-        .where(
-            CoffeePurchaseFinanceLink.purchase_source_id == source.id,
-            CoffeePurchaseFinanceLink.status != "released",
-        )
-        .order_by(CoffeePurchaseFinanceLink.id)
-    ).scalars().all()
+    links = preloaded_links
+    if links is None:
+        links = db.execute(
+            select(CoffeePurchaseFinanceLink)
+            .where(
+                CoffeePurchaseFinanceLink.purchase_source_id == source.id,
+                CoffeePurchaseFinanceLink.status != "released",
+            )
+            .order_by(CoffeePurchaseFinanceLink.id)
+        ).scalars().all()
 
     can_read = _can_read_finance(actor)
     out_links: list[FinanceLinkRecordOut] = []
@@ -479,9 +483,10 @@ def build_reconciliation_detail(
                      if lk.link_kind == "personal_advance" and lk.status == "active"
                      and lk.target_id in pa_map and pa_map[lk.target_id].status == "settled"}
     settled_items.discard(None)
+    journal_ids = {bt.journal_entry_id for bt in bt_map.values() if bt.journal_entry_id is not None}
     posted = set(db.scalars(select(JournalEntry.id).where(
-        JournalEntry.id.in_([bt.journal_entry_id for bt in bt_map.values()]),
-        JournalEntry.status == "posted", JournalEntry.entity_id == source.entity_id)))
+        JournalEntry.id.in_(journal_ids),
+        JournalEntry.status == "posted", JournalEntry.entity_id == source.entity_id))) if journal_ids else set()
     active_personal_payers = {pa_map[lk.target_id].employee_party_id for lk in links
                               if lk.link_kind == "personal_advance" and lk.status == "active"
                               and lk.target_id in pa_map and pa_map[lk.target_id].status != "rejected"

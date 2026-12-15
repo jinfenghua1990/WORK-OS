@@ -210,7 +210,17 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
   return (await res.json()) as T;
 }
 
+const SALES_ORDERS_PAGE_LIMIT = 1000;
+
+function salesOrdersPage(entityId?: number, dispatchStatus?: string, offset = 0, limit = SALES_ORDERS_PAGE_LIMIT, signal?: AbortSignal) {
+  const qs = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+  if (entityId) qs.set("entity_id", String(entityId));
+  if (dispatchStatus) qs.set("dispatch_status", dispatchStatus);
+  return req<SalesOrderLedgerDTO[]>("/api/v1/coffee/sales-orders?" + qs, { signal });
+}
+
 export const coffeeApi = {
+  salesOrdersPage,
   warehouses: (entityId?: number) =>
     req<WarehouseDTO[]>(entityId ? `/api/v1/coffee/warehouses?entity_id=${entityId}` : "/api/v1/coffee/warehouses"),
   createWarehouse: (payload: {
@@ -324,19 +334,19 @@ export const coffeeApi = {
   confirmStocktake: (id: number) =>
     req<StocktakeDTO>(`/api/v1/coffee/stocktakes/${id}/confirm`, { method: "POST" }),
 
-  salesOrders: async (entityId?: number, dispatchStatus?: string) => {
-    // Both detail totals and CSV exports need all pages, not the API's first 200 orders.
-    const limit = 1000;
-    const qs = new URLSearchParams({limit: String(limit)});
-    if (entityId) qs.set("entity_id", String(entityId));
-    if (dispatchStatus) qs.set("dispatch_status", dispatchStatus);
-    const orders = new Map<number, SalesOrderLedgerDTO>();
-    for (let offset = 0; ; offset += limit) {
-      qs.set("offset", String(offset));
-      const page = await req<SalesOrderLedgerDTO[]>("/api/v1/coffee/sales-orders?" + qs);
+  salesOrders: async (
+    entityId?: number,
+    dispatchStatus?: string,
+    options: { firstPage?: SalesOrderLedgerDTO[]; signal?: AbortSignal } = {},
+  ) => {
+    const { firstPage = [], signal } = options;
+    const orders = new Map(firstPage.map(order => [order.id, order]));
+    // Continue after the rows already rendered; reports and exports keep full coverage.
+    for (let offset = firstPage.length; ; offset += SALES_ORDERS_PAGE_LIMIT) {
+      const page = await salesOrdersPage(entityId, dispatchStatus, offset, SALES_ORDERS_PAGE_LIMIT, signal);
       const previous = orders.size;
       for (const order of page) orders.set(order.id, order);
-      if (page.length < limit) return [...orders.values()];
+      if (page.length < SALES_ORDERS_PAGE_LIMIT) return [...orders.values()];
       if (orders.size === previous) throw new Error("销售单分页未更新，请刷新后重试");
     }
   },

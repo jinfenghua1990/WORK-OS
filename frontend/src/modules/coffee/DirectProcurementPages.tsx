@@ -282,7 +282,7 @@ export function CoffeePurchaseReceiptsPage({
       const [src, recon, mvs] = await Promise.all([
         fresh.purchase_source_id ? coffeeReceiptApi.purchaseSource(fresh.purchase_source_id) : Promise.resolve(null),
         fresh.purchase_source_id ? coffeeReceiptApi.getFinanceReconciliation(fresh.purchase_source_id) : Promise.resolve(null),
-        coffeeReceiptApi.inventoryMovements({ entity_id: fresh.entity_id }),
+        coffeeReceiptApi.inventoryMovements({ entity_id: fresh.entity_id, receipt_id: fresh.id }),
       ]);
       setDetailSource(src);
       setDetailRecon(recon);
