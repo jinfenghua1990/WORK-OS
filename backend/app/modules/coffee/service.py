@@ -6,7 +6,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -1977,7 +1977,7 @@ def sync_sales_ledger_from_imports(
         ImportBatch.batch_type == "sales_ledger",
     ).order_by(ImportBatch.id)
     if entity_id:
-        stmt = stmt.where(ImportBatch.entity_id == entity_id)
+        stmt = stmt.where(or_(ImportBatch.entity_id == entity_id, ImportBatch.entity_id.is_(None)))
     if batch_ids is not None:
         stmt = stmt.where(ImportBatch.id.in_(batch_ids))
     batches = db.execute(stmt).scalars().all()

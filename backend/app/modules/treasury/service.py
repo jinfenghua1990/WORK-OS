@@ -2765,6 +2765,7 @@ def sync_from_posted_imports(
     *,
     entity_id: int | None,
     actor: CurrentUser,
+    storage=None,
 ) -> ImportSyncResultOut:
     """Materialize L1 posted import_batches (bank_statement, invoice_input, invoice_output) into L3 tables idempotently."""
     default_entity = (
@@ -2788,7 +2789,7 @@ def sync_from_posted_imports(
         .order_by(ImportBatch.id)
     )
     if entity_id:
-        stmt = stmt.where(ImportBatch.entity_id == entity_id)
+        stmt = stmt.where(or_(ImportBatch.entity_id == entity_id, ImportBatch.entity_id.is_(None)))
     batches = db.execute(stmt).scalars().all()
 
     # Serialize synchronization across workers; both old and new source keys remain stable.
@@ -2805,7 +2806,7 @@ def sync_from_posted_imports(
     red_linked = 0
     parties_created = 0
 
-    reader = RawPayloadReader()
+    reader = RawPayloadReader(storage)
     for batch in batches:
         eff_entity_id = batch.entity_id or default_entity.id
         staged_rows = db.execute(

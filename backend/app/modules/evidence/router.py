@@ -483,7 +483,7 @@ async def upload_evidence_file(
             )
             auto_batch = raw_batch
             normalized_cat = file_category.removeprefix("import_")
-            if normalized_cat in ("sales_ledger", "bank_statement", "invoice_input", "invoice_output"):
+            if normalized_cat in ("sales_ledger", "bank_statement"):
                 auto_batch = service.process_archived_evidence_file(
                     db, storage, evidence_file=ef, batch_type=normalized_cat, actor=actor, raw_bytes=data,
                     uploaded_filename=filename, source_system=normalized_cat, auto_process=True,
@@ -500,15 +500,26 @@ async def upload_evidence_file(
                             if normalized_cat == "sales_ledger":
                                 from app.modules.coffee import service as coffee_service
                                 coffee_service.sync_sales_ledger_from_imports(
-                                    db, entity_id=target_entity_id, batch_ids=[auto_batch.id], actor=actor,
+                                    db, entity_id=target_entity_id, batch_ids=[auto_batch.id], actor=actor, storage=storage,
                                 )
-                            elif normalized_cat in ("bank_statement", "invoice_input", "invoice_output"):
+                            elif normalized_cat == "bank_statement":
                                 from app.modules.treasury import service as treasury_service
                                 treasury_service.sync_from_posted_imports(
-                                    db, entity_id=target_entity_id, actor=actor,
+                                    db, entity_id=target_entity_id, actor=actor, storage=storage,
                                 )
                         except Exception:
                             db.rollback()
+            elif normalized_cat in ("invoice_input", "invoice_output"):
+                try:
+                    from app.modules.treasury import invoice_import
+                    preview = invoice_import.preview_archived(db, storage, ef.id, actor)
+                    if not preview.get("errors"):
+                        invoice_import.confirm(db, storage, preview["batch_id"], actor)
+                    inv_batch = db.get(ImportBatch, preview["batch_id"])
+                    if inv_batch is not None:
+                        auto_batch = inv_batch
+                except Exception:
+                    db.rollback()
         except AppError as exc:
             db.rollback()
             archive_parse_error = exc.message
