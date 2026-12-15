@@ -488,6 +488,27 @@ async def upload_evidence_file(
                     db, storage, evidence_file=ef, batch_type=normalized_cat, actor=actor, raw_bytes=data,
                     uploaded_filename=filename, source_system=normalized_cat, auto_process=True,
                 )
+                if auto_batch is not None and auto_batch.status == "posted":
+                    target_entity_id = ef.entity_id
+                    if target_entity_id is None:
+                        from app.modules.foundation.models import Entity
+                        target_entity_id = db.scalar(
+                            select(Entity.id).where(Entity.is_active.is_(True)).order_by(Entity.id).limit(1)
+                        )
+                    if target_entity_id is not None:
+                        try:
+                            if normalized_cat == "sales_ledger":
+                                from app.modules.coffee import service as coffee_service
+                                coffee_service.sync_sales_ledger_from_imports(
+                                    db, entity_id=target_entity_id, batch_ids=[auto_batch.id], actor=actor,
+                                )
+                            elif normalized_cat in ("bank_statement", "invoice_input", "invoice_output"):
+                                from app.modules.treasury import service as treasury_service
+                                treasury_service.sync_from_posted_imports(
+                                    db, entity_id=target_entity_id, actor=actor,
+                                )
+                        except Exception:
+                            db.rollback()
         except AppError as exc:
             db.rollback()
             archive_parse_error = exc.message

@@ -1089,6 +1089,8 @@ def confirm_and_post_import_batch(
     batch = db.execute(select(ImportBatch).where(ImportBatch.id == batch_id)).scalar_one_or_none()
     if not batch:
         raise AppError("BATCH_NOT_FOUND", f"导入批次 {batch_id} 不存在", status_code=404)
+    if batch.status == "posted":
+        return batch
     if batch.status == "dedup_archived":
         raise AppError(
             "DEDUP_ARCHIVED_NO_NEW_ROWS",
