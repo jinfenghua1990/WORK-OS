@@ -162,14 +162,6 @@ export const NAV_DOMAINS: NavDomain[] = [
             domainKey: "coffee",
             domainLabel: "咖啡项目",
           },
-          {
-            path: "/coffee/recipes",
-            label: "预包装配方",
-            subtitle: "成品 × 耗材 × 单件用量，成品入库时据此自动扣减包材",
-            icon: ic(ContainerOutlined),
-            domainKey: "coffee",
-            domainLabel: "咖啡项目",
-          },
         ],
       },
       {

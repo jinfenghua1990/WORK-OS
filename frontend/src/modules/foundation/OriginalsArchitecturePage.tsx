@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Alert, Button, Drawer, Input, Modal, Select, Space, Table, Tabs, Tag, Tooltip, Typography, Upload } from "antd";
+import { Alert, Button, Drawer, Input, Modal, Select, Space, Table, Tag, Tooltip, Typography, Upload } from "antd";
 import { CloudUploadOutlined, DeleteOutlined, ReloadOutlined, CheckCircleFilled, DownOutlined, UpOutlined, SearchOutlined, EyeOutlined, DownloadOutlined, FileExcelFilled, FilePdfFilled, FileTextFilled } from "@ant-design/icons";
 import { l1Api, type ArchiveBatchItem, type EvidenceFileItem, type EvidenceRemovalBusinessImpact, type EvidenceRemovalPlan } from "../../shared/api/l1";
 import { BatchDetail } from "../evidence/EvidenceViews";
@@ -203,11 +203,6 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, roles =
     setCategory(value); setQuery(""); setSearch(""); setNotice(""); setUploadError(""); resetTrace();
   };
   const selectCell = (month: string, type: string) => {
-    if (period === month && category === type) {
-      setPeriod("all");
-      resetTrace();
-      return;
-    }
     choose(type);
     setPeriod(month);
     setShowUpload(false);
@@ -365,23 +360,19 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, roles =
     <header className="library-center-header">
       <h1 className="wos-page-title">原始凭证中心</h1>
       <Space wrap size={6}>
+        {expanded && year >= 2026 ? categories.filter(c=>c.value.startsWith("items_")).map(c=>
+          <Button key={c.value} type={category===c.value?"primary":"default"} onClick={()=>selectCell("all",c.value)}>{c.label}</Button>
+        ) : <Select aria-label="凭证分类" value={category} options={categories} style={{width:180}} onChange={v=>selectCell("all",v)} />}
         <Select aria-label="业务年度" value={year} options={yearOptions} onChange={changeYear} style={{width:116}} />
-      {year >= 2026 && !isItemCategory && <Button icon={expanded ? <UpOutlined/> : <DownOutlined/>}
+      {year >= 2026 && <Button icon={expanded ? <UpOutlined/> : <DownOutlined/>}
           onClick={() => setExpanded(v=>!v)}>{expanded ? "收起总览" : "展开总览"}</Button>}
         <Button icon={<ReloadOutlined />} loading={busy} onClick={()=>setRefresh(v=>v+1)}>刷新</Button>
       </Space>
     </header>
-    {expanded && year >= 2026 && !isItemCategory && <MonthlyEvidenceOverview key={year} year={year} period={period} category={category}
+    {expanded && year >= 2026 && <MonthlyEvidenceOverview key={year} year={year} period={period} category={category}
       refresh={refresh} onRefresh={()=>setRefresh(v=>v+1)} onSelect={selectCell} />}
     </section>
     <section className="library-panel library-list" aria-label="凭证明细">
-      <div className="library-nav">
-        <Tabs activeKey={category} onChange={choose} tabBarGutter={20} size="small" items={categories.map(c => ({
-          key:c.value, label:c.label,
-        }))}/>
-        <Button type={showUpload?"default":"primary"} icon={<CloudUploadOutlined/>} aria-expanded={showUpload}
-          onClick={()=>{setShowUpload(v=>!v);detailsRef.current?.scrollTo({top:0});}}>{showUpload?"收起上传":"上传"+categoryName}</Button>
-      </div>
       <div className="library-bottom-scroll" ref={detailsRef}>
     {notice && <Alert type={uploadSuccess ? "success" : "info"} showIcon closable onClose={() => setNotice("")} message={notice} />}
     {uploadError && <Alert type="error" showIcon closable onClose={() => setUploadError("")} message={uploadName} description={uploadError} />}
@@ -396,6 +387,8 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, roles =
               <Input prefix={<SearchOutlined />} allowClear aria-label="搜索文件名" placeholder="搜索文件名" maxLength={160}
                 value={query} onChange={e => setQuery(e.target.value)} className="library-search" />
             </>}
+        <Button type={showUpload?"default":"primary"} icon={<CloudUploadOutlined/>} aria-expanded={showUpload}
+          onClick={()=>{setShowUpload(v=>!v);detailsRef.current?.scrollTo({top:0});}}>{showUpload?"收起上传":"上传"+categoryName}</Button>
           </div>
         </header>
       {showUpload && <section className="library-upload">
@@ -437,7 +430,12 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, roles =
             </span>},
             {title:"记录数",width:"8%",align:"right",render:(_,r)=><strong>{numberText(recordCount(r))}</strong>},
             {title:"原始存放",width:"9%",align:"center",render:(_,r)=>r.file.storage_backend==="r2"
-              ? <span className="library-storage"><CheckCircleFilled/> R2</span> : <span className="library-warning">{r.file.storage_backend||"未识别"}</span>},
+              ? (r.file.storage_exists===false
+                  ? <Tag color="red" style={{marginInlineEnd:0}}>R2 已缺失</Tag>
+                  : r.file.storage_exists===true
+                    ? <span className="library-storage"><CheckCircleFilled/> R2 实存</span>
+                    : <span className="library-warning">R2 待核验</span>)
+              : <span className="library-warning">{r.file.storage_backend||"未识别"}</span>},
             {title:"处理状态",width:126,align:"center",render:(_,r)=>{
               const b = bizBatchByFile[r.file.id] ?? (r.batch && r.batch.batch_type !== "archive_raw" ? r.batch : null);
               const kind = r.file.file_category.replace(/^import_/, "");

@@ -49,6 +49,8 @@ class Warehouse(Base):
 
 
 class Item(Base):
+    logical_warehouse_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("warehouses.id"))
+    archive_fields: Mapped[dict[str, str]] = mapped_column(JSONB, default=dict, nullable=False)
     __tablename__ = "items"
     __table_args__ = (
         UniqueConstraint("entity_id", "sku_code", name="uq_items_entity_sku"),

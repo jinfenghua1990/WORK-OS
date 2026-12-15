@@ -109,3 +109,6 @@
   .library-drop small { display:block; margin:0; }
   .library-center-header .wos-page-title { font-size:16px; }
 }
+.library-category { display:block; width:100%; border:0; padding:4px; background:transparent; font:inherit; color:inherit; text-align:left; cursor:pointer; border-radius:4px; }
+.library-category:hover, .library-category[aria-pressed="true"] { color:#153fa7; background:#dfeaff; box-shadow:inset 0 -2px #305bd6; }
+.library-filters { flex-wrap:nowrap; }

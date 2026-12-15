@@ -1,3 +1,4 @@
+import { receivingId } from "./logicalWarehouse";
 import {
   Alert,
   Button,
@@ -7,6 +8,7 @@ import {
   Empty,
   Input,
   Modal,
+  Pagination,
   Popconfirm,
   Select,
   Space,
@@ -228,18 +230,14 @@ export function CoffeePurchaseReceiptsPage({
   // Import ERP Receipt Modal
   const [impOpen, setImpOpen] = useState(false);
   const [impItemType, setImpItemType] = useState<"finished" | "consumable">("finished");
-  const [packagingWh, setPackagingWh] = useState<number>();
-  const packagingSelector = (
-    <Select
-      aria-label="耗材仓"
-      style={{ width: 210 }}
-      allowClear
-      placeholder="耗材仓（默认同收货仓）"
-      value={packagingWh}
-      onChange={setPackagingWh}
-      options={warehouses.filter(w => w.is_active).map(w => ({ value: w.id, label: w.name }))}
-    />
-  );
+  const eligibleWarehouses = (kind?:string) => warehouses.filter(w=>w.is_active && w.entity_id===entityId &&
+    items.some(i=>i.is_active && (!kind || i.item_type===kind) && receivingId(i,warehouses)===w.id));
+  const uniqueWarehouse = (kind?:string) => {
+    const choices=eligibleWarehouses(kind);
+    return choices.length===1 ? choices[0].id : undefined;
+  };
+  const packagingWh = items.some(i=>i.logical_warehouse_id===undefined) ? uniqueWarehouse("consumable") : undefined;
+  const [formKind,setFormKind]=useState<string>();
   const [impWh, setImpWh] = useState<number>();
   const [impFile, setImpFile] = useState<File | null>(null);
   const [impAutoConfirm, setImpAutoConfirm] = useState(true);
@@ -331,7 +329,6 @@ export function CoffeePurchaseReceiptsPage({
   }, [loadList]);
 
   const openNewForm = () => {
-    setPackagingWh(undefined);
     setEditingId(null);
     setFPlatform("pdd");
     setFOrderNo("");
@@ -340,7 +337,8 @@ export function CoffeePurchaseReceiptsPage({
     setFPayerId(undefined);
     setFSupplierName("");
     setFPaidAmount("");
-    setFWarehouseId(warehouses.find((w) => w.is_active)?.id);
+    setFormKind(invType);
+    setFWarehouseId(uniqueWarehouse(invType));
     setFReceiptDate(dayjs().format("YYYY-MM-DD"));
     setFErpNo("");
     setFNote("");
@@ -350,10 +348,10 @@ export function CoffeePurchaseReceiptsPage({
   };
 
   const openEditForm = async (row: DirectGoodsReceiptDTO) => {
-    setPackagingWh(undefined);
     setEditingId(row.id);
     setFPlatform(row.platform_code || "pdd");
     setFOrderNo(row.platform_order_no || "");
+    setFormKind(undefined);
     setFWarehouseId(row.warehouse_id);
     setFReceiptDate(row.receipt_date);
     setFErpNo(row.erp_receipt_no || "");
@@ -387,6 +385,9 @@ export function CoffeePurchaseReceiptsPage({
     if (!entityId || !fWarehouseId || !fOrderNo.trim()) {
       onNotify("请填写采购平台、平台订单号与收货仓库");
       return;
+    }
+    if (fLines.some(l=>!items.some(i=>i.id===l.item_id && i.is_active && receivingId(i,warehouses)===fWarehouseId))) {
+      onNotify("商品与收货仓不匹配，请检查所属逻辑仓"); return;
     }
     const validLines = fLines.filter((l) => l.item_id && Number(l.qty_received) > 0);
     if (!validLines.length || validLines.length !== fLines.length) {
@@ -444,6 +445,10 @@ export function CoffeePurchaseReceiptsPage({
   };
 
   const handleConfirmRow = async (id: number) => {
+    const receipt = listData.items.find(r=>r.id===id);
+    if (!receipt?.lines.length || receipt.lines.some(l=>!items.some(i=>i.id===l.item_id && i.is_active && receivingId(i,warehouses)===receipt.warehouse_id))) {
+      onNotify("请先编辑草稿，核对商品与所属逻辑仓"); return;
+    }
     try {
       const res = await coffeeReceiptApi.confirmDirectReceipt(id, packagingWh);
       onNotify(`入库单 ${res.receipt_no} 已确认入库`);
@@ -545,12 +550,13 @@ export function CoffeePurchaseReceiptsPage({
   const itemOptions = useMemo(
     () =>
       items
-        .filter((i) => i.is_active)
+        .filter(i => i.is_active && (!formKind || i.item_type===formKind) &&
+          warehouses.some(w=>w.is_active && w.id===receivingId(i,warehouses) && (!fWarehouseId || w.id===fWarehouseId)))
         .map((i) => ({
           value: i.id,
           label: `${i.sku_code} · ${i.name} (${invTypeLabel[i.item_type]?.text ?? i.item_type})`,
         })),
-    [items],
+    [items, warehouses, formKind, fWarehouseId],
   );
 
   // 整个模块固定在视口内：页头/筛选栏固定，列表占剩余空间内部滚动，明细面板保留足够高度优先显示商品栏
@@ -566,8 +572,6 @@ export function CoffeePurchaseReceiptsPage({
     return () => window.removeEventListener("resize", calc);
   }, []);
   const detailH = Math.max(205, Math.round(modH * 0.36));
-  // header(≈44) + filter bar(≈52) + gaps(≈24) + table head(≈36) + pagination(≈56)
-  const tableBodyH = Math.max(120, modH - 44 - 52 - 24 - 36 - 56 - (detailH + 8));
 
   return (
     <div ref={wrapRef} style={{ height: modH, display: "flex", flexDirection: "column", overflow: "hidden" }}>
@@ -603,11 +607,10 @@ export function CoffeePurchaseReceiptsPage({
               <Button
                 icon={<UploadOutlined />}
                 onClick={() => {
-                  setPackagingWh(undefined);
-                  setImpWh(warehouses.find((w) => w.is_active)?.id);
+                  setImpWh(uniqueWarehouse(invType==="consumable"?"consumable":"finished"));
                   setImpFile(null);
                   setImpPreview(null);
-                  setImpItemType("finished");
+                  setImpItemType(invType==="consumable"?"consumable":"finished");
                   setImpAutoConfirm(true);
                   setImpOpen(true);
                 }}
@@ -622,10 +625,10 @@ export function CoffeePurchaseReceiptsPage({
         </div>
       </div>
 
-      <div className="card" style={{ padding: "8px 12px", marginTop: 10, flex: "none" }}>
+      <div className="card receipt-filter-bar" style={{ padding: "8px 12px", marginTop: 10, flex: "none" }}>
         <Tabs
           size="small"
-          style={{ marginBottom: 6 }}
+          style={{ marginBottom: 0 }}
           activeKey={invType ?? "all"}
           onChange={(k) => {
             setInvType(k === "all" ? undefined : k);
@@ -722,21 +725,17 @@ export function CoffeePurchaseReceiptsPage({
         </Space>
       </div>
 
-      <div className="card" style={{ marginTop: 10, flex: "1 1 0", minHeight: 0, overflow: "hidden" }}>
+      <div className="card receipt-list-card" style={{ marginTop: 10, flex: "1 1 0", minHeight: 0, overflow: "hidden", display: "flex", flexDirection: "column" }}>
+        <div className="receipt-list-scroll">
         <Table<DirectGoodsReceiptDTO>
           className="wos-table-compact"
           size="small"
           rowKey="id"
           loading={loading}
           dataSource={listData.items}
-          scroll={{ x: 1610, y: tableBodyH }}
-          pagination={{
-            current: page,
-            pageSize: 50,
-            total: listData.total,
-            onChange: (p) => setPage(p),
-            showTotal: (t) => `共 ${t} 条`,
-          }}
+          scroll={{ x: 1610 }}
+          sticky
+          pagination={false}
           onRow={(r) => ({
             onMouseDown: (e) => { if (e.detail > 1) e.preventDefault(); },
             onDoubleClick: () => void openDetail(r),
@@ -841,8 +840,6 @@ export function CoffeePurchaseReceiptsPage({
                       <Button size="small" type="link" onClick={() => void openEditForm(r)}>编辑</Button>
                       <Popconfirm
                         title="按实收数量入库并按配方扣减耗材？"
-                        description={packagingSelector}
-                        onOpenChange={open => { if (open) setPackagingWh(undefined); }}
                         onConfirm={() => void handleConfirmRow(r.id)}
                       >
                         <Button size="small" type="link">确认入库</Button>
@@ -859,6 +856,11 @@ export function CoffeePurchaseReceiptsPage({
             },
           ]}
         />
+        </div>
+        <div className="receipt-list-pagination">
+          <Pagination size="small" current={page} pageSize={50} total={listData.total}
+            showSizeChanger={false} showTotal={(total) => `共 ${total} 条`} onChange={setPage} />
+        </div>
       </div>
 
       {/* 新建 / 编辑入库单 Modal */}
@@ -928,7 +930,6 @@ export function CoffeePurchaseReceiptsPage({
         </div>
 
         <div style={{ fontWeight: 600, marginBottom: 8 }}>2. 收货信息</div>
-        <div style={{ marginBottom: 8 }}>确认入库时扣减耗材　{packagingSelector}</div>
         <div style={{ display: "grid", gridTemplateColumns: "160px 210px 190px 1fr", gap: 10, marginBottom: 14 }}>
           <div>
             <div style={{ fontSize: 12, color: "#595959", marginBottom: 4 }}>到货日期 *</div>
@@ -938,10 +939,16 @@ export function CoffeePurchaseReceiptsPage({
             <div style={{ fontSize: 12, color: "#595959", marginBottom: 4 }}>收货仓库 *</div>
             <Select
               style={{ width: "100%" }}
-              placeholder="选择收货仓库"
+              placeholder="选商品自动带出，或先选仓"
               value={fWarehouseId}
-              options={warehouses.filter((w) => w.is_active).map((w) => ({ value: w.id, label: w.name }))}
-              onChange={setFWarehouseId}
+              allowClear
+              options={eligibleWarehouses(formKind).map(w=>({value:w.id,label:w.name}))}
+              onChange={v=>{
+                if(fLines.some(l=>l.item_id && !items.some(i=>i.id===l.item_id && receivingId(i,warehouses)===v))){
+                  onNotify("请先清除已选商品，再切换收货仓"); return;
+                }
+                setFWarehouseId(v);
+              }}
             />
           </div>
           <div>
@@ -954,7 +961,7 @@ export function CoffeePurchaseReceiptsPage({
           </div>
         </div>
 
-        <div style={{ fontWeight: 600, marginBottom: 6 }}>3. 实收商品明细（支持正品 / 赠品 / 耗材混合录入）</div>
+        <div style={{ fontWeight: 600, marginBottom: 6 }}>3. 实收商品明细（按所属逻辑仓筛选）{items.some(i=>i.logical_warehouse_id===undefined) && <Tag color="orange">云端未升级，按既定仓名匹配</Tag>}</div>
         <div style={{ display: "grid", gridTemplateColumns: "1fr 68px 110px 56px 115px 60px", gap: 8, padding: "4px 0", fontSize: 12, color: "#8c8c8c", borderBottom: "1px solid #f0f0f0", marginBottom: 8 }}>
           <span>商品 (SKU) *</span>
           <span>类型</span>
@@ -973,9 +980,11 @@ export function CoffeePurchaseReceiptsPage({
                 style={{ width: "100%" }}
                 placeholder="选择咖啡货品（SKU）"
                 value={ln.item_id}
+                allowClear
                 options={itemOptions}
                 onChange={(v) => {
                   const it = items.find((x) => x.id === v);
+                  if (it) setFWarehouseId(receivingId(it, warehouses));
                   setFLines((prev) =>
                     prev.map((x, i) =>
                       i === idx ? { ...x, item_id: v, inventory_type: it?.item_type, unit_cost: it?.latest_purchase_unit_cost || "0" } : x,
@@ -985,7 +994,7 @@ export function CoffeePurchaseReceiptsPage({
               />
               <div>
                 <Tag color={invTypeLabel[matchedItem?.item_type ?? "finished"]?.color} style={{ marginInlineEnd: 0 }}>
-                  {invTypeLabel[matchedItem?.item_type ?? "finished"]?.text ?? "正品"}
+                  {matchedItem ? invTypeLabel[matchedItem.item_type]?.text : "—"}
                 </Tag>
               </div>
               <Input
@@ -1123,15 +1132,14 @@ export function CoffeePurchaseReceiptsPage({
           message="支持 ERP 入库明细，或 WORK-OS 采购明细（采购订单号、采购渠道、供应商／工厂、入库时间、SKU、货品名称、到货数量、入库金额）。采购明细按采购订单号聚合；入库单号为空时自动生成稳定单号。导入前请选择正品或耗材类型，系统会拦截已建档为其他类型的 SKU。"
         />
         <Space wrap style={{ marginBottom: 12 }}>
-          <Select value={impItemType} style={{width:150}} onChange={v=>{setImpItemType(v);setImpPreview(null);}} options={[{value:"finished",label:"正品采购"},{value:"consumable",label:"耗材采购"}]}/>
+          <Select value={impItemType} style={{width:150}} onChange={v=>{setImpItemType(v);setImpWh(uniqueWarehouse(v));setImpPreview(null);}} options={[{value:"finished",label:"正品采购"},{value:"consumable",label:"耗材采购"}]}/>
           <Select
             style={{ width: 220 }}
             placeholder="选择收货仓库（必填）"
             value={impWh}
-            options={warehouses.filter((w) => w.is_active).map((w) => ({ value: w.id, label: w.name }))}
-            onChange={setImpWh}
+            options={eligibleWarehouses(impItemType).map(w=>({value:w.id,label:w.name}))}
+            onChange={v=>{setImpWh(v);setImpPreview(null);}}
           />
-          {impAutoConfirm && impItemType === "finished" && packagingSelector}
           <Upload.Dragger
             accept=".csv,.xlsx"
             multiple={false}
@@ -1139,8 +1147,8 @@ export function CoffeePurchaseReceiptsPage({
             beforeUpload={(file) => {
               setImpFile(file);
               setImpPreview(null);
-              if (/耗材/.test(file.name)) setImpItemType("consumable");
-              else if (/正品|货品/.test(file.name)) setImpItemType("finished");
+              if (/耗材/.test(file.name)) {setImpItemType("consumable");setImpWh(uniqueWarehouse("consumable"));}
+              else if (/正品|货品/.test(file.name)) {setImpItemType("finished");setImpWh(uniqueWarehouse("finished"));}
               return Upload.LIST_IGNORE;
             }}
             style={{ width: 300 }}
@@ -1185,14 +1193,6 @@ export function CoffeePurchaseReceiptsPage({
 
       {/* 入库单详情固定在列表下方；完整单据信息不挤占商品表格 */}
       <div className="card" style={{ marginTop: 8, padding: "6px 12px 8px", height: detailH, flex: "none", display: "flex", flexDirection: "column", overflow: "hidden" }}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
-          <strong style={{ fontSize: 13 }}>
-            入库单明细{detailRow ? <> · <span className="mono">{detailRow.receipt_no}</span></> : ""}
-          </strong>
-          {detailRow && (
-            <span style={{ fontSize: 12, color: "#8c8c8c" }}>点击或双击上方列表行切换明细</span>
-          )}
-        </div>
         <div style={{ flex: 1, minHeight: 0, overflow: "auto" }}>
         {detailRow ? (
           <>
@@ -1200,6 +1200,10 @@ export function CoffeePurchaseReceiptsPage({
 
             <Tabs
               size="small"
+              tabBarExtraContent={{
+                left: <strong className="receipt-detail-title">入库单明细 · <span className="mono">{detailRow.receipt_no}</span></strong>,
+                right: <span className="receipt-detail-hint">点击上方列表行切换明细</span>,
+              }}
               tabBarStyle={{ marginBottom: 6 }}
               items={[
                 {

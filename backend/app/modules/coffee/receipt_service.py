@@ -224,6 +224,8 @@ def create_direct_goods_receipt(
     ev_ids = _check_evidence_ids(db, payload.evidence_file_ids, payload.entity_id)
     uom_map = _uom_map(db)
     checked = _validate_receipt_lines(db, payload.entity_id, payload.lines, uom_map)
+    for item, *_ in checked:
+        inventory.check_receiving_warehouse(item, wh.id)
 
     erp_no = _check_erp_number(db, payload.entity_id, payload.erp_receipt_no)
     src, _ = get_or_create_purchase_source(db, entity_id=payload.entity_id, src_in=payload.source, actor=actor)
@@ -309,6 +311,10 @@ def update_direct_goods_receipt(
         wh = db.get(Warehouse, payload.warehouse_id)
         if not wh or wh.entity_id != gr.entity_id or not wh.is_active:
             raise AppError("WAREHOUSE_INVALID", "收货仓库不存在、已停用或不属于当前经营主体", status_code=400)
+        if payload.lines is None:
+            for item in db.scalars(select(Item).join(GoodsReceiptLine, GoodsReceiptLine.item_id == Item.id)
+                                   .where(GoodsReceiptLine.receipt_id == gr.id)):
+                inventory.check_receiving_warehouse(item, wh.id)
         gr.warehouse_id = wh.id
     if payload.receipt_date is not None:
         gr.receipt_date = payload.receipt_date
@@ -329,6 +335,8 @@ def update_direct_goods_receipt(
             raise AppError("EMPTY_LINES", "入库明细不能为空", status_code=400)
         uom_map = _uom_map(db)
         checked = _validate_receipt_lines(db, gr.entity_id, payload.lines, uom_map)
+        for item, *_ in checked:
+            inventory.check_receiving_warehouse(item, gr.warehouse_id)
         db.query(GoodsReceiptLine).where(GoodsReceiptLine.receipt_id == gr.id).delete()
         db.flush()
         for idx, (it, inv_type, qty, unit_cost, line_total, lnote) in enumerate(checked, 1):
@@ -399,6 +407,7 @@ def confirm_direct_goods_receipt(db: Session, receipt_id: int, actor: CurrentUse
         it = items.get(ln.item_id)
         if not it or it.entity_id != gr.entity_id or not it.is_active:
             raise AppError("ITEM_INVALID", f"货品 ID {ln.item_id} 无效或已停用", status_code=400)
+        inventory.check_receiving_warehouse(it, gr.warehouse_id)
         if ln.inventory_type_snapshot != it.item_type:
             raise AppError("INVENTORY_TYPE_MISMATCH", f"SKU {it.sku_code} 库存类型与货品档案不一致", status_code=400)
         dp = uom_map.get(it.uom_code, 0)
@@ -1309,6 +1318,8 @@ def import_erp_goods_receipts(
     )
 
     sku_codes = {r.get("货品编号", "").strip() for r in raw_rows if r.get("货品编号", "").strip()}
+    for item in db.scalars(select(Item).where(Item.entity_id == entity_id, Item.sku_code.in_(sku_codes))):
+        inventory.check_receiving_warehouse(item, wh.id)
     existing_item_types = dict(
         db.execute(
             select(Item.sku_code, Item.item_type).where(
@@ -1512,7 +1523,7 @@ def import_erp_goods_receipts(
             if not it:
                 it = Item(
                     entity_id=entity_id,
-                    sku_code=sku,
+                    sku_code=sku, logical_warehouse_id=wh.id,
                     name=name,
                     item_type=item_type,
                     uom_code="pcs",
@@ -1526,6 +1537,7 @@ def import_erp_goods_receipts(
                 db.add(it)
                 db.flush()
 
+            inventory.check_receiving_warehouse(it, wh.id)
             dp = uom_map.get(it.uom_code, 0)
             qty = quantize_qty(qty_raw, decimal_places=dp)
             if qty <= Decimal("0"):

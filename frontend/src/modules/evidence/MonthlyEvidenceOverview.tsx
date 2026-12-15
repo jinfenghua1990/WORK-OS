@@ -60,7 +60,8 @@ export default function MonthlyEvidenceOverview({year, period, category, refresh
     <Card size="small"><Table<{period:string}> size="small" rowKey="period" dataSource={periods.map(period=>({period}))} pagination={false} loading={loading} scroll={{x:1010, y:months.length > 3 ? 285 : undefined}} columns={[
       {title:"期间",width:136,render:(_,{period:p})=><Tooltip title={label(p)}><b>{p==="INIT"?"历史初始化":label(p)}</b></Tooltip>},
       ...columns.map(([k,title])=>({
-        title, width:112,
+        title: <button type="button" className="library-category" aria-pressed={category===k}
+          title={"查看全部期间 · "+title} onClick={()=>onSelect("all",k)}>{title}</button>, width:112,
         render:(_:unknown,{period:p}:{period:string})=>(
           <button type="button" className="library-month-cell" aria-pressed={period===p && category===k}
             aria-label={label(p)+" · "+title+"，查看原件"} onClick={()=>onSelect(p,k)}>

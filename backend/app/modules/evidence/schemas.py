@@ -40,6 +40,7 @@ class EvidenceFileOut(BaseModel):
     period_start: date | None = None
     period_end: date | None = None
     period_rows: int | None = None
+    storage_exists: bool | None = None
 
 
 class EvidenceUploadResponse(BaseModel):

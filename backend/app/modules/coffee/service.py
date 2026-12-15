@@ -135,6 +135,21 @@ def create_warehouse(db: Session, payload: WarehouseCreateRequest, actor: Curren
     return wh
 
 
+def validate_item_warehouse(db, entity_id, warehouse_id):
+    if warehouse_id is None:
+        return
+    wh = db.get(Warehouse, warehouse_id)
+    if not wh or wh.entity_id != entity_id or not wh.is_active:
+        raise AppError("INVALID_LOGICAL_WAREHOUSE", "请选择当前主体已启用的逻辑仓", status_code=422)
+
+
+def check_receiving_warehouse(item, warehouse_id):
+    if item.logical_warehouse_id is None:
+        raise AppError("WAREHOUSE_UNASSIGNED", f"{item.sku_code} 未设置所属逻辑仓，请先维护货品档案", status_code=409)
+    if item.logical_warehouse_id != warehouse_id:
+        raise AppError("WAREHOUSE_MISMATCH", f"{item.sku_code} 不属于所选收货仓，请核对货品档案", status_code=409)
+
+
 def create_item(db: Session, payload: ItemCreateRequest, actor: CurrentUser, *, commit: bool = True) -> Item:
     _get_entity_and_minor(db, payload.entity_id)
     raw_uom = payload.uom_code.strip()
@@ -151,8 +166,9 @@ def create_item(db: Session, payload: ItemCreateRequest, actor: CurrentUser, *, 
         raise AppError("INVALID_COST", "采购单价不可为负", status_code=400)
     safety = quantize_qty(payload.safety_stock_qty, decimal_places=dec_places, field_name="safety_stock_qty")
 
+    validate_item_warehouse(db, payload.entity_id, payload.logical_warehouse_id)
     item = Item(
-        entity_id=payload.entity_id,
+        logical_warehouse_id=payload.logical_warehouse_id, entity_id=payload.entity_id,
         sku_code=sku,
         name=payload.name.strip(),
         item_type=payload.item_type,
@@ -715,6 +731,7 @@ def create_goods_receipt(db: Session, payload: GoodsReceiptCreateRequest, actor:
             raise AppError("DUPLICATE_RECEIPT_LINE", "每批到货同一采购明细只能登记一次", status_code=400)
         used.add(ln.po_line_id)
         item = db.get(Item, po_ln.item_id)
+        check_receiving_warehouse(item, wh.id)
         qty = quantize_qty(ln.qty_received, decimal_places=uoms.get(item.uom_code, 0), field_name="qty_received")
         if qty <= 0:
             raise AppError("INVALID_QTY", "到货数量必须大于 0", status_code=400)
@@ -760,6 +777,9 @@ def consume_packaging(db, gr, ln_in, it, packaging_wh, uom_map, actor, base_mino
             raise AppError("PACKAGING_BOM_REQUIRED", f"{it.sku_code} 未设置有效包材配方，不能确认入库", status_code=409)
         for bom in boms:
             con_item = db.execute(select(Item).where(Item.id == bom.consumable_item_id)).scalar_one()
+            if con_item.logical_warehouse_id is None:
+                raise AppError("WAREHOUSE_UNASSIGNED", f"耗材 {con_item.sku_code} 未设置所属逻辑仓", status_code=409)
+            packaging_wh = lock_stock(db, gr.entity_id, con_item.logical_warehouse_id)
             if con_item.entity_id != gr.entity_id or con_item.item_type != "consumable":
                 raise AppError("INVALID_CONSUMABLE_ITEM", "包材配方必须引用同一主体的耗材", status_code=409)
             con_dec = uom_map.get(con_item.uom_code, 0)
@@ -855,6 +875,7 @@ def confirm_goods_receipt(
         if not po_ln:
             raise AppError("PO_LINE_NOT_FOUND", f"采购明细行 ID {ln_in.po_line_id} 不存在", status_code=404)
         it = items[po_ln.item_id]
+        check_receiving_warehouse(it, wh.id)
         qty_rec = quantize_qty(ln_in.qty_received, decimal_places=uom_map.get(it.uom_code, 0), field_name="qty_received")
         if qty_rec <= Decimal("0"):
             raise AppError("INVALID_QTY", f"第 {idx} 行到货数量必须大于 0", status_code=400)
@@ -1350,10 +1371,46 @@ def get_stock_summary(db: Session, entity_id: int | None = None) -> list[StockSu
     return out
 
 
+def edit_item(db, item_id, payload, actor):
+    db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended("coffee:item-import:" + str(payload.entity_id), 0))))
+    item = db.scalar(select(Item).where(Item.id == item_id, Item.entity_id == payload.entity_id,
+                                       Item.is_active.is_(True)).with_for_update())
+    if not item:
+        raise AppError("ITEM_NOT_FOUND", "档案不存在或已停用", status_code=404)
+    if item.updated_at != payload.updated_at:
+        raise AppError("ITEM_CHANGED", "档案已被修改，请刷新后重试", status_code=409)
+    attrs = {k:v.strip() for k,v in payload.archive_fields.items()}
+    allowed = {"财务分类","税务代码","曾用条形码"} | (
+        {"关联正品编号","关联正品编号名称","曾用编号"} if item.item_type == "consumable" else {"关联耗材编号"})
+    if not payload.name.strip() or set(attrs)-allowed or any(len(v)>255 for v in attrs.values()):
+        raise AppError("INVALID_ITEM", "请检查名称和档案字段", status_code=422)
+    barcode = payload.barcode.strip()
+    if barcode and barcode != item.barcode and db.scalar(select(Item.id).where(
+        Item.entity_id == item.entity_id, Item.id != item.id, Item.is_active.is_(True),
+        Item.barcode == barcode, (Item.item_type == "consumable") == (item.item_type == "consumable"))):
+        raise AppError("BARCODE_CONFLICT", "同类档案已有该条码", status_code=409)
+    def snapshot():
+        return dict(logical_warehouse_id=item.logical_warehouse_id, name=item.name, barcode=item.barcode, category=item.category, archive_fields=item.archive_fields)
+    before = snapshot()
+    if "logical_warehouse_id" in payload.model_fields_set:
+        validate_item_warehouse(db, item.entity_id, payload.logical_warehouse_id)
+        item.logical_warehouse_id = payload.logical_warehouse_id
+    item.name, item.category, item.barcode = payload.name.strip(), payload.category.strip(), barcode
+    item.archive_fields = {**item.archive_fields, **attrs}
+    db.flush()
+    write_audit_log(db, actor_user_id=actor.id, actor_username=actor.username,
+                    action="coffee.item.edit", resource_type="item", resource_id=item.id,
+                    before_snapshot=before, after_snapshot=snapshot(), ip_address=actor.ip_address)
+    result = serialize_items(db, [item])[0]
+    db.commit()
+    return result
+
+
 def serialize_items(db: Session, rows: list[Item]) -> list[ItemOut]:
     uom_map = _get_uom_map(db)
     return [
         ItemOut(
+            updated_at=r.updated_at, archive_fields=r.archive_fields, logical_warehouse_id=r.logical_warehouse_id,
             id=r.id,
             entity_id=r.entity_id,
             sku_code=r.sku_code,

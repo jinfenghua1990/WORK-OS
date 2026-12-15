@@ -215,6 +215,33 @@ class R2StorageBackend:
         return True
 
 
+def check_exists_many(
+    storage: StorageBackend,
+    keys: list[str] | set[str],
+    *,
+    max_workers: int = 8,
+) -> dict[str, bool | None]:
+    """Check object existence in parallel; returns None per key if storage is unreachable."""
+    unique_keys = [k for k in dict.fromkeys(keys) if k]
+    if not unique_keys:
+        return {}
+
+    def _probe(key: str) -> tuple[str, bool | None]:
+        try:
+            return key, bool(storage.exists(key))
+        except Exception:
+            return key, None
+
+    if len(unique_keys) == 1 or max_workers <= 1:
+        return dict(_probe(k) for k in unique_keys)
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    workers = min(max_workers, len(unique_keys))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return dict(pool.map(_probe, unique_keys))
+
+
 def get_storage_backend(settings: Settings) -> StorageBackend:
     """Construct the active storage backend from application settings."""
     if settings.storage_backend == "r2":

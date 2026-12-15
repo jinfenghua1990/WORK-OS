@@ -1,3 +1,4 @@
+import { createPortal } from "react-dom";
 import { HolderOutlined, ReloadOutlined, SettingOutlined } from "@ant-design/icons";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { l1Api, type TableColumnPref } from "../api/l1";
@@ -30,6 +31,7 @@ interface ConfigurableTableProps<T> {
   onRowDoubleClick?: (row: T) => void;
   rowClassName?: (row: T) => string;
   /** Optional extra content on the left side of the column-config bar */
+  settingsHost?: HTMLDivElement | null;
   toolbarExtra?: ReactNode;
   /** Override the default drag/column hint in the config bar */
   hint?: ReactNode;
@@ -77,6 +79,7 @@ export function ConfigurableTable<T>({
   onRowClick,
   onRowDoubleClick,
   rowClassName,
+  settingsHost,
   toolbarExtra,
   hint,
   defaultPageSize = 100,
@@ -176,9 +179,8 @@ export function ConfigurableTable<T>({
     l1Api.resetTablePreference(tableKey).catch(() => {});
   };
 
-  return (
-    <div style={{ position: "relative" }}>
-      <div
+  const controls = (
+      <div className={settingsHost ? "inline-column-settings" : undefined}
         style={{
           display: "flex",
           alignItems: "center",
@@ -299,6 +301,10 @@ export function ConfigurableTable<T>({
           )}
         </div>
       </div>
+  );
+  return (
+    <div style={{ position: "relative" }}>
+      {settingsHost ? createPortal(controls, settingsHost) : controls}
 
       <div className="wos-table-wrap" style={maxHeight !== undefined ? { maxHeight } : undefined}>
         <table className="wos-table">

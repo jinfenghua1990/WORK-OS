@@ -44,7 +44,7 @@ from app.modules.coffee.schemas import (
     InventoryLotOut,
     InventoryMovementOut,
     InventoryOutboundRequest,
-    ItemCreateRequest,
+    ItemCreateRequest, ItemEditRequest,
     ItemExternalMappingCreateRequest,
     ItemExternalMappingOut,
     ItemOut,
@@ -141,6 +141,12 @@ def create_item(
 ) -> ItemOut:
     it = service.create_item(db, payload, actor)
     return service.serialize_items(db, [it])[0]
+
+
+@router.patch("/items/{item_id}", response_model=ItemOut)
+def edit_item(item_id: int, payload: ItemEditRequest, db: Session = Depends(get_db),
+              actor: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES))):
+    return service.edit_item(db, item_id, payload, actor)
 
 
 @router.delete("/items/{item_id}")

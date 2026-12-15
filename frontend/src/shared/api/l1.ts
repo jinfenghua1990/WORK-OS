@@ -256,6 +256,7 @@ export interface EvidenceFileItem {
   period_start?: string | null;
   period_end?: string | null;
   period_rows?: number | null;
+  storage_exists?: boolean | null;
 }
 
 export interface ImportBatchItem {

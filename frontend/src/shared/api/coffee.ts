@@ -11,6 +11,9 @@ export interface WarehouseDTO {
 }
 
 export interface CoffeeItemDTO {
+  logical_warehouse_id?: number | null;
+  updated_at?: string;
+  archive_fields?: Record<string,string>;
   id: number;
   entity_id: number;
   sku_code: string;
@@ -239,8 +242,10 @@ export const coffeeApi = {
     const q = qs.toString();
     return req<CoffeeItemDTO[]>(q ? `/api/v1/coffee/items?${q}` : "/api/v1/coffee/items");
   },
+  editItem: (id:number, data:object) => req<CoffeeItemDTO>(`/api/v1/coffee/items/${id}`, {method:"PATCH",body:JSON.stringify(data)}),
   deleteItem: (id: number, entityId: number) => req<{ok:boolean}>(`/api/v1/coffee/items/${id}?entity_id=${entityId}`, {method:"DELETE"}),
   createItem: (payload: {
+    logical_warehouse_id?: number;
     entity_id: number;
     sku_code: string;
     name: string;

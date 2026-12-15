@@ -1,3 +1,4 @@
+/// <reference types="vite/client" />
 ﻿import {
   CloudSyncOutlined,
   CoffeeOutlined,
@@ -7,15 +8,15 @@
   ShopOutlined,
 } from "@ant-design/icons";
 import { Modal, Alert, Button, Pagination, Select, Table, Tabs, Upload } from "antd";
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { l1Api, type EntityItem, type UomItem, type UserProfile } from "../../shared/api/l1";
 import {
   coffeeApi,
   type CoffeeItemDTO,
-  type PackagingBomDTO,
   type SalesOrderLedgerDTO,
   type WarehouseDTO,
 } from "../../shared/api/coffee";
+import { receivingId } from "./logicalWarehouse";
 import { ConfigurableTable } from "../../shared/components/ConfigurableTable";
 
 interface CoffeePageProps {
@@ -27,6 +28,14 @@ interface CoffeePageProps {
 // ============================================================================
 // 1. 货品档案 (/coffee/items)
 // ============================================================================
+const archiveSheets = import.meta.env.DEV ? import.meta.glob("./archive.local.json", {eager:true, import:"default"}) : {};
+const archiveFields = Object.values(archiveSheets)[0] as Record<string,Record<string,string>> | undefined;
+const commonFields = ["类型","编码","名称","条码","单位","品类","财务分类","税务代码"];
+const archiveColumns = {
+  goods: [...commonFields,"曾用条形码","关联耗材编号"],
+  consumable: [...commonFields,"关联正品编号","关联正品编号名称","曾用条形码","曾用编号"],
+};
+
 export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport, currentUser }: CoffeePageProps & {initialImport?:string|null}) {
   const removeItem = (item: CoffeeItemDTO) => Modal.confirm({
     title: "确认删除" + (item.item_type === "consumable" ? "耗材" : "货品") + "档案？",
@@ -47,10 +56,54 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport, cur
   const [entityId, setEntityId] = useState<number | undefined>(undefined);
   const [uoms, setUoms] = useState<UomItem[]>([]);
   const [items, setItems] = useState<CoffeeItemDTO[]>([]);
-  const [bomCount, setBomCount] = useState(0);
   const [busy, setBusy] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
+  const [locations,setLocations] = useState<WarehouseDTO[]>([]);
+  const [newWarehouse,setNewWarehouse] = useState<number>();
+  const locationOptions=locations.filter(w=>w.is_active && w.entity_id===entityId).map(w=>({value:w.id,label:w.name}));
+  const [archiveSettings, setArchiveSettings] = useState<HTMLDivElement | null>(null);
   const [archiveTab,setArchiveTab] = useState<"goods"|"consumable">(initialImport==="consumable"?"consumable":"goods");
+  const [editing,setEditing] = useState<CoffeeItemDTO|null>(null);
+  const [draft,setDraft] = useState<Record<string,string>>({});
+  const [editError,setEditError] = useState("");
+  const canEdit = currentUser.roles.some(r=>["owner","finance_approver","finance_clerk","ops_clerk"].includes(r));
+  const draftKey = (i:CoffeeItemDTO)=>`coffee-draft:${currentUser.id}:${i.entity_id}:${i.id}`;
+  const archiveValues = (i:CoffeeItemDTO):Record<string,string>=>{
+    const type=i.item_type==="consumable"?"耗材":i.item_type==="gift"?"赠品":"正品";
+    const extra=i.entity_id===1 ? archiveFields?.[[type,i.sku_code,i.barcode].join("|")] : undefined;
+    return {类型:type,编码:i.sku_code,名称:i.name,条码:i.barcode,单位:uoms.find(u=>u.code===i.uom_code)?.name || i.uom_code,
+      品类:i.category,...extra,...i.archive_fields,...(i.archive_fields && Object.keys(i.archive_fields).length ? {品类:i.category}: {})};
+  };
+  const editable = archiveColumns[archiveTab].filter(k=>!["类型","编码","单位"].includes(k));
+  function openEditor(i:CoffeeItemDTO) {
+    if(!canEdit || busy) return;
+    const values={...archiveValues(i),所属逻辑仓:String(receivingId(i,locations)??"")};
+    const saved=localStorage.getItem(draftKey(i));
+    if(saved) Object.assign(values,JSON.parse(saved));
+    setDraft(values); setEditing(i); setEditError("");
+  }
+  async function saveEdit(){
+    if(!editing || busy) return;
+    if(!locationOptions.some(w=>w.value===Number(draft.所属逻辑仓))){setEditError("请选择所属逻辑仓");return;}
+    if(!draft.名称?.trim()){setEditError("请填写名称");return;}
+    setBusy(true);
+    try {
+      const attrs=Object.fromEntries(editable.map(k=>[k,(draft[k]??"").trim()]));
+      if(!editing.updated_at){
+        localStorage.setItem(draftKey(editing),JSON.stringify({...attrs,所属逻辑仓:draft.所属逻辑仓}));
+        onNotify("草稿已保存在本浏览器，未写入云端。双击可继续编辑。");
+      } else {
+        const updated=await coffeeApi.editItem(editing.id,{entity_id:editing.entity_id,updated_at:editing.updated_at,logical_warehouse_id:Number(draft.所属逻辑仓),
+          name:attrs.名称,barcode:attrs.条码,category:attrs.品类,
+          archive_fields:Object.fromEntries(archiveColumns[archiveTab].slice(6).map(k=>[k,attrs[k]]))});
+        setItems(prev=>prev.map(i=>i.id===updated.id?updated:i));
+        localStorage.removeItem(draftKey(editing));
+        onNotify("档案已更新");
+      }
+      setEditing(null);
+    } catch(e){setEditError(e instanceof Error?e.message:"保存失败，请重试");}
+    finally{setBusy(false);}
+  }
   const [importOpen,setImportOpen] = useState(initialImport==="goods"||initialImport==="consumable");
   const [importFile,setImportFile] = useState<File|null>(null);
   const [importType,setImportType] = useState<"finished"|"gift"|"consumable">(initialImport==="consumable"?"consumable":"finished");
@@ -79,15 +132,11 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport, cur
       if (resolvedEntityId !== entityId) setEntityId(resolvedEntityId);
       if (!resolvedEntityId) {
         setItems([]);
-        setBomCount(0);
         return;
       }
-      const [its, bm] = await Promise.all([
-        coffeeApi.items(resolvedEntityId),
-        coffeeApi.boms(resolvedEntityId),
-      ]);
+      const [its,whs] = await Promise.all([coffeeApi.items(resolvedEntityId),coffeeApi.warehouses(resolvedEntityId)]);
+      setLocations(whs);
       setItems(its);
-      setBomCount(bm.length);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "加载咖啡基础资料失败");
     }
@@ -122,8 +171,9 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport, cur
     if (busy) return;
     setBusy(true);
     try {
-      await coffeeApi.createItem({
+      const created=await coffeeApi.createItem({
         entity_id: entityId,
+        logical_warehouse_id:newWarehouse,
         sku_code: sku,
         name,
         item_type: itemType,
@@ -132,7 +182,8 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport, cur
         latest_purchase_unit_cost: refCost,
         safety_stock_qty: safetyQty,
       });
-      onNotify(`已新建${itemType === "finished" ? "咖啡成品" : itemType === "gift" ? "赠品" : "包材耗材"} ${sku}`);
+      onNotify(created.logical_warehouse_id!==newWarehouse ? "档案已创建，但云端未保存所属逻辑仓，请在服务升级后补设。" : `已新建${itemType === "finished" ? "咖啡成品" : itemType === "gift" ? "赠品" : "包材耗材"} ${sku}`);
+      setNewWarehouse(undefined);
       setSku("");
       setName("");
       setCreateOpen(false);
@@ -155,13 +206,10 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport, cur
             <h1 className="wos-page-title">货品档案</h1>
           </div>
           <p className="wos-page-subtitle">
-            管理咖啡成品与包材耗材。仓库和耗材配方请分别到对应的档案页维护。
+            双击档案行查看和修改资料。
           </p>
         </div>
         <div className="wos-header-actions">
-          <button className="btn" onClick={() => onNavigate?.("/coffee/recipes")}>
-            预包装配方 ({bomCount})
-          </button>
           <button className="btn" onClick={() => onNavigate?.("/coffee/warehouses")}>仓库档案</button>
           <button className="btn" onClick={() => void loadAll(entityId)}>
             <ReloadOutlined /> 刷新
@@ -190,38 +238,52 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport, cur
       )}
 
       <div className="card">
-            <Tabs activeKey={archiveTab} onChange={v=>setArchiveTab(v==="consumable"?"consumable":"goods")} items={[
+            <Tabs className="item-archive-tabs" size="small" tabBarExtraContent={<div ref={setArchiveSettings} />} activeKey={archiveTab} onChange={v=>setArchiveTab(v==="consumable"?"consumable":"goods")} items={[
               {key:"goods",label:"货品 ("+items.filter(i=>i.item_type!=="consumable").length+")"},
               {key:"consumable",label:"耗材 ("+items.filter(i=>i.item_type==="consumable").length+")"}
             ]}/>
             <ConfigurableTable
-              tableKey="coffee_items"
+              onRowDoubleClick={openEditor}
+              settingsHost={archiveSettings}
+              key={archiveTab} tableKey={"coffee_items_"+archiveTab}
               rows={items.filter(i=>archiveTab==="consumable"?i.item_type==="consumable":i.item_type!=="consumable")}
               rowKey={(i) => i.id}
               emptyText="暂无货品或耗材"
               columns={[
-                { key: "sku_code", label: "SKU 编码", render: (i) => <span className="mono cell-primary">{i.sku_code}</span> },
-                { key: "barcode", label: "条形码", render: (i) => <span className="mono">{i.barcode || "—"}</span> },
-                { key: "name", label: "名称", render: (i) => i.name },
-                {
-                  key: "item_type",
-                  label: "类型",
-                  render: (i) => (
-                    <span className={`pill ${i.item_type === "finished" ? "pill-info" : i.item_type === "gift" ? "pill-warning" : "pill-success"}`}>
-                      <span className="pill-dot" />
-                      {i.item_type === "finished" ? "正品" : i.item_type === "gift" ? "赠品" : "耗材"}
-                    </span>
-                  ),
-                },
-                { key: "uom_code", label: "单位", render: (i) => <span className="mono">{i.uom_code}</span> },
-                { key: "packaging_mode", label: "耗材扣减方式", render: (i) => i.packaging_mode === "bom" ? "按配方扣减" : i.packaging_mode === "none" ? "不扣减耗材" : i.packaging_mode },
-                { key: "latest_cost", label: "最新采购单价 (6位)", align: "right", render: (i) => <span className="mono-num">{i.latest_purchase_unit_cost}</span> },
-                { key: "safety_stock_qty", label: "安全库存", align: "right", render: (i) => <span className="mono-num">{i.safety_stock_qty}</span> },
+                ...archiveColumns[archiveTab].map((label,index)=>({
+                  key:"field_"+index, label, render:(i:CoffeeItemDTO)=>{
+                    return archiveValues(i)[label] ?? "";
+                  }
+                })),
+                {key:"logical_warehouse",label:"所属逻辑仓",render:(i:CoffeeItemDTO)=>{
+                  const wh=locations.find(w=>w.id===receivingId(i,locations));
+                  return wh ? wh.name+(wh.is_active ? i.logical_warehouse_id===undefined?"（推定）":"" : "（停用）") : "未设置";
+                }},
                 ...(currentUser.roles.includes("owner") ? [{key:"delete", label:"操作", locked:true,
-                  render:(i:CoffeeItemDTO)=><Button type="link" danger size="small" disabled={busy} onClick={()=>removeItem(i)}>删除</Button>}] : []),
+                  render:(i:CoffeeItemDTO)=><Button type="link" danger size="small" disabled={busy} onDoubleClick={e=>e.stopPropagation()} onClick={()=>removeItem(i)}>删除</Button>}] : []),
               ]}
             />
       </div>
+
+      <Modal centered width={720} open={!!editing} title={"编辑"+(draft.类型??"")+"档案 · "+(editing?.sku_code??"")}
+        maskClosable={false} confirmLoading={busy} onCancel={()=>{if(!busy)setEditing(null);}}
+        okText={editing?.updated_at?"保存修改":"保存本地草稿"} cancelText="取消" onOk={()=>void saveEdit()}>
+        {editing && !editing.updated_at && <Alert showIcon type="warning" message="云端编辑接口尚未启用。草稿只保存在此浏览器，不会修改正式档案。" />}
+        {editError && <Alert type="error" showIcon message={editError}/>}
+        <div className="wos-item-form">
+          <label className="wos-item-field wos-item-field-full">所属逻辑仓 *
+            <Select placeholder="请选择所属逻辑仓" disabled={busy} options={locationOptions} value={Number(draft.所属逻辑仓)||undefined}
+              onChange={v=>setDraft({...draft,所属逻辑仓:String(v)})}/>
+            <small>仅影响后续入库，不转移历史库存。未保存到云端的草稿不参与入库。</small>
+          </label>
+          {archiveColumns[archiveTab].map(k=><label key={k} className="wos-item-field">
+            <span>{k}{k==="名称"?" *":""}</span>
+            <input className="wos-input" disabled={busy || !editable.includes(k)} value={draft[k]??""}
+              maxLength={["条码","品类"].includes(k)?64:255}
+              onChange={e=>setDraft({...draft,[k]:e.target.value})}/>
+          </label>)}
+        </div>
+      </Modal>
 
       <Modal open={importOpen} title={importType==="consumable"?"导入耗材档案":"导入货品档案"} width={850} onCancel={()=>{if(!busy)setImportOpen(false);}} footer={[
         <Button key="preview" disabled={!importFile||busy||!entityId||!uoms.some(u=>u.code===importUom)} onClick={()=>void doImport(false)}>预览校验</Button>,
@@ -265,9 +327,16 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport, cur
             </select>
           </label>
           <label className="wos-item-field wos-item-field-full">
+            <span>所属逻辑仓 *</span>
+            <select required className="wos-input" value={newWarehouse??""} onChange={e=>setNewWarehouse(Number(e.target.value))}>
+              <option value="">选择所属逻辑仓</option>
+              {locationOptions.map(w=><option key={w.value} value={w.value}>{w.label}</option>)}
+            </select>
+          </label>
+          <label className="wos-item-field wos-item-field-full">
             <span>耗材扣减方式</span>
             <select className="wos-input" value={itemType === "finished" ? pkgMode : "none"} onChange={(e) => setPkgMode(e.target.value as "bom" | "none")} disabled={itemType !== "finished"}>
-              <option value="bom">按预包装配方自动扣减</option>
+              <option value="bom">按已有用量规则扣减</option>
               <option value="none">不扣减耗材</option>
             </select>
           </label>
@@ -296,6 +365,15 @@ const warehouseTypeNames: Record<WarehouseDTO["warehouse_type"], string> = {
 export function CoffeeWarehouseArchivePage({ onNotify }: CoffeePageProps) {
   const [entities, setEntities] = useState<EntityItem[]>([]);
   const [warehouses, setWarehouses] = useState<WarehouseDTO[]>([]);
+  const [stockItems,setStockItems] = useState<CoffeeItemDTO[] | null>();
+  const [revision,setRevision] = useState(0);
+  const activeItems = stockItems?.filter(i=>i.entity_id===entityId && i.is_active);
+  const stockType = (w:WarehouseDTO) => {
+    if (!activeItems) return stockItems===null ? "读取失败" : "加载中…";
+    const types = new Set(activeItems.filter(i=>receivingId(i,warehouses)===w.id).map(i=>i.item_type));
+    return ([["finished","正品"],["gift","赠品"],["consumable","耗材"]] as const)
+      .filter(([key])=>types.has(key)).map(([,label])=>label).join("、") || "未关联";
+  };
   const [code, setCode] = useState("");
   const [name, setName] = useState("");
   const [kind, setKind] = useState<WarehouseDTO["warehouse_type"]>("owned");
@@ -312,13 +390,17 @@ export function CoffeeWarehouseArchivePage({ onNotify }: CoffeePageProps) {
   useEffect(() => {
     if (entityId === undefined) return;
     let alive = true;
+    setStockItems(undefined);
+    void coffeeApi.items(entityId).then(rows=>{if(alive) setStockItems(rows);}).catch(()=>{
+      if(alive) setStockItems(null);
+    });
     void coffeeApi.warehouses(entityId).then((rows) => {
       if (alive) setWarehouses(rows);
     }).catch((err: unknown) => {
       if (alive) onNotify(err instanceof Error ? err.message : "加载仓库失败");
     });
     return () => { alive = false; };
-  }, [entityId, onNotify]);
+  }, [entityId, onNotify, revision]);
 
   const create = async (event: FormEvent) => {
     event.preventDefault();
@@ -330,7 +412,7 @@ export function CoffeeWarehouseArchivePage({ onNotify }: CoffeePageProps) {
         is_sellable: kind !== "factory", note: note.trim(),
       });
       setWarehouses((all) => [...all.filter((x) => x.id !== row.id), row]);
-      onNotify("仓库已建立，可在采购入库时选择");
+      onNotify("仓库已建立，请在货品档案中设置所属逻辑仓");
       setCode(""); setName(""); setNote("");
       setCreateOpen(false);
     } catch (err) { onNotify(err instanceof Error ? err.message : "新建仓库失败"); }
@@ -342,23 +424,28 @@ export function CoffeeWarehouseArchivePage({ onNotify }: CoffeePageProps) {
       <div className="wos-page-header">
         <div>
           <div className="wos-page-title-row"><ContainerOutlined /><h1 className="wos-page-title">仓库档案</h1></div>
+          <p className="wos-page-subtitle">{activeItems?.some(i=>i.logical_warehouse_id===undefined)
+            ? "云端尚未提供所属逻辑仓，库存类型按已确认的仓名推定。"
+            : "库存类型按货品档案中的所属逻辑仓汇总。"}</p>
         </div>
         <div className="wos-header-actions">
+          <button className="btn" onClick={()=>setRevision(v=>v+1)}><ReloadOutlined /> 刷新</button>
           <button className="btn btn-primary" disabled={!entityId} onClick={() => setCreateOpen(true)}>
             <PlusOutlined /> 新建仓库
           </button>
         </div>
       </div>
       <div className="card">
-        <ConfigurableTable tableKey="coffee_warehouses" rows={warehouses.filter((w) => w.entity_id === entityId)} rowKey={(w) => w.id}
+        <ConfigurableTable tableKey="coffee_warehouses_by_stock" rows={warehouses.filter((w) => w.entity_id === entityId)} rowKey={(w) => w.id}
           emptyText="暂无仓库"
           columns={[
-            { key: "code", label: "仓库编码", render: (w) => <span className="mono cell-primary">{w.code}</span> },
             { key: "name", label: "仓库名称", render: (w) => w.name },
-            { key: "warehouse_type", label: "类型", render: (w) => warehouseTypeNames[w.warehouse_type] },
-            { key: "is_sellable", label: "可售口径", render: (w) => w.is_sellable ? "参与可售" : "非可售" },
-            { key: "is_active", label: "状态", render: (w) => w.is_active ? "启用" : "停用" },
-            { key: "note", label: "备注", render: (w) => w.note || "—" },
+            { key: "warehouse_type", label: "仓库类型", render: (w) => warehouseTypeNames[w.warehouse_type] },
+            { key: "stock_type", label: "库存类型", render: stockType },
+            { key: "is_sellable", label: "可售库存", render: (w) => w.is_sellable ? "是" : "否" },
+            { key: "code", label: "仓库编码", defaultVisible:false, render: (w) => <span className="mono cell-primary">{w.code}</span> },
+            { key: "is_active", label: "状态", defaultVisible:false, render: (w) => w.is_active ? "启用" : "停用" },
+            { key: "note", label: "备注", defaultVisible:false, render: (w) => w.note || "—" },
           ]} />
       </div>
       <Modal open={createOpen} title="新建仓库" footer={null} onCancel={() => !busy && setCreateOpen(false)} width={520}>
@@ -380,300 +467,6 @@ export function CoffeeWarehouseArchivePage({ onNotify }: CoffeePageProps) {
 }
 
 // ============================================================================
-// 2. 预包装配方 (/coffee/recipes)
-// ============================================================================
-type RecipeSummaryRow = CoffeeItemDTO & { recipeCount: number; parts: string; bound: boolean };
-
-export function CoffeePackagingRecipePage({ onNotify, onNavigate }: CoffeePageProps) {
-  const [entityId, setEntityId] = useState<number | undefined>(undefined);
-  const [items, setItems] = useState<CoffeeItemDTO[]>([]);
-  const [boms, setBoms] = useState<PackagingBomDTO[]>([]);
-  const [view, setView] = useState<"detail" | "byFinished">("byFinished");
-  const [finishedFilter, setFinishedFilter] = useState<number | "all">("all");
-  const [search, setSearch] = useState("");
-  const [busy, setBusy] = useState(false);
-
-  const [finId, setFinId] = useState("");
-  const [conId, setConId] = useState("");
-  const [bomQty, setBomQty] = useState("1");
-  const [createOpen, setCreateOpen] = useState(false);
-
-  const loadAll = useCallback(async () => {
-    try {
-      if (entityId === undefined) {
-        const ents = await l1Api.entities();
-        const resolvedId = ents[0]?.id;
-        if (resolvedId !== undefined) {
-          setEntityId(resolvedId);
-          return;
-        }
-        setItems([]);
-        setBoms([]);
-        return;
-      }
-      const [its, bm] = await Promise.all([
-        coffeeApi.items(entityId),
-        coffeeApi.boms(entityId),
-      ]);
-      setItems(its);
-      setBoms(bm);
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : "加载预包装配方失败");
-    }
-  }, [entityId, onNotify]);
-
-  useEffect(() => {
-    void loadAll();
-  }, [loadAll]);
-
-  const finishedItems = useMemo(() => items.filter((i) => i.item_type === "finished"), [items]);
-  const consumableItems = useMemo(() => items.filter((i) => i.item_type === "consumable"), [items]);
-
-  const bomByFinished = useMemo(() => {
-    const map = new Map<number, PackagingBomDTO[]>();
-    for (const b of boms) {
-      const list = map.get(b.finished_item_id);
-      if (list) list.push(b);
-      else map.set(b.finished_item_id, [b]);
-    }
-    return map;
-  }, [boms]);
-
-  const summaryRows = useMemo<RecipeSummaryRow[]>(() => {
-    const kw = search.trim().toLowerCase();
-    return finishedItems
-      .map((f) => {
-        const list = bomByFinished.get(f.id) ?? [];
-        return {
-          ...f,
-          recipeCount: list.length,
-          parts: list.map((b) => `${b.consumable_name ?? b.consumable_sku_code ?? "-"} × ${b.qty_per_unit}`).join("、"),
-          bound: list.length > 0,
-        };
-      })
-      .filter((r) => (finishedFilter === "all" ? true : r.id === finishedFilter))
-      .filter((r) => (kw ? `${r.sku_code} ${r.name} ${r.parts}`.toLowerCase().includes(kw) : true));
-  }, [finishedItems, bomByFinished, finishedFilter, search]);
-
-  const detailRows = useMemo(() => {
-    const kw = search.trim().toLowerCase();
-    return boms
-      .filter((b) => (finishedFilter === "all" ? true : b.finished_item_id === finishedFilter))
-      .filter((b) =>
-        kw
-          ? `${b.finished_sku_code ?? ""} ${b.finished_name ?? ""} ${b.consumable_sku_code ?? ""} ${b.consumable_name ?? ""}`
-              .toLowerCase()
-              .includes(kw)
-          : true,
-      );
-  }, [boms, finishedFilter, search]);
-
-  const coveredCount = useMemo(
-    () => finishedItems.filter((f) => f.packaging_mode === "bom" && (bomByFinished.get(f.id) ?? []).length > 0).length,
-    [finishedItems, bomByFinished],
-  );
-  const pendingCount = useMemo(
-    () => finishedItems.filter((f) => f.packaging_mode === "bom" && (bomByFinished.get(f.id) ?? []).length === 0).length,
-    [finishedItems, bomByFinished],
-  );
-  const noneCount = useMemo(() => finishedItems.filter((f) => f.packaging_mode === "none").length, [finishedItems]);
-
-  const handleCreateBom = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!entityId) {
-      onNotify("请先在「系统 → 客商与主体主数据」新增经营主体");
-      return;
-    }
-    if (!finId || !conId) return;
-    setBusy(true);
-    try {
-      await coffeeApi.createBom({
-        entity_id: entityId,
-        finished_item_id: Number(finId),
-        consumable_item_id: Number(conId),
-        qty_per_unit: bomQty,
-      });
-      onNotify("已保存预包装配方");
-      setCreateOpen(false);
-      await loadAll();
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : "保存配方失败");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <div>
-      <div className="wos-page-header">
-        <div>
-          <div className="wos-page-title-row">
-            <ContainerOutlined style={{ fontSize: 18, color: "var(--brand-primary)" }} />
-            <h1 className="wos-page-title">预包装配方</h1>
-          </div>
-          <p className="wos-page-subtitle">
-            定义「一单位成品消耗多少包材耗材」，成品到货入库时按此配方自动扣减；包装模式为 mode=none 的成品不参与扣减。
-          </p>
-        </div>
-        <div className="wos-header-actions">
-          <button className="btn" onClick={() => onNavigate?.("/coffee/items")}>
-            货品档案
-          </button>
-          <button className="btn" onClick={() => void loadAll()}>
-            <ReloadOutlined /> 刷新
-          </button>
-          <button className="btn btn-primary" onClick={() => setCreateOpen(true)}>
-            <PlusOutlined /> 绑定配方
-          </button>
-        </div>
-      </div>
-
-      <div className="kpi-grid-3">
-        <div className="card kpi-card">
-          <div className="kpi-top"><span>配方条目</span></div>
-          <div className="kpi-value">{boms.length}</div>
-          <div className="kpi-foot">成品 × 耗材 的绑定关系</div>
-        </div>
-        <div className="card kpi-card">
-          <div className="kpi-top"><span>已配成品</span></div>
-          <div className="kpi-value" style={{ color: "var(--emerald-text)" }}>{coveredCount}</div>
-          <div className="kpi-foot">仅统计 BOM 模式且已绑耗材的成品</div>
-        </div>
-        <div className="card kpi-card">
-          <div className="kpi-top"><span>待配成品</span></div>
-          <div className="kpi-value" style={{ color: pendingCount > 0 ? "var(--warning-text, #d46b08)" : undefined }}>{pendingCount}</div>
-          <div className="kpi-foot">{noneCount > 0 ? `另有 ${noneCount} 个 mode=none 无需配方` : "BOM 模式下尚未绑定耗材"}</div>
-        </div>
-      </div>
-
-      <div className="card">
-        <div className="wos-toolbar" style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-          <div className="segmented-group">
-            {[
-              ["byFinished", `按成品 (${summaryRows.length})`],
-              ["detail", `配方明细 (${detailRows.length})`],
-            ].map(([k, lbl]) => (
-              <button
-                key={k}
-                className={`segmented-btn ${view === k ? "active" : ""}`}
-                onClick={() => setView(k as "detail" | "byFinished")}
-              >
-                {lbl}
-              </button>
-            ))}
-          </div>
-          <select
-            className="wos-input"
-            style={{ width: 260 }}
-            value={finishedFilter}
-            onChange={(e) => setFinishedFilter(e.target.value === "all" ? "all" : Number(e.target.value))}
-          >
-            <option value="all">全部成品</option>
-            {finishedItems.map((f) => (
-              <option key={f.id} value={f.id}>
-                {f.sku_code} · {f.name}
-                {(bomByFinished.get(f.id) ?? []).length === 0 ? "（未绑配方）" : ""}
-              </option>
-            ))}
-          </select>
-          <input
-            className="wos-input"
-            style={{ width: 240 }}
-            placeholder="搜索 SKU / 名称 / 耗材"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-          />
-        </div>
-
-        {view === "byFinished" ? (
-          <ConfigurableTable
-            tableKey="coffee_recipe_by_finished"
-            rows={summaryRows}
-            rowKey={(r) => r.id}
-            emptyText="暂无符合筛选条件的成品"
-            columns={[
-              { key: "sku_code", label: "成品 SKU", render: (r) => <span className="mono cell-primary">{r.sku_code}</span> },
-              { key: "name", label: "成品名称", render: (r) => r.name },
-              { key: "packaging_mode", label: "包装模式", render: (r) => <span className="mono">{r.packaging_mode}</span> },
-              { key: "recipe_count", label: "耗材种类", align: "right", render: (r) => <span className="mono-num">{r.recipeCount}</span> },
-              {
-                key: "parts",
-                label: "单件耗材清单",
-                render: (r) =>
-                  r.parts ? (
-                    r.parts
-                  ) : (
-                    <span style={{ color: "var(--text-muted)" }}>{r.packaging_mode === "none" ? "—" : "未绑定"}</span>
-                  ),
-              },
-              {
-                key: "status",
-                label: "状态",
-                render: (r) => {
-                  if (r.packaging_mode === "none") {
-                    return (
-                      <span className="pill pill-neutral" title="包装模式为 mode=none，成品入库时不按配方扣减耗材">
-                        <span className="pill-dot" />
-                        mode=none 不扣减
-                      </span>
-                    );
-                  }
-                  return (
-                    <span className={`pill ${r.bound ? "pill-success" : "pill-warning"}`}>
-                      <span className="pill-dot" />
-                      {r.bound ? "已配" : "待配"}
-                    </span>
-                  );
-                },
-              },
-            ]}
-          />
-        ) : (
-          <ConfigurableTable
-            tableKey="coffee_boms"
-            rows={detailRows}
-            rowKey={(b) => b.id}
-            emptyText="暂无预包装配方，先在上方绑定成品与耗材"
-            columns={[
-              { key: "finished", label: "成品 SKU", render: (b) => <span className="mono">{b.finished_sku_code} · {b.finished_name}</span> },
-              { key: "consumable", label: "消耗耗材 SKU", render: (b) => <span className="mono">{b.consumable_sku_code} · {b.consumable_name}</span> },
-              { key: "qty_per_unit", label: "单件耗用量", align: "right", render: (b) => <span className="mono-num">{b.qty_per_unit}</span> },
-            ]}
-          />
-        )}
-      </div>
-
-      <Modal open={createOpen} title="绑定预包装配方" footer={null} onCancel={() => !busy && setCreateOpen(false)} width={560}>
-        {consumableItems.length === 0 && (
-          <div style={{ marginBottom: 10, color: "var(--text-muted)", fontSize: 12.5 }}>
-            尚无包材耗材档案，请先到「货品档案」新增包材耗材再绑定配方。
-          </div>
-        )}
-        <form onSubmit={(e) => void handleCreateBom(e)} style={{ display: "grid", gap: 10, marginTop: 8 }}>
-          <select className="wos-input" required value={finId} onChange={(e) => setFinId(e.target.value)}>
-            <option value="">选择咖啡成品...</option>
-            {finishedItems.map((i) => (
-              <option key={i.id} value={i.id}>
-                {i.sku_code} · {i.name}
-                {i.packaging_mode === "none" ? "（mode=none 不扣减）" : ""}
-              </option>
-            ))}
-          </select>
-          <select className="wos-input" required value={conId} onChange={(e) => setConId(e.target.value)}>
-            <option value="">选择消耗包材...</option>
-            {consumableItems.map((i) => <option key={i.id} value={i.id}>{i.sku_code} · {i.name}</option>)}
-          </select>
-          <input className="wos-input" required placeholder="单件用量" value={bomQty} onChange={(e) => setBomQty(e.target.value)} />
-          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 6 }}>
-            <button type="button" className="btn" onClick={() => setCreateOpen(false)}>取消</button>
-            <button type="submit" className="btn btn-primary" disabled={busy}><PlusOutlined /> 确认绑定</button>
-          </div>
-        </form>
-      </Modal>
-    </div>
-  );
-}
-
 const SALES_FIRST_PAGE_SIZE = 50;
 
 export function CoffeeSalesPage({ onNotify, detailMode = false }: CoffeePageProps & { detailMode?: boolean }) {
@@ -691,6 +484,7 @@ export function CoffeeSalesPage({ onNotify, detailMode = false }: CoffeePageProp
   const [expandedLine, setExpandedLine] = useState<number | null>(null);
 
   const [page, setPage] = useState(1);
+  const [settingsHost, setSettingsHost] = useState<HTMLDivElement | null>(null);
   const [scopeReady, setScopeReady] = useState(false);
   const [loading, setLoading] = useState(true);
   const activeRequest = useRef<AbortController | null>(null);
@@ -794,7 +588,15 @@ export function CoffeeSalesPage({ onNotify, detailMode = false }: CoffeePageProp
     const url = URL.createObjectURL(new Blob(["\ufeff",csv],{type:"text/csv;charset=utf-8"}));
     const link = document.createElement("a"); link.href=url; link.download=detailMode?"销售单明细.csv":"销售单.csv"; link.click(); URL.revokeObjectURL(url);
   };
-  const selectedOrder = filteredOrders.find((order) => order.id === selectedOrderId) ?? null;
+  const selectedOrder = pageOrders.find(order => order.id === selectedOrderId) ?? pageOrders[0];
+  const [lineSettings, setLineSettings] = useState<HTMLDivElement | null>(null);
+  const orderScroll = useRef<HTMLDivElement>(null);
+  const lineScroll = useRef<HTMLDivElement>(null);
+  useEffect(() => { orderScroll.current?.scrollTo({top:0}); }, [page, search, dateFrom, dateTo, platform, shop, statusFilter, sortBy]);
+  useEffect(() => {
+    lineScroll.current?.scrollTo({top:0, left:0});
+    setExpandedLine(null);
+  }, [selectedOrder?.id]);
 
   const renderStatus = (order: SalesOrderLedgerDTO) => {
     if (order.dispatch_status === "skipped_cancelled") return <span className="pill pill-neutral">已取消</span>;
@@ -805,14 +607,24 @@ export function CoffeeSalesPage({ onNotify, detailMode = false }: CoffeePageProp
   };
 
   return (
-    <div>
+    <div className="coffee-sales-page">
       <div className="wos-page-header">
         <div>
           <div className="wos-page-title-row">
             <ShopOutlined style={{ fontSize: 18, color: "var(--brand-primary)" }} />
             <h1 className="wos-page-title">{detailMode ? "销售单明细" : "销售单"}</h1>
           </div>
-          <p className="wos-page-subtitle">{detailMode ? "同一份ERP销售单明细账的商品行，成本由系统FIFO计算；金额差异保留，不重复分摊。" : "按订单汇总；销量与实际出库量分别统计，缺少实际出库或成本时提示待核对。"}</p>
+          <div className="wos-page-subtitle sales-summary" title={detailMode ? "同一份ERP销售单明细账的商品行，成本由系统FIFO计算；金额差异保留，不重复分摊。" : "按订单汇总；销量与实际出库量分别统计，缺少实际出库或成本时提示待核对。"}>
+        {!scopeReady ? <div role="status" style={{ padding: "0" }}>
+          {loading ? (hasScopeFilters ? "正在读取完整数据以应用筛选…" : "首批订单先显示，正在读取完整汇总…") : "全量数据读取失败，请刷新后再查看汇总或导出。"}
+        </div> : <div style={{ padding: "0", display: "flex", gap: 16, whiteSpace: "nowrap" }}>
+          <span>销售单 {filteredOrders.length} 单 · 明细 {lineCount} 行</span>
+          <span>销量 {summary.qty} · 实际出库 {summary.outbound}</span>
+          <span>订单金额 ¥{summary.orderAmount} · 明细金额 ¥{summary.lineAmount} · 差额 ¥{summary.difference}</span>
+          <span>出库成本 {summary.cost === null ? "待核对" : "¥" + summary.cost} · 订单毛利 {summary.profit === null ? "待核对" : "¥" + summary.profit}</span>
+        </div>}
+        {search.trim() && <div style={{padding:"0",color:"var(--text-muted)"}}>SKU / 商品搜索按匹配订单保留全部明细，两页统计口径一致。</div>}
+          </div>
         </div>
         <div className="wos-header-actions">
           {!detailMode && <button className="btn" disabled={busy || entityId === undefined} onClick={() => void handleSync()}>
@@ -823,7 +635,8 @@ export function CoffeeSalesPage({ onNotify, detailMode = false }: CoffeePageProp
         </div>
       </div>
 
-      <div className="card">
+      <div className="card coffee-sales-card">
+        <div className="sales-filter-row">
         <div className="wos-toolbar">
           <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
             <strong>{detailMode ? "全部销售单明细" : "销售单总表"}</strong>
@@ -843,18 +656,12 @@ export function CoffeeSalesPage({ onNotify, detailMode = false }: CoffeePageProp
             </select>
           </div>
         </div>
-        {!scopeReady ? <div role="status" style={{ padding: "8px 16px" }}>
-          {loading ? (hasScopeFilters ? "正在读取完整数据以应用筛选…" : "首批订单先显示，正在读取完整汇总…") : "全量数据读取失败，请刷新后再查看汇总或导出。"}
-        </div> : <div style={{ padding: "8px 16px", display: "flex", gap: 16, flexWrap: "wrap" }}>
-          <span>销售单 {filteredOrders.length} 单 · 明细 {lineCount} 行</span>
-          <span>销量 {summary.qty} · 实际出库 {summary.outbound}</span>
-          <span>订单金额 ¥{summary.orderAmount} · 明细金额 ¥{summary.lineAmount} · 差额 ¥{summary.difference}</span>
-          <span>出库成本 {summary.cost === null ? "待核对" : "¥" + summary.cost} · 订单毛利 {summary.profit === null ? "待核对" : "¥" + summary.profit}</span>
-        </div>}
-        {search.trim() && <div style={{padding:"0 16px 8px",color:"var(--text-muted)"}}>SKU / 商品搜索按匹配订单保留全部明细，两页统计口径一致。</div>}
+          <div ref={setSettingsHost} />
+        </div>
+        <div className="coffee-sales-scroll" ref={orderScroll}>
         {detailMode ? (
           <ConfigurableTable
-            tableKey="coffee_sales_all_lines"
+            settingsHost={settingsHost} tableKey="coffee_sales_all_lines"
             defaultPageSize={0}
             rows={pageLines}
             rowKey={({line}) => line.id}
@@ -883,13 +690,13 @@ export function CoffeeSalesPage({ onNotify, detailMode = false }: CoffeePageProp
             ]}
           />
         ) : <ConfigurableTable
-          tableKey="coffee_sales_orders"
+          settingsHost={settingsHost} tableKey="coffee_sales_orders"
           defaultPageSize={0}
           rows={pageOrders}
           rowKey={(order) => order.id}
           emptyText={loading ? "正在读取销售单…" : scopeReady ? "没有符合条件的销售单" : "读取失败，请刷新重试"}
           onRowClick={(order) => {setSelectedOrderId(order.id);setExpandedLine(null)}}
-          rowClassName={(order) => order.id === selectedOrderId ? "is-selected" : ""}
+          rowClassName={(order) => order.id === selectedOrder?.id ? "selected-row" : ""}
           columns={[
             { key: "order_no", label: "ERP订单编号", render: (order) => <span className="mono cell-primary">{order.order_no}</span> },
             { key: "order_date", label: "销售日期", render: (order) => <span className="mono">{order.order_date}</span> },
@@ -907,6 +714,7 @@ export function CoffeeSalesPage({ onNotify, detailMode = false }: CoffeePageProp
             { key: "gross_margin", label: "毛利率", align: "right", render: (order) => order.gross_margin === null ? "—" : `${(Number(order.gross_margin) * 100).toFixed(2)}%` },
           ]}
         />}
+        </div>
         {displayOrders.length > SALES_FIRST_PAGE_SIZE &&
           <div style={{ display: "flex", justifyContent: "flex-end", padding: "8px 16px" }}>
             <Pagination current={page} pageSize={SALES_FIRST_PAGE_SIZE} total={displayOrders.length}
@@ -914,11 +722,14 @@ export function CoffeeSalesPage({ onNotify, detailMode = false }: CoffeePageProp
               onChange={(next) => { setPage(next); setSelectedOrderId(null); setExpandedLine(null); }} />
           </div>}
       </div>
-
-      {!detailMode && <div className="card" style={{ marginTop: 16 }}>
-        <div className="section-card-head"><div className="section-card-title">销售商品明细{selectedOrder ? ` · ${selectedOrder.order_no}` : ""}</div></div>
+      {!detailMode && <section className="card sales-lines-panel" aria-label="销售单明细">
+        <div className="sales-lines-heading">
+          <strong>销售单明细{selectedOrder && ` · ${selectedOrder.order_no}（${selectedOrder.lines.length} 行）`}</strong>
+          <div ref={setLineSettings} />
+        </div>
+        <div className="coffee-sales-scroll" ref={lineScroll}>
         {selectedOrder ? (
-          <ConfigurableTable
+          <ConfigurableTable settingsHost={lineSettings} defaultPageSize={0}
             tableKey="coffee_sales_order_lines"
             rows={selectedOrder.lines}
             rowKey={(line) => line.id}
@@ -937,9 +748,10 @@ export function CoffeeSalesPage({ onNotify, detailMode = false }: CoffeePageProp
               { key: "gross_margin", label: "毛利率", align: "right", render: (line) => line.gross_margin === null ? "—" : `${(Number(line.gross_margin) * 100).toFixed(2)}%` },
             ]}
           />
-        ) : <div style={{ padding: 24, color: "var(--text-muted)" }}>选择上方订单查看SKU明细、实际出库数量及出库成本。</div>}
-        {selectedOrder?.lines.filter(line=>line.id===expandedLine).map(line=><div key={line.id} style={{padding:"12px 16px"}}><strong>{line.sku_code} 出库及 库存批次</strong>{line.outbound_details?.length ? line.outbound_details.map(detail=><div key={detail.movement_no} style={{marginTop:8}}>{detail.date} · {detail.movement_no} · 出库 {detail.quantity}{detail.cost_error&&" · 成本异常"}{detail.batches.map(batch=><div key={batch.lot_id} style={{paddingLeft:16}}>批次 #{batch.lot_id} · 入库 {batch.receipt_date ?? "—"} · 数量 {batch.quantity} · 单位成本 {batch.unit_cost} · 成本 {batch.cost}</div>)}</div>) : <div>暂无可追溯出库批次</div>}</div>)}
-      </div>}
+        ) : <div style={{ padding: 24, color: "var(--text-muted)" }}>{loading ? "正在加载订单…" : "当前没有可显示的订单明细"}</div>}
+        {selectedOrder?.lines.filter(line=>line.id===expandedLine).map(line=><div key={line.id} style={{padding:"12px 16px"}}><strong>{line.sku_code} 出库及库存批次</strong>{line.outbound_details?.length ? line.outbound_details.map(detail=><div key={detail.movement_no} style={{marginTop:8}}>{detail.date} · {detail.movement_no} · 出库 {detail.quantity}{detail.cost_error&&" · 成本异常"}{detail.batches.map(batch=><div key={batch.lot_id} style={{paddingLeft:16}}>批次 #{batch.lot_id} · 入库 {batch.receipt_date ?? "—"} · 数量 {batch.quantity} · 单位成本 {batch.unit_cost} · 成本 {batch.cost}</div>)}</div>) : <div>暂无可追溯出库批次</div>}</div>)}
+        </div>
+      </section>}
     </div>
   );
 }

@@ -29,7 +29,6 @@ const MeetingCalendar = lazy(() => import("../modules/projects/MeetingCalendar")
 const AccountantPackPage = lazy(() => import("../modules/treasury/AccountantPackPage").then(m => ({ default: m.AccountantPackPage })));
 const InvoiceRegisterPage = lazy(() => import("../modules/treasury/InvoiceRegisterPage").then(m => ({ default: m.InvoiceRegisterPage })));
 const CoffeeItemArchivePage = lazy(() => import("../modules/coffee/CoffeeViews").then(m => ({ default: m.CoffeeItemArchivePage })));
-const CoffeePackagingRecipePage = lazy(() => import("../modules/coffee/CoffeeViews").then(m => ({ default: m.CoffeePackagingRecipePage })));
 const CoffeeSalesPage = lazy(() => import("../modules/coffee/CoffeeViews").then(m => ({ default: m.CoffeeSalesPage })));
 const CoffeeWarehouseArchivePage = lazy(() => import("../modules/coffee/CoffeeViews").then(m => ({ default: m.CoffeeWarehouseArchivePage })));
 const CoffeePurchaseReceiptsPage = lazy(() => import("../modules/coffee/DirectProcurementPages").then(m => ({ default: m.CoffeePurchaseReceiptsPage })));
@@ -275,8 +274,6 @@ function AuthenticatedWorkbench({
         return <CoffeeItemArchivePage key={location.search} initialImport={new URLSearchParams(location.search).get("import")} currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       case "/coffee/warehouses":
         return <CoffeeWarehouseArchivePage currentUser={user} onNotify={showToast} />;
-      case "/coffee/recipes":
-        return <CoffeePackagingRecipePage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       case "/coffee/purchase/receipts":
         return <CoffeePurchaseReceiptsPage key="receipts" mode="receipts" currentUser={user} onNotify={showToast} />;
       case "/coffee/purchase/records":
@@ -360,7 +357,7 @@ function AuthenticatedWorkbench({
 
           <span className="wos-role-pill" title={`角色: ${user.roles.join(", ")}`}>
             <span className="wos-role-dot" />
-            {user.display_name} · {user.roles[0] ?? "user"}
+            {user.username} · {user.roles[0] ?? "user"}
           </span>
 
           <button

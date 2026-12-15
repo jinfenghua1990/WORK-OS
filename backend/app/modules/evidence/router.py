@@ -92,8 +92,10 @@ def _to_processing_info(batch: ImportBatch) -> EvidenceProcessingInfo:
 def list_evidence_files(
     category: str | None = None,
     limit: int = Query(default=100, ge=1, le=500),
+    verify_storage: bool = Query(default=True),
     _: CurrentUser = Depends(get_current_user),
     db: Session = Depends(get_db),
+    storage: StorageBackend = Depends(get_storage),
 ) -> list[EvidenceFileOut]:
     stmt = select(EvidenceFile).order_by(EvidenceFile.id.desc()).limit(limit)
     if category:
@@ -115,9 +117,17 @@ def list_evidence_files(
         if b.evidence_file_id not in latest_batch_by_file:
             latest_batch_by_file[b.evidence_file_id] = b
 
+    exists_map: dict[str, bool | None] = {}
+    if verify_storage:
+        from app.core.storage import check_exists_many
+        keys = [r.object_key for r in rows if r.storage_backend == storage.backend_name]
+        exists_map = check_exists_many(storage, keys)
+
     out: list[EvidenceFileOut] = []
     for r in rows:
         item = EvidenceFileOut.model_validate(r)
+        if verify_storage and r.storage_backend == storage.backend_name:
+            item.storage_exists = exists_map.get(r.object_key)
         b = latest_batch_by_file.get(r.id)
         if b is not None:
             item.processing = _to_processing_info(b)
@@ -278,6 +288,7 @@ def archive_batches(
     search: str = Query(default="", max_length=160),
     status: str = Query(default="all", max_length=24),
     processing: bool = False,
+    verify_storage: bool = Query(default=True),
     actor: CurrentUser = Depends(get_current_user),
     db: Session = Depends(get_db),
     storage: StorageBackend = Depends(get_storage),
@@ -358,9 +369,16 @@ def archive_batches(
                                 .order_by(ImportRawRow.batch_id, ImportRawRow.row_number)))
         for row, payload in zip(rows, reader.iter_rows(rows), strict=True):
             raw_by_batch.setdefault(row.batch_id, []).append(payload)
+    exists_map: dict[str, bool | None] = {}
+    if verify_storage and pairs:
+        from app.core.storage import check_exists_many
+        keys = [file.object_key for file, _ in pairs if file.storage_backend == storage.backend_name]
+        exists_map = check_exists_many(storage, keys)
     items = []
     for file, batch in pairs:
         item = EvidenceFileOut.model_validate(file)
+        if verify_storage and file.storage_backend == storage.backend_name:
+            item.storage_exists = exists_map.get(file.object_key)
         summary = None
         if batch:
             item.processing = _to_processing_info(batch)

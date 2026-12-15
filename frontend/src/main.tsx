@@ -18,7 +18,7 @@ delete container.dataset.session;
 function render(initialUser: UserProfile | null) {
   createRoot(container).render(
     <StrictMode>
-      <ConfigProvider locale={zhCN}>
+      <ConfigProvider locale={zhCN} theme={{ token: { fontFamily: "var(--wos-font)" } }}>
         <App initialUser={initialUser} />
       </ConfigProvider>
     </StrictMode>,

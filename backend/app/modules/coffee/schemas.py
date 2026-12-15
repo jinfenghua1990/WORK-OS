@@ -41,6 +41,7 @@ class WarehouseOut(StrictDecimalModel):
 
 
 class ItemCreateRequest(StrictDecimalModel):
+    logical_warehouse_id: int | None = None
     entity_id: int
     sku_code: str = Field(min_length=1, max_length=64)
     name: str = Field(min_length=1, max_length=255)
@@ -59,7 +60,20 @@ class ItemCreateRequest(StrictDecimalModel):
         return parse_decimal(v, field_name="item_decimal")
 
 
+class ItemEditRequest(StrictDecimalModel):
+    logical_warehouse_id: int | None = None
+    entity_id: int
+    updated_at: datetime
+    name: str = Field(min_length=1, max_length=255)
+    category: str = Field(max_length=64)
+    barcode: str = Field(max_length=64)
+    archive_fields: dict[str, str]
+
+
 class ItemOut(StrictDecimalModel):
+    logical_warehouse_id: int | None = None
+    updated_at: datetime
+    archive_fields: dict[str, str] = Field(default_factory=dict)
     id: int
     entity_id: int
     sku_code: str

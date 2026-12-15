@@ -532,7 +532,7 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
       onEdit={(targetKey,action)=>{if(action==="remove"&&typeof targetKey==="string")closeProjectTab(targetKey)}} />}
     {team?<Space style={{margin:"12px 0"}}><Button onClick={()=>void reload()}>刷新</Button>{entity&&teamTab==="expenses"&&(owner||scopes.some(s=>s.entity_id===entity&&s.can_classify))&&<Button type="primary" onClick={()=>open("expense",{payer_type:"company",reimbursement_status:"none",category:"other"})}>登记团队费用</Button>}</Space>:detail?null:<Card size="small" style={{marginTop:8}} title={mode==="management"?"会务清单":"选择项目查看结算"}>
       {notice&&<Alert type="success" showIcon closable onClose={()=>setNotice("")} message={notice} style={{marginBottom:12}}/>}
-      <Space wrap style={{marginBottom:12}}>
+      <Space className="wos-compact-filters" style={{marginBottom:8}}>
         <Select allowClear value={typeFilter} onChange={setTypeFilter} placeholder="项目类型" style={{width:140}} options={[{value:"meeting",label:"会议"},{value:"activity",label:"活动"},{value:"exhibition",label:"历史会务"}]}/>
         <Select allowClear value={statusFilter} onChange={setStatusFilter} placeholder="项目状态" style={{width:140}} options={projectStatusOptions}/>
         <span>时间范围</span>
@@ -616,7 +616,7 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
           :<Row gutter={[12,12]}>
             <Col xs={24} flex="0 0 15%" style={{maxWidth:"15%",minWidth:280}} className="conference-session-sidebar">
               <Card size="small" title={<span className="conference-session-sidebar-title">场次与费用范围 <Tag>{sessionList.length} 场</Tag></span>} extra={allowed("manage")&&<Button size="small" type="primary" onClick={()=>open("session",{meeting_mode:detail.meeting_mode??"offline"})}>新增场次</Button>} styles={{body:{padding:10}}}>
-                <Space wrap size={[6,6]} style={{marginBottom:8}}>
+                <Space className="wos-compact-filters" size={6} style={{marginBottom:8}}>
                   <Button size="small" type={sessionScope==="all"?"primary":"default"} onClick={()=>setSessionScope("all")}>全部场次</Button>
                   <Button size="small" type={sessionScope==="public"?"primary":"default"} onClick={()=>setSessionScope("public")}>项目公共费用</Button>
                 </Space>

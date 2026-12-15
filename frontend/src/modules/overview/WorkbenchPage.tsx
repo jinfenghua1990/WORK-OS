@@ -112,12 +112,6 @@ const GROUPS: { key: string; label: string; rows: WorkbenchEntry[] }[] = [
         detail: "成品 / 耗材 / 仓库主档",
         icon: <InboxOutlined />,
       },
-      {
-        path: "/coffee/recipes",
-        label: "预包装配方",
-        detail: "成品入库的耗材扣减规则",
-        icon: <InboxOutlined />,
-      },
     ],
   },
   {
