@@ -4,7 +4,7 @@ import { CloudUploadOutlined, ReloadOutlined, CheckCircleFilled, DownOutlined, U
 import { l1Api, type ArchiveBatchItem, type EvidenceFileItem, type EvidenceRemovalPlan } from "../../shared/api/l1";
 import { BatchDetail } from "../evidence/EvidenceViews";
 import { OriginalFileModal } from "../evidence/OriginalArchive";
-import { categories as businessCategories, ensureBusinessBatch, loadArchiveRows, originalsOnly, type BusinessType } from "../evidence/processing";
+import { loadArchiveRows, originalsOnly } from "../evidence/processing";
 import MonthlyEvidenceOverview from "../evidence/MonthlyEvidenceOverview";
 import "./archive-library.css";
 
@@ -216,22 +216,9 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, roles =
       const result = await l1Api.uploadEvidence(file, manual || uploadKind === "auto" ? uploadKind : "auto:" + uploadKind, false, true, periodCode);
       const original = result.file;
       const normalizedKind = original.file_category.replace(/^import_/, "");
-      if (original.storage_backend === "r2" && Object.hasOwn(businessCategories, normalizedKind)
-          && !result.archive_parse_error && (!result.auto_processed_batch || result.auto_processed_batch.batch_type === "archive_raw")) {
-        try { result.auto_processed_batch = await ensureBusinessBatch(original, normalizedKind as BusinessType); }
-        catch (e) { result.archive_parse_error = e instanceof Error ? e.message : "业务加工失败"; }
-      }
-      if (result.auto_processed_batch && result.auto_processed_batch.batch_type !== "archive_raw"
-          && result.auto_processed_batch.status === "validated" && result.auto_processed_batch.error_rows === 0) {
-        try {
-          result.auto_processed_batch = await l1Api.confirmAndPostImportBatch(
-            result.auto_processed_batch.id,
-            "上传自动校验通过并入库",
-            false,
-          );
-        } catch {
-          // Keep validated state if warnings require manual acknowledgment or role lacks review permission.
-        }
+      if (["sales_ledger", "bank_statement", "invoice_input", "invoice_output"].includes(normalizedKind)
+          && (!result.auto_processed_batch || result.auto_processed_batch.batch_type === "archive_raw")) {
+        result.archive_parse_error ||= "未生成业务批次，请查看处理状态。";
       }
       const actual = uploadTypes.find(t => t.value === normalizedKind)
         ?? (normalizedKind === "purchase_order_archive" ? uploadTypes.find(t => t.value === "purchase_inbound_finished") : undefined);
@@ -261,6 +248,17 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, roles =
       }
     } catch (e) { setUploadError(e instanceof Error ? e.message : "导入失败"); }
     finally { uploadLock.current = false; setUploading(false); }
+  };
+  const [resuming, setResuming] = useState<number | null>(null);
+  const resume = async (file: EvidenceFileItem, kind: "sales_ledger" | "bank_statement") => {
+    setResuming(file.id); setUploadName(file.original_filename); setUploadError(""); setNotice("");
+    try {
+      const batch = await l1Api.processEvidenceFile(file.id, kind);
+      setUploadSuccess(batch.status === "posted" || batch.status === "dedup_archived");
+      setNotice(file.original_filename + " · " + (batch.status === "posted" ? "已入库" :
+        batch.status === "dedup_archived" ? "已去重" : "请查看批次明细并核对预警或错误"));
+    } catch (e) { setUploadError(e instanceof Error ? e.message : "业务入库失败"); }
+    finally { setResuming(null); setRefresh(n => n + 1); }
   };
   const categoryUploadTypes = uploadTypes.filter(t => t.category === category);
   const isItemCategory = category.startsWith("items_");
@@ -349,7 +347,14 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, roles =
               ? <span className="library-storage"><CheckCircleFilled/> R2</span> : <span className="library-warning">{r.file.storage_backend||"未识别"}</span>},
             {title:"处理状态",width:126,align:"center",render:(_,r)=>{
               const b = bizBatchByFile[r.file.id] ?? (r.batch && r.batch.batch_type !== "archive_raw" ? r.batch : null);
-              if (!b) return <Tag style={{marginInlineEnd:0}}>{r.batch?.batch_type === "archive_raw" ? "仅归档" : "已归档"}</Tag>;
+              const kind = r.file.file_category.replace(/^import_/, "");
+              if ((kind === "sales_ledger" || kind === "bank_statement") && r.file.storage_backend === "r2"
+                  && ((!b && r.batch?.batch_type === "archive_raw") || (b && ["confirmed","mapped","uploaded"].includes(b.status)))) {
+                return <Space size={2}><Tag color="orange" style={{marginInlineEnd:0}}>待入库</Tag>
+                  {canProcess && <Button size="small" type="link" loading={resuming === r.file.id} disabled={resuming !== null && resuming !== r.file.id}
+                    onClick={e=>{e.stopPropagation(); void resume(r.file,kind);}}>重试</Button>}</Space>;
+              }
+              if (!b) return <Tag style={{marginInlineEnd:0}}>{r.batch?.batch_type === "archive_raw" ? "原始行已解析" : "已归档"}</Tag>;
               const canOpen = !b.batch_type.startsWith("invoice_register_");
               let color = "default";
               let text: string = b.status;

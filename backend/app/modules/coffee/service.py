@@ -1823,7 +1823,7 @@ def create_sales_order_ledger(
 def build_imported_sales_order(
     db: Session, *, eff_entity_id: int, batch_id: int, order_no: str,
     items_list: list[tuple[dict, dict]], actor_id: int, base_minor: int,
-    uom_map: dict[str, int], create_items: bool = True,
+    uom_map: dict[str, int], create_items: bool = True, item_cache: dict[str, Item] | None = None,
 ) -> tuple[SalesOrderLedger | None, list[SalesOrderLedgerLine]]:
     """One canonical ERP import parser. Preview is read-only when create_items=False."""
     first_norm, first_raw = items_list[0]
@@ -1857,12 +1857,15 @@ def build_imported_sales_order(
                                     if raw_d.get(k) not in (None, "")), None)
         if qty_raw <= Decimal("0"):
             continue
-        it = (
-            (_get_or_create_sales_item(db, eff_entity_id, sku, goods_name, actor_id)
-             if create_items else _resolve_item_by_sku(db, eff_entity_id, sku))
-            if disp_status != "skipped_cancelled"
-            else None
-        )
+        it = None
+        if disp_status != "skipped_cancelled":
+            if item_cache is not None and sku in item_cache:
+                it = item_cache[sku]
+            else:
+                it = (_get_or_create_sales_item(db, eff_entity_id, sku, goods_name, actor_id)
+                      if create_items else _resolve_item_by_sku(db, eff_entity_id, sku))
+                if item_cache is not None and it is not None:
+                    item_cache[sku] = it
         if not create_items and disp_status != "skipped_cancelled" and it is None:
             raise AppError("UNMATCHED_SALES_SKU", f"{order_no} 第 {idx} 行 SKU 未建档，不可保留关联重建", status_code=409)
         dp = uom_map.get(it.uom_code, 0) if it else 0
@@ -2019,34 +2022,42 @@ def sync_sales_ledger_from_imports(
                 continue
             grouped.setdefault(order_no, []).append((norm, raw_d))
 
+        # Serialize duplicate checks and writes across upload, recovery and manual sync.
+        db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended("sales-import-sync", 0))))
+        order_numbers = list(grouped)
+        existing = set()
+        for start in range(0, len(order_numbers), 1000):
+            existing.update(db.scalars(select(SalesOrderLedger.order_no).where(
+                SalesOrderLedger.entity_id == eff_entity_id,
+                SalesOrderLedger.order_no.in_(order_numbers[start:start + 1000]),
+            )))
+        item_cache = {}
+        pending = []
         for order_no, items_list in grouped.items():
-            dup = db.execute(
-                select(SalesOrderLedger.id).where(
-                    SalesOrderLedger.entity_id == eff_entity_id,
-                    SalesOrderLedger.order_no == order_no,
-                )
-            ).scalar_one_or_none()
-            if dup:
+            if order_no in existing:
                 orders_dup += 1
                 continue
-
             so, line_models = build_imported_sales_order(
                 db, eff_entity_id=eff_entity_id, batch_id=batch.id, order_no=order_no,
                 items_list=items_list, actor_id=actor.id, base_minor=base_minor, uom_map=uom_map,
+                item_cache=item_cache,
             )
             if so is None:
                 continue
             disp_status = so.dispatch_status
-            db.add(so)
-            db.flush()
-            for lm in line_models:
-                lm.sales_order_id = so.id
-                db.add(lm)
-                lines_created += 1
-
+            pending.append((so, line_models))
             orders_created += 1
             if disp_status == "skipped_cancelled":
                 orders_cancelled += 1
+
+        db.add_all(so for so, _ in pending)
+        db.flush()
+        for so, lines in pending:
+            for line in lines:
+                line.sales_order_id = so.id
+                db.add(line)
+                lines_created += 1
+        db.flush()
 
     if commit:
         db.commit()

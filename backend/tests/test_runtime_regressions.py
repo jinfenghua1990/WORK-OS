@@ -249,3 +249,52 @@ def test_quick_import_detects_types_from_contents():
         detect_category(workbook("input"), "销项.xlsx", [])
     with pytest.raises(AppError):
         detect_category(b"x,y\n1,2\n", "销售单.csv", [])
+
+
+def test_resume_mapped_batch_stops_at_unreviewed_warning(monkeypatch):
+    from app.modules.evidence import service as evidence
+    db = Mock()
+    db.scalar.return_value = 11
+    batch = Mock(id=1, status="mapped", error_rows=0)
+    checked = Mock(id=1, status="validated", error_rows=0)
+    monkeypatch.setattr(evidence, "validate_import_batch", Mock(return_value=checked))
+    confirm = Mock()
+    monkeypatch.setattr(evidence, "confirm_import_batch", confirm)
+    assert evidence._resume_batch(db, batch, Mock(), Mock(), "sales_ledger") is checked
+    confirm.assert_not_called()
+
+
+def test_r2_sales_resume_posts_and_syncs_only_once(monkeypatch):
+    from app.modules.evidence import service as evidence
+    from app.modules.coffee import service as coffee
+    db = Mock()
+    batch = Mock(id=42, batch_type="sales_ledger", status="validated", error_rows=0,
+                 entity_id=None, summary_json={})
+    db.scalar.side_effect = [None, batch, batch]
+    db.scalars.return_value.all.return_value = [7]
+    def confirm(*args, **kwargs):
+        batch.status = "confirmed"
+        return batch
+    monkeypatch.setattr(evidence, "confirm_import_batch", confirm)
+    monkeypatch.setattr(evidence, "write_audit_log", Mock())
+    sync = Mock(return_value=Mock(orders_created=732, orders_skipped_duplicate=0,
+                                  model_dump=lambda: {"orders_created": 732}))
+    monkeypatch.setattr(coffee, "sync_sales_ledger_from_imports", sync)
+    store, actor = Mock(backend_name="r2"), Mock()
+    for _ in range(2):
+        result = evidence._resume_batch(db, batch, actor, store, "sales_ledger")
+        assert result.status == "posted"
+        assert result.summary_json["business_sync"]["orders_created"] == 732
+    sync.assert_called_once_with(db, entity_id=7, batch_ids=[42], actor=actor, storage=store, commit=False)
+    db.commit.assert_called_once()
+
+
+def test_r2_post_does_not_commit_on_business_failure(monkeypatch):
+    from app.modules.evidence import service as evidence
+    from app.modules.treasury import service as treasury
+    db = Mock()
+    db.scalar.return_value = Mock(id=1, status="confirmed", entity_id=2, batch_type="bank_statement")
+    monkeypatch.setattr(treasury, "sync_from_posted_imports", Mock(side_effect=RuntimeError("failed")))
+    with pytest.raises(RuntimeError, match="failed"):
+        evidence.post_import_batch(db, batch_id=1, actor=Mock(), storage=Mock(backend_name="r2"))
+    db.commit.assert_not_called()

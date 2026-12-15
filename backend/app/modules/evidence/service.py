@@ -325,12 +325,7 @@ def process_archived_evidence_file(
             ImportBatch.status != "rejected",
         ).order_by(ImportBatch.id.desc()).limit(1))
         if existing is not None:
-            if existing.status == "uploaded":
-                existing = map_import_batch(db, batch_id=existing.id, template_id=None, column_mapping=None,
-                                            source_system=batch_type, actor=actor, storage=storage)
-            if existing.status == "mapped":
-                return validate_import_batch(db, batch_id=existing.id, actor=actor)
-            return existing
+            return _resume_batch(db, existing, actor, storage, source_system or batch_type)
     if batch_type == "archive_raw":
         if auto_process:
             raise AppError("RAW_ARCHIVE_ONLY", "原始解析批次不能直接进入业务加工", status_code=409)
@@ -429,29 +424,55 @@ def process_archived_evidence_file(
     db.refresh(batch)
 
     if auto_process:
-        map_import_batch(
-            db,
-            batch_id=batch.id,
-            template_id=None,
-            column_mapping=None,
-            source_system=source_system or batch_type,
-            actor=actor,
-            storage=storage,
-        )
-        batch = validate_import_batch(db, batch_id=batch.id, actor=actor)
-        if batch.status == "validated" and batch.error_rows == 0:
-            unacked_warnings = db.scalar(
-                select(func.count()).select_from(ImportStagedRow).where(
-                    ImportStagedRow.batch_id == batch.id,
-                    ImportStagedRow.validation_status == "warning",
-                    ImportStagedRow.user_acknowledged.is_(False),
-                )
-            ) or 0
-            if unacked_warnings == 0:
-                confirm_import_batch(db, batch_id=batch.id, note="上传自动校验通过并确认入库", actor=actor)
-                batch = post_import_batch(db, batch_id=batch.id, actor=actor)
-
+        return _resume_batch(db, batch, actor, storage, source_system or batch_type)
     return batch
+
+
+def _resume_batch(db, batch, actor, storage, source_system):
+    """New uploads and interrupted uploads must pass the same review gates."""
+    if batch.status == "uploaded":
+        batch = map_import_batch(db, batch_id=batch.id, template_id=None, column_mapping=None,
+                                 source_system=source_system, actor=actor, storage=storage)
+    if batch.status == "mapped":
+        batch = validate_import_batch(db, batch_id=batch.id, actor=actor)
+    if batch.status == "validated" and not batch.error_rows:
+        pending = db.scalar(select(ImportStagedRow.id).where(
+            ImportStagedRow.batch_id == batch.id,
+            ImportStagedRow.validation_status == "warning",
+            ImportStagedRow.user_acknowledged.is_(False),
+        ).limit(1))
+        if pending is None:
+            batch = confirm_import_batch(db, batch_id=batch.id, note="上传自动校验通过并确认入库", actor=actor)
+    if batch.status in ("confirmed", "posted"):
+        return post_import_batch(db, batch_id=batch.id, actor=actor, storage=storage)
+    return batch
+
+
+def _sync_business(db, batch, actor, storage):
+    """Flush business rows in the same transaction as the posted state."""
+    entity_id = batch.entity_id
+    if entity_id is None:
+        ids = db.scalars(select(Entity.id).where(Entity.is_active.is_(True)).limit(2)).all()
+        if len(ids) != 1:
+            raise AppError("ENTITY_REQUIRED", "无法唯一确定经营主体，请先核对原件所属主体", status_code=409)
+        entity_id = ids[0]
+    db.flush()
+    if batch.batch_type == "sales_ledger":
+        from app.modules.coffee.service import sync_sales_ledger_from_imports
+        result = sync_sales_ledger_from_imports(
+            db, entity_id=entity_id, batch_ids=[batch.id], actor=actor, storage=storage, commit=False,
+        )
+        processed = result.orders_created + result.orders_skipped_duplicate
+    else:
+        from app.modules.treasury.service import sync_from_posted_imports
+        result = sync_from_posted_imports(
+            db, entity_id=entity_id, batch_ids=[batch.id], actor=actor, storage=storage, commit=False,
+        )
+        processed = result.bank_transactions_created + result.bank_transactions_skipped
+    if not processed:
+        raise AppError("EMPTY_BUSINESS_SYNC", "没有可入库的业务记录，请核对明细及字段映射", status_code=409)
+    batch.summary_json = {**(batch.summary_json or {}), "business_sync": result.model_dump(),
+                          "processing_outcome": "posted", "outcome_note": "业务数据已入库"}
 
 
 def create_import_batch_from_upload(
@@ -1043,13 +1064,20 @@ def confirm_import_batch(db: Session, *, batch_id: int, note: str | None, actor:
     return batch
 
 
-def post_import_batch(db: Session, *, batch_id: int, actor: CurrentUser) -> ImportBatch:
+def post_import_batch(db: Session, *, batch_id: int, actor: CurrentUser, storage: StorageBackend | None = None) -> ImportBatch:
     """Stage 6: Final formal commit (hard-blocked unless Stage 5 human confirmation completed)."""
-    batch = db.execute(select(ImportBatch).where(ImportBatch.id == batch_id)).scalar_one_or_none()
+    batch = db.scalar(select(ImportBatch).where(ImportBatch.id == batch_id)
+                      .with_for_update().execution_options(populate_existing=True))
     if not batch:
         raise AppError("BATCH_NOT_FOUND", f"导入批次 {batch_id} 不存在", status_code=404)
     if batch.batch_type.startswith("invoice_register_"):
         raise AppError("INVOICE_DEDICATED_WORKFLOW", "发票专用批次必须在发票税务页面确认，不能使用通用加工", status_code=409)
+    sync = storage is not None and storage.backend_name == "r2" and batch.batch_type in ("sales_ledger", "bank_statement")
+    if batch.status == "posted":
+        if sync and not (batch.summary_json or {}).get("business_sync"):
+            _sync_business(db, batch, actor, storage)
+            db.commit()
+        return batch
     if batch.status != "confirmed" or batch.confirmed_by is None or batch.confirmed_at is None:
         raise AppError(
             "CONFIRMATION_REQUIRED",
@@ -1061,6 +1089,8 @@ def post_import_batch(db: Session, *, batch_id: int, actor: CurrentUser) -> Impo
     batch.status = "posted"
     batch.posted_by = actor.id
     batch.posted_at = datetime.now(timezone.utc)
+    if sync:
+        _sync_business(db, batch, actor, storage)
     write_audit_log(
         db,
         actor_user_id=actor.id,
@@ -1084,13 +1114,14 @@ def confirm_and_post_import_batch(
     note: str | None,
     acknowledge_warnings: bool,
     actor: CurrentUser,
+    storage: StorageBackend | None = None,
 ) -> ImportBatch:
     """One-click Stage 5 human confirmation + Stage 6 formal posting (never bypasses Stage 5 gates)."""
     batch = db.execute(select(ImportBatch).where(ImportBatch.id == batch_id)).scalar_one_or_none()
     if not batch:
         raise AppError("BATCH_NOT_FOUND", f"导入批次 {batch_id} 不存在", status_code=404)
     if batch.status == "posted":
-        return batch
+        return post_import_batch(db, batch_id=batch_id, actor=actor, storage=storage)
     if batch.status == "dedup_archived":
         raise AppError(
             "DEDUP_ARCHIVED_NO_NEW_ROWS",
@@ -1101,7 +1132,7 @@ def confirm_and_post_import_batch(
         acknowledge_all_warnings(db, batch_id=batch_id, actor=actor)
     if batch.status == "validated":
         confirm_import_batch(db, batch_id=batch_id, note=note or "复核自动加工汇总后确认并入库", actor=actor)
-    return post_import_batch(db, batch_id=batch_id, actor=actor)
+    return post_import_batch(db, batch_id=batch_id, actor=actor, storage=storage)
 
 
 def reject_import_batch(db: Session, *, batch_id: int, reason: str, actor: CurrentUser) -> ImportBatch:

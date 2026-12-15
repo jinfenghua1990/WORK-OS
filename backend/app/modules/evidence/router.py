@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from urllib.parse import quote
 from datetime import date
 from typing import Annotated
@@ -488,41 +489,19 @@ async def upload_evidence_file(
                     db, storage, evidence_file=ef, batch_type=normalized_cat, actor=actor, raw_bytes=data,
                     uploaded_filename=filename, source_system=normalized_cat, auto_process=True,
                 )
-                if auto_batch is not None and auto_batch.status == "posted":
-                    target_entity_id = ef.entity_id
-                    if target_entity_id is None:
-                        from app.modules.foundation.models import Entity
-                        target_entity_id = db.scalar(
-                            select(Entity.id).where(Entity.is_active.is_(True)).order_by(Entity.id).limit(1)
-                        )
-                    if target_entity_id is not None:
-                        try:
-                            if normalized_cat == "sales_ledger":
-                                from app.modules.coffee import service as coffee_service
-                                coffee_service.sync_sales_ledger_from_imports(
-                                    db, entity_id=target_entity_id, batch_ids=[auto_batch.id], actor=actor, storage=storage,
-                                )
-                            elif normalized_cat == "bank_statement":
-                                from app.modules.treasury import service as treasury_service
-                                treasury_service.sync_from_posted_imports(
-                                    db, entity_id=target_entity_id, actor=actor, storage=storage,
-                                )
-                        except Exception:
-                            db.rollback()
             elif normalized_cat in ("invoice_input", "invoice_output"):
-                try:
-                    from app.modules.treasury import invoice_import
-                    preview = invoice_import.preview_archived(db, storage, ef.id, actor)
-                    if not preview.get("errors"):
-                        invoice_import.confirm(db, storage, preview["batch_id"], actor)
-                    inv_batch = db.get(ImportBatch, preview["batch_id"])
-                    if inv_batch is not None:
-                        auto_batch = inv_batch
-                except Exception:
-                    db.rollback()
+                from app.modules.treasury import invoice_import
+                preview = invoice_import.preview_archived(db, storage, ef.id, actor)
+                if preview["status"] == "validated" and not preview.get("errors"):
+                    invoice_import.confirm(db, storage, preview["batch_id"], actor)
+                auto_batch = db.get(ImportBatch, preview["batch_id"])
         except AppError as exc:
             db.rollback()
             archive_parse_error = exc.message
+        except Exception as exc:
+            db.rollback()
+            logging.getLogger(__name__).error("Evidence processing failed file=%s error=%s", ef.id, type(exc).__name__)
+            archive_parse_error = "自动加工未完成，请在原始凭证中心重试或核对批次。"
     elif auto_process and service.is_tabular_filename(filename) and inferred_type is not None:
         auto_batch = service.process_archived_evidence_file(
             db,
@@ -803,8 +782,9 @@ def post_import_batch(
     batch_id: int,
     actor: CurrentUser = Depends(require_roles(*CONFIRM_ROLES)),
     db: Session = Depends(get_db),
+    storage: StorageBackend = Depends(get_storage),
 ) -> ImportBatchOut:
-    return ImportBatchOut.model_validate(service.post_import_batch(db, batch_id=batch_id, actor=actor))
+    return ImportBatchOut.model_validate(service.post_import_batch(db, batch_id=batch_id, actor=actor, storage=storage))
 
 
 @router.post("/import-batches/{batch_id}/confirm-and-post", response_model=ImportBatchOut)
@@ -813,6 +793,7 @@ def confirm_and_post_import_batch(
     payload: ImportConfirmAndPostRequest,
     actor: CurrentUser = Depends(require_roles(*CONFIRM_ROLES)),
     db: Session = Depends(get_db),
+    storage: StorageBackend = Depends(get_storage),
 ) -> ImportBatchOut:
     return ImportBatchOut.model_validate(
         service.confirm_and_post_import_batch(
@@ -820,7 +801,7 @@ def confirm_and_post_import_batch(
             batch_id=batch_id,
             note=payload.note,
             acknowledge_warnings=payload.acknowledge_warnings,
-            actor=actor,
+            actor=actor, storage=storage,
         )
     )
 
