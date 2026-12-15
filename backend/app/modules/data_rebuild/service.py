@@ -21,6 +21,7 @@ from app.modules.coffee.models import CoffeePurchaseFinanceLink, InventoryMoveme
 from app.modules.evidence import service as evidence
 from app.modules.evidence.raw_payloads import RawPayloadReader
 from app.modules.evidence.models import EvidenceFile, EvidenceLink, ImportBatch, ImportRawRow, ImportStagedRow
+from app.modules.foundation.deps import CurrentUser
 from app.modules.foundation.models import Entity
 from app.modules.foundation.service import write_audit_log
 from app.modules.ledger.models import AccountingPeriod, ApprovalRequest, JournalEntry, SubledgerItem
@@ -33,6 +34,7 @@ SUPPORTED = {
     "sales_ledger": "销售订单",
 }
 CONFIRMATION = "确认重建"
+RESET_CONFIRMATION = "确认清空全部测试业务数据"
 
 
 def blocked(message: str, code: str = "REBUILD_BLOCKED") -> None:
@@ -387,6 +389,107 @@ def execute(db: Session, storage, entity_id: int, batch_id: int, fingerprint: st
     except SQLAlchemyError as exc:
         db.rollback()
         raise AppError("REBUILD_TRANSACTION_BLOCKED", "数据库繁忙或存在未解除关联，重建未执行（事务已回滚）", status_code=409) from exc
+    except Exception:
+        db.rollback()
+        raise
+
+
+def reset_business_data(db: Session, *, confirmation: str, actor: CurrentUser) -> dict[str, Any]:
+    """Owner-only reset of processed business and import tables while preserving master setup."""
+    if (confirmation or "").strip() != RESET_CONFIRMATION:
+        raise AppError("INVALID_CONFIRMATION", f"请输入确认词：{RESET_CONFIRMATION}", status_code=422)
+
+    deleted: dict[str, int] = {}
+    try:
+        db.execute(text("UPDATE public.invoices SET original_invoice_id = NULL WHERE original_invoice_id IS NOT NULL"))
+        db.execute(text("UPDATE public.journal_entries SET reversed_by_entry_id = NULL, reverses_entry_id = NULL WHERE reversed_by_entry_id IS NOT NULL OR reverses_entry_id IS NOT NULL"))
+        db.execute(text("UPDATE public.exhibition_finance_links SET bank_tx_id = NULL WHERE bank_tx_id IS NOT NULL"))
+
+        protected_rows = db.execute(text("""
+            SELECT evidence_file_id AS fid FROM public.exhibition_contracts WHERE evidence_file_id IS NOT NULL
+            UNION
+            SELECT agreement_file_id AS fid FROM public.exhibition_fundings WHERE agreement_file_id IS NOT NULL
+            UNION
+            SELECT evidence_file_id AS fid FROM public.exhibition_funding_receipts WHERE evidence_file_id IS NOT NULL
+            UNION
+            SELECT evidence_file_id AS fid FROM public.exhibition_expenses WHERE evidence_file_id IS NOT NULL
+        """)).all()
+        protected_ids = [int(r[0]) for r in protected_rows if r[0] is not None]
+
+        delete_order = (
+            "exhibition_invoice_links",
+            "fifo_consumptions",
+            "sales_dispatches",
+            "sales_order_ledger_lines",
+            "sales_order_ledger",
+            "stocktake_lines",
+            "stocktakes",
+            "inventory_issues",
+            "inventory_movements",
+            "inventory_lots",
+            "coffee_purchase_finance_links",
+            "goods_receipt_lines",
+            "goods_receipts",
+            "purchase_cost_allocations",
+            "purchase_order_lines",
+            "purchase_orders",
+            "purchase_sources",
+            "packaging_boms",
+            "item_external_mappings",
+            "items",
+            "bank_tx_allocations",
+            "bank_transactions",
+            "bank_statements",
+            "bank_accounts",
+            "invoice_subledger_links",
+            "invoice_tax_events",
+            "invoice_lines",
+            "invoices",
+            "tax_unbilled_offsets",
+            "tax_unbilled_cohorts",
+            "tax_reconciliation_periods",
+            "subledger_settlements",
+            "subledger_items",
+            "journal_lines",
+            "journal_entries",
+            "import_staged_rows",
+            "import_raw_rows",
+            "import_batches",
+        )
+        for tbl in delete_order:
+            res = db.execute(text(f"DELETE FROM public.{tbl}"))
+            deleted[tbl] = int(res.rowcount or 0)
+
+        if protected_ids:
+            res_links = db.execute(
+                text("DELETE FROM public.evidence_links WHERE evidence_file_id <> ALL(CAST(:pids AS bigint[]))"),
+                {"pids": protected_ids},
+            )
+            res_files = db.execute(
+                text("DELETE FROM public.evidence_files WHERE file_category <> 'conference_contract' AND id <> ALL(CAST(:pids AS bigint[]))"),
+                {"pids": protected_ids},
+            )
+        else:
+            res_links = db.execute(text("DELETE FROM public.evidence_links"))
+            res_files = db.execute(text("DELETE FROM public.evidence_files WHERE file_category <> 'conference_contract'"))
+        deleted["evidence_links"] = int(res_links.rowcount or 0)
+        deleted["evidence_files"] = int(res_files.rowcount or 0)
+
+        write_audit_log(
+            db,
+            actor_user_id=actor.id,
+            actor_username=actor.username,
+            action="system.reset_business_data",
+            resource_type="system",
+            resource_id="business_data",
+            after_snapshot={"deleted": deleted},
+            ip_address=actor.ip_address,
+        )
+        db.commit()
+        return {"ok": True, "total_deleted": sum(deleted.values()), "deleted": deleted}
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise AppError("RESET_BLOCKED", f"清空业务数据失败（事务已回滚）：{exc}", status_code=409) from exc
     except Exception:
         db.rollback()
         raise

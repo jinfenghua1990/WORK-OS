@@ -24,6 +24,10 @@ class ExecuteRequest(Scope):
     confirmation: str = Field(max_length=32)
 
 
+class ResetBusinessDataRequest(BaseModel):
+    confirmation: str = Field(max_length=64)
+
+
 @router.get("/batches")
 def batches(entity_id: int = Query(gt=0), db: Session = Depends(get_db),
             _: CurrentUser = Depends(require_roles("owner"))):
@@ -43,3 +47,9 @@ def execute(payload: ExecuteRequest, db: Session = Depends(get_db),
             actor: CurrentUser = Depends(require_roles("owner"))):
     return service.execute(db, storage, payload.entity_id, payload.batch_id,
                            payload.fingerprint, payload.confirmation, actor, payload.mode)
+
+
+@router.post("/reset-business-data")
+def reset_business_data(payload: ResetBusinessDataRequest, db: Session = Depends(get_db),
+                        actor: CurrentUser = Depends(require_roles("owner"))):
+    return service.reset_business_data(db, confirmation=payload.confirmation, actor=actor)
