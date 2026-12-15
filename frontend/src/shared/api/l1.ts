@@ -354,6 +354,32 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
 // The shell and dashboard mount together. Share only the in-flight request.
 let pendingHealth: Promise<HealthResponse> | undefined;
 
+const CACHE_TTL_MS = 60_000;
+const apiCache = new Map<string, { ts: number; promise: Promise<unknown> }>();
+
+function cachedReq<T>(key: string, loader: () => Promise<T>): Promise<T> {
+  const hit = apiCache.get(key);
+  if (hit && Date.now() - hit.ts < CACHE_TTL_MS) {
+    return hit.promise as Promise<T>;
+  }
+  const promise = loader().catch((err) => {
+    apiCache.delete(key);
+    throw err;
+  });
+  apiCache.set(key, { ts: Date.now(), promise });
+  return promise;
+}
+
+export function clearL1Cache(prefix?: string) {
+  if (!prefix) {
+    apiCache.clear();
+    return;
+  }
+  for (const key of apiCache.keys()) {
+    if (key.startsWith(prefix)) apiCache.delete(key);
+  }
+}
+
 export const l1Api = {
   health: () => pendingHealth ??= req<HealthResponse>("/api/v1/health")
     .finally(() => { pendingHealth = undefined; }),
@@ -362,24 +388,33 @@ export const l1Api = {
   capacityTrend: () => req<CapacityTrendReport>("/api/v1/system/capacity-trend", { cache: "no-store" }),
   roadmap: () => req<{ current_stage: number; stages: RoadmapStage[] }>("/api/v1/meta/roadmap"),
   me: () => req<UserProfile>("/api/v1/foundation/auth/me"),
-  login: (username: string, password: string) =>
-    req<UserProfile>("/api/v1/foundation/auth/login", {
+  login: async (username: string, password: string) => {
+    clearL1Cache();
+    return req<UserProfile>("/api/v1/foundation/auth/login", {
       method: "POST",
       body: JSON.stringify({ username, password }),
-    }),
-  logout: () => req<{ status: string }>("/api/v1/foundation/auth/logout", { method: "POST" }),
+    });
+  },
+  logout: async () => {
+    clearL1Cache();
+    return req<{ status: string }>("/api/v1/foundation/auth/logout", { method: "POST" });
+  },
   summary: () => req<SummaryCounts>("/api/v1/foundation/summary"),
 
-  entities: () => req<EntityItem[]>("/api/v1/foundation/entities"),
-  createEntity: (payload: {
+  entities: () => cachedReq("entities", () => req<EntityItem[]>("/api/v1/foundation/entities")),
+  createEntity: async (payload: {
     code: string;
     name: string;
     tax_id?: string;
     taxpayer_type: "general" | "small_scale";
     base_currency: string;
-  }) => req<EntityItem>("/api/v1/foundation/entities", { method: "POST", body: JSON.stringify(payload) }),
+  }) => {
+    const res = await req<EntityItem>("/api/v1/foundation/entities", { method: "POST", body: JSON.stringify(payload) });
+    clearL1Cache("entities");
+    return res;
+  },
 
-  businessLines: () => req<BusinessLineItem[]>("/api/v1/foundation/business-lines"),
+  businessLines: () => cachedReq("businessLines", () => req<BusinessLineItem[]>("/api/v1/foundation/business-lines")),
   bindEmployee: (id: number, username: string) => req<PartyItem>(`/api/v1/foundation/parties/${id}/employee`, { method: "PUT", body: JSON.stringify({ username }) }),
   parties: () => req<PartyItem[]>("/api/v1/foundation/parties"),
   createParty: (payload: {
@@ -391,8 +426,8 @@ export const l1Api = {
     default_currency: string;
   }) => req<PartyItem>("/api/v1/foundation/parties", { method: "POST", body: JSON.stringify(payload) }),
 
-  currencies: () => req<CurrencyItem[]>("/api/v1/foundation/currencies"),
-  uoms: () => req<UomItem[]>("/api/v1/foundation/uoms"),
+  currencies: () => cachedReq("currencies", () => req<CurrencyItem[]>("/api/v1/foundation/currencies")),
+  uoms: () => cachedReq("uoms", () => req<UomItem[]>("/api/v1/foundation/uoms")),
   taxRates: () => req<TaxRateItem[]>("/api/v1/foundation/tax-rates"),
   createTaxRate: (payload: {
     code: string;
@@ -520,17 +555,25 @@ export const l1Api = {
     }),
 
   getTablePreference: (tableKey: string) =>
-    req<{ table_key: string; columns: TableColumnPref[] }>(
-      `/api/v1/foundation/table-preferences/${encodeURIComponent(tableKey)}`,
+    cachedReq(`table_pref:${tableKey}`, () =>
+      req<{ table_key: string; columns: TableColumnPref[] }>(
+        `/api/v1/foundation/table-preferences/${encodeURIComponent(tableKey)}`,
+      ),
     ),
-  saveTablePreference: (tableKey: string, columns: TableColumnPref[]) =>
-    req<{ table_key: string; columns: TableColumnPref[] }>(
+  saveTablePreference: async (tableKey: string, columns: TableColumnPref[]) => {
+    const res = await req<{ table_key: string; columns: TableColumnPref[] }>(
       `/api/v1/foundation/table-preferences/${encodeURIComponent(tableKey)}`,
       { method: "PUT", body: JSON.stringify({ columns }) },
-    ),
-  resetTablePreference: (tableKey: string) =>
-    req<{ table_key: string; columns: TableColumnPref[] }>(
+    );
+    clearL1Cache(`table_pref:${tableKey}`);
+    return res;
+  },
+  resetTablePreference: async (tableKey: string) => {
+    const res = await req<{ table_key: string; columns: TableColumnPref[] }>(
       `/api/v1/foundation/table-preferences/${encodeURIComponent(tableKey)}`,
       { method: "DELETE" },
-    ),
+    );
+    clearL1Cache(`table_pref:${tableKey}`);
+    return res;
+  },
 };

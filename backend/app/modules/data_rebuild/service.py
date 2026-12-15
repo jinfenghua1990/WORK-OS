@@ -111,8 +111,11 @@ def list_batches(db: Session, entity_id: int) -> list[dict]:
     rows = db.execute(
         select(ImportBatch, EvidenceFile)
         .join(EvidenceFile, EvidenceFile.id == ImportBatch.evidence_file_id)
-        .where(ImportBatch.entity_id == entity_id, ImportBatch.status == "posted",
-               ImportBatch.batch_type.in_(list(SUPPORTED)))
+        .where(
+            or_(ImportBatch.entity_id == entity_id, ImportBatch.entity_id.is_(None)),
+            ImportBatch.status == "posted",
+            ImportBatch.batch_type.in_(list(SUPPORTED)),
+        )
         .order_by(ImportBatch.id.desc())
     ).all()
     return [{
@@ -162,7 +165,7 @@ def _plan(db: Session, storage, entity_id: int, batch_id: int, mode: str = "repl
     preserve = mode == "preserve"
     batch = db.get(ImportBatch, batch_id)
     entity = db.get(Entity, entity_id)
-    if not batch or batch.entity_id != entity_id or not entity or not entity.is_active:
+    if not batch or batch.entity_id not in (None, entity_id) or not entity or not entity.is_active:
         blocked("批次与经营主体不一致或主体不可用")
     if batch.batch_type not in SUPPORTED or batch.status != "posted":
         blocked("仅允许重建已确认入账的专用发票或销售原始批次")
@@ -396,6 +399,9 @@ def execute(db: Session, storage, entity_id: int, batch_id: int, fingerprint: st
 
 def reset_business_data(db: Session, *, confirmation: str, actor: CurrentUser) -> dict[str, Any]:
     """Owner-only reset of processed business and import tables while preserving master setup."""
+    import os
+    if os.environ.get("ALLOW_TEST_DATA_RESET", "").strip().lower() != "true":
+        raise AppError("RESET_DISABLED", "生产环境已关闭一键清空测试数据接口", status_code=403)
     if (confirmation or "").strip() != RESET_CONFIRMATION:
         raise AppError("INVALID_CONFIRMATION", f"请输入确认词：{RESET_CONFIRMATION}", status_code=422)
 

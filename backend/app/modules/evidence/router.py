@@ -343,7 +343,7 @@ def archive_batches(
     total = db.execute(select(func.count()).select_from(stmt.subquery())).scalar_one()
     pairs = db.execute(stmt.order_by(func.coalesce(ImportBatch.created_at, EvidenceFile.created_at).desc(),
                                       EvidenceFile.id.desc(), ImportBatch.id.desc()).offset(offset).limit(limit)).all()
-    ids = [b.id for _, b in pairs if b and "original_summary" not in (b.summary_json or {})]
+    ids = [b.id for _, b in pairs if b and b.batch_type != "archive_raw" and "original_summary" not in (b.summary_json or {})]
     raw_by_batch: dict[int, list[dict]] = {}
     if ids and not processing:
         reader = RawPayloadReader(storage)

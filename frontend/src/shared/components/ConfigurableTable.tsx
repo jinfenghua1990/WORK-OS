@@ -33,6 +33,8 @@ interface ConfigurableTableProps<T> {
   toolbarExtra?: ReactNode;
   /** Override the default drag/column hint in the config bar */
   hint?: ReactNode;
+  /** Default client-side page size (set 0 to disable pagination; defaults to 100). */
+  defaultPageSize?: number;
 }
 
 function mergePrefs<T>(defs: TableColumnDef<T>[], saved: TableColumnPref[]): TableColumnPref[] {
@@ -77,6 +79,7 @@ export function ConfigurableTable<T>({
   rowClassName,
   toolbarExtra,
   hint,
+  defaultPageSize = 100,
 }: ConfigurableTableProps<T>) {
   const [prefs, setPrefs] = useState<TableColumnPref[]>(() => mergePrefs(columns, []));
   const columnsRef = useRef(columns);
@@ -85,6 +88,17 @@ export function ConfigurableTable<T>({
   const [dragKey, setDragKey] = useState<string | null>(null);
   const [dragOverKey, setDragOverKey] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(defaultPageSize);
+
+  const totalPages = pageSize > 0 ? Math.max(1, Math.ceil(rows.length / pageSize)) : 1;
+  const safePage = Math.min(page, totalPages);
+  const startIdx = pageSize > 0 ? (safePage - 1) * pageSize : 0;
+  const pagedRows = pageSize > 0 ? rows.slice(startIdx, startIdx + pageSize) : rows;
+
+  useEffect(() => {
+    setPage(1);
+  }, [rows.length]);
 
   // Sync with backend saved preference & adapt automatically when code adds/removes columns
   useEffect(() => {
@@ -324,7 +338,7 @@ export function ConfigurableTable<T>({
             </tr>
           </thead>
           <tbody>
-            {rows.map((row, rIdx) => (
+            {pagedRows.map((row, rIdx) => (
               <tr
                 key={rowKey(row)}
                 onClick={onRowClick ? () => onRowClick(row) : undefined}
@@ -333,7 +347,7 @@ export function ConfigurableTable<T>({
               >
                 {visibleDefs.map((col) => (
                   <td key={col.key} className={col.align === "right" ? "align-right" : undefined}>
-                    {col.render(row, rIdx)}
+                    {col.render(row, startIdx + rIdx)}
                   </td>
                 ))}
               </tr>
@@ -348,6 +362,53 @@ export function ConfigurableTable<T>({
           </tbody>
         </table>
       </div>
+      {pageSize > 0 && rows.length > pageSize && (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            flexWrap: "wrap",
+            gap: 8,
+            padding: "8px 14px",
+            borderTop: "1px solid var(--border-hairline)",
+            fontSize: 12.5,
+            color: "var(--text-muted)",
+          }}
+        >
+          <span>
+            共 {rows.length.toLocaleString("zh-CN")} 条 · 第 {safePage} / {totalPages} 页
+          </span>
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <select
+              className="wos-input"
+              aria-label="每页条数"
+              style={{ height: 26, padding: "0 8px", fontSize: 12 }}
+              value={pageSize}
+              onChange={(e) => {
+                setPageSize(Number(e.target.value));
+                setPage(1);
+              }}
+            >
+              <option value={50}>50 条/页</option>
+              <option value={100}>100 条/页</option>
+              <option value={200}>200 条/页</option>
+            </select>
+            <button type="button" className="btn btn-sm" disabled={safePage <= 1} onClick={() => setPage(1)}>
+              首页
+            </button>
+            <button type="button" className="btn btn-sm" disabled={safePage <= 1} onClick={() => setPage((p) => Math.max(1, p - 1))}>
+              上一页
+            </button>
+            <button type="button" className="btn btn-sm" disabled={safePage >= totalPages} onClick={() => setPage((p) => Math.min(totalPages, p + 1))}>
+              下一页
+            </button>
+            <button type="button" className="btn btn-sm" disabled={safePage >= totalPages} onClick={() => setPage(totalPages)}>
+              末页
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

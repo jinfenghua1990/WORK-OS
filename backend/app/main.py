@@ -12,6 +12,7 @@ import time
 from fastapi import Depends, FastAPI, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.gzip import GZipMiddleware
 from sqlalchemy import select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import SQLAlchemyError
@@ -76,6 +77,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         openapi_url="/api/openapi.json",
     )
     register_exception_handlers(app)
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
     if settings.request_performance_logging:
         app.add_middleware(RequestPerformanceMiddleware)
     app.state.login_attempts = LoginAttemptLimiter()
@@ -268,10 +270,17 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         # Browsers request this automatically. Never build a personalized SPA page for it.
         return Response(status_code=204, headers={"Cache-Control": "public, max-age=86400"})
 
+    class _ImmutableStaticFiles(StaticFiles):
+        async def get_response(self, path: str, scope):
+            response = await super().get_response(path, scope)
+            if response.status_code == 200:
+                response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+            return response
+
     frontend_dist = Path(__file__).resolve().parents[2] / "frontend" / "dist"
     assets_dir = frontend_dist / "assets"
     if assets_dir.exists():
-        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="frontend-assets")
+        app.mount("/assets", _ImmutableStaticFiles(directory=str(assets_dir)), name="frontend-assets")
 
     index_html = frontend_dist / "index.html"
     if index_html.is_file():

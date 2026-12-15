@@ -13,7 +13,7 @@ from zipfile import BadZipFile
 from openpyxl.utils.exceptions import InvalidFileException
 
 from openpyxl import load_workbook
-from sqlalchemy import delete, insert, select, func
+from sqlalchemy import delete, insert, or_, select, func
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -702,7 +702,8 @@ def validate_import_batch(db: Session, *, batch_id: int, actor: CurrentUser) -> 
     # Existing posted source keys of the same batch_type for cross-batch automatic deduplication
     entity_filter = []
     if batch.batch_type in {"invoice_input", "invoice_output", "bank_statement"}:
-        entity_filter.append(ImportBatch.entity_id == batch.entity_id)
+        if batch.entity_id is not None:
+            entity_filter.append(or_(ImportBatch.entity_id == batch.entity_id, ImportBatch.entity_id.is_(None)))
     posted_rows = db.execute(
         select(ImportStagedRow.source_key, ImportStagedRow.normalized_data, ImportBatch.summary_json)
         .join(ImportBatch, ImportBatch.id == ImportStagedRow.batch_id)

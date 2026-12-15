@@ -6,7 +6,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.errors import AppError
@@ -290,7 +290,8 @@ def evaluate_period_close_checks(
 
     unresolved_imports = db.execute(
         select(func.count(ImportBatch.id)).where(
-            ImportBatch.entity_id == period.entity_id,
+            or_(ImportBatch.entity_id == period.entity_id, ImportBatch.entity_id.is_(None)),
+            ImportBatch.batch_type != "archive_raw",
             ImportBatch.status.in_(("uploaded", "mapped", "validated", "confirmed")),
         )
     ).scalar_one()
