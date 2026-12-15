@@ -111,3 +111,32 @@ def test_chinese_archive_mirror(tmp_path, monkeypatch):
     monkeypatch.setattr(backup, "separate_filesystem", lambda *_: True)
     result = backup.mirror_backup(source, mirror)
     assert (result / "objects" / key).read_bytes() == data
+
+
+def test_storage_delete_object_local_and_r2(tmp_path: Path) -> None:
+    from unittest.mock import Mock
+    from botocore.exceptions import ClientError
+    from app.core.storage import R2StorageBackend
+
+    local = LocalStorageBackend(tmp_path)
+    stored = local.put_bytes(b"to-be-deleted", content_type="text/plain")
+    assert local.exists(stored.object_key) is True
+    assert local.delete_object(stored.object_key) is True
+    assert local.exists(stored.object_key) is False
+    assert local.delete_object(stored.object_key) is False
+
+    r2 = R2StorageBackend(
+        endpoint_url="https://example.invalid",
+        bucket="work-os-test",
+        access_key_id="key",
+        secret_access_key="secret",
+    )
+    r2.client = Mock()
+    assert r2.delete_object("原始凭证/银行流水/2026-11/a.xlsx") is True
+    r2.client.head_object.assert_called_once_with(Bucket="work-os-test", Key="原始凭证/银行流水/2026-11/a.xlsx")
+    r2.client.delete_object.assert_called_once_with(Bucket="work-os-test", Key="原始凭证/银行流水/2026-11/a.xlsx")
+
+    r2.client.reset_mock()
+    r2.client.head_object.side_effect = ClientError({"Error": {"Code": "404"}}, "HeadObject")
+    assert r2.delete_object("missing.xlsx") is False
+    r2.client.delete_object.assert_not_called()

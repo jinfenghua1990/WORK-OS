@@ -345,3 +345,68 @@ def test_archive_batches_category_filter_blocks_legacy_sale_and_unknown(monkeypa
     assert other_res["total"] == 0
     assert other_res["items"] == []
     assert any("not in" in sql.lower() for sql in other_sqls)
+
+
+def test_evidence_removal_execute_purges_unreferenced_storage_after_commit(monkeypatch):
+    from app.core.errors import AppError
+    from app.modules.evidence import removal
+
+    storage = Mock(backend_name="r2")
+    owner = Mock(id=1, username="owner", roles={"owner"}, ip_address="127.0.0.1")
+    non_owner = Mock(id=2, username="clerk", roles={"finance_clerk"}, ip_address="127.0.0.1")
+
+    with pytest.raises(AppError) as err_role:
+        removal.execute(Mock(), storage, [1], "a" * 64, "确认删除", "误传", non_owner)
+    assert err_role.value.status_code == 403
+
+    with pytest.raises(AppError) as err_confirm:
+        removal.execute(Mock(), storage, [1], "a" * 64, "错误确认词", "误传", owner)
+    assert err_confirm.value.code == "EVIDENCE_REMOVE_CONFIRMATION"
+
+    monkeypatch.setattr(removal, "_lock", Mock())
+    monkeypatch.setattr(removal, "write_audit_log", Mock())
+
+    f1 = Mock(id=1, original_filename="a.xlsx", storage_backend="r2", object_key="原始凭证/银行流水/2026-11/a.xlsx")
+    f2 = Mock(id=2, original_filename="b.xlsx", storage_backend="r2", object_key="原始凭证/银行流水/2026-11/b.xlsx")
+    impact = {
+        "bank_transactions": 2, "invoices": 0, "sales_orders": 0,
+        "goods_receipts": 0, "inventory_lots": 0, "inventory_movements": 0, "items": 0,
+    }
+    plan = {
+        "file_ids": [1, 2], "files": [], "batch_count": 1, "raw_rows": 2, "staged_rows": 2,
+        "link_count": 1, "business_impact": impact, "can_remove": True, "blockers": [],
+        "original_object_retained": False, "fingerprint": "f" * 64,
+    }
+    snapshot = {"files": [{"id": 1}, {"id": 2}]}
+    targets = {
+        "bank_tx_ids": [10, 11], "invoice_ids": [], "sales_order_ids": [],
+        "receipt_ids": [], "lot_ids": [], "movement_ids": [],
+        "deletable_ps_ids": [], "strip_ps_ids": [], "deletable_item_ids": [],
+    }
+    monkeypatch.setattr(removal, "_plan", Mock(return_value=(plan, [f1, f2], [9], snapshot, targets)))
+
+    events = []
+    db = Mock()
+    db.scalars.return_value.all.return_value = [f2.object_key]
+    db.commit.side_effect = lambda: events.append("commit")
+    storage.delete_object.side_effect = lambda key: (events.append(("delete", key)), True)[1]
+
+    res = removal.execute(db, storage, [1, 2], "f" * 64, "确认删除", "删除测试文件", owner)
+    assert res["removed_files"] == 2
+    assert res["business_impact"] == impact
+    assert res["deleted_storage_objects"] == 1
+    assert res["storage_delete_warnings"] == []
+    assert events == ["commit", ("delete", f1.object_key)]
+
+    events.clear()
+    db2 = Mock()
+    db2.scalars.return_value.all.return_value = []
+    db2.commit.side_effect = lambda: events.append("commit")
+    storage_err = Mock(backend_name="r2")
+    storage_err.delete_object.side_effect = RuntimeError("r2 down")
+
+    res_warn = removal.execute(db2, storage_err, [1, 2], "f" * 64, "确认撤销导入", "兼容旧确认词", owner)
+    assert events == ["commit"]
+    assert res_warn["deleted_storage_objects"] == 0
+    assert len(res_warn["storage_delete_warnings"]) == 2
+    assert "r2 down" in res_warn["storage_delete_warnings"][0]

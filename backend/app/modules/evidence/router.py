@@ -151,9 +151,10 @@ def preview_evidence_removal(payload: EvidenceRemovalScope, db: Session = Depend
 
 @router.post("/removal/execute")
 def execute_evidence_removal(payload: EvidenceRemovalExecute, db: Session = Depends(get_db),
+                             storage: StorageBackend = Depends(get_storage),
                              actor: CurrentUser = Depends(require_roles("owner"))) -> dict:
     from app.modules.evidence import removal
-    return removal.execute(db, payload.file_ids, payload.fingerprint, payload.confirmation, payload.reason, actor)
+    return removal.execute(db, storage, payload.file_ids, payload.fingerprint, payload.confirmation, payload.reason, actor)
 
 
 def _monthly_progress_data(db: Session, actor: CurrentUser, year: int) -> tuple[dict, dict]:

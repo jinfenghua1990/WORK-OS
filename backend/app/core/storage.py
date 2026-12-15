@@ -40,6 +40,9 @@ class StorageBackend(Protocol):
     def exists(self, object_key: str) -> bool:
         ...
 
+    def delete_object(self, object_key: str) -> bool:
+        ...
+
 
 def compute_sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
@@ -105,6 +108,13 @@ class LocalStorageBackend:
 
     def exists(self, object_key: str) -> bool:
         return self._resolve_key(object_key).exists()
+
+    def delete_object(self, object_key: str) -> bool:
+        target = self._resolve_key(object_key)
+        if target.exists():
+            target.unlink()
+            return True
+        return False
 
 
 class R2StorageBackend:
@@ -192,6 +202,17 @@ class R2StorageBackend:
         if expected_sha256 and compute_sha256(data) != expected_sha256:
             raise ArchiveKeyConflict(f"R2 evidence integrity verification failed for {object_key}")
         return data
+
+    def delete_object(self, object_key: str) -> bool:
+        try:
+            self.client.head_object(Bucket=self.bucket, Key=object_key)
+        except ClientError as exc:
+            code = exc.response.get("Error", {}).get("Code", "")
+            if code in {"404", "NoSuchKey", "NotFound"}:
+                return False
+            raise
+        self.client.delete_object(Bucket=self.bucket, Key=object_key)
+        return True
 
 
 def get_storage_backend(settings: Settings) -> StorageBackend:

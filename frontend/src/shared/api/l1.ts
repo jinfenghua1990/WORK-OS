@@ -297,6 +297,15 @@ export interface ArchiveBatchItem {
   batch: ImportBatchItem | null;
   original_summary: { record_count: number; date_start: string | null; date_end: string | null; amounts: Record<string, Record<string, string | null>> } | null;
 }
+export interface EvidenceRemovalBusinessImpact {
+  bank_transactions: number;
+  invoices: number;
+  sales_orders: number;
+  goods_receipts: number;
+  inventory_lots: number;
+  inventory_movements: number;
+  items: number;
+}
 export interface EvidenceRemovalPlan {
   file_ids: number[];
   files: { id: number; filename: string; storage_backend: string; batch_count: number }[];
@@ -304,6 +313,7 @@ export interface EvidenceRemovalPlan {
   raw_rows: number;
   staged_rows: number;
   link_count: number;
+  business_impact?: EvidenceRemovalBusinessImpact;
   can_remove: boolean;
   blockers: string[];
   original_object_retained: boolean;
@@ -314,6 +324,9 @@ export interface EvidenceRemovalResult {
   removed_batches: number;
   removed_raw_rows: number;
   removed_staged_rows: number;
+  business_impact?: EvidenceRemovalBusinessImpact;
+  deleted_storage_objects?: number;
+  storage_delete_warnings?: string[];
   original_object_retained: boolean;
 }
 export interface OriginalGrid {

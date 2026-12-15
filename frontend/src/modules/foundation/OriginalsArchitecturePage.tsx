@@ -1,12 +1,25 @@
 import { useEffect, useRef, useState } from "react";
 import { Alert, Button, Drawer, Input, Modal, Select, Space, Table, Tabs, Tag, Tooltip, Typography, Upload } from "antd";
-import { CloudUploadOutlined, ReloadOutlined, CheckCircleFilled, DownOutlined, UpOutlined, SearchOutlined, EyeOutlined, DownloadOutlined, FileExcelFilled, FilePdfFilled, FileTextFilled } from "@ant-design/icons";
-import { l1Api, type ArchiveBatchItem, type EvidenceFileItem, type EvidenceRemovalPlan } from "../../shared/api/l1";
+import { CloudUploadOutlined, DeleteOutlined, ReloadOutlined, CheckCircleFilled, DownOutlined, UpOutlined, SearchOutlined, EyeOutlined, DownloadOutlined, FileExcelFilled, FilePdfFilled, FileTextFilled } from "@ant-design/icons";
+import { l1Api, type ArchiveBatchItem, type EvidenceFileItem, type EvidenceRemovalBusinessImpact, type EvidenceRemovalPlan } from "../../shared/api/l1";
 import { BatchDetail } from "../evidence/EvidenceViews";
 import { OriginalFileModal } from "../evidence/OriginalArchive";
 import { loadArchiveRows, originalsOnly } from "../evidence/processing";
 import MonthlyEvidenceOverview from "../evidence/MonthlyEvidenceOverview";
 import "./archive-library.css";
+
+function businessImpactParts(impact?: EvidenceRemovalBusinessImpact): string[] {
+  if (!impact) return [];
+  const parts: string[] = [];
+  if (impact.bank_transactions) parts.push(`银行流水 ${impact.bank_transactions} 条`);
+  if (impact.invoices) parts.push(`发票 ${impact.invoices} 张`);
+  if (impact.sales_orders) parts.push(`销售单 ${impact.sales_orders} 单`);
+  if (impact.goods_receipts) {
+    parts.push(`采购入库单 ${impact.goods_receipts} 张` + (impact.inventory_lots ? `（库存批次 ${impact.inventory_lots} 个）` : ""));
+  }
+  if (impact.items) parts.push(`货品档案 ${impact.items} 个`);
+  return parts;
+}
 
 function postedSummary(batch: NonNullable<ArchiveBatchItem["batch"]>) {
   const sync = batch.summary_json?.business_sync as Record<string, number> | undefined;
@@ -133,21 +146,33 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, roles =
   const [removeConfirm, setRemoveConfirm] = useState("");
   const selectedFileIds = [...new Set(rows.filter(r => selectedKeys.includes(traceKey(r))).map(r => r.file.id))];
   useEffect(() => { setSelectedKeys([]); }, [category, page, refresh, year, period, search, status]);
-  const previewRemove = async () => {
-    if (!isOwner || !selectedFileIds.length) return;
+  const previewRemove = async (targetIds?: number[]) => {
+    const ids = targetIds?.length ? [...new Set(targetIds)] : selectedFileIds;
+    if (!isOwner || !ids.length) return;
     setRemoveOpen(true); setRemovePlan(null); setRemoveError(""); setRemoveReason(""); setRemoveConfirm(""); setRemoveBusy(true);
-    try { setRemovePlan(await l1Api.previewEvidenceRemoval(selectedFileIds)); }
+    try { setRemovePlan(await l1Api.previewEvidenceRemoval(ids)); }
     catch (e) { setRemoveError(e instanceof Error ? e.message : "预览失败"); }
     finally { setRemoveBusy(false); }
   };
   const confirmRemove = async () => {
-    if (!removePlan?.can_remove || removeConfirm !== "确认撤销导入" || !removeReason.trim() || removeBusy) return;
+    if (!removePlan?.can_remove || removeConfirm !== "确认删除" || !removeReason.trim() || removeBusy) return;
     setRemoveBusy(true); setRemoveError("");
     try {
       const result = await l1Api.executeEvidenceRemoval(removePlan, removeReason.trim(), removeConfirm);
-      setUploadSuccess(false); setNotice("已撤销 " + result.removed_files + " 份文件及 " + result.removed_batches + " 个未入库批次；原件备份仍保留。");
-      setRemoveOpen(false); setRemovePlan(null); setSelectedKeys([]); setTraceId(null);  setSelected(null); setPage(1); setRefresh(v => v + 1);
-    } catch (e) { setRemoveError(e instanceof Error ? e.message : "撤销失败"); setRemovePlan(null); }
+      const bizSummary = businessImpactParts(result.business_impact).join("、");
+      const warnCount = result.storage_delete_warnings?.length ?? 0;
+      setUploadSuccess(warnCount === 0);
+      setNotice(
+        `已删除 ${result.removed_files} 份原件`
+        + (bizSummary ? `（同步移除：${bizSummary}）` : "")
+        + `，物理清理 R2/存储对象 ${result.deleted_storage_objects ?? 0} 个。`
+      );
+      if (warnCount > 0 && result.storage_delete_warnings) {
+        setUploadName("部分存储对象未能物理删除");
+        setUploadError(result.storage_delete_warnings.join("；"));
+      }
+      setRemoveOpen(false); setRemovePlan(null); setSelectedKeys([]); setTraceId(null); setSelected(null); setPage(1); setRefresh(v => v + 1);
+    } catch (e) { setRemoveError(e instanceof Error ? e.message : "删除失败"); setRemovePlan(null); }
     finally { setRemoveBusy(false); }
   };
   useEffect(() => {
@@ -392,12 +417,12 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, roles =
         {isOwner && selectedFileIds.length > 0 && <div className="library-selection">
           <span>已选择 {selectedFileIds.length} 份文件</span>
           <Button size="small" onClick={() => setSelectedKeys([])}>取消选择</Button>
-          <Button danger size="small" disabled={selectedFileIds.length > 20 || busy} onClick={() => void previewRemove()}>删除 / 撤销导入</Button>
+          <Button danger size="small" disabled={selectedFileIds.length > 20 || busy} onClick={() => void previewRemove()}>批量删除所选</Button>
         </div>}
         {error && <Alert type="error" showIcon message={error} />}
         <Table<ArchiveBatchItem> className="library-table" tableLayout="fixed" size="small" loading={busy} rowKey={traceKey} dataSource={rows}
           rowSelection={isOwner ? { columnWidth:44, selectedRowKeys:selectedKeys, onChange:keys=>setSelectedKeys(keys.map(String)),
-            getCheckboxProps:r=>({disabled:["conference_contract","item_archive","consumable_archive"].includes(r.file.file_category)}) } : undefined}
+            getCheckboxProps:r=>({disabled:r.file.file_category === "conference_contract"}) } : undefined}
           scroll={{x:1100}} pagination={{current:page,total,pageSize,hideOnSinglePage:true,showSizeChanger:false,onChange:v=>{setPage(v);setTraceId(null);detailsRef.current?.scrollTo({top:0});}}}
           locale={{emptyText:error ? "读取失败" : search ? "没有匹配的文件" : "暂无归档文件"}}
           onRow={r=>({onDoubleClick:()=>setSelected(r.file)})}
@@ -436,10 +461,15 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, roles =
               return canOpen ? <Tooltip title={b.status === "posted" ? postedSummary(b) + " · 点击查看批次明细" : "点击查看批次明细"}>{tag}</Tooltip> : tag;
             }},
             {title:"导入时间（北京）",width:168,render:(_,r)=>fmt(r.file.created_at)},
-            {title:"操作",width:108,align:"center",render:(_,r)=><Space size={6}>
+            {title:"操作",width:128,align:"center",render:(_,r)=><Space size={4}>
               <Tooltip title="预览原件"><Button className="library-icon" type="text" aria-label="预览原件" icon={<EyeOutlined/>} onClick={()=>setSelected(r.file)}/></Tooltip>
               <Tooltip title="下载原件"><Button className="library-icon" type="text" aria-label="下载原件" icon={<DownloadOutlined/>}
                 href={"/api/v1/evidence/files/"+r.file.id+"/download"} target="_blank" rel="noreferrer"/></Tooltip>
+              {isOwner && <Tooltip title={r.file.file_category === "conference_contract" ? "会议合同附件请从合同页处理" : "删除原件及关联业务数据"}>
+                <Button className="library-icon" type="text" danger aria-label="删除原件" icon={<DeleteOutlined/>}
+                  disabled={r.file.file_category === "conference_contract" || busy}
+                  onClick={e => { e.stopPropagation(); void previewRemove([r.file.id]); }}/>
+              </Tooltip>}
             </Space>},
           ]}/>
       </div>
@@ -464,25 +494,32 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, roles =
             ) : null;
           })()}
           <Button icon={<DownloadOutlined/>} href={"/api/v1/evidence/files/"+activeFile.id+"/download"} target="_blank" rel="noreferrer">下载</Button>
+          {isOwner && activeFile.file_category !== "conference_contract" && (
+            <Button danger icon={<DeleteOutlined/>} onClick={() => { const id = activeFile.id; setTraceId(null); void previewRemove([id]); }}>删除</Button>
+          )}
         </div>
       </div>}
     </Modal>
-    <Modal open={removeOpen} title="删除错误原始凭证 · 影响预览" width={660}
+    <Modal open={removeOpen} title="删除原始凭证及关联业务数据 · 影响预览" width={660}
       onCancel={() => { if (!removeBusy) setRemoveOpen(false); }} onOk={() => void confirmRemove()}
-      okText="确认撤销" confirmLoading={removeBusy} okButtonProps={{ danger: true, disabled: !removePlan?.can_remove || !removeReason.trim() || removeConfirm !== "确认撤销导入" }}
+      okText="确认删除" confirmLoading={removeBusy} okButtonProps={{ danger: true, disabled: !removePlan?.can_remove || !removeReason.trim() || removeConfirm !== "确认删除" }}
       cancelButtonProps={{ disabled: removeBusy }} maskClosable={!removeBusy} closable={!removeBusy}>
       <Space direction="vertical" size={10} style={{width:"100%"}}>
-        <Alert type="warning" showIcon message="本阶段仅支持撤销未确认、未入库、无下游引用的导入。原件备份保留在存储中，原始行和加工记录从有效数据中删除；已参与业务计算的文件暂时阻断，不能只删原件。" />
+        <Alert type="warning" showIcon message="确认删除后，将同步移除下方列出的未关联业务数据，并物理删除 R2/存储中的原件文件，操作不可恢复。若已产生出库、财务凭证、认领或已结账，系统会自动拦截保护。" />
         {removeBusy && !removePlan && <Text>正在检查影响范围…</Text>}
         {removeError && <Alert type="error" showIcon message={removeError} />}
-        {removePlan && <>
-          <Text strong>文件 {removePlan.files.length} 份 · 批次 {removePlan.batch_count} · 原始行 {removePlan.raw_rows} · 加工行 {removePlan.staged_rows}</Text>
-          <div style={{maxHeight:160,overflow:"auto"}}>{removePlan.files.map(f => <div key={f.id}>#{f.id} · {f.filename}（{f.batch_count} 个批次）</div>)}</div>
-          {!removePlan.can_remove ? <Alert type="error" showIcon message="禁止删除：存在未解决影响" description={<div>{removePlan.blockers.map(b => <div key={b}>{b}</div>)}</div>} />
-          : <><Alert type="success" showIcon message="影响检查通过，允许事务化撤销" />
-            <Input.TextArea value={removeReason} onChange={e => setRemoveReason(e.target.value)} placeholder="删除原因（必填）" maxLength={500} rows={2} disabled={removeBusy}/>
-            <Input value={removeConfirm} onChange={e => setRemoveConfirm(e.target.value)} placeholder="输入：确认撤销导入" disabled={removeBusy}/></>}
-        </>}
+        {removePlan && (() => {
+          const bizParts = businessImpactParts(removePlan.business_impact);
+          return <>
+            <Text strong>文件 {removePlan.files.length} 份 · 批次 {removePlan.batch_count} · 原始行 {removePlan.raw_rows} · 加工行 {removePlan.staged_rows}</Text>
+            <Text type="secondary">同步删除业务数据：{bizParts.length ? bizParts.join("、") : "无关联业务数据（仅删除原件与导入记录）"}</Text>
+            <div style={{maxHeight:160,overflow:"auto"}}>{removePlan.files.map(f => <div key={f.id}>#{f.id} · {f.filename}（{f.batch_count} 个批次 · {f.storage_backend.toUpperCase()}）</div>)}</div>
+            {!removePlan.can_remove ? <Alert type="error" showIcon message="禁止删除：存在未解决影响" description={<div>{removePlan.blockers.map(b => <div key={b}>{b}</div>)}</div>} />
+            : <><Alert type="success" showIcon message="影响检查通过，允许物理删除原件并回滚业务数据" />
+              <Input.TextArea value={removeReason} onChange={e => setRemoveReason(e.target.value)} placeholder="删除原因（必填）" maxLength={500} rows={2} disabled={removeBusy}/>
+              <Input value={removeConfirm} onChange={e => setRemoveConfirm(e.target.value)} placeholder="输入：确认删除" disabled={removeBusy}/></>}
+          </>;
+        })()}
       </Space>
     </Modal>
     <OriginalFileModal file={selected} onClose={() => setSelected(null)} />
