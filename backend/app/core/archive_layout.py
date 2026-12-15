@@ -85,7 +85,7 @@ def archive_key(
         name = f"{stem}__{digest[:8]}{dot}{ext}"
     cat_dir = archive_category_dir(category)
     if category in ITEM_CATEGORY_DIR_LABELS:
-        return f"{ARCHIVE_ROOT}/\u8d27\u54c1\u6863\u6848/{cat_dir}/{name}"
+        return f"{ARCHIVE_ROOT}/{cat_dir}/{name}"
     return f"{ARCHIVE_ROOT}/{cat_dir}/{archive_period_dir(period)}/{name}"
 
 

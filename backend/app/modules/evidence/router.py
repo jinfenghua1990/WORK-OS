@@ -322,14 +322,20 @@ def archive_batches(
         return {"total": sum(counts.values()), "items": [], "category_counts": counts, "counts_by_file": True}
     if processing:
         stmt = stmt.where(EvidenceFile.file_category.not_in(("item_archive", "consumable_archive", CONTRACT_CATEGORY, "erp_goods_receipt")))
-    if category == "items_finished":
+    if category == "purchase":
+        stmt = stmt.where(EvidenceFile.file_category.in_(GROUPS["purchase_finished"] + GROUPS["purchase_consumable"]))
+    elif category == "purchase_finished":
+        stmt = stmt.where(EvidenceFile.file_category.in_(GROUPS["purchase_finished"]))
+    elif category == "purchase_consumable":
+        stmt = stmt.where(EvidenceFile.file_category.in_(GROUPS["purchase_consumable"]))
+    elif category == "items_finished":
         stmt = stmt.where(EvidenceFile.file_category == "item_archive")
     elif category == "items_consumable":
         stmt = stmt.where(EvidenceFile.file_category == "consumable_archive")
     elif category in groups:
         stmt = stmt.where(EvidenceFile.file_category.in_(groups[category]))
     elif category == "other":
-        stmt = stmt.where(EvidenceFile.file_category.not_in(tuple(c for group in groups.values() for c in group)))
+        stmt = stmt.where(EvidenceFile.file_category.not_in(tuple(c for group in groups.values() for c in group) + ("item_archive", "consumable_archive")))
     total = db.execute(select(func.count()).select_from(stmt.subquery())).scalar_one()
     pairs = db.execute(stmt.order_by(func.coalesce(ImportBatch.created_at, EvidenceFile.created_at).desc(),
                                       EvidenceFile.id.desc(), ImportBatch.id.desc()).offset(offset).limit(limit)).all()
