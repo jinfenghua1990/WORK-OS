@@ -117,6 +117,8 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, roles =
   const [selected, setSelected] = useState<EvidenceFileItem | null>(null);
   const [traceId, setTraceId] = useState<string | null>(null);
   const uploadLock = useRef(false);
+  const uploadQueue = useRef<Array<{ file: File; kind: string }>>([]);
+  const batchStats = useRef({ total: 0, done: 0, ok: 0, errors: [] as string[], lastNotice: "" });
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState("");
   const [uploadName, setUploadName] = useState("");
@@ -193,7 +195,7 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, roles =
   const activeFile = trace?.file;
   const dateRange = trace?.original_summary?.date_start && trace?.original_summary?.date_end
     ? trace.original_summary.date_start + " ～ " + trace.original_summary.date_end : rangeLabel(activeFile);
-  const importFile = async (file: File, kind = "auto") => {
+  const importSingleFile = async (file: File, kind = "auto", isBatch = false) => {
     // Sales detail ledgers are recognized by their contents and may span multiple
     // periods. Keep them on the raw archive path even if dropped on another tab.
     const uploadKind = kind === "sales_ledger" || /销售单明细账.*\.xlsx$/i.test(file.name)
@@ -201,26 +203,29 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, roles =
     if (uploadKind === "item_archive" || uploadKind === "consumable_archive") {
       const fileType = uploadKind === "consumable_archive" ? "consumable" : "finished";
       const api = await import("../../shared/api/coffee");
-      setUploadName(file.name); setUploadError(""); setUploading(true);
       try {
         const entities = await l1Api.entities();
         if (!entities.length) throw new Error("请先在系统主数据中设置经营主体");
         const uoms = await l1Api.uoms();
         const result = await api.coffeeApi.importItems(file, entities[0].id, fileType, uoms.find(u => u.code === "pcs")?.code ?? uoms[0]?.code ?? "pcs", true);
-        setUploadSuccess(true); setCategory(category); setPeriod("all"); setShowUpload(false);
-        setNotice(`已导入${fileType === "consumable" ? "耗材" : "正品"}档案 ${result.imported} 条，重复 ${result.counts.duplicate} 条`);
-        setRefresh(v => v + 1);
-      } catch (e) { setUploadError(e instanceof Error ? e.message : "档案导入失败"); }
-      finally { setUploading(false); }
-      return;
+        if (!isBatch) {
+          setUploadSuccess(true); setCategory(category); setPeriod("all"); setShowUpload(false);
+          setNotice(`已导入${fileType === "consumable" ? "耗材" : "正品"}档案 ${result.imported} 条，重复 ${result.counts.duplicate} 条`);
+          setRefresh(v => v + 1);
+        }
+        return { ok: true, notice: `已导入${fileType === "consumable" ? "耗材" : "正品"}档案 ${result.imported} 条，重复 ${result.counts.duplicate} 条` };
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : "档案导入失败";
+        if (!isBatch) setUploadError(msg);
+        return { ok: false, error: `${file.name}：${msg}` };
+      }
     }
     const manual = !["auto","bank_statement","invoice_input","invoice_output","sales_ledger"].includes(uploadKind);
     if (manual && !(period === "INIT" || /^\d{4}-\d{2}$/.test(period))) {
-      setUploadName(file.name); setUploadError("请在文件清单中选择归档月份或历史初始化"); return;
+      const msg = "请在文件清单中选择归档月份或历史初始化";
+      if (!isBatch) { setUploadName(file.name); setUploadError(msg); }
+      return { ok: false, error: `${file.name}：${msg}` };
     }
-    if (uploadLock.current) return;
-    uploadLock.current = true;
-    setUploading(true); setUploadName(file.name); setUploadError(""); setNotice(""); setUploadSuccess(false);
     try {
       const periodCode = uploadKind === "sales_ledger" ? undefined
         : period === "INIT" || /^\d{4}-\d{2}$/.test(period) ? period : undefined;
@@ -234,31 +239,83 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, roles =
       const actual = uploadTypes.find(t => t.value === normalizedKind)
         ?? (normalizedKind === "purchase_order_archive" ? uploadTypes.find(t => t.value === "purchase_inbound_finished") : undefined);
       const actualPeriod = original.period_code;
-      setCategory(actual?.category ?? "other");
-      setYear(actualPeriod === "INIT" ? 2026 : actualPeriod && /^\d{4}-\d{2}$/.test(actualPeriod) ? Number(actualPeriod.slice(0,4)) : currentYear);
-      setPeriod(actualPeriod === "INIT" || actualPeriod === "MIXED" || (actualPeriod && /^\d{4}-\d{2}$/.test(actualPeriod)) ? actualPeriod : "UNVERIFIED");
-      setShowUpload(false); setQuery(""); setSearch(""); setPage(1); setTraceId(null);
-      setRefresh(v => v + 1);
-      if (original.storage_backend !== "r2") {
-        setUploadError("发现历史重复记录，实际归档位置为 " + original.storage_backend + "，需核实迁移。");
-      } else if (result.archive_parse_error) {
-        setUploadError("原件已经保存到 R2，不需要重新上传。" + result.archive_parse_error);
-      } else {
-        setUploadSuccess(true);
-        const batch = result.auto_processed_batch;
-        const statusSuffix = batch && batch.batch_type !== "archive_raw"
-          ? (batch.status === "posted"
-            ? "，" + postedSummary(batch)
-            : batch.status === "dedup_archived"
-              ? "，已自动全量去重归档"
-              : "，已自动校验（含异常或预警，可点文件名查看详情）")
-          : batch?.batch_type === "archive_raw" ? "，已解析 " + batch.total_rows + " 行" : "";
-        setNotice((result.deduplicated ? "文件已存在，未重复归档" : "导入成功") + " · " + original.original_filename + " · " +
-          (actual?.label ?? original.file_category) + " · " + periodLabel(original) + " · " + rangeLabel(original) +
-          " · " + numberText(original.period_rows) + " 行（R2 原件归档）" + statusSuffix);
+      if (!isBatch) {
+        setCategory(actual?.category ?? "other");
+        setYear(actualPeriod === "INIT" ? 2026 : actualPeriod && /^\d{4}-\d{2}$/.test(actualPeriod) ? Number(actualPeriod.slice(0,4)) : currentYear);
+        setPeriod(actualPeriod === "INIT" || actualPeriod === "MIXED" || (actualPeriod && /^\d{4}-\d{2}$/.test(actualPeriod)) ? actualPeriod : "UNVERIFIED");
+        setShowUpload(false); setQuery(""); setSearch(""); setPage(1); setTraceId(null);
+        setRefresh(v => v + 1);
       }
-    } catch (e) { setUploadError(e instanceof Error ? e.message : "导入失败"); }
-    finally { uploadLock.current = false; setUploading(false); }
+      if (original.storage_backend !== "r2") {
+        const msg = "发现历史重复记录，实际归档位置为 " + original.storage_backend + "，需核实迁移。";
+        if (!isBatch) setUploadError(msg);
+        return { ok: false, error: `${file.name}：${msg}` };
+      }
+      if (result.archive_parse_error) {
+        const msg = "原件已经保存到 R2，不需要重新上传。" + result.archive_parse_error;
+        if (!isBatch) setUploadError(msg);
+        return { ok: false, error: `${file.name}：${msg}` };
+      }
+      const batch = result.auto_processed_batch;
+      const statusSuffix = batch && batch.batch_type !== "archive_raw"
+        ? (batch.status === "posted"
+          ? "，" + postedSummary(batch)
+          : batch.status === "dedup_archived"
+            ? "，已自动全量去重归档"
+            : "，已自动校验（含异常或预警，可点文件名查看详情）")
+        : batch?.batch_type === "archive_raw" ? "，已解析 " + batch.total_rows + " 行" : "";
+      const singleNotice = (result.deduplicated ? "文件已存在，未重复归档" : "导入成功") + " · " + original.original_filename + " · " +
+        (actual?.label ?? original.file_category) + " · " + periodLabel(original) + " · " + rangeLabel(original) +
+        " · " + numberText(original.period_rows) + " 行（R2 原件归档）" + statusSuffix;
+      if (!isBatch) {
+        setUploadSuccess(true);
+        setNotice(singleNotice);
+      }
+      return { ok: true, notice: singleNotice };
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : "导入失败";
+      if (!isBatch) setUploadError(msg);
+      return { ok: false, error: `${file.name}：${msg}` };
+    }
+  };
+  const enqueueUpload = async (file: File, kind = "auto") => {
+    uploadQueue.current.push({ file, kind });
+    batchStats.current.total += 1;
+    if (uploadLock.current) return;
+    uploadLock.current = true;
+    setUploading(true); setUploadError(""); setNotice(""); setUploadSuccess(false);
+    // Let synchronous Ant Design beforeUpload calls finish queuing the dropped batch.
+    await Promise.resolve();
+    try {
+      while (uploadQueue.current.length > 0) {
+        const next = uploadQueue.current.shift()!;
+        const isBatch = batchStats.current.total > 1;
+        batchStats.current.done += 1;
+        setUploadName(isBatch ? `正在上传 (${batchStats.current.done}/${batchStats.current.total})：${next.file.name}` : next.file.name);
+        const res = await importSingleFile(next.file, next.kind, isBatch);
+        if (res.ok) {
+          batchStats.current.ok += 1;
+          batchStats.current.lastNotice = res.notice ?? "";
+        } else if (res.error) {
+          batchStats.current.errors.push(res.error);
+        }
+      }
+      if (batchStats.current.total > 1) {
+        const { total: totalCount, ok, errors: errs } = batchStats.current;
+        setShowUpload(false); setPeriod("all"); setQuery(""); setSearch(""); setPage(1); setTraceId(null);
+        setRefresh(v => v + 1);
+        setUploadSuccess(errs.length === 0);
+        setNotice(`批量上传完成：共 ${totalCount} 份，成功 ${ok} 份${errs.length ? `，失败 ${errs.length} 份` : ""}`);
+        if (errs.length) {
+          setUploadName(`有 ${errs.length} 份文件处理失败`);
+          setUploadError(errs.join("；"));
+        }
+      }
+    } finally {
+      batchStats.current = { total: 0, done: 0, ok: 0, errors: [], lastNotice: "" };
+      uploadLock.current = false;
+      setUploading(false);
+    }
   };
   const [resuming, setResuming] = useState<number | null>(null);
   const resume = async (file: EvidenceFileItem, kind: "sales_ledger" | "bank_statement") => {
@@ -320,11 +377,11 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, roles =
         {isItemCategory ? <Space wrap>
           <Button type="primary" onClick={()=>onNavigate(category==="items_finished"?"/coffee/items?import=goods":"/coffee/items?import=consumable")}>导入{category==="items_finished"?"正品":"耗材"}</Button>
         </Space> : <div className={categoryUploadTypes.length>1?"library-multiple":"library-single"}>
-          {categoryUploadTypes.map(t=><Upload.Dragger key={t.value} disabled={uploading} showUploadList={false}
-            beforeUpload={file=>{void importFile(file,t.value);return Upload.LIST_IGNORE;}}>
+          {categoryUploadTypes.map(t=><Upload.Dragger key={t.value} multiple disabled={uploading} showUploadList={false}
+            beforeUpload={file=>{void enqueueUpload(file,t.value);return Upload.LIST_IGNORE;}}>
             <div className="library-drop">
               <span className="library-cloud"><CloudUploadOutlined /></span>
-              <div><strong>{uploading?"正在上传并核验…":categoryUploadTypes.length>1?t.label:"拖放文件到这里"}</strong>
+              <div><strong>{uploading?(uploadName || "正在上传并核验…"):categoryUploadTypes.length>1?t.label:"拖放文件到这里（支持一次多选）"}</strong>
                 <small>{["bank_statement","sales_ledger","invoice_input","invoice_output"].includes(t.value)?"自动识别类型及归属期间":"按所选期间归档"}</small>
               </div>
               <span className="library-choose">选择文件</span>

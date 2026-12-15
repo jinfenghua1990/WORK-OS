@@ -322,7 +322,10 @@ def archive_batches(
         _audit_evidence_read(db, actor, "evidence.archive_list", category)
         return {"total": sum(counts.values()), "items": [], "category_counts": counts, "counts_by_file": True}
     if processing:
-        stmt = stmt.where(EvidenceFile.file_category.not_in(("item_archive", "consumable_archive", CONTRACT_CATEGORY, "erp_goods_receipt")))
+        stmt = stmt.where(EvidenceFile.file_category.not_in((
+            "item_archive", "consumable_archive", CONTRACT_CATEGORY,
+            "erp_goods_receipt", "purchase_inbound_finished", "purchase_inbound_consumable",
+        )))
     if category == "purchase":
         stmt = stmt.where(EvidenceFile.file_category.in_(GROUPS["purchase_finished"] + GROUPS["purchase_consumable"]))
     elif category == "purchase_finished":

@@ -1343,9 +1343,24 @@ def import_erp_goods_receipts(
     storage = storage or get_storage_backend(get_settings())
     mime = ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
             if filename.lower().endswith(".xlsx") else "text/csv")
+    from app.modules.evidence.periods import inferred_code
+    receipt_dates = list(dates.values())
+    period_meta = (
+        {
+            "period_start": min(receipt_dates),
+            "period_end": max(receipt_dates),
+            "period_rows": len(raw_rows),
+            "period_code": inferred_code(min(receipt_dates), max(receipt_dates)),
+            "period_source": "validated_upload",
+        }
+        if receipt_dates
+        else None
+    )
+    ev_category = "purchase_inbound_consumable" if item_type == "consumable" else "purchase_inbound_finished"
     ev, _ = archive_evidence_file(db, storage, data=raw_bytes, filename=filename,
-                                  content_type=mime, file_category="erp_goods_receipt",
-                                  entity_id=entity_id, actor=actor, commit=False)
+                                  content_type=mime, file_category=ev_category,
+                                  entity_id=entity_id, actor=actor,
+                                  period_metadata=period_meta, commit=False)
     if ev.entity_id != entity_id:
         raise AppError("EVIDENCE_INVALID", "原件已归属其他经营主体，禁止跨主体引用", status_code=409)
     ev_id = ev.id
