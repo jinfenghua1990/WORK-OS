@@ -41,7 +41,7 @@ from app.modules.foundation.service import write_audit_log
 
 AUTO_FIELD_CANDIDATES: dict[str, list[str]] = {
     "biz_date": ["交易日期", "交易时间", "交易日期时间", "开票日期", "业务日期", "单据日期", "下单时间", "日期", "tx_date", "biz_date", "date"],
-    "counterparty": ["往来单位", "对手方", "销方名称", "购方名称", "客户名称", "供应商", "counterparty", "party"],
+    "counterparty": ["对方户名", "往来单位", "对手方", "销方名称", "购方名称", "客户名称", "供应商", "counterparty", "party"],
     "summary": ["摘要", "商品名称", "货品名称", "备注", "summary", "memo"],
     "direction": ["收支方向", "方向", "借贷方向", "direction", "type"],
     "amount": ["金额", "价税合计", "实付金额", "含税金额", "应收金额", "小计", "amount", "total_amount"],
@@ -263,6 +263,7 @@ def _parse_tabular_rows(data: bytes, filename: str) -> list[dict[str, Any]]:
         ws = wb.active
         if ws is None:
             raise AppError("EMPTY_WORKBOOK", "Excel 文件无有效工作表", status_code=400)
+        ws.reset_dimensions()
         rows_iter = ws.iter_rows(values_only=True)
         headers: list[str] | None = None
         result: list[dict[str, Any]] = []
@@ -571,11 +572,23 @@ def map_import_batch(
 
     db.execute(delete(ImportStagedRow).where(ImportStagedRow.batch_id == batch.id))
     bank_grid=None
+    bank_sheet_account: str | None = None
     if batch.batch_type == "bank_statement":
         from app.core.storage import get_storage_backend
         ef, data=download_evidence_bytes(db, storage or get_storage_backend(get_settings()), batch.evidence_file_id)
         bank_grid=bank_display_grid(data, ef.original_filename)
         batch.summary_json={**(batch.summary_json or {}), BANK_HEADERS_KEY:bank_grid[0]}
+        if ef.original_filename.lower().endswith(".xlsx"):
+            try:
+                _wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+                try:
+                    if _wb.active and _wb.active.title:
+                        m_acct = re.search(r"(\d{4,})", _wb.active.title)
+                        bank_sheet_account = m_acct.group(1) if m_acct else _wb.active.title.strip()
+                finally:
+                    _wb.close()
+            except Exception:
+                bank_sheet_account = None
 
     for rr, payload in zip(raw_rows, reader.iter_rows(raw_rows), strict=True):
         norm: dict[str, Any] = {}
@@ -583,6 +596,23 @@ def map_import_batch(
             norm[target_field] = payload.get(src_col, "")
         if bank_grid is not None:
             norm[BANK_DISPLAY_KEY] = bank_display_cells(bank_grid, rr.row_number, payload)
+        if batch.batch_type == "bank_statement":
+            raw_biz = str(norm.get("biz_date") or "").strip()
+            if re.fullmatch(r"\d{8}", raw_biz):
+                norm["biz_date"] = f"{raw_biz[:4]}-{raw_biz[4:6]}-{raw_biz[6:8]}"
+            if not str(norm.get("amount") or "").strip():
+                in_val = next((str(payload.get(k) or "").strip() for k in ("汇入金额", "收入金额", "贷方发生额", "贷方金额", "收入") if str(payload.get(k) or "").strip()), "")
+                out_val = next((str(payload.get(k) or "").strip() for k in ("汇出金额", "支出金额", "借方发生额", "借方金额", "支出") if str(payload.get(k) or "").strip()), "")
+                if in_val and not out_val:
+                    norm["amount"] = in_val
+                    if not str(norm.get("direction") or "").strip():
+                        norm["direction"] = "in"
+                elif out_val and not in_val:
+                    norm["amount"] = out_val
+                    if not str(norm.get("direction") or "").strip():
+                        norm["direction"] = "out"
+            if not str(norm.get("account") or "").strip() and bank_sheet_account:
+                norm["account"] = bank_sheet_account
         src_key = str(norm.get("source_key", "")).strip() or None
         if batch.batch_type == "bank_statement":
             key = bank_identity(norm, payload)

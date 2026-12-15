@@ -37,8 +37,12 @@ def bank_identity(norm, raw=None):
     timestamp = None
     for candidate in time_candidates:
         candidate = candidate.strip().replace("/", "-")
+        compact_dt = re.match(r"^(\d{4})(\d{2})(\d{2})([ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?)$", candidate)
+        if compact_dt:
+            candidate = f"{compact_dt.group(1)}-{compact_dt.group(2)}-{compact_dt.group(3)}{compact_dt.group(4)}"
         if re.fullmatch(r"\d{2}:\d{2}:\d{2}(?:\.\d+)?", candidate):
-            candidate = day[:10].replace("/", "-") + " " + candidate
+            norm_day = re.sub(r"^(\d{4})(\d{2})(\d{2})$", r"\1-\2-\3", day[:10].replace("/", "-"))
+            candidate = norm_day + " " + candidate
         if not re.match(r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}", candidate):
             continue
         try:

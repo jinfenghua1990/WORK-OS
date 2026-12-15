@@ -24,6 +24,7 @@ def original_grid(data: bytes, filename: str, sheet_index: int = 0, offset: int 
             if not 0 <= sheet_index < len(names):
                 raise ValueError("工作表不存在")
             sheet = workbook[names[sheet_index]]
+            sheet.reset_dimensions()
             rows = []
             total = width = 0
             for idx, raw in enumerate(sheet.iter_rows(values_only=True)):
@@ -86,11 +87,11 @@ def summarize_raw(rows: list[dict], batch_type: str) -> dict:
         currency = pick(row, "币种", "货币", "currency") or "币种未标明"
         currency = {"人民币": "CNY", "人民币元": "CNY"}.get(currency, currency)
         if batch_type == "bank_statement":
-            income = money(pick(row, "收入金额", "贷方发生额", "收入", "贷方金额"))
-            expense = money(pick(row, "支出金额", "借方发生额", "支出", "借方金额"))
-            if income is not None and expense is None and any(k in row and not cell_text(row[k]).strip() for k in ("支出金额","借方发生额","支出","借方金额")):
+            income = money(pick(row, "收入金额", "汇入金额", "贷方发生额", "收入", "贷方金额"))
+            expense = money(pick(row, "支出金额", "汇出金额", "借方发生额", "支出", "借方金额"))
+            if income is not None and expense is None and any(k in row and not cell_text(row[k]).strip() for k in ("支出金额", "汇出金额", "借方发生额", "支出", "借方金额")):
                 expense = Decimal(0)
-            if expense is not None and income is None and any(k in row and not cell_text(row[k]).strip() for k in ("收入金额","贷方发生额","收入","贷方金额")):
+            if expense is not None and income is None and any(k in row and not cell_text(row[k]).strip() for k in ("收入金额", "汇入金额", "贷方发生额", "收入", "贷方金额")):
                 income = Decimal(0)
             if income is None and expense is None:
                 amount = money(pick(row, "金额", "交易金额", "amount"))
@@ -129,7 +130,9 @@ def bank_source_grid(data: bytes, filename: str) -> tuple[list[str], list[tuple[
     if filename.lower().endswith(".xlsx"):
         wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
         try:
-            rows = [[cell_text(v) for v in row] for row in wb.active.iter_rows(values_only=True)]
+            ws = wb.active
+            ws.reset_dimensions()
+            rows = [[cell_text(v) for v in row] for row in ws.iter_rows(values_only=True)]
         finally:
             wb.close()
         rows = [row for row in rows if any(v.strip() for v in row)]
