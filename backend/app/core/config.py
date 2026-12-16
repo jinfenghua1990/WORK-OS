@@ -42,6 +42,7 @@ class Settings(BaseSettings):
 
     # Raw evidence DB is independent of the business DB. Opt-in after both schemas are deployed.
     raw_database_url: str | None = None
+    raw_cleanup_database_url: str | None = Field(default=None, repr=False)
     raw_test_database_url: str | None = None
     raw_db_enabled: bool = False
     raw_db_pool_size: int = Field(default=2, ge=1, le=20)
@@ -58,7 +59,7 @@ class Settings(BaseSettings):
     base_currency: str = "CNY"
     auth_secret_key: str = Field(min_length=16)
 
-    @field_validator("database_url", "test_database_url", "raw_database_url", "raw_test_database_url")
+    @field_validator("database_url", "test_database_url", "raw_database_url", "raw_test_database_url", "raw_cleanup_database_url")
     @classmethod
     def reject_non_postgres(cls, value: str | None) -> str | None:
         if value is None or not value.strip():

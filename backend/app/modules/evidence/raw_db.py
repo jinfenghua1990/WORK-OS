@@ -7,7 +7,7 @@ import json
 
 from sqlalchemy import BigInteger, CheckConstraint, Column, MetaData, String, Table, create_engine, select
 from sqlalchemy.dialects.postgresql import JSONB, insert
-from app.core.deployment_targets import checked_url, same_database, supabase_project
+from app.core.deployment_targets import checked_url, same_database, supabase_project, validate_raw_cleanup_target
 from app.core.config import get_settings
 
 metadata = MetaData()
@@ -53,6 +53,17 @@ def _engine(url, pool_size, overflow):
 def get_raw_engine(settings=None):
     settings = settings or get_settings()
     return _engine(target_url(settings), settings.raw_db_pool_size, settings.raw_db_max_overflow)
+
+
+def get_raw_cleanup_engine(settings=None):
+    settings = settings or get_settings()
+    if settings.app_env == "test":
+        # Existing isolation guard requires workos_raw_test, never a production target.
+        return get_raw_engine(settings)
+    if not settings.raw_cleanup_database_url:
+        raise RuntimeError("Originals cleanup credentials not configured")
+    url = validate_raw_cleanup_target(settings.raw_cleanup_database_url, checked_url(target_url(settings)))
+    return _engine(url.render_as_string(hide_password=False), 1, 0)
 
 
 def serialize(value):

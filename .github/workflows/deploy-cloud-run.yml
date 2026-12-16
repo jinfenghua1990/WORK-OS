@@ -47,6 +47,7 @@ jobs:
           SUPABASE_RAW_PROJECT_REF: zkklsljbsnxxdjaydbxt
           RAW_DATABASE_URL: ${{ secrets.SUPABASE_ORIGINALS_DATABASE_URL }}
           DATABASE_MIGRATION_URL: ${{ secrets.SUPABASE_BUSINESS_MIGRATION_URL }}
+          RAW_CLEANUP_DATABASE_URL: ${{ secrets.SUPABASE_ORIGINALS_CLEANUP_DATABASE_URL }}
           RAW_MIGRATION_DATABASE_URL: ${{ secrets.SUPABASE_ORIGINALS_MIGRATION_URL }}
           BUCKET: ${{ vars.R2_BUCKET }}
           PROJECT: ${{ vars.GCP_PROJECT_ID }}
@@ -57,7 +58,7 @@ jobs:
           python - <<'PY'
           import os
           import sys
-          from app.core.deployment_targets import production_targets, check_raw_runtime_permissions, check_business_runtime_permissions
+          from app.core.deployment_targets import production_targets, check_raw_runtime_permissions, check_business_runtime_permissions, check_raw_cleanup_permissions
           from sqlalchemy import create_engine
           import boto3
           from botocore.exceptions import ClientError
@@ -98,6 +99,13 @@ jobs:
                           check(conn)
                   finally:
                       engine.dispose()
+              if targets["raw_cleanup"]:
+                  engine = create_engine(targets["raw_cleanup"], hide_parameters=True)
+                  try:
+                      with engine.connect() as conn:
+                          check_raw_cleanup_permissions(conn)
+                  finally:
+                      engine.dispose()
               print("Dual application role checks passed")
           PY
 
@@ -132,6 +140,7 @@ jobs:
             DATABASE_URL=${{ secrets.SUPABASE_BUSINESS_DATABASE_URL }}
             RAW_DB_ENABLED=true
             RAW_DATABASE_URL=${{ secrets.SUPABASE_ORIGINALS_DATABASE_URL }}
+            RAW_CLEANUP_DATABASE_URL=${{ secrets.SUPABASE_ORIGINALS_CLEANUP_DATABASE_URL }}
             AUTH_SECRET_KEY=${{ secrets.AUTH_SECRET_KEY }}
             R2_ACCESS_KEY_ID=${{ secrets.R2_ACCESS_KEY_ID }}
             R2_SECRET_ACCESS_KEY=${{ secrets.R2_SECRET_ACCESS_KEY }}

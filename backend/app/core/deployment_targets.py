@@ -97,11 +97,43 @@ def production_targets(env):
     raw = supabase_url(env.get("RAW_DATABASE_URL"), raw_ref)
     migration = supabase_url(env.get("DATABASE_MIGRATION_URL"), business_ref, migration=True)
     raw_migration = supabase_url(env.get("RAW_MIGRATION_DATABASE_URL"), raw_ref, migration=True)
+    raw_cleanup = None
+    if env.get("RAW_CLEANUP_DATABASE_URL"):
+        raw_cleanup = validate_raw_cleanup_target(env["RAW_CLEANUP_DATABASE_URL"], raw, raw_migration)
     if not same_database(business, migration) or not same_database(raw, raw_migration):
         raise ValueError("Migration target does not match application database")
     return {"provider": provider, "raw_enabled": True, "business": business, "raw": raw,
             "business_migration": migration.set(drivername="postgresql+psycopg"),
-            "raw_migration": raw_migration.set(drivername="postgresql+psycopg")}
+            "raw_migration": raw_migration.set(drivername="postgresql+psycopg"), "raw_cleanup": raw_cleanup}
+
+
+def validate_raw_cleanup_target(value, runtime, migration=None):
+    """Allow only the dedicated cleanup role on approved Originals."""
+    candidate = supabase_url(value, APPROVED_SUPABASE_PROJECTS[1])
+    def role(url):
+        return (url.username or "").split(".", 1)[0]
+    if (not same_database(candidate, runtime)
+            or role(candidate) != "workos_originals_cleanup"
+            or role(candidate) == role(runtime)
+            or (migration is not None and role(candidate) == role(migration))):
+        raise ValueError("Originals cleanup requires its own dedicated role")
+    return candidate
+
+
+def check_raw_cleanup_permissions(connection):
+    from sqlalchemy import text
+    good = connection.execute(text("""
+        SELECT current_user = 'workos_originals_cleanup'
+            AND has_schema_privilege('workos_evidence', 'USAGE')
+            AND NOT has_schema_privilege('workos_evidence', 'CREATE')
+            AND has_table_privilege('workos_evidence.workos_raw_payload_chunks', 'SELECT')
+            AND has_table_privilege('workos_evidence.workos_raw_payload_chunks', 'DELETE')
+            AND NOT has_table_privilege('workos_evidence.workos_raw_payload_chunks', 'INSERT')
+            AND NOT has_table_privilege('workos_evidence.workos_raw_payload_chunks', 'UPDATE')
+            AND NOT has_table_privilege('workos_evidence.workos_raw_payload_chunks', 'TRUNCATE')
+    """)).scalar_one()
+    if not good:
+        raise RuntimeError("Originals cleanup account does not have the required restricted permissions")
 
 
 def check_raw_runtime_permissions(connection):
