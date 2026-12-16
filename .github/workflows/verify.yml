@@ -102,4 +102,4 @@ jobs:
       - name: Verify data rebuild and fault protection
         working-directory: backend
         run: |
-          python -m pytest -q tests/test_data_rebuild.py tests/test_login_identifiers.py tests/test_health_and_db.py tests/test_dual_raw_database.py
+          python -m pytest -q tests/test_coffee_cost_correction.py tests/test_data_rebuild.py tests/test_login_identifiers.py tests/test_health_and_db.py tests/test_dual_raw_database.py

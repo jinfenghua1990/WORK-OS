@@ -620,10 +620,17 @@ class DirectGoodsReceiptLineOut(StrictDecimalModel):
     note: str
 
 
+class PurchaseCostCorrectionRequest(StrictDecimalModel):
+    expected_purchase_amount: Decimal = Field(gt=0, max_digits=18, decimal_places=2)
+    expected_invoice_amount: Decimal = Field(gt=0, max_digits=18, decimal_places=2)
+
+
 class FinanceCheckSummaryOut(StrictDecimalModel):
     personal_advance_status: str
     expense_status: str
     invoice_status: str
+    purchase_cost_amount: str | None = None
+    invoice_amount: str | None = None
     payment_status: str
     personal_payment_status: str = "unknown"
     overall_status: str

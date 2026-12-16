@@ -75,9 +75,10 @@ const expStatusText: Record<string, string> = {
   unlinked: "未关联",
 };
 const invStatusText: Record<string, string> = {
-  unobtained: "未取得",
-  partial: "部分关联",
-  linked: "已关联",
+  unobtained: "未到票",
+  partial: "部分到票",
+  linked: "已到票",
+  amount_mismatch: "金额异常",
   pending_confirm: "待人工确认",
 };
 const payStatusText: Record<string, string> = {
@@ -211,6 +212,7 @@ export function CoffeePurchaseReceiptsPage({
   const [detailMovements, setDetailMovements] = useState<InventoryMovementDTO[]>([]);
   const [detailRecon, setDetailRecon] = useState<FinanceReconciliationDetailDTO | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  const [correctingCost, setCorrectingCost] = useState(false);
 
   // Reverse Modal
   const [revTarget, setRevTarget] = useState<DirectGoodsReceiptDTO | null>(null);
@@ -1267,6 +1269,26 @@ export function CoffeePurchaseReceiptsPage({
                   label: "财务核对",
                   children: detailRecon ? (
                     <div>
+                      <Space wrap style={{ marginBottom: 8 }}>
+                        <span>采购金额 <strong>¥{detailRecon.summary.purchase_cost_amount ?? "—"}</strong></span>
+                        <span>已关联发票 <strong>¥{detailRecon.summary.invoice_amount ?? "—"}</strong></span>
+                        <Tag color={detailRecon.summary.invoice_status === "linked" ? "green" : "orange"}>{invStatusText[detailRecon.summary.invoice_status]}</Tag>
+                        {currentUser.roles.includes("owner") && detailRow.status === "posted" && detailRecon.summary.purchase_cost_amount && detailRecon.summary.invoice_amount && Number(detailRecon.summary.purchase_cost_amount) !== Number(detailRecon.summary.invoice_amount) && (
+                          <Popconfirm title="确认按已到票金额修正采购成本？" description="请确认已全部到票。将仅重算关联采购批次与未过账出库成本；已关账或已生成会计凭证的记录将阻止修改。实际付款和原始凭证不变。" onConfirm={async () => {
+                            if (correctingCost || !detailRow.purchase_source_id) return;
+                            setCorrectingCost(true);
+                            try {
+                              await coffeeReceiptApi.correctPurchaseCost(detailRow.purchase_source_id, detailRecon.summary.purchase_cost_amount!, detailRecon.summary.invoice_amount!);
+                              onNotify("采购成本已修正，关联批次成本已重算");
+                              await openDetail(detailRow);
+                              await loadList();
+                            } catch (e) { onNotify(e instanceof Error ? e.message : "采购成本修正失败"); }
+                            finally { setCorrectingCost(false); }
+                          }}>
+                            <Button size="small" type="primary" loading={correctingCost}>按发票修正采购金额</Button>
+                          </Popconfirm>
+                        )}
+                      </Space>
                       <Space style={{ marginBottom: 6 }}>
                         <Button size="small" icon={<ReloadOutlined />} onClick={() => void refreshRecon()}>
                           重新核对
