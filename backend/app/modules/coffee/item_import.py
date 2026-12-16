@@ -116,12 +116,13 @@ def import_archive(db, actor, data, filename, entity_id, item_type, uom_code, co
         period_metadata={"period_code":None,"period_source":"master_data"}, commit=False)
     if original.file_category != category or original.entity_id != entity_id:
         raise AppError("ITEM_IMPORT_SOURCE_CONFLICT", "相同文件已归档至其他主体或分类", status_code=409)
+    warehouse_id = service.default_receiving_warehouse_id(db, entity_id, item_type)
     for row in rows:
         if row["status"] != "new":
             continue
         item = service.create_item(db, ItemCreateRequest(entity_id=entity_id,sku_code=row["sku"],
             barcode=row["barcode"],name=row["name"],item_type=item_type,uom_code=uom_code,
-            packaging_mode="none"), actor, commit=False)
+            logical_warehouse_id=warehouse_id, packaging_mode="none"), actor, commit=False)
         db.add(EvidenceLink(evidence_file_id=original.id,target_type="coffee_item",
                             target_id=str(item.id),relation_role="item_archive_source",created_by=actor.id))
     db.commit()

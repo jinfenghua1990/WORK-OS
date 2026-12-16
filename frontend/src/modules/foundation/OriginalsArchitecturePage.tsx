@@ -123,6 +123,19 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, roles =
   const [page, setPage] = useState(1);
   const [refresh, setRefresh] = useState(0);
   const [rows, setRows] = useState<ArchiveBatchItem[]>([]);
+  const [storageStatus, setStorageStatus] = useState<Record<string, boolean | null>>({});
+  useEffect(() => {
+    let ignore = false;
+    setStorageStatus({});
+    const ids = rows.slice((page - 1) * pageSize, page * pageSize)
+      .filter(row => row.file.storage_backend === "r2").map(row => row.file.id);
+    if (ids.length) {
+      l1Api.evidenceStorageStatus(ids).then(status => {
+        if (!ignore) setStorageStatus(status);
+      }).catch(() => { /* Unreachable storage stays "待核验", never "已缺失". */ });
+    }
+    return () => { ignore = true; };
+  }, [rows, page]);
   const [bizBatchByFile, setBizBatchByFile] = useState<Record<number, NonNullable<ArchiveBatchItem["batch"]>>>({});
   const [total, setTotal] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -430,9 +443,9 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, roles =
             </span>},
             {title:"记录数",width:"8%",align:"right",render:(_,r)=><strong>{numberText(recordCount(r))}</strong>},
             {title:"原始存放",width:"9%",align:"center",render:(_,r)=>r.file.storage_backend==="r2"
-              ? (r.file.storage_exists===false
+              ? (storageStatus[r.file.id]===false
                   ? <Tag color="red" style={{marginInlineEnd:0}}>R2 已缺失</Tag>
-                  : r.file.storage_exists===true
+                  : storageStatus[r.file.id]===true
                     ? <span className="library-storage"><CheckCircleFilled/> R2 实存</span>
                     : <span className="library-warning">R2 待核验</span>)
               : <span className="library-warning">{r.file.storage_backend||"未识别"}</span>},
