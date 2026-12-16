@@ -1274,7 +1274,7 @@ export function CoffeePurchaseReceiptsPage({
                         <span>已关联发票 <strong>¥{detailRecon.summary.invoice_amount ?? "—"}</strong></span>
                         <Tag color={detailRecon.summary.invoice_status === "linked" ? "green" : "orange"}>{invStatusText[detailRecon.summary.invoice_status]}</Tag>
                         {currentUser.roles.includes("owner") && detailRow.status === "posted" && detailRecon.summary.purchase_cost_amount && detailRecon.summary.invoice_amount && Number(detailRecon.summary.purchase_cost_amount) !== Number(detailRecon.summary.invoice_amount) && (
-                          <Popconfirm title="确认按已到票金额修正采购成本？" description="请确认已全部到票。将仅重算关联采购批次与未过账出库成本；已关账或已生成会计凭证的记录将阻止修改。实际付款和原始凭证不变。" onConfirm={async () => {
+                          <Popconfirm title="确认按已到票金额修正采购成本？" description="请确认已全部到票。将仅重算关联采购批次与出库成本；已过账销售通过原开放月份的差额凭证调整，关账月份拒绝修改。实际付款和原始凭证不变。" onConfirm={async () => {
                             if (correctingCost || !detailRow.purchase_source_id) return;
                             setCorrectingCost(true);
                             try {

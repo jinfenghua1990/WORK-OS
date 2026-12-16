@@ -1,5 +1,5 @@
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 from fastapi.testclient import TestClient
 from sqlalchemy.exc import OperationalError
@@ -88,7 +88,7 @@ def test_authenticated_monitor_shows_production_runtime_without_connection_detai
         "r2_endpoint_url": "https://6023c5c1a7870ab69144389d71bca0a8.r2.cloudflarestorage.com",
     })
     # The production-shaped fixture must never open a real cloud connection.
-    raw_engine = Mock()
+    raw_engine = MagicMock()
     raw_engine.connect.return_value.__enter__.return_value.execute.return_value.scalar_one.return_value = 1_000_000
     monkeypatch.setattr("app.core.capacity.get_raw_engine", lambda _: raw_engine)
     app = create_app(settings)

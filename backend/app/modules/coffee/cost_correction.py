@@ -1,4 +1,5 @@
-"""Explicit invoice-confirmed repricing of direct receipts, without rewriting accounting."""
+"""Explicit invoice-confirmed repricing; posted entries are preserved with balanced adjustments."""
+from uuid import uuid4
 from collections import defaultdict
 from decimal import Decimal
 
@@ -10,12 +11,14 @@ from app.core.precision import quantize_money as money, quantize_price as price
 from app.modules.foundation.service import write_audit_log
 from app.modules.treasury.models import Invoice
 from app.modules.ledger.models import JournalEntry
+from app.modules.ledger import service as ledger
+from app.modules.ledger.schemas import JournalEntryCreateRequest, JournalLineIn
 from app.modules.business_bridge.router import lock_invoice_families
 from . import service as inventory
 from .finance_recon_service import build_reconciliation_detail, _invoice_available_amount
 from .models import (PurchaseSource, GoodsReceipt, GoodsReceiptLine, InventoryLot,
                      InventoryMovement, FifoConsumption, CoffeePurchaseFinanceLink,
-                     SalesDispatch, Item, Warehouse)
+                     SalesDispatch, SalesOrderLedger, Item, Warehouse)
 
 ZERO = Decimal("0")
 
@@ -74,12 +77,13 @@ def correct_purchase_cost(db: Session, source_id, payload, actor):
         CoffeePurchaseFinanceLink.status != "released")).all()
     if not links or any(l.status != "active" for l in links):
         reject("发票尚未全部确认关联")
-    lock_invoice_families(db, [l.target_id for l in links])
+    locked_targets = {l.target_id for l in links}
+    lock_invoice_families(db, sorted(locked_targets))
     links = db.scalars(select(CoffeePurchaseFinanceLink).where(
         CoffeePurchaseFinanceLink.purchase_source_id == src.id,
         CoffeePurchaseFinanceLink.link_kind == "invoice",
         CoffeePurchaseFinanceLink.status != "released").with_for_update().execution_options(populate_existing=True)).all()
-    if not links or any(l.status != "active" for l in links):
+    if not links or any(l.status != "active" for l in links) or {l.target_id for l in links} != locked_targets:
         reject("发票关联已变化，请刷新")
     target = ZERO
     for link in links:
@@ -176,12 +180,35 @@ def correct_purchase_cost(db: Session, source_id, payload, actor):
         SalesDispatch.sales_order_id.in_(dispatch_deltas)).with_for_update()).all() if dispatch_deltas else []
     if len(dispatches) != len(dispatch_deltas):
         reject("销售成本缺少出库汇总")
+    from app.modules.data_rebuild.linked import _journal_ok
+    # Reconcile complete affected movement costs before applying deltas, including
+    # unaffected FIFO parts of the same outbound, and verify the original journal.
+    totals = dict(db.execute(select(FifoConsumption.movement_id, func.sum(FifoConsumption.cost_total))
+        .where(FifoConsumption.movement_id.in_(affected_ids)).group_by(FifoConsumption.movement_id)).all()) if affected_ids else {}
+    quantities = dict(db.execute(select(FifoConsumption.movement_id, func.sum(FifoConsumption.qty_consumed))
+        .where(FifoConsumption.movement_id.in_(affected_ids)).group_by(FifoConsumption.movement_id)).all()) if affected_ids else {}
+    if any(totals.get(mid) != mv.total_cost or quantities.get(mid) != -mv.qty_delta
+           for mid, mv in movements.items()):
+        reject("出库流水与 FIFO 明细不平衡")
     for d in dispatches:
-        if d.journal_entry_id or d.entity_id != src.entity_id or d.has_negative_stock or db.scalar(
-            select(JournalEntry.id).where(JournalEntry.source_type == "sales_dispatch",
-                JournalEntry.source_id == str(d.sales_order_id)).limit(1)):
-            reject("关联销售已生成会计凭证或存在负库存，不能自动修改历史账务")
-        inventory._check_inventory_period(db, src.entity_id, d.dispatch_date)
+        if d.entity_id != src.entity_id or d.has_negative_stock:
+            reject("销售出库主体不符或存在负库存")
+        order = db.get(SalesOrderLedger, d.sales_order_id)
+        if not order or order.entity_id != src.entity_id:
+            reject("销售单主体不符")
+        sales_movements = db.scalars(select(InventoryMovement).where(
+            InventoryMovement.source_type == "sales_order",
+            InventoryMovement.source_id == str(d.sales_order_id))).all()
+        if (not sales_movements or any(m.entity_id != src.entity_id or m.warehouse_id != d.warehouse_id
+                or m.movement_date != d.dispatch_date or m.movement_type != "outbound"
+                or m.qty_delta >= 0 or m.is_negative_stock or m.shortage_qty > 0 for m in sales_movements)
+            or sum((m.total_cost for m in sales_movements), ZERO) != d.total_cogs_cost
+            or sum((-m.qty_delta for m in sales_movements), ZERO) != d.total_qty
+            or not _journal_ok(db, order, d, d.total_cogs_cost, [])):
+            reject("销售出库成本、数量与原记账凭证不一致")
+        ledger.ensure_period_open(db, src.entity_id, d.dispatch_date)
+        if d.total_cogs_cost + dispatch_deltas[d.sales_order_id] < 0:
+            reject("修正后销售成本不可为负数")
     # No mutation is performed until all affected records pass checks.
     before = {"purchase_amount": str(old), "lines": [{"id": ln.id, "unit_cost": str(ln.unit_cost),
         "amount": str(ln.line_cost_total), "lot_id": lot.id} for ln, lot, mv, unit, amount in plan],
@@ -195,8 +222,27 @@ def correct_purchase_cost(db: Session, source_id, payload, actor):
         mv = movements[mid]
         mv.total_cost = money(mv.total_cost + delta)
         mv.unit_cost = price(mv.total_cost / abs(mv.qty_delta))
+    adjustment_ids = []
+    correction_id = uuid4().hex
     for d in dispatches:
-        d.total_cogs_cost = money(d.total_cogs_cost + dispatch_deltas[d.sales_order_id])
+        delta = money(dispatch_deltas[d.sales_order_id])
+        if delta:
+            # Keep original posted entry untouched. A separate, balanced auto
+            # adjustment in the original (still open) period reconciles FIFO COGS.
+            cogs = ledger.get_account_by_code(db, "6401")
+            inv = ledger.get_account_by_code(db, "1405")
+            amount = abs(delta)
+            debit, credit = (cogs, inv) if delta > 0 else (inv, cogs)
+            entry = ledger.create_journal_entry(db, JournalEntryCreateRequest(
+                entity_id=src.entity_id, entry_date=d.dispatch_date, entry_type="auto",
+                description=f"采购到票成本修正 · 采购 {src.id} · 销售 {d.sales_order_id}",
+                source_type="sales_cost_correction", source_id=str(d.sales_order_id),
+                idempotency_key=f"coffee_cost:{correction_id}:{d.sales_order_id}",
+                lines=[JournalLineIn(account_id=debit.id, currency_code="CNY", orig_debit=amount),
+                       JournalLineIn(account_id=credit.id, currency_code="CNY", orig_credit=amount)]
+            ), actor, auto_post=True, commit=False)
+            adjustment_ids.append(entry.id)
+        d.total_cogs_cost = money(d.total_cogs_cost + delta)
     db.flush()
     # Refresh only a corrected lot that was the current latest confirmed purchase
     # and whose reference value still matched the old batch. Never overwrite a later price.
@@ -217,6 +263,6 @@ def correct_purchase_cost(db: Session, source_id, payload, actor):
             "lines": [{"id": ln.id, "unit_cost": str(unit), "amount": str(amount)}
                 for ln, lot, mv, unit, amount in plan],
             "outbound": [{"id": mid, "cost": str(movements[mid].total_cost)} for mid in deltas],
-            "affected_sales_orders": list(dispatch_deltas)}, ip_address=actor.ip_address)
+            "affected_sales_orders": list(dispatch_deltas), "adjustment_journal_ids": adjustment_ids}, ip_address=actor.ip_address)
     db.commit()
     return build_reconciliation_detail(db, src, actor=actor)
