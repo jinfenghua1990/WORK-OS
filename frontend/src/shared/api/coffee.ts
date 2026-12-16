@@ -360,6 +360,21 @@ export const coffeeApi = {
       entityId ? `/api/v1/coffee/sales-orders/sync-from-imports?entity_id=${entityId}` : "/api/v1/coffee/sales-orders/sync-from-imports",
       { method: "POST" },
     ),
+  dispatchSalesOrders: (payload: {
+    entity_id: number;
+    warehouse_id: number;
+    dispatch_date?: string;
+    sales_order_ids?: number[];
+    allow_negative?: boolean;
+    note?: string;
+  }) =>
+    req<{
+      dispatched_count: number;
+      skipped_count: number;
+      total_cogs_cost: string;
+      negative_stock_orders: number;
+      dispatches: SalesDispatchDTO[];
+    }>("/api/v1/coffee/sales-orders/dispatch", { method: "POST", body: JSON.stringify(payload) }),
 };
 
 export interface SalesOrderLineDTO {

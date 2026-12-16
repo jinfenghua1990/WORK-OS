@@ -283,7 +283,7 @@ class InventoryOutboundRequest(StrictDecimalModel):
     item_id: int
     movement_date: date
     qty: Decimal | str
-    allow_negative: bool = True
+    allow_negative: bool = False
     post_gl_cogs: bool = True
     note: str = Field(default="", max_length=500)
 
@@ -504,7 +504,7 @@ class SalesDispatchBatchRequest(StrictDecimalModel):
     warehouse_id: int
     dispatch_date: date | None = None
     sales_order_ids: list[int] = Field(default_factory=list)
-    allow_negative: bool = True
+    allow_negative: bool = False
     note: str = Field(default="", max_length=500)
 
 

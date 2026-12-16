@@ -1323,16 +1323,25 @@ def import_erp_goods_receipts(
     )
 
     sku_codes = {r.get("货品编号", "").strip() for r in raw_rows if r.get("货品编号", "").strip()}
-    for item in db.scalars(select(Item).where(Item.entity_id == entity_id, Item.sku_code.in_(sku_codes))):
-        inventory.check_receiving_warehouse(item, wh.id)
-    existing_item_types = dict(
-        db.execute(
-            select(Item.sku_code, Item.item_type).where(
+    active_items = list(
+        db.scalars(
+            select(Item).where(
                 Item.entity_id == entity_id,
                 Item.sku_code.in_(sku_codes),
+                Item.is_active.is_(True),
             )
-        ).all()
+        )
     )
+    missing_skus = sorted(sku_codes - {it.sku_code for it in active_items})
+    if missing_skus and item_type != "consumable":
+        raise AppError(
+            "ITEM_MASTER_REQUIRED",
+            f"请先导入「货品档案」建档后再导入采购单。以下 SKU 尚未建档或已停用：{', '.join(missing_skus[:8])}",
+            status_code=409,
+        )
+    for item in active_items:
+        inventory.check_receiving_warehouse(item, wh.id)
+    existing_item_types = {it.sku_code: it.item_type for it in active_items}
     type_conflicts = [sku for sku, existing_type in existing_item_types.items() if existing_type != item_type]
     if type_conflicts:
         raise AppError(
@@ -1378,6 +1387,78 @@ def import_erp_goods_receipts(
                 "receipt_type": first.get("入库类型", ""),
             }
         )
+
+    # Pre-validate packaging BOM & consumable stock sufficiency for finished goods
+    # so both dry_run and live upload reject before persisting to R2/DB01/DB02.
+    if item_type == "finished" and new_count > 0:
+        from app.modules.coffee.models import PackagingBom
+        active_map = {it.sku_code: it for it in active_items}
+        bom_item_ids = [it.id for it in active_items if it.packaging_mode == "bom"]
+        if bom_item_ids:
+            boms_by_fin: dict[int, list[PackagingBom]] = {}
+            for b in db.scalars(
+                select(PackagingBom).where(
+                    PackagingBom.entity_id == entity_id,
+                    PackagingBom.finished_item_id.in_(bom_item_ids),
+                    PackagingBom.is_active.is_(True),
+                )
+            ):
+                boms_by_fin.setdefault(b.finished_item_id, []).append(b)
+            consumable_needs: dict[tuple[int, int], Decimal] = {}
+            consumable_items: dict[int, Item] = {}
+            for erp_no, rows in grouped.items():
+                if erp_no in existing_erp:
+                    continue
+                for r in rows:
+                    sku = r.get("货品编号", "").strip()
+                    it = active_map.get(sku)
+                    if not it or it.packaging_mode != "bom":
+                        continue
+                    boms = boms_by_fin.get(it.id, [])
+                    if not boms:
+                        raise AppError("PACKAGING_BOM_REQUIRED", f"{it.sku_code} 未设置有效包材配方，不能导入入库", status_code=409)
+                    qty_rec = parse_decimal(r.get("入库数量") or "0")
+                    for bom in boms:
+                        con_item = consumable_items.get(bom.consumable_item_id)
+                        if con_item is None:
+                            con_item = db.get(Item, bom.consumable_item_id)
+                            if not con_item or con_item.entity_id != entity_id or con_item.item_type != "consumable":
+                                raise AppError("INVALID_CONSUMABLE_ITEM", "包材配方必须引用同一主体的耗材", status_code=409)
+                            consumable_items[con_item.id] = con_item
+                        pkg_wh_id = packaging_warehouse_id or con_item.logical_warehouse_id
+                        if pkg_wh_id is None:
+                            raise AppError("WAREHOUSE_UNASSIGNED", f"耗材 {con_item.sku_code} 未设置所属逻辑仓", status_code=409)
+                        con_dec = uoms.get(con_item.uom_code, 0)
+                        need_pkg = quantize_qty(qty_rec * bom.qty_per_unit, decimal_places=con_dec)
+                        if need_pkg > Decimal("0"):
+                            key = (con_item.id, pkg_wh_id)
+                            consumable_needs[key] = consumable_needs.get(key, Decimal("0")) + need_pkg
+            if consumable_needs:
+                shortages: list[str] = []
+                for (con_id, pkg_wh_id), need_qty in consumable_needs.items():
+                    avail = db.scalar(
+                        select(func.coalesce(func.sum(InventoryLot.remaining_qty), 0)).where(
+                            InventoryLot.entity_id == entity_id,
+                            InventoryLot.warehouse_id == pkg_wh_id,
+                            InventoryLot.item_id == con_id,
+                            InventoryLot.remaining_qty > 0,
+                            ~select(GoodsReceipt.id).where(
+                                InventoryLot.source_type == "goods_receipt",
+                                GoodsReceipt.id.cast(InventoryLot.source_id.type) == InventoryLot.source_id,
+                                GoodsReceipt.entity_id == entity_id,
+                                GoodsReceipt.status == "reversed",
+                            ).exists(),
+                        )
+                    )
+                    avail_dec = Decimal(str(avail or 0))
+                    if need_qty > avail_dec:
+                        shortages.append(f"{consumable_items[con_id].sku_code}(需{need_qty}/可用{avail_dec})")
+                if shortages:
+                    raise AppError(
+                        "INSUFFICIENT_STOCK",
+                        f"包材耗材库存不足（拒绝存入）：{', '.join(shortages[:6])}。请先导入并确认耗材采购入库单。",
+                        status_code=409,
+                    )
 
     if dry_run:
         return {
@@ -1527,9 +1608,16 @@ def import_erp_goods_receipts(
                     status_code=409,
                 )
             if not it:
+                if item_type != "consumable":
+                    raise AppError(
+                        "ITEM_MASTER_REQUIRED",
+                        f"SKU {sku} 尚未在「货品档案」建档，请先导入货品档案后再导入采购单",
+                        status_code=409,
+                    )
                 it = Item(
                     entity_id=entity_id,
-                    sku_code=sku, logical_warehouse_id=wh.id,
+                    sku_code=sku,
+                    logical_warehouse_id=wh.id,
                     name=name,
                     item_type=item_type,
                     uom_code="pcs",
@@ -1537,11 +1625,17 @@ def import_erp_goods_receipts(
                     latest_purchase_unit_cost=quantize_price(amt_raw / qty_raw) if qty_raw > 0 and amt_raw > 0 else Decimal("0"),
                     safety_stock_qty=Decimal("0"),
                     is_active=True,
-                    note="ERP采购入库导入自动建档",
+                    note="ERP耗材采购入库导入自动建档",
                     created_by=actor.id,
                 )
                 db.add(it)
                 db.flush()
+            elif not it.is_active:
+                raise AppError(
+                    "ITEM_MASTER_REQUIRED",
+                    f"SKU {sku} 已停用，请先在「货品档案」重新启用后再导入采购单",
+                    status_code=409,
+                )
 
             inventory.check_receiving_warehouse(it, wh.id)
             dp = uom_map.get(it.uom_code, 0)
