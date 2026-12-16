@@ -29,3 +29,6 @@ test-results/
 Thumbs.db
 .vscode/
 .idea/
+
+# Official font assets acquired at build time, never commit duplicate binaries.
+frontend/src/styles/generated-fonts/

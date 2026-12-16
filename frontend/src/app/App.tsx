@@ -353,7 +353,7 @@ function AuthenticatedWorkbench({
   };
 
   return (
-    <div className="wos-shell">
+    <div className="wos-shell" data-domain={currentDomain.key}>
       <header className="wos-topbar">
         <div className="wos-brand-area">
           <div className="wos-brand" onClick={() => goPath("/")}>
@@ -375,6 +375,7 @@ function AuthenticatedWorkbench({
                   {newGroup && <span className="wos-l1-divider" aria-hidden="true" />}
                   <button
                     className={`wos-l1-item ${active ? "active" : ""}`}
+                    data-domain={d.key} aria-current={active ? "page" : undefined}
                     onClick={() => goPath(d.defaultPath)}
                   >
                     {d.icon}

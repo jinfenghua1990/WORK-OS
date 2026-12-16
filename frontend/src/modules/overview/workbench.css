@@ -24,9 +24,9 @@
 .wb-card-heading h1,
 .wb-card-heading h2 {
   margin: 0;
-  font-size: 17px;
+  font-size: var(--wos-size-section);
   line-height: 24px;
-  font-weight: 650;
+  font-weight: var(--wos-weight-semibold);
   color: var(--text-primary);
 }
 
@@ -38,7 +38,7 @@
   border-radius: 7px;
   background: #eaf0fc;
   color: #385998;
-  font-size: 15px;
+  font-size: var(--wos-size-section);
   flex-shrink: 0;
 }
 
@@ -58,8 +58,8 @@
 
 .wb-group-label {
   margin: 4px 0 9px;
-  font-size: 12px;
-  font-weight: 650;
+  font-size: var(--wos-size-caption);
+  font-weight: var(--wos-weight-semibold);
   color: var(--text-muted);
   letter-spacing: 0.02em;
   padding-left: 8px;
@@ -119,15 +119,15 @@
 }
 
 .wb-tile-open strong {
-  font-size: 13.5px;
-  font-weight: 600;
+  font-size: var(--wos-size-body);
+  font-weight: var(--wos-weight-semibold);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
 .wb-tile-open small {
-  font-size: 12px;
+  font-size: var(--wos-size-caption);
   color: var(--text-muted);
   white-space: nowrap;
   overflow: hidden;
@@ -150,7 +150,7 @@
   border-radius: 5px;
   background: transparent;
   color: #9aa6b6;
-  font-size: 13px;
+  font-size: var(--wos-size-body);
   cursor: pointer;
 }
 
@@ -174,7 +174,7 @@
   border-bottom: 2px solid transparent;
   background: transparent;
   color: var(--text-muted);
-  font-size: 13px;
+  font-size: var(--wos-size-body);
   cursor: pointer;
   white-space: nowrap;
   transition: color 0.14s ease, border-color 0.14s ease;
@@ -186,7 +186,7 @@
 
 .wb-tabs button[aria-pressed="true"] {
   color: #254d99;
-  font-weight: 650;
+  font-weight: var(--wos-weight-semibold);
   border-bottom-color: #4768ae;
 }
 
@@ -219,8 +219,8 @@
 }
 
 .wb-saved-tile strong {
-  font-size: 13.5px;
-  font-weight: 600;
+  font-size: var(--wos-size-body);
+  font-weight: var(--wos-weight-semibold);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -231,14 +231,14 @@
 }
 
 .wb-saved-arrow {
-  font-size: 12px;
+  font-size: var(--wos-size-caption);
   color: var(--text-subtle);
 }
 
 .wb-empty {
   margin: 0 18px 20px;
   color: var(--text-muted);
-  font-size: 13px;
+  font-size: var(--wos-size-body);
   line-height: 1.6;
 }
 

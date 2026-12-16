@@ -1,0 +1,71 @@
+
+/* Shared semantic components. Do not override these in feature pages. */
+html, body, #root { font-family: var(--wos-font); font-size: var(--wos-size-body); font-weight: var(--wos-weight-normal); font-synthesis: none; line-height: 1.5; }
+button, input, select, textarea { font-family: inherit; }
+.mono, .mono-num, .num { font-family: var(--wos-font); font-variant-numeric: tabular-nums; font-feature-settings: "tnum" 1; }
+.mono { font-size: inherit; }
+.wos-topbar { height: var(--wos-height-topbar); }
+.wos-brand-title { font-size: var(--wos-size-brand); font-weight: var(--wos-weight-semibold); }
+.wos-l1-item { font-size: var(--wos-size-nav); font-weight: var(--wos-weight-medium); height: var(--wos-height-nav); }
+.wos-l1-item > .anticon { color: var(--wos-domain-soft); font-size: 18px; }
+.wos-l1-item.active { background: var(--wos-domain); border-color: var(--wos-domain); color: #fff; font-weight: var(--wos-weight-medium); box-shadow: inset 0 -3px rgba(0,0,0,.25); }
+.wos-l1-item.active > .anticon { color: #fff; }
+.wos-l1-item.active[data-domain="coffee"], .wos-l1-item.active[data-domain="bike"], .wos-l1-item.active:is([data-domain="treasury"],[data-domain="tax"],[data-domain="ledger"]) { background: var(--wos-domain-ink); border-color: var(--wos-domain-ink); }
+.wos-side-domain-title { font-size: var(--wos-size-section); font-weight: var(--wos-weight-semibold); color: var(--wos-domain-ink); }
+.wos-side-domain-tag { background: var(--wos-domain-soft); color: var(--wos-domain-ink); }
+.wos-side-section-label { font-size: var(--wos-size-caption); color: var(--text-muted); }
+.wos-l2-item { min-height: var(--wos-height-nav); padding: 5px 10px; font-size: var(--wos-size-body); font-weight: var(--wos-weight-normal); }
+.wos-l2-item.active { background: var(--wos-domain-soft); border-color: transparent; color: var(--wos-domain-ink); font-weight: var(--wos-weight-medium); box-shadow: inset 3px 0 var(--wos-domain); }
+.wos-tabbar { height: var(--wos-height-tab); }
+.wos-tab-chip { height: 28px; font-size: var(--wos-size-body); font-weight: var(--wos-weight-medium); }
+.wos-tab-chip.active { background: var(--wos-table-selected); border-color: var(--brand-primary); color: var(--wos-income-text); }
+.wos-main { padding: var(--wos-space-page); }
+.wos-page-header { margin-bottom: var(--wos-space-module); }
+.wos-page-title, .wos-project-invoice-inbox .wos-page-title { font-size: var(--wos-size-title); font-weight: var(--wos-weight-semibold); }
+.wos-page-title-row > .anticon { color: var(--wos-domain-ink); }
+.section-card-title, .wos-form-section-title { font-size: var(--wos-size-section); font-weight: var(--wos-weight-semibold); }
+.ant-modal .ant-modal-title, .wos-project-modal .ant-modal-title { font-size: var(--wos-size-section); font-weight: var(--wos-weight-semibold); }
+.card, .kpi-card { border-radius: var(--wos-radius-card); }
+.kpi-grid, .kpi-grid-3, .kpi-grid-4 { gap: var(--wos-space-module); }
+.kpi-card { padding: var(--wos-space-card); border-top: 3px solid var(--wos-domain); }
+.kpi-value { font-size: var(--wos-size-metric); font-weight: var(--wos-weight-bold); }
+.btn, .wos-input { height: var(--wos-height-control); border-radius: var(--wos-radius-control); font-size: var(--wos-size-body); }
+.btn { font-weight: var(--wos-weight-medium); }
+.btn-sm { height: 28px; font-size: var(--wos-size-caption); }
+.wos-input { font-weight: var(--wos-weight-normal); }
+.btn-emerald { background: var(--wos-profit-text); border-color: var(--wos-profit-text); }
+.btn-export { color: var(--wos-stock-text); border-color: #67e8f9; background: #ecfeff; }
+.btn-export:hover { background: #cffafe; border-color: var(--wos-cyan); }
+.btn-reconcile { color: var(--wos-cost-text); border-color: #fdba74; background: #fff7ed; }
+.btn-danger { color: var(--wos-loss-text); border-color: #fca5a5; background: #fef2f2; }
+.pill { font-size: var(--wos-size-caption); font-weight: var(--wos-weight-medium); }
+.pill-success { background: #d1fae5; color: var(--wos-profit-text); border-color: #6ee7b7; }
+.pill-warning { background: #ffedd5; color: var(--wos-cost-text); border-color: #fdba74; }
+.pill-danger { background: #fee2e2; color: var(--wos-loss-text); border-color: #fca5a5; }
+.pill-info { background: #dbeafe; color: var(--wos-income-text); border-color: #93c5fd; }
+.pill-review { background: #fef9c3; color: var(--wos-review-text); border: 1px solid #fde047; }
+.pill-claim { background: #ede9fe; color: #6d28d9; border: 1px solid #c4b5fd; }
+.wos-table, .ant-table-wrapper .ant-table, .ant-table-wrapper .ant-table-cell,
+.wos-invoice-register-table .ant-table, .wos-invoice-claim-table .ant-table-cell { font-size: var(--wos-size-body); }
+.wos-table th, .ant-table-wrapper .ant-table-thead > tr > th,
+.wos-invoice-claim-table .ant-table-thead > tr > th { height: var(--wos-height-header); padding: 6px 10px; background: var(--wos-table-head); color: var(--wos-ink); font-size: var(--wos-size-body); font-weight: var(--wos-weight-medium); }
+.wos-table td, .ant-table-wrapper .ant-table-tbody > tr > td { height: var(--wos-height-row); padding: 6px 10px; font-weight: var(--wos-weight-normal); }
+.wos-table td { white-space: nowrap; }
+.wos-table tbody tr:nth-child(even) { background: var(--wos-table-stripe); }
+.wos-table tbody tr:hover { background: var(--wos-table-hover); }
+.wos-table tbody tr.selected-row, .coffee-sales-page .wos-table tr.selected-row { background: var(--wos-table-selected); }
+.wos-table tbody tr.selected-row td:first-child, .coffee-sales-page .wos-table tr.selected-row td:first-child { box-shadow: inset 3px 0 var(--wos-blue); }
+.ant-table-wrapper .ant-table-tbody > tr.ant-table-row-selected > td { background: var(--wos-table-selected); }
+.wos-table-compact .ant-table-tbody > tr > td { height: var(--wos-height-row-compact); }
+.wos-table-compact .ant-tag { font-size: var(--wos-size-caption) !important; }
+.wos-table tfoot td, .ant-table-summary td { background: var(--wos-table-head); font-weight: var(--wos-weight-semibold); }
+.wos-value-income, .wos-table td .wos-value-income { color: var(--wos-income-text); font-weight: var(--wos-weight-medium); }
+.wos-value-cost { color: var(--wos-cost-text); font-weight: var(--wos-weight-medium); }
+.wos-value-positive { color: var(--wos-profit-text); font-weight: var(--wos-weight-semibold); }
+.wos-value-negative { color: var(--wos-loss-text); font-weight: var(--wos-weight-semibold); }
+.wos-value-stock { color: var(--wos-stock-text); font-weight: var(--wos-weight-medium); }
+.wos-value-review { color: var(--wos-review-text); }
+.coffee-sales-page .sales-lines-heading { border-left: 4px solid var(--wos-blue); background: var(--wos-table-selected); color: var(--wos-income-text); }
+.coffee-sales-page .sales-lines-heading strong { font-weight: var(--wos-weight-semibold); }
+.wos-l1-item:focus-visible, .wos-l2-item:focus-visible, .btn:focus-visible { outline: 2px solid var(--wos-blue); outline-offset: 2px; }
+@media (max-width: 1380px) { .wos-l1-item { font-size: var(--wos-size-body); } }

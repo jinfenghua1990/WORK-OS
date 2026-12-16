@@ -6,7 +6,10 @@ import dayjs from "dayjs";
 import "dayjs/locale/zh-cn";
 import App from "./app/App";
 import { l1Api, type UserProfile } from "./shared/api/l1";
+import "./styles/generated-fonts/fonts.css";
+import "./styles/design-tokens.css";
 import "./styles/theme.css";
+import "./styles/ui-standard.css";
 
 // antd 5 默认 en_US：日历星期、分页、空态都会出英文，统一改成中文
 dayjs.locale("zh-cn");
@@ -18,7 +21,10 @@ delete container.dataset.session;
 function render(initialUser: UserProfile | null) {
   createRoot(container).render(
     <StrictMode>
-      <ConfigProvider locale={zhCN} theme={{ token: { fontFamily: "var(--wos-font)" } }}>
+      <ConfigProvider locale={zhCN} theme={{
+        token: { fontFamily: "var(--wos-font)", fontSize: 13, fontSizeSM: 12, fontSizeLG: 16, controlHeight: 32, borderRadius: 6, colorPrimary: "#2563eb", colorSuccess: "#047857", colorWarning: "#c2410c", colorError: "#dc2626", colorInfo: "#2563eb", colorText: "#0f172a" },
+        components: { Table: { fontSize: 13, headerBg: "#e8eef7", headerColor: "#0f172a", headerBorderRadius: 0, cellPaddingBlock: 6, cellPaddingInline: 10, rowSelectedBg: "#dbeafe", rowHoverBg: "#eff6ff" }, Modal: { titleFontSize: 16 }, Tabs: { titleFontSize: 13 }, Button: { fontWeight: 500 } }
+      }}>
         <App initialUser={initialUser} />
       </ConfigProvider>
     </StrictMode>,

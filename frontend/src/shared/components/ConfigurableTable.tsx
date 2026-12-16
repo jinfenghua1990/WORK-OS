@@ -189,7 +189,7 @@ export function ConfigurableTable<T>({
           padding: "6px 14px",
           borderBottom: "1px solid var(--border-hairline)",
           background: "#fafbfd",
-          fontSize: 12,
+          fontSize: "var(--wos-size-caption)",
           color: "var(--text-muted)",
         }}
       >
@@ -198,7 +198,7 @@ export function ConfigurableTable<T>({
           <span>{hint ?? "提示：可直接拖动表头调整列顺序，或在右侧自定义显示字段（后端自动保存）"}</span>
         </div>
         <div style={{ position: "relative", display: "flex", alignItems: "center", gap: 6 }}>
-          {saving && <span style={{ fontSize: 11.5, color: "var(--brand-primary)" }}>保存中...</span>}
+          {saving && <span style={{ fontSize: "var(--wos-size-caption)", color: "var(--brand-primary)" }}>保存中...</span>}
           <button
             type="button"
             className="btn btn-sm"
@@ -224,8 +224,8 @@ export function ConfigurableTable<T>({
               }}
             >
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 8 }}>
-                <strong style={{ fontSize: 12.5, color: "var(--text-primary)" }}>自定义显示字段与顺序</strong>
-                <button type="button" className="btn btn-sm" style={{ height: 24, fontSize: 11 }} onClick={handleReset}>
+                <strong style={{ fontSize: "var(--wos-size-body)", color: "var(--text-primary)" }}>自定义显示字段与顺序</strong>
+                <button type="button" className="btn btn-sm" style={{ height: 24, fontSize: "var(--wos-size-caption)" }} onClick={handleReset}>
                   <ReloadOutlined /> 恢复默认
                 </button>
               </div>
@@ -259,7 +259,7 @@ export function ConfigurableTable<T>({
                       cursor: "grab",
                     }}
                   >
-                    <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer", fontSize: 12.5, color: "var(--text-primary)" }}>
+                    <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer", fontSize: "var(--wos-size-body)", color: "var(--text-primary)" }}>
                       <HolderOutlined style={{ color: "var(--text-subtle)" }} />
                       <input
                         type="checkbox"
@@ -273,7 +273,7 @@ export function ConfigurableTable<T>({
                       <button
                         type="button"
                         className="btn btn-sm"
-                        style={{ height: 22, padding: "0 5px", fontSize: 11 }}
+                        style={{ height: 22, padding: "0 5px", fontSize: "var(--wos-size-caption)" }}
                         disabled={idx === 0}
                         onClick={() => moveColumn(def.key, orderedDefs[idx - 1].def.key)}
                       >
@@ -282,7 +282,7 @@ export function ConfigurableTable<T>({
                       <button
                         type="button"
                         className="btn btn-sm"
-                        style={{ height: 22, padding: "0 5px", fontSize: 11 }}
+                        style={{ height: 22, padding: "0 5px", fontSize: "var(--wos-size-caption)" }}
                         disabled={idx === orderedDefs.length - 1}
                         onClick={() => moveColumn(def.key, orderedDefs[idx + 1].def.key)}
                       >
@@ -378,7 +378,7 @@ export function ConfigurableTable<T>({
             gap: 8,
             padding: "8px 14px",
             borderTop: "1px solid var(--border-hairline)",
-            fontSize: 12.5,
+            fontSize: "var(--wos-size-body)",
             color: "var(--text-muted)",
           }}
         >
@@ -389,7 +389,7 @@ export function ConfigurableTable<T>({
             <select
               className="wos-input"
               aria-label="每页条数"
-              style={{ height: 26, padding: "0 8px", fontSize: 12 }}
+              style={{ height: 26, padding: "0 8px", fontSize: "var(--wos-size-caption)" }}
               value={pageSize}
               onChange={(e) => {
                 setPageSize(Number(e.target.value));

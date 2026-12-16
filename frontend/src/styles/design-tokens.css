@@ -1,0 +1,58 @@
+/* WORK-OS UI V1.0 — semantic tokens; see docs/05-UI-DESIGN.md. */
+:root {
+  --wos-font: "WORK-OS PuHuiTi", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", sans-serif;
+  --wos-size-caption: 12px;
+  --wos-size-body: 13px;
+  --wos-size-nav: 14px;
+  --wos-size-section: 16px;
+  --wos-size-brand: 18px;
+  --wos-size-title: 20px;
+  --wos-size-metric: 24px;
+  --wos-weight-normal: 400;
+  --wos-weight-medium: 500;
+  --wos-weight-semibold: 600;
+  --wos-weight-bold: 700;
+  --wos-height-topbar: 48px;
+  --wos-height-nav: 34px;
+  --wos-height-tab: 34px;
+  --wos-height-control: 32px;
+  --wos-height-header: 36px;
+  --wos-height-row: 34px;
+  --wos-height-row-compact: 30px;
+  --wos-space-page: 16px;
+  --wos-space-module: 12px;
+  --wos-space-card: 16px;
+  --wos-radius-control: 6px;
+  --wos-radius-card: 8px;
+  --wos-radius-modal: 10px;
+  --wos-blue: #2563eb;
+  --wos-green: #059669;
+  --wos-orange: #ea580c;
+  --wos-red: #dc2626;
+  --wos-purple: #7c3aed;
+  --wos-yellow: #eab308;
+  --wos-cyan: #0891b2;
+  --wos-ink: #0f172a;
+  --wos-canvas: #f5f7fa;
+  --wos-table-head: #e8eef7;
+  --wos-table-stripe: #f8fafc;
+  --wos-table-hover: #eff6ff;
+  --wos-table-selected: #dbeafe;
+  /* Darker text variants meet normal-text contrast on light surfaces. */
+  --wos-income-text: #1d4ed8;
+  --wos-cost-text: #c2410c;
+  --wos-profit-text: #047857;
+  --wos-loss-text: #b91c1c;
+  --wos-stock-text: #0e7490;
+  --wos-review-text: #854d0e;
+  --wos-domain: var(--wos-blue);
+  --wos-domain-soft: #dbeafe;
+  --wos-domain-ink: #1d4ed8;
+}
+[data-domain="overview"] { --wos-domain: #2563eb; --wos-domain-soft: #dbeafe; --wos-domain-ink: #1d4ed8; }
+[data-domain="coffee"] { --wos-domain: #d97706; --wos-domain-soft: #fef3c7; --wos-domain-ink: #92400e; }
+[data-domain="projects"] { --wos-domain: #7c3aed; --wos-domain-soft: #ede9fe; --wos-domain-ink: #6d28d9; }
+[data-domain="bike"] { --wos-domain: #0891b2; --wos-domain-soft: #cffafe; --wos-domain-ink: #0e7490; }
+[data-domain="shared"] { --wos-domain: #db2777; --wos-domain-soft: #fce7f3; --wos-domain-ink: #9d174d; }
+:is([data-domain="treasury"], [data-domain="tax"], [data-domain="ledger"]) { --wos-domain: #059669; --wos-domain-soft: #d1fae5; --wos-domain-ink: #047857; }
+[data-domain="system"] { --wos-domain: #475569; --wos-domain-soft: #e2e8f0; --wos-domain-ink: #334155; }
