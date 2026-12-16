@@ -781,7 +781,7 @@ def create_goods_receipt(db: Session, payload: GoodsReceiptCreateRequest, actor:
     return gr
 
 
-def consume_packaging(db, gr, ln_in, it, packaging_wh, uom_map, actor, base_minor):
+def consume_packaging(db, gr, ln_in, it, uom_map, actor, base_minor, *, packaging_warehouse_id=None):
     """Consume materials by actual received quantity, once per receipt line and BOM row."""
     pkg_cost_sum = Decimal("0")
     packaging_snapshot = []
@@ -796,11 +796,18 @@ def consume_packaging(db, gr, ln_in, it, packaging_wh, uom_map, actor, base_mino
             raise AppError("PACKAGING_BOM_REQUIRED", f"{it.sku_code} 未设置有效包材配方，不能确认入库", status_code=409)
         for bom in boms:
             con_item = db.execute(select(Item).where(Item.id == bom.consumable_item_id)).scalar_one()
-            if con_item.logical_warehouse_id is None:
-                raise AppError("WAREHOUSE_UNASSIGNED", f"耗材 {con_item.sku_code} 未设置所属逻辑仓", status_code=409)
-            packaging_wh = lock_stock(db, gr.entity_id, con_item.logical_warehouse_id)
             if con_item.entity_id != gr.entity_id or con_item.item_type != "consumable":
                 raise AppError("INVALID_CONSUMABLE_ITEM", "包材配方必须引用同一主体的耗材", status_code=409)
+            if con_item.logical_warehouse_id is None:
+                raise AppError("WAREHOUSE_UNASSIGNED", f"耗材 {con_item.sku_code} 未设置所属逻辑仓", status_code=409)
+            if packaging_warehouse_id is not None and con_item.logical_warehouse_id != packaging_warehouse_id:
+                raise AppError(
+                    "PACKAGING_WAREHOUSE_MISMATCH",
+                    f"耗材 {con_item.sku_code} 不属于指定耗材仓，请核对货品档案或重新选择；未切换仓库",
+                    status_code=409,
+                )
+            selected_id = con_item.logical_warehouse_id if packaging_warehouse_id is None else packaging_warehouse_id
+            packaging_wh = lock_stock(db, gr.entity_id, selected_id)
             con_dec = uom_map.get(con_item.uom_code, 0)
             need_pkg = quantize_qty(qty_rec * bom.qty_per_unit, decimal_places=con_dec)
             if need_pkg > Decimal("0"):
@@ -956,7 +963,10 @@ def confirm_goods_receipt(
             )
         )
 
-        pkg_cost, snapshot = consume_packaging(db, gr, ln_in, it, packaging_wh, uom_map, actor, base_minor)
+        pkg_cost, snapshot = consume_packaging(
+            db, gr, ln_in, it, uom_map, actor, base_minor,
+            packaging_warehouse_id=packaging_warehouse_id,
+        )
         pkg_cost_sum += pkg_cost
         packaging_snapshot.extend(snapshot)
 

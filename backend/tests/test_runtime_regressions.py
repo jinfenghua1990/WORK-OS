@@ -546,3 +546,72 @@ def test_purchase_original_is_archived_before_warehouse_guard(monkeypatch, wareh
     assert events == ["R2", "Originals"] + (["Business"] if should_import else [])
     assert result.file.id == 1 and result.auto_processed_batch.batch_type == "archive_raw"
     assert (result.archive_parse_error is None) == should_import
+
+
+@pytest.mark.parametrize("selected_id, expected_error", [
+    (13, None), (None, None), (14, "PACKAGING_WAREHOUSE_MISMATCH"),
+])
+def test_purchase_consumable_deduction_respects_selected_warehouse(monkeypatch, selected_id, expected_error):
+    from decimal import Decimal
+    from types import SimpleNamespace as Obj
+    from app.modules.coffee import service as coffee
+
+    db = MagicMock()
+    db.execute.return_value.scalars.return_value.all.return_value = [
+        Obj(consumable_item_id=99, qty_per_unit=Decimal("1"), id=9)
+    ]
+    db.execute.return_value.scalar_one.return_value = Obj(
+        id=99, entity_id=1, item_type="consumable", logical_warehouse_id=13, sku_code="BAG", uom_code="EA",
+    )
+    lock = Mock(return_value=Obj(id=13, name="Packaging"))
+    outbound = Mock(return_value=(Obj(id=55), Decimal("2")))
+    monkeypatch.setattr(coffee, "lock_stock", lock)
+    monkeypatch.setattr(coffee, "_execute_outbound_fifo", outbound)
+    receipt = Obj(id=2, entity_id=1, receipt_date=None, warehouse_id=77)
+    line = Obj(id=3, qty_received=Decimal("2"))
+    item = Obj(id=4, sku_code="COFFEE", item_type="finished", packaging_mode="bom")
+    if expected_error:
+        with pytest.raises(AppError) as exc:
+            coffee.consume_packaging(db, receipt, line, item, {"EA": 0}, None, 2, packaging_warehouse_id=selected_id)
+        assert exc.value.code == expected_error
+        lock.assert_not_called()
+        outbound.assert_not_called()
+        return
+    cost, rows = coffee.consume_packaging(db, receipt, line, item, {"EA": 0}, None, 2, packaging_warehouse_id=selected_id)
+    lock.assert_called_once_with(db, 1, 13)
+    assert outbound.call_args.kwargs["warehouse_id"] == 13
+    assert outbound.call_args.kwargs["allow_negative"] is False
+    assert [r["warehouse_id"] for r in rows] == [13]
+    assert cost == Decimal("2")
+
+
+def test_selected_consumable_warehouse_refuses_shortage(monkeypatch):
+    from datetime import date
+    from decimal import Decimal
+    from types import SimpleNamespace as Obj
+    from app.modules.coffee import service as coffee
+
+    db = MagicMock()
+    bom = Mock()
+    bom.scalars.return_value.all.return_value = [
+        Obj(consumable_item_id=99, qty_per_unit=Decimal("1"), id=9)
+    ]
+    item = Mock()
+    item.scalar_one.return_value = Obj(
+        id=99, entity_id=1, item_type="consumable", logical_warehouse_id=13,
+        sku_code="BAG", uom_code="EA", is_active=True,
+    )
+    out = Mock()
+    out.scalars.return_value.all.return_value = []
+    db.execute.side_effect = [bom, item, out]
+    lock = Mock(return_value=Obj(id=13, name="Packaging"))
+    monkeypatch.setattr(coffee, "lock_stock", lock)
+    with pytest.raises(AppError) as exc:
+        coffee.consume_packaging(
+            db, Obj(id=2, entity_id=1, receipt_date=date(2026, 12, 1)), Obj(id=3, qty_received=Decimal("2")),
+            Obj(id=4, sku_code="COFFEE", item_type="finished", packaging_mode="bom"),
+            {"EA": 0}, None, 2, packaging_warehouse_id=13,
+        )
+    assert exc.value.code == "INSUFFICIENT_STOCK"
+    assert [c.args[2] for c in lock.call_args_list] == [13, 13]
+    db.add.assert_not_called()
