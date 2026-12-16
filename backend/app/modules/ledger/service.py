@@ -784,6 +784,10 @@ def reverse_journal_entry(
     ensure_period_open(db, orig.entity_id, reversal_date)
     if orig.entry_type == "reversal" or orig.source_type == "personal_advance":
         raise AppError("REVERSAL_SOURCE_REQUIRED", "不能单独冲销反向凭证或员工垫付原凭证，须先核对关联应付", status_code=409)
+    if orig.source_type == "sales_cost_correction" or (orig.source_type == "sales_dispatch" and db.scalar(
+        select(JournalEntry.id).where(JournalEntry.source_type == "sales_cost_correction",
+            JournalEntry.source_id == orig.source_id, JournalEntry.entity_id == orig.entity_id).limit(1))):
+        raise AppError("REVERSAL_SOURCE_REQUIRED", "已修正的销售成本及其调整凭证不可单独冲销，请按采购成本流程核对", status_code=409)
     settlement = db.scalar(select(SubledgerSettlement).where(SubledgerSettlement.journal_entry_id == orig.id))
     if settlement:
         from app.modules.treasury.models import BankTransaction

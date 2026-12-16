@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.errors import AppError
-from app.modules.coffee import finance_recon_service, receipt_service, service
+from app.modules.coffee import cost_correction, finance_recon_service, receipt_service, service
 from app.modules.coffee.models import (
     GoodsReceipt,
     InventoryIssue,
@@ -25,6 +25,7 @@ from app.modules.coffee.models import (
     Warehouse,
 )
 from app.modules.coffee.schemas import (
+    PurchaseCostCorrectionRequest,
     DirectGoodsReceiptCreateRequest,
     DirectGoodsReceiptListOut,
     DirectGoodsReceiptOut,
@@ -692,6 +693,16 @@ def confirm_inventory_issue(
     actor: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES)),
 ) -> InventoryIssueOut:
     return receipt_service.confirm_inventory_issue(db, issue_id, actor)
+
+
+@router.post("/purchase-sources/{source_id}/correct-cost", response_model=FinanceReconciliationDetailOut)
+def correct_purchase_cost(
+    source_id: int,
+    payload: PurchaseCostCorrectionRequest,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles("owner")),
+) -> FinanceReconciliationDetailOut:
+    return cost_correction.correct_purchase_cost(db, source_id, payload, actor)
 
 
 @router.get("/purchase-sources/{source_id}/finance-reconciliation", response_model=FinanceReconciliationDetailOut)
