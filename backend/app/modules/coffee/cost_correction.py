@@ -64,8 +64,14 @@ def correct_purchase_cost(db: Session, source_id, payload, actor):
     # takes the same warehouse locks. A direct receipt's packaging consumption stays in its own warehouse.
     for wid in sorted({r.warehouse_id for r in receipts}):
         inventory.lock_stock(db, src.entity_id, wid)
+    checked_months = set()
+    def check_period(day):
+        month = day.strftime("%Y-%m")
+        if month not in checked_months:
+            inventory._check_inventory_period(db, src.entity_id, day)
+            checked_months.add(month)
     for r in receipts:
-        inventory._check_inventory_period(db, src.entity_id, r.receipt_date)
+        check_period(r.receipt_date)
     lines = db.scalars(select(GoodsReceiptLine).where(GoodsReceiptLine.receipt_id.in_(
         [r.id for r in receipts])).order_by(GoodsReceiptLine.receipt_id, GoodsReceiptLine.id).with_for_update()).all()
     if not lines:
@@ -154,7 +160,7 @@ def correct_purchase_cost(db: Session, source_id, payload, actor):
                 or out.journal_entry_id or out.is_negative_stock or out.shortage_qty > 0
                 or part.unit_cost != lot.unit_cost or part.qty_consumed > remaining):
                 reject("存在会计过账、负库存或异常出库，不能自动修正")
-            inventory._check_inventory_period(db, src.entity_id, out.movement_date)
+            check_period(out.movement_date)
             if out.movement_type == "packaging_use":
                 gr = db.get(GoodsReceipt, int(out.source_id or "0"))
                 if not gr or gr.status != "posted" or gr.po_id is not None or gr.packaging_journal_entry_id:
@@ -183,22 +189,30 @@ def correct_purchase_cost(db: Session, source_id, payload, actor):
     from app.modules.data_rebuild.linked import _journal_ok
     # Reconcile complete affected movement costs before applying deltas, including
     # unaffected FIFO parts of the same outbound, and verify the original journal.
-    totals = dict(db.execute(select(FifoConsumption.movement_id, func.sum(FifoConsumption.cost_total))
-        .where(FifoConsumption.movement_id.in_(affected_ids)).group_by(FifoConsumption.movement_id)).all()) if affected_ids else {}
-    quantities = dict(db.execute(select(FifoConsumption.movement_id, func.sum(FifoConsumption.qty_consumed))
-        .where(FifoConsumption.movement_id.in_(affected_ids)).group_by(FifoConsumption.movement_id)).all()) if affected_ids else {}
-    if any(totals.get(mid) != mv.total_cost or quantities.get(mid) != -mv.qty_delta
+    totals = {mid: (cost, qty) for mid, cost, qty in db.execute(
+        select(FifoConsumption.movement_id, func.sum(FifoConsumption.cost_total),
+               func.sum(FifoConsumption.qty_consumed))
+        .where(FifoConsumption.movement_id.in_(affected_ids))
+        .group_by(FifoConsumption.movement_id)).all()} if affected_ids else {}
+    if any(totals.get(mid) != (mv.total_cost, -mv.qty_delta)
            for mid, mv in movements.items()):
         reject("出库流水与 FIFO 明细不平衡")
+    sales_by_id = defaultdict(list)
+    if dispatch_deltas:
+        for mv in db.scalars(select(InventoryMovement).where(
+            InventoryMovement.source_type == "sales_order",
+            InventoryMovement.source_id.in_([str(oid) for oid in dispatch_deltas]))):
+            sales_by_id[mv.source_id].append(mv)
+    orders = {o.id: o for o in db.scalars(select(SalesOrderLedger).where(
+        SalesOrderLedger.id.in_(dispatch_deltas)))} if dispatch_deltas else {}
+    ledger_months = set()
     for d in dispatches:
         if d.entity_id != src.entity_id or d.has_negative_stock:
             reject("销售出库主体不符或存在负库存")
-        order = db.get(SalesOrderLedger, d.sales_order_id)
+        order = orders.get(d.sales_order_id)
         if not order or order.entity_id != src.entity_id:
             reject("销售单主体不符")
-        sales_movements = db.scalars(select(InventoryMovement).where(
-            InventoryMovement.source_type == "sales_order",
-            InventoryMovement.source_id == str(d.sales_order_id))).all()
+        sales_movements = sales_by_id[str(d.sales_order_id)]
         if (not sales_movements or any(m.entity_id != src.entity_id or m.warehouse_id != d.warehouse_id
                 or m.movement_date != d.dispatch_date or m.movement_type != "outbound"
                 or m.qty_delta >= 0 or m.is_negative_stock or m.shortage_qty > 0 for m in sales_movements)
@@ -206,7 +220,10 @@ def correct_purchase_cost(db: Session, source_id, payload, actor):
             or sum((-m.qty_delta for m in sales_movements), ZERO) != d.total_qty
             or not _journal_ok(db, order, d, d.total_cogs_cost, [])):
             reject("销售出库成本、数量与原记账凭证不一致")
-        ledger.ensure_period_open(db, src.entity_id, d.dispatch_date)
+        month = d.dispatch_date.strftime("%Y-%m")
+        if month not in ledger_months:
+            ledger.ensure_period_open(db, src.entity_id, d.dispatch_date)
+            ledger_months.add(month)
         if d.total_cogs_cost + dispatch_deltas[d.sales_order_id] < 0:
             reject("修正后销售成本不可为负数")
     # No mutation is performed until all affected records pass checks.
