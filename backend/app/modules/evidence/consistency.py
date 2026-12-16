@@ -106,10 +106,15 @@ def audit_batch(db, storage, batch, ef):
     return result
 
 
-def audit_batches(db, storage, *, after_id=0, limit=5):
-    pairs = db.execute(select(ImportBatch, EvidenceFile)
+def audit_batches(db, storage, *, after_id=0, limit=5, file_id=None):
+    stmt = (
+        select(ImportBatch, EvidenceFile)
         .outerjoin(EvidenceFile, EvidenceFile.id == ImportBatch.evidence_file_id)
-        .where(ImportBatch.id > after_id).order_by(ImportBatch.id).limit(limit + 1)).all()
+        .where(ImportBatch.id > after_id)
+    )
+    if file_id is not None:
+        stmt = stmt.where(ImportBatch.evidence_file_id == file_id)
+    pairs = db.execute(stmt.order_by(ImportBatch.id).limit(limit + 1)).all()
     checked = [audit_batch(db, storage, b, ef) for b, ef in pairs[:limit]]
     return {"checked_at": datetime.now(timezone.utc).isoformat(), "items": checked,
             "next_after_id": checked[-1]["batch_id"] if len(pairs) > limit and checked else None,

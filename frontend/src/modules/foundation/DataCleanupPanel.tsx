@@ -151,7 +151,7 @@ export default function DataCleanupPanel({ entities }: { entities: Entity[] }) {
       onOk={() => void execute()} confirmLoading={busy} okText="确认清理" cancelText="取消"
       okButtonProps={{ danger: true, disabled: !confirmed || !reason.trim() || word !== confirmWord }}>
       <Space direction="vertical" style={{ width: "100%" }}>
-        <Alert type="warning" showIcon message="本操作不可直接撤销。三层非同一事务；外部存储失败时将显示部分完成，须重新预览。请先备份数据库及原件。" />
+        <Alert type="warning" showIcon message="本操作不可直接撤销。三层非同一事务；外部存储失败时将显示部分完成，须重新预览。请先另行备份数据库和原件，并确认备份可恢复。系统不会创建或验证备份。" />
         <Checkbox checked={confirmed} disabled={busy} onChange={e => setConfirmed(e.target.checked)}>我已备份数据库，并确认有原始资料可重新导入</Checkbox>
         <Input.TextArea value={reason} maxLength={500} rows={2} placeholder="填写清理原因" disabled={busy} onChange={e => setReason(e.target.value)} />
         <Input value={word} placeholder={"输入 " + confirmWord} disabled={busy} onChange={e => setWord(e.target.value)} />
