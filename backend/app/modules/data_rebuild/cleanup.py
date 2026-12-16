@@ -72,7 +72,7 @@ def _rows(db, model, condition):
     return db.scalars(select(model).where(condition).order_by(model.id)).all()
 
 
-def _plan(db: Session, entity_id: int, category: str, file_ids: list[int]):
+def _plan(db: Session, entity_id: int, category: str, file_ids: list[int], *, allow_empty: bool = False):
     if category not in CATEGORIES:
         fail("不支持的清理分类", "CLEANUP_SCOPE", 422)
     entity = db.get(Entity, entity_id)
@@ -181,7 +181,7 @@ def _plan(db: Session, entity_id: int, category: str, file_ids: list[int]):
         (EvidenceLink, links), (ImportStagedRow, staged),
     ]
     counts = {model.__tablename__: len(rows) for model, rows in deletion if rows}
-    if not counts and not active:
+    if not counts and not active and not allow_empty:
         blockers.append("所选原件没有待清理的加工数据")
     blockers = sorted(set(blockers))
     signature = {

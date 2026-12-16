@@ -607,3 +607,66 @@ def test_manual_cleanup_receipt_reimports_and_preserves_item(ctx):
     replay = receipt_service.import_erp_goods_receipts(db, **kwargs)
     assert replay["created"] == 1 and replay["import_batch_id"] != bid
     assert len(db.scalars(select(InventoryLot).where(InventoryLot.entity_id == entity.id)).all()) == 1
+
+
+@pytest.mark.parametrize("layers", [["business","originals","r2"], ["business","originals"], ["r2"]])
+def test_selective_three_layer_cleanup(ctx, monkeypatch, layers):
+    from io import BytesIO
+    from openpyxl import Workbook
+    from app.modules.data_rebuild import layer_cleanup
+    from app.modules.evidence.raw_db import chunks, get_raw_engine
+    from app.modules.evidence.sales_template import SALES_HEADERS, SALES_SHEET
+
+    db, storage, entity, actor = ctx
+    monkeypatch.setattr(get_settings(), "raw_db_enabled", True)
+    storage.backend_name = "r2"  # isolated local stand-in, never production R2
+    token = secrets.token_hex(5)
+    book = Workbook()
+    sheet = book.active
+    sheet.title = SALES_SHEET
+    sheet.append(SALES_HEADERS)
+    row = {"下单时间":"2026-11-10", "订单编号":token, "销售渠道":"测试店",
+           "货品编号":token, "货品名称":"咖啡", "数量":"1", "分摊后金额":"10"}
+    sheet.append([row.get(col, "") for col in SALES_HEADERS])
+    buf = BytesIO()
+    book.save(buf)
+    data = buf.getvalue()
+    ef, _ = evidence.archive_evidence_file(db, storage, data=data, filename="layers-sales.xlsx",
+        content_type="application/xlsx", file_category="sales_ledger", entity_id=entity.id, actor=actor)
+    raw_batch = evidence.process_archived_evidence_file(db, storage, evidence_file=ef,
+        batch_type="archive_raw", actor=actor, auto_process=False)
+    batch = evidence.process_archived_evidence_file(db, storage, evidence_file=ef,
+        batch_type="sales_ledger", actor=actor)
+    fid, key, bids = ef.id, ef.object_key, [raw_batch.id, batch.id]
+    raw_engine = get_raw_engine()
+    with raw_engine.connect() as conn:
+        old_chunks = set(conn.scalars(select(chunks.c.sha256).where(chunks.c.batch_id.in_(bids))))
+    assert old_chunks
+    plan = layer_cleanup.preview(db, storage, entity.id, "sales_ledger", [fid], layers)
+    assert plan["can_cleanup"], plan
+    args = dict(entity_id=entity.id,category="sales_ledger",file_ids=[fid],layers=layers,
+        fingerprint=plan["fingerprint"],confirmation=layer_cleanup.CONFIRMATION,
+        reason="隔离测试",source_backup_confirmed=True,actor=actor)
+    with pytest.raises(AppError):
+        layer_cleanup.execute(db, storage, **{**args,"fingerprint":"0"*64})
+    assert storage.exists(key)
+    out = layer_cleanup.execute(db, storage, **args)
+    assert out["ok"], out
+    assert all(out["layer_status"][layer]=="done" for layer in layers)
+    assert storage.exists(key) == ("r2" not in layers)
+    assert (db.get(EvidenceFile,fid) is None) == (len(layers)==3)
+    assert bool(db.scalar(select(SalesOrderLedger.id).where(SalesOrderLedger.entity_id==entity.id))) == ("business" not in layers)
+    with raw_engine.connect() as conn:
+        remaining = set(conn.scalars(select(chunks.c.sha256).where(chunks.c.sha256.in_(old_chunks))))
+    assert remaining == (set() if "originals" in layers else old_chunks)
+    assert db.scalar(select(Item.id).where(Item.entity_id==entity.id))
+    if "originals" in layers:
+        assert not db.scalar(select(ImportBatch.id).where(ImportBatch.id.in_(bids)))
+        if len(layers)==3:
+            ef, _ = evidence.archive_evidence_file(db, storage, data=data, filename="layers-sales.xlsx",
+                content_type="application/xlsx", file_category="sales_ledger", entity_id=entity.id, actor=actor)
+            assert ef.id != fid
+        else:
+            ef = db.get(EvidenceFile,fid)
+        replay = evidence.process_archived_evidence_file(db, storage, evidence_file=ef, batch_type="sales_ledger", actor=actor)
+        assert replay.status=="posted" and replay.id not in bids

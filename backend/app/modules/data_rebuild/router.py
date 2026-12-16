@@ -87,3 +87,30 @@ def cleanup_preview(payload: CleanupScope, db: Session = Depends(get_db),
 def cleanup_execute(payload: CleanupRequest, db: Session = Depends(get_db),
                     actor: CurrentUser = Depends(require_roles("owner"))):
     return cleanup.execute(db, **payload.model_dump(), actor=actor)
+
+
+class LayerCleanupScope(CleanupScope):
+    layers: list[Literal["business", "originals", "r2"]] = Field(min_length=1, max_length=3)
+
+
+class LayerCleanupRequest(LayerCleanupScope):
+    fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
+    confirmation: str = Field(max_length=32)
+    reason: str = Field(min_length=1, max_length=500)
+    source_backup_confirmed: Literal[True]
+
+
+@router.post("/cleanup/layers/preview")
+def layer_cleanup_preview(payload: LayerCleanupScope, db: Session = Depends(get_db),
+                          storage: StorageBackend = Depends(get_storage),
+                          _: CurrentUser = Depends(require_roles("owner"))):
+    from app.modules.data_rebuild import layer_cleanup
+    return layer_cleanup.preview(db, storage, **payload.model_dump())
+
+
+@router.post("/cleanup/layers/execute")
+def layer_cleanup_execute(payload: LayerCleanupRequest, db: Session = Depends(get_db),
+                          storage: StorageBackend = Depends(get_storage),
+                          actor: CurrentUser = Depends(require_roles("owner"))):
+    from app.modules.data_rebuild import layer_cleanup
+    return layer_cleanup.execute(db, storage, **payload.model_dump(), actor=actor)
