@@ -32,8 +32,8 @@ def test_no_positive_cost_is_rejected():
 from test_coffee_purchase_receipts import pg_client
 from test_data_rebuild import ctx
 from app.modules.foundation.deps import get_current_user
-from app.modules.ledger.models import Account
-from sqlalchemy import select
+from app.modules.ledger.models import Account, AccountingPeriod
+from sqlalchemy import select, update
 import secrets
 
 
@@ -77,7 +77,19 @@ def test_invoice_correction_updates_dispatched_sales_and_preserves_payment(ctx, 
     post(f"/api/v1/coffee/purchase-sources/{sid}/finance-links", {
         "link_kind": "invoice", "target_id": inv["id"], "linked_amount": "980.00", "match_basis": "测试全额到票"})
     path = f"/api/v1/coffee/purchase-sources/{sid}/correct-cost"
-    result = post(path, {"expected_purchase_amount": "1000.00", "expected_invoice_amount": "980.00"})
+    # Isolated fixture only: deliberately simulate a hard-closed period.
+    db.execute(update(AccountingPeriod).where(AccountingPeriod.entity_id == eid,
+        AccountingPeriod.period_ym == "2026-12").values(status="closed"))
+    db.commit()
+    payload = {"expected_purchase_amount": "1000.00", "expected_invoice_amount": "980.00"}
+    blocked = c.post(path, json=payload)
+    assert blocked.status_code == 409, blocked.text
+    unchanged = c.get(f"/api/v1/coffee/purchase-sources/{sid}/finance-reconciliation").json()
+    assert Decimal(unchanged["summary"]["purchase_cost_amount"]) == Decimal("1000")
+    db.execute(update(AccountingPeriod).where(AccountingPeriod.entity_id == eid,
+        AccountingPeriod.period_ym == "2026-12").values(status="open"))
+    db.commit()
+    result = post(path, payload)
     assert result["summary"]["invoice_status"] == "linked"
     assert Decimal(result["summary"]["purchase_cost_amount"]) == Decimal("980")
     source = c.get(f"/api/v1/coffee/purchase-sources/{sid}").json()
@@ -100,3 +112,59 @@ def test_invoice_correction_updates_dispatched_sales_and_preserves_payment(ctx, 
     assert {ln["account_code"]: Decimal(ln["base_debit"]) - Decimal(ln["base_credit"]) for ln in correction[0]["lines"]} == {"1405": Decimal("12"), "6401": Decimal("-12")}
     assert c.post(path, json={"expected_purchase_amount": "1000.00", "expected_invoice_amount": "980.00"}).status_code == 409
     assert c.post(f"/api/v1/ledger/journals/{correction[0]['id']}/reverse", json={"reversal_date": "2026-12-12", "reason": "测试保护"}).status_code == 409
+
+
+def test_consumable_invoice_correction_preserves_packaging_quantity(ctx, pg_client):
+    db, _, entity, actor = ctx
+    c = pg_client
+    c.app.dependency_overrides[get_current_user] = lambda: actor
+    suffix = secrets.token_hex(3).upper()
+    eid = entity.id
+    def post(path, data=None):
+        r = c.post(path, json=data)
+        assert r.status_code in (200, 201), r.text
+        return r.json()
+    post("/api/v1/ledger/periods", {"entity_id": eid, "period_ym": "2026-12"})
+    wh = post("/api/v1/coffee/warehouses", {"entity_id": eid, "code": "PACK-" + suffix,
+        "name": "耗材测试仓"})["id"]
+    def item(kind, mode):
+        return post("/api/v1/coffee/items", {"entity_id": eid, "sku_code": kind + "-" + suffix,
+            "name": kind, "item_type": kind, "uom_code": "pcs", "packaging_mode": mode,
+            "logical_warehouse_id": wh})
+    con, fin = item("consumable", "none"), item("finished", "bom")
+    post("/api/v1/coffee/packaging-boms", {"entity_id": eid, "finished_item_id": fin["id"],
+        "consumable_item_id": con["id"], "qty_per_unit": "1"})
+    def receipt(it, qty, unit, day):
+        r = post("/api/v1/coffee/direct-goods-receipts", {"entity_id": eid, "warehouse_id": wh,
+            "receipt_date": day, "source": {"platform_code": "pdd", "platform_order_no": it["sku_code"],
+            "paid_amount": str(Decimal(qty) * Decimal(unit))}, "lines": [{"item_id": it["id"],
+            "qty_received": qty, "unit_cost": unit}]})
+        post(f"/api/v1/coffee/direct-goods-receipts/{r['id']}/confirm")
+        return r
+    source = receipt(con, "100", "10", "2026-12-10")
+    receipt(fin, "60", "20", "2026-12-11")
+    sid = source["purchase_source_id"]
+    inv = post("/api/v1/treasury/invoices/input", {"entity_id": eid, "invoice_no": "PACKINV-" + suffix,
+        "invoice_type": "数电普通发票", "issue_date": "2026-12-12", "counterparty_name": "测试供应商",
+        "currency_code": "CNY", "exchange_rate": "1", "lines": [{"item_name": "包装耗材",
+        "tax_rate": "0", "amount_excl_tax": "980.00", "tax_amount": "0"}]})
+    business_line = next(x["id"] for x in c.get("/api/v1/foundation/business-lines").json() if x["code"] == "coffee")
+    a = c.put(f"/api/v1/business-bridge/finance/invoices/{inv['id']}/allocations", json={
+        "version": 0, "reason": "测试耗材成本", "splits": [{"business_line_id": business_line, "net": "980.00", "tax": "0"}]})
+    assert a.status_code == 200, a.text
+    post(f"/api/v1/coffee/purchase-sources/{sid}/finance-links", {"link_kind": "invoice",
+        "target_id": inv["id"], "linked_amount": "980.00", "match_basis": "测试全额到票"})
+    result = post(f"/api/v1/coffee/purchase-sources/{sid}/correct-cost", {
+        "expected_purchase_amount": "1000.00", "expected_invoice_amount": "980.00"})
+    assert result["summary"]["invoice_status"] == "linked"
+    lots = c.get(f"/api/v1/coffee/lots?entity_id={eid}").json()
+    packaging = next(lot for lot in lots if lot["item_id"] == con["id"])
+    finished = next(lot for lot in lots if lot["item_id"] == fin["id"])
+    assert Decimal(packaging["remaining_qty"]) == Decimal("40")
+    assert Decimal(packaging["unit_cost"]) == Decimal("9.8")
+    assert Decimal(finished["remaining_qty"]) == Decimal("60")
+    assert Decimal(finished["unit_cost"]) == Decimal("20")
+    moves = c.get(f"/api/v1/coffee/inventory/movements?entity_id={eid}&item_id={con['id']}&movement_type=packaging_use").json()
+    assert len(moves) == 1
+    assert Decimal(moves[0]["qty_delta"]) == Decimal("-60")
+    assert Decimal(moves[0]["total_cost"]) == Decimal("588")
