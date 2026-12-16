@@ -48,7 +48,7 @@ export async function loadTasks() {
   for (const row of rows) {
     const batch = row.batch;
     if (!batch || batch.batch_type === "archive_raw") continue;
-    filesWithBatch.add(row.file.id);
+    if (batch.status !== "rejected" || batch.summary_json.processing_outcome !== "manual_cleanup") filesWithBatch.add(row.file.id);
     const kind = batch.batch_type.replace(/^invoice_register_/, "invoice_");
     if (!Object.hasOwn(categories, kind)) continue;
     tasks.set("b"+batch.id, {...row, kind: kind as BusinessType});
@@ -73,3 +73,4 @@ export async function ensureBusinessBatch(file: EvidenceFileItem, kind: Business
   if (existing.status === "uploaded") await l1Api.mapImportBatch(existing.id, kind);
   return ["uploaded", "mapped"].includes(existing.status) ? l1Api.validateImportBatch(existing.id) : existing;
 }
+

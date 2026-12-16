@@ -602,8 +602,8 @@ export const NAV_DOMAINS: NavDomain[] = [
           },
           {
             path: "/foundation/data-rebuild",
-            label: "业务数据重建",
-            subtitle: "保留原始凭证，先检查影响，再按导入批次事务化重建",
+            label: "数据清理与重建",
+            subtitle: "按原件分类手动清理加工数据，保留原始凭证与基础档案",
             icon: ic(SwapOutlined),
             domainKey: "system",
             domainLabel: "系统",
@@ -676,3 +676,4 @@ export function findDomainByPath(pathname: string): NavDomain {
 }
 
 export { AlertOutlined };
+

@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.storage import StorageBackend
-from app.modules.data_rebuild import service
+from app.modules.data_rebuild import cleanup, service
 from app.modules.evidence.router import get_storage
 from app.modules.foundation.deps import CurrentUser, require_roles
 
@@ -53,3 +53,37 @@ def execute(payload: ExecuteRequest, db: Session = Depends(get_db),
 def reset_business_data(payload: ResetBusinessDataRequest, db: Session = Depends(get_db),
                         actor: CurrentUser = Depends(require_roles("owner"))):
     return service.reset_business_data(db, confirmation=payload.confirmation, actor=actor)
+
+
+
+class CleanupScope(BaseModel):
+    entity_id: int = Field(gt=0)
+    category: Literal["sales_ledger", "purchase_finished", "purchase_consumable", "bank", "input", "output"]
+    file_ids: list[int] = Field(min_length=1, max_length=20)
+
+
+class CleanupRequest(CleanupScope):
+    fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
+    confirmation: str = Field(max_length=32)
+    reason: str = Field(min_length=1, max_length=500)
+    source_backup_confirmed: Literal[True]
+
+
+@router.get("/cleanup/files")
+def cleanup_files(category: Literal["sales_ledger", "purchase_finished", "purchase_consumable", "bank", "input", "output"],
+                  entity_id: int = Query(gt=0), after_id: int = Query(default=0, ge=0),
+                  db: Session = Depends(get_db),
+                  _: CurrentUser = Depends(require_roles("owner"))):
+    return cleanup.list_files(db, entity_id, category, after_id)
+
+
+@router.post("/cleanup/preview")
+def cleanup_preview(payload: CleanupScope, db: Session = Depends(get_db),
+                    _: CurrentUser = Depends(require_roles("owner"))):
+    return cleanup.preview(db, payload.entity_id, payload.category, payload.file_ids)
+
+
+@router.post("/cleanup/execute")
+def cleanup_execute(payload: CleanupRequest, db: Session = Depends(get_db),
+                    actor: CurrentUser = Depends(require_roles("owner"))):
+    return cleanup.execute(db, **payload.model_dump(), actor=actor)
