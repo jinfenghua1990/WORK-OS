@@ -1721,15 +1721,11 @@ OUTBOUND_COLUMNS = ("实际出库数量", "实际发货数量", "出库数量", 
 
 
 def sales_dispatch_qty(order, line):
-    # Older files without an outbound column used the sold quantity. Explicit zero means no shipment.
+    # A sales quantity or completed order is not proof of shipment. Explicit zero stays zero.
     actual = line.actual_outbound_qty or Decimal("0")
     if actual < 0 or actual > line.qty:
         raise AppError("INVALID_OUTBOUND_QTY", f"{order.order_no} 第 {line.line_no} 行实发数量超出范围", status_code=409)
-    if actual or any(col in (order.raw_31_json or {}) for col in OUTBOUND_COLUMNS):
-        return actual
-    if any(word in order.order_status for word in ("未发货", "待发货", "待付款", "未付款", "待出库", "未出库")):
-        return Decimal("0")
-    return line.qty
+    return actual
 
 
 def _classify_order_dispatch_status(raw_status: str) -> str:
@@ -1848,6 +1844,9 @@ def create_sales_order_ledger(
         qty = quantize_qty(ln.qty, decimal_places=dp, field_name="qty")
         if qty <= Decimal("0"):
             raise AppError("INVALID_QTY", f"第 {idx} 行销售数量必须大于 0", status_code=400)
+        actual = quantize_qty(ln.actual_outbound_qty, decimal_places=dp, field_name="actual_outbound_qty")
+        if actual != ln.actual_outbound_qty or not 0 <= actual <= qty:
+            raise AppError("INVALID_OUTBOUND_QTY", f"第 {idx} 行实发数量无效", status_code=400)
         up = quantize_price(ln.unit_price)
         la = quantize_money(ln.line_amount if ln.line_amount > Decimal("0") else qty * up, minor_unit=base_minor)
         tot_sales += la
@@ -1858,6 +1857,7 @@ def create_sales_order_ledger(
                 goods_name=(ln.goods_name or (it.name if it else "")).strip(),
                 item_id=it.id if it else None,
                 qty=qty,
+                actual_outbound_qty=actual,
                 unit_price=up,
                 line_amount=la,
             )
@@ -2183,13 +2183,18 @@ def dispatch_sales_orders(
             skipped_cnt += 1
             continue
 
-        disp_date = so.ship_date or payload.dispatch_date or so.order_date
-
         lines = db.execute(
             select(SalesOrderLedgerLine).where(SalesOrderLedgerLine.sales_order_id == so.id).order_by(SalesOrderLedgerLine.line_no)
         ).scalars().all()
         quantities = [(line, sales_dispatch_qty(so, line)) for line in lines]
         if not any(q for _, q in quantities):
+            skipped_cnt += 1
+            continue
+        # For unattended batches, only a recorded shipment date is authoritative.
+        disp_date = so.ship_date or (payload.dispatch_date if payload.sales_order_ids else None)
+        if not disp_date:
+            if payload.sales_order_ids:
+                raise AppError("SALES_DISPATCH_DATE_REQUIRED", f"销售单 {so.order_no} 缺少实际出库日期", status_code=409)
             skipped_cnt += 1
             continue
         ledger_service.ensure_period_open(db, entity.id, disp_date)
@@ -2356,6 +2361,7 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
     ).scalars().all()
     dispatches = db.execute(select(SalesDispatch).where(SalesDispatch.sales_order_id.in_(so_ids))).scalars().all()
     disp_map = {d.sales_order_id: sd for d, sd in zip(dispatches, serialize_sales_dispatches(db, list(dispatches)))}
+    dispatch_facts = {d.sales_order_id: d for d in dispatches}
     movements = db.execute(
         select(InventoryMovement).where(
             InventoryMovement.source_type == "sales_order",
@@ -2374,8 +2380,15 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
     for consumption in consumptions:
         consumption_map.setdefault(consumption.movement_id, []).append(consumption)
     invalid_movements: set[tuple[int, int, int | None]] = set()
+    unverified_orders: set[int] = set()
     for movement in movements:
         order_id = int(movement.source_id or 0)
+        dispatch = dispatch_facts.get(order_id)
+        if (not dispatch or movement.entity_id != dispatch.entity_id
+                or movement.warehouse_id != dispatch.warehouse_id
+                or movement.movement_date != dispatch.dispatch_date or movement.qty_delta >= 0):
+            unverified_orders.add(order_id)
+            continue
         key = (order_id, movement.item_id, movement.source_line_id)
         if movement.is_negative_stock or movement.shortage_qty > 0:
             invalid_movements.add(key)
@@ -2403,6 +2416,7 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
     lines_map: dict[int, list[SalesOrderLineOut]] = {}
     totals_map: dict[int, dict[str, Decimal | int]] = {}
     cancelled_order_ids = {row.id for row in rows if row.dispatch_status == "skipped_cancelled"}
+    explicit_qty_orders = {row.id for row in rows if any(col in (row.raw_31_json or {}) for col in OUTBOUND_COLUMNS)}
     occurrences = Counter((line.sales_order_id, line.item_id, None) for line in lines)
     legacy_totals = {}
     for line in lines:
@@ -2421,9 +2435,9 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
             # Keep historical quantities proportional, without inventing batch costs or profit.
             movement_qty = movement_qty * ln.qty / legacy_totals[legacy_key]
         imported_actual_qty = ln.actual_outbound_qty or Decimal("0")
-        actual_qty = imported_actual_qty if imported_actual_qty > 0 else movement_qty
+        actual_qty = imported_actual_qty if imported_actual_qty > 0 or ln.sales_order_id in explicit_qty_orders else movement_qty
         cost_valid = (actual_qty > 0 and actual_qty <= ln.qty and movement_qty == actual_qty
-                      and key not in invalid_movements and not ambiguous)
+                      and key not in invalid_movements and not ambiguous and ln.sales_order_id not in unverified_orders)
         # Full-order revenue cannot be attributed to a partial shipment without real settlement detail.
         full_line = actual_qty == ln.qty and ln.sales_order_id not in cancelled_order_ids
         gross_profit = ln.line_amount - fifo_cost if cost_valid and full_line else None
@@ -2453,9 +2467,11 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
         totals["sku"].add(ln.sku_code)
         if cost_valid:
             totals["cost"] = Decimal(totals["cost"]) + fifo_cost
-        elif actual_qty > 0 or movement_qty > 0:
+        elif actual_qty > 0 or movement_qty > 0 or ln.sales_order_id in unverified_orders:
             totals["cost_complete"] = False
-        if ambiguous or not ln.item_id or ln.sku_code == "UNKNOWN" or actual_qty > ln.qty or (actual_qty > 0 and not cost_valid):
+        if (ambiguous or not ln.item_id or ln.sku_code == "UNKNOWN" or actual_qty > ln.qty
+                or ln.sales_order_id in unverified_orders or (actual_qty > 0 and not cost_valid)
+                or (movement_qty > 0 and not cost_valid)):
             totals["error"] = True
         if gross_profit is None:
             totals["complete"] = False

@@ -139,8 +139,8 @@ def test_duplicate_sku_lines_and_fifo_rounding(stock):
     c, eid, wh, it = stock
     receive(stock, 3, "0.333333")
     so = c.post(API + "/sales-orders", json=dict(
-        entity_id=eid, order_no=secrets.token_hex(6), order_date="2026-12-09",
-        lines=[dict(sku_code=it["sku_code"], qty="1", unit_price="2.00") for _ in range(3)]))
+        entity_id=eid, order_no=secrets.token_hex(6), order_date="2026-12-09", ship_date="2026-12-09",
+        lines=[dict(sku_code=it["sku_code"], qty="1", actual_outbound_qty="1", unit_price="2.00") for _ in range(3)]))
     assert so.is_success, so.text
     dispatch = c.post(API + "/sales-orders/dispatch", json=dict(entity_id=eid, warehouse_id=wh))
     assert dispatch.json()["total_cogs_cost"] == "1.00"
@@ -171,33 +171,26 @@ def test_erp_invalid_and_atomic_confirm(stock):
     assert c.get(API + f"/lots?entity_id={eid}").json() == []
 
 
-def test_backfill_does_not_repeat_or_leak_when_journal_fails(stock, monkeypatch):
+def test_legacy_backfill_cannot_post_without_dispatch_document(stock):
     import runpy
     from pathlib import Path
-    from contextlib import contextmanager
 
-    from app.core.database import get_db
     c, eid, wh, it = stock
     receive(stock, 5, 3)
     result = c.post(API + "/sales-orders", json=dict(
         entity_id=eid, order_no=secrets.token_hex(6), order_date="2026-12-09",
-        lines=[dict(sku_code=it["sku_code"], qty="2", unit_price="7")]))
+        ship_date="2026-12-09",
+        lines=[dict(sku_code=it["sku_code"], qty="2", actual_outbound_qty="2", unit_price="7")]))
     assert result.is_success
     module = runpy.run_path(str(Path(__file__).resolve().parents[2] / "scripts/backfill_sales_outbound.py"))
     execute = module["main"]
-    execute.__globals__.update(WAREHOUSE_ID=wh, APPLY=True,
-                              SessionLocal=contextmanager(c.app.dependency_overrides[get_db]))
-    with monkeypatch.context() as patch:
-        def fail(*args, **kwargs):
-            raise RuntimeError("Simulated journal failure")
-
-        patch.setattr(module["ledger_service"], "create_journal_entry", fail)
-        assert execute() == 2
+    execute.__globals__["APPLY"] = True
+    assert execute() == 2
     assert c.get(API + f"/lots?entity_id={eid}").json()[0]["remaining_qty"] == "5"
-    assert execute() == 0
-    assert execute() == 0
-    result = c.post(API + "/sales-orders/dispatch", json=dict(entity_id=eid, warehouse_id=wh))
-    assert result.json()["dispatched_count"] == 0
+    for expected in (1, 0):
+        dispatched = c.post(API + "/sales-orders/dispatch", json=dict(entity_id=eid, warehouse_id=wh))
+        assert dispatched.is_success, dispatched.text
+        assert dispatched.json()["dispatched_count"] == expected
     assert c.get(API + f"/lots?entity_id={eid}").json()[0]["remaining_qty"] == "3"
 
 

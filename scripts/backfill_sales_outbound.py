@@ -1,25 +1,13 @@
-"""Backfill sales outbound movements + monthly cost-of-goods journals.
+"""Historical dry-run only. No stock or journals may be posted by this script.
 
-The sales ledger holds 4,926 orders / 8,473 lines imported without any outbound
-movements: every lot is untouched and actual_outbound_qty is 0. This replays
-FIFO outbound per order (rule updated 2026-12-12: negative stock is allowed and
-priced at the SKU's latest purchase cost), then posts one monthly cost-of-goods
-journal: DR 6401 主营业务成本 / CR 1405 库存商品.
-
-Dry run executes the full simulation and rolls back, so the reported cost is real.
-
-Usage:
-    backend/.venv/Scripts/python.exe scripts/backfill_sales_outbound.py            # dry run
-    backend/.venv/Scripts/python.exe scripts/backfill_sales_outbound.py --apply    # write
+The old monthly replay did not create the required per-order SalesDispatch record.
+Use the normal sales dispatch API with verified actual quantities and dates for posting.
 """
 
 from __future__ import annotations
 
-import calendar
-import hashlib
 import sys
 from collections import defaultdict
-from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
@@ -38,34 +26,16 @@ from app.modules.coffee.models import (
 from app.modules.coffee.service import _execute_outbound_fifo, sales_dispatch_qty, _check_inventory_period
 from app.modules.foundation.deps import CurrentUser
 from app.modules.foundation.models import Currency, Entity, User
-from app.modules.ledger import service as ledger_service
-from app.modules.ledger.models import AccountingPeriod
-from app.modules.ledger.schemas import JournalEntryCreateRequest, JournalLineIn
 
 APPLY = "--apply" in sys.argv
 WAREHOUSE_ID = 1
 OUTBOUND_STATUSES = ("已完成", "发货在途")
-COGS_ACCOUNT = "6401"
-INVENTORY_ACCOUNT = "1405"
-
-
-def ensure_period(db, entity_id: int, target: date, actor: CurrentUser) -> tuple[AccountingPeriod, bool]:
-    ym = target.strftime("%Y-%m")
-    period = db.execute(
-        select(AccountingPeriod).where(
-            AccountingPeriod.entity_id == entity_id,
-            AccountingPeriod.period_ym == ym,
-        )
-    ).scalar_one_or_none()
-    if period:
-        return period, False
-    period = AccountingPeriod(entity_id=entity_id, period_ym=ym, status="open", created_by=actor.id)
-    db.add(period)
-    db.flush()
-    return period, True
 
 
 def main() -> int:
+    if APPLY:
+        print("ERROR: legacy replay cannot create verified sales dispatch documents; use the normal dispatch API.")
+        return 2
     with SessionLocal() as db:
         warehouse = db.get(Warehouse, WAREHOUSE_ID)
         if not warehouse or not warehouse.is_active:
@@ -106,7 +76,6 @@ def main() -> int:
 
         monthly_cost: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
         monthly_qty: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
-        monthly_ids = defaultdict(list)
         done = skipped = failed = 0
         neg_orders = 0
         total_cost = Decimal("0")
@@ -133,7 +102,10 @@ def main() -> int:
                 skipped += 1
                 continue
 
-            out_date = order.ship_date or order.order_date
+            out_date = order.ship_date
+            if out_date is None:
+                skipped += 1
+                continue
             ym = out_date.strftime("%Y-%m")
             order_cost = Decimal("0")
             order_qty = Decimal("0")
@@ -175,7 +147,6 @@ def main() -> int:
                         skipped += 1
                         continue
                     order.dispatch_status = "dispatched"
-                monthly_ids[ym].append(order.id)
                 monthly_cost[ym] += order_cost
                 monthly_qty[ym] += order_qty
                 total_cost += order_cost
@@ -207,74 +178,9 @@ def main() -> int:
             db.rollback()
             print("No changes saved because order replay failed.")
             return 2
-        if not APPLY:
-            db.rollback()
-            print("-" * 100)
-            print("DRY-RUN: all movements rolled back, nothing written.")
-            return 0
-
-        cogs_acc = ledger_service.get_account_by_code(db, COGS_ACCOUNT)
-        inv_acc = ledger_service.get_account_by_code(db, INVENTORY_ACCOUNT)
-        posted = 0
-        created_periods: list[str] = []
+        db.rollback()
         print("-" * 100)
-        for ym in sorted(monthly_cost):
-            cost = monthly_cost[ym]
-            if cost <= Decimal("0"):
-                continue
-            year, month = int(ym[:4]), int(ym[5:7])
-            entry_date = date(year, month, calendar.monthrange(year, month)[1])
-            try:
-                period, created = ensure_period(db, entity.id, entry_date, actor)
-                if created:
-                    created_periods.append(period.period_ym)
-                batch = hashlib.sha256(",".join(map(str, monthly_ids[ym])).encode()).hexdigest()[:24]
-                je = ledger_service.create_journal_entry(
-                    db,
-                    JournalEntryCreateRequest(
-                        entity_id=entity.id,
-                        entry_date=entry_date,
-                        entry_type="auto",
-                        description=f"{ym} 销售出库成本结转（FIFO）",
-                        source_type="sales_cogs",
-                        source_id=ym,
-                        idempotency_key=f"cogs:{entity.id}:{ym}:{batch}",
-                        lines=[
-                            JournalLineIn(
-                                account_id=cogs_acc.id,
-                                memo=f"{ym} 主营业务成本",
-                                currency_code=entity.base_currency,
-                                orig_debit=cost,
-                                orig_credit=Decimal("0"),
-                                exchange_rate=Decimal("1"),
-                            ),
-                            JournalLineIn(
-                                account_id=inv_acc.id,
-                                memo=f"{ym} 库存商品结转",
-                                currency_code=entity.base_currency,
-                                orig_debit=Decimal("0"),
-                                orig_credit=cost,
-                                exchange_rate=Decimal("1"),
-                            ),
-                        ],
-                    ),
-                    actor,
-                    auto_post=True,
-                    commit=False,
-                )
-                posted += 1
-                print(f"Prepared COGS {ym} je={je.entry_no} cost={cost}")
-            except Exception as exc:  # noqa: BLE001
-                db.rollback()
-                print(f"FAIL COGS {ym}: {type(exc).__name__}: {exc}")
-                return 2
-
-        db.commit()
-
-        print("-" * 100)
-        print(f"done: movements={done} cogs_journals={posted} total_cost={total_cost}")
-        if created_periods:
-            print("periods created:", ", ".join(sorted(set(created_periods))))
+        print("DRY-RUN: all movements rolled back, nothing written.")
         return 0
 
 

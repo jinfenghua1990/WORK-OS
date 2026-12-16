@@ -113,10 +113,10 @@ def test_stage5_31col_sales_ledger_dedup_status_filter_and_po_cost_dispatch(stag
     # 1. Import 31-col Sales Ledger CSV with bogus external '货品成本=999.00' (MUST BE IGNORED!)
     # Includes: 已完成 (6), 发货在途 (6 -> triggers -2 negative stock), 已取消 (50 -> MUST BE SKIPPED)
     sales_csv = (
-        "订单号,下单时间,平台,店铺,订单状态,货品编码,货品名称,数量,实付金额,货品成本\n"
-        f"SO-{suffix}-01,2026-02-10,天猫,咖啡旗舰店,已完成,{sku_code},意式浓缩豆,6,300.00,999.00\n"
-        f"SO-{suffix}-02,2026-02-11,京东,咖啡自营店,发货在途,{sku_code},意式浓缩豆,6,300.00,888.00\n"
-        f"SO-{suffix}-03,2026-02-12,天猫,咖啡旗舰店,已取消,{sku_code},意式浓缩豆,50,2500.00,777.00\n"
+        "订单号,下单时间,平台,店铺,订单状态,货品编码,货品名称,数量,实付金额,货品成本,实际出库数量,实际出库日期\n"
+        f"SO-{suffix}-01,2026-02-10,天猫,咖啡旗舰店,已完成,{sku_code},意式浓缩豆,6,300.00,999.00,6,2026-02-10\n"
+        f"SO-{suffix}-02,2026-02-11,京东,咖啡自营店,发货在途,{sku_code},意式浓缩豆,6,300.00,888.00,6,2026-02-11\n"
+        f"SO-{suffix}-03,2026-02-12,天猫,咖啡旗舰店,已取消,{sku_code},意式浓缩豆,50,2500.00,777.00,0,\n"
     ).encode("utf-8-sig")
 
     up = client.post(

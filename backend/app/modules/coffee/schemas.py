@@ -404,10 +404,11 @@ class SalesOrderLineIn(StrictDecimalModel):
     sku_code: str = Field(min_length=1, max_length=128)
     goods_name: str = Field(default="", max_length=255)
     qty: Decimal | str
+    actual_outbound_qty: Decimal | str = Decimal("0")
     unit_price: Decimal | str = Decimal("0")
     line_amount: Decimal | str = Decimal("0")
 
-    @field_validator("qty", "unit_price", "line_amount", mode="before")
+    @field_validator("qty", "actual_outbound_qty", "unit_price", "line_amount", mode="before")
     @classmethod
     def _v_dec(cls, v: object) -> Decimal:
         return parse_decimal(v, field_name="sales_line_decimal")
