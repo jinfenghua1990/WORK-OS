@@ -644,6 +644,15 @@ def test_selective_three_layer_cleanup(ctx, monkeypatch, layers):
     assert old_chunks
     plan = layer_cleanup.preview(db, storage, entity.id, "sales_ledger", [fid], layers)
     assert plan["can_cleanup"], plan
+    if "originals" in layers:
+        def unavailable():
+            raise RuntimeError("test cleanup account offline")
+        with monkeypatch.context() as patch:
+            patch.setattr(layer_cleanup, "_originals_cleanup_engine", unavailable)
+            blocked = layer_cleanup.preview(db, storage, entity.id, "sales_ledger", [fid], layers)
+            assert not blocked["can_cleanup"]
+            assert storage.exists(key)
+            assert db.get(ImportBatch, batch.id) is not None
     args = dict(entity_id=entity.id,category="sales_ledger",file_ids=[fid],layers=layers,
         fingerprint=plan["fingerprint"],confirmation=layer_cleanup.CONFIRMATION,
         reason="隔离测试",source_backup_confirmed=True,actor=actor)
@@ -670,3 +679,24 @@ def test_selective_three_layer_cleanup(ctx, monkeypatch, layers):
             ef = db.get(EvidenceFile,fid)
         replay = evidence.process_archived_evidence_file(db, storage, evidence_file=ef, batch_type="sales_ledger", actor=actor)
         assert replay.status=="posted" and replay.id not in bids
+
+
+@pytest.mark.parametrize("name, project, allowed", [
+    ("workos_originals_cleanup", "zkklsljbsnxxdjaydbxt", True),
+    ("workos_originals_app", "zkklsljbsnxxdjaydbxt", False),
+    ("workos_originals_migrator", "zkklsljbsnxxdjaydbxt", False),
+    ("workos_originals_cleanup", "moltgkfigzzpnpcbhmxt", False),
+])
+def test_cleanup_target_is_distinct_and_limited_to_originals(name, project, allowed):
+    from sqlalchemy.engine import make_url
+    from app.core.deployment_targets import validate_raw_cleanup_target
+
+    runtime = make_url(
+        "postgresql+psycopg://workos_originals_app@db.zkklsljbsnxxdjaydbxt.supabase.co/postgres?sslmode=require"
+    )
+    candidate = f"postgresql+psycopg://{name}@db.{project}.supabase.co/postgres?sslmode=require"
+    if allowed:
+        assert validate_raw_cleanup_target(candidate, runtime).username == name
+    else:
+        with pytest.raises(ValueError):
+            validate_raw_cleanup_target(candidate, runtime)

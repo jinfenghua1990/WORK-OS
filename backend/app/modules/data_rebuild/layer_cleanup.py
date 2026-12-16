@@ -12,12 +12,13 @@ import logging
 from sqlalchemy import delete, func, select, tuple_
 from app.core.config import get_settings
 from app.core.errors import AppError
+from app.core.deployment_targets import check_raw_cleanup_permissions
 from app.core.archive_layout import GROUPS
 from app.modules.data_rebuild import cleanup
 from app.modules.data_rebuild.service import _json
 from app.modules.evidence import removal
 from app.modules.evidence.models import EvidenceFile, EvidenceLink, ImportBatch, ImportRawRow, ImportStagedRow
-from app.modules.evidence.raw_db import chunks, digest, serialize, get_raw_engine
+from app.modules.evidence.raw_db import chunks, digest, serialize, get_raw_engine, get_raw_cleanup_engine
 from app.modules.foundation.models import Entity
 from app.modules.foundation.service import write_audit_log
 
@@ -93,6 +94,15 @@ def _raw_plan(db, files):
     return bids, rows, engine, found
 
 
+def _originals_cleanup_engine():
+    settings = get_settings()
+    engine = get_raw_cleanup_engine(settings)
+    if settings.app_env != "test":
+        with engine.connect() as conn:
+            check_raw_cleanup_permissions(conn)
+    return engine
+
+
 def preview(db, storage, entity_id, category, file_ids, layers):
     layers = sorted(set(layers))
     if not layers or not set(layers).issubset(LAYERS):
@@ -113,6 +123,11 @@ def preview(db, storage, entity_id, category, file_ids, layers):
         bids, rows, _, found = _raw_plan(db, files)
         raw_rows, batch_count = len(rows), len(bids)
         raw_keys = [r.sha256 for r in found]
+        if found:
+            try:
+                _originals_cleanup_engine()
+            except Exception:
+                blockers.append("Originals cleanup account unavailable; no selected layers will be changed")
     objects = []
     if "r2" in layers:
         for f in files:
@@ -190,11 +205,11 @@ def execute(db, storage, *, entity_id, category, file_ids, layers, fingerprint,
                     cleanup.fail("清理期间产生新业务或关联，停止后续清理，请重新预览")
             if "originals" in selected:
                 current = "originals"
-                bids, rows, engine, found = _raw_plan(db, files)
+                bids, rows, _, found = _raw_plan(db, files)
                 if raw_identity != (bids, [row.id for row in rows], [row.sha256 for row in found]):
                     cleanup.fail("原始批次或分块在清理期间变化，请重新预览")
-                if engine is not None and found:
-                    with engine.begin() as conn:
+                if found:
+                    with _originals_cleanup_engine().begin() as conn:
                         for row in found:
                             conn.execute(delete(chunks).where(chunks.c.sha256 == row.sha256,
                                 chunks.c.batch_id == row.batch_id, chunks.c.batch_token == row.batch_token))
