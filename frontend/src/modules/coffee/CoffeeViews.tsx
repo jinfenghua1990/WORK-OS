@@ -620,8 +620,8 @@ export function CoffeeSalesPage({ onNotify, detailMode = false }: CoffeePageProp
         </div> : <div style={{ padding: "0", display: "flex", gap: 16, whiteSpace: "nowrap" }}>
           <span>销售单 {filteredOrders.length} 单 · 明细 {lineCount} 行</span>
           <span>销量 {summary.qty} · 实际出库 {summary.outbound}</span>
-          <span>订单金额 ¥{summary.orderAmount} · 明细金额 ¥{summary.lineAmount} · 差额 ¥{summary.difference}</span>
-          <span>出库成本 {summary.cost === null ? "待核对" : "¥" + summary.cost} · 订单毛利 {summary.profit === null ? "待核对" : "¥" + summary.profit}</span>
+          <span>订单金额 <b className="wos-value-income">¥{summary.orderAmount}</b> · 明细金额 <b className="wos-value-income">¥{summary.lineAmount}</b> · 差额 <span className={Number(summary.difference) === 0 ? "" : "wos-value-review"}>¥{summary.difference}</span></span>
+          <span>出库成本 <b className={summary.cost === null ? "wos-value-review" : "wos-value-cost"}>{summary.cost === null ? "待核对" : "¥" + summary.cost}</b> · 订单毛利 <b className={summary.profit === null ? "wos-value-review" : Number(summary.profit) < 0 ? "wos-value-negative" : "wos-value-positive"}>{summary.profit === null ? "待核对" : "¥" + summary.profit}</b></span>
         </div>}
         {search.trim() && <div style={{padding:"0",color:"var(--text-muted)"}}>SKU / 商品搜索按匹配订单保留全部明细，两页统计口径一致。</div>}
           </div>
@@ -631,7 +631,7 @@ export function CoffeeSalesPage({ onNotify, detailMode = false }: CoffeePageProp
             <CloudSyncOutlined /> 同步ERP销售数据
           </button>}
           <button className="btn" onClick={() => void loadAll()}><ReloadOutlined /> 刷新</button>
-          <button className="btn" disabled={!scopeReady} onClick={exportOrders}>导出</button>
+          <button className="btn btn-export" disabled={!scopeReady} onClick={exportOrders}>导出</button>
         </div>
       </div>
 
@@ -705,12 +705,12 @@ export function CoffeeSalesPage({ onNotify, detailMode = false }: CoffeePageProp
             { key: "sales_source", label: "销售来源", render: (order) => order.sales_source || "—" },
             { key: "total_qty", label: "销售总数量", align: "right", render: (order) => <span className="mono-num">{order.total_qty}</span> },
             { key: "sku_count", label: "SKU种类", align: "right", render: (order) => <span className="mono-num">{order.sku_count}</span> },
-            { key: "total_sales_amount", label: "订单金额", align: "right", render: (order) => <span className="mono-num">{order.total_sales_amount}</span> },
+            { key: "total_sales_amount", label: "订单金额", align: "right", render: (order) => <span className="mono-num wos-value-income">{order.total_sales_amount}</span> },
             { key: "actual_outbound_qty", label: "实际出库数量", align: "right", render: (order) => <span className="mono-num">{Number(order.actual_outbound_qty) > 0 ? order.actual_outbound_qty : "—"}</span> },
             { key: "fifo_cost_total", label: "出库成本", align: "right", render: (order) => order.fifo_cost_total ?? "待核对" },
             { key: "amount_difference", label: "金额差异", align: "right", render: (order) => Number(order.amount_difference ?? 0) === 0 ? "—" : <span title="订单金额与商品明细合计的差额">{order.amount_difference}</span> },
             { key: "dispatch_status", label: "出库状态", render: renderStatus },
-            { key: "gross_profit", label: "销售毛利", align: "right", render: (order) => order.gross_profit === null ? (order.dispatch_status === "partial" ? "待全部出库" : "待核对") : <span className="mono-num">{order.gross_profit}</span> },
+            { key: "gross_profit", label: "销售毛利", align: "right", render: (order) => order.gross_profit === null ? (order.dispatch_status === "partial" ? "待全部出库" : "待核对") : <span className={`mono-num ${Number(order.gross_profit) < 0 ? "wos-value-negative" : "wos-value-positive"}`}>{order.gross_profit}</span> },
             { key: "gross_margin", label: "毛利率", align: "right", render: (order) => order.gross_margin === null ? "—" : `${(Number(order.gross_margin) * 100).toFixed(2)}%` },
           ]}
         />}
@@ -740,7 +740,7 @@ export function CoffeeSalesPage({ onNotify, detailMode = false }: CoffeePageProp
               { key: "goods_name", label: "商品名称", render: (line) => line.goods_name || "—" },
               { key: "qty", label: "销售数量", align: "right", render: (line) => <span className="mono-num">{line.qty}</span> },
               { key: "unit_price", label: "实际成交单价", align: "right", render: (line) => <span className="mono-num">{line.unit_price}</span> },
-              { key: "line_amount", label: "实际成交金额", align: "right", render: (line) => <span className="mono-num">{line.line_amount}</span> },
+              { key: "line_amount", label: "实际成交金额", align: "right", render: (line) => <span className="mono-num wos-value-income">{line.line_amount}</span> },
               { key: "actual_outbound_qty", label: "实际出库数量", align: "right", render: (line) => <span className="mono-num">{Number(line.actual_outbound_qty) > 0 ? line.actual_outbound_qty : "—"}</span> },
               { key: "fifo_unit_cost", label: "出库单位成本", align: "right", render: (line) => line.fifo_unit_cost ?? "待出库" },
               { key: "fifo_cost_total", label: "出库成本", align: "right", render: (line) => line.fifo_cost_total ?? "待出库" },

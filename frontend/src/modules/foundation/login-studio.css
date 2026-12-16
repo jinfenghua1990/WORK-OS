@@ -11,7 +11,7 @@
   min-height: 100vh;
   min-height: 100dvh;
   background: #f4f4ef;
-  font-family: "Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif;
+  font-family: var(--wos-font);
   color: #1c2a3c;
 }
 
@@ -34,8 +34,8 @@
   display: flex;
   align-items: center;
   gap: 11px;
-  font-size: 20px;
-  font-weight: 700;
+  font-size: var(--wos-size-title);
+  font-weight: var(--wos-weight-bold);
   color: #ffffff;
 }
 
@@ -48,8 +48,8 @@
   background: #edc780;
   color: #203148;
   border-radius: 8px;
-  font-size: 23px;
-  font-weight: 750;
+  font-size: var(--wos-size-metric);
+  font-weight: var(--wos-weight-bold);
   line-height: 1;
 }
 
@@ -60,7 +60,7 @@
 .studio-login .login-intro p {
   margin: 0;
   font-size: clamp(25px, 3vw, 42px);
-  font-weight: 700;
+  font-weight: var(--wos-weight-bold);
   line-height: 1.3;
   color: #f2faf4;
 }
@@ -188,15 +188,15 @@
 
 .studio-login .login-box h1 {
   margin: 0;
-  font-size: 25px;
-  font-weight: 700;
+  font-size: var(--wos-size-metric);
+  font-weight: var(--wos-weight-bold);
   color: #1c2a3c;
 }
 
 .studio-login .login-hint {
   margin: 5px 0 20px;
   color: #51645b;
-  font-size: 14px;
+  font-size: var(--wos-size-nav);
   line-height: 1.5;
 }
 
@@ -209,8 +209,8 @@
   display: flex;
   align-items: center;
   gap: 5px;
-  font-size: 13px;
-  font-weight: 600;
+  font-size: var(--wos-size-body);
+  font-weight: var(--wos-weight-semibold);
   color: #3d4b5c;
 }
 
@@ -226,7 +226,7 @@
   border-radius: 7px;
   background: #ffffff;
   font: inherit;
-  font-size: 14px;
+  font-size: var(--wos-size-nav);
   color: #1c2a3c;
   outline: none;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
@@ -244,7 +244,7 @@
   border-radius: 7px;
   background: #fdf1f1;
   color: #a83232;
-  font-size: 13px;
+  font-size: var(--wos-size-body);
   line-height: 1.5;
 }
 
@@ -261,8 +261,8 @@
   background: #3557b6;
   color: #ffffff;
   font-family: inherit;
-  font-size: 15px;
-  font-weight: 650;
+  font-size: var(--wos-size-section);
+  font-weight: var(--wos-weight-semibold);
   cursor: pointer;
   transition: background 0.15s ease;
 }
@@ -297,7 +297,7 @@
   }
 
   .studio-login .login-intro p {
-    font-size: 19px;
+    font-size: var(--wos-size-brand);
   }
 
   .studio-login .login-side {

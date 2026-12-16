@@ -1,5 +1,6 @@
 # Stage 1: Build React frontend
 FROM node:22-alpine AS frontend-builder
+RUN apk add --no-cache python3
 WORKDIR /build/frontend
 COPY frontend/package.json frontend/package-lock.json* ./
 RUN npm ci || npm install
