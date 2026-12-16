@@ -87,25 +87,38 @@ def invoice_patches(db: Session, old, children, records):
 
 def _journal_ok(db, order, dispatch, cost, dependencies):
     journals = db.scalars(select(JournalEntry).where(
-        JournalEntry.source_type == "sales_dispatch", JournalEntry.source_id == str(order.id))).all()
+        JournalEntry.source_type.in_(("sales_dispatch", "sales_cost_correction")),
+        JournalEntry.source_id == str(order.id)).order_by(JournalEntry.id)).all()
     dependencies.extend(rows_snapshot(journals))
-    if cost == 0:
-        return dispatch.journal_entry_id is None and not journals
-    if len(journals) != 1 or dispatch.journal_entry_id != journals[0].id:
+    originals = [j for j in journals if j.source_type == "sales_dispatch"]
+    if dispatch.journal_entry_id is None:
+        if originals:
+            return False
+    elif len(originals) != 1 or dispatch.journal_entry_id != originals[0].id:
         return False
-    j = journals[0]
-    if (j.entity_id != order.entity_id or j.status != "posted" or j.entry_date != dispatch.dispatch_date
-            or j.reversed_by_entry_id is not None or j.reverses_entry_id is not None
-            or j.total_base_debit != cost or j.total_base_credit != cost):
-        return False
-    lines = db.execute(select(JournalLine, Account.code).join(Account, Account.id == JournalLine.account_id)
-                       .where(JournalLine.entry_id == j.id).order_by(JournalLine.line_no)).all()
-    dependencies.extend((rows_snapshot([ln])[0], code) for ln, code in lines)
-    actual = sorted((code, ln.base_debit, ln.base_credit, ln.currency_code,
-                     ln.orig_debit, ln.orig_credit, ln.exchange_rate) for ln, code in lines)
-    expected = sorted([("6401", cost, ZERO, "CNY", cost, ZERO, Decimal("1")),
-                       ("1405", ZERO, cost, "CNY", ZERO, cost, Decimal("1"))])
-    return actual == expected
+    signed = ZERO
+    for j in journals:
+        if (j.entity_id != order.entity_id or j.status != "posted" or j.entry_date != dispatch.dispatch_date
+                or j.entry_type != "auto" or j.reversed_by_entry_id is not None or j.reverses_entry_id is not None
+                or j.total_base_debit <= 0 or j.total_base_debit != j.total_base_credit):
+            return False
+        lines = db.execute(select(JournalLine, Account.code).join(Account, Account.id == JournalLine.account_id)
+                           .where(JournalLine.entry_id == j.id).order_by(JournalLine.line_no)).all()
+        dependencies.extend((rows_snapshot([ln])[0], code) for ln, code in lines)
+        amount = j.total_base_debit
+        actual = sorted((code, ln.base_debit, ln.base_credit, ln.currency_code,
+                         ln.orig_debit, ln.orig_credit, ln.exchange_rate) for ln, code in lines)
+        positive = sorted([("6401", amount, ZERO, "CNY", amount, ZERO, Decimal("1")),
+                           ("1405", ZERO, amount, "CNY", ZERO, amount, Decimal("1"))])
+        negative = sorted([("1405", amount, ZERO, "CNY", amount, ZERO, Decimal("1")),
+                           ("6401", ZERO, amount, "CNY", ZERO, amount, Decimal("1"))])
+        if actual == positive:
+            signed += amount
+        elif j.source_type == "sales_cost_correction" and actual == negative:
+            signed -= amount
+        else:
+            return False
+    return signed == cost
 
 
 def sales_patches(db: Session, entity_id: int, batch_id: int, old, children, source_snapshot):
@@ -238,7 +251,7 @@ def sales_patches(db: Session, entity_id: int, batch_id: int, old, children, sou
             if total_qty <= 0 or not _journal_ok(db, order, dispatch, total_cost, dependencies):
                 errors.append(f"{prefix} 出库成本和原记账凭证不一致")
             _patch(patches, dispatch, {"total_qty": total_qty, "total_cogs_cost": total_cost, "has_negative_stock": False})
-        elif db.scalar(select(JournalEntry.id).where(JournalEntry.source_type == "sales_dispatch",
+        elif db.scalar(select(JournalEntry.id).where(JournalEntry.source_type.in_(("sales_dispatch", "sales_cost_correction")),
                                                   JournalEntry.source_id == str(order.id)).limit(1)):
             errors.append(f"{prefix} 无出库单但存在成本凭证")
         values = {"platform": src.platform, "shop_name": src.shop_name, "order_status": src.order_status,

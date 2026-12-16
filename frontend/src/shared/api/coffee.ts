@@ -476,6 +476,8 @@ export interface FinanceCheckSummaryDTO {
   personal_advance_status: string;
   expense_status: string;
   invoice_status: string;
+  purchase_cost_amount?: string | null;
+  invoice_amount?: string | null;
   payment_status: string;
   personal_payment_status?: "paid" | "partial" | "unpaid" | "not_required" | "unknown";
   overall_status: "completed" | "partial" | "incomplete";
@@ -650,6 +652,10 @@ export const coffeeReceiptApi = {
     req<InventoryIssueDTO>("/api/v1/coffee/inventory/issues", { method: "POST", body: JSON.stringify(payload) }),
   confirmInventoryIssue: (id: number) =>
     req<InventoryIssueDTO>(`/api/v1/coffee/inventory/issues/${id}/confirm`, { method: "POST" }),
+  correctPurchaseCost: (sourceId: number, expectedPurchaseAmount: string, expectedInvoiceAmount: string) =>
+    req<FinanceReconciliationDetailDTO>(`/api/v1/coffee/purchase-sources/${sourceId}/correct-cost`, {
+      method: "POST", body: JSON.stringify({ expected_purchase_amount: expectedPurchaseAmount, expected_invoice_amount: expectedInvoiceAmount }),
+    }),
   getFinanceReconciliation: (sourceId: number) =>
     req<FinanceReconciliationDetailDTO>(`/api/v1/coffee/purchase-sources/${sourceId}/finance-reconciliation`),
   refreshFinanceReconciliation: (sourceId: number) =>

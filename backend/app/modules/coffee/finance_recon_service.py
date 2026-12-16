@@ -22,7 +22,7 @@ from app.modules.treasury.models import (
 
 from app.modules.ledger.models import JournalEntry
 
-from .models import CoffeePurchaseFinanceLink, GoodsReceipt, PurchaseSource
+from .models import CoffeePurchaseFinanceLink, GoodsReceipt, GoodsReceiptLine, PurchaseSource
 from .invoice_pool import coffee_invoice_cap
 from .order_reference import contains_order_reference
 from .schemas import (
@@ -421,6 +421,7 @@ def build_reconciliation_detail(
     *,
     auto_refresh: bool = False,
     preloaded_links: list[CoffeePurchaseFinanceLink] | None = None,
+    preloaded_purchase_cost: Decimal | None = None,
 ) -> FinanceReconciliationDetailOut:
     if auto_refresh and actor is not None:
         run_conservative_auto_match(db, source, actor.id)
@@ -654,9 +655,19 @@ def build_reconciliation_detail(
         exp_status = "unlinked"
 
     paid_ref = Decimal(source.paid_amount) if source.paid_amount is not None else None
+    purchase_cost = preloaded_purchase_cost
+    if purchase_cost is None:
+        purchase_cost = db.scalar(select(func.coalesce(func.sum(GoodsReceiptLine.line_cost_total), 0))
+            .join(GoodsReceipt, GoodsReceipt.id == GoodsReceiptLine.receipt_id)
+            .where(GoodsReceipt.purchase_source_id == source.id, GoodsReceipt.status != "reversed",
+                   GoodsReceipt.entity_id == source.entity_id, GoodsReceipt.po_id.is_(None)))
+    purchase_cost = quantize_money(purchase_cost or Decimal("0"))
+    invoice_ref = purchase_cost if purchase_cost > 0 else paid_ref
     if inv_active_total > Decimal("0"):
-        if paid_ref is not None and paid_ref > Decimal("0") and inv_active_total < paid_ref:
+        if invoice_ref is not None and invoice_ref > Decimal("0") and inv_active_total < invoice_ref:
             inv_status = "partial"
+        elif purchase_cost > 0 and inv_active_total > purchase_cost:
+            inv_status = "amount_mismatch"
         else:
             inv_status = "linked"
     elif inv_pending:
@@ -698,6 +709,8 @@ def build_reconciliation_detail(
             personal_advance_status=pa_status,
             expense_status=exp_status,
             invoice_status=inv_status,
+            purchase_cost_amount=str(purchase_cost) if purchase_cost > 0 else None,
+            invoice_amount=str(quantize_money(inv_active_total)) if inv_active_total > 0 else None,
             payment_status=pay_status,
             personal_payment_status=personal_pay_status,
             overall_status=overall,

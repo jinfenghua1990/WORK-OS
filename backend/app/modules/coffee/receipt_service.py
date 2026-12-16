@@ -832,9 +832,14 @@ def list_direct_goods_receipts(
         ).all()
         for link in links:
             links_by_source.setdefault(link.purchase_source_id, []).append(link)
+    purchase_costs = dict(db.execute(select(GoodsReceipt.purchase_source_id, func.sum(GoodsReceiptLine.line_cost_total))
+        .join(GoodsReceiptLine, GoodsReceiptLine.receipt_id == GoodsReceipt.id)
+        .where(GoodsReceipt.purchase_source_id.in_(source_ids), GoodsReceipt.status != "reversed", GoodsReceipt.po_id.is_(None))
+        .group_by(GoodsReceipt.purchase_source_id)).all()) if source_ids else {}
     finance_summaries = {
         src.id: build_reconciliation_detail(
-            db, src, actor=actor, auto_refresh=False, preloaded_links=links_by_source.get(src.id, [])
+            db, src, actor=actor, auto_refresh=False, preloaded_links=links_by_source.get(src.id, []),
+            preloaded_purchase_cost=purchase_costs.get(src.id, Decimal("0"))
         ).summary
         for src in sources
     }
