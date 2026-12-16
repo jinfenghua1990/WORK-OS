@@ -57,6 +57,22 @@ def supabase_url(value, expected, *, migration=False):
     return url
 
 
+def validate_live_runtime(settings):
+    """Both local application and Cloud Run use one approved cloud data plane."""
+    if settings.app_env == "test":
+        raise ValueError("Test configuration cannot launch the live application")
+    if not settings.raw_db_enabled:
+        raise ValueError("Live application requires the approved dual cloud databases")
+    business_ref, raw_ref = APPROVED_SUPABASE_PROJECTS
+    supabase_url(settings.database_url, business_ref)
+    supabase_url(settings.raw_database_url, raw_ref)
+    if (settings.storage_backend != "r2"
+            or settings.r2_bucket != "work-os-production"
+            or (settings.r2_endpoint_url or "").rstrip("/") !=
+            "https://6023c5c1a7870ab69144389d71bca0a8.r2.cloudflarestorage.com"):
+        raise ValueError("Live application requires the shared production R2 bucket")
+
+
 def production_targets(env):
     """Return validated app/migration URLs. Callers must never log the returned values."""
     provider = (env.get("DB_PROVIDER") or "neon").strip().lower()

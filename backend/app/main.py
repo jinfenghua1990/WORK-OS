@@ -19,6 +19,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
+from app.core.deployment_targets import validate_live_runtime
 from app.core.architecture_monitor import ArchitectureMonitor, build_metadata
 from app.core.capacity import capacity_report, read_business_size
 from app.core.database import check_db_health, get_db
@@ -70,6 +71,8 @@ def runtime_details(settings: Settings) -> dict[str, str | None]:
 def create_app(settings_override: Settings | None = None) -> FastAPI:
     """Assemble the Work-OS 2.0 modular monolith FastAPI application."""
     settings = settings_override or get_settings()
+    if settings.app_env != "test":
+        validate_live_runtime(settings)
     app = FastAPI(
         title=settings.app_name,
         version=settings.app_version,
