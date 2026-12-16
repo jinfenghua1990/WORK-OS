@@ -158,6 +158,10 @@ def execute(db, storage, *, entity_id, category, file_ids, layers, fingerprint,
             cleanup.fail("清理范围变化或存在限制，请重新预览", "CLEANUP_STALE")
         _, files = _scope(db, entity_id, category, file_ids)
         identity = [(f.id, f.sha256, f.object_key) for f in files]
+        raw_identity = None
+        if "originals" in selected:
+            bids, rows, _, found = _raw_plan(db, files)
+            raw_identity = (bids, [row.id for row in rows], [row.sha256 for row in found])
         if "business" in selected:
             p, _, _ = cleanup._plan(db, entity_id, category, file_ids, allow_empty=True)
             if p["deleted"] or p["batches_reset"]:
@@ -187,6 +191,8 @@ def execute(db, storage, *, entity_id, category, file_ids, layers, fingerprint,
             if "originals" in selected:
                 current = "originals"
                 bids, rows, engine, found = _raw_plan(db, files)
+                if raw_identity != (bids, [row.id for row in rows], [row.sha256 for row in found]):
+                    cleanup.fail("原始批次或分块在清理期间变化，请重新预览")
                 if engine is not None and found:
                     with engine.begin() as conn:
                         for row in found:
@@ -239,6 +245,15 @@ def execute(db, storage, *, entity_id, category, file_ids, layers, fingerprint,
         for layer in selected.intersection({"originals", "r2"}):
             if layer == current or layer in details:
                 status[layer] = "needs_verification"
+        try:
+            write_audit_log(db, actor_user_id=actor.id, actor_username=actor.username,
+                action="system.cleanup_selected_layers_partial", resource_type="entity", resource_id=entity_id,
+                after_snapshot={"layers": sorted(selected), "file_ids": file_ids, "reason": reason.strip(),
+                                "layer_status": status, "error_type": type(exc).__name__}, ip_address=actor.ip_address)
+            db.commit()
+        except Exception:
+            db.rollback()
+            logger.exception("Unable to save partial cleanup audit")
         return {**plan, "ok": False, "layer_status": status, "layer_details": details,
             "message": "部分步骤可能已执行。请刷新并重新预览剩余文件；未确认的存储层不得视为已清理。"}
     return {**plan, "ok": True, "layer_status": status, "layer_details": details,

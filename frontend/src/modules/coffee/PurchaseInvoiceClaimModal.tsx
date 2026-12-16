@@ -76,9 +76,9 @@ export default function PurchaseInvoiceClaimModal({receipt,onClose,onSaved}:{
     setSaving(false);
   }
   const visible=rows.filter(r=>[r.invoice_no,r.counterparty_name,r.item_summary].join(" ").includes(search.trim()));
-  return <Modal open title="认领取得发票" width={980} onCancel={onClose} closable={!saving} maskClosable={false}
+  return <Modal open title="认领取得发票" width={980} onCancel={()=>{if(!saving)onClose();}} cancelButtonProps={{disabled:saving}} closable={!saving} maskClosable={false}
     keyboard={!saving} onOk={()=>void submit()} okText="确认认领所选发票" cancelText="关闭" confirmLoading={saving}
-    okButtonProps={{disabled:loading||!line||!selected.length||selected.some(r=>!validAmount(amountFor(r)))}}>
+    okButtonProps={{disabled:saving||loading||!line||!selected.length||selected.some(r=>!validAmount(amountFor(r)))}}>
     <Space direction="vertical" size={10} style={{width:"100%"}}>
       <Typography.Text strong>采购订单：{receipt.platform_order_no||receipt.receipt_no} · {receipt.item_summary}</Typography.Text>
       <Alert type="info" showIcon message="仅显示财务已分配给咖啡项目、尚有可领取金额的取得发票。可勾选多张，分别核对含税金额。"
