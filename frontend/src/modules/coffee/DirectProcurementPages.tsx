@@ -242,7 +242,9 @@ export function CoffeePurchaseReceiptsPage({
     const choices=eligibleWarehouses(kind);
     return choices.length===1 ? choices[0].id : undefined;
   };
-  const packagingWh = items.some(i=>i.logical_warehouse_id===undefined) ? uniqueWarehouse("consumable") : undefined;
+  const [formPackagingWh, setFormPackagingWh] = useState<number>();
+  const [importPackagingWh, setImportPackagingWh] = useState<number>();
+  const packagingWarehouseOptions = eligibleWarehouses("consumable").map(w=>({ value:w.id, label:w.name }));
   const [formKind,setFormKind]=useState<string>();
   const [impWh, setImpWh] = useState<number>();
   const [impFile, setImpFile] = useState<File | null>(null);
@@ -335,6 +337,7 @@ export function CoffeePurchaseReceiptsPage({
   }, [loadList]);
 
   const openNewForm = () => {
+    setFormPackagingWh(undefined);
     setEditingId(null);
     setFPlatform("pdd");
     setFOrderNo("");
@@ -354,6 +357,7 @@ export function CoffeePurchaseReceiptsPage({
   };
 
   const openEditForm = async (row: DirectGoodsReceiptDTO) => {
+    setFormPackagingWh(undefined);
     setEditingId(row.id);
     setFPlatform(row.platform_code || "pdd");
     setFOrderNo(row.platform_order_no || "");
@@ -436,7 +440,7 @@ export function CoffeePurchaseReceiptsPage({
         : await coffeeReceiptApi.createDirectReceipt(payload);
       if (andConfirm) {
         setEditingId(saved.id);
-        const confirmed = await coffeeReceiptApi.confirmDirectReceipt(saved.id, packagingWh);
+        const confirmed = await coffeeReceiptApi.confirmDirectReceipt(saved.id, formPackagingWh);
         onNotify(`入库单 ${confirmed.receipt_no} 已确认入库，库存已按实收数量增加`);
       } else {
         onNotify(`入库单 ${saved.receipt_no} 草稿已保存`);
@@ -456,7 +460,7 @@ export function CoffeePurchaseReceiptsPage({
       onNotify("请先编辑草稿，核对商品与所属逻辑仓"); return;
     }
     try {
-      const res = await coffeeReceiptApi.confirmDirectReceipt(id, packagingWh);
+      const res = await coffeeReceiptApi.confirmDirectReceipt(id);
       onNotify(`入库单 ${res.receipt_no} 已确认入库`);
       await loadList();
       if (detailRow?.id === id) void openDetail(res);
@@ -616,6 +620,7 @@ export function CoffeePurchaseReceiptsPage({
                 onClick={() => {
                   setImpWh(uniqueWarehouse(invType==="consumable"?"consumable":"finished"));
                   setImpFile(null);
+                  setImportPackagingWh(undefined);
                   setImpPreview(null);
                   setImpItemType(invType==="consumable"?"consumable":"finished");
                   setImpAutoConfirm(true);
@@ -939,6 +944,12 @@ export function CoffeePurchaseReceiptsPage({
         </div>
 
         <div style={{ fontWeight: 600, marginBottom: 8 }}>2. 收货信息</div>
+        {formKind !== "consumable" && <Space wrap style={{ marginBottom: 8 }}>
+          <span>耗材扣减仓</span>
+          <Select aria-label="耗材扣减仓" allowClear style={{ width: 220 }} value={formPackagingWh}
+            options={packagingWarehouseOptions} onChange={setFormPackagingWh}
+            placeholder="不选则按耗材所属仓" />
+        </Space>}
         <div style={{ display: "grid", gridTemplateColumns: "160px 210px 190px 1fr", gap: 10, marginBottom: 14 }}>
           <div>
             <div style={{ fontSize: 12, color: "#595959", marginBottom: 4 }}>到货日期 *</div>
@@ -1076,7 +1087,7 @@ export function CoffeePurchaseReceiptsPage({
                     const prev = await importErpGoodsReceipts({
                       entity_id: entityId,
                       warehouse_id: impWh,
-                      packaging_warehouse_id: impAutoConfirm && impItemType === "finished" ? packagingWh : undefined,
+                      packaging_warehouse_id: impAutoConfirm && impItemType === "finished" ? importPackagingWh : undefined,
                       dry_run: true,
                       auto_confirm: impAutoConfirm,
                       item_type: impItemType,
@@ -1104,7 +1115,7 @@ export function CoffeePurchaseReceiptsPage({
                     const res = await importErpGoodsReceipts({
                       entity_id: entityId,
                       warehouse_id: impWh,
-                      packaging_warehouse_id: impAutoConfirm && impItemType === "finished" ? packagingWh : undefined,
+                      packaging_warehouse_id: impAutoConfirm && impItemType === "finished" ? importPackagingWh : undefined,
                       dry_run: false,
                       auto_confirm: impAutoConfirm,
                       item_type: impItemType,
@@ -1141,6 +1152,9 @@ export function CoffeePurchaseReceiptsPage({
             options={eligibleWarehouses(impItemType).map(w=>({value:w.id,label:w.name}))}
             onChange={v=>{setImpWh(v);setImpPreview(null);}}
           />
+          {impItemType === "finished" && impAutoConfirm && <Select aria-label="耗材扣减仓" allowClear
+            style={{ width: 220 }} value={importPackagingWh} options={packagingWarehouseOptions}
+            onChange={v=>{setImportPackagingWh(v);setImpPreview(null);}} placeholder="耗材扣减仓（可选）" />}
           <Checkbox checked={impAutoConfirm} onChange={(e) => setImpAutoConfirm(e.target.checked)}>
             导入后自动确认入库（按实收数量增加库存）
           </Checkbox>

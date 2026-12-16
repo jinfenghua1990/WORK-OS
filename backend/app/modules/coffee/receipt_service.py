@@ -472,7 +472,9 @@ def confirm_direct_goods_receipt(db: Session, receipt_id: int, actor: CurrentUse
     packaging = []
     for line in lines:
         _, snapshot = inventory.consume_packaging(
-            db, gr, line, items[line.item_id], warehouses[packaging_id], uom_map, actor, 2)
+            db, gr, line, items[line.item_id], uom_map, actor, 2,
+            packaging_warehouse_id=packaging_warehouse_id,
+        )
         packaging.extend(snapshot)
 
     gr.status = "posted"
