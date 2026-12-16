@@ -132,7 +132,46 @@ function CommandPalette({
   );
 }
 
+declare const __WORKOS_BUILD_VERSION__: string | null;
 const appEnv = document.getElementById("root")?.dataset.environment;
+
+function BuildUpdateNotice() {
+  const [available, setAvailable] = useState(false);
+  useEffect(() => {
+    const loaded = __WORKOS_BUILD_VERSION__;
+    if (appEnv !== "production" || !loaded || !/^\d{4}\.\d{2}\.\d{2}\.\d{6}$/.test(loaded)) return;
+    const controller = new AbortController();
+    let checking = false;
+    let sessionExpired = false;
+    const check = async () => {
+      if (checking || sessionExpired || controller.signal.aborted || document.visibilityState !== "visible") return;
+      checking = true;
+      try {
+        const response = await fetch("/api/v1/system/build", { cache: "no-store", signal: controller.signal, credentials: "same-origin" });
+        if (response.status === 401 || response.status === 403) { sessionExpired = true; return; }
+        if (!response.ok) return;
+        const data: { version?: unknown } = await response.json();
+        if (!controller.signal.aborted && typeof data.version === "string" &&
+            /^\d{4}\.\d{2}\.\d{2}\.\d{6}$/.test(data.version) && data.version > loaded) {
+          setAvailable(true);
+        }
+      } catch { /* transient failures never interrupt work */ }
+      finally { checking = false; }
+    };
+    void check();
+    const timer = window.setInterval(() => void check(), 120000);
+    window.addEventListener("focus", check);
+    return () => {
+      controller.abort();
+      window.clearInterval(timer);
+      window.removeEventListener("focus", check);
+    };
+  }, []);
+  return available ? (
+    <button className="wos-search-trigger" onClick={() => window.location.reload()}
+      title="请先保存当前工作，再刷新到最新版本">有新版本 · 刷新</button>
+  ) : null;
+}
 const environment = appEnv === "production" ? "正式环境" :
   appEnv === "development" || appEnv === "test" ? "测试环境" : "";
 
@@ -348,6 +387,7 @@ function AuthenticatedWorkbench({
         </div>
 
         <div className="wos-top-controls">
+          <BuildUpdateNotice />
           {user.roles.includes("owner") && <DatabaseCapacityNotice onNavigate={() => goPath("/cockpit")} />}
           <button className="wos-search-trigger" onClick={() => setCmdOpen(true)}>
             <SearchOutlined />

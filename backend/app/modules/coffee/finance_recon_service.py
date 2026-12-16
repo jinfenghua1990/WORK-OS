@@ -24,6 +24,7 @@ from app.modules.ledger.models import JournalEntry
 
 from .models import CoffeePurchaseFinanceLink, GoodsReceipt, PurchaseSource
 from .invoice_pool import coffee_invoice_cap
+from .order_reference import contains_order_reference
 from .schemas import (
     FinanceCandidateOut,
     FinanceCheckSummaryOut,
@@ -190,6 +191,7 @@ def run_conservative_auto_match(db: Session, source: PurchaseSource, actor_id: i
                 )
             ).scalars().all()
         )
+    pa_exact = [pa for pa in pa_exact if contains_order_reference(pa.memo, order_no)]
     if len(pa_exact) == 1:
         pa = pa_exact[0]
         _upsert_auto_link(
@@ -272,6 +274,7 @@ def run_conservative_auto_match(db: Session, source: PurchaseSource, actor_id: i
                 )
             ).scalars().all()
         )
+        oe_exact = [oe for oe in oe_exact if contains_order_reference(oe.description, order_no)]
         mode_oe = "exact" if len(oe_exact) == 1 else "candidate"
         status_oe = "active" if len(oe_exact) == 1 else "pending_confirm"
         for oe in oe_exact[:5]:
@@ -304,6 +307,7 @@ def run_conservative_auto_match(db: Session, source: PurchaseSource, actor_id: i
                 )
             ).scalars().all()
         )
+        inv_exact = [inv for inv in inv_exact if contains_order_reference(inv.remark, order_no)]
         for inv in inv_exact[:5]:
             avail = _invoice_available_amount(db, inv, exclude_source_id=source.id)
             if avail <= Decimal("0"):
@@ -347,6 +351,7 @@ def run_conservative_auto_match(db: Session, source: PurchaseSource, actor_id: i
                 )
             ).scalars().all()
         )
+    bt_exact = [bt for bt in bt_exact if contains_order_reference(bt.raw_summary, order_no)]
     if len(bt_exact) == 1:
         bt = bt_exact[0]
         _upsert_auto_link(

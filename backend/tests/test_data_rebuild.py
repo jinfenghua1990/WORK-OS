@@ -165,8 +165,11 @@ def test_r2_sales_upload_recovery_with_multiple_lines_and_replay(ctx):
     assert len(db.scalars(select(ImportBatch).where(ImportBatch.evidence_file_id == ef.id)).all()) == 2
 
 
-def make_sales_batch(db, storage, entity, actor, token):
-    csv = f"订单号,下单时间,订单状态,货品编码,货品名称,数量,实付金额\n{token},2026-03-02,已完成,SKU-{token},咖啡,2,50\n".encode()
+def make_sales_batch(db, storage, entity, actor, token, *, verified_shipment=False):
+    if verified_shipment:
+        csv = f"订单号,下单时间,订单状态,货品编码,货品名称,数量,实付金额,实际出库数量,实际出库日期\n{token},2026-03-02,已完成,SKU-{token},咖啡,2,50,2,2026-03-02\n".encode()
+    else:
+        csv = f"订单号,下单时间,订单状态,货品编码,货品名称,数量,实付金额\n{token},2026-03-02,已完成,SKU-{token},咖啡,2,50\n".encode()
     ef, _ = evidence.archive_evidence_file(db, storage, data=csv, filename="sales.csv", content_type="text/csv",
                                            file_category="import_sales_ledger", entity_id=entity.id, actor=actor)
     batch = ImportBatch(batch_code=f"RB-{token}", entity_id=entity.id, batch_type="sales_ledger",
@@ -272,7 +275,7 @@ def test_linked_invoice_preserves_id_and_blocks_amount_changes(ctx):
 
 def test_linked_sales_verified_fifo_journal_and_preserved_ids(ctx):
     db, storage, entity, actor = ctx
-    b = make_sales_batch(db, storage, entity, actor, secrets.token_hex(5))
+    b = make_sales_batch(db, storage, entity, actor, secrets.token_hex(5), verified_shipment=True)
     order = db.scalar(select(SalesOrderLedger).where(SalesOrderLedger.import_batch_id == b))
     line = db.scalar(select(SalesOrderLedgerLine).where(SalesOrderLedgerLine.sales_order_id == order.id))
     warehouse = Warehouse(entity_id=entity.id, code="RB", name="重建测试仓", warehouse_type="owned")
@@ -296,6 +299,20 @@ def test_linked_sales_verified_fifo_journal_and_preserved_ids(ctx):
     consumption = db.scalar(select(FifoConsumption).where(FifoConsumption.movement_id == movement.id))
     journal = db.get(JournalEntry, dispatch.journal_entry_id)
     assert journal.total_base_debit == 20 and lot.remaining_qty == 3
+    # Missing/mismatched dispatch documents never count as verified accounting outbound.
+    from app.modules.accountant_pack.service import get_monthly_overview
+    report = get_monthly_overview(db, entity.id, 2026, 3)
+    assert Decimal(report["summary"]["outbound_qty_total"]) == 2
+    assert not any(w["code"] == "OUTBOUND_DOCUMENT_MISSING" for w in report["warnings"])
+    dispatch.dispatch_date = date(2026, 3, 3)
+    db.flush()
+    report = get_monthly_overview(db, entity.id, 2026, 3)
+    assert Decimal(report["summary"]["outbound_qty_total"]) == 0
+    assert any(w["code"] == "OUTBOUND_DOCUMENT_MISSING" for w in report["warnings"])
+    order_out = coffee.serialize_sales_orders(db, [order])[0]
+    assert order_out.dispatch_status == "error" and order_out.gross_profit is None
+    dispatch.dispatch_date = date(2026, 3, 2)
+    db.flush()
     old_ids = order.id, line.id, dispatch.id, movement.id, consumption.id, journal.id
     # Simulate a legacy summary mismatch, leaving source truth and postings untouched.
     order.total_sales_amount = Decimal("1")

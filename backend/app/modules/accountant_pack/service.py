@@ -176,10 +176,24 @@ def get_monthly_overview(db: Session, entity_id: int, year: int, month: int) -> 
         {"eid": entity_id, "start_date": start_date, "end_date": end_date},
     ).mappings().all()
 
-    # 3. 销售出库按实际流水日期归月；不以订单数量或下单日期代替。
+    # 3. 销售出库按实际流水及对应出库单归月；不把孤立流水作为报税依据。
+    verified_dispatch_sql = """
+        EXISTS (SELECT 1 FROM sales_dispatches sd
+                WHERE sd.entity_id = im.entity_id
+                  AND CAST(sd.sales_order_id AS text) = im.source_id
+                  AND sd.warehouse_id = im.warehouse_id
+                  AND sd.dispatch_date = im.movement_date)
+    """
+    unverified_outbound_count = db.execute(text(f"""
+        SELECT count(*) FROM inventory_movements im
+        WHERE im.entity_id = :eid AND im.movement_date >= :start_date
+          AND im.movement_date < :end_date AND im.movement_type = 'outbound'
+          AND im.source_type = 'sales_order' AND im.qty_delta < 0
+          AND NOT {verified_dispatch_sql}
+    """), {"eid": entity_id, "start_date": start_date, "end_date": end_date}).scalar_one()
     sku_outbound_rows = db.execute(
         text(
-            """
+            f"""
             SELECT
                 coalesce(nullif(btrim(i.sku_code), ''), '未编码SKU') AS sku_code,
                 max(coalesce(nullif(i.name, ''), '未命名商品')) AS goods_name,
@@ -196,6 +210,7 @@ def get_monthly_overview(db: Session, entity_id: int, year: int, month: int) -> 
               AND im.source_type = 'sales_order'
               AND im.source_id IS NOT NULL
               AND im.qty_delta < 0
+              AND {verified_dispatch_sql}
             GROUP BY 1
             ORDER BY sum(-im.qty_delta) DESC, 1
             """
@@ -228,7 +243,7 @@ def get_monthly_overview(db: Session, entity_id: int, year: int, month: int) -> 
 
     wh_outbound_rows = db.execute(
         text(
-            """
+            f"""
             SELECT
                 im.id,
                 im.movement_no,
@@ -248,6 +263,7 @@ def get_monthly_overview(db: Session, entity_id: int, year: int, month: int) -> 
               AND im.movement_date >= :start_date
               AND im.movement_date < :end_date
               AND im.qty_delta < 0
+              AND (im.source_type IS DISTINCT FROM 'sales_order' OR {verified_dispatch_sql})
             ORDER BY im.movement_date ASC, im.id ASC
             """
         ),
@@ -332,6 +348,8 @@ def get_monthly_overview(db: Session, entity_id: int, year: int, month: int) -> 
         warnings.append({"code": "BANK_DATA_UNCONFIRMED", "message": "本月未读到银行流水，请补原始文件或确认没有流水。"})
     if not sales_summary_row["order_count"]:
         warnings.append({"code": "SALES_DATA_UNCONFIRMED", "message": "本月未读到销售订单，请补销售资料或确认没有销售。"})
+    if unverified_outbound_count:
+        warnings.append({"code": "OUTBOUND_DOCUMENT_MISSING", "message": f"本月 {unverified_outbound_count} 条销售出库流水缺少一致的出库单，未计入财务汇总，请核对原始出库资料。"})
     if not outbound_skus:
         warnings.append({"code": "OUTBOUND_DATA_UNCONFIRMED", "message": "本月未读到实际销售出库，请补出库单或确认没有出库。"})
     if any(r["sku_code"] == "未编码SKU" for r in outbound_skus):
