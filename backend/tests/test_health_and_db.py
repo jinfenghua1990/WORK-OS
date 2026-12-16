@@ -12,12 +12,27 @@ from app.main import create_app
 from app.modules.foundation.deps import CurrentUser, get_current_user
 
 
-def test_settings_rejects_sqlite() -> None:
-    with pytest.raises(ValueError):
-        Settings(
-            database_url="sqlite:///./legacy.db",
-            auth_secret_key="0123456789abcdef0123456789abcdef",
-        )
+@pytest.mark.parametrize("field", ["database_url", "test_database_url", "raw_database_url", "raw_test_database_url"])
+@pytest.mark.parametrize("unsupported_url", ["sqlite:///./legacy.db", "mysql://user:pass@localhost/db"])
+def test_settings_requires_postgresql(field: str, unsupported_url: str) -> None:
+    values = {
+        "database_url": "postgresql+psycopg://user:pass@localhost/workos_v2",
+        "auth_secret_key": "0123456789abcdef0123456789abcdef",
+        field: unsupported_url,
+    }
+    with pytest.raises(ValueError, match="requires a PostgreSQL database URL"):
+        Settings(_env_file=None, raw_db_enabled=False, storage_backend="local", **values)
+
+
+def test_postgresql_url_checks_scheme_not_password() -> None:
+    settings = Settings(
+        _env_file=None,
+        database_url="postgresql+psycopg://user:sqlite-text@localhost/workos_v2",
+        auth_secret_key="0123456789abcdef0123456789abcdef",
+        raw_db_enabled=False,
+        storage_backend="local",
+    )
+    assert settings.database_url.startswith("postgresql+psycopg://")
 
 
 def test_health_and_roadmap_against_postgres_test_db(caplog) -> None:
