@@ -113,6 +113,8 @@ def archive_evidence_file(
             # Keep the registered key and filename. Re-upload can restore a
             # missing object at that exact key, never replace a different file.
             storage.put_archive_bytes(data, object_key=existing.object_key, content_type=existing.content_type)
+            if existing.verified_at is None:
+                existing.verified_at = datetime.now(timezone.utc)
         elif existing.storage_backend == storage.backend_name:
             storage.put_bytes(data, content_type=content_type or "application/octet-stream")
         write_audit_log(

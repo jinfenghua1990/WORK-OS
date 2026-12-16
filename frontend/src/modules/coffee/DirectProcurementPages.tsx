@@ -1,3 +1,4 @@
+import PurchaseInvoiceClaimModal from "./PurchaseInvoiceClaimModal";
 import { receivingId } from "./logicalWarehouse";
 import { FileDropZone, FileUploadButton } from "../../shared/components/FileUpload";
 import {
@@ -157,6 +158,9 @@ export function CoffeePurchaseReceiptsPage({
 }) {
   const canWrite = currentUser.roles.some((r) => writeRoles.includes(r));
   const canFinance = currentUser.roles.some((r) => financeWriteRoles.includes(r));
+  const canClaimInvoice = currentUser.roles.includes("owner") || currentUser.roles.includes("ops_clerk");
+  const [claimReceipt,setClaimReceipt] = useState<DirectGoodsReceiptDTO|null>(null);
+  const [claimPick,setClaimPick] = useState<number[]>([]);
 
   const [, setEntities] = useState<EntityItem[]>([]);
   const [entityId, setEntityId] = useState<number>();
@@ -604,6 +608,7 @@ export function CoffeePurchaseReceiptsPage({
         </div>
         <div className="wos-header-actions">
           <Button icon={<ReloadOutlined />} onClick={() => void loadList()}>刷新</Button>
+          {canClaimInvoice && <Button type="primary" disabled={claimPick.length!==1||!listData.items.some(r=>r.id===claimPick[0]&&r.status==="posted"&&r.purchase_source_id)} onClick={()=>{const row=listData.items.find(r=>r.id===claimPick[0]);if(row)setClaimReceipt(row);}}>认领发票</Button>}
           {canWrite && (
             <>
               <Button
@@ -735,7 +740,8 @@ export function CoffeePurchaseReceiptsPage({
           rowKey="id"
           loading={loading}
           dataSource={listData.items}
-          scroll={{ x: 1610 }}
+          scroll={{ x: 1660 }}
+          rowSelection={canClaimInvoice ? {selectedRowKeys:claimPick, hideSelectAll:true, getCheckboxProps:r=>({disabled:r.status!=="posted"||!r.purchase_source_id}), onChange:keys=>setClaimPick(keys.length?[Number(keys[keys.length-1])]:[])} : undefined}
           sticky
           pagination={false}
           onRow={(r) => ({
@@ -832,11 +838,12 @@ export function CoffeePurchaseReceiptsPage({
             },
             {
               title: "操作",
-              width: 195,
+              width: 245,
               fixed: "right",
               render: (_, r) => (
                 <Space size={0}>
                   <Button size="small" type="link" onClick={() => void openDetail(r)}>详情</Button>
+                  {canClaimInvoice && r.status==="posted" && r.purchase_source_id && <Button size="small" type="link" onClick={e=>{e.stopPropagation();setClaimReceipt(r);}}>认领发票</Button>}
                   {canWrite && r.status === "draft" && (
                     <>
                       <Button size="small" type="link" onClick={() => void openEditForm(r)}>编辑</Button>
@@ -1407,6 +1414,8 @@ export function CoffeePurchaseReceiptsPage({
         )}
         </div>
       </div>
+
+      {claimReceipt && <PurchaseInvoiceClaimModal key={claimReceipt.id} receipt={claimReceipt} onClose={()=>setClaimReceipt(null)} onSaved={()=>{void loadList();if(detailRow?.id===claimReceipt.id)void openDetail(claimReceipt);}}/>}
 
       {/* 冲销弹窗 */}
       <Modal

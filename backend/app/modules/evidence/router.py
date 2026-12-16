@@ -170,7 +170,7 @@ def execute_evidence_removal(payload: EvidenceRemovalExecute, db: Session = Depe
 def _monthly_progress_data(db: Session, actor: CurrentUser, year: int) -> tuple[dict, dict]:
     from app.core.archive_layout import archive_group
     stmt = select(EvidenceFile.id, EvidenceFile.file_category, EvidenceFile.period_code,
-                  EvidenceFile.period_source, EvidenceFile.storage_backend,
+                  EvidenceFile.period_source, EvidenceFile.storage_backend, EvidenceFile.verified_at,
                   ImportBatch.batch_type, ImportBatch.status, ImportBatch.error_rows,
                   ImportBatch.summary_json["processing_outcome"].astext).outerjoin(
         ImportBatch, ImportBatch.evidence_file_id == EvidenceFile.id)
@@ -178,7 +178,7 @@ def _monthly_progress_data(db: Session, actor: CurrentUser, year: int) -> tuple[
         stmt = stmt.where(EvidenceFile.file_category != CONTRACT_CATEGORY)
     periods = {}
     seen = {}
-    for file_id, category, code, source, storage, batch_type, status, errors, outcome in db.execute(stmt):
+    for file_id, category, code, source, storage, verified_at, batch_type, status, errors, outcome in db.execute(stmt):
         group = archive_group(category)
         if group.startswith("items_"):
             continue
@@ -190,7 +190,7 @@ def _monthly_progress_data(db: Session, actor: CurrentUser, year: int) -> tuple[
             key = code or "UNVERIFIED"
         else:
             continue
-        v = seen.setdefault((key, group, file_id), {"verified": source in ("validated_upload", "legacy_raw") and storage == "r2",
+        v = seen.setdefault((key, group, file_id), {"verified": source in ("validated_upload", "legacy_raw") and storage == "r2" and verified_at is not None,
                                 "processed": False, "error": False})
         if batch_type != "archive_raw" and status:
             v["processed"] |= status in ("posted", "dedup_archived")
