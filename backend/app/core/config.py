@@ -63,10 +63,9 @@ class Settings(BaseSettings):
     def reject_non_postgres(cls, value: str | None) -> str | None:
         if value is None or not value.strip():
             return None
-        normalized = value.strip().lower()
-        if "sqlite" in normalized or not normalized.startswith("postgresql"):
-            raise ValueError("Work-OS 2.0 only supports PostgreSQL; SQLite and non-PostgreSQL URLs are prohibited.")
         url = make_url(value.strip())
+        if url.get_backend_name() != "postgresql":
+            raise ValueError("Work-OS 2.0 requires a PostgreSQL database URL.")
         rootcert = url.query.get("sslrootcert")
         if rootcert and rootcert != "system" and not Path(rootcert).is_file():
             url = url.update_query_dict({"sslmode": "require"}).difference_update_query(["sslrootcert"])
