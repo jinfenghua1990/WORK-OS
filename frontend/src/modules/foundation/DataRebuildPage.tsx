@@ -4,7 +4,7 @@ import { apiFetch } from "../../shared/api/client";
 import DataCleanupPanel from "./DataCleanupPanel";
 
 type Entity = { id: number; code: string; name: string; is_active: boolean };
-type Batch = { batch_id: number; batch_code: string; label: string; filename: string; source_rows: number };
+type Batch = { file_id: number; batch_id: number; batch_code: string; label: string; filename: string; source_rows: number };
 type Mode = "replace" | "preserve";
 type Plan = {
   mode: Mode; preserved_ids: number; changed_rows: number;
@@ -31,7 +31,7 @@ const issueLabels: Record<string, string> = {
   RAW_FILE_CONTENT_MISMATCH: "原始行与原件内容不一致", RAW_DATABASE_UNAVAILABLE_OR_CORRUPT: "原始库不可用或校验失败",
 };
 
-function OriginalConsistencyPanel() {
+function OriginalConsistencyPanel({ fileId }: { fileId?: number }) {
   const [items, setItems] = useState<AuditItem[]>([]);
   const [next, setNext] = useState<number | null>(0);
   const [chunks, setChunks] = useState<ChunkPage>();
@@ -40,7 +40,7 @@ function OriginalConsistencyPanel() {
   async function scan(reset = false) {
     setLoading(true); setError("");
     try {
-      const out = await apiFetch<AuditPage>("/api/v1/evidence/consistency/batches?limit=3&after_id=" + (reset ? 0 : next ?? 0), { cache: "no-store" });
+      const out = await apiFetch<AuditPage>("/api/v1/evidence/consistency/batches?limit=3&after_id=" + (reset ? 0 : next ?? 0) + (fileId ? "&file_id=" + fileId : ""), { cache: "no-store" });
       setItems(old => reset ? out.items : [...old, ...out.items]);
       setNext(out.next_after_id);
     } catch (e) { setError((e as Error).message); }
@@ -84,6 +84,9 @@ export default function DataRebuildPage({ isOwner }: { isOwner: boolean }) {
   const [entity, setEntity] = useState<number>();
   const [batches, setBatches] = useState<Batch[]>([]);
   const [batch, setBatch] = useState<number>();
+  const [file, setFile] = useState<number>();
+  const sourceFiles = Array.from(new Map(batches.map(row => [row.file_id, row.filename])));
+  const fileBatches = batches.filter(row => row.file_id === file);
   const [mode, setMode] = useState<Mode>("preserve");
   const [plan, setPlan] = useState<Plan>();
   const [confirmation, setConfirmation] = useState("");
@@ -117,11 +120,11 @@ export default function DataRebuildPage({ isOwner }: { isOwner: boolean }) {
   }
 
   async function preview() {
-    if (!entity || !batch) return;
+    if (!entity || !file || !batch || !fileBatches.some(row => row.batch_id === batch)) return;
     resetPreview();
     setLoading(true);
     try {
-      setPlan(await apiFetch<Plan>(root + "/preview", { method: "POST", body: JSON.stringify({ entity_id: entity, batch_id: batch, mode }) }));
+      setPlan(await apiFetch<Plan>(root + "/preview", { method: "POST", body: JSON.stringify({ entity_id: entity, batch_id: batch, file_id: file, mode }) }));
     } catch (e) { setError((e as Error).message); }
     finally { setLoading(false); }
   }
@@ -135,7 +138,7 @@ export default function DataRebuildPage({ isOwner }: { isOwner: boolean }) {
     try {
       setResult(await apiFetch<Result>(root + "/execute", {
         method: "POST", body: JSON.stringify({
-          entity_id: plan.entity_id, batch_id: plan.batch_id,
+          entity_id: plan.entity_id, batch_id: plan.batch_id, file_id: file,
           fingerprint: plan.fingerprint, confirmation, mode: plan.mode,
         }),
       }));
@@ -148,7 +151,7 @@ export default function DataRebuildPage({ isOwner }: { isOwner: boolean }) {
   return (
     <Space direction="vertical" size={12} style={{ width: "100%" }}>
       <DataCleanupPanel entities={entities} />
-      <OriginalConsistencyPanel />
+      <OriginalConsistencyPanel key={file ?? "all"} fileId={file} />
       <Card size="small" title="业务数据重建">
         <Typography.Paragraph type="secondary">
           选择原始导入批次，重新生成业务记录。不清除原始文件、原始行、商品档案或审计日志。
@@ -157,10 +160,14 @@ export default function DataRebuildPage({ isOwner }: { isOwner: boolean }) {
         <Space wrap style={{ marginTop: 16 }}>
           <Select<number> placeholder="选择经营主体" style={{ minWidth: 220 }} value={entity} disabled={loading}
             options={entities.map(row => ({ value: row.id, label: row.name }))}
-            onChange={value => { setEntity(value); setBatch(undefined); setBatches([]); resetPreview(); }} />
-          <Select<number> placeholder="选择已确认的原始批次" showSearch optionFilterProp="label"
-            style={{ minWidth: 360, maxWidth: 560 }} value={batch} loading={listing} disabled={!entity || loading}
-            options={batches.map(row => ({ value: row.batch_id, label: row.label + " · " + row.filename + " · " + row.batch_code }))}
+            onChange={value => { setEntity(value); setFile(undefined); setBatch(undefined); setBatches([]); resetPreview(); }} />
+          <Select<number> placeholder="先选择原件" showSearch optionFilterProp="label"
+            style={{ minWidth: 280 }} value={file} loading={listing} disabled={!entity || loading}
+            options={sourceFiles.map(([id, name]) => ({ value: id, label: name + " · 原件 #" + id }))}
+            onChange={value => { setFile(value); setBatch(undefined); resetPreview(); }} />
+          <Select<number> placeholder="选择该原件的批次" showSearch optionFilterProp="label"
+            style={{ minWidth: 360, maxWidth: 560 }} value={batch} loading={listing} disabled={!file || loading}
+            options={fileBatches.map(row => ({ value: row.batch_id, label: row.label + " · " + row.filename + " · " + row.batch_code }))}
             onChange={value => { setBatch(value); resetPreview(); }} />
           <Select<Mode> style={{ minWidth: 180 }} value={mode} disabled={loading}
             options={[{ value: "preserve", label: "保留关联重建（推荐）" }, { value: "replace", label: "独立批次重建" }]}

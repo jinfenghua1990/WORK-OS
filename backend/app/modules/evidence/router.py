@@ -416,12 +416,13 @@ def evidence_storage_status(
 def check_original_consistency(
     after_id: int = Query(default=0, ge=0),
     limit: int = Query(default=3, ge=1, le=5),
+    file_id: int | None = Query(default=None, gt=0),
     _: CurrentUser = Depends(require_roles("owner")),
     db: Session = Depends(get_db),
     storage: StorageBackend = Depends(get_storage),
 ) -> dict:
     from app.modules.evidence.consistency import audit_batches
-    return audit_batches(db, storage, after_id=after_id, limit=limit)
+    return audit_batches(db, storage, after_id=after_id, limit=limit, file_id=file_id)
 
 
 @router.get("/consistency/unreferenced-chunks")
