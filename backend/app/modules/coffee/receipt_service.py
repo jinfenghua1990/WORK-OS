@@ -1323,16 +1323,25 @@ def import_erp_goods_receipts(
     )
 
     sku_codes = {r.get("货品编号", "").strip() for r in raw_rows if r.get("货品编号", "").strip()}
-    for item in db.scalars(select(Item).where(Item.entity_id == entity_id, Item.sku_code.in_(sku_codes))):
-        inventory.check_receiving_warehouse(item, wh.id)
-    existing_item_types = dict(
-        db.execute(
-            select(Item.sku_code, Item.item_type).where(
+    active_items = list(
+        db.scalars(
+            select(Item).where(
                 Item.entity_id == entity_id,
                 Item.sku_code.in_(sku_codes),
+                Item.is_active.is_(True),
             )
-        ).all()
+        )
     )
+    missing_skus = sorted(sku_codes - {it.sku_code for it in active_items})
+    if missing_skus:
+        raise AppError(
+            "ITEM_MASTER_REQUIRED",
+            f"请先导入「货品档案」建档后再导入采购单。以下 SKU 尚未建档或已停用：{', '.join(missing_skus[:8])}",
+            status_code=409,
+        )
+    for item in active_items:
+        inventory.check_receiving_warehouse(item, wh.id)
+    existing_item_types = {it.sku_code: it.item_type for it in active_items}
     type_conflicts = [sku for sku, existing_type in existing_item_types.items() if existing_type != item_type]
     if type_conflicts:
         raise AppError(
@@ -1526,22 +1535,12 @@ def import_erp_goods_receipts(
                     f"SKU {sku} 已建档为「{it.item_type}」，本次选择「{item_type}」。请先核对货品档案类型，系统不会跨类型合并。",
                     status_code=409,
                 )
-            if not it:
-                it = Item(
-                    entity_id=entity_id,
-                    sku_code=sku, logical_warehouse_id=wh.id,
-                    name=name,
-                    item_type=item_type,
-                    uom_code="pcs",
-                    packaging_mode="none",
-                    latest_purchase_unit_cost=quantize_price(amt_raw / qty_raw) if qty_raw > 0 and amt_raw > 0 else Decimal("0"),
-                    safety_stock_qty=Decimal("0"),
-                    is_active=True,
-                    note="ERP采购入库导入自动建档",
-                    created_by=actor.id,
+            if not it or not it.is_active:
+                raise AppError(
+                    "ITEM_MASTER_REQUIRED",
+                    f"SKU {sku} 尚未在「货品档案」建档或已停用，请先导入货品档案后再导入采购单",
+                    status_code=409,
                 )
-                db.add(it)
-                db.flush()
 
             inventory.check_receiving_warehouse(it, wh.id)
             dp = uom_map.get(it.uom_code, 0)

@@ -119,7 +119,7 @@ def list_batches(db: Session, entity_id: int) -> list[dict]:
         .order_by(ImportBatch.id.desc())
     ).all()
     return [{
-        "batch_id": b.id, "batch_code": b.batch_code, "kind": b.batch_type,
+        "batch_id": b.id, "batch_code": b.batch_code, "file_id": b.evidence_file_id, "kind": b.batch_type,
         "label": SUPPORTED[b.batch_type], "filename": f.original_filename,
         "source_rows": b.total_rows, "created_at": b.created_at.isoformat(),
     } for b, f in rows]
