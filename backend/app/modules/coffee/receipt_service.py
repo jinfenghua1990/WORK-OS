@@ -1433,7 +1433,8 @@ def import_erp_goods_receipts(
     ev_id = ev.id
     batch = db.scalar(select(ImportBatch).where(
         ImportBatch.entity_id == entity_id, ImportBatch.evidence_file_id == ev_id,
-        ImportBatch.batch_type == "erp_goods_receipt").order_by(ImportBatch.id))
+        ImportBatch.batch_type == "erp_goods_receipt", ImportBatch.status != "rejected"
+    ).order_by(ImportBatch.id.desc()).limit(1))
     if batch is None:
         now = datetime.now(timezone.utc)
         batch = ImportBatch(batch_code=f"GRI-{secrets.token_hex(16)}", entity_id=entity_id,
@@ -1587,4 +1588,5 @@ def import_erp_goods_receipts(
         "confirmed": confirmed_cnt,
         "items": preview_items,
     }
+
 

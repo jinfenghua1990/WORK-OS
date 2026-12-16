@@ -98,7 +98,7 @@ export function OriginalArchive({category="all",onNotify,onNavigate}:{category?:
         <td>{s?.date_start&&s.date_end?`${s.date_start} ～ ${s.date_end}`:"—"}</td>
         <td className="mono">{s?.record_count??b?.total_rows??"—"}</td>
         <td>{s&&Object.keys(s.amounts).length?Object.entries(s.amounts).map(([currency,amounts])=><div key={currency} className="mono">{currency} {Object.entries(amounts).map(([k,v])=>`${k} ${v??"—"}`).join(" / ")}</div>):"—"}</td>
-        <td>{b?(statuses[b.status]||b.status):"仅归档"}</td>
+        <td>{b?(b.summary_json.processing_outcome === "manual_cleanup" ? "已清理，待重新导入" : (statuses[b.status]||b.status)):"仅归档"}</td>
         <td>{b?`异常 ${b.error_rows} / 重复 ${b.summary_json.dedup_skipped_rows??b.summary_json.duplicates??"—"}`:"—"}</td>
         <td><div style={{display:"flex",gap:4,whiteSpace:"nowrap"}}><button className="btn btn-sm" onClick={()=>setFile(f)}>查看原件</button>
         {b&&!b.batch_type.startsWith("invoice_register_")&&<button className="btn btn-sm" onClick={()=>onNavigate?.(`/evidence/imports?batch=${b.id}`)}>加工记录</button>}
@@ -108,3 +108,4 @@ export function OriginalArchive({category="all",onNotify,onNavigate}:{category?:
       <Pagination current={page} pageSize={PAGE} total={total} showSizeChanger={false} onChange={setPage}/>
     </div>}<OriginalFileModal file={file} onClose={()=>setFile(null)}/></div>;
 }
+

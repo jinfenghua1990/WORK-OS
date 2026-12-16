@@ -171,13 +171,14 @@ def _monthly_progress_data(db: Session, actor: CurrentUser, year: int) -> tuple[
     from app.core.archive_layout import archive_group
     stmt = select(EvidenceFile.id, EvidenceFile.file_category, EvidenceFile.period_code,
                   EvidenceFile.period_source, EvidenceFile.storage_backend,
-                  ImportBatch.batch_type, ImportBatch.status, ImportBatch.error_rows).outerjoin(
+                  ImportBatch.batch_type, ImportBatch.status, ImportBatch.error_rows,
+                  ImportBatch.summary_json["processing_outcome"].astext).outerjoin(
         ImportBatch, ImportBatch.evidence_file_id == EvidenceFile.id)
     if not actor.roles.intersection(CONFIRM_ROLES):
         stmt = stmt.where(EvidenceFile.file_category != CONTRACT_CATEGORY)
     periods = {}
     seen = {}
-    for file_id, category, code, source, storage, batch_type, status, errors in db.execute(stmt):
+    for file_id, category, code, source, storage, batch_type, status, errors, outcome in db.execute(stmt):
         group = archive_group(category)
         if group.startswith("items_"):
             continue
@@ -193,7 +194,7 @@ def _monthly_progress_data(db: Session, actor: CurrentUser, year: int) -> tuple[
                                 "processed": False, "error": False})
         if batch_type != "archive_raw" and status:
             v["processed"] |= status in ("posted", "dedup_archived")
-            v["error"] |= bool(errors) or status == "rejected"
+            v["error"] |= bool(errors) or (status == "rejected" and outcome != "manual_cleanup")
     for (key, group, _), v in seen.items():
         cell = periods.setdefault(key, {}).setdefault(group, {"files": 0, "verified": 0, "processed": 0, "errors": 0})
         cell["files"] += 1
@@ -958,4 +959,5 @@ def reject_import_batch(
     return ImportBatchOut.model_validate(
         service.reject_import_batch(db, batch_id=batch_id, reason=payload.reason, actor=actor)
     )
+
 

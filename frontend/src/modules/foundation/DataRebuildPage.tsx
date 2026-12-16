@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Alert, Button, Card, Descriptions, Input, Select, Space, Typography } from "antd";
 import { apiFetch } from "../../shared/api/client";
+import DataCleanupPanel from "./DataCleanupPanel";
 
 type Entity = { id: number; code: string; name: string; is_active: boolean };
 type Batch = { batch_id: number; batch_code: string; label: string; filename: string; source_rows: number };
@@ -146,6 +147,7 @@ export default function DataRebuildPage({ isOwner }: { isOwner: boolean }) {
 
   return (
     <Space direction="vertical" size={12} style={{ width: "100%" }}>
+      <DataCleanupPanel entities={entities} />
       <OriginalConsistencyPanel />
       <Card size="small" title="业务数据重建">
         <Typography.Paragraph type="secondary">
@@ -201,4 +203,5 @@ export default function DataRebuildPage({ isOwner }: { isOwner: boolean }) {
     </Space>
   );
 }
+
 

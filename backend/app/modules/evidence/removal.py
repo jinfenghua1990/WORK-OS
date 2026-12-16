@@ -79,7 +79,7 @@ def _jsonb_array_ids(db: Session, table_name: str, ids: list[int]) -> list[int]:
     """), {"ids": ids}).scalars().all())
 
 
-def _plan(db: Session, file_ids: list[int]):
+def _plan(db: Session, file_ids: list[int], *, allow_source_outbound: bool = False):
     from app.modules.coffee.models import (
         CoffeePurchaseFinanceLink,
         FifoConsumption,
@@ -174,10 +174,10 @@ def _plan(db: Session, file_ids: list[int]):
         blockers.append("存在已出库的销售订单，须先反冲出库后再删除")
     if sales_order_ids and (
         db.scalar(select(func.count()).select_from(SalesDispatch).where(SalesDispatch.sales_order_id.in_(sales_order_ids)))
-        or db.scalar(select(func.count()).select_from(SalesOrderLedgerLine).where(
+        or (not allow_source_outbound and db.scalar(select(func.count()).select_from(SalesOrderLedgerLine).where(
             SalesOrderLedgerLine.sales_order_id.in_(sales_order_ids),
             SalesOrderLedgerLine.actual_outbound_qty > 0,
-        ))
+        )))
         or db.scalar(select(func.count()).select_from(InventoryMovement).where(
             InventoryMovement.source_type == "sales_order",
             InventoryMovement.source_id.in_([str(i) for i in sales_order_ids]),
@@ -613,3 +613,4 @@ def execute(db: Session, storage, file_ids: list[int], fingerprint: str, confirm
     except Exception:
         db.rollback()
         raise
+

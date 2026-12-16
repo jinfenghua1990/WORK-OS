@@ -510,3 +510,100 @@ def test_db02_write_failure_rolls_back_new_business_import(ctx, monkeypatch):
         assert "RAW_DATABASE_UNAVAILABLE_OR_CORRUPT" in report["issues"]
         assert db.get(GoodsReceipt, receipt.id).status == "draft"
     assert audit_batch(db, storage, batch, ef)["status"] == "verified"
+
+
+
+def test_manual_cleanup_sales_preserves_originals_and_reimports(ctx):
+    from io import BytesIO
+    from openpyxl import Workbook
+    from app.modules.data_rebuild import cleanup
+    from app.modules.evidence.sales_template import SALES_HEADERS, SALES_SHEET
+
+    db, storage, entity, actor = ctx
+    storage.backend_name = "r2"  # isolated local storage fixture
+    token = secrets.token_hex(5)
+    book = Workbook()
+    sheet = book.active
+    sheet.title = SALES_SHEET
+    sheet.append(SALES_HEADERS)
+    for order in (1, 2):
+        row = {"下单时间": "2026-11-10", "订单编号": f"{token}-{order}", "销售渠道": "测试店",
+               "货品编号": token, "货品名称": "咖啡", "数量": "1", "分摊后金额": "12.34"}
+        sheet.append([row.get(col, "") for col in SALES_HEADERS])
+    buffer = BytesIO()
+    book.save(buffer)
+    data = buffer.getvalue()
+    ef, _ = evidence.archive_evidence_file(db, storage, data=data, filename="cleanup-sales.xlsx",
+        content_type="application/xlsx", file_category="sales_ledger", entity_id=entity.id, actor=actor)
+    raw_batch = evidence.process_archived_evidence_file(db, storage, evidence_file=ef,
+        batch_type="archive_raw", actor=actor, auto_process=False)
+    batch = evidence.process_archived_evidence_file(db, storage, evidence_file=ef,
+        batch_type="sales_ledger", actor=actor)
+    assert batch.status == "posted"
+    raw_ids = list(db.scalars(select(ImportRawRow.id).where(ImportRawRow.batch_id.in_([raw_batch.id, batch.id])).order_by(ImportRawRow.id)))
+    item_ids = list(db.scalars(select(Item.id).where(Item.entity_id == entity.id)))
+    plan = cleanup.preview(db, entity.id, "sales_ledger", [ef.id])
+    assert plan["can_cleanup"], plan
+    assert plan["deleted"]["sales_order_ledger"] == 2
+    params = dict(entity_id=entity.id, category="sales_ledger", file_ids=[ef.id],
+                  fingerprint=plan["fingerprint"], confirmation=cleanup.CONFIRMATION,
+                  reason="隔离测试", source_backup_confirmed=True, actor=actor)
+    # Stale confirmation must be refused before any removal.
+    order = db.scalar(select(SalesOrderLedger).where(SalesOrderLedger.import_batch_id == batch.id).limit(1))
+    order.total_sales_amount += Decimal("1")
+    db.commit()
+    with pytest.raises(AppError) as e:
+        cleanup.execute(db, **params)
+    assert e.value.code == "CLEANUP_STALE"
+    plan = cleanup.preview(db, entity.id, "sales_ledger", [ef.id])
+    params["fingerprint"] = plan["fingerprint"]
+    with pytest.raises(AppError):
+        cleanup.execute(db, **{**params, "source_backup_confirmed": False})
+    assert db.get(SalesOrderLedger, order.id) is not None
+    out = cleanup.execute(db, **params)
+    assert out["ok"] and out["originals_retained"]
+    assert db.get(ImportBatch, batch.id).status == "rejected"
+    assert db.get(ImportBatch, raw_batch.id).status == "uploaded"
+    assert list(db.scalars(select(ImportRawRow.id).where(ImportRawRow.batch_id.in_([raw_batch.id, batch.id])).order_by(ImportRawRow.id))) == raw_ids
+    assert evidence.download_evidence_bytes(db, storage, ef.id)[1] == data
+    assert list(db.scalars(select(Item.id).where(Item.entity_id == entity.id))) == item_ids
+    assert not db.scalars(select(SalesOrderLedger).where(SalesOrderLedger.entity_id == entity.id)).all()
+    assert not cleanup.preview(db, entity.id, "sales_ledger", [ef.id])["can_cleanup"]
+    replay = evidence.process_archived_evidence_file(db, storage, evidence_file=ef,
+        batch_type="sales_ledger", actor=actor)
+    assert replay.id != batch.id and replay.status == "posted"
+    assert len(db.scalars(select(SalesOrderLedger).where(SalesOrderLedger.entity_id == entity.id)).all()) == 2
+
+
+def test_manual_cleanup_receipt_reimports_and_preserves_item(ctx):
+    from app.modules.data_rebuild import cleanup
+    from app.modules.coffee import receipt_service
+    from app.modules.coffee.models import GoodsReceipt, PurchaseSource
+
+    db, storage, entity, actor = ctx
+    wh = Warehouse(entity_id=entity.id, code="CR", name="采购清理测试", warehouse_type="owned")
+    db.add(wh)
+    db.commit()
+    token = secrets.token_hex(5)
+    data = ("申请单号,货品编号,入库数量,采购总金额,入库日期,往来单位\n"
+            f"{token},SKU-{token},2,24,2026-11-01,供应商\n").encode()
+    kwargs = dict(entity_id=entity.id, warehouse_id=wh.id, raw_bytes=data, filename="cleanup-receipt.csv",
+                  dry_run=False, auto_confirm=True, actor=actor, storage=storage)
+    original = receipt_service.import_erp_goods_receipts(db, **kwargs)
+    fid, bid = original["evidence_file_id"], original["import_batch_id"]
+    plan = cleanup.preview(db, entity.id, "purchase_finished", [fid])
+    assert plan["can_cleanup"], plan
+    assert plan["deleted"]["goods_receipts"] == plan["deleted"]["inventory_lots"] == 1
+    item_id = db.scalar(select(Item.id).where(Item.entity_id == entity.id))
+    out = cleanup.execute(db, entity_id=entity.id, category="purchase_finished", file_ids=[fid],
+                          fingerprint=plan["fingerprint"], confirmation=cleanup.CONFIRMATION,
+                          reason="隔离测试", source_backup_confirmed=True, actor=actor)
+    assert out["ok"] and db.get(Item, item_id) is not None and db.get(Warehouse, wh.id) is not None
+    assert not db.scalars(select(GoodsReceipt).where(GoodsReceipt.entity_id == entity.id)).all()
+    assert not db.scalars(select(PurchaseSource).where(PurchaseSource.entity_id == entity.id)).all()
+    assert not db.scalars(select(InventoryLot).where(InventoryLot.entity_id == entity.id)).all()
+    assert db.get(ImportBatch, bid).status == "rejected"
+    assert evidence.download_evidence_bytes(db, storage, fid)[1] == data
+    replay = receipt_service.import_erp_goods_receipts(db, **kwargs)
+    assert replay["created"] == 1 and replay["import_batch_id"] != bid
+    assert len(db.scalars(select(InventoryLot).where(InventoryLot.entity_id == entity.id)).all()) == 1
