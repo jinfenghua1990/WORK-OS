@@ -604,41 +604,46 @@ async def upload_evidence_file(
                 from app.modules.foundation.models import Entity
                 target_entity_id = ef.entity_id
                 if target_entity_id is None:
-                    target_entity_id = db.scalar(
-                        select(Entity.id).where(Entity.is_active.is_(True)).order_by(Entity.id).limit(1)
-                    )
-                if target_entity_id is not None:
-                    norm_rows = receipt_service._normalize_procurement_rows(receipt_service._parse_erp_rows(data, filename))
-                    wh_names = list(dict.fromkeys([r.get("入库仓库", "").strip() for r in norm_rows if r.get("入库仓库", "").strip()]))
-                    wh_stmt = select(Warehouse).where(Warehouse.entity_id == target_entity_id, Warehouse.is_active.is_(True))
-                    if len(wh_names) == 1:
-                        wh = db.scalar(wh_stmt.where(Warehouse.name == wh_names[0]).limit(1))
-                    elif not wh_names:
-                        wh = db.scalar(wh_stmt.order_by(Warehouse.id).limit(1))
-                    else:
-                        raise AppError("WAREHOUSE_AMBIGUOUS", f"文件包含多个收货仓库（{'、'.join(wh_names)}），请在采购入库页面分仓导入", status_code=400)
-                    if wh is None:
-                        raise AppError("WAREHOUSE_NOT_FOUND", f"找不到匹配的收货仓库：{'、'.join(wh_names) or '无可用仓库'}", status_code=400)
-                    receipt_service.import_erp_goods_receipts(
-                        db,
-                        entity_id=target_entity_id,
-                        warehouse_id=wh.id,
-                        raw_bytes=data,
-                        filename=filename,
-                        dry_run=False,
-                        auto_confirm=True,
-                        item_type=("consumable" if normalized_cat == "purchase_inbound_consumable" else "finished"),
-                        actor=actor,
-                        storage=storage,
-                    )
-                    receipt_batch = db.scalar(
-                        select(ImportBatch).where(
-                            ImportBatch.evidence_file_id == ef.id,
-                            ImportBatch.batch_type == "erp_goods_receipt",
-                        ).order_by(ImportBatch.id.desc()).limit(1)
-                    )
-                    if receipt_batch is not None:
-                        auto_batch = receipt_batch
+                    active_entities = db.scalars(select(Entity.id).where(Entity.is_active.is_(True)).limit(2)).all()
+                    if len(active_entities) != 1:
+                        raise AppError("PURCHASE_ENTITY_REQUIRED", "原件已保留，未能唯一确定经营主体，不会自动入库。", status_code=409)
+                    target_entity_id = active_entities[0]
+                norm_rows = receipt_service._normalize_procurement_rows(receipt_service._parse_erp_rows(data, filename))
+                wh_values = [(row.get("入库仓库") or "").strip() for row in norm_rows]
+                wh_names = set(wh_values) - {""}
+                if len(wh_names) > 1:
+                    raise AppError("WAREHOUSE_AMBIGUOUS", "原表包含多个收货仓，请到采购入库页按仓库核对，不会自动入库。", status_code=409)
+                if not wh_names or "" in wh_values:
+                    raise AppError("WAREHOUSE_REQUIRED", "原表有明细未填入库仓，请到采购入库页安排收货仓后确认。本次未入库。", status_code=409)
+                wh_name = next(iter(wh_names))
+                matches = db.scalars(select(Warehouse).where(
+                    Warehouse.entity_id == target_entity_id,
+                    Warehouse.is_active.is_(True),
+                    Warehouse.name == wh_name,
+                ).limit(2)).all()
+                if len(matches) != 1:
+                    raise AppError("WAREHOUSE_NOT_UNIQUE", f"无法唯一匹配有效收货仓「{wh_name}」，请先核对仓库档案。本次未入库。", status_code=409)
+                wh = matches[0]
+                receipt_service.import_erp_goods_receipts(
+                    db,
+                    entity_id=target_entity_id,
+                    warehouse_id=wh.id,
+                    raw_bytes=data,
+                    filename=filename,
+                    dry_run=False,
+                    auto_confirm=True,
+                    item_type=("consumable" if normalized_cat == "purchase_inbound_consumable" else "finished"),
+                    actor=actor,
+                    storage=storage,
+                )
+                receipt_batch = db.scalar(
+                    select(ImportBatch).where(
+                        ImportBatch.evidence_file_id == ef.id,
+                        ImportBatch.batch_type == "erp_goods_receipt",
+                    ).order_by(ImportBatch.id.desc()).limit(1)
+                )
+                if receipt_batch is not None:
+                    auto_batch = receipt_batch
         except AppError as exc:
             db.rollback()
             archive_parse_error = exc.message

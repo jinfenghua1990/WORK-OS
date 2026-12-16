@@ -482,3 +482,67 @@ def test_live_runtime_requires_shared_cloud_targets(environment):
     ):
         with pytest.raises(ValueError):
             validate_live_runtime(settings.model_copy(update=change))
+
+
+@pytest.mark.parametrize("warehouse_names, matching_count, should_import", [
+    ([""], 1, False),
+    (["A", ""], 1, False),
+    (["A", "B"], 1, False),
+    (["A"], 0, False),
+    (["A"], 2, False),
+    (["A", " A "], 1, True),
+])
+def test_purchase_original_is_archived_before_warehouse_guard(monkeypatch, warehouse_names, matching_count, should_import):
+    import asyncio
+    from datetime import datetime, timezone
+    from io import BytesIO
+    from types import SimpleNamespace
+    from fastapi import UploadFile
+    from importlib import import_module
+    from app.modules.evidence import periods, service
+    router = import_module("app.modules.evidence.router")
+    from app.modules.coffee import receipt_service
+
+    now = datetime.now(timezone.utc)
+    category = "purchase_inbound_finished"
+    evidence = SimpleNamespace(
+        id=1, entity_id=3, sha256="a"*64, storage_backend="r2",
+        object_key="originals/test", original_filename="receipt.xlsx",
+        content_type="application/xlsx", byte_size=5, file_category=category,
+        uploaded_by=1, verified_at=None, created_at=now,
+    )
+    raw = SimpleNamespace(
+        id=8, batch_code="RAW-TEST", entity_id=3, batch_type="archive_raw",
+        evidence_file_id=1, template_id=None, status="uploaded", total_rows=1,
+        valid_rows=0, error_rows=0, summary_json={}, created_by=1,
+        confirmed_by=None, confirmed_at=None, posted_by=None, posted_at=None,
+        rejected_reason=None, created_at=now, updated_at=now,
+    )
+    db = Mock()
+    db.scalars.return_value.all.return_value = [SimpleNamespace(id=i+10) for i in range(matching_count)]
+    db.scalar.return_value = None
+    events = []
+    def archive(*args, **kwargs):
+        events.append("R2")
+        return evidence, False
+    def parse(*args, **kwargs):
+        assert kwargs["batch_type"] == "archive_raw"
+        events.append("Originals")
+        return raw
+    def import_receipts(*args, **kwargs):
+        events.append("Business")
+        assert kwargs["warehouse_id"] == 10 and kwargs["entity_id"] == 3
+    monkeypatch.setattr(periods, "inspect_upload", lambda *a: None)
+    monkeypatch.setattr(router, "_check_period_overlap", lambda *a, **kw: None)
+    monkeypatch.setattr(service, "archive_evidence_file", archive)
+    monkeypatch.setattr(service, "process_archived_evidence_file", parse)
+    monkeypatch.setattr(receipt_service, "_parse_erp_rows", lambda *a: [{"入库仓库": name} for name in warehouse_names])
+    monkeypatch.setattr(receipt_service, "import_erp_goods_receipts", import_receipts)
+    result = asyncio.run(router.upload_evidence_file(
+        file=UploadFile(BytesIO(b"file!"), filename="receipt.xlsx"), file_category=category,
+        entity_id=3, auto_process=True, require_r2=True, period_code=None, actor=Mock(),
+        db=db, storage=SimpleNamespace(backend_name="r2"),
+    ))
+    assert events == ["R2", "Originals"] + (["Business"] if should_import else [])
+    assert result.file.id == 1 and result.auto_processed_batch.batch_type == "archive_raw"
+    assert (result.archive_parse_error is None) == should_import

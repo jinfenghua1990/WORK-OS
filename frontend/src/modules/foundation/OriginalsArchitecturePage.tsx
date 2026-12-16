@@ -413,7 +413,7 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, roles =
             <div className="library-drop">
               <span className="library-cloud"><CloudUploadOutlined /></span>
               <div><strong>{uploading?(uploadName || "正在上传并核验…"):categoryUploadTypes.length>1?t.label:"拖放文件到这里（支持一次多选）"}</strong>
-                <small>{["bank_statement","sales_ledger","invoice_input","invoice_output"].includes(t.value)?"自动识别类型及归属期间":["purchase_inbound_finished","purchase_inbound_consumable"].includes(t.value)?"自动识别归属期间并入库":"按所选期间归档"}</small>
+                <small>{["bank_statement","sales_ledger","invoice_input","invoice_output"].includes(t.value)?"自动识别类型及归属期间":["purchase_inbound_finished","purchase_inbound_consumable"].includes(t.value)?"原件先归档；收货仓唯一匹配才自动入库":"按所选期间归档"}</small>
               </div>
               <span className="library-choose">选择文件</span>
             </div>
