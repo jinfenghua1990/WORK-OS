@@ -2,7 +2,7 @@
 用户确认：阿里巴巴普惠体 3.0；紧凑、统一、大胆用色，业务分类、状态、重点金额一眼可辨。适用于本机及 Cloud Run，界面改造不改变业务数据、计算、权限与流程。
 
 ## 1. 字体与字号
-四种真实字重：55 Regular=400、65 Medium=500、75 SemiBold=600、85 Bold=700。所有 UI 中文、英文、数字统一；禁止合成加粗。字体文件构建时从阿里巴巴普惠体官方压缩包获取，不转换或切分，Vite 打包为同源静态资源。官方出处：https://www.alibabafonts.com/#/font 。官方压缩包：https://puhuiti.oss-cn-hangzhou.aliyuncs.com/AlibabaPuHuiTi-3.zip 。保留原授权声明；不得独立售卖或修改字体。支持通过 WORKOS_PUHUITI_ARCHIVE 指定已取得的官方原始压缩包，构建必须验证四种字重齐全，不能假报成功；浏览器使用 font-display:swap，首次加载时可短暂显示系统备用字体。完整中文字体可能较大，须验证真实首屏网络开销，不擅自裁剪字库。
+四种真实字重：55 Regular=400、65 Medium=500、75 SemiBold=600、85 Bold=700。所有 UI 中文、英文、数字统一；禁止合成加粗。字体构建优先官方压缩包；官方下载返回 403 时允许固定版本第三方完整 TTF 副本，校验 Git blob SHA，记录实际来源，不宣称已获得官方原件校验。可设置 WORKOS_PUHUITI_OFFICIAL_ONLY=1 禁止第三方来源。保持字库文件不转换或切分，Vite 打包为同源静态资源。官方出处：https://www.alibabafonts.com/#/font 。官方压缩包：https://puhuiti.oss-cn-hangzhou.aliyuncs.com/AlibabaPuHuiTi-3.zip 。保留原授权声明；不得独立售卖或修改字体。支持通过 WORKOS_PUHUITI_ARCHIVE 指定已取得的官方原始压缩包，构建必须验证四种字重齐全，不能假报成功；浏览器使用 font-display:swap，首次加载时可短暂显示系统备用字体。完整中文字体可能较大，须验证真实首屏网络开销，不擅自裁剪字库。
 
 | 场景 | 字号 px | 字重 |
 |---|---:|---:|
