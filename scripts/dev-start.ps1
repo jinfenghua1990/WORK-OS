@@ -29,13 +29,10 @@ if ($listeners) {
     }
 }
 
-& (Join-Path $PSScriptRoot "pg-start.ps1")
-if ($LASTEXITCODE -ne 0) { throw "Failed to start local PostgreSQL" }
-
 Push-Location $BackendDir
 try {
-    & $PythonExe -m alembic upgrade head
-    if ($LASTEXITCODE -ne 0) { throw "Alembic upgrade failed" }
+    & $PythonExe -c "from app.core.config import get_settings; from app.core.deployment_targets import validate_live_runtime; validate_live_runtime(get_settings())"
+    if ($LASTEXITCODE -ne 0) { throw "Cloud database/R2 configuration invalid; no local fallback" }
     & $PythonExe -m uvicorn app.main:app --host 127.0.0.1 --port 8380
 } finally {
     Pop-Location

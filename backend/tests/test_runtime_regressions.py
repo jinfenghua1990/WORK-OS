@@ -80,9 +80,17 @@ def test_authenticated_monitor_shows_production_runtime_without_connection_detai
     monkeypatch.setenv("PORT", "8087")
     settings = get_settings().model_copy(update={
         "app_env": "production",
-        "database_url": "postgresql+psycopg://example:secret@private-id.neon.tech/neondb",
+        "database_url": "postgresql+psycopg://example:secret@db.moltgkfigzzpnpcbhmxt.supabase.co/postgres?sslmode=require",
+        "raw_database_url": "postgresql+psycopg://example:secret@db.zkklsljbsnxxdjaydbxt.supabase.co/postgres?sslmode=require",
+        "raw_db_enabled": True,
         "storage_backend": "r2",
+        "r2_bucket": "work-os-production",
+        "r2_endpoint_url": "https://6023c5c1a7870ab69144389d71bca0a8.r2.cloudflarestorage.com",
     })
+    # The production-shaped fixture must never open a real cloud connection.
+    raw_engine = Mock()
+    raw_engine.connect.return_value.__enter__.return_value.execute.return_value.scalar_one.return_value = 1_000_000
+    monkeypatch.setattr("app.core.capacity.get_raw_engine", lambda _: raw_engine)
     app = create_app(settings)
     db = Mock()
     db.execute.return_value.one.side_effect = [("18.1", "42 MB", 42_000_000), (0, 0), (0, None)]
@@ -105,11 +113,11 @@ def test_authenticated_monitor_shows_production_runtime_without_connection_detai
         assert runtime["environment"] == "production"
         assert runtime["server"] == "Google Cloud Run"
         assert runtime["storage"] == "Cloudflare R2"
-        assert runtime["database"] == "Neon PostgreSQL"
+        assert runtime["database"] == "Supabase PostgreSQL"
         assert runtime["revision"] == "work-os-production-00002"
         assert runtime["release"] == "abcdef1234567890"
         assert runtime["runtime"].startswith("Python ")
-        assert "private-id" not in response.text and "secret" not in response.text
+        assert "moltgkfigzzpnpcbhmxt" not in response.text and "secret" not in response.text
 
 
 def test_runtime_local_install_does_not_claim_neon_or_cloud_run(monkeypatch):
@@ -447,3 +455,30 @@ def test_check_period_overlap_blocks_overlapping_and_allows_disjoint_or_same_sha
         db_purchase, file_category="purchase_inbound_finished", period_metadata=meta, file_sha256="a" * 64,
     )
     db_purchase.scalars.assert_not_called()
+
+
+@pytest.mark.parametrize("environment", ["development", "production"])
+def test_live_runtime_requires_shared_cloud_targets(environment):
+    from app.core.config import get_settings
+    from app.core.deployment_targets import validate_live_runtime
+    settings = get_settings().model_copy(update={
+        "app_env": environment,
+        "database_url": "postgresql+psycopg://runtime:secret@db.moltgkfigzzpnpcbhmxt.supabase.co/postgres?sslmode=require",
+        "raw_database_url": "postgresql+psycopg://runtime:secret@db.zkklsljbsnxxdjaydbxt.supabase.co/postgres?sslmode=require",
+        "raw_db_enabled": True,
+        "storage_backend": "r2",
+        "r2_bucket": "work-os-production",
+        "r2_endpoint_url": "https://6023c5c1a7870ab69144389d71bca0a8.r2.cloudflarestorage.com",
+    })
+    validate_live_runtime(settings)
+    for change in (
+        {"database_url": "postgresql+psycopg://runtime:secret@127.0.0.1:5439/workos_v2"},
+        {"raw_database_url": "postgresql+psycopg://runtime:secret@localhost/workos_raw"},
+        {"raw_database_url": settings.database_url},
+        {"raw_db_enabled": False},
+        {"storage_backend": "local"},
+        {"r2_bucket": "other"},
+        {"r2_endpoint_url": "https://other.r2.cloudflarestorage.com"},
+    ):
+        with pytest.raises(ValueError):
+            validate_live_runtime(settings.model_copy(update=change))

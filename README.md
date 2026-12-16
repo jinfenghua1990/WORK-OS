@@ -1,6 +1,6 @@
 # work-os
 
-本地测试环境使用 `work-os`、本地 PostgreSQL 和本地文件存储。历史正式部署配置为 Cloud Run `work-os-production` + Neon `WORK-OS-Production` + R2 `work-os-production`；此处仅记录旧配置，不代表最新运行状态已经核实。
+Windows 本机运行与 Cloud Run 使用同一套正式云端数据：Supabase Business、Supabase Originals 和 Cloudflare R2。没有本机业务数据库、离线录单或联网同步账套。
 
 全新构建的多业务经营与集团财务一体化平台（Clean-room Rebuild）。
 
@@ -14,12 +14,11 @@
 - [04-阶段开发与验收路线](docs/04-ROADMAP.md)
 - [财务原始凭证与银行流水页面规范](docs/PATCH-03-10-IMPLEMENTATION.md#财务原始凭证与银行流水页面展示规范新增冻结要求)
 
-## 本机并行开发说明
-- 本机独立 PostgreSQL 监听 `127.0.0.1:5439`（数据库 `workos_v2` / `workos_v2_test`），不接触任何旧数据库。
-- 本机开发与本地 Docker 对外使用端口 `8380`。正式 Cloud Run 容器监听 `PORT`，默认 `8080`。
-- 对象存储使用 `StorageBackend` 抽象层，本机默认写入 `.local/storage`，上线切换 `.env` 即可对接 Cloudflare R2。
+## 本机运行与开发
+- 本机只运行程序，端口 `8380`；正式 Cloud Run 容器监听 `PORT`，默认 `8080`。
+- 按 `.env.example` 配置同一对正式 Supabase 项目及 R2 的运行账号；不提交密钥，不使用迁移管理员账号。
+- 启动不创建本地数据库、不执行数据库迁移。正式迁移由受控发布流程执行。
+- 自动化测试仅使用 CI 临时隔离数据库和测试文件，不接触正式业务，不是第二套账。
 
 ## 常用脚本
-- 初始化/启动本机 PG 5439：`powershell -ExecutionPolicy Bypass -File scripts/pg-init.ps1`
-- 停止本机 PG 5439：`powershell -ExecutionPolicy Bypass -File scripts/pg-stop.ps1`
-- 启动后端开发服务：`powershell -ExecutionPolicy Bypass -File scripts/dev-start.ps1`
+- 启动本机程序：`powershell -ExecutionPolicy Bypass -File scripts/dev-start.ps1`
