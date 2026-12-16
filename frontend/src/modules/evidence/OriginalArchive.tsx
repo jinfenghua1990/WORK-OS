@@ -1,6 +1,7 @@
-import { useEffect, useState, type ChangeEvent } from "react";
+import { FileUploadButton } from "../../shared/components/FileUpload";
+import { useEffect, useState } from "react";
 import { Modal, Pagination, Select, Spin } from "antd";
-import { CloudUploadOutlined, DownloadOutlined, ReloadOutlined } from "@ant-design/icons";
+import { DownloadOutlined, ReloadOutlined } from "@ant-design/icons";
 import { l1Api, type ArchiveBatchItem, type EvidenceFileItem, type OriginalGrid } from "../../shared/api/l1";
 
 export type ArchiveCategory = "all" | "bank" | "input" | "output" | "other";
@@ -71,17 +72,17 @@ export function OriginalArchive({category="all",onNotify,onNavigate}:{category?:
       .catch(e=>{if(!ignore){setTotal(0);onNotify(e.message);}}).finally(()=>{if(!ignore)setBusy(false);});
     return ()=>{ignore=true;};
   },[category,page,version,onNotify]);
-  async function upload(e:ChangeEvent<HTMLInputElement>){
-    const chosen=e.target.files?.[0];if(!chosen)return;setBusy(true);
+  async function upload(chosen:File){
+    setBusy(true);
     try{const autoProcess=["bank_statement","invoice_input","invoice_output","sales_ledger"].includes(uploadCategory);const result=await l1Api.uploadEvidence(chosen,uploadCategory,autoProcess);onNotify(result.deduplicated?"原件已存在，复用不可变原件":"原件已归档");setPage(1);setVersion(v=>v+1);}
     catch(err){onNotify(err instanceof Error?err.message:"上传失败");}
-    finally{setBusy(false);e.target.value="";}
+    finally{setBusy(false);}
   }
   return <div><div className="wos-page-header"><div><h1 className="wos-page-title">{titles[category]}</h1>
     <p className="wos-page-subtitle">按导入批次归档 · 双击打开完整原表 · 加工记录与原件分离</p></div>
     <div className="wos-header-actions">
       <Select value={uploadCategory} options={options.filter(o=>category==="all"||category==="bank"&&o.value==="bank_statement"||category==="input"&&o.value==="invoice_input"||category==="output"&&o.value==="invoice_output"||category==="other"&&["general","sales_ledger","tax_return","bank_receipt"].includes(o.value))} onChange={setUploadCategory}/>
-      <label className="btn btn-primary"><CloudUploadOutlined/> 上传原件<input type="file" hidden disabled={busy} onChange={upload}/></label>
+      <FileUploadButton title="上传原件" disabled={busy} onFiles={files=>upload(files[0])} primary>上传原件</FileUploadButton>
       <button className="btn" onClick={()=>setVersion(v=>v+1)}><ReloadOutlined/> 刷新</button>
     </div></div>
     {category==="all" ? <Spin spinning={busy}><div className="kpi-grid">

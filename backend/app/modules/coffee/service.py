@@ -135,6 +135,21 @@ def create_warehouse(db: Session, payload: WarehouseCreateRequest, actor: Curren
     return wh
 
 
+def default_receiving_warehouse_id(db: Session, entity_id: int, item_type: str) -> int | None:
+    warehouse_name = {
+        "finished": "B2C-常州仓",
+        "gift": "B2C-常州仓",
+        "consumable": "B2C-河北工厂仓",
+    }.get(item_type)
+    if warehouse_name is None:
+        return None
+    ids = list(db.scalars(select(Warehouse.id).where(
+        Warehouse.entity_id == entity_id, Warehouse.is_active.is_(True),
+        Warehouse.name == warehouse_name,
+    ).limit(2)))
+    return ids[0] if len(ids) == 1 else None
+
+
 def validate_item_warehouse(db, entity_id, warehouse_id):
     if warehouse_id is None:
         return
@@ -166,9 +181,12 @@ def create_item(db: Session, payload: ItemCreateRequest, actor: CurrentUser, *, 
         raise AppError("INVALID_COST", "采购单价不可为负", status_code=400)
     safety = quantize_qty(payload.safety_stock_qty, decimal_places=dec_places, field_name="safety_stock_qty")
 
-    validate_item_warehouse(db, payload.entity_id, payload.logical_warehouse_id)
+    warehouse_id = payload.logical_warehouse_id
+    if "logical_warehouse_id" not in payload.model_fields_set:
+        warehouse_id = default_receiving_warehouse_id(db, payload.entity_id, payload.item_type)
+    validate_item_warehouse(db, payload.entity_id, warehouse_id)
     item = Item(
-        logical_warehouse_id=payload.logical_warehouse_id, entity_id=payload.entity_id,
+        logical_warehouse_id=warehouse_id, entity_id=payload.entity_id,
         sku_code=sku,
         name=payload.name.strip(),
         item_type=payload.item_type,
@@ -1773,6 +1791,7 @@ def _get_or_create_sales_item(
         return None
     it = Item(
         entity_id=entity_id,
+        logical_warehouse_id=default_receiving_warehouse_id(db, entity_id, "finished"),
         sku_code=sku[:64],
         name=((goods_name or "").strip() or sku)[:255],
         item_type="finished",

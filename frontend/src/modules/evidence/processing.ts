@@ -11,7 +11,7 @@ export type BusinessType = keyof typeof categories;
 export async function loadArchiveRows(group: string, filters?: Parameters<typeof l1Api.archiveBatches>[3]): Promise<ArchiveBatchItem[]> {
   const rows: ArchiveBatchItem[] = [];
   for (;;) {
-    const page = await l1Api.archiveBatches(group, rows.length, 100, filters, group === "all");
+    const page = await l1Api.archiveBatches(group, rows.length, 100, filters, group === "all", false);
     if (group === "all" && !page.processing) {
       // Legacy servers only return counts for "all".
       const groups = [...Object.values(categories).map(c => c.group), "purchase_finished", "purchase_consumable", "items_finished", "items_consumable", "other"];

@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
 import { Alert, Button, Card, Checkbox, Modal, Space, Table, Tag, Tooltip } from "antd";
 import { CheckCircleFilled, ClockCircleFilled, ExclamationCircleFilled, MinusCircleOutlined, FolderFilled } from "@ant-design/icons";
-import { l1Api } from "../../shared/api/l1";
+import { l1Api, type EvidenceFileItem } from "../../shared/api/l1";
+import { coverageFor } from "./monthlyCoverage";
+import { loadArchiveRows, originalsOnly } from "./processing";
 const columns = [
   ["bank", "银行流水"],
   ["input", "税务发票-取得"],
@@ -11,6 +13,39 @@ const columns = [
   ["sales_ledger", "销售单明细账原件"],
   ["other", "其他凭证"],
 ] as const;
+function ArchiveCoverage({ year, period, category, refresh }: Pick<OverviewProps, "year" | "period" | "category" | "refresh">) {
+  const [result, setResult] = useState<{ key: string; files: EvidenceFileItem[]; error?: string } | null>(null);
+  const isMonth = /^\d{4}-(0[1-9]|1[0-2])$/.test(period);
+  const key = [year, period, category, refresh].join(":");
+  useEffect(() => {
+    if (!isMonth) return;
+    let alive = true;
+    loadArchiveRows(category, { year, period, search: "", status: "all" })
+      .then(rows => { if (alive) setResult({ key, files: originalsOnly(rows).map(row => row.file) }); })
+      .catch(e => { if (alive) setResult({ key, files: [], error: e instanceof Error ? e.message : "读取原件日期范围失败" }); });
+    return () => { alive = false; };
+  }, [year, period, category, refresh, key, isMonth]);
+  if (!isMonth) return null;
+  if (result?.key !== key) return <small>正在读取原件日期范围…</small>;
+  if (result.error) return <Alert type="warning" showIcon message={result.error} />;
+  const groups = new Map<string, { entity: number; kind: string }>();
+  for (const file of result.files) {
+    if (file.storage_backend !== "r2" || file.entity_id == null || file.period_code !== period) continue;
+    const kind = file.file_category.replace(/^import_/, "");
+    groups.set(file.entity_id + ":" + kind, { entity: file.entity_id, kind });
+  }
+  if (!groups.size) return <small>暂无可按公司主体统计的 R2 月度原件。</small>;
+  const label = columns.find(([id]) => id === category)?.[1] ?? category;
+  return <Space wrap style={{ marginTop: 8 }}>
+    {Array.from(groups, ([id, { entity, kind }]) => {
+      const coverage = coverageFor(result.files, kind, period, entity);
+      return <Tag key={id} color="blue" title={coverage.rangeLabel}>
+        主体 #{entity} · {label}{category === "other" ? " · " + kind : ""} · {coverage.coveredDays ? "日期范围覆盖 " + coverage.coveredDays + "/" + coverage.totalDays + " 天" : "暂无有效日期范围"}
+      </Tag>;
+    })}
+    <small>仅统计登记为 R2 的原件日期范围，不代表 R2 实存核验、数据或财务凭证完整性。</small>
+  </Space>;
+}
 type Progress = Awaited<ReturnType<typeof l1Api.monthlyEvidenceProgress>>;
 const core = ["bank","input","output"];
 interface OverviewProps {
@@ -84,7 +119,9 @@ export default function MonthlyEvidenceOverview({year, period, category, refresh
             onClick={()=>{setReviewPeriod(p);setNoActivity([]);setReviewError("");}}>核对</Button>}
         </Space>;
       }}
-    ]}/></Card>
+    ]}/>
+      <ArchiveCoverage year={year} period={period} category={category} refresh={refresh} />
+    </Card>
     <Modal open={!!reviewPeriod} title={"确认财务凭证完整性 · "+(reviewPeriod?label(reviewPeriod):"")} onCancel={()=>{if(!reviewBusy)setReviewPeriod(null);}} onOk={()=>void confirm()} okText="确认完整" confirmLoading={reviewBusy} okButtonProps={{disabled:!reviewPeriod||core.some(k=>{const c=reviewPeriod?data?.[reviewPeriod]?.[k]:undefined;return c?.files?c.verified!==c.files:!noActivity.includes(k);})}}>
       <Alert type="info" message="请核对本期间所有银行账户及税务原表。仅确认原件完整性，不代表已加工或正式入账。" showIcon/>
       {core.map(k=>{const c=reviewPeriod?data?.[reviewPeriod]?.[k]:undefined;return <div key={k} style={{padding:"10px 0",display:"flex",justifyContent:"space-between"}}><b>{columns.find(x=>x[0]===k)?.[1]}</b>{c?.files?<Tag color={c.verified===c.files?"blue":"orange"}>已核验 {c.verified}/{c.files} 份</Tag>:<Checkbox checked={noActivity.includes(k)} onChange={e=>setNoActivity(v=>e.target.checked?[...v,k]:v.filter(x=>x!==k))}>本期间无发生</Checkbox>}</div>})}

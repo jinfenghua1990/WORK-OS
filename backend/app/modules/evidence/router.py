@@ -390,6 +390,27 @@ def archive_batches(
     return {"total": total, "items": items, "processing": processing}
 
 
+@router.get("/storage-status")
+def evidence_storage_status(
+    file_ids: Annotated[list[int], Query(min_length=1, max_length=50)],
+    actor: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    storage: StorageBackend = Depends(get_storage),
+) -> dict[int, bool | None]:
+    """Probe only the originals currently visible to the user, without changing data."""
+    from app.core.storage import check_exists_many
+
+    stmt = select(EvidenceFile).where(EvidenceFile.id.in_(set(file_ids)))
+    if not actor.roles.intersection(CONFIRM_ROLES):
+        stmt = stmt.where(EvidenceFile.file_category != CONTRACT_CATEGORY)
+    files = list(db.scalars(stmt))
+    keys = [f.object_key for f in files if f.storage_backend == storage.backend_name]
+    exists = check_exists_many(storage, keys)
+    _audit_evidence_read(db, actor, "evidence.storage_status", "visible_page", {"file_ids": [f.id for f in files]})
+    return {f.id: exists.get(f.object_key) if f.storage_backend == storage.backend_name else None
+            for f in files}
+
+
 @router.get("/consistency/batches")
 def check_original_consistency(
     after_id: int = Query(default=0, ge=0),

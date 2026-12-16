@@ -1,4 +1,5 @@
 import { receivingId } from "./logicalWarehouse";
+import { FileDropZone, FileUploadButton } from "../../shared/components/FileUpload";
 import {
   Alert,
   Button,
@@ -16,7 +17,6 @@ import {
   Tabs,
   Tag,
   Tooltip,
-  Upload,
 } from "antd";
 import { PlusOutlined, ReloadOutlined, UploadOutlined } from "@ant-design/icons";
 import dayjs from "dayjs";
@@ -864,7 +864,7 @@ export function CoffeePurchaseReceiptsPage({
       </div>
 
       {/* 新建 / 编辑入库单 Modal */}
-      <Modal
+      <Modal centered
         open={formOpen}
         title={editingId ? "编辑采购入库单（草稿）" : "新建采购入库单"}
         width={900}
@@ -1025,26 +1025,17 @@ export function CoffeePurchaseReceiptsPage({
 
         <div style={{ fontWeight: 600, marginTop: 14, marginBottom: 8 }}>4. 凭证附件（订单/支付/物流/ERP单据）</div>
         <Space wrap>
-          <label className="btn btn-default" style={{ cursor: "pointer", display: "inline-flex", alignItems: "center", gap: 6 }}>
-            <UploadOutlined /> 上传凭证附件
-            <input
-              type="file"
-              style={{ display: "none" }}
-              onChange={async (e) => {
-                const f = e.target.files?.[0];
-                if (!f || !entityId) return;
-                try {
-                  const fid = await uploadEvidenceFile(entityId, f);
-                  setFEvIds((prev) => [...prev, fid]);
-                  onNotify(`附件已归档 (#${fid})`);
-                } catch (err) {
-                  onNotify(err instanceof Error ? err.message : "上传失败");
-                } finally {
-                  e.target.value = "";
-                }
-              }}
-            />
-          </label>
+          <FileUploadButton title="上传凭证附件" disabled={!entityId} multiple onFiles={async files => {
+            if (!entityId) return;
+            const failures: string[] = [];
+            for (const f of files) {
+              try {
+                const fid = await uploadEvidenceFile(entityId, f);
+                setFEvIds(prev => prev.includes(fid) ? prev : [...prev, fid]);
+              } catch (err) { failures.push(f.name + "：" + (err instanceof Error ? err.message : "上传失败")); }
+            }
+            onNotify(failures.length ? failures.join("；") : "附件已归档");
+          }}>上传凭证附件</FileUploadButton>
           {fEvIds.map((fid) => (
             <Tag key={fid} closable onClose={() => setFEvIds((prev) => prev.filter((x) => x !== fid))}>
               凭证 #{fid}
@@ -1055,6 +1046,7 @@ export function CoffeePurchaseReceiptsPage({
 
       {/* 导入 ERP 采购入库单 Modal */}
       <Modal
+        centered
         open={impOpen}
         title="导入 ERP 采购入库单（CSV / Excel）"
         width={920}
@@ -1140,25 +1132,16 @@ export function CoffeePurchaseReceiptsPage({
             options={eligibleWarehouses(impItemType).map(w=>({value:w.id,label:w.name}))}
             onChange={v=>{setImpWh(v);setImpPreview(null);}}
           />
-          <Upload.Dragger
-            accept=".csv,.xlsx"
-            multiple={false}
-            showUploadList={false}
-            beforeUpload={(file) => {
-              setImpFile(file);
-              setImpPreview(null);
-              if (/耗材/.test(file.name)) {setImpItemType("consumable");setImpWh(uniqueWarehouse("consumable"));}
-              else if (/正品|货品/.test(file.name)) {setImpItemType("finished");setImpWh(uniqueWarehouse("finished"));}
-              return Upload.LIST_IGNORE;
-            }}
-            style={{ width: 300 }}
-          >
-            <p style={{ margin: 0 }}>{impFile?.name ?? "拖入 CSV / Excel 文件，或点击选择"}</p>
-          </Upload.Dragger>
           <Checkbox checked={impAutoConfirm} onChange={(e) => setImpAutoConfirm(e.target.checked)}>
             导入后自动确认入库（按实收数量增加库存）
           </Checkbox>
         </Space>
+        <FileDropZone accept=".csv,.xlsx" disabled={impBusy} files={impFile?[impFile]:[]} onFiles={([file]) => {
+          setImpFile(file ?? null);
+          setImpPreview(null);
+          if (file && /耗材/.test(file.name)) { setImpItemType("consumable"); setImpWh(uniqueWarehouse("consumable")); }
+          else if (file && /正品|货品/.test(file.name)) { setImpItemType("finished"); setImpWh(uniqueWarehouse("finished")); }
+        }}/>
         {impPreview && (
           <>
             <Space style={{ marginBottom: 8 }}>
