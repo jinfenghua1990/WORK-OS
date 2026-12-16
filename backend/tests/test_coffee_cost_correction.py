@@ -29,21 +29,32 @@ def test_no_positive_cost_is_rejected():
 
 
 # Reuse the isolated PostgreSQL fixture, never a live business database.
-from test_coffee_purchase_receipts import pg_client, _login, _setup_entity_wh_items
+from test_coffee_purchase_receipts import pg_client
+from test_data_rebuild import ctx
+from app.modules.foundation.deps import get_current_user
+from app.modules.ledger.models import Account
+from sqlalchemy import select
 import secrets
 
 
-def test_invoice_correction_updates_dispatched_sales_and_preserves_payment(pg_client):
+def test_invoice_correction_updates_dispatched_sales_and_preserves_payment(ctx, pg_client):
+    db, _, entity, actor = ctx
     c = pg_client
-    _login(c)
+    c.app.dependency_overrides[get_current_user] = lambda: actor
     suffix = secrets.token_hex(3).upper()
-    ctx = _setup_entity_wh_items(c, suffix)
-    eid, wh = ctx["entity_id"], ctx["wh"]["id"]
-    fin = ctx["fin"]
+    eid = entity.id
+    for code, name, category in (("6401", "主营业务成本", "cost"), ("1405", "库存商品", "asset")):
+        if not db.scalar(select(Account.id).where(Account.code == code)):
+            db.add(Account(code=code, name=name, category=category, normal_side="debit"))
+    db.commit()
     def post(path, data=None):
         r = c.post(path, json=data)
-        assert r.status_code == 200, r.text
+        assert r.status_code in (200, 201), r.text
         return r.json()
+    post("/api/v1/ledger/periods", {"entity_id": eid, "period_ym": "2026-12"})
+    wh = post("/api/v1/coffee/warehouses", {"entity_id": eid, "code": "COST-" + suffix, "name": "成本测试仓"})["id"]
+    fin = post("/api/v1/coffee/items", {"entity_id": eid, "sku_code": "FIN-" + suffix, "name": "测试咖啡",
+        "item_type": "finished", "uom_code": "pcs", "packaging_mode": "none", "logical_warehouse_id": wh})
     receipt = post("/api/v1/coffee/direct-goods-receipts", {
         "entity_id": eid, "warehouse_id": wh, "receipt_date": "2026-12-10",
         "source": {"platform_code": "pdd", "platform_order_no": "COST-" + suffix, "paid_amount": "1000.00"},
@@ -80,4 +91,12 @@ def test_invoice_correction_updates_dispatched_sales_and_preserves_payment(pg_cl
     lot = next(row for row in lots if row["item_id"] == fin["id"])
     assert Decimal(lot["remaining_qty"]) == Decimal("40")
     assert Decimal(lot["unit_cost"]) == Decimal("9.8")
+    journals = c.get(f"/api/v1/ledger/journals?entity_id={eid}").json()
+    original = [j for j in journals if j["source_type"] == "sales_dispatch" and j["source_id"] == str(so["id"])]
+    correction = [j for j in journals if j["source_type"] == "sales_cost_correction" and j["source_id"] == str(so["id"])]
+    assert len(original) == len(correction) == 1
+    assert Decimal(original[0]["total_base_debit"]) == Decimal("600")
+    assert Decimal(correction[0]["total_base_debit"]) == Decimal("12")
+    assert {ln["account_code"]: Decimal(ln["base_debit"]) - Decimal(ln["base_credit"]) for ln in correction[0]["lines"]} == {"1405": Decimal("12"), "6401": Decimal("-12")}
     assert c.post(path, json={"expected_purchase_amount": "1000.00", "expected_invoice_amount": "980.00"}).status_code == 409
+    assert c.post(f"/api/v1/ledger/journals/{correction[0]['id']}/reverse", json={"reversal_date": "2026-12-12", "reason": "测试保护"}).status_code == 409
