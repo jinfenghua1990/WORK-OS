@@ -13,6 +13,17 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.errors import AppError
+
+
+async def read_evidence_upload(file: UploadFile) -> bytes:
+    """Bound the in-memory payload consumed by archive and inspection routines."""
+    limit = get_settings().evidence_max_upload_bytes
+    data = bytearray()
+    while chunk := await file.read(min(1024 * 1024, limit + 1 - len(data))):
+        data.extend(chunk)
+        if len(data) > limit:
+            raise AppError("FILE_TOO_LARGE", "凭证文件超过允许大小", status_code=413)
+    return bytes(data)
 from app.core.storage import StorageBackend, compute_sha256, get_storage_backend
 from app.modules.evidence import service
 from app.core.archive_layout import CATEGORY_DIR_LABELS, GROUPS, archive_group
@@ -169,11 +180,21 @@ def execute_evidence_removal(payload: EvidenceRemovalExecute, db: Session = Depe
 
 def _monthly_progress_data(db: Session, actor: CurrentUser, year: int) -> tuple[dict, dict]:
     from app.core.archive_layout import archive_group
+    from sqlalchemy import or_
     stmt = select(EvidenceFile.id, EvidenceFile.file_category, EvidenceFile.period_code,
                   EvidenceFile.period_source, EvidenceFile.storage_backend, EvidenceFile.verified_at,
                   ImportBatch.batch_type, ImportBatch.status, ImportBatch.error_rows,
                   ImportBatch.summary_json["processing_outcome"].astext).outerjoin(
         ImportBatch, ImportBatch.evidence_file_id == EvidenceFile.id)
+    # Match the same period rules as the loop below, while excluding other years in SQL.
+    period_filters = [
+        EvidenceFile.period_code.startswith(f"{year}-", autoescape=True),
+        EvidenceFile.period_code.is_(None),
+        EvidenceFile.period_code == "MIXED",
+    ]
+    if year == 2026:
+        period_filters.append(EvidenceFile.period_code == "INIT")
+    stmt = stmt.where(or_(*period_filters))
     if not actor.roles.intersection(CONFIRM_ROLES):
         stmt = stmt.where(EvidenceFile.file_category != CONTRACT_CATEGORY)
     periods = {}
@@ -468,7 +489,7 @@ async def preview_evidence_period(
     from app.modules.evidence.periods import inspect_upload, kind_for
     if not kind_for(file_category):
         raise AppError("PERIOD_REQUIRED", "非结构化附件请人工选择业务期间", status_code=422)
-    return inspect_upload(await file.read(), file.filename or "unnamed.bin", file_category)
+    return inspect_upload(await read_evidence_upload(file), file.filename or "unnamed.bin", file_category)
 
 
 def _check_period_overlap(
@@ -535,7 +556,7 @@ async def upload_evidence_file(
             raise AppError("R2_REQUIRED", "当前未配置 R2 原件库，不能从原始凭证架构导入", status_code=409)
         # R2 processing is selected explicitly below. Do not use filename guesses.
         auto_process = False
-    data = await file.read()
+    data = await read_evidence_upload(file)
     filename = file.filename or "unnamed.bin"
     period_metadata = None
     expected = file_category.removeprefix("auto:") if file_category.startswith("auto:") else None
@@ -813,7 +834,7 @@ async def upload_import_batch(
     db: Session = Depends(get_db),
     storage: StorageBackend = Depends(get_storage),
 ) -> ImportBatchOut:
-    data = await file.read()
+    data = await read_evidence_upload(file)
     batch, _, _ = service.create_import_batch_from_upload(
         db,
         storage,

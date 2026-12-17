@@ -48,6 +48,7 @@ class Settings(BaseSettings):
     raw_db_pool_size: int = Field(default=2, ge=1, le=20)
     raw_db_max_overflow: int = Field(default=2, ge=0, le=20)
     storage_backend: Literal["local", "r2"] = "local"
+    evidence_max_upload_bytes: int = Field(default=64 * 1024 * 1024, ge=1024)
     local_storage_root: Path = Path("./.local/storage")
 
     r2_endpoint_url: str | None = None
