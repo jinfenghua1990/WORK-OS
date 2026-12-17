@@ -7,7 +7,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, Form, Query, Response, UploadFile
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -416,12 +416,13 @@ def evidence_storage_status(
 def check_original_consistency(
     after_id: int = Query(default=0, ge=0),
     limit: int = Query(default=3, ge=1, le=5),
+    file_id: int | None = Query(default=None, gt=0),
     _: CurrentUser = Depends(require_roles("owner")),
     db: Session = Depends(get_db),
     storage: StorageBackend = Depends(get_storage),
 ) -> dict:
     from app.modules.evidence.consistency import audit_batches
-    return audit_batches(db, storage, after_id=after_id, limit=limit)
+    return audit_batches(db, storage, after_id=after_id, limit=limit, file_id=file_id)
 
 
 @router.get("/consistency/unreferenced-chunks")
@@ -514,11 +515,69 @@ def _check_period_overlap(
     )
 
 
+def _resolve_purchase_warehouse(
+    db: Session,
+    *,
+    entity_id: int,
+    norm_rows: list[dict[str, str]],
+    item_type: str,
+    explicit_warehouse_id: int | None = None,
+):
+    from app.modules.coffee import service as coffee_service
+    from app.modules.coffee.models import Item, Warehouse
+
+    wh_names = list(dict.fromkeys([r.get("入库仓库", "").strip() for r in norm_rows if r.get("入库仓库", "").strip()]))
+    if len(wh_names) > 1:
+        raise AppError("WAREHOUSE_AMBIGUOUS", f"文件包含多个收货仓库（{'、'.join(wh_names)}），请在采购入库页面分仓导入", status_code=400)
+    wh_stmt = select(Warehouse).where(Warehouse.entity_id == entity_id, Warehouse.is_active.is_(True))
+    if explicit_warehouse_id is not None:
+        wh = db.scalar(wh_stmt.where(Warehouse.id == explicit_warehouse_id).limit(1))
+        if wh is None:
+            raise AppError("WAREHOUSE_INVALID", "所选收货仓库不存在、已停用或不属于当前经营主体", status_code=400)
+        if len(wh_names) == 1 and wh.name != wh_names[0]:
+            raise AppError("WAREHOUSE_MISMATCH", f"文件中收货仓为「{wh_names[0]}」，与所选收货仓「{wh.name}」不一致", status_code=400)
+        return wh
+    if len(wh_names) == 1:
+        wh = db.scalar(wh_stmt.where(Warehouse.name == wh_names[0]).limit(1))
+        if wh is None:
+            raise AppError("WAREHOUSE_NOT_FOUND", f"找不到匹配的收货仓库：{wh_names[0]}", status_code=400)
+        return wh
+    # No explicit warehouse or column in file: infer from matched items' logical_warehouse_id first,
+    # then fall back to item_type's default receiving warehouse (e.g. 耗材 -> B2C-河北工厂仓).
+    sku_codes = {r.get("货品编号", "").strip() for r in norm_rows if r.get("货品编号", "").strip()}
+    if sku_codes:
+        item_wh_ids = {
+            wid
+            for wid in db.scalars(
+                select(Item.logical_warehouse_id).where(
+                    Item.entity_id == entity_id,
+                    Item.sku_code.in_(sku_codes),
+                    Item.is_active.is_(True),
+                    Item.logical_warehouse_id.is_not(None),
+                )
+            )
+        }
+        if len(item_wh_ids) == 1:
+            wh = db.scalar(wh_stmt.where(Warehouse.id == next(iter(item_wh_ids))).limit(1))
+            if wh is not None:
+                return wh
+    default_wh_id = coffee_service.default_receiving_warehouse_id(db, entity_id, item_type)
+    if default_wh_id is not None:
+        wh = db.scalar(wh_stmt.where(Warehouse.id == default_wh_id).limit(1))
+        if wh is not None:
+            return wh
+    wh = db.scalar(wh_stmt.order_by(Warehouse.id).limit(1))
+    if wh is None:
+        raise AppError("WAREHOUSE_NOT_FOUND", "找不到可用的收货仓库，请先配置仓库档案", status_code=400)
+    return wh
+
+
 @router.post("/files/upload", response_model=EvidenceUploadResponse, status_code=201)
 async def upload_evidence_file(
     file: UploadFile = File(...),
     file_category: str = Form(default="general"),
     entity_id: int | None = Form(default=None),
+    warehouse_id: int | None = Form(default=None),
     auto_process: bool = Form(default=True),
     require_r2: bool = Form(default=False),
     actor: CurrentUser = Depends(require_roles(*WRITE_ROLES)),
@@ -564,6 +623,234 @@ async def upload_evidence_file(
     if not require_r2 and period_code is None and get_settings().app_env == "production":
         if service.infer_batch_type(file_category, filename) == "sales_ledger":
             service.read_sales_workbook(data, filename)
+
+    # Pre-validate business rules BEFORE saving anything to R2 / DB01 / DB02.
+    # Invalid uploads must be rejected cleanly without polluting R2 or DB02.
+    prevalidated_wh_id: int | None = None
+    prevalidated_entity_id: int | None = None
+    if require_r2 and service.is_tabular_filename(filename):
+        pre_cat = file_category.removeprefix("import_")
+        if pre_cat in ("purchase_inbound_finished", "purchase_inbound_consumable"):
+            from app.modules.coffee import receipt_service
+            from app.modules.foundation.models import Entity
+            target_entity_id = entity_id
+            if target_entity_id is None:
+                target_entity_id = db.scalar(
+                    select(Entity.id).where(Entity.is_active.is_(True)).order_by(Entity.id).limit(1)
+                )
+            if target_entity_id is None:
+                raise AppError("ENTITY_REQUIRED", "未找到可用经营主体，请先配置经营主体", status_code=409)
+            item_type = "consumable" if pre_cat == "purchase_inbound_consumable" else "finished"
+            norm_rows = receipt_service._normalize_procurement_rows(receipt_service._parse_erp_rows(data, filename))
+            wh = _resolve_purchase_warehouse(
+                db,
+                entity_id=target_entity_id,
+                norm_rows=norm_rows,
+                item_type=item_type,
+                explicit_warehouse_id=warehouse_id,
+            )
+            receipt_service.import_erp_goods_receipts(
+                db,
+                entity_id=target_entity_id,
+                warehouse_id=wh.id,
+                raw_bytes=data,
+                filename=filename,
+                dry_run=True,
+                auto_confirm=False,
+                item_type=item_type,
+                actor=actor,
+                storage=storage,
+            )
+            prevalidated_wh_id = wh.id
+            prevalidated_entity_id = target_entity_id
+        elif pre_cat == "sales_ledger":
+            from decimal import Decimal
+            from app.core.precision import parse_decimal, quantize_qty
+            from app.modules.coffee import service as coffee_service
+            from app.modules.coffee.models import GoodsReceipt, GoodsReceiptLine, InventoryLot, SalesOrderLedger
+            from app.modules.foundation.models import Entity
+            target_entity_id = entity_id
+            if target_entity_id is None:
+                target_entity_id = db.scalar(
+                    select(Entity.id).where(Entity.is_active.is_(True)).order_by(Entity.id).limit(1)
+                )
+            if target_entity_id is None:
+                raise AppError("ENTITY_REQUIRED", "未找到可用经营主体，请先配置经营主体", status_code=409)
+            parsed_sales = service._parse_import_rows(data, filename, "sales_ledger")
+            if not parsed_sales:
+                raise AppError("EMPTY_IMPORT_ROWS", "文件中未解析到任何有效数据行", status_code=400)
+            uom_map = coffee_service._get_uom_map(db)
+            grouped_sales: dict[str, list[dict]] = {}
+            for r in parsed_sales:
+                ono = str(
+                    r.get("订单编号") or r.get("订单号") or r.get("网店订单号") or r.get("单据编号") or ""
+                ).strip()
+                if ono:
+                    grouped_sales.setdefault(ono, []).append(r)
+            existing_orders: set[str] = set()
+            order_nos = list(grouped_sales.keys())
+            for start in range(0, len(order_nos), 1000):
+                existing_orders.update(
+                    db.scalars(
+                        select(SalesOrderLedger.order_no).where(
+                            SalesOrderLedger.entity_id == target_entity_id,
+                            SalesOrderLedger.order_no.in_(order_nos[start:start + 1000]),
+                        )
+                    )
+                )
+            missing_skus: set[str] = set()
+            has_new_active_order = False
+            required_by_item: dict[int, Decimal] = {}
+            sku_by_item: dict[int, str] = {}
+            item_cache: dict[str, object] = {}
+            for ono, order_rows in grouped_sales.items():
+                if ono in existing_orders:
+                    continue
+                first = order_rows[0]
+                raw_status = str(first.get("订单状态") or first.get("状态") or "待核对").strip()
+                is_cancelled = coffee_service._classify_order_dispatch_status(raw_status) == "skipped_cancelled"
+                order_date = coffee_service._parse_iso_date(
+                    first.get("下单时间") or first.get("订单日期") or first.get("销售日期")
+                )
+                if order_date is None:
+                    raise AppError("INVALID_ORDER_DATE", f"{ono} 缺少有效订单日期，请核对原始销售单", status_code=400)
+                ship_dates = set()
+                for idx, r in enumerate(order_rows, start=1):
+                    raw_ship = next(
+                        (r[k] for k in ("实际出库日期", "实际出库时间", "出库日期", "出库时间", "发货时间", "发货日期")
+                         if r.get(k) not in (None, "")),
+                        None,
+                    )
+                    if raw_ship is not None:
+                        parsed_ship = coffee_service._parse_iso_date(str(raw_ship))
+                        if parsed_ship is None:
+                            raise AppError("INVALID_SHIP_DATE", f"{ono} 出库日期无效", status_code=400)
+                        ship_dates.add(parsed_ship)
+                    try:
+                        qty_raw = parse_decimal(
+                            r.get("销售数量") or r.get("订单商品数量") or r.get("商品数量") or r.get("数量") or "1"
+                        )
+                    except (ValueError, ArithmeticError):
+                        raise AppError("INVALID_OUTBOUND_QTY", f"{ono} 第 {idx} 行销售数量无效", status_code=400)
+                    if qty_raw <= Decimal("0"):
+                        continue
+                    if is_cancelled:
+                        continue
+                    has_new_active_order = True
+                    sku = str(
+                        r.get("货品编码") or r.get("货品编号") or r.get("SKU") or r.get("商家编码") or r.get("sku_code") or ""
+                    ).strip()
+                    if not sku:
+                        raise AppError("UNMATCHED_SALES_SKU", f"销售单 {ono} 第 {idx} 行缺少货品编码（SKU）", status_code=409)
+                    if sku in item_cache:
+                        it = item_cache[sku]
+                    else:
+                        it = coffee_service._resolve_item_by_sku(db, target_entity_id, sku)
+                        item_cache[sku] = it
+                    if it is None:
+                        missing_skus.add(sku)
+                        continue
+                    dp = uom_map.get(it.uom_code, 0)
+                    out_raw = next((r[k] for k in coffee_service.OUTBOUND_COLUMNS if r.get(k) not in (None, "")), None)
+                    try:
+                        actual = parse_decimal(out_raw) if out_raw is not None else Decimal("0")
+                        if qty_raw != quantize_qty(qty_raw, decimal_places=dp) or actual != quantize_qty(actual, decimal_places=dp) or not Decimal("0") <= actual <= qty_raw:
+                            raise ValueError
+                    except (ValueError, ArithmeticError):
+                        raise AppError("INVALID_OUTBOUND_QTY", f"{ono} 第 {idx} 行销售或实发数量无效", status_code=400)
+                    if actual > Decimal("0"):
+                        required_by_item[it.id] = required_by_item.get(it.id, Decimal("0")) + actual
+                        sku_by_item[it.id] = it.sku_code
+                if len(ship_dates) > 1:
+                    raise AppError("MULTIPLE_SHIP_DATES", f"{ono} 对应多个出库日期，请按出库单分开登记", status_code=409)
+            if missing_skus:
+                raise AppError(
+                    "UNMATCHED_SALES_SKU",
+                    f"以下 SKU 尚未在「货品档案」建档，请先导入货品档案后再上传销售单：{', '.join(sorted(missing_skus)[:8])}",
+                    status_code=409,
+                )
+            if has_new_active_order:
+                has_receipt = db.scalar(
+                    select(GoodsReceipt.id)
+                    .join(GoodsReceiptLine, GoodsReceiptLine.receipt_id == GoodsReceipt.id)
+                    .where(
+                        GoodsReceipt.entity_id == target_entity_id,
+                        GoodsReceipt.status == "posted",
+                        GoodsReceiptLine.inventory_type_snapshot != "consumable",
+                    )
+                    .limit(1)
+                )
+                if not has_receipt:
+                    raise AppError("PURCHASE_RECEIPT_REQUIRED", "请先导入并确认正品/赠品采购入库单，再上传销售出库单", status_code=409)
+            if required_by_item:
+                avail_rows = db.execute(
+                    select(InventoryLot.item_id, func.coalesce(func.sum(InventoryLot.remaining_qty), 0))
+                    .where(
+                        InventoryLot.entity_id == target_entity_id,
+                        InventoryLot.item_id.in_(list(required_by_item.keys())),
+                        InventoryLot.remaining_qty > 0,
+                        ~select(GoodsReceipt.id).where(
+                            InventoryLot.source_type == "goods_receipt",
+                            GoodsReceipt.id.cast(InventoryLot.source_id.type) == InventoryLot.source_id,
+                            GoodsReceipt.entity_id == target_entity_id,
+                            GoodsReceipt.status == "reversed",
+                        ).exists(),
+                    )
+                    .group_by(InventoryLot.item_id)
+                ).all()
+                avail_map = {item_id: Decimal(str(qty or 0)) for item_id, qty in avail_rows}
+                shortages = [
+                    f"{sku_by_item[item_id]}(需{req_qty}/可用{avail_map.get(item_id, Decimal('0'))})"
+                    for item_id, req_qty in required_by_item.items()
+                    if req_qty > avail_map.get(item_id, Decimal("0"))
+                ]
+                if shortages:
+                    raise AppError(
+                        "INSUFFICIENT_STOCK",
+                        f"库存不足（已关闭负库存出库，拒绝存入）：{', '.join(shortages[:6])}。请先导入并确认对应货品的采购入库单。",
+                        status_code=409,
+                    )
+        elif pre_cat == "bank_statement":
+            parsed_bank = service._parse_import_rows(data, filename, "bank_statement")
+            if not parsed_bank:
+                raise AppError("EMPTY_IMPORT_ROWS", "银行流水文件中未解析到任何有效数据行", status_code=400)
+            headers = list(parsed_bank[0].keys())
+            inferred = service._infer_mapping(headers)
+            has_split_amount = any(
+                k in headers
+                for k in ("汇入金额", "收入金额", "贷方发生额", "贷方金额", "收入", "汇出金额", "支出金额", "借方发生额", "借方金额", "支出")
+            )
+            if not inferred.get("biz_date") or (not inferred.get("amount") and not has_split_amount):
+                raise AppError(
+                    "INVALID_BANK_TEMPLATE",
+                    "银行流水文件缺少可识别的交易日期或发生金额列，拒绝存入",
+                    status_code=422,
+                )
+        elif pre_cat in ("invoice_input", "invoice_output"):
+            from app.modules.foundation.models import Entity
+            from app.modules.treasury import invoice_import
+            direction = pre_cat.split("_")[-1]
+            if not filename.lower().endswith(".xlsx") or not data or len(data) > invoice_import.MAX_BYTES:
+                raise AppError("INVOICE_IMPORT_BLOCKED", "仅支持不超过 30MB 的税务双表 Excel", status_code=409)
+            target_entity_id = entity_id
+            if target_entity_id is None:
+                target_entity_id = db.scalar(
+                    select(Entity.id).where(Entity.is_active.is_(True)).order_by(Entity.id).limit(1)
+                )
+            if target_entity_id is None:
+                raise AppError("ENTITY_REQUIRED", "未找到可用经营主体，请先配置经营主体", status_code=409)
+            ent = invoice_import.entity_for(db, target_entity_id)
+            parsed_inv = invoice_import.parse(data, direction, ent)
+            records, inv_errors = invoice_import.classify(db, target_entity_id, direction, parsed_inv)
+            if inv_errors:
+                raise AppError(
+                    "INVOICE_IMPORT_BLOCKED",
+                    f"发票校验未通过，拒绝存入：{'；'.join(inv_errors[:5])}",
+                    status_code=409,
+                )
+            if not records:
+                raise AppError("EMPTY_IMPORT_ROWS", "发票文件中未解析到任何有效发票记录", status_code=400)
+
     ef, deduplicated = service.archive_evidence_file(
         db,
         storage,
@@ -599,34 +886,33 @@ async def upload_evidence_file(
                 auto_batch = db.get(ImportBatch, preview["batch_id"])
             elif normalized_cat in ("purchase_inbound_finished", "purchase_inbound_consumable") and requested_auto_process:
                 from app.modules.coffee import receipt_service
-                from app.modules.coffee.models import Warehouse
                 from app.modules.foundation.models import Entity
-                target_entity_id = ef.entity_id
+                target_entity_id = prevalidated_entity_id or ef.entity_id
                 if target_entity_id is None:
                     target_entity_id = db.scalar(
                         select(Entity.id).where(Entity.is_active.is_(True)).order_by(Entity.id).limit(1)
                     )
                 if target_entity_id is not None:
-                    norm_rows = receipt_service._normalize_procurement_rows(receipt_service._parse_erp_rows(data, filename))
-                    wh_names = list(dict.fromkeys([r.get("入库仓库", "").strip() for r in norm_rows if r.get("入库仓库", "").strip()]))
-                    wh_stmt = select(Warehouse).where(Warehouse.entity_id == target_entity_id, Warehouse.is_active.is_(True))
-                    if len(wh_names) == 1:
-                        wh = db.scalar(wh_stmt.where(Warehouse.name == wh_names[0]).limit(1))
-                    elif not wh_names:
-                        wh = db.scalar(wh_stmt.order_by(Warehouse.id).limit(1))
-                    else:
-                        raise AppError("WAREHOUSE_AMBIGUOUS", f"文件包含多个收货仓库（{'、'.join(wh_names)}），请在采购入库页面分仓导入", status_code=400)
-                    if wh is None:
-                        raise AppError("WAREHOUSE_NOT_FOUND", f"找不到匹配的收货仓库：{'、'.join(wh_names) or '无可用仓库'}", status_code=400)
+                    item_type = "consumable" if normalized_cat == "purchase_inbound_consumable" else "finished"
+                    resolved_wh_id = prevalidated_wh_id
+                    if resolved_wh_id is None:
+                        norm_rows = receipt_service._normalize_procurement_rows(receipt_service._parse_erp_rows(data, filename))
+                        resolved_wh_id = _resolve_purchase_warehouse(
+                            db,
+                            entity_id=target_entity_id,
+                            norm_rows=norm_rows,
+                            item_type=item_type,
+                            explicit_warehouse_id=warehouse_id,
+                        ).id
                     receipt_service.import_erp_goods_receipts(
                         db,
                         entity_id=target_entity_id,
-                        warehouse_id=wh.id,
+                        warehouse_id=resolved_wh_id,
                         raw_bytes=data,
                         filename=filename,
                         dry_run=False,
                         auto_confirm=True,
-                        item_type=("consumable" if normalized_cat == "purchase_inbound_consumable" else "finished"),
+                        item_type=item_type,
                         actor=actor,
                         storage=storage,
                     )

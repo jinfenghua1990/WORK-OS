@@ -519,7 +519,7 @@ def _execute_outbound_fifo(
     if (not allow_negative) and qty > total_avail:
         raise AppError(
             "INSUFFICIENT_STOCK",
-            f"库存不足：{item.sku_code} 可用 {total_avail}，需 {qty}，短缺 {qty - total_avail}",
+            f"库存不足（已关闭负库存出库）：{item.sku_code} 可用 {total_avail}，需 {qty}，短缺 {qty - total_avail}",
             status_code=409,
         )
 
@@ -603,6 +603,9 @@ def outbound_inventory(db: Session, payload: InventoryOutboundRequest, actor: Cu
     if qty <= Decimal("0"):
         raise AppError("INVALID_QTY", "出库数量必须大于 0", status_code=400)
 
+    if payload.allow_negative:
+        raise AppError("NEGATIVE_STOCK_DISABLED", "已关闭负库存出库，请先导入并确认采购入库单后再出库", status_code=409)
+
     mv, cost_total = _execute_outbound_fifo(
         db,
         entity_id=entity.id,
@@ -611,7 +614,7 @@ def outbound_inventory(db: Session, payload: InventoryOutboundRequest, actor: Cu
         movement_date=payload.movement_date,
         qty=qty,
         movement_type="outbound",
-        allow_negative=payload.allow_negative,
+        allow_negative=False,
         source_type="manual_outbound",
         source_id=None,
         note=payload.note or f"手工/销售出库 {item.sku_code}",
@@ -1268,7 +1271,7 @@ def confirm_stocktake(db: Session, stocktake_id: int, actor: CurrentUser) -> Sto
                 movement_date=st.stocktake_date,
                 qty=loss_qty,
                 movement_type="stocktake_loss",
-                allow_negative=True,
+                allow_negative=False,
                 source_type="stocktake",
                 source_id=str(st.id),
                 note=f"盘亏出库 {st.stocktake_no}",
@@ -1834,12 +1837,31 @@ def create_sales_order_ledger(
     if payload.currency_code.strip().upper() != "CNY":
         raise AppError("CNY_REQUIRED", "仅支持人民币", status_code=400)
     dispatch_status = _classify_order_dispatch_status(payload.order_status)
+    if dispatch_status != "skipped_cancelled":
+        has_receipt = db.scalar(
+            select(GoodsReceipt.id)
+            .join(GoodsReceiptLine, GoodsReceiptLine.receipt_id == GoodsReceipt.id)
+            .where(
+                GoodsReceipt.entity_id == entity.id,
+                GoodsReceipt.status == "posted",
+                GoodsReceiptLine.inventory_type_snapshot != "consumable",
+            )
+            .limit(1)
+        )
+        if not has_receipt:
+            raise AppError("PURCHASE_RECEIPT_REQUIRED", "请先导入并确认正品/赠品采购入库单，再做销售出库单", status_code=409)
     uom_map = _get_uom_map(db)
     tot_sales = quantize_money("0", minor_unit=base_minor)
     built_lines: list[SalesOrderLedgerLine] = []
 
     for idx, ln in enumerate(payload.lines, start=1):
-        it = _get_or_create_sales_item(db, entity.id, ln.sku_code, ln.goods_name or "", actor.id)
+        it = _resolve_item_by_sku(db, entity.id, ln.sku_code)
+        if dispatch_status != "skipped_cancelled" and it is None:
+            raise AppError(
+                "UNMATCHED_SALES_SKU",
+                f"销售单 {order_no} 第 {idx} 行 SKU '{ln.sku_code}' 尚未在货品档案建档，请先导入货品档案",
+                status_code=409,
+            )
         dp = uom_map.get(it.uom_code, 0) if it else 0
         qty = quantize_qty(ln.qty, decimal_places=dp, field_name="qty")
         if qty <= Decimal("0"):
@@ -1899,7 +1921,7 @@ def create_sales_order_ledger(
 def build_imported_sales_order(
     db: Session, *, eff_entity_id: int, batch_id: int, order_no: str,
     items_list: list[tuple[dict, dict]], actor_id: int, base_minor: int,
-    uom_map: dict[str, int], create_items: bool = True, item_cache: dict[str, Item] | None = None,
+    uom_map: dict[str, int], create_items: bool = False, item_cache: dict[str, Item] | None = None,
 ) -> tuple[SalesOrderLedger | None, list[SalesOrderLedgerLine]]:
     """One canonical ERP import parser. Preview is read-only when create_items=False."""
     first_norm, first_raw = items_list[0]
@@ -1943,7 +1965,7 @@ def build_imported_sales_order(
                 if item_cache is not None and it is not None:
                     item_cache[sku] = it
         if not create_items and disp_status != "skipped_cancelled" and it is None:
-            raise AppError("UNMATCHED_SALES_SKU", f"{order_no} 第 {idx} 行 SKU 未建档，不可保留关联重建", status_code=409)
+            raise AppError("UNMATCHED_SALES_SKU", f"销售单 {order_no} 第 {idx} 行 SKU '{sku}' 尚未在货品档案建档，请先导入货品档案", status_code=409)
         dp = uom_map.get(it.uom_code, 0) if it else 0
         qty = quantize_qty(qty_raw, decimal_places=dp)
         actual = parse_decimal(actual_outbound_raw) if actual_outbound_raw is not None else Decimal("0")
@@ -2109,6 +2131,7 @@ def sync_sales_ledger_from_imports(
             )))
         item_cache = {}
         pending = []
+        has_posted_receipt: bool | None = None
         for order_no, items_list in grouped.items():
             if order_no in existing:
                 orders_dup += 1
@@ -2116,11 +2139,27 @@ def sync_sales_ledger_from_imports(
             so, line_models = build_imported_sales_order(
                 db, eff_entity_id=eff_entity_id, batch_id=batch.id, order_no=order_no,
                 items_list=items_list, actor_id=actor.id, base_minor=base_minor, uom_map=uom_map,
-                item_cache=item_cache,
+                create_items=False, item_cache=item_cache,
             )
             if so is None:
                 continue
             disp_status = so.dispatch_status
+            if disp_status != "skipped_cancelled":
+                if has_posted_receipt is None:
+                    has_posted_receipt = bool(
+                        db.scalar(
+                            select(GoodsReceipt.id)
+                            .join(GoodsReceiptLine, GoodsReceiptLine.receipt_id == GoodsReceipt.id)
+                            .where(
+                                GoodsReceipt.entity_id == eff_entity_id,
+                                GoodsReceipt.status == "posted",
+                                GoodsReceiptLine.inventory_type_snapshot != "consumable",
+                            )
+                            .limit(1)
+                        )
+                    )
+                if not has_posted_receipt:
+                    raise AppError("PURCHASE_RECEIPT_REQUIRED", "请先导入并确认正品/赠品采购入库单，再做销售出库单", status_code=409)
             pending.append((so, line_models))
             orders_created += 1
             if disp_status == "skipped_cancelled":
@@ -2154,7 +2193,9 @@ def dispatch_sales_orders(
     payload: SalesDispatchBatchRequest,
     actor: CurrentUser,
 ) -> SalesDispatchBatchResultOut:
-    """Execute FIFO/PO-cost outbound for valid sales orders (supports negative stock outbound; skips cancelled)."""
+    """Execute strict FIFO outbound for valid sales orders (negative stock disabled; skips cancelled)."""
+    if payload.allow_negative:
+        raise AppError("NEGATIVE_STOCK_DISABLED", "已关闭负库存出库，请先导入并确认采购入库单后再出库", status_code=409)
     entity, base_minor = _get_entity_and_minor(db, payload.entity_id)
     wh = db.execute(select(Warehouse).where(Warehouse.id == payload.warehouse_id)).scalar_one_or_none()
     if not wh or wh.entity_id != entity.id:
@@ -2224,7 +2265,7 @@ def dispatch_sales_orders(
                 source_line_id=ln.id,
                 idempotency_key=f"sales_out:{ln.id}",
                 movement_type="outbound",
-                allow_negative=payload.allow_negative,
+                allow_negative=False,
                 source_type="sales_order",
                 source_id=str(so.id),
                 note=f"销售出库 {so.order_no}",
@@ -2415,6 +2456,7 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
 
     lines_map: dict[int, list[SalesOrderLineOut]] = {}
     totals_map: dict[int, dict[str, Decimal | int]] = {}
+    row_status_map = {row.id: row.dispatch_status for row in rows}
     cancelled_order_ids = {row.id for row in rows if row.dispatch_status == "skipped_cancelled"}
     explicit_qty_orders = {row.id for row in rows if any(col in (row.raw_31_json or {}) for col in OUTBOUND_COLUMNS)}
     occurrences = Counter((line.sales_order_id, line.item_id, None) for line in lines)
@@ -2436,6 +2478,11 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
             movement_qty = movement_qty * ln.qty / legacy_totals[legacy_key]
         imported_actual_qty = ln.actual_outbound_qty or Decimal("0")
         actual_qty = imported_actual_qty if imported_actual_qty > 0 or ln.sales_order_id in explicit_qty_orders else movement_qty
+        awaiting_dispatch = (
+            row_status_map.get(ln.sales_order_id) == "pending"
+            and ln.sales_order_id not in dispatch_facts
+            and movement_qty == Decimal("0")
+        )
         cost_valid = (actual_qty > 0 and actual_qty <= ln.qty and movement_qty == actual_qty
                       and key not in invalid_movements and not ambiguous and ln.sales_order_id not in unverified_orders)
         # Full-order revenue cannot be attributed to a partial shipment without real settlement detail.
@@ -2461,16 +2508,18 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
                 outbound_details=movement_details.get(key, []) if not ambiguous else [],
             )
         )
-        totals = totals_map.setdefault(ln.sales_order_id, {"qty": Decimal("0"), "outbound": Decimal("0"), "sku": set(), "cost": Decimal("0"), "profit": Decimal("0"), "complete": True, "cost_complete": True, "error": False})
+        totals = totals_map.setdefault(ln.sales_order_id, {"qty": Decimal("0"), "outbound": Decimal("0"), "moved": Decimal("0"), "sku": set(), "cost": Decimal("0"), "profit": Decimal("0"), "complete": True, "cost_complete": True, "error": False})
         totals["qty"] = Decimal(totals["qty"]) + ln.qty
         totals["outbound"] = Decimal(totals["outbound"]) + actual_qty
+        totals["moved"] = Decimal(totals["moved"]) + movement_qty
         totals["sku"].add(ln.sku_code)
         if cost_valid:
             totals["cost"] = Decimal(totals["cost"]) + fifo_cost
         elif actual_qty > 0 or movement_qty > 0 or ln.sales_order_id in unverified_orders:
             totals["cost_complete"] = False
         if (ambiguous or not ln.item_id or ln.sku_code == "UNKNOWN" or actual_qty > ln.qty
-                or ln.sales_order_id in unverified_orders or (actual_qty > 0 and not cost_valid)
+                or ln.sales_order_id in unverified_orders
+                or (actual_qty > 0 and not cost_valid and not awaiting_dispatch)
                 or (movement_qty > 0 and not cost_valid)):
             totals["error"] = True
         if gross_profit is None:
@@ -2504,6 +2553,7 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
             dispatch_status=(
                 "skipped_cancelled" if r.dispatch_status == "skipped_cancelled"
                 else "error" if totals_map.get(r.id, {}).get("error")
+                else "pending" if r.dispatch_status == "pending" and r.id not in dispatch_facts and Decimal(totals_map.get(r.id, {}).get("moved", 0)) == 0
                 else "dispatched" if Decimal(totals_map.get(r.id, {}).get("outbound", 0)) == Decimal(totals_map.get(r.id, {}).get("qty", 0)) and Decimal(totals_map.get(r.id, {}).get("qty", 0)) > 0
                 else "partial" if Decimal(totals_map.get(r.id, {}).get("outbound", 0)) > 0
                 else "pending"

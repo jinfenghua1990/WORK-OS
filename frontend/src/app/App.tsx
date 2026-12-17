@@ -5,7 +5,7 @@ import { ALL_NAV_ITEMS, findDomainByPath, findNavItem, NAV_DOMAINS } from "./nav
 import { LoginView } from "../modules/foundation/LoginView";
 import { WorkbenchPage } from "../modules/overview/WorkbenchPage";
 import { DatabaseCapacityNotice } from "../modules/overview/DatabaseCapacity";
-import { l1Api, type UserProfile } from "../shared/api/l1";
+import { l1Api, type ProjectScope, type UserProfile } from "../shared/api/l1";
 
 const CockpitPage = lazy(() => import("../modules/overview/OverviewAndPlannedViews").then(m => ({ default: m.CockpitPage })));
 const PlannedStagePage = lazy(() => import("../modules/overview/OverviewAndPlannedViews").then(m => ({ default: m.PlannedStagePage })));
@@ -35,6 +35,7 @@ const CoffeePurchaseReceiptsPage = lazy(() => import("../modules/coffee/DirectPr
 const CoffeeSimpleInventoryPage = lazy(() => import("../modules/coffee/DirectProcurementPages").then(m => ({ default: m.CoffeeSimpleInventoryPage })));
 const CoffeeTurnoverAnalyticsPage = lazy(() => import("../modules/coffee/CoffeeAnalyticsPages").then(m => ({ default: m.CoffeeTurnoverAnalyticsPage })));
 const CoffeeCostProfitAnalyticsPage = lazy(() => import("../modules/coffee/CoffeeAnalyticsPages").then(m => ({ default: m.CoffeeCostProfitAnalyticsPage })));
+const CoffeeQuotationPage = lazy(() => import("../modules/coffee/CoffeeQuotationPage").then(m => ({ default: m.CoffeeQuotationPage })));
 const FinanceAssignmentPage = lazy(() => import("../modules/business_bridge/BusinessBridgePages").then(m => ({ default: m.FinanceAssignmentPage })));
 const ProjectInvoiceInbox = lazy(() => import("../modules/business_bridge/BusinessBridgePages").then(m => ({ default: m.ProjectInvoiceInbox })));
 const SharedInvoicePage = lazy(() => import("../modules/business_bridge/BusinessBridgePages").then(m => ({ default: m.SharedInvoicePage })));
@@ -193,6 +194,19 @@ function AuthenticatedWorkbench({
 
   const showToast = useCallback((msg: string) => setToast(msg), []);
 
+  const [projectScopes, setProjectScopes] = useState<ProjectScope[]>([]);
+  useEffect(() => {
+    let active = true;
+    l1Api.projectScopes()
+      .then((scopes) => { if (active) setProjectScopes(scopes); })
+      .catch(() => { if (active) setProjectScopes([]); });
+    return () => { active = false; };
+  }, [user.id]);
+  const projectPermissionText = useMemo(
+    () => Array.from(new Set(projectScopes.map((s) => s.business_line_name))).join("、"),
+    [projectScopes],
+  );
+
   useEffect(() => {
     if (!toast) return;
     const t = window.setTimeout(() => setToast(null), 3600);
@@ -333,6 +347,8 @@ function AuthenticatedWorkbench({
         return <CoffeeTurnoverAnalyticsPage currentUser={user} onNotify={showToast} />;
       case "/coffee/analytics/profit":
         return <CoffeeCostProfitAnalyticsPage currentUser={user} onNotify={showToast} />;
+      case "/coffee/quotation":
+        return <CoffeeQuotationPage currentUser={user} onNotify={showToast} />;
       case "/treasury/accountant-pack":
         return <AccountantPackPage onNavigate={goPath} />;
       case "/treasury/tax-recon":
@@ -396,9 +412,12 @@ function AuthenticatedWorkbench({
             <span className="wos-kbd">Ctrl K</span>
           </button>
 
-          <span className="wos-role-pill" title={`角色: ${user.roles.join(", ")}`}>
+          <span
+            className="wos-role-pill"
+            title={`账号: ${user.username}；姓名: ${user.display_name || user.username}；角色: ${user.roles.join(", ")}；项目权限: ${projectPermissionText || "未授权"}`}
+          >
             <span className="wos-role-dot" />
-            {user.username} · {user.roles[0] ?? "user"}
+            {user.display_name || user.username} · {projectPermissionText || user.roles[0] || "user"}
           </span>
 
           <button
