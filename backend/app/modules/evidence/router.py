@@ -310,6 +310,7 @@ def archive_batches(
     search: str = Query(default="", max_length=160),
     status: str = Query(default="all", max_length=24),
     processing: bool = False,
+    files_only: bool = False,
     verify_storage: bool = Query(default=True),
     actor: CurrentUser = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -345,7 +346,7 @@ def archive_batches(
             stmt = stmt.where(ImportBatch.status == status)
         else:
             raise AppError("INVALID_FILTER", "无效的加工状态", status_code=422)
-    if category == "all" and not processing:
+    if category == "all" and not processing and not files_only:
         # A raw parse and a business batch still refer to one original.
         file_count = func.count(EvidenceFile.id.distinct())
         clauses = [file_count.filter(EvidenceFile.file_category.in_(values)).label(name)
@@ -380,9 +381,19 @@ def archive_batches(
         stmt = stmt.where(false())
     elif category != "all":
         raise AppError("INVALID_FILTER", "无效的凭证分类", status_code=422)
-    total = db.execute(select(func.count()).select_from(stmt.subquery())).scalar_one()
-    pairs = db.execute(stmt.order_by(func.coalesce(ImportBatch.created_at, EvidenceFile.created_at).desc(),
-                                      EvidenceFile.id.desc(), ImportBatch.id.desc()).offset(offset).limit(limit)).all()
+    if files_only:
+        # Paginate distinct files before loading their batches.
+        file_ids = stmt.with_only_columns(EvidenceFile.id, EvidenceFile.created_at,
+                                          maintain_column_froms=True).distinct().subquery()
+        total = db.execute(select(func.count()).select_from(file_ids)).scalar_one()
+        page_ids = list(db.scalars(select(file_ids.c.id).order_by(
+            file_ids.c.created_at.desc(), file_ids.c.id.desc()).offset(offset).limit(limit)))
+        pairs = db.execute(stmt.where(EvidenceFile.id.in_(page_ids)).order_by(
+            EvidenceFile.created_at.desc(), EvidenceFile.id.desc(), ImportBatch.id.desc())).all() if page_ids else []
+    else:
+        total = db.execute(select(func.count()).select_from(stmt.subquery())).scalar_one()
+        pairs = db.execute(stmt.order_by(func.coalesce(ImportBatch.created_at, EvidenceFile.created_at).desc(),
+                                          EvidenceFile.id.desc(), ImportBatch.id.desc()).offset(offset).limit(limit)).all()
     ids = [b.id for _, b in pairs if b and b.batch_type != "archive_raw" and "original_summary" not in (b.summary_json or {})]
     raw_by_batch: dict[int, list[dict]] = {}
     if ids and not processing:

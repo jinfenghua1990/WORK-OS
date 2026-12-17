@@ -382,6 +382,16 @@ def test_original_archive_batch_summary_and_original_grid(stage1_client) -> None
     batch_id = uploaded.json()["auto_processed_batch"]["id"]
 
     archive = client.get("/api/v1/evidence/archive-batches?category=bank").json()
+    file_page = client.get("/api/v1/evidence/archive-batches", params={
+        "category": "bank", "files_only": "true", "verify_storage": "false", "limit": 1
+    }).json()
+    assert len({row["file"]["id"] for row in file_page["items"]}) == 1
+    assert file_page["total"] >= 1
+    next_page = client.get("/api/v1/evidence/archive-batches", params={
+        "category": "bank", "files_only": "true", "verify_storage": "false", "limit": 1, "offset": 1
+    }).json()
+    assert not ({row["file"]["id"] for row in file_page["items"]} &
+                {row["file"]["id"] for row in next_page["items"]})
     item = next(row for row in archive["items"] if row["batch"] and row["batch"]["id"] == batch_id)
 
     other_archive = client.get("/api/v1/evidence/archive-batches?category=other").json()
