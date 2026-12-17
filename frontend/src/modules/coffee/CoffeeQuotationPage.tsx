@@ -269,12 +269,14 @@ export function CoffeeQuotationPage(_props: CoffeeQuotationPageProps) {
         </Space>
         <Space wrap>
           <Select showSearch optionFilterProp="label" placeholder="选择客户" style={{ width: 240 }}
-            value={buyerName || undefined} options={customers.map(p => ({ value: p.name, label: p.name }))}
-            onChange={name => {
-              setBuyerName(name);
-              setCustomerId(customers.find(p => p.name === name)?.id);
+            value={customerId || undefined}
+            options={customers.map(p => ({ value: p.id, label: p.name }))}
+            onChange={id => {
+              const picked = customers.find(p => p.id === id);
+              setCustomerId(id);
+              setBuyerName(picked?.name ?? "");
               // 客户档案无收货人/电话/地址字段：仅将客户名带入收货人，不清空用户已填的电话、地址
-              setDraft(d => ({ ...d, buyer: { ...d.buyer, receiver: name || d.buyer.receiver } }));
+              setDraft(d => ({ ...d, buyer: { ...d.buyer, receiver: picked?.name || d.buyer.receiver } }));
             }} />
           {(["receiver", "phone", "address"] as const).map((field, i) =>
             <Input key={field} style={{ width: i === 2 ? 300 : 150 }}
@@ -287,11 +289,13 @@ export function CoffeeQuotationPage(_props: CoffeeQuotationPageProps) {
             onChange={sku => {
               const p = products.find(item => item.sku_code === sku);
               if (p) {
+                const refPrice = Number(p.latest_purchase_unit_cost);
                 updateRow(i, {
                   code: p.sku_code,
                   name: p.name,
-                  unit: "箱",
-                  unitPrice: 0,
+                  unit: p.uom_code || "箱",
+                  // 带出最新采购成本作参考价，用户可改；0 或无成本时留 0 由用户填
+                  unitPrice: Number.isFinite(refPrice) && refPrice > 0 ? refPrice : 0,
                 });
               }
             }}
