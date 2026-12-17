@@ -135,6 +135,30 @@ export const NAV_DOMAINS: NavDomain[] = [
     ],
   },
   {
+    key: "coffee_b2b",
+    label: "B2B 咖啡项目",
+    tag: "",
+    icon: ic(ShopOutlined),
+    defaultPath: "/coffee/quotation",
+    group: "business",
+    sections: [
+      {
+        title: "销售管理",
+        collapsible: true,
+        items: [
+          {
+            path: "/coffee/quotation",
+            label: "B2B 报价单",
+            subtitle: "客户报价单样板，支持打印及导出 PDF",
+            icon: ic(FileTextOutlined),
+            domainKey: "coffee_b2b",
+            domainLabel: "B2B 咖啡项目",
+          },
+        ],
+      },
+    ],
+  },
+  {
     key: "coffee",
     label: "咖啡项目",
     tag: "L4 供应链",

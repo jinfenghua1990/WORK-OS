@@ -35,6 +35,7 @@ const CoffeePurchaseReceiptsPage = lazy(() => import("../modules/coffee/DirectPr
 const CoffeeSimpleInventoryPage = lazy(() => import("../modules/coffee/DirectProcurementPages").then(m => ({ default: m.CoffeeSimpleInventoryPage })));
 const CoffeeTurnoverAnalyticsPage = lazy(() => import("../modules/coffee/CoffeeAnalyticsPages").then(m => ({ default: m.CoffeeTurnoverAnalyticsPage })));
 const CoffeeCostProfitAnalyticsPage = lazy(() => import("../modules/coffee/CoffeeAnalyticsPages").then(m => ({ default: m.CoffeeCostProfitAnalyticsPage })));
+const CoffeeQuotationPage = lazy(() => import("../modules/coffee/CoffeeQuotationPage").then(m => ({ default: m.CoffeeQuotationPage })));
 const FinanceAssignmentPage = lazy(() => import("../modules/business_bridge/BusinessBridgePages").then(m => ({ default: m.FinanceAssignmentPage })));
 const ProjectInvoiceInbox = lazy(() => import("../modules/business_bridge/BusinessBridgePages").then(m => ({ default: m.ProjectInvoiceInbox })));
 const SharedInvoicePage = lazy(() => import("../modules/business_bridge/BusinessBridgePages").then(m => ({ default: m.SharedInvoicePage })));
@@ -346,6 +347,8 @@ function AuthenticatedWorkbench({
         return <CoffeeTurnoverAnalyticsPage currentUser={user} onNotify={showToast} />;
       case "/coffee/analytics/profit":
         return <CoffeeCostProfitAnalyticsPage currentUser={user} onNotify={showToast} />;
+      case "/coffee/quotation":
+        return <CoffeeQuotationPage currentUser={user} onNotify={showToast} />;
       case "/treasury/accountant-pack":
         return <AccountantPackPage onNavigate={goPath} />;
       case "/treasury/tax-recon":

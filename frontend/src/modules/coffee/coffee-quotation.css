@@ -1,0 +1,41 @@
+/* B2B 报价单 - 截图高保真样式 */
+.coffee-quotation-page { padding: 0; }
+
+.quotation-sheet { background: #fff; padding: 8px 0 24px; }
+
+.quotation-table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+  font-size: 13px;
+  color: #000;
+}
+
+.quotation-table th,
+.quotation-table td {
+  border: 1px solid #222;
+  padding: 7px 8px;
+  text-align: center;
+  vertical-align: middle;
+  word-break: break-word;
+}
+
+.quotation-table thead th { font-weight: 600; }
+.qt-title { font-size: 28px; font-weight: 700; letter-spacing: 2px; }
+.qt-teal { background: #a9ded8; }
+.qt-strong { font-weight: 700; }
+.qt-left { text-align: left; }
+.qt-right { text-align: right; }
+.qt-center { text-align: center; }
+.qt-head-row th { background: #a9ded8; }
+.qt-img { width: 74px; }
+.qt-notes { line-height: 1.9; text-align: left; }
+
+@media print {
+  .coffee-quotation-noprint, .wos-page-header { display: none !important; }
+  body * { visibility: hidden; }
+  .quotation-sheet, .quotation-sheet * { visibility: visible; }
+  .quotation-sheet { position: absolute; left: 0; top: 0; width: 100%; padding: 0; }
+  .quotation-table { font-size: 11px; }
+  @page { size: A4 landscape; margin: 8mm; }
+}
