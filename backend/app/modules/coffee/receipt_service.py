@@ -1537,7 +1537,6 @@ def import_erp_goods_receipts(
 
         for idx, r in enumerate(rows, 1):
             sku = r.get("货品编号", "").strip()
-            name = (r.get("货品名称", "") or sku).strip()[:255]
             qty_raw = Decimal(r.get("入库数量", "0") or "0")
             amt_raw = Decimal(r.get("采购总金额", "0") or "0")
 
@@ -1549,17 +1548,19 @@ def import_erp_goods_receipts(
                     status_code=409,
                 )
             if not it:
+                # 导入文件里的品名仅作参考、不写入档案；品名一律以货品档案维护的为准。
+                # 自动建档先用 SKU 占位，正式品名请在货品档案中维护。
                 it = Item(
                     entity_id=entity_id,
                     sku_code=sku, logical_warehouse_id=wh.id,
-                    name=name,
+                    name=sku,
                     item_type=item_type,
                     uom_code="pcs",
                     packaging_mode="none",
                     latest_purchase_unit_cost=quantize_price(amt_raw / qty_raw) if qty_raw > 0 and amt_raw > 0 else Decimal("0"),
                     safety_stock_qty=Decimal("0"),
                     is_active=True,
-                    note="ERP采购入库导入自动建档",
+                    note="ERP采购入库导入自动建档（品名待货品档案维护）",
                     created_by=actor.id,
                 )
                 db.add(it)
