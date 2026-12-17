@@ -14,7 +14,7 @@ from app.core.database import get_db
 from app.core.errors import AppError
 from app.modules.foundation.deps import CurrentUser, get_current_user, require_roles
 from app.modules.foundation.models import Entity, Party
-from app.modules.coffee.models import B2BQuotation, Item, SalesDispatch
+from app.modules.coffee.models import B2BQuotation, GoodsReceipt, InventoryLot, Item, SalesDispatch
 from app.modules.coffee.schemas import SalesOrderCreateRequest, SalesOrderLineIn, SalesDispatchBatchRequest
 from app.modules.coffee import service
 
@@ -166,6 +166,25 @@ def update_quote(quote_id: int, payload: QuoteInput, db: Session = Depends(get_d
     return serialize(q)
 
 
+def _available_stock(db: Session, entity_id: int, item_id: int) -> Decimal:
+    """转单前校验用：该主体下各仓未冲销入库批次的剩余量合计（与出库 FIFO 可用量同口径）。"""
+    stmt = (
+        select(func.coalesce(func.sum(InventoryLot.remaining_qty), 0))
+        .where(
+            InventoryLot.entity_id == entity_id,
+            InventoryLot.item_id == item_id,
+            InventoryLot.remaining_qty > 0,
+            ~select(GoodsReceipt.id).where(
+                InventoryLot.source_type == "goods_receipt",
+                GoodsReceipt.id.cast(InventoryLot.source_id.type) == InventoryLot.source_id,
+                GoodsReceipt.entity_id == entity_id,
+                GoodsReceipt.status == "reversed",
+            ).exists(),
+        )
+    )
+    return db.scalar(stmt) or Decimal("0")
+
+
 @router.post("/{quote_id}/convert")
 def convert_quote(quote_id: int, db: Session = Depends(get_db), actor: CurrentUser = Depends(writer)):
     q = get_quote(db, quote_id, True)
@@ -176,6 +195,14 @@ def convert_quote(quote_id: int, db: Session = Depends(get_db), actor: CurrentUs
         item = db.get(Item, line["item_id"])
         if not item or not item.is_active or item.entity_id != q.entity_id or item.sku_code != line["sku_code"]:
             raise AppError("QUOTE_ITEM_CHANGED", "货品档案已变更，请重新编辑报价后转单", status_code=409)
+    shortages = []
+    for line in data["lines"]:
+        need = Decimal(str(line["boxes"])) * Decimal(str(line["units_per_box"]))
+        available = _available_stock(db, q.entity_id, line["item_id"])
+        if need > available:
+            shortages.append(f'{line["sku_code"]} 需 {need}，可用 {available}')
+    if shortages:
+        raise AppError("INSUFFICIENT_STOCK", "库存不足，无法转销售订单：" + "；".join(shortages), status_code=409)
     lines = [SalesOrderLineIn(sku_code=r["sku_code"], goods_name=r["name"],
                               qty=r["boxes"] * r["units_per_box"], unit_price=r["unit_price"],
                               line_amount=r["amount"]) for r in data["lines"]]
