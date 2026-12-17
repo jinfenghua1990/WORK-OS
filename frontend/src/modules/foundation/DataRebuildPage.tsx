@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Alert, Button, Card, Descriptions, Input, Select, Space, Typography } from "antd";
+import { Alert, Button, Card, Modal, Descriptions, Input, Select, Space, Typography } from "antd";
 import { apiFetch } from "../../shared/api/client";
 import DataCleanupPanel from "./DataCleanupPanel";
 
@@ -54,12 +54,13 @@ function OriginalConsistencyPanel({ fileId }: { fileId?: number }) {
     } catch (e) { setError((e as Error).message); }
     finally { setLoading(false); }
   }
+  useEffect(()=>{if(fileId)void scan(true)},[fileId]);
   return <Card size="small" title="原始凭证一致性检查">
     <Typography.Paragraph type="secondary">逐批校验原始文件、原始行、跨库引用和加工关联。只读检查，不改变业务、库存或财务记录。</Typography.Paragraph>
     <Space wrap>
       <Button disabled={loading || next === null} onClick={() => void scan()} loading={loading}>{items.length ? "检查下一批" : "开始检查"}</Button>
       <Button disabled={loading} onClick={() => void scan(true)}>重新检查</Button>
-      <Button disabled={loading || chunks?.next_after_sha === null} onClick={() => void scanChunks()}>{chunks ? "下一页未引用分块" : "检查未引用分块"}</Button>
+      {!fileId && <Button disabled={loading || chunks?.next_after_sha === null} onClick={() => void scanChunks()}>{chunks ? "下一页未引用分块" : "检查未引用分块"}</Button>}
       {chunks && <Button disabled={loading} onClick={() => void scanChunks(true)}>重新检查分块</Button>}
     </Space>
     {error && <Alert style={{ marginTop: 12 }} type="warning" showIcon message={error} />}
@@ -80,6 +81,8 @@ function OriginalConsistencyPanel({ fileId }: { fileId?: number }) {
 }
 
 export default function DataRebuildPage({ isOwner }: { isOwner: boolean }) {
+  const [audit,setAudit]=useState<{id?:number;filename?:string}>();
+  const [rebuilding,setRebuilding]=useState(false);
   const [entities, setEntities] = useState<Entity[]>([]);
   const [entity, setEntity] = useState<number>();
   const [batches, setBatches] = useState<Batch[]>([]);
@@ -105,7 +108,7 @@ export default function DataRebuildPage({ isOwner }: { isOwner: boolean }) {
   }, [isOwner]);
 
   useEffect(() => {
-    if (!entity || !isOwner) return;
+    if (!entity || !isOwner || !rebuilding) return;
     let active = true;
     setListing(true);
     void apiFetch<Batch[]>(root + "/batches?entity_id=" + entity).then(rows => {
@@ -113,7 +116,7 @@ export default function DataRebuildPage({ isOwner }: { isOwner: boolean }) {
     }).catch((e: Error) => { if (active) setError(e.message); })
       .finally(() => { if (active) setListing(false); });
     return () => { active = false; };
-  }, [entity, isOwner]);
+  }, [entity, isOwner,rebuilding]);
 
   function resetPreview() {
     setPlan(undefined); setConfirmation(""); setResult(undefined); setError("");
@@ -150,8 +153,15 @@ export default function DataRebuildPage({ isOwner }: { isOwner: boolean }) {
 
   return (
     <Space direction="vertical" size={12} style={{ width: "100%" }}>
-      <DataCleanupPanel entities={entities} />
-      <OriginalConsistencyPanel key={file ?? "all"} fileId={file} />
+      {!rebuilding && error && <Alert type="error" message={error}/>}
+      <DataCleanupPanel entities={entities} inspect={row=>setAudit(row??{})} rebuild={(id,row)=>{
+        resetPreview();setMode("preserve");setBatches([]);setEntity(id);setFile(row?.id);setBatch(undefined);setRebuilding(true);
+      }}/>
+      {audit&&<Modal open width={900} footer={null} title={audit.filename??"全库检查"} onCancel={()=>setAudit(undefined)}>
+        <OriginalConsistencyPanel fileId={audit.id}/>
+      </Modal>}
+      <Modal open={rebuilding} width={1000} footer={null} title="重建原件关联业务" onCancel={()=>{if(!loading){resetPreview();setRebuilding(false)}}} closable={!loading} maskClosable={false}>
+      {file&&!listing&&!fileBatches.length&&<Alert type="warning" message="该原件暂无可重建批次"/>}
       <Card size="small" title="业务数据重建">
         <Typography.Paragraph type="secondary">
           选择原始导入批次，重新生成业务记录。不清除原始文件、原始行、商品档案或审计日志。
@@ -207,6 +217,7 @@ export default function DataRebuildPage({ isOwner }: { isOwner: boolean }) {
       </Card>}
       {result && <Alert type="success" showIcon message="业务数据重建完成"
         description={result.mode === "preserve" ? `已核对 ${result.rebuilt} 条业务单据，保留 ${result.preserved_ids} 个单据 ID，修复 ${result.changed_rows} 条记录（含明细）。未删除原始凭证、库存或财务流水。` : `原记录 ${result.removed} 条，重新生成 ${result.rebuilt} 条，保留其他批次重复单据 ${result.duplicates_preserved} 条。原始凭证已保留。`} />}
+    </Modal>
     </Space>
   );
 }

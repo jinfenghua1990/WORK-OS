@@ -16,6 +16,7 @@ from app.modules.evidence.models import EvidenceLink
 BARCODE = ("条形码", "条码", "barcode", "商品条码", "货品条码")
 NAME = ("货品名称", "名称", "商品名称", "耗材名称", "name")
 SKU = ("SKU", "SKU编码", "货品编码", "货品编号", "耗材编码", "耗材编号", "sku_code", "编码")
+ARCHIVE_FIELDS = ("品类", "财务分类", "税务代码", "曾用条形码", "关联耗材编号", "关联正品编号", "关联正品编号名称", "曾用编号")
 
 def parse_items(data, filename, *, allow_missing_barcode=False):
     if not data:
@@ -56,8 +57,12 @@ def parse_items(data, filename, *, allow_missing_barcode=False):
         raise AppError("ITEM_IMPORT_HEADER", "文件须包含名称及条形码（耗材可使用耗材编码）", status_code=422)
     def get(row, i):
         return row[i] if i is not None and i < len(row) else ""
+    ui, ti = index(("单位", "计量单位", "uom_code")), index(("类型", "货品类型"))
+    fields = {key: index((key,)) for key in ARCHIVE_FIELDS}
     return [{"row": i, "barcode": get(row,b), "name": get(row,n),
-             "sku": get(row,s) or get(row,b)} for i,row in enumerate(table[1:],2)]
+             "sku": get(row,s) or get(row,b), "unit": get(row,ui), "type_label": get(row,ti),
+             "archive_fields": {key:get(row,col) for key,col in fields.items() if get(row,col)}}
+            for i,row in enumerate(table[1:],2)]
 
 def import_archive(db, actor, data, filename, entity_id, item_type, uom_code, confirm):
     service._get_entity_and_minor(db, entity_id)
@@ -75,16 +80,34 @@ def import_archive(db, actor, data, filename, entity_id, item_type, uom_code, co
     seen = {}
     seen_skus = set()
     rows = parse_items(data, filename, allow_missing_barcode=item_type=="consumable")
+    from app.modules.foundation.models import Uom
+    units = list(db.scalars(select(Uom).where(Uom.is_active == True)))
+    unit_names = {u.name: u.code for u in units}
+    unit_codes = {u.code for u in units}
+    type_labels = {"finished": "正品", "gift": "赠品", "consumable": "耗材"}
     for row in rows:
         b,n,s = row["barcode"],row["name"],row["sku"]
-        if (not b and item_type!="consumable") or not n or not s or len(b)>64 or len(s)>64 or len(n)>255:
+        raw_unit = row["unit"]
+        row["uom_code"] = (unit_names.get(raw_unit) or (raw_unit.lower() if raw_unit.lower() in unit_codes else "")) if raw_unit else uom_code
+        row["reason"] = ""
+        if not row["uom_code"]:
             status = "invalid"
+            row["reason"] = "单位未建档：" + raw_unit
+        elif row["type_label"] and row["type_label"] not in (type_labels[item_type], item_type):
+            status = "invalid"
+            row["reason"] = "货品类型与所选类型不一致"
+        elif len(row["archive_fields"].get("品类", "")) > 64:
+            status = "invalid"
+            row["reason"] = "品类超过长度限制"
+        elif (not b and item_type!="consumable") or not n or not s or len(b)>64 or len(s)>64 or len(n)>255:
+            status = "invalid"
+            row["reason"] = "编码、名称或条码缺失或超长"
         elif (b or s) in seen:
             status = "duplicate" if seen[b or s] == (s,n) else "conflict"
         elif s in sku_map or b in barcode_map:
             match = sku_map.get(s)
             matches = barcode_map.get(b,[])
-            if match and match.is_active and match.name == n and match.item_type == item_type and match.barcode == b and all(x.id == match.id for x in matches):
+            if match and match.is_active and match.name == n and match.item_type == item_type and match.barcode == b and match.uom_code == row["uom_code"] and all(x.id == match.id for x in matches):
                 status = "duplicate"
             elif not match and len(matches)==1 and matches[0].name == n and matches[0].item_type == item_type:
                 status = "duplicate"
@@ -121,8 +144,10 @@ def import_archive(db, actor, data, filename, entity_id, item_type, uom_code, co
         if row["status"] != "new":
             continue
         item = service.create_item(db, ItemCreateRequest(entity_id=entity_id,sku_code=row["sku"],
-            barcode=row["barcode"],name=row["name"],item_type=item_type,uom_code=uom_code,
+            barcode=row["barcode"],name=row["name"],item_type=item_type,uom_code=row["uom_code"],
+            category=row["archive_fields"].get("品类", ""),
             logical_warehouse_id=warehouse_id, packaging_mode="none"), actor, commit=False)
+        item.archive_fields = row["archive_fields"]
         db.add(EvidenceLink(evidence_file_id=original.id,target_type="coffee_item",
                             target_id=str(item.id),relation_role="item_archive_source",created_by=actor.id))
     db.commit()

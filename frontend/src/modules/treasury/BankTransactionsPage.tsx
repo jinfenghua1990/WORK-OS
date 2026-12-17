@@ -1,3 +1,5 @@
+import { FileUploadButton } from "../../shared/components/FileUpload";
+import { submitImportFiles } from "../../app/InvoiceTasks";
 import {
   BankOutlined,
   CloudSyncOutlined,
@@ -178,6 +180,19 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
   const [txs, setTxs] = useState<BankTransactionDTO[]>([]);
   const [summary, setSummary] = useState<BankTxSummaryDTO>(EMPTY_SUMMARY);
   const [loading, setLoading] = useState(false);
+  const [bankProgress,setBankProgress] = useState("");
+  const [bankIssues,setBankIssues] = useState<string[]>([]);
+  async function importStatements(files: File[]) {
+    setBankIssues([]);
+    setBankProgress("正在传送文件");
+    try {
+      await submitImportFiles("bank_statement",files);
+      onNotify("后台已接收银行流水，可关闭页面，点击顶部导入状态查看结果");
+    } catch(err) {
+      setBankIssues([err instanceof Error?err.message:"文件接收失败"]);
+      throw err;
+    } finally { setBankProgress(""); }
+  }
   const [syncing, setSyncing] = useState(false);
   const [loadError, setLoadError] = useState("");
   const [lookupTick, setLookupTick] = useState(0);
@@ -946,21 +961,28 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
           )}
           {canWrite && (
             <Button
-              type="primary"
               icon={<CloudSyncOutlined />}
               loading={syncing}
-              disabled={loading}
+              disabled={loading||!!bankProgress}
               onClick={() => void handleSync()}
             >
-              同步导入
+              同步已有批次
             </Button>
           )}
+          {canWrite && <FileUploadButton primary multiple accept=".xlsx,.csv" title="导入银行流水"
+            disabled={syncing||!!bankProgress} onFiles={importStatements}>
+            导入银行流水
+          </FileUploadButton>}
           <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void loadTxData()}>
             刷新
           </Button>
         </div>
       </div>
 
+      {bankProgress && <Alert type="info" showIcon message={bankProgress+" · 完成前请保留浏览器页签"}/>}
+      {!!bankIssues.length && <Alert type="warning" showIcon message="以下文件需核对"
+        description={bankIssues.map((issue,i)=><div key={i}>{issue}</div>)}
+        action={onNavigate&&<Button onClick={()=>onNavigate("/evidence/files?category=bank")}>查看原件</Button>}/>}
       <div className="card">
         <div className="wos-toolbar" style={{ alignItems: "flex-start", gap: 10 }}>
           <Space size={[8, 8]} wrap style={{ flex: 1 }}>

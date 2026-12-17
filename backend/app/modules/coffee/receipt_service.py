@@ -304,6 +304,17 @@ def update_direct_goods_receipt(
     if not gr:
         raise AppError("RECEIPT_NOT_FOUND", "入库单不存在", status_code=404)
     require_direct_receipt(gr)
+    if gr.status == "posted" and payload.model_fields_set == {"note"}:
+        before = {"note": gr.note}
+        if payload.note is not None:
+            gr.note = payload.note.strip()
+        write_audit_log(db, actor_user_id=actor.id, actor_username=actor.username,
+                        action="coffee.goods_receipt.update_metadata", resource_type="goods_receipt",
+                        resource_id=gr.id, before_snapshot=before,
+                        after_snapshot={"note": gr.note},
+                        ip_address=actor.ip_address)
+        db.commit()
+        return serialize_direct_goods_receipts(db, [gr], actor=actor)[0]
     if gr.status != "draft":
         raise AppError("RECEIPT_NOT_DRAFT", "仅草稿状态入库单允许编辑；已入库单据请使用冲销", status_code=409)
 
@@ -721,6 +732,8 @@ def serialize_direct_goods_receipts(
                 platform_code=src.platform_code if src else "",
                 platform_label=platform_label(src.platform_code) if src else "",
                 platform_order_no=src.platform_order_no if src else "",
+                supplier_name=src.supplier_name if src else "",
+                order_date=src.order_date if src else None,
                 warehouse_id=r.warehouse_id,
                 warehouse_name=wh_map.get(r.warehouse_id, f"仓库 #{r.warehouse_id}"),
                 receipt_date=r.receipt_date,

@@ -6,18 +6,24 @@
   PlusOutlined,
   ReloadOutlined,
   ShopOutlined,
+  UploadOutlined,
 } from "@ant-design/icons";
-import { Modal, Alert, Button, Pagination, Select, Table, Tabs, Upload } from "antd";
+import { Modal, Alert, Button, Pagination, Select, Table, Tabs } from "antd";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { l1Api, type EntityItem, type UomItem, type UserProfile } from "../../shared/api/l1";
 import {
   coffeeApi,
+  coffeeReceiptApi,
   type CoffeeItemDTO,
   type SalesOrderLedgerDTO,
   type WarehouseDTO,
+  type InventoryBalanceRowDTO,
 } from "../../shared/api/coffee";
 import { receivingId } from "./logicalWarehouse";
+import { emptyWarehouseProfile, readWarehouseProfile, writeWarehouseProfile } from "./warehouseProfile";
 import { ConfigurableTable } from "../../shared/components/ConfigurableTable";
+import { FileDropZone, FileUploadButton } from "../../shared/components/FileUpload";
+import { submitImportFiles, submitStructuredImport } from "../../app/InvoiceTasks";
 
 interface CoffeePageProps {
   currentUser: UserProfile;
@@ -105,7 +111,7 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport, cur
     finally{setBusy(false);}
   }
   const [importOpen,setImportOpen] = useState(initialImport==="goods"||initialImport==="consumable");
-  const [importFile,setImportFile] = useState<File|null>(null);
+  const [importFiles,setImportFiles] = useState<File[]>([]);
   const [importType,setImportType] = useState<"finished"|"gift"|"consumable">(initialImport==="consumable"?"consumable":"finished");
   const [importUom,setImportUom] = useState("pcs");
   const [preview,setPreview] = useState<Awaited<ReturnType<typeof coffeeApi.importItems>>|null>(null);
@@ -149,16 +155,20 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport, cur
   useEffect(()=>{if(uoms.length&&!uoms.some(u=>u.code===importUom))setImportUom(uoms[0].code);},[uoms,importUom]);
   const openImport = (kind:"goods"|"consumable") => {
     setArchiveTab(kind);setImportType(kind==="goods"?"finished":"consumable");setImportOpen(true);
-    setImportFile(null);setPreview(null);setImportError("");
+    setImportFiles([]);setPreview(null);setImportError("");
     setImportUom(uoms.find(u=>u.code==="pcs")?.code??uoms[0]?.code??"pcs");
   };
   const doImport = async (confirm:boolean) => {
-    if (!entityId || !importFile || busy) return;
+    if (!entityId || !importFiles.length || busy) return;
     setBusy(true);setImportError("");
     try {
-      const result = await coffeeApi.importItems(importFile,entityId,importType,importUom,confirm);
+      if(confirm){
+        await submitStructuredImport("item_archive",importFiles,{entity_id:entityId,item_type:importType,uom_code:importUom});
+        onNotify("后台已接收货品档案，可在顶部查看结果");setImportOpen(false);return;
+      }
+      const result = await coffeeApi.importItems(importFiles[0],entityId,importType,importUom,false);
       setPreview(result);
-      if(confirm){onNotify("已导入 "+result.imported+" 条货品，重复 "+result.counts.duplicate+" 条");setImportOpen(false);await loadAll(entityId);}
+
     } catch(e) {setImportError(e instanceof Error?e.message:"货品导入失败");}
     finally{setBusy(false);}
   };
@@ -286,17 +296,19 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport, cur
       </Modal>
 
       <Modal open={importOpen} title={importType==="consumable"?"导入耗材档案":"导入货品档案"} width={850} onCancel={()=>{if(!busy)setImportOpen(false);}} footer={[
-        <Button key="preview" disabled={!importFile||busy||!entityId||!uoms.some(u=>u.code===importUom)} onClick={()=>void doImport(false)}>预览校验</Button>,
-        <Button key="confirm" type="primary" loading={busy} disabled={!preview||!preview.counts.new||!!preview.counts.invalid||!!preview.counts.conflict} onClick={()=>void doImport(true)}>确认导入</Button>
+        <Button key="preview" disabled={importFiles.length!==1||busy||!entityId||!uoms.some(u=>u.code===importUom)} onClick={()=>void doImport(false)}>预览校验</Button>,
+        <Button key="confirm" type="primary" loading={busy} disabled={!importFiles.length||!entityId||!uoms.some(u=>u.code===importUom)||!!preview?.counts.invalid||!!preview?.counts.conflict} onClick={()=>void doImport(true)}>提交后台导入</Button>
       ]}>
-        <Alert type="info" showIcon message={importType==="consumable"?"支持 XLSX / CSV，填写耗材名称及条形码或耗材编码。仅新增耗材，不改变库存或成本。":"支持 XLSX / CSV，填写条形码、货品名称；没有 SKU 列时以条形码作为 SKU。仅新增货品，不改变库存或成本。"} />
+        <Alert type="info" showIcon message={importType==="consumable"?"支持 XLSX / CSV，填写耗材名称及条形码或耗材编码。仅新增耗材，不改变库存或成本。":"支持 XLSX / CSV。优先使用每行的单位、编码及档案分类字段。缺少单位列时使用下方默认单位。仅新增货品，不改变库存或成本。"} />
         <div style={{display:"flex",gap:8,margin:"12px 0"}}>{importType==="consumable"?<span style={{alignSelf:"center"}}>类型：耗材</span>:<Select<"finished"|"gift"|"consumable"> value={importType} disabled={busy} onChange={v=>{setImportType(v);setPreview(null);}} options={[{value:"finished",label:"正品"},{value:"gift",label:"赠品"}]}/> }
           <Select value={importUom} disabled={busy} onChange={v=>{setImportUom(v);setPreview(null);}} options={uoms.map(u=>({value:u.code,label:u.name}))}/></div>
-        <Upload.Dragger disabled={busy} accept=".xlsx,.csv" showUploadList={false} beforeUpload={file=>{setImportFile(file);setPreview(null);setImportError("");return Upload.LIST_IGNORE;}}><p>{importFile?.name??(importType==="consumable"?"点击或拖入耗材档案":"点击或拖入货品档案")}</p></Upload.Dragger>
+        <FileDropZone multiple disabled={busy} accept=".xlsx,.csv" files={importFiles} onFiles={files=>{setImportFiles(files);setPreview(null);setImportError("");}}/>
+
         {importError&&<Alert type="error" showIcon message={importError}/>}
         {preview&&<><p>新增 {preview.counts.new} · 重复 {preview.counts.duplicate} · 冲突 {preview.counts.conflict} · 无效 {preview.counts.invalid}</p>
           <Table size="small" rowKey="row" dataSource={preview.rows} pagination={{pageSize:15}} columns={[
             {title:"行号",dataIndex:"row"},{title:"条形码",dataIndex:"barcode"},{title:"货品名称",dataIndex:"name"},{title:"SKU",dataIndex:"sku"},
+            {title:"单位",dataIndex:"uom_code"},{title:"说明",dataIndex:"reason"},
             {title:"校验结果",dataIndex:"status",render:(v:string)=>(({new:"新增",duplicate:"重复跳过",conflict:"冲突",invalid:"无效"} as Record<string,string>)[v]??v)}
           ]}/></>}
       </Modal>
@@ -362,11 +374,12 @@ const warehouseTypeNames: Record<WarehouseDTO["warehouse_type"], string> = {
   owned: "自有仓", factory: "工厂代管仓", consignment: "寄售仓", b2c: "电商仓",
 };
 
-export function CoffeeWarehouseArchivePage({ onNotify }: CoffeePageProps) {
+export function CoffeeWarehouseArchivePage({ onNotify, initialImport }: CoffeePageProps & {initialImport?: string | null}) {
   const [entities, setEntities] = useState<EntityItem[]>([]);
   const [warehouses, setWarehouses] = useState<WarehouseDTO[]>([]);
   const [stockItems,setStockItems] = useState<CoffeeItemDTO[] | null>();
   const [revision,setRevision] = useState(0);
+  const entityId = entities.find((x) => x.is_active)?.id ?? entities[0]?.id;
   const activeItems = stockItems?.filter(i=>i.entity_id===entityId && i.is_active);
   const stockType = (w:WarehouseDTO) => {
     if (!activeItems) return stockItems===null ? "读取失败" : "加载中…";
@@ -380,7 +393,26 @@ export function CoffeeWarehouseArchivePage({ onNotify }: CoffeePageProps) {
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
-  const entityId = entities.find((x) => x.is_active)?.id ?? entities[0]?.id;
+  const [editingWarehouse, setEditingWarehouse] = useState<WarehouseDTO | null>(null);
+  const [profile, setProfile] = useState(emptyWarehouseProfile);
+  const [viewWarehouse, setViewWarehouse] = useState<WarehouseDTO | null>(null);
+  const [balances, setBalances] = useState<InventoryBalanceRowDTO[]>([]);
+  const [balanceLoading, setBalanceLoading] = useState(false);
+  const [balanceError, setBalanceError] = useState("");
+  useEffect(() => {
+    if (!viewWarehouse) return;
+    let alive = true;
+    setBalances([]); setBalanceError(""); setBalanceLoading(true);
+    void coffeeReceiptApi.inventoryBalances({ entity_id: viewWarehouse.entity_id, warehouse_id: viewWarehouse.id })
+      .then(rows => { if (alive) setBalances(rows); })
+      .catch(e => { if (alive) setBalanceError(e instanceof Error ? e.message : "库存读取失败"); })
+      .finally(() => { if (alive) setBalanceLoading(false); });
+    return () => { alive = false; };
+  }, [viewWarehouse]);
+  const [importOpen, setImportOpen] = useState(initialImport === "warehouse");
+  const [importFiles, setImportFiles] = useState<File[]>([]);
+  const [importError, setImportError] = useState("");
+  const [preview, setPreview] = useState<Awaited<ReturnType<typeof coffeeApi.importWarehouses>> | null>(null);
 
   const loadEntities = useCallback(async () => {
     try { setEntities(await l1Api.entities()); }
@@ -407,15 +439,47 @@ export function CoffeeWarehouseArchivePage({ onNotify }: CoffeePageProps) {
     if (!entityId || busy || !code.trim() || !name.trim()) return;
     setBusy(true);
     try {
-      const row = await coffeeApi.createWarehouse({
+      const row = editingWarehouse ? await coffeeApi.updateWarehouse(editingWarehouse.id, {
+        name: name.trim(), warehouse_type: kind, is_sellable: editingWarehouse.is_sellable,
+        is_active: editingWarehouse.is_active, note: writeWarehouseProfile({ ...profile, note: note.trim() }),
+      }) : await coffeeApi.createWarehouse({
         entity_id: entityId, code: code.trim(), name: name.trim(), warehouse_type: kind,
-        is_sellable: kind !== "factory", note: note.trim(),
+        is_sellable: kind !== "factory", note: writeWarehouseProfile({ ...profile, note: note.trim() }),
       });
       setWarehouses((all) => [...all.filter((x) => x.id !== row.id), row]);
-      onNotify("仓库已建立，请在货品档案中设置所属逻辑仓");
-      setCode(""); setName(""); setNote("");
+      onNotify(editingWarehouse ? "仓库已更新" : "仓库已建立，请在货品档案中设置所属逻辑仓");
+      setCode(""); setName(""); setNote(""); setProfile(emptyWarehouseProfile()); setEditingWarehouse(null);
       setCreateOpen(false);
     } catch (err) { onNotify(err instanceof Error ? err.message : "新建仓库失败"); }
+    finally { setBusy(false); }
+  };
+
+  const openImport = () => {
+    setImportFiles([]); setPreview(null); setImportError(""); setImportOpen(true);
+  };
+  const exportWarehouses = async () => {
+    if (!entityId) return;
+    try {
+      const res = await fetch(`/api/v1/coffee/warehouses/export?entity_id=${entityId}`, { credentials: "include" });
+      if (!res.ok) throw new Error("仓库档案导出失败");
+      const url = URL.createObjectURL(await res.blob());
+      const link = document.createElement("a");
+      link.href = url; link.download = "仓库档案.xlsx"; link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (e) { onNotify(e instanceof Error ? e.message : "导出失败"); }
+  };
+  const doImport = async (confirm: boolean) => {
+    if (!entityId || !importFiles.length || busy) return;
+    setBusy(true); setImportError("");
+    try {
+      if(confirm){
+        await submitStructuredImport("warehouse_archive",importFiles,{entity_id:entityId});
+        onNotify("后台已接收仓库档案，可在顶部查看结果");setImportOpen(false);return;
+      }
+      const result = await coffeeApi.importWarehouses(importFiles[0], entityId, false);
+      setPreview(result);
+
+    } catch (e) { setImportError(e instanceof Error ? e.message : "仓库导入失败"); }
     finally { setBusy(false); }
   };
 
@@ -430,7 +494,12 @@ export function CoffeeWarehouseArchivePage({ onNotify }: CoffeePageProps) {
         </div>
         <div className="wos-header-actions">
           <button className="btn" onClick={()=>setRevision(v=>v+1)}><ReloadOutlined /> 刷新</button>
-          <button className="btn btn-primary" disabled={!entityId} onClick={() => setCreateOpen(true)}>
+          <button className="btn" disabled={!entityId || busy} onClick={openImport}><UploadOutlined /> 导入仓库</button>
+          <button className="btn" disabled={!entityId || busy} onClick={() => void exportWarehouses()}>导出仓库档案</button>
+          <button className="btn btn-primary" disabled={!entityId} onClick={() => {
+            setEditingWarehouse(null); setCode(""); setName(""); setNote(""); setKind("owned");
+            setProfile(emptyWarehouseProfile()); setCreateOpen(true);
+          }}>
             <PlusOutlined /> 新建仓库
           </button>
         </div>
@@ -439,28 +508,89 @@ export function CoffeeWarehouseArchivePage({ onNotify }: CoffeePageProps) {
         <ConfigurableTable tableKey="coffee_warehouses_by_stock" rows={warehouses.filter((w) => w.entity_id === entityId)} rowKey={(w) => w.id}
           emptyText="暂无仓库"
           columns={[
+            { key: "code", label: "仓库编码", render: (w) => w.code },
             { key: "name", label: "仓库名称", render: (w) => w.name },
+            { key: "address", label: "详细地址", render: (w) => readWarehouseProfile(w.note).address || "—" },
+            { key: "contact", label: "联系人", render: (w) => readWarehouseProfile(w.note).contactName || "—" },
+            { key: "phone", label: "联系电话", render: (w) => readWarehouseProfile(w.note).contactPhone || "—" },
             { key: "warehouse_type", label: "仓库类型", render: (w) => warehouseTypeNames[w.warehouse_type] },
             { key: "stock_type", label: "库存类型", render: stockType },
             { key: "is_sellable", label: "可售库存", render: (w) => w.is_sellable ? "是" : "否" },
-            { key: "code", label: "仓库编码", defaultVisible:false, render: (w) => <span className="mono cell-primary">{w.code}</span> },
-            { key: "is_active", label: "状态", defaultVisible:false, render: (w) => w.is_active ? "启用" : "停用" },
-            { key: "note", label: "备注", defaultVisible:false, render: (w) => w.note || "—" },
+            { key: "is_active", label: "状态", render: (w) => w.is_active ? "启用" : "停用" },
+            { key: "archive_file_ids", label: "原件归档编号", render: (w) => w.archive_file_ids?.join("、") || "—" },
+            { key: "actions", label: "操作", render: (w) => <span>
+              <button className="btn" onClick={() => setViewWarehouse(w)}>查看库存</button>{" "}
+              <button className="btn" onClick={() => {
+                const p = readWarehouseProfile(w.note);
+                setEditingWarehouse(w); setCode(w.code); setName(w.name); setKind(w.warehouse_type);
+                setProfile(p); setNote(p.note); setCreateOpen(true);
+              }}>编辑</button>{" "}
+              <button className="btn" onClick={() => Modal.confirm({
+                title: w.is_active ? "确认停用仓库？" : "确认启用仓库？",
+                onOk: async () => {
+                  try {
+                    await coffeeApi.updateWarehouse(w.id, { name: w.name, warehouse_type: w.warehouse_type,
+                      is_sellable: w.is_sellable, is_active: !w.is_active, note: w.note });
+                    setRevision(v => v + 1);
+                  } catch (e) { onNotify(e instanceof Error ? e.message : "更新失败"); }
+                },
+              })}>{w.is_active ? "停用" : "启用"}</button>
+            </span> },
           ]} />
       </div>
-      <Modal open={createOpen} title="新建仓库" footer={null} onCancel={() => !busy && setCreateOpen(false)} width={520}>
+      <Modal open={createOpen} title={editingWarehouse ? "编辑仓库" : "新建仓库"} footer={null} onCancel={() => !busy && setCreateOpen(false)} width={620}>
         <form onSubmit={(e) => void create(e)} style={{ display: "grid", gap: 10, marginTop: 8 }}>
-          <input className="wos-input" required aria-label="仓库编码" placeholder="仓库编码" value={code} onChange={(e) => setCode(e.target.value)} />
+          <input className="wos-input" required disabled={!!editingWarehouse} aria-label="仓库编码" placeholder="仓库编码" value={code} onChange={(e) => setCode(e.target.value)} />
           <input className="wos-input" required aria-label="仓库名称" placeholder="仓库名称" value={name} onChange={(e) => setName(e.target.value)} />
           <select className="wos-input" aria-label="仓库类型" value={kind} onChange={(e) => setKind(e.target.value as WarehouseDTO["warehouse_type"])}>
             {Object.entries(warehouseTypeNames).map(([v, label]) => <option key={v} value={v}>{label}</option>)}
           </select>
+          {([["countryCode","国家 ISO 代码"],["province","省份 / 州"],["city","城市 / 枢纽"],["zipCode","邮政编码"],
+            ["address","详细地址"],["contactName","联系人"],["contactPhone","联系电话"]] as const).map(([key, label]) =>
+            <input key={key} className="wos-input" aria-label={label} placeholder={label} value={profile[key]}
+              onChange={e => setProfile(p => ({ ...p, [key]: e.target.value }))} />)}
+          <div>履约能力</div>
+          <div>{[["B2B","B2B 分销履约"],["B2C","B2C 零售发货"],["RMA","售后 / 返修接收"]].map(([key, label]) =>
+            <label key={key} style={{ marginRight: 12 }}><input type="checkbox" checked={profile.businessTypes.includes(key)}
+              onChange={e => setProfile(p => ({ ...p, businessTypes: e.target.checked ? [...p.businessTypes, key] : p.businessTypes.filter(t => t !== key) }))} /> {label}</label>)}</div>
+          <input className="wos-input" aria-label="库存策略" placeholder="库存策略" value={profile.inventoryStrategy}
+            onChange={e => setProfile(p => ({ ...p, inventoryStrategy: e.target.value }))} />
+          <input className="wos-input" type="number" aria-label="优先级" value={profile.priority}
+            onChange={e => setProfile(p => ({ ...p, priority: Number(e.target.value) }))} />
           <input className="wos-input" aria-label="备注" placeholder="备注（选填）" value={note} onChange={(e) => setNote(e.target.value)} />
           <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 6 }}>
             <button type="button" className="btn" onClick={() => setCreateOpen(false)}>取消</button>
-            <button type="submit" className="btn btn-primary" disabled={!entityId || busy}><PlusOutlined /> 确认新建</button>
+            <button type="submit" className="btn btn-primary" disabled={!entityId || busy}>{editingWarehouse ? "保存修改" : "确认新建"}</button>
           </div>
         </form>
+      </Modal>
+      <Modal open={!!viewWarehouse} title={viewWarehouse?.name + " · 库存"} width={780} footer={null} onCancel={() => setViewWarehouse(null)}>
+        {balanceError && <Alert type="error" message={balanceError} />}
+        <Table size="small" rowKey="item_id" loading={balanceLoading} pagination={{ pageSize: 20 }}
+          dataSource={balances}
+          columns={[{ title: "SKU", dataIndex: "sku_code" }, { title: "货品", dataIndex: "item_name" },
+            { title: "单位", dataIndex: "uom_code" }, { title: "结存", dataIndex: "on_hand_qty" }]} />
+      </Modal>
+      <Modal open={importOpen} title="导入仓库档案" width={850} onCancel={() => { if (!busy) setImportOpen(false); }} footer={[
+        <Button key="preview" disabled={importFiles.length!==1 || busy || !entityId} onClick={() => void doImport(false)}>预览校验</Button>,
+        <Button key="confirm" type="primary" loading={busy} disabled={!importFiles.length || !entityId || !!preview?.counts.invalid || !!preview?.counts.conflict} onClick={() => void doImport(true)}>提交后台导入</Button>,
+      ]}>
+        <Alert type="info" showIcon message="支持 XLSX / CSV，须包含「仓库编码」和「仓库名称」两列；可选「仓库类型」（自有仓 / 工厂代管仓 / 寄售仓 / 电商仓）、「可售库存」（是 / 否）、「备注」。仅新增仓库，不改变库存或成本。" />
+        <div style={{ margin: "12px 0" }}>
+          <FileDropZone multiple disabled={busy} accept=".xlsx,.csv" files={importFiles} onFiles={files=>{setImportFiles(files);setPreview(null);setImportError("");}}/>
+        </div>
+        {importError && <Alert type="error" showIcon message={importError} />}
+        {preview && <>
+          <p>新增 {preview.counts.new} · 重复 {preview.counts.duplicate} · 冲突 {preview.counts.conflict} · 无效 {preview.counts.invalid}</p>
+          <Table size="small" rowKey="row" dataSource={preview.rows} pagination={{ pageSize: 15 }} columns={[
+            { title: "行号", dataIndex: "row" },
+            { title: "仓库编码", dataIndex: "code" },
+            { title: "仓库名称", dataIndex: "name" },
+            { title: "仓库类型", dataIndex: "warehouse_type", render: (v: string) => (warehouseTypeNames as Record<string, string>)[v] ?? v },
+            { title: "可售", dataIndex: "is_sellable", render: (v: boolean) => v ? "是" : "否" },
+            { title: "校验结果", dataIndex: "status", render: (v: string) => (({ new: "新增", duplicate: "重复跳过", conflict: "冲突", invalid: "无效" } as Record<string, string>)[v] ?? v) },
+          ]} />
+        </>}
       </Modal>
     </div>
   );
@@ -469,7 +599,7 @@ export function CoffeeWarehouseArchivePage({ onNotify }: CoffeePageProps) {
 // ============================================================================
 const SALES_FIRST_PAGE_SIZE = 50;
 
-export function CoffeeSalesPage({ onNotify, detailMode = false }: CoffeePageProps & { detailMode?: boolean }) {
+export function CoffeeSalesPage({ onNotify, currentUser, detailMode = false }: CoffeePageProps & { detailMode?: boolean }) {
   const [entityId, setEntityId] = useState<number | undefined>(undefined);
   const [orders, setOrders] = useState<SalesOrderLedgerDTO[]>([]);
   const [selectedOrderId, setSelectedOrderId] = useState<number | null>(null);
@@ -627,6 +757,11 @@ export function CoffeeSalesPage({ onNotify, detailMode = false }: CoffeePageProp
           </div>
         </div>
         <div className="wos-header-actions">
+          {currentUser.roles.some(r=>["owner","finance_approver","finance_clerk","ops_clerk"].includes(r))&&
+            <FileUploadButton primary multiple accept=".xlsx,.csv" title="导入销售单明细账" onFiles={async files=>{
+              await submitImportFiles("sales_ledger",files);
+              onNotify("后台已接收销售单，可在顶部查看处理状态");
+            }}>导入销售单</FileUploadButton>}
           {!detailMode && <button className="btn" disabled={busy || entityId === undefined} onClick={() => void handleSync()}>
             <CloudSyncOutlined /> 同步ERP销售数据
           </button>}

@@ -60,7 +60,9 @@ export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
       const decoded = JSON.parse(text);
       if (decoded !== null && typeof decoded === "object") payload = decoded;
     } catch {
-      throw new ApiError(response.status, "INVALID_RESPONSE", "服务返回了非 JSON 数据，请检查接口及后端版本");
+      throw new ApiError(response.status, "INVALID_RESPONSE", response.ok
+        ? "服务响应格式异常，请稍后重试"
+        : `服务请求失败（HTTP ${response.status}），请稍后重试`);
     }
   }
 

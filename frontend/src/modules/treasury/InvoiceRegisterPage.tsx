@@ -1,3 +1,4 @@
+import { queueRequest } from "../../app/InvoiceTasks";
 import { FileDropZone } from "../../shared/components/FileUpload";
 import { Alert, Button, Checkbox, Input, Modal, Popover, Select, Space, Table, Tag, Tooltip } from "antd";
 import { InfoCircleOutlined } from "@ant-design/icons";
@@ -14,6 +15,7 @@ type Props = {
   onNotify: (message: string) => void;
   onNavigate: (path: string) => void;
 };
+type ImportEntry = { key:string; name:string; preview?:InvoiceImportPreview; error?:string; loading?:boolean; posted?:boolean };
 
 const readRoles = ["owner","finance_approver","finance_clerk","viewer"];
 const writeRoles = ["owner","finance_approver","finance_clerk"];
@@ -64,11 +66,12 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
   const [uploading,setUploading] = useState(false);
   const [uploadOpen,setUploadOpen] = useState(false);
   const [uploadEntity,setUploadEntity] = useState<number>();
-  const [file,setFile] = useState<File|null>(null);
-  const [importPreview,setImportPreview]=useState<InvoiceImportPreview|null>(null);
+  const [importEntries,setImportEntries] = useState<ImportEntry[]>([]);
+  const [selectedImport,setSelectedImport] = useState<string>();
+  const [importProgress,setImportProgress] = useState("");
+  const importLock = useRef(false);
   const [batches,setBatches]=useState<InvoiceImportBatch[]>([]);
   const [historyOpen,setHistoryOpen]=useState(false);
-  const [importError,setImportError]=useState("");
   const [savingId,setSavingId]=useState<number|null>(null);
   const [splitModal,setSplitModal]=useState<{
     row: InvoiceDTO;
@@ -189,18 +192,53 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
     catch(e){onNotify(e instanceof Error?e.message:"读取批次失败")}
   }
   async function reopen(id:number){
-    try{setImportPreview(await l3Api.invoiceImportBatch(id));setImportError("");setHistoryOpen(false)}
-    catch(e){onNotify(e instanceof Error?e.message:"读取批次失败")}
-  }
-  async function commitImport(){
-    if(!importPreview||!canWrite)return;
-    setUploading(true);setImportError("");
     try{
-      const result=await l3Api.confirmInvoiceImport(importPreview.batch_id);
-      onNotify(result.already_confirmed?"批次已确认，无重复登记":`登记 ${result.created} 张，跳过重复 ${result.duplicates} 张`);
-      setImportPreview(null);setReload(n=>n+1);
-    }catch(e){setImportError(e instanceof Error?e.message:"确认失败")}
-    finally{setUploading(false)}
+      const preview=await l3Api.invoiceImportBatch(id);
+      const key=String(preview.batch_id);
+      setImportEntries([{key,name:preview.filename,preview,posted:preview.status==="posted"}]);
+      setSelectedImport(key);setUploadEntity(preview.entity_id);setHistoryOpen(false);setUploadOpen(true);
+    }catch(e){onNotify(e instanceof Error?e.message:"读取批次失败")}
+  }
+  const updateImport=(key:string,patch:Partial<ImportEntry>)=>setImportEntries(old=>old.map(e=>e.key===key?{...e,...patch}:e));
+  const canConfirm=(e:ImportEntry)=>!!e.preview && !e.posted && e.preview.status==="validated" && !e.preview.errors.length;
+  const [sending,setSending]=useState(false);
+  useEffect(()=>{
+    const refresh=()=>setReload(n=>n+1);
+    window.addEventListener("invoice:finished",refresh);
+    return ()=>window.removeEventListener("invoice:finished",refresh);
+  },[]);
+  async function addImports(files:File[]){
+    if(!uploadEntity||!canWrite||sending)return;
+    const data=new FormData();
+    data.append("entity_id",String(uploadEntity));
+    files.forEach(f=>data.append("files",f));
+    window.dispatchEvent(new Event('invoice:start'));setSending(true);setUploadOpen(false);onNotify("正在传送，可切换模块。收到接收提示后可关闭页签");
+    try{
+      const res=await queueRequest(direction,{method:"POST",body:data});
+      if(!res.ok)throw Error((await res.json()).message||"接收失败");
+      onNotify("后台已接收 "+files.length+" 份文件，可以关闭页签");
+      window.dispatchEvent(new Event('invoice:refresh'));
+    }catch(err){onNotify("文件接收未确认，请查看后台任务："+(err instanceof Error?err.message:"网络异常"))}
+    finally{setSending(false);window.dispatchEvent(new Event('invoice:end'))}
+  }
+  async function commitImports(){
+    if(!canWrite||importLock.current)return;
+    const pending=importEntries.filter(canConfirm);
+    if(!pending.length)return;
+    importLock.current=true;setUploading(true);
+    let created=0,duplicates=0,failed=0;
+    try{
+      for(const [index,e] of pending.entries()){
+        setImportProgress(`正在确认登记 ${index+1}/${pending.length} · ${e.name}`);
+        try{
+          const result=await l3Api.confirmInvoiceImport(e.preview!.batch_id);
+          created+=result.created;duplicates+=result.duplicates;
+          updateImport(e.key,{posted:true,error:undefined});
+        }catch(err){failed++;updateImport(e.key,{error:err instanceof Error?err.message:"确认失败"})}
+      }
+      onNotify(`登记 ${created} 张，跳过重复 ${duplicates} 张，失败 ${failed} 批`);
+      setReload(n=>n+1);
+    }finally{importLock.current=false;setUploading(false);setImportProgress("")}
   }
 
   async function openFace(row:InvoiceDTO){
@@ -257,16 +295,6 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
     setPage(1);
   },[autoRows,sizePinned]);
 
-  async function upload(){
-    if (!file||!uploadEntity||!canWrite) return;
-    setUploading(true);
-    try{
-      const result=await l3Api.previewInvoiceImport(direction,file,uploadEntity);
-      setImportPreview(result);setImportError("");
-      setUploadOpen(false);setFile(null);
-    }catch(e){onNotify(e instanceof Error?e.message:"导入失败")}
-    finally{setUploading(false)}
-  }
 
   const entityName=(id:number)=>entities.find(e=>e.id===id)?.name??`主体 #${id}`;
   const businessName=(id:number|null)=>id===null?"—":lines.find(b=>b.id===id)?.name??`业务 #${id}`;
@@ -322,8 +350,8 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
           <Button>列设置</Button>
         </Popover>
         <Button onClick={()=>setReload(n=>n+1)}>刷新</Button>
-        <Button onClick={()=>void history()}>导入批次</Button><Button onClick={()=>onNavigate("/evidence/files")}>原件中心</Button>
-        {canWrite&&<Button type="primary" onClick={()=>{setFile(null);setUploadEntity(entities.some(e=>e.id===entityId&&e.is_active)?entityId:undefined);setUploadOpen(true)}}>导入{title}</Button>}
+        <Button onClick={()=>void history()}>导入批次</Button><Button onClick={()=>onNavigate(`/evidence/files?category=${direction}`)}>原件中心</Button>
+        {canWrite&&<Button type="primary" onClick={()=>{setImportEntries([]);setSelectedImport(undefined);setUploadEntity(entities.find(e=>e.id===entityId&&e.is_active)?.id??entities.find(e=>e.is_active)?.id);setUploadOpen(true)}}>导入{title}</Button>}
       </div>
     </div>
     <div className="card wos-locked-card" style={{padding:"8px 12px", marginTop:10}}>
@@ -435,11 +463,40 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
         ]}/>
       </div>
     </div>
-    <Modal centered open={uploadOpen} title={`导入${title}原件`} onCancel={()=>{if(!uploading)setUploadOpen(false)}} onOk={()=>void upload()} okText="归档并预览" cancelText="取消" confirmLoading={uploading} okButtonProps={{disabled:!file||!uploadEntity}} maskClosable={!uploading} closable={!uploading}>
-      <Alert type="warning" showIcon message={`请核实原表确属${title}，并选择票面本方经营主体。不会自动记账。`}/>
-      <div style={{margin:"16px 0"}}>经营主体</div>
-      <Select placeholder="必须选择经营主体" value={uploadEntity} onChange={setUploadEntity} style={{width:"100%"}} options={entities.filter(e=>e.is_active).map(e=>({value:e.id,label:e.name}))}/>
-      <div style={{marginTop:16}}><FileDropZone accept=".xlsx" disabled={uploading} files={file?[file]:[]} onFiles={files=>setFile(files[0]??null)}/></div>
+    <Modal centered open={uploadOpen} title={`导入${title}`} width={1100}
+      onCancel={()=>{if(!uploading)setUploadOpen(false)}} closable={!uploading} maskClosable={!uploading}
+      footer={<Space><Button disabled={uploading} onClick={()=>setUploadOpen(false)}>关闭</Button>
+        {canWrite&&importEntries.length>0&&<Button type="primary" loading={uploading} disabled={!importEntries.some(canConfirm)} onClick={()=>void commitImports()}>批量确认登记（不记账）</Button>}</Space>}>
+      <Alert type="info" showIcon message="选择文件后自动提交，后台归档并登记通过校验的发票，不自动记账。可在「后台任务」查看结果。"/>
+      {importProgress&&<Alert style={{marginTop:8}} type="info" showIcon message={importProgress}/>}
+      <div style={{margin:"12px 0"}}>经营主体</div>
+      <Select value={uploadEntity} onChange={setUploadEntity} disabled={uploading||importEntries.length>0}
+        style={{width:"100%"}} placeholder="选择经营主体" options={entities.filter(e=>e.is_active).map(e=>({value:e.id,label:e.name}))}/>
+      {canWrite&&!importEntries.length&&<div style={{marginTop:12}}><FileDropZone accept=".xlsx" multiple disabled={sending||uploading||!uploadEntity} onFiles={files=>void addImports(files)}/></div>}
+      {!!importEntries.length&&<>
+        <Table<ImportEntry> size="small" rowKey="key" pagination={false} dataSource={importEntries} style={{marginTop:12}}
+          scroll={{y:160}} columns={[
+            {title:"文件",dataIndex:"name"},
+            {title:"状态",render:(_,e)=>e.loading?<Tag>归档解析中</Tag>:e.posted?<Tag color="green">已登记</Tag>:e.error||e.preview?.errors.length?<Tag color="red">异常</Tag>:e.preview?.status==="dedup_archived"?<Tag>全量去重</Tag>:<Tag color="blue">待确认</Tag>},
+            {title:"新增 / 重复",render:(_,e)=>e.preview?`${e.preview.new_count} / ${e.preview.duplicate_count}`:"—"},
+            {title:"操作",render:(_,e)=><Space><Button type="link" onClick={()=>setSelectedImport(e.key)}>查看</Button>
+              {!e.posted&&<Button type="link" disabled={uploading} onClick={()=>{setImportEntries(old=>old.filter(v=>v.key!==e.key));if(selectedImport===e.key)setSelectedImport(undefined)}}>移除</Button>}</Space>}
+          ]}/>
+        {(()=>{const e=importEntries.find(v=>v.key===selectedImport)??importEntries[0]; const p=e?.preview;
+          return <div style={{marginTop:12}}>
+            {e?.error&&<Alert type="error" showIcon message={e.error}/>}
+            {p&&<>
+              <Space wrap><Tag>{p.filename}</Tag><Tag>{entityName(p.entity_id)}</Tag><Tag>重复 {p.duplicate_count} 张</Tag></Space>
+              {!!p.errors.length&&<Alert type="error" showIcon message="发现异常，禁止确认" description={<div style={{maxHeight:120,overflow:"auto"}}>{p.errors.map((v,i)=><div key={i}>{v}</div>)}</div>}/>}
+              <Table<InvoiceImportRecord> size="small" rowKey="row" dataSource={p.invoices} scroll={{x:850,y:200}} pagination={{pageSize:10}} columns={[
+                {title:"状态",render:(_,r)=><Tag color={r.status==="new"?"green":r.status==="duplicate"?"default":"red"}>{r.status==="new"?(e.posted?"已登记":"待登记"):r.status==="duplicate"?"重复":"冲突"}</Tag>},
+                {title:"发票号",dataIndex:"invoice_no",width:160},{title:"日期",dataIndex:"issue_date",width:110},{title:"往来单位",dataIndex:"counterparty_name"},
+                {title:"未税金额",dataIndex:"net",align:"right"},{title:"税额",dataIndex:"tax",align:"right"},{title:"价税合计",dataIndex:"gross",align:"right"},
+                {title:"红冲原票",render:(_,r)=>r.is_red?r.original_invoice_no||"待关联":"—"}
+              ]}/>
+            </>}
+          </div>})()}
+      </>}
     </Modal>
     <Modal open={historyOpen} title={`${title}导入批次（最近100批）`} onCancel={()=>setHistoryOpen(false)} footer={null} width={850}>
       <Table<InvoiceImportBatch> size="small" rowKey="batch_id" dataSource={batches} columns={[
@@ -447,23 +504,6 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
         {title:"状态",render:(_,r)=>r.status==="posted"?"已登记":r.error_count?"异常待核验":"待确认"},
         {title:"发票数",dataIndex:"total"},{title:"操作",render:(_,r)=><Button type="link" onClick={()=>void reopen(r.batch_id)}>查看</Button>}
       ]}/>
-    </Modal>
-    <Modal open={!!importPreview} title={`${title} · 导入复核`} width={1100} maskClosable={!uploading} closable={!uploading} onCancel={()=>{if(!uploading)setImportPreview(null)}} footer={<Space>
-      <Button disabled={uploading} onClick={()=>setImportPreview(null)}>关闭</Button>
-      {canWrite&&importPreview?.status!=="posted"&&importPreview?.status!=="dedup_archived"&&<Button type="primary" loading={uploading} disabled={importPreview?.status!=="validated"||!!importPreview?.errors.length} onClick={()=>void commitImport()}>确认登记发票（不记账）</Button>}
-    </Space>}>
-      {importPreview&&<>
-        <Space wrap><Tag>{importPreview.filename}</Tag><Tag>{entityName(importPreview.entity_id)}</Tag>{importPreview.status==="dedup_archived"?<Tag color="green">全量去重</Tag>:<Tag color="blue">{importPreview.status==="posted"?"已登记":"待登记"} {importPreview.new_count} 张</Tag>}<Tag>重复 {importPreview.duplicate_count} 张</Tag></Space>
-        {!!importPreview?.errors.length&&<Alert style={{margin:"12px 0"}} type="error" showIcon message="发现异常，禁止确认" description={<div style={{maxHeight:180,overflow:"auto"}}>{importPreview.errors.map((e,i)=><div key={i}>{e}</div>)}</div>}/>}
-        {importError&&<Alert type="error" showIcon message={importError}/>}
-        <Table<InvoiceImportRecord> size="small" rowKey="row" dataSource={importPreview.invoices} scroll={{x:950}} pagination={{pageSize:20}} columns={[
-          {title:"状态",render:(_,r)=><Tag color={r.status==="new"?"green":r.status==="duplicate"?"default":"red"}>{r.status==="new"?(importPreview.status==="posted"?"已确认批次":"待登记"):r.status==="duplicate"?"重复":"冲突"}</Tag>},
-          {title:"发票号",dataIndex:"invoice_no",width:195},{title:"日期",dataIndex:"issue_date",width:110},{title:"往来单位",dataIndex:"counterparty_name"},
-          {title:"未税金额",dataIndex:"net",align:"right"},{title:"税额",dataIndex:"tax",align:"right"},{title:"价税合计",dataIndex:"gross",align:"right"},
-          {title:"红冲原票",render:(_,r)=>r.is_red?r.original_invoice_no||"待关联":"—"},
-        ]}/>
-        <Alert type="info" message="确认后仅登记真实发票，未指定业务的记录标记为未归属；未关联蓝票的红票必须后续核验。"/>
-      </>}
     </Modal>
     <Modal open={!!preview} onCancel={()=>setPreview(null)} footer={<Button onClick={()=>setPreview(null)}>关闭</Button>} width={960} title={`${title} · 台账明细预览（非税务原件）`}>
       {preview&&<>

@@ -1,4 +1,5 @@
 export interface WarehouseDTO {
+  archive_file_ids?: number[];
   id: number;
   entity_id: number;
   code: string;
@@ -251,6 +252,9 @@ export const coffeeApi = {
     is_sellable: boolean;
     note?: string;
   }) => req<WarehouseDTO>("/api/v1/coffee/warehouses", { method: "POST", body: JSON.stringify(payload) }),
+  updateWarehouse: (id: number, payload: {
+    name: string; warehouse_type: WarehouseDTO["warehouse_type"]; is_sellable: boolean; is_active: boolean; note: string;
+  }) => req<WarehouseDTO>(`/api/v1/coffee/warehouses/${id}`, { method: "PATCH", body: JSON.stringify(payload) }),
 
   items: (entityId?: number, itemType?: string) => {
     const qs = new URLSearchParams();
@@ -283,7 +287,18 @@ export const coffeeApi = {
     notifyIfSessionExpired(res.status,url);
     const result = await res.json();
     if(!res.ok) throw new Error(typeof result.message==="string"?result.message:typeof result.detail==="string"?result.detail:"货品导入失败");
-    return result as {rows:{row:number;barcode:string;name:string;sku:string;status:string}[];counts:Record<string,number>;imported:number};
+    return result as {rows:{row:number;barcode:string;name:string;sku:string;status:string;uom_code:string;reason:string}[];counts:Record<string,number>;imported:number};
+  },
+
+  importWarehouses: async (file: File, entityId: number, confirm: boolean) => {
+    const fd = new FormData();
+    fd.append("file",file); fd.append("entity_id",String(entityId)); fd.append("confirm",String(confirm));
+    const url = "/api/v1/coffee/warehouses/import";
+    const res = await fetch(url,{method:"POST",credentials:"include",body:fd});
+    notifyIfSessionExpired(res.status,url);
+    const result = await res.json();
+    if(!res.ok) throw new Error(typeof result.message==="string"?result.message:typeof result.detail==="string"?result.detail:"仓库导入失败");
+    return result as {rows:{row:number;code:string;name:string;warehouse_type:string;is_sellable:boolean;note:string;status:string}[];counts:Record<string,number>;imported:number};
   },
 
   boms: (entityId?: number) =>
@@ -511,6 +526,8 @@ export interface DirectGoodsReceiptDTO {
   platform_code: string;
   platform_label: string;
   platform_order_no: string;
+  supplier_name?: string;
+  order_date?: string | null;
   warehouse_id: number;
   warehouse_name: string;
   receipt_date: string;
@@ -720,7 +737,7 @@ export interface ErpReceiptImportResultDTO {
   items: ErpReceiptImportPreviewItemDTO[];
 }
 
-const receiptOriginals = new WeakMap<File, number>();
+const receiptOriginals = new WeakMap<File, Map<string, Promise<number>>>();
 export async function importErpGoodsReceipts(params: {
   entity_id: number;
   warehouse_id: number;
@@ -731,14 +748,21 @@ export async function importErpGoodsReceipts(params: {
   file: File;
 }): Promise<ErpReceiptImportResultDTO> {
   const { l1Api } = await import("./l1");
-  let originalId = receiptOriginals.get(params.file);
-  if (!originalId) {
-    const kind = params.item_type === "consumable" ? "purchase_inbound_consumable" : "purchase_inbound_finished";
-    const uploaded = await l1Api.uploadEvidence(params.file, kind, false, true, undefined, params.entity_id);
-    if (uploaded.file.storage_backend !== "r2") throw new Error("原件未存入 R2");
-    originalId = uploaded.file.id;
-    receiptOriginals.set(params.file, originalId);
+  const kind = params.item_type === "consumable" ? "purchase_inbound_consumable" : "purchase_inbound_finished";
+  const key = String(params.entity_id) + ":" + kind;
+  let uploads = receiptOriginals.get(params.file);
+  if (!uploads) { uploads = new Map(); receiptOriginals.set(params.file, uploads); }
+  let upload = uploads.get(key);
+  if (!upload) {
+    const cache = uploads;
+    upload = l1Api.uploadEvidence(params.file, kind, false, true, undefined, params.entity_id)
+      .then(result => {
+        if (result.file.storage_backend !== "r2") throw new Error("原件未存入 R2");
+        return result.file.id;
+      }).catch(error => { cache.delete(key); throw error; });
+    uploads.set(key, upload);
   }
+  const originalId = await upload;
   const fd = new FormData();
   fd.append("entity_id", String(params.entity_id));
   fd.append("warehouse_id", String(params.warehouse_id));

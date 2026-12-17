@@ -73,6 +73,7 @@ def write_audit_log(
     before_snapshot: dict[str, Any] | None = None,
     after_snapshot: dict[str, Any] | None = None,
     ip_address: str | None = None,
+    flush: bool = True,
 ) -> AuditLog:
     row = AuditLog(
         actor_user_id=actor_user_id,
@@ -85,7 +86,8 @@ def write_audit_log(
         ip_address=ip_address,
     )
     db.add(row)
-    db.flush()
+    if flush:
+        db.flush()
     return row
 
 

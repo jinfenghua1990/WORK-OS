@@ -11,6 +11,7 @@ GROUPS = {
     "sales_ledger": ("sales_ledger", "import_sales_ledger", "sales_outbound"),
     "items_finished": ("item_archive",),
     "items_consumable": ("consumable_archive",),
+    "items_warehouses": ("warehouse_archive",),
 }
 
 
@@ -29,6 +30,7 @@ CATEGORY_DIR_LABELS = {
 ITEM_CATEGORY_DIR_LABELS = {
     "item_archive": "正品档案",
     "consumable_archive": "耗材档案",
+    "warehouse_archive": "仓库档案",
 }
 
 PERIOD_DIR_LABELS = {

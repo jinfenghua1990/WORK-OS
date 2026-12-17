@@ -73,7 +73,22 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     settings = settings_override or get_settings()
     if settings.app_env != "test":
         validate_live_runtime(settings)
+    from contextlib import asynccontextmanager
+    @asynccontextmanager
+    async def invoice_lifespan(app):
+        import threading
+        from app.modules.treasury.invoice_queue import worker, wake
+        stop = threading.Event()
+        if settings.app_env != "test":
+            threading.Thread(target=worker,args=(stop,),daemon=True).start()
+        try:
+            yield
+        finally:
+            stop.set()
+            wake.set()
+
     app = FastAPI(
+        lifespan=invoice_lifespan,
         title=settings.app_name,
         version=settings.app_version,
         docs_url="/api/docs",

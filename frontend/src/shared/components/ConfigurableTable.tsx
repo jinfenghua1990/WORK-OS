@@ -37,6 +37,8 @@ interface ConfigurableTableProps<T> {
   hint?: ReactNode;
   /** Default client-side page size (set 0 to disable pagination; defaults to 100). */
   defaultPageSize?: number;
+  /** Use the column preferences with a table that handles its own pagination. */
+  renderTable?: (columns: TableColumnDef<T>[]) => ReactNode;
 }
 
 function mergePrefs<T>(defs: TableColumnDef<T>[], saved: TableColumnPref[]): TableColumnPref[] {
@@ -83,6 +85,7 @@ export function ConfigurableTable<T>({
   toolbarExtra,
   hint,
   defaultPageSize = 100,
+  renderTable,
 }: ConfigurableTableProps<T>) {
   const [prefs, setPrefs] = useState<TableColumnPref[]>(() => mergePrefs(columns, []));
   const columnsRef = useRef(columns);
@@ -306,6 +309,7 @@ export function ConfigurableTable<T>({
     <div style={{ position: "relative" }}>
       {settingsHost ? createPortal(controls, settingsHost) : controls}
 
+      {renderTable ? renderTable(visibleDefs) : <>
       <div className="wos-table-wrap" style={maxHeight !== undefined ? { maxHeight } : undefined}>
         <table className="wos-table">
           <thead>
@@ -414,7 +418,7 @@ export function ConfigurableTable<T>({
             </button>
           </div>
         </div>
-      )}
+      )}</>}
     </div>
   );
 }

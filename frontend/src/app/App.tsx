@@ -1,3 +1,4 @@
+import InvoiceTasks from "./InvoiceTasks";
 import { CheckCircleOutlined, CloseOutlined, DownOutlined, LogoutOutlined, RightOutlined, SearchOutlined } from "@ant-design/icons";
 import { Component, Fragment, lazy, type ReactNode, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { BrowserRouter, Navigate, useLocation, useNavigate } from "react-router-dom";
@@ -169,7 +170,7 @@ function BuildUpdateNotice() {
     };
   }, []);
   return available ? (
-    <button className="wos-search-trigger" onClick={() => window.location.reload()}
+    <button className="wos-search-trigger" style={{background:"#f59e0b",color:"#1f2937",border:"1px solid #fbbf24",fontWeight:700}} onClick={() => window.location.reload()}
       title="请先保存当前工作，再刷新到最新版本">有新版本 · 刷新</button>
   ) : null;
 }
@@ -326,7 +327,7 @@ function AuthenticatedWorkbench({
       case "/coffee/items":
         return <CoffeeItemArchivePage key={location.search} initialImport={new URLSearchParams(location.search).get("import")} currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       case "/coffee/warehouses":
-        return <CoffeeWarehouseArchivePage currentUser={user} onNotify={showToast} />;
+        return <CoffeeWarehouseArchivePage key={location.search} initialImport={new URLSearchParams(location.search).get("import")} currentUser={user} onNotify={showToast} />;
       case "/coffee/purchase/receipts":
         return <CoffeePurchaseReceiptsPage key="receipts" mode="receipts" currentUser={user} onNotify={showToast} />;
       case "/coffee/purchase/records":
@@ -404,6 +405,7 @@ function AuthenticatedWorkbench({
         </div>
 
         <div className="wos-top-controls">
+          {user.roles.some(r=>["owner","finance_approver","finance_clerk","ops_clerk"].includes(r))&&<InvoiceTasks key={user.id} finance={user.roles.some(r=>["owner","finance_approver","finance_clerk"].includes(r))}/>}
           <BuildUpdateNotice />
           {user.roles.includes("owner") && <DatabaseCapacityNotice onNavigate={() => goPath("/cockpit")} />}
           <button className="wos-search-trigger" onClick={() => setCmdOpen(true)}>

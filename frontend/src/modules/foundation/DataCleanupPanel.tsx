@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Alert, Button, Card, Checkbox, Input, Modal, Select, Space, Table, Typography } from "antd";
+import { Alert, Button, Card, Tooltip, Checkbox, Input, Modal, Select, Space, Table, Typography } from "antd";
 import { apiFetch } from "../../shared/api/client";
 
 type Entity = { id: number; name: string; is_active: boolean };
@@ -32,7 +32,7 @@ type Plan = {
 const root = "/api/v1/system/data-rebuild/cleanup";
 const confirmWord = "确认清理所选层";
 
-export default function DataCleanupPanel({ entities }: { entities: Entity[] }) {
+export default function DataCleanupPanel({ entities, inspect, rebuild }: { entities: Entity[]; inspect:(file?:Source)=>void; rebuild:(entity:number,file?:Source)=>void }) {
   const [entity, setEntity] = useState<number>();
   const [layers, setLayers] = useState<Layer[]>([]);
   const [category, setCategory] = useState("sales_ledger");
@@ -74,12 +74,13 @@ export default function DataCleanupPanel({ entities }: { entities: Entity[] }) {
     } catch (e) { setError((e as Error).message); }
     finally { setLoading(false); }
   }
-  async function preview() {
-    if (!selected.length || !entity || !layers.length) return;
+  async function preview(ids = selected) {
+    if (!ids.length || !entity || locked) return;
+    if (!layers.length) { setError("请先在上方勾选需要清理的存储层"); return; }
     invalidate(); setBusy(true);
     try {
       setPlan(await apiFetch<Plan>(root + "/layers/preview", {
-        method: "POST", body: JSON.stringify({ entity_id: entity, category, file_ids: selected, layers }),
+        method: "POST", body: JSON.stringify({ entity_id: entity, category, file_ids: ids, layers }),
       }));
     } catch (e) { setError((e as Error).message); }
     finally { setBusy(false); }
@@ -100,23 +101,30 @@ export default function DataCleanupPanel({ entities }: { entities: Entity[] }) {
   }
   const locked = busy || loading || open;
   return <Card size="small" title="三层数据清理">
-    <Alert type="info" showIcon message="选择业务分类、原件与需要清理的存储层。货品档案、仓库、账号、银行账户、系统配置及审计日志不参与清理。"
-      description="Originals 清理须同时选择 Business；仅 R2 清理保留档案引用。三层全选才从零重新上传。已出库、已关联财务或已结账的业务仍受保护。" />
-    <Space wrap style={{ marginTop:12 }}>
+    <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap",marginBottom:12}}>
+      <Space wrap>
       {(Object.keys(layerNames) as Layer[]).map(layer => <Checkbox key={layer} checked={layers.includes(layer)} disabled={locked} onChange={e => { invalidate(); setLayers(old => e.target.checked ? [...old, layer] : old.filter(x=>x!==layer)); }}>{layerNames[layer]}</Checkbox>)}
       <Button size="small" disabled={locked} onClick={()=>{invalidate();setLayers(["r2","originals","business"]);}}>三层全选</Button>
       <Button size="small" disabled={locked} onClick={()=>{invalidate();setLayers([]);}}>取消</Button>
     </Space>
-    <Space wrap style={{ margin: "12px 0" }}>
+    <Space wrap>
       <Select<number> placeholder="经营主体" style={{ minWidth: 200 }} value={entity} disabled={locked}
         options={entities.map(e => ({ value: e.id, label: e.name }))} onChange={v => { changeScope(); setEntity(v); }} />
       <Select style={{ minWidth: 220 }} value={category} disabled={locked} options={categories}
         onChange={v => { changeScope(); setCategory(v); }} />
       <Button disabled={locked || !entity} onClick={() => { changeScope(); setRefresh(v => v + 1); }}>刷新</Button>
-      <Button type="primary" disabled={locked || selected.length === 0 || selected.length > 20 || !entity || !layers.length} loading={busy} onClick={() => void preview()}>检查清理范围</Button>
     </Space>
+    <Space wrap style={{marginLeft:"auto"}}>
+      <Typography.Text type="secondary">已选 {selected.length} / 20</Typography.Text>
+      <Button disabled={locked} onClick={()=>inspect()}>全库一致性检查</Button>
+      <Button disabled={locked||!entity} onClick={()=>entity&&rebuild(entity)}>业务重建</Button>
+      <Button danger disabled={locked || selected.length === 0 || selected.length > 20 || !entity || !layers.length} loading={busy} onClick={() => void preview()}>批量清理</Button>
+    </Space>
+    </div>
+    <Typography.Paragraph type="secondary">清理原始数据须同时勾选业务数据。仅删除 R2 文件会保留档案引用。三层全选可从零重新上传。</Typography.Paragraph>
+    {error && <Alert type="error" showIcon message={error} />}
     <Table<Source> size="small" rowKey="id" dataSource={files} loading={loading}
-      pagination={{ pageSize: 8, showSizeChanger: false }} scroll={{ x: 520 }}
+      pagination={{ pageSize: 8, showSizeChanger: false }} scroll={{ x: 745 }}
       locale={{ emptyText: entity ? "该分类没有原件记录" : "请选择经营主体" }}
       rowSelection={{ selectedRowKeys: selected, preserveSelectedRowKeys: true,
         getCheckboxProps: () => ({ disabled: locked }),
@@ -124,14 +132,17 @@ export default function DataCleanupPanel({ entities }: { entities: Entity[] }) {
           invalidate(); setSelected(keys.map(Number)); } }}
       columns={[
         { title: "原始文件", dataIndex: "filename" },
-        { title: "期间", dataIndex: "period", width: 110, render: v => v || "待核验" },
+        { title: "期间", dataIndex: "period", width: 110, render: v => v === "INIT" ? "历史初始化" : v || "待核验" },
         { title: "有效加工批次", dataIndex: "active_batches", width: 135 },
+        { title:"操作", fixed:"right", width:210, render:(_,row)=><Space size={2}>
+          <Button type="link" size="small" disabled={locked} onClick={()=>inspect(row)}>检查</Button>
+          <Button type="link" size="small" disabled={locked||!entity} onClick={()=>entity&&rebuild(entity,row)}>重建</Button>
+          <Tooltip title="仅预览本文件所选层的删除范围"><Button danger type="link" size="small" disabled={locked} onClick={()=>void preview([row.id])}>删除</Button></Tooltip>
+        </Space> },
       ]} />
-    <Space wrap><Typography.Text type="secondary">已选 {selected.length} 份（最多 20 份）</Typography.Text>
-      {next !== null && <Button size="small" disabled={locked} onClick={() => void more()}>加载更多原件</Button>}
-    </Space>
-    {error && <Alert type="error" showIcon style={{ marginTop: 12 }} message={error} />}
-    {plan && <Card size="small" style={{ marginTop: 12 }} title="清理影响预览">
+    {next !== null && <Button disabled={locked} onClick={()=>void more()}>加载更多原件</Button>}
+    {plan && <Modal open={!open} title="清理影响预览" width={800} footer={null} onCancel={()=>setPlan(undefined)}>
+      <Typography.Paragraph>{plan.files.map(f=>f.filename).join("、")}</Typography.Paragraph>
       <Typography.Paragraph>所选 {plan.files.length} 份 · {plan.layers.map(x=>layerNames[x]).join(" / ")}</Typography.Paragraph>
       <Typography.Paragraph>R2 待删除对象 {plan.r2_objects_to_delete} 个 · Originals 待删除分块 {plan.raw_chunks_to_delete} 个 / 原始行 {plan.raw_rows_to_delete} 条 / 批次 {plan.raw_batches_to_delete} 个 · Business 重置加工批次 {plan.batches_reset} 个</Typography.Paragraph>
       <Table size="small" pagination={false} rowKey="key" columns={[
@@ -143,7 +154,7 @@ export default function DataCleanupPanel({ entities }: { entities: Entity[] }) {
         <Button style={{ marginTop: 12 }} type="primary" danger disabled={locked || !plan.can_cleanup} onClick={() => {
           setConfirmed(false); setWord(""); setReason(""); setOpen(true);
         }}>执行清理</Button>}
-    </Card>}
+    </Modal>}
     {result && <Alert type={result.ok ? "success" : "warning"} style={{ marginTop: 12 }} showIcon message={result.message || "清理结果"}
       description={result.layers.map(x => layerNames[x] + "：" + (result.layer_status?.[x] === "done" ? "完成" : result.layer_status?.[x] === "needs_verification" ? "部分执行或待核验" : "未执行")).join("；")} />}
     <Modal title="确认清理所选层" open={open} onCancel={() => { if (!busy) setOpen(false); }}
@@ -151,6 +162,7 @@ export default function DataCleanupPanel({ entities }: { entities: Entity[] }) {
       onOk={() => void execute()} confirmLoading={busy} okText="确认清理" cancelText="取消"
       okButtonProps={{ danger: true, disabled: !confirmed || !reason.trim() || word !== confirmWord }}>
       <Space direction="vertical" style={{ width: "100%" }}>
+        <strong>{plan?.files.map(f=>f.filename).join("、")} · {plan?.layers.map(l=>layerNames[l]).join(" / ")}</strong>
         <Alert type="warning" showIcon message="本操作不可直接撤销。三层非同一事务；外部存储失败时将显示部分完成，须重新预览。请先另行备份数据库和原件，并确认备份可恢复。系统不会创建或验证备份。" />
         <Checkbox checked={confirmed} disabled={busy} onChange={e => setConfirmed(e.target.checked)}>我已备份数据库，并确认有原始资料可重新导入</Checkbox>
         <Input.TextArea value={reason} maxLength={500} rows={2} placeholder="填写清理原因" disabled={busy} onChange={e => setReason(e.target.value)} />

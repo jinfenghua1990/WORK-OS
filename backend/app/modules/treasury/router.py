@@ -653,3 +653,15 @@ def list_tax_unbilled_cohorts(
     if only_open:
         stmt = stmt.where(TaxUnbilledCohort.remaining_amount > 0)
     return service.serialize_tax_cohorts(list(db.execute(stmt).scalars().all()))
+
+@router.post("/invoice-queue/{direction}",status_code=202)
+def submit_invoice_files(direction: Literal["input","output"], files:list[UploadFile]=File(...),
+                         entity_id:int=Form(...), actor:CurrentUser=Depends(require_roles(*FINANCE_WRITE_ROLES))):
+    from .invoice_queue import enqueue
+    return enqueue(files,actor.id,direction,entity_id)
+
+
+@router.get("/invoice-queue/{direction}")
+def invoice_jobs(direction: Literal["input","output"], actor:CurrentUser=Depends(require_roles(*FINANCE_READ_ROLES))):
+    from .invoice_queue import recent
+    return recent(actor.id,direction)

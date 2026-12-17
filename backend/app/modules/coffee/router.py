@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import date
 
 from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
+from fastapi.responses import Response
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -65,9 +66,11 @@ from app.modules.coffee.schemas import (
     StocktakeCreateRequest,
     StocktakeOut,
     WarehouseCreateRequest,
+    WarehouseUpdateRequest,
     WarehouseOut,
 )
 from app.modules.foundation.deps import CurrentUser, get_current_user, require_roles
+from app.modules.evidence.models import EvidenceLink
 
 router = APIRouter(prefix="/api/v1/coffee", tags=["coffee"])
 from app.modules.coffee.b2b import router as b2b_router
@@ -109,7 +112,15 @@ def list_warehouses(
     stmt = select(Warehouse).order_by(Warehouse.entity_id, Warehouse.code)
     if entity_id is not None:
         stmt = stmt.where(Warehouse.entity_id == entity_id)
-    return [WarehouseOut.model_validate(r) for r in db.execute(stmt).scalars().all()]
+    rows = db.execute(stmt).scalars().all()
+    ids = [str(r.id) for r in rows]
+    links = db.scalars(select(EvidenceLink).where(
+        EvidenceLink.target_type == "coffee_warehouse", EvidenceLink.target_id.in_(ids),
+        EvidenceLink.relation_role == "warehouse_archive_source")).all() if ids else []
+    files = {}
+    for link in links:
+        files.setdefault(link.target_id, []).append(link.evidence_file_id)
+    return [WarehouseOut.model_validate(r).model_copy(update={"archive_file_ids": files.get(str(r.id), [])}) for r in rows]
 
 
 @router.post("/warehouses", response_model=WarehouseOut)
@@ -119,6 +130,60 @@ def create_warehouse(
     actor: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES)),
 ) -> WarehouseOut:
     return WarehouseOut.model_validate(service.create_warehouse(db, payload, actor))
+
+
+@router.get("/warehouses/export")
+def export_warehouses(entity_id: int, db: Session = Depends(get_db),
+                      _: CurrentUser = Depends(get_current_user)):
+    from app.modules.coffee.warehouse_import import warehouse_workbook
+    return Response(warehouse_workbook(db, entity_id),
+                    media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": 'attachment; filename="warehouse-archive.xlsx"'})
+
+
+@router.patch("/warehouses/{warehouse_id}", response_model=WarehouseOut)
+def update_warehouse(warehouse_id: int, payload: WarehouseUpdateRequest,
+                     db: Session = Depends(get_db),
+                     actor: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES))):
+    wh = db.scalar(select(Warehouse).where(Warehouse.id == warehouse_id).with_for_update())
+    if not wh:
+        raise AppError("WAREHOUSE_NOT_FOUND", "仓库不存在", status_code=404)
+    if not payload.name.strip():
+        raise AppError("WAREHOUSE_NAME_REQUIRED", "仓库名称不能为空", status_code=422)
+    before = {"name": wh.name, "warehouse_type": wh.warehouse_type,
+              "is_sellable": wh.is_sellable, "is_active": wh.is_active, "note": wh.note}
+    # Warehouse identity and entity remain immutable after creation.
+    wh.name = payload.name.strip()
+    wh.warehouse_type = payload.warehouse_type
+    wh.is_sellable = payload.is_sellable
+    wh.is_active = payload.is_active
+    wh.note = payload.note
+    service.write_audit_log(
+        db, actor_user_id=actor.id, actor_username=actor.username,
+        action="coffee.warehouse.update", resource_type="warehouse", resource_id=wh.id,
+        before_snapshot=before,
+        after_snapshot={"name": wh.name, "warehouse_type": wh.warehouse_type,
+                        "is_sellable": wh.is_sellable, "is_active": wh.is_active, "note": wh.note},
+        ip_address=actor.ip_address,
+    )
+    db.commit()
+    db.refresh(wh)
+    return WarehouseOut.model_validate(wh)
+
+
+@router.post("/warehouses/import")
+async def import_warehouses(
+    file: UploadFile = File(...),
+    entity_id: int = Form(...),
+    confirm: bool = Form(False),
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES)),
+) -> dict:
+    from app.modules.coffee.warehouse_import import import_archive
+    data = await file.read(10 * 1024 * 1024 + 1)
+    if len(data) > 10 * 1024 * 1024:
+        raise AppError("WAREHOUSE_IMPORT_TOO_LARGE", "仓库档案文件不能超过 10 MB", status_code=422)
+    return import_archive(db, actor, data, file.filename or "", entity_id, confirm)
 
 
 @router.get("/items", response_model=list[ItemOut])

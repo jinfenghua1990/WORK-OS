@@ -86,8 +86,28 @@ def preview_upload(db,storage,data,filename,content_type,entity_id,direction,act
     prior=db.execute(select(EvidenceFile).where(EvidenceFile.sha256==sha256(data).hexdigest())).scalar_one_or_none()
     if prior and (prior.entity_id not in (None,entity_id) or evidence.infer_batch_type(prior.file_category,"")!=f"invoice_{direction}"):
         fail("相同原件已归档至不同或未确认主体/方向，请人工核对原件")
+    if prior:
+        existing = db.scalar(select(ImportBatch).where(
+            ImportBatch.evidence_file_id == prior.id,
+            ImportBatch.entity_id == entity_id,
+            ImportBatch.batch_type == f"invoice_register_{direction}",
+            ImportBatch.status != "rejected",
+        ).order_by(ImportBatch.id.desc()).limit(1))
+        if existing:
+            # Reuse the recorded batch without rewriting R2 or parsing the workbook.
+            result=read_preview(db, existing.id)
+            if existing.status in ("posted","dedup_archived"):
+                records,errors=classify(db,entity_id,direction,{"invoices":result["invoices"],"errors":result["errors"]})
+                result.update(response(existing,prior,records,errors))
+                if not errors and all(r["status"]=="duplicate" for r in records):
+                    result["status"]="dedup_archived"
+            return result
+    # Existing originals may predate period metadata. Preserve their immutable
+    # archive location; new originals use the actual invoice dates for indexing.
+    from app.modules.evidence.periods import inspect_upload
+    metadata = None if prior else inspect_upload(data, filename, category)
     ef,_=evidence.archive_evidence_file(db,storage,data=data,filename=filename,content_type=content_type,
-                    file_category=category,entity_id=entity_id,actor=actor)
+                    file_category=category,entity_id=entity_id,actor=actor,period_metadata=metadata)
     if ef.entity_id not in (None,entity_id) or evidence.infer_batch_type(ef.file_category,"")!=f"invoice_{direction}":
         fail("归档主体或方向冲突")
     return _preview_file(db, storage, ef, data, entity, direction, actor)
@@ -139,9 +159,13 @@ def _preview_file(db, storage, ef, data, entity, direction, actor):
     db.add(EvidenceLink(evidence_file_id=ef.id,target_type="import_batch",target_id=str(batch.id),relation_role="source_file",created_by=actor.id))
     raw_index={}
     prepared=prepare_payloads(batch.id,parsed["raw_rows"],storage,batch_code=batch.batch_code,file_sha256=ef.sha256)
+    raw_objects=[]
     for idx,(raw,(inline,ref)) in enumerate(zip(parsed["raw_rows"],prepared),1):
         row=ImportRawRow(batch_id=batch.id,row_number=idx,raw_data=inline,raw_archive_ref=ref)
-        db.add(row);db.flush()
+        raw_objects.append(row)
+    db.add_all(raw_objects)
+    db.flush()
+    for idx,(raw,row) in enumerate(zip(parsed["raw_rows"],raw_objects),1):
         if raw["sheet"]=="发票基础信息": raw_index[raw["source_row"]]=(row.id,idx)
     displays=project_invoice_rows(parsed["raw_rows"])
     for r in records:
@@ -179,6 +203,8 @@ def confirm(db,storage,batch_id,actor,*,commit=True):
     if list(reader.iter_rows(raw_rows))!=parsed["raw_rows"]: fail("原始行与完整原件不一致，禁止确认")
     records,errors=classify(db,entity.id,direction,parsed)
     if errors: fail("；".join(errors[:10]))
+    currencies=service._get_currency_map(db)
+    import_context=(entity,currencies.get(entity.base_currency,2),currencies)
     created=0; duplicates=0
     # Blue first; a red invoice with explicit reference must resolve without over-reversal.
     for r in sorted(records,key=lambda r:r["is_red"]):
@@ -194,9 +220,9 @@ def confirm(db,storage,batch_id,actor,*,commit=True):
             invoice_type=r["invoice_type"],is_red=r["is_red"],original_invoice_id=original_id,issue_date=r["issue_date"],
             counterparty_name=r["counterparty_name"],currency_code="CNY",exchange_rate="1",remark=r["remark"],
             evidence_file_id=ef.id,lines=r["lines"])
-        inv=service.create_invoice(db,direction=direction,payload=payload,actor=actor,commit=False)
+        inv=service.create_invoice(db,direction=direction,payload=payload,actor=actor,commit=False,import_context=import_context)
         inv.import_batch_id=batch.id;inv.source_system="invoice_register"
-        db.flush();created+=1
+        created+=1
     # Confirmation can encounter invoices posted after this batch was previewed.
     outcomes = {r["invoice_no"]: r["status"] for r in records}
     for staged in db.scalars(select(ImportStagedRow).where(ImportStagedRow.batch_id == batch.id)):

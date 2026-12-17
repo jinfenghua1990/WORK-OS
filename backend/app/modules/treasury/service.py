@@ -1230,12 +1230,18 @@ def create_invoice(
     payload: InvoiceCreateRequest,
     actor: CurrentUser,
     commit: bool = True,
+    import_context: tuple[Entity, int, dict[str, int]] | None = None,
 ) -> Invoice:
     if direction not in {"input", "output"}:
         raise AppError("INVOICE_DIRECTION_ISOLATED", f"无效发票方向: {direction}", status_code=400)
 
-    entity, base_minor = _get_entity_and_minor(db, payload.entity_id)
-    currencies = _get_currency_map(db)
+    if import_context is None:
+        entity, base_minor = _get_entity_and_minor(db, payload.entity_id)
+        currencies = _get_currency_map(db)
+    else:
+        entity, base_minor, currencies = import_context
+        if entity.id != payload.entity_id:
+            raise AppError("ENTITY_MISMATCH", "发票主体与导入主体不一致", status_code=409)
     curr = payload.currency_code.strip().upper()
     if curr != "CNY":
         raise AppError("CNY_REQUIRED", "仅支持人民币 CNY", status_code=400)
@@ -1407,6 +1413,7 @@ def create_invoice(
             "lines_count": len(built_lines),
         },
         ip_address=actor.ip_address,
+        flush=import_context is None,
     )
     if commit:
         db.commit()

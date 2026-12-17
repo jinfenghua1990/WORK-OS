@@ -1,5 +1,5 @@
 import { FileDropZone, FileUploadButton } from "../../shared/components/FileUpload";
-import { Alert, Button, Card, Col, Form, Input, Modal, Row, Select, Space, Table, Tabs, Tag } from "antd";
+import { Alert, Button, Card, Col, Form, Input, Modal, Row, Select, Space, Table, Tabs, Tag, Upload } from "antd";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { apiFetch } from "../../shared/api/client";
 import { ContractGap, ContractProgress, type MeetingIssue } from "./MeetingDashboard";
@@ -21,6 +21,7 @@ import { cats, categoryName, money, projectTypeLabel, statuses } from "./project
 import { l1Api, type PartyItem, type UserProfile } from "../../shared/api/l1";
 import { InvoiceClaimModal } from "../../shared/components/InvoiceClaimModal";
 import { extractContractFields } from "./contractPdfRecognition";
+import { extractMeetingFields } from "./meetingRecognition";
 
 const base="/api/v1/projects/exhibitions";
 const bridge="/api/v1/business-bridge";
@@ -159,6 +160,18 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
   const [contractPdfFile,setContractPdfFile]=useState<File|null>(null);
   const [pdfNotice,setPdfNotice]=useState("");
   const [contractText,setContractText]=useState("");
+  const [meetingText,setMeetingText]=useState("");
+  const [meetingNotice,setMeetingNotice]=useState("");
+  const [meetingReading,setMeetingReading]=useState(false);
+  const meetingReadVersion=useRef(0);
+  const meetingManualFields=useRef(new Set<string>());
+  const meetingAutoFields=useRef(new Set<string>());
+  useEffect(()=>{
+    if(modal!=="project"){
+      meetingReadVersion.current++;
+      setMeetingText("");setMeetingNotice("");setMeetingReading(false);
+    }
+  },[modal]);
   const [fundingParties,setFundingParties]=useState<PartyItem[]>([]);
   const [expensePayers,setExpensePayers]=useState<{id:number;name:string}[]>([]);
   const [users,setUsers]=useState<UserProfile[]>([]);
@@ -247,6 +260,38 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
     if(Object.keys(fields).length){form.setFieldsValue(fields);setPdfNotice("已提取 "+Object.keys(fields).length+" 项，请核对；其他字段可继续补充。")}
     else setPdfNotice(text.trim()?"暂未提取到可填字段，已有内容不会清空，可手动填写。":"");
   }
+  function applyMeetingText(text:string){
+    const extracted=extractMeetingFields(text);
+    const update:Record<string,string>={};
+    for(const [key,value] of Object.entries(extracted)){
+      const current=form.getFieldValue(key);
+      if(!meetingManualFields.current.has(key)&&(!current||key==="project_kind"||meetingAutoFields.current.has(key))){
+        update[key]=value;meetingAutoFields.current.add(key);
+      }
+    }
+    if(Object.keys(update).length){
+      form.setFieldsValue(update);
+      setMeetingNotice("已识别 "+Object.keys(update).length+" 项，请检查后再保存；已填写的内容会保留。");
+    }else setMeetingNotice(text.trim()?"没有新的可填字段，请检查文字或手动填写。":"");
+  }
+  async function readMeetingWord(file:File){
+    if(!file.name.toLowerCase().endsWith(".docx")){setMeetingNotice("请选择 .docx 文件，旧版 .doc 请先另存为 .docx。");return}
+    if(file.size>10*1024*1024||!file.size){setMeetingNotice("Word 文件需非空且不超过 10 MB。");return}
+    const version=++meetingReadVersion.current;
+    setMeetingReading(true);setMeetingNotice("");
+    try{
+      const mammoth=await import("mammoth/mammoth.browser");
+      const result=await mammoth.extractRawText({arrayBuffer:await file.arrayBuffer()});
+      if(version!==meetingReadVersion.current)return;
+      setMeetingText(result.value);applyMeetingText(result.value);
+    }catch{if(version===meetingReadVersion.current)setMeetingNotice("无法读取该 Word 文件，请检查是否损坏或加密。")}
+    finally{if(version===meetingReadVersion.current)setMeetingReading(false)}
+  }
+  useEffect(()=>{
+    if(modal!=="project"||!meetingText.trim())return;
+    const timer=window.setTimeout(()=>applyMeetingText(meetingText),600);
+    return ()=>window.clearTimeout(timer);
+  },[meetingText,modal]);
   function attachContractPdf(file:File){
     if(file.type!=="application/pdf"&&!file.name.toLowerCase().endsWith(".pdf")){setFailure("请选择 PDF 文件作为合同原件");return}
     if(file.size>30*1024*1024){setFailure("PDF 文件不能超过 30 MB");return}
@@ -254,6 +299,7 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
   }
   function open(kind:string,initial:Row={}){
     form.resetFields();
+    if(kind==="project"){meetingReadVersion.current++;meetingManualFields.current.clear();meetingAutoFields.current.clear();setMeetingText("");setMeetingNotice("");setMeetingReading(false);}
     const writableScopes=scopes.filter(s=>owner||s.can_classify);
     const defaultEntityId=writableScopes[0]?.entity_id??scopes[0]?.entity_id;
     form.setFieldsValue(kind==="project"?{project_kind:"meeting_offline",...(defaultEntityId!==undefined?{entity_id:defaultEntityId}:{}),...initial}:kind==="contract"?{contract_no:detail?.project_no,...initial}:initial);
@@ -813,9 +859,9 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
         <Alert style={{marginTop:12}} type="info" showIcon message="只创建费用记录并关联这张发票，不生成会计凭证或银行流水。实际公司付款仍按银行流水核对；个人垫付进入现有报销跟进。"/>
       </>}
     </Modal>
-    <Modal centered open={modal!==null} destroyOnClose width={modal==="project"||modal==="project-edit"?760:modal==="session"||modal==="session-edit"?640:modal==="contract"||modal==="contract-edit"?1120:520} className={modal==="project"||modal==="project-edit"||modal==="contract"||modal==="contract-edit"?"wos-project-modal":undefined} title={({project:"新建会议项目","project-edit":"编辑项目信息",session:"新增场次","session-edit":"编辑场次",release:"撤回领取",link:"项目内归入合同",expense:"费用登记",contract:"新建合同","contract-edit":"编辑合同",funding:"登记认缴投入",payment:"登记待核对收付款",task:"新建任务"} as Record<string,string>)[modal??""]} onCancel={()=>{if(!busy)setModal(null)}} onOk={()=>void save()} confirmLoading={busy} okText={modal==="project"||modal==="project-edit"||modal==="session"||modal==="session-edit"?"保存":"确定"} cancelText="取消">
+    <Modal centered open={modal!==null} destroyOnClose width={modal==="project"||modal==="project-edit"?760:modal==="session"||modal==="session-edit"?640:modal==="contract"||modal==="contract-edit"?1120:520} className={modal==="project"||modal==="project-edit"||modal==="contract"||modal==="contract-edit"?"wos-project-modal":undefined} title={({project:"新建会议项目","project-edit":"编辑项目信息",session:"新增场次","session-edit":"编辑场次",release:"撤回领取",link:"项目内归入合同",expense:"费用登记",contract:"新建合同","contract-edit":"编辑合同",funding:"登记认缴投入",payment:"登记待核对收付款",task:"新建任务"} as Record<string,string>)[modal??""]} onCancel={()=>{if(!busy){meetingReadVersion.current++;setMeetingText("");setModal(null)}}} onOk={()=>void save()} confirmLoading={busy} okButtonProps={{disabled:meetingReading}} okText={modal==="project"||modal==="project-edit"||modal==="session"||modal==="session-edit"?"保存":"确定"} cancelText="取消">
       {failure&&<Alert type="error" message={failure}/>}
-      <Form form={form} layout="vertical">
+      <Form form={form} layout="vertical" onValuesChange={changed=>{if(modal==="project")Object.keys(changed).forEach(key=>meetingManualFields.current.add(key));}}>
         {(modal==="session"||modal==="session-edit")&&<>
           <Form.Item name="id" hidden><Input/></Form.Item>
           <Row gutter={16}>
@@ -830,6 +876,18 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
           </Row>
         </>}
         {(modal==="project"||modal==="project-edit")&&<>
+          {modal==="project"&&<div className="wos-form-section">
+            <div className="wos-form-section-title">识别会议信息</div>
+            <Input.TextArea value={meetingText} rows={4} placeholder={"粘贴会议信息，例如：\n会议名称：运营交流会\n会议日期：2026年12月20日\n会议地点：杭州"} onChange={e=>setMeetingText(e.target.value)} onBlur={()=>{if(meetingText.trim())applyMeetingText(meetingText)}}/>
+            <Space wrap style={{marginTop:8}}>
+              <Button disabled={!meetingText.trim()||meetingReading} onClick={()=>applyMeetingText(meetingText)}>识别文字</Button>
+              <Upload accept=".docx" showUploadList={false} disabled={meetingReading} beforeUpload={file=>{void readMeetingWord(file);return Upload.LIST_IGNORE}}>
+                <Button loading={meetingReading}>选择 Word 识别</Button>
+              </Upload>
+              <span>Word 仅在浏览器读取，不上传或保存。</span>
+            </Space>
+            {meetingNotice&&<Alert style={{marginTop:8}} type="info" showIcon message={meetingNotice}/>}
+          </div>}
           <div className="wos-form-section">
             <div className="wos-form-section-title">会议信息</div>
             <Row gutter={16}>

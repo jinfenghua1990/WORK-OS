@@ -358,7 +358,7 @@ def archive_batches(
         return {"total": sum(counts.values()), "items": [], "category_counts": counts, "counts_by_file": True}
     if processing:
         stmt = stmt.where(EvidenceFile.file_category.not_in((
-            "item_archive", "consumable_archive", CONTRACT_CATEGORY,
+            "item_archive", "consumable_archive", "warehouse_archive", CONTRACT_CATEGORY,
             "erp_goods_receipt", "purchase_inbound_finished", "purchase_inbound_consumable",
         )))
     if category == "purchase":
@@ -374,7 +374,7 @@ def archive_batches(
     elif category in groups:
         stmt = stmt.where(EvidenceFile.file_category.in_(groups[category]))
     elif category == "other":
-        stmt = stmt.where(EvidenceFile.file_category.not_in(tuple(c for group in groups.values() for c in group) + ("item_archive", "consumable_archive")))
+        stmt = stmt.where(EvidenceFile.file_category.not_in(tuple(c for group in groups.values() for c in group) + ("item_archive", "consumable_archive", "warehouse_archive")))
     elif category == "sale":
         # Legacy alias kept empty so unrefreshed clients requesting category=sale
         # neither error nor leak unfiltered files; sales_outbound now belongs to sales_ledger.

@@ -100,7 +100,7 @@ def _get_uom_map(db: Session) -> dict[str, int]:
 # Warehouses, Items, External Mappings & Packaging BOMs
 # ---------------------------------------------------------------------------
 
-def create_warehouse(db: Session, payload: WarehouseCreateRequest, actor: CurrentUser) -> Warehouse:
+def create_warehouse(db: Session, payload: WarehouseCreateRequest, actor: CurrentUser, *, commit: bool = True) -> Warehouse:
     _get_entity_and_minor(db, payload.entity_id)
     code = payload.code.strip().upper()
     dup = db.execute(
@@ -130,8 +130,9 @@ def create_warehouse(db: Session, payload: WarehouseCreateRequest, actor: Curren
         after_snapshot={"code": wh.code, "name": wh.name, "warehouse_type": wh.warehouse_type},
         ip_address=actor.ip_address,
     )
-    db.commit()
-    db.refresh(wh)
+    if commit:
+        db.commit()
+        db.refresh(wh)
     return wh
 
 

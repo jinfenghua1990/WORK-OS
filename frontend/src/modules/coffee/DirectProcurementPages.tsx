@@ -1,3 +1,6 @@
+import { submitStructuredImport } from "../../app/InvoiceTasks";
+import { ConfigurableTable } from "../../shared/components/ConfigurableTable";
+import type { ColumnsType } from "antd/es/table";
 import PurchaseInvoiceClaimModal from "./PurchaseInvoiceClaimModal";
 import { receivingId } from "./logicalWarehouse";
 import { FileDropZone, FileUploadButton } from "../../shared/components/FileUpload";
@@ -160,7 +163,6 @@ export function CoffeePurchaseReceiptsPage({
   const canFinance = currentUser.roles.some((r) => financeWriteRoles.includes(r));
   const canClaimInvoice = currentUser.roles.includes("owner") || currentUser.roles.includes("ops_clerk");
   const [claimReceipt,setClaimReceipt] = useState<DirectGoodsReceiptDTO|null>(null);
-  const [claimPick,setClaimPick] = useState<number[]>([]);
 
   const [, setEntities] = useState<EntityItem[]>([]);
   const [entityId, setEntityId] = useState<number>();
@@ -171,7 +173,7 @@ export function CoffeePurchaseReceiptsPage({
 
   const [platformCode, setPlatformCode] = useState<string>();
   const [warehouseId, setWarehouseId] = useState<number>();
-  const [invType, setInvType] = useState<string>();
+  const [invType, setInvType] = useState<string | undefined>("finished");
   const [statusFilter, setStatusFilter] = useState<string | undefined>(mode === "records" ? "posted" : undefined);
   const [finFilter, setFinFilter] = useState<string>();
   const [search, setSearch] = useState("");
@@ -221,6 +223,27 @@ export function CoffeePurchaseReceiptsPage({
   // Reverse Modal
   const [revTarget, setRevTarget] = useState<DirectGoodsReceiptDTO | null>(null);
   const [revReason, setRevReason] = useState("");
+  const [postedEdit, setPostedEdit] = useState<DirectGoodsReceiptDTO | null>(null);
+  const [postedNote, setPostedNote] = useState("");
+  const [postedSaving, setPostedSaving] = useState(false);
+  const editReceipt = (row: DirectGoodsReceiptDTO) => {
+    if (!canWrite || row.status === "reversed") { void openDetail(row); return; }
+    if (row.status === "draft") { void openEditForm(row); return; }
+    setPostedNote(row.note || "");
+    setPostedEdit(row);
+  };
+  const savePostedNote = async () => {
+    if (!postedEdit || postedSaving) return;
+    setPostedSaving(true);
+    try {
+      const saved = await coffeeReceiptApi.updateDirectReceipt(postedEdit.id, { note: postedNote });
+      setPostedEdit(null);
+      if (detailIdRef.current === saved.id) void openDetail(saved);
+      await loadList();
+      onNotify("入库单备注已保存");
+    } catch (e) { onNotify(e instanceof Error ? e.message : "保存失败"); }
+    finally { setPostedSaving(false); }
+  };
 
   // Manual Finance Link Modal
   const [linkModalOpen, setLinkModalOpen] = useState(false);
@@ -245,10 +268,11 @@ export function CoffeePurchaseReceiptsPage({
   const packagingWh = items.some(i=>i.logical_warehouse_id===undefined) ? uniqueWarehouse("consumable") : undefined;
   const [formKind,setFormKind]=useState<string>();
   const [impWh, setImpWh] = useState<number>();
-  const [impFile, setImpFile] = useState<File | null>(null);
-  const [impAutoConfirm, setImpAutoConfirm] = useState(true);
+  const [impFiles, setImpFiles] = useState<File[]>([]);
+  const [impAutoConfirm, setImpAutoConfirm] = useState(false);
   const [impPreview, setImpPreview] = useState<ErpReceiptImportResultDTO | null>(null);
   const [impBusy, setImpBusy] = useState(false);
+  const [impError, setImpError] = useState("");
 
   useEffect(() => {
     Promise.all([l1Api.entities(), coffeeReceiptApi.platforms()])
@@ -578,6 +602,133 @@ export function CoffeePurchaseReceiptsPage({
     return () => window.removeEventListener("resize", calc);
   }, []);
   const detailH = Math.max(205, Math.round(modH * 0.36));
+  const receiptColumns: ColumnsType<DirectGoodsReceiptDTO> = [
+            {
+              title: "入库单号",
+              width: 170,
+              fixed: "left",
+              ellipsis: { showTitle: false },
+              render: (_, r) => {
+                const displayNo = r.erp_receipt_no || r.receipt_no;
+                const tip =
+                  r.erp_receipt_no && r.receipt_no !== r.erp_receipt_no
+                    ? `${r.erp_receipt_no}（系统编号：${r.receipt_no}）`
+                    : displayNo;
+                return (
+                  <Tooltip title={tip}>
+                    <span className="mono">{displayNo}</span>
+                  </Tooltip>
+                );
+              },
+            },
+            {
+              title: "平台",
+              width: 90,
+              render: (_, r) => (r.platform_label ? <Tag style={{ marginInlineEnd: 0 }}>{r.platform_label}</Tag> : "—"),
+            },
+            {
+              title: "平台订单号",
+              width: 175,
+              ellipsis: { showTitle: false },
+              render: (_, r) => (
+                <Tooltip title={r.platform_order_no || "—"}>
+                  <span className="mono">{r.platform_order_no || "—"}</span>
+                </Tooltip>
+              ),
+            },
+            { title: "供应商／工厂", dataIndex: "supplier_name", width: 155, render: v => v || "—" },
+            { title: "下单日期", dataIndex: "order_date", width: 105, render: v => v || "—" },
+            { title: "到货日期", dataIndex: "receipt_date", width: 105 },
+            { title: "SKU", width: 145, render: (_, r) => r.lines.map(l=>l.sku_code).join("、") || "—" },
+            { title: "货品名称", width: 200, render: (_, r) => r.lines.map(l=>l.item_name).join("、") || "—" },
+            { title: "货品明细", width: 260, render: (_, r) => <div>{r.lines.map(l=><div key={l.id}>{l.sku_code} · {l.item_name} · {l.qty_received} {l.uom_code} · {l.line_cost_total}</div>)}</div> },
+            { title: "采购金额", width: 110, align: "right", render: (_, r) =>
+              r.lines.reduce((total, line) => total + Number(line.line_cost_total || 0), 0).toLocaleString("zh-CN", {minimumFractionDigits:2,maximumFractionDigits:2}) },
+            {
+              title: "商品摘要",
+              dataIndex: "item_summary",
+              width: 200,
+              ellipsis: true,
+            },
+            { title: "实收数量", dataIndex: "total_qty", align: "right", width: 90 },
+            { title: "仓库", dataIndex: "warehouse_name", width: 130, ellipsis: true },
+            {
+              title: "入库状态",
+              width: 90,
+              render: (_, r) => {
+                const st = receiptStatusLabel[r.status] ?? { text: r.status, color: "default" };
+                return <Tag color={st.color}>{st.text}</Tag>;
+              },
+            },
+            {
+              title: "财务状态",
+              width: 120,
+              render: (_, r) => {
+                const fs = r.finance_summary;
+                if (!fs) return <Tag color="red">未完成</Tag>;
+                const st = finOverallLabel[fs.overall_status] ?? { text: fs.overall_status, color: "default" };
+                return (
+                  <Space size={4}>
+                    <Tag color={st.color}>{st.text}</Tag>
+                    {fs.pending_confirm_count > 0 && <Tag color="orange">待确认 {fs.pending_confirm_count}</Tag>}
+                  </Space>
+                );
+              },
+            },
+            {
+              title: "取得发票",
+              width: 115,
+              render: (_, r) => {
+                if (r.status !== "posted") return "—";
+                const status = r.finance_summary?.invoice_status;
+                return <Tag color={status === "linked" ? "green" : !status ? "default" : status === "unobtained" ? "red" : "orange"}>
+                  {status ? invStatusText[status] ?? status : "待核实"}
+                </Tag>;
+              },
+            },
+            {
+              title: "支付到个人",
+              width: 135,
+              render: (_, r) => {
+                if (r.status !== "posted") return "—";
+                const status = personalPayStatusLabel[r.finance_summary?.personal_payment_status ?? "unknown"];
+                return <Tag color={status.color}>{status.text}</Tag>;
+              },
+            },
+            {
+              title: "操作",
+              width: 245,
+              fixed: "right",
+              render: (_, r) => (
+                <Space size={0} onClick={e=>e.stopPropagation()}>
+                  <Button size="small" type="link" onClick={() => void openDetail(r)}>详情</Button>
+                  {canClaimInvoice && r.status==="posted" && r.purchase_source_id && <Button size="small" type="link" onClick={e=>{e.stopPropagation();setClaimReceipt(r);}}>认领发票</Button>}
+                  {canWrite && r.status === "draft" && (
+                    <>
+                      <Button size="small" type="link" onClick={() => void openEditForm(r)}>编辑</Button>
+                      <Popconfirm
+                        title="按实收数量入库并按配方扣减耗材？"
+                        onConfirm={() => void handleConfirmRow(r.id)}
+                      >
+                        <Button size="small" type="link">确认入库</Button>
+                      </Popconfirm>
+                    </>
+                  )}
+                  {canWrite && r.status === "posted" && (
+                    <>
+                      <Button size="small" type="link" onClick={()=>editReceipt(r)}>编辑</Button>
+                      <Button size="small" type="link" danger onClick={() => { setRevTarget(r); setRevReason(""); }}>冲销</Button>
+                    </>
+                  )}
+                </Space>
+              ),
+            },
+          ];
+  const firstColumns = ["入库状态", "财务状态", "取得发票", "支付到个人", "操作", "入库单号"];
+  const orderedReceiptColumns = [...receiptColumns].sort((a,b) => {
+    const ai=firstColumns.indexOf(String(a.title)), bi=firstColumns.indexOf(String(b.title));
+    return (ai < 0 ? firstColumns.length : ai) - (bi < 0 ? firstColumns.length : bi);
+  }).map(c => ({...c, fixed: undefined}));
 
   return (
     <div ref={wrapRef} style={{ height: modH, display: "flex", flexDirection: "column", overflow: "hidden" }}>
@@ -608,17 +759,18 @@ export function CoffeePurchaseReceiptsPage({
         </div>
         <div className="wos-header-actions">
           <Button icon={<ReloadOutlined />} onClick={() => void loadList()}>刷新</Button>
-          {canClaimInvoice && <Button type="primary" disabled={claimPick.length!==1||!listData.items.some(r=>r.id===claimPick[0]&&r.status==="posted"&&r.purchase_source_id)} onClick={()=>{const row=listData.items.find(r=>r.id===claimPick[0]);if(row)setClaimReceipt(row);}}>认领发票</Button>}
+
           {canWrite && (
             <>
               <Button
                 icon={<UploadOutlined />}
                 onClick={() => {
                   setImpWh(uniqueWarehouse(invType==="consumable"?"consumable":"finished"));
-                  setImpFile(null);
+                  setImpFiles([]);
                   setImpPreview(null);
                   setImpItemType(invType==="consumable"?"consumable":"finished");
-                  setImpAutoConfirm(true);
+                  setImpAutoConfirm(false);
+                  setImpError("");
                   setImpOpen(true);
                 }}
               >
@@ -734,6 +886,11 @@ export function CoffeePurchaseReceiptsPage({
 
       <div className="card receipt-list-card" style={{ marginTop: 10, flex: "1 1 0", minHeight: 0, overflow: "hidden", display: "flex", flexDirection: "column" }}>
         <div className="receipt-list-scroll">
+        <ConfigurableTable<DirectGoodsReceiptDTO>
+          tableKey="coffee_purchase_receipt_columns_v2" rows={listData.items} rowKey={r=>r.id} defaultPageSize={0}
+          columns={orderedReceiptColumns.map(c=>({key:String(c.title),label:String(c.title),render:()=>null,
+            locked:c.title==="入库单号",defaultVisible:!["SKU","货品名称","货品明细"].includes(String(c.title))}))}
+          renderTable={visible => (
         <Table<DirectGoodsReceiptDTO>
           className="wos-table-compact"
           size="small"
@@ -741,130 +898,18 @@ export function CoffeePurchaseReceiptsPage({
           loading={loading}
           dataSource={listData.items}
           scroll={{ x: 1660 }}
-          rowSelection={canClaimInvoice ? {selectedRowKeys:claimPick, hideSelectAll:true, getCheckboxProps:r=>({disabled:r.status!=="posted"||!r.purchase_source_id}), onChange:keys=>setClaimPick(keys.length?[Number(keys[keys.length-1])]:[])} : undefined}
           sticky
           pagination={false}
           onRow={(r) => ({
             onMouseDown: (e) => { if (e.detail > 1) e.preventDefault(); },
-            onDoubleClick: () => void openDetail(r),
-            onClick: () => detailRow?.id !== r.id && void openDetail(r),
+            onDoubleClick: () => editReceipt(r),
+            onClick: () => { if (detailRow?.id !== r.id) void openDetail(r); },
           })}
           rowClassName={(r) => (detailRow?.id === r.id ? "ant-table-row-selected" : "")}
-          columns={[
-            {
-              title: "入库单号",
-              width: 170,
-              fixed: "left",
-              ellipsis: { showTitle: false },
-              render: (_, r) => {
-                const displayNo = r.erp_receipt_no || r.receipt_no;
-                const tip =
-                  r.erp_receipt_no && r.receipt_no !== r.erp_receipt_no
-                    ? `${r.erp_receipt_no}（系统编号：${r.receipt_no}）`
-                    : displayNo;
-                return (
-                  <Tooltip title={tip}>
-                    <span className="mono">{displayNo}</span>
-                  </Tooltip>
-                );
-              },
-            },
-            {
-              title: "平台",
-              width: 90,
-              render: (_, r) => (r.platform_label ? <Tag style={{ marginInlineEnd: 0 }}>{r.platform_label}</Tag> : "—"),
-            },
-            {
-              title: "平台订单号",
-              width: 175,
-              ellipsis: { showTitle: false },
-              render: (_, r) => (
-                <Tooltip title={r.platform_order_no || "—"}>
-                  <span className="mono">{r.platform_order_no || "—"}</span>
-                </Tooltip>
-              ),
-            },
-            { title: "到货日期", dataIndex: "receipt_date", width: 105 },
-            {
-              title: "商品摘要",
-              dataIndex: "item_summary",
-              width: 200,
-              ellipsis: true,
-            },
-            { title: "实收数量", dataIndex: "total_qty", align: "right", width: 90 },
-            { title: "仓库", dataIndex: "warehouse_name", width: 130, ellipsis: true },
-            {
-              title: "入库状态",
-              width: 90,
-              render: (_, r) => {
-                const st = receiptStatusLabel[r.status] ?? { text: r.status, color: "default" };
-                return <Tag color={st.color}>{st.text}</Tag>;
-              },
-            },
-            {
-              title: "财务状态",
-              width: 120,
-              render: (_, r) => {
-                const fs = r.finance_summary;
-                if (!fs) return <Tag color="red">未完成</Tag>;
-                const st = finOverallLabel[fs.overall_status] ?? { text: fs.overall_status, color: "default" };
-                return (
-                  <Space size={4}>
-                    <Tag color={st.color}>{st.text}</Tag>
-                    {fs.pending_confirm_count > 0 && <Tag color="orange">待确认 {fs.pending_confirm_count}</Tag>}
-                  </Space>
-                );
-              },
-            },
-            {
-              title: "取得发票",
-              width: 115,
-              render: (_, r) => {
-                if (r.status !== "posted") return "—";
-                const status = r.finance_summary?.invoice_status;
-                return <Tag color={status === "linked" ? "green" : !status ? "default" : status === "unobtained" ? "red" : "orange"}>
-                  {status ? invStatusText[status] ?? status : "待核实"}
-                </Tag>;
-              },
-            },
-            {
-              title: "支付到个人",
-              width: 135,
-              render: (_, r) => {
-                if (r.status !== "posted") return "—";
-                const status = personalPayStatusLabel[r.finance_summary?.personal_payment_status ?? "unknown"];
-                return <Tag color={status.color}>{status.text}</Tag>;
-              },
-            },
-            {
-              title: "操作",
-              width: 245,
-              fixed: "right",
-              render: (_, r) => (
-                <Space size={0}>
-                  <Button size="small" type="link" onClick={() => void openDetail(r)}>详情</Button>
-                  {canClaimInvoice && r.status==="posted" && r.purchase_source_id && <Button size="small" type="link" onClick={e=>{e.stopPropagation();setClaimReceipt(r);}}>认领发票</Button>}
-                  {canWrite && r.status === "draft" && (
-                    <>
-                      <Button size="small" type="link" onClick={() => void openEditForm(r)}>编辑</Button>
-                      <Popconfirm
-                        title="按实收数量入库并按配方扣减耗材？"
-                        onConfirm={() => void handleConfirmRow(r.id)}
-                      >
-                        <Button size="small" type="link">确认入库</Button>
-                      </Popconfirm>
-                    </>
-                  )}
-                  {canWrite && r.status === "posted" && (
-                    <Button size="small" type="link" danger onClick={() => { setRevTarget(r); setRevReason(""); }}>
-                      冲销
-                    </Button>
-                  )}
-                </Space>
-              ),
-            },
-          ]}
+          columns={visible.map(def => orderedReceiptColumns.find(c => c.title === def.key)!)}
+
         />
+          )} />
         </div>
         <div className="receipt-list-pagination">
           <Pagination size="small" current={page} pageSize={50} total={listData.total}
@@ -872,6 +917,11 @@ export function CoffeePurchaseReceiptsPage({
         </div>
       </div>
 
+      <Modal open={!!postedEdit} title={"编辑已入库单据 · " + (postedEdit?.erp_receipt_no || postedEdit?.receipt_no || "")}
+        onCancel={()=>!postedSaving && setPostedEdit(null)} onOk={()=>void savePostedNote()} confirmLoading={postedSaving}>
+        <Alert type="info" showIcon message="已入库单据可修改备注。数量、仓库和成本变更需通过冲销或成本更正处理。" style={{marginBottom:12}} />
+        <Input.TextArea value={postedNote} maxLength={500} rows={5} onChange={e=>setPostedNote(e.target.value)} />
+      </Modal>
       {/* 新建 / 编辑入库单 Modal */}
       <Modal centered
         open={formOpen}
@@ -1064,65 +1114,29 @@ export function CoffeePurchaseReceiptsPage({
         footer={
           <Space>
             <Button disabled={impBusy} onClick={() => setImpOpen(false)}>关闭</Button>
-            {!impPreview ? (
-              <Button
-                type="primary"
-                loading={impBusy}
-                disabled={!entityId || !impWh || !impFile}
-                onClick={async () => {
-                  if (!entityId || !impWh || !impFile) return;
-                  setImpBusy(true);
-                  try {
-                    const prev = await importErpGoodsReceipts({
-                      entity_id: entityId,
-                      warehouse_id: impWh,
-                      packaging_warehouse_id: impAutoConfirm && impItemType === "finished" ? packagingWh : undefined,
-                      dry_run: true,
-                      auto_confirm: impAutoConfirm,
-                      item_type: impItemType,
-                      file: impFile,
-                    });
-                    setImpPreview(prev);
-                  } catch (e) {
-                    onNotify(e instanceof Error ? e.message : "解析失败");
-                  } finally {
-                    setImpBusy(false);
-                  }
-                }}
-              >
-                解析并预览
-              </Button>
-            ) : (
-              <Button
-                type="primary"
-                loading={impBusy}
-                disabled={impPreview.new_count === 0}
-                onClick={async () => {
-                  if (!entityId || !impWh || !impFile) return;
-                  setImpBusy(true);
-                  try {
-                    const res = await importErpGoodsReceipts({
-                      entity_id: entityId,
-                      warehouse_id: impWh,
-                      packaging_warehouse_id: impAutoConfirm && impItemType === "finished" ? packagingWh : undefined,
-                      dry_run: false,
-                      auto_confirm: impAutoConfirm,
-                      item_type: impItemType,
-                      file: impFile,
-                    });
-                    onNotify(`导入完成：新增 ${res.created} 张入库单，确认入库 ${res.confirmed} 张，跳过重复 ${res.duplicate_count} 张`);
-                    setImpOpen(false);
-                    await loadList();
-                  } catch (e) {
-                    onNotify(e instanceof Error ? e.message : "导入失败");
-                  } finally {
-                    setImpBusy(false);
-                  }
-                }}
-              >
-                确认导入 ({impPreview.new_count} 张)
-              </Button>
-            )}
+            <Button disabled={impFiles.length!==1||!entityId||!impWh||impBusy} onClick={async()=>{
+              if(!entityId||!impWh||impFiles.length!==1)return;
+              setImpBusy(true);setImpError("");
+              try{
+                setImpPreview(await importErpGoodsReceipts({entity_id:entityId,warehouse_id:impWh,
+                  packaging_warehouse_id:impAutoConfirm&&impItemType==="finished"?packagingWh:undefined,
+                  dry_run:true,auto_confirm:impAutoConfirm,item_type:impItemType,file:impFiles[0]}));
+              }catch(e){setImpError(e instanceof Error?e.message:"解析失败")}
+              finally{setImpBusy(false)}
+            }}>预览单份文件</Button>
+            <Button type="primary" loading={impBusy} disabled={!entityId||!impWh||!impFiles.length}
+              onClick={async()=>{
+                if(!entityId||!impWh||!impFiles.length)return;
+                setImpBusy(true);setImpError("");
+                try{
+                  await submitStructuredImport("purchase_inbound",impFiles,{entity_id:entityId,
+                    warehouse_id:impWh,packaging_warehouse_id:impAutoConfirm&&impItemType==="finished"?packagingWh:undefined,
+                    item_type:impItemType,auto_confirm:impAutoConfirm});
+                  setImpOpen(false);setImpFiles([]);setImpPreview(null);
+                  onNotify("后台已接收采购文件，可在顶部查看处理结果");
+                }catch(e){setImpError(e instanceof Error?e.message:"后台接收失败")}
+                finally{setImpBusy(false)}
+              }}>提交后台导入</Button>
           </Space>
         }
       >
@@ -1130,27 +1144,30 @@ export function CoffeePurchaseReceiptsPage({
           type="info"
           showIcon
           style={{ marginBottom: 12 }}
-          message="支持 ERP 入库明细，或 WORK-OS 采购明细（采购订单号、采购渠道、供应商／工厂、入库时间、SKU、货品名称、到货数量、入库金额）。采购明细按采购订单号聚合；入库单号为空时自动生成稳定单号。导入前请选择正品或耗材类型，系统会拦截已建档为其他类型的 SKU。"
+          message="可批量选择文件并提交后台处理。提交后自动归档和校验；勾选自动确认才会增加库存。单份文件可先预览。"
         />
         <Space wrap style={{ marginBottom: 12 }}>
-          <Select value={impItemType} style={{width:150}} onChange={v=>{setImpItemType(v);setImpWh(uniqueWarehouse(v));setImpPreview(null);}} options={[{value:"finished",label:"正品采购"},{value:"consumable",label:"耗材采购"}]}/>
+          <Select disabled={impBusy} value={impItemType} style={{width:150}} onChange={v=>{setImpItemType(v);setImpWh(uniqueWarehouse(v));setImpPreview(null);}} options={[{value:"finished",label:"正品采购"},{value:"consumable",label:"耗材采购"}]}/>
           <Select
             style={{ width: 220 }}
+            disabled={impBusy}
             placeholder="选择收货仓库（必填）"
             value={impWh}
             options={eligibleWarehouses(impItemType).map(w=>({value:w.id,label:w.name}))}
             onChange={v=>{setImpWh(v);setImpPreview(null);}}
           />
-          <Checkbox checked={impAutoConfirm} onChange={(e) => setImpAutoConfirm(e.target.checked)}>
+          <Checkbox checked={impAutoConfirm} disabled={impBusy} onChange={(e) => setImpAutoConfirm(e.target.checked)}>
             导入后自动确认入库（按实收数量增加库存）
           </Checkbox>
         </Space>
-        <FileDropZone accept=".csv,.xlsx" disabled={impBusy} files={impFile?[impFile]:[]} onFiles={([file]) => {
-          setImpFile(file ?? null);
-          setImpPreview(null);
-          if (file && /耗材/.test(file.name)) { setImpItemType("consumable"); setImpWh(uniqueWarehouse("consumable")); }
-          else if (file && /正品|货品/.test(file.name)) { setImpItemType("finished"); setImpWh(uniqueWarehouse("finished")); }
+        <FileDropZone multiple accept=".csv,.xlsx" disabled={impBusy} files={impFiles} onFiles={files => {
+          setImpFiles(files);setImpPreview(null);setImpError("");
+          if(files.length===1&&/耗材/.test(files[0].name)){setImpItemType("consumable");setImpWh(uniqueWarehouse("consumable"));}
+          else if(files.length===1&&/正品|货品/.test(files[0].name)){setImpItemType("finished");setImpWh(uniqueWarehouse("finished"));}
         }}/>
+
+        {impBusy && <Alert type="info" showIcon message="正在归档原件或解析处理，请稍候。" style={{marginTop:12}} />}
+        {impError && <Alert type="error" showIcon message={impError} style={{marginTop:12}} />}
         {impPreview && (
           <>
             <Space style={{ marginBottom: 8 }}>

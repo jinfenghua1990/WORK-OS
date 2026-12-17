@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { submitImportFiles, submitStructuredImport } from "../../app/InvoiceTasks";
 import { Alert, Button, Drawer, Input, Modal, Select, Space, Table, Tag, Tooltip, Typography, Upload } from "antd";
 import { CloudUploadOutlined, DeleteOutlined, ReloadOutlined, CheckCircleFilled, DownOutlined, UpOutlined, SearchOutlined, EyeOutlined, DownloadOutlined, FileExcelFilled, FilePdfFilled, FileTextFilled } from "@ant-design/icons";
 import { l1Api, type ArchiveBatchItem, type EvidenceFileItem, type EvidenceRemovalBusinessImpact, type EvidenceRemovalPlan } from "../../shared/api/l1";
@@ -51,6 +52,7 @@ const categories = [
   { value: "sales_ledger", label: "销售单明细账原件" },
   { value: "items_finished", label: "正品档案" },
   { value: "items_consumable", label: "耗材档案" },
+  { value: "items_warehouses", label: "仓库档案" },
   { value: "other", label: "其他原始凭证" },
 ];
 const uploadTypes = [
@@ -62,6 +64,7 @@ const uploadTypes = [
   { value: "sales_ledger", label: "销售单明细账原件", category: "sales_ledger" },
   { value: "item_archive", label: "正品档案", category: "items_finished" },
   { value: "consumable_archive", label: "耗材档案", category: "items_consumable" },
+  { value: "warehouse_archive", label: "仓库档案", category: "items_warehouses" },
   { value: "bank_receipt", label: "银行回单", category: "other" },
   { value: "tax_return", label: "税务回执", category: "other" },
   { value: "general", label: "其他原始凭证", category: "other" },
@@ -75,6 +78,7 @@ const subCategoryLabel = (fileCategory: string) => {
   const type = fileCategory.replace(/^import_/, "");
   if (type === "item_archive") return "货品档案";
   if (type === "consumable_archive") return "耗材档案";
+  if (type === "warehouse_archive") return "仓库档案";
   return uploadTypes.find(t => t.value === type)?.label ?? (type === "purchase_order_archive" ? "采购订单原件" : "其他原始凭证");
 };
 const pageSize = 50;
@@ -82,7 +86,7 @@ const currentYear = Number(new Intl.DateTimeFormat("en", {year:"numeric", timeZo
 const yearOptions = Array.from({length: Math.max(2027, currentYear + 1) - 2020 + 1}, (_, i) => ({value:Math.max(2027,currentYear+1)-i,label:String(Math.max(2027,currentYear+1)-i)+" 年"}));
 const monthOptions = (year: number) => Array.from({length:12}, (_, i) => i+1).filter(m => year > 2026 || (year === 2026 && m >= 11)).map(m => ({value:year+"-"+String(m).padStart(2,"0"),label:m+" 月"}));
 const periodLabel = (file: EvidenceFileItem, summary?: ArchiveBatchItem["original_summary"]) => {
-  if (["item_archive","consumable_archive"].includes(file.file_category)) return "主数据";
+  if (["item_archive","consumable_archive","warehouse_archive"].includes(file.file_category)) return "主数据";
   const code = file.period_code;
   const start = (file.period_start || summary?.date_start)?.slice(0,7);
   const end = (file.period_end || summary?.date_end)?.slice(0,7);
@@ -314,6 +318,28 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, roles =
     }
   };
   const enqueueUpload = async (file: File, kind = "auto") => {
+    if(kind==="bank_statement"||kind==="sales_ledger"){
+      try{
+        await submitImportFiles(kind,[file]);
+        setNotice("后台已接收 "+file.name+"，可在顶部导入状态查看结果");
+        setUploadError("");
+      }catch(e){setUploadError(e instanceof Error?e.message:"后台接收失败")}
+      return;
+    }
+    if(kind!=="item_archive"&&kind!=="consumable_archive"&&kind!=="warehouse_archive"){
+      const automatic=["auto","invoice_input","invoice_output"].includes(kind);
+      const purchase=["purchase_inbound_finished","purchase_inbound_consumable"].includes(kind);
+      if(!automatic&&!purchase&&!(period==="INIT"||/^\d{4}-\d{2}$/.test(period))){
+        setUploadError("请先选择归档月份或历史初始化");return;
+      }
+      const categoryArg=kind==="auto"?"auto":automatic?"auto:"+kind:kind;
+      try{
+        await submitStructuredImport("original",[file],{file_category:categoryArg,auto_process:purchase,
+          period_code:automatic||purchase?undefined:period});
+        setNotice("后台已接收 "+file.name+"，可在顶部查看处理结果");setUploadError("");
+      }catch(e){setUploadError(e instanceof Error?e.message:"后台接收失败")}
+      return;
+    }
     uploadQueue.current.push({ file, kind });
     batchStats.current.total += 1;
     if (uploadLock.current) return;
@@ -408,7 +434,7 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, roles =
         </header>
       {showUpload && <section className="library-upload">
         {isItemCategory ? <Space wrap>
-          <Button type="primary" onClick={()=>onNavigate(category==="items_finished"?"/coffee/items?import=goods":"/coffee/items?import=consumable")}>导入{category==="items_finished"?"正品":"耗材"}</Button>
+          <Button type="primary" onClick={()=>onNavigate(category==="items_warehouses"?"/coffee/warehouses?import=warehouse":category==="items_finished"?"/coffee/items?import=goods":"/coffee/items?import=consumable")}>导入{category==="items_warehouses"?"仓库":category==="items_finished"?"正品":"耗材"}</Button>
         </Space> : <div className={categoryUploadTypes.length>1?"library-multiple":"library-single"}>
           {categoryUploadTypes.map(t=><Upload.Dragger key={t.value} multiple disabled={uploading} showUploadList={false}
             beforeUpload={file=>{void enqueueUpload(file,t.value);return Upload.LIST_IGNORE;}}>

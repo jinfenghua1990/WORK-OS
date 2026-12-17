@@ -25,7 +25,15 @@ class WarehouseCreateRequest(StrictDecimalModel):
     name: str = Field(min_length=1, max_length=128)
     warehouse_type: Literal["owned", "factory", "consignment", "b2c"] = "owned"
     is_sellable: bool = True
-    note: str = Field(default="", max_length=500)
+    note: str = Field(default="", max_length=4000)
+
+
+class WarehouseUpdateRequest(StrictDecimalModel):
+    name: str = Field(min_length=1, max_length=128)
+    warehouse_type: Literal["owned", "factory", "consignment", "b2c"]
+    is_sellable: bool
+    is_active: bool
+    note: str = Field(default="", max_length=4000)
 
 
 class WarehouseOut(StrictDecimalModel):
@@ -38,6 +46,7 @@ class WarehouseOut(StrictDecimalModel):
     is_active: bool
     note: str
     created_at: datetime
+    archive_file_ids: list[int] = Field(default_factory=list)
 
 
 class ItemCreateRequest(StrictDecimalModel):
@@ -647,6 +656,8 @@ class DirectGoodsReceiptOut(StrictDecimalModel):
     platform_code: str = ""
     platform_label: str = ""
     platform_order_no: str = ""
+    supplier_name: str = ""
+    order_date: date | None = None
     warehouse_id: int
     warehouse_name: str = ""
     receipt_date: date
