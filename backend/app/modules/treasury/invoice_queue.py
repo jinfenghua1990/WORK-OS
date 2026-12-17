@@ -49,6 +49,22 @@ def recent(uid,direction):
     with queue() as conn:
         return [dict(r) for r in conn.execute("SELECT id,name,state,detail FROM jobs WHERE uid=? AND direction=? ORDER BY id DESC LIMIT 100",(uid,direction))]
 
+
+def delete_job(uid, job_id):
+    """清理单条已完成/异常任务（处理中的不允许删）。"""
+    with queue() as conn:
+        cur = conn.execute("DELETE FROM jobs WHERE id=? AND uid=? AND state IN ('done','error')", (job_id, uid))
+        if cur.rowcount == 0:
+            raise AppError("JOB_NOT_FOUND", "任务不存在、无权清理或仍在处理中", status_code=404)
+    return {"deleted": 1}
+
+
+def clear(uid, direction):
+    """清理某方向已完成/异常任务（保留排队中和处理中的）。"""
+    with queue() as conn:
+        cur = conn.execute("DELETE FROM jobs WHERE uid=? AND direction=? AND state IN ('done','error')", (uid, direction))
+    return {"deleted": cur.rowcount}
+
 def process(job):
     with SessionLocal() as db:
         u = db.get(User,job["uid"])

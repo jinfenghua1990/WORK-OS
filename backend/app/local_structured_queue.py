@@ -190,7 +190,7 @@ async def lifespan(app):
 app = FastAPI(lifespan=lifespan)
 register_exception_handlers(app)
 app.add_middleware(CORSMiddleware, allow_origins=ORIGINS, allow_credentials=True,
-                   allow_methods=["GET", "POST"], allow_headers=["Content-Type"])
+                   allow_methods=["GET", "POST", "DELETE"], allow_headers=["Content-Type"])
 
 
 @app.middleware("http")
@@ -262,3 +262,25 @@ def list_jobs(kind: Literal["item_archive", "warehouse_archive", "purchase_inbou
         return [dict(row) for row in conn.execute(
             "SELECT id,name,state,detail FROM jobs WHERE uid=? AND kind=? ORDER BY id DESC LIMIT 100",
             (actor.id, kind))]
+
+
+@app.delete("/api/v1/structured-import/jobs/{job_id}")
+def delete_job(job_id: int, actor: CurrentUser = Depends(require_roles(*ROLES))):
+    """清理单条已完成/异常任务（处理中的不允许删）。"""
+    with queue() as conn:
+        cur = conn.execute("DELETE FROM jobs WHERE id=? AND uid=? AND state IN ('done','error')", (job_id, actor.id))
+        if cur.rowcount == 0:
+            raise AppError("JOB_NOT_FOUND", "任务不存在、无权清理或仍在处理中", status_code=404)
+    return {"deleted": 1}
+
+
+@app.delete("/api/v1/structured-import/{kind}")
+def clear_jobs(kind: Literal["item_archive", "warehouse_archive", "purchase_inbound", "original", "all"],
+               actor: CurrentUser = Depends(require_roles(*ROLES))):
+    """清理已完成/异常任务（保留排队中和处理中的）。"""
+    with queue() as conn:
+        if kind == "all":
+            cur = conn.execute("DELETE FROM jobs WHERE uid=? AND state IN ('done','error')", (actor.id,))
+        else:
+            cur = conn.execute("DELETE FROM jobs WHERE uid=? AND kind=? AND state IN ('done','error')", (actor.id, kind))
+    return {"deleted": cur.rowcount}

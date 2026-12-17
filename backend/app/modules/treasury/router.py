@@ -665,3 +665,15 @@ def submit_invoice_files(direction: Literal["input","output"], files:list[Upload
 def invoice_jobs(direction: Literal["input","output"], actor:CurrentUser=Depends(require_roles(*FINANCE_READ_ROLES))):
     from .invoice_queue import recent
     return recent(actor.id,direction)
+
+
+@router.delete("/invoice-queue/jobs/{job_id}")
+def delete_invoice_job(job_id: int, actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES))):
+    from .invoice_queue import delete_job
+    return delete_job(actor.id, job_id)
+
+
+@router.delete("/invoice-queue/{direction}")
+def clear_invoice_jobs(direction: Literal["input","output"], actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES))):
+    from .invoice_queue import clear
+    return clear(actor.id, direction)

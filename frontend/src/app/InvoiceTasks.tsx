@@ -1,5 +1,5 @@
 import {useEffect,useState} from "react";
-import {Alert,Modal,Table,Tag} from "antd";
+import {Alert,Button,Modal,Table,Tag,message} from "antd";
 export   async function queueRequest(direction:string,options:RequestInit={}){
     const queueUrl="/api/v1/treasury/invoice-queue/"+direction;
     const init:RequestInit={...options,credentials:"include"};
@@ -47,7 +47,7 @@ export async function submitStructuredImport(kind:StructuredKind,files:File[],se
 }
 
 const labels={queued:"排队中",running:"处理中",done:"已完成",error:"异常"};
-type Job={id:number;name:string;state:keyof typeof labels;detail:string;kind:string};
+type Job={id:number;name:string;state:keyof typeof labels;detail:string;kind:string;_grp?:"invoice"|"import"|"structured";_key?:string};
 export default function InvoiceTasks({finance}:{finance:boolean}){
  const [jobs,setJobs]=useState<Job[]>([]);
  const [open,setOpen]=useState(false);
@@ -77,18 +77,18 @@ export default function InvoiceTasks({finance}:{finance:boolean}){
          if(!finance)return [];
          const response=await queueRequest(dir);
          if(!response.ok)throw Error();
-         return (await response.json() as Job[]).map(j=>({...j,kind:dir==="input"?"取得发票":"开具发票"}));
+         return (await response.json() as Job[]).map((j):Job=>({...j,kind:dir==="input"?"取得发票":"开具发票",_grp:"invoice",_key:dir}));
        });
        const extra=["bank_statement","sales_ledger"].map(async kind=>{
          const response=await importQueueRequest(kind as "bank_statement"|"sales_ledger");
          if(!response.ok)throw Error();
-         return (await response.json() as Job[]).map(j=>({...j,kind:kind==="bank_statement"?"银行流水":"销售单"}));
+         return (await response.json() as Job[]).map((j):Job=>({...j,kind:kind==="bank_statement"?"银行流水":"销售单",_grp:"import",_key:kind}));
        });
        const structured=(async()=>{
          const response=await structuredRequest("all");
          if(!response.ok)throw Error();
          return (await response.json() as Array<Job&{kind:StructuredKind}>)
-           .map(j=>({...j,kind:structuredNames[j.kind]??j.kind}));
+           .map((j):Job=>({...j,kind:structuredNames[j.kind]??j.kind,_grp:"structured",_key:j.kind}));
        })();
        const results=await Promise.allSettled([...requests,...extra,structured]);
        if(!active)return;
@@ -104,6 +104,24 @@ export default function InvoiceTasks({finance}:{finance:boolean}){
    void check();
    return ()=>{active=false;clearTimeout(timer)};
  },[tick,pending,open,finance]);
+ const removeOne=async(j:Job)=>{
+   try{
+     let res:Response;
+     if(j._grp==="structured") res=await fetch("http://"+location.hostname+":18088/api/v1/structured-import/jobs/"+j.id,{method:"DELETE",credentials:"include"});
+     else if(j._grp==="import") res=await fetch("http://"+location.hostname+":18087/api/v1/import-queue/jobs/"+j.id,{method:"DELETE",credentials:"include"});
+     else res=await queueRequest("jobs/"+j.id,{method:"DELETE"});
+     if(!res.ok){const body=await res.json().catch(()=>({}));throw new Error(body.message||"清除失败")}
+     setTick(n=>n+1);
+   }catch(e){message.error(e instanceof Error?e.message:"清除失败")}
+ };
+ const clearFinished=async()=>{
+   await Promise.allSettled([
+     queueRequest("input",{method:"DELETE"}),queueRequest("output",{method:"DELETE"}),
+     importQueueRequest("bank_statement",{method:"DELETE"}),importQueueRequest("sales_ledger",{method:"DELETE"}),
+     structuredRequest("all",{method:"DELETE"}),
+   ]);
+   setTick(n=>n+1);
+ };
  const status=offline?"状态未知":sending?"传送中":pending?"处理中 "+pending:jobs.length?"已完成 "+(jobs.length-failed):"暂无任务";
  return <>
    <button type="button" aria-live="polite" onClick={()=>setOpen(true)} style={{flexShrink:0,whiteSpace:"nowrap",border:0,borderRadius:16,padding:"5px 12px",cursor:"pointer",fontWeight:600,color:"#fff",background:offline||failed?"#ba312b":sending||pending?"#2759d9":"#107456"}}>
@@ -111,10 +129,16 @@ export default function InvoiceTasks({finance}:{finance:boolean}){
    </button>
    <Modal title="后台导入任务" open={open} width="min(1200px, 94vw)" onCancel={()=>setOpen(false)} footer={null}>
     {offline&&<Alert type="warning" message="任务状态暂时无法更新，以下为上次读取结果"/>}
+    <div style={{display:"flex",justifyContent:"flex-end",marginBottom:8}}>
+      <Button size="small" disabled={!jobs.some(j=>j.state==="done"||j.state==="error")} onClick={()=>void clearFinished()}>清理已完成/异常</Button>
+    </div>
     <Table<Job> rowKey={j=>j.kind+"-"+j.id} dataSource={jobs} size="small" scroll={{x:900}} columns={[
       {title:"类型",dataIndex:"kind",width:120,render:(v:string)=><span style={{whiteSpace:"nowrap"}}>{v}</span>},{title:"文件",dataIndex:"name",width:320,ellipsis:true},
       {title:"状态",width:115,render:(_,j)=><Tag color={j.state==="error"?"red":j.state==="done"?"green":"blue"}>{labels[j.state]}</Tag>},
-      {title:"结果",dataIndex:"detail"}
+      {title:"结果",dataIndex:"detail"},
+      {title:"操作",width:70,render:(_,j)=>(j.state==="done"||j.state==="error")
+        ?<Button type="link" size="small" danger style={{padding:0}} onClick={()=>void removeOne(j)}>清除</Button>
+        :null}
     ]}/>
    </Modal>
  </>;
