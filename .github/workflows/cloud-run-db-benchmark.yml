@@ -1,0 +1,84 @@
+name: Cloud Run isolated database benchmark
+on:
+  push:
+    branches: [test/supabase-migration-20261213]
+    paths: ['.github/workflows/cloud-run-db-benchmark.yml']
+permissions:
+  contents: read
+  id-token: write
+concurrency:
+  group: work-os-cloud-run-db-benchmark
+  cancel-in-progress: false
+jobs:
+  benchmark:
+    if: github.ref == 'refs/heads/test/supabase-migration-20261213'
+    environment: production
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Authenticate using existing Google Cloud WIF
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - name: Run bounded private benchmark on existing image
+        env:
+          GCP_PROJECT: ${{ vars.GCP_PROJECT_ID }}
+          GCP_REGION: ${{ vars.GCP_REGION }}
+          NEON_URL: ${{ secrets.DATABASE_URL }}
+          SUPABASE_PASSWORD: ${{ secrets.SUPABASE_TEST_PASSWORD }}
+        run: |
+          python3 - <<'PYCODE'
+          BENCH="import os, sys, time, json, ssl, urllib.request, tempfile, statistics, secrets, subprocess, pathlib\nimport psycopg\nfrom sqlalchemy.engine import make_url, URL\nfrom urllib.parse import urlsplit\nfrom concurrent.futures import ThreadPoolExecutor\nPOOL=\"ep-calm-poetry-bib77h2p-pooler.c-5.ap-southeast-1.aws.neon.tech\"\nDST=\"aws-1-ap-northeast-1.pooler.supabase.com\"\nREF=\"ldtxfnvfotjuxvmhozqb\"\ndef summary(values):\n    return {\"n\":len(values),\"median_ms\":round(statistics.median(values),2),\"min_ms\":round(min(values),2),\"max_ms\":round(max(values),2),\"samples_ms\":[round(x,2) for x in values]}\ndef emit(data):\n    print(\"BENCH_RESULT \"+json.dumps(data,ensure_ascii=True),flush=True)\ndef timed(fn):\n    t=time.perf_counter(); result=fn(); return (time.perf_counter()-t)*1000,result\ndef raw_connect(url):\n    return psycopg.connect(host=url.host,port=url.port or 5432,dbname=url.database,user=url.username,password=url.password,sslmode=\"verify-full\",sslrootcert=url.query[\"sslrootcert\"],connect_timeout=15,autocommit=True)\nAPP=r\"\"\"\nimport os,time,json,statistics,logging\nfrom fastapi.testclient import TestClient\nfrom app.main import app\nlogging.disable(logging.CRITICAL)\ndef stats(xs):\n    return {\"n\":len(xs),\"median_ms\":round(statistics.median(xs),2),\"min_ms\":round(min(xs),2),\"max_ms\":round(max(xs),2),\"samples_ms\":[round(x,2) for x in xs]}\ntry:\n    cold=[]\n    from app.core.database import engine\n    with TestClient(app,raise_server_exceptions=False) as client:\n        for i in range(11):\n            t=time.perf_counter(); r=client.get(\"/api/v1/health\"); ms=(time.perf_counter()-t)*1000\n            if r.status_code!=200 or not r.json().get(\"db_ok\"):\n                print(json.dumps({\"error\":\"health_failed\",\"status\":r.status_code})); raise SystemExit(2)\n            if i==0: first=round(ms,2)\n            else: cold.append(ms)\n        status=client.get(\"/api/v1/foundation/auth/me\").status_code\n        print(json.dumps({\"first_health_ms\":first,\"warm_health\":stats(cold),\"unauthenticated_me_status\":status,\"alembic_revision\":r.json().get(\"alembic_revision\")}))\nexcept Exception as e:\n    print(json.dumps({\"error\":type(e).__name__})); raise SystemExit(2)\n\"\"\"\ndef app_bench(url):\n    env={k:v for k,v in os.environ.items() if k not in (\"NEON_URL\",\"SUPABASE_PASSWORD\",\"BENCH_SCRIPT\")}\n    env.update({\"DATABASE_URL\":url.render_as_string(hide_password=False),\"APP_ENV\":\"test\",\"APP_NAME\":\"work-os-run-benchmark\",\"STORAGE_BACKEND\":\"local\",\"LOCAL_STORAGE_ROOT\":\"/tmp/workos-test-storage\",\"AUTH_SECRET_KEY\":secrets.token_hex(32),\"REQUEST_PERFORMANCE_LOGGING\":\"false\"})\n    p=subprocess.run([sys.executable,\"-c\",APP],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,timeout=100)\n    try: result=json.loads(p.stdout.strip().splitlines()[-1])\n    except Exception: result={\"error\":\"app_process_failed\",\"exit\":p.returncode}\n    return result\ndef main():\n    source=make_url(os.environ[\"NEON_URL\"].strip())\n    if source.host!=POOL or source.database!=\"neondb\" or not os.environ.get(\"SUPABASE_PASSWORD\"):\n        raise RuntimeError(\"unexpected connection target\")\n    with tempfile.TemporaryDirectory() as t:\n        # HTTPS verifies the public vendor download, then libpq verifies the target's CA and hostname.\n        ca=pathlib.Path(t)/\"supabase-ca.crt\"\n        with urllib.request.urlopen(\"https://supabase-downloads.s3-ap-southeast-1.amazonaws.com/prod/ssl/prod-ca-2021.crt\",timeout=15) as response: ca.write_bytes(response.read())\n        root=ssl.get_default_verify_paths().cafile\n        if not root or not pathlib.Path(root).is_file(): raise RuntimeError(\"missing CA bundle\")\n        source=source.set(drivername=\"postgresql+psycopg\",query={\"sslmode\":\"verify-full\",\"sslrootcert\":root,\"connect_timeout\":\"15\"})\n        target=URL.create(\"postgresql+psycopg\",username=\"postgres.\"+REF,password=os.environ[\"SUPABASE_PASSWORD\"],host=DST,port=5432,database=\"postgres\",query={\"sslmode\":\"verify-full\",\"sslrootcert\":str(ca),\"connect_timeout\":\"15\"})\n        urls={\"Neon\":source,\"Supabase\":target}\n        fresh={k:[] for k in urls}; warm={k:[] for k in urls}; business={k:[] for k in urls}; count={}\n        for i in range(5):\n            for k,u in (list(urls.items()) if i%2==0 else list(urls.items())[::-1]):\n                def connect_query():\n                    with raw_connect(u) as c:\n                        return c.execute(\"SELECT 1\").fetchone()[0]\n                ms,val=timed(connect_query)\n                if val!=1: raise RuntimeError(\"invalid probe\")\n                fresh[k].append(ms)\n        for k,u in urls.items():\n            with raw_connect(u) as c:\n                # All probes are SELECT only; do not return any business data in logs.\n                for i in range(20):\n                    ms,v=timed(lambda:c.execute(\"SELECT 1\").fetchone())\n                    warm[k].append(ms)\n                for i in range(10):\n                    ms,v=timed(lambda:c.execute(\"SELECT (SELECT count(*) FROM invoices),(SELECT count(*) FROM purchase_orders),(SELECT count(*) FROM bank_transactions),(SELECT count(*) FROM sales_order_ledger),(SELECT count(*) FROM audit_logs)\").fetchone())\n                    business[k].append(ms)\n                count[k]=v\n            emit({\"database\":k,\"fresh_connection_select1\":summary(fresh[k]),\"reused_connection_select1\":summary(warm[k]),\"business_aggregate\":summary(business[k]),\"app\":app_bench(u)})\n        emit({\"business_count_match\":count[\"Neon\"]==count[\"Supabase\"],\"region\":os.environ.get(\"TEST_REGION\"),\"job\":os.environ.get(\"CLOUD_RUN_JOB\")})\ntry: main()\nexcept Exception as e:\n    emit({\"error\":type(e).__name__,\"sqlstate\":getattr(e,\"sqlstate\",None)})\n    raise SystemExit(1)"
+          import os, json, pathlib, subprocess, tempfile, time
+          project=os.environ["GCP_PROJECT"]
+          region=os.environ["GCP_REGION"]
+          if project!="work-os-production" or region!="asia-east1": raise SystemExit("Unexpected project/region; refused")
+          name="work-os-db-bench-"+os.environ["GITHUB_RUN_ID"]
+          base=["--project="+project,"--region="+region,"--quiet"]
+          def call(args, *, allow=False):
+              p=subprocess.run(["gcloud"]+args, capture_output=True,text=True)
+              if p.returncode and not allow:
+                  s=p.stderr.lower()
+                  reason=next((x for x in ["permission denied","permission_denied","not found","quota","invalid argument","invalid_argument","unauthenticated"] if x in s),"gcloud error")
+                  print("GCP_STEP_FAIL:",args[0],args[1],args[2],reason,flush=True)
+                  raise SystemExit(p.returncode)
+              return p
+          revision=call(["run","services","describe","work-os-production",*base,"--format=value(status.latestReadyRevisionName)"]).stdout.strip()
+          if not revision.startswith("work-os-production-"): raise SystemExit("Unexpected revision")
+          image=call(["run","revisions","describe",revision,*base,"--format=value(status.imageDigest)"]).stdout.strip()
+          if not image or "@sha256:" not in image:
+              image=call(["run","revisions","describe",revision,*base,"--format=value(spec.containers[0].image)"]).stdout.strip()
+          if not image or "work-os" not in image: raise SystemExit("Unexpected existing image")
+          print("Cloud Run region:",region,"source revision:",revision,flush=True)
+          with tempfile.TemporaryDirectory() as tmp:
+              f=pathlib.Path(tmp)/"env.json"
+              f.write_text(json.dumps({"NEON_URL":os.environ["NEON_URL"],"SUPABASE_PASSWORD":os.environ["SUPABASE_PASSWORD"],"BENCH_SCRIPT":BENCH,"TEST_REGION":region}),encoding="utf-8")
+              f.chmod(0o600)
+              created=False
+              try:
+                  call(["run","jobs","create",name,*base,"--image="+image,"--service-account=work-os-production@work-os-production.iam.gserviceaccount.com","--cpu=1","--memory=512Mi","--tasks=1","--parallelism=1","--max-retries=0","--task-timeout=300s","--env-vars-file="+str(f),"--command=python","--args=^~^-c~import os;exec(os.environ['BENCH_SCRIPT'])"])
+                  created=True
+                  print("Private benchmark job created.",flush=True)
+                  p=call(["run","jobs","execute",name,*base,"--wait"],allow=True)
+                  print("Cloud Run execution status:",p.returncode,flush=True)
+                  found=[]
+                  for _ in range(5):
+                      log=call(["run","jobs","logs","read",name,*base,"--limit=100","--format=json"],allow=True)
+                      if log.returncode==0:
+                          try:
+                              entries=json.loads(log.stdout)
+                              found=[x.get("textPayload","") for x in entries if x.get("textPayload","").startswith("BENCH_RESULT ")]
+                          except Exception: pass
+                      if len(found)>=3 or any('"error"' in x and '"database"' not in x for x in found): break
+                      time.sleep(5)
+                  for line in reversed(found): print(line,flush=True)
+                  if not found: print("No benchmark result logs readable yet.",flush=True)
+                  if p.returncode or len(found)<3: raise SystemExit(1)
+              finally:
+                  if created:
+                      p=call(["run","jobs","delete",name,*base],allow=True)
+                      print("Temporary job cleanup:", "deleted" if p.returncode==0 else "needs manual cleanup",flush=True)
+          
+          PYCODE
