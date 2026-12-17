@@ -32,3 +32,6 @@ Thumbs.db
 
 # Official font assets acquired at build time, never commit duplicate binaries.
 frontend/src/styles/generated-fonts/
+
+# Local runtime / build logs
+*.log
