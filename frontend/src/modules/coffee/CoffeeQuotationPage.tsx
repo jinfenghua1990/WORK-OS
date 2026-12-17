@@ -118,6 +118,14 @@ export function CoffeeQuotationPage(_props: CoffeeQuotationPageProps) {
   const [warehouses, setWarehouses] = useState<WarehouseDTO[]>([]);
   const [warehouseId, setWarehouseId] = useState<number>();
   const [dispatchDate, setDispatchDate] = useState(new Date().toLocaleDateString("sv-SE"));
+  const [dispatchPrint, setDispatchPrint] = useState<{ dispatch_no: string; dispatch_date: string }>();
+  useEffect(() => {
+    if (!dispatchPrint) return;
+    const done = () => setDispatchPrint(undefined);
+    window.addEventListener("afterprint", done);
+    window.print();
+    return () => window.removeEventListener("afterprint", done);
+  }, [dispatchPrint]);
   useEffect(() => {
     let active = true;
     setWarehouseId(undefined); setWarehouses([]);
@@ -201,6 +209,15 @@ export function CoffeeQuotationPage(_props: CoffeeQuotationPageProps) {
     } catch (e) { setError(e instanceof Error ? e.message : "出库失败"); }
     finally { setBusy(false); }
   };
+  const printDispatch = async () => {
+    if (!current) return;
+    try {
+      const dispatch = await coffeeApi.readB2BDispatch(current.id);
+      loadQuote(current);
+      setDispatchPrint(dispatch);
+    }
+    catch (e) { setError(e instanceof Error ? e.message : "尚未确认销售出库"); }
+  };
 
   return (
     <div className="coffee-quotation-page">
@@ -242,6 +259,7 @@ export function CoffeeQuotationPage(_props: CoffeeQuotationPageProps) {
           <Popconfirm title="确认实际发货并扣减库存？" onConfirm={() => void dispatch()}>
             <Button danger disabled={!warehouseId || busy}>确认销售出库</Button>
           </Popconfirm>
+          <Button onClick={() => void printDispatch()}>打印销售出库单 / PDF</Button>
         </Space>}
         <Space wrap style={{ marginBottom: 12 }}>
           <Input placeholder="销售联系人" value={draft.seller.contact} style={{ width: 160 }}
@@ -291,11 +309,11 @@ export function CoffeeQuotationPage(_props: CoffeeQuotationPageProps) {
         <table className="quotation-table">
           <thead>
             <tr>
-              <th rowSpan={2} colSpan={6} className="qt-title">报价单</th>
-              <th colSpan={5} className="qt-teal qt-left">报价日期：{Q.date}</th>
+              <th rowSpan={2} colSpan={6} className="qt-title">{dispatchPrint ? "B2B 销售出库单" : "报价单"}</th>
+              <th colSpan={5} className="qt-teal qt-left">{dispatchPrint ? "出库日期：" + dispatchPrint.dispatch_date : "报价日期：" + Q.date}</th>
             </tr>
             <tr>
-              <th colSpan={5} className="qt-teal qt-left">有效期限：{Q.validDays}</th>
+              <th colSpan={5} className="qt-teal qt-left">{dispatchPrint ? "出库单号：" + dispatchPrint.dispatch_no : "有效期限：" + Q.validDays}</th>
             </tr>
             <tr>
               <th colSpan={6} className="qt-teal qt-left qt-strong">销售单位信息：{Q.seller.company}</th>
@@ -352,7 +370,7 @@ export function CoffeeQuotationPage(_props: CoffeeQuotationPageProps) {
             <tr>
               <td colSpan={2} className="qt-strong qt-center">说明</td>
               <td colSpan={9} className="qt-left qt-notes">
-                {Q.notes.map((n) => (<div key={n}>{n}</div>))}
+                {dispatchPrint ? "收货人签字：________________    签收日期：________________" : Q.notes.map((n) => (<div key={n}>{n}</div>))}
               </td>
             </tr>
           </tbody>

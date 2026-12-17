@@ -14,7 +14,7 @@ from app.core.database import get_db
 from app.core.errors import AppError
 from app.modules.foundation.deps import CurrentUser, get_current_user, require_roles
 from app.modules.foundation.models import Entity, Party
-from app.modules.coffee.models import B2BQuotation, Item
+from app.modules.coffee.models import B2BQuotation, Item, SalesDispatch
 from app.modules.coffee.schemas import SalesOrderCreateRequest, SalesOrderLineIn, SalesDispatchBatchRequest
 from app.modules.coffee import service
 
@@ -191,6 +191,15 @@ def convert_quote(quote_id: int, db: Session = Depends(get_db), actor: CurrentUs
 class DispatchInput(BaseModel):
     warehouse_id: int
     dispatch_date: date
+
+
+@router.get("/{quote_id}/dispatch")
+def read_dispatch(quote_id: int, db: Session = Depends(get_db), _: CurrentUser = Depends(get_current_user)):
+    q = get_quote(db, quote_id)
+    dispatch = db.scalar(select(SalesDispatch).where(SalesDispatch.sales_order_id == q.sales_order_id)) if q.sales_order_id else None
+    if not dispatch:
+        raise AppError("DISPATCH_NOT_FOUND", "尚未确认销售出库", status_code=404)
+    return {"dispatch_no": dispatch.dispatch_no, "dispatch_date": dispatch.dispatch_date.isoformat()}
 
 
 @router.post("/{quote_id}/dispatch")

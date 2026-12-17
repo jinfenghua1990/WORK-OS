@@ -239,6 +239,7 @@ export const coffeeApi = {
   convertB2BQuote: (id: number) => req<B2BQuote>("/api/v1/coffee/b2b/quotations/" + id + "/convert", { method: "POST" }),
   dispatchB2BQuote: (id: number, warehouse_id: number, dispatch_date: string) => req<{ dispatched_count: number; skipped_count: number }>(
     "/api/v1/coffee/b2b/quotations/" + id + "/dispatch", { method: "POST", body: JSON.stringify({ warehouse_id, dispatch_date }) }),
+  readB2BDispatch: (id: number) => req<{ dispatch_no: string; dispatch_date: string }>("/api/v1/coffee/b2b/quotations/" + id + "/dispatch"),
   salesOrdersPage,
   warehouses: (entityId?: number) =>
     req<WarehouseDTO[]>(entityId ? `/api/v1/coffee/warehouses?entity_id=${entityId}` : "/api/v1/coffee/warehouses"),
