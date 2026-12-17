@@ -87,6 +87,12 @@ jobs:
               os.environ["RAW_ALEMBIC_DATABASE_URL"] = targets["raw_migration"].render_as_string(hide_password=False)
               command.upgrade(Config("alembic-evidence.ini"), "head")
           os.environ["ALEMBIC_DATABASE_URL"] = targets["business_migration"].render_as_string(hide_password=False)
+          runtime_engine = create_engine(targets["business"], hide_parameters=True)
+          try:
+              with runtime_engine.connect() as conn:
+                  os.environ["B2B_RUNTIME_ROLE"] = conn.exec_driver_sql("SELECT current_user").scalar_one()
+          finally:
+              runtime_engine.dispose()
           command.upgrade(Config("alembic.ini"), "head")
           if targets["raw_enabled"]:
               # Check the actual runtime role after migration using only read-only privilege queries.

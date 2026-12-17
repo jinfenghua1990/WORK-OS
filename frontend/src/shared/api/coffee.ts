@@ -222,7 +222,23 @@ function salesOrdersPage(entityId?: number, dispatchStatus?: string, offset = 0,
   return req<SalesOrderLedgerDTO[]>("/api/v1/coffee/sales-orders?" + qs, { signal });
 }
 
+export interface B2BQuote {
+  id: number; quote_no: string; entity_id: number; customer_id: number;
+  quote_date: string; valid_days: number; status: "draft" | "converted"; sales_order_id: number | null;
+  seller_name: string; customer_name: string; seller_contact: string; seller_phone: string;
+  receiver: string; phone: string; address: string; notes: string; total: string;
+  lines: { item_id: number; boxes: number; units_per_box: number; unit_price: string;
+    remark: string; sku_code: string; name: string; uom_code: string; amount: string }[];
+}
+
 export const coffeeApi = {
+  b2bQuotes: () => req<{ total: number; items: B2BQuote[] }>("/api/v1/coffee/b2b/quotations?limit=100"),
+  saveB2BQuote: (payload: object, id?: number) => req<B2BQuote>(
+    "/api/v1/coffee/b2b/quotations" + (id ? "/" + id : ""),
+    { method: id ? "PUT" : "POST", body: JSON.stringify(payload) }),
+  convertB2BQuote: (id: number) => req<B2BQuote>("/api/v1/coffee/b2b/quotations/" + id + "/convert", { method: "POST" }),
+  dispatchB2BQuote: (id: number, warehouse_id: number, dispatch_date: string) => req<{ dispatched_count: number; skipped_count: number }>(
+    "/api/v1/coffee/b2b/quotations/" + id + "/dispatch", { method: "POST", body: JSON.stringify({ warehouse_id, dispatch_date }) }),
   salesOrdersPage,
   warehouses: (entityId?: number) =>
     req<WarehouseDTO[]>(entityId ? `/api/v1/coffee/warehouses?entity_id=${entityId}` : "/api/v1/coffee/warehouses"),

@@ -1,9 +1,9 @@
 /// <reference types="vite/client" />
 import { FileTextOutlined, PrinterOutlined } from "@ant-design/icons";
-import { Alert, Button, Input, InputNumber, Select, Space } from "antd";
+import { Alert, Button, Input, InputNumber, Select, Space, Popconfirm } from "antd";
 import { useEffect, useState } from "react";
-import { l1Api, type PartyItem, type UserProfile } from "../../shared/api/l1";
-import { coffeeApi, type CoffeeItemDTO } from "../../shared/api/coffee";
+import { l1Api, type EntityItem, type PartyItem, type UserProfile } from "../../shared/api/l1";
+import { coffeeApi, type B2BQuote, type CoffeeItemDTO, type WarehouseDTO } from "../../shared/api/coffee";
 import "./coffee-quotation.css";
 
 interface CoffeeQuotationPageProps {
@@ -107,12 +107,34 @@ export function CoffeeQuotationPage(_props: CoffeeQuotationPageProps) {
   const [products, setProducts] = useState<CoffeeItemDTO[]>([]);
   const [error, setError] = useState("");
   const [buyerName, setBuyerName] = useState("");
+  const [entities, setEntities] = useState<EntityItem[]>([]);
+  const [entityId, setEntityId] = useState<number>();
+  const [customerId, setCustomerId] = useState<number>();
+  const [quoteDate, setQuoteDate] = useState(new Date().toLocaleDateString("sv-SE"));
+  const [validDays, setValidDays] = useState(5);
+  const [quotes, setQuotes] = useState<B2BQuote[]>([]);
+  const [current, setCurrent] = useState<B2BQuote>();
+  const [busy, setBusy] = useState(false);
+  const [warehouses, setWarehouses] = useState<WarehouseDTO[]>([]);
+  const [warehouseId, setWarehouseId] = useState<number>();
+  const [dispatchDate, setDispatchDate] = useState(new Date().toLocaleDateString("sv-SE"));
   useEffect(() => {
     let active = true;
-    Promise.all([l1Api.parties(), coffeeApi.items()]).then(([parties, items]) => {
+    setWarehouseId(undefined); setWarehouses([]);
+    if (entityId) coffeeApi.warehouses(entityId).then(ws => {
+      if (active) setWarehouses(ws.filter(w => w.is_active && w.is_sellable));
+    }).catch(() => { if (active) setError("仓库档案读取失败"); });
+    return () => { active = false; };
+  }, [entityId]);
+  const reloadQuotes = () => coffeeApi.b2bQuotes().then(r => setQuotes(r.items));
+  useEffect(() => {
+    let active = true;
+    Promise.all([l1Api.parties(), coffeeApi.items(), l1Api.entities(), coffeeApi.b2bQuotes()]).then(([parties, items, es, qs]) => {
       if (!active) return;
       setCustomers(parties.filter(p => p.is_active && p.party_roles.includes("customer")));
       setProducts(items.filter(p => p.is_active && p.item_type === "finished"));
+      setEntities(es.filter(e => e.is_active));
+      setQuotes(qs.items);
     }).catch(() => { if (active) setError("客户或货品档案读取失败，请刷新后重试。"); });
     return () => { active = false; };
   }, []);
@@ -130,10 +152,55 @@ export function CoffeeQuotationPage(_props: CoffeeQuotationPageProps) {
     totalAmount,
     totalQty: rows.reduce((sum, r) => sum + r.qty, 0),
     amountCN: amountToCN(totalAmount),
+    date: quoteDate,
+    validDays: validDays + " 天",
+    seller: { ...draft.seller, company: entities.find(e => e.id === entityId)?.name ?? draft.seller.company },
+    notes: draft.notes.map(n => n.replace(/有效期\d+天/g, "有效期" + validDays + "天")),
   };
   const updateRow = (index: number, changes: Partial<Row>) =>
     setDraft(d => ({ ...d, rows: d.rows.map((r, i) => i === index ? { ...r, ...changes } : r) }));
   const print = () => window.print();
+  const loadQuote = (q: B2BQuote) => {
+    setCurrent(q); setEntityId(q.entity_id); setCustomerId(q.customer_id); setBuyerName(q.customer_name);
+    setQuoteDate(q.quote_date); setValidDays(q.valid_days);
+    setDraft(d => ({ ...d, seller: { company: q.seller_name, unit: "", contact: q.seller_contact, phone: q.seller_phone },
+      buyer: { receiver: q.receiver, phone: q.phone, address: q.address }, notes: q.notes.split("\n"),
+      rows: q.lines.map((l, i) => ({ no: i + 1, code: l.sku_code, name: l.name, qty: l.boxes,
+        unit: "箱", packPerBox: l.units_per_box, packs: l.boxes * l.units_per_box,
+        unitPrice: Number(l.unit_price), amount: Number(l.amount), remark: l.remark, image: "" })) }));
+  };
+  const save = async () => {
+    if (!entityId || !customerId || !quoteDate || !rows.length) { setError("请选择销售主体、客户、日期及货品。"); return; }
+    const lines = rows.map(r => ({ item_id: products.find(p => p.entity_id === entityId && p.sku_code === r.code)?.id,
+      boxes: r.qty, units_per_box: r.packPerBox, unit_price: String(r.unitPrice), remark: r.remark }));
+    if (lines.some(l => !l.item_id || !Number.isInteger(l.boxes) || l.boxes <= 0 || l.units_per_box <= 0 || l.unit_price === "0")) {
+      setError("请核对货品归属、数量、箱规和销售单价。"); return;
+    }
+    setBusy(true); setError("");
+    try {
+      const q = await coffeeApi.saveB2BQuote({ entity_id: entityId, customer_id: customerId, quote_date: quoteDate,
+        valid_days: validDays, seller_contact: draft.seller.contact, seller_phone: draft.seller.phone,
+        ...draft.buyer, notes: Q.notes.join("\n"), lines }, current?.id);
+      loadQuote(q); await reloadQuotes(); _props.onNotify?.("报价单已保存");
+    } catch (e) { setError(e instanceof Error ? e.message : "保存失败"); }
+    finally { setBusy(false); }
+  };
+  const convert = async () => {
+    if (!current) return;
+    setBusy(true); setError("");
+    try { const q = await coffeeApi.convertB2BQuote(current.id); loadQuote(q); await reloadQuotes(); _props.onNotify?.("已转销售订单，尚未扣减库存"); }
+    catch (e) { setError(e instanceof Error ? e.message : "转单失败"); }
+    finally { setBusy(false); }
+  };
+  const dispatch = async () => {
+    if (!current || !warehouseId || !dispatchDate) return;
+    setBusy(true); setError("");
+    try {
+      const result = await coffeeApi.dispatchB2BQuote(current.id, warehouseId, dispatchDate);
+      _props.onNotify?.(result.dispatched_count ? "销售出库成功" : "订单已处理或未满足出库条件，请核对销售记录");
+    } catch (e) { setError(e instanceof Error ? e.message : "出库失败"); }
+    finally { setBusy(false); }
+  };
 
   return (
     <div className="coffee-quotation-page">
@@ -145,15 +212,49 @@ export function CoffeeQuotationPage(_props: CoffeeQuotationPageProps) {
         <div className="wos-page-subtitle">B2B 咖啡项目 · 从现有客商及货品档案选择</div>
         <div className="wos-header-actions">
           <Button icon={<PrinterOutlined />} onClick={print}>打印 / 导出 PDF</Button>
+          {current && <Button href={"/api/v1/coffee/b2b/quotations/" + current.id + "/excel"}>导出 Excel</Button>}
         </div>
       </div>
       <div className="coffee-quotation-noprint" style={{ marginBottom: 16 }}>
         {error && <Alert type="warning" message={error} />}
+        <Space wrap style={{ marginBottom: 12 }}>
+          <Select placeholder="销售主体" style={{ width: 220 }} value={entityId}
+            options={entities.map(e => ({ value: e.id, label: e.name }))}
+            onChange={id => { setEntityId(id); setDraft(d => ({ ...d, rows: [] })); }} />
+          <Input type="date" value={quoteDate} onChange={e => setQuoteDate(e.target.value)} />
+          <InputNumber min={1} max={365} precision={0} addonBefore="有效天数" value={validDays} onChange={v => setValidDays(v ?? 5)} />
+          <Select showSearch optionFilterProp="label" placeholder="历史报价" style={{ width: 260 }}
+            value={current?.id} options={quotes.map(q => ({ value: q.id, label: q.quote_no + " · " + q.customer_name }))}
+            onChange={id => { const q = quotes.find(x => x.id === id); if (q) loadQuote(q); }} />
+          <Button onClick={() => {
+            setCurrent(undefined); setCustomerId(undefined); setBuyerName(""); setError("");
+            setDraft(d => ({ ...d, buyer: { receiver: "", phone: "", address: "" }, rows: [] }));
+          }}>新建报价</Button>
+          <Button type="primary" loading={busy} disabled={current?.status === "converted"} onClick={() => void save()}>保存报价</Button>
+          {current && <Popconfirm title="转为销售订单？保存后的报价将锁定。" onConfirm={() => void convert()}>
+            <Button disabled={busy || current.status === "converted"}>转销售订单</Button>
+          </Popconfirm>}
+        </Space>
+        {current?.status === "converted" && <Space wrap style={{ marginBottom: 12 }}>
+          <Select placeholder="选择发货仓库" style={{ width: 220 }} value={warehouseId}
+            options={warehouses.map(w => ({ value: w.id, label: w.name }))} onChange={setWarehouseId} />
+          <Input type="date" value={dispatchDate} onChange={e => setDispatchDate(e.target.value)} />
+          <Popconfirm title="确认实际发货并扣减库存？" onConfirm={() => void dispatch()}>
+            <Button danger disabled={!warehouseId || busy}>确认销售出库</Button>
+          </Popconfirm>
+        </Space>}
+        <Space wrap style={{ marginBottom: 12 }}>
+          <Input placeholder="销售联系人" value={draft.seller.contact} style={{ width: 160 }}
+            onChange={e => setDraft(d => ({ ...d, seller: { ...d.seller, contact: e.target.value } }))} />
+          <Input placeholder="销售电话" value={draft.seller.phone} style={{ width: 160 }}
+            onChange={e => setDraft(d => ({ ...d, seller: { ...d.seller, phone: e.target.value } }))} />
+        </Space>
         <Space wrap>
           <Select showSearch optionFilterProp="label" placeholder="选择客户" style={{ width: 240 }}
             value={buyerName || undefined} options={customers.map(p => ({ value: p.name, label: p.name }))}
             onChange={name => {
               setBuyerName(name);
+              setCustomerId(customers.find(p => p.name === name)?.id);
               // 客户档案无收货人/电话/地址字段：仅将客户名带入收货人，不清空用户已填的电话、地址
               setDraft(d => ({ ...d, buyer: { ...d.buyer, receiver: name || d.buyer.receiver } }));
             }} />
@@ -164,17 +265,15 @@ export function CoffeeQuotationPage(_props: CoffeeQuotationPageProps) {
         </Space>
         {rows.map((r, i) => <Space wrap key={i} style={{ marginTop: 8 }}>
           <Select showSearch optionFilterProp="label" style={{ width: 320 }} placeholder="选择货品"
-            value={r.code || undefined} options={products.map(p => ({ value: p.sku_code, label: p.sku_code + " · " + p.name }))}
+            value={r.code || undefined} options={products.filter(p => p.entity_id === entityId).map(p => ({ value: p.sku_code, label: p.sku_code + " · " + p.name }))}
             onChange={sku => {
               const p = products.find(item => item.sku_code === sku);
               if (p) {
-                const cost = Number(p.latest_purchase_unit_cost);
                 updateRow(i, {
                   code: p.sku_code,
                   name: p.name,
-                  unit: p.uom_code,
-                  // 带出采购成本作为单价参考（用户可改）；箱规档案无此字段，保留当前值
-                  unitPrice: Number.isFinite(cost) ? Math.round(cost * 100) / 100 : r.unitPrice,
+                  unit: "箱",
+                  unitPrice: 0,
                 });
               }
             }}
@@ -221,7 +320,7 @@ export function CoffeeQuotationPage(_props: CoffeeQuotationPageProps) {
             </tr>
           </thead>
           <tbody>
-            {[0, 1, 2, 3, 4].map((i) => {
+            {Array.from({ length: Math.max(5, Q.rows.length) }, (_, i) => i).map((i) => {
               const r = Q.rows[i];
               return (
                 <tr key={i}>
