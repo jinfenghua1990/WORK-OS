@@ -13,6 +13,17 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.errors import AppError
+
+
+async def read_evidence_upload(file: UploadFile) -> bytes:
+    """Bound the in-memory payload consumed by archive and inspection routines."""
+    limit = get_settings().evidence_max_upload_bytes
+    data = bytearray()
+    while chunk := await file.read(min(1024 * 1024, limit + 1 - len(data))):
+        data.extend(chunk)
+        if len(data) > limit:
+            raise AppError("FILE_TOO_LARGE", "凭证文件超过允许大小", status_code=413)
+    return bytes(data)
 from app.core.storage import StorageBackend, compute_sha256, get_storage_backend
 from app.modules.evidence import service
 from app.core.archive_layout import CATEGORY_DIR_LABELS, GROUPS, archive_group
@@ -169,11 +180,21 @@ def execute_evidence_removal(payload: EvidenceRemovalExecute, db: Session = Depe
 
 def _monthly_progress_data(db: Session, actor: CurrentUser, year: int) -> tuple[dict, dict]:
     from app.core.archive_layout import archive_group
+    from sqlalchemy import or_
     stmt = select(EvidenceFile.id, EvidenceFile.file_category, EvidenceFile.period_code,
                   EvidenceFile.period_source, EvidenceFile.storage_backend, EvidenceFile.verified_at,
                   ImportBatch.batch_type, ImportBatch.status, ImportBatch.error_rows,
                   ImportBatch.summary_json["processing_outcome"].astext).outerjoin(
         ImportBatch, ImportBatch.evidence_file_id == EvidenceFile.id)
+    # Match the same period rules as the loop below, while excluding other years in SQL.
+    period_filters = [
+        EvidenceFile.period_code.startswith(f"{year}-", autoescape=True),
+        EvidenceFile.period_code.is_(None),
+        EvidenceFile.period_code == "MIXED",
+    ]
+    if year == 2026:
+        period_filters.append(EvidenceFile.period_code == "INIT")
+    stmt = stmt.where(or_(*period_filters))
     if not actor.roles.intersection(CONFIRM_ROLES):
         stmt = stmt.where(EvidenceFile.file_category != CONTRACT_CATEGORY)
     periods = {}
@@ -289,6 +310,7 @@ def archive_batches(
     search: str = Query(default="", max_length=160),
     status: str = Query(default="all", max_length=24),
     processing: bool = False,
+    files_only: bool = False,
     verify_storage: bool = Query(default=True),
     actor: CurrentUser = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -324,7 +346,7 @@ def archive_batches(
             stmt = stmt.where(ImportBatch.status == status)
         else:
             raise AppError("INVALID_FILTER", "无效的加工状态", status_code=422)
-    if category == "all" and not processing:
+    if category == "all" and not processing and not files_only:
         # A raw parse and a business batch still refer to one original.
         file_count = func.count(EvidenceFile.id.distinct())
         clauses = [file_count.filter(EvidenceFile.file_category.in_(values)).label(name)
@@ -359,9 +381,19 @@ def archive_batches(
         stmt = stmt.where(false())
     elif category != "all":
         raise AppError("INVALID_FILTER", "无效的凭证分类", status_code=422)
-    total = db.execute(select(func.count()).select_from(stmt.subquery())).scalar_one()
-    pairs = db.execute(stmt.order_by(func.coalesce(ImportBatch.created_at, EvidenceFile.created_at).desc(),
-                                      EvidenceFile.id.desc(), ImportBatch.id.desc()).offset(offset).limit(limit)).all()
+    if files_only:
+        # Paginate distinct files before loading their batches.
+        file_ids = stmt.with_only_columns(EvidenceFile.id, EvidenceFile.created_at,
+                                          maintain_column_froms=True).distinct().subquery()
+        total = db.execute(select(func.count()).select_from(file_ids)).scalar_one()
+        page_ids = list(db.scalars(select(file_ids.c.id).order_by(
+            file_ids.c.created_at.desc(), file_ids.c.id.desc()).offset(offset).limit(limit)))
+        pairs = db.execute(stmt.where(EvidenceFile.id.in_(page_ids)).order_by(
+            EvidenceFile.created_at.desc(), EvidenceFile.id.desc(), ImportBatch.id.desc())).all() if page_ids else []
+    else:
+        total = db.execute(select(func.count()).select_from(stmt.subquery())).scalar_one()
+        pairs = db.execute(stmt.order_by(func.coalesce(ImportBatch.created_at, EvidenceFile.created_at).desc(),
+                                          EvidenceFile.id.desc(), ImportBatch.id.desc()).offset(offset).limit(limit)).all()
     ids = [b.id for _, b in pairs if b and b.batch_type != "archive_raw" and "original_summary" not in (b.summary_json or {})]
     raw_by_batch: dict[int, list[dict]] = {}
     if ids and not processing:
@@ -468,7 +500,7 @@ async def preview_evidence_period(
     from app.modules.evidence.periods import inspect_upload, kind_for
     if not kind_for(file_category):
         raise AppError("PERIOD_REQUIRED", "非结构化附件请人工选择业务期间", status_code=422)
-    return inspect_upload(await file.read(), file.filename or "unnamed.bin", file_category)
+    return inspect_upload(await read_evidence_upload(file), file.filename or "unnamed.bin", file_category)
 
 
 def _check_period_overlap(
@@ -535,7 +567,7 @@ async def upload_evidence_file(
             raise AppError("R2_REQUIRED", "当前未配置 R2 原件库，不能从原始凭证架构导入", status_code=409)
         # R2 processing is selected explicitly below. Do not use filename guesses.
         auto_process = False
-    data = await file.read()
+    data = await read_evidence_upload(file)
     filename = file.filename or "unnamed.bin"
     period_metadata = None
     expected = file_category.removeprefix("auto:") if file_category.startswith("auto:") else None
@@ -813,7 +845,7 @@ async def upload_import_batch(
     db: Session = Depends(get_db),
     storage: StorageBackend = Depends(get_storage),
 ) -> ImportBatchOut:
-    data = await file.read()
+    data = await read_evidence_upload(file)
     batch, _, _ = service.create_import_batch_from_upload(
         db,
         storage,

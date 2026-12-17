@@ -70,6 +70,8 @@ from app.modules.coffee.schemas import (
 from app.modules.foundation.deps import CurrentUser, get_current_user, require_roles
 
 router = APIRouter(prefix="/api/v1/coffee", tags=["coffee"])
+from app.modules.coffee.b2b import router as b2b_router
+router.include_router(b2b_router)
 
 OPS_WRITE_ROLES = ("owner", "finance_approver", "finance_clerk", "ops_clerk")
 

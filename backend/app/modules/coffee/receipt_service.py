@@ -1277,6 +1277,15 @@ def import_erp_goods_receipts(
     order_dates = {}
     uoms = _uom_map(db)
     item_uoms = dict(db.execute(select(Item.sku_code, Item.uom_code).where(Item.entity_id == entity_id)).all())
+    # Load existing items once per import to avoid a cloud round trip per row.
+    import_skus = sorted({r.get("货品编号", "").strip() for r in raw_rows} - {""})
+    items_by_sku = {}
+    for start in range(0, len(import_skus), 1000):
+        items_by_sku.update({
+            item.sku_code: item for item in db.scalars(select(Item).where(
+                Item.entity_id == entity_id, Item.sku_code.in_(import_skus[start:start + 1000])
+            ))
+        })
     for idx, r in enumerate(raw_rows, 2):
         if (r.get("币种") or r.get("currency") or "CNY").strip().upper() not in ("CNY", "人民币"):
             raise AppError("CNY_REQUIRED", f"第 {idx} 行非人民币", status_code=400)
@@ -1517,9 +1526,7 @@ def import_erp_goods_receipts(
             qty_raw = Decimal(r.get("入库数量", "0") or "0")
             amt_raw = Decimal(r.get("采购总金额", "0") or "0")
 
-            it = db.execute(
-                select(Item).where(Item.entity_id == entity_id, Item.sku_code == sku)
-            ).scalar_one_or_none()
+            it = items_by_sku.get(sku)
             if it and it.item_type != item_type:
                 raise AppError(
                     "ITEM_TYPE_MISMATCH",
@@ -1542,6 +1549,7 @@ def import_erp_goods_receipts(
                 )
                 db.add(it)
                 db.flush()
+                items_by_sku[sku] = it
 
             inventory.check_receiving_warehouse(it, wh.id)
             dp = uom_map.get(it.uom_code, 0)

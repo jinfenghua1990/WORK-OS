@@ -22,9 +22,22 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
-
 from app.core.database import Base
 
+
+class B2BQuotation(Base):
+    __tablename__ = "coffee_b2b_quotations"
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    entity_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("entities.id"), nullable=False, index=True)
+    customer_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("parties.id"), nullable=False)
+    quote_no: Mapped[str] = mapped_column(String(48), unique=True, nullable=False)
+    quote_date: Mapped[date] = mapped_column(Date, nullable=False)
+    valid_days: Mapped[int] = mapped_column(Integer, nullable=False)
+    snapshot: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="draft")
+    sales_order_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("sales_order_ledger.id"), unique=True)
+    created_by: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 class Warehouse(Base):
     __tablename__ = "warehouses"

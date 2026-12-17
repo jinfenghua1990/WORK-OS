@@ -4,7 +4,7 @@ import { CloudUploadOutlined, DeleteOutlined, ReloadOutlined, CheckCircleFilled,
 import { l1Api, type ArchiveBatchItem, type EvidenceFileItem, type EvidenceRemovalBusinessImpact, type EvidenceRemovalPlan } from "../../shared/api/l1";
 import { BatchDetail } from "../evidence/EvidenceViews";
 import { OriginalFileModal } from "../evidence/OriginalArchive";
-import { loadArchiveRows, originalsOnly } from "../evidence/processing";
+import { originalsOnly } from "../evidence/processing";
 import MonthlyEvidenceOverview from "../evidence/MonthlyEvidenceOverview";
 import "./archive-library.css";
 
@@ -127,7 +127,7 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, roles =
   useEffect(() => {
     let ignore = false;
     setStorageStatus({});
-    const ids = rows.slice((page - 1) * pageSize, page * pageSize)
+    const ids = rows
       .filter(row => row.file.storage_backend === "r2").map(row => row.file.id);
     if (ids.length) {
       l1Api.evidenceStorageStatus(ids).then(status => {
@@ -191,8 +191,10 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, roles =
   useEffect(() => {
     let ignore = false;
     setBusy(true); setError(""); setRows([]); setTotal(0);
-    loadArchiveRows(category, category.startsWith("items_") ? undefined : filters).then(items => {
+    l1Api.archiveBatches(category, (page - 1) * pageSize, pageSize,
+      category.startsWith("items_") ? undefined : filters, false, false, true).then(result => {
       if (ignore) return;
+      const items = result.items;
       const bizMap: Record<number, NonNullable<ArchiveBatchItem["batch"]>> = {};
       for (const item of items) {
         const b = item.batch;
@@ -205,11 +207,11 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, roles =
       const files = originalsOnly(items);
       setBizBatchByFile(bizMap);
       setRows(files);
-      setTotal(files.length);
+      setTotal(result.total);
     }).catch(e => { if (!ignore) setError(e instanceof Error ? e.message : "读取归档批次失败"); })
       .finally(() => { if (!ignore) setBusy(false); });
     return () => { ignore = true; };
-  }, [category, refresh, year, period, search, status]);
+  }, [category, page, refresh, year, period, search, status]);
   const resetTrace = () => { setPage(1); setTraceId(null);  setSelectedKeys([]); };
   const choose = (value: string) => {
     detailsRef.current?.scrollTo({top:0});

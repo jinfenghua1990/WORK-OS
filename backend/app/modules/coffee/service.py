@@ -1822,6 +1822,8 @@ def create_sales_order_ledger(
     db: Session,
     payload: SalesOrderCreateRequest,
     actor: CurrentUser,
+    *,
+    commit: bool = True,
 ) -> SalesOrderLedger:
     entity, base_minor = _get_entity_and_minor(db, payload.entity_id)
     order_no = payload.order_no.strip()
@@ -1891,8 +1893,11 @@ def create_sales_order_ledger(
     for bl in built_lines:
         bl.sales_order_id = so.id
         db.add(bl)
-    db.commit()
-    db.refresh(so)
+    if commit:
+        db.commit()
+        db.refresh(so)
+    else:
+        db.flush()
     return so
 
 
