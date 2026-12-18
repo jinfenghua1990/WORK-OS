@@ -1,6 +1,6 @@
 import { queueRequest } from "../../app/InvoiceTasks";
 import { FileDropZone } from "../../shared/components/FileUpload";
-import { Alert, Button, Checkbox, Input, Modal, Popover, Select, Space, Table, Tag, Tooltip } from "antd";
+import { Alert, Button, Checkbox, Input, Modal, Popover, Select, Space, Spin, Table, Tag, Tooltip } from "antd";
 import { InfoCircleOutlined } from "@ant-design/icons";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { apiFetch, notifyIfSessionExpired } from "../../shared/api/client";
@@ -264,7 +264,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
     return ()=>{active=false};
   },[canRead,onNotify,reload]);
   useEffect(()=>{
-    if(!canRead)return;
+    if(!canRead){setLoading(false);return;}
     let active=true;
     setLoading(true);setFailure("");setData(empty);
     l3Api.invoiceRegister(direction,{entity_id:entityId,year,assignment,search,page,page_size:pageSize})
@@ -362,7 +362,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
         {canWrite&&<Button type="primary" onClick={()=>{setImportEntries([]);setSelectedImport(undefined);setUploadEntity(entities.find(e=>e.id===entityId&&e.is_active)?.id??entities.find(e=>e.is_active)?.id);setUploadOpen(true)}}>导入{title}</Button>}
       </div>
     </div>
-    <div className="card wos-locked-card" style={{padding:"8px 12px", marginTop:10, flex:"0 1 auto"}}>
+    <div className="card wos-locked-card" style={{padding:"8px 12px", marginTop:10, flex:loading?"1 1 auto":"0 1 auto"}}>
       <Space size={[6,6]} wrap align="center">
         <Select placeholder="全部主体" allowClear style={{width:155}} value={entityId} options={entities.map(e=>({value:e.id,label:e.name}))} onChange={v=>{setEntityId(v);setPage(1)}}/>
         <Select placeholder="年份" allowClear style={{width:95}} value={year} options={Array.from({length:30},(_,i)=>new Date().getFullYear()+1-i).map(y=>({value:y,label:`${y} 年`}))} onChange={v=>{setYear(v);setPage(1)}}/>
@@ -396,7 +396,8 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
       </Space>
       {failure&&<Alert style={{marginTop:10}} showIcon type="error" message="发票加载失败" description={failure} action={<Button size="small" onClick={()=>setReload(n=>n+1)}>重试</Button>}/>}
       {batchResult&&(batchResult.skipped.length>0)&&<Alert style={{marginTop:10}} closable onClose={()=>setBatchResult(null)} showIcon type="warning" message={`批量归属完成：成功 ${batchResult.updated} 张，跳过 ${batchResult.skipped.length} 张`} description={<div style={{maxHeight:120,overflow:"auto"}}>{batchResult.skipped.map(s=><div key={s.id}>发票 {s.invoice_no}：{s.reason==="VOID_INVOICE"?"作废发票不可调整归属":s.reason}</div>)}</div>}/>}
-      <div ref={tableWrapRef} className="wos-invoice-register-table wos-locked-table-wrap" style={{marginTop:10}}>
+      {loading&&data.items.length===0&&<div role="status" aria-live="polite" style={{display:"grid",placeContent:"center",justifyItems:"center",gap:12,minHeight:180,flex:1,color:"var(--text-secondary)"}}><Spin size="large"/><span>正在加载发票数据，请稍候…</span></div>}
+      <div ref={tableWrapRef} className="wos-invoice-register-table wos-locked-table-wrap" style={{marginTop:10,display:loading&&data.items.length===0?"none":undefined}}>
       <Table<InvoiceDTO> className="wos-table-compact" size="small" rowKey="id" loading={loading} dataSource={data.items} scroll={{x:"max-content",y:tableBodyH}}
         rowSelection={canWrite?{
           selectedRowKeys:selectedIds,
