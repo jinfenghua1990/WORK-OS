@@ -362,7 +362,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
         {canWrite&&<Button type="primary" onClick={()=>{setImportEntries([]);setSelectedImport(undefined);setUploadEntity(entities.find(e=>e.id===entityId&&e.is_active)?.id??entities.find(e=>e.is_active)?.id);setUploadOpen(true)}}>导入{title}</Button>}
       </div>
     </div>
-    <div className="card wos-locked-card" style={{padding:"8px 12px", marginTop:10}}>
+    <div className="card wos-locked-card" style={{padding:"8px 12px", marginTop:10, flex:"0 1 auto"}}>
       <Space size={[6,6]} wrap align="center">
         <Select placeholder="全部主体" allowClear style={{width:155}} value={entityId} options={entities.map(e=>({value:e.id,label:e.name}))} onChange={v=>{setEntityId(v);setPage(1)}}/>
         <Select placeholder="年份" allowClear style={{width:95}} value={year} options={Array.from({length:30},(_,i)=>new Date().getFullYear()+1-i).map(y=>({value:y,label:`${y} 年`}))} onChange={v=>{setYear(v);setPage(1)}}/>
