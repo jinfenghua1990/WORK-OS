@@ -7,7 +7,6 @@ import dayjs from "dayjs";
 import "dayjs/locale/zh-cn";
 import App, { PageBoundary } from "./app/App";
 import { l1Api, type UserProfile } from "./shared/api/l1";
-import "./styles/generated-fonts/fonts.css";
 import "./styles/design-tokens.css";
 import "./styles/theme.css";
 import "./styles/ui-standard.css";

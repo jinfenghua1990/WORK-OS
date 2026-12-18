@@ -323,13 +323,14 @@ def invoice_register(
     from app.modules.business_bridge.router import finance_view, red_blocked
     from app.modules.business_bridge.rules import state
     active = select(alloc.c.id).where(alloc.c.invoice_id==Invoice.id,alloc.c.active.is_(True)).exists()
-    unassigned = db.execute(select(func.count(Invoice.id)).where(*filters, ~active)).scalar_one()
-    scope_total = db.execute(select(func.count(Invoice.id)).where(*filters)).scalar_one()
+    scope_total, unassigned = db.execute(select(
+        func.count(Invoice.id), func.count(Invoice.id).filter(~active)
+    ).where(*filters)).one()
+    total = unassigned if assignment == "unassigned" else scope_total - unassigned if assignment == "recorded" else scope_total
     if assignment == "unassigned":
         filters.append(~active)
     elif assignment == "recorded":
         filters.append(active)
-    total = db.execute(select(func.count(Invoice.id)).where(*filters)).scalar_one()
     rows = db.execute(select(Invoice).where(*filters).order_by(Invoice.issue_date.desc(), Invoice.id.desc())
                       .offset((page - 1) * page_size).limit(page_size)).scalars().all()
     raw_fields_by_invoice = invoice_display_fields(db, rows, storage)

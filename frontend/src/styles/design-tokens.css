@@ -1,6 +1,6 @@
 /* WORK-OS UI V1.0 — semantic tokens; see docs/05-UI-DESIGN.md. */
 :root {
-  --wos-font: "WORK-OS PuHuiTi", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", sans-serif;
+  --wos-font: "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif;
   --wos-size-caption: 12px;
   --wos-size-body: 13px;
   --wos-size-nav: 14px;
