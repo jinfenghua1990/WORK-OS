@@ -45,6 +45,17 @@ def main():
     context = current.get("current", {})
     if current.get("activeProduct") != "acc" or context.get("accountSetName") != args.account_name:
         raise RuntimeError("请先确认并选择指定的云财务账套")
+    expected_asid = os.environ.get("LEMONCLAW_EXPECTED_ASID")
+    expected_serviceid = os.environ.get("LEMONCLAW_EXPECTED_SERVICEID")
+    if not expected_asid or not expected_serviceid:
+        raise RuntimeError("缺少账套身份绑定配置")
+    def verify_context():
+        current = call(args.launcher, ["account", "current"])
+        ctx = current.get("current", {})
+        if (current.get("activeProduct") != "acc" or ctx.get("accountSetName") != args.account_name
+                or str(ctx.get("asid")) != expected_asid or str(ctx.get("serviceid")) != expected_serviceid):
+            raise RuntimeError("当前账套与绑定主体不匹配，已停止导出")
+    verify_context()
     args.output.mkdir(parents=True, exist_ok=True)
     subjects = call(args.launcher, ["action", "run", "acc", "setting-subject-list", "--json-stdin"], {
         "query": {"showDisabled": True}, "_outputMode": "full",
@@ -54,12 +65,14 @@ def main():
     manifest = {"source": "lemon_acc", "account": args.account_name, "periods": [], "complete": False}
     write_json(args.output / "periods.json", periods)
     for period in periods:
+        verify_context()
         pid = period["内部期间ID"]
         label = f"{period['会计年度']}-{int(period['会计月份']):02d}"
         result = call(args.launcher, ["action", "run", "acc", "voucher-paging-list", "--json-stdin"], {
             "query": {"selectorType": 0, "startPId": pid, "endPId": pid, "pageIndex": 1, "pageSize": 1000},
             "_outputMode": "full",
         })["data"]
+        verify_context()
         rows = result.get("数据列表")
         total = result.get("总数")
         if not isinstance(rows, list) or total is None:

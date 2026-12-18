@@ -27,6 +27,14 @@ class Settings(BaseSettings):
     app_host: str = "127.0.0.1"
     app_port: int = 8380
 
+    # Optional, explicitly enabled local read-only LemonCloud connection.
+    lemonclaw_read_enabled: bool = False
+    lemonclaw_allow_production_read: bool = False
+    lemonclaw_launcher_path: str | None = None
+    lemonclaw_expected_asid: str | None = None
+    lemonclaw_expected_serviceid: str | None = None
+    lemonclaw_entity_id: int | None = None
+
     database_url: str = Field(...)
     test_database_url: str | None = None
     # Defaults match SQLAlchemy's existing pool behavior.
