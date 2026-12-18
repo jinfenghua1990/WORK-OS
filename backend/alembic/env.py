@@ -17,6 +17,7 @@ from app.modules.treasury import models as treasury_models  # noqa: F401
 from app.modules.coffee import models as coffee_models  # noqa: F401
 from app.modules.business_bridge import models as business_bridge_models  # noqa: F401
 from app.modules.projects import models as projects_models  # noqa: F401
+from app.modules.tax_integration import models as tax_models  # noqa: F401
 
 config = context.config
 

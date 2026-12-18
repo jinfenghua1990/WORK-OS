@@ -940,6 +940,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
             <h1 className="wos-page-title" style={{ margin: 0 }}>
               银行流水认领
             </h1>
+            <Tag color="cyan" style={{ marginInlineEnd: 0 }}>手动上传的银行流水</Tag>
             <Tag color="blue" style={{ marginInlineEnd: 0 }}>
               当前 {summary.total}
             </Tag>

@@ -1,3 +1,6 @@
+import { lazy as taxFinanceLazy } from "react";
+const TrialBalancePage = taxFinanceLazy(() => import("../modules/finance/TrialBalancePage"));
+const FinancialReconciliationPage = taxFinanceLazy(() => import("../modules/reconciliation/FinancialReconciliationPage"));
 import { PageLoading } from "../shared/components/RequestActivity";
 import InvoiceTasks from "./InvoiceTasks";
 import { CheckCircleOutlined, CloseOutlined, DownOutlined, LogoutOutlined, RightOutlined, SearchOutlined } from "@ant-design/icons";
@@ -361,8 +364,20 @@ function AuthenticatedWorkbench({
         return <CoffeeCostProfitAnalyticsPage currentUser={user} onNotify={showToast} />;
       case "/coffee/quotation":
         return <CoffeeQuotationPage currentUser={user} onNotify={showToast} />;
+      case "/finance/reports":
+        return user.roles.some(r => ["owner", "finance_approver", "finance_clerk", "auditor", "viewer"].includes(r))
+          ? <TrialBalancePage /> : <p role="alert">当前账号无财务查看权限。</p>;
+      case "/finance-reconciliation":
+      case "/finance-reconciliation/bank":
+      case "/finance-reconciliation/receivables":
+      case "/finance-reconciliation/invoices":
+      case "/finance-reconciliation/business":
+      case "/finance-reconciliation/monthly":
+        return user.roles.some(r => ["owner", "finance_approver", "finance_clerk", "auditor", "viewer"].includes(r))
+          ? <FinancialReconciliationPage path={location.pathname} onNavigate={goPath} />
+          : <p role="alert">当前账号无财务对账权限。</p>;
       case "/tax-integration":
-        return <TaxIntegrationPage onNavigate={goPath} />;
+        return <TaxIntegrationPage onNavigate={goPath} currentUser={user} />;
       case "/treasury/accountant-pack":
         return <AccountantPackPage onNavigate={goPath} />;
       case "/treasury/tax-recon":

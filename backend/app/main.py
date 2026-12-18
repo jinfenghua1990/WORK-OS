@@ -33,6 +33,8 @@ from app.modules.ledger.historical import router as historical_router
 from app.modules import accountant_pack, analytics, coffee, evidence, foundation, ledger, projects, treasury
 from app.modules.business_bridge.router import router as business_bridge_router
 from app.modules.data_rebuild.router import router as data_rebuild_router
+from app.modules.tax_integration.router import router as tax_integration_source_router
+from fastapi import APIRouter
 from app.modules.foundation.deps import CurrentUser, get_current_user, get_session_profile, require_roles
 
 ROADMAP_STAGES = [
@@ -273,6 +275,19 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             "db_pool": pool_snapshot(db, settings),
             "latency": recent_latency(),
         }
+
+    # Expose only provider read endpoints until the local workflow migrations are deployed.
+    tax_read_router = APIRouter()
+    allowed_tax_reads = {"/api/v1/tax-integration/cloud-finance/periods",
+                         "/api/v1/tax-integration/cloud-finance/trial-balance",
+                         "/api/v1/tax-integration/cloud-finance/reports/{kind}",
+                         "/api/v1/tax-integration/cloud-finance/voucher-detail",
+                         "/api/v1/tax-integration/cloud-finance/invoice-preview"}
+    tax_read_router.routes.extend(route for route in tax_integration_source_router.routes
+                                  if (route.path in allowed_tax_reads and route.methods == {"GET"})
+                                  or (route.path == "/api/v1/tax-integration/cloud-finance/invoice-confirm"
+                                      and route.methods == {"POST"}))
+    app.include_router(tax_read_router)
 
     for module_router in (
         foundation.router,

@@ -1,0 +1,397 @@
+"""Local tax workflow. No network write or live mode is implemented."""
+from decimal import Decimal, ROUND_HALF_UP
+from typing import Literal
+
+from fastapi import APIRouter, Depends, Query
+from pydantic import BaseModel, Field, model_validator
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.core.database import get_db
+from app.core.config import get_settings
+from app.core.errors import AppError
+from app.modules.foundation.deps import CurrentUser, require_roles
+from app.modules.foundation.models import Entity, Party
+from app.modules.foundation.service import write_audit_log
+from app.modules.projects.models import ExhibitionContract, ExhibitionProject, ExhibitionInvoiceLink
+from app.modules.coffee.models import SalesOrderLedger
+from app.modules.business_bridge.models import alloc, classify
+from app.modules.treasury.models import Invoice
+from .models import TaxConnection, TaxIssueRequest, TaxSyncJob, TaxVerification, TaxBankAccountMapping
+from app.modules.treasury.models import BankAccount
+from . import lemon_read, bank_reconciliation as bank_reconciliation_service
+from .lemon_read import read_finance, read_report, read_voucher_detail
+from . import cloud_invoice_import
+from app.modules.evidence.router import get_storage
+from app.core.storage import StorageBackend
+
+router = APIRouter(prefix="/api/v1/tax-integration", tags=["tax-integration"])
+READ = ("owner", "finance_approver", "finance_clerk", "viewer", "auditor")
+WRITE = ("owner", "finance_approver", "finance_clerk")
+CENT = Decimal("0.01")
+
+
+class Line(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+    net: Decimal = Field(gt=0, max_digits=16, decimal_places=2)
+    rate: Decimal = Field(ge=0, le=1, max_digits=6, decimal_places=4)
+
+
+class IssueIn(BaseModel):
+    entity_id: int
+    idempotency_key: str = Field(min_length=16, max_length=128)
+    source_type: Literal["exhibition_contract", "coffee_order"]
+    source_id: int
+    buyer_name: str = Field(min_length=1, max_length=128)
+    buyer_tax_id: str = Field(default="", max_length=64)
+    invoice_type: Literal["数电普通发票", "数电专用发票"]
+    lines: list[Line] = Field(min_length=1, max_length=100)
+
+    @model_validator(mode="after")
+    def validate_buyer(self):
+        if not self.buyer_name.strip() or any(not x.name.strip() for x in self.lines):
+            raise ValueError("购方名称和明细名称不能为空")
+        if self.invoice_type == "数电专用发票" and not self.buyer_tax_id.strip():
+            raise ValueError("专票需要购方税号")
+        return self
+
+
+def calculated(lines):
+    result = []
+    for line in lines:
+        tax = (line.net * line.rate).quantize(CENT, rounding=ROUND_HALF_UP)
+        result.append({"name": line.name.strip(), "net": str(line.net), "rate": str(line.rate),
+                       "tax": str(tax), "total": str(line.net + tax)})
+    return result, sum((Decimal(x["total"]) for x in result), Decimal(0))
+
+
+def audit(db, actor, action, resource):
+    write_audit_log(db, actor_user_id=actor.id, actor_username=actor.username,
+                    action=action, resource_type="tax_integration", resource_id=resource,
+                    ip_address=actor.ip_address)
+
+
+def entity_check(db, entity_id):
+    entity = db.get(Entity, entity_id)
+    if not entity or not entity.is_active:
+        raise AppError("ENTITY_INVALID", "经营主体不存在或已停用", status_code=422)
+    return entity
+
+
+@router.get("/cloud-finance/periods")
+def cloud_periods(entity_id: int, db: Session = Depends(get_db), _: CurrentUser = Depends(require_roles(*READ))):
+    return read_finance(entity_check(db, entity_id))
+
+
+@router.get("/cloud-finance/trial-balance")
+def cloud_trial_balance(entity_id: int, period_id: int, db: Session = Depends(get_db),
+                        _: CurrentUser = Depends(require_roles(*READ))):
+    return read_finance(entity_check(db, entity_id), period_id)
+
+
+@router.get("/cloud-finance/reports/{kind}")
+def cloud_report(kind: Literal["vouchers", "bank", "purchase", "sales", "general", "detail"],
+                 entity_id: int, period_id: int, page: int = Query(default=1, ge=1, le=10000),
+                 bank_id: str | None = Query(default=None, max_length=64),
+                 db: Session = Depends(get_db), _: CurrentUser = Depends(require_roles(*READ))):
+    result = read_report(entity_check(db, entity_id), kind, period_id, page, bank_id)
+    if kind in ("purchase", "sales"):
+        rows = result["rows"]
+        numbers = {r["发票号码"].strip() for r in rows if r.get("发票号码", "").strip()}
+        records = db.execute(select(Invoice.invoice_no, Invoice.total_amount).where(
+            Invoice.entity_id == entity_id,
+            Invoice.direction == ("input" if kind == "purchase" else "output"),
+            Invoice.invoice_no.in_(numbers))).all() if numbers else []
+        local = {}
+        for number, total in records:
+            local.setdefault(number, []).append(total)
+        for row in rows:
+            number = row.get("发票号码", "").strip()
+            matches = local.get(number, [])
+            if not number:
+                row["本地核对"] = "缺少号码"
+            elif not matches:
+                row["本地核对"] = "本地未找到"
+            elif len(matches) > 1:
+                row["本地核对"] = "本地号码重复，待核对"
+            else:
+                try:
+                    cloud_total = Decimal(row["价税合计"].replace(",", "").strip())
+                    if not cloud_total.is_finite():
+                        raise ValueError("invalid total")
+                    row["本地核对"] = "金额一致" if cloud_total == matches[0] else "金额差异"
+                except (KeyError, ArithmeticError, ValueError):
+                    row["本地核对"] = "号码匹配，金额待核对"
+    return result
+
+
+@router.get("/cloud-finance/voucher-detail")
+def cloud_voucher_detail(entity_id: int, period_id: int, voucher_id: int,
+                         page: int = Query(default=1, ge=1, le=10000),
+                         db: Session = Depends(get_db), _: CurrentUser = Depends(require_roles(*READ))):
+    return read_voucher_detail(entity_check(db, entity_id), period_id, voucher_id, page)
+
+
+@router.get("/cloud-finance/invoice-preview")
+def cloud_invoice_preview(entity_id: int, period_id: int, direction: Literal["input", "output"],
+                          number: str = Query(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9-]+$"),
+                          db: Session = Depends(get_db), _: CurrentUser = Depends(require_roles(*READ))):
+    snapshot, digest, existing = cloud_invoice_import.preview(
+        db, entity_check(db, entity_id), direction, period_id, number)
+    return {"snapshot": snapshot, "digest": digest, "existing_id": existing}
+
+
+class CloudInvoiceConfirm(BaseModel):
+    entity_id: int
+    period_id: int
+    direction: Literal["input", "output"]
+    number: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9-]+$")
+    digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+    confirmed: bool = False
+
+
+@router.post("/cloud-finance/invoice-confirm")
+def cloud_invoice_confirm(payload: CloudInvoiceConfirm, db: Session = Depends(get_db),
+                          storage: StorageBackend = Depends(get_storage),
+                          actor: CurrentUser = Depends(require_roles(*WRITE))):
+    if not payload.confirmed:
+        raise AppError("CONFIRM_REQUIRED", "请先确认发票预览", status_code=422)
+    return cloud_invoice_import.confirm(db, storage, entity_check(db, payload.entity_id),
+        payload.direction, payload.period_id, payload.number, payload.digest, actor)
+
+
+def source_info(db, entity_id, kind, source_id, lock=False):
+    if kind == "exhibition_contract":
+        q = select(ExhibitionContract, ExhibitionProject).join(
+            ExhibitionProject, ExhibitionProject.id == ExhibitionContract.project_id
+        ).where(ExhibitionContract.id == source_id, ExhibitionProject.entity_id == entity_id,
+                ExhibitionContract.direction == "income", ExhibitionContract.status.in_(("signed", "performing", "completed")))
+        if lock:
+            q = q.with_for_update(of=ExhibitionContract)
+        pair = db.execute(q).first()
+        if not pair:
+            raise AppError("SOURCE_INVALID", "收入合同不存在或主体不匹配", status_code=404)
+        contract, project = pair
+        party = db.get(Party, contract.party_id) if contract.party_id else None
+        issued = db.scalar(select(func.coalesce(func.sum(classify.c.net + classify.c.tax), 0))
+            .select_from(ExhibitionInvoiceLink).join(classify, classify.c.id == ExhibitionInvoiceLink.claim_id)
+            .join(alloc, alloc.c.id == classify.c.allocation_id).join(Invoice, Invoice.id == alloc.c.invoice_id)
+            .where(ExhibitionInvoiceLink.contract_id == source_id, classify.c.active.is_(True),
+                   alloc.c.active.is_(True), Invoice.direction == "output", Invoice.tax_status != "void"))
+        return {"id": contract.id, "label": contract.contract_no + " · " + contract.name,
+                "gross": contract.gross_amount, "issued": issued, "project_id": project.id,
+                "buyer_name": party.name if party else "", "buyer_tax_id": (party.tax_id or "") if party else ""}
+    q = select(SalesOrderLedger).where(SalesOrderLedger.id == source_id, SalesOrderLedger.entity_id == entity_id)
+    if lock:
+        q = q.with_for_update()
+    order = db.scalar(q)
+    if not order:
+        raise AppError("SOURCE_INVALID", "销售单不存在或主体不匹配", status_code=404)
+    # Sales ledger does not establish a B2B buyer or reliable invoice allocation.
+    # Require explicit reconciliation before permitting an issuance workflow.
+    raise AppError("COFFEE_MAPPING_REQUIRED", "咖啡销售单尚无可靠的购方及开票分配映射，请先完成映射", status_code=409)
+
+
+def present(row):
+    return {"id": row.id, "entity_id": row.entity_id, "source_type": row.source_type,
+            "source_id": row.source_id, "buyer_name": row.buyer_name, "buyer_tax_id": row.buyer_tax_id,
+            "invoice_type": row.invoice_type, "lines": row.lines, "total": str(row.total),
+            "status": row.status, "created_at": row.created_at}
+
+
+@router.get("/status")
+def status(_: CurrentUser = Depends(require_roles(*READ))):
+    cfg = get_settings()
+    return {"mode": "mock", "live_enabled": False, "provider_connected": False,
+            "cloud_finance_read_configured": cfg.app_env == "development" and cfg.lemonclaw_read_enabled,
+            "message": "开票与采票为本地演练；云财务只读连接单独验证"}
+
+
+@router.get("/sources")
+def sources(entity_id: int, db: Session = Depends(get_db), _: CurrentUser = Depends(require_roles(*READ))):
+    entity_check(db, entity_id)
+    rows = db.execute(select(ExhibitionContract).join(ExhibitionProject,
+        ExhibitionProject.id == ExhibitionContract.project_id).where(
+        ExhibitionProject.entity_id == entity_id, ExhibitionContract.direction == "income",
+        ExhibitionContract.status.in_(("signed", "performing", "completed")))
+        .order_by(ExhibitionContract.id.desc()).limit(200)).scalars()
+    return [{"id": r.id, "label": r.contract_no + " · " + r.name} for r in rows]
+
+
+@router.get("/sources/{source_id}")
+def source_detail(source_id: int, entity_id: int, db: Session = Depends(get_db),
+                  _: CurrentUser = Depends(require_roles(*READ))):
+    info = source_info(db, entity_id, "exhibition_contract", source_id)
+    return {**info, "gross": str(info["gross"]), "issued": str(info["issued"])}
+
+
+@router.get("/requests")
+def requests(entity_id: int, db: Session = Depends(get_db), _: CurrentUser = Depends(require_roles(*READ))):
+    return [present(r) for r in db.scalars(select(TaxIssueRequest).where(
+        TaxIssueRequest.entity_id == entity_id).order_by(TaxIssueRequest.id.desc()).limit(200))]
+
+
+@router.post("/requests")
+def draft(payload: IssueIn, db: Session = Depends(get_db), actor: CurrentUser = Depends(require_roles(*WRITE))):
+    entity_check(db, payload.entity_id)
+    # Serialize same-key retries and lock the source when checking its remaining amount.
+    db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(payload.idempotency_key, 0))))
+    old = db.scalar(select(TaxIssueRequest).where(TaxIssueRequest.idempotency_key == payload.idempotency_key))
+    lines, total = calculated(payload.lines)
+    if old:
+        if (old.entity_id, old.source_type, old.source_id, old.buyer_name, old.buyer_tax_id,
+            old.invoice_type, old.lines) != (payload.entity_id, payload.source_type, payload.source_id,
+            payload.buyer_name.strip(), payload.buyer_tax_id.strip(), payload.invoice_type, lines):
+            raise AppError("KEY_CONFLICT", "该请求编号已用于其他资料", status_code=409)
+        return present(old)
+    info = source_info(db, payload.entity_id, payload.source_type, payload.source_id, lock=True)
+    if total > info["gross"] - info["issued"]:
+        raise AppError("OVER_LIMIT", "本次金额超过合同剩余可开金额", status_code=409)
+    row = TaxIssueRequest(entity_id=payload.entity_id, idempotency_key=payload.idempotency_key,
+        source_type=payload.source_type, source_id=payload.source_id, buyer_name=payload.buyer_name.strip(),
+        buyer_tax_id=payload.buyer_tax_id.strip(), invoice_type=payload.invoice_type, lines=lines,
+        total=total, status="draft", created_by=actor.id)
+    db.add(row)
+    db.flush()
+    audit(db, actor, "tax.draft", row.id)
+    db.commit()
+    return present(row)
+
+
+class Confirm(BaseModel):
+    confirmed: bool
+
+
+@router.post("/requests/{request_id}/simulate")
+def simulate(request_id: int, payload: Confirm, db: Session = Depends(get_db),
+             actor: CurrentUser = Depends(require_roles("owner", "finance_approver"))):
+    row = db.scalar(select(TaxIssueRequest).where(TaxIssueRequest.id == request_id).with_for_update())
+    if not row:
+        raise AppError("NOT_FOUND", "申请不存在", status_code=404)
+    if not payload.confirmed:
+        raise AppError("CONFIRM_REQUIRED", "请先确认当前资料", status_code=422)
+    if row.status == "mock_completed":
+        return present(row)
+    if row.status != "draft":
+        raise AppError("INVALID_STATE", "申请状态不可演练", status_code=409)
+    info = source_info(db, row.entity_id, row.source_type, row.source_id, lock=True)
+    if row.total > info["gross"] - info["issued"]:
+        raise AppError("OVER_LIMIT", "合同剩余金额已变化，请重新核对", status_code=409)
+    row.status = "mock_completed"
+    row.confirmed_by = actor.id
+    audit(db, actor, "tax.simulate", row.id)
+    db.commit()
+    return present(row)
+
+
+class VerifyIn(BaseModel):
+    entity_id: int
+    invoice_no: str = Field(min_length=1, max_length=64)
+
+
+@router.post("/verify-local")
+def verify_local(payload: VerifyIn, db: Session = Depends(get_db), actor: CurrentUser = Depends(require_roles(*WRITE))):
+    entity_check(db, payload.entity_id)
+    duplicate = bool(db.scalar(select(Invoice.id).where(Invoice.entity_id == payload.entity_id,
+                                                        Invoice.invoice_no == payload.invoice_no.strip()).limit(1)))
+    row = TaxVerification(entity_id=payload.entity_id, invoice_no=payload.invoice_no.strip(),
+                          local_duplicate=duplicate, verify_status="not_verified", verified_by=actor.id)
+    db.add(row)
+    db.flush()
+    audit(db, actor, "tax.verify_local", row.id)
+    db.commit()
+    return {"id": row.id, "local_duplicate": duplicate, "verify_status": "not_verified"}
+
+
+class SyncIn(BaseModel):
+    entity_id: int
+    period_ym: str = Field(pattern=r"^\d{4}-(0[1-9]|1[0-2])$")
+    direction: Literal["input", "output", "all"]
+
+
+@router.post("/sync-mock")
+def sync_mock(payload: SyncIn, db: Session = Depends(get_db), actor: CurrentUser = Depends(require_roles(*WRITE))):
+    entity_check(db, payload.entity_id)
+    row = TaxSyncJob(entity_id=payload.entity_id, period_ym=payload.period_ym,
+                     direction=payload.direction, status="mock_completed", triggered_by=actor.id)
+    db.add(row)
+    db.flush()
+    audit(db, actor, "tax.sync_mock", row.id)
+    db.commit()
+    return {"id": row.id, "status": row.status, "fetched": 0, "message": "演练任务，无外部数据"}
+
+
+@router.get("/sync-jobs")
+def sync_jobs(entity_id: int, db: Session = Depends(get_db), _: CurrentUser = Depends(require_roles(*READ))):
+    return [{"id": r.id, "period_ym": r.period_ym, "direction": r.direction, "status": r.status}
+            for r in db.scalars(select(TaxSyncJob).where(TaxSyncJob.entity_id == entity_id)
+                                .order_by(TaxSyncJob.id.desc()).limit(100))]
+
+
+class BankMappingIn(BaseModel):
+    entity_id: int
+    cloud_account_id: str = Field(min_length=1, max_length=64)
+    bank_account_id: int
+    confirmed: bool = False
+
+
+@router.get("/cloud-finance/bank-mappings")
+def bank_mappings(entity_id: int, db: Session = Depends(get_db), _: CurrentUser = Depends(require_roles(*READ))):
+    entity = entity_check(db, entity_id)
+    cloud = lemon_read.read_bank_accounts(entity)
+    key = lemon_read.book_fingerprint()
+    mappings = db.scalars(select(TaxBankAccountMapping).where(
+        TaxBankAccountMapping.entity_id == entity_id, TaxBankAccountMapping.book_key == key))
+    local = db.scalars(select(BankAccount).where(BankAccount.entity_id == entity_id, BankAccount.is_active.is_(True)))
+    return {"cloud": cloud, "local": [{"id": a.id, "name": a.account_name, "currency": a.currency_code}
+            for a in local], "mappings": [{"cloud_id": m.cloud_account_id, "local_id": m.bank_account_id}
+            for m in mappings]}
+
+
+@router.post("/cloud-finance/bank-mappings")
+def save_bank_mapping(payload: BankMappingIn, db: Session = Depends(get_db),
+                      actor: CurrentUser = Depends(require_roles("owner", "finance_approver"))):
+    if not payload.confirmed:
+        raise AppError("CONFIRM_REQUIRED", "请先确认两个账户属于同一银行账户及币别", status_code=422)
+    entity = entity_check(db, payload.entity_id)
+    cloud = lemon_read.read_bank_accounts(entity)
+    if not any(a["id"] == payload.cloud_account_id for a in cloud):
+        raise AppError("LEMON_BANK_INVALID", "云端账户不属于当前账套", status_code=422)
+    db.execute(select(Entity.id).where(Entity.id == entity.id).with_for_update())
+    local = db.get(BankAccount, payload.bank_account_id)
+    if not local or local.entity_id != entity.id or not local.is_active:
+        raise AppError("BANK_INVALID", "本地账户不存在或不属于该主体", status_code=422)
+    key = lemon_read.book_fingerprint()
+    existing = db.scalar(select(TaxBankAccountMapping).where(TaxBankAccountMapping.entity_id == entity.id,
+        TaxBankAccountMapping.book_key == key, TaxBankAccountMapping.cloud_account_id == payload.cloud_account_id))
+    conflict = db.scalar(select(TaxBankAccountMapping).where(TaxBankAccountMapping.entity_id == entity.id,
+        TaxBankAccountMapping.book_key == key, TaxBankAccountMapping.bank_account_id == local.id))
+    if conflict and conflict.cloud_account_id != payload.cloud_account_id:
+        raise AppError("BANK_MAPPING_CONFLICT", "本地账户已映射到其他云端账户", status_code=409)
+    if not existing:
+        existing = TaxBankAccountMapping(entity_id=entity.id, book_key=key, cloud_account_id=payload.cloud_account_id)
+        db.add(existing)
+    existing.bank_account_id = local.id
+    existing.updated_by = actor.id
+    db.flush()
+    audit(db, actor, "tax.bank_mapping", existing.id)
+    db.commit()
+    return {"cloud_id": existing.cloud_account_id, "local_id": existing.bank_account_id}
+
+
+@router.get("/cloud-finance/bank-reconciliation")
+def bank_reconciliation(entity_id: int, period_id: int, bank_id: str = Query(max_length=64),
+                        page: int = Query(default=1, ge=1, le=10000), db: Session = Depends(get_db),
+                        _: CurrentUser = Depends(require_roles(*READ))):
+    entity = entity_check(db, entity_id)
+    key = lemon_read.book_fingerprint()
+    mapping = db.scalar(select(TaxBankAccountMapping).where(TaxBankAccountMapping.entity_id == entity_id,
+        TaxBankAccountMapping.book_key == key, TaxBankAccountMapping.cloud_account_id == bank_id))
+    if not mapping:
+        raise AppError("BANK_MAPPING_REQUIRED", "请先确认云端与本地银行账户映射", status_code=409)
+    local = db.get(BankAccount, mapping.bank_account_id)
+    if not local or not local.is_active or local.entity_id != entity_id:
+        raise AppError("BANK_INVALID", "本地账户已停用或主体不匹配", status_code=409)
+    result = read_report(entity, "bank", period_id, page, bank_id)
+    result["rows"] = bank_reconciliation_service.compare(db, entity_id, local, result["rows"])
+    return result
