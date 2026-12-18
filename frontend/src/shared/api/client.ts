@@ -44,6 +44,8 @@ export function notifyIfSessionExpired(status: number, url: string): void {
 }
 
 export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
+  window.dispatchEvent(new Event("workos:request-start"));
+  try {
   const response = await fetch(url, {
     credentials: "include",
     ...init,
@@ -80,6 +82,9 @@ export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   }
 
   return payload as T;
+  } finally {
+    window.dispatchEvent(new Event("workos:request-end"));
+  }
 }
 
 export const systemApi = {

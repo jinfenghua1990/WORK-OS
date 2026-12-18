@@ -1,3 +1,4 @@
+import { PageLoading } from "../shared/components/RequestActivity";
 import InvoiceTasks from "./InvoiceTasks";
 import { CheckCircleOutlined, CloseOutlined, DownOutlined, LogoutOutlined, RightOutlined, SearchOutlined } from "@ant-design/icons";
 import { Component, Fragment, lazy, type ReactNode, Suspense, useCallback, useEffect, useMemo, useState } from "react";
@@ -532,7 +533,7 @@ function AuthenticatedWorkbench({
 
           <main className="wos-main">
             <div className="wos-page-container">
-              <Suspense fallback={<div role="status">{currentItem.label}</div>}>
+              <Suspense fallback={<PageLoading/>}>
                 <PageBoundary key={location.pathname}>{renderPage()}</PageBoundary>
               </Suspense>
             </div>

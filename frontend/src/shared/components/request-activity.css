@@ -1,0 +1,33 @@
+.wos-page-loading {
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 12px;
+  min-height: 180px;
+  color: var(--text-secondary, #64748b);
+}
+.wos-request-activity {
+  position: fixed;
+  z-index: 2000;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 3px;
+  overflow: hidden;
+  pointer-events: none;
+  background: rgba(37, 99, 235, .12);
+}
+.wos-request-activity i {
+  display: block;
+  width: 32%;
+  height: 100%;
+  background: #3b82f6;
+  animation: wos-request-slide 1.2s ease-in-out infinite;
+}
+@keyframes wos-request-slide {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(420%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .wos-request-activity i { animation: none; width: 100%; }
+}

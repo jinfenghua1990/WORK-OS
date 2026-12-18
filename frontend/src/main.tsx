@@ -1,3 +1,4 @@
+import { RequestActivity } from "./shared/components/RequestActivity";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { ConfigProvider } from "antd";
@@ -26,6 +27,7 @@ function render(initialUser: UserProfile | null) {
         components: { Table: { fontSize: 13, headerBg: "#e8eef7", headerColor: "#0f172a", headerBorderRadius: 0, cellPaddingBlock: 6, cellPaddingInline: 10, rowSelectedBg: "#dbeafe", rowHoverBg: "#eff6ff" }, Modal: { titleFontSize: 16 }, Tabs: { titleFontSize: 13 }, Button: { fontWeight: 500 } }
       }}>
         <PageBoundary>
+          <RequestActivity />
           <App initialUser={initialUser} />
         </PageBoundary>
       </ConfigProvider>

@@ -1,4 +1,5 @@
 import { FileUploadButton } from "../../shared/components/FileUpload";
+import { PageLoading } from "../../shared/components/RequestActivity";
 import { isLocalQueueAvailable, submitImportFiles } from "../../app/InvoiceTasks";
 import {
   BankOutlined,
@@ -1186,7 +1187,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
         <div ref={tableAnchorRef}>
           <div className="wos-toolbar"><span>按上传原表列名及顺序显示 · 不同表头分组 · 双击查看认领及核算详情</span></div>
           <div className="wos-table-wrap" style={{maxHeight:tableMaxHeight,overflow:"auto"}}>
-            {loading && <div style={{padding:12}}>正在加载流水…</div>}
+            {loading && <PageLoading label="正在加载银行流水…"/>}
             {!loading && !sourceGroups.length && <div style={{padding:24,textAlign:"center"}}>暂无匹配的银行流水</div>}
             {sourceGroups.map(([key,group]) => {
               const selectCol = bankColumns.find(c=>c.key==="select");
