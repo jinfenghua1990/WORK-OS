@@ -56,13 +56,17 @@ export function MasterDataPage({ onNotify }: NotifyProps) {
     void loadAll();
   }, [loadAll]);
 
+  const [submitting, setSubmitting] = useState(false);
+
   const handleCreateEntity = async (ev: FormEvent) => {
     ev.preventDefault();
+    if (submitting) return;
     const normalizedTaxId = entTaxId.replace(/[^A-Za-z0-9]/g, "").toUpperCase();
     if (normalizedTaxId.length < 2 || normalizedTaxId.length > 32) {
       onNotify("请输入有效的纳税人识别号（2-32位）");
       return;
     }
+    setSubmitting(true);
     try {
       await l1Api.createEntity({
         code: normalizedTaxId,
@@ -78,11 +82,15 @@ export function MasterDataPage({ onNotify }: NotifyProps) {
       await loadAll();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "创建主体失败");
+    } finally {
+      setSubmitting(false);
     }
   };
 
   const handleCreateParty = async (ev: FormEvent) => {
     ev.preventDefault();
+    if (submitting) return;
+    setSubmitting(true);
     try {
       await l1Api.createParty({
         code: partyCode,
@@ -99,6 +107,8 @@ export function MasterDataPage({ onNotify }: NotifyProps) {
       await loadAll();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "创建往来单位失败");
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -347,8 +357,12 @@ export function DictionariesPage({ onNotify }: NotifyProps) {
     void loadAll();
   }, [loadAll]);
 
+  const [taxSubmitting, setTaxSubmitting] = useState(false);
+
   const handleAddTax = async (ev: FormEvent) => {
     ev.preventDefault();
+    if (taxSubmitting) return;
+    setTaxSubmitting(true);
     try {
       await l1Api.createTaxRate({
         code: taxCode,
@@ -364,6 +378,8 @@ export function DictionariesPage({ onNotify }: NotifyProps) {
       await loadAll();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "新增税率失败");
+    } finally {
+      setTaxSubmitting(false);
     }
   };
 

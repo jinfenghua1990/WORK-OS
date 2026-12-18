@@ -304,7 +304,7 @@ def update_direct_goods_receipt(
     if not gr:
         raise AppError("RECEIPT_NOT_FOUND", "入库单不存在", status_code=404)
     require_direct_receipt(gr)
-    if gr.status == "posted" and payload.model_fields_set == {"note"}:
+    if gr.status in ("posted", "reversed") and payload.model_fields_set == {"note"}:
         before = {"note": gr.note}
         if payload.note is not None:
             gr.note = payload.note.strip()
@@ -434,7 +434,7 @@ def confirm_direct_goods_receipt(db: Session, receipt_id: int, actor: CurrentUse
             continue
 
         unit_cost = quantize_price(ln.unit_cost)
-        line_cost = quantize_money(qty_rec * unit_cost)
+        line_cost = quantize_money(ln.line_cost_total) if ln.line_cost_total is not None else quantize_money(qty_rec * unit_cost)
         mv_no = _next_doc_no(db, "MOV", gr.receipt_date, InventoryMovement, "movement_no")
         db.add(
             InventoryMovement(

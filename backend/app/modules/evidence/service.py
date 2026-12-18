@@ -145,42 +145,50 @@ def archive_evidence_file(
     else:
         stored = storage.put_bytes(data, content_type=mime)
 
-    row = EvidenceFile(
-        entity_id=entity_id,
-        sha256=stored.sha256,
-        storage_backend=stored.backend,
-        object_key=stored.object_key,
-        original_filename=filename[:255],
-        content_type=(content_type or "application/octet-stream")[:128],
-        byte_size=stored.byte_size,
-        file_category=file_category[:40],
-        uploaded_by=actor.id,
-        verified_at=datetime.now(timezone.utc),
-        **(period_metadata or {}),
-    )
-    db.add(row)
-    db.flush()
-    write_audit_log(
-        db,
-        actor_user_id=actor.id,
-        actor_username=actor.username,
-        action="evidence.upload",
-        resource_type="evidence_file",
-        resource_id=row.id,
-        after_snapshot={
-            "sha256": row.sha256,
-            "filename": row.original_filename,
-            "byte_size": row.byte_size,
-            "category": row.file_category,
-            "storage_backend": row.storage_backend,
-            "period_code": row.period_code,
-            "period_source": row.period_source,
-        },
-        ip_address=actor.ip_address,
-    )
-    if commit:
-        db.commit()
-        db.refresh(row)
+    try:
+        row = EvidenceFile(
+            entity_id=entity_id,
+            sha256=stored.sha256,
+            storage_backend=stored.backend,
+            object_key=stored.object_key,
+            original_filename=filename[:255],
+            content_type=(content_type or "application/octet-stream")[:128],
+            byte_size=stored.byte_size,
+            file_category=file_category[:40],
+            uploaded_by=actor.id,
+            verified_at=datetime.now(timezone.utc),
+            **(period_metadata or {}),
+        )
+        db.add(row)
+        db.flush()
+        write_audit_log(
+            db,
+            actor_user_id=actor.id,
+            actor_username=actor.username,
+            action="evidence.upload",
+            resource_type="evidence_file",
+            resource_id=row.id,
+            after_snapshot={
+                "sha256": row.sha256,
+                "filename": row.original_filename,
+                "byte_size": row.byte_size,
+                "category": row.file_category,
+                "storage_backend": row.storage_backend,
+                "period_code": row.period_code,
+                "period_source": row.period_source,
+            },
+            ip_address=actor.ip_address,
+        )
+        if commit:
+            db.commit()
+            db.refresh(row)
+    except Exception:
+        if not stored.deduplicated:
+            try:
+                storage.delete_object(stored.object_key)
+            except Exception:
+                pass
+        raise
     return row, False
 
 

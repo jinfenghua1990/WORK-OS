@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -86,9 +88,17 @@ class LocalStorageBackend:
                 byte_size=len(data),
                 deduplicated=True,
             )
-        tmp_path = target.with_suffix(".tmp")
-        tmp_path.write_bytes(data)
-        tmp_path.replace(target)
+        fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{digest[:12]}.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+            os.replace(tmp_name, target)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
         return StoredObject(
             sha256=digest,
             backend=self.backend_name,

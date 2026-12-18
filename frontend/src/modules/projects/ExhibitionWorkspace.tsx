@@ -1,7 +1,7 @@
 import { FileDropZone, FileUploadButton } from "../../shared/components/FileUpload";
 import { Alert, Button, Card, Col, Form, Input, Modal, Row, Select, Space, Table, Tabs, Tag, Upload } from "antd";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { apiFetch } from "../../shared/api/client";
+import { apiFetch, notifyIfSessionExpired } from "../../shared/api/client";
 import { ContractGap, ContractProgress, type MeetingIssue } from "./MeetingDashboard";
 import { ProjectCostPanel } from "./ProjectCostPanel";
 import { ProjectOverviewPanel, type SessionItem } from "./ProjectOverviewPanel";
@@ -365,9 +365,17 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
         if(contractPdfFile&&savedContract){
           try{
             const fd=new FormData();fd.append("file",contractPdfFile);
-            const response=await fetch(base+"/contracts/"+String(savedContract.id)+"/attachments",{method:"POST",body:fd});
-            if(!response.ok)throw new Error("上传失败");
-          }catch{saveWarning="合同已保存，但 PDF 原件归档失败；请在合同附件中重新上传。";}
+            const uploadUrl=base+"/contracts/"+String(savedContract.id)+"/attachments";
+            const response=await fetch(uploadUrl,{method:"POST",credentials:"include",body:fd});
+            notifyIfSessionExpired(response.status,uploadUrl);
+            if(!response.ok){
+              const err=await response.json().catch(()=>({})) as {message?:string;detail?:string};
+              throw new Error(err.message||err.detail||`HTTP ${response.status}`);
+            }
+          }catch(uploadErr){
+            const reason=uploadErr instanceof Error&&uploadErr.message?`（${uploadErr.message}）`:"";
+            saveWarning=`合同已保存，但 PDF 原件归档失败${reason}；请在合同附件中重新上传。`;
+          }
         }else if(contractPdfFile){saveWarning="合同已保存，但未能确认合同编号，PDF 原件未归档；请在合同附件中重新上传。";}
       }else if(detail&&modal==="payment"){
         await write(base+"/projects/"+detail.id+"/payments",v);
@@ -516,9 +524,10 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
     const lines=source.map(p=>{
       return [projectStatusView(p).label,p.project_no,p.starts_on??"",weekdayOf(p.starts_on),timeOf(p.start_time),timeOf(p.end_time),p.session_count??0,placeText(p.city,p.venue),p.name,p.customer_name??"",p.association_name??"",projectTypeLabel(p.project_type,p.meeting_mode),p.contract_income??"0",p.actual_expense??"0",p.contract_count??0,p.invoice_count??0,p.note??""];
     });
-    const csv=[header,...lines].map(r=>r.map(c=>`"${String(c??"").replace(/"/g,'""')}"`).join(",")).join("\r\n");
+    const safeCell=(c:unknown)=>{const s=String(c??"");const guarded=/^[\s]*[=+\-@]/.test(s)?`'${s}`:s;return `"${guarded.replace(/"/g,'""')}"`;};
+    const csv=[header,...lines].map(r=>r.map(safeCell).join(",")).join("\r\n");
     const url=URL.createObjectURL(new Blob(["\ufeff"+csv],{type:"text/csv;charset=utf-8;"}));
-    const link=document.createElement("a");link.href=url;link.download="会务清单.csv";link.click();URL.revokeObjectURL(url);
+    const link=document.createElement("a");link.href=url;link.download="会务清单.csv";link.click();window.setTimeout(()=>URL.revokeObjectURL(url),1000);
     setNotice(`已导出 ${source.length} 个项目`);
   }
   async function importLedger(file:File){

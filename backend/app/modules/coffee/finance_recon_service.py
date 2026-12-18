@@ -424,6 +424,7 @@ def build_reconciliation_detail(
     preloaded_purchase_cost: Decimal | None = None,
 ) -> FinanceReconciliationDetailOut:
     if auto_refresh and actor is not None:
+        _require_finance_write(actor)
         run_conservative_auto_match(db, source, actor.id)
         preloaded_links = None
 
@@ -452,37 +453,41 @@ def build_reconciliation_detail(
     payer = db.get(Party, source.payer_party_id) if source.payer_party_id else None
     personal_payer_id = payer.id if payer and ("employee" in payer.party_roles or payer.employee_user_id is not None) else None
 
-    # Preload party names if needed
+    # Preload linked targets in 4 batched queries instead of per-link db.get() N+1
     party_ids: set[int] = set()
-    pa_map: dict[int, PersonalAdvance] = {}
-    oe_map: dict[int, OperatingExpense] = {}
-    inv_map: dict[int, Invoice] = {}
-    bt_map: dict[int, BankTransaction] = {}
+    pa_ids = {lk.target_id for lk in links if lk.link_kind == "personal_advance"}
+    oe_ids = {lk.target_id for lk in links if lk.link_kind == "operating_expense"}
+    inv_ids = {lk.target_id for lk in links if lk.link_kind == "invoice"}
+    bt_ids = {lk.target_id for lk in links if lk.link_kind == "bank_tx"}
 
-    for lk in links:
-        if lk.link_kind == "personal_advance":
-            obj = db.get(PersonalAdvance, lk.target_id)
-            if obj:
-                pa_map[obj.id] = obj
-                party_ids.add(obj.employee_party_id)
-        elif lk.link_kind == "operating_expense":
-            obj = db.get(OperatingExpense, lk.target_id)
-            if obj:
-                oe_map[obj.id] = obj
-                if obj.party_id:
-                    party_ids.add(obj.party_id)
-        elif lk.link_kind == "invoice":
-            obj = db.get(Invoice, lk.target_id)
-            if obj:
-                inv_map[obj.id] = obj
-                if obj.party_id:
-                    party_ids.add(obj.party_id)
-        elif lk.link_kind == "bank_tx":
-            obj = db.get(BankTransaction, lk.target_id)
-            if obj:
-                bt_map[obj.id] = obj
-                if obj.party_id:
-                    party_ids.add(obj.party_id)
+    pa_map: dict[int, PersonalAdvance] = (
+        {o.id: o for o in db.scalars(select(PersonalAdvance).where(PersonalAdvance.id.in_(pa_ids))).all()}
+        if pa_ids else {}
+    )
+    oe_map: dict[int, OperatingExpense] = (
+        {o.id: o for o in db.scalars(select(OperatingExpense).where(OperatingExpense.id.in_(oe_ids))).all()}
+        if oe_ids else {}
+    )
+    inv_map: dict[int, Invoice] = (
+        {o.id: o for o in db.scalars(select(Invoice).where(Invoice.id.in_(inv_ids))).all()}
+        if inv_ids else {}
+    )
+    bt_map: dict[int, BankTransaction] = (
+        {o.id: o for o in db.scalars(select(BankTransaction).where(BankTransaction.id.in_(bt_ids))).all()}
+        if bt_ids else {}
+    )
+
+    for obj in pa_map.values():
+        party_ids.add(obj.employee_party_id)
+    for obj in oe_map.values():
+        if obj.party_id:
+            party_ids.add(obj.party_id)
+    for obj in inv_map.values():
+        if obj.party_id:
+            party_ids.add(obj.party_id)
+    for obj in bt_map.values():
+        if obj.party_id:
+            party_ids.add(obj.party_id)
 
     pnames = _party_name_map(db, party_ids)
     settled_items = {pa_map[lk.target_id].employee_subledger_item_id for lk in links

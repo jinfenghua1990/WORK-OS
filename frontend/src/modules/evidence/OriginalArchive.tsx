@@ -2,6 +2,7 @@ import { FileUploadButton } from "../../shared/components/FileUpload";
 import { useEffect, useState } from "react";
 import { Modal, Pagination, Select, Spin } from "antd";
 import { DownloadOutlined, ReloadOutlined } from "@ant-design/icons";
+import { notifyIfSessionExpired } from "../../shared/api/client";
 import { l1Api, type ArchiveBatchItem, type EvidenceFileItem, type OriginalGrid } from "../../shared/api/l1";
 
 export type ArchiveCategory = "all" | "bank" | "input" | "output" | "other";
@@ -33,7 +34,9 @@ export function OriginalFileModal({file,onClose}:{file: EvidenceFileItem | null;
   useEffect(()=>{
     setUrl(null); if(!file || (!pdf&&!image))return;
     let ignore=false, objectUrl:string|undefined;setBusy(true);setError("");
-    fetch(`/api/v1/evidence/files/${file.id}/download`,{credentials:"include"}).then(async res=>{
+    const downloadUrl = `/api/v1/evidence/files/${file.id}/download`;
+    fetch(downloadUrl,{credentials:"include"}).then(async res=>{
+      notifyIfSessionExpired(res.status, downloadUrl);
       if(!res.ok)throw new Error("原件读取失败");
       const data=await res.blob(); if(ignore)return;
       objectUrl=URL.createObjectURL(pdf ? new Blob([data],{type:"application/pdf"}) : data);setUrl(objectUrl);

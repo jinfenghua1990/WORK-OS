@@ -80,7 +80,7 @@ OPS_WRITE_ROLES = ("owner", "finance_approver", "finance_clerk", "ops_clerk")
 
 
 @router.get("/status")
-def coffee_status(db: Session = Depends(get_db)) -> dict[str, object]:
+def coffee_status(_: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)) -> dict[str, object]:
     return {
         "module": "coffee",
         "layer": "L4",

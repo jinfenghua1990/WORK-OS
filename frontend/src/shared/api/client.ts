@@ -45,6 +45,7 @@ export function notifyIfSessionExpired(status: number, url: string): void {
 
 export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, {
+    credentials: "include",
     ...init,
     headers: {
       "Content-Type": "application/json",

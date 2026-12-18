@@ -3,7 +3,7 @@ import { FileDropZone } from "../../shared/components/FileUpload";
 import { Alert, Button, Checkbox, Input, Modal, Popover, Select, Space, Table, Tag, Tooltip } from "antd";
 import { InfoCircleOutlined } from "@ant-design/icons";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { apiFetch } from "../../shared/api/client";
+import { apiFetch, notifyIfSessionExpired } from "../../shared/api/client";
 import { l1Api, type BusinessLineItem, type EntityItem, type UserProfile } from "../../shared/api/l1";
 import { l3Api, type InvoiceDTO, type InvoiceLineDTO, type InvoiceRegisterDTO, type InvoiceImportPreview, type InvoiceImportBatch, type InvoiceImportRecord, type InvoicePreviewDTO } from "../../shared/api/l3";
 import { useLockedTableHeight } from "../../shared/hooks/useLockedTableHeight";
@@ -215,7 +215,8 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
     window.dispatchEvent(new Event('invoice:start'));setSending(true);setUploadOpen(false);onNotify("正在传送，可切换模块。收到接收提示后可关闭页签");
     try{
       const res=await queueRequest(direction,{method:"POST",body:data});
-      if(!res.ok)throw Error((await res.json()).message||"接收失败");
+      notifyIfSessionExpired(res.status,"/api/v1/treasury/invoice-queue/"+direction);
+      if(!res.ok){const body=await res.json().catch(()=>({}));throw Error(typeof body.message==="string"?body.message:`接收失败 (${res.status})`);}
       onNotify("后台已接收 "+files.length+" 份文件，可以关闭页签");
       window.dispatchEvent(new Event('invoice:refresh'));
     }catch(err){onNotify("文件接收未确认，请查看后台任务："+(err instanceof Error?err.message:"网络异常"))}
@@ -241,10 +242,17 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
     }finally{importLock.current=false;setUploading(false);setImportProgress("")}
   }
 
+  const faceReqRef = useRef(0);
   async function openFace(row:InvoiceDTO){
+    const reqId = ++faceReqRef.current;
     setFace({row,data:null,loading:true,error:""});
-    try{setFace({row,data:await l3Api.invoiceFacePreview(row.id),loading:false,error:""})}
-    catch(e){setFace({row,data:null,loading:false,error:e instanceof Error?e.message:"无法读取发票原件"})}
+    try{
+      const data = await l3Api.invoiceFacePreview(row.id);
+      if (reqId === faceReqRef.current) setFace({row,data,loading:false,error:""});
+    }
+    catch(e){
+      if (reqId === faceReqRef.current) setFace({row,data:null,loading:false,error:e instanceof Error?e.message:"无法读取发票原件"});
+    }
   }
 
   useEffect(()=>{

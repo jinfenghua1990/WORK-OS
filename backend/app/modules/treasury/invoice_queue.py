@@ -34,6 +34,8 @@ def queue():
         conn.close()
 
 def enqueue(files, uid, direction, entity):
+    if not files or len(files) > 50:
+        raise AppError("INVALID_FILE_COUNT", "单次请上传 1 至 50 份 XLSX 文件", status_code=422)
     ids = []
     with queue() as conn:
         for f in files:
@@ -86,10 +88,11 @@ def process(job):
 
 def run_one():
     with queue() as conn:
-        job = conn.execute("SELECT * FROM jobs WHERE state='queued' ORDER BY id LIMIT 1").fetchone()
+        job = conn.execute(
+            "UPDATE jobs SET state='running' WHERE id = (SELECT id FROM jobs WHERE state='queued' ORDER BY id LIMIT 1) AND state='queued' RETURNING *"
+        ).fetchone()
         if not job:
             return False
-        conn.execute("UPDATE jobs SET state='running' WHERE id=?",(job["id"],))
     try:
         detail = process(job)
         state = "done"
@@ -103,25 +106,30 @@ def run_one():
 
 def worker(stop):
     import os
-    if os.name != "nt":
-        return drain(stop)
-    import msvcrt
     folder = Path.home()/".workos"/"invoice-queue"
     folder.mkdir(parents=True, exist_ok=True)
     with (folder/"worker.lock").open("a+b") as lock:
         while not stop.is_set():
             try:
-                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError:
                 stop.wait(3)
                 continue
             return drain(stop)
 
 def drain(stop):
+    try:
+        with queue() as conn:
+            conn.execute("UPDATE jobs SET state='queued' WHERE state='running'")
+    except Exception:
+        logging.exception("Invoice queue startup recovery failed")
     while not stop.is_set():
         try:
-            with queue() as conn:
-                conn.execute("UPDATE jobs SET state='queued' WHERE state='running'")
             while not stop.is_set() and run_one():
                 pass
         except Exception:

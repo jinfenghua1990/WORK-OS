@@ -29,6 +29,7 @@ from app.modules.evidence.router import get_storage, upload_evidence_file
 
 ORIGINS = ("http://127.0.0.1:8086", "http://localhost:8086")
 ROLES = ("owner", "finance_approver", "finance_clerk", "ops_clerk")
+FINANCE_ROLES = ("owner", "finance_approver", "finance_clerk")
 TYPES = ("bank_statement", "sales_ledger")
 signal = threading.Event()
 
@@ -75,12 +76,33 @@ async def handle(job):
 
 
 def work(stop):
+    folder = Path.home() / ".workos" / "import-queue"
+    folder.mkdir(parents=True, exist_ok=True)
+    with (folder / "worker.lock").open("a+b") as lock:
+        while not stop.is_set():
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                stop.wait(3)
+                continue
+            return drain(stop)
+
+
+def drain(stop):
+    with queue() as conn:
+        conn.execute("UPDATE jobs SET state='queued' WHERE state='running'")
     while not stop.is_set():
         try:
             with queue() as conn:
-                job = conn.execute("SELECT * FROM jobs WHERE state='queued' ORDER BY id LIMIT 1").fetchone()
-                if job:
-                    conn.execute("UPDATE jobs SET state='running' WHERE id=?", (job["id"],))
+                job = conn.execute(
+                    "UPDATE jobs SET state='running' WHERE id = (SELECT id FROM jobs WHERE state='queued' ORDER BY id LIMIT 1) AND state='queued' RETURNING *"
+                ).fetchone()
             if not job:
                 signal.wait(5)
                 signal.clear()
@@ -104,8 +126,6 @@ def work(stop):
 @asynccontextmanager
 async def lifespan(app):
     stop = threading.Event()
-    with queue() as conn:
-        conn.execute("UPDATE jobs SET state='queued' WHERE state='running'")
     threading.Thread(target=work, args=(stop,), daemon=True).start()
     try:
         yield
@@ -132,6 +152,8 @@ async def guard(request, call_next):
 @app.post("/api/v1/import-queue/{kind}", status_code=202)
 def submit(kind: Literal["bank_statement", "sales_ledger"],
            files: list[UploadFile] = File(...), actor: CurrentUser = Depends(require_roles(*ROLES))):
+    if kind == "bank_statement" and not actor.roles.intersection(FINANCE_ROLES):
+        raise AppError("FORBIDDEN", "当前角色无权导入银行流水，请联系财务人员处理", status_code=403)
     if not files or len(files) > 50:
         raise AppError("IMPORT_SCOPE", "每次请选择 1 至 50 个文件", status_code=422)
     ids = []

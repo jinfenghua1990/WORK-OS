@@ -8,10 +8,14 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import formataddr
 from io import BytesIO
+import ipaddress
 import json
+import logging
 import os
 from pathlib import Path
+import re
 import smtplib
+import socket
 from typing import Any
 
 from openpyxl import Workbook
@@ -23,6 +27,56 @@ from sqlalchemy.orm import Session
 from app.core.config import REPO_ROOT, get_settings
 from app.core.errors import AppError
 from app.modules.foundation.models import Entity
+from app.modules.foundation.service import write_audit_log
+
+_EMAIL_RE = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$")
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _safe_excel_cell(val: Any) -> Any:
+    if isinstance(val, str) and val.startswith(_FORMULA_PREFIXES):
+        return "'" + val
+    return val
+
+
+def _sanitize_row(values: list[Any]) -> list[Any]:
+    return [_safe_excel_cell(v) for v in values]
+
+
+def _validate_email_addr(addr: str) -> str:
+    cleaned = addr.strip()
+    if not cleaned or "\r" in cleaned or "\n" in cleaned or len(cleaned) > 254 or not _EMAIL_RE.match(cleaned):
+        raise AppError(code="INVALID_EMAIL_ADDRESS", message=f"邮箱地址格式无效：{cleaned[:64]}", status_code=422)
+    return cleaned
+
+
+def _validate_smtp_host(host: str) -> str:
+    cleaned = host.strip()
+    if not cleaned or any(ch.isspace() or ord(ch) < 32 for ch in cleaned) or "/" in cleaned:
+        raise AppError(code="INVALID_SMTP_HOST", message="SMTP 服务器地址格式无效", status_code=422)
+    lowered = cleaned.lower()
+    if lowered in ("localhost", "localhost.localdomain") or lowered.endswith(".local") or lowered.endswith(".internal"):
+        raise AppError(code="SMTP_HOST_BLOCKED", message="禁止配置内网或本地 SMTP 地址", status_code=400)
+    try:
+        ip = ipaddress.ip_address(cleaned)
+        if not ip.is_global:
+            raise AppError(code="SMTP_HOST_BLOCKED", message="禁止配置内网或保留网段 SMTP 地址", status_code=400)
+        return cleaned
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(cleaned, None, proto=socket.IPPROTO_TCP)
+    except OSError:
+        return cleaned
+    for info in infos:
+        addr_str = info[4][0]
+        try:
+            ip = ipaddress.ip_address(addr_str)
+        except ValueError:
+            continue
+        if not ip.is_global:
+            raise AppError(code="SMTP_HOST_BLOCKED", message="SMTP 域名解析到内网或保留地址，已拦截", status_code=400)
+    return cleaned
 
 LOCAL_DIR = REPO_ROOT / ".local"
 MAIL_CONFIG_PATH = LOCAL_DIR / "accountant_mail_config.json"
@@ -556,6 +610,13 @@ def build_monthly_workbook_bytes(overview: dict[str, Any]) -> tuple[bytes, str]:
                                                      "net_invoiced_excl_tax", "unbilled_adjustment", "closing_unbilled_pool")]])
         _autofit_columns(ws_tax)
 
+    for ws in wb.worksheets:
+        for row_cells in ws.iter_rows(min_row=2):
+            for cell in row_cells:
+                if isinstance(cell.value, str) and cell.value.startswith(_FORMULA_PREFIXES):
+                    cell.value = "'" + cell.value
+                    cell.data_type = "s"
+
     buf = BytesIO()
     wb.save(buf)
     filename = f"会计月度需求包_{ent['code']}_{period}.xlsx"
@@ -617,20 +678,51 @@ def save_mail_config(
     smtp_from: str | None,
     default_to: str | None,
     default_cc: str | None,
+    *,
+    db: Session | None = None,
+    actor: Any = None,
 ) -> dict[str, Any]:
+    validated_host = _validate_smtp_host(smtp_host)
+    resolved_from = _validate_email_addr(smtp_from or smtp_username)
+    if default_to and default_to.strip():
+        for a in default_to.replace(";", ",").split(","):
+            if a.strip():
+                _validate_email_addr(a)
+    if default_cc and default_cc.strip():
+        for a in default_cc.replace(";", ",").split(","):
+            if a.strip():
+                _validate_email_addr(a)
     LOCAL_DIR.mkdir(parents=True, exist_ok=True)
     prev = _read_local_mail_config()
     resolved_pwd = smtp_password.strip() if smtp_password and smtp_password.strip() else str(prev.get("smtp_password") or "")
     payload = {
-        "smtp_host": smtp_host.strip(),
+        "smtp_host": validated_host,
         "smtp_port": int(smtp_port),
         "smtp_username": smtp_username.strip(),
         "smtp_password": resolved_pwd,
-        "smtp_from": (smtp_from or smtp_username).strip(),
+        "smtp_from": resolved_from,
         "default_to": (default_to or "").strip(),
         "default_cc": (default_cc or "").strip(),
     }
     MAIL_CONFIG_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    if db is not None and actor is not None:
+        write_audit_log(
+            db,
+            actor_user_id=actor.id,
+            actor_username=actor.username,
+            action="accountant_pack.mail_config.update",
+            resource_type="mail_config",
+            resource_id="default",
+            after_snapshot={
+                "smtp_host": validated_host,
+                "smtp_port": int(smtp_port),
+                "smtp_username": smtp_username.strip(),
+                "smtp_from": resolved_from,
+                "has_password": bool(resolved_pwd),
+            },
+            ip_address=getattr(actor, "ip_address", None),
+        )
+        db.commit()
     return get_mail_status()
 
 
@@ -680,8 +772,9 @@ def send_monthly_email(
             message="尚未配置 SMTP 发件邮箱与授权码，请先点击「邮箱配置」完成设置",
             status_code=400,
         )
-    clean_to = [a.strip() for a in to_addrs if a.strip()]
-    clean_cc = [a.strip() for a in cc_addrs if a.strip()]
+    _validate_smtp_host(cfg["smtp_host"])
+    clean_to = [_validate_email_addr(a) for a in to_addrs if a.strip()]
+    clean_cc = [_validate_email_addr(a) for a in cc_addrs if a.strip()]
     if not clean_to:
         raise AppError(code="RECIPIENT_REQUIRED", message="请填写至少一个会计收件人邮箱", status_code=422)
 
@@ -731,6 +824,7 @@ def send_monthly_email(
         finally:
             client.quit()
     except Exception as exc:
+        logging.getLogger(__name__).warning("Accountant pack SMTP delivery failed: %s", type(exc).__name__)
         _append_delivery_log(
             {
                 "sent_at": now_iso,
@@ -741,11 +835,11 @@ def send_monthly_email(
                 "subject": mail_subject,
                 "filename": filename,
                 "status": "failed",
-                "error": str(exc),
+                "error": type(exc).__name__,
                 "actor": actor_username,
             }
         )
-        raise AppError(code="SMTP_SEND_FAILED", message=f"邮件发送失败：{exc}", status_code=502) from exc
+        raise AppError(code="SMTP_SEND_FAILED", message="邮件发送失败，请检查 SMTP 服务器、端口与授权码配置", status_code=502) from exc
 
     log_entry = {
         "sent_at": now_iso,

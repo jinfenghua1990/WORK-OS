@@ -1,4 +1,4 @@
-import { submitStructuredImport } from "../../app/InvoiceTasks";
+import { isLocalQueueAvailable, submitStructuredImport } from "../../app/InvoiceTasks";
 import { ConfigurableTable } from "../../shared/components/ConfigurableTable";
 import type { ColumnsType } from "antd/es/table";
 import PurchaseInvoiceClaimModal from "./PurchaseInvoiceClaimModal";
@@ -25,6 +25,7 @@ import {
 import { PlusOutlined, ReloadOutlined, UploadOutlined } from "@ant-design/icons";
 import dayjs from "dayjs";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { notifyIfSessionExpired } from "../../shared/api/client";
 import { l1Api, type EntityItem, type PartyItem, type UserProfile } from "../../shared/api/l1";
 import { useLockedTableHeight } from "../../shared/hooks/useLockedTableHeight";
 import {
@@ -134,6 +135,7 @@ async function uploadEvidenceFile(entityId: number, file: File): Promise<number>
     credentials: "include",
     body: fd,
   });
+  notifyIfSessionExpired(res.status, "/api/v1/evidence/files/upload");
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.message || err.detail || `上传失败 (${res.status})`);
@@ -219,6 +221,10 @@ export function CoffeePurchaseReceiptsPage({
   const [detailRecon, setDetailRecon] = useState<FinanceReconciliationDetailDTO | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [correctingCost, setCorrectingCost] = useState(false);
+  const [actionBusy, setActionBusy] = useState(false);
+  const actionBusyRef = useRef(false);
+  const detailReqRef = useRef(0);
+  const listReqRef = useRef(0);
 
   // Reverse Modal
   const [revTarget, setRevTarget] = useState<DirectGoodsReceiptDTO | null>(null);
@@ -227,7 +233,7 @@ export function CoffeePurchaseReceiptsPage({
   const [postedNote, setPostedNote] = useState("");
   const [postedSaving, setPostedSaving] = useState(false);
   const editReceipt = (row: DirectGoodsReceiptDTO) => {
-    if (!canWrite || row.status === "reversed") { void openDetail(row); return; }
+    if (!canWrite) { void openDetail(row); return; }
     if (row.status === "draft") { void openEditForm(row); return; }
     setPostedNote(row.note || "");
     setPostedEdit(row);
@@ -298,6 +304,7 @@ export function CoffeePurchaseReceiptsPage({
   }, [entityId, onNotify]);
 
   const openDetail = useCallback(async (row: DirectGoodsReceiptDTO) => {
+    const reqId = ++detailReqRef.current;
     detailIdRef.current = row.id;
     setDetailRow(row);
     setDetailLoading(true);
@@ -306,23 +313,30 @@ export function CoffeePurchaseReceiptsPage({
     setDetailMovements([]);
     try {
       const fresh = await coffeeReceiptApi.getDirectReceipt(row.id);
+      if (reqId !== detailReqRef.current) return;
       setDetailRow(fresh);
       const [src, recon, mvs] = await Promise.all([
         fresh.purchase_source_id ? coffeeReceiptApi.purchaseSource(fresh.purchase_source_id) : Promise.resolve(null),
         fresh.purchase_source_id ? coffeeReceiptApi.getFinanceReconciliation(fresh.purchase_source_id) : Promise.resolve(null),
         coffeeReceiptApi.inventoryMovements({ entity_id: fresh.entity_id, receipt_id: fresh.id }),
       ]);
+      if (reqId !== detailReqRef.current) return;
       setDetailSource(src);
       setDetailRecon(recon);
       setDetailMovements(mvs.filter((m) => m.source_id === String(fresh.id)));
     } catch (e) {
-      onNotify(e instanceof Error ? e.message : "读取入库详情失败");
+      if (reqId === detailReqRef.current) {
+        onNotify(e instanceof Error ? e.message : "读取入库详情失败");
+      }
     } finally {
-      setDetailLoading(false);
+      if (reqId === detailReqRef.current) {
+        setDetailLoading(false);
+      }
     }
   }, [onNotify]);
 
   const loadList = useCallback(async () => {
+    const reqId = ++listReqRef.current;
     setLoading(true);
     try {
       const res = await coffeeReceiptApi.listDirectReceipts({
@@ -338,6 +352,7 @@ export function CoffeePurchaseReceiptsPage({
         page,
         page_size: 50,
       });
+      if (reqId !== listReqRef.current) return;
       setListData(res);
       if (res.items.length > 0) {
         if (!detailIdRef.current || !res.items.some((x) => x.id === detailIdRef.current)) {
@@ -347,10 +362,13 @@ export function CoffeePurchaseReceiptsPage({
         setDetailRow(null);
       }
     } catch (e) {
+      if (reqId !== listReqRef.current) return;
       setListData(prev => ({ ...prev, missing_invoice_count: undefined, missing_personal_payment_count: undefined, unknown_personal_payment_count: undefined }));
       onNotify(e instanceof Error ? e.message : "读取入库单失败");
     } finally {
-      setLoading(false);
+      if (reqId === listReqRef.current) {
+        setLoading(false);
+      }
     }
   }, [entityId, platformCode, warehouseId, invType, statusFilter, finFilter, search, dateRange, page, onNotify, openDetail]);
 
@@ -475,10 +493,13 @@ export function CoffeePurchaseReceiptsPage({
   };
 
   const handleConfirmRow = async (id: number) => {
+    if (actionBusyRef.current) return;
     const receipt = listData.items.find(r=>r.id===id);
     if (!receipt?.lines.length || receipt.lines.some(l=>!items.some(i=>i.id===l.item_id && i.is_active && receivingId(i,warehouses)===receipt.warehouse_id))) {
       onNotify("请先编辑草稿，核对商品与所属逻辑仓"); return;
     }
+    actionBusyRef.current = true;
+    setActionBusy(true);
     try {
       const res = await coffeeReceiptApi.confirmDirectReceipt(id, packagingWh);
       onNotify(`入库单 ${res.receipt_no} 已确认入库`);
@@ -486,11 +507,16 @@ export function CoffeePurchaseReceiptsPage({
       if (detailRow?.id === id) void openDetail(res);
     } catch (e) {
       onNotify(e instanceof Error ? e.message : "确认入库失败");
+    } finally {
+      actionBusyRef.current = false;
+      setActionBusy(false);
     }
   };
 
   const handleReverse = async () => {
-    if (!revTarget || !revReason.trim()) return;
+    if (actionBusyRef.current || !revTarget || !revReason.trim()) return;
+    actionBusyRef.current = true;
+    setActionBusy(true);
     try {
       const res = await coffeeReceiptApi.reverseDirectReceipt(revTarget.id, revReason.trim());
       onNotify(`入库单 ${res.receipt_no} 已冲销`);
@@ -500,11 +526,16 @@ export function CoffeePurchaseReceiptsPage({
       if (detailRow?.id === res.id) void openDetail(res);
     } catch (e) {
       onNotify(e instanceof Error ? e.message : "冲销失败");
+    } finally {
+      actionBusyRef.current = false;
+      setActionBusy(false);
     }
   };
 
   const refreshRecon = async () => {
-    if (!detailRow?.purchase_source_id) return;
+    if (actionBusyRef.current || !detailRow?.purchase_source_id) return;
+    actionBusyRef.current = true;
+    setActionBusy(true);
     try {
       const recon = await coffeeReceiptApi.refreshFinanceReconciliation(detailRow.purchase_source_id);
       setDetailRecon(recon);
@@ -512,6 +543,9 @@ export function CoffeePurchaseReceiptsPage({
       onNotify("已完成公共财务重新核对");
     } catch (e) {
       onNotify(e instanceof Error ? e.message : "重新核对失败");
+    } finally {
+      actionBusyRef.current = false;
+      setActionBusy(false);
     }
   };
 
@@ -529,7 +563,9 @@ export function CoffeePurchaseReceiptsPage({
   };
 
   const linkCandidate = async (cand: FinanceCandidateDTO) => {
-    if (!detailRow?.purchase_source_id) return;
+    if (actionBusyRef.current || !detailRow?.purchase_source_id) return;
+    actionBusyRef.current = true;
+    setActionBusy(true);
     try {
       await coffeeReceiptApi.linkFinanceRecord(detailRow.purchase_source_id, {
         link_kind: cand.link_kind,
@@ -543,11 +579,16 @@ export function CoffeePurchaseReceiptsPage({
       onNotify(`已关联 ${cand.doc_no}`);
     } catch (e) {
       onNotify(e instanceof Error ? e.message : "关联失败");
+    } finally {
+      actionBusyRef.current = false;
+      setActionBusy(false);
     }
   };
 
   const confirmPendingLink = async (linkKindStr: FinanceCandidateDTO["link_kind"], targetId: number) => {
-    if (!detailRow?.purchase_source_id) return;
+    if (actionBusyRef.current || !detailRow?.purchase_source_id) return;
+    actionBusyRef.current = true;
+    setActionBusy(true);
     try {
       await coffeeReceiptApi.linkFinanceRecord(detailRow.purchase_source_id, {
         link_kind: linkKindStr,
@@ -560,11 +601,16 @@ export function CoffeePurchaseReceiptsPage({
       onNotify("已确认财务关联");
     } catch (e) {
       onNotify(e instanceof Error ? e.message : "确认失败");
+    } finally {
+      actionBusyRef.current = false;
+      setActionBusy(false);
     }
   };
 
   const submitReleaseLink = async () => {
-    if (!detailRow?.purchase_source_id || !relLinkId || !relReason.trim()) return;
+    if (actionBusyRef.current || !detailRow?.purchase_source_id || !relLinkId || !relReason.trim()) return;
+    actionBusyRef.current = true;
+    setActionBusy(true);
     try {
       await coffeeReceiptApi.releaseFinanceLink(detailRow.purchase_source_id, relLinkId, relReason.trim());
       setRelLinkId(null);
@@ -574,6 +620,9 @@ export function CoffeePurchaseReceiptsPage({
       onNotify("已解除关联并记录审计原因");
     } catch (e) {
       onNotify(e instanceof Error ? e.message : "解除关联失败");
+    } finally {
+      actionBusyRef.current = false;
+      setActionBusy(false);
     }
   };
 
@@ -601,7 +650,7 @@ export function CoffeePurchaseReceiptsPage({
     window.addEventListener("resize", calc);
     return () => window.removeEventListener("resize", calc);
   }, []);
-  const detailH = Math.max(205, Math.round(modH * 0.36));
+  const detailH = Math.max(140, Math.round(modH * 0.20));
   const receiptColumns: ColumnsType<DirectGoodsReceiptDTO> = [
             {
               title: "入库单号",
@@ -708,9 +757,9 @@ export function CoffeePurchaseReceiptsPage({
                       <Button size="small" type="link" onClick={() => void openEditForm(r)}>编辑</Button>
                       <Popconfirm
                         title="按实收数量入库并按配方扣减耗材？"
-                        onConfirm={() => void handleConfirmRow(r.id)}
+                        onConfirm={() => handleConfirmRow(r.id)}
                       >
-                        <Button size="small" type="link">确认入库</Button>
+                        <Button size="small" type="link" disabled={actionBusy}>确认入库</Button>
                       </Popconfirm>
                     </>
                   )}
@@ -917,9 +966,9 @@ export function CoffeePurchaseReceiptsPage({
         </div>
       </div>
 
-      <Modal open={!!postedEdit} title={"编辑已入库单据 · " + (postedEdit?.erp_receipt_no || postedEdit?.receipt_no || "")}
+      <Modal open={!!postedEdit} title={(postedEdit?.status === "reversed" ? "编辑已冲销单据 · " : "编辑已入库单据 · ") + (postedEdit?.erp_receipt_no || postedEdit?.receipt_no || "")}
         onCancel={()=>!postedSaving && setPostedEdit(null)} onOk={()=>void savePostedNote()} confirmLoading={postedSaving}>
-        <Alert type="info" showIcon message="已入库单据可修改备注。数量、仓库和成本变更需通过冲销或成本更正处理。" style={{marginBottom:12}} />
+        <Alert type="info" showIcon message={postedEdit?.status === "reversed" ? "已冲销单据可补充修改备注。" : "已入库单据可修改备注。数量、仓库和成本变更需通过冲销或成本更正处理。"} style={{marginBottom:12}} />
         <Input.TextArea value={postedNote} maxLength={500} rows={5} onChange={e=>setPostedNote(e.target.value)} />
       </Modal>
       {/* 新建 / 编辑入库单 Modal */}
@@ -1129,12 +1178,29 @@ export function CoffeePurchaseReceiptsPage({
                 if(!entityId||!impWh||!impFiles.length)return;
                 setImpBusy(true);setImpError("");
                 try{
-                  await submitStructuredImport("purchase_inbound",impFiles,{entity_id:entityId,
-                    warehouse_id:impWh,packaging_warehouse_id:impAutoConfirm&&impItemType==="finished"?packagingWh:undefined,
-                    item_type:impItemType,auto_confirm:impAutoConfirm});
-                  setImpOpen(false);setImpFiles([]);setImpPreview(null);
-                  onNotify("后台已接收采购文件，可在顶部查看处理结果");
-                }catch(e){setImpError(e instanceof Error?e.message:"后台接收失败")}
+                  if (isLocalQueueAvailable()) {
+                    await submitStructuredImport("purchase_inbound",impFiles,{entity_id:entityId,
+                      warehouse_id:impWh,packaging_warehouse_id:impAutoConfirm&&impItemType==="finished"?packagingWh:undefined,
+                      item_type:impItemType,auto_confirm:impAutoConfirm});
+                    setImpOpen(false);setImpFiles([]);setImpPreview(null);
+                    onNotify("后台已接收采购文件，可在顶部查看处理结果");
+                  } else {
+                    for (const f of impFiles) {
+                      await importErpGoodsReceipts({
+                        entity_id: entityId,
+                        warehouse_id: impWh,
+                        packaging_warehouse_id: impAutoConfirm && impItemType === "finished" ? packagingWh : undefined,
+                        dry_run: false,
+                        auto_confirm: impAutoConfirm,
+                        item_type: impItemType,
+                        file: f,
+                      });
+                    }
+                    setImpOpen(false);setImpFiles([]);setImpPreview(null);
+                    onNotify(`已完成 ${impFiles.length} 份采购入库文件导入`);
+                    await loadList();
+                  }
+                }catch(e){setImpError(e instanceof Error?e.message:"导入失败")}
                 finally{setImpBusy(false)}
               }}>提交后台导入</Button>
           </Space>
@@ -1211,7 +1277,7 @@ export function CoffeePurchaseReceiptsPage({
               size="small"
               tabBarExtraContent={{
                 left: <strong className="receipt-detail-title">入库单明细 · <span className="mono">{detailRow.receipt_no}</span></strong>,
-                right: <span className="receipt-detail-hint">点击上方列表行切换明细</span>,
+                right: <span className="receipt-detail-hint">单击切换明细 · 双击修改入库单</span>,
               }}
               tabBarStyle={{ marginBottom: 6 }}
               items={[
@@ -1314,7 +1380,7 @@ export function CoffeePurchaseReceiptsPage({
                         )}
                       </Space>
                       <Space style={{ marginBottom: 6 }}>
-                        <Button size="small" icon={<ReloadOutlined />} onClick={() => void refreshRecon()}>
+                        <Button size="small" icon={<ReloadOutlined />} loading={actionBusy} onClick={() => void refreshRecon()}>
                           重新核对
                         </Button>
                         {canFinance && (
@@ -1379,7 +1445,7 @@ export function CoffeePurchaseReceiptsPage({
                               canFinance ? (
                                 <Space size={0}>
                                   {r.status === "pending_confirm" && (
-                                    <Button size="small" type="link" onClick={() => void confirmPendingLink(r.link_kind, r.target_id)}>
+                                    <Button size="small" type="link" disabled={actionBusy} onClick={() => void confirmPendingLink(r.link_kind, r.target_id)}>
                                       确认关联
                                     </Button>
                                   )}
@@ -1438,8 +1504,9 @@ export function CoffeePurchaseReceiptsPage({
       <Modal
         open={!!revTarget}
         title={`冲销入库单 · ${revTarget?.receipt_no}`}
-        onCancel={() => setRevTarget(null)}
+        onCancel={() => !actionBusy && setRevTarget(null)}
         onOk={() => void handleReverse()}
+        confirmLoading={actionBusy}
         okButtonProps={{ danger: true, disabled: !revReason.trim() }}
       >
         <Alert type="warning" showIcon message="冲销将生成反向库存流水并恢复库存（若当前库存不足则阻断）。" style={{ marginBottom: 10 }} />
@@ -1493,7 +1560,7 @@ export function CoffeePurchaseReceiptsPage({
             {
               title: "操作",
               width: 80,
-              render: (_, r) => <Button size="small" type="link" onClick={() => void linkCandidate(r)}>关联</Button>,
+              render: (_, r) => <Button size="small" type="link" disabled={actionBusy} onClick={() => void linkCandidate(r)}>关联</Button>,
             },
           ]}
         />
@@ -1503,8 +1570,9 @@ export function CoffeePurchaseReceiptsPage({
       <Modal
         open={!!relLinkId}
         title="解除财务关联"
-        onCancel={() => setRelLinkId(null)}
+        onCancel={() => !actionBusy && setRelLinkId(null)}
         onOk={() => void submitReleaseLink()}
+        confirmLoading={actionBusy}
         okButtonProps={{ danger: true, disabled: !relReason.trim() }}
       >
         <Input.TextArea rows={3} placeholder="请输入解除关联原因（必填，将记录审计日志）" value={relReason} onChange={(e) => setRelReason(e.target.value)} />

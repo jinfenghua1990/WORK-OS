@@ -85,27 +85,33 @@ def validate_primary(db, project, file_id, *, scoped=False):
 
 
 def upload(db, storage, user, contract_id, data, filename):
-    _, project = contract_context(db, user, contract_id, write=True)
+    contract, project = contract_context(db, user, contract_id, write=True, lock=True)
     if not data or len(data) > MAX_BYTES:
         fail("ATTACHMENT_SIZE", "附件不能为空，单文件不得超过25MB")
     # Canonical archive deduplication is global; never associate another entity's original.
     existing = db.execute(select(EvidenceFile).where(EvidenceFile.sha256 == sha256(data).hexdigest())).scalar_one_or_none()
     if existing and existing.entity_id != project.entity_id:
         fail("CONTRACT_EVIDENCE_SCOPE", "相同原件已归档至其他主体或未指定主体，请财务核验", 409)
-    row, _ = service.archive_evidence_file(db, storage, data=data, filename=filename,
-        content_type=safe_media(data), file_category=CATEGORY, entity_id=project.entity_id, actor=user)
-    # Archive service commits independently; re-check permissions/state before linking.
-    contract, project = contract_context(db, user, contract_id, write=True, lock=True)
-    validate_primary(db, project, row.id, scoped=True)
-    if contract.evidence_file_id is None:
-        from .router import audit
-        contract.evidence_file_id = row.id
-        audit(db, user, "exhibition.contract.evidence", "exhibition_contract", contract.id,
-              after={"evidence_file_id": row.id})
-    service.create_evidence_link(db, evidence_file_id=row.id, target_type=TARGET,
-        target_id=str(contract.id), relation_role="attachment", actor=user)
-    # Existing link may not commit; preserve newly assigned primary in either case.
-    db.commit()
+    row, deduplicated = service.archive_evidence_file(db, storage, data=data, filename=filename,
+        content_type=safe_media(data), file_category=CATEGORY, entity_id=project.entity_id, actor=user, commit=False)
+    try:
+        validate_primary(db, project, row.id, scoped=True)
+        if contract.evidence_file_id is None:
+            from .router import audit
+            contract.evidence_file_id = row.id
+            audit(db, user, "exhibition.contract.evidence", "exhibition_contract", contract.id,
+                  after={"evidence_file_id": row.id})
+        service.create_evidence_link(db, evidence_file_id=row.id, target_type=TARGET,
+            target_id=str(contract.id), relation_role="attachment", actor=user)
+        db.commit()
+    except Exception:
+        db.rollback()
+        if not deduplicated:
+            try:
+                storage.delete_object(row.object_key)
+            except Exception:
+                pass
+        raise
     return list_files(db, user, contract_id)
 
 

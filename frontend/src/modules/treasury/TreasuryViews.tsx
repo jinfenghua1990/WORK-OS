@@ -468,12 +468,12 @@ export function OperatingExpensesPage({ onNotify }: TreasuryPageProps) {
       if (entityId === undefined && ents.length > 0) setEntityId(ents[0].id);
       setBusinessLines(bls);
       setExpenseAccounts(accs);
-      if (!accId && accs.length > 0) setAccId(String(accs[0].id));
+      if (accs.length > 0) setAccId((prev) => prev || String(accs[0].id));
       setExpenses(exps);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "加载费用列表失败");
     }
-  }, [entityId, accId, onNotify]);
+  }, [entityId, onNotify]);
 
   useEffect(() => {
     void loadAll();
@@ -699,6 +699,7 @@ export function PersonalAdvancesPage({ onNotify, onNavigate }: TreasuryPageProps
   const [targetApId, setTargetApId] = useState("");
   const [memo, setMemo] = useState("");
   const [createOpen, setCreateOpen] = useState(false);
+  const [invoiceReloadTick, setInvoiceReloadTick] = useState(0);
 
   const loadAll = useCallback(async () => {
     try {
@@ -712,13 +713,13 @@ export function PersonalAdvancesPage({ onNotify, onNavigate }: TreasuryPageProps
       if (entityId === undefined && ents.length > 0) setEntityId(ents[0].id);
       setParties(ptys.filter(p => p.is_active && p.party_roles.includes("employee") && (p.entity_id == null || p.entity_id === entityId)));
       setExpenseAccounts(accs);
-      if (!expAccId && accs.length > 0) setExpAccId(String(accs[0].id));
+      if (accs.length > 0) setExpAccId((prev) => prev || String(accs[0].id));
       setOpenAps(aps.filter((a) => a.status === "open" || a.status === "partial"));
       setAdvances(advs);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "加载个人垫付台账失败");
     }
-  }, [entityId, expAccId, onNotify]);
+  }, [entityId, onNotify]);
 
   useEffect(() => {
     void loadAll();
@@ -736,7 +737,7 @@ export function PersonalAdvancesPage({ onNotify, onNavigate }: TreasuryPageProps
         .catch(error => { if (current) onNotify(error instanceof Error ? error.message : "加载可报销发票失败"); });
     }
     return () => { current = false; };
-  }, [employeeId, entityId, advances, onNotify]);
+  }, [employeeId, entityId, invoiceReloadTick, onNotify]);
 
   const selectedInvoice = useMemo(
     () => availInvoices.find((i) => String(i.id) === selectedInvId) ?? null,
@@ -774,6 +775,7 @@ export function PersonalAdvancesPage({ onNotify, onNavigate }: TreasuryPageProps
       setSelectedInvId("");
       setMemo("");
       setCreateOpen(false);
+      setInvoiceReloadTick((t) => t + 1);
       await loadAll();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "提交报销失败");

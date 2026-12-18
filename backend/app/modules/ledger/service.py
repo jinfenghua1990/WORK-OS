@@ -155,10 +155,12 @@ def _get_currency_map(db: Session) -> dict[str, int]:
 def ensure_period_open(db: Session, entity_id: int, target_date: date) -> AccountingPeriod:
     period_ym = target_date.strftime("%Y-%m")
     period = db.execute(
-        select(AccountingPeriod).where(
+        select(AccountingPeriod)
+        .where(
             AccountingPeriod.entity_id == entity_id,
             AccountingPeriod.period_ym == period_ym,
         )
+        .with_for_update(read=True)
     ).scalar_one_or_none()
     if not period:
         raise AppError(
@@ -358,7 +360,9 @@ def evaluate_period_close_checks(
 
 
 def request_period_close(db: Session, period_id: int, note: str, actor: CurrentUser) -> ApprovalRequest:
-    period = db.execute(select(AccountingPeriod).where(AccountingPeriod.id == period_id)).scalar_one_or_none()
+    period = db.execute(
+        select(AccountingPeriod).where(AccountingPeriod.id == period_id).with_for_update().execution_options(populate_existing=True)
+    ).scalar_one_or_none()
     if not period:
         raise AppError("PERIOD_NOT_FOUND", f"会计期间 ID {period_id} 不存在", status_code=404)
     if period.status == "closed":
@@ -430,6 +434,9 @@ def _build_journal_lines_models(
     built: list[JournalLine] = []
 
     for idx, ln in enumerate(lines_in, start=1):
+        acc = accounts[ln.account_id]
+        if not acc.is_active:
+            raise AppError("ACCOUNT_INACTIVE", f"第 {idx} 行会计科目 {acc.code} ({acc.name}) 已停用", status_code=400)
         curr = ln.currency_code.strip().upper()
         if curr != "CNY":
             raise AppError("CNY_REQUIRED", "仅支持人民币 CNY", status_code=400)
@@ -782,6 +789,8 @@ def reverse_journal_entry(
         raise AppError("CANNOT_REVERSE_JOURNAL", f"仅已过账(posted)凭证允许红字冲销（当前：{orig.status}）", status_code=409)
 
     ensure_period_open(db, orig.entity_id, reversal_date)
+    if reversal_date < orig.entry_date:
+        raise AppError("INVALID_REVERSAL_DATE", "红字冲销日期不能早于原凭证日期", status_code=409)
     if orig.entry_type == "reversal" or orig.source_type == "personal_advance":
         raise AppError("REVERSAL_SOURCE_REQUIRED", "不能单独冲销反向凭证或员工垫付原凭证，须先核对关联应付", status_code=409)
     if orig.source_type == "sales_cost_correction" or (orig.source_type == "sales_dispatch" and db.scalar(
@@ -812,6 +821,19 @@ def reverse_journal_entry(
         item.settled_base_amount -= settlement.book_base_amount
         item.status = "partial" if item.settled_orig_amount else "open"
         _sync_employee_payment(db, item)
+    origin_subledgers = db.execute(
+        select(SubledgerItem).where(SubledgerItem.journal_entry_id == orig.id).with_for_update()
+    ).scalars().all()
+    for sl_item in origin_subledgers:
+        if sl_item.status == "cancelled":
+            continue
+        if sl_item.settled_orig_amount > Decimal("0") or sl_item.settled_base_amount > Decimal("0"):
+            raise AppError(
+                "SUBLEDGER_ALREADY_SETTLED",
+                f"关联往来单据 {sl_item.item_no} 已存在核销记录，请先冲销核销凭证后再红冲原凭证",
+                status_code=409,
+            )
+        sl_item.status = "cancelled"
     orig_lines = db.execute(
         select(JournalLine).where(JournalLine.entry_id == orig.id).order_by(JournalLine.line_no)
     ).scalars().all()
@@ -899,12 +921,16 @@ def approve_request(db: Session, request_id: int, note: str, actor: CurrentUser)
 
     # Execute downstream action atomically inside the same DB transaction
     if req.approval_type in {"manual_journal", "opening_journal"}:
-        entry = db.execute(select(JournalEntry).where(JournalEntry.id == int(req.target_id))).scalar_one_or_none()
+        entry = db.execute(
+            select(JournalEntry).where(JournalEntry.id == int(req.target_id)).with_for_update().execution_options(populate_existing=True)
+        ).scalar_one_or_none()
         if not entry:
             raise AppError("JOURNAL_NOT_FOUND", "关联凭证不存在", status_code=404)
         _post_journal_entry_internal(db, entry, actor)
     elif req.approval_type == "period_close":
-        period = db.execute(select(AccountingPeriod).where(AccountingPeriod.id == int(req.target_id))).scalar_one_or_none()
+        period = db.execute(
+            select(AccountingPeriod).where(AccountingPeriod.id == int(req.target_id)).with_for_update().execution_options(populate_existing=True)
+        ).scalar_one_or_none()
         if not period:
             raise AppError("PERIOD_NOT_FOUND", "关联会计期间不存在", status_code=404)
         check = evaluate_period_close_checks(db, period.id, exclude_approval_id=req.id)
@@ -967,7 +993,9 @@ def reject_request(db: Session, request_id: int, note: str, actor: CurrentUser) 
         raise AppError("SELF_APPROVAL_FORBIDDEN", "内控硬拦截：严禁自审或自驳回自己提交的审批单", status_code=403)
 
     if req.approval_type == "period_close":
-        period = db.execute(select(AccountingPeriod).where(AccountingPeriod.id == int(req.target_id))).scalar_one_or_none()
+        period = db.execute(
+            select(AccountingPeriod).where(AccountingPeriod.id == int(req.target_id)).with_for_update().execution_options(populate_existing=True)
+        ).scalar_one_or_none()
         if period and period.status == "closing_pending":
             period.status = "open"
     elif req.approval_type in _APPROVAL_REJECT_HANDLERS:
@@ -1016,6 +1044,13 @@ def create_subledger_item(
     *,
     commit: bool = True,
 ) -> SubledgerItem:
+    if payload.idempotency_key:
+        existing_sl = db.execute(
+            select(SubledgerItem).where(SubledgerItem.idempotency_key == payload.idempotency_key)
+        ).scalar_one_or_none()
+        if existing_sl:
+            return existing_sl
+
     entity, base_minor = _get_entity_and_base_minor(db, payload.entity_id)
     ensure_period_open(db, entity.id, payload.doc_date)
 
@@ -1079,6 +1114,7 @@ def create_subledger_item(
                 entry_type="auto",
                 description=f"往来子账建账({payload.item_type.upper()}) - {party.name} {payload.memo}".strip(),
                 source_type="subledger_item",
+                idempotency_key=f"sl_je:{payload.idempotency_key}" if payload.idempotency_key else None,
                 lines=lines,
             ),
             actor,

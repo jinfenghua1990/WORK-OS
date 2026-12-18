@@ -79,7 +79,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         import threading
         from app.modules.treasury.invoice_queue import worker, wake
         stop = threading.Event()
-        if settings.app_env != "test":
+        if settings.app_env not in ("test", "production"):
             threading.Thread(target=worker,args=(stop,),daemon=True).start()
         try:
             yield
@@ -91,8 +91,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         lifespan=invoice_lifespan,
         title=settings.app_name,
         version=settings.app_version,
-        docs_url="/api/docs",
-        openapi_url="/api/openapi.json",
+        docs_url=None if settings.app_env == "production" else "/api/docs",
+        openapi_url=None if settings.app_env == "production" else "/api/openapi.json",
     )
     register_exception_handlers(app)
     app.add_middleware(GZipMiddleware, minimum_size=1024)
@@ -161,7 +161,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
 
     @app.get("/api/v1/system/monitor", tags=["system"])
     def system_monitor(
-        _: CurrentUser = Depends(get_current_user),
+        _: CurrentUser = Depends(require_roles("owner", "auditor", "finance_approver")),
         db: Session = Depends(get_db),
     ) -> dict[str, object]:
         repo_root = Path(__file__).resolve().parents[2]

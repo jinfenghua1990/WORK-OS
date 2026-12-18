@@ -136,6 +136,7 @@ def parse_warehouses(data, filename):
         raw_sell = get(row, si)
         note = get(row, oi)
         profile = {key: get(row, idx) for key, idx in profile_indexes.items() if idx is not None and get(row, idx)}
+        priority_invalid = False
         if profile:
             if "businessTypes" in profile:
                 profile["businessTypes"] = [v.strip() for v in profile["businessTypes"].replace("，", ",").replace("、", ",").split(",") if v.strip()]
@@ -143,7 +144,7 @@ def parse_warehouses(data, filename):
                 try:
                     profile["priority"] = int(profile["priority"])
                 except ValueError:
-                    profile["priority"] = -1
+                    priority_invalid = True
             profile["note"] = note
             note = PROFILE_PREFIX + json.dumps(profile, ensure_ascii=False, separators=(",", ":"))
         rows.append({
@@ -154,6 +155,7 @@ def parse_warehouses(data, filename):
             "is_sellable": raw_sell,
             "note": note,
             "status_value": get(row, status_index),
+            "_priority_invalid": priority_invalid,
         })
     return rows
 
@@ -184,14 +186,16 @@ def import_archive(db, actor, data, filename, entity_id, confirm):
         wtype = row["warehouse_type"]
         sellable, sellable_ok = _resolve_sellable(row["is_sellable"])
         row["is_sellable"] = sellable
-        if not c or not n or len(c) > 48 or len(n) > 128 or len(row["note"]) > 4000 or row["status_value"] not in ("", "启用", "停用"):
+        priority_invalid = bool(row.pop("_priority_invalid", False))
+        sig = (n, wtype, sellable, row["note"], row["status_value"] != "停用")
+        if not c or not n or len(c) > 48 or len(n) > 128 or len(row["note"]) > 4000 or row["status_value"] not in ("", "启用", "停用") or priority_invalid:
             status = "invalid"
         elif wtype not in ("owned", "factory", "consignment", "b2c"):
             status = "invalid"
         elif not sellable_ok:
             status = "invalid"
         elif c in seen:
-            status = "duplicate" if seen[c] == (n, wtype) else "conflict"
+            status = "duplicate" if seen[c] == sig else "conflict"
         elif c in code_map:
             match = code_map[c]
             status = "duplicate" if (match.name == n and match.warehouse_type == wtype
@@ -199,7 +203,7 @@ def import_archive(db, actor, data, filename, entity_id, confirm):
                                      and match.is_active == (row["status_value"] != "停用")) else "conflict"
         else:
             status = "new"
-        seen.setdefault(c, (n, wtype))
+        seen.setdefault(c, sig)
         row["status"] = status
     counts = {k: sum(r["status"] == k for r in rows) for k in ("new", "duplicate", "conflict", "invalid")}
     result = {"rows": rows, "counts": counts, "imported": 0}

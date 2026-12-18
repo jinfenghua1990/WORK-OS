@@ -571,6 +571,24 @@ export const NAV_DOMAINS: NavDomain[] = [
     ],
   },
   {
+    key: "tax_integration",
+    label: "财税对接",
+    tag: "",
+    icon: ic(SwapOutlined),
+    defaultPath: "/tax-integration",
+    group: "finance",
+    sections: [{
+      items: [{
+        path: "/tax-integration",
+        label: "柠檬云对接",
+        subtitle: "会务开票预览、发票核对、凭证与月结",
+        icon: ic(SwapOutlined),
+        domainKey: "tax_integration",
+        domainLabel: "财税对接",
+      }],
+    }],
+  },
+  {
     key: "system",
     label: "系统",
     tag: "L1 底座",

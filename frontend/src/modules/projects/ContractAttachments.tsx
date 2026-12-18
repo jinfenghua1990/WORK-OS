@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { Details, detailRow, useDetail, type DetailRow } from "./DetailPreviews";
 import { ContractGap, ContractProgress } from "./MeetingDashboard";
 import { VerificationTag } from "./VerificationTag";
-import { apiFetch } from "../../shared/api/client";
+import { apiFetch, notifyIfSessionExpired } from "../../shared/api/client";
 
 type Attachment={id:number;original_filename:string;content_type:string;byte_size:number;sha256:string;primary:boolean};
 const base="/api/v1/projects/exhibitions/contracts/";
@@ -37,9 +37,10 @@ export function ContractAttachments({contractId,name,canWrite,onClose}:{contract
         if(file.size>25*1024*1024||!file.size){errors.push(file.name+"：附件不能为空，单文件不得超过25MB");continue}
         const fd=new FormData();fd.append("file",file);
         try{
-          const response=await fetch(root,{method:"POST",body:fd,signal:c.signal});
-          const data=await response.json();
-          if(!response.ok)throw new Error(data.message??"上传失败");
+          const response=await fetch(root,{method:"POST",credentials:"include",body:fd,signal:c.signal});
+          notifyIfSessionExpired(response.status,root);
+          const data=await response.json().catch(()=>({}));
+          if(!response.ok)throw new Error(typeof data.message==="string"?data.message:`上传失败 (${response.status})`);
           if(!c.signal.aborted)setRows(data as Attachment[]);
         }catch(e){if(!c.signal.aborted)errors.push(file.name+"："+message(e))}
       }
@@ -50,7 +51,9 @@ export function ContractAttachments({contractId,name,canWrite,onClose}:{contract
     setError("");setBusy(true);setPreview(null);
     const c=new AbortController();controller.current=c;
     try{
-      const response=await fetch(root+"/"+row.id+"?preview=true",{signal:c.signal});
+      const previewUrl=root+"/"+row.id+"?preview=true";
+      const response=await fetch(previewUrl,{credentials:"include",signal:c.signal});
+      notifyIfSessionExpired(response.status,previewUrl);
       if(!response.ok)throw new Error("无法读取合同原件 ("+response.status+")");
       const blob=await response.blob();
       if(c.signal.aborted)return;

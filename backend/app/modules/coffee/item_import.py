@@ -133,22 +133,31 @@ def import_archive(db, actor, data, filename, entity_id, item_type, uom_code, co
     if settings.app_env == "production" and storage.backend_name != "r2":
         raise AppError("R2_REQUIRED", "正式环境必须归档至 R2", status_code=409)
     category = "consumable_archive" if item_type == "consumable" else "item_archive"
-    original, _ = evidence.archive_evidence_file(
+    original, deduplicated = evidence.archive_evidence_file(
         db, storage, data=data, filename=filename, content_type="application/octet-stream",
         file_category=category, entity_id=entity_id, actor=actor,
         period_metadata={"period_code":None,"period_source":"master_data"}, commit=False)
-    if original.file_category != category or original.entity_id != entity_id:
-        raise AppError("ITEM_IMPORT_SOURCE_CONFLICT", "相同文件已归档至其他主体或分类", status_code=409)
-    warehouse_id = service.default_receiving_warehouse_id(db, entity_id, item_type)
-    for row in rows:
-        if row["status"] != "new":
-            continue
-        item = service.create_item(db, ItemCreateRequest(entity_id=entity_id,sku_code=row["sku"],
-            barcode=row["barcode"],name=row["name"],item_type=item_type,uom_code=row["uom_code"],
-            category=row["archive_fields"].get("品类", ""),
-            logical_warehouse_id=warehouse_id, packaging_mode="none"), actor, commit=False)
-        item.archive_fields = row["archive_fields"]
-        db.add(EvidenceLink(evidence_file_id=original.id,target_type="coffee_item",
-                            target_id=str(item.id),relation_role="item_archive_source",created_by=actor.id))
-    db.commit()
+    try:
+        if original.file_category != category or original.entity_id != entity_id:
+            raise AppError("ITEM_IMPORT_SOURCE_CONFLICT", "相同文件已归档至其他主体或分类", status_code=409)
+        warehouse_id = service.default_receiving_warehouse_id(db, entity_id, item_type)
+        for row in rows:
+            if row["status"] != "new":
+                continue
+            item = service.create_item(db, ItemCreateRequest(entity_id=entity_id,sku_code=row["sku"],
+                barcode=row["barcode"],name=row["name"],item_type=item_type,uom_code=row["uom_code"],
+                category=row["archive_fields"].get("品类", ""),
+                logical_warehouse_id=warehouse_id, packaging_mode="none"), actor, commit=False)
+            item.archive_fields = row["archive_fields"]
+            db.add(EvidenceLink(evidence_file_id=original.id,target_type="coffee_item",
+                                target_id=str(item.id),relation_role="item_archive_source",created_by=actor.id))
+        db.commit()
+    except Exception:
+        db.rollback()
+        if not deduplicated:
+            try:
+                storage.delete_object(original.object_key)
+            except Exception:
+                pass
+        raise
     return {**result,"imported":counts["new"],"evidence_file_id":original.id}

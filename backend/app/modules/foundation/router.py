@@ -237,7 +237,7 @@ def reset_user_password(
 def list_audit_logs(
     limit: int = Query(default=50, ge=1, le=200),
     resource_type: str | None = None,
-    _: CurrentUser = Depends(get_current_user),
+    _: CurrentUser = Depends(require_roles("owner", "auditor", "finance_approver")),
     db: Session = Depends(get_db),
 ) -> list[AuditLogOut]:
     stmt = select(AuditLog).order_by(AuditLog.id.desc()).limit(limit)

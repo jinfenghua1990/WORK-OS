@@ -550,9 +550,11 @@ def claim_coffee_purchase(p:CoffeePurchaseClaim,db:Session=Depends(get_db),u:Cur
 def list_targets(entity_id:int,business_line_id:int,db:Session=Depends(get_db),u:CurrentUser=Depends(get_current_user)):
     check_scope(db,u,entity_id,business_line_id)
     result=rows(db,select(targets).where(targets.c.entity_id==entity_id,targets.c.business_line_id==business_line_id,targets.c.active.is_(True)).order_by(targets.c.code))
-    if active_line(db,business_line_id).code=="exhibition":
+    if active_line(db,business_line_id).code=="exhibition" and result:
         from app.modules.projects.models import ExhibitionCostTarget, ExhibitionProject, ExhibitionProjectSession, ExhibitionTargetLink
-        result=[t for t in result if not db.get(ExhibitionCostTarget,t["id"])]
+        all_ids=[t["id"] for t in result]
+        cost_target_ids=set(db.execute(select(ExhibitionCostTarget.target_id).where(ExhibitionCostTarget.target_id.in_(all_ids))).scalars().all())
+        result=[t for t in result if t["id"] not in cost_target_ids]
         # Include the meeting address in invoice-claim choices so similarly named
         # meetings can be distinguished without changing the underlying target.
         def place_text(*values):
@@ -562,27 +564,44 @@ def list_targets(entity_id:int,business_line_id:int,db:Session=Depends(get_db),u
                 if text and text not in distinct:
                     distinct.append(text)
             return " · ".join(distinct)
+        remaining_ids=[t["id"] for t in result]
+        proj_by_target={}
+        if remaining_ids:
+            for tid,proj in db.execute(select(ExhibitionTargetLink.target_id,ExhibitionProject).join(
+                ExhibitionTargetLink,ExhibitionTargetLink.project_id==ExhibitionProject.id
+            ).where(ExhibitionTargetLink.target_id.in_(remaining_ids))).all():
+                proj_by_target[tid]=proj
+        sessions_by_proj:dict[int,list]={}
+        proj_ids=[p.id for p in proj_by_target.values()]
+        if proj_ids:
+            for sess in db.execute(select(ExhibitionProjectSession).where(
+                ExhibitionProjectSession.project_id.in_(proj_ids)
+            ).order_by(ExhibitionProjectSession.session_on)).scalars().all():
+                sessions_by_proj.setdefault(sess.project_id,[]).append(sess)
         for t in result:
-            project=db.execute(select(ExhibitionProject).join(ExhibitionTargetLink,
-                ExhibitionTargetLink.project_id==ExhibitionProject.id).where(
-                ExhibitionTargetLink.target_id==t["id"]
-            )).scalar_one_or_none()
+            project=proj_by_target.get(t["id"])
             addresses=[]
             if project:
                 base_address=place_text(project.city,project.venue)
                 if base_address: addresses.append(base_address)
-                sessions=db.execute(select(ExhibitionProjectSession).where(
-                    ExhibitionProjectSession.project_id==project.id
-                ).order_by(ExhibitionProjectSession.session_on)).scalars().all()
-                for session in sessions:
+                for session in sessions_by_proj.get(project.id,[]):
                     address=place_text(session.city,session.venue)
                     if address and address not in addresses: addresses.append(address)
             t["meeting_address"]=" / ".join(addresses)
     # Meeting archive totals come from claimed allocations only; no ledger side effects.
-    for t in result:
-        agg=db.execute(select(func.count(classify.c.id),func.coalesce(func.sum(classify.c.net),0),func.coalesce(func.sum(classify.c.tax),0))
-            .where(classify.c.target_id==t["id"],classify.c.active.is_(True))).one()
-        t["claimed_count"]=int(agg[0]); t["claimed_net"]=str(agg[1]); t["claimed_tax"]=str(agg[2])
+    if result:
+        target_ids=[t["id"] for t in result]
+        agg_map={
+            row[0]:(int(row[1]),str(row[2]),str(row[3]))
+            for row in db.execute(
+                select(classify.c.target_id,func.count(classify.c.id),func.coalesce(func.sum(classify.c.net),0),func.coalesce(func.sum(classify.c.tax),0))
+                .where(classify.c.target_id.in_(target_ids),classify.c.active.is_(True))
+                .group_by(classify.c.target_id)
+            ).all()
+        }
+        for t in result:
+            cnt,net,tax=agg_map.get(t["id"],(0,"0","0"))
+            t["claimed_count"]=cnt; t["claimed_net"]=net; t["claimed_tax"]=tax
     return result
 
 @router.post("/project/targets",status_code=201)

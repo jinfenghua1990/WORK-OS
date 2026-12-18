@@ -18,7 +18,7 @@ from app.core.capacity import capacity_status
 from app.core.capacity_trend import record_capacity, target_key, forecast
 from app.core.deployment_targets import checked_url, same_database, supabase_project
 
-DEFAULT_HEALTH = "https://work-os.alsvidbike.com/api/v1/health,https://work-os-cx23.alsvidbike.com/api/v1/health"
+DEFAULT_HEALTH = "https://work-os.alsvidbike.com/api/v1/health"
 
 
 class NoRedirect(HTTPRedirectHandler):

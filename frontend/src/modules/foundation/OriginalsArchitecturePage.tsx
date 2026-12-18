@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { submitImportFiles, submitStructuredImport } from "../../app/InvoiceTasks";
+import { isLocalQueueAvailable, submitImportFiles, submitStructuredImport } from "../../app/InvoiceTasks";
 import { Alert, Button, Drawer, Input, Modal, Select, Space, Table, Tag, Tooltip, Typography, Upload } from "antd";
 import { CloudUploadOutlined, DeleteOutlined, ReloadOutlined, CheckCircleFilled, DownOutlined, UpOutlined, SearchOutlined, EyeOutlined, DownloadOutlined, FileExcelFilled, FilePdfFilled, FileTextFilled } from "@ant-design/icons";
 import { l1Api, type ArchiveBatchItem, type EvidenceFileItem, type EvidenceRemovalBusinessImpact, type EvidenceRemovalPlan } from "../../shared/api/l1";
@@ -318,27 +318,41 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, roles =
     }
   };
   const enqueueUpload = async (file: File, kind = "auto") => {
-    if(kind==="bank_statement"||kind==="sales_ledger"){
-      try{
-        await submitImportFiles(kind,[file]);
-        setNotice("后台已接收 "+file.name+"，可在顶部导入状态查看结果");
-        setUploadError("");
-      }catch(e){setUploadError(e instanceof Error?e.message:"后台接收失败")}
-      return;
-    }
-    if(kind!=="item_archive"&&kind!=="consumable_archive"&&kind!=="warehouse_archive"){
-      const automatic=["auto","invoice_input","invoice_output"].includes(kind);
-      const purchase=["purchase_inbound_finished","purchase_inbound_consumable"].includes(kind);
-      if(!automatic&&!purchase&&!(period==="INIT"||/^\d{4}-\d{2}$/.test(period))){
-        setUploadError("请先选择归档月份或历史初始化");return;
+    if (isLocalQueueAvailable()) {
+      if (kind === "bank_statement" || kind === "sales_ledger") {
+        try {
+          await submitImportFiles(kind, [file]);
+          setNotice("后台已接收 " + file.name + "，可在顶部导入状态查看结果");
+          setUploadError("");
+        } catch (e) {
+          setUploadName(file.name);
+          setUploadError(e instanceof Error ? e.message : "后台接收失败");
+        }
+        return;
       }
-      const categoryArg=kind==="auto"?"auto":automatic?"auto:"+kind:kind;
-      try{
-        await submitStructuredImport("original",[file],{file_category:categoryArg,auto_process:purchase,
-          period_code:automatic||purchase?undefined:period});
-        setNotice("后台已接收 "+file.name+"，可在顶部查看处理结果");setUploadError("");
-      }catch(e){setUploadError(e instanceof Error?e.message:"后台接收失败")}
-      return;
+      if (kind !== "item_archive" && kind !== "consumable_archive" && kind !== "warehouse_archive") {
+        const automatic = ["auto", "invoice_input", "invoice_output"].includes(kind);
+        const purchase = ["purchase_inbound_finished", "purchase_inbound_consumable"].includes(kind);
+        if (!automatic && !purchase && !(period === "INIT" || /^\d{4}-\d{2}$/.test(period))) {
+          setUploadName(file.name);
+          setUploadError("请先选择归档月份或历史初始化");
+          return;
+        }
+        const categoryArg = kind === "auto" ? "auto" : automatic ? "auto:" + kind : kind;
+        try {
+          await submitStructuredImport("original", [file], {
+            file_category: categoryArg,
+            auto_process: purchase,
+            period_code: automatic || purchase ? undefined : period,
+          });
+          setNotice("后台已接收 " + file.name + "，可在顶部查看处理结果");
+          setUploadError("");
+        } catch (e) {
+          setUploadName(file.name);
+          setUploadError(e instanceof Error ? e.message : "后台接收失败");
+        }
+        return;
+      }
     }
     uploadQueue.current.push({ file, kind });
     batchStats.current.total += 1;

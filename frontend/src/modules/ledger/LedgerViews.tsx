@@ -11,7 +11,7 @@ import {
   SwapOutlined,
 } from "@ant-design/icons";
 import { Modal } from "antd";
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { localTodayISO } from "../../shared/utils/date";
 import {
   l1Api,
@@ -518,17 +518,22 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
     }
   }, [entityId, onNotify]);
 
+  const ledgerReqRef = useRef(0);
   const loadLedger = useCallback(
     async (eid: number, pym: string) => {
+      const reqId = ++ledgerReqRef.current;
       try {
         const [jlist, tb] = await Promise.all([
           l2Api.journals({ entity_id: eid, period_ym: pym || undefined }),
           l2Api.trialBalance(eid, pym || undefined),
         ]);
+        if (reqId !== ledgerReqRef.current) return;
         setJournals(jlist);
         setTrialBalance(tb);
       } catch (err) {
-        onNotify(err instanceof Error ? err.message : "加载凭证列表失败");
+        if (reqId === ledgerReqRef.current) {
+          onNotify(err instanceof Error ? err.message : "加载凭证列表失败");
+        }
       }
     },
     [onNotify],
@@ -986,17 +991,22 @@ export function SubledgerPage({ onNotify }: LedgerPageProps) {
     }
   }, [entityId, onNotify]);
 
+  const subledgerReqRef = useRef(0);
   const loadSubledger = useCallback(
     async (eid: number) => {
+      const reqId = ++subledgerReqRef.current;
       try {
         const [its, stls] = await Promise.all([
           l2Api.subledgerItems({ entity_id: eid }),
           l2Api.settlements(eid),
         ]);
+        if (reqId !== subledgerReqRef.current) return;
         setItems(its);
         setSettlements(stls);
       } catch (err) {
-        onNotify(err instanceof Error ? err.message : "加载往来子账失败");
+        if (reqId === subledgerReqRef.current) {
+          onNotify(err instanceof Error ? err.message : "加载往来子账失败");
+        }
       }
     },
     [onNotify],
@@ -1351,6 +1361,8 @@ export function AccountsAndPeriodsPage({ onNotify, onNavigate }: LedgerPageProps
   const [accName, setAccName] = useState("");
   const [accCat, setAccCat] = useState<AccountItem["category"]>("expense");
   const [accSide, setAccSide] = useState<"debit" | "credit">("debit");
+  const [busy, setBusy] = useState(false);
+  const entityLedgerReqRef = useRef(0);
 
   const loadData = useCallback(async () => {
     try {
@@ -1365,12 +1377,16 @@ export function AccountsAndPeriodsPage({ onNotify, onNavigate }: LedgerPageProps
 
   const loadEntityLedger = useCallback(
     async (eid: number) => {
+      const reqId = ++entityLedgerReqRef.current;
       try {
         const [ps, trial] = await Promise.all([l2Api.periods(eid), l2Api.trialBalance(eid)]);
+        if (reqId !== entityLedgerReqRef.current) return;
         setPeriods(ps);
         setTb(trial);
       } catch (err) {
-        onNotify(err instanceof Error ? err.message : "加载会计期间失败");
+        if (reqId === entityLedgerReqRef.current) {
+          onNotify(err instanceof Error ? err.message : "加载会计期间失败");
+        }
       }
     },
     [onNotify],
@@ -1399,18 +1415,23 @@ export function AccountsAndPeriodsPage({ onNotify, onNavigate }: LedgerPageProps
 
   const handleOpenPeriod = async (e: FormEvent) => {
     e.preventDefault();
-    if (!entityId) return;
+    if (!entityId || busy) return;
+    setBusy(true);
     try {
       const p = await l2Api.createPeriod({ entity_id: entityId, period_ym: newYm, is_opening: isOpening });
       onNotify(`已开启会计期间 ${p.period_ym}`);
       await loadEntityLedger(entityId);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "开启期间失败");
+    } finally {
+      setBusy(false);
     }
   };
 
   const handleCreateAccount = async (e: FormEvent) => {
     e.preventDefault();
+    if (busy) return;
+    setBusy(true);
     try {
       const a = await l2Api.createAccount({
         code: accCode,
@@ -1425,6 +1446,8 @@ export function AccountsAndPeriodsPage({ onNotify, onNavigate }: LedgerPageProps
       await loadData();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "新增科目失败");
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -1473,8 +1496,8 @@ export function AccountsAndPeriodsPage({ onNotify, onNavigate }: LedgerPageProps
               <input type="checkbox" checked={isOpening} onChange={(e) => setIsOpening(e.target.checked)} />
               起账期初期间
             </label>
-            <button type="submit" className="btn btn-sm btn-primary">
-              开启新账期
+            <button type="submit" className="btn btn-sm btn-primary" disabled={busy}>
+              {busy ? "提交中..." : "开启新账期"}
             </button>
           </form>
         </div>

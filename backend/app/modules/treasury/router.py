@@ -58,11 +58,11 @@ from app.modules.treasury.schemas import (
 router = APIRouter(prefix="/api/v1/treasury", tags=["treasury"])
 
 FINANCE_WRITE_ROLES = ("owner", "finance_approver", "finance_clerk")
-FINANCE_READ_ROLES = (*FINANCE_WRITE_ROLES, "viewer")
+FINANCE_READ_ROLES = (*FINANCE_WRITE_ROLES, "auditor", "viewer")
 
 
 @router.get("/status")
-def treasury_status(db: Session = Depends(get_db)) -> dict[str, object]:
+def treasury_status(_: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)) -> dict[str, object]:
     return {
         "module": "treasury",
         "layer": "L3",
@@ -101,7 +101,7 @@ def sync_from_imports(
 def list_bank_accounts(
     entity_id: int | None = None,
     db: Session = Depends(get_db),
-    _: CurrentUser = Depends(get_current_user),
+    _: CurrentUser = Depends(require_roles(*FINANCE_READ_ROLES)),
 ) -> list[BankAccountOut]:
     stmt = select(BankAccount).order_by(BankAccount.entity_id, BankAccount.account_code)
     if entity_id is not None:
@@ -124,7 +124,7 @@ def list_bank_statements(
     entity_id: int | None = None,
     bank_account_id: int | None = None,
     db: Session = Depends(get_db),
-    _: CurrentUser = Depends(get_current_user),
+    _: CurrentUser = Depends(require_roles(*FINANCE_READ_ROLES)),
 ) -> list[BankStatementOut]:
     stmt = select(BankStatement).order_by(BankStatement.period_ym.desc(), BankStatement.id.desc())
     if entity_id is not None:
@@ -155,7 +155,7 @@ def list_bank_transactions(
     limit: int = Query(default=200, ge=1, le=1000),
     db: Session = Depends(get_db),
     storage: StorageBackend = Depends(get_storage),
-    _: CurrentUser = Depends(get_current_user),
+    _: CurrentUser = Depends(require_roles(*FINANCE_READ_ROLES)),
 ) -> list[BankTransactionOut]:
     conditions = service.bank_tx_conditions(
         entity_id=entity_id,
@@ -183,7 +183,7 @@ def summarize_bank_transactions(
     direction: str | None = None,
     keyword: str | None = None,
     db: Session = Depends(get_db),
-    _: CurrentUser = Depends(get_current_user),
+    _: CurrentUser = Depends(require_roles(*FINANCE_READ_ROLES)),
 ) -> BankTxSummaryOut:
     return service.summarize_bank_transactions(
         db,
@@ -320,8 +320,7 @@ def invoice_register(
             )
         )
     from app.modules.business_bridge.models import alloc
-    from app.modules.business_bridge.router import allocations, finance_view
-    from app.modules.business_bridge.rules import state
+    from app.modules.business_bridge.router import finance_view
     active = select(alloc.c.id).where(alloc.c.invoice_id==Invoice.id,alloc.c.active.is_(True)).exists()
     unassigned = db.execute(select(func.count(Invoice.id)).where(*filters, ~active)).scalar_one()
     scope_total = db.execute(select(func.count(Invoice.id)).where(*filters)).scalar_one()
@@ -335,18 +334,14 @@ def invoice_register(
     raw_fields_by_invoice = invoice_display_fields(db, rows, storage)
     items=[]
     for inv, dto in zip(rows,service.serialize_invoices(db,list(rows))):
-        a=allocations(db,inv.id)
         bridge_view=finance_view(db,inv)
-        try:
-            status=state(inv.amount_excl_tax,inv.tax_amount,a)
-        except ValueError:
-            status="invalid"
+        allocs=bridge_view["allocations"]
         raw_key = (inv.import_batch_id, inv.invoice_no) if inv.import_batch_id is not None else None
         items.append({**dto.model_dump(),"raw_invoice_fields":raw_fields_by_invoice.get(raw_key, {}) if raw_key else {},
-            "allocation_status":status,
+            "allocation_status":bridge_view["assignment_status"],
             "project_claim_status":bridge_view["claim_status"],
-            "project_claims":[claim for allocation in bridge_view["allocations"] for claim in allocation["claim_targets"]],
-            "allocation_count":len(a),"legacy_only":not a and inv.business_line_id is not None})
+            "project_claims":[claim for allocation in allocs for claim in allocation["claim_targets"]],
+            "allocation_count":len(allocs),"legacy_only":bridge_view["legacy_only"]})
     return {"items": items, "total": total,
             "scope_total": scope_total, "unassigned": unassigned, "page": page, "page_size": page_size}
 
@@ -523,7 +518,7 @@ def list_expenses(
     entity_id: int | None = None,
     period_ym: str | None = None,
     db: Session = Depends(get_db),
-    _: CurrentUser = Depends(get_current_user),
+    _: CurrentUser = Depends(require_roles(*FINANCE_READ_ROLES)),
 ) -> list[OperatingExpenseOut]:
     stmt = select(OperatingExpense).order_by(OperatingExpense.expense_date.desc(), OperatingExpense.id.desc())
     if entity_id is not None:
@@ -580,7 +575,7 @@ def list_personal_advances(
     entity_id: int | None = None,
     status: str | None = None,
     db: Session = Depends(get_db),
-    _: CurrentUser = Depends(get_current_user),
+    _: CurrentUser = Depends(require_roles(*FINANCE_READ_ROLES)),
 ) -> list[PersonalAdvanceOut]:
     stmt = select(PersonalAdvance).order_by(PersonalAdvance.claim_date.desc(), PersonalAdvance.id.desc())
     if entity_id is not None:
@@ -611,7 +606,7 @@ def create_personal_advance(
 def list_tax_reconciliations(
     entity_id: int | None = None,
     db: Session = Depends(get_db),
-    _: CurrentUser = Depends(get_current_user),
+    _: CurrentUser = Depends(require_roles(*FINANCE_READ_ROLES)),
 ) -> list[TaxReconPeriodOut]:
     stmt = select(TaxReconciliationPeriod).order_by(TaxReconciliationPeriod.period_ym.desc(), TaxReconciliationPeriod.id.desc())
     if entity_id is not None:
@@ -645,7 +640,7 @@ def list_tax_unbilled_cohorts(
     entity_id: int | None = None,
     only_open: bool = False,
     db: Session = Depends(get_db),
-    _: CurrentUser = Depends(get_current_user),
+    _: CurrentUser = Depends(require_roles(*FINANCE_READ_ROLES)),
 ) -> list[TaxUnbilledCohortOut]:
     stmt = select(TaxUnbilledCohort).order_by(TaxUnbilledCohort.source_period_ym.asc(), TaxUnbilledCohort.id.asc())
     if entity_id is not None:
@@ -656,24 +651,57 @@ def list_tax_unbilled_cohorts(
 
 @router.post("/invoice-queue/{direction}",status_code=202)
 def submit_invoice_files(direction: Literal["input","output"], files:list[UploadFile]=File(...),
-                         entity_id:int=Form(...), actor:CurrentUser=Depends(require_roles(*FINANCE_WRITE_ROLES))):
+                         entity_id:int=Form(...), db: Session = Depends(get_db),
+                         storage: StorageBackend = Depends(get_storage),
+                         actor:CurrentUser=Depends(require_roles(*FINANCE_WRITE_ROLES))):
+    from app.core.config import get_settings
+    if get_settings().app_env == "production":
+        if not files or len(files) > 50:
+            raise AppError("INVALID_FILE_COUNT", "单次请上传 1 至 50 份 XLSX 文件", status_code=422)
+        if storage.backend_name != "r2":
+            raise AppError("STORAGE", "未连接 R2", status_code=409)
+        results = []
+        for idx, f in enumerate(files, start=1):
+            data = f.file.read(invoice_import.MAX_BYTES + 1)
+            if not data or len(data) > invoice_import.MAX_BYTES or not (f.filename or "").lower().endswith(".xlsx"):
+                raise AppError("INVALID_FILE", "请选择非空、单份不超过30MB的 XLSX 文件", status_code=422)
+            p = invoice_import.preview_upload(
+                db, storage, data, f.filename or "invoice.xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                entity_id, direction, actor,
+            )
+            if p["errors"]:
+                raise AppError("INVALID", "；".join(p["errors"][:3]), status_code=422)
+            if p["status"] not in ("posted", "dedup_archived"):
+                invoice_import.confirm(db, storage, p["batch_id"], actor)
+            results.append(idx)
+        return results
     from .invoice_queue import enqueue
     return enqueue(files,actor.id,direction,entity_id)
 
 
 @router.get("/invoice-queue/{direction}")
 def invoice_jobs(direction: Literal["input","output"], actor:CurrentUser=Depends(require_roles(*FINANCE_READ_ROLES))):
+    from app.core.config import get_settings
+    if get_settings().app_env == "production":
+        return []
     from .invoice_queue import recent
     return recent(actor.id,direction)
 
 
 @router.delete("/invoice-queue/jobs/{job_id}")
 def delete_invoice_job(job_id: int, actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES))):
+    from app.core.config import get_settings
+    if get_settings().app_env == "production":
+        return {"deleted": 0}
     from .invoice_queue import delete_job
     return delete_job(actor.id, job_id)
 
 
 @router.delete("/invoice-queue/{direction}")
 def clear_invoice_jobs(direction: Literal["input","output"], actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES))):
+    from app.core.config import get_settings
+    if get_settings().app_env == "production":
+        return {"deleted": 0}
     from .invoice_queue import clear
     return clear(actor.id, direction)

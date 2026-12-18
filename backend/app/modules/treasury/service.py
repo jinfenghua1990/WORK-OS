@@ -1964,7 +1964,9 @@ def allocate_operating_expense(
     actor: CurrentUser,
 ) -> list[ExpenseAllocation]:
     """Allocate expense across business lines/projects in open period; posts dimension reclass JE (net company expense unchanged)."""
-    exp = db.execute(select(OperatingExpense).where(OperatingExpense.id == expense_id)).scalar_one_or_none()
+    exp = db.execute(
+        select(OperatingExpense).where(OperatingExpense.id == expense_id).with_for_update().execution_options(populate_existing=True)
+    ).scalar_one_or_none()
     if not exp:
         raise AppError("EXPENSE_NOT_FOUND", f"费用单 ID {expense_id} 不存在", status_code=404)
 
@@ -2094,13 +2096,21 @@ def recall_expense_allocation(
     payload: ExpenseRecallRequest,
     actor: CurrentUser,
 ) -> ExpenseAllocation:
-    alloc = db.execute(select(ExpenseAllocation).where(ExpenseAllocation.id == allocation_id)).scalar_one_or_none()
+    alloc_exp_id = db.execute(
+        select(ExpenseAllocation.expense_id).where(ExpenseAllocation.id == allocation_id)
+    ).scalar_one_or_none()
+    if alloc_exp_id is None:
+        raise AppError("ALLOCATION_NOT_FOUND", f"分摊记录 ID {allocation_id} 不存在", status_code=404)
+    exp = db.execute(
+        select(OperatingExpense).where(OperatingExpense.id == alloc_exp_id).with_for_update().execution_options(populate_existing=True)
+    ).scalar_one()
+    alloc = db.execute(
+        select(ExpenseAllocation).where(ExpenseAllocation.id == allocation_id).with_for_update().execution_options(populate_existing=True)
+    ).scalar_one_or_none()
     if not alloc:
         raise AppError("ALLOCATION_NOT_FOUND", f"分摊记录 ID {allocation_id} 不存在", status_code=404)
     if alloc.status != "active":
         raise AppError("ALLOCATION_ALREADY_RECALLED", "该分摊记录已撤回", status_code=409)
-
-    exp = db.execute(select(OperatingExpense).where(OperatingExpense.id == alloc.expense_id)).scalar_one()
     # Hard lock: cannot recall in a closed period
     ledger_service.ensure_period_open(db, alloc.entity_id, alloc.allocation_date)
     ledger_service.ensure_period_open(db, alloc.entity_id, payload.recall_date)
@@ -2212,6 +2222,7 @@ def create_personal_advance(
     minor = currencies[curr]
 
     seen_invoice_ids: set[int] = set()
+    claimed_ap_amounts: dict[int, Decimal] = {}
     built_items: list[PersonalAdvanceItem] = []
     total_amt = quantize_money("0", minor_unit=minor)
 
@@ -2268,15 +2279,28 @@ def create_personal_advance(
             # ap_transfer: creditor transfer (Supplier AP -> Employee AP), NO duplicate expense
             if target_ap_id is None:
                 raise AppError("TARGET_AP_REQUIRED", f"第 {idx} 行供应商应付债权转移必须指定 target_ap_subledger_id", status_code=400)
-            ap_item = db.execute(select(SubledgerItem).where(SubledgerItem.id == target_ap_id)).scalar_one_or_none()
+            ap_item = db.execute(
+                select(SubledgerItem).where(SubledgerItem.id == target_ap_id).with_for_update().execution_options(populate_existing=True)
+            ).scalar_one_or_none()
             if not ap_item or ap_item.entity_id != entity.id or ap_item.item_type != "ap":
                 raise AppError("INVALID_TARGET_AP", f"第 {idx} 行目标子账不是有效的供应商应付(ap)", status_code=400)
             if ap_item.status not in {"open", "partial"}:
                 raise AppError("TARGET_AP_CLOSED", f"目标供应商应付 {ap_item.item_no} 已结清或不可转移", status_code=409)
             _check_supplier(inv, ap_item)
-            rem_ap = ap_item.orig_amount - ap_item.settled_orig_amount
+            pending_ap = db.execute(
+                select(func.coalesce(func.sum(PersonalAdvanceItem.amount), 0))
+                .join(PersonalAdvance, PersonalAdvance.id == PersonalAdvanceItem.advance_id)
+                .where(
+                    PersonalAdvanceItem.target_ap_subledger_id == ap_item.id,
+                    PersonalAdvanceItem.is_active_binding.is_(True),
+                    PersonalAdvance.status == "pending_approval",
+                )
+            ).scalar_one()
+            already_in_req = claimed_ap_amounts.get(ap_item.id, Decimal("0"))
+            rem_ap = ap_item.orig_amount - ap_item.settled_orig_amount - Decimal(str(pending_ap)) - already_in_req
             if line_amt > rem_ap:
-                raise AppError("OVER_AP_TRANSFER", f"债权转移金额 {line_amt} 超过供应商应付余额 {rem_ap}", status_code=409)
+                raise AppError("OVER_AP_TRANSFER", f"债权转移金额 {line_amt} 超过供应商应付可用余额 {rem_ap}", status_code=409)
+            claimed_ap_amounts[ap_item.id] = already_in_req + line_amt
             exp_acc_id = None
 
         total_amt += line_amt
@@ -2605,7 +2629,9 @@ def confirm_tax_reconciliation(
     actor: CurrentUser,
 ) -> TaxReconciliationPeriod:
     """Confirm tax declaration period and roll FIFO unbilled pool (hard block on negative over-offset)."""
-    recon = db.execute(select(TaxReconciliationPeriod).where(TaxReconciliationPeriod.id == recon_id)).scalar_one_or_none()
+    recon = db.execute(
+        select(TaxReconciliationPeriod).where(TaxReconciliationPeriod.id == recon_id).with_for_update()
+    ).scalar_one_or_none()
     if not recon:
         raise AppError("TAX_RECON_NOT_FOUND", f"税务对账期间 ID {recon_id} 不存在", status_code=404)
     if recon.status != "draft":
@@ -2634,6 +2660,7 @@ def confirm_tax_reconciliation(
             TaxUnbilledCohort.remaining_amount > 0,
         )
         .order_by(TaxUnbilledCohort.source_period_ym.asc(), TaxUnbilledCohort.id.asc())
+        .with_for_update()
     ).scalars().all()
     total_available = quantize_money(sum((c.remaining_amount for c in open_cohorts), Decimal("0")), minor_unit=base_minor)
 

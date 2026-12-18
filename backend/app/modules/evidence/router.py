@@ -619,7 +619,8 @@ async def upload_evidence_file(
             )
             auto_batch = raw_batch
             normalized_cat = file_category.removeprefix("import_")
-            if normalized_cat in ("sales_ledger", "bank_statement"):
+            can_confirm_finance = bool(actor.roles.intersection(CONFIRM_ROLES))
+            if normalized_cat == "sales_ledger" or (normalized_cat == "bank_statement" and can_confirm_finance):
                 auto_batch = service.process_archived_evidence_file(
                     db, storage, evidence_file=ef, batch_type=normalized_cat, actor=actor, raw_bytes=data,
                     uploaded_filename=filename, source_system=normalized_cat, auto_process=True,
@@ -627,7 +628,7 @@ async def upload_evidence_file(
             elif normalized_cat in ("invoice_input", "invoice_output"):
                 from app.modules.treasury import invoice_import
                 preview = invoice_import.preview_archived(db, storage, ef.id, actor)
-                if preview["status"] == "validated" and not preview.get("errors"):
+                if can_confirm_finance and preview["status"] == "validated" and not preview.get("errors"):
                     invoice_import.confirm(db, storage, preview["batch_id"], actor)
                 auto_batch = db.get(ImportBatch, preview["batch_id"])
             elif normalized_cat in ("purchase_inbound_finished", "purchase_inbound_consumable") and requested_auto_process:
@@ -684,6 +685,7 @@ async def upload_evidence_file(
             logging.getLogger(__name__).error("Evidence processing failed file=%s error=%s", ef.id, type(exc).__name__)
             archive_parse_error = "自动加工未完成，请在原始凭证中心重试或核对批次。"
     elif auto_process and service.is_tabular_filename(filename) and inferred_type is not None:
+        can_auto = inferred_type not in ("bank_statement", "invoice_input", "invoice_output") or bool(actor.roles.intersection(CONFIRM_ROLES))
         auto_batch = service.process_archived_evidence_file(
             db,
             storage,
@@ -694,7 +696,7 @@ async def upload_evidence_file(
             deduplicated_evidence=deduplicated,
             uploaded_filename=filename,
             source_system=inferred_type,
-            auto_process=True,
+            auto_process=can_auto,
         )
 
     ef_out = EvidenceFileOut.model_validate(ef)
@@ -743,6 +745,8 @@ def process_evidence_file(
         raise AppError("RAW_ARCHIVE_ONLY", "请使用原件解析入口", status_code=409)
     if not resolved_type:
         raise AppError("UNKNOWN_BATCH_TYPE", "无法自动识别业务类型，请指定银行流水/进项/销项/销售明细分类", status_code=400)
+    if resolved_type in ("bank_statement", "invoice_input", "invoice_output") and not actor.roles.intersection(CONFIRM_ROLES):
+        raise AppError("FORBIDDEN", "仅财务授权角色可自动加工并入账银行流水与发票", status_code=403)
     batch = service.process_archived_evidence_file(
         db,
         storage,
@@ -773,6 +777,8 @@ def download_evidence_file(
         media_type=ef.content_type,
         headers={
             "Content-Disposition": f"attachment; filename*=UTF-8''{encoded_name}",
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
             "X-Evidence-SHA256": ef.sha256,
         },
     )
@@ -846,6 +852,10 @@ async def upload_import_batch(
     storage: StorageBackend = Depends(get_storage),
 ) -> ImportBatchOut:
     data = await read_evidence_upload(file)
+    effective_auto = auto_process and (
+        batch_type not in ("bank_statement", "invoice_input", "invoice_output")
+        or bool(actor.roles.intersection(CONFIRM_ROLES))
+    )
     batch, _, _ = service.create_import_batch_from_upload(
         db,
         storage,
@@ -855,7 +865,7 @@ async def upload_import_batch(
         batch_type=batch_type,
         entity_id=entity_id,
         actor=actor,
-        auto_process=auto_process,
+        auto_process=effective_auto,
     )
     return ImportBatchOut.model_validate(batch)
 

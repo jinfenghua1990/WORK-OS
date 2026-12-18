@@ -38,11 +38,12 @@ from app.modules.ledger.schemas import (
 router = APIRouter(prefix="/api/v1/ledger", tags=["ledger"])
 
 FINANCE_WRITE_ROLES = ("owner", "finance_approver", "finance_clerk")
+LEDGER_READ_ROLES = (*FINANCE_WRITE_ROLES, "auditor", "viewer")
 APPROVER_ROLES = ("owner", "finance_approver")
 
 
 @router.get("/status")
-def ledger_status() -> dict[str, object]:
+def ledger_status(_: CurrentUser = Depends(get_current_user)) -> dict[str, object]:
     return {"module": "ledger", "layer": "L2", "stage": 2, "status": "ready"}
 
 
@@ -74,7 +75,7 @@ def create_account(
 @router.get("/periods", response_model=list[PeriodOut])
 def list_periods(
     entity_id: int | None = None,
-    _: CurrentUser = Depends(get_current_user),
+    _: CurrentUser = Depends(require_roles(*LEDGER_READ_ROLES)),
     db: Session = Depends(get_db),
 ) -> list[PeriodOut]:
     stmt = select(AccountingPeriod).order_by(AccountingPeriod.period_ym.desc(), AccountingPeriod.id.desc())
@@ -95,7 +96,7 @@ def create_period(
 @router.get("/periods/{period_id}/close-check", response_model=PeriodCloseCheckOut)
 def get_period_close_check(
     period_id: int,
-    _: CurrentUser = Depends(get_current_user),
+    _: CurrentUser = Depends(require_roles(*LEDGER_READ_ROLES)),
     db: Session = Depends(get_db),
 ) -> PeriodCloseCheckOut:
     return service.evaluate_period_close_checks(db, period_id)
@@ -120,7 +121,7 @@ def list_journals(
     period_ym: str | None = None,
     status: str | None = None,
     limit: int = Query(default=100, ge=1, le=500),
-    _: CurrentUser = Depends(get_current_user),
+    _: CurrentUser = Depends(require_roles(*LEDGER_READ_ROLES)),
     db: Session = Depends(get_db),
 ) -> list[JournalEntryOut]:
     stmt = select(JournalEntry).order_by(JournalEntry.entry_date.desc(), JournalEntry.id.desc()).limit(limit)
@@ -200,7 +201,7 @@ def list_subledger_items(
     item_type: str | None = None,
     status: str | None = None,
     limit: int = Query(default=100, ge=1, le=500),
-    _: CurrentUser = Depends(get_current_user),
+    _: CurrentUser = Depends(require_roles(*LEDGER_READ_ROLES)),
     db: Session = Depends(get_db),
 ) -> list[SubledgerItemOut]:
     stmt = select(SubledgerItem).order_by(SubledgerItem.doc_date.desc(), SubledgerItem.id.desc()).limit(limit)
@@ -240,7 +241,7 @@ def list_settlements(
     entity_id: int | None = None,
     subledger_item_id: int | None = None,
     limit: int = Query(default=100, ge=1, le=500),
-    _: CurrentUser = Depends(get_current_user),
+    _: CurrentUser = Depends(require_roles(*LEDGER_READ_ROLES)),
     db: Session = Depends(get_db),
 ) -> list[SubledgerSettlementOut]:
     stmt = select(SubledgerSettlement).order_by(SubledgerSettlement.id.desc()).limit(limit)
@@ -259,7 +260,7 @@ def list_approvals(
     status: str | None = None,
     entity_id: int | None = None,
     limit: int = Query(default=100, ge=1, le=500),
-    _: CurrentUser = Depends(get_current_user),
+    _: CurrentUser = Depends(require_roles(*LEDGER_READ_ROLES)),
     db: Session = Depends(get_db),
 ) -> list[ApprovalRequestOut]:
     stmt = select(ApprovalRequest).order_by(ApprovalRequest.id.desc()).limit(limit)
@@ -299,7 +300,7 @@ def reject_request(
 def get_trial_balance(
     entity_id: int,
     period_ym: str | None = None,
-    _: CurrentUser = Depends(get_current_user),
+    _: CurrentUser = Depends(require_roles(*LEDGER_READ_ROLES)),
     db: Session = Depends(get_db),
 ) -> TrialBalanceOut:
     return service.compute_trial_balance(db, entity_id=entity_id, period_ym=period_ym)

@@ -287,7 +287,7 @@ export function CoffeeQuotationPage(_props: CoffeeQuotationPageProps) {
           <Select showSearch optionFilterProp="label" style={{ width: 320 }} placeholder="选择货品"
             value={r.code || undefined} options={products.filter(p => p.entity_id === entityId).map(p => ({ value: p.sku_code, label: p.sku_code + " · " + p.name }))}
             onChange={sku => {
-              const p = products.find(item => item.sku_code === sku);
+              const p = products.find(item => item.entity_id === entityId && item.sku_code === sku);
               if (p) {
                 const refPrice = Number(p.latest_purchase_unit_cost);
                 updateRow(i, {

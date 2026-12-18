@@ -358,7 +358,13 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
     }
     throw new Error(msg);
   }
-  return (await res.json()) as T;
+  const text = await res.text();
+  if (!text) return undefined as T;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new Error("服务响应格式异常，请稍后重试");
+  }
 }
 
 export interface InvoiceRegisterDTO {
@@ -387,8 +393,8 @@ export const l3Api = {
     const previewUrl = `/api/v1/treasury/invoice-import/${direction}/preview`;
     const res = await fetch(previewUrl, { method: "POST", credentials: "include", body: fd });
     notifyIfSessionExpired(res.status, previewUrl);
-    const result=await res.json();
-    if(!res.ok)throw new Error(result.message||"导入预览失败");
+    const result=await res.json().catch(() => ({}));
+    if(!res.ok)throw new Error(typeof result.message==="string"?result.message:typeof result.detail==="string"?result.detail:`导入预览失败 (${res.status})`);
     return result as InvoiceImportPreview;
   },
   previewArchivedInvoice: (fileId:number) => req<InvoiceImportPreview>(`/api/v1/treasury/invoice-import/archived/${fileId}`, {method:"POST"}),

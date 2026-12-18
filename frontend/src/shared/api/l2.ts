@@ -196,7 +196,13 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
     }
     throw new Error(msg);
   }
-  return (await res.json()) as T;
+  const text = await res.text();
+  if (!text) return undefined as T;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new Error("服务响应格式异常，请稍后重试");
+  }
 }
 
 export const l2Api = {

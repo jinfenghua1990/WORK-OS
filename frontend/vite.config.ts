@@ -29,6 +29,16 @@ export default defineConfig(({ command }) => {
   build: {
     outDir: "dist",
     emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes("node_modules")) return;
+          if (id.includes("antd") || id.includes("@ant-design") || id.includes("rc-")) return "antd-vendor";
+          if (id.includes("react-dom") || id.includes("react-router") || id.includes("/react/")) return "react-vendor";
+          if (id.includes("mammoth")) return "mammoth-vendor";
+        },
+      },
+    },
   },
   };
 });

@@ -10,6 +10,7 @@
 } from "@ant-design/icons";
 import { Modal, Alert, Button, Pagination, Select, Table, Tabs } from "antd";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { notifyIfSessionExpired } from "../../shared/api/client";
 import { l1Api, type EntityItem, type UomItem, type UserProfile } from "../../shared/api/l1";
 import {
   coffeeApi,
@@ -23,7 +24,7 @@ import { receivingId } from "./logicalWarehouse";
 import { emptyWarehouseProfile, readWarehouseProfile, writeWarehouseProfile } from "./warehouseProfile";
 import { ConfigurableTable } from "../../shared/components/ConfigurableTable";
 import { FileDropZone, FileUploadButton } from "../../shared/components/FileUpload";
-import { submitImportFiles, submitStructuredImport } from "../../app/InvoiceTasks";
+import { isLocalQueueAvailable, submitImportFiles, submitStructuredImport } from "../../app/InvoiceTasks";
 
 interface CoffeePageProps {
   currentUser: UserProfile;
@@ -84,8 +85,15 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport, cur
   function openEditor(i:CoffeeItemDTO) {
     if(!canEdit || busy) return;
     const values={...archiveValues(i),所属逻辑仓:String(receivingId(i,locations)??"")};
-    const saved=localStorage.getItem(draftKey(i));
-    if(saved) Object.assign(values,JSON.parse(saved));
+    try {
+      const saved=localStorage.getItem(draftKey(i));
+      if(saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed && typeof parsed === "object") Object.assign(values, parsed);
+      }
+    } catch {
+      // ignore corrupted local draft or restricted storage
+    }
     setDraft(values); setEditing(i); setEditError("");
   }
   async function saveEdit(){
@@ -96,14 +104,18 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport, cur
     try {
       const attrs=Object.fromEntries(editable.map(k=>[k,(draft[k]??"").trim()]));
       if(!editing.updated_at){
-        localStorage.setItem(draftKey(editing),JSON.stringify({...attrs,所属逻辑仓:draft.所属逻辑仓}));
-        onNotify("草稿已保存在本浏览器，未写入云端。双击可继续编辑。");
+        try {
+          localStorage.setItem(draftKey(editing),JSON.stringify({...attrs,所属逻辑仓:draft.所属逻辑仓}));
+          onNotify("草稿已保存在本浏览器，未写入云端。双击可继续编辑。");
+        } catch {
+          onNotify("当前浏览器不允许写入本地草稿存储");
+        }
       } else {
         const updated=await coffeeApi.editItem(editing.id,{entity_id:editing.entity_id,updated_at:editing.updated_at,logical_warehouse_id:Number(draft.所属逻辑仓),
           name:attrs.名称,barcode:attrs.条码,category:attrs.品类,
           archive_fields:Object.fromEntries(archiveColumns[archiveTab].slice(6).map(k=>[k,attrs[k]]))});
         setItems(prev=>prev.map(i=>i.id===updated.id?updated:i));
-        localStorage.removeItem(draftKey(editing));
+        try { localStorage.removeItem(draftKey(editing)); } catch { /* ignore */ }
         onNotify("档案已更新");
       }
       setEditing(null);
@@ -162,9 +174,22 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport, cur
     if (!entityId || !importFiles.length || busy) return;
     setBusy(true);setImportError("");
     try {
-      if(confirm){
-        await submitStructuredImport("item_archive",importFiles,{entity_id:entityId,item_type:importType,uom_code:importUom});
-        onNotify("后台已接收货品档案，可在顶部查看结果");setImportOpen(false);return;
+      if (confirm) {
+        if (isLocalQueueAvailable()) {
+          await submitStructuredImport("item_archive", importFiles, { entity_id: entityId, item_type: importType, uom_code: importUom });
+          onNotify("后台已接收货品档案，可在顶部查看结果");
+          setImportOpen(false);
+          return;
+        }
+        let importedTotal = 0;
+        for (const f of importFiles) {
+          const res = await coffeeApi.importItems(f, entityId, importType, importUom, true);
+          importedTotal += res.imported;
+        }
+        onNotify(`货品档案导入完成，共导入 ${importedTotal} 条`);
+        setImportOpen(false);
+        await loadAll(entityId);
+        return;
       }
       const result = await coffeeApi.importItems(importFiles[0],entityId,importType,importUom,false);
       setPreview(result);
@@ -460,7 +485,9 @@ export function CoffeeWarehouseArchivePage({ onNotify, initialImport }: CoffeePa
   const exportWarehouses = async () => {
     if (!entityId) return;
     try {
-      const res = await fetch(`/api/v1/coffee/warehouses/export?entity_id=${entityId}`, { credentials: "include" });
+      const exportUrl = `/api/v1/coffee/warehouses/export?entity_id=${entityId}`;
+      const res = await fetch(exportUrl, { credentials: "include" });
+      notifyIfSessionExpired(res.status, exportUrl);
       if (!res.ok) throw new Error("仓库档案导出失败");
       const url = URL.createObjectURL(await res.blob());
       const link = document.createElement("a");
@@ -472,9 +499,22 @@ export function CoffeeWarehouseArchivePage({ onNotify, initialImport }: CoffeePa
     if (!entityId || !importFiles.length || busy) return;
     setBusy(true); setImportError("");
     try {
-      if(confirm){
-        await submitStructuredImport("warehouse_archive",importFiles,{entity_id:entityId});
-        onNotify("后台已接收仓库档案，可在顶部查看结果");setImportOpen(false);return;
+      if (confirm) {
+        if (isLocalQueueAvailable()) {
+          await submitStructuredImport("warehouse_archive", importFiles, { entity_id: entityId });
+          onNotify("后台已接收仓库档案，可在顶部查看结果");
+          setImportOpen(false);
+          return;
+        }
+        let importedTotal = 0;
+        for (const f of importFiles) {
+          const res = await coffeeApi.importWarehouses(f, entityId, true);
+          importedTotal += res.imported;
+        }
+        onNotify(`仓库档案导入完成，共导入 ${importedTotal} 条`);
+        setImportOpen(false);
+        setRevision((v) => v + 1);
+        return;
       }
       const result = await coffeeApi.importWarehouses(importFiles[0], entityId, false);
       setPreview(result);
@@ -714,9 +754,14 @@ export function CoffeeSalesPage({ onNotify, currentUser, detailMode = false }: C
       ? [["订单编号","明细行号","统计销售日期","平台","店铺","订单状态","SKU","商品名称","销售数量","成交单价","明细成交金额","订单与明细差额（仅首行）","实际出库数量","出库单位成本","出库成本","商品毛利","毛利率","出库状态","来源批次"],
         ...flatLines.map(({order:o,line:l,first}) => [o.order_no,String(l.line_no),o.actual_sales_date||o.order_date,o.platform,o.shop_name,o.order_status,l.sku_code,l.goods_name,l.qty,l.unit_price,l.line_amount,first ? o.amount_difference??"" : "",l.actual_outbound_qty,l.fifo_unit_cost??"",l.fifo_cost_total??"",l.gross_profit??"",l.gross_margin===null?"":(Number(l.gross_margin)*100).toFixed(2)+"%",o.dispatch_status,String(o.import_batch_id??"")])]
       : [["订单编号","统计销售日期","平台","店铺","商品种类","销售数量","订单金额","订单与明细差额","出库数量","出库成本","订单毛利","出库状态"], ...filteredOrders.map(o=>[o.order_no,o.actual_sales_date||o.order_date,o.platform,o.shop_name,String(o.sku_count),o.total_qty,o.total_sales_amount,o.amount_difference??"",o.actual_outbound_qty,o.fifo_cost_total??"",o.gross_profit??"",o.dispatch_status])];
-    const csv = rows.map(row=>row.map(value=>'"'+String(value).replace(/"/g,'""')+'"').join(",")).join("\r\n");
+    const safeCell = (value: unknown) => {
+      const text = String(value ?? "");
+      const guarded = /^[\s]*[=+\-@]/.test(text) ? "'" + text : text;
+      return '"' + guarded.replace(/"/g, '""') + '"';
+    };
+    const csv = rows.map(row=>row.map(safeCell).join(",")).join("\r\n");
     const url = URL.createObjectURL(new Blob(["\ufeff",csv],{type:"text/csv;charset=utf-8"}));
-    const link = document.createElement("a"); link.href=url; link.download=detailMode?"销售单明细.csv":"销售单.csv"; link.click(); URL.revokeObjectURL(url);
+    const link = document.createElement("a"); link.href=url; link.download=detailMode?"销售单明细.csv":"销售单.csv"; link.click(); window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
   const selectedOrder = pageOrders.find(order => order.id === selectedOrderId) ?? pageOrders[0];
   const [lineSettings, setLineSettings] = useState<HTMLDivElement | null>(null);
@@ -759,8 +804,16 @@ export function CoffeeSalesPage({ onNotify, currentUser, detailMode = false }: C
         <div className="wos-header-actions">
           {currentUser.roles.some(r=>["owner","finance_approver","finance_clerk","ops_clerk"].includes(r))&&
             <FileUploadButton primary multiple accept=".xlsx,.csv" title="导入销售单明细账" onFiles={async files=>{
-              await submitImportFiles("sales_ledger",files);
-              onNotify("后台已接收销售单，可在顶部查看处理状态");
+              if (isLocalQueueAvailable()) {
+                await submitImportFiles("sales_ledger",files);
+                onNotify("后台已接收销售单，可在顶部查看处理状态");
+                return;
+              }
+              for (const f of files) {
+                await l1Api.uploadEvidence(f, "sales_ledger", true, true);
+              }
+              onNotify(`已完成 ${files.length} 份销售单上传并触发加工`);
+              await loadAll();
             }}>导入销售单</FileUploadButton>}
           {!detailMode && <button className="btn" disabled={busy || entityId === undefined} onClick={() => void handleSync()}>
             <CloudSyncOutlined /> 同步ERP销售数据

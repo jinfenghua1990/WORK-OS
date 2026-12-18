@@ -1,7 +1,7 @@
 name: Full isolated WORK-OS regression
 on:
   push:
-    branches: ["test/dual-supabase-20261213"]
+    branches: ["main"]
   workflow_dispatch:
 
 permissions:

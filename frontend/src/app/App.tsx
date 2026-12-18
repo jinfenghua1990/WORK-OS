@@ -27,6 +27,7 @@ const PersonalAdvancesPage = lazy(() => import("../modules/treasury/TreasuryView
 const TaxReconciliationPage = lazy(() => import("../modules/treasury/TreasuryViews").then(m => ({ default: m.TaxReconciliationPage })));
 const ExhibitionWorkspace = lazy(() => import("../modules/projects/ExhibitionWorkspace").then(m => ({ default: m.ExhibitionWorkspace })));
 const MeetingCalendar = lazy(() => import("../modules/projects/MeetingCalendar").then(m => ({ default: m.MeetingCalendar })));
+const TaxIntegrationPage = lazy(() => import("../modules/treasury/TaxIntegrationPage"));
 const AccountantPackPage = lazy(() => import("../modules/treasury/AccountantPackPage").then(m => ({ default: m.AccountantPackPage })));
 const InvoiceRegisterPage = lazy(() => import("../modules/treasury/InvoiceRegisterPage").then(m => ({ default: m.InvoiceRegisterPage })));
 const CoffeeItemArchivePage = lazy(() => import("../modules/coffee/CoffeeViews").then(m => ({ default: m.CoffeeItemArchivePage })));
@@ -42,11 +43,15 @@ const ProjectInvoiceInbox = lazy(() => import("../modules/business_bridge/Busine
 const SharedInvoicePage = lazy(() => import("../modules/business_bridge/BusinessBridgePages").then(m => ({ default: m.SharedInvoicePage })));
 
 // A tab left open across a deployment may reference a retired asset.
-class PageBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+export class PageBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
   state = { failed: false };
 
   static getDerivedStateFromError() {
     return { failed: true };
+  }
+
+  componentDidCatch(error: Error, info: { componentStack?: string | null }) {
+    console.error("UI boundary caught error:", error, info.componentStack);
   }
 
   render() {
@@ -263,7 +268,12 @@ function AuthenticatedWorkbench({
     if (location.pathname.replace(/\/$/, "") === "/coffee/inventory") {
       return <Navigate replace to={{ pathname: "/coffee/inventory/finished", search: location.search, hash: location.hash }} />;
     }
-    switch (currentItem.path) {
+    const rawPath = location.pathname.replace(/\/+$/, "") || "/";
+    const routePath =
+      rawPath === "/treasury/invoices-assignment" || rawPath === "/projects/exhibitions/invoices"
+        ? rawPath
+        : currentItem.path;
+    switch (routePath) {
       case "/cockpit":
         return <CockpitPage onNavigate={goPath} />;
       case "/":
@@ -350,6 +360,8 @@ function AuthenticatedWorkbench({
         return <CoffeeCostProfitAnalyticsPage currentUser={user} onNotify={showToast} />;
       case "/coffee/quotation":
         return <CoffeeQuotationPage currentUser={user} onNotify={showToast} />;
+      case "/tax-integration":
+        return <TaxIntegrationPage onNavigate={goPath} />;
       case "/treasury/accountant-pack":
         return <AccountantPackPage onNavigate={goPath} />;
       case "/treasury/tax-recon":
@@ -521,7 +533,7 @@ function AuthenticatedWorkbench({
           <main className="wos-main">
             <div className="wos-page-container">
               <Suspense fallback={<div role="status">{currentItem.label}</div>}>
-                <PageBoundary key={currentItem.path}>{renderPage()}</PageBoundary>
+                <PageBoundary key={location.pathname}>{renderPage()}</PageBoundary>
               </Suspense>
             </div>
           </main>

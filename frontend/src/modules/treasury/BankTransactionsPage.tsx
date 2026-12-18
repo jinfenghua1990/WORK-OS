@@ -1,5 +1,5 @@
 import { FileUploadButton } from "../../shared/components/FileUpload";
-import { submitImportFiles } from "../../app/InvoiceTasks";
+import { isLocalQueueAvailable, submitImportFiles } from "../../app/InvoiceTasks";
 import {
   BankOutlined,
   CloudSyncOutlined,
@@ -186,8 +186,16 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
     setBankIssues([]);
     setBankProgress("正在传送文件");
     try {
-      await submitImportFiles("bank_statement",files);
-      onNotify("后台已接收银行流水，可关闭页面，点击顶部导入状态查看结果");
+      if (isLocalQueueAvailable()) {
+        await submitImportFiles("bank_statement",files);
+        onNotify("后台已接收银行流水，可关闭页面，点击顶部导入状态查看结果");
+      } else {
+        for (const f of files) {
+          await l1Api.uploadEvidence(f, "bank_statement", true, true);
+        }
+        onNotify(`已完成 ${files.length} 份银行流水上传并触发加工`);
+        setLookupTick((v) => v + 1);
+      }
     } catch(err) {
       setBankIssues([err instanceof Error?err.message:"文件接收失败"]);
       throw err;
@@ -292,8 +300,10 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
     };
   }, [entityId, lookupTick]);
 
+  const txReqRef = useRef(0);
   const loadTxData = useCallback(async () => {
     if (entityId === undefined) return;
+    const reqId = ++txReqRef.current;
     setLoading(true);
     setLoadError("");
     try {
@@ -309,13 +319,17 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
         l3Api.bankTransactions({ ...params, limit: 1000 }),
         l3Api.bankTxSummary(params),
       ]);
+      if (reqId !== txReqRef.current) return;
       setTxs(rows);
       setSummary(sum);
     } catch (err) {
+      if (reqId !== txReqRef.current) return;
       setLoadError(err instanceof Error ? err.message : "加载银行流水失败");
       setTxs([]);
     } finally {
-      setLoading(false);
+      if (reqId === txReqRef.current) {
+        setLoading(false);
+      }
     }
   }, [entityId, accountFilter, periodFilter, statusFilter, dirFilter, searchText]);
 

@@ -1126,7 +1126,11 @@ def create_stocktake(db: Session, payload: StocktakeCreateRequest, actor: Curren
     book_rows = dict(
         db.execute(
             select(InventoryMovement.item_id, func.coalesce(func.sum(InventoryMovement.qty_delta), 0))
-            .where(InventoryMovement.warehouse_id == wh.id, InventoryMovement.item_id.in_(item_ids))
+            .where(
+                InventoryMovement.warehouse_id == wh.id,
+                InventoryMovement.item_id.in_(item_ids),
+                InventoryMovement.movement_date <= payload.stocktake_date,
+            )
             .group_by(InventoryMovement.item_id)
         ).all()
     )
@@ -1189,8 +1193,13 @@ def confirm_stocktake(db: Session, stocktake_id: int, actor: CurrentUser) -> Sto
 
     lock_stock(db, entity.id, st.warehouse_id)
     balances = dict(db.execute(select(InventoryMovement.item_id, func.sum(InventoryMovement.qty_delta))
-        .where(InventoryMovement.entity_id == entity.id, InventoryMovement.warehouse_id == st.warehouse_id,
-               InventoryMovement.item_id.in_(items.keys())).group_by(InventoryMovement.item_id)).all())
+        .where(
+            InventoryMovement.entity_id == entity.id,
+            InventoryMovement.warehouse_id == st.warehouse_id,
+            InventoryMovement.item_id.in_(items.keys()),
+            InventoryMovement.movement_date <= st.stocktake_date,
+        )
+        .group_by(InventoryMovement.item_id)).all())
     seen = set()
     for ln in lines:
         if ln.item_id in seen or items[ln.item_id].entity_id != entity.id or not items[ln.item_id].is_active:
@@ -2163,8 +2172,8 @@ def dispatch_sales_orders(
     """Execute FIFO/PO-cost outbound for valid sales orders (supports negative stock outbound; skips cancelled)."""
     entity, base_minor = _get_entity_and_minor(db, payload.entity_id)
     wh = db.execute(select(Warehouse).where(Warehouse.id == payload.warehouse_id)).scalar_one_or_none()
-    if not wh or wh.entity_id != entity.id:
-        raise AppError("WAREHOUSE_NOT_FOUND", "出库仓库不存在或不属于当前主体", status_code=404)
+    if not wh or wh.entity_id != entity.id or not wh.is_active:
+        raise AppError("WAREHOUSE_NOT_FOUND", "出库仓库不存在、已停用或不属于当前主体", status_code=404)
 
     stmt = select(SalesOrderLedger).where(SalesOrderLedger.entity_id == entity.id).order_by(SalesOrderLedger.order_date.asc(), SalesOrderLedger.id.asc())
     if payload.sales_order_ids:
@@ -2177,7 +2186,8 @@ def dispatch_sales_orders(
         InventoryMovement.entity_id == entity.id, InventoryMovement.source_type == "sales_order",
         InventoryMovement.source_id.in_([str(order.id) for order in orders]))))
     cogs_acc = ledger_service.get_account_by_code(db, "6401")
-    inv_acc = ledger_service.get_account_by_code(db, "1405")
+    inv_finished_acc = ledger_service.get_account_by_code(db, "1405")
+    inv_non_finished_acc: Account | None = None
 
     dispatched: list[SalesDispatch] = []
     skipped_cnt = 0
@@ -2207,6 +2217,8 @@ def dispatch_sales_orders(
 
         order_qty = Decimal("0")
         order_cost = quantize_money("0", minor_unit=base_minor)
+        finished_cost = quantize_money("0", minor_unit=base_minor)
+        non_finished_cost = quantize_money("0", minor_unit=base_minor)
         has_neg = False
 
         for ln, shipped_qty in quantities:
@@ -2239,11 +2251,49 @@ def dispatch_sales_orders(
             )
             order_qty += shipped_qty
             order_cost += line_cost
+            if it.item_type == "finished":
+                finished_cost += line_cost
+            else:
+                non_finished_cost += line_cost
             if mv.is_negative_stock:
                 has_neg = True
 
         je_id: int | None = None
         if order_cost > Decimal("0"):
+            je_lines = [
+                JournalLineIn(
+                    account_id=cogs_acc.id,
+                    memo=f"主营业务成本 {so.order_no}",
+                    currency_code=entity.base_currency,
+                    orig_debit=order_cost,
+                    orig_credit=Decimal("0"),
+                    exchange_rate=Decimal("1.00000000"),
+                ),
+            ]
+            if finished_cost > Decimal("0"):
+                je_lines.append(
+                    JournalLineIn(
+                        account_id=inv_finished_acc.id,
+                        memo=f"销售出库库存 {so.order_no}",
+                        currency_code=entity.base_currency,
+                        orig_debit=Decimal("0"),
+                        orig_credit=finished_cost,
+                        exchange_rate=Decimal("1.00000000"),
+                    )
+                )
+            if non_finished_cost > Decimal("0"):
+                if inv_non_finished_acc is None:
+                    inv_non_finished_acc = ledger_service.get_account_by_code(db, "1403")
+                je_lines.append(
+                    JournalLineIn(
+                        account_id=inv_non_finished_acc.id,
+                        memo=f"销售出库赠品/耗材 {so.order_no}",
+                        currency_code=entity.base_currency,
+                        orig_debit=Decimal("0"),
+                        orig_credit=non_finished_cost,
+                        exchange_rate=Decimal("1.00000000"),
+                    )
+                )
             je = ledger_service.create_journal_entry(
                 db,
                 JournalEntryCreateRequest(
@@ -2254,24 +2304,7 @@ def dispatch_sales_orders(
                     source_type="sales_dispatch",
                     source_id=str(so.id),
                     idempotency_key=f"sd_cogs:{so.id}",
-                    lines=[
-                        JournalLineIn(
-                            account_id=cogs_acc.id,
-                            memo=f"主营业务成本 {so.order_no}",
-                            currency_code=entity.base_currency,
-                            orig_debit=order_cost,
-                            orig_credit=Decimal("0"),
-                            exchange_rate=Decimal("1.00000000"),
-                        ),
-                        JournalLineIn(
-                            account_id=inv_acc.id,
-                            memo=f"销售出库库存 {so.order_no}",
-                            currency_code=entity.base_currency,
-                            orig_debit=Decimal("0"),
-                            orig_credit=order_cost,
-                            exchange_rate=Decimal("1.00000000"),
-                        ),
-                    ],
+                    lines=je_lines,
                 ),
                 actor,
                 auto_post=True,

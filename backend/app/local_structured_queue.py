@@ -153,9 +153,9 @@ def drain(stop):
     while not stop.is_set():
         try:
             with queue() as conn:
-                job = conn.execute("SELECT * FROM jobs WHERE state='queued' ORDER BY id LIMIT 1").fetchone()
-                if job:
-                    conn.execute("UPDATE jobs SET state='running' WHERE id=?", (job["id"],))
+                job = conn.execute(
+                    "UPDATE jobs SET state='running' WHERE id = (SELECT id FROM jobs WHERE state='queued' ORDER BY id LIMIT 1) AND state='queued' RETURNING *"
+                ).fetchone()
             if not job:
                 signal.wait(5)
                 signal.clear()
@@ -218,6 +218,8 @@ def submit(kind: Literal["item_archive", "warehouse_archive", "purchase_inbound"
                        "bank_receipt", "tax_return", "general"}
             if params.get("file_category") not in allowed or not isinstance(params.get("auto_process", False), bool):
                 raise ValueError()
+            if params.get("file_category") in {"auto:invoice_input", "auto:invoice_output", "auto:bank_statement"} and not actor.roles.intersection({"owner", "finance_approver", "finance_clerk"}):
+                raise AppError("FORBIDDEN", "当前角色无权提交财务类原件自动入库任务", status_code=403)
             if params.get("entity_id") is not None and (isinstance(params["entity_id"], bool)
                     or not isinstance(params["entity_id"], int) or params["entity_id"] <= 0):
                 raise ValueError()

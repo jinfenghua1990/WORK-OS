@@ -21,10 +21,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 COPY backend/requirements.txt ./backend/requirements.txt
 RUN pip install --no-cache-dir -r ./backend/requirements.txt
 
+RUN addgroup --system appuser && adduser --system --ingroup appuser --no-create-home appuser
+
 COPY backend/app/ ./backend/app/
 COPY --from=frontend-builder /build/frontend/dist ./frontend/dist
+
+USER appuser
 
 EXPOSE 8080
 
 WORKDIR /app/backend
-CMD ["sh", "-c", "uvicorn app.main:app --host ${APP_HOST:-0.0.0.0} --port ${PORT:-${APP_PORT:-8080}}"]
+CMD ["sh", "-c", "exec uvicorn app.main:app --host ${APP_HOST:-0.0.0.0} --port ${PORT:-${APP_PORT:-8080}}"]

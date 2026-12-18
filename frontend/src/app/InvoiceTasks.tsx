@@ -10,8 +10,12 @@ export   async function queueRequest(direction:string,options:RequestInit={}){
     return response;
   }
 
-export async function importQueueRequest(kind:"bank_statement"|"sales_ledger",options:RequestInit={}){
-  if(!["127.0.0.1","localhost"].includes(location.hostname)||location.port!=="8086")
+export function isLocalQueueAvailable() {
+  return ["127.0.0.1", "localhost"].includes(location.hostname) && location.port === "8086";
+}
+
+export async function importQueueRequest(kind:"bank_statement"|"sales_ledger"|`jobs/${number}`,options:RequestInit={}){
+  if(!isLocalQueueAvailable())
     throw new Error("当前环境尚未配置后台导入");
   return fetch("http://"+location.hostname+":18087/api/v1/import-queue/"+kind,
     {...options,credentials:"include"});
@@ -28,8 +32,8 @@ export async function submitImportFiles(kind:"bank_statement"|"sales_ledger",fil
 }
 type StructuredKind="item_archive"|"warehouse_archive"|"purchase_inbound"|"original";
 const structuredNames:Record<StructuredKind,string>={item_archive:"货品档案",warehouse_archive:"仓库档案",purchase_inbound:"采购入库",original:"原始凭证"};
-async function structuredRequest(kind:StructuredKind|"all",options:RequestInit={}){
-  if(!["127.0.0.1","localhost"].includes(location.hostname)||location.port!=="8086")
+async function structuredRequest(kind:StructuredKind|"all"|`jobs/${number}`,options:RequestInit={}){
+  if(!isLocalQueueAvailable())
     throw new Error("当前环境尚未配置后台导入");
   return fetch("http://"+location.hostname+":18088/api/v1/structured-import/"+kind,
     {...options,credentials:"include"});
@@ -73,23 +77,24 @@ export default function InvoiceTasks({finance}:{finance:boolean}){
    let active=true,timer=0;
    async function check(){
      try{
+       const localOk=isLocalQueueAvailable();
        const requests=["input","output"].map(async dir=>{
          if(!finance)return [];
          const response=await queueRequest(dir);
          if(!response.ok)throw Error();
          return (await response.json() as Job[]).map((j):Job=>({...j,kind:dir==="input"?"取得发票":"开具发票",_grp:"invoice",_key:dir}));
        });
-       const extra=["bank_statement","sales_ledger"].map(async kind=>{
+       const extra=localOk?["bank_statement","sales_ledger"].map(async kind=>{
          const response=await importQueueRequest(kind as "bank_statement"|"sales_ledger");
          if(!response.ok)throw Error();
          return (await response.json() as Job[]).map((j):Job=>({...j,kind:kind==="bank_statement"?"银行流水":"销售单",_grp:"import",_key:kind}));
-       });
-       const structured=(async()=>{
+       }):[Promise.resolve([] as Job[]),Promise.resolve([] as Job[])];
+       const structured=localOk?(async()=>{
          const response=await structuredRequest("all");
          if(!response.ok)throw Error();
          return (await response.json() as Array<Job&{kind:StructuredKind}>)
            .map((j):Job=>({...j,kind:structuredNames[j.kind]??j.kind,_grp:"structured",_key:j.kind}));
-       })();
+       })():Promise.resolve([] as Job[]);
        const results=await Promise.allSettled([...requests,...extra,structured]);
        if(!active)return;
        const groups=results.filter((r):r is PromiseFulfilledResult<Job[]>=>r.status==="fulfilled").map(r=>r.value);
@@ -107,19 +112,28 @@ export default function InvoiceTasks({finance}:{finance:boolean}){
  const removeOne=async(j:Job)=>{
    try{
      let res:Response;
-     if(j._grp==="structured") res=await fetch("http://"+location.hostname+":18088/api/v1/structured-import/jobs/"+j.id,{method:"DELETE",credentials:"include"});
-     else if(j._grp==="import") res=await fetch("http://"+location.hostname+":18087/api/v1/import-queue/jobs/"+j.id,{method:"DELETE",credentials:"include"});
+     if(j._grp==="structured") res=await structuredRequest(`jobs/${j.id}`,{method:"DELETE"});
+     else if(j._grp==="import") res=await importQueueRequest(`jobs/${j.id}`,{method:"DELETE"});
      else res=await queueRequest("jobs/"+j.id,{method:"DELETE"});
      if(!res.ok){const body=await res.json().catch(()=>({}));throw new Error(body.message||"清除失败")}
      setTick(n=>n+1);
    }catch(e){message.error(e instanceof Error?e.message:"清除失败")}
  };
  const clearFinished=async()=>{
-   await Promise.allSettled([
-     queueRequest("input",{method:"DELETE"}),queueRequest("output",{method:"DELETE"}),
-     importQueueRequest("bank_statement",{method:"DELETE"}),importQueueRequest("sales_ledger",{method:"DELETE"}),
-     structuredRequest("all",{method:"DELETE"}),
-   ]);
+   const calls: Promise<Response>[] = [];
+   if(finance){
+     calls.push(queueRequest("input",{method:"DELETE"}),queueRequest("output",{method:"DELETE"}));
+   }
+   if(isLocalQueueAvailable()){
+     calls.push(
+       importQueueRequest("bank_statement",{method:"DELETE"}),
+       importQueueRequest("sales_ledger",{method:"DELETE"}),
+       structuredRequest("all",{method:"DELETE"}),
+     );
+   }
+   const res = await Promise.allSettled(calls);
+   const failedAny = res.some(r => r.status === "rejected" || !r.value.ok);
+   if (failedAny) message.warning("部分任务队列清理未完成，请稍后重试");
    setTick(n=>n+1);
  };
  const status=offline?"状态未知":sending?"传送中":pending?"处理中 "+pending:jobs.length?"已完成 "+(jobs.length-failed):"暂无任务";

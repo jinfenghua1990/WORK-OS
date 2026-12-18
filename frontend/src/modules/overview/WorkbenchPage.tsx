@@ -70,12 +70,6 @@ const GROUPS: { key: string; label: string; rows: WorkbenchEntry[] }[] = [
         detail: "AR/AP 子账与账龄",
         icon: <ShoppingCartOutlined />,
       },
-      {
-        path: "/evidence/files",
-        label: "原始凭证",
-        detail: "上传 R2 自动校验入库",
-        icon: <FolderOpenOutlined />,
-      },
     ],
   },
   {

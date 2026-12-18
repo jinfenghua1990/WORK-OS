@@ -218,6 +218,7 @@ export function BatchDetail({id,canReview,canProcess,onNotify,onChange}: {
   const [reload,setReload] = useState(0);
   useEffect(() => {
     let ignore = false;
+    setInvoice(null);
     setDetail(null);
     setError("");
     l1Api.importBatchDetail(id).then(async d => {

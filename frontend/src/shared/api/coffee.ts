@@ -211,7 +211,13 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
     }
     throw new Error(msg);
   }
-  return (await res.json()) as T;
+  const text = await res.text();
+  if (!text) return undefined as T;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new Error("服务响应格式异常，请稍后重试");
+  }
 }
 
 const SALES_ORDERS_PAGE_LIMIT = 1000;
@@ -285,8 +291,8 @@ export const coffeeApi = {
     const url = "/api/v1/coffee/items/import";
     const res = await fetch(url,{method:"POST",credentials:"include",body:fd});
     notifyIfSessionExpired(res.status,url);
-    const result = await res.json();
-    if(!res.ok) throw new Error(typeof result.message==="string"?result.message:typeof result.detail==="string"?result.detail:"货品导入失败");
+    const result = await res.json().catch(() => ({}));
+    if(!res.ok) throw new Error(typeof result.message==="string"?result.message:typeof result.detail==="string"?result.detail:`货品导入失败 (${res.status})`);
     return result as {rows:{row:number;barcode:string;name:string;sku:string;status:string;uom_code:string;reason:string}[];counts:Record<string,number>;imported:number};
   },
 
@@ -296,8 +302,8 @@ export const coffeeApi = {
     const url = "/api/v1/coffee/warehouses/import";
     const res = await fetch(url,{method:"POST",credentials:"include",body:fd});
     notifyIfSessionExpired(res.status,url);
-    const result = await res.json();
-    if(!res.ok) throw new Error(typeof result.message==="string"?result.message:typeof result.detail==="string"?result.detail:"仓库导入失败");
+    const result = await res.json().catch(() => ({}));
+    if(!res.ok) throw new Error(typeof result.message==="string"?result.message:typeof result.detail==="string"?result.detail:`仓库导入失败 (${res.status})`);
     return result as {rows:{row:number;code:string;name:string;warehouse_type:string;is_sellable:boolean;note:string;status:string}[];counts:Record<string,number>;imported:number};
   },
 
@@ -769,10 +775,12 @@ export async function importErpGoodsReceipts(params: {
   if (params.packaging_warehouse_id) fd.append("packaging_warehouse_id", String(params.packaging_warehouse_id));
   fd.append("dry_run", String(params.dry_run));
   fd.append("auto_confirm", String(params.auto_confirm));
-  const res = await fetch("/api/v1/coffee/direct-goods-receipts/process-original/" + originalId, {
+  const processUrl = "/api/v1/coffee/direct-goods-receipts/process-original/" + originalId;
+  const res = await fetch(processUrl, {
     method: "POST", credentials: "include", body: fd,
   });
-  const result = await res.json();
-  if (!res.ok) throw new Error(result.message || result.detail || "采购加工失败");
+  notifyIfSessionExpired(res.status, processUrl);
+  const result = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(typeof result.message === "string" ? result.message : typeof result.detail === "string" ? result.detail : `采购加工失败 (${res.status})`);
   return result as ErpReceiptImportResultDTO;
 }

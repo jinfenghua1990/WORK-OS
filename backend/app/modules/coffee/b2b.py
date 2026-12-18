@@ -204,7 +204,9 @@ def convert_quote(quote_id: int, db: Session = Depends(get_db), actor: CurrentUs
     if shortages:
         raise AppError("INSUFFICIENT_STOCK", "库存不足，无法转销售订单：" + "；".join(shortages), status_code=409)
     lines = [SalesOrderLineIn(sku_code=r["sku_code"], goods_name=r["name"],
-                              qty=r["boxes"] * r["units_per_box"], unit_price=r["unit_price"],
+                              qty=r["boxes"] * r["units_per_box"],
+                              actual_outbound_qty=r["boxes"] * r["units_per_box"],
+                              unit_price=r["unit_price"],
                               line_amount=r["amount"]) for r in data["lines"]]
     order = service.create_sales_order_ledger(db, SalesOrderCreateRequest(
         entity_id=q.entity_id, order_no=q.quote_no, platform="B2B", shop_name=data["customer_name"],

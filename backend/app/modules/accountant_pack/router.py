@@ -75,7 +75,8 @@ def get_mail_config(_: CurrentUser = Depends(require_roles(*READ_ROLES))):
 @router.put("/mail-config")
 def update_mail_config(
     payload: MailConfigIn,
-    _: CurrentUser = Depends(require_roles(*WRITE_ROLES)),
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles("owner")),
 ):
     return service.save_mail_config(
         smtp_host=payload.smtp_host,
@@ -85,6 +86,8 @@ def update_mail_config(
         smtp_from=payload.smtp_from,
         default_to=payload.default_to,
         default_cc=payload.default_cc,
+        db=db,
+        actor=actor,
     )
 
 
