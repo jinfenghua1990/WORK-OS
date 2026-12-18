@@ -1,0 +1,49 @@
+name: Apply tax schema migration
+on:
+  push:
+    branches: [codex/tax-schema-migration]
+permissions:
+  contents: read
+jobs:
+  migrate:
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r backend/requirements.txt
+      - name: Validate target and apply additive migrations
+        working-directory: backend
+        env:
+          APP_ENV: production
+          AUTH_SECRET_KEY: ${{ secrets.AUTH_SECRET_KEY }}
+          DB_PROVIDER: supabase
+          RAW_DB_ENABLED: "true"
+          DUAL_DB_CUTOVER_APPROVED: "true"
+          SUPABASE_BUSINESS_PROJECT_REF: moltgkfigzzpnpcbhmxt
+          SUPABASE_RAW_PROJECT_REF: zkklsljbsnxxdjaydbxt
+          DATABASE_URL: ${{ secrets.SUPABASE_BUSINESS_DATABASE_URL }}
+          RAW_DATABASE_URL: ${{ secrets.SUPABASE_ORIGINALS_DATABASE_URL }}
+          DATABASE_MIGRATION_URL: ${{ secrets.SUPABASE_BUSINESS_MIGRATION_URL }}
+          RAW_MIGRATION_DATABASE_URL: ${{ secrets.SUPABASE_ORIGINALS_MIGRATION_URL }}
+        run: |
+          python - <<'PY'
+          import os
+          from alembic import command
+          from alembic.config import Config
+          from sqlalchemy import create_engine, text
+          from app.core.deployment_targets import production_targets
+          targets = production_targets(os.environ)
+          engine = create_engine(targets["business_migration"])
+          with engine.connect() as c:
+              version = c.scalar(text("select version_num from alembic_version"))
+              print("Current schema revision:", version)
+              if version not in ("0044_historical_vouchers", "0046_tax_bank_mapping"):
+                  raise SystemExit("Unexpected schema revision")
+          engine.dispose()
+          os.environ["ALEMBIC_DATABASE_URL"] = targets["business_migration"].render_as_string(hide_password=False)
+          command.upgrade(Config("alembic.ini"), "0046_tax_bank_mapping")
+          print("Additive tax schema migration completed")
+          PY
