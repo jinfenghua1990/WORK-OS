@@ -1,10 +1,10 @@
+import { PageLoading } from "../shared/components/RequestActivity";
 import InvoiceTasks from "./InvoiceTasks";
 import { CheckCircleOutlined, CloseOutlined, DownOutlined, LogoutOutlined, RightOutlined, SearchOutlined } from "@ant-design/icons";
 import { Component, Fragment, lazy, type ReactNode, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { BrowserRouter, Navigate, useLocation, useNavigate } from "react-router-dom";
 import { ALL_NAV_ITEMS, findDomainByPath, findNavItem, NAV_DOMAINS } from "./navigation";
 import { LoginView } from "../modules/foundation/LoginView";
-import { WorkbenchPage } from "../modules/overview/WorkbenchPage";
 import { DatabaseCapacityNotice } from "../modules/overview/DatabaseCapacity";
 import { l1Api, type ProjectScope, type UserProfile } from "../shared/api/l1";
 
@@ -19,6 +19,7 @@ const MasterDataPage = lazy(() => import("../modules/foundation/FoundationViews"
 const RbacUsersPage = lazy(() => import("../modules/foundation/FoundationViews").then(m => ({ default: m.RbacUsersPage })));
 const AccountsAndPeriodsPage = lazy(() => import("../modules/ledger/LedgerViews").then(m => ({ default: m.AccountsAndPeriodsPage })));
 const ApprovalsAndClosePage = lazy(() => import("../modules/ledger/LedgerViews").then(m => ({ default: m.ApprovalsAndClosePage })));
+const HistoricalVouchersPage = lazy(() => import("../modules/ledger/HistoricalVouchersPage"));
 const JournalsPage = lazy(() => import("../modules/ledger/LedgerViews").then(m => ({ default: m.JournalsPage })));
 const SubledgerPage = lazy(() => import("../modules/ledger/LedgerViews").then(m => ({ default: m.SubledgerPage })));
 const BankTransactionsPage = lazy(() => import("../modules/treasury/BankTransactionsPage").then(m => ({ default: m.BankTransactionsPage })));
@@ -274,10 +275,8 @@ function AuthenticatedWorkbench({
         ? rawPath
         : currentItem.path;
     switch (routePath) {
-      case "/cockpit":
-        return <CockpitPage onNavigate={goPath} />;
       case "/":
-        return <WorkbenchPage onNavigate={goPath} openTabs={openTabs} />;
+        return <CockpitPage onNavigate={goPath} />;
       case "/foundation/master-data":
         return <MasterDataPage onNotify={showToast} />;
       case "/foundation/dictionaries":
@@ -294,6 +293,8 @@ function AuthenticatedWorkbench({
         return <OriginalsArchitecturePage key={location.pathname + location.search} initialSearch={location.search} legacyPath={location.pathname} onNavigate={goPath} isOwner={user.roles.includes("owner")} roles={user.roles} onNotify={showToast} />;
       case "/ledger/approvals":
         return <ApprovalsAndClosePage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
+      case "/ledger/historical":
+        return <HistoricalVouchersPage currentUser={user} onNotify={showToast} />;
       case "/ledger/journals":
         return <JournalsPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       case "/ledger/subledger":
@@ -532,7 +533,7 @@ function AuthenticatedWorkbench({
 
           <main className="wos-main">
             <div className="wos-page-container">
-              <Suspense fallback={<div role="status">{currentItem.label}</div>}>
+              <Suspense fallback={<PageLoading label="正在加载页面…"/>}>
                 <PageBoundary key={location.pathname}>{renderPage()}</PageBoundary>
               </Suspense>
             </div>

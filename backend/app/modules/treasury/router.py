@@ -4,7 +4,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from pydantic import BaseModel
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select, true
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -320,21 +320,50 @@ def invoice_register(
             )
         )
     from app.modules.business_bridge.models import alloc
-    from app.modules.business_bridge.router import finance_view
+    from app.modules.business_bridge.router import finance_view, red_blocked
+    from app.modules.business_bridge.rules import state
     active = select(alloc.c.id).where(alloc.c.invoice_id==Invoice.id,alloc.c.active.is_(True)).exists()
-    unassigned = db.execute(select(func.count(Invoice.id)).where(*filters, ~active)).scalar_one()
+    # A correlated EXISTS subquery re-runs the allocation probe for every
+    # invoice row, which is the single most expensive statement on this route
+    # (~700ms over the remote pooler). Resolve the active-allocation invoice
+    # ids once and aggregate from that instead.
+    scope_filter = and_(*filters) if filters else true()
+    allocated_scope_ids = set(
+        db.execute(
+            select(alloc.c.invoice_id)
+            .select_from(alloc)
+            .join(Invoice, Invoice.id == alloc.c.invoice_id)
+            .where(alloc.c.active.is_(True), scope_filter)
+        ).scalars()
+    )
     scope_total = db.execute(select(func.count(Invoice.id)).where(*filters)).scalar_one()
+    unassigned = scope_total - len(allocated_scope_ids)
+    total = unassigned if assignment == "unassigned" else scope_total - unassigned if assignment == "recorded" else scope_total
     if assignment == "unassigned":
         filters.append(~active)
     elif assignment == "recorded":
         filters.append(active)
-    total = db.execute(select(func.count(Invoice.id)).where(*filters)).scalar_one()
     rows = db.execute(select(Invoice).where(*filters).order_by(Invoice.issue_date.desc(), Invoice.id.desc())
                       .offset((page - 1) * page_size).limit(page_size)).scalars().all()
     raw_fields_by_invoice = invoice_display_fields(db, rows, storage)
+    # Most invoices have no allocation. Resolve that case in one query instead
+    # of loading the full finance view separately for every row.
+    allocated_ids = set(db.execute(select(alloc.c.invoice_id).where(
+        alloc.c.invoice_id.in_([row.id for row in rows]), alloc.c.active.is_(True)
+    )).scalars()) if rows else set()
     items=[]
     for inv, dto in zip(rows,service.serialize_invoices(db,list(rows))):
-        bridge_view=finance_view(db,inv)
+        if inv.id in allocated_ids:
+            bridge_view=finance_view(db,inv)
+        else:
+            try:
+                assignment_status=state(inv.amount_excl_tax,inv.tax_amount,[])
+            except ValueError:
+                assignment_status="invalid"
+            claim_status=("not_required" if inv.direction=="output" else
+                          "blocked_red" if red_blocked(inv) else "unassigned_business")
+            bridge_view={"assignment_status":assignment_status,"claim_status":claim_status,
+                         "allocations":[],"legacy_only":inv.business_line_id is not None}
         allocs=bridge_view["allocations"]
         raw_key = (inv.import_batch_id, inv.invoice_no) if inv.import_batch_id is not None else None
         items.append({**dto.model_dump(),"raw_invoice_fields":raw_fields_by_invoice.get(raw_key, {}) if raw_key else {},

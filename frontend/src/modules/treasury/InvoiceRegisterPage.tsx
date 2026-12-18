@@ -1,6 +1,6 @@
 import { queueRequest } from "../../app/InvoiceTasks";
 import { FileDropZone } from "../../shared/components/FileUpload";
-import { Alert, Button, Checkbox, Input, Modal, Popover, Select, Space, Table, Tag, Tooltip } from "antd";
+import { Alert, Button, Checkbox, Input, Modal, Popover, Select, Space, Spin, Table, Tag, Tooltip } from "antd";
 import { InfoCircleOutlined } from "@ant-design/icons";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { apiFetch, notifyIfSessionExpired } from "../../shared/api/client";
@@ -264,7 +264,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
     return ()=>{active=false};
   },[canRead,onNotify,reload]);
   useEffect(()=>{
-    if(!canRead)return;
+    if(!canRead){setLoading(false);return;}
     let active=true;
     setLoading(true);setFailure("");setData(empty);
     l3Api.invoiceRegister(direction,{entity_id:entityId,year,assignment,search,page,page_size:pageSize})
@@ -276,33 +276,21 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
   // A selection made under one filter must not silently survive a different scope.
   useEffect(()=>{setSelectedIds([])},[direction,entityId,year,assignment,search]);
   // 按屏幕剩余高度设置每页行数；表格按实际列宽显示，列多时使用横向滚动条。
-  const recomputeRef = useRef<()=>void>(()=>{});
+  // Measure the stable page container rather than the loading table.
   useEffect(()=>{
-    const el=tableWrapRef.current;
-    if(!el)return;
-    let raf=0;
-    const recompute=()=>{
-      cancelAnimationFrame(raf);
-      raf=requestAnimationFrame(()=>{
-        const box=el.getBoundingClientRect();
-        const avail=window.innerHeight-box.top-16;
-        setAutoRows(Math.max(5,Math.min(100,Math.floor((avail-40-56)/39))));
-      });
+    const measure=()=>{
+      const top=wrapRef.current?.getBoundingClientRect().top??100;
+      setAutoRows(Math.max(5,Math.min(100,Math.floor((window.innerHeight-top-180)/39))));
     };
-    recomputeRef.current=recompute;
-    recompute();
-    window.addEventListener("resize",recompute);
-    const ro=new ResizeObserver(recompute);
-    ro.observe(document.body);
-    return ()=>{cancelAnimationFrame(raf);window.removeEventListener("resize",recompute);ro.disconnect()};
-  },[]);
-  useEffect(()=>{if(!loading)recomputeRef.current()},[loading,data.items.length,batchResult,failure]);
+    measure();
+    window.addEventListener("resize",measure);
+    return ()=>window.removeEventListener("resize",measure);
+  },[wrapRef]);
   useEffect(()=>{
     if(sizePinned)return;
     setPageSize(autoRows);
     setPage(1);
   },[autoRows,sizePinned]);
-
 
   const entityName=(id:number)=>entities.find(e=>e.id===id)?.name??`主体 #${id}`;
   const businessName=(id:number|null)=>id===null?"—":lines.find(b=>b.id===id)?.name??`业务 #${id}`;
@@ -336,7 +324,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
   }));
 
   if(!canRead) return <Alert type="warning" showIcon message="当前账号无权读取完整财务发票清单" description="后续业务负责人通过本项目财务单据入口查看自己的分配记录。"/>;
-  return <div ref={wrapRef} className="wos-locked-page" style={{height:modH}}>
+  return <div ref={wrapRef} className="wos-locked-page" style={{minHeight:modH,overflow:"visible"}}>
     <div className="wos-page-header">
       <div className="wos-page-title-row" style={{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap"}}>
         <h1 className="wos-page-title" style={{margin:0}}>{title}</h1>
@@ -362,7 +350,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
         {canWrite&&<Button type="primary" onClick={()=>{setImportEntries([]);setSelectedImport(undefined);setUploadEntity(entities.find(e=>e.id===entityId&&e.is_active)?.id??entities.find(e=>e.is_active)?.id);setUploadOpen(true)}}>导入{title}</Button>}
       </div>
     </div>
-    <div className="card wos-locked-card" style={{padding:"8px 12px", marginTop:10}}>
+    <div className="card wos-locked-card" style={{padding:"8px 12px", marginTop:10, flex:"none",overflow:"visible"}}>
       <Space size={[6,6]} wrap align="center">
         <Select placeholder="全部主体" allowClear style={{width:155}} value={entityId} options={entities.map(e=>({value:e.id,label:e.name}))} onChange={v=>{setEntityId(v);setPage(1)}}/>
         <Select placeholder="年份" allowClear style={{width:95}} value={year} options={Array.from({length:30},(_,i)=>new Date().getFullYear()+1-i).map(y=>({value:y,label:`${y} 年`}))} onChange={v=>{setYear(v);setPage(1)}}/>
@@ -396,7 +384,8 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
       </Space>
       {failure&&<Alert style={{marginTop:10}} showIcon type="error" message="发票加载失败" description={failure} action={<Button size="small" onClick={()=>setReload(n=>n+1)}>重试</Button>}/>}
       {batchResult&&(batchResult.skipped.length>0)&&<Alert style={{marginTop:10}} closable onClose={()=>setBatchResult(null)} showIcon type="warning" message={`批量归属完成：成功 ${batchResult.updated} 张，跳过 ${batchResult.skipped.length} 张`} description={<div style={{maxHeight:120,overflow:"auto"}}>{batchResult.skipped.map(s=><div key={s.id}>发票 {s.invoice_no}：{s.reason==="VOID_INVOICE"?"作废发票不可调整归属":s.reason}</div>)}</div>}/>}
-      <div ref={tableWrapRef} className="wos-invoice-register-table wos-locked-table-wrap" style={{marginTop:10}}>
+      {loading&&data.items.length===0&&<div role="status" aria-live="polite" style={{display:"grid",placeContent:"center",justifyItems:"center",gap:12,minHeight:180,flex:1,color:"var(--text-secondary)"}}><Spin size="large"/><span>正在加载发票数据，请稍候…</span></div>}
+      <div ref={tableWrapRef} className="wos-invoice-register-table wos-locked-table-wrap" style={{marginTop:10,display:loading&&data.items.length===0?"none":"block",flex:"none",overflow:"visible"}}>
       <Table<InvoiceDTO> className="wos-table-compact" size="small" rowKey="id" loading={loading} dataSource={data.items} scroll={{x:"max-content",y:tableBodyH}}
         rowSelection={canWrite?{
           selectedRowKeys:selectedIds,

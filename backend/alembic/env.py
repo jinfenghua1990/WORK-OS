@@ -11,6 +11,7 @@ from app.core.database import Base
 from app.core import system_models  # noqa: F401
 from app.modules.foundation import models as foundation_models  # noqa: F401
 from app.modules.evidence import models as evidence_models  # noqa: F401
+from app.modules.ledger import historical as historical_models  # noqa: F401
 from app.modules.ledger import models as ledger_models  # noqa: F401
 from app.modules.treasury import models as treasury_models  # noqa: F401
 from app.modules.coffee import models as coffee_models  # noqa: F401

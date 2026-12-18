@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select, insert, update, delete, and_, or_, func, literal
 from sqlalchemy.orm import Session
+from app.core.cache import get_or_set, invalidate as invalidate_cache
 from app.core.database import get_db
 from app.core.errors import AppError
 from app.modules.foundation.deps import CurrentUser, get_current_user, require_roles
@@ -1075,17 +1076,22 @@ def set_membership(p:Membership,db:Session=Depends(get_db),u:CurrentUser=Depends
     else:db.execute(delete(scope).where(condition))
     audit(db,u,"scope.change",p.user_id,dict(old) if old else None,p.model_dump())
     db.commit()
+    invalidate_cache("scopes:")
     return {"ok":True}
+
+SCOPES_CACHE_TTL_SECONDS = 30.0
 
 @router.get("/project/scopes")
 def my_scopes(db:Session=Depends(get_db),u:CurrentUser=Depends(get_current_user)):
-    q=select(Entity.id.label("entity_id"),Entity.name.label("entity_name"),BusinessLine.id.label("business_line_id"),BusinessLine.code.label("business_line_code"),BusinessLine.name.label("business_line_name"))
-    if "owner" in u.roles:
-        from sqlalchemy import true
-        q=q.select_from(Entity).join(BusinessLine,true()).add_columns(literal(True).label("can_classify"))
-    else:
-        q=q.select_from(scope).join(Entity,Entity.id==scope.c.entity_id).join(BusinessLine,BusinessLine.id==scope.c.business_line_id).where(scope.c.user_id==u.id).add_columns(scope.c.can_classify)
-    return rows(db,q.where(Entity.is_active.is_(True),BusinessLine.is_active.is_(True),BusinessLine.code.in_(CODES)))
+    def load():
+        q=select(Entity.id.label("entity_id"),Entity.name.label("entity_name"),BusinessLine.id.label("business_line_id"),BusinessLine.code.label("business_line_code"),BusinessLine.name.label("business_line_name"))
+        if "owner" in u.roles:
+            from sqlalchemy import true
+            q=q.select_from(Entity).join(BusinessLine,true()).add_columns(literal(True).label("can_classify"))
+        else:
+            q=q.select_from(scope).join(Entity,Entity.id==scope.c.entity_id).join(BusinessLine,BusinessLine.id==scope.c.business_line_id).where(scope.c.user_id==u.id).add_columns(scope.c.can_classify)
+        return rows(db,q.where(Entity.is_active.is_(True),BusinessLine.is_active.is_(True),BusinessLine.code.in_(CODES)))
+    return get_or_set(f"scopes:{u.id}:{','.join(sorted(u.roles))}", SCOPES_CACHE_TTL_SECONDS, load)
 
 @router.get("/capabilities")
 def capabilities(u:CurrentUser=Depends(get_current_user)):

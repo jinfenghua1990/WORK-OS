@@ -9,6 +9,7 @@ from typing import Any
 from sqlalchemy import delete, func, or_, select, text, update
 from sqlalchemy.orm import Session
 
+from app.core.cache import invalidate as invalidate_cache
 from app.core.errors import AppError
 from app.core.login_limits import LoginAttemptLimiter
 from app.core.precision import quantize_tax_rate
@@ -212,6 +213,7 @@ def logout_session(db: Session, *, raw_token: str | None, actor: CurrentUser | N
                 ip_address=actor.ip_address,
             )
         db.commit()
+    invalidate_cache(f"session:{token_hash}")
 
 
 def create_user(db: Session, req: UserCreateRequest, actor: CurrentUser) -> tuple[User, list[str]]:
@@ -300,6 +302,7 @@ def update_user(db: Session, user_id: int, req: UserUpdateRequest, actor: Curren
         ip_address=actor.ip_address,
     )
     db.commit()
+    invalidate_cache("session:")
     db.refresh(user)
     return user, assigned
 
@@ -375,6 +378,7 @@ def delete_user(db: Session, user_id: int, actor: CurrentUser) -> None:
         ip_address=actor.ip_address,
     )
     db.commit()
+    invalidate_cache("session:", "scopes:")
 
 
 def reset_password(db: Session, user_id: int, req: PasswordResetRequest, actor: CurrentUser) -> User:
@@ -395,6 +399,7 @@ def reset_password(db: Session, user_id: int, req: PasswordResetRequest, actor: 
         ip_address=actor.ip_address,
     )
     db.commit()
+    invalidate_cache("session:")
     db.refresh(user)
     return user
 
@@ -436,6 +441,7 @@ def create_entity(db: Session, req: EntityCreateRequest, actor: CurrentUser) -> 
         ip_address=actor.ip_address,
     )
     db.commit()
+    invalidate_cache("foundation:entities", "scopes:")
     db.refresh(entity)
     return entity
 
@@ -457,6 +463,7 @@ def create_business_line(db: Session, req: BusinessLineCreateRequest, actor: Cur
         ip_address=actor.ip_address,
     )
     db.commit()
+    invalidate_cache("foundation:business_lines", "scopes:")
     db.refresh(row)
     return row
 
@@ -526,6 +533,7 @@ def create_currency(db: Session, req: CurrencyCreateRequest, actor: CurrentUser)
         ip_address=actor.ip_address,
     )
     db.commit()
+    invalidate_cache("treasury:currency_map")
     db.refresh(row)
     return row
 

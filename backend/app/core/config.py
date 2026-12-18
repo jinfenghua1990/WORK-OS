@@ -35,6 +35,7 @@ class Settings(BaseSettings):
     db_pool_timeout: float = Field(default=30, gt=0, le=120)
     db_pool_recycle: int = Field(default=-1, ge=-1)
     db_pool_use_lifo: bool = False
+    db_pool_pre_ping: bool = True
     request_performance_logging: bool = True
     # Internal decimal-MB budgets; configurable, not a provider quota.
     db_capacity_mb: int = Field(default=500, ge=1, le=1000000)

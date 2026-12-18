@@ -19,15 +19,18 @@
 .studio-login .login-brand {
   display: flex;
   align-items: center;
-  padding: clamp(36px, 7vw, 108px);
+  justify-content: center;
+  padding: clamp(24px, 4vw, 64px);
   color: #f2faf4;
   background: linear-gradient(110deg, #18293f, #2b4060);
 }
 
 .studio-login .login-brand-inner {
-  max-width: 420px;
+  max-width: 100%;
   display: grid;
   gap: 25px;
+  position: relative;
+  left: clamp(40px, 10%, 200px);
 }
 
 .studio-login .login-wordmark {
@@ -290,6 +293,7 @@
   .studio-login .login-brand-inner {
     grid-template-columns: auto 1fr;
     align-items: center;
+    left: auto;
   }
 
   .studio-login .login-brand .paper-stack {

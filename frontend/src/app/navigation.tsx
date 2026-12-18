@@ -3,7 +3,6 @@ import {
   AccountBookOutlined,
   AlertOutlined,
   ApartmentOutlined,
-  AppstoreOutlined,
   AuditOutlined,
   BankOutlined,
   BarChartOutlined,
@@ -84,14 +83,6 @@ export const NAV_DOMAINS: NavDomain[] = [
         items: [
           {
             path: "/",
-            label: "经营工作台",
-            subtitle: "按业务工作簿组织的日常入口：原始凭证、资金、发票、账簿与常用收藏",
-            icon: ic(AppstoreOutlined),
-            domainKey: "overview",
-            domainLabel: "经营总览",
-          },
-          {
-            path: "/cockpit",
             label: "经营驾驶舱",
             subtitle: "集团实时营收、资金池余额、今日待办直达与月结就绪度",
             icon: ic(FundProjectionScreenOutlined),
@@ -111,14 +102,6 @@ export const NAV_DOMAINS: NavDomain[] = [
             label: "项目利润核算",
             subtitle: "单会议/单专项收入、直接成本与分摊费用净利",
             icon: ic(BarChartOutlined),
-            domainKey: "overview",
-            domainLabel: "经营总览",
-          },
-          {
-            path: "/analytics/statements",
-            label: "三大财务报表",
-            subtitle: "科目余额表、资产负债表与利润表（总账与子账实时核平）",
-            icon: ic(AccountBookOutlined),
             domainKey: "overview",
             domainLabel: "经营总览",
           },
@@ -501,22 +484,6 @@ export const NAV_DOMAINS: NavDomain[] = [
             domainKey: "tax",
             domainLabel: "发票税务",
           },
-          {
-            path: "/treasury/accountant-pack",
-            label: "本月处理清单",
-            subtitle: "月度报税、实际出库和缺资料提醒",
-            icon: ic(ReconciliationOutlined),
-            domainKey: "tax",
-            domainLabel: "发票税务",
-          },
-          {
-            path: "/treasury/tax-recon",
-            label: "未开票与税务对账",
-            subtitle: "申报期应税收入、已开票净额与跨期未开票收入动态调节表",
-            icon: ic(ReconciliationOutlined),
-            domainKey: "tax",
-            domainLabel: "发票税务",
-          },
         ],
       },
     ],
@@ -539,6 +506,14 @@ export const NAV_DOMAINS: NavDomain[] = [
             subtitle: "制单/复核岗位强制分离审批队列及会计期间月结硬阻断清单",
             icon: ic(AuditOutlined),
             badge: 2,
+            domainKey: "ledger",
+            domainLabel: "总账核算",
+          },
+          {
+            path: "/ledger/historical",
+            label: "历史凭证台账",
+            subtitle: "查询历史凭证及分录，保留来源与红字金额",
+            icon: ic(BookOutlined),
             domainKey: "ledger",
             domainLabel: "总账核算",
           },
@@ -569,6 +544,43 @@ export const NAV_DOMAINS: NavDomain[] = [
         ],
       },
     ],
+  },
+  {
+    key: "monthly_finance",
+    label: "每月财务数据",
+    tag: "",
+    icon: ic(CalendarOutlined),
+    defaultPath: "/treasury/accountant-pack",
+    group: "finance",
+    sections: [{
+      title: "月度财务",
+      items: [
+        {
+          path: "/treasury/accountant-pack",
+          label: "本月处理清单",
+          subtitle: "月度报税、实际出库和缺资料提醒",
+          icon: ic(ReconciliationOutlined),
+          domainKey: "monthly_finance",
+          domainLabel: "每月财务数据",
+        },
+        {
+          path: "/analytics/statements",
+          label: "三大财务报表",
+          subtitle: "科目余额表、资产负债表与利润表",
+          icon: ic(AccountBookOutlined),
+          domainKey: "monthly_finance",
+          domainLabel: "每月财务数据",
+        },
+        {
+          path: "/treasury/tax-recon",
+          label: "未开票与税务对账",
+          subtitle: "申报期应税收入、已开票净额与跨期未开票收入动态调节表",
+          icon: ic(ReconciliationOutlined),
+          domainKey: "monthly_finance",
+          domainLabel: "每月财务数据",
+        },
+      ],
+    }],
   },
   {
     key: "tax_integration",
@@ -689,6 +701,7 @@ export function canonicalPath(pathname: string): string {
     case "/evidence/review":
     case "/evidence/history":
       return "/evidence/files";
+    case "/cockpit":
     case "/workbench":
       return "/";
     case "/coffee/inventory":
