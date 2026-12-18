@@ -92,6 +92,7 @@ def test_health_and_roadmap_against_postgres_test_db(caplog) -> None:
             try:
                 assert client.get("/api/v1/evidence/consistency/batches").status_code == 403
                 assert client.get("/api/v1/evidence/consistency/unreferenced-chunks").status_code == 403
+                assert client.get("/api/v1/system/monitor").status_code == 403
                 capacity_res = client.get("/api/v1/system/database-capacity")
                 assert capacity_res.status_code == 200
                 cap = capacity_res.json()
@@ -107,12 +108,19 @@ def test_health_and_roadmap_against_postgres_test_db(caplog) -> None:
                 assert trend.json()["status"] == "ok"
                 assert trend.json()["business"]["status"] == "insufficient"
                 assert trend.headers["Cache-Control"] == "no-store"
-                monitor_res = client.get("/api/v1/system/monitor")
-                assert latest_metrics("/api/v1/system/monitor")["sql_count"] == 6
                 for endpoint in ("summary", "users", "parties"):
                     path = f"/api/v1/foundation/{endpoint}"
                     assert client.get(path).status_code == 200
                     assert latest_metrics(path)["sql_count"] == 1
+                app.dependency_overrides[get_current_user] = lambda: CurrentUser(
+                    1, "monitor", "Monitor", None, frozenset({"owner"}), None
+                )
+                monitor_res = client.get("/api/v1/system/monitor")
+                assert latest_metrics("/api/v1/system/monitor")["sql_count"] == 6
+                for prefix in ("foundation", "evidence", "ledger", "treasury", "coffee", "projects", "analytics"):
+                    mod_res = client.get(f"/api/v1/{prefix}/status")
+                    assert mod_res.status_code == 200
+                    assert mod_res.json()["module"] == prefix
             finally:
                 del app.dependency_overrides[get_current_user]
             assert monitor_res.status_code == 200
@@ -127,11 +135,6 @@ def test_health_and_roadmap_against_postgres_test_db(caplog) -> None:
             assert mon["db"]["latency_ms"] >= 0
             assert mon["disk"]["free_gb"] > 0
             assert mon["uptime_seconds"] >= 0
-
-            for prefix in ("foundation", "evidence", "ledger", "treasury", "coffee", "projects", "analytics"):
-                mod_res = client.get(f"/api/v1/{prefix}/status")
-                assert mod_res.status_code == 200
-                assert mod_res.json()["module"] == prefix
     finally:
         test_engine.dispose()
 
