@@ -75,6 +75,7 @@ def test_stage5_31col_sales_ledger_dedup_status_filter_and_po_cost_dispatch(stag
         "/api/v1/coffee/items",
         json={
             "entity_id": entity_id,
+            "logical_warehouse_id": wh["id"],
             "sku_code": sku_code,
             "name": "意式浓缩豆",
             "item_type": "finished",

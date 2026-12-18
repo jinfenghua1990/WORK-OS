@@ -87,6 +87,7 @@ def test_stage4_l4_coffee_po_cost_fifo_negative_outbound_and_stocktake(stage4_cl
         "/api/v1/coffee/items",
         json={
             "entity_id": entity_id,
+            "logical_warehouse_id": wh_id,
             "sku_code": f"CB-{suffix}",
             "name": "拼配咖啡豆250g",
             "item_type": "finished",
@@ -101,6 +102,7 @@ def test_stage4_l4_coffee_po_cost_fifo_negative_outbound_and_stocktake(stage4_cl
         "/api/v1/coffee/items",
         json={
             "entity_id": entity_id,
+            "logical_warehouse_id": wh_id,
             "sku_code": f"CB-NP-{suffix}",
             "name": "礼盒装咖啡(mode=none)",
             "item_type": "finished",
@@ -115,6 +117,7 @@ def test_stage4_l4_coffee_po_cost_fifo_negative_outbound_and_stocktake(stage4_cl
         "/api/v1/coffee/items",
         json={
             "entity_id": entity_id,
+            "logical_warehouse_id": factory_id,
             "sku_code": f"PKG-{suffix}",
             "name": "牛皮纸包装袋",
             "item_type": "consumable",

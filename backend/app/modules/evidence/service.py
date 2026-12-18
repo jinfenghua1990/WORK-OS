@@ -326,6 +326,11 @@ def process_archived_evidence_file(
     auto_process: bool = True,
 ) -> ImportBatch:
     """Create a processing batch directly on top of an immutable archived evidence file."""
+    if batch_type == "erp_goods_receipt" or evidence_file.file_category == "erp_goods_receipt":
+        raise AppError("RECEIPT_DEDICATED_WORKFLOW", "采购入库原件必须在采购入库专用页面处理", status_code=409)
+    archived_type = infer_batch_type(evidence_file.file_category, "")
+    if archived_type in {"invoice_input", "invoice_output"} and batch_type not in {archived_type, "archive_raw"}:
+        raise AppError("EVIDENCE_DIRECTION_CONFLICT", "取得和开具发票原件不得跨方向加工", status_code=409)
     if auto_process and batch_type in {"sales_ledger", "invoice_input", "invoice_output", "bank_statement"}:
         lock_key = f"evidence-process:{batch_type}:{evidence_file.id}"
         db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(lock_key, 0))))
@@ -348,11 +353,6 @@ def process_archived_evidence_file(
         if existing is not None:
             db.commit()
             return existing
-    if batch_type == "erp_goods_receipt" or evidence_file.file_category == "erp_goods_receipt":
-        raise AppError("RECEIPT_DEDICATED_WORKFLOW", "采购入库原件必须在采购入库专用页面处理", status_code=409)
-    archived_type = infer_batch_type(evidence_file.file_category, "")
-    if archived_type in {"invoice_input", "invoice_output"} and batch_type not in {archived_type, "archive_raw"}:
-        raise AppError("EVIDENCE_DIRECTION_CONFLICT", "取得和开具发票原件不得跨方向加工", status_code=409)
     data = raw_bytes
     if data is None:
         _, data = download_evidence_bytes(db, storage, evidence_file.id)

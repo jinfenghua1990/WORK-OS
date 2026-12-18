@@ -32,6 +32,8 @@ def original_grid(data: bytes, filename: str, sheet_index: int = 0, offset: int 
                 width = max(width, len(raw))
                 if offset <= idx < offset + limit:
                     rows.append([cell_text(v) for v in raw])
+            if width:
+                rows = [row + [""] * (width - len(row)) if len(row) < width else row for row in rows]
             return {"sheets": names, "sheet_index": sheet_index, "total_rows": total, "column_count": width, "offset": offset, "rows": rows}
         finally:
             workbook.close()

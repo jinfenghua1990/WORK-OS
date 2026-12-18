@@ -270,6 +270,7 @@ def test_evidence_sha256_dedup_and_six_stage_import_state_machine(stage1_client)
     bad_val = client.post(f"/api/v1/evidence/import-batches/{bad_id}/validate")
     assert bad_val.json()["error_rows"] == 1
     assert client.post(f"/api/v1/evidence/import-batches/{bad_id}/confirm", json={}).status_code == 409
+    assert client.post(f"/api/v1/evidence/import-batches/{bad_id}/reject", json={"reason": "方向错误批次驳回清理"}).status_code == 200
 
 
 def test_evidence_auto_processing_and_pure_duplicate_archive(stage1_client) -> None:
@@ -292,7 +293,7 @@ def test_evidence_auto_processing_and_pure_duplicate_archive(stage1_client) -> N
     body1 = r1.json()
     b1 = body1["auto_processed_batch"]
     assert b1 is not None
-    assert b1["status"] == "validated"
+    assert b1["status"] == "posted"
     assert b1["summary_json"]["effective_new_rows"] == 2
     assert b1["summary_json"]["dedup_skipped_rows"] == 0
     assert b1["summary_json"]["processing_outcome"] == "ready_to_confirm"
@@ -345,7 +346,7 @@ def test_evidence_auto_processing_and_pure_duplicate_archive(stage1_client) -> N
     )
     assert r3.status_code == 201, r3.text
     b3 = r3.json()["auto_processed_batch"]
-    assert b3["status"] == "validated"
+    assert b3["status"] == "posted"
     assert b3["summary_json"]["effective_new_rows"] == 1
     assert b3["summary_json"]["dedup_skipped_rows"] == 1
     assert b3["summary_json"]["unacked_warning_rows"] == 0

@@ -21,7 +21,10 @@ def test_purchase_list_serializes_only_page_but_counts_all_matching_receipts(
 
     class FakeSession:
         def execute(self, stmt):
-            assert "GROUP BY" in str(stmt)
+            sql = str(stmt)
+            assert "GROUP BY" in sql
+            if "goods_receipt_lines" in sql:
+                return SimpleNamespace(all=lambda: [])
             return SimpleNamespace(all=lambda: groups)
 
         def scalars(self, stmt):

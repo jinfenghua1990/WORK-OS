@@ -3,7 +3,7 @@ from decimal import Decimal
 
 import pytest
 
-from test_coffee_purchase_receipts import _login, _setup_entity_wh_items, pg_client
+from test_coffee_purchase_receipts import _import_erp_via_service, _login, _setup_entity_wh_items, pg_client
 
 API = "/api/v1/coffee"
 
@@ -104,9 +104,12 @@ def test_imported_shipped_qty_and_repeat_dispatch(stock):
 def test_direct_packaging_confirm_and_reversal(stock):
     c, eid, wh, _ = stock
     token = secrets.token_hex(4)
-    bag = next(i for i in c.get(API + f"/items?entity_id={eid}").json() if i["item_type"] == "consumable")
+    factory = c.post(API + "/warehouses", json=dict(entity_id=eid, code="FAC" + token,
+                     name="工厂耗材仓", warehouse_type="factory", is_sellable=False)).json()["id"]
+    bag = c.post(API + "/items", json=dict(entity_id=eid, sku_code="BAG-" + token, name="工厂耗材袋",
+                 item_type="consumable", uom_code="pcs", packaging_mode="none", logical_warehouse_id=factory)).json()
     bean = c.post(API + "/items", json=dict(entity_id=eid, sku_code=token, name="包装成品",
-                  item_type="finished", uom_code="pcs", packaging_mode="bom")).json()
+                  item_type="finished", uom_code="pcs", packaging_mode="bom", logical_warehouse_id=wh)).json()
     bom = c.post(API + "/packaging-boms", json=dict(entity_id=eid, finished_item_id=bean["id"],
                  consumable_item_id=bag["id"], qty_per_unit="2"))
     assert bom.is_success, bom.text
@@ -117,8 +120,6 @@ def test_direct_packaging_confirm_and_reversal(stock):
     url = API + f"/direct-goods-receipts/{receipt['id']}"
     assert c.post(url + "/confirm").status_code == 409
     assert c.get(API + f"/lots?entity_id={eid}").json() == []
-    factory = c.post(API + "/warehouses", json=dict(entity_id=eid, code="FAC" + token,
-                     name="工厂耗材仓", warehouse_type="factory", is_sellable=False)).json()["id"]
     receive((c, eid, factory, bag), 10, 1)
     for _ in range(2):
         result = c.post(url + "/confirm", json={"packaging_warehouse_id": factory})
@@ -151,22 +152,36 @@ def test_duplicate_sku_lines_and_fifo_rounding(stock):
 
 
 def test_erp_invalid_and_atomic_confirm(stock):
+    from app.core.errors import AppError
+
     c, eid, wh, it = stock
     token = secrets.token_hex(4)
     other = c.post(API + "/items", json=dict(entity_id=eid, sku_code=token, name="缺配方成品",
-                   item_type="finished", uom_code="pcs", packaging_mode="bom")).json()
+                   item_type="finished", uom_code="pcs", packaging_mode="bom", logical_warehouse_id=wh)).json()
 
-    def upload(day, preview):
-        csv = ("申请单号,入库日期,货品编号,入库数量,采购总金额\n"
-               f"{token}-1,2026-12-09,{it['sku_code']},2,3\n"
-               f"{token}-2,{day},{other['sku_code']},3,6\n")
-        return c.post(API + "/direct-goods-receipts/import", data={
-            "entity_id": str(eid), "warehouse_id": str(wh), "dry_run": preview, "auto_confirm": "true"},
-            files={"file": ("incoming.csv", csv.encode("utf-8-sig"), "text/csv")})
+    def build_csv(day):
+        return ("申请单号,入库日期,货品编号,入库数量,采购总金额\n"
+                f"{token}-1,2026-12-09,{it['sku_code']},2,3\n"
+                f"{token}-2,{day},{other['sku_code']},3,6\n").encode("utf-8-sig")
 
-    assert upload("invalid", "true").status_code == 400
-    res = upload("2026-12-10", "false")
-    assert res.status_code == 409 and res.json()["code"] == "PACKAGING_BOM_REQUIRED", res.text
+    blocked = c.post(API + "/direct-goods-receipts/import", data={
+        "entity_id": str(eid), "warehouse_id": str(wh), "dry_run": "true", "auto_confirm": "true"},
+        files={"file": ("incoming.csv", build_csv("invalid"), "text/csv")})
+    assert blocked.status_code == 409 and blocked.json()["code"] == "ORIGINAL_REQUIRED"
+
+    with pytest.raises(AppError) as bad_date:
+        _import_erp_via_service(
+            c, entity_id=eid, warehouse_id=wh, raw_bytes=build_csv("invalid"),
+            filename="incoming.csv", dry_run=True, auto_confirm=True,
+        )
+    assert bad_date.value.status_code == 400
+
+    with pytest.raises(AppError) as missing_bom:
+        _import_erp_via_service(
+            c, entity_id=eid, warehouse_id=wh, raw_bytes=build_csv("2026-12-10"),
+            filename="incoming.csv", dry_run=False, auto_confirm=True,
+        )
+    assert missing_bom.value.status_code == 409 and missing_bom.value.code == "PACKAGING_BOM_REQUIRED"
     assert c.get(API + f"/direct-goods-receipts?entity_id={eid}").json()["total"] == 0
     assert c.get(API + f"/lots?entity_id={eid}").json() == []
 

@@ -60,17 +60,55 @@ def _setup_entity_wh_items(client: TestClient, suffix: str) -> dict:
     ).json()
     it_fin = client.post(
         "/api/v1/coffee/items",
-        json={"entity_id": eid, "sku_code": f"FIN-{suffix}", "name": "咖啡胶囊", "item_type": "finished", "uom_code": "pcs", "packaging_mode": "none"},
+        json={"entity_id": eid, "sku_code": f"FIN-{suffix}", "name": "咖啡胶囊", "item_type": "finished", "uom_code": "pcs", "packaging_mode": "none", "logical_warehouse_id": wh["id"]},
     ).json()
     it_gift = client.post(
         "/api/v1/coffee/items",
-        json={"entity_id": eid, "sku_code": f"GIFT-{suffix}", "name": "品鉴杯赠品", "item_type": "gift", "uom_code": "pcs", "packaging_mode": "none"},
+        json={"entity_id": eid, "sku_code": f"GIFT-{suffix}", "name": "品鉴杯赠品", "item_type": "gift", "uom_code": "pcs", "packaging_mode": "none", "logical_warehouse_id": wh["id"]},
     ).json()
     it_cons = client.post(
         "/api/v1/coffee/items",
-        json={"entity_id": eid, "sku_code": f"CONS-{suffix}", "name": "咖啡包装箱", "item_type": "consumable", "uom_code": "pcs", "packaging_mode": "none"},
+        json={"entity_id": eid, "sku_code": f"CONS-{suffix}", "name": "咖啡包装箱", "item_type": "consumable", "uom_code": "pcs", "packaging_mode": "none", "logical_warehouse_id": wh["id"]},
     ).json()
     return {"entity_id": eid, "wh": wh, "fin": it_fin, "gift": it_gift, "cons": it_cons}
+
+
+def _import_erp_via_service(
+    client: TestClient,
+    *,
+    entity_id: int,
+    warehouse_id: int,
+    raw_bytes: bytes,
+    filename: str,
+    dry_run: bool,
+    auto_confirm: bool,
+) -> dict:
+    from contextlib import contextmanager
+    from app.modules.coffee import receipt_service
+    from app.modules.foundation.deps import CurrentUser
+
+    me = client.get("/api/v1/foundation/auth/me").json()
+    actor = CurrentUser(
+        id=me["id"],
+        username=me["username"],
+        display_name=me.get("display_name") or me["username"],
+        email=me.get("email"),
+        roles=frozenset(me["roles"]),
+        ip_address="127.0.0.1",
+    )
+    storage = client.app.dependency_overrides[get_storage]()
+    with contextmanager(client.app.dependency_overrides[get_db])() as db:
+        return receipt_service.import_erp_goods_receipts(
+            db,
+            entity_id=entity_id,
+            warehouse_id=warehouse_id,
+            raw_bytes=raw_bytes,
+            filename=filename,
+            dry_run=dry_run,
+            auto_confirm=auto_confirm,
+            actor=actor,
+            storage=storage,
+        )
 
 
 def test_direct_receipt_sources_leading_zeros_mixed_types_and_idempotency(pg_client: TestClient) -> None:
@@ -363,7 +401,7 @@ def test_finance_reconciliation_conservative_matching_manual_and_release(pg_clie
             "lines": [{"item_name": "咖啡胶囊", "tax_rate": "0.13", "amount_excl_tax": "70.80", "tax_amount": "9.20"}],
         },
     ).json()
-    allocate_coffee(inv2.json()["id"], "70.80", "9.20")
+    allocate_coffee(inv2["id"], "70.80", "9.20")
     lk2 = c.post(
         f"/api/v1/coffee/purchase-sources/{src_id}/finance-links",
         json={"link_kind": "invoice", "target_id": inv2["id"], "linked_amount": "80.00", "match_basis": "分批补开发票"},
@@ -402,33 +440,32 @@ def test_erp_receipt_csv_import_and_dedup(pg_client: TestClient) -> None:
         f"RK-{sfx}-02,采购入库,已审核,PDD临时采购,采购,2025-10-15 13:54:09,SKU-C-{sfx},百力滋礼盒,100,未关闭,入库完成,20260501001,1952\n"
     ).encode("utf-8-sig")
 
-    prev = c.post(
+    # Direct HTTP upload must be blocked in favor of archived original workflow
+    blocked = c.post(
         "/api/v1/coffee/direct-goods-receipts/import",
         data={"entity_id": str(eid), "warehouse_id": str(wh_id), "dry_run": "true", "auto_confirm": "true"},
         files={"file": (f"erp_{sfx}.csv", erp_csv, "text/csv")},
     )
-    assert prev.status_code == 200, prev.text
-    assert prev.json()["new_count"] == 2
-    assert prev.json()["duplicate_count"] == 0
+    assert blocked.status_code == 409 and blocked.json()["code"] == "ORIGINAL_REQUIRED", blocked.text
 
-    imp = c.post(
-        "/api/v1/coffee/direct-goods-receipts/import",
-        data={"entity_id": str(eid), "warehouse_id": str(wh_id), "dry_run": "false", "auto_confirm": "true"},
-        files={"file": (f"erp_{sfx}.csv", erp_csv, "text/csv")},
+    prev = _import_erp_via_service(
+        c, entity_id=eid, warehouse_id=wh_id, raw_bytes=erp_csv, filename=f"erp_{sfx}.csv", dry_run=True, auto_confirm=True
     )
-    assert imp.status_code == 200, imp.text
-    assert imp.json()["created"] == 2
-    assert imp.json()["confirmed"] == 2
+    assert prev["new_count"] == 2
+    assert prev["duplicate_count"] == 0
+
+    imp = _import_erp_via_service(
+        c, entity_id=eid, warehouse_id=wh_id, raw_bytes=erp_csv, filename=f"erp_{sfx}.csv", dry_run=False, auto_confirm=True
+    )
+    assert imp["created"] == 2
+    assert imp["confirmed"] == 2
 
     # Duplicate re-import must skip both
-    imp2 = c.post(
-        "/api/v1/coffee/direct-goods-receipts/import",
-        data={"entity_id": str(eid), "warehouse_id": str(wh_id), "dry_run": "false", "auto_confirm": "true"},
-        files={"file": (f"erp_{sfx}.csv", erp_csv, "text/csv")},
+    imp2 = _import_erp_via_service(
+        c, entity_id=eid, warehouse_id=wh_id, raw_bytes=erp_csv, filename=f"erp_{sfx}.csv", dry_run=False, auto_confirm=True
     )
-    assert imp2.status_code == 200
-    assert imp2.json()["created"] == 0
-    assert imp2.json()["duplicate_count"] == 2
+    assert imp2["created"] == 0
+    assert imp2["duplicate_count"] == 2
 
     # Verify inventory balances updated for auto-created SKUs
     bals = c.get(f"/api/v1/coffee/inventory/balances?entity_id={eid}").json()
