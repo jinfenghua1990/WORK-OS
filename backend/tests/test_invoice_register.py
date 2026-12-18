@@ -1,11 +1,12 @@
 """Stage 3A API contract tests; no live DB or business data is used."""
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy.dialects import postgresql
 
+from app.main import create_app  # Load application modules in the same order as production.
 from app.core.database import get_db
 from app.core.errors import register_exception_handlers
 from app.modules.foundation.deps import CurrentUser, get_current_user
@@ -25,14 +26,17 @@ def client_for(roles, database):
 def mock_result(*, count=None, rows=None):
     result = Mock()
     result.scalar_one.return_value = count
-    result.scalars.return_value.all.return_value = rows or []
+    scalar_result = MagicMock()
+    scalar_result.all.return_value = rows or []
+    scalar_result.__iter__.return_value = iter(rows or [])
+    result.scalars.return_value = scalar_result
     return result
 
 @pytest.mark.parametrize("direction", ["input", "output"])
 def test_register_direction_scope_and_page(direction):
     db = Mock()
     db.execute.side_effect = [
-        mock_result(count=9), mock_result(count=20), mock_result(count=9),
+        mock_result(rows=list(range(11))), mock_result(count=20),
         mock_result(rows=[]),
     ]
     with client_for(["finance_clerk"], db) as c:
