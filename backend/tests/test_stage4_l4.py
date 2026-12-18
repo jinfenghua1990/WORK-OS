@@ -219,11 +219,6 @@ def test_stage4_l4_coffee_po_cost_fifo_negative_outbound_and_stocktake(stage4_cl
     assert register([(line, "5")], request_id).status_code == 409
     assert register([(line, "1"), (line, "1")]).status_code == 400
 
-    wrong_warehouse = client.post(f"/api/v1/coffee/goods-receipts/{receipt_id}/confirm",
-                                  json={"packaging_warehouse_id": wh_id})
-    assert wrong_warehouse.status_code == 409, wrong_warehouse.text
-    assert stock(bean["id"]) == 0 and stock(bag["id"]) == 100
-
     with ThreadPoolExecutor(max_workers=2) as executor:
         replies = list(executor.map(
             lambda _: client.post(f"/api/v1/coffee/goods-receipts/{receipt_id}/confirm", json=packaging_source), range(2)

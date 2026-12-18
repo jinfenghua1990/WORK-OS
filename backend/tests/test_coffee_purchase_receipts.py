@@ -191,8 +191,10 @@ def test_direct_receipt_sources_leading_zeros_mixed_types_and_idempotency(pg_cli
     found = c.get(f"/api/v1/coffee/direct-goods-receipts?entity_id={eid}&erp_receipt_no=ERP-{sfx}-01").json()
     assert found["total"] == 1 and found["items"][0]["id"] == d1["id"]
 
-    # 13. Posted receipt cannot be edited; reverse creates negative movement and restores 0 balance
-    edit_posted = c.patch(f"/api/v1/coffee/direct-goods-receipts/{d1['id']}", json={"note": "should fail"})
+    # 13. Posted receipt allows note metadata update, blocks structural edits; reverse restores 0 balance
+    edit_note = c.patch(f"/api/v1/coffee/direct-goods-receipts/{d1['id']}", json={"note": "已入库补充备注"})
+    assert edit_note.status_code == 200 and edit_note.json()["note"] == "已入库补充备注"
+    edit_posted = c.patch(f"/api/v1/coffee/direct-goods-receipts/{d1['id']}", json={"receipt_date": "2026-12-12"})
     assert edit_posted.status_code == 409
 
     rev = c.post(f"/api/v1/coffee/direct-goods-receipts/{d1['id']}/reverse", json={"reason": "录错仓库冲销"})

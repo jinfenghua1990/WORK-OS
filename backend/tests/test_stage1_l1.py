@@ -309,11 +309,11 @@ def test_evidence_auto_processing_and_pure_duplicate_archive(stage1_client) -> N
     assert pb["confirmed_by"] is not None
     assert pb["posted_by"] is not None
 
-    # 2. Upload 100% duplicate CSV with 2022 filename -> auto-archived as dedup_archived with cross-year warning
+    # 2. Upload 100% duplicate CSV (distinct file SHA-256) with 2022 filename -> auto-archived as dedup_archived with cross-year warning
     dup_2022_csv = (
         "发票号码,方向,往来单位,开票日期,价税合计,税额,币种\n"
-        f"INV_AUTO_{suffix}_01,purchase,咖啡豆供应商A,2026-11-09,1200.00,138.05,CNY\n"
         f"INV_AUTO_{suffix}_02,purchase,包材供应商B,2026-12-02,800.00,92.04,CNY\n"
+        f"INV_AUTO_{suffix}_01,purchase,咖啡豆供应商A,2026-11-09,1200.00,138.05,CNY\n"
     ).encode("utf-8-sig")
     r2 = client.post(
         "/api/v1/evidence/files/upload",
@@ -414,4 +414,10 @@ def test_original_archive_batch_summary_and_original_grid(stage1_client) -> None
     downloaded = client.get(f"/api/v1/evidence/files/{file_id}/download")
     assert downloaded.status_code == 200
     assert downloaded.content == original
+
+    # Resolve this entity-less batch so subsequent period-close tests in shared DB see no unresolved global imports
+    assert client.post(
+        f"/api/v1/evidence/import-batches/{batch_id}/confirm-and-post",
+        json={"note": "原件归档测试入库清理", "acknowledge_warnings": True},
+    ).status_code == 200
 

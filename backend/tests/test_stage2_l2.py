@@ -315,7 +315,7 @@ def test_stage2_l2_journals_dual_approval_cny_settlement_and_hard_close(stage2_c
     assert client.delete(f"/api/v1/ledger/journals/{open_je_id}").status_code == 409
 
     chk10_ok = client.get(f"/api/v1/ledger/periods/{p10_id}/close-check").json()
-    assert chk10_ok["can_close"] is True
+    assert chk10_ok["can_close"] is True, chk10_ok
 
     # Request close by chenhang, approve by limin -> 2026-10 locked
     _login(client, "chenhang")
