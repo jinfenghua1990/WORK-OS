@@ -879,7 +879,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
               详情
             </Button>
             {canWrite && tx.claim_status === "unclaimed" && (
-              <Button size="small" type="primary" onClick={() => openClaimDialog(tx, false)}>
+                <Button size="small" type="link" onClick={() => openClaimDialog(tx, false)}>
                 认领
               </Button>
             )}
@@ -1185,26 +1185,29 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
         )}
 
         <div ref={tableAnchorRef}>
-          <div className="wos-toolbar"><span>按上传原表列名及顺序显示 · 不同表头分组 · 双击查看认领及核算详情</span></div>
+          <div className="wos-toolbar"><span>左侧认领与核算操作 · 右侧保留原表字段 · 双击查看详情</span></div>
           <div className="wos-table-wrap" style={{maxHeight:tableMaxHeight,overflow:"auto"}}>
             {loading && <PageLoading label="正在加载银行流水…"/>}
             {!loading && !sourceGroups.length && <div style={{padding:24,textAlign:"center"}}>暂无匹配的银行流水</div>}
             {sourceGroups.map(([key,group]) => {
               const selectCol = bankColumns.find(c=>c.key==="select");
-              const system = bankColumns.filter(c=>["business_line","accounting","claim_status","actions"].includes(c.key));
+              const system = ["claim_status","business_line","actions","accounting"].flatMap(key=>{
+                const column=bankColumns.find(c=>c.key===key);
+                return column?[column]:[];
+              });
               const fallback = bankColumns.filter(c=>["tx_meta","amount","raw_summary","counterparty_raw"].includes(c.key));
               return <section key={key} style={{marginBottom:12}}>
                 <div className="wos-toolbar"><b>{group.fileName || (group.batchCode ? `导入批次 ${group.batchCode}` : group.headers ? "银行原表" : "系统历史记录（原件列未能核验）")}</b><span>{group.batchCode ? `${group.batchCode} · ` : ""}{group.rows.length} 条 · {group.headers?.length ?? fallback.length} 列</span></div>
                 <table className="wos-table" style={{width:"max-content",minWidth:"100%"}}>
                   <thead><tr>{selectCol&&<th rowSpan={2}>{selectCol.label}</th>}
-                    <th colSpan={group.headers?.length||fallback.length}>{group.headers?"原表字段":"系统记录字段"}</th>
-                    <th colSpan={system.length} style={{borderLeft:"2px solid var(--border-subtle)"}}>系统认领与核算</th></tr>
-                    <tr>{group.headers ? group.headers.map((h,i)=><th key={i} style={{whiteSpace:"pre"}}>{h}</th>) : fallback.map(c=><th key={c.key}>{c.label}</th>)}
-                      {system.map(c=><th key={c.key} style={{minWidth:c.minWidth}}>{c.label}</th>)}</tr></thead>
+                    <th colSpan={system.length}>系统认领与核算</th>
+                    <th colSpan={group.headers?.length||fallback.length} style={{borderLeft:"2px solid var(--border-subtle)"}}>{group.headers?"原表字段":"系统记录字段"}</th></tr>
+                    <tr>{system.map(c=><th key={c.key} style={{minWidth:c.minWidth}}>{c.label}</th>)}
+                      {group.headers ? group.headers.map((h,i)=><th key={i} style={{whiteSpace:"pre"}}>{h}</th>) : fallback.map(c=><th key={c.key}>{c.label}</th>)}</tr></thead>
                   <tbody>{group.rows.map((tx,i)=><tr key={tx.id} onDoubleClick={()=>setDetailTx(tx)}>
                     {selectCol&&<td>{selectCol.render(tx,i)}</td>}
-                    {group.headers ? group.headers.map((_,j)=><td key={j} style={{whiteSpace:"pre",fontVariantNumeric:"tabular-nums"}}>{tx.original_cells?.[j]??""}</td>) : fallback.map(c=><td key={c.key}>{c.render(tx,i)}</td>)}
                     {system.map(c=><td key={c.key} style={{minWidth:c.minWidth}}>{c.render(tx,i)}</td>)}
+                    {group.headers ? group.headers.map((_,j)=><td key={j} style={{whiteSpace:"pre",fontVariantNumeric:"tabular-nums",borderLeft:j===0?"2px solid var(--border-subtle)":undefined}}>{tx.original_cells?.[j]??""}</td>) : fallback.map(c=><td key={c.key}>{c.render(tx,i)}</td>)}
                   </tr>)}</tbody>
                 </table>
               </section>;
