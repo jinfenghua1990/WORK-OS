@@ -56,3 +56,4 @@
 [data-domain="shared"] { --wos-domain: #db2777; --wos-domain-soft: #fce7f3; --wos-domain-ink: #9d174d; }
 :is([data-domain="treasury"], [data-domain="tax"], [data-domain="ledger"]) { --wos-domain: #059669; --wos-domain-soft: #d1fae5; --wos-domain-ink: #047857; }
 [data-domain="system"] { --wos-domain: #475569; --wos-domain-soft: #e2e8f0; --wos-domain-ink: #334155; }
+[data-domain="monthly_finance"] { --wos-domain: #0f766e; --wos-domain-soft: #ccfbf1; --wos-domain-ink: #115e59; }

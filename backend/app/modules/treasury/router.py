@@ -4,7 +4,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from pydantic import BaseModel
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select, true
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -323,9 +323,21 @@ def invoice_register(
     from app.modules.business_bridge.router import finance_view, red_blocked
     from app.modules.business_bridge.rules import state
     active = select(alloc.c.id).where(alloc.c.invoice_id==Invoice.id,alloc.c.active.is_(True)).exists()
-    scope_total, unassigned = db.execute(select(
-        func.count(Invoice.id), func.count(Invoice.id).filter(~active)
-    ).where(*filters)).one()
+    # A correlated EXISTS subquery re-runs the allocation probe for every
+    # invoice row, which is the single most expensive statement on this route
+    # (~700ms over the remote pooler). Resolve the active-allocation invoice
+    # ids once and aggregate from that instead.
+    scope_filter = and_(*filters) if filters else true()
+    allocated_scope_ids = set(
+        db.execute(
+            select(alloc.c.invoice_id)
+            .select_from(alloc)
+            .join(Invoice, Invoice.id == alloc.c.invoice_id)
+            .where(alloc.c.active.is_(True), scope_filter)
+        ).scalars()
+    )
+    scope_total = db.execute(select(func.count(Invoice.id)).where(*filters)).scalar_one()
+    unassigned = scope_total - len(allocated_scope_ids)
     total = unassigned if assignment == "unassigned" else scope_total - unassigned if assignment == "recorded" else scope_total
     if assignment == "unassigned":
         filters.append(~active)

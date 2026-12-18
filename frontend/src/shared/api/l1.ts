@@ -90,6 +90,35 @@ export interface SystemMonitorResponse {
     audit_logs_total: number;
     latest_audit_at: string | null;
   };
+  queues?: {
+    services: {
+      key: string;
+      label: string;
+      port: number;
+      listening: boolean;
+      pending: number;
+      states: { queued: number; running: number; done: number; error: number };
+    }[];
+    backlog: number;
+    errors: number;
+  };
+  db_pool?: {
+    size: number;
+    checked_out: number;
+    max_overflow: number;
+    capacity: number;
+    overflow_in_use: number;
+    pre_ping: boolean;
+    recycle_seconds: number;
+    use_lifo: boolean;
+  } | null;
+  latency?: {
+    samples: number;
+    p50_ms: number | null;
+    p95_ms: number | null;
+    max_ms: number | null;
+    slowest: { route: string; samples: number; p95_ms: number; max_ms: number }[];
+  };
 }
 
 export interface RoadmapStage {

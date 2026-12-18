@@ -9,6 +9,7 @@ from typing import Any
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
+from app.core.cache import get_or_set
 from app.core.errors import AppError
 from app.core.precision import parse_decimal, quantize_money, quantize_rate, quantize_tax_rate
 from app.core.storage import StorageBackend
@@ -104,7 +105,12 @@ def _get_entity_and_minor(db: Session, entity_id: int) -> tuple[Entity, int]:
 
 
 def _get_currency_map(db: Session) -> dict[str, int]:
-    return {c.code: c.minor_unit for c in db.execute(select(Currency)).scalars().all()}
+    # Currency precision is effectively static reference data; avoid a remote
+    # round trip on every invoice serialization. create_currency invalidates it.
+    def load() -> tuple[tuple[str, int], ...]:
+        return tuple((c.code, c.minor_unit) for c in db.execute(select(Currency)).scalars().all())
+
+    return dict(get_or_set("treasury:currency_map", 300.0, load))
 
 
 def _parse_iso_date(val: str | None) -> date | None:

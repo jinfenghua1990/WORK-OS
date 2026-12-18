@@ -2,7 +2,6 @@ import {
   ArrowRightOutlined,
   CheckCircleOutlined,
   CloudUploadOutlined,
-  DatabaseOutlined,
   FileProtectOutlined,
   MonitorOutlined,
   ReloadOutlined,
@@ -77,6 +76,7 @@ export function CockpitPage({ onNavigate }: { onNavigate: (path: string) => void
     ["应用版本", runtime?.release ? `Git ${runtime.release.slice(0, 12)}` : health?.app_version ?? "尚未确认"],
     ...(runtime?.revision ? [["部署修订", runtime.revision]] : []),
   ];
+  const slowest = monitor?.latency?.slowest?.[0];
 
   return (
     <div>
@@ -94,9 +94,6 @@ export function CockpitPage({ onNavigate }: { onNavigate: (path: string) => void
           </p>
         </div>
         <div className="wos-header-actions">
-          <button className="btn" onClick={() => onNavigate("/foundation/master-data")}>
-            <DatabaseOutlined /> 配置主体与客商
-          </button>
           <button className="btn btn-primary" onClick={() => onNavigate("/evidence/files")}>
             <CloudUploadOutlined /> 进入六段式导入管道
           </button>
@@ -105,20 +102,6 @@ export function CockpitPage({ onNavigate }: { onNavigate: (path: string) => void
 
       {dataError && <p role="alert">部分数据获取失败，请刷新页面重试。</p>}
       <div className="kpi-grid-4">
-        <div className="card kpi-card clickable" onClick={() => onNavigate("/foundation/master-data")}>
-          <div className="kpi-top">
-            <span>经营主体 / 往来客商</span>
-            <span className="pill pill-info">L1 主数据</span>
-          </div>
-          <div className="kpi-value">
-            {summary ? `${summary.entities} / ${summary.parties}` : "—"}
-          </div>
-          <div className="kpi-foot">
-            <span>业务线 {summary?.business_lines ?? "—"} 条 · 点击建档</span>
-            <ArrowRightOutlined />
-          </div>
-        </div>
-
         <div className="card kpi-card clickable" onClick={() => onNavigate("/evidence/files")}>
           <div className="kpi-top">
             <span>不可变原件归档数</span>
@@ -251,6 +234,99 @@ export function CockpitPage({ onNavigate }: { onNavigate: (path: string) => void
             </div>
           </div>
         </div>
+        {monitor && (
+          <div className="kpi-grid-4" style={{ marginTop: 12 }}>
+            <div className="card kpi-card">
+              <div className="kpi-top">
+                <span>本地队列服务</span>
+                <span
+                  className={`pill ${
+                    monitor.queues &&
+                    monitor.queues.services.length > 0 &&
+                    monitor.queues.services.every((service) => service.listening)
+                      ? "pill-success"
+                      : "pill-warning"
+                  }`}
+                >
+                  {monitor.queues
+                    ? `${monitor.queues.services.filter((s) => s.listening).length}/${monitor.queues.services.length} 端口在线`
+                    : "未检测"}
+                </span>
+              </div>
+              <div className="kpi-value">{monitor.queues ? monitor.queues.backlog : "—"}</div>
+              <div className="kpi-foot">
+                <span>积压（排队+处理中）· 异常 {monitor.queues ? monitor.queues.errors : "—"}</span>
+              </div>
+              <div style={{ fontSize: 11, color: "var(--text-muted)", display: "flex", gap: 10, flexWrap: "wrap" }}>
+                {(monitor.queues?.services ?? []).map((service) => (
+                  <span key={service.key} title={`端口 ${service.port}`}>
+                    {service.label} {service.listening ? "在线" : "离线"} {service.pending}
+                  </span>
+                ))}
+              </div>
+            </div>
+
+            <div className="card kpi-card">
+              <div className="kpi-top">
+                <span>数据库连接池</span>
+                <span
+                  className={`pill ${
+                    monitor.db_pool && monitor.db_pool.capacity > 0 &&
+                    monitor.db_pool.checked_out >= monitor.db_pool.capacity
+                      ? "pill-warning"
+                      : "pill-success"
+                  }`}
+                >
+                  {monitor.db_pool ? `${monitor.db_pool.checked_out}/${monitor.db_pool.capacity} 借出` : "未检测"}
+                </span>
+              </div>
+              <div className="kpi-value">
+                {monitor.db_pool ? `${monitor.db_pool.size} + ${monitor.db_pool.max_overflow}` : "—"}
+              </div>
+              <div className="kpi-foot">
+                <span>
+                  池 + 溢出上限
+                  {monitor.db_pool
+                    ? ` · 预检${monitor.db_pool.pre_ping ? "开" : "关"} · 回收 ${monitor.db_pool.recycle_seconds}s`
+                    : "—"}
+                </span>
+              </div>
+            </div>
+
+            <div className="card kpi-card">
+              <div className="kpi-top">
+                <span>接口延迟（近 {monitor.latency?.samples ?? 0} 次）</span>
+                <span className="pill pill-info">P95</span>
+              </div>
+              <div className="kpi-value">
+                {monitor.latency?.p95_ms != null ? `${Math.round(monitor.latency.p95_ms)} ms` : "—"}
+              </div>
+              <div className="kpi-foot">
+                <span>
+                  P50 {monitor.latency?.p50_ms != null ? `${Math.round(monitor.latency.p50_ms)} ms` : "—"}
+                  {" · "}最大{" "}
+                  {monitor.latency?.max_ms != null ? `${Math.round(monitor.latency.max_ms)} ms` : "—"}
+                </span>
+              </div>
+            </div>
+
+            <div className="card kpi-card">
+              <div className="kpi-top">
+                <span>最慢接口</span>
+                <span className="pill pill-warning">{slowest ? "P95" : "—"}</span>
+              </div>
+              <div className="kpi-value">{slowest ? `${Math.round(slowest.p95_ms)} ms` : "—"}</div>
+              <div className="kpi-foot">
+                <span
+                  title={slowest?.route}
+                  style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: "100%" }}
+                >
+                  {slowest ? slowest.route : "暂无样本"}
+                </span>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
 
       <div className="card">

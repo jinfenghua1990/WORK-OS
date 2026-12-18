@@ -5,10 +5,11 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.core.cache import get_or_set
 from app.core.config import get_settings
 from app.core.errors import AppError
 from app.core.database import get_db
-from app.core.security import SESSION_COOKIE_NAME
+from app.core.security import session_cookie_name
 from app.modules.evidence.models import EvidenceFile, ImportBatch
 from app.modules.foundation import service
 from app.modules.foundation.deps import CurrentUser, get_client_ip, get_current_user, get_session_profile, require_roles
@@ -72,7 +73,7 @@ def login(payload: LoginRequest, request: Request, response: Response, db: Sessi
     attempts.reset(attempt_key)
     settings = get_settings()
     response.set_cookie(
-        key=SESSION_COOKIE_NAME,
+        key=session_cookie_name(request),
         value=raw_token,
         httponly=True,
         samesite="lax",
@@ -93,14 +94,14 @@ def login(payload: LoginRequest, request: Request, response: Response, db: Sessi
 
 @router.post("/auth/logout")
 def logout(request: Request, response: Response, db: Session = Depends(get_db)) -> dict[str, str]:
-    raw_token = request.cookies.get(SESSION_COOKIE_NAME)
+    raw_token = request.cookies.get(session_cookie_name(request))
     actor: CurrentUser | None = None
     try:
         actor = get_current_user(request, db)
     except Exception:
         actor = None
     service.logout_session(db, raw_token=raw_token, actor=actor)
-    response.delete_cookie(SESSION_COOKIE_NAME, path="/")
+    response.delete_cookie(session_cookie_name(request), path="/")
     return {"status": "logged_out"}
 
 
@@ -247,10 +248,17 @@ def list_audit_logs(
     return [AuditLogOut.model_validate(r) for r in rows]
 
 
+# Reference data is read on almost every page and changes rarely.
+REFERENCE_CACHE_TTL_SECONDS = 60.0
+
+
 @router.get("/entities", response_model=list[EntityOut])
 def list_entities(_: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)) -> list[EntityOut]:
-    rows = db.execute(select(Entity).order_by(Entity.id)).scalars().all()
-    return [EntityOut.model_validate(r) for r in rows]
+    def load() -> list[EntityOut]:
+        rows = db.execute(select(Entity).order_by(Entity.id)).scalars().all()
+        return [EntityOut.model_validate(r) for r in rows]
+
+    return get_or_set("foundation:entities", REFERENCE_CACHE_TTL_SECONDS, load)
 
 
 @router.post("/entities", response_model=EntityOut, status_code=201)
@@ -264,8 +272,11 @@ def create_entity(
 
 @router.get("/business-lines", response_model=list[BusinessLineOut])
 def list_business_lines(_: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)) -> list[BusinessLineOut]:
-    rows = db.execute(select(BusinessLine).order_by(BusinessLine.id)).scalars().all()
-    return [BusinessLineOut.model_validate(r) for r in rows]
+    def load() -> list[BusinessLineOut]:
+        rows = db.execute(select(BusinessLine).order_by(BusinessLine.id)).scalars().all()
+        return [BusinessLineOut.model_validate(r) for r in rows]
+
+    return get_or_set("foundation:business_lines", REFERENCE_CACHE_TTL_SECONDS, load)
 
 
 @router.post("/business-lines", response_model=BusinessLineOut, status_code=201)

@@ -9,6 +9,17 @@ SESSION_COOKIE_NAME = "workos_v2_session"
 SESSION_TTL_HOURS = 24 * 7
 
 
+def session_cookie_name(request) -> str:
+    # Use the listening socket, independent of the client-supplied Host header.
+    server = request.scope.get("server")
+    if server and server[0] in ("127.0.0.1", "::1"):
+        if server[1] in (8086, 18086, 18087, 18088):
+            return "workos_8086_session"
+        if server[1] == 8380:
+            return "workos_8380_session"
+    return SESSION_COOKIE_NAME
+
+
 def hash_password(password: str, *, salt_hex: str | None = None) -> str:
     """Hash a password using stdlib scrypt (zero external crypto dependencies)."""
     if len(password) < 8:

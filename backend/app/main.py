@@ -24,10 +24,12 @@ from app.core.architecture_monitor import ArchitectureMonitor, build_metadata
 from app.core.capacity import capacity_report, read_business_size
 from app.core.database import check_db_health, get_db
 from app.core.errors import AppError, register_exception_handlers
-from app.core.security import SESSION_COOKIE_NAME
+from app.core.health_probes import pool_snapshot, queue_snapshot
+from app.core.security import session_cookie_name
 from app.core.login_limits import LoginAttemptLimiter
-from app.core.performance import RequestPerformanceMiddleware
+from app.core.performance import RequestPerformanceMiddleware, recent_latency
 from app.core.system_models import SystemMeta
+from app.modules.ledger.historical import router as historical_router
 from app.modules import accountant_pack, analytics, coffee, evidence, foundation, ledger, projects, treasury
 from app.modules.business_bridge.router import router as business_bridge_router
 from app.modules.data_rebuild.router import router as data_rebuild_router
@@ -267,12 +269,16 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 "audit_logs_total": audit_logs_total,
                 "latest_audit_at": latest_audit_at,
             },
+            "queues": queue_snapshot(),
+            "db_pool": pool_snapshot(db, settings),
+            "latency": recent_latency(),
         }
 
     for module_router in (
         foundation.router,
         evidence.router,
         ledger.router,
+        historical_router,
         treasury.router,
         coffee.router,
         projects.router,
@@ -316,7 +322,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             # Resolve HttpOnly cookies before the first render. Never cache a user's HTML.
             profile = "null"
             invalid_session = False
-            if request.cookies.get(SESSION_COOKIE_NAME):
+            if request.cookies.get(session_cookie_name(request)):
                 try:
                     profile = get_session_profile(request, db).model_dump_json()
                 except AppError as exc:
@@ -330,7 +336,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             )
             response = HTMLResponse(html, headers={"Cache-Control": "private, no-store", "Vary": "Cookie"})
             if invalid_session:
-                response.delete_cookie(SESSION_COOKIE_NAME, path="/")
+                response.delete_cookie(session_cookie_name(request), path="/")
             return response
 
     return app
