@@ -25,6 +25,13 @@ RUN addgroup --system appuser && adduser --system --ingroup appuser --no-create-
 
 COPY backend/app/ ./backend/app/
 COPY vendor/lemonclaw/launcher/ ./vendor/lemonclaw/launcher/
+# Pre-bake the verified Linux LemonClaw runtime: Cloud Run (Tokyo) cannot reach the runtime download host.
+COPY vendor/lemonclaw/runtime/lemonclaw-runtime-20261218.1-linux-x64.tar.gz /tmp/lemonclaw-runtime.tar.gz
+RUN mkdir -p /opt/lemonclaw/runtimes/20261218.1/linux-x64 \
+    && tar -xzf /tmp/lemonclaw-runtime.tar.gz --strip-components=1 -C /opt/lemonclaw/runtimes/20261218.1/linux-x64 \
+    && rm -f /tmp/lemonclaw-runtime.tar.gz \
+    && chown -R appuser:appuser /opt/lemonclaw
+ENV LEMONCLAW_CLI_HOME=/opt/lemonclaw
 COPY --from=frontend-builder /build/frontend/dist ./frontend/dist
 
 USER appuser

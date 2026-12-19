@@ -39,7 +39,7 @@ jobs:
               raise SystemExit(1)
           '''
           env={k:os.environ[k] for k in ("LEMONCLAW_API_KEY","LEMONCLAW_EXPECTED_ASID","LEMONCLAW_EXPECTED_SERVICEID","LEMONCLAW_EXPECTED_ENTITY_NAME")}
-          env.update({"HOME":"/tmp","LEMONCLAW_CLI_HOME":"/tmp/lemonclaw","PROBE_HEX":code.encode().hex()})
+          env.update({"HOME":"/tmp","LEMONCLAW_CLI_HOME":"/opt/lemonclaw","PROBE_HEX":code.encode().hex()})
           path=os.path.join(os.environ["RUNNER_TEMP"],"workos-probe-env.json")
           with open(path,"w") as f: json.dump(env,f)
           os.chmod(path,0o600)
