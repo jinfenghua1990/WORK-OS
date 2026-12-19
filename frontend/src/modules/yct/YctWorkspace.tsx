@@ -13,6 +13,7 @@ import { AccountsAndPeriodsPage, ApprovalsAndClosePage, JournalsPage, SubledgerP
 import HistoricalVouchersPage from "../ledger/HistoricalVouchersPage";
 import TrialBalancePage from "../finance/TrialBalancePage";
 import AccountingBooksPage from "../ledger/AccountingBooksPage";
+import AgingAnalysisPanel from "../ledger/AgingAnalysisPanel";
 import CloudFinanceRead from "../treasury/CloudFinanceRead";
 import LemonFinancePage from "../treasury/LemonFinancePage";
 import LemonInvoicePage from "../treasury/LemonInvoicePage";
@@ -196,6 +197,11 @@ export default function YctWorkspace({ path, currentUser, onNavigate, onNotify }
             key: "recon-ar",
             label: "往来对账",
             children: <FinancialReconciliationPage path="/finance-reconciliation/receivables" onNavigate={onNavigate} />,
+          },
+          {
+            key: "aging",
+            label: "应收应付账龄分析",
+            children: <AgingAnalysisPanel />,
           },
           {
             key: "recon-biz",

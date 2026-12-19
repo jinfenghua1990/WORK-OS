@@ -188,6 +188,20 @@ def run_smart_vouchers_generate(
     return generate_smart_vouchers(db, entity_id, period_ym, kind, actor)
 
 
+@router.get("/books/aging")
+def ar_ap_aging(
+    entity_id: int | None = None,
+    item_type: str = Query(default="ar", pattern=r"^(all|ar|ap|employee_ap|advance_in|advance_out)$"),
+    as_of: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(require_roles(*LEDGER_READ_ROLES)),
+) -> dict:
+    from datetime import date
+    from app.modules.ledger.aging import get_ar_ap_aging
+    ref_date = date.fromisoformat(as_of) if as_of else None
+    return get_ar_ap_aging(db, entity_id=entity_id, item_type=item_type, as_of=ref_date)
+
+
 # ---- Chart of Accounts ----
 
 @router.get("/accounts", response_model=list[AccountOut])
