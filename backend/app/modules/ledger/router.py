@@ -47,6 +47,29 @@ def ledger_status(_: CurrentUser = Depends(get_current_user)) -> dict[str, objec
     return {"module": "ledger", "layer": "L2", "stage": 2, "status": "ready"}
 
 
+@router.get("/books/balance-sheet")
+def get_full_balance_sheet(
+    entity_id: int,
+    period_ym: str = Query(pattern=r"^\d{4}-\d{2}$"),
+    _: CurrentUser = Depends(require_roles(*LEDGER_READ_ROLES)),
+    db: Session = Depends(get_db),
+) -> dict:
+    from app.modules.ledger.books import full_account_balance_sheet
+    return full_account_balance_sheet(db, entity_id, period_ym)
+
+
+@router.get("/books/account-ledger")
+def get_account_subsidiary_ledger(
+    entity_id: int,
+    account_id: int,
+    period_ym: str = Query(pattern=r"^\d{4}-\d{2}$"),
+    _: CurrentUser = Depends(require_roles(*LEDGER_READ_ROLES)),
+    db: Session = Depends(get_db),
+) -> dict:
+    from app.modules.ledger.books import account_subsidiary_ledger
+    return account_subsidiary_ledger(db, entity_id, account_id, period_ym)
+
+
 # ---- Chart of Accounts ----
 
 @router.get("/accounts", response_model=list[AccountOut])

@@ -12,6 +12,7 @@ import FinancialReconciliationPage from "../reconciliation/FinancialReconciliati
 import { AccountsAndPeriodsPage, ApprovalsAndClosePage, JournalsPage, SubledgerPage } from "../ledger/LedgerViews";
 import HistoricalVouchersPage from "../ledger/HistoricalVouchersPage";
 import TrialBalancePage from "../finance/TrialBalancePage";
+import AccountingBooksPage from "../ledger/AccountingBooksPage";
 import CloudFinanceRead from "../treasury/CloudFinanceRead";
 import LemonFinancePage from "../treasury/LemonFinancePage";
 import LemonInvoicePage from "../treasury/LemonInvoicePage";
@@ -213,6 +214,11 @@ export default function YctWorkspace({ path, currentUser, onNavigate, onNotify }
             key: "historical",
             label: "历史凭证核对",
             children: <HistoricalVouchersPage currentUser={currentUser} onNotify={onNotify} />,
+          },
+          {
+            key: "books",
+            label: "完整科目余额表与明细账",
+            children: <AccountingBooksPage />,
           },
           {
             key: "trial",

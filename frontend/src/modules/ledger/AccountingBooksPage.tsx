@@ -1,0 +1,470 @@
+import { useCallback, useEffect, useState } from "react";
+import { Alert, Button, Card, Input, Modal, Select, Space, Table, Tabs, Tag, message } from "antd";
+import { apiFetch } from "../../shared/api/client";
+import { l1Api, type EntityItem } from "../../shared/api/l1";
+
+type AccountOption = { id: number; code: string; name: string; category: string };
+type BalanceRow = {
+  account_id: number;
+  account_code: string;
+  account_name: string;
+  category: string;
+  opening_debit: string;
+  opening_credit: string;
+  period_debit: string;
+  period_credit: string;
+  ytd_debit: string;
+  ytd_credit: string;
+  ending_debit: string;
+  ending_credit: string;
+};
+type BalanceSheetResult = {
+  entity_id: number;
+  period_ym: string;
+  rows: BalanceRow[];
+  totals: {
+    opening_debit: string;
+    opening_credit: string;
+    opening_balanced: boolean;
+    period_debit: string;
+    period_credit: string;
+    period_balanced: boolean;
+    ytd_debit: string;
+    ytd_credit: string;
+    ytd_balanced: boolean;
+    ending_debit: string;
+    ending_credit: string;
+    ending_balanced: boolean;
+  };
+};
+type LedgerLine = {
+  journal_id: number;
+  entry_no: string;
+  entry_date: string;
+  summary: string;
+  debit: string;
+  credit: string;
+  direction: string;
+  balance: string;
+};
+type AccountLedgerResult = {
+  entity_id: number;
+  account_id: number;
+  account_code: string;
+  account_name: string;
+  period_ym: string;
+  opening_direction: string;
+  opening_balance: string;
+  lines: LedgerLine[];
+  period_debit: string;
+  period_credit: string;
+  ytd_debit: string;
+  ytd_credit: string;
+  ending_direction: string;
+  ending_balance: string;
+};
+
+function currentYm() {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Shanghai",
+    year: "numeric",
+    month: "2-digit",
+  }).formatToParts(new Date());
+  return `${parts.find((p) => p.type === "year")!.value}-${parts.find((p) => p.type === "month")!.value}`;
+}
+
+export default function AccountingBooksPage() {
+  const [entities, setEntities] = useState<EntityItem[]>([]);
+  const [entityId, setEntityId] = useState<number>();
+  const [periodYm, setPeriodYm] = useState(currentYm);
+  const [accounts, setAccounts] = useState<AccountOption[]>([]);
+  const [accountId, setAccountId] = useState<number>();
+  const [activeTab, setActiveTab] = useState("balance");
+  const [balanceData, setBalanceData] = useState<BalanceSheetResult | null>(null);
+  const [ledgerData, setLedgerData] = useState<AccountLedgerResult | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [openingOpen, setOpeningOpen] = useState(false);
+  const [openingDate, setOpeningDate] = useState(() => `${currentYm()}-01`);
+  const [openingDraft, setOpeningDraft] = useState<Record<number, { debit: string; credit: string }>>({});
+  const [openingBusy, setOpeningBusy] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    Promise.all([l1Api.entities(), apiFetch<AccountOption[]>("/api/v1/ledger/accounts")])
+      .then(([ents, accs]) => {
+        if (!active) return;
+        const list = ents.filter((e) => e.is_active);
+        setEntities(list);
+        setEntityId(list[0]?.id);
+        setAccounts(accs);
+        setAccountId(accs[0]?.id);
+      })
+      .catch((e) => {
+        if (active) setError(e instanceof Error ? e.message : "初始化失败");
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const loadBalance = useCallback(async () => {
+    if (!entityId || !periodYm) return;
+    setLoading(true);
+    setError("");
+    try {
+      const qs = new URLSearchParams({ entity_id: String(entityId), period_ym: periodYm });
+      setBalanceData(await apiFetch<BalanceSheetResult>(`/api/v1/ledger/books/balance-sheet?${qs}`));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "科目余额表加载失败");
+    } finally {
+      setLoading(false);
+    }
+  }, [entityId, periodYm]);
+
+  const loadAccountLedger = useCallback(async () => {
+    if (!entityId || !accountId || !periodYm) return;
+    setLoading(true);
+    setError("");
+    try {
+      const qs = new URLSearchParams({
+        entity_id: String(entityId),
+        account_id: String(accountId),
+        period_ym: periodYm,
+      });
+      setLedgerData(await apiFetch<AccountLedgerResult>(`/api/v1/ledger/books/account-ledger?${qs}`));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "明细账加载失败");
+    } finally {
+      setLoading(false);
+    }
+  }, [entityId, accountId, periodYm]);
+
+  useEffect(() => {
+    if (activeTab === "balance") void loadBalance();
+    if (activeTab === "ledger") void loadAccountLedger();
+  }, [activeTab, loadBalance, loadAccountLedger]);
+
+  const openingLines = accounts
+    .map((a) => {
+      const d = Number(openingDraft[a.id]?.debit || 0);
+      const c = Number(openingDraft[a.id]?.credit || 0);
+      return { account_id: a.id, debit: Number.isFinite(d) && d > 0 ? d : 0, credit: Number.isFinite(c) && c > 0 ? c : 0 };
+    })
+    .filter((ln) => ln.debit > 0 || ln.credit > 0);
+  const openingDebitTotal = openingLines.reduce((s, ln) => s + ln.debit, 0);
+  const openingCreditTotal = openingLines.reduce((s, ln) => s + ln.credit, 0);
+  const openingBalanced =
+    openingLines.length >= 2 && Math.abs(openingDebitTotal - openingCreditTotal) < 0.0001;
+
+  const submitOpeningBalance = async () => {
+    if (!entityId || !openingBalanced || !openingDate) return;
+    setOpeningBusy(true);
+    try {
+      await apiFetch("/api/v1/ledger/journals", {
+        method: "POST",
+        body: JSON.stringify({
+          entity_id: entityId,
+          entry_date: openingDate,
+          entry_type: "opening",
+          description: `期初余额初始化（${openingDate.slice(0, 7)}）`,
+          source_type: "opening_balance",
+          source_id: `${entityId}:${openingDate.slice(0, 7)}`,
+          lines: openingLines.map((ln) => ({
+            account_id: ln.account_id,
+            memo: "期初余额",
+            currency_code: "CNY",
+            orig_debit: ln.debit.toFixed(2),
+            orig_credit: ln.credit.toFixed(2),
+            exchange_rate: "1.00000000",
+          })),
+        }),
+      });
+      message.success("期初余额凭证已生成（可在「凭证与总分类账」审核过账）");
+      setOpeningOpen(false);
+      setOpeningDraft({});
+      await loadBalance();
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : "期初余额保存失败");
+    } finally {
+      setOpeningBusy(false);
+    }
+  };
+
+  return (
+    <Space direction="vertical" size="middle" style={{ display: "flex" }}>
+      <Card size="small">
+        <Space wrap>
+          <Select
+            style={{ minWidth: 220 }}
+            value={entityId}
+            placeholder="选择经营主体"
+            options={entities.map((e) => ({ value: e.id, label: e.name }))}
+            onChange={setEntityId}
+          />
+          <Input
+            type="month"
+            style={{ width: 160 }}
+            value={periodYm}
+            onChange={(e) => setPeriodYm(e.target.value)}
+          />
+          {activeTab === "ledger" && (
+            <Select
+              showSearch
+              optionFilterProp="label"
+              style={{ minWidth: 260 }}
+              value={accountId}
+              placeholder="选择科目"
+              options={accounts.map((a) => ({ value: a.id, label: `${a.code} ${a.name}` }))}
+              onChange={setAccountId}
+            />
+          )}
+          <Button
+            type="primary"
+            loading={loading}
+            onClick={() => (activeTab === "balance" ? void loadBalance() : void loadAccountLedger())}
+          >
+            刷新
+          </Button>
+          <Button onClick={() => setOpeningOpen(true)} disabled={!entityId || !accounts.length}>
+            录入期初余额
+          </Button>
+        </Space>
+      </Card>
+
+      {error && <Alert type="error" showIcon message={error} />}
+
+      <Tabs
+        activeKey={activeTab}
+        onChange={setActiveTab}
+        items={[
+          {
+            key: "balance",
+            label: "完整科目余额表（期初/本期/累计/期末）",
+            children: (
+              <Card size="small">
+                {balanceData && (
+                  <Space wrap style={{ marginBottom: 12 }}>
+                    <Tag color={balanceData.totals.opening_balanced ? "success" : "error"}>
+                      期初：借 {balanceData.totals.opening_debit} / 贷 {balanceData.totals.opening_credit}
+                    </Tag>
+                    <Tag color={balanceData.totals.period_balanced ? "success" : "error"}>
+                      本期：借 {balanceData.totals.period_debit} / 贷 {balanceData.totals.period_credit}
+                    </Tag>
+                    <Tag color={balanceData.totals.ytd_balanced ? "success" : "error"}>
+                      累计：借 {balanceData.totals.ytd_debit} / 贷 {balanceData.totals.ytd_credit}
+                    </Tag>
+                    <Tag color={balanceData.totals.ending_balanced ? "success" : "error"}>
+                      期末：借 {balanceData.totals.ending_debit} / 贷 {balanceData.totals.ending_credit}
+                    </Tag>
+                  </Space>
+                )}
+                <Table<BalanceRow>
+                  size="small"
+                  bordered
+                  rowKey="account_id"
+                  loading={loading}
+                  dataSource={balanceData?.rows ?? []}
+                  pagination={false}
+                  scroll={{ x: 960 }}
+                  locale={{ emptyText: "本期暂无已过账科目余额（可先在「期初余额」录入期初或过账凭证）" }}
+                  columns={[
+                    { title: "科目编码", dataIndex: "account_code", width: 110, fixed: "left" },
+                    { title: "科目名称", dataIndex: "account_name", width: 170, fixed: "left" },
+                    {
+                      title: "期初余额",
+                      children: [
+                        { title: "借方", dataIndex: "opening_debit", align: "right", width: 100 },
+                        { title: "贷方", dataIndex: "opening_credit", align: "right", width: 100 },
+                      ],
+                    },
+                    {
+                      title: "本期发生额",
+                      children: [
+                        { title: "借方", dataIndex: "period_debit", align: "right", width: 100 },
+                        { title: "贷方", dataIndex: "period_credit", align: "right", width: 100 },
+                      ],
+                    },
+                    {
+                      title: "本年累计",
+                      children: [
+                        { title: "借方", dataIndex: "ytd_debit", align: "right", width: 100 },
+                        { title: "贷方", dataIndex: "ytd_credit", align: "right", width: 100 },
+                      ],
+                    },
+                    {
+                      title: "期末余额",
+                      children: [
+                        { title: "借方", dataIndex: "ending_debit", align: "right", width: 100 },
+                        { title: "贷方", dataIndex: "ending_credit", align: "right", width: 100 },
+                      ],
+                    },
+                    {
+                      title: "明细",
+                      width: 72,
+                      render: (_, r) => (
+                        <Button
+                          type="link"
+                          size="small"
+                          onClick={() => {
+                            setAccountId(r.account_id);
+                            setActiveTab("ledger");
+                          }}
+                        >
+                          明细账
+                        </Button>
+                      ),
+                    },
+                  ]}
+                />
+              </Card>
+            ),
+          },
+          {
+            key: "ledger",
+            label: "总账 / 科目明细账",
+            children: (
+              <Card
+                size="small"
+                title={
+                  ledgerData
+                    ? `${ledgerData.account_code} ${ledgerData.account_name} · ${ledgerData.period_ym} 明细账`
+                    : "科目明细账"
+                }
+                extra={
+                  ledgerData && (
+                    <Space wrap>
+                      <Tag>
+                        期初：{ledgerData.opening_direction} {ledgerData.opening_balance}
+                      </Tag>
+                      <Tag color="blue">
+                        期末：{ledgerData.ending_direction} {ledgerData.ending_balance}
+                      </Tag>
+                    </Space>
+                  )
+                }
+              >
+                <Table<LedgerLine>
+                  size="small"
+                  bordered
+                  rowKey={(r) => `${r.journal_id}-${r.entry_no}-${r.debit}-${r.credit}`}
+                  loading={loading}
+                  dataSource={ledgerData?.lines ?? []}
+                  pagination={false}
+                  scroll={{ x: 760 }}
+                  locale={{ emptyText: "该科目本期无已过账分录" }}
+                  columns={[
+                    { title: "日期", dataIndex: "entry_date", width: 110 },
+                    { title: "凭证号", dataIndex: "entry_no", width: 150 },
+                    { title: "摘要", dataIndex: "summary", ellipsis: true },
+                    { title: "借方", dataIndex: "debit", align: "right", width: 110 },
+                    { title: "贷方", dataIndex: "credit", align: "right", width: 110 },
+                    { title: "方向", dataIndex: "direction", align: "center", width: 64 },
+                    { title: "余额", dataIndex: "balance", align: "right", width: 120 },
+                  ]}
+                />
+              </Card>
+            ),
+          },
+        ]}
+      />
+
+      <Modal
+        title="录入期初余额（生成期初凭证草稿）"
+        open={openingOpen}
+        width={760}
+        onCancel={() => !openingBusy && setOpeningOpen(false)}
+        footer={
+          <Space>
+            <Button onClick={() => setOpeningOpen(false)} disabled={openingBusy}>
+              取消
+            </Button>
+            <Button
+              type="primary"
+              loading={openingBusy}
+              disabled={!openingBalanced || openingBusy}
+              onClick={() => void submitOpeningBalance()}
+            >
+              生成期初凭证草稿
+            </Button>
+          </Space>
+        }
+      >
+        <Space direction="vertical" size="small" style={{ display: "flex" }}>
+          <Alert
+            type="info"
+            showIcon
+            message="按复式记账规则保存为 source_type = opening_balance 的期初凭证草稿；借贷试算平衡后方可提交，审核过账后自动计入完整科目余额表期初栏。"
+          />
+          <Space wrap>
+            <label>
+              期初日期：
+              <Input
+                type="date"
+                style={{ width: 160, marginLeft: 8 }}
+                value={openingDate}
+                onChange={(e) => setOpeningDate(e.target.value)}
+              />
+            </label>
+            <Tag color={openingBalanced ? "success" : "warning"}>
+              借方合计 {openingDebitTotal.toFixed(2)} / 贷方合计 {openingCreditTotal.toFixed(2)} ·{" "}
+              {openingBalanced ? "借贷平衡" : "待平衡"}
+            </Tag>
+          </Space>
+          <Table<AccountOption>
+            size="small"
+            bordered
+            rowKey="id"
+            dataSource={accounts}
+            pagination={{ pageSize: 10, size: "small" }}
+            scroll={{ y: 320 }}
+            columns={[
+              { title: "科目编码", dataIndex: "code", width: 110 },
+              { title: "科目名称", dataIndex: "name", width: 180 },
+              {
+                title: "期初借方",
+                width: 140,
+                render: (_, a) => (
+                  <Input
+                    size="small"
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    placeholder="0.00"
+                    value={openingDraft[a.id]?.debit ?? ""}
+                    onChange={(e) =>
+                      setOpeningDraft((prev) => ({
+                        ...prev,
+                        [a.id]: { debit: e.target.value, credit: prev[a.id]?.credit ?? "" },
+                      }))
+                    }
+                  />
+                ),
+              },
+              {
+                title: "期初贷方",
+                width: 140,
+                render: (_, a) => (
+                  <Input
+                    size="small"
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    placeholder="0.00"
+                    value={openingDraft[a.id]?.credit ?? ""}
+                    onChange={(e) =>
+                      setOpeningDraft((prev) => ({
+                        ...prev,
+                        [a.id]: { debit: prev[a.id]?.debit ?? "", credit: e.target.value },
+                      }))
+                    }
+                  />
+                ),
+              },
+            ]}
+          />
+        </Space>
+      </Modal>
+    </Space>
+  );
+}
