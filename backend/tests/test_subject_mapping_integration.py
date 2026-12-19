@@ -47,7 +47,8 @@ def test_subject_mapping_is_confirmed_audited_and_scoped(monkeypatch):
                     with TestClient(app) as client:
                         base="/api/v1/tax-integration/cloud-finance"
                         payload={"entity_id":entity.id,"cloud_code":"1001","cloud_name":"cash",
-                                 "account_id":account.id,"account_code":account.code,"confirmed":False}
+                                 "account_id":account.id,"account_code":account.code,"account_name":account.name,
+                                 "account_side":account.normal_side,"account_category":account.category,"confirmed":False}
                         assert client.post(base+"/subject-mapping",json=payload).status_code==422
                         payload["confirmed"]=True
                         response=client.post(base+"/subject-mapping",json=payload)

@@ -30,6 +30,8 @@ class Settings(BaseSettings):
     # Optional, explicitly enabled local read-only LemonCloud connection.
     lemonclaw_read_enabled: bool = False
     lemonclaw_allow_production_read: bool = False
+    lemonclaw_cloud_bootstrap: bool = False
+    lemonclaw_api_key: str | None = Field(default=None, repr=False)
     lemonclaw_launcher_path: str | None = None
     lemonclaw_expected_asid: str | None = None
     lemonclaw_expected_serviceid: str | None = None

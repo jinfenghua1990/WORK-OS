@@ -24,6 +24,7 @@ RUN pip install --no-cache-dir -r ./backend/requirements.txt
 RUN addgroup --system appuser && adduser --system --ingroup appuser --no-create-home appuser
 
 COPY backend/app/ ./backend/app/
+COPY vendor/lemonclaw/launcher/ ./vendor/lemonclaw/launcher/
 COPY --from=frontend-builder /build/frontend/dist ./frontend/dist
 
 USER appuser
