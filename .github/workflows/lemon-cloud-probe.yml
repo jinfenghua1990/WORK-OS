@@ -14,6 +14,21 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install -r backend/requirements.txt
+      - name: Check vendor runtime availability
+        run: |
+          python - <<'PY'
+          import json, time, urllib.request
+          manifest=json.load(open("vendor/lemonclaw/launcher/runtime-manifest.json"))
+          for label,url in [("manifest","https://download.ningmengyun.com/Skills/lemonclaw/runtime-manifest.json"),
+                            ("runtime",manifest["runtimes"]["linux-x64"]["url"])]:
+              start=time.monotonic()
+              try:
+                  req=urllib.request.Request(url, method="HEAD")
+                  with urllib.request.urlopen(req,timeout=15) as response:
+                      print(label,"http",response.status,"seconds",round(time.monotonic()-start,1))
+              except Exception as e:
+                  print(label,"unavailable",type(e).__name__,"seconds",round(time.monotonic()-start,1))
+          PY
       - name: Verify account binding and read periods
         env:
           LEMONCLAW_API_KEY: ${{ secrets.LEMONCLAW_API_KEY }}
