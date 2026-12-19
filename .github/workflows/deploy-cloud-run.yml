@@ -124,6 +124,13 @@ jobs:
       - name: Set up gcloud
         uses: google-github-actions/setup-gcloud@v2
 
+      - name: Prefetch verified LemonClaw Linux runtime
+        run: |
+          set -euo pipefail
+          mkdir -p vendor/lemonclaw/runtime
+          gcloud storage cp gs://work-os-production-lemonclaw/lemonclaw-runtime-20261218.1-linux-x64.tar.gz vendor/lemonclaw/runtime/
+          echo "d6346bb8812545cf885905eb4f4a5548e989636fe168335dc6fa5d3012536b2a  vendor/lemonclaw/runtime/lemonclaw-runtime-20261218.1-linux-x64.tar.gz" | sha256sum -c -
+
       - name: Deploy to Cloud Run
         uses: google-github-actions/deploy-cloudrun@v2
         with:
