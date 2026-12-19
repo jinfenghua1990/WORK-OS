@@ -75,3 +75,18 @@ class TaxBankAccountMapping(Base):
     bank_account_id: Mapped[int] = mapped_column(ForeignKey("bank_accounts.id"))
     updated_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+class TaxSubjectMapping(Base):
+    __tablename__ = "tax_subject_mappings"
+    __table_args__ = (
+        UniqueConstraint("entity_id", "book_key", "cloud_code", name="uq_tax_subject_cloud"),
+    )
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    entity_id: Mapped[int] = mapped_column(ForeignKey("entities.id"))
+    book_key: Mapped[str] = mapped_column(String(64))
+    cloud_code: Mapped[str] = mapped_column(String(64))
+    cloud_name: Mapped[str] = mapped_column(String(255))
+    account_id: Mapped[int] = mapped_column(ForeignKey("accounts.id"))
+    updated_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
