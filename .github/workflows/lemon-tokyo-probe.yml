@@ -35,7 +35,9 @@ jobs:
               if not result.get("ok") or not isinstance(rows,list): raise ValueError("Invalid result")
               print("TOKYO_READ_PROBE_OK periods:",len(rows),flush=True)
           except Exception as e:
-              print("TOKYO_READ_PROBE_FAILED",getattr(e,"code",type(e).__name__),flush=True)
+              import traceback
+              print("TOKYO_READ_PROBE_FAILED",getattr(e,"code",type(e).__name__),str(getattr(e,"message","") or e),flush=True)
+              traceback.print_exc()
               raise SystemExit(1)
           '''
           env={k:os.environ[k] for k in ("LEMONCLAW_API_KEY","LEMONCLAW_EXPECTED_ASID","LEMONCLAW_EXPECTED_SERVICEID","LEMONCLAW_EXPECTED_ENTITY_NAME")}
