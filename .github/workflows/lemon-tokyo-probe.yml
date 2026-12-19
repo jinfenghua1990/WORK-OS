@@ -1,0 +1,53 @@
+name: Verify Tokyo read-only LemonCloud access
+on:
+  push:
+    branches: [codex/lemon-cloud-probe]
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - name: Run isolated read-only probe in Tokyo
+        env:
+          LEMONCLAW_API_KEY: ${{ secrets.LEMONCLAW_API_KEY }}
+          LEMONCLAW_EXPECTED_ASID: ${{ secrets.LEMONCLAW_EXPECTED_ASID }}
+          LEMONCLAW_EXPECTED_SERVICEID: ${{ secrets.LEMONCLAW_EXPECTED_SERVICEID }}
+          LEMONCLAW_EXPECTED_ENTITY_NAME: ${{ secrets.LEMONCLAW_EXPECTED_ENTITY_NAME }}
+        run: |
+          python - <<'PY'
+          import json, os
+          code = '''import json, os
+          from types import SimpleNamespace
+          from app.modules.tax_integration.lemon_cloud_bootstrap import ensure_context, _invoke
+          cfg=SimpleNamespace(lemonclaw_cloud_bootstrap=True, lemonclaw_api_key=os.environ["LEMONCLAW_API_KEY"], lemonclaw_launcher_path="/app/vendor/lemonclaw/launcher/lemonclaw_launcher.py", lemonclaw_expected_asid=os.environ["LEMONCLAW_EXPECTED_ASID"], lemonclaw_expected_serviceid=os.environ["LEMONCLAW_EXPECTED_SERVICEID"])
+          try:
+              ensure_context(cfg,SimpleNamespace(name=os.environ["LEMONCLAW_EXPECTED_ENTITY_NAME"]))
+              result=_invoke(cfg.lemonclaw_launcher_path,["action","run","acc","setting-period-list","--json-stdin"],json.dumps({"_outputMode":"full"}))
+              rows=(result.get("data") or {}).get("数据列表")
+              if not result.get("ok") or not isinstance(rows,list): raise ValueError("Invalid result")
+              print("TOKYO_READ_PROBE_OK periods:",len(rows),flush=True)
+          except Exception as e:
+              print("TOKYO_READ_PROBE_FAILED",getattr(e,"code",type(e).__name__),flush=True)
+              raise SystemExit(1)
+          '''
+          env={k:os.environ[k] for k in ("LEMONCLAW_API_KEY","LEMONCLAW_EXPECTED_ASID","LEMONCLAW_EXPECTED_SERVICEID","LEMONCLAW_EXPECTED_ENTITY_NAME")}
+          env.update({"HOME":"/tmp","LEMONCLAW_CLI_HOME":"/tmp/lemonclaw","PROBE_HEX":code.encode().hex()})
+          path=os.path.join(os.environ["RUNNER_TEMP"],"workos-probe-env.json")
+          with open(path,"w") as f: json.dump(env,f)
+          os.chmod(path,0o600)
+          PY
+          image=$(gcloud run services describe work-os-production --project work-os-production --region asia-northeast1 --format='value(spec.template.spec.containers[0].image)')
+          gcloud run jobs deploy workos-lemon-read-probe --project work-os-production --region asia-northeast1 --image "$image" --service-account work-os-production@work-os-production.iam.gserviceaccount.com --env-vars-file "$RUNNER_TEMP/workos-probe-env.json" --command python --args='^|^-c|exec(bytes.fromhex(__import__("os").environ["PROBE_HEX"]))' --task-timeout 600 --max-retries 0 --quiet --format=none
+          rm -f "$RUNNER_TEMP/workos-probe-env.json"
+          gcloud run jobs execute workos-lemon-read-probe --project work-os-production --region asia-northeast1 --wait --quiet
+      - name: Clean up probe job
+        if: always()
+        run: gcloud run jobs delete workos-lemon-read-probe --project work-os-production --region asia-northeast1 --quiet || true
