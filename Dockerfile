@@ -20,6 +20,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 COPY backend/requirements.txt ./backend/requirements.txt
 RUN pip install --no-cache-dir -r ./backend/requirements.txt
+# LemonAuth helper (bundled with the runtime) exchanges the API Key via curl.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl \
+    && rm -rf /var/lib/apt/lists/*
 
 RUN addgroup --system appuser && adduser --system --ingroup appuser --no-create-home appuser
 
