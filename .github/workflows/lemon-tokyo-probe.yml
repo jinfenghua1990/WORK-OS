@@ -35,9 +35,15 @@ jobs:
               if not result.get("ok") or not isinstance(rows,list): raise ValueError("Invalid result")
               print("TOKYO_READ_PROBE_OK periods:",len(rows),flush=True)
           except Exception as e:
-              import traceback
+              import traceback, subprocess
               print("TOKYO_READ_PROBE_FAILED",getattr(e,"code",type(e).__name__),str(getattr(e,"message","") or e),flush=True)
               traceback.print_exc()
+              for a in (["auth","status"],["account","current"],["account","switch","--product","acc","--asid",os.environ["LEMONCLAW_EXPECTED_ASID"],"--serviceid",os.environ["LEMONCLAW_EXPECTED_SERVICEID"]]):
+                  try:
+                      r=subprocess.run(["python","/app/vendor/lemonclaw/launcher/lemonclaw_launcher.py",*a],capture_output=True,text=True,timeout=100,env={**os.environ,"PYTHONUTF8":"1"})
+                      print("PROBE_STEP",a[:2],"rc",r.returncode,"OUT",(r.stdout or "")[:600].replace("\\n"," "),"ERR",(r.stderr or "")[:200].replace("\\n"," "),flush=True)
+                  except Exception as ex:
+                      print("PROBE_STEP",a[:2],"EXC",type(ex).__name__,str(ex)[:200],flush=True)
               raise SystemExit(1)
           '''
           env={k:os.environ[k] for k in ("LEMONCLAW_API_KEY","LEMONCLAW_EXPECTED_ASID","LEMONCLAW_EXPECTED_SERVICEID","LEMONCLAW_EXPECTED_ENTITY_NAME")}
