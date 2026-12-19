@@ -21,7 +21,9 @@ def _invoke(path, args, stdin=None):
             env={**os.environ, "PYTHONUTF8": "1"},
         )
         data = json.loads(result.stdout)
-        if result.returncode or not isinstance(data, dict):
+        if not isinstance(data, dict):
+            raise ValueError("launcher failure")
+        if result.returncode and not (args == ["auth", "status"] and data.get("status") == "not_logged_in"):
             raise ValueError("launcher failure")
         return data
     except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
