@@ -493,3 +493,80 @@ def export_vouchers_csv(db: Session, entity_id: int, period_ym: str) -> str:
             src_type or "",
         ])
     return "\ufeff" + buf.getvalue()
+
+
+def closing_pnl_preview(db: Session, entity_id: int, period_ym: str) -> dict:
+    """Preview balanced period-end P&L closing entry to 本年利润 (4103)."""
+    _, _, period_end = _period_bounds(period_ym)
+    accounts = {a.id: a for a in db.scalars(select(Account)).all()}
+    profit_acc = next((a for a in accounts.values() if a.code == "4103"), None)
+    already_id = db.scalar(
+        select(JournalEntry.id).where(
+            JournalEntry.entity_id == entity_id,
+            JournalEntry.period_ym == period_ym,
+            JournalEntry.source_type == "closing_pnl",
+            JournalEntry.status != "reversed",
+        ).limit(1)
+    )
+    sheet = full_account_balance_sheet(db, entity_id, period_ym)
+    lines = []
+    rev_total = ZERO
+    exp_total = ZERO
+    for r in sheet["rows"]:
+        cat = (r.get("category") or "").lower()
+        p_dr = Decimal(r["period_debit"])
+        p_cr = Decimal(r["period_credit"])
+        if cat in ("revenue", "income"):
+            net = p_cr - p_dr
+            if net > 0:
+                rev_total += net
+                lines.append({
+                    "account_id": r["account_id"],
+                    "account_code": r["account_code"],
+                    "account_name": r["account_name"],
+                    "debit": f"{net:.2f}",
+                    "credit": "0.00",
+                    "memo": f"结转{period_ym}收入至本年利润",
+                })
+        elif cat in ("expense", "expenses", "cost", "costs"):
+            net = p_dr - p_cr
+            if net > 0:
+                exp_total += net
+                lines.append({
+                    "account_id": r["account_id"],
+                    "account_code": r["account_code"],
+                    "account_name": r["account_name"],
+                    "debit": "0.00",
+                    "credit": f"{net:.2f}",
+                    "memo": f"结转{period_ym}成本费用至本年利润",
+                })
+
+    net_profit = rev_total - exp_total
+    if lines and profit_acc and net_profit != 0:
+        lines.append({
+            "account_id": profit_acc.id,
+            "account_code": profit_acc.code,
+            "account_name": profit_acc.name,
+            "debit": f"{-net_profit:.2f}" if net_profit < 0 else "0.00",
+            "credit": f"{net_profit:.2f}" if net_profit > 0 else "0.00",
+            "memo": f"{period_ym}结转本年利润",
+        })
+    blocker = None
+    if already_id:
+        blocker = f"本期已存在结转损益凭证（#{already_id}），请勿重复生成"
+    elif not profit_acc:
+        blocker = "科目表缺少 4103（本年利润）科目，请先在科目体系中新增"
+    elif not lines:
+        blocker = "本期没有可结转的收入或成本费用发生额"
+    return {
+        "entity_id": entity_id,
+        "period_ym": period_ym,
+        "entry_date": period_end.isoformat(),
+        "revenue_total": f"{rev_total:.2f}",
+        "expense_total": f"{exp_total:.2f}",
+        "net_profit": f"{net_profit:.2f}",
+        "already_closed": bool(already_id),
+        "blocker": blocker,
+        "can_close": blocker is None,
+        "lines": lines,
+    }

@@ -110,6 +110,60 @@ def export_period_vouchers(
     )
 
 
+@router.get("/books/close-pnl/preview")
+def preview_close_pnl(
+    entity_id: int,
+    period_ym: str = Query(pattern=r"^\d{4}-\d{2}$"),
+    _: CurrentUser = Depends(require_roles(*LEDGER_READ_ROLES)),
+    db: Session = Depends(get_db),
+) -> dict:
+    from app.modules.ledger.books import closing_pnl_preview
+    return closing_pnl_preview(db, entity_id, period_ym)
+
+
+@router.post("/books/close-pnl")
+def create_close_pnl_voucher(
+    entity_id: int = Query(...),
+    period_ym: str = Query(pattern=r"^\d{4}-\d{2}$"),
+    actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES)),
+    db: Session = Depends(get_db),
+) -> dict:
+    from datetime import date
+    from app.core.errors import AppError
+    from app.modules.ledger.books import closing_pnl_preview
+    from app.modules.ledger.schemas import JournalEntryCreateRequest, JournalLineIn
+
+    plan = closing_pnl_preview(db, entity_id, period_ym)
+    if not plan["can_close"]:
+        raise AppError("CLOSE_PNL_BLOCKED", plan["blocker"] or "当前无法生成结转损益凭证", status_code=409)
+    je = service.create_journal_entry(
+        db,
+        JournalEntryCreateRequest(
+            entity_id=entity_id,
+            entry_date=date.fromisoformat(plan["entry_date"]),
+            entry_type="closing",
+            description=f"{period_ym} 期末结转损益",
+            source_type="closing_pnl",
+            source_id=f"{entity_id}:{period_ym}",
+            idempotency_key=f"closing_pnl:{entity_id}:{period_ym}",
+            lines=[
+                JournalLineIn(
+                    account_id=ln["account_id"],
+                    memo=ln["memo"],
+                    currency_code="CNY",
+                    orig_debit=ln["debit"],
+                    orig_credit=ln["credit"],
+                    exchange_rate="1.00000000",
+                )
+                for ln in plan["lines"]
+            ],
+        ),
+        actor,
+        auto_post=False,
+    )
+    return {"journal_id": je.id, "entry_no": je.entry_no, "status": je.status, "net_profit": plan["net_profit"]}
+
+
 # ---- Chart of Accounts ----
 
 @router.get("/accounts", response_model=list[AccountOut])

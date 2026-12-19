@@ -118,6 +118,17 @@ export default function AccountingBooksPage() {
     ending_cash: string;
     lines: { journal_id: number; entry_date: string; bucket: string; summary: string; amount: string }[];
   } | null>(null);
+  const [pnlOpen, setPnlOpen] = useState(false);
+  const [pnlPlan, setPnlPlan] = useState<{
+    period_ym: string;
+    revenue_total: string;
+    expense_total: string;
+    net_profit: string;
+    can_close: boolean;
+    blocker: string | null;
+    lines: { account_code: string; account_name: string; debit: string; credit: string; memo: string }[];
+  } | null>(null);
+  const [pnlBusy, setPnlBusy] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [openingOpen, setOpeningOpen] = useState(false);
@@ -300,6 +311,26 @@ export default function AccountingBooksPage() {
           </Button>
           <Button onClick={() => setOpeningOpen(true)} disabled={!entityId || !accounts.length}>
             录入期初余额
+          </Button>
+          <Button
+            disabled={!entityId || !periodYm}
+            onClick={async () => {
+              if (!entityId || !periodYm) return;
+              setPnlBusy(true);
+              setPnlOpen(true);
+              setPnlPlan(null);
+              try {
+                const qs = new URLSearchParams({ entity_id: String(entityId), period_ym: periodYm });
+                setPnlPlan(await apiFetch(`/api/v1/ledger/books/close-pnl/preview?${qs}`));
+              } catch (e) {
+                message.error(e instanceof Error ? e.message : "结转损益预览失败");
+                setPnlOpen(false);
+              } finally {
+                setPnlBusy(false);
+              }
+            }}
+          >
+            期末结转损益
           </Button>
           <Button
             disabled={!entityId || !periodYm}
@@ -679,6 +710,72 @@ export default function AccountingBooksPage() {
             ]}
           />
         </Space>
+      </Modal>
+
+      <Modal
+        title={`期末结转损益预览 · ${periodYm}`}
+        open={pnlOpen}
+        width={760}
+        onCancel={() => !pnlBusy && setPnlOpen(false)}
+        footer={
+          <Space>
+            <Button onClick={() => setPnlOpen(false)} disabled={pnlBusy}>
+              取消
+            </Button>
+            <Button
+              type="primary"
+              loading={pnlBusy}
+              disabled={!pnlPlan?.can_close || pnlBusy}
+              onClick={async () => {
+                if (!entityId || !periodYm) return;
+                setPnlBusy(true);
+                try {
+                  const qs = new URLSearchParams({ entity_id: String(entityId), period_ym: periodYm });
+                  const res = await apiFetch<{ entry_no: string; net_profit: string }>(
+                    `/api/v1/ledger/books/close-pnl?${qs}`,
+                    { method: "POST" },
+                  );
+                  message.success(`已生成结转损益凭证草稿 ${res.entry_no}（净利润 ${res.net_profit}）`);
+                  setPnlOpen(false);
+                  await loadBalance();
+                } catch (e) {
+                  message.error(e instanceof Error ? e.message : "生成结转损益凭证失败");
+                } finally {
+                  setPnlBusy(false);
+                }
+              }}
+            >
+              生成结转损益凭证草稿
+            </Button>
+          </Space>
+        }
+      >
+        {pnlPlan ? (
+          <Space direction="vertical" size="small" style={{ display: "flex" }}>
+            <Space wrap>
+              <Tag color="green">本期收入 {pnlPlan.revenue_total}</Tag>
+              <Tag color="red">本期成本费用 {pnlPlan.expense_total}</Tag>
+              <Tag color="blue">结转本年利润 {pnlPlan.net_profit}</Tag>
+            </Space>
+            {pnlPlan.blocker && <Alert type="warning" showIcon message={pnlPlan.blocker} />}
+            <Table
+              size="small"
+              bordered
+              rowKey={(r) => `${r.account_code}-${r.debit}-${r.credit}`}
+              dataSource={pnlPlan.lines}
+              pagination={false}
+              columns={[
+                { title: "科目编码", dataIndex: "account_code", width: 110 },
+                { title: "科目名称", dataIndex: "account_name", width: 160 },
+                { title: "摘要", dataIndex: "memo", ellipsis: true },
+                { title: "借方", dataIndex: "debit", align: "right", width: 110 },
+                { title: "贷方", dataIndex: "credit", align: "right", width: 110 },
+              ]}
+            />
+          </Space>
+        ) : (
+          <Alert type="info" showIcon message="正在计算本期损益结转分录…" />
+        )}
       </Modal>
     </Space>
   );
