@@ -190,6 +190,31 @@ def read_invoice_snapshot(entity, direction, period_id, number):
         return matches[0], entries
 
 
+def read_period_invoices(entity, direction, period_id):
+    """Fetch all invoice headers and detail lines for one period in two read-only calls."""
+    if direction not in ("input", "output"):
+        raise AppError("LEMON_INVOICE_INVALID", "发票方向无效", status_code=422)
+    kind = "purchase" if direction == "input" else "sales"
+    entry = "invoice-purchase-entry-list" if direction == "input" else "invoice-sales-entry-list"
+    with _lock:
+        _account(entity)
+        periods = _query("setting-period-list").get("数据列表") or []
+        period = next((p for p in periods if int(p["内部期间ID"]) == period_id), None)
+        if not period:
+            raise AppError("LEMON_PERIOD_INVALID", "账套中不存在该会计期间", status_code=422)
+        body = {"startDate": str(period["开始日期"])[:10], "endDate": str(period["结束日期"])[:10]}
+        query = {"pageIndex": 1, "pageSize": 1000}
+        headers_data = _query(_reports[kind], query, body)
+        lines_data = _query(entry, query, body)
+        header_rows = headers_data.get("数据列表") or []
+        line_rows = lines_data.get("数据列表") or []
+        total_headers = int(headers_data.get("总数") or len(header_rows))
+        total_lines = int(lines_data.get("总数") or len(line_rows))
+        truncated = total_headers > len(header_rows) or total_lines > len(line_rows)
+        _account(entity)
+        return header_rows, line_rows, truncated
+
+
 def read_bank_accounts(entity):
     with _lock:
         _account(entity)

@@ -235,6 +235,45 @@ def cloud_invoice_confirm(payload: CloudInvoiceConfirm, db: Session = Depends(ge
         payload.direction, payload.period_id, payload.number, payload.digest, actor)
 
 
+@router.get("/cloud-finance/invoice-sync-preview")
+def cloud_invoice_sync_preview(entity_id: int, period_id: int, direction: Literal["input", "output"],
+                               db: Session = Depends(get_db), _: CurrentUser = Depends(require_roles(*READ))):
+    data = cloud_invoice_import.preview_period(db, entity_check(db, entity_id), direction, period_id)
+    # Strip internal snapshot payload before returning over HTTP.
+    clean_items = [{k: v for k, v in item.items() if k != "_snapshot"} for item in data["items"]]
+    return {"summary": data["summary"], "items": clean_items, "truncated": data["truncated"]}
+
+
+class CloudInvoiceSyncItem(BaseModel):
+    number: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9-]+$")
+    digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class CloudInvoiceSyncConfirm(BaseModel):
+    entity_id: int
+    period_id: int
+    direction: Literal["input", "output"]
+    items: list[CloudInvoiceSyncItem] = Field(min_length=1, max_length=200)
+    confirmed: bool = False
+
+
+@router.post("/cloud-finance/invoice-sync-confirm")
+def cloud_invoice_sync_confirm(payload: CloudInvoiceSyncConfirm, db: Session = Depends(get_db),
+                               storage: StorageBackend = Depends(get_storage),
+                               actor: CurrentUser = Depends(require_roles(*WRITE))):
+    if not payload.confirmed:
+        raise AppError("CONFIRM_REQUIRED", "请先确认批量同步预览", status_code=422)
+    return cloud_invoice_import.confirm_batch(
+        db,
+        storage,
+        entity_check(db, payload.entity_id),
+        payload.direction,
+        payload.period_id,
+        [{"number": x.number, "digest": x.digest} for x in payload.items],
+        actor,
+    )
+
+
 def source_info(db, entity_id, kind, source_id, lock=False):
     if kind == "exhibition_contract":
         q = select(ExhibitionContract, ExhibitionProject).join(

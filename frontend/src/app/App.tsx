@@ -479,7 +479,7 @@ function AuthenticatedWorkbench({
             title={`账号: ${user.username}；姓名: ${user.display_name || user.username}；角色: ${user.roles.join(", ")}；项目权限: ${projectPermissionText || "未显示"}`}
           >
             <span className="wos-role-dot" />
-            {user.display_name || user.username} · {projectPermissionText || user.roles[0] || "user"}
+            {user.display_name || user.username}
           </span>
 
           <button
