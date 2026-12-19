@@ -45,7 +45,7 @@ export default function LemonInvoicePage({
                   items={[
                     { title: "录入开票资料" },
                     { title: "财务核对预览" },
-                    { title: "推送草稿 / 正式开票（待授权）" },
+                    { title: "正式开票（待接入）" },
                   ]}
                 />
                 <Form
