@@ -39,7 +39,7 @@ export default function LemonFinancePage({
         title="柠檬云财务"
         extra={
           <Space>
-            <Tag color="blue">只读查询（连接状态以实际为准）</Tag>
+            <Tag color="success">正式站只读已验证</Tag>
             <Tag color="default">云财务只读</Tag>
             <Select
               value={entity}

@@ -34,6 +34,7 @@ const MeetingCalendar = lazy(() => import("../modules/projects/MeetingCalendar")
 const LemonFinancePage = lazy(() => import("../modules/treasury/LemonFinancePage"));
 const LemonInvoicePage = lazy(() => import("../modules/treasury/LemonInvoicePage"));
 const AccountingBlueprintPage = lazy(() => import("../modules/accounting/AccountingBlueprintPage"));
+const YctWorkspace = lazy(() => import("../modules/yct/YctWorkspace"));
 const AccountantPackPage = lazy(() => import("../modules/treasury/AccountantPackPage").then(m => ({ default: m.AccountantPackPage })));
 const InvoiceRegisterPage = lazy(() => import("../modules/treasury/InvoiceRegisterPage").then(m => ({ default: m.InvoiceRegisterPage })));
 const CoffeeItemArchivePage = lazy(() => import("../modules/coffee/CoffeeViews").then(m => ({ default: m.CoffeeItemArchivePage })));
@@ -381,6 +382,13 @@ function AuthenticatedWorkbench({
         return user.roles.some(r => ["owner", "finance_approver", "finance_clerk", "auditor", "viewer"].includes(r))
           ? <FinancialReconciliationPage path={location.pathname} onNavigate={goPath} />
           : <p role="alert">当前账号无财务对账权限。</p>;
+      case "/yct/overview":
+      case "/yct/invoices":
+      case "/yct/finance":
+      case "/yct/accounting":
+      case "/yct/tax":
+      case "/yct/connect":
+        return <YctWorkspace path={routePath} currentUser={user} onNavigate={goPath} onNotify={showToast} />;
       case "/accounting/overview":
       case "/accounting/setup":
       case "/accounting/vouchers":
