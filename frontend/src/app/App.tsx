@@ -1,3 +1,4 @@
+import { Button as GuideButton, Card as GuideCard, Space as GuideSpace } from "antd";
 import { lazy as taxFinanceLazy } from "react";
 const TrialBalancePage = taxFinanceLazy(() => import("../modules/finance/TrialBalancePage"));
 const FinancialReconciliationPage = taxFinanceLazy(() => import("../modules/reconciliation/FinancialReconciliationPage"));
@@ -69,10 +70,12 @@ export class PageBoundary extends Component<{ children: ReactNode }, { failed: b
 }
 
 function CommandPalette({
+  canViewGuide,
   open,
   onClose,
   onNavigate,
 }: {
+  canViewGuide: boolean;
   open: boolean;
   onClose: () => void;
   onNavigate: (path: string) => void;
@@ -84,14 +87,15 @@ function CommandPalette({
 
   const matches = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return ALL_NAV_ITEMS;
-    return ALL_NAV_ITEMS.filter(
+    const items = ALL_NAV_ITEMS.filter(i => canViewGuide || i.domainKey !== "integration_guide");
+    if (!q) return items;
+    return items.filter(
       (i) =>
         i.label.toLowerCase().includes(q) ||
         i.subtitle.toLowerCase().includes(q) ||
         i.domainLabel.toLowerCase().includes(q),
     );
-  }, [query]);
+  }, [query, canViewGuide]);
 
   if (!open) return null;
   return (
@@ -234,6 +238,7 @@ function AuthenticatedWorkbench({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
+  const canViewGuide = user.roles.some(role => ["owner", "finance_approver", "finance_clerk"].includes(role));
   const currentItem = useMemo(() => findNavItem(location.pathname), [location.pathname]);
   const currentDomain = useMemo(() => findDomainByPath(location.pathname), [location.pathname]);
 
@@ -277,6 +282,33 @@ function AuthenticatedWorkbench({
       rawPath === "/treasury/invoices-assignment" || rawPath === "/projects/exhibitions/invoices"
         ? rawPath
         : currentItem.path;
+    if (currentItem.domainKey === "integration_guide") {
+      if (!canViewGuide)
+        return <p role="alert">当前账号无财务访问权限。</p>;
+      const destinations: Record<string, string[]> = {
+        "/integration-guide/overview": ["/finance-reconciliation/business","/finance-reconciliation/monthly"],
+        "/integration-guide/invoice": ["/treasury/invoices-in","/treasury/invoices-out","/treasury/invoices-assignment"],
+        "/integration-guide/money": ["/treasury/bank","/treasury/advances","/finance-reconciliation/receivables"],
+        "/integration-guide/ledger": ["/ledger/accounts","/ledger/journals","/finance/reports"],
+        "/integration-guide/tax": ["/treasury/tax-recon","/treasury/accountant-pack","/finance-reconciliation/monthly"],
+        "/integration-guide/skills": ["/tax-integration"],
+      };
+      return <GuideCard title={currentItem.label}>
+        <p>{currentItem.subtitle}</p>
+        {routePath === "/integration-guide/skills" && <>
+          <h3>计划接入的 9 项能力 · 本页未验证授权</h3>
+          <ul>
+            <li>发票管理 · 按月获取与风险分析、查验查重及台账、企业发票核验与征信分析、全场景开票</li>
+            <li>财务管理 · 报销整理与查验、银行流水获取与资金分析（仅辅助核对）</li>
+            <li>税务管理 · 企业税务风险分析、AI 财税专家咨询</li>
+            <li>会计管理 · 财务软件账套连接器（只读）</li>
+          </ul>
+        </>}
+        <GuideSpace wrap>{(destinations[routePath] ?? []).map(path => (
+          <GuideButton key={path} onClick={() => goPath(path)}>{findNavItem(path).label}</GuideButton>
+        ))}</GuideSpace>
+      </GuideCard>;
+    }
     switch (routePath) {
       case "/":
         return <CockpitPage onNavigate={goPath} />;
@@ -411,9 +443,9 @@ function AuthenticatedWorkbench({
           </div>
 
           <nav className="wos-l1-nav" aria-label="一级导航">
-            {NAV_DOMAINS.map((d, i) => {
+            {NAV_DOMAINS.filter(d => d.key !== "integration_guide" || canViewGuide).map((d, i, visible) => {
               const active = d.key === currentDomain.key;
-              const prev = NAV_DOMAINS[i - 1];
+              const prev = visible[i - 1];
               const newGroup = prev && prev.group !== d.group;
               return (
                 <Fragment key={d.key}>
@@ -556,7 +588,7 @@ function AuthenticatedWorkbench({
         </div>
       </div>
 
-      <CommandPalette open={cmdOpen} onClose={() => setCmdOpen(false)} onNavigate={goPath} />
+      <CommandPalette canViewGuide={canViewGuide} open={cmdOpen} onClose={() => setCmdOpen(false)} onNavigate={goPath} />
 
       {toast && (
         <div className="wos-toast">
