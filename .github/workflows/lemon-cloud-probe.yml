@@ -1,0 +1,43 @@
+name: Verify cloud LemonCloud read-only connection
+on:
+  push:
+    branches: [codex/lemon-cloud-probe]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r backend/requirements.txt
+      - name: Verify account binding and read periods
+        env:
+          LEMONCLAW_API_KEY: ${{ secrets.LEMONCLAW_API_KEY }}
+          LEMONCLAW_EXPECTED_ASID: ${{ secrets.LEMONCLAW_EXPECTED_ASID }}
+          LEMONCLAW_EXPECTED_SERVICEID: ${{ secrets.LEMONCLAW_EXPECTED_SERVICEID }}
+          LEMONCLAW_EXPECTED_ENTITY_NAME: ${{ secrets.LEMONCLAW_EXPECTED_ENTITY_NAME }}
+          LEMONCLAW_CLI_HOME: ${{ runner.temp }}/lemonclaw
+          PYTHONPATH: backend
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          from types import SimpleNamespace
+          from app.modules.tax_integration.lemon_cloud_bootstrap import ensure_context, _invoke
+          path = Path("vendor/lemonclaw/launcher/lemonclaw_launcher.py").resolve()
+          cfg = SimpleNamespace(lemonclaw_cloud_bootstrap=True,
+              lemonclaw_api_key=os.environ["LEMONCLAW_API_KEY"], lemonclaw_launcher_path=str(path),
+              lemonclaw_expected_asid=os.environ["LEMONCLAW_EXPECTED_ASID"],
+              lemonclaw_expected_serviceid=os.environ["LEMONCLAW_EXPECTED_SERVICEID"])
+          ensure_context(cfg, SimpleNamespace(name=os.environ["LEMONCLAW_EXPECTED_ENTITY_NAME"]))
+          payload = json.dumps({"_outputMode":"full"})
+          result = _invoke(path, ["action","run","acc","setting-period-list","--json-stdin"], payload)
+          rows = result.get("data",{}).get("数据列表")
+          if not result.get("ok") or not isinstance(rows,list):
+              raise SystemExit("Period query did not return an expected list")
+          print("Read-only account verification passed. Period count:", len(rows))
+          PY
