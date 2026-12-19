@@ -158,4 +158,12 @@ jobs:
             R2_ACCESS_KEY_ID=${{ secrets.R2_ACCESS_KEY_ID }}
             R2_SECRET_ACCESS_KEY=${{ secrets.R2_SECRET_ACCESS_KEY }}
             R2_REGION=auto
+            LEMONCLAW_READ_ENABLED=true
+            LEMONCLAW_ALLOW_PRODUCTION_READ=true
+            LEMONCLAW_CLOUD_BOOTSTRAP=true
+            LEMONCLAW_LAUNCHER_PATH=/app/vendor/lemonclaw/launcher/lemonclaw_launcher.py
+            LEMONCLAW_API_KEY=${{ secrets.LEMONCLAW_API_KEY }}
+            LEMONCLAW_EXPECTED_ASID=${{ secrets.LEMONCLAW_EXPECTED_ASID }}
+            LEMONCLAW_EXPECTED_SERVICEID=${{ secrets.LEMONCLAW_EXPECTED_SERVICEID }}
+            LEMONCLAW_ENTITY_ID=1
 
