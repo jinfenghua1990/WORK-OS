@@ -29,6 +29,27 @@ jobs:
               except Exception as e:
                   print(label,"unavailable",type(e).__name__,"seconds",round(time.monotonic()-start,1))
           PY
+      - name: Inspect launcher initialization
+        env:
+          LEMONCLAW_CLI_HOME: ${{ runner.temp }}/lemonclaw
+        run: |
+          python - <<'PY'
+          import json, subprocess
+          try:
+              p=subprocess.run(["python","vendor/lemonclaw/launcher/lemonclaw_launcher.py","auth","status"],
+                               capture_output=True,text=True,timeout=150)
+              print("launcher exit code:",p.returncode)
+              try:
+                  obj=json.loads(p.stdout)
+                  print("launcher response keys:",sorted(obj.keys()))
+                  for k in ("status","code","error_code","type"):
+                      if k in obj and isinstance(obj[k],(str,int)):
+                          print(k,repr(obj[k])[:100])
+              except ValueError:
+                  print("launcher produced non-JSON output")
+          except subprocess.TimeoutExpired:
+              print("launcher initialization timed out")
+          PY
       - name: Verify account binding and read periods
         env:
           LEMONCLAW_API_KEY: ${{ secrets.LEMONCLAW_API_KEY }}
