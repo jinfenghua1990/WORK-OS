@@ -1,36 +1,31 @@
-"""Local durable queue for structured master-data and procurement imports."""
-import os
-os.environ["DB_POOL_SIZE"] = "2"
-os.environ["DB_MAX_OVERFLOW"] = "0"
-os.environ["RAW_DB_POOL_SIZE"] = "1"
-os.environ["RAW_DB_MAX_OVERFLOW"] = "0"
+"""Durable local queue for structured master-data, procurement, and original imports."""
+from __future__ import annotations
+
 import asyncio
 import io
 import json
 import logging
+import os
 import sqlite3
 import threading
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
 from typing import Literal
 
-from fastapi import Depends, FastAPI, File, Form, UploadFile
-from starlette.middleware.cors import CORSMiddleware
-from starlette.responses import Response
+from fastapi import APIRouter, Depends, File, Form, UploadFile
 
 from app.core.config import get_settings
 from app.core.database import SessionLocal
-from app.core.errors import AppError, register_exception_handlers
+from app.core.errors import AppError
+from app.modules.evidence.router import get_storage, upload_evidence_file
 from app.modules.foundation.deps import CurrentUser, require_roles
 from app.modules.foundation.models import User
 from app.modules.foundation.service import get_user_roles
-from app.modules.evidence.router import get_storage, upload_evidence_file
 
-ORIGINS = ("http://127.0.0.1:8086", "http://localhost:8086")
 ROLES = ("owner", "finance_approver", "finance_clerk", "ops_clerk")
-TYPES = ("bank_statement", "sales_ledger")
 signal = threading.Event()
+router = APIRouter(prefix="/api/v1/structured-import", tags=["structured-import"])
 
 
 @contextmanager
@@ -73,7 +68,7 @@ async def handle(job):
             if result.archive_parse_error:
                 raise AppError("IMPORT_PROCESS", "原件已归档，" + result.archive_parse_error)
             batch = result.auto_processed_batch
-            if batch and batch.batch_type != "archive_raw" and batch.status not in ("posted","dedup_archived"):
+            if batch and batch.batch_type != "archive_raw" and batch.status not in ("posted", "dedup_archived"):
                 raise AppError("IMPORT_PROCESS", f"原件已归档，批次 #{batch.id} 需要核对，状态 {batch.status}")
             return "原件已归档" + ("，重复文件已跳过" if result.deduplicated else "")
         if job["kind"] in ("item_archive", "warehouse_archive"):
@@ -97,7 +92,7 @@ async def handle(job):
                     category = "consumable_archive" if settings["item_type"] == "consumable" else "item_archive"
                     original, _ = archive_evidence_file(db, storage, data=job["data"], filename=job["name"],
                         content_type="application/octet-stream", file_category=category, entity_id=entity_id,
-                        actor=actor, period_metadata={"period_code":None,"period_source":"master_data"}, commit=False)
+                        actor=actor, period_metadata={"period_code": None, "period_source": "master_data"}, commit=False)
                     if original.file_category != category or original.entity_id != entity_id:
                         raise AppError("ITEM_IMPORT_SOURCE_CONFLICT", "相同文件已归档至其他主体或分类")
                     db.commit()
@@ -119,37 +114,30 @@ async def handle(job):
 
 
 def work(stop):
-    import os
-    if os.name == "nt":
-        import msvcrt
-        folder = Path.home() / ".workos" / "structured-import-queue"
-        folder.mkdir(parents=True, exist_ok=True)
-        with (folder / "worker.lock").open("a+b") as lock:
-            while not stop.is_set():
-                try:
+    folder = Path.home() / ".workos" / "structured-import-queue"
+    folder.mkdir(parents=True, exist_ok=True)
+    with (folder / "worker.lock").open("a+b") as lock:
+        while not stop.is_set():
+            try:
+                if os.name == "nt":
+                    import msvcrt
                     lock.seek(0)
                     msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-                except OSError:
-                    stop.wait(3)
-                    continue
-                return drain(stop)
-    else:
-        import fcntl
-        folder = Path.home() / ".workos" / "structured-import-queue"
-        folder.mkdir(parents=True, exist_ok=True)
-        with (folder / "worker.lock").open("a+b") as lock:
-            while not stop.is_set():
-                try:
+                else:
+                    import fcntl
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    stop.wait(3)
-                    continue
-                return drain(stop)
+            except OSError:
+                stop.wait(3)
+                continue
+            return drain(stop)
 
 
 def drain(stop):
-    with queue() as conn:
-        conn.execute("UPDATE jobs SET state='queued' WHERE state='running'")
+    try:
+        with queue() as conn:
+            conn.execute("UPDATE jobs SET state='queued' WHERE state='running'")
+    except Exception:
+        logging.exception("Structured import queue startup recovery failed")
     while not stop.is_set():
         try:
             with queue() as conn:
@@ -172,37 +160,11 @@ def drain(stop):
                 conn.execute("UPDATE jobs SET state=?,detail=?,data=NULL WHERE id=?",
                              (state, detail, job["id"]))
         except Exception:
-            logging.exception("Import queue unavailable")
+            logging.exception("Structured import queue unavailable")
             stop.wait(5)
 
 
-@asynccontextmanager
-async def lifespan(app):
-    stop = threading.Event()
-    threading.Thread(target=work, args=(stop,), daemon=True).start()
-    try:
-        yield
-    finally:
-        stop.set()
-        signal.set()
-
-
-app = FastAPI(lifespan=lifespan)
-register_exception_handlers(app)
-app.add_middleware(CORSMiddleware, allow_origins=ORIGINS, allow_credentials=True,
-                   allow_methods=["GET", "POST", "DELETE"], allow_headers=["Content-Type"])
-
-
-@app.middleware("http")
-async def guard(request, call_next):
-    if (request.headers.get("origin") not in ORIGINS
-            or request.headers.get("host") not in ("127.0.0.1:18088", "localhost:18088")
-            or not request.url.path.startswith("/api/v1/structured-import/")):
-        return Response(status_code=403)
-    return await call_next(request)
-
-
-@app.post("/api/v1/structured-import/{kind}", status_code=202)
+@router.post("/{kind}", status_code=202)
 def submit(kind: Literal["item_archive", "warehouse_archive", "purchase_inbound", "original"],
            files: list[UploadFile] = File(...), settings: str = Form(...),
            actor: CurrentUser = Depends(require_roles(*ROLES))):
@@ -254,7 +216,7 @@ def submit(kind: Literal["item_archive", "warehouse_archive", "purchase_inbound"
     return {"ids": ids}
 
 
-@app.get("/api/v1/structured-import/{kind}")
+@router.get("/{kind}")
 def list_jobs(kind: Literal["item_archive", "warehouse_archive", "purchase_inbound", "original", "all"],
               actor: CurrentUser = Depends(require_roles(*ROLES))):
     with queue() as conn:
@@ -266,7 +228,7 @@ def list_jobs(kind: Literal["item_archive", "warehouse_archive", "purchase_inbou
             (actor.id, kind))]
 
 
-@app.delete("/api/v1/structured-import/jobs/{job_id}")
+@router.delete("/jobs/{job_id}")
 def delete_job(job_id: int, actor: CurrentUser = Depends(require_roles(*ROLES))):
     """清理单条已完成/异常任务（处理中的不允许删）。"""
     with queue() as conn:
@@ -276,7 +238,7 @@ def delete_job(job_id: int, actor: CurrentUser = Depends(require_roles(*ROLES)))
     return {"deleted": 1}
 
 
-@app.delete("/api/v1/structured-import/{kind}")
+@router.delete("/{kind}")
 def clear_jobs(kind: Literal["item_archive", "warehouse_archive", "purchase_inbound", "original", "all"],
                actor: CurrentUser = Depends(require_roles(*ROLES))):
     """清理已完成/异常任务（保留排队中和处理中的）。"""

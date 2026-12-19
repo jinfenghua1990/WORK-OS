@@ -1,37 +1,31 @@
-"""Local durable queue for imports accepted from the 8086 workbench."""
-import os
-os.environ["DB_POOL_SIZE"] = "2"
-os.environ["DB_MAX_OVERFLOW"] = "0"
-os.environ["RAW_DB_POOL_SIZE"] = "1"
-os.environ["RAW_DB_MAX_OVERFLOW"] = "0"
+"""Durable local queue for bank statement and sales ledger imports."""
+from __future__ import annotations
+
 import asyncio
 import io
-import json
 import logging
+import os
 import sqlite3
 import threading
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
 from typing import Literal
 
-from fastapi import Depends, FastAPI, File, Form, UploadFile
-from starlette.middleware.cors import CORSMiddleware
-from starlette.responses import Response
+from fastapi import APIRouter, Depends, File, UploadFile
 
 from app.core.config import get_settings
 from app.core.database import SessionLocal
-from app.core.errors import AppError, register_exception_handlers
+from app.core.errors import AppError
+from app.modules.evidence.router import get_storage, upload_evidence_file
 from app.modules.foundation.deps import CurrentUser, require_roles
 from app.modules.foundation.models import User
 from app.modules.foundation.service import get_user_roles
-from app.modules.evidence.router import get_storage, upload_evidence_file
 
-ORIGINS = ("http://127.0.0.1:8086", "http://localhost:8086")
 ROLES = ("owner", "finance_approver", "finance_clerk", "ops_clerk")
 FINANCE_ROLES = ("owner", "finance_approver", "finance_clerk")
-TYPES = ("bank_statement", "sales_ledger")
 signal = threading.Event()
+router = APIRouter(prefix="/api/v1/import-queue", tags=["import-queue"])
 
 
 @contextmanager
@@ -95,8 +89,11 @@ def work(stop):
 
 
 def drain(stop):
-    with queue() as conn:
-        conn.execute("UPDATE jobs SET state='queued' WHERE state='running'")
+    try:
+        with queue() as conn:
+            conn.execute("UPDATE jobs SET state='queued' WHERE state='running'")
+    except Exception:
+        logging.exception("Import queue startup recovery failed")
     while not stop.is_set():
         try:
             with queue() as conn:
@@ -123,33 +120,7 @@ def drain(stop):
             stop.wait(5)
 
 
-@asynccontextmanager
-async def lifespan(app):
-    stop = threading.Event()
-    threading.Thread(target=work, args=(stop,), daemon=True).start()
-    try:
-        yield
-    finally:
-        stop.set()
-        signal.set()
-
-
-app = FastAPI(lifespan=lifespan)
-register_exception_handlers(app)
-app.add_middleware(CORSMiddleware, allow_origins=ORIGINS, allow_credentials=True,
-                   allow_methods=["GET", "POST", "DELETE"], allow_headers=["Content-Type"])
-
-
-@app.middleware("http")
-async def guard(request, call_next):
-    if (request.headers.get("origin") not in ORIGINS
-            or request.headers.get("host") not in ("127.0.0.1:18087", "localhost:18087")
-            or not request.url.path.startswith("/api/v1/import-queue/")):
-        return Response(status_code=403)
-    return await call_next(request)
-
-
-@app.post("/api/v1/import-queue/{kind}", status_code=202)
+@router.post("/{kind}", status_code=202)
 def submit(kind: Literal["bank_statement", "sales_ledger"],
            files: list[UploadFile] = File(...), actor: CurrentUser = Depends(require_roles(*ROLES))):
     if kind == "bank_statement" and not actor.roles.intersection(FINANCE_ROLES):
@@ -169,7 +140,7 @@ def submit(kind: Literal["bank_statement", "sales_ledger"],
     return {"ids": ids}
 
 
-@app.get("/api/v1/import-queue/{kind}")
+@router.get("/{kind}")
 def list_jobs(kind: Literal["bank_statement", "sales_ledger"],
               actor: CurrentUser = Depends(require_roles(*ROLES))):
     with queue() as conn:
@@ -178,7 +149,7 @@ def list_jobs(kind: Literal["bank_statement", "sales_ledger"],
             (actor.id, kind))]
 
 
-@app.delete("/api/v1/import-queue/jobs/{job_id}")
+@router.delete("/jobs/{job_id}")
 def delete_job(job_id: int, actor: CurrentUser = Depends(require_roles(*ROLES))):
     """清理单条已完成/异常任务（处理中的不允许删）。"""
     with queue() as conn:
@@ -188,7 +159,7 @@ def delete_job(job_id: int, actor: CurrentUser = Depends(require_roles(*ROLES)))
     return {"deleted": 1}
 
 
-@app.delete("/api/v1/import-queue/{kind}")
+@router.delete("/{kind}")
 def clear_jobs(kind: Literal["bank_statement", "sales_ledger", "all"],
                actor: CurrentUser = Depends(require_roles(*ROLES))):
     """清理已完成/异常任务（保留排队中和处理中的）。"""

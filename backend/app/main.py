@@ -24,7 +24,7 @@ from app.core.architecture_monitor import ArchitectureMonitor, build_metadata
 from app.core.capacity import capacity_report, read_business_size
 from app.core.database import check_db_health, get_db
 from app.core.errors import AppError, register_exception_handlers
-from app.core.health_probes import pool_snapshot, queue_snapshot
+from app.core.health_probes import pool_snapshot, queue_snapshot, register_worker
 from app.core.security import session_cookie_name
 from app.core.login_limits import LoginAttemptLimiter
 from app.core.performance import RequestPerformanceMiddleware, recent_latency
@@ -79,20 +79,32 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         validate_live_runtime(settings)
     from contextlib import asynccontextmanager
     @asynccontextmanager
-    async def invoice_lifespan(app):
+    async def queue_lifespan(app):
         import threading
-        from app.modules.treasury.invoice_queue import worker, wake
+        from app.modules.treasury import invoice_queue
+        from app.modules.evidence import import_queue, structured_queue
         stop = threading.Event()
-        if settings.app_env not in ("test", "production"):
-            threading.Thread(target=worker,args=(stop,),daemon=True).start()
+        # Run durable SQLite queue workers inside the local 8086 process only;
+        # Cloud Run (K_SERVICE) and test runs stay stateless without background threads.
+        if settings.app_env != "test" and not os.environ.get("K_SERVICE"):
+            for key, target in (
+                ("invoice", invoice_queue.worker),
+                ("import", import_queue.work),
+                ("structured", structured_queue.work),
+            ):
+                t = threading.Thread(target=target, args=(stop,), daemon=True, name=f"workos-queue-{key}")
+                register_worker(key, t)
+                t.start()
         try:
             yield
         finally:
             stop.set()
-            wake.set()
+            invoice_queue.wake.set()
+            import_queue.signal.set()
+            structured_queue.signal.set()
 
     app = FastAPI(
-        lifespan=invoice_lifespan,
+        lifespan=queue_lifespan,
         title=settings.app_name,
         version=settings.app_version,
         docs_url=None if settings.app_env == "production" else "/api/docs",
@@ -291,9 +303,14 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                                       and route.methods == {"POST"}))
     app.include_router(tax_read_router)
 
+    from app.modules.evidence.import_queue import router as import_queue_router
+    from app.modules.evidence.structured_queue import router as structured_queue_router
+
     for module_router in (
         foundation.router,
         evidence.router,
+        import_queue_router,
+        structured_queue_router,
         ledger.router,
         historical_router,
         treasury.router,

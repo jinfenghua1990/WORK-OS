@@ -13,15 +13,23 @@ from __future__ import annotations
 
 import socket
 import sqlite3
+import threading
 from pathlib import Path
 from typing import Any
 
-# Local loopback queue services started next to the 8086 API process.
+# Queue services embedded inside the 8086 API process (ports kept as fallback probes
+# when standalone sidecar processes are used instead of embedded worker threads).
 QUEUE_SERVICES: tuple[tuple[str, str, int, str], ...] = (
     ("invoice", "发票队列", 18086, "invoice-queue"),
     ("import", "导入队列", 18087, "import-queue"),
     ("structured", "结构化导入队列", 18088, "structured-import-queue"),
 )
+
+_EMBEDDED_WORKERS: dict[str, threading.Thread] = {}
+
+
+def register_worker(key: str, thread: threading.Thread) -> None:
+    _EMBEDDED_WORKERS[key] = thread
 
 _EMPTY_STATES = {"queued": 0, "running": 0, "done": 0, "error": 0}
 
@@ -69,11 +77,14 @@ def queue_snapshot() -> dict[str, Any]:
         pending = states["queued"] + states["running"]
         backlog += pending
         errors += states["error"]
+        worker_thread = _EMBEDDED_WORKERS.get(key)
+        embedded_alive = bool(worker_thread and worker_thread.is_alive())
         services.append({
             "key": key,
             "label": label,
             "port": port,
-            "listening": _port_listening(port),
+            "mode": "embedded" if worker_thread is not None else "sidecar",
+            "listening": embedded_alive or _port_listening(port),
             "pending": pending,
             "states": states,
         })

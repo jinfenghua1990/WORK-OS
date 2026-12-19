@@ -1,14 +1,8 @@
 import {useEffect,useState} from "react";
 import {Alert,Button,Modal,Table,Tag,message} from "antd";
-export   async function queueRequest(direction:string,options:RequestInit={}){
-    const queueUrl="/api/v1/treasury/invoice-queue/"+direction;
-    const init:RequestInit={...options,credentials:"include"};
-    const response=await fetch(queueUrl,init);
-    if([404,405].includes(response.status)&&["127.0.0.1","localhost"].includes(location.hostname)&&location.port==="8086"){
-      return fetch("http://"+location.hostname+":18086"+queueUrl,init);
-    }
-    return response;
-  }
+export async function queueRequest(direction:string,options:RequestInit={}){
+  return fetch("/api/v1/treasury/invoice-queue/"+direction,{...options,credentials:"include"});
+}
 
 export function isLocalQueueAvailable() {
   return ["127.0.0.1", "localhost"].includes(location.hostname) && location.port === "8086";
@@ -17,8 +11,7 @@ export function isLocalQueueAvailable() {
 export async function importQueueRequest(kind:"bank_statement"|"sales_ledger"|`jobs/${number}`,options:RequestInit={}){
   if(!isLocalQueueAvailable())
     throw new Error("当前环境尚未配置后台导入");
-  return fetch("http://"+location.hostname+":18087/api/v1/import-queue/"+kind,
-    {...options,credentials:"include"});
+  return fetch("/api/v1/import-queue/"+kind,{...options,credentials:"include"});
 }
 export async function submitImportFiles(kind:"bank_statement"|"sales_ledger",files:File[]){
   const form=new FormData();
@@ -35,8 +28,7 @@ const structuredNames:Record<StructuredKind,string>={item_archive:"货品档案"
 async function structuredRequest(kind:StructuredKind|"all"|`jobs/${number}`,options:RequestInit={}){
   if(!isLocalQueueAvailable())
     throw new Error("当前环境尚未配置后台导入");
-  return fetch("http://"+location.hostname+":18088/api/v1/structured-import/"+kind,
-    {...options,credentials:"include"});
+  return fetch("/api/v1/structured-import/"+kind,{...options,credentials:"include"});
 }
 export async function submitStructuredImport(kind:StructuredKind,files:File[],settings:Record<string,unknown>){
   const form=new FormData();
