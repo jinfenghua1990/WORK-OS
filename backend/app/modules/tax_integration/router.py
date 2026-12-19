@@ -158,6 +158,18 @@ def save_subject_mapping(payload: SubjectMappingIn, db: Session = Depends(get_db
     return {"cloud_code": row.cloud_code, "account_id": row.account_id}
 
 
+@router.get("/cloud-finance/voucher-push-preview")
+def cloud_voucher_push_preview(
+    entity_id: int,
+    period_ym: str = Query(min_length=7, max_length=7),
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(require_roles(*READ)),
+):
+    from .voucher_push import preview_voucher_push
+    entity_check(db, entity_id)
+    return preview_voucher_push(db, entity_id, period_ym)
+
+
 @router.get("/cloud-finance/trial-balance")
 def cloud_trial_balance(entity_id: int, period_id: int, db: Session = Depends(get_db),
                         _: CurrentUser = Depends(require_roles(*READ))):

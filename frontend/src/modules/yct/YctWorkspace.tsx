@@ -16,6 +16,7 @@ import AccountingBooksPage from "../ledger/AccountingBooksPage";
 import CloudFinanceRead from "../treasury/CloudFinanceRead";
 import LemonFinancePage from "../treasury/LemonFinancePage";
 import LemonInvoicePage from "../treasury/LemonInvoicePage";
+import VoucherPushPreviewPanel from "../treasury/VoucherPushPreviewPanel";
 
 interface YctProps {
   path: string;
@@ -278,6 +279,11 @@ export default function YctWorkspace({ path, currentUser, onNavigate, onNotify }
           key: "lemon-invoice",
           label: "柠檬云云发票",
           children: <LemonInvoicePage onNavigate={onNavigate} currentUser={currentUser} />,
+        },
+        {
+          key: "voucher-push-preview",
+          label: "凭证推送预检（只读）",
+          children: <VoucherPushPreviewPanel />,
         },
         {
           key: "skill-matrix",
