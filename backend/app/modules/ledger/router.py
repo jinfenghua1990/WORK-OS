@@ -164,6 +164,30 @@ def create_close_pnl_voucher(
     return {"journal_id": je.id, "entry_no": je.entry_no, "status": je.status, "net_profit": plan["net_profit"]}
 
 
+@router.get("/smart-vouchers/preview")
+def get_smart_vouchers_preview(
+    entity_id: int,
+    period_ym: str = Query(pattern=r"^\d{4}-\d{2}$"),
+    kind: str = Query(default="all", pattern=r"^(all|sales|purchase|bank)$"),
+    _: CurrentUser = Depends(require_roles(*LEDGER_READ_ROLES)),
+    db: Session = Depends(get_db),
+) -> dict:
+    from app.modules.ledger.smart_vouchers import preview_smart_vouchers
+    return preview_smart_vouchers(db, entity_id, period_ym, kind)
+
+
+@router.post("/smart-vouchers/generate")
+def run_smart_vouchers_generate(
+    entity_id: int = Query(...),
+    period_ym: str = Query(pattern=r"^\d{4}-\d{2}$"),
+    kind: str = Query(default="all", pattern=r"^(all|sales|purchase|bank)$"),
+    actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES)),
+    db: Session = Depends(get_db),
+) -> dict:
+    from app.modules.ledger.smart_vouchers import generate_smart_vouchers
+    return generate_smart_vouchers(db, entity_id, period_ym, kind, actor)
+
+
 # ---- Chart of Accounts ----
 
 @router.get("/accounts", response_model=list[AccountOut])

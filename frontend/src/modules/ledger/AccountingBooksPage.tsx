@@ -129,6 +129,18 @@ export default function AccountingBooksPage() {
     lines: { account_code: string; account_name: string; debit: string; credit: string; memo: string }[];
   } | null>(null);
   const [pnlBusy, setPnlBusy] = useState(false);
+  const [smartOpen, setSmartOpen] = useState(false);
+  const [smartBusy, setSmartBusy] = useState(false);
+  const [smartPlan, setSmartPlan] = useState<{
+    candidates: {
+      kind: string;
+      title: string;
+      source_count: number;
+      amount: string;
+      can_generate: boolean;
+      blocker: string | null;
+    }[];
+  } | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [openingOpen, setOpeningOpen] = useState(false);
@@ -311,6 +323,26 @@ export default function AccountingBooksPage() {
           </Button>
           <Button onClick={() => setOpeningOpen(true)} disabled={!entityId || !accounts.length}>
             录入期初余额
+          </Button>
+          <Button
+            disabled={!entityId || !periodYm}
+            onClick={async () => {
+              if (!entityId || !periodYm) return;
+              setSmartBusy(true);
+              setSmartOpen(true);
+              setSmartPlan(null);
+              try {
+                const qs = new URLSearchParams({ entity_id: String(entityId), period_ym: periodYm, kind: "all" });
+                setSmartPlan(await apiFetch(`/api/v1/ledger/smart-vouchers/preview?${qs}`));
+              } catch (e) {
+                message.error(e instanceof Error ? e.message : "智能凭证预览失败");
+                setSmartOpen(false);
+              } finally {
+                setSmartBusy(false);
+              }
+            }}
+          >
+            智能生成凭证
           </Button>
           <Button
             disabled={!entityId || !periodYm}
@@ -775,6 +807,79 @@ export default function AccountingBooksPage() {
           </Space>
         ) : (
           <Alert type="info" showIcon message="正在计算本期损益结转分录…" />
+        )}
+      </Modal>
+
+      <Modal
+        title={`智能生成月度凭证草稿 · ${periodYm}`}
+        open={smartOpen}
+        width={760}
+        onCancel={() => !smartBusy && setSmartOpen(false)}
+        footer={
+          <Space>
+            <Button onClick={() => setSmartOpen(false)} disabled={smartBusy}>
+              取消
+            </Button>
+            <Button
+              type="primary"
+              loading={smartBusy}
+              disabled={!smartPlan?.candidates.some((c) => c.can_generate) || smartBusy}
+              onClick={async () => {
+                if (!entityId || !periodYm) return;
+                setSmartBusy(true);
+                try {
+                  const qs = new URLSearchParams({ entity_id: String(entityId), period_ym: periodYm, kind: "all" });
+                  const res = await apiFetch<{ created: { entry_no: string }[]; skipped: unknown[] }>(
+                    `/api/v1/ledger/smart-vouchers/generate?${qs}`,
+                    { method: "POST" },
+                  );
+                  message.success(`已生成 ${res.created.length} 张凭证草稿（请前往「凭证与总分类账」复核过账）`);
+                  setSmartOpen(false);
+                  await loadBalance();
+                } catch (e) {
+                  message.error(e instanceof Error ? e.message : "智能生成凭证失败");
+                } finally {
+                  setSmartBusy(false);
+                }
+              }}
+            >
+              一键生成凭证草稿
+            </Button>
+          </Space>
+        }
+      >
+        {smartPlan ? (
+          <Space direction="vertical" size="small" style={{ display: "flex" }}>
+            <Alert
+              type="info"
+              showIcon
+              message="仅生成「待审核草稿凭证」，不会自动过账；同一期间同类型凭证具备幂等防重保护。"
+            />
+            <Table
+              size="small"
+              bordered
+              rowKey="kind"
+              dataSource={smartPlan.candidates}
+              pagination={false}
+              columns={[
+                { title: "凭证名称", dataIndex: "title" },
+                { title: "来源单据数", dataIndex: "source_count", width: 100, align: "right" },
+                { title: "汇总金额", dataIndex: "amount", width: 120, align: "right" },
+                {
+                  title: "状态",
+                  width: 220,
+                  render: (_, r) =>
+                    r.can_generate ? (
+                      <Tag color="success">可生成草稿</Tag>
+                    ) : (
+                      <Tag color="default">{r.blocker || "跳过"}</Tag>
+                    ),
+                },
+              ]}
+            />
+          </Space>
+        ) : (
+          <Alert type="info" showIcon message="正在扫描本期销售、采购入库与银行流水…" />
         )}
       </Modal>
     </Space>
