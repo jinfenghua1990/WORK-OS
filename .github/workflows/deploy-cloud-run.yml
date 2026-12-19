@@ -154,6 +154,12 @@ jobs:
             RAW_DB_ENABLED=true
             RAW_DATABASE_URL=${{ secrets.SUPABASE_ORIGINALS_DATABASE_URL }}
             RAW_CLEANUP_DATABASE_URL=${{ secrets.SUPABASE_ORIGINALS_CLEANUP_DATABASE_URL }}
+            DB_POOL_SIZE=3
+            DB_MAX_OVERFLOW=2
+            DB_POOL_RECYCLE=300
+            DB_POOL_USE_LIFO=true
+            RAW_DB_POOL_SIZE=1
+            RAW_DB_MAX_OVERFLOW=0
             AUTH_SECRET_KEY=${{ secrets.AUTH_SECRET_KEY }}
             R2_ACCESS_KEY_ID=${{ secrets.R2_ACCESS_KEY_ID }}
             R2_SECRET_ACCESS_KEY=${{ secrets.R2_SECRET_ACCESS_KEY }}
