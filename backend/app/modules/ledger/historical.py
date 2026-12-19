@@ -186,3 +186,34 @@ def historical_movements(entity_id: int, period: str | None = None,
     rows = db.execute(statement, {"entity_id": entity_id, "period": period}).mappings()
     return [{"code": r["code"], "name": r["name"], "debit": str(r["debit"]),
              "credit": str(r["credit"]), "net": str(r["debit"] - r["credit"])} for r in rows]
+
+
+@router.get("/subject-detail")
+def historical_subject_detail(entity_id: int, subject_code: str = Query(min_length=1, max_length=64),
+        period: str | None = Query(default=None, pattern=r"^\d{4}-(0[1-9]|1[0-2])$"),
+        offset: int = Query(default=0, ge=0), limit: int = Query(default=50, ge=1, le=200),
+        _: CurrentUser = Depends(require_roles(*READ)), db: Session = Depends(get_db)):
+    """Show original signed entries; do not infer balances or post imported vouchers."""
+    from sqlalchemy import text
+    base = """
+        FROM historical_vouchers h
+        CROSS JOIN LATERAL jsonb_array_elements(h.lines) WITH ORDINALITY AS entry(line, line_no)
+        WHERE h.entity_id = :entity_id AND entry.line->>'subject_code' = :subject_code
+          AND (CAST(:period AS text) IS NULL OR h.period_ym = CAST(:period AS text))
+    """
+    params = {"entity_id": entity_id, "subject_code": subject_code, "period": period,
+              "offset": offset, "limit": limit}
+    total = db.execute(text("SELECT count(*) " + base), params).scalar_one()
+    rows = db.execute(text("""
+        SELECT h.id, h.period_ym, h.voucher_date, h.voucher_no, h.evidence_file_id,
+               entry.line_no, entry.line->>'subject_name' AS subject_name,
+               entry.line->>'memo' AS memo, entry.line->>'debit' AS debit,
+               entry.line->>'credit' AS credit
+    """ + base + """
+        ORDER BY h.voucher_date DESC, h.id DESC, entry.line_no
+        OFFSET :offset LIMIT :limit
+    """), params).mappings()
+    return {"total": total, "rows": [{"voucher_id": r["id"], "period": r["period_ym"],
+        "date": r["voucher_date"], "voucher_no": r["voucher_no"], "line_no": r["line_no"],
+        "subject_name": r["subject_name"], "memo": r["memo"], "debit": r["debit"],
+        "credit": r["credit"], "evidence_file_id": r["evidence_file_id"]} for r in rows]}
