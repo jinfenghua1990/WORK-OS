@@ -83,7 +83,17 @@ jobs:
                   print("available count:",len(candidates))
                   for candidate in candidates:
                       print("candidate match flags:",candidate.get("product")=="acc",str(candidate.get("asid"))==cfg.lemonclaw_expected_asid,str(candidate.get("serviceid"))==cfg.lemonclaw_expected_serviceid,candidate.get("accountSetName")==os.environ["LEMONCLAW_EXPECTED_ENTITY_NAME"])
-                  print("candidate retrieval failures:",len(response.get("failures") or []))
+                  failures=response.get("failures") or []
+                  print("candidate retrieval failures:",len(failures))
+                  for failure in failures:
+                      if isinstance(failure,dict):
+                          print("failure fields:",sorted(failure))
+                          for key in ("code","error","message","status","product"):
+                              value=failure.get(key)
+                              if isinstance(value,(str,int)):
+                                  value=str(value)
+                                  for secret in (cfg.lemonclaw_expected_asid,cfg.lemonclaw_expected_serviceid,os.environ["LEMONCLAW_EXPECTED_ENTITY_NAME"],os.environ["LEMONCLAW_API_KEY"]): value=value.replace(secret,"[redacted]")
+                                  print("failure",key,value[:250])
                   for key in ("code","errorCode","status"):
                       value=response.get(key)
                       if isinstance(value,(int,str)) and len(str(value)) < 80:
