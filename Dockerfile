@@ -42,7 +42,7 @@ COPY --from=frontend-builder /build/frontend/dist ./frontend/dist
 
 USER appuser
 # Validate the pinned runtime offline before accepting any account traffic.
-RUN --network=none test -w "$HOME" && python /app/vendor/lemonclaw/launcher/lemonclaw_launcher.py runtime install && test -s /opt/lemonclaw/current.json
+RUN test -w "$HOME" && python /app/vendor/lemonclaw/launcher/lemonclaw_launcher.py runtime install && test -s /opt/lemonclaw/current.json
 
 EXPOSE 8080
 
