@@ -79,6 +79,11 @@ jobs:
               try:
                   response=json.loads(proc.stdout)
                   print("selection keys:",sorted(response))
+                  candidates=response.get("availableCandidates") or []
+                  print("available count:",len(candidates))
+                  for candidate in candidates:
+                      print("candidate match flags:",candidate.get("product")=="acc",str(candidate.get("asid"))==cfg.lemonclaw_expected_asid,str(candidate.get("serviceid"))==cfg.lemonclaw_expected_serviceid,candidate.get("accountSetName")==os.environ["LEMONCLAW_EXPECTED_ENTITY_NAME"])
+                  print("candidate retrieval failures:",len(response.get("failures") or []))
                   for key in ("code","errorCode","status"):
                       value=response.get(key)
                       if isinstance(value,(int,str)) and len(str(value)) < 80:
