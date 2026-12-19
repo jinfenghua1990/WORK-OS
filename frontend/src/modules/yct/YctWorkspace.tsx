@@ -17,6 +17,7 @@ import CloudFinanceRead from "../treasury/CloudFinanceRead";
 import LemonFinancePage from "../treasury/LemonFinancePage";
 import LemonInvoicePage from "../treasury/LemonInvoicePage";
 import VoucherPushPreviewPanel from "../treasury/VoucherPushPreviewPanel";
+import InvoiceAnomaliesPanel from "../treasury/InvoiceAnomaliesPanel";
 
 interface YctProps {
   path: string;
@@ -133,6 +134,11 @@ export default function YctWorkspace({ path, currentUser, onNavigate, onNotify }
               key: "recon",
               label: "发票对账",
               children: <FinancialReconciliationPage path="/finance-reconciliation/invoices" onNavigate={onNavigate} />,
+            },
+            {
+              key: "anomalies",
+              label: "红冲与跨期核销",
+              children: <InvoiceAnomaliesPanel canWrite={canImportInvoice} />,
             },
             {
               key: "lemon-sync",

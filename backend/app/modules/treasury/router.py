@@ -538,6 +538,32 @@ def link_invoice_subledger(
     }
 
 
+class LinkOriginalInvoiceIn(BaseModel):
+    original_invoice_id: int
+
+
+@router.get("/invoice-anomalies")
+def invoice_anomalies(
+    entity_id: int | None = None,
+    period_ym: str | None = Query(default=None, max_length=7),
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(require_roles(*FINANCE_READ_ROLES)),
+):
+    from .invoice_anomalies import get_invoice_anomalies
+    return get_invoice_anomalies(db, entity_id=entity_id, period_ym=period_ym)
+
+
+@router.post("/invoices/{invoice_id}/link-original")
+def link_original_invoice(
+    invoice_id: int,
+    payload: LinkOriginalInvoiceIn,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES)),
+):
+    from .invoice_anomalies import link_red_invoice
+    return link_red_invoice(db, invoice_id, payload.original_invoice_id, actor)
+
+
 # ---------------------------------------------------------------------------
 # Operating Expenses & Allocations
 # ---------------------------------------------------------------------------
