@@ -9,7 +9,7 @@ from app.core.config import get_settings
 from app.core.errors import AppError
 
 _lock = Lock()
-_actions = frozenset({"setting-period-list", "account-book-trial-balance-query"})
+_actions = frozenset({"setting-period-list", "account-book-trial-balance-query", "setting-subject-list"})
 _reports = {
     "vouchers": "voucher-paging-list",
     "bank": "cashier-journal-bank-paging-list",
@@ -202,3 +202,29 @@ def book_fingerprint():
     cfg = get_settings()
     return hashlib.sha256((str(cfg.lemonclaw_expected_asid) + ":" +
                            str(cfg.lemonclaw_expected_serviceid)).encode()).hexdigest()
+
+
+def read_subjects(entity):
+    """Fetch only display metadata for the bound accounting book."""
+    with _lock:
+        _account(entity)
+        data = _query("setting-subject-list", {"showDisabled": True})
+        rows = data.get("数据列表")
+        if not isinstance(rows, list):
+            raise AppError("LEMON_SUBJECT_INVALID", "云端科目数据格式异常", status_code=502)
+        result = []
+        seen = set()
+        for row in rows:
+            if not isinstance(row, dict):
+                raise AppError("LEMON_SUBJECT_INVALID", "云端科目数据格式异常", status_code=502)
+            code = str(row.get("科目编码") or "").strip()
+            name = str(row.get("完整科目名称") or row.get("科目名称") or "").strip()
+            if not code or not name or code in seen:
+                raise AppError("LEMON_SUBJECT_INVALID", "云端科目编码缺失或重复，请核对账套", status_code=409)
+            seen.add(code)
+            result.append({"code": code, "name": name,
+                           "category": str(row.get("科目类别") or ""),
+                           "side": str(row.get("余额方向") or ""),
+                           "leaf": str(row.get("是否末级") or "")})
+        _account(entity)
+        return result

@@ -17,7 +17,7 @@ from app.modules.projects.models import ExhibitionContract, ExhibitionProject, E
 from app.modules.coffee.models import SalesOrderLedger
 from app.modules.business_bridge.models import alloc, classify
 from app.modules.treasury.models import Invoice
-from .models import TaxConnection, TaxIssueRequest, TaxSyncJob, TaxVerification, TaxBankAccountMapping
+from .models import TaxConnection, TaxIssueRequest, TaxSyncJob, TaxVerification, TaxBankAccountMapping, TaxSubjectMapping
 from app.modules.treasury.models import BankAccount
 from . import lemon_read, bank_reconciliation as bank_reconciliation_service
 from .lemon_read import read_finance, read_report, read_voucher_detail
@@ -81,6 +81,72 @@ def entity_check(db, entity_id):
 @router.get("/cloud-finance/periods")
 def cloud_periods(entity_id: int, db: Session = Depends(get_db), _: CurrentUser = Depends(require_roles(*READ))):
     return read_finance(entity_check(db, entity_id))
+
+
+@router.get("/cloud-finance/subject-mapping-preview")
+def cloud_subject_mapping_preview(entity_id: int, db: Session = Depends(get_db),
+                                  _: CurrentUser = Depends(require_roles(*READ))):
+    from app.modules.ledger.models import Account
+    subjects = lemon_read.read_subjects(entity_check(db, entity_id))
+    local = list(db.scalars(select(Account).order_by(Account.code)))
+    by_code = {a.code: a for a in local}
+    by_id = {a.id: a for a in local}
+    mappings = {m.cloud_code: m for m in db.scalars(select(TaxSubjectMapping).where(
+        TaxSubjectMapping.entity_id == entity_id,
+        TaxSubjectMapping.book_key == lemon_read.book_fingerprint()))}
+    def present_account(a):
+        return {"id": a.id, "code": a.code, "name": a.name, "active": a.is_active} if a else None
+    return {"subjects": [{**row, "local": present_account(by_code.get(row["code"])),
+                          "mapped": present_account(by_id.get(mappings[row["code"]].account_id))
+                          if row["code"] in mappings else None,
+                          "mapped_cloud_name": mappings[row["code"]].cloud_name
+                          if row["code"] in mappings else None} for row in subjects],
+            "accounts": [present_account(a) for a in local if a.is_active],
+            "local_count": len(local)}
+
+
+class SubjectMappingIn(BaseModel):
+    entity_id: int
+    cloud_code: str = Field(min_length=1, max_length=64)
+    cloud_name: str = Field(min_length=1, max_length=255)
+    account_id: int
+    account_code: str = Field(min_length=1, max_length=32)
+    confirmed: bool = False
+
+
+@router.post("/cloud-finance/subject-mapping")
+def save_subject_mapping(payload: SubjectMappingIn, db: Session = Depends(get_db),
+                         actor: CurrentUser = Depends(require_roles("owner", "finance_approver"))):
+    from app.modules.ledger.models import Account
+    if not payload.confirmed:
+        raise AppError("CONFIRM_REQUIRED", "请先核对科目和辅助核算要求", status_code=422)
+    entity = entity_check(db, payload.entity_id)
+    subject = next((r for r in lemon_read.read_subjects(entity) if r["code"] == payload.cloud_code), None)
+    if not subject or len(subject["name"]) > 255:
+        raise AppError("SUBJECT_INVALID", "云端科目不存在或名称过长", status_code=422)
+    if subject["name"] != payload.cloud_name:
+        raise AppError("SUBJECT_CHANGED", "云端科目已变化，请重新读取后确认", status_code=409)
+    account = db.get(Account, payload.account_id)
+    if not account or not account.is_active or account.code != payload.account_code:
+        raise AppError("ACCOUNT_INVALID", "本地科目不存在、已停用或编码已变化", status_code=422)
+    db.execute(select(Entity.id).where(Entity.id == entity.id).with_for_update())
+    key = lemon_read.book_fingerprint()
+    row = db.scalar(select(TaxSubjectMapping).where(TaxSubjectMapping.entity_id == entity.id,
+        TaxSubjectMapping.book_key == key, TaxSubjectMapping.cloud_code == subject["code"]))
+    before = {"account_id": row.account_id, "cloud_name": row.cloud_name} if row else None
+    if not row:
+        row = TaxSubjectMapping(entity_id=entity.id, book_key=key, cloud_code=subject["code"])
+        db.add(row)
+    row.cloud_name = subject["name"]
+    row.account_id = account.id
+    row.updated_by = actor.id
+    db.flush()
+    write_audit_log(db, actor_user_id=actor.id, actor_username=actor.username,
+        action="tax.subject_mapping", resource_type="tax_integration", resource_id=row.id,
+        before_snapshot=before, after_snapshot={"account_id": account.id, "cloud_code": subject["code"],
+                                                  "cloud_name": subject["name"]}, ip_address=actor.ip_address)
+    db.commit()
+    return {"cloud_code": row.cloud_code, "account_id": row.account_id}
 
 
 @router.get("/cloud-finance/trial-balance")

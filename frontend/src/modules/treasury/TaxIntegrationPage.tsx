@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { l1Api, type EntityItem, type UserProfile } from "../../shared/api/l1";
 import CloudFinanceRead from "./CloudFinanceRead";
+import CloudSubjectMapping from "./CloudSubjectMapping";
 import { Alert, Button, Card, Form, Input, Select, Space, Steps, Tabs, Tag, Typography } from "antd";
 
 type InvoiceDraft = { contract: string; buyer: string; taxId?: string; total: string };
@@ -24,6 +25,11 @@ export default function TaxIntegrationPage({ onNavigate, currentUser }: { onNavi
           <Select value={entity} placeholder="选择经营主体" style={{ minWidth: 240, marginBottom: 16 }}
             options={entities.map(e => ({value:e.id,label:e.name}))} onChange={setEntity} />
           <CloudFinanceRead key={entity} entity={entity} canWrite={currentUser.roles.some(r => ["owner", "finance_approver", "finance_clerk"].includes(r))} onNavigate={onNavigate} />
+        </> },
+        { key: "subjects", label: "科目核对", children: <>
+          <Select value={entity} placeholder="选择经营主体" style={{ minWidth: 240, marginBottom: 16 }}
+            options={entities.map(e => ({value:e.id,label:e.name}))} onChange={setEntity} />
+          <CloudSubjectMapping key={entity} entity={entity} canWrite={currentUser.roles.some(r => ["owner", "finance_approver"].includes(r))} />
         </> },
         { key: "invoicing", label: "会务开票", children: (
           <Card size="small" title="会务开票预览">
