@@ -33,8 +33,10 @@ COPY vendor/lemonclaw/launcher/ ./vendor/lemonclaw/launcher/
 COPY vendor/lemonclaw/runtime/lemonclaw-runtime-20261218.1-linux-x64.tar.gz /tmp/lemonclaw-runtime.tar.gz
 RUN mkdir -p /opt/lemonclaw/runtimes/20261218.1/linux-x64 \
     && tar -xzf /tmp/lemonclaw-runtime.tar.gz --strip-components=1 -C /opt/lemonclaw/runtimes/20261218.1/linux-x64 \
-    && rm -f /tmp/lemonclaw-runtime.tar.gz \
-    && chown -R appuser:appuser /opt/lemonclaw
+    && rm -f /tmp/lemonclaw-runtime.tar.gz
+# Pin LemonCloud finance API DNS (overseas GeoDNS node rejects cloud TLS handshakes).
+COPY vendor/lemonclaw/runtime-pin/sitecustomize.py /opt/lemonclaw/runtimes/20261218.1/linux-x64/app/sitecustomize.py
+RUN chown -R appuser:appuser /opt/lemonclaw
 ENV LEMONCLAW_CLI_HOME=/opt/lemonclaw
 COPY --from=frontend-builder /build/frontend/dist ./frontend/dist
 
