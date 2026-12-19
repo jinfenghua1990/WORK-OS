@@ -95,7 +95,10 @@ def cloud_subject_mapping_preview(entity_id: int, db: Session = Depends(get_db),
         TaxSubjectMapping.entity_id == entity_id,
         TaxSubjectMapping.book_key == lemon_read.book_fingerprint()))}
     def present_account(a):
-        return {"id": a.id, "code": a.code, "name": a.name, "active": a.is_active} if a else None
+        return {"id": a.id, "code": a.code, "name": a.name, "active": a.is_active,
+                "category": a.category, "side": a.normal_side,
+                "requires_party": a.requires_party, "requires_business_line": a.requires_business_line,
+                "requires_project": a.requires_project} if a else None
     return {"subjects": [{**row, "local": present_account(by_code.get(row["code"])),
                           "mapped": present_account(by_id.get(mappings[row["code"]].account_id))
                           if row["code"] in mappings else None,
@@ -111,6 +114,9 @@ class SubjectMappingIn(BaseModel):
     cloud_name: str = Field(min_length=1, max_length=255)
     account_id: int
     account_code: str = Field(min_length=1, max_length=32)
+    account_name: str = Field(min_length=1, max_length=128)
+    account_side: Literal["debit", "credit"]
+    account_category: str = Field(min_length=1, max_length=24)
     confirmed: bool = False
 
 
@@ -126,10 +132,13 @@ def save_subject_mapping(payload: SubjectMappingIn, db: Session = Depends(get_db
         raise AppError("SUBJECT_INVALID", "云端科目不存在或名称过长", status_code=422)
     if subject["name"] != payload.cloud_name:
         raise AppError("SUBJECT_CHANGED", "云端科目已变化，请重新读取后确认", status_code=409)
-    account = db.get(Account, payload.account_id)
-    if not account or not account.is_active or account.code != payload.account_code:
-        raise AppError("ACCOUNT_INVALID", "本地科目不存在、已停用或编码已变化", status_code=422)
     db.execute(select(Entity.id).where(Entity.id == entity.id).with_for_update())
+    account = db.scalar(select(Account).where(Account.id == payload.account_id).with_for_update())
+    if not account or not account.is_active:
+        raise AppError("ACCOUNT_INVALID", "本地科目不存在或已停用", status_code=422)
+    if (account.code, account.name, account.normal_side, account.category) != (
+            payload.account_code, payload.account_name, payload.account_side, payload.account_category):
+        raise AppError("ACCOUNT_CHANGED", "本地科目已变化，请重新读取后确认", status_code=409)
     key = lemon_read.book_fingerprint()
     row = db.scalar(select(TaxSubjectMapping).where(TaxSubjectMapping.entity_id == entity.id,
         TaxSubjectMapping.book_key == key, TaxSubjectMapping.cloud_code == subject["code"]))

@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "channel": "stable",
+  "runtimeVersion": "20261218.1",
+  "minLauncherVersion": "1.0.1",
+  "publishedAt": "2026-12-18T09:26:03Z",
+  "maxBytes": 104857600,
+  "runtimes": {
+    "win32-x64": {
+      "url": "https://download.ningmengyun.com/Skills/lemonclaw/runtime/lemonclaw-runtime-20261218.1-win32-x64.tar.gz",
+      "sha256": "a0b4f3570da78f19368f37a90be7ae8c1f0dd079c6254a015854b7350c2ceaa2",
+      "bytes": 24231310,
+      "archiveType": "tar.gz",
+      "pythonPath": "python/python.exe"
+    },
+    "win32-arm64": {
+      "url": "https://download.ningmengyun.com/Skills/lemonclaw/runtime/lemonclaw-runtime-20261218.1-win32-arm64.tar.gz",
+      "sha256": "fb9245998ce1ca45ad6f0d2e2273266ee48454912dd805dc515a30f3aa67cd37",
+      "bytes": 19012873,
+      "archiveType": "tar.gz",
+      "pythonPath": "python/python.exe"
+    },
+    "darwin-x64": {
+      "url": "https://download.ningmengyun.com/Skills/lemonclaw/runtime/lemonclaw-runtime-20261218.1-darwin-x64.tar.gz",
+      "sha256": "487a252192770639fc022eaf507528546843bc6ae23c3639cff4f605017bcf75",
+      "bytes": 33965856,
+      "archiveType": "tar.gz",
+      "pythonPath": "python/bin/python3"
+    },
+    "darwin-arm64": {
+      "url": "https://download.ningmengyun.com/Skills/lemonclaw/runtime/lemonclaw-runtime-20261218.1-darwin-arm64.tar.gz",
+      "sha256": "dcebb999a75dac3c62eb22ae8b57dfef9c3c6280bfe090a25d02e241a47ba951",
+      "bytes": 33528339,
+      "archiveType": "tar.gz",
+      "pythonPath": "python/bin/python3"
+    },
+    "linux-x64": {
+      "url": "https://download.ningmengyun.com/Skills/lemonclaw/runtime/lemonclaw-runtime-20261218.1-linux-x64.tar.gz",
+      "sha256": "d6346bb8812545cf885905eb4f4a5548e989636fe168335dc6fa5d3012536b2a",
+      "bytes": 45066611,
+      "archiveType": "tar.gz",
+      "pythonPath": "python/bin/python3"
+    },
+    "linux-arm64": {
+      "url": "https://download.ningmengyun.com/Skills/lemonclaw/runtime/lemonclaw-runtime-20261218.1-linux-arm64.tar.gz",
+      "sha256": "e0b3d949f1c08e847a1de9e3c794af73e7858f007df340ae7e074ee4bc91ec8d",
+      "bytes": 38875374,
+      "archiveType": "tar.gz",
+      "pythonPath": "python/bin/python3"
+    }
+  }
+}

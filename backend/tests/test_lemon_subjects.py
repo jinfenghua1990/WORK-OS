@@ -35,7 +35,7 @@ def test_subject_mapping_requires_explicit_confirmation(monkeypatch):
     from app.modules.tax_integration.router import SubjectMappingIn, save_subject_mapping
     db=Mock()
     payload=SubjectMappingIn(entity_id=1,cloud_code="1001",cloud_name="现金",
-                             account_id=2,account_code="1001",confirmed=False)
+                             account_id=2,account_code="1001",account_name="现金",account_side="debit",account_category="asset",confirmed=False)
     with pytest.raises(AppError) as exc:
         save_subject_mapping(payload,db,SimpleNamespace(id=1))
     assert exc.value.code=="CONFIRM_REQUIRED"
@@ -49,7 +49,7 @@ def test_changed_cloud_subject_is_rejected(monkeypatch):
     monkeypatch.setattr(router.lemon_read, "read_subjects", lambda entity: [
         {"code":"1001","name":"新名称"}])
     payload=router.SubjectMappingIn(entity_id=1,cloud_code="1001",cloud_name="旧名称",
-                                   account_id=2,account_code="1001",confirmed=True)
+                                   account_id=2,account_code="1001",account_name="现金",account_side="debit",account_category="asset",confirmed=True)
     with pytest.raises(AppError) as exc:
         router.save_subject_mapping(payload,Mock(),SimpleNamespace(id=1))
     assert exc.value.code=="SUBJECT_CHANGED"

@@ -58,6 +58,9 @@ def _account(entity):
             and cfg.lemonclaw_expected_asid and cfg.lemonclaw_expected_serviceid
             and entity.id == cfg.lemonclaw_entity_id):
         raise AppError("LEMON_DISABLED", "该主体未启用本机云财务只读连接", status_code=403)
+    if getattr(cfg, "lemonclaw_cloud_bootstrap", False):
+        from .lemon_cloud_bootstrap import ensure_context
+        ensure_context(cfg, entity)
     _run(["auth", "status"])
     current = _run(["account", "current"]).get("result", {})
     account = current.get("current") or {}
@@ -225,6 +228,8 @@ def read_subjects(entity):
             result.append({"code": code, "name": name,
                            "category": str(row.get("科目类别") or ""),
                            "side": str(row.get("余额方向") or ""),
-                           "leaf": str(row.get("是否末级") or "")})
+                           "status": str(row.get("状态")) if row.get("状态") is not None else "",
+                           "auxiliary": str(row.get("辅助核算类别") or ""),
+                           "leaf": str(row.get("是否末级")) if row.get("是否末级") is not None else ""})
         _account(entity)
         return result
