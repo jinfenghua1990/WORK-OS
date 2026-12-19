@@ -249,7 +249,7 @@ export function CockpitPage({ onNavigate }: { onNavigate: (path: string) => void
                   }`}
                 >
                   {monitor.queues
-                    ? `${monitor.queues.services.filter((s) => s.listening).length}/${monitor.queues.services.length} 端口在线`
+                    ? `${monitor.queues.services.filter((s) => s.listening).length}/${monitor.queues.services.length} 队列在线`
                     : "未检测"}
                 </span>
               </div>
@@ -259,7 +259,7 @@ export function CockpitPage({ onNavigate }: { onNavigate: (path: string) => void
               </div>
               <div style={{ fontSize: 11, color: "var(--text-muted)", display: "flex", gap: 10, flexWrap: "wrap" }}>
                 {(monitor.queues?.services ?? []).map((service) => (
-                  <span key={service.key} title={`端口 ${service.port}`}>
+                  <span key={service.key} title={service.mode === "embedded" ? "由 8086 主服务处理" : `独立服务端口 ${service.port}`}>
                     {service.label} {service.listening ? "在线" : "离线"} {service.pending}
                   </span>
                 ))}
