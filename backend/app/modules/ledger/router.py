@@ -70,6 +70,46 @@ def get_account_subsidiary_ledger(
     return account_subsidiary_ledger(db, entity_id, account_id, period_ym)
 
 
+@router.get("/books/financial-statements")
+def get_financial_statements(
+    entity_id: int,
+    period_ym: str = Query(pattern=r"^\d{4}-\d{2}$"),
+    _: CurrentUser = Depends(require_roles(*LEDGER_READ_ROLES)),
+    db: Session = Depends(get_db),
+) -> dict:
+    from app.modules.ledger.books import financial_statements
+    return financial_statements(db, entity_id, period_ym)
+
+
+@router.get("/books/cash-flow")
+def get_cash_flow_statement(
+    entity_id: int,
+    period_ym: str = Query(pattern=r"^\d{4}-\d{2}$"),
+    _: CurrentUser = Depends(require_roles(*LEDGER_READ_ROLES)),
+    db: Session = Depends(get_db),
+) -> dict:
+    from app.modules.ledger.books import cash_flow_statement
+    return cash_flow_statement(db, entity_id, period_ym)
+
+
+@router.get("/books/export-vouchers")
+def export_period_vouchers(
+    entity_id: int,
+    period_ym: str = Query(pattern=r"^\d{4}-\d{2}$"),
+    _: CurrentUser = Depends(require_roles(*LEDGER_READ_ROLES)),
+    db: Session = Depends(get_db),
+):
+    from fastapi.responses import Response
+    from app.modules.ledger.books import export_vouchers_csv
+    content = export_vouchers_csv(db, entity_id, period_ym)
+    filename = f"workos-vouchers-{entity_id}-{period_ym}.csv"
+    return Response(
+        content=content.encode("utf-8"),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
 # ---- Chart of Accounts ----
 
 @router.get("/accounts", response_model=list[AccountOut])

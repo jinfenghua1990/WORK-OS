@@ -63,6 +63,33 @@ type AccountLedgerResult = {
   ending_direction: string;
   ending_balance: string;
 };
+type BsItem = { account_code: string; account_name: string; opening: string; ending: string };
+type IsItem = { account_code: string; account_name: string; period: string; ytd: string };
+type FinancialStatementsResult = {
+  entity_id: number;
+  period_ym: string;
+  balance_sheet: {
+    assets: BsItem[];
+    liabilities: BsItem[];
+    equity: BsItem[];
+    assets_opening_total: string;
+    assets_ending_total: string;
+    liabilities_ending_total: string;
+    equity_ending_total: string;
+    liab_equity_ending_total: string;
+    balanced: boolean;
+  };
+  income_statement: {
+    revenues: IsItem[];
+    expenses: IsItem[];
+    revenue_period_total: string;
+    revenue_ytd_total: string;
+    expense_period_total: string;
+    expense_ytd_total: string;
+    net_profit_period: string;
+    net_profit_ytd: string;
+  };
+};
 
 function currentYm() {
   const parts = new Intl.DateTimeFormat("en-CA", {
@@ -82,6 +109,15 @@ export default function AccountingBooksPage() {
   const [activeTab, setActiveTab] = useState("balance");
   const [balanceData, setBalanceData] = useState<BalanceSheetResult | null>(null);
   const [ledgerData, setLedgerData] = useState<AccountLedgerResult | null>(null);
+  const [fsData, setFsData] = useState<FinancialStatementsResult | null>(null);
+  const [cfData, setCfData] = useState<{
+    opening_cash: string;
+    period_inflow: string;
+    period_outflow: string;
+    net_change: string;
+    ending_cash: string;
+    lines: { journal_id: number; entry_date: string; bucket: string; summary: string; amount: string }[];
+  } | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [openingOpen, setOpeningOpen] = useState(false);
@@ -140,10 +176,40 @@ export default function AccountingBooksPage() {
     }
   }, [entityId, accountId, periodYm]);
 
+  const loadStatements = useCallback(async () => {
+    if (!entityId || !periodYm) return;
+    setLoading(true);
+    setError("");
+    try {
+      const qs = new URLSearchParams({ entity_id: String(entityId), period_ym: periodYm });
+      setFsData(await apiFetch<FinancialStatementsResult>(`/api/v1/ledger/books/financial-statements?${qs}`));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "财务报表加载失败");
+    } finally {
+      setLoading(false);
+    }
+  }, [entityId, periodYm]);
+
+  const loadCashFlow = useCallback(async () => {
+    if (!entityId || !periodYm) return;
+    setLoading(true);
+    setError("");
+    try {
+      const qs = new URLSearchParams({ entity_id: String(entityId), period_ym: periodYm });
+      setCfData(await apiFetch(`/api/v1/ledger/books/cash-flow?${qs}`));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "现金流量表加载失败");
+    } finally {
+      setLoading(false);
+    }
+  }, [entityId, periodYm]);
+
   useEffect(() => {
     if (activeTab === "balance") void loadBalance();
     if (activeTab === "ledger") void loadAccountLedger();
-  }, [activeTab, loadBalance, loadAccountLedger]);
+    if (activeTab === "statements") void loadStatements();
+    if (activeTab === "cashflow") void loadCashFlow();
+  }, [activeTab, loadBalance, loadAccountLedger, loadStatements, loadCashFlow]);
 
   const openingLines = accounts
     .map((a) => {
@@ -222,12 +288,28 @@ export default function AccountingBooksPage() {
           <Button
             type="primary"
             loading={loading}
-            onClick={() => (activeTab === "balance" ? void loadBalance() : void loadAccountLedger())}
+            onClick={() =>
+              activeTab === "balance"
+                ? void loadBalance()
+                : activeTab === "ledger"
+                  ? void loadAccountLedger()
+                  : void loadStatements()
+            }
           >
             刷新
           </Button>
           <Button onClick={() => setOpeningOpen(true)} disabled={!entityId || !accounts.length}>
             录入期初余额
+          </Button>
+          <Button
+            disabled={!entityId || !periodYm}
+            onClick={() => {
+              if (!entityId || !periodYm) return;
+              const qs = new URLSearchParams({ entity_id: String(entityId), period_ym: periodYm });
+              window.open(`/api/v1/ledger/books/export-vouchers?${qs}`, "_blank", "noopener");
+            }}
+          >
+            导出本期凭证（CSV）
           </Button>
         </Space>
       </Card>
@@ -364,6 +446,139 @@ export default function AccountingBooksPage() {
                   ]}
                 />
               </Card>
+            ),
+          },
+          {
+            key: "statements",
+            label: "资产负债表与利润表",
+            children: fsData ? (
+              <Space direction="vertical" size="middle" style={{ display: "flex" }}>
+                <Card
+                  size="small"
+                  title={`资产负债表 · ${fsData.period_ym}`}
+                  extra={
+                    <Tag color={fsData.balance_sheet.balanced ? "success" : "error"}>
+                      资产 {fsData.balance_sheet.assets_ending_total} / 负债及权益{" "}
+                      {fsData.balance_sheet.liab_equity_ending_total} ·{" "}
+                      {fsData.balance_sheet.balanced ? "平衡" : "不平衡"}
+                    </Tag>
+                  }
+                >
+                  <Space direction="vertical" size="small" style={{ display: "flex" }}>
+                    <Table<BsItem>
+                      size="small"
+                      bordered
+                      rowKey="account_code"
+                      pagination={false}
+                      title={() => <strong>资产</strong>}
+                      dataSource={fsData.balance_sheet.assets}
+                      locale={{ emptyText: "暂无资产科目余额" }}
+                      columns={[
+                        { title: "编码", dataIndex: "account_code", width: 110 },
+                        { title: "项目", dataIndex: "account_name" },
+                        { title: "期初余额", dataIndex: "opening", align: "right", width: 120 },
+                        { title: "期末余额", dataIndex: "ending", align: "right", width: 120 },
+                      ]}
+                    />
+                    <Table<BsItem>
+                      size="small"
+                      bordered
+                      rowKey="account_code"
+                      pagination={false}
+                      title={() => <strong>负债</strong>}
+                      dataSource={fsData.balance_sheet.liabilities}
+                      locale={{ emptyText: "暂无负债科目余额" }}
+                      columns={[
+                        { title: "编码", dataIndex: "account_code", width: 110 },
+                        { title: "项目", dataIndex: "account_name" },
+                        { title: "期初余额", dataIndex: "opening", align: "right", width: 120 },
+                        { title: "期末余额", dataIndex: "ending", align: "right", width: 120 },
+                      ]}
+                    />
+                    <Table<BsItem>
+                      size="small"
+                      bordered
+                      rowKey="account_code"
+                      pagination={false}
+                      title={() => <strong>所有者权益（含未结转本年净利润）</strong>}
+                      dataSource={fsData.balance_sheet.equity}
+                      locale={{ emptyText: "暂无权益科目余额" }}
+                      columns={[
+                        { title: "编码", dataIndex: "account_code", width: 110 },
+                        { title: "项目", dataIndex: "account_name" },
+                        { title: "期初余额", dataIndex: "opening", align: "right", width: 120 },
+                        { title: "期末余额", dataIndex: "ending", align: "right", width: 120 },
+                      ]}
+                    />
+                  </Space>
+                </Card>
+
+                <Card
+                  size="small"
+                  title={`利润表 · ${fsData.period_ym}`}
+                  extra={
+                    <Tag color="blue">
+                      本期净利润：{fsData.income_statement.net_profit_period} · 本年累计净利润：
+                      {fsData.income_statement.net_profit_ytd}
+                    </Tag>
+                  }
+                >
+                  <Table<IsItem>
+                    size="small"
+                    bordered
+                    rowKey="account_code"
+                    pagination={false}
+                    dataSource={[
+                      ...fsData.income_statement.revenues,
+                      ...fsData.income_statement.expenses,
+                    ]}
+                    locale={{ emptyText: "本期暂无收入或费用科目发生额" }}
+                    columns={[
+                      { title: "编码", dataIndex: "account_code", width: 110 },
+                      { title: "项目", dataIndex: "account_name" },
+                      { title: "本期金额", dataIndex: "period", align: "right", width: 130 },
+                      { title: "本年累计", dataIndex: "ytd", align: "right", width: 130 },
+                    ]}
+                  />
+                </Card>
+              </Space>
+            ) : (
+              <Alert type="info" showIcon message="正在加载资产负债表与利润表…" />
+            ),
+          },
+          {
+            key: "cashflow",
+            label: "现金流量表",
+            children: cfData ? (
+              <Card
+                size="small"
+                title={`现金流量表（直接法）· ${periodYm}`}
+                extra={
+                  <Space wrap>
+                    <Tag>期初 {cfData.opening_cash}</Tag>
+                    <Tag color="green">流入 {cfData.period_inflow}</Tag>
+                    <Tag color="red">流出 {cfData.period_outflow}</Tag>
+                    <Tag color="blue">期末 {cfData.ending_cash}</Tag>
+                  </Space>
+                }
+              >
+                <Table
+                  size="small"
+                  bordered
+                  rowKey={(r) => `${r.journal_id}-${r.entry_date}-${r.amount}`}
+                  dataSource={cfData.lines}
+                  pagination={false}
+                  locale={{ emptyText: "本期暂无现金/银行科目流水凭证" }}
+                  columns={[
+                    { title: "日期", dataIndex: "entry_date", width: 110 },
+                    { title: "活动分类", dataIndex: "bucket", width: 100 },
+                    { title: "摘要", dataIndex: "summary", ellipsis: true },
+                    { title: "现金净额", dataIndex: "amount", align: "right", width: 120 },
+                  ]}
+                />
+              </Card>
+            ) : (
+              <Alert type="info" showIcon message="正在加载现金流量表…" />
             ),
           },
         ]}

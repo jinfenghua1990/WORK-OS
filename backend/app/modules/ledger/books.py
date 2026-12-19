@@ -239,3 +239,257 @@ def account_subsidiary_ledger(db: Session, entity_id: int, account_id: int, peri
         "ending_direction": _direction(running),
         "ending_balance": f"{abs(running):.2f}",
     }
+
+
+def financial_statements(db: Session, entity_id: int, period_ym: str) -> dict:
+    """Compute standard Balance Sheet & Income Statement directly from full_account_balance_sheet."""
+    sheet = full_account_balance_sheet(db, entity_id, period_ym)
+    rows = sheet["rows"]
+
+    assets = []
+    liabilities = []
+    equity = []
+    revenues = []
+    expenses = []
+
+    def _net_dr(r: dict) -> Decimal:
+        return Decimal(r["ending_debit"]) - Decimal(r["ending_credit"])
+
+    def _net_cr(r: dict) -> Decimal:
+        return Decimal(r["ending_credit"]) - Decimal(r["ending_debit"])
+
+    def _open_dr(r: dict) -> Decimal:
+        return Decimal(r["opening_debit"]) - Decimal(r["opening_credit"])
+
+    def _open_cr(r: dict) -> Decimal:
+        return Decimal(r["opening_credit"]) - Decimal(r["opening_debit"])
+
+    tot_asset_end = tot_asset_open = ZERO
+    tot_liab_end = tot_liab_open = ZERO
+    tot_eq_end = tot_eq_open = ZERO
+    rev_per = rev_ytd = ZERO
+    exp_per = exp_ytd = ZERO
+
+    for r in rows:
+        cat = (r.get("category") or "").lower()
+        item = {
+            "account_code": r["account_code"],
+            "account_name": r["account_name"],
+            "opening": f"{_open_dr(r) if cat in ('asset', 'assets') else _open_cr(r):.2f}",
+            "ending": f"{_net_dr(r) if cat in ('asset', 'assets') else _net_cr(r):.2f}",
+        }
+        if cat in ("asset", "assets"):
+            tot_asset_open += _open_dr(r)
+            tot_asset_end += _net_dr(r)
+            assets.append(item)
+        elif cat in ("liability", "liabilities"):
+            tot_liab_open += _open_cr(r)
+            tot_liab_end += _net_cr(r)
+            liabilities.append(item)
+        elif cat in ("equity", "capital"):
+            tot_eq_open += _open_cr(r)
+            tot_eq_end += _net_cr(r)
+            equity.append(item)
+        elif cat in ("revenue", "income"):
+            p_val = Decimal(r["period_credit"]) - Decimal(r["period_debit"])
+            y_val = Decimal(r["ytd_credit"]) - Decimal(r["ytd_debit"])
+            rev_per += p_val
+            rev_ytd += y_val
+            revenues.append({
+                "account_code": r["account_code"],
+                "account_name": r["account_name"],
+                "period": f"{p_val:.2f}",
+                "ytd": f"{y_val:.2f}",
+            })
+        elif cat in ("expense", "expenses", "cost", "costs"):
+            p_val = Decimal(r["period_debit"]) - Decimal(r["period_credit"])
+            y_val = Decimal(r["ytd_debit"]) - Decimal(r["ytd_credit"])
+            exp_per += p_val
+            exp_ytd += y_val
+            expenses.append({
+                "account_code": r["account_code"],
+                "account_name": r["account_name"],
+                "period": f"{p_val:.2f}",
+                "ytd": f"{y_val:.2f}",
+            })
+
+    # Include unclosed P&L in equity so Assets == Liabilities + Equity balances continuously.
+    unclosed_open = (rev_ytd - rev_per) - (exp_ytd - exp_per)
+    unclosed_end = rev_ytd - exp_ytd
+    if unclosed_open != 0 or unclosed_end != 0:
+        equity.append({
+            "account_code": "PL-YTD",
+            "account_name": "未结转本年净利润（自动计算）",
+            "opening": f"{unclosed_open:.2f}",
+            "ending": f"{unclosed_end:.2f}",
+        })
+        tot_eq_open += unclosed_open
+        tot_eq_end += unclosed_end
+
+    le_open = tot_liab_open + tot_eq_open
+    le_end = tot_liab_end + tot_eq_end
+
+    return {
+        "entity_id": entity_id,
+        "period_ym": period_ym,
+        "balance_sheet": {
+            "assets": assets,
+            "liabilities": liabilities,
+            "equity": equity,
+            "assets_opening_total": f"{tot_asset_open:.2f}",
+            "assets_ending_total": f"{tot_asset_end:.2f}",
+            "liabilities_opening_total": f"{tot_liab_open:.2f}",
+            "liabilities_ending_total": f"{tot_liab_end:.2f}",
+            "equity_opening_total": f"{tot_eq_open:.2f}",
+            "equity_ending_total": f"{tot_eq_end:.2f}",
+            "liab_equity_opening_total": f"{le_open:.2f}",
+            "liab_equity_ending_total": f"{le_end:.2f}",
+            "balanced": tot_asset_end == le_end,
+        },
+        "income_statement": {
+            "revenues": revenues,
+            "expenses": expenses,
+            "revenue_period_total": f"{rev_per:.2f}",
+            "revenue_ytd_total": f"{rev_ytd:.2f}",
+            "expense_period_total": f"{exp_per:.2f}",
+            "expense_ytd_total": f"{exp_ytd:.2f}",
+            "net_profit_period": f"{rev_per - exp_per:.2f}",
+            "net_profit_ytd": f"{rev_ytd - exp_ytd:.2f}",
+        },
+    }
+
+
+def cash_flow_statement(db: Session, entity_id: int, period_ym: str) -> dict:
+    """Direct-method Cash Flow Statement derived from posted entries touching cash/bank accounts."""
+    year_start, period_start, period_end = _period_bounds(period_ym)
+    accounts = {a.id: a for a in db.scalars(select(Account)).all()}
+    cash_codes = ("1001", "1002", "1012")
+    cash_ids = {aid for aid, a in accounts.items() if any(a.code.startswith(p) for p in cash_codes)}
+    if not cash_ids:
+        return {
+            "entity_id": entity_id,
+            "period_ym": period_ym,
+            "opening_cash": "0.00",
+            "period_inflow": "0.00",
+            "period_outflow": "0.00",
+            "net_change": "0.00",
+            "ending_cash": "0.00",
+            "lines": [],
+        }
+
+    raw = db.execute(
+        select(
+            JournalEntry.id,
+            JournalEntry.entry_date,
+            JournalEntry.period_ym,
+            JournalEntry.source_type,
+            JournalEntry.description,
+            JournalLine.account_id,
+            JournalLine.base_debit,
+            JournalLine.base_credit,
+        )
+        .join(JournalEntry, JournalEntry.id == JournalLine.journal_id)
+        .where(
+            JournalEntry.entity_id == entity_id,
+            JournalEntry.status == "posted",
+            JournalEntry.entry_date <= period_end,
+        )
+        .order_by(JournalEntry.entry_date.asc(), JournalEntry.id.asc())
+    ).all()
+
+    by_entry: dict[int, list] = {}
+    for row in raw:
+        by_entry.setdefault(row[0], []).append(row)
+
+    open_cash = ZERO
+    inflow = outflow = ZERO
+    items = []
+    for jid, erows in by_entry.items():
+        cash_delta = sum(
+            (Decimal(str(r[6] or 0)) - Decimal(str(r[7] or 0)) for r in erows if r[5] in cash_ids),
+            ZERO,
+        )
+        if cash_delta == 0:
+            continue
+        entry_date, p_ym, src_type, desc = erows[0][1], erows[0][2], erows[0][3], erows[0][4]
+        is_opening = src_type == "opening_balance"
+        if entry_date < period_start or (is_opening and p_ym == period_ym):
+            open_cash += cash_delta
+            continue
+        if p_ym == period_ym and not is_opening:
+            if cash_delta > 0:
+                inflow += cash_delta
+            else:
+                outflow += -cash_delta
+            # Classify counter-account heuristically by Chinese COA prefix.
+            counter_codes = [accounts[r[5]].code for r in erows if r[5] not in cash_ids and r[5] in accounts]
+            bucket = "经营活动"
+            if any(c.startswith(("16", "17", "18")) for c in counter_codes):
+                bucket = "投资活动"
+            elif any(c.startswith(("2001", "2501", "4001", "4002")) for c in counter_codes):
+                bucket = "筹资活动"
+            items.append({
+                "journal_id": jid,
+                "entry_date": entry_date.isoformat(),
+                "bucket": bucket,
+                "summary": desc or "",
+                "amount": f"{cash_delta:.2f}",
+            })
+
+    net_change = inflow - outflow
+    return {
+        "entity_id": entity_id,
+        "period_ym": period_ym,
+        "opening_cash": f"{open_cash:.2f}",
+        "period_inflow": f"{inflow:.2f}",
+        "period_outflow": f"{outflow:.2f}",
+        "net_change": f"{net_change:.2f}",
+        "ending_cash": f"{open_cash + net_change:.2f}",
+        "lines": items,
+    }
+
+
+def export_vouchers_csv(db: Session, entity_id: int, period_ym: str) -> str:
+    """Export posted journal entries for one period as a UTF-8-SIG CSV ready for LemonCloud/Excel."""
+    import csv
+    import io
+
+    _, _, period_end = _period_bounds(period_ym)
+    accounts = {a.id: a for a in db.scalars(select(Account)).all()}
+    rows = db.execute(
+        select(
+            JournalEntry.entry_no,
+            JournalEntry.entry_date,
+            JournalEntry.description,
+            JournalEntry.source_type,
+            JournalLine.account_id,
+            JournalLine.memo,
+            JournalLine.base_debit,
+            JournalLine.base_credit,
+        )
+        .join(JournalEntry, JournalEntry.id == JournalLine.journal_id)
+        .where(
+            JournalEntry.entity_id == entity_id,
+            JournalEntry.status == "posted",
+            JournalEntry.period_ym == period_ym,
+            JournalEntry.entry_date <= period_end,
+        )
+        .order_by(JournalEntry.entry_date.asc(), JournalEntry.id.asc(), JournalLine.id.asc())
+    ).all()
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["日期", "凭证号", "摘要", "科目编码", "科目名称", "借方金额", "贷方金额", "来源类型"])
+    for entry_no, entry_date, desc, src_type, acc_id, memo, dr, cr in rows:
+        acc = accounts.get(acc_id)
+        writer.writerow([
+            entry_date.isoformat(),
+            entry_no,
+            memo or desc or "",
+            acc.code if acc else str(acc_id),
+            acc.name if acc else "",
+            f"{Decimal(str(dr or 0)):.2f}",
+            f"{Decimal(str(cr or 0)):.2f}",
+            src_type or "",
+        ])
+    return "\ufeff" + buf.getvalue()
