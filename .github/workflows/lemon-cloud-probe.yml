@@ -69,7 +69,27 @@ jobs:
               lemonclaw_api_key=os.environ["LEMONCLAW_API_KEY"], lemonclaw_launcher_path=str(path),
               lemonclaw_expected_asid=os.environ["LEMONCLAW_EXPECTED_ASID"],
               lemonclaw_expected_serviceid=os.environ["LEMONCLAW_EXPECTED_SERVICEID"])
-          ensure_context(cfg, SimpleNamespace(name=os.environ["LEMONCLAW_EXPECTED_ENTITY_NAME"]))
+          try:
+              ensure_context(cfg, SimpleNamespace(name=os.environ["LEMONCLAW_EXPECTED_ENTITY_NAME"]))
+          except Exception:
+              import subprocess
+              cmd=["python",str(path),"account","switch","--product","acc","--asid",cfg.lemonclaw_expected_asid,"--serviceid",cfg.lemonclaw_expected_serviceid]
+              proc=subprocess.run(cmd,capture_output=True,text=True,timeout=60)
+              print("selection exit:",proc.returncode)
+              try:
+                  response=json.loads(proc.stdout)
+                  print("selection keys:",sorted(response))
+                  for key in ("code","errorCode","status"):
+                      value=response.get(key)
+                      if isinstance(value,(int,str)) and len(str(value)) < 80:
+                          print(key, str(value).replace(cfg.lemonclaw_expected_asid,"[redacted]").replace(cfg.lemonclaw_expected_serviceid,"[redacted]"))
+                  for key in ("message","error","detail"):
+                      value=response.get(key)
+                      if isinstance(value,str):
+                          for secret in (cfg.lemonclaw_expected_asid,cfg.lemonclaw_expected_serviceid,os.environ["LEMONCLAW_EXPECTED_ENTITY_NAME"],os.environ["LEMONCLAW_API_KEY"]): value=value.replace(secret,"[redacted]")
+                          print(key,value[:300])
+              except ValueError: print("selection output not JSON")
+              raise
           payload = json.dumps({"_outputMode":"full"})
           result = _invoke(path, ["action","run","acc","setting-period-list","--json-stdin"], payload)
           rows = result.get("data",{}).get("数据列表")
