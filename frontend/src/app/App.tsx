@@ -31,7 +31,9 @@ const PersonalAdvancesPage = lazy(() => import("../modules/treasury/TreasuryView
 const TaxReconciliationPage = lazy(() => import("../modules/treasury/TreasuryViews").then(m => ({ default: m.TaxReconciliationPage })));
 const ExhibitionWorkspace = lazy(() => import("../modules/projects/ExhibitionWorkspace").then(m => ({ default: m.ExhibitionWorkspace })));
 const MeetingCalendar = lazy(() => import("../modules/projects/MeetingCalendar").then(m => ({ default: m.MeetingCalendar })));
-const TaxIntegrationPage = lazy(() => import("../modules/treasury/TaxIntegrationPage"));
+const LemonFinancePage = lazy(() => import("../modules/treasury/LemonFinancePage"));
+const LemonInvoicePage = lazy(() => import("../modules/treasury/LemonInvoicePage"));
+const AccountingBlueprintPage = lazy(() => import("../modules/accounting/AccountingBlueprintPage"));
 const AccountantPackPage = lazy(() => import("../modules/treasury/AccountantPackPage").then(m => ({ default: m.AccountantPackPage })));
 const InvoiceRegisterPage = lazy(() => import("../modules/treasury/InvoiceRegisterPage").then(m => ({ default: m.InvoiceRegisterPage })));
 const CoffeeItemArchivePage = lazy(() => import("../modules/coffee/CoffeeViews").then(m => ({ default: m.CoffeeItemArchivePage })));
@@ -272,6 +274,9 @@ function AuthenticatedWorkbench({
     if (location.pathname.replace(/\/$/, "") === "/coffee/inventory") {
       return <Navigate replace to={{ pathname: "/coffee/inventory/finished", search: location.search, hash: location.hash }} />;
     }
+    if (location.pathname.replace(/\/$/, "") === "/tax-integration") {
+      return <Navigate replace to={{ pathname: "/lemon/finance", search: location.search, hash: location.hash }} />;
+    }
     const rawPath = location.pathname.replace(/\/+$/, "") || "/";
     const routePath =
       rawPath === "/treasury/invoices-assignment" || rawPath === "/projects/exhibitions/invoices"
@@ -376,8 +381,27 @@ function AuthenticatedWorkbench({
         return user.roles.some(r => ["owner", "finance_approver", "finance_clerk", "auditor", "viewer"].includes(r))
           ? <FinancialReconciliationPage path={location.pathname} onNavigate={goPath} />
           : <p role="alert">当前账号无财务对账权限。</p>;
+      case "/accounting/overview":
+      case "/accounting/setup":
+      case "/accounting/vouchers":
+      case "/accounting/voucher-templates":
+      case "/accounting/cashier":
+      case "/accounting/ar-ap":
+      case "/accounting/invoices":
+      case "/accounting/tax":
+      case "/accounting/inventory-cost":
+      case "/accounting/fixed-assets":
+      case "/accounting/payroll":
+      case "/accounting/closing":
+      case "/accounting/reports":
+      case "/accounting/lemon-sync":
+        return <AccountingBlueprintPage path={routePath} onNavigate={goPath} />;
+      case "/lemon/finance":
+        return <LemonFinancePage onNavigate={goPath} currentUser={user} />;
+      case "/lemon/invoice":
+        return <LemonInvoicePage onNavigate={goPath} currentUser={user} />;
       case "/tax-integration":
-        return <TaxIntegrationPage onNavigate={goPath} currentUser={user} />;
+        return <Navigate replace to="/lemon/finance" />;
       case "/treasury/accountant-pack":
         return <AccountantPackPage onNavigate={goPath} />;
       case "/treasury/tax-recon":
