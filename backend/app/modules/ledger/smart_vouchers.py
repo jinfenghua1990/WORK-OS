@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from app.core.errors import AppError
 from app.modules.coffee.models import GoodsReceipt, GoodsReceiptLine, SalesOrderLedger
 from app.modules.ledger import service as ledger_service
+from app.modules.ledger.account_codes import PAYABLE_SUPPLIER, REVENUE_MAIN
 from app.modules.ledger.models import Account, JournalEntry
 from app.modules.ledger.schemas import JournalEntryCreateRequest, JournalLineIn
 from app.modules.treasury.models import BankTransaction
@@ -31,6 +32,22 @@ def _period_bounds(period_ym: str) -> tuple[date, date]:
 
 def _acc(accounts: dict[str, Account], code: str) -> Account | None:
     return accounts.get(code) if accounts.get(code) and accounts[code].is_active else None
+
+
+def eligible_sales():
+    return (
+        SalesOrderLedger.dispatch_status.in_(("pending", "dispatched"))
+        & func.trim(SalesOrderLedger.order_status).not_in(("", "待核对"))
+    )
+
+
+def pending_receipt_filters():
+    """Keep receipts already handled by the inventory accounting path out of monthly drafts."""
+    return (
+        GoodsReceipt.status == "posted",
+        GoodsReceipt.journal_entry_id.is_(None),
+        GoodsReceipt.subledger_item_id.is_(None),
+    )
 
 
 def preview_smart_vouchers(db: Session, entity_id: int, period_ym: str, kind: str = "all") -> dict:
@@ -60,16 +77,16 @@ def preview_smart_vouchers(db: Session, entity_id: int, period_ym: str, kind: st
                 SalesOrderLedger.entity_id == entity_id,
                 SalesOrderLedger.order_date >= start,
                 SalesOrderLedger.order_date <= end,
-                SalesOrderLedger.dispatch_status != "skipped_cancelled",
+                eligible_sales(),
             )
         ).one()
         cnt, amt = int(row[0] or 0), Decimal(str(row[1] or 0)).quantize(Decimal("0.01"))
-        ar_acc, rev_acc = _acc(accounts, "1122"), _acc(accounts, "5001")
+        ar_acc, rev_acc = _acc(accounts, "1122"), _acc(accounts, REVENUE_MAIN)
         blocker = None
         if existing:
             blocker = f"已生成凭证 #{existing}"
         elif cnt == 0 or amt <= 0:
-            blocker = "本期无有效销售金额"
+            blocker = "本期无可汇总销售金额，待核对、取消及异常订单已排除"
         elif not ar_acc or not rev_acc:
             blocker = "缺少科目 1122（应收账款）或 5001（主营业务收入）"
         candidates.append({
@@ -99,16 +116,16 @@ def preview_smart_vouchers(db: Session, entity_id: int, period_ym: str, kind: st
             .where(
                 GoodsReceipt.entity_id == entity_id,
                 GoodsReceipt.period_ym == period_ym,
-                GoodsReceipt.status == "posted",
+                *pending_receipt_filters(),
             )
         ).one()
         cnt, amt = int(row[0] or 0), Decimal(str(row[1] or 0)).quantize(Decimal("0.01"))
-        inv_acc, ap_acc = _acc(accounts, "1405"), _acc(accounts, "2202")
+        inv_acc, ap_acc = _acc(accounts, "1405"), _acc(accounts, PAYABLE_SUPPLIER)
         blocker = None
         if existing:
             blocker = f"已生成凭证 #{existing}"
         elif cnt == 0 or amt <= 0:
-            blocker = "本期无已确认采购入库单"
+            blocker = "本期无待制单的已确认采购入库单"
         elif not inv_acc or not ap_acc:
             blocker = "缺少科目 1405（库存商品）或 2202（应付账款）"
         candidates.append({
@@ -129,22 +146,24 @@ def preview_smart_vouchers(db: Session, entity_id: int, period_ym: str, kind: st
     if kind in ("all", "bank"):
         src_type = "smart_bank"
         existing = _exists(src_type)
-        in_row = db.execute(
-            select(func.count(BankTransaction.id), func.coalesce(func.sum(BankTransaction.base_amount), 0)).where(
-                BankTransaction.entity_id == entity_id,
-                BankTransaction.tx_date >= start,
-                BankTransaction.tx_date <= end,
-                BankTransaction.direction == "in",
+        amounts = {
+            direction: (count, amount)
+            for direction, count, amount in db.execute(
+                select(BankTransaction.direction, func.count(BankTransaction.id),
+                       func.sum(BankTransaction.amount))
+                .where(
+                    BankTransaction.entity_id == entity_id,
+                    BankTransaction.tx_date.between(start, end),
+                    BankTransaction.currency_code == "CNY",
+                    BankTransaction.claim_status == "unclaimed",
+                    BankTransaction.journal_entry_id.is_(None),
+                    BankTransaction.subledger_settlement_id.is_(None),
+                )
+                .group_by(BankTransaction.direction)
             )
-        ).one()
-        out_row = db.execute(
-            select(func.count(BankTransaction.id), func.coalesce(func.sum(BankTransaction.base_amount), 0)).where(
-                BankTransaction.entity_id == entity_id,
-                BankTransaction.tx_date >= start,
-                BankTransaction.tx_date <= end,
-                BankTransaction.direction == "out",
-            )
-        ).one()
+        }
+        in_row = amounts.get("in", (0, ZERO))
+        out_row = amounts.get("out", (0, ZERO))
         cnt = int(in_row[0] or 0) + int(out_row[0] or 0)
         in_amt = Decimal(str(in_row[1] or 0)).quantize(Decimal("0.01"))
         out_amt = Decimal(str(out_row[1] or 0)).quantize(Decimal("0.01"))
@@ -154,7 +173,7 @@ def preview_smart_vouchers(db: Session, entity_id: int, period_ym: str, kind: st
         if existing:
             blocker = f"已生成凭证 #{existing}"
         elif cnt == 0 or (in_amt <= 0 and out_amt <= 0):
-            blocker = "本期无银行流水记录"
+            blocker = "本期无待认领且未记账的人民币流水"
         elif not bank_acc or not other_acc:
             blocker = "缺少科目 1002（银行存款）或 2241（其他应付款）"
         lines = []
@@ -184,6 +203,17 @@ def preview_smart_vouchers(db: Session, entity_id: int, period_ym: str, kind: st
     }
 
 
+def validate_smart_draft(db, entry, lines):
+    """Recompute amounts at review so later claims cannot silently duplicate a draft."""
+    kind = entry.source_type.removeprefix("smart_")
+    plan = preview_smart_vouchers(db, entry.entity_id, entry.period_ym, kind)
+    candidate = plan["candidates"][0]
+    expected = [(x["account_id"], Decimal(x["debit"]), Decimal(x["credit"])) for x in candidate["lines"]]
+    actual = [(x.account_id, x.base_debit, x.base_credit) for x in sorted(lines, key=lambda x: x.line_no)]
+    if not expected or expected != actual:
+        raise AppError("SMART_DRAFT_CHANGED", "汇总来源或金额已变化，请驳回并重新生成草稿", status_code=409)
+
+
 def generate_smart_vouchers(db: Session, entity_id: int, period_ym: str, kind: str, actor) -> dict:
     plan = preview_smart_vouchers(db, entity_id, period_ym, kind)
     entry_day = date.fromisoformat(plan["entry_date"])
@@ -193,16 +223,20 @@ def generate_smart_vouchers(db: Session, entity_id: int, period_ym: str, kind: s
         if not c["can_generate"]:
             skipped.append({"kind": c["kind"], "reason": c["blocker"]})
             continue
+        key = f"smart:{c['kind']}:{entity_id}:{period_ym}"
+        if db.scalar(select(JournalEntry.id).where(JournalEntry.idempotency_key == key)):
+            skipped.append({"kind": c["kind"], "reason": "原汇总凭证已存在或已冲销，请核对原凭证"})
+            continue
         je = ledger_service.create_journal_entry(
             db,
             JournalEntryCreateRequest(
                 entity_id=entity_id,
                 entry_date=entry_day,
-                entry_type="auto",
+                entry_type="manual",
                 description=c["title"],
                 source_type=c["source_type"],
                 source_id=f"{entity_id}:{period_ym}",
-                idempotency_key=f"smart:{c['kind']}:{entity_id}:{period_ym}",
+                idempotency_key=key,
                 lines=[
                     JournalLineIn(
                         account_id=ln["account_id"],
@@ -217,6 +251,9 @@ def generate_smart_vouchers(db: Session, entity_id: int, period_ym: str, kind: s
             ),
             actor,
             auto_post=False,
+            commit=False,
         )
         created.append({"kind": c["kind"], "journal_id": je.id, "entry_no": je.entry_no})
+    if created:
+        db.commit()
     return {"created": created, "skipped": skipped}

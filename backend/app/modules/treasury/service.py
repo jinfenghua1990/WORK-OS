@@ -619,6 +619,8 @@ def claim_bank_transaction(
     if tx.currency_code != "CNY" or ba.currency_code != "CNY" or entity.base_currency != "CNY":
         raise AppError("CNY_REQUIRED", "仅支持人民币银行流水和账户", status_code=400)
     original_party_id = tx.party_id
+    original_dimensions = {"business_line_id": tx.business_line_id, "project_id": tx.project_id,
+                           "processing_memo": tx.processing_memo}
     if payload.business_line_id is not None:
         tx.business_line_id = payload.business_line_id
     if payload.project_id is not None:
@@ -899,7 +901,7 @@ def claim_bank_transaction(
     if not payload.subledger_item_id:
         raise AppError("SUBLEDGER_ITEM_REQUIRED", "核销应收/应付认领必须指定往来子账 ID (subledger_item_id)", status_code=400)
 
-    sl = db.execute(select(SubledgerItem).where(SubledgerItem.id == payload.subledger_item_id)).scalar_one_or_none()
+    sl = db.execute(select(SubledgerItem).where(SubledgerItem.id == payload.subledger_item_id).with_for_update()).scalar_one_or_none()
     if not sl or sl.entity_id != tx.entity_id:
         raise AppError("SUBLEDGER_NOT_FOUND", "目标往来子账不存在或不属于当前主体", status_code=404)
     if sl.status not in {"open", "partial"}:
@@ -916,7 +918,16 @@ def claim_bank_transaction(
 
     if tx.party_id is not None and tx.party_id != sl.party_id:
         raise AppError("BANK_PARTY_MISMATCH", "流水往来单位与待核销对象不一致", status_code=409)
-    remaining = sl.orig_amount - sl.settled_orig_amount
+    if sl.source_type == "input_expense":
+        from app.modules.business_bridge.invoice_drafts import validate_payment
+        if original_party_id not in (None, sl.party_id) or original_dimensions["business_line_id"] not in (None, sl.business_line_id):
+            raise AppError("AP_DIMENSION_CONFLICT", "原流水单位或业务归属冲突，请先核对", status_code=409)
+        validate_payment(db, sl, tx)
+    reserved = db.scalar(select(func.sum(BankTransaction.amount)).where(
+        BankTransaction.entity_id == sl.entity_id,
+        BankTransaction.claimed_subledger_item_id == sl.id,
+        BankTransaction.claim_status == "pending_approval")) or Decimal(0)
+    remaining = sl.orig_amount - sl.settled_orig_amount - reserved
     if tx.amount > remaining:
         raise AppError(
             "OVER_SETTLEMENT_BLOCKED",
@@ -947,6 +958,7 @@ def claim_bank_transaction(
             "subledger_item_id": sl.id,
             "subledger_item_no": sl.item_no,
             "original_party_id": original_party_id,
+            "original_dimensions": original_dimensions,
             "settlement_rate": str(settle_rate),
             "cash_account_id": ba.gl_account_id,
         },
@@ -1196,9 +1208,13 @@ def _on_approve_bank_settlement(db: Session, req: ApprovalRequest, actor: Curren
             or tx.amount != Decimal(p["amount"]) or tx.tx_date.isoformat() != p["tx_date"]
             or (tx.party_id is not None and tx.party_id != sl.party_id)):
         raise AppError("BANK_SETTLEMENT_CHANGED", "核销申请与当前流水状态不一致", status_code=409)
+    if sl.source_type == "input_expense":
+        from app.modules.business_bridge.invoice_drafts import validate_payment
+        validate_payment(db, sl, tx)
     settlement = ledger_service.settle_subledger_item(
         db,
         item_id=sl_id,
+        approved_bank_tx=tx,
         payload=SubledgerSettleRequest(
             settlement_date=tx.tx_date,
             settled_orig_amount=tx.amount,
@@ -1223,6 +1239,10 @@ def _on_reject_bank_settlement(db: Session, req: ApprovalRequest, actor: Current
         tx.claimed_subledger_item_id = None
         tx.accounting_mode = None
         tx.party_id = req.payload_json.get("original_party_id", tx.party_id)
+        original = req.payload_json.get("original_dimensions", {})
+        tx.project_id = original.get("project_id", tx.project_id)
+        tx.business_line_id = original.get("business_line_id", tx.business_line_id)
+        tx.processing_memo = original.get("processing_memo", tx.processing_memo)
 
 
 # ---------------------------------------------------------------------------
@@ -1555,6 +1575,7 @@ def link_invoice_to_subledger(
     invoice_id: int,
     payload: InvoiceSubledgerLinkRequest,
     actor: CurrentUser,
+    *, commit: bool = True, reviewed_creditor: bool = False,
 ) -> InvoiceSubledgerLink:
     """Link invoice to AR/AP subledger item (M:N). Linking != payment != tax deduction."""
     inv = db.execute(select(Invoice).where(Invoice.id == invoice_id).with_for_update()).scalar_one_or_none()
@@ -1573,7 +1594,10 @@ def link_invoice_to_subledger(
         raise AppError("INACTIVE_LINK_SOURCE", "不能关联作废发票或已取消往来项", status_code=409)
     if inv.currency_code != "CNY" or sl.currency_code != "CNY":
         raise AppError("CNY_REQUIRED", "仅支持人民币关联", status_code=409)
-    if inv.party_id and sl.item_type != "employee_ap" and inv.party_id != sl.party_id:
+    if inv.party_id and sl.item_type != "employee_ap" and inv.party_id != sl.party_id and not (
+        reviewed_creditor and sl.source_type == "input_expense" and sl.source_id == str(inv.id)
+        and sl.journal_entry_id and sl.journal_entry_id == inv.journal_entry_id
+    ):
         raise AppError("INVOICE_PARTY_MISMATCH", "发票与往来项的单位不一致", status_code=409)
     currencies = _get_currency_map(db)
     minor = currencies.get(inv.currency_code, 2)
@@ -1632,8 +1656,9 @@ def link_invoice_to_subledger(
         after_snapshot={"invoice_id": inv.id, "subledger_item_id": sl.id, "linked_amount": str(amt)},
         ip_address=actor.ip_address,
     )
-    db.commit()
-    db.refresh(link)
+    if commit:
+        db.commit()
+        db.refresh(link)
     return link
 
 
@@ -1730,6 +1755,8 @@ def _reserve_invoice(db, invoice_id, entity_id, amount, *, advance_id=None, tran
         raise AppError("INVALID_INPUT_INVOICE", "须使用本主体有效的取得蓝票", status_code=409)
     if inv.currency_code != "CNY":
         raise AppError("CNY_REQUIRED", "仅支持人民币发票", status_code=409)
+    if inv.journal_entry_id is not None:
+        raise AppError("INVOICE_HAS_JOURNAL", "已有发票凭证，请勿重复登记费用或报销", status_code=409)
     net = _net_blue_amount(db, inv)
     if amount > net:
         raise AppError("INVOICE_NET_EXCEEDED", "金额超过扣除红冲后的发票余额", status_code=409)

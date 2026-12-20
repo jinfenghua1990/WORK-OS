@@ -14,6 +14,7 @@ from app.modules.ledger.models import AccountingPeriod
 from app.modules.ledger.service import ensure_period_open
 from app.modules.evidence.invoice_projection import invoice_display_fields
 from app.modules.treasury.models import Invoice, InvoiceLine
+from . import invoice_drafts, invoice_batch
 from .models import scope, targets, alloc, classify, revisions
 from .rules import validate_splits, state
 from app.modules.coffee.invoice_pool import coffee_lines, coffee_requires_claim, coffee_cap_expression, coffee_used_expression, coffee_pool_view
@@ -204,7 +205,7 @@ def finance_view(db,inv):
     purchase_refs=[p for v in views for p in v.get("coffee_purchase_links",[])]
     return {"id":inv.id,"entity_id":inv.entity_id,"invoice_no":inv.invoice_no,"invoice_type":inv.invoice_type,"direction":inv.direction,
         "issue_date":inv.issue_date,"counterparty_name":inv.counterparty_name,"currency":inv.currency_code,
-        "item_summary":item_summary,"is_red":inv.is_red,"original_invoice_no":inv.original_invoice_no,
+        "voucher_batch_enabled":True,"voucher_ap_enabled":True,"tax_status":inv.tax_status,"party_id":inv.party_id,"journal_entry_id":inv.journal_entry_id,"item_summary":item_summary,"is_red":inv.is_red,"original_invoice_no":inv.original_invoice_no,
         "net":str(inv.amount_excl_tax),"tax":str(inv.tax_amount),"total":str(inv.total_amount),
         "remaining_net":str(remaining[0]),"remaining_tax":str(remaining[1]),"version":version(db,inv.id),
         "assignment_status":status,"legacy_business_line_id":inv.business_line_id,
@@ -1098,3 +1099,88 @@ def capabilities(u:CurrentUser=Depends(get_current_user)):
     from dataclasses import asdict
     from .module_contracts import MODULES
     return [asdict(m) for m in MODULES]
+
+@router.post("/finance/invoices/{invoice_id}/draft")
+def invoice_expense_draft(invoice_id: int, options: invoice_drafts.DraftOptions,
+                          db: Session = Depends(get_db), u: CurrentUser = Depends(require_roles(*FINANCE))):
+    from app.modules.ledger.models import JournalEntry
+    from app.modules.ledger.service import create_journal_entry
+    inv = invoice(db, invoice_id, lock=True)
+    if inv.direction != "input":
+        fail("INPUT_ONLY", "只支持取得发票")
+    if inv.journal_entry_id:
+        journal = db.get(JournalEntry, inv.journal_entry_id)
+        if not journal or journal.entity_id != inv.entity_id:
+            fail("INVALID_LINK", "请核对原凭证关联")
+        result = {"entry": journal.entry_no, "status": journal.status}
+        if getattr(journal,"source_type",None) == invoice_drafts.SOURCE and (journal.source_id or "").startswith("batch-"):
+            result["sources"] = invoice_batch.trace(db, journal)["sources"]
+        if journal.status == "posted" and journal.source_type == invoice_drafts.SOURCE:
+            result["payable"] = invoice_drafts.payable_view(db, inv, journal)
+        return result
+    if not options.prepare_purchase and any(active_line(db, a["business_line_id"]).code == "coffee" for a in allocations(db, inv.id)):
+        return {"coffee": invoice_drafts.coffee_entries(db, inv)}
+    guard(db, inv, options.version)
+    receipts = []
+    payload = invoice_drafts.build(db, inv, options, receipts)
+    preview = payload.model_dump(mode="json")
+    if not options.confirm:
+        return {"preview": preview}
+    if options.preview != preview:
+        fail("STALE_PREVIEW", "制单内容已变化，请重新预览")
+    if db.scalar(select(JournalEntry.id).where(JournalEntry.idempotency_key == payload.idempotency_key)):
+        fail("EXISTING_ENTRY", "已有同源凭证，请核对关联")
+    entry = create_journal_entry(db, payload, u, auto_post=False, commit=False)
+    inv.journal_entry_id = entry.id
+    for receipt in receipts:
+        receipt.journal_entry_id = entry.id
+    result = {"entry": entry.entry_no, "status": entry.status}
+    db.commit()
+    return result
+
+
+@router.post("/finance/invoices/{invoice_id}/settlement/{tx_id}")
+def request_invoice_settlement(invoice_id: int, tx_id: int, db: Session = Depends(get_db),
+                               u: CurrentUser = Depends(require_roles(*FINANCE))):
+    from app.modules.ledger.models import JournalEntry, SubledgerItem
+    from app.modules.treasury.models import BankTransaction
+    from app.modules.treasury.schemas import BankTxClaimRequest
+    from app.modules.treasury.service import claim_bank_transaction
+    inv = invoice(db, invoice_id, lock=True)
+    journal = db.get(JournalEntry, inv.journal_entry_id) if inv.journal_entry_id else None
+    invoice_drafts.check(journal and journal.entity_id == inv.entity_id and journal.status == "posted"
+                         and journal.source_type == invoice_drafts.SOURCE and (journal.source_id == str(inv.id) or journal.source_id.startswith("batch-"))
+                         and inv.tax_status != "void" and not inv.is_red, "发票或原凭证状态已变化")
+    invoice_drafts.check(not db.scalar(select(Invoice.id).where(Invoice.original_invoice_id == inv.id,
+                         Invoice.is_red, Invoice.tax_status != "void").limit(1)), "发票存在红冲，请核对未付余额")
+    tx = db.scalar(select(BankTransaction).where(BankTransaction.entity_id == inv.entity_id,
+                   BankTransaction.id == tx_id).with_for_update())
+    invoice_drafts.check(tx, "流水不存在或主体不符")
+    item = db.scalar(select(SubledgerItem).where(SubledgerItem.entity_id == inv.entity_id,
+                     SubledgerItem.journal_entry_id == journal.id, SubledgerItem.source_id == str(inv.id),
+                     SubledgerItem.source_type == invoice_drafts.SOURCE, SubledgerItem.item_type.in_(("ap","employee_ap"))).with_for_update())
+    invoice_drafts.check(item, "未找到应付子账")
+    view = invoice_drafts.payable_view(db, inv, journal)
+    invoice_drafts.check(view and view["id"] == item.id and any(x["id"] == tx.id for x in view["candidates"]),
+                         "流水已被处理或不再匹配，请刷新后重试")
+    return claim_bank_transaction(db, tx.id, BankTxClaimRequest(
+        accounting_mode="subledger", subledger_item_id=item.id, business_line_id=item.business_line_id,
+        note=f"发票 {inv.invoice_no} 核销应付 {item.item_no}"), u)
+
+
+@router.post("/finance/input-batch")
+def input_batch(options: invoice_batch.Batch, db: Session = Depends(get_db),
+                u: CurrentUser = Depends(require_roles(*FINANCE))):
+    return invoice_batch.draft(db, options, u)
+
+
+@router.get("/finance/input-details/{invoice_id}")
+def input_details(invoice_id: int, db: Session = Depends(get_db),
+                  u: CurrentUser = Depends(require_roles(*FINANCE))):
+    from app.modules.treasury.models import BankTransaction as Tx
+    inv = invoice(db, invoice_id)
+    txs = db.scalars(select(Tx).where(Tx.entity_id == inv.entity_id, Tx.direction == "out",
+        Tx.period_ym == inv.period_ym, Tx.tx_date >= inv.issue_date, Tx.claim_status == "unclaimed",
+        Tx.amount <= inv.total_amount, Tx.currency_code == "CNY").order_by(Tx.tx_date.desc()))
+    return {"items":invoice_batch.details(db,inv), "projects":invoice_batch.project_options(db,inv,u), "bank":[{"value":t.id,
+            "label":f"{t.tx_date} {t.counterparty_raw} ¥{t.amount:.2f} {t.source_key}"} for t in txs]}

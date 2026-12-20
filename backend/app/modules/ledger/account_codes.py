@@ -1,5 +1,12 @@
 """Centralized default account codes aligned with LemonCloud (《小企业会计准则》)."""
 
+INVENTORY_FINISHED = "1405"
+INVENTORY_MATERIAL = "1403"
+CASH = "1001"
+BANK = "1002"
+OTHER_PAYABLE = "2241"
+PAYABLE_SUPPLIER = "2202"
+VAT_INPUT = "222100101"
 REVENUE_MAIN = "5001"          # 主营业务收入
 REVENUE_OTHER = "5051"         # 其他业务收入
 COST_MAIN = "5401"             # 主营业务成本

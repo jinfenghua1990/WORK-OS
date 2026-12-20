@@ -2197,7 +2197,7 @@ def dispatch_sales_orders(
         InventoryMovement.source_id.in_([str(order.id) for order in orders]))))
     cogs_acc = ledger_service.get_account_by_code(db, "5401")
     inv_finished_acc = ledger_service.get_account_by_code(db, "1405")
-    inv_non_finished_acc: Account | None = None
+    inv_non_finished_acc = None
 
     dispatched: list[SalesDispatch] = []
     skipped_cnt = 0

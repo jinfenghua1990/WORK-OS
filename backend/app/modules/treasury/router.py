@@ -4,10 +4,11 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from pydantic import BaseModel
-from sqlalchemy import and_, func, or_, select, true
+from sqlalchemy import String, and_, cast, func, or_, select, true
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
+from app.core.errors import AppError
 from app.modules.foundation.deps import CurrentUser, get_current_user, require_roles
 from app.modules.ledger import service as ledger_service
 from app.modules.ledger.schemas import ApprovalRequestOut
@@ -756,10 +757,10 @@ def submit_invoice_files(direction: Literal["input","output"], files:list[Upload
             raise AppError("STORAGE", "未连接 R2", status_code=409)
         results = []
         for idx, f in enumerate(files, start=1):
-            data = f.file.read(invoice_import.MAX_BYTES + 1)
-            if not data or len(data) > invoice_import.MAX_BYTES or not (f.filename or "").lower().endswith(".xlsx"):
+            data = f.file.read(invoice_import_service.MAX_BYTES + 1)
+            if not data or len(data) > invoice_import_service.MAX_BYTES or not (f.filename or "").lower().endswith(".xlsx"):
                 raise AppError("INVALID_FILE", "请选择非空、单份不超过30MB的 XLSX 文件", status_code=422)
-            p = invoice_import.preview_upload(
+            p = invoice_import_service.preview_upload(
                 db, storage, data, f.filename or "invoice.xlsx",
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 entity_id, direction, actor,
@@ -767,7 +768,7 @@ def submit_invoice_files(direction: Literal["input","output"], files:list[Upload
             if p["errors"]:
                 raise AppError("INVALID", "；".join(p["errors"][:3]), status_code=422)
             if p["status"] not in ("posted", "dedup_archived"):
-                invoice_import.confirm(db, storage, p["batch_id"], actor)
+                invoice_import_service.confirm(db, storage, p["batch_id"], actor)
             results.append(idx)
         return results
     from .invoice_queue import enqueue
@@ -813,7 +814,6 @@ def create_supplement_link(payload: SupplementLinkRequest, db: Session = Depends
                            actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES))):
     from app.modules.treasury.supplement import link_supplement
     from decimal import Decimal, InvalidOperation
-    from app.core.errors import AppError
     try:
         amount = Decimal(payload.amount)
         if not amount.is_finite() or amount > Decimal("9999999999999999"):

@@ -185,13 +185,23 @@ def get_close_readiness(db: Session, entity_id: int, period_ym: str) -> dict:
     )
 
     # 7. Smart voucher coverage check
+    from .smart_vouchers import eligible_sales, pending_receipt_filters
+    unchecked = db.scalar(select(func.count(SalesOrderLedger.id)).where(
+        SalesOrderLedger.entity_id == entity_id,
+        SalesOrderLedger.order_date.between(start, end),
+        SalesOrderLedger.dispatch_status != "skipped_cancelled",
+        ~eligible_sales(),
+    )) or 0
+    add_check("unchecked_sales", "智能制证", "待核对或异常销售单", unchecked, "warning",
+              f"{unchecked} 笔销售单未纳入收入汇总，请核对销售明细。" if unchecked else "无待核对或异常销售单。",
+              "/yct/accounting")
     sales_count = int(
         db.scalar(
             select(func.count(SalesOrderLedger.id)).where(
                 SalesOrderLedger.entity_id == entity_id,
                 SalesOrderLedger.order_date >= start,
                 SalesOrderLedger.order_date <= end,
-                SalesOrderLedger.dispatch_status != "skipped_cancelled",
+                eligible_sales(),
             )
         )
         or 0
@@ -222,7 +232,7 @@ def get_close_readiness(db: Session, entity_id: int, period_ym: str) -> dict:
             select(func.count(GoodsReceipt.id)).where(
                 GoodsReceipt.entity_id == entity_id,
                 GoodsReceipt.period_ym == period,
-                GoodsReceipt.status == "posted",
+                *pending_receipt_filters(),
             )
         )
         or 0

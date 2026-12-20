@@ -307,6 +307,9 @@ def create_journal_entry(
     actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES)),
     db: Session = Depends(get_db),
 ) -> JournalEntryOut:
+    if payload.source_type == "input_expense" or (payload.idempotency_key or "").startswith("input_expense:"):
+        from app.core.errors import AppError
+        raise AppError("RESERVED_SOURCE", "请通过发票制单入口生成凭证", status_code=409)
     entry = service.create_journal_entry(db, payload, actor, auto_post=False)
     return service.serialize_journal_entries(db, [entry])[0]
 
@@ -387,6 +390,9 @@ def create_subledger_item(
     actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES)),
     db: Session = Depends(get_db),
 ) -> SubledgerItemOut:
+    if payload.source_type == "input_expense" or (payload.idempotency_key or "").startswith("invoice-ap:"):
+        from app.core.errors import AppError
+        raise AppError("RESERVED_SOURCE", "发票应付由凭证审批生成", status_code=409)
     item = service.create_subledger_item(db, payload, actor)
     return service.serialize_subledger_items(db, [item])[0]
 

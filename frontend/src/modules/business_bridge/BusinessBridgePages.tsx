@@ -1,3 +1,4 @@
+import { InvoiceDraft, BatchDraft } from "./InvoiceDraft";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Alert, Button, Input, Modal, Select, Space, Table, Tag, Tooltip } from "antd";
 import { apiFetch } from "../../shared/api/client";
@@ -18,7 +19,7 @@ const err=(e:unknown)=>e instanceof Error?e.message:"请求失败";
 type Money={net:string;tax:string};
 type Classification=Money&{target_id:number};
 type Allocation=Money&{id:number;business_line_id:number;business_line_code?:string;business_line_name?:string;classification_status:string;classifications:Classification[];claim_status?:"claimed"|"unclaimed"|"blocked_red"|"not_required";claim_targets?:ClaimTarget[]};
-type Invoice=Money&{id:number;entity_id:number;invoice_no:string;invoice_type?:string;direction:string;issue_date:string;counterparty_name:string;currency:string;item_summary?:string;raw_invoice_fields?:Record<string,string>;total:string;remaining_net:string;remaining_tax:string;version:number;assignment_status:string;legacy_business_line_id:number|null;allocations:Allocation[];is_red?:boolean;original_invoice_no?:string|null;red_offset_status?:"none"|"partial"|"full"|"red";red_offset_invoice_nos?:string[];business_line_name?:string|null;claim_status?:"unassigned_business"|"available"|"claimed"|"blocked_red"|"not_required";claimed_project_code?:string|null;claimed_project_name?:string|null;claimed_at?:string|null;claimed_by_name?:string|null};
+type Invoice=Money&{voucher_ap_enabled?:boolean;id:number;entity_id:number;invoice_no:string;invoice_type?:string;direction:string;issue_date:string;counterparty_name:string;currency:string;item_summary?:string;raw_invoice_fields?:Record<string,string>;total:string;remaining_net:string;remaining_tax:string;version:number;assignment_status:string;legacy_business_line_id:number|null;allocations:Allocation[];is_red?:boolean;original_invoice_no?:string|null;red_offset_status?:"none"|"partial"|"full"|"red";red_offset_invoice_nos?:string[];business_line_name?:string|null;claim_status?:"unassigned_business"|"available"|"claimed"|"blocked_red"|"not_required";claimed_project_code?:string|null;claimed_project_name?:string|null;claimed_at?:string|null;claimed_by_name?:string|null};
 type ClaimTarget={claim_id?:number;target_id:number;code:string|null;name:string|null;kind:string|null;net:string;tax:string;account_id?:number|null;payer_type?:string;payer_user_id?:number|null;payer_user_name?:string|null;reimbursement_intent?:string;claimed_at?:string|null;claimed_by_name?:string|null};
 type CoffeePurchaseLink={link_id:number;source_id:number;order_no:string;platform_code:string;amount:string};
 type CoffeePurchaseSource={id:number;order_no:string;platform_code:string;supplier_name:string;paid_amount:string|null};
@@ -76,7 +77,8 @@ export function FinanceAssignmentPage({currentUser,direction:fixedDirection}:{cu
         setLines(ls.filter(l=>l.is_active&&["coffee","exhibition","alsvid","shared"].includes(l.code)).map(l=>({value:l.id,label:l.name})))
     }).catch(e=>setFailure(err(e)))},[]);
     return <section>
-        <h2>发票业务归属</h2><Alert message="一级归属仅由财务维护；项目内部分类由项目自己完成。不生成会计凭证。" type="info"/>
+        <h2>发票业务归属</h2>
+        {items.length>0&&direction==="input"&&!items[0].voucher_ap_enabled&&<Alert type="warning" message="后端尚未更新，当前版本制单不会自动建立应付。请重启后端后刷新。"/>}<Alert message="财务分配业务归属后，会务和咖啡先在项目内领取。进项凭证复核过账后，在「凭证/核销」选择付款流水。" type="info"/>
         {failure&&<Alert type="error" message={failure}/>}
         <Space wrap style={{margin:"12px 0"}}>
         {!fixedDirection&&<Select value={direction} onChange={v=>{setDirection(v);setCursor(0)}} options={[{value:"input",label:"取得发票"},{value:"output",label:"开具发票"}]}/>}
@@ -86,6 +88,7 @@ export function FinanceAssignmentPage({currentUser,direction:fixedDirection}:{cu
         <Select value={claimFilter} style={{width:160}} onChange={v=>{setClaimFilter(v);setCursor(0)}}
           options={[{value:"all",label:"全部领取状态"},...Object.entries(claimLabel).map(([value,label])=>({value,label}))]}/>
         <Button onClick={()=>void reload()}>刷新</Button><Button disabled={cursor===0} onClick={()=>setCursor(0)}>首页</Button>
+        {direction==="input"&&canFinance(currentUser)&&<BatchDraft rows={items} reload={reload}/>}
         <Button disabled={items.length!==100} onClick={()=>setCursor(items[items.length-1].id)}>下一批</Button>
         </Space>
         <Table rowKey="id" size="small" loading={busy} pagination={false} dataSource={items} columns={[
@@ -99,6 +102,7 @@ export function FinanceAssignmentPage({currentUser,direction:fixedDirection}:{cu
               return <Space size={4} wrap><Tag color={s.color}>{s.text}</Tag>
                 {r.claimed_project_code&&<Tag color="blue">{r.claimed_project_code}</Tag>}
                 {r.claimed_at&&<span className="muted">{r.claimed_at.slice(0,10)}</span>}</Space>}},
+            {title:"凭证",width:104,render:(_,r)=>canFinance(currentUser)?<InvoiceDraft row={r} reload={reload}/>:null},
             {title:"操作",width:110,render:(_,r)=><Button size="small" disabled={!canFinance(currentUser)} onClick={()=>setEdit(r)}>分配 / 撤回</Button>}
         ]}/>
         {edit&&<SplitEditor key={edit.id} title={"财务归属："+edit.invoice_no+"（未税 "+edit.net+" / 税 "+edit.tax+"）"} options={lines}
@@ -162,11 +166,13 @@ export function SharedInvoicePage({currentUser,onNavigate}:{currentUser:UserProf
         <div className="wos-page-header">
             <div className="wos-page-title-row" style={{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap"}}>
                 <h1 className="wos-page-title" style={{margin:0}}>公共分摊发票</h1>
+                {data.items.length>0&&!data.items[0].voucher_ap_enabled&&<Tag color="orange">后端待更新 · 暂不自动建立应付</Tag>}
                 {!loading&&!failure&&<Tag color="blue" style={{marginInlineEnd:0}}>共 {data.total}</Tag>}
             </div>
             <div className="wos-header-actions">
                 <Button onClick={()=>void reload()}>刷新</Button>
                 <Button onClick={()=>onNavigate("/treasury/invoices-assignment")}>多项目拆分归属</Button>
+                {canFinance(currentUser)&&<BatchDraft rows={data.items} reload={reload}/>}
                 <Button onClick={()=>onNavigate("/treasury/invoices-in")}>进项-取得发票</Button>
             </div>
         </div>
@@ -193,6 +199,7 @@ export function SharedInvoicePage({currentUser,onNavigate}:{currentUser:UserProf
                 locale={{emptyText:failure?"读取失败":loading?"正在读取":"当前范围暂无公共分摊发票"}}
                 onRow={r=>({onDoubleClick:()=>void openFace(r)})}
                 columns={[
+                    {title:"凭证",width:104,fixed:"left",render:(_,r)=>canFinance(currentUser)?<InvoiceDraft row={r} reload={reload}/>:null},
                     {title:"归属状态",width:110,fixed:"left",render:(_,r)=><Tag color={r.assignment_status==="unassigned"?"red":r.assignment_status==="partial"?"orange":"green"}>{status[r.assignment_status]??r.assignment_status}</Tag>},
                     {title:"发票号码",dataIndex:"invoice_no",width:170,ellipsis:true},
                     {title:"开票日期",dataIndex:"issue_date",width:110},
