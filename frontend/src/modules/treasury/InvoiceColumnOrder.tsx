@@ -70,7 +70,7 @@ export function InvoiceColumnOrder({ columns, onChange, label }: Props) {
     <div style={{ fontWeight: 600, marginBottom: 6 }}>
       已显示列 <span style={{ fontWeight: 400, color: "#52637d", fontSize: 12 }}>拖动调整顺序，松手保存</span>
     </div>
-    <div ref={list} style={{ maxHeight: 224, overflowY: "auto", overflowAnchor: "none",
+    <div ref={list} style={{ maxHeight: "min(224px, 32dvh)", overflowY: "auto", overflowAnchor: "none",
       overscrollBehavior: "contain", border: "1px solid #e4e9f1", borderRadius: 6 }}
       onPointerMove={e => { if (drag.current?.id === e.pointerId) drag.current.y = e.clientY; }}
       onPointerUp={e => {

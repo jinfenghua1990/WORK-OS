@@ -42,14 +42,19 @@ const defaultColumns = (input:boolean) => [
 ];
 const validColumns = (values:unknown[]) => [...new Set(values.filter((v):v is string=>
   typeof v==="string" && RAW_INVOICE_COLUMNS.some(([key])=>key===v)))];
+// Checkbox.Group emits options in schema order. Keep the user's dragged order.
+const updateVisibleColumns=(current:string[], values:unknown[])=>{
+  const selected=validColumns(values);
+  return [...current.filter(key=>selected.includes(key)), ...selected.filter(key=>!current.includes(key))];
+};
 const rawText=(r:InvoiceDTO,key:string)=>{
-  const text=r.raw_invoice_fields?.[key]?.trim();
+  const text=String(r.raw_invoice_fields?.[key]??"").trim();
   return text && !["-","--","—","——","/"].includes(text)?text:"";
 };
 const rateText=(value:string)=>{
   const n=Number(value);
-  if(!Number.isFinite(n)) return value;
-  return n<=1?`${Math.round(n*100)}%`:`${n}%`;
+  if(!value.trim()||!Number.isFinite(n)) return value;
+  return n<=1?`${Number((n*100).toFixed(4))}%`:`${n}%`;
 };
 
 export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}: Props) {
@@ -357,7 +362,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
       render:(_:unknown,r:InvoiceDTO)=>{
         if(key==="税率"){
           const raw=rawText(r,key);
-          const rates=[...new Set(raw?raw.split(" / "):r.lines.map(l=>l.tax_rate).filter(Boolean).map(rateText))];
+          const rates=[...new Set((raw?raw.split(" / "):r.lines.map(l=>l.tax_rate)).filter(Boolean).map(rateText))];
           return rates.length?<Tooltip title={rates.join(" / ")}><span>{rates.map(v=>
             <Tag key={v} color={RATE_COLORS[v.replace("%","")]??"default"}>{v}</Tag>)}</span></Tooltip>:"—";
         }
@@ -381,12 +386,12 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
         </Space>}
       </div>
       <div className="wos-header-actions">
-        <Popover trigger="click" placement="bottomRight" content={<div style={{width:360}}>
+        <Popover trigger="click" placement="bottomRight" content={<div style={{width:"min(380px, calc(100vw - 56px))",maxHeight:"calc(100dvh - 72px)",overflowY:"auto",overscrollBehavior:"contain"}}>
           {rawColumns.length>0&&<InvoiceColumnOrder columns={rawColumns} onChange={setRawColumns} label={rawColLabel}/>}
           <div style={{fontWeight:600,marginBottom:8}}>选择要显示的原始字段</div>
-          <Checkbox.Group value={rawColumns} onChange={v=>setRawColumns(validColumns(v))}
+          <Checkbox.Group value={rawColumns} onChange={v=>setRawColumns(prev=>updateVisibleColumns(prev,v))}
             options={RAW_INVOICE_COLUMNS.map(([value,label])=>({value,label}))}
-            style={{display:"grid",gridTemplateColumns:"repeat(2,minmax(145px,1fr))",gap:"6px 10px"}}/>
+            style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(min(155px,100%),1fr))",gap:"6px 10px"}}/>
           <Button size="small" style={{marginTop:10}} onClick={()=>setRawColumns(defaults)}>恢复常用列</Button>
         </div>}>
           <Button>列设置</Button>
