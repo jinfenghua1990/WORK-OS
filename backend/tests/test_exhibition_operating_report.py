@@ -75,11 +75,11 @@ def test_operating_report_uses_only_scoped_posted_profit(stage2_client):
             assert ok.status_code == 200, ok.text
         return jid
 
-    rev_id = journal("6001", "0", "1000")
-    journal("6602", "400", "0")
+    rev_id = journal("5001", "0", "1000")
+    journal("5602", "400", "0")
     journal("4001", "0", "200000")  # ownership funding, not operating revenue
-    journal("6001", "0", "777", scoped=False)
-    journal("6001", "0", "999", post=False)
+    journal("5001", "0", "777", scoped=False)
+    journal("5001", "0", "999", post=False)
     report = client.get(url, params={"period": "2026-12"}).json()["accounting"]
     assert Decimal(report["revenue"]) == 1000
     assert Decimal(report["expense"]) == 400

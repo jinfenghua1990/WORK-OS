@@ -1072,7 +1072,7 @@ def _resolve_account_by_id_or_code(db: Session, account_id: int | None, default_
         return acc
     acc = db.execute(select(Account).where(Account.code == default_code)).scalar_one_or_none()
     if not acc:
-        raise AppError("ACCOUNT_NOT_FOUND", f"默认科目 {default_code} 不存在", status_code=500)
+        raise AppError("ACCOUNT_NOT_FOUND", f"默认科目 {default_code} 不存在", status_code=422)
     return acc
 
 
