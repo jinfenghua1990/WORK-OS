@@ -116,6 +116,13 @@ const movementTypeText: Record<string, string> = {
   adjustment: "库存调整",
   reversal: "入库冲销",
 };
+const inventoryUnitNames: Record<string, string> = {
+  box: "箱", pcs: "件", pc: "件", piece: "件", kg: "千克", g: "克",
+  bag: "袋", pack: "包", bottle: "瓶", can: "罐", set: "套", unit: "件",
+  carton: "箱", l: "升", ml: "毫升", roll: "卷", pair: "双",
+};
+const displayInventoryUnit = (code: string) => inventoryUnitNames[(code || "").toLowerCase()] ?? code;
+
 const issueReasonText: Record<string, string> = {
   sale: "销售",
   gift: "赠送",
@@ -1825,6 +1832,8 @@ export function CoffeeSimpleInventoryPage({
                 children: (
                   <div ref={tableWrapRef} className="wos-locked-table-wrap" style={{ height: Math.max(180, modH - 165) }}>
                     <Table<InventoryBalanceRowDTO>
+                      style={{ maxWidth: 1200 }}
+                      tableLayout="fixed"
                       className="wos-table-compact"
                       size="small"
                       rowKey={(r) => `${r.warehouse_id}-${r.item_id}-${r.inventory_type}`}
@@ -1835,8 +1844,8 @@ export function CoffeeSimpleInventoryPage({
                       columns={[
                         { title: "仓库", dataIndex: "warehouse_name", width: 150 },
                         { title: "SKU 编码", dataIndex: "sku_code", width: 140 },
-                        { title: "商品名称", dataIndex: "item_name" },
-                        { title: "单位", dataIndex: "uom_code", width: 70 },
+                        { title: "商品名称", dataIndex: "item_name", width: 300, ellipsis: { showTitle: true } },
+                        { title: "单位", dataIndex: "uom_code", width: 70, render: displayInventoryUnit },
                         { title: "累计入库", dataIndex: "in_qty", align: "right", width: 100 },
                         { title: "累计出库", dataIndex: "out_qty", align: "right", width: 100 },
                         {
@@ -1882,6 +1891,8 @@ export function CoffeeSimpleInventoryPage({
       ) : (
         <div ref={tableWrapRef} className="card wos-locked-card wos-locked-table-wrap" style={{ marginTop: 10 }}>
           <Table<InventoryBalanceRowDTO>
+            style={{ maxWidth: 1200 }}
+            tableLayout="fixed"
             className="wos-table-compact"
             size="small"
             rowKey={(r) => `${r.warehouse_id}-${r.item_id}-${r.inventory_type}`}
@@ -1892,8 +1903,8 @@ export function CoffeeSimpleInventoryPage({
             columns={[
               { title: "仓库", dataIndex: "warehouse_name", width: 150 },
               { title: "SKU 编码", dataIndex: "sku_code", width: 140 },
-              { title: "商品名称", dataIndex: "item_name" },
-              { title: "单位", dataIndex: "uom_code", width: 70 },
+              { title: "商品名称", dataIndex: "item_name", width: 300, ellipsis: { showTitle: true } },
+              { title: "单位", dataIndex: "uom_code", width: 70, render: displayInventoryUnit },
               { title: "累计入库", dataIndex: "in_qty", align: "right", width: 100 },
               { title: "累计出库", dataIndex: "out_qty", align: "right", width: 100 },
               {
