@@ -556,6 +556,8 @@ class TaxReconPeriodOut(StrictDecimalModel):
     net_invoiced_excl_tax: str
     unbilled_adjustment: str
     closing_unbilled_pool: str
+    unbilled_tax_adjustment: str
+    closing_unbilled_tax: str
     evidence_file_id: int | None
     status: str
     journal_entry_id: int | None

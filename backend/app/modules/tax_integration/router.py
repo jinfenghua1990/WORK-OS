@@ -170,6 +170,17 @@ def cloud_voucher_push_preview(
     return preview_voucher_push(db, entity_id, period_ym)
 
 
+@router.get("/cloud-finance/parallel-test")
+def cloud_parallel_test(
+    entity_id: int,
+    period_ym: str = Query(min_length=7, max_length=7),
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(require_roles(*READ)),
+):
+    from .parallel_test import run_parallel_test
+    return run_parallel_test(db, entity_check(db, entity_id), period_ym)
+
+
 @router.get("/cloud-finance/trial-balance")
 def cloud_trial_balance(entity_id: int, period_id: int, db: Session = Depends(get_db),
                         _: CurrentUser = Depends(require_roles(*READ))):

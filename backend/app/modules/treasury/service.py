@@ -1482,8 +1482,8 @@ def _on_approve_tax_cert_change(db: Session, req: ApprovalRequest, actor: Curren
     # Input VAT transfer-out when moving from verified_deductible -> non_deductible
     if inv.direction == "input" and from_status == "verified_deductible" and to_status == "non_deductible" and abs(inv.base_tax_amount) > Decimal("0"):
         entity, base_minor = _get_entity_and_minor(db, inv.entity_id)
-        exp_acc = ledger_service.get_account_by_code(db, "6602")
-        vat_out_acc = ledger_service.get_account_by_code(db, "222104")
+        exp_acc = ledger_service.get_account_by_code(db, "5602")
+        vat_out_acc = ledger_service.get_account_by_code(db, "222100107")
         tax_abs = quantize_money(abs(inv.base_tax_amount), minor_unit=base_minor)
         je = ledger_service.create_journal_entry(
             db,
@@ -2275,7 +2275,7 @@ def create_personal_advance(
         inv = _reserve_invoice(db, inv.id, entity.id, line_amt, transfer=it.claim_mode == "ap_transfer", split_id=split_id)
         if it.claim_mode == "expense":
             if exp_acc_id is None:
-                exp_acc_id = ledger_service.get_account_by_code(db, "6602").id
+                exp_acc_id = ledger_service.get_account_by_code(db, "5602").id
             else:
                 acc = db.execute(select(Account).where(Account.id == exp_acc_id)).scalar_one_or_none()
                 if not acc or acc.category != "expense":
@@ -2558,6 +2558,10 @@ def _sum_output_invoices_for_period(
     return blue, red
 
 
+def unbilled_tax_amount(sales: Decimal, rate: Decimal) -> Decimal:
+    return quantize_money(sales * rate, minor_unit=2)
+
+
 def create_tax_reconciliation(
     db: Session,
     payload: TaxReconCreateRequest,
@@ -2712,51 +2716,9 @@ def confirm_tax_reconciliation(
     else:
         closing_pool = total_available
 
-    # Post L2 JE for unbilled output VAT adjustment (222103 未开票销项税额 <-> 222102 销项税额)
-    vat_adj = quantize_money(abs(adj) * recon.tax_rate, minor_unit=base_minor)
-    je_id: int | None = None
-    if vat_adj > Decimal("0"):
-        unbilled_vat_acc = ledger_service.get_account_by_code(db, "222103")
-        output_vat_acc = ledger_service.get_account_by_code(db, "222102")
-        # adj > 0: unbilled sales increased -> Cr 222103 (unbilled output VAT), Dr 222102 (reclass/accrual)
-        # adj < 0: prior unbilled sales invoiced now -> Dr 222103 (release unbilled VAT), Cr 222102
-        dr_acc = output_vat_acc if adj > Decimal("0") else unbilled_vat_acc
-        cr_acc = unbilled_vat_acc if adj > Decimal("0") else output_vat_acc
-        je = ledger_service.create_journal_entry(
-            db,
-            JournalEntryCreateRequest(
-                entity_id=entity.id,
-                entry_date=period_date,
-                entry_type="auto",
-                description=f"电商税务未开票余额池滚动({recon.period_ym}, 税率{recon.tax_rate}, 调整{adj})",
-                source_type="tax_reconciliation",
-                source_id=str(recon.id),
-                idempotency_key=f"tax_recon:{recon.id}",
-                evidence_file_id=ev_id,
-                lines=[
-                    JournalLineIn(
-                        account_id=dr_acc.id,
-                        memo=f"未开票销项税调节 {recon.period_ym}",
-                        currency_code=entity.base_currency,
-                        orig_debit=vat_adj,
-                        orig_credit=Decimal("0"),
-                        exchange_rate=Decimal("1.00000000"),
-                    ),
-                    JournalLineIn(
-                        account_id=cr_acc.id,
-                        memo=f"未开票销项税调节 {recon.period_ym}",
-                        currency_code=entity.base_currency,
-                        orig_debit=Decimal("0"),
-                        orig_credit=vat_adj,
-                        exchange_rate=Decimal("1.00000000"),
-                    ),
-                ],
-            ),
-            actor,
-            auto_post=True,
-            commit=False,
-        )
-        je_id = je.id
+    # Declaration offsets are tax tracking only. Revenue and output VAT are
+    # recognized by the originating transaction, never by this reconciliation.
+    je_id = None
 
     recon.evidence_file_id = ev_id
     recon.closing_unbilled_pool = closing_pool
@@ -3632,6 +3594,8 @@ def serialize_tax_reconciliations(db: Session, rows: list[TaxReconciliationPerio
             net_invoiced_excl_tax=str(quantize_money(r.net_invoiced_excl_tax, minor_unit=2)),
             unbilled_adjustment=str(quantize_money(r.unbilled_adjustment, minor_unit=2)),
             closing_unbilled_pool=str(quantize_money(r.closing_unbilled_pool, minor_unit=2)),
+            unbilled_tax_adjustment=str(unbilled_tax_amount(r.unbilled_adjustment, r.tax_rate)),
+            closing_unbilled_tax=str(unbilled_tax_amount(r.closing_unbilled_pool, r.tax_rate)),
             evidence_file_id=r.evidence_file_id,
             status=r.status,
             journal_entry_id=r.journal_entry_id,

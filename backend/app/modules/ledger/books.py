@@ -59,7 +59,7 @@ def full_account_balance_sheet(db: Session, entity_id: int, period_ym: str) -> d
             JournalLine.base_debit,
             JournalLine.base_credit,
         )
-        .join(JournalEntry, JournalEntry.id == JournalLine.journal_id)
+        .join(JournalEntry, JournalEntry.id == JournalLine.entry_id)
         .where(
             JournalEntry.entity_id == entity_id,
             JournalEntry.status == "posted",
@@ -175,7 +175,7 @@ def account_subsidiary_ledger(db: Session, entity_id: int, account_id: int, peri
             JournalLine.base_debit,
             JournalLine.base_credit,
         )
-        .join(JournalEntry, JournalEntry.id == JournalLine.journal_id)
+        .join(JournalEntry, JournalEntry.id == JournalLine.entry_id)
         .where(
             JournalEntry.entity_id == entity_id,
             JournalEntry.status == "posted",
@@ -388,7 +388,7 @@ def cash_flow_statement(db: Session, entity_id: int, period_ym: str) -> dict:
             JournalLine.base_debit,
             JournalLine.base_credit,
         )
-        .join(JournalEntry, JournalEntry.id == JournalLine.journal_id)
+        .join(JournalEntry, JournalEntry.id == JournalLine.entry_id)
         .where(
             JournalEntry.entity_id == entity_id,
             JournalEntry.status == "posted",
@@ -426,7 +426,7 @@ def cash_flow_statement(db: Session, entity_id: int, period_ym: str) -> dict:
             bucket = "经营活动"
             if any(c.startswith(("16", "17", "18")) for c in counter_codes):
                 bucket = "投资活动"
-            elif any(c.startswith(("2001", "2501", "4001", "4002")) for c in counter_codes):
+            elif any(c.startswith(("2001", "2501", "3001", "3002")) for c in counter_codes):
                 bucket = "筹资活动"
             items.append({
                 "journal_id": jid,
@@ -467,7 +467,7 @@ def export_vouchers_csv(db: Session, entity_id: int, period_ym: str) -> str:
             JournalLine.base_debit,
             JournalLine.base_credit,
         )
-        .join(JournalEntry, JournalEntry.id == JournalLine.journal_id)
+        .join(JournalEntry, JournalEntry.id == JournalLine.entry_id)
         .where(
             JournalEntry.entity_id == entity_id,
             JournalEntry.status == "posted",
@@ -496,10 +496,10 @@ def export_vouchers_csv(db: Session, entity_id: int, period_ym: str) -> str:
 
 
 def closing_pnl_preview(db: Session, entity_id: int, period_ym: str) -> dict:
-    """Preview balanced period-end P&L closing entry to 本年利润 (4103)."""
+    """Preview balanced period-end P&L closing entry to 本年利润 (3103)."""
     _, _, period_end = _period_bounds(period_ym)
     accounts = {a.id: a for a in db.scalars(select(Account)).all()}
-    profit_acc = next((a for a in accounts.values() if a.code == "4103"), None)
+    profit_acc = next((a for a in accounts.values() if a.code == "3103"), None)
     already_id = db.scalar(
         select(JournalEntry.id).where(
             JournalEntry.entity_id == entity_id,
@@ -555,7 +555,7 @@ def closing_pnl_preview(db: Session, entity_id: int, period_ym: str) -> dict:
     if already_id:
         blocker = f"本期已存在结转损益凭证（#{already_id}），请勿重复生成"
     elif not profit_acc:
-        blocker = "科目表缺少 4103（本年利润）科目，请先在科目体系中新增"
+        blocker = "科目表缺少 3103（本年利润）科目，请先在科目体系中新增"
     elif not lines:
         blocker = "本期没有可结转的收入或成本费用发生额"
     return {

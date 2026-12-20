@@ -1,0 +1,301 @@
+"""Unified monthly close readiness & anomaly alerts (zero migration, read-only)."""
+from __future__ import annotations
+
+import calendar
+from datetime import date
+from decimal import Decimal
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.core.errors import AppError
+from app.modules.coffee.models import GoodsReceipt, SalesOrderLedger
+from app.modules.ledger.models import JournalEntry, SubledgerItem
+from app.modules.treasury.models import BankTransaction, Invoice
+
+
+def _period_bounds(period_ym: str) -> tuple[date, date]:
+    try:
+        y_s, m_s = period_ym.strip().split("-")
+        y, m = int(y_s), int(m_s)
+        if not (1900 <= y <= 2100 and 1 <= m <= 12):
+            raise ValueError
+    except ValueError as exc:
+        raise AppError("PERIOD_INVALID", "会计期间格式应为 YYYY-MM", status_code=422) from exc
+    return date(y, m, 1), date(y, m, calendar.monthrange(y, m)[1])
+
+
+def get_close_readiness(db: Session, entity_id: int, period_ym: str) -> dict:
+    period = period_ym.strip()
+    start, end = _period_bounds(period)
+    today = date.today()
+
+    checks: list[dict] = []
+
+    def add_check(
+        key: str,
+        category: str,
+        title: str,
+        count: int,
+        severity_if_nonzero: str,
+        detail: str,
+        target_path: str,
+    ) -> None:
+        status = "ok" if count == 0 else severity_if_nonzero
+        checks.append(
+            {
+                "key": key,
+                "category": category,
+                "title": title,
+                "count": count,
+                "status": status,
+                "detail": detail,
+                "target_path": target_path,
+            }
+        )
+
+    # 1. Draft vouchers in period
+    draft_count = int(
+        db.scalar(
+            select(func.count(JournalEntry.id)).where(
+                JournalEntry.entity_id == entity_id,
+                JournalEntry.period_ym == period,
+                JournalEntry.status == "draft",
+            )
+        )
+        or 0
+    )
+    add_check(
+        "draft_vouchers",
+        "会计凭证",
+        "未记账草稿凭证",
+        draft_count,
+        "warning",
+        f"当期有 {draft_count} 张草稿凭证待审核记账。" if draft_count else "当期无待记账草稿凭证。",
+        "/yct/accounting",
+    )
+
+    # 2. Unbalanced vouchers in period (non-reversed)
+    unbalanced_count = int(
+        db.scalar(
+            select(func.count(JournalEntry.id)).where(
+                JournalEntry.entity_id == entity_id,
+                JournalEntry.period_ym == period,
+                JournalEntry.status != "reversed",
+                JournalEntry.total_base_debit != JournalEntry.total_base_credit,
+            )
+        )
+        or 0
+    )
+    add_check(
+        "unbalanced_vouchers",
+        "会计凭证",
+        "借贷不平衡凭证",
+        unbalanced_count,
+        "error",
+        f"发现 {unbalanced_count} 张借贷不平衡凭证，需修正后方可关账。" if unbalanced_count else "全部凭证借贷平衡。",
+        "/yct/accounting",
+    )
+
+    # 3. Unlinked red-ink invoices in period
+    unlinked_red_count = int(
+        db.scalar(
+            select(func.count(Invoice.id)).where(
+                Invoice.entity_id == entity_id,
+                Invoice.period_ym == period,
+                Invoice.is_red.is_(True),
+                Invoice.original_invoice_id.is_(None),
+            )
+        )
+        or 0
+    )
+    add_check(
+        "unlinked_red_invoices",
+        "发票中心",
+        "未关联原蓝票的红字发票",
+        unlinked_red_count,
+        "warning",
+        f"当期有 {unlinked_red_count} 张红字发票未关联原蓝字发票。" if unlinked_red_count else "红字发票均已关联原蓝票。",
+        "/yct/invoices",
+    )
+
+    # 4. Pending input invoices in period
+    pending_input_count = int(
+        db.scalar(
+            select(func.count(Invoice.id)).where(
+                Invoice.entity_id == entity_id,
+                Invoice.period_ym == period,
+                Invoice.direction == "input",
+                Invoice.tax_status == "pending",
+            )
+        )
+        or 0
+    )
+    add_check(
+        "pending_input_invoices",
+        "发票与税务",
+        "待认证进项发票",
+        pending_input_count,
+        "warning",
+        f"当期有 {pending_input_count} 张进项发票处于待认证状态。" if pending_input_count else "当期无待认证进项发票。",
+        "/yct/tax",
+    )
+
+    # 5. Unclaimed bank transactions in period
+    unclaimed_bank_count = int(
+        db.scalar(
+            select(func.count(BankTransaction.id)).where(
+                BankTransaction.entity_id == entity_id,
+                BankTransaction.period_ym == period,
+                BankTransaction.claim_status == "unclaimed",
+            )
+        )
+        or 0
+    )
+    add_check(
+        "unclaimed_bank_tx",
+        "资金与财务",
+        "未认领银行流水",
+        unclaimed_bank_count,
+        "warning",
+        f"当期有 {unclaimed_bank_count} 笔银行流水尚未认领。" if unclaimed_bank_count else "当期银行流水已全部处理。",
+        "/yct/finance",
+    )
+
+    # 6. Overdue open subledger items
+    overdue_ar_ap_count = int(
+        db.scalar(
+            select(func.count(SubledgerItem.id)).where(
+                SubledgerItem.entity_id == entity_id,
+                SubledgerItem.status.in_(("open", "partial")),
+                SubledgerItem.due_date.is_not(None),
+                SubledgerItem.due_date < today,
+            )
+        )
+        or 0
+    )
+    add_check(
+        "overdue_subledger",
+        "往来管理",
+        "已逾期未结应收应付",
+        overdue_ar_ap_count,
+        "warning",
+        f"共有 {overdue_ar_ap_count} 笔往来单据已逾期未结清。" if overdue_ar_ap_count else "当前无逾期未结往来。",
+        "/yct/finance",
+    )
+
+    # 7. Smart voucher coverage check
+    sales_count = int(
+        db.scalar(
+            select(func.count(SalesOrderLedger.id)).where(
+                SalesOrderLedger.entity_id == entity_id,
+                SalesOrderLedger.order_date >= start,
+                SalesOrderLedger.order_date <= end,
+                SalesOrderLedger.dispatch_status != "skipped_cancelled",
+            )
+        )
+        or 0
+    )
+    has_smart_sales = bool(
+        db.scalar(
+            select(JournalEntry.id).where(
+                JournalEntry.entity_id == entity_id,
+                JournalEntry.period_ym == period,
+                JournalEntry.source_type == "smart_sales",
+                JournalEntry.status != "reversed",
+            ).limit(1)
+        )
+    )
+    missing_sales_voucher = 1 if (sales_count > 0 and not has_smart_sales) else 0
+    add_check(
+        "smart_sales_voucher",
+        "智能制证",
+        "当期销售收入汇总凭证",
+        missing_sales_voucher,
+        "warning",
+        f"当期有 {sales_count} 笔有效销售单，尚未生成智能销售凭证。" if missing_sales_voucher else "无需补生成或已生成销售凭证。",
+        "/yct/accounting",
+    )
+
+    receipt_count = int(
+        db.scalar(
+            select(func.count(GoodsReceipt.id)).where(
+                GoodsReceipt.entity_id == entity_id,
+                GoodsReceipt.period_ym == period,
+                GoodsReceipt.status == "posted",
+            )
+        )
+        or 0
+    )
+    has_smart_purchase = bool(
+        db.scalar(
+            select(JournalEntry.id).where(
+                JournalEntry.entity_id == entity_id,
+                JournalEntry.period_ym == period,
+                JournalEntry.source_type == "smart_purchase",
+                JournalEntry.status != "reversed",
+            ).limit(1)
+        )
+    )
+    missing_purchase_voucher = 1 if (receipt_count > 0 and not has_smart_purchase) else 0
+    add_check(
+        "smart_purchase_voucher",
+        "智能制证",
+        "当期采购入库汇总凭证",
+        missing_purchase_voucher,
+        "warning",
+        f"当期有 {receipt_count} 张已过账入库单，尚未生成智能采购凭证。" if missing_purchase_voucher else "无需补生成或已生成采购凭证。",
+        "/yct/accounting",
+    )
+
+    # 8. P&L closing check
+    has_closing_pnl = bool(
+        db.scalar(
+            select(JournalEntry.id).where(
+                JournalEntry.entity_id == entity_id,
+                JournalEntry.period_ym == period,
+                JournalEntry.source_type == "closing_pnl",
+                JournalEntry.status != "reversed",
+            ).limit(1)
+        )
+    )
+    posted_count = int(
+        db.scalar(
+            select(func.count(JournalEntry.id)).where(
+                JournalEntry.entity_id == entity_id,
+                JournalEntry.period_ym == period,
+                JournalEntry.status == "posted",
+            )
+        )
+        or 0
+    )
+    missing_closing = 1 if (posted_count > 0 and not has_closing_pnl) else 0
+    add_check(
+        "closing_pnl",
+        "期末处理",
+        "期末损益结转凭证",
+        missing_closing,
+        "warning",
+        f"当期已有 {posted_count} 张已记账凭证，尚未执行损益结转。" if missing_closing else "损益结转已完成或当期无已记账凭证。",
+        "/yct/accounting",
+    )
+
+    error_count = sum(1 for c in checks if c["status"] == "error")
+    warning_count = sum(1 for c in checks if c["status"] == "warning")
+    ok_count = sum(1 for c in checks if c["status"] == "ok")
+    total_checks = len(checks)
+    score = int(round((ok_count / total_checks) * 100)) if total_checks else 100
+
+    return {
+        "entity_id": entity_id,
+        "period_ym": period,
+        "ready_to_close": error_count == 0 and warning_count == 0,
+        "score": score,
+        "summary": {
+            "total": total_checks,
+            "ok": ok_count,
+            "warning": warning_count,
+            "error": error_count,
+        },
+        "checks": checks,
+    }

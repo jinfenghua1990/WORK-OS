@@ -1,5 +1,7 @@
+import { useLocation } from "react-router-dom";
+import { accountingPath, accountingTab, accountingTabs } from "./accountingTabs";
 import { useEffect, useState } from "react";
-import { Alert, Card, Descriptions, Select, Space, Tabs, Tag } from "antd";
+import { Alert, Card, Select, Space, Table, Tabs, Tag } from "antd";
 import { l1Api, type EntityItem, type UserProfile } from "../../shared/api/l1";
 import { CockpitPage } from "../overview/OverviewAndPlannedViews";
 import { CoffeeCostProfitAnalyticsPage } from "../coffee/CoffeeAnalyticsPages";
@@ -19,6 +21,9 @@ import LemonFinancePage from "../treasury/LemonFinancePage";
 import LemonInvoicePage from "../treasury/LemonInvoicePage";
 import VoucherPushPreviewPanel from "../treasury/VoucherPushPreviewPanel";
 import InvoiceAnomaliesPanel from "../treasury/InvoiceAnomaliesPanel";
+import VatSummaryPanel from "../treasury/VatSummaryPanel";
+import CloseReadinessPanel from "../ledger/CloseReadinessPanel";
+import ParallelTestPanel from "../treasury/ParallelTestPanel";
 
 interface YctProps {
   path: string;
@@ -30,6 +35,9 @@ interface YctProps {
 const FINANCE_READ_ROLES = ["owner", "finance_approver", "finance_clerk", "auditor", "viewer"];
 
 export default function YctWorkspace({ path, currentUser, onNavigate, onNotify }: YctProps) {
+  const { search } = useLocation();
+  const tab = new URLSearchParams(search).get("tab");
+  const switchTab = (key: string) => onNavigate(path.split("?")[0] + "?tab=" + key);
   const canViewFinance = currentUser.roles.some((r) => FINANCE_READ_ROLES.includes(r));
   const canImportInvoice = currentUser.roles.some((r) => ["owner", "finance_approver", "finance_clerk"].includes(r));
   const clean = path.replace(/\/+$/, "") || "/yct/overview";
@@ -69,7 +77,7 @@ export default function YctWorkspace({ path, currentUser, onNavigate, onNotify }
           description="以下数据直接读取现有业务与财务接口，不重复录单；原有 13 个一级菜单全部保留。"
         />
         <Tabs
-          defaultActiveKey="cockpit"
+          activeKey={tab || "cockpit"} onChange={switchTab}
           items={[
             { key: "cockpit", label: "经营总览", children: <CockpitPage onNavigate={onNavigate} /> },
             {
@@ -81,6 +89,11 @@ export default function YctWorkspace({ path, currentUser, onNavigate, onNotify }
               key: "monthly",
               label: "月度结算与异常",
               children: <FinancialReconciliationPage path="/finance-reconciliation/monthly" onNavigate={onNavigate} />,
+            },
+            {
+              key: "close-readiness",
+              label: "关账检查与预警",
+              children: <CloseReadinessPanel onNavigate={onNavigate} />,
             },
           ]}
         />
@@ -98,7 +111,7 @@ export default function YctWorkspace({ path, currentUser, onNavigate, onNotify }
           description="柠檬云 Skill 已实测支持读取云财务已有进/销项发票与核对金额一致；主动向税局采票目前不在 Skill 动作清单内。"
         />
         <Tabs
-          defaultActiveKey="input"
+          activeKey={tab || "input"} onChange={switchTab}
           items={[
             {
               key: "input",
@@ -171,7 +184,7 @@ export default function YctWorkspace({ path, currentUser, onNavigate, onNotify }
   if (clean === "/yct/finance") {
     return (
       <Tabs
-        defaultActiveKey="bank"
+        activeKey={tab || "bank"} onChange={switchTab}
         items={[
           {
             key: "bank",
@@ -214,46 +227,20 @@ export default function YctWorkspace({ path, currentUser, onNavigate, onNotify }
   }
 
   if (clean === "/yct/accounting") {
+    const pages = {
+      journals: <JournalsPage currentUser={currentUser} onNotify={onNotify} onNavigate={onNavigate} />,
+      historical: <HistoricalVouchersPage currentUser={currentUser} onNotify={onNotify} />,
+      books: <AccountingBooksPage />,
+      trial: <TrialBalancePage />,
+      subledger: <SubledgerPage currentUser={currentUser} onNotify={onNotify} onNavigate={onNavigate} />,
+      accounts: <AccountsAndPeriodsPage currentUser={currentUser} onNotify={onNotify} onNavigate={onNavigate} />,
+      approvals: <ApprovalsAndClosePage currentUser={currentUser} onNotify={onNotify} onNavigate={onNavigate} />,
+    };
     return (
       <Tabs
-        defaultActiveKey="journals"
-        items={[
-          {
-            key: "journals",
-            label: "凭证与总分类账",
-            children: <JournalsPage currentUser={currentUser} onNotify={onNotify} onNavigate={onNavigate} />,
-          },
-          {
-            key: "historical",
-            label: "历史凭证核对",
-            children: <HistoricalVouchersPage currentUser={currentUser} onNotify={onNotify} />,
-          },
-          {
-            key: "books",
-            label: "完整科目余额表与明细账",
-            children: <AccountingBooksPage />,
-          },
-          {
-            key: "trial",
-            label: "科目发生额试算表",
-            children: <TrialBalancePage />,
-          },
-          {
-            key: "subledger",
-            label: "应收应付核销",
-            children: <SubledgerPage currentUser={currentUser} onNotify={onNotify} onNavigate={onNavigate} />,
-          },
-          {
-            key: "accounts",
-            label: "科目体系与期间",
-            children: <AccountsAndPeriodsPage currentUser={currentUser} onNotify={onNotify} onNavigate={onNavigate} />,
-          },
-          {
-            key: "approvals",
-            label: "双人审批与关账",
-            children: <ApprovalsAndClosePage currentUser={currentUser} onNotify={onNotify} onNavigate={onNavigate} />,
-          },
-        ]}
+        activeKey={accountingTab(search)}
+        onChange={key => onNavigate(accountingPath(key))}
+        items={accountingTabs.map(tab => ({ ...tab, children: pages[tab.key] }))}
       />
     );
   }
@@ -261,8 +248,13 @@ export default function YctWorkspace({ path, currentUser, onNavigate, onNotify }
   if (clean === "/yct/tax") {
     return (
       <Tabs
-        defaultActiveKey="tax-recon"
+        activeKey={tab || "tax-recon"} onChange={switchTab}
         items={[
+          {
+            key: "vat-summary",
+            label: "增值税与附加税底稿",
+            children: <VatSummaryPanel />,
+          },
           {
             key: "tax-recon",
             label: "未开票与税务对账",
@@ -280,7 +272,7 @@ export default function YctWorkspace({ path, currentUser, onNavigate, onNotify }
 
   return (
     <Tabs
-      defaultActiveKey="lemon-finance"
+      activeKey={tab || "lemon-finance"} onChange={switchTab}
       items={[
         {
           key: "lemon-finance",
@@ -298,36 +290,88 @@ export default function YctWorkspace({ path, currentUser, onNavigate, onNotify }
           children: <VoucherPushPreviewPanel />,
         },
         {
+          key: "parallel-test",
+          label: "自动化测试与对账",
+          children: <ParallelTestPanel />,
+        },
+        {
           key: "skill-matrix",
-          label: "Skill 实测状态（P0）",
+          label: "Skill 实测状态（5 项）",
           children: (
-            <Card size="small" title="柠檬云 Skill 实测能力与接入边界">
-              <Descriptions size="small" bordered column={1}>
-                <Descriptions.Item label="云财务 · 会计期间读取">
-                  <Tag color="success">正式站实测通过</Tag> 2026-12-19 返回 58 个期间（2022-01 ~ 2026-10）
-                </Descriptions.Item>
-                <Descriptions.Item label="云财务 · 科目余额表">
-                  <Tag color="success">正式站实测通过</Tag> 2026-10 返回 51 行（50 个科目 + 合计行，借贷平衡 <code>239,531.63</code>）
-                </Descriptions.Item>
-                <Descriptions.Item label="云财务 · 已有进/销项发票读取">
-                  <Tag color="success">正式站实测通过</Tag> 2026-10 进项 3 张、销项 10 张，全部与本地核对一致
-                </Descriptions.Item>
-                <Descriptions.Item label="云财务 · 凭证列表查询">
-                  <Tag color="success">正式站实测通过</Tag> 2026-09 返回 14 张凭证；2026-10 返回 0 张（与本期发生 0.00 一致）
-                </Descriptions.Item>
-                <Descriptions.Item label="主动向税局采票">
-                  <Tag color="default">Skill 清单不支持</Tag> <code>acc</code> 与 <code>invoice</code> 均无主动采票指令，需通过云财务同步已有票或手工导入
-                </Descriptions.Item>
-                <Descriptions.Item label="云财务 · 凭证草稿写入">
-                  <Tag color="processing">Skill 支持 / 未启用</Tag> 含 <code>voucher-draft-create</code> / <code>save</code> / <code>submit</code>，需完成科目映射与授权后启用
-                </Descriptions.Item>
-                <Descriptions.Item label="云发票 · 正式数电开票">
-                  <Tag color="warning">本地预览 / 未接通</Tag> 含 <code>invoice-save-draft</code>、<code>invoice-issue</code>（需独立开票授权与幂等确认）
-                </Descriptions.Item>
-                <Descriptions.Item label="银行日记账查询">
-                  <Tag color="default">待确认授权</Tag> 此前返回 403，目前以手动上传银行流水为主
-                </Descriptions.Item>
-              </Descriptions>
+            <Card size="small" title="柠檬云 5 大 Skill 接入与实测总表">
+              <Table<{ id: number; name: string; status: string; color: string; details: string[] }>
+                size="small"
+                rowKey="id"
+                pagination={false}
+                dataSource={[
+                  {
+                    id: 1,
+                    name: "云财务 Skill（acc · 152 动作）",
+                    status: "已接入 / 只读实测通过",
+                    color: "success",
+                    details: [
+                      "会计期间读取：2026-12-19 实测返回 58 个期间（2022-01 ~ 2026-10）",
+                      "科目余额表：2026-10 返回 51 行（50 个科目 + 合计行，借贷平衡 239,531.63）",
+                      "已有进/销项发票读取：2026-10 进项 3 张、销项 10 张，与本地核对一致",
+                      "凭证列表查询：2026-09 返回 14 张；2026-10 返回 0 张",
+                      "凭证草稿写入（voucher-draft-create / save / submit）：Skill 支持，未启用",
+                      "银行日记账查询：此前返回 403，目前以手动上传银行流水为主",
+                    ],
+                  },
+                  {
+                    id: 2,
+                    name: "云发票 Skill（invoice · 14 动作）",
+                    status: "已查验清单 / 本地预览",
+                    color: "warning",
+                    details: [
+                      "正式数电开票（invoice-save-draft / invoice-issue）：本地预览，未接通",
+                      "主动向税局采票：acc 与 invoice 均无主动采票指令，需通过云财务同步已有票或手工导入",
+                    ],
+                  },
+                  {
+                    id: 3,
+                    name: "发票查验 / 查重与发票风险 Skill",
+                    status: "待接入 / 未实测",
+                    color: "default",
+                    details: ["计划用于发票真伪查验、重复检查与企业发票风险识别；目前由本地统一发票池查重与红冲核销台兜底"],
+                  },
+                  {
+                    id: 4,
+                    name: "税务风险 / 报税辅助 Skill",
+                    status: "待接入 / 未实测",
+                    color: "default",
+                    details: ["计划用于企业税务风险检查与申报前校验；目前未开通或未完成实测"],
+                  },
+                  {
+                    id: 5,
+                    name: "报销整理 / 财税咨询 Skill",
+                    status: "待接入 / 未实测",
+                    color: "default",
+                    details: ["计划用于报销凭证整理与财税辅助分析；目前由 WORK-OS 本地个人垫付报销与费用管理模块承担"],
+                  },
+                ]}
+                columns={[
+                  { title: "序号", dataIndex: "id", width: 60, align: "center" },
+                  { title: "Skill 名称", dataIndex: "name", width: 260 },
+                  {
+                    title: "接入状态",
+                    dataIndex: "status",
+                    width: 170,
+                    render: (v: string, r: { color: string }) => <Tag color={r.color}>{v}</Tag>,
+                  },
+                  {
+                    title: "能力范围与实测明细",
+                    dataIndex: "details",
+                    render: (items: string[]) => (
+                      <ul style={{ margin: 0, paddingLeft: 18 }}>
+                        {items.map((line, i) => (
+                          <li key={i}>{line}</li>
+                        ))}
+                      </ul>
+                    ),
+                  },
+                ]}
+              />
             </Card>
           ),
         },

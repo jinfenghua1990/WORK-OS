@@ -9,6 +9,7 @@ from typing import Any
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
+from app.modules.ledger.account_codes import is_forbidden, FX_DIFFERENCE
 from app.core.errors import AppError
 from app.core.precision import assert_balanced, quantize_money, quantize_rate
 from app.modules.evidence.models import EvidenceFile, EvidenceLink, ImportBatch
@@ -189,6 +190,8 @@ def ensure_period_open(db: Session, entity_id: int, target_date: date) -> Accoun
 
 def create_account(db: Session, payload: AccountCreateRequest, actor: CurrentUser) -> Account:
     code = payload.code.strip()
+    if is_forbidden(code):
+        raise AppError("INVALID_ACCOUNT_STANDARD", f"小企业会计准则禁止使用科目 {code}", status_code=400)
     if db.execute(select(Account).where(Account.code == code)).scalar_one_or_none():
         raise AppError("DUPLICATE_ACCOUNT_CODE", f"会计科目编码 {code} 已存在", status_code=409)
     acc = Account(
@@ -435,6 +438,8 @@ def _build_journal_lines_models(
 
     for idx, ln in enumerate(lines_in, start=1):
         acc = accounts[ln.account_id]
+        if is_forbidden(acc.code):
+            raise AppError("INVALID_ACCOUNT_STANDARD", f"科目 {acc.code} 不符合当前准则", status_code=409)
         if not acc.is_active:
             raise AppError("ACCOUNT_INACTIVE", f"第 {idx} 行会计科目 {acc.code} ({acc.name}) 已停用", status_code=400)
         curr = ln.currency_code.strip().upper()
@@ -607,6 +612,10 @@ def _post_journal_entry_internal(db: Session, entry: JournalEntry, actor: Curren
     if len(lines) < 2:
         raise AppError("INSUFFICIENT_JOURNAL_LINES", "凭证至少需要 2 条分录行", status_code=409)
 
+    account_ids = {line.account_id for line in lines}
+    bad = db.scalars(select(Account).where(Account.id.in_(account_ids))).all()
+    if any(is_forbidden(a.code) or not a.is_active for a in bad):
+        raise AppError("INVALID_ACCOUNT_STANDARD", "凭证含禁用或停用科目，拒绝过账", status_code=409)
     try:
         tot_d, tot_c = assert_balanced(
             [ln.base_debit for ln in lines],
@@ -1079,7 +1088,7 @@ def create_subledger_item(
 
     journal_id: int | None = None
     if payload.auto_post_journal:
-        default_counter = "6001" if payload.item_type in {"ar", "advance_in"} else "6602"
+        default_counter = "5001" if payload.item_type in {"ar", "advance_in"} else "5602"
         counter_acc = _resolve_account_by_id_or_code(db, payload.counter_account_id, default_counter)
         is_debit_normal = payload.item_type in DEBIT_NORMAL_SUBLEDGER
         lines = [
@@ -1220,12 +1229,12 @@ def settle_subledger_item(
     bank_base = quantize_money(settled_orig * settle_rate, minor_unit=base_minor, field_name="bank_base_amount")
 
     is_debit_normal = item.item_type in DEBIT_NORMAL_SUBLEDGER
-    # Convention: realized_fx_diff > 0 is FX GAIN (Credit 660302); < 0 is FX LOSS (Debit 660302)
+    # Convention: realized_fx_diff > 0 is FX GAIN (Credit 5603003); < 0 is FX LOSS (Debit 5603003)
     realized_fx = (bank_base - book_base) if is_debit_normal else (book_base - bank_base)
     realized_fx = quantize_money(realized_fx, minor_unit=base_minor)
 
     cash_acc = _resolve_account_by_id_or_code(db, payload.cash_account_id, "1002")
-    fx_acc = _resolve_account_by_id_or_code(db, payload.fx_account_id, "660302") if realized_fx != Decimal("0") else None
+    fx_acc = _resolve_account_by_id_or_code(db, payload.fx_account_id, FX_DIFFERENCE) if realized_fx != Decimal("0") else None
 
     # Build strictly balanced settlement journal entry (all base lines sum equal)
     now = datetime.now(timezone.utc)

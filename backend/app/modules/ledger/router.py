@@ -202,6 +202,17 @@ def ar_ap_aging(
     return get_ar_ap_aging(db, entity_id=entity_id, item_type=item_type, as_of=ref_date)
 
 
+@router.get("/books/close-readiness")
+def close_readiness(
+    entity_id: int = Query(...),
+    period_ym: str = Query(pattern=r"^\d{4}-\d{2}$"),
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(require_roles(*LEDGER_READ_ROLES)),
+) -> dict:
+    from app.modules.ledger.close_readiness import get_close_readiness
+    return get_close_readiness(db, entity_id=entity_id, period_ym=period_ym)
+
+
 # ---- Chart of Accounts ----
 
 @router.get("/accounts", response_model=list[AccountOut])

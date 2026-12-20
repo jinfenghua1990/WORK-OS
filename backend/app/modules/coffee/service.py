@@ -621,7 +621,7 @@ def outbound_inventory(db: Session, payload: InventoryOutboundRequest, actor: Cu
     )
 
     if payload.post_gl_cogs and cost_total > Decimal("0"):
-        cogs_acc = ledger_service.get_account_by_code(db, "6401")
+        cogs_acc = ledger_service.get_account_by_code(db, "5401")
         inv_acc = ledger_service.get_account_by_code(db, "1405" if item.item_type == "finished" else "1403")
         je = ledger_service.create_journal_entry(
             db,
@@ -1059,7 +1059,7 @@ def confirm_goods_receipt(
         gr.subledger_item_id = sl.id
 
     if pkg_cost_sum > Decimal("0"):
-        pkg_exp_acc = ledger_service.get_account_by_code(db, "660101")
+        pkg_exp_acc = ledger_service.get_account_by_code(db, "5601013")
         raw_acc = ledger_service.get_account_by_code(db, "1403")
         pkg_je = ledger_service.create_journal_entry(
             db,
@@ -1199,7 +1199,7 @@ def confirm_stocktake(db: Session, stocktake_id: int, actor: CurrentUser) -> Sto
     items = {it.id: it for it in db.execute(select(Item).where(Item.id.in_([l.item_id for l in lines]))).scalars().all()}
 
     je_lines: list[JournalLineIn] = []
-    mgmt_acc = ledger_service.get_account_by_code(db, "6602")
+    mgmt_acc = ledger_service.get_account_by_code(db, "5602")
 
     lock_stock(db, entity.id, st.warehouse_id)
     balances = dict(db.execute(select(InventoryMovement.item_id, func.sum(InventoryMovement.qty_delta))
@@ -2195,7 +2195,7 @@ def dispatch_sales_orders(
     existing = set(db.scalars(select(InventoryMovement.source_id).where(
         InventoryMovement.entity_id == entity.id, InventoryMovement.source_type == "sales_order",
         InventoryMovement.source_id.in_([str(order.id) for order in orders]))))
-    cogs_acc = ledger_service.get_account_by_code(db, "6401")
+    cogs_acc = ledger_service.get_account_by_code(db, "5401")
     inv_finished_acc = ledger_service.get_account_by_code(db, "1405")
     inv_non_finished_acc: Account | None = None
 

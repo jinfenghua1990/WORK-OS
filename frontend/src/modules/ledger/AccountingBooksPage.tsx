@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useState } from "react";
-import { Alert, Button, Card, Input, Modal, Select, Space, Table, Tabs, Tag, message } from "antd";
+import { useSearchParams } from "react-router-dom";
+import { openingTrial, downloadBook } from "./bookTools";
+import { useRef, useEffect, useState } from "react";
+import { Alert, Button, Card, Input, Modal, Select, Space, Spin, Table, Tabs, Tag, message } from "antd";
 import { apiFetch } from "../../shared/api/client";
 import { l1Api, type EntityItem } from "../../shared/api/l1";
 
-type AccountOption = { id: number; code: string; name: string; category: string };
+type AccountOption = { id: number; code: string; name: string; category: string; is_active: boolean };
 type BalanceRow = {
   account_id: number;
   account_code: string;
@@ -76,6 +78,7 @@ type FinancialStatementsResult = {
     assets_ending_total: string;
     liabilities_ending_total: string;
     equity_ending_total: string;
+    liab_equity_opening_total: string;
     liab_equity_ending_total: string;
     balanced: boolean;
   };
@@ -106,7 +109,16 @@ export default function AccountingBooksPage() {
   const [periodYm, setPeriodYm] = useState(currentYm);
   const [accounts, setAccounts] = useState<AccountOption[]>([]);
   const [accountId, setAccountId] = useState<number>();
-  const [activeTab, setActiveTab] = useState("balance");
+  const [params, setParams] = useSearchParams();
+  const book = params.get("book") ?? "";
+  const activeTab = ["ledger", "statements", "cashflow"].includes(book) ? book : "balance";
+  const setActiveTab = (key: string) => {
+    const next = new URLSearchParams(params);
+    next.set("tab", "books");
+    next.delete("entry");
+    next.set("book", key);
+    setParams(next);
+  };
   const [balanceData, setBalanceData] = useState<BalanceSheetResult | null>(null);
   const [ledgerData, setLedgerData] = useState<AccountLedgerResult | null>(null);
   const [fsData, setFsData] = useState<FinancialStatementsResult | null>(null);
@@ -148,12 +160,56 @@ export default function AccountingBooksPage() {
   const [openingDraft, setOpeningDraft] = useState<Record<number, { debit: string; credit: string }>>({});
   const [openingBusy, setOpeningBusy] = useState(false);
 
+  function closeEntry(kind: "smart" | "opening") {
+    if (kind === "smart") setSmartOpen(false);
+    else setOpeningOpen(false);
+    if (params.get("entry") !== kind || window.location.search !== "?" + params.toString()) return;
+    const next = new URLSearchParams(params);
+    next.delete("entry");
+    setParams(next, {replace: true});
+  }
+  async function previewSmart() {
+    if (!entityId || !periodYm) return;
+    setSmartBusy(true);
+    setSmartOpen(true);
+    setSmartPlan(null);
+    try {
+      const qs = new URLSearchParams({ entity_id: String(entityId), period_ym: periodYm, kind: "all" });
+      setSmartPlan(await apiFetch(`/api/v1/ledger/smart-vouchers/preview?${qs}`));
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : "智能凭证预览失败");
+      closeEntry("smart");
+    } finally {
+      setSmartBusy(false);
+    }
+  }
+  const entry = params.get("entry");
+  const entryHandled = useRef<string | null>(null);
   useEffect(() => {
+    if (entryHandled.current !== entry) {
+      if (entryHandled.current === "smart") setSmartOpen(false);
+      if (entryHandled.current === "opening") setOpeningOpen(false);
+      entryHandled.current = null;
+    }
+    if (!entry || !periodYm) return;
+    if (!entityId || entryHandled.current === entry) return;
+    if (entry === "opening") {
+      if (!accounts.some(a => a.is_active)) return;
+      setOpeningOpen(true);
+    }
+    if (entry === "smart") void previewSmart();
+    entryHandled.current = entry;
+  }, [entry, entityId, accounts, periodYm]);
+
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    setError("");
     let active = true;
     Promise.all([l1Api.entities(), apiFetch<AccountOption[]>("/api/v1/ledger/accounts")])
       .then(([ents, accs]) => {
         if (!active) return;
         const list = ents.filter((e) => e.is_active);
+        if (!list.length) throw new Error("没有可用经营主体，请检查主体权限");
         setEntities(list);
         setEntityId(list[0]?.id);
         setAccounts(accs);
@@ -165,89 +221,97 @@ export default function AccountingBooksPage() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [attempt]);
 
-  const loadBalance = useCallback(async () => {
-    if (!entityId || !periodYm) return;
-    setLoading(true);
-    setError("");
-    try {
-      const qs = new URLSearchParams({ entity_id: String(entityId), period_ym: periodYm });
-      setBalanceData(await apiFetch<BalanceSheetResult>(`/api/v1/ledger/books/balance-sheet?${qs}`));
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "科目余额表加载失败");
-    } finally {
-      setLoading(false);
-    }
-  }, [entityId, periodYm]);
-
-  const loadAccountLedger = useCallback(async () => {
-    if (!entityId || !accountId || !periodYm) return;
-    setLoading(true);
-    setError("");
-    try {
-      const qs = new URLSearchParams({
-        entity_id: String(entityId),
-        account_id: String(accountId),
-        period_ym: periodYm,
-      });
-      setLedgerData(await apiFetch<AccountLedgerResult>(`/api/v1/ledger/books/account-ledger?${qs}`));
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "明细账加载失败");
-    } finally {
-      setLoading(false);
-    }
-  }, [entityId, accountId, periodYm]);
-
-  const loadStatements = useCallback(async () => {
-    if (!entityId || !periodYm) return;
-    setLoading(true);
-    setError("");
-    try {
-      const qs = new URLSearchParams({ entity_id: String(entityId), period_ym: periodYm });
-      setFsData(await apiFetch<FinancialStatementsResult>(`/api/v1/ledger/books/financial-statements?${qs}`));
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "财务报表加载失败");
-    } finally {
-      setLoading(false);
-    }
-  }, [entityId, periodYm]);
-
-  const loadCashFlow = useCallback(async () => {
-    if (!entityId || !periodYm) return;
-    setLoading(true);
-    setError("");
-    try {
-      const qs = new URLSearchParams({ entity_id: String(entityId), period_ym: periodYm });
-      setCfData(await apiFetch(`/api/v1/ledger/books/cash-flow?${qs}`));
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "现金流量表加载失败");
-    } finally {
-      setLoading(false);
-    }
-  }, [entityId, periodYm]);
-
+  const [revision, setRevision] = useState(0);
+  const refresh = () => entityId ? setRevision(n => n + 1) : setAttempt(n => n + 1);
+  const request = useRef(0);
+  const scope = [entityId, periodYm, activeTab, accountId, revision].join("/");
+  const [loadedScope, setLoadedScope] = useState("");
   useEffect(() => {
-    if (activeTab === "balance") void loadBalance();
-    if (activeTab === "ledger") void loadAccountLedger();
-    if (activeTab === "statements") void loadStatements();
-    if (activeTab === "cashflow") void loadCashFlow();
-  }, [activeTab, loadBalance, loadAccountLedger, loadStatements, loadCashFlow]);
+    if (!entityId) return;
+    const id = ++request.current;
+    setBalanceData(null);
+    setLedgerData(null);
+    setFsData(null);
+    setCfData(null);
+    setError("");
+    if (!periodYm || (activeTab === "ledger" && !accountId)) {
+      setLoading(false);
+      setError(!periodYm ? "请选择会计期间" : "请选择科目");
+      return;
+    }
+    setLoading(true);
+    const qs = new URLSearchParams({ entity_id: String(entityId), period_ym: periodYm });
+    if (activeTab === "ledger") qs.set("account_id", String(accountId));
+    async function read<T>(path: string, apply: (result: T) => void) {
+      try {
+        const result = await apiFetch<T>(`/api/v1/ledger/books/${path}?${qs}`);
+        if (id !== request.current) return;
+        apply(result);
+        setLoadedScope(scope);
+      } catch (e) {
+        if (id === request.current) setError(e instanceof Error ? e.message : "账表加载失败，请重试");
+      } finally {
+        if (id === request.current) setLoading(false);
+      }
+    }
+    switch (activeTab) {
+      case "ledger": void read<AccountLedgerResult>("account-ledger", setLedgerData); break;
+      case "statements": void read<FinancialStatementsResult>("financial-statements", setFsData); break;
+      case "cashflow": void read<NonNullable<typeof cfData>>("cash-flow", setCfData); break;
+      default: void read<BalanceSheetResult>("balance-sheet", setBalanceData);
+    }
+    return () => { request.current++; };
+  }, [scope, activeTab, entityId, accountId, periodYm]);
 
-  const openingLines = accounts
-    .map((a) => {
-      const d = Number(openingDraft[a.id]?.debit || 0);
-      const c = Number(openingDraft[a.id]?.credit || 0);
-      return { account_id: a.id, debit: Number.isFinite(d) && d > 0 ? d : 0, credit: Number.isFinite(c) && c > 0 ? c : 0 };
-    })
-    .filter((ln) => ln.debit > 0 || ln.credit > 0);
-  const openingDebitTotal = openingLines.reduce((s, ln) => s + ln.debit, 0);
-  const openingCreditTotal = openingLines.reduce((s, ln) => s + ln.credit, 0);
-  const openingBalanced =
-    openingLines.length >= 2 && Math.abs(openingDebitTotal - openingCreditTotal) < 0.0001;
+  const entityName = entities.find(e => e.id === entityId)?.name ?? "";
+  function exportBook() {
+    const save = (label: string, rows: string[][]) => downloadBook(entityName, periodYm, label, rows);
+    if (balanceData) {
+      const keys = ["opening_debit","opening_credit","period_debit","period_credit","ytd_debit","ytd_credit","ending_debit","ending_credit"] as const;
+      save("科目余额表", [
+        ["编码","科目","期初借","期初贷","本期借","本期贷","累计借","累计贷","期末借","期末贷"],
+        ...balanceData.rows.map(r => [r.account_code,r.account_name,...keys.map(k => r[k])]),
+        ["","合计",...keys.map(k => balanceData.totals[k])],
+      ]);
+    } else if (ledgerData) {
+      const d = ledgerData;
+      save("明细账-" + d.account_code, [
+        [d.account_code,d.account_name],
+        ["日期","凭证号","摘要","借方","贷方","方向","余额"],
+        ["","","期初","","",d.opening_direction,d.opening_balance],
+        ...d.lines.map(r => [r.entry_date,r.entry_no,r.summary,r.debit,r.credit,r.direction,r.balance]),
+        ["","","本期合计",d.period_debit,d.period_credit,d.ending_direction,d.ending_balance],
+        ["","","本年累计",d.ytd_debit,d.ytd_credit],
+      ]);
+    } else if (fsData) {
+      const {balance_sheet:b,income_statement:i} = fsData;
+      save("资产负债表与利润表", [
+        ["资产负债表","编码","科目","期初","期末"],
+        ...[b.assets,b.liabilities,b.equity].flatMap((group,n) => group.map(r => [["资产","负债","权益"][n],r.account_code,r.account_name,r.opening,r.ending])),
+        ["资产合计","","",b.assets_opening_total,b.assets_ending_total],
+        ["负债及权益合计","","",b.liab_equity_opening_total,b.liab_equity_ending_total],
+        [],["利润表","编码","科目","本期","累计"],
+        ...[i.revenues,i.expenses].flatMap((group,n) => group.map(r => [n ? "费用":"收入",r.account_code,r.account_name,r.period,r.ytd])),
+        ["收入合计","","",i.revenue_period_total,i.revenue_ytd_total],
+        ["费用合计","","",i.expense_period_total,i.expense_ytd_total],
+        ["净利润","","",i.net_profit_period,i.net_profit_ytd],
+      ]);
+    } else if (cfData) {
+      save("现金流量表", [
+        ["期初","流入","流出","净变动","期末"],
+        [cfData.opening_cash,cfData.period_inflow,cfData.period_outflow,cfData.net_change,cfData.ending_cash],
+        ["日期","分类","摘要","金额"],
+        ...cfData.lines.map(r => [r.entry_date,r.bucket,r.summary,r.amount]),
+      ]);
+    }
+  }
 
+  const activeAccounts = accounts.filter(a => a.is_active);
+  const { lines: openingLines, debit, credit, balanced: openingBalanced, problem } = openingTrial(activeAccounts, openingDraft);
   const submitOpeningBalance = async () => {
-    if (!entityId || !openingBalanced || !openingDate) return;
+    if (!entityId || !openingBalanced || !openingDate.startsWith(periodYm + "-")) return;
     setOpeningBusy(true);
     try {
       await apiFetch("/api/v1/ledger/journals", {
@@ -263,16 +327,16 @@ export default function AccountingBooksPage() {
             account_id: ln.account_id,
             memo: "期初余额",
             currency_code: "CNY",
-            orig_debit: ln.debit.toFixed(2),
-            orig_credit: ln.credit.toFixed(2),
+            orig_debit: ln.debit,
+            orig_credit: ln.credit,
             exchange_rate: "1.00000000",
           })),
         }),
       });
       message.success("期初余额凭证已生成（可在「凭证与总分类账」审核过账）");
-      setOpeningOpen(false);
+      closeEntry("opening");
       setOpeningDraft({});
-      await loadBalance();
+      refresh();
     } catch (e) {
       message.error(e instanceof Error ? e.message : "期初余额保存失败");
     } finally {
@@ -289,13 +353,13 @@ export default function AccountingBooksPage() {
             value={entityId}
             placeholder="选择经营主体"
             options={entities.map((e) => ({ value: e.id, label: e.name }))}
-            onChange={setEntityId}
+            onChange={id => { setEntityId(id); setOpeningDraft({}); }}
           />
           <Input
             type="month"
             style={{ width: 160 }}
             value={periodYm}
-            onChange={(e) => setPeriodYm(e.target.value)}
+            onChange={(e) => { setPeriodYm(e.target.value); setOpeningDate(e.target.value + "-01"); setOpeningDraft({}); }}
           />
           {activeTab === "ledger" && (
             <Select
@@ -311,36 +375,17 @@ export default function AccountingBooksPage() {
           <Button
             type="primary"
             loading={loading}
-            onClick={() =>
-              activeTab === "balance"
-                ? void loadBalance()
-                : activeTab === "ledger"
-                  ? void loadAccountLedger()
-                  : void loadStatements()
-            }
+            onClick={refresh}
           >
             刷新
           </Button>
-          <Button onClick={() => setOpeningOpen(true)} disabled={!entityId || !accounts.length}>
+          <Button disabled={loading || !!error || loadedScope !== scope} onClick={exportBook}>导出当前账表（CSV）</Button>
+          <Button onClick={() => setOpeningOpen(true)} disabled={!entityId || !periodYm || !activeAccounts.length}>
             录入期初余额
           </Button>
           <Button
             disabled={!entityId || !periodYm}
-            onClick={async () => {
-              if (!entityId || !periodYm) return;
-              setSmartBusy(true);
-              setSmartOpen(true);
-              setSmartPlan(null);
-              try {
-                const qs = new URLSearchParams({ entity_id: String(entityId), period_ym: periodYm, kind: "all" });
-                setSmartPlan(await apiFetch(`/api/v1/ledger/smart-vouchers/preview?${qs}`));
-              } catch (e) {
-                message.error(e instanceof Error ? e.message : "智能凭证预览失败");
-                setSmartOpen(false);
-              } finally {
-                setSmartBusy(false);
-              }
-            }}
+            onClick={() => void previewSmart()}
           >
             智能生成凭证
           </Button>
@@ -379,6 +424,7 @@ export default function AccountingBooksPage() {
 
       {error && <Alert type="error" showIcon message={error} />}
 
+      <Spin spinning={!error && (loading || !entityId)} tip="正在加载账表…">
       <Tabs
         activeKey={activeTab}
         onChange={setActiveTab}
@@ -606,7 +652,7 @@ export default function AccountingBooksPage() {
                 </Card>
               </Space>
             ) : (
-              <Alert type="info" showIcon message="正在加载资产负债表与利润表…" />
+              <div style={{ minHeight: 180 }} />
             ),
           },
           {
@@ -641,26 +687,27 @@ export default function AccountingBooksPage() {
                 />
               </Card>
             ) : (
-              <Alert type="info" showIcon message="正在加载现金流量表…" />
+              <div style={{ minHeight: 180 }} />
             ),
           },
         ]}
       />
 
+      </Spin>
       <Modal
-        title="录入期初余额（生成期初凭证草稿）"
+        title={`录入期初余额 · ${entityName} · ${periodYm}`}
         open={openingOpen}
         width={760}
-        onCancel={() => !openingBusy && setOpeningOpen(false)}
+        onCancel={() => !openingBusy && closeEntry("opening")}
         footer={
           <Space>
-            <Button onClick={() => setOpeningOpen(false)} disabled={openingBusy}>
+            <Button onClick={() => closeEntry("opening")} disabled={openingBusy}>
               取消
             </Button>
             <Button
               type="primary"
               loading={openingBusy}
-              disabled={!openingBalanced || openingBusy}
+              disabled={!openingBalanced || openingBusy || !openingDate.startsWith(periodYm + "-")}
               onClick={() => void submitOpeningBalance()}
             >
               生成期初凭证草稿
@@ -680,20 +727,21 @@ export default function AccountingBooksPage() {
               <Input
                 type="date"
                 style={{ width: 160, marginLeft: 8 }}
-                value={openingDate}
+                min={periodYm + "-01"} max={periodYm + "-" + new Date(Number(periodYm.slice(0,4)), Number(periodYm.slice(5)), 0).getDate()} value={openingDate}
                 onChange={(e) => setOpeningDate(e.target.value)}
               />
             </label>
             <Tag color={openingBalanced ? "success" : "warning"}>
-              借方合计 {openingDebitTotal.toFixed(2)} / 贷方合计 {openingCreditTotal.toFixed(2)} ·{" "}
+              借方合计 {debit} / 贷方合计 {credit} ·{" "}
               {openingBalanced ? "借贷平衡" : "待平衡"}
             </Tag>
           </Space>
+          {problem && <Alert type="error" showIcon message={problem} />}
           <Table<AccountOption>
             size="small"
             bordered
             rowKey="id"
-            dataSource={accounts}
+            dataSource={activeAccounts}
             pagination={{ pageSize: 10, size: "small" }}
             scroll={{ y: 320 }}
             columns={[
@@ -705,9 +753,7 @@ export default function AccountingBooksPage() {
                 render: (_, a) => (
                   <Input
                     size="small"
-                    type="number"
-                    min="0"
-                    step="0.01"
+                    inputMode="decimal"
                     placeholder="0.00"
                     value={openingDraft[a.id]?.debit ?? ""}
                     onChange={(e) =>
@@ -725,9 +771,7 @@ export default function AccountingBooksPage() {
                 render: (_, a) => (
                   <Input
                     size="small"
-                    type="number"
-                    min="0"
-                    step="0.01"
+                    inputMode="decimal"
                     placeholder="0.00"
                     value={openingDraft[a.id]?.credit ?? ""}
                     onChange={(e) =>
@@ -769,7 +813,7 @@ export default function AccountingBooksPage() {
                   );
                   message.success(`已生成结转损益凭证草稿 ${res.entry_no}（净利润 ${res.net_profit}）`);
                   setPnlOpen(false);
-                  await loadBalance();
+                  refresh();
                 } catch (e) {
                   message.error(e instanceof Error ? e.message : "生成结转损益凭证失败");
                 } finally {
@@ -814,10 +858,10 @@ export default function AccountingBooksPage() {
         title={`智能生成月度凭证草稿 · ${periodYm}`}
         open={smartOpen}
         width={760}
-        onCancel={() => !smartBusy && setSmartOpen(false)}
+        onCancel={() => !smartBusy && closeEntry("smart")}
         footer={
           <Space>
-            <Button onClick={() => setSmartOpen(false)} disabled={smartBusy}>
+            <Button onClick={() => closeEntry("smart")} disabled={smartBusy}>
               取消
             </Button>
             <Button
@@ -834,8 +878,8 @@ export default function AccountingBooksPage() {
                     { method: "POST" },
                   );
                   message.success(`已生成 ${res.created.length} 张凭证草稿（请前往「凭证与总分类账」复核过账）`);
-                  setSmartOpen(false);
-                  await loadBalance();
+                  closeEntry("smart");
+                  refresh();
                 } catch (e) {
                   message.error(e instanceof Error ? e.message : "智能生成凭证失败");
                 } finally {

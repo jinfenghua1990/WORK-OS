@@ -1,0 +1,30 @@
+.wos-shell[data-domain="yct"] .wos-sidebar {
+  background: #101e36;
+  color: #f1f5ff;
+  scrollbar-color: #566686 #101e36;
+}
+.wos-shell[data-domain="yct"] .wos-side-group-header { border-color: #33425a; }
+.wos-shell[data-domain="yct"] .wos-side-domain-title { color: #fff; }
+.yct-menu button {
+  display: flex; align-items: center; gap: 9px; width: 100%; text-align: left;
+  border: 0; border-radius: 6px; cursor: pointer; color: #c5d2e7; background: transparent;
+  padding: 7px 8px; font: inherit; font-size: 12px; line-height: 1.4;
+}
+.yct-menu .yct-group { font-size: 14px; font-weight: 600; color: #eff5ff; margin: 3px 0; padding: 10px; }
+.yct-menu .yct-group[data-active=true] { background: #293e66; }
+.yct-menu button .anticon:last-child { margin-left: auto; font-size: 10px; opacity: .8; }
+.yct-links { margin-left: 17px; border-left: 1px solid #334460; padding-left: 6px; }
+.yct-menu button:hover { background: #213452; color: white; }
+.yct-menu button:focus-visible { outline: 2px solid #aac7ff; }
+.yct-menu button[aria-current=page] { color: white; background: #315cb3; box-shadow: inset 3px 0 #95beff; }
+.yct-menu-tools { display: flex; gap: 4px; }
+.yct-menu-tools button { justify-content: center; color: #b5c8eb; }
+
+.yct-toolbar { position: sticky; top: -14px; padding: 10px 0 6px; background: #101e36; z-index: 1; }
+.yct-toolbar input { width: 100%; padding: 8px; border: 1px solid #415471; border-radius: 6px; background: #1c2c46; color: white; font-size: 12px; color-scheme: dark; }
+.yct-toolbar input::placeholder { color: #b6c4dd; }
+.yct-menu-tools button { width: auto; flex: 1 0 auto; padding-inline: 4px; }
+.yct-menu-tools button[aria-pressed=true], .yct-menu .yct-invoice { color: #a4dfce; background: #193946; }
+.yct-section { padding: 9px 8px 3px; color: #94b9f6; font-size: 11px; font-weight: 600; }
+.yct-menu button:disabled { color: #9aa9c0; cursor: not-allowed; background: transparent; }
+.yct-menu small { margin-left: auto; font-size: 10px; white-space: nowrap; color: #b3bfd1; }

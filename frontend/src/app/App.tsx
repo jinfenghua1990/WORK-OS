@@ -1,3 +1,4 @@
+import { YctSidebar, isYctShortcut } from "../modules/yct/YctSidebar";
 import { lazy as taxFinanceLazy } from "react";
 const TrialBalancePage = taxFinanceLazy(() => import("../modules/finance/TrialBalancePage"));
 const FinancialReconciliationPage = taxFinanceLazy(() => import("../modules/reconciliation/FinancialReconciliationPage"));
@@ -238,7 +239,9 @@ function AuthenticatedWorkbench({
   }, []);
 
   const currentItem = useMemo(() => findNavItem(location.pathname), [location.pathname]);
-  const currentDomain = useMemo(() => findDomainByPath(location.pathname), [location.pathname]);
+  const currentDomain = useMemo(() => findDomainByPath(
+    isYctShortcut(location.pathname, location.search) ? "/yct/overview" : location.pathname
+  ), [location.pathname, location.search]);
 
   useEffect(() => {
     setOpenTabs((prev) =>
@@ -504,7 +507,7 @@ function AuthenticatedWorkbench({
               {currentDomain.tag && <span className="wos-side-domain-tag">{currentDomain.tag}</span>}
             </div>
 
-            {currentDomain.sections.map((sec, idx) => {
+            {currentDomain.key === "yct" ? <YctSidebar go={goPath} /> : currentDomain.sections.map((sec, idx) => {
               const secKey = `${currentDomain.key}:${sec.title ?? idx}`;
               const collapsible = Boolean(sec.collapsible && sec.title);
               const collapsed = collapsible && Boolean(collapsedSections[secKey]);

@@ -320,6 +320,8 @@ export interface TaxReconPeriodDTO {
   net_invoiced_excl_tax: string;
   unbilled_adjustment: string;
   closing_unbilled_pool: string;
+  unbilled_tax_adjustment: string;
+  closing_unbilled_tax: string;
   evidence_file_id: number | null;
   status: "draft" | "confirmed";
   journal_entry_id: number | null;

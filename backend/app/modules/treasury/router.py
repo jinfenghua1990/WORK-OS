@@ -564,6 +564,30 @@ def link_original_invoice(
     return link_red_invoice(db, invoice_id, payload.original_invoice_id, actor)
 
 
+@router.get("/vat-summary")
+def vat_summary(
+    entity_id: int,
+    period_ym: str = Query(min_length=7, max_length=7),
+    urban_tax_rate: float = Query(default=0.07, ge=0, le=1),
+    edu_rate: float = Query(default=0.03, ge=0, le=1),
+    local_edu_rate: float = Query(default=0.02, ge=0, le=1),
+    surcharge_half_relief: bool = Query(default=False),
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(require_roles(*FINANCE_READ_ROLES)),
+):
+    from decimal import Decimal
+    from .tax_summary import get_vat_summary
+    return get_vat_summary(
+        db,
+        entity_id=entity_id,
+        period_ym=period_ym,
+        urban_tax_rate=Decimal(str(urban_tax_rate)),
+        edu_rate=Decimal(str(edu_rate)),
+        local_edu_rate=Decimal(str(local_edu_rate)),
+        surcharge_half_relief=surcharge_half_relief,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Operating Expenses & Allocations
 # ---------------------------------------------------------------------------
@@ -760,3 +784,37 @@ def clear_invoice_jobs(direction: Literal["input","output"], actor: CurrentUser 
         return {"deleted": 0}
     from .invoice_queue import clear
     return clear(actor.id, direction)
+
+class SupplementLinkRequest(BaseModel):
+    invoice_id: int
+    cohort_id: int
+    reconciliation_id: int
+    sales_reference: str
+    sales_order_id: int | None = None
+    amount: str
+
+@router.post("/tax-supplement-links")
+def create_supplement_link(payload: SupplementLinkRequest, db: Session = Depends(get_db),
+                           actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES))):
+    from app.modules.treasury.supplement import link_supplement
+    from decimal import Decimal, InvalidOperation
+    from app.core.errors import AppError
+    try:
+        amount = Decimal(payload.amount)
+        if not amount.is_finite() or amount > Decimal("9999999999999999"):
+            raise ValueError()
+    except (InvalidOperation, ValueError):
+        raise AppError("INVALID_AMOUNT", "Invalid amount", status_code=400)
+    link = link_supplement(db, payload.invoice_id, payload.cohort_id, payload.reconciliation_id,
+                           payload.sales_reference, amount, actor, payload.sales_order_id)
+    return {"id":link.id}
+
+@router.get("/tax-supplement-links")
+def list_supplement_links(entity_id: int, db: Session = Depends(get_db),
+                          _: CurrentUser = Depends(require_roles(*FINANCE_READ_ROLES))):
+    from app.modules.treasury.models import TaxSupplementLink
+    rows = db.scalars(select(TaxSupplementLink).join(Invoice, Invoice.id == TaxSupplementLink.invoice_id)
+        .where(Invoice.entity_id == entity_id).order_by(TaxSupplementLink.id.desc())).all()
+    return [{"id":r.id,"invoice_id":r.invoice_id,"cohort_id":r.cohort_id,
+             "reconciliation_id":r.reconciliation_period_id,"sales_reference":r.sales_reference,
+             "sales_order_id":r.sales_order_id,"amount":str(r.amount)} for r in rows]

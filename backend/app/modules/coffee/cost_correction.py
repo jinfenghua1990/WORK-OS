@@ -246,7 +246,7 @@ def correct_purchase_cost(db: Session, source_id, payload, actor):
         if delta:
             # Keep original posted entry untouched. A separate, balanced auto
             # adjustment in the original (still open) period reconciles FIFO COGS.
-            cogs = ledger.get_account_by_code(db, "6401")
+            cogs = ledger.get_account_by_code(db, "5401")
             inv = ledger.get_account_by_code(db, "1405")
             amount = abs(delta)
             debit, credit = (cogs, inv) if delta > 0 else (inv, cogs)

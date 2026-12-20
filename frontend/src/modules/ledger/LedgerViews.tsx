@@ -1,3 +1,4 @@
+import { useSearchParams } from "react-router-dom";
 import {
   AuditOutlined,
   CheckCircleOutlined,
@@ -480,7 +481,18 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
   const [journals, setJournals] = useState<JournalEntryItem[]>([]);
   const [trialBalance, setTrialBalance] = useState<TrialBalanceDTO | null>(null);
   const [periodFilter, setPeriodFilter] = useState("");
-  const [showCreate, setShowCreate] = useState(false);
+  const [params, setParams] = useSearchParams();
+  const [localCreate, setLocalCreate] = useState(false);
+  const linkedCreate = params.get("tab") === "journals" && params.get("entry") === "create";
+  const showCreate = linkedCreate || localCreate;
+  function setShowCreate(open: boolean) {
+    if (linkedCreate && !open) {
+      const next = new URLSearchParams(params);
+      next.delete("entry");
+      setParams(next, { replace: true });
+    }
+    setLocalCreate(open);
+  }
   const [busy, setBusy] = useState(false);
 
   // Create form state
@@ -1553,7 +1565,7 @@ export function AccountsAndPeriodsPage({ onNotify, onNavigate }: LedgerPageProps
           <form onSubmit={(e) => void handleCreateAccount(e)} style={{ display: "grid", gap: 10, marginTop: 8 }}>
             <input
               className="wos-input mono"
-              placeholder="科目编码(如660105)"
+              placeholder="科目编码(如560105)"
               value={accCode}
               onChange={(e) => setAccCode(e.target.value)}
               required

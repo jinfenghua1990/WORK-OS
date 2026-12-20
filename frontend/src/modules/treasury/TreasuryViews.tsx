@@ -1,3 +1,4 @@
+import { TaxSupplementPanel } from "./TaxSupplementPanel";
 import {
   CheckCircleOutlined,
   CloudSyncOutlined,
@@ -1015,6 +1016,7 @@ export function TaxReconciliationPage({ onNotify }: TreasuryPageProps) {
         </div>
       </div>
 
+      <TaxSupplementPanel entityId={entityId} onNotify={onNotify} />
       <div className="kpi-grid-3">
         <div className="card kpi-card">
           <div className="kpi-top">
@@ -1076,6 +1078,8 @@ export function TaxReconciliationPage({ onNotify }: TreasuryPageProps) {
                 </span>
               ),
             },
+            { key: "tax_adjustment", label: "本期未开票税额变动", align: "right", render: (r) => <span className="mono-num">{r.unbilled_tax_adjustment}</span> },
+            { key: "tax_balance", label: "期末未开票税额", align: "right", render: (r) => <span className="mono-num">{r.closing_unbilled_tax}</span> },
             { key: "closing_pool", label: "期末余额池", align: "right", render: (r) => <span className="mono-num">{r.closing_unbilled_pool}</span> },
             {
               key: "status",

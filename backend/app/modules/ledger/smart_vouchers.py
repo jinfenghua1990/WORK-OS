@@ -30,7 +30,7 @@ def _period_bounds(period_ym: str) -> tuple[date, date]:
 
 
 def _acc(accounts: dict[str, Account], code: str) -> Account | None:
-    return accounts.get(code)
+    return accounts.get(code) if accounts.get(code) and accounts[code].is_active else None
 
 
 def preview_smart_vouchers(db: Session, entity_id: int, period_ym: str, kind: str = "all") -> dict:
@@ -64,14 +64,14 @@ def preview_smart_vouchers(db: Session, entity_id: int, period_ym: str, kind: st
             )
         ).one()
         cnt, amt = int(row[0] or 0), Decimal(str(row[1] or 0)).quantize(Decimal("0.01"))
-        ar_acc, rev_acc = _acc(accounts, "1122"), _acc(accounts, "6001")
+        ar_acc, rev_acc = _acc(accounts, "1122"), _acc(accounts, "5001")
         blocker = None
         if existing:
             blocker = f"已生成凭证 #{existing}"
         elif cnt == 0 or amt <= 0:
             blocker = "本期无有效销售金额"
         elif not ar_acc or not rev_acc:
-            blocker = "缺少科目 1122（应收账款）或 6001（主营业务收入）"
+            blocker = "缺少科目 1122（应收账款）或 5001（主营业务收入）"
         candidates.append({
             "kind": "sales",
             "source_type": src_type,

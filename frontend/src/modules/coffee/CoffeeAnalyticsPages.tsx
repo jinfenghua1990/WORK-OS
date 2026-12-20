@@ -1,3 +1,4 @@
+import { useSearchParams } from "react-router-dom";
 import { BarChartOutlined, PieChartOutlined, ReloadOutlined } from "@ant-design/icons";
 import { Alert, Button, Card, Col, Input, Row, Select, Table, Tabs, Tag, Typography } from "antd";
 import dayjs from "dayjs";
@@ -375,7 +376,17 @@ interface SalesProfitRow {
 
 export function CoffeeCostProfitAnalyticsPage({ onNotify }: AnalyticsPageProps) {
   const { entityId, loaded: entityLoaded } = useDefaultEntityId(onNotify);
-  const [tab, setTab] = useState<"purchase" | "cost" | "profit">("purchase");
+  const [params, setParams] = useSearchParams();
+  const [localTab, setLocalTab] = useState<"purchase" | "cost" | "profit">("purchase");
+  const metric = params.get("metric");
+  const linked = params.get("tab") === "coffee-profit";
+  const tab = linked ? (metric === "purchase" || metric === "cost" ? metric : "profit") : localTab;
+  function setTab(value: typeof localTab) {
+    if (!linked) return setLocalTab(value);
+    const next = new URLSearchParams(params);
+    next.set("metric", value);
+    setParams(next);
+  }
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(true);
   const [receipts, setReceipts] = useState<DirectGoodsReceiptDTO[]>([]);
