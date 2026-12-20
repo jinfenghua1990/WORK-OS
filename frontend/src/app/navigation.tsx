@@ -118,30 +118,6 @@ export const NAV_DOMAINS: NavDomain[] = [
     ],
   },
   {
-    key: "coffee_b2b",
-    label: "B2B 咖啡项目",
-    tag: "",
-    icon: ic(ShopOutlined),
-    defaultPath: "/coffee/quotation",
-    group: "business",
-    sections: [
-      {
-        title: "销售管理",
-        collapsible: true,
-        items: [
-          {
-            path: "/coffee/quotation",
-            label: "B2B 报价单",
-            subtitle: "客户报价单样板，支持打印及导出 PDF",
-            icon: ic(FileTextOutlined),
-            domainKey: "coffee_b2b",
-            domainLabel: "B2B 咖啡项目",
-          },
-        ],
-      },
-    ],
-  },
-  {
     key: "coffee",
     label: "B2C 咖啡项目",
     tag: "L4 供应链",
@@ -292,6 +268,20 @@ export const NAV_DOMAINS: NavDomain[] = [
             label: "成本与利润",
             subtitle: "采购金额分析、SKU 自动成本核算与销售毛利汇总",
             icon: ic(PieChartOutlined),
+            domainKey: "coffee",
+            domainLabel: "B2C 咖啡项目",
+          },
+        ],
+      },
+      {
+        title: "B2B 业务",
+        collapsible: true,
+        items: [
+          {
+            path: "/coffee/quotation",
+            label: "B2B 报价单",
+            subtitle: "客户报价单样板，支持打印及导出 PDF",
+            icon: ic(FileTextOutlined),
             domainKey: "coffee",
             domainLabel: "B2C 咖啡项目",
           },
