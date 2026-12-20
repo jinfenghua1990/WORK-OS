@@ -320,8 +320,6 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
   const isOffsetRow=(r:InvoiceDTO)=>r.red_offset_status==="full"||r.red_offset_status==="red";
   const itemSummary=(r:InvoiceDTO)=>r.lines.map(l=>l.item_name).filter(Boolean).join("；")||r.remark||"—";
   const ownership=(r:InvoiceDTO)=>{
-    if(r.red_offset_status==="full")return <Tag color="default">已红冲对冲</Tag>;
-    if(r.red_offset_status==="red")return <Tag color="default">红字冲销票</Tag>;
     if(r.allocation_status==="invalid")return <Tag color="red">归属异常待核对</Tag>;
     if(r.legacy_only)return <Tag color="orange">旧归属待确认</Tag>;
     if(r.allocation_status==="partial")return <Tag color="orange">部分归属</Tag>;
