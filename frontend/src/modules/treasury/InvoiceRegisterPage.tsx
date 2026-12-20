@@ -1,3 +1,4 @@
+import { InvoiceColumnOrder } from "./InvoiceColumnOrder";
 import { queueRequest } from "../../app/InvoiceTasks";
 import { FileDropZone } from "../../shared/components/FileUpload";
 import { Alert, Button, Checkbox, Input, Modal, Popover, Select, Space, Spin, Table, Tag, Tooltip } from "antd";
@@ -329,16 +330,6 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
     [autoRows],
   );
   const rawColLabel = (key: string) => RAW_INVOICE_COLUMNS.find(([k]) => k === key)?.[1] ?? key;
-  const moveRawCol = (key: string, delta: -1 | 1) => {
-    setRawColumns((prev) => {
-      const idx = prev.indexOf(key);
-      const nextIdx = idx + delta;
-      if (idx < 0 || nextIdx < 0 || nextIdx >= prev.length) return prev;
-      const copy = prev.slice();
-      [copy[idx], copy[nextIdx]] = [copy[nextIdx], copy[idx]];
-      return copy;
-    });
-  };
   const originalValue=(r:InvoiceDTO,key:string)=>{
     const raw=rawText(r,key);
     if(raw)return raw;
@@ -391,20 +382,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
       </div>
       <div className="wos-header-actions">
         <Popover trigger="click" placement="bottomRight" content={<div style={{width:360}}>
-          {rawColumns.length>0&&<div style={{marginBottom:10}}>
-            <div style={{fontWeight:600,marginBottom:6}}>已显示列（点击 ↑ ↓ 调整优先顺序）</div>
-            <div style={{maxHeight:180,overflowY:"auto",border:"1px solid #f0f0f0",borderRadius:6,padding:"4px 6px"}}>
-              {rawColumns.map((key,idx)=>(
-                <div key={key} style={{display:"flex",alignItems:"center",justifyContent:"space-between",padding:"2px 0",fontSize:12}}>
-                  <span>{idx+1}. {rawColLabel(key)}</span>
-                  <Space size={2}>
-                    <Button size="small" type="text" disabled={idx===0} onClick={()=>moveRawCol(key,-1)}>↑</Button>
-                    <Button size="small" type="text" disabled={idx===rawColumns.length-1} onClick={()=>moveRawCol(key,1)}>↓</Button>
-                  </Space>
-                </div>
-              ))}
-            </div>
-          </div>}
+          {rawColumns.length>0&&<InvoiceColumnOrder columns={rawColumns} onChange={setRawColumns} label={rawColLabel}/>}
           <div style={{fontWeight:600,marginBottom:8}}>选择要显示的原始字段</div>
           <Checkbox.Group value={rawColumns} onChange={v=>setRawColumns(validColumns(v))}
             options={RAW_INVOICE_COLUMNS.map(([value,label])=>({value,label}))}
