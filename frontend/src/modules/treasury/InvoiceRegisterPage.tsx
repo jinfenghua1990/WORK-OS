@@ -26,14 +26,25 @@ const taxLabels: Record<string, string> = {
 const empty: InvoiceRegisterDTO = {items:[],total:0,scope_total:0,unassigned:0,page:1,page_size:50};
 const RATE_COLORS: Record<string,string> = {"13":"blue","9":"cyan","6":"purple","3":"orange","1":"gold","0":"default"};
 const RAW_INVOICE_COLUMNS = [
-  ["序号","序号"],["数电发票号码","数电发票号码"],["销方识别号","销方识别号"],["销方名称","销方名称"],
+  ["序号","序号"],["发票代码","发票代码"],["发票号码","发票号码"],["开票日期","开票日期"],
+  ["金额","金额"],["税额","税额"],["价税合计","价税合计"],["备注","备注"],
+  ["数电发票号码","数电发票号码"],["销方识别号","销方识别号"],["销方名称","销方名称"],
   ["购方识别号","购方识别号"],["购买方名称","购买方名称"],["税收分类编码","税收分类编码"],
   ["特定业务类型","特定业务类型"],["货物或应税劳务名称","货物或应税劳务名称"],["规格型号","规格型号"],
   ["单位","单位"],["数量","数量"],["单价","单价"],["税率","税率"],["发票来源","发票来源"],
   ["发票状态","发票状态"],["是否正数发票","是否正数发票"],["发票风险等级","发票风险等级"],
   ["开票人","开票人"],["明细金额","明细金额"],["明细税额","明细税额"],["明细价税合计","明细价税合计"],
 ] as const;
-const DEFAULT_RAW_COLUMNS = ["销方识别号","货物或应税劳务名称","税收分类编码"];
+const defaultColumns = (input:boolean) => [
+  "数电发票号码","开票日期",input?"销方名称":"购买方名称",input?"购买方名称":"销方名称",
+  "货物或应税劳务名称","税率","金额","税额","价税合计",input?"销方识别号":"购方识别号","税收分类编码",
+];
+const validColumns = (values:unknown[]) => [...new Set(values.filter((v):v is string=>
+  typeof v==="string" && RAW_INVOICE_COLUMNS.some(([key])=>key===v)))];
+const rawText=(r:InvoiceDTO,key:string)=>{
+  const text=r.raw_invoice_fields?.[key]?.trim();
+  return text && !["-","--","—","——","/"].includes(text)?text:"";
+};
 const rateText=(value:string)=>{
   const n=Number(value);
   if(!Number.isFinite(n)) return value;
@@ -90,13 +101,18 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
   const [batchBusy,setBatchBusy]=useState(false);
   const [batchError,setBatchError]=useState("");
   const [batchResult,setBatchResult]=useState<{updated:number;skipped:{id:number;invoice_no:string;reason:string}[]}|null>(null);
-  const rawColumnStorageKey=`workos.invoice-register.columns.${direction}`;
+  const defaults=defaultColumns(direction==="input");
+  const legacyKey=`workos.invoice-register.columns.${direction}`;
+  const rawColumnStorageKey=legacyKey+".original-v2";
   const [rawColumns,setRawColumns]=useState<string[]>(()=>{
     try{
-      const saved=localStorage.getItem(`workos.invoice-register.columns.${direction}`);
-      const parsed=saved?JSON.parse(saved):null;
-      return Array.isArray(parsed)?parsed.filter((v):v is string=>typeof v==="string"):DEFAULT_RAW_COLUMNS.slice();
-    }catch{return DEFAULT_RAW_COLUMNS.slice()}
+      const saved=JSON.parse(localStorage.getItem(rawColumnStorageKey)??"null");
+      if(Array.isArray(saved))return validColumns(saved);
+      const old=JSON.parse(localStorage.getItem(legacyKey)??"null");
+      const extras=Array.isArray(old)?validColumns(old).filter(k=>
+        !["发票号码","明细金额","明细税额","明细价税合计","是否正数发票"].includes(k)):[];
+      return validColumns([...defaults,...extras]);
+    }catch{return defaults}
   });
   useEffect(()=>{
     try{localStorage.setItem(rawColumnStorageKey,JSON.stringify(rawColumns))}catch{/* browser storage may be disabled */}
@@ -296,7 +312,6 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
   const entityName=(id:number)=>entities.find(e=>e.id===id)?.name??`主体 #${id}`;
   const businessName=(id:number|null)=>id===null?"—":lines.find(b=>b.id===id)?.name??`业务 #${id}`;
   const isOffsetRow=(r:InvoiceDTO)=>r.red_offset_status==="full"||r.red_offset_status==="red";
-  const strike=(r:InvoiceDTO,text:string)=><span className={isOffsetRow(r)?"wos-strike":undefined}>{text}</span>;
   const itemSummary=(r:InvoiceDTO)=>r.lines.map(l=>l.item_name).filter(Boolean).join("；")||r.remark||"—";
   const ownership=(r:InvoiceDTO)=>{
     if(r.red_offset_status==="full")return <Tag color="default">已红冲对冲</Tag>;
@@ -324,18 +339,43 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
       return copy;
     });
   };
-  const extraInvoiceColumns = rawColumns
-    .filter((key) => RAW_INVOICE_COLUMNS.some(([k]) => k === key))
-    .map((key) => ({
-      title: rawColLabel(key),
-    key:`raw-${key}`,
-    width:key==="货物或应税劳务名称"?240:170,
-    ellipsis:{showTitle:false},
-    render:(_:unknown,r:InvoiceDTO)=>{
-      const value=r.raw_invoice_fields?.[key]||(key==="货物或应税劳务名称"?r.lines.map(line=>line.item_name).filter(Boolean).join(" / "):"");
-      return <Tooltip title={value}><span style={{display:"block",maxWidth:key==="货物或应税劳务名称"?220:150,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{value||"—"}</span></Tooltip>;
-    },
-  }));
+  const originalValue=(r:InvoiceDTO,key:string)=>{
+    const raw=rawText(r,key);
+    if(raw)return raw;
+    const input=direction==="input";
+    switch(key){
+      case "数电发票号码":return rawColumns.includes("发票号码")&&rawText(r,"发票号码")?"":rawText(r,"发票号码")||r.invoice_no;
+      case "发票号码":return rawColumns.includes("数电发票号码")?"":r.invoice_no;
+      case "开票日期":return r.issue_date;
+      case "销方名称":return rawText(r,"销售方名称")||(input?r.counterparty_name:entityName(r.entity_id));
+      case "购买方名称":return rawText(r,"购方名称")||(input?entityName(r.entity_id):r.counterparty_name);
+      case "货物或应税劳务名称":return rawText(r,"项目名称")||r.lines.map(l=>l.item_name).filter(Boolean).join(" / ");
+      case "金额":return r.amount_excl_tax;
+      case "税额":return r.tax_amount;
+      case "价税合计":return r.total_amount;
+      case "备注":return r.remark;
+      default:return "";
+    }
+  };
+  const extraInvoiceColumns = rawColumns.map(key=>{
+    const money=["金额","税额","价税合计"].includes(key);
+    const width=money?110:key==="开票日期"?108:key==="税率"?100:key==="货物或应税劳务名称"?240:key.endsWith("名称")?210:180;
+    return {
+      title:rawColLabel(key),key:"raw-"+key,width,align:money?"right" as const:"left" as const,
+      ellipsis:{showTitle:false},
+      render:(_:unknown,r:InvoiceDTO)=>{
+        if(key==="税率"){
+          const raw=rawText(r,key);
+          const rates=[...new Set(raw?raw.split(" / "):r.lines.map(l=>l.tax_rate).filter(Boolean).map(rateText))];
+          return rates.length?<Tooltip title={rates.join(" / ")}><span>{rates.map(v=>
+            <Tag key={v} color={RATE_COLORS[v.replace("%","")]??"default"}>{v}</Tag>)}</span></Tooltip>:"—";
+        }
+        const value=originalValue(r,key)||"—";
+        return <Tooltip title={value}><span className={isOffsetRow(r)?"wos-strike":undefined}
+          style={{display:"block",maxWidth:width-16,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{value}</span></Tooltip>;
+      },
+    };
+  });
 
   if(!canRead) return <Alert type="warning" showIcon message="当前账号无权读取完整财务发票清单" description="后续业务负责人通过本项目财务单据入口查看自己的分配记录。"/>;
   return <div ref={wrapRef} className="wos-locked-page" style={{minHeight:modH,overflow:"visible"}}>
@@ -366,10 +406,10 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
             </div>
           </div>}
           <div style={{fontWeight:600,marginBottom:8}}>选择要显示的原始字段</div>
-          <Checkbox.Group value={rawColumns} onChange={v=>setRawColumns(v as string[])}
+          <Checkbox.Group value={rawColumns} onChange={v=>setRawColumns(validColumns(v))}
             options={RAW_INVOICE_COLUMNS.map(([value,label])=>({value,label}))}
             style={{display:"grid",gridTemplateColumns:"repeat(2,minmax(145px,1fr))",gap:"6px 10px"}}/>
-          <Button size="small" style={{marginTop:10}} onClick={()=>setRawColumns(DEFAULT_RAW_COLUMNS.slice())}>恢复常用列</Button>
+          <Button size="small" style={{marginTop:10}} onClick={()=>setRawColumns(defaults)}>恢复常用列</Button>
         </div>}>
           <Button>列设置</Button>
         </Popover>
@@ -472,20 +512,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
             return <Tag color="blue">蓝字</Tag>;
           }},
 
-          {title:"经营主体",width:155,ellipsis:{showTitle:false},render:(_,r)=>{const n=entityName(r.entity_id);return <Tooltip title={n}><span>{n}</span></Tooltip>}},
-          {title:"发票号码",dataIndex:"invoice_no",width:165,ellipsis:true,render:(v:string,r)=>strike(r,v)},
-          {title:"开票日期",dataIndex:"issue_date",width:98},
-          {title:direction==="input"?"销售方":"购买方",dataIndex:"counterparty_name",width:190,ellipsis:{showTitle:false},render:(v:string)=><Tooltip title={v}><span>{v||"—"}</span></Tooltip>},
           ...extraInvoiceColumns,
-          {title:"开票内容",width:200,ellipsis:{showTitle:false},render:(_,r)=>{const s=itemSummary(r);return <Tooltip title={s}><span className={isOffsetRow(r)?"wos-strike":undefined}>{s}</span></Tooltip>}},
-          {title:"税率",width:120,render:(_,r)=>{
-            const rates=[...new Set(r.lines.map(l=>l.tax_rate).filter(Boolean))];
-            if(!rates.length) return "—";
-            return <Space size={4} wrap>{rates.map(v=><Tag key={v} color={RATE_COLORS[rateText(v).replace("%","")]??"default"}>{rateText(v)}</Tag>)}</Space>;
-          }},
-          {title:"未税金额",dataIndex:"amount_excl_tax",align:"right",width:110,render:(v:string,r)=>strike(r,v)},
-          {title:"税额",dataIndex:"tax_amount",align:"right",width:100,render:(v:string,r)=>strike(r,v)},
-          {title:"价税合计",dataIndex:"total_amount",align:"right",width:120,render:(v:string,r)=>strike(r,v)},
         ]}/>
       </div>
     </div>
