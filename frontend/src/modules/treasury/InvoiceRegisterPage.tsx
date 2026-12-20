@@ -3,7 +3,7 @@ import { queueRequest } from "../../app/InvoiceTasks";
 import { FileDropZone } from "../../shared/components/FileUpload";
 import { Alert, Button, Checkbox, Input, Modal, Popover, Select, Space, Spin, Table, Tag, Tooltip } from "antd";
 import { InfoCircleOutlined } from "@ant-design/icons";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { apiFetch, notifyIfSessionExpired } from "../../shared/api/client";
 import { l1Api, type BusinessLineItem, type EntityItem, type UserProfile } from "../../shared/api/l1";
 import { l3Api, type InvoiceDTO, type InvoiceLineDTO, type InvoiceRegisterDTO, type InvoiceImportPreview, type InvoiceImportBatch, type InvoiceImportRecord, type InvoicePreviewDTO } from "../../shared/api/l3";
@@ -19,6 +19,26 @@ type Props = {
 type ImportEntry = { key:string; name:string; preview?:InvoiceImportPreview; error?:string; loading?:boolean; posted?:boolean };
 
 const readRoles = ["owner","finance_approver","finance_clerk","viewer"];
+type AdjustableColumn = "ownership" | "claim" | "business";
+const defaultInvoiceWidths: Record<AdjustableColumn,number> = {ownership:165,claim:220,business:180};
+function ResizeInvoiceHeading({label,width,onWidth}:{label:string;width:number;onWidth:(width:number)=>void}) {
+  const drag=useRef<{x:number;width:number}|null>(null);
+  function start(e:ReactPointerEvent<HTMLSpanElement>){
+    e.preventDefault();e.stopPropagation();
+    drag.current={x:e.clientX,width};
+    e.currentTarget.setPointerCapture(e.pointerId);
+  }
+  return <span style={{display:"block",position:"relative"}}>
+    {label}
+    <span role="separator" aria-label={label+"列宽"} aria-orientation="vertical" tabIndex={0}
+      style={{position:"absolute",right:-9,top:-6,bottom:-6,width:10,cursor:"col-resize",touchAction:"none",borderRight:"2px solid var(--border-hairline)"}}
+      onPointerDown={start} onClick={e=>e.stopPropagation()}
+      onPointerMove={e=>{if(drag.current)onWidth(Math.max(85,Math.min(700,drag.current.width+e.clientX-drag.current.x)))}}
+      onPointerUp={()=>{drag.current=null}} onPointerCancel={()=>{drag.current=null}}
+      onKeyDown={e=>{if(e.key==="ArrowLeft"||e.key==="ArrowRight"){e.preventDefault();onWidth(Math.max(85,Math.min(700,width+(e.key==="ArrowLeft"?-10:10))))}}}
+    />
+  </span>;
+}
 const writeRoles = ["owner","finance_approver","finance_clerk"];
 const taxLabels: Record<string, string> = {
   pending: "待认证", verified_deductible: "已认证可抵扣",
@@ -58,6 +78,15 @@ const rateText=(value:string)=>{
 };
 
 export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}: Props) {
+  const widthKey="wos.invoice.column-widths."+direction;
+  const [columnWidths,setColumnWidths]=useState<Record<AdjustableColumn,number>>(()=>{
+    try{
+      const saved=JSON.parse(localStorage.getItem(widthKey)??"{}");
+      return Object.fromEntries(Object.entries(defaultInvoiceWidths).map(([k,v])=>[k,typeof saved[k]==="number"?Math.max(85,Math.min(700,saved[k])):v])) as Record<AdjustableColumn,number>;
+    }catch{return defaultInvoiceWidths}
+  });
+  useEffect(()=>{try{localStorage.setItem(widthKey,JSON.stringify(columnWidths))}catch{/* storage unavailable */}},[widthKey,columnWidths]);
+  const heading=(key:AdjustableColumn,label:string)=><ResizeInvoiceHeading label={label} width={columnWidths[key]} onWidth={width=>setColumnWidths(prev=>({...prev,[key]:width}))}/>;
   const title = direction === "input" ? "取得发票" : "开具发票";
   const canRead = currentUser.roles.some(r=>readRoles.includes(r));
   const canWrite = currentUser.roles.some(r=>writeRoles.includes(r));
@@ -454,14 +483,14 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
         onRow={r=>({onDoubleClick:()=>void openFace(r)})}
         rowClassName={r=>isOffsetRow(r)?"wos-row-red-offset":r.red_offset_status==="partial"?"wos-row-red-partial":""}
         columns={[
-          {title:"归属状态",width:165,render:(_,r)=>ownership(r)},
-          {title:"项目领取",width:220,render:(_,r)=>{
+          {title:heading("ownership","归属状态"),width:columnWidths.ownership,render:(_,r)=>ownership(r)},
+          {title:heading("claim","项目领取"),width:columnWidths.claim,render:(_,r)=>{
             const claims=r.project_claims??[];
             const label:Record<string,string>={unassigned_business:"待分配业务",available:"待项目领取",claimed:"已领取",blocked_red:"待关联原蓝票",not_required:"无需领取"};
             const status=r.project_claim_status??"unassigned_business";
             return <Space size={4} wrap><Tag color={status==="claimed"?"green":status==="available"?"orange":"default"}>{label[status]??status}</Tag>{claims.map((c,i)=><Tooltip key={`${c.target_id}-${i}`} title={[c.name,c.claimed_at?.slice(0,10)].filter(Boolean).join(" · ")}><Tag color="blue">{c.code||c.name||"项目"}</Tag></Tooltip>)}</Space>;
           }},
-          {title:"所属业务（可调整）",width:180,render:(_,r)=>canWrite&&r.tax_status!=="void"&&(r.allocation_count??0)<2&&r.allocation_status!=="partial"&&r.allocation_status!=="invalid"?(
+          {title:heading("business","所属业务（可调整）"),width:columnWidths.business,render:(_,r)=>canWrite&&r.tax_status!=="void"&&(r.allocation_count??0)<2&&r.allocation_status!=="partial"&&r.allocation_status!=="invalid"?(
             <Select
               size="small"
               allowClear
