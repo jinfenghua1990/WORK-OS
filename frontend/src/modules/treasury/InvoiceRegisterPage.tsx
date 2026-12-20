@@ -1,7 +1,7 @@
-import { InvoiceColumnOrder } from "./InvoiceColumnOrder";
+import { RegisterColumnSettings } from "./RegisterColumnSettings";
 import { queueRequest } from "../../app/InvoiceTasks";
 import { FileDropZone } from "../../shared/components/FileUpload";
-import { Alert, Button, Checkbox, Input, Modal, Popover, Select, Space, Spin, Table, Tag, Tooltip } from "antd";
+import { Alert, Button, Input, Modal, Select, Space, Spin, Table, Tag, Tooltip } from "antd";
 import { InfoCircleOutlined } from "@ant-design/icons";
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { apiFetch, notifyIfSessionExpired } from "../../shared/api/client";
@@ -62,11 +62,6 @@ const defaultColumns = (input:boolean) => [
 ];
 const validColumns = (values:unknown[]) => [...new Set(values.filter((v):v is string=>
   typeof v==="string" && RAW_INVOICE_COLUMNS.some(([key])=>key===v)))];
-// Checkbox.Group emits options in schema order. Keep the user's dragged order.
-const updateVisibleColumns=(current:string[], values:unknown[])=>{
-  const selected=validColumns(values);
-  return [...current.filter(key=>selected.includes(key)), ...selected.filter(key=>!current.includes(key))];
-};
 const rawText=(r:InvoiceDTO,key:string)=>{
   const text=String(r.raw_invoice_fields?.[key]??"").trim();
   return text && !["-","--","—","——","/"].includes(text)?text:"";
@@ -413,16 +408,8 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
         </Space>}
       </div>
       <div className="wos-header-actions">
-        <Popover trigger="click" placement="bottomRight" content={<div style={{width:"min(380px, calc(100vw - 56px))",maxHeight:"calc(100dvh - 72px)",overflowY:"auto",overscrollBehavior:"contain"}}>
-          {rawColumns.length>0&&<InvoiceColumnOrder columns={rawColumns} onChange={setRawColumns} label={rawColLabel}/>}
-          <div style={{fontWeight:600,marginBottom:8}}>选择要显示的原始字段</div>
-          <Checkbox.Group value={rawColumns} onChange={v=>setRawColumns(prev=>updateVisibleColumns(prev,v))}
-            options={RAW_INVOICE_COLUMNS.map(([value,label])=>({value,label}))}
-            style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(min(155px,100%),1fr))",gap:"6px 10px"}}/>
-          <Button size="small" style={{marginTop:10}} onClick={()=>setRawColumns(defaults)}>恢复常用列</Button>
-        </div>}>
-          <Button>列设置</Button>
-        </Popover>
+        <RegisterColumnSettings columns={rawColumns} onChange={setRawColumns}
+          options={RAW_INVOICE_COLUMNS.map(([value,label])=>({value,label}))} onReset={()=>setRawColumns(defaults)}/>
         <Button onClick={()=>setReload(n=>n+1)}>刷新</Button>
         <Button onClick={()=>void history()}>导入批次</Button><Button onClick={()=>onNavigate(`/evidence/files?category=${direction}`)}>原件中心</Button>
         {canWrite&&<Button type="primary" onClick={()=>{setImportEntries([]);setSelectedImport(undefined);setUploadEntity(entities.find(e=>e.id===entityId&&e.is_active)?.id??entities.find(e=>e.is_active)?.id);setUploadOpen(true)}}>导入{title}</Button>}

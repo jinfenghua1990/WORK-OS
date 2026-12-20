@@ -12,7 +12,8 @@ import {
   SearchOutlined,
   SwapOutlined,
 } from "@ant-design/icons";
-import { Checkbox, Table, Alert, Button, Descriptions, Drawer, Input, Modal, Select, Space, Tag, Tooltip } from "antd";
+import { RegisterColumnSettings } from "./RegisterColumnSettings";
+import { Table, Alert, Button, Descriptions, Drawer, Input, Modal, Select, Space, Tag, Tooltip } from "antd";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   l1Api,
@@ -385,7 +386,13 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
   const pendingCount = statusCount("pending_approval");
   const suspenseCount = statusCount("claimed_suspense");
 
-  const [settingsOpen,setSettingsOpen]=useState(false);
+  const [order,setOrder]=useState<string[]>(()=>{
+    try {
+      const keys=JSON.parse(localStorage.getItem("bank.order")||"[]");
+      return Array.isArray(keys)?keys.filter(k=>typeof k==="string"):[];
+    } catch {return []}
+  });
+  useEffect(()=>{try{localStorage.setItem("bank.order",JSON.stringify(order))}catch{}},[order]);
   const [hidden,setHidden]=useState<string[]>(()=>{
     try {const keys=JSON.parse(localStorage.getItem("bank.hidden")||"[]");return Array.isArray(keys)?keys:[]}catch{return []}
   });
@@ -920,6 +927,11 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
     rawKeys(headers).forEach((k,i)=>{raw.set(k,headers[i]||"空列 "+(i+1));values.set(k,t.original_cells?.[i]??"")});
     cells.set(t.id,values);
   }
+  const displayedKeys=[...new Set([...order,...raw.keys()])].filter(k=>raw.has(k)&&!hidden.includes(k));
+  const changeColumns=(next:string[])=>{
+    setOrder([...next,...order.filter(k=>!raw.has(k))]);
+    setHidden([...hidden.filter(k=>!raw.has(k)),...Array.from(raw.keys()).filter(k=>!next.includes(k))]);
+  };
   const adjust=(key:string,label:string,width:number)=>({
     key,width:widths[key]??width,title:<ResizeInvoiceHeading label={label} width={widths[key]??width} onWidth={w=>{
       const next={...widths,[key]:w};setWidths(next);try{localStorage.setItem("bank.columnWidths",JSON.stringify(next))}catch{}
@@ -963,7 +975,9 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
           </div>
         </div>
         <div className="wos-header-actions">
-          <Button onClick={()=>setSettingsOpen(true)}>列设置</Button>
+          <RegisterColumnSettings columns={displayedKeys} onChange={changeColumns}
+            options={Array.from(raw,([value,label])=>({value,label}))}
+            onReset={()=>{setOrder([]);setHidden([]);setWidths({});try{localStorage.removeItem("bank.columnWidths")}catch{}}}/>
           {onNavigate && (
             <Button icon={<SafetyCertificateOutlined />} onClick={() => onNavigate("/ledger/approvals")}>
               双人审批
@@ -1179,18 +1193,12 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
                 {...adjust("business","所属业务（可调整）",180),render:(_,t,i)=>projectIds(t).length||t.allocations?.length?linesOf(t).map(id=>blMap[id]??"#"+id).join("、")||"—":bankColumns.find(c=>c.key==="business_line")!.render(t,i)},
                 ...systemColumns(["actions"]),
                 ...(loaded.some(t=>!t.original_headers?.length)?systemColumns(["tx_meta","amount","raw_summary","counterparty_raw"]):[]),
-                ...Array.from(raw).filter(([key])=>!hidden.includes(key)).map(([key,title])=>({key,title,ellipsis:true,width:Math.max(120,Math.min(310,...visible.map(t=>(cells.get(t.id)?.get(key)?.length??0)*13+28))),render:(_:unknown,t:BankTransactionDTO)=>cells.get(t.id)?.get(key)??""})),
+                ...displayedKeys.map(key=>({key,title:raw.get(key),ellipsis:true,width:Math.max(120,Math.min(310,...visible.map(t=>(cells.get(t.id)?.get(key)?.length??0)*13+28))),render:(_:unknown,t:BankTransactionDTO)=>cells.get(t.id)?.get(key)??""})),
               ]}/>}
           </div>
         </div>
       </div>
 
-      <Modal open={settingsOpen} title="银行原表显示列" onCancel={()=>setSettingsOpen(false)} footer={<Space>
-        <Button onClick={()=>{setHidden([]);setWidths({});try{localStorage.removeItem("bank.columnWidths")}catch{}}}>恢复默认</Button>
-        <Button type="primary" onClick={()=>setSettingsOpen(false)}>完成</Button></Space>}>
-        <Space wrap>{Array.from(raw,([key,label])=><Checkbox key={key} checked={!hidden.includes(key)}
-          onChange={e=>setHidden(prev=>e.target.checked?prev.filter(k=>k!==key):[...prev,key])}>{label}</Checkbox>)}</Space>
-      </Modal>
       <Modal
         open={batchConfirmOpen}
         title="确认批量直接科目记账"
