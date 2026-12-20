@@ -43,7 +43,7 @@ def test_invoice_correction_updates_dispatched_sales_and_preserves_payment(ctx, 
     c.app.dependency_overrides[get_current_user] = lambda: actor
     suffix = secrets.token_hex(3).upper()
     eid = entity.id
-    for code, name, category in (("6401", "主营业务成本", "cost"), ("1405", "库存商品", "asset")):
+    for code, name, category in (("5401", "主营业务成本", "cost"), ("1405", "库存商品", "asset")):
         if not db.scalar(select(Account.id).where(Account.code == code)):
             db.add(Account(code=code, name=name, category=category, normal_side="debit"))
     db.commit()
@@ -109,7 +109,7 @@ def test_invoice_correction_updates_dispatched_sales_and_preserves_payment(ctx, 
     assert len(original) == len(correction) == 1
     assert Decimal(original[0]["total_base_debit"]) == Decimal("600")
     assert Decimal(correction[0]["total_base_debit"]) == Decimal("12")
-    assert {ln["account_code"]: Decimal(ln["base_debit"]) - Decimal(ln["base_credit"]) for ln in correction[0]["lines"]} == {"1405": Decimal("12"), "6401": Decimal("-12")}
+    assert {ln["account_code"]: Decimal(ln["base_debit"]) - Decimal(ln["base_credit"]) for ln in correction[0]["lines"]} == {"1405": Decimal("12"), "5401": Decimal("-12")}
     assert c.post(path, json={"expected_purchase_amount": "1000.00", "expected_invoice_amount": "980.00"}).status_code == 409
     assert c.post(f"/api/v1/ledger/journals/{correction[0]['id']}/reverse", json={"reversal_date": "2026-12-12", "reason": "测试保护"}).status_code == 409
 

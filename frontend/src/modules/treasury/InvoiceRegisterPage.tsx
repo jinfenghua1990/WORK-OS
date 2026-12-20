@@ -315,11 +315,11 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
   const extraInvoiceColumns = RAW_INVOICE_COLUMNS.filter(([key])=>rawColumns.includes(key)).map(([key,title])=>({
     title,
     key:`raw-${key}`,
-    width:170,
+    width:key==="货物或应税劳务名称"?240:170,
     ellipsis:{showTitle:false},
     render:(_:unknown,r:InvoiceDTO)=>{
       const value=r.raw_invoice_fields?.[key]||(key==="货物或应税劳务名称"?r.lines.map(line=>line.item_name).filter(Boolean).join(" / "):"");
-      return <Tooltip title={value}><span>{value||"—"}</span></Tooltip>;
+      return <Tooltip title={value}><span style={{display:"block",maxWidth:key==="货物或应税劳务名称"?220:150,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{value||"—"}</span></Tooltip>;
     },
   }));
 
