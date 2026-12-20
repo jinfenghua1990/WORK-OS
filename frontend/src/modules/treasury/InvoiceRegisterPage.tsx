@@ -33,7 +33,7 @@ const RAW_INVOICE_COLUMNS = [
   ["发票状态","发票状态"],["是否正数发票","是否正数发票"],["发票风险等级","发票风险等级"],
   ["开票人","开票人"],["明细金额","明细金额"],["明细税额","明细税额"],["明细价税合计","明细价税合计"],
 ] as const;
-const DEFAULT_RAW_COLUMNS = ["数电发票号码","销方识别号","购买方名称","货物或应税劳务名称","税收分类编码"];
+const DEFAULT_RAW_COLUMNS = ["销方识别号","货物或应税劳务名称","税收分类编码"];
 const rateText=(value:string)=>{
   const n=Number(value);
   if(!Number.isFinite(n)) return value;
@@ -48,6 +48,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
   const [lines,setLines] = useState<BusinessLineItem[]>([]);
   const [entityId,setEntityId] = useState<number>();
   const [year,setYear] = useState<number>();
+  const [month,setMonth] = useState<number>();
   const [assignment,setAssignment] = useState("all");
   const [keyword,setKeyword] = useState("");
   const [search,setSearch] = useState("");
@@ -267,14 +268,14 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
     if(!canRead){setLoading(false);return;}
     let active=true;
     setLoading(true);setFailure("");setData(empty);
-    l3Api.invoiceRegister(direction,{entity_id:entityId,year,assignment,search,page,page_size:pageSize})
+    l3Api.invoiceRegister(direction,{entity_id:entityId,year,month,assignment,search,page,page_size:pageSize})
       .then(result=>{if(active)setData(result)})
       .catch(e=>{if(active)setFailure(e instanceof Error?e.message:"发票加载失败")})
       .finally(()=>{if(active)setLoading(false)});
     return ()=>{active=false};
-  },[canRead,direction,entityId,year,assignment,search,page,pageSize,reload]);
+  },[canRead,direction,entityId,year,month,assignment,search,page,pageSize,reload]);
   // A selection made under one filter must not silently survive a different scope.
-  useEffect(()=>{setSelectedIds([])},[direction,entityId,year,assignment,search]);
+  useEffect(()=>{setSelectedIds([])},[direction,entityId,year,month,assignment,search]);
   // 按屏幕剩余高度设置每页行数；表格按实际列宽显示，列多时使用横向滚动条。
   // Measure the stable page container rather than the loading table.
   useEffect(()=>{
@@ -312,8 +313,21 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
     ()=>Array.from(new Set([autoRows,20,50,100])).sort((a,b)=>a-b).map(String),
     [autoRows],
   );
-  const extraInvoiceColumns = RAW_INVOICE_COLUMNS.filter(([key])=>rawColumns.includes(key)).map(([key,title])=>({
-    title,
+  const rawColLabel = (key: string) => RAW_INVOICE_COLUMNS.find(([k]) => k === key)?.[1] ?? key;
+  const moveRawCol = (key: string, delta: -1 | 1) => {
+    setRawColumns((prev) => {
+      const idx = prev.indexOf(key);
+      const nextIdx = idx + delta;
+      if (idx < 0 || nextIdx < 0 || nextIdx >= prev.length) return prev;
+      const copy = prev.slice();
+      [copy[idx], copy[nextIdx]] = [copy[nextIdx], copy[idx]];
+      return copy;
+    });
+  };
+  const extraInvoiceColumns = rawColumns
+    .filter((key) => RAW_INVOICE_COLUMNS.some(([k]) => k === key))
+    .map((key) => ({
+      title: rawColLabel(key),
     key:`raw-${key}`,
     width:key==="货物或应税劳务名称"?240:170,
     ellipsis:{showTitle:false},
@@ -336,11 +350,25 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
         </Space>}
       </div>
       <div className="wos-header-actions">
-        <Popover trigger="click" placement="bottomRight" content={<div style={{maxWidth:380}}>
+        <Popover trigger="click" placement="bottomRight" content={<div style={{width:360}}>
+          {rawColumns.length>0&&<div style={{marginBottom:10}}>
+            <div style={{fontWeight:600,marginBottom:6}}>已显示列（点击 ↑ ↓ 调整优先顺序）</div>
+            <div style={{maxHeight:180,overflowY:"auto",border:"1px solid #f0f0f0",borderRadius:6,padding:"4px 6px"}}>
+              {rawColumns.map((key,idx)=>(
+                <div key={key} style={{display:"flex",alignItems:"center",justifyContent:"space-between",padding:"2px 0",fontSize:12}}>
+                  <span>{idx+1}. {rawColLabel(key)}</span>
+                  <Space size={2}>
+                    <Button size="small" type="text" disabled={idx===0} onClick={()=>moveRawCol(key,-1)}>↑</Button>
+                    <Button size="small" type="text" disabled={idx===rawColumns.length-1} onClick={()=>moveRawCol(key,1)}>↓</Button>
+                  </Space>
+                </div>
+              ))}
+            </div>
+          </div>}
           <div style={{fontWeight:600,marginBottom:8}}>选择要显示的原始字段</div>
           <Checkbox.Group value={rawColumns} onChange={v=>setRawColumns(v as string[])}
             options={RAW_INVOICE_COLUMNS.map(([value,label])=>({value,label}))}
-            style={{display:"grid",gridTemplateColumns:"repeat(2,minmax(145px,1fr))",gap:"8px 12px"}}/>
+            style={{display:"grid",gridTemplateColumns:"repeat(2,minmax(145px,1fr))",gap:"6px 10px"}}/>
           <Button size="small" style={{marginTop:10}} onClick={()=>setRawColumns(DEFAULT_RAW_COLUMNS.slice())}>恢复常用列</Button>
         </div>}>
           <Button>列设置</Button>
@@ -354,6 +382,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
       <Space size={[6,6]} wrap align="center">
         <Select placeholder="全部主体" allowClear style={{width:155}} value={entityId} options={entities.map(e=>({value:e.id,label:e.name}))} onChange={v=>{setEntityId(v);setPage(1)}}/>
         <Select placeholder="年份" allowClear style={{width:95}} value={year} options={Array.from({length:30},(_,i)=>new Date().getFullYear()+1-i).map(y=>({value:y,label:`${y} 年`}))} onChange={v=>{setYear(v);setPage(1)}}/>
+        <Select placeholder="月份" allowClear style={{width:85}} value={month} options={Array.from({length:12},(_,i)=>({value:i+1,label:`${i+1} 月`}))} onChange={v=>{setMonth(v);setPage(1)}}/>
         <Select style={{width:110}} value={assignment} options={[{value:"all",label:"全部归属"},{value:"unassigned",label:"未归属"},{value:"recorded",label:"已归属"}]} onChange={v=>{setAssignment(v);setPage(1)}}/>
         <Input.Search
           allowClear
@@ -443,12 +472,12 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
             return <Tag color="blue">蓝字</Tag>;
           }},
 
-          {title:"经营主体",width:210,ellipsis:{showTitle:false},render:(_,r)=>{const n=entityName(r.entity_id);return <Tooltip title={n}><span>{n}</span></Tooltip>}},
-          {title:"发票号码",dataIndex:"invoice_no",width:190,ellipsis:true,render:(v:string,r)=>strike(r,v)},
-          {title:"开票日期",dataIndex:"issue_date",width:110},
-          {title:direction==="input"?"销售方":"购买方",dataIndex:"counterparty_name",width:250,ellipsis:{showTitle:false},render:(v:string)=><Tooltip title={v}><span>{v||"—"}</span></Tooltip>},
+          {title:"经营主体",width:155,ellipsis:{showTitle:false},render:(_,r)=>{const n=entityName(r.entity_id);return <Tooltip title={n}><span>{n}</span></Tooltip>}},
+          {title:"发票号码",dataIndex:"invoice_no",width:165,ellipsis:true,render:(v:string,r)=>strike(r,v)},
+          {title:"开票日期",dataIndex:"issue_date",width:98},
+          {title:direction==="input"?"销售方":"购买方",dataIndex:"counterparty_name",width:190,ellipsis:{showTitle:false},render:(v:string)=><Tooltip title={v}><span>{v||"—"}</span></Tooltip>},
           ...extraInvoiceColumns,
-          {title:"开票内容",width:260,ellipsis:{showTitle:false},render:(_,r)=>{const s=itemSummary(r);return <Tooltip title={s}><span className={isOffsetRow(r)?"wos-strike":undefined}>{s}</span></Tooltip>}},
+          {title:"开票内容",width:200,ellipsis:{showTitle:false},render:(_,r)=>{const s=itemSummary(r);return <Tooltip title={s}><span className={isOffsetRow(r)?"wos-strike":undefined}>{s}</span></Tooltip>}},
           {title:"税率",width:120,render:(_,r)=>{
             const rates=[...new Set(r.lines.map(l=>l.tax_rate).filter(Boolean))];
             if(!rates.length) return "—";

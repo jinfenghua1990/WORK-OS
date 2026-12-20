@@ -292,6 +292,7 @@ def invoice_register(
     direction: Literal["input", "output"],
     entity_id: int | None = None,
     year: int | None = Query(default=None, ge=1900, le=9999),
+    month: int | None = Query(default=None, ge=1, le=12),
     assignment: Literal["all", "unassigned", "recorded"] = "all",
     search: str = Query(default="", max_length=120),
     page: int = Query(default=1, ge=1),
@@ -304,18 +305,32 @@ def invoice_register(
     filters = [Invoice.direction == direction]
     if entity_id is not None:
         filters.append(Invoice.entity_id == entity_id)
-    if year is not None:
+    if year is not None and month is not None:
+        filters.append(Invoice.period_ym == f"{year}-{month:02d}")
+    elif year is not None:
         filters.append(Invoice.period_ym.like(f"{year}-%"))
+    elif month is not None:
+        filters.append(Invoice.period_ym.like(f"%-{month:02d}"))
     if search.strip():
         term = search.strip()
         escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         pat = f"%{escaped}%"
-        line_match = select(InvoiceLine.invoice_id).where(InvoiceLine.item_name.ilike(pat, escape="\\"))
+        line_match = select(InvoiceLine.invoice_id).where(
+            InvoiceLine.item_name.ilike(pat, escape="\\")
+        )
         filters.append(
             or_(
                 Invoice.invoice_no.ilike(pat, escape="\\"),
+                Invoice.invoice_code.ilike(pat, escape="\\"),
+                Invoice.original_invoice_no.ilike(pat, escape="\\"),
+                Invoice.invoice_type.ilike(pat, escape="\\"),
                 Invoice.counterparty_name.ilike(pat, escape="\\"),
+                Invoice.period_ym.ilike(pat, escape="\\"),
                 Invoice.remark.ilike(pat, escape="\\"),
+                Invoice.tax_status.ilike(pat, escape="\\"),
+                cast(Invoice.issue_date, String).ilike(pat, escape="\\"),
+                cast(Invoice.total_amount, String).ilike(pat, escape="\\"),
+                cast(Invoice.tax_amount, String).ilike(pat, escape="\\"),
                 Invoice.id.in_(line_match),
             )
         )

@@ -404,7 +404,7 @@ export const l3Api = {
   invoiceImportBatch: (id:number)=>req<InvoiceImportPreview>(`/api/v1/treasury/invoice-import/batch/${id}`),
   confirmInvoiceImport: (id:number)=>req<{created:number;duplicates:number;already_confirmed:boolean}>(`/api/v1/treasury/invoice-import/${id}/confirm`,{method:"POST"}),
 
-  invoiceRegister: (direction: "input" | "output", params: {entity_id?:number; year?:number; assignment:string; search:string; page:number; page_size:number}) => {
+  invoiceRegister: (direction: "input" | "output", params: {entity_id?:number; year?:number; month?:number; assignment:string; search:string; page:number; page_size:number}) => {
     const query = new URLSearchParams();
     for (const [key,value] of Object.entries(params)) if (value !== undefined && value !== "") query.set(key, String(value));
     return req<InvoiceRegisterDTO>(`/api/v1/treasury/invoice-register/${direction}?${query}`);

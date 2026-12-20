@@ -1,4 +1,5 @@
 """Red-ink, cross-period, and abnormal invoice reconciliation helpers (zero migration)."""
+import re
 from decimal import Decimal
 
 from sqlalchemy import select
@@ -7,6 +8,21 @@ from sqlalchemy.orm import Session
 from app.core.errors import AppError
 from app.modules.foundation.service import write_audit_log
 from .models import Invoice
+
+_RE_CODE_NO = re.compile(r"对应正数发票代码\s*[:：]\s*(\d+)\s*号码\s*[:：]\s*(\d+)")
+_RE_DIGITAL_NO = re.compile(r"(?:被红冲蓝字数电发票号码|对应蓝字发票号码)\s*[:：]\s*(\d+)")
+
+
+def extract_original_ref(remark: str | None) -> tuple[str | None, str | None]:
+    """Extract (original_invoice_code, original_invoice_no) from a red-ink invoice remark."""
+    text = remark or ""
+    m = _RE_CODE_NO.search(text)
+    if m:
+        return m.group(1), m.group(2)
+    m2 = _RE_DIGITAL_NO.search(text)
+    if m2:
+        return None, m2.group(1)
+    return None, None
 
 
 def _money(val: Decimal | None) -> str:
@@ -52,22 +68,45 @@ def get_invoice_anomalies(
                 red_unlinked += 1
             candidates = []
             if not linked_orig:
-                key = (inv.entity_id, inv.direction, inv.counterparty_name.strip())
+                parsed_code, parsed_no = extract_original_ref(inv.remark)
                 target_amt = abs(inv.total_amount)
-                for cand in positive_index.get(key, []):
-                    if cand.issue_date <= inv.issue_date and cand.total_amount >= target_amt:
-                        exact = cand.total_amount == target_amt
-                        candidates.append(
-                            {
-                                "id": cand.id,
-                                "invoice_no": cand.invoice_no,
-                                "issue_date": cand.issue_date.isoformat(),
-                                "period_ym": cand.period_ym,
-                                "total_amount": _money(cand.total_amount),
-                                "exact_match": exact,
-                            }
-                        )
-                candidates.sort(key=lambda c: (not c["exact_match"], c["issue_date"]), reverse=False)
+                if parsed_no:
+                    for cand in all_invoices:
+                        if (
+                            not cand.is_red
+                            and cand.entity_id == inv.entity_id
+                            and cand.direction == inv.direction
+                            and cand.invoice_no == parsed_no
+                            and (not parsed_code or cand.invoice_code == parsed_code)
+                        ):
+                            candidates.append(
+                                {
+                                    "id": cand.id,
+                                    "invoice_no": cand.invoice_no,
+                                    "issue_date": cand.issue_date.isoformat(),
+                                    "period_ym": cand.period_ym,
+                                    "total_amount": _money(cand.total_amount),
+                                    "exact_match": True,
+                                    "match_type": "remark_exact",
+                                }
+                            )
+                if not candidates:
+                    key = (inv.entity_id, inv.direction, inv.counterparty_name.strip())
+                    for cand in positive_index.get(key, []):
+                        if cand.issue_date <= inv.issue_date and cand.total_amount >= target_amt:
+                            exact = cand.total_amount == target_amt
+                            candidates.append(
+                                {
+                                    "id": cand.id,
+                                    "invoice_no": cand.invoice_no,
+                                    "issue_date": cand.issue_date.isoformat(),
+                                    "period_ym": cand.period_ym,
+                                    "total_amount": _money(cand.total_amount),
+                                    "exact_match": exact,
+                                    "match_type": "amount_candidate",
+                                }
+                            )
+                    candidates.sort(key=lambda c: (not c["exact_match"], c["issue_date"]), reverse=False)
                 candidates = candidates[:5]
 
             red_rows.append(
