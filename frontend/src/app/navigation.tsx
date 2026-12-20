@@ -549,7 +549,7 @@ export const NAV_DOMAINS: NavDomain[] = [
         items: [
           {
             path: "/treasury/bank",
-            label: "银行流水认领",
+            label: "银行流水分配",
             subtitle: "公户流水统一收口：智能匹配核销应收应付，不直接确认收入/费用",
             icon: ic(BankOutlined),
             badge: 3,
@@ -717,7 +717,7 @@ export const NAV_DOMAINS: NavDomain[] = [
           {
             path: "/accounting/cashier",
             label: "银行与现金日记账",
-            subtitle: "银行流水认领、现金收付与月末余额调节",
+            subtitle: "银行流水分配、现金收付与月末余额调节",
             icon: ic(BankOutlined),
             domainKey: "accounting_suite",
             domainLabel: "标准会计",

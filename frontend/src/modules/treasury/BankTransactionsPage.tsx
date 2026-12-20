@@ -61,7 +61,7 @@ function ResizeInvoiceHeading({label,width,onWidth}:{label:string;width:number;o
   </span>;
 }
 const CLAIM_STATUS_LABELS: Record<string, { label: string; cls: string }> = {
-  unclaimed: { label: "待认领", cls: "pill-warning" },
+  unclaimed: { label: "待核算", cls: "pill-warning" },
   pending_approval: { label: "双人审批中", cls: "pill-info" },
   claimed_subledger: { label: "已核销往来", cls: "pill-success" },
   claimed_suspense: { label: "已暂挂待分类", cls: "pill-neutral" },
@@ -608,7 +608,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
       await loadTxData();
       setLookupTick((v) => v + 1);
     } catch (err) {
-      setDialogError(err instanceof Error ? err.message : "认领失败");
+      setDialogError(err instanceof Error ? err.message : "核算失败");
     } finally {
       setBatchBusy(false);
     }
@@ -616,7 +616,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
 
   const handleBatchAction = async (action: "business_line" | "claim") => {
     if (!canWrite || selectedIds.length === 0) {
-      onNotify("请先勾选至少一条待认领流水");
+      onNotify("请先勾选至少一条待核算流水");
       return;
     }
     if (action === "claim" && batchMode === "direct" && !batchAccountId) {
@@ -733,7 +733,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
 
   const statusTabs: Array<[string, string, number]> = [
     ["", "全部", allCount],
-    ["unclaimed", "待认领", unclaimedCount],
+    ["unclaimed", "待核算", unclaimedCount],
     ["pending_approval", "审批中", pendingCount],
     ["claimed_subledger", "已核销", statusCount("claimed_subledger")],
     ["claimed_direct", "已记账", statusCount("claimed_direct")],
@@ -847,9 +847,9 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
         minWidth: 230,
         render: (tx) => {
           if (tx.claim_status === "unclaimed") {
-            return <span style={{ fontSize: 12, color: "var(--text-muted)" }}>点击「认领」选择核算方式</span>;
+            return <span style={{ fontSize: 12, color: "var(--text-muted)" }}>在详情中选择核算方式</span>;
           }
-          const modeLabel = tx.accounting_mode ? ACCOUNTING_MODE_LABELS[tx.accounting_mode] : "历史认领";
+          const modeLabel = tx.accounting_mode ? ACCOUNTING_MODE_LABELS[tx.accounting_mode] : "历史核算";
           return (
             <div>
               <div style={{ fontSize: 12.5, fontWeight: 600 }}>{modeLabel}</div>
@@ -872,8 +872,8 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
       },
       {
         key: "claim_status",
-        titleText: "认领状态",
-        label: "认领状态",
+        titleText: "核算状态",
+        label: "核算状态",
         minWidth: 120,
         render: (tx) => {
           const status = CLAIM_STATUS_LABELS[tx.claim_status] ?? {
@@ -895,11 +895,6 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
             <Button size="small" type="link" onClick={() => setDetailTx(tx)}>
               详情
             </Button>
-            {canWrite && tx.claim_status === "unclaimed" && (
-                <Button size="small" type="link" onClick={() => openClaimDialog(tx, false)}>
-                认领
-              </Button>
-            )}
             {canWrite && tx.claim_status === "claimed_suspense" && (
               <Button size="small" onClick={() => openClaimDialog(tx, true)}>
                 重分类
@@ -948,14 +943,14 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
         <div>
           <div className="wos-page-title-row" style={{ flexWrap: "wrap" }}>
             <h1 className="wos-page-title" style={{ margin: 0 }}>
-              银行流水认领
+              银行流水分配
             </h1>
             <Tag color="blue">共 {txs.length}</Tag><Tag color={unassigned?"red":"green"}>未归属 {unassigned}</Tag>
             <Tag color="green">已归属 {txs.filter(t=>ownership(t)==="已归属").length}</Tag><Tag>选 {selectedIds.length}</Tag>
             <Tooltip
               title={
                 <div style={{ fontSize: 12, lineHeight: 1.7 }}>
-                  上传银行原表的全部字段按原始列顺序只读展示；系统认领与核算字段独立显示。
+                  上传银行原表的全部字段按原始列顺序只读展示；左侧调整业务归属，双击查看详情及核算。
                   <br />
                   四种核算方式：核销子账、直接科目记账（可拆分）、内部转账、暂挂待分类。
                   <br />
@@ -1112,7 +1107,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
             }}
           >
             <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--brand-primary)" }}>
-              已选 {selectedIds.length} 条待认领流水
+              已选 {selectedIds.length} 条待核算流水
             </span>
             <Select
               style={{ width: 150 }}
@@ -1182,7 +1177,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
                 {...adjust("owner","归属状态",115),render:(_,t)=><Tag color={ownership(t)==="已归属"?"green":ownership(t)==="未归属"?"red":"orange"}>{ownership(t)}</Tag>},
                 {...adjust("receipt","项目领取",160),render:(_,t)=><><Tag color={received(t)==="已领取"?"green":received(t).includes("领取")&&received(t)!=="无需领取"?"orange":"default"}>{received(t)}</Tag>{projectIds(t).map(id=><Tag key={id} color="blue">{meetingProjects.find(p=>p.id===id&&p.entity_id===t.entity_id)?.project_no??"#"+id}</Tag>)}</>},
                 {...adjust("business","所属业务（可调整）",180),render:(_,t,i)=>projectIds(t).length||t.allocations?.length?linesOf(t).map(id=>blMap[id]??"#"+id).join("、")||"—":bankColumns.find(c=>c.key==="business_line")!.render(t,i)},
-                ...systemColumns(["actions","claim_status","accounting"]),
+                ...systemColumns(["actions"]),
                 ...(loaded.some(t=>!t.original_headers?.length)?systemColumns(["tx_meta","amount","raw_summary","counterparty_raw"]):[]),
                 ...Array.from(raw).filter(([key])=>!hidden.includes(key)).map(([key,title])=>({key,title,ellipsis:true,width:Math.max(120,Math.min(310,...visible.map(t=>(cells.get(t.id)?.get(key)?.length??0)*13+28))),render:(_:unknown,t:BankTransactionDTO)=>cells.get(t.id)?.get(key)??""})),
               ]}/>}
@@ -1226,13 +1221,13 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
         title={
           dialog?.reclassify
             ? `暂挂重分类 · ${dialog.tx.source_key}`
-            : `银行流水认领 · ${dialog?.tx.source_key ?? ""}`
+            : `流水核算 · ${dialog?.tx.source_key ?? ""}`
         }
         onCancel={() => {
           if (!batchBusy) setDialog(null);
         }}
         onOk={() => void submitDialog()}
-        okText={dialog?.reclassify ? "提交重分类审批" : "提交认领"}
+        okText={dialog?.reclassify ? "提交重分类审批" : "提交核算"}
         cancelText="取消"
         confirmLoading={batchBusy}
         width={860}
@@ -1503,7 +1498,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
 
             <div>
               <div className="kv-label" style={{ marginBottom: 4 }}>
-                认领说明（选填）
+                核算说明（选填）
               </div>
               <Input
                 placeholder="给复核人的说明..."
@@ -1544,7 +1539,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
             <Space style={{ width: "100%", justifyContent: "flex-end" }}>
               {canWrite && detailTx.claim_status === "unclaimed" && (
                 <Button type="primary" onClick={() => openClaimDialog(detailTx, false)}>
-                  认领此流水
+                  选择核算方式
                 </Button>
               )}
               {canWrite && detailTx.claim_status === "claimed_suspense" && (
@@ -1605,7 +1600,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
                 {detailTx.accounting_mode ? ACCOUNTING_MODE_LABELS[detailTx.accounting_mode] : "—"}
               </Descriptions.Item>
               <Descriptions.Item label="处理备注">{detailTx.processing_memo || "—"}</Descriptions.Item>
-              <Descriptions.Item label="认领人 / 时间">
+              <Descriptions.Item label="核算人 / 时间">
                 {detailTx.claimed_by ? `用户 #${detailTx.claimed_by}` : "—"} · {formatDateTime(detailTx.claimed_at)}
               </Descriptions.Item>
               <Descriptions.Item label="凭证">
