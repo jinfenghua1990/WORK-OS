@@ -2,7 +2,7 @@ import { FileUploadButton } from "../../shared/components/FileUpload";
 import { PageLoading } from "../../shared/components/RequestActivity";
 import { isLocalQueueAvailable, submitImportFiles } from "../../app/InvoiceTasks";
 import {
-  BankOutlined,
+
   CloudSyncOutlined,
   DeleteOutlined,
   InfoCircleOutlined,
@@ -12,7 +12,7 @@ import {
   SearchOutlined,
   SwapOutlined,
 } from "@ant-design/icons";
-import { Alert, Button, Descriptions, Drawer, Input, Modal, Select, Space, Tag, Tooltip } from "antd";
+import { Checkbox, Table, Alert, Button, Descriptions, Drawer, Input, Modal, Select, Space, Tag, Tooltip } from "antd";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   l1Api,
@@ -42,6 +42,24 @@ interface BankTransactionsPageProps {
 const WRITE_ROLES = ["owner", "finance_approver", "finance_clerk"];
 const STANDARD_BUSINESS_CODES = ["coffee", "exhibition", "alsvid", "shared"];
 
+function ResizeInvoiceHeading({label,width,onWidth}:{label:string;width:number;onWidth:(width:number)=>void}) {
+  const drag=useRef<{x:number;width:number}|null>(null);
+  function start(e:React.PointerEvent<HTMLSpanElement>){
+    e.preventDefault();e.stopPropagation();
+    drag.current={x:e.clientX,width};
+    e.currentTarget.setPointerCapture(e.pointerId);
+  }
+  return <span style={{display:"block",position:"relative"}}>
+    {label}
+    <span role="separator" aria-label={label+"列宽"} aria-orientation="vertical" tabIndex={0}
+      style={{position:"absolute",right:-9,top:-6,bottom:-6,width:10,cursor:"col-resize",touchAction:"none",borderRight:"2px solid var(--border-hairline)"}}
+      onPointerDown={start} onClick={e=>e.stopPropagation()}
+      onPointerMove={e=>{if(drag.current)onWidth(Math.max(85,Math.min(700,drag.current.width+e.clientX-drag.current.x)))}}
+      onPointerUp={()=>{drag.current=null}} onPointerCancel={()=>{drag.current=null}}
+      onKeyDown={e=>{if(e.key==="ArrowLeft"||e.key==="ArrowRight"){e.preventDefault();onWidth(Math.max(85,Math.min(700,width+(e.key==="ArrowLeft"?-10:10))))}}}
+    />
+  </span>;
+}
 const CLAIM_STATUS_LABELS: Record<string, { label: string; cls: string }> = {
   unclaimed: { label: "待认领", cls: "pill-warning" },
   pending_approval: { label: "双人审批中", cls: "pill-info" },
@@ -178,7 +196,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
   const [accountFilter, setAccountFilter] = useState<number | undefined>(undefined);
   const [periodFilter, setPeriodFilter] = useState<string | undefined>(undefined);
 
-  const [txs, setTxs] = useState<BankTransactionDTO[]>([]);
+  const [loaded, setTxs] = useState<BankTransactionDTO[]>([]);
   const [summary, setSummary] = useState<BankTxSummaryDTO>(EMPTY_SUMMARY);
   const [loading, setLoading] = useState(false);
   const [bankProgress,setBankProgress] = useState("");
@@ -321,7 +339,11 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
         l3Api.bankTxSummary(params),
       ]);
       if (reqId !== txReqRef.current) return;
-      setTxs(rows);
+      const time=(t:BankTransactionDTO)=>{
+        const value=t.original_cells?.[t.original_headers?.indexOf("交易时间")??-1]??"";
+        return t.tx_date+value.replace(/[^0-9]/g,"").slice(-6).padStart(6,"0");
+      };
+      setTxs(rows.sort((a,b)=>time(b).localeCompare(time(a))||b.id-a.id));
       setSummary(sum);
     } catch (err) {
       if (reqId !== txReqRef.current) return;
@@ -363,7 +385,38 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
   const pendingCount = statusCount("pending_approval");
   const suspenseCount = statusCount("claimed_suspense");
 
-  const selectableTxs = useMemo(() => txs.filter((tx) => tx.claim_status === "unclaimed"), [txs]);
+  const [settingsOpen,setSettingsOpen]=useState(false);
+  const [hidden,setHidden]=useState<string[]>(()=>{
+    try {const keys=JSON.parse(localStorage.getItem("bank.hidden")||"[]");return Array.isArray(keys)?keys:[]}catch{return []}
+  });
+  useEffect(()=>{try{localStorage.setItem("bank.hidden",JSON.stringify(hidden))}catch{}},[hidden]);
+  const [year,setYear]=useState<string>();
+  const [month,setMonth]=useState<string>();
+  const [owner,setOwner]=useState<string>();
+  const [receipt,setReceipt]=useState<string>();
+  const [business,setBusiness]=useState<number>();
+  const [page,setPage]=useState(1);
+  const [size,setSize]=useState(25);
+  const [widths,setWidths]=useState<Record<string,number>>(()=>{
+    try { return JSON.parse(localStorage.getItem("bank.columnWidths")||"{}")||{} } catch { return {} }
+  });
+  const linesOf=(t:BankTransactionDTO)=>Array.from(new Set((t.allocations?.length?t.allocations.map(a=>a.business_line_id??t.business_line_id):[t.business_line_id]).filter((x):x is number=>x!=null)));
+  const ownership=(t:BankTransactionDTO)=>!linesOf(t).length?"未归属":t.allocations?.some(a=>!(a.business_line_id??t.business_line_id))?"部分归属":"已归属";
+  const projectIds=(t:BankTransactionDTO)=>Array.from(new Set([t.project_id,...(t.allocations??[]).map(a=>a.project_id)].filter((x):x is number=>x!=null)));
+  const received=(t:BankTransactionDTO)=>{
+    const ids=linesOf(t);
+    if(!ids.length)return "待分配业务";
+    const shared=businessLines.find(b=>b.code==="shared")?.id;
+    if(ids.every(id=>id===shared))return "无需领取";
+    if(!projectIds(t).length)return "待项目领取";
+    return t.allocations?.some(a=>(a.business_line_id??t.business_line_id)!==shared&&!(a.project_id??t.project_id))?"部分领取":"已领取";
+  };
+  const txs=loaded.filter(t=>(!year||t.period_ym.startsWith(year))&&(!month||t.period_ym.endsWith("-"+month))&&
+    (!owner||ownership(t)===owner)&&(!receipt||received(t)===receipt)&&(!business||linesOf(t).includes(business)));
+  const current=Math.min(page,Math.max(1,Math.ceil(txs.length/size)));
+  const visible=txs.slice((current-1)*size,current*size);
+  const selectableTxs=visible.filter(t=>t.claim_status==="unclaimed"&&!projectIds(t).length);
+  useEffect(()=>{setPage(1);setSelectedIds([])},[year,month,owner,receipt,business,size,loaded]);
   const allVisibleSelected =
     canWrite && selectableTxs.length > 0 && selectableTxs.every((tx) => selectedIds.includes(tx.id));
 
@@ -373,10 +426,6 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
     } else {
       setSelectedIds(selectableTxs.map((tx) => tx.id));
     }
-  };
-
-  const toggleOne = (id: number) => {
-    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   };
 
   const handleSync = async () => {
@@ -401,7 +450,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
     try {
       await l3Api.updateBankTxDimensions(tx.id, {
         business_line_id: businessLineId ?? null,
-        processing_memo: tx.processing_memo,
+        party_id: tx.party_id, project_id: tx.project_id, processing_memo: tx.processing_memo,
       });
       onNotify(
         `流水 ${tx.source_key} 的业务线已更新为「${businessLineId ? blMap[businessLineId] ?? `#${businessLineId}` : "未指定"}」`,
@@ -594,7 +643,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
         if (action === "business_line") {
           await l3Api.updateBankTxDimensions(id, {
             business_line_id: batchBlId ?? null,
-            processing_memo: batchNote || tx.processing_memo,
+            party_id: tx.party_id, project_id: tx.project_id, processing_memo: batchNote || tx.processing_memo,
           });
         } else if (batchMode === "suspense") {
           await l3Api.claimBankTx(id, {
@@ -640,11 +689,6 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
     () => parties.filter((p) => p.is_active).map((p) => ({ value: p.id, label: p.name })),
     [parties],
   );
-  const periodOptions = useMemo(
-    () => summary.periods.map((p) => ({ value: p.period_ym, label: `${p.period_ym}（${p.count}）` })),
-    [summary.periods],
-  );
-
   const compatibleSubledgers = useMemo(() => {
     if (!dialog) return [];
     const allowTypes =
@@ -678,12 +722,14 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
 
   const directionTotals = useMemo(() => {
     const result: Record<string, string[]> = { in: [], out: [] };
-    for (const row of summary.by_direction) {
-      const text = `${row.currency_code} ${formatAmount(row.total_amount)}`;
-      result[row.direction]?.push(text);
+    const sums=new Map<string,number>();
+    for(const t of txs){
+      const k=t.direction+" "+t.currency_code;
+      sums.set(k,(sums.get(k)??0)+Number(t.amount));
     }
+    sums.forEach((v,k)=>{const [dir,currency]=k.split(" ");result[dir].push(currency+" "+formatAmount(v.toFixed(2)))});
     return result;
-  }, [summary.by_direction]);
+  }, [txs]);
 
   const statusTabs: Array<[string, string, number]> = [
     ["", "全部", allCount],
@@ -695,37 +741,8 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
     ["claimed_suspense", "已暂挂", suspenseCount],
   ];
 
-  const bankColumns = useMemo<TableColumnDef<BankTransactionDTO>[]>(() => {
+  const bankColumns = (() => {
     const columns: TableColumnDef<BankTransactionDTO>[] = [];
-    if (canWrite) {
-      columns.push({
-        key: "select",
-        titleText: "勾选",
-        locked: true,
-        width: 34,
-        label: (
-          <input
-            type="checkbox"
-            aria-label="勾选当前页全部待认领流水"
-            checked={allVisibleSelected}
-            onChange={toggleAllVisible}
-          />
-        ),
-        render: (tx) =>
-          tx.claim_status === "unclaimed" ? (
-            <input
-              type="checkbox"
-              aria-label={`勾选流水 ${tx.source_key}`}
-              checked={selectedIds.includes(tx.id)}
-              onChange={() => toggleOne(tx.id)}
-            />
-          ) : (
-            <span style={{ color: "var(--text-subtle)" }} title="已认领流水不可批量处理">
-              —
-            </span>
-          ),
-      });
-    }
     columns.push(
       {
         key: "tx_meta",
@@ -797,8 +814,8 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
       },
       {
         key: "business_line",
-        titleText: "业务线维度",
-        label: "业务线维度",
+        titleText: "所属业务（可调整）",
+        label: "所属业务（可调整）",
         minWidth: 145,
         render: (tx) => {
           if (tx.claim_status !== "unclaimed" || !canWrite) {
@@ -811,10 +828,10 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
           return (
             <Select
               size="small"
-              style={{ width: "100%", minWidth: 120 }}
+              style={{ width: "100%", minWidth: 0 }}
               value={tx.business_line_id ?? undefined}
               allowClear
-              placeholder="未指定"
+              placeholder="未归属 · 点击选择"
               loading={savingLineId === tx.id}
               disabled={savingLineId === tx.id}
               options={standardBusinessLines.map((b) => ({ value: b.id, label: b.name }))}
@@ -898,32 +915,26 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
       },
     );
     return columns;
-  }, [
-    allVisibleSelected,
-    blMap,
-    canWrite,
-    savingLineId,
-    selectedIds,
-    standardBusinessLines,
-  ]);
-
-  // Different bank exports have different original headers. Keep each layout separate.
-  const sourceGroups = useMemo(() => {
-    const groups = new Map<string, {headers: string[] | null; batchCode: string | null; fileName: string | null; rows: BankTransactionDTO[]}>();
-    for (const tx of txs) {
-      const headers = tx.original_headers ?? null;
-      const key = `${tx.import_batch_id ?? "manual"}:${JSON.stringify(headers)}`;
-      if (!groups.has(key)) groups.set(key, {
-        headers,
-        batchCode: tx.source_batch_code ?? null,
-        fileName: tx.source_file_name ?? null,
-        rows: [],
-      });
-      groups.get(key)!.rows.push(tx);
-    }
-    return Array.from(groups.entries());
-  }, [txs]);
-
+  })();
+  const rawKeys=(headers:string[])=>headers.map((h,i)=>JSON.stringify([h,headers.slice(0,i).filter(v=>v===h).length]));
+  const raw=new Map<string,string>();
+  const cells=new Map<number,Map<string,string>>();
+  for(const t of loaded){
+    const headers=t.original_headers??[];
+    const values=new Map<string,string>();
+    rawKeys(headers).forEach((k,i)=>{raw.set(k,headers[i]||"空列 "+(i+1));values.set(k,t.original_cells?.[i]??"")});
+    cells.set(t.id,values);
+  }
+  const adjust=(key:string,label:string,width:number)=>({
+    key,width:widths[key]??width,title:<ResizeInvoiceHeading label={label} width={widths[key]??width} onWidth={w=>{
+      const next={...widths,[key]:w};setWidths(next);try{localStorage.setItem("bank.columnWidths",JSON.stringify(next))}catch{}
+    }}/>
+  });
+  const systemColumns=(keys:string[])=>keys.map(key=>{
+    const c=bankColumns.find(x=>x.key===key)!;
+    return {key,title:key==="claim_status"?"核算状态":c.label,width:c.minWidth??150,render:(_:unknown,t:BankTransactionDTO,i:number)=>c.render(t,i)};
+  });
+  const unassigned=txs.filter(t=>ownership(t)==="未归属").length;
   const detailStatus = detailTx
     ? CLAIM_STATUS_LABELS[detailTx.claim_status] ?? {
         label: detailTx.claim_status,
@@ -936,21 +947,11 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
       <div className="wos-page-header">
         <div>
           <div className="wos-page-title-row" style={{ flexWrap: "wrap" }}>
-            <BankOutlined style={{ fontSize: 18, color: "var(--brand-primary)" }} />
             <h1 className="wos-page-title" style={{ margin: 0 }}>
               银行流水认领
             </h1>
-            <Tag color="cyan" style={{ marginInlineEnd: 0 }}>手动上传的银行流水</Tag>
-            <Tag color="blue" style={{ marginInlineEnd: 0 }}>
-              当前 {summary.total}
-            </Tag>
-            <Tag color={unclaimedCount > 0 ? "orange" : "green"} style={{ marginInlineEnd: 0 }}>
-              待认领 {unclaimedCount}
-            </Tag>
-            <Tag style={{ marginInlineEnd: 0 }}>审批中 {pendingCount}</Tag>
-            <Tag color={suspenseCount > 0 ? "purple" : "default"} style={{ marginInlineEnd: 0 }}>
-              暂挂 {suspenseCount}
-            </Tag>
+            <Tag color="blue">共 {txs.length}</Tag><Tag color={unassigned?"red":"green"}>未归属 {unassigned}</Tag>
+            <Tag color="green">已归属 {txs.filter(t=>ownership(t)==="已归属").length}</Tag><Tag>选 {selectedIds.length}</Tag>
             <Tooltip
               title={
                 <div style={{ fontSize: 12, lineHeight: 1.7 }}>
@@ -965,11 +966,9 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
               <InfoCircleOutlined style={{ color: "var(--text-muted)", cursor: "help" }} />
             </Tooltip>
           </div>
-          <p className="wos-page-subtitle" style={{ marginTop: 3 }}>
-            按导入批次保留各银行原表的完整列结构；先勾选流水可批量处理业务线或核算，双击查看原始行及认领凭证。
-          </p>
         </div>
         <div className="wos-header-actions">
+          <Button onClick={()=>setSettingsOpen(true)}>列设置</Button>
           {onNavigate && (
             <Button icon={<SafetyCertificateOutlined />} onClick={() => onNavigate("/ledger/approvals")}>
               双人审批
@@ -1010,7 +1009,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
               onChange={(value) => {
                 setEntityId(value);
                 setAccountFilter(undefined);
-                setPeriodFilter(undefined);
+                setYear(undefined);setMonth(undefined);setPeriodFilter(undefined);
               }}
             />
             <Select
@@ -1021,15 +1020,11 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
               options={accountOptions}
               onChange={(value) => setAccountFilter(value)}
             />
-            <Select
-              style={{ width: 160 }}
-              allowClear
-              showSearch
-              value={periodFilter}
-              placeholder="全部期间"
-              options={periodOptions}
-              onChange={(value) => setPeriodFilter(value)}
-            />
+            <Select allowClear placeholder="年份" style={{width:100}} value={year} onChange={v=>{setYear(v);setPeriodFilter(v&&month?v+"-"+month:undefined)}} options={Array.from(new Set(summary.periods.map(p=>p.period_ym.slice(0,4)))).sort().reverse().map(value=>({value,label:value}))}/>
+            <Select allowClear placeholder="月份" style={{width:90}} value={month} onChange={v=>{setMonth(v);setPeriodFilter(year&&v?year+"-"+v:undefined)}} options={Array.from({length:12},(_,i)=>({value:String(i+1).padStart(2,"0"),label:(i+1)+"月"}))}/>
+            <Select allowClear placeholder="全部归属" style={{width:116}} value={owner} onChange={setOwner} options={["已归属","部分归属","未归属"].map(value=>({value,label:value}))}/>
+            <Select allowClear placeholder="项目领取" style={{width:140}} value={receipt} onChange={setReceipt} options={["待分配业务","待项目领取","部分领取","已领取","无需领取"].map(value=>({value,label:value}))}/>
+            <Select allowClear placeholder="所属业务" style={{width:136}} value={business} onChange={setBusiness} options={standardBusinessLines.map(b=>({value:b.id,label:b.name}))}/>
             <Select
               style={{ width: 110 }}
               allowClear
@@ -1049,19 +1044,10 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
               placeholder="搜索流水号 / 摘要 / 交易对方"
               onChange={(e) => setKeyword(e.target.value)}
             />
+            <Select placeholder="核算状态" style={{width:148}} value={statusFilter} onChange={setStatusFilter} options={statusTabs.map(([value,label,count])=>({value,label:(value?label:"全部核算")+" ("+count+")"}))}/>
+            {canWrite&&<Button disabled={!selectableTxs.length} onClick={toggleAllVisible}>{allVisibleSelected?"取消选择":"全选本页"}</Button>}
+            <Button onClick={()=>{setYear(undefined);setMonth(undefined);setPeriodFilter(undefined);setOwner(undefined);setBusiness(undefined);setReceipt(undefined);setKeyword("");setAccountFilter(undefined);setDirFilter("");setStatusFilter("");setSelectedIds([])}}>重置</Button>
           </Space>
-          <div className="segmented-group" style={{ flexWrap: "wrap", maxWidth: "100%" }}>
-            {statusTabs.map(([value, label, count]) => (
-              <button
-                key={value || "all"}
-                className={`segmented-btn ${statusFilter === value ? "active" : ""}`}
-                onClick={() => setStatusFilter(value)}
-              >
-                {label}
-                <span className="segmented-count">{count}</span>
-              </button>
-            ))}
-          </div>
         </div>
 
         <div
@@ -1078,7 +1064,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
           }}
         >
           <span>
-            当前筛选 <b className="mono">{summary.total}</b> 笔
+            当前筛选 <b className="mono">{txs.length}</b> 笔
           </span>
           <span>
             流入{" "}
@@ -1094,7 +1080,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
           </span>
           <span style={{ marginLeft: "auto", color: "var(--text-muted)" }}>
             数据区间 {summary.earliest_date ?? "—"} ~ {summary.latest_date ?? "—"}
-            {summary.total > txs.length ? ` · 当前仅展示最近 ${txs.length} 笔` : ""}
+            {summary.total > loaded.length ? ` · 当前仅展示最近 ${loaded.length} 笔` : ""}
           </span>
         </div>
 
@@ -1132,7 +1118,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
               style={{ width: 150 }}
               size="small"
               allowClear
-              placeholder="业务线..."
+              placeholder="批量归属到..."
               value={batchBlId}
               options={standardBusinessLines.map((b) => ({ value: b.id, label: b.name }))}
               onChange={(value) => setBatchBlId(value)}
@@ -1168,8 +1154,8 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
               value={batchNote}
               onChange={(e) => setBatchNote(e.target.value)}
             />
-            <Button size="small" disabled={batchBusy} onClick={() => void handleBatchAction("business_line")}>
-              保存业务线
+            <Button size="small" disabled={batchBusy||!batchBlId} onClick={() => void handleBatchAction("business_line")}>
+              批量归属
             </Button>
             <Button
               size="small"
@@ -1186,37 +1172,30 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
         )}
 
         <div ref={tableAnchorRef}>
-          <div className="wos-toolbar"><span>左侧认领与核算操作 · 右侧保留原表字段 · 双击查看详情</span></div>
-          <div className="wos-table-wrap" style={{maxHeight:tableMaxHeight,overflow:"auto"}}>
-            {loading && <PageLoading label="正在加载银行流水…"/>}
-            {!loading && !sourceGroups.length && <div style={{padding:24,textAlign:"center"}}>暂无匹配的银行流水</div>}
-            {sourceGroups.map(([key,group]) => {
-              const selectCol = bankColumns.find(c=>c.key==="select");
-              const system = ["claim_status","business_line","actions","accounting"].flatMap(key=>{
-                const column=bankColumns.find(c=>c.key===key);
-                return column?[column]:[];
-              });
-              const fallback = bankColumns.filter(c=>["tx_meta","amount","raw_summary","counterparty_raw"].includes(c.key));
-              return <section key={key} style={{marginBottom:12}}>
-                <div className="wos-toolbar"><b>{group.fileName || (group.batchCode ? `导入批次 ${group.batchCode}` : group.headers ? "银行原表" : "系统历史记录（原件列未能核验）")}</b><span>{group.batchCode ? `${group.batchCode} · ` : ""}{group.rows.length} 条 · {group.headers?.length ?? fallback.length} 列</span></div>
-                <table className="wos-table" style={{width:"max-content",minWidth:"100%"}}>
-                  <thead><tr>{selectCol&&<th rowSpan={2}>{selectCol.label}</th>}
-                    <th colSpan={system.length}>系统认领与核算</th>
-                    <th colSpan={group.headers?.length||fallback.length} style={{borderLeft:"2px solid var(--border-subtle)"}}>{group.headers?"原表字段":"系统记录字段"}</th></tr>
-                    <tr>{system.map(c=><th key={c.key} style={{minWidth:c.minWidth}}>{c.label}</th>)}
-                      {group.headers ? group.headers.map((h,i)=><th key={i} style={{whiteSpace:"pre"}}>{h}</th>) : fallback.map(c=><th key={c.key}>{c.label}</th>)}</tr></thead>
-                  <tbody>{group.rows.map((tx,i)=><tr key={tx.id} onDoubleClick={()=>setDetailTx(tx)}>
-                    {selectCol&&<td>{selectCol.render(tx,i)}</td>}
-                    {system.map(c=><td key={c.key} style={{minWidth:c.minWidth}}>{c.render(tx,i)}</td>)}
-                    {group.headers ? group.headers.map((_,j)=><td key={j} style={{whiteSpace:"pre",fontVariantNumeric:"tabular-nums",borderLeft:j===0?"2px solid var(--border-subtle)":undefined}}>{tx.original_cells?.[j]??""}</td>) : fallback.map(c=><td key={c.key}>{c.render(tx,i)}</td>)}
-                  </tr>)}</tbody>
-                </table>
-              </section>;
-            })}
+          <div className="wos-invoice-register-table wos-locked-table-wrap" style={{padding:"0 12px"}}>
+            {loading&&!loaded.length?<PageLoading label="正在加载银行流水…"/>:
+            <Table<BankTransactionDTO> size="small" className="wos-table-compact" rowKey="id" dataSource={txs} loading={loading}
+              scroll={{x:"max-content",y:tableMaxHeight-48}} onRow={t=>({onDoubleClick:()=>setDetailTx(t)})}
+              pagination={{current,pageSize:size,showSizeChanger:true,pageSizeOptions:[25,50,100],showTotal:n=>"共 "+n+" 笔",onChange:(p,s)=>{setPage(p);setSize(s);setSelectedIds([])}}}
+              rowSelection={canWrite?{selectedRowKeys:selectedIds,onChange:keys=>setSelectedIds(keys.map(Number)),getCheckboxProps:t=>({disabled:batchBusy||t.claim_status!=="unclaimed"||!!projectIds(t).length})}:undefined}
+              columns={[
+                {...adjust("owner","归属状态",115),render:(_,t)=><Tag color={ownership(t)==="已归属"?"green":ownership(t)==="未归属"?"red":"orange"}>{ownership(t)}</Tag>},
+                {...adjust("receipt","项目领取",160),render:(_,t)=><><Tag color={received(t)==="已领取"?"green":received(t).includes("领取")&&received(t)!=="无需领取"?"orange":"default"}>{received(t)}</Tag>{projectIds(t).map(id=><Tag key={id} color="blue">{meetingProjects.find(p=>p.id===id&&p.entity_id===t.entity_id)?.project_no??"#"+id}</Tag>)}</>},
+                {...adjust("business","所属业务（可调整）",180),render:(_,t,i)=>projectIds(t).length||t.allocations?.length?linesOf(t).map(id=>blMap[id]??"#"+id).join("、")||"—":bankColumns.find(c=>c.key==="business_line")!.render(t,i)},
+                ...systemColumns(["actions","claim_status","accounting"]),
+                ...(loaded.some(t=>!t.original_headers?.length)?systemColumns(["tx_meta","amount","raw_summary","counterparty_raw"]):[]),
+                ...Array.from(raw).filter(([key])=>!hidden.includes(key)).map(([key,title])=>({key,title,ellipsis:true,width:Math.max(120,Math.min(310,...visible.map(t=>(cells.get(t.id)?.get(key)?.length??0)*13+28))),render:(_:unknown,t:BankTransactionDTO)=>cells.get(t.id)?.get(key)??""})),
+              ]}/>}
           </div>
         </div>
       </div>
 
+      <Modal open={settingsOpen} title="银行原表显示列" onCancel={()=>setSettingsOpen(false)} footer={<Space>
+        <Button onClick={()=>{setHidden([]);setWidths({});try{localStorage.removeItem("bank.columnWidths")}catch{}}}>恢复默认</Button>
+        <Button type="primary" onClick={()=>setSettingsOpen(false)}>完成</Button></Space>}>
+        <Space wrap>{Array.from(raw,([key,label])=><Checkbox key={key} checked={!hidden.includes(key)}
+          onChange={e=>setHidden(prev=>e.target.checked?prev.filter(k=>k!==key):[...prev,key])}>{label}</Checkbox>)}</Space>
+      </Modal>
       <Modal
         open={batchConfirmOpen}
         title="确认批量直接科目记账"
