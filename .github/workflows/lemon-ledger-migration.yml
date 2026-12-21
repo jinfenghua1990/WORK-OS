@@ -232,7 +232,18 @@ jobs:
           echo "=== Migration Job Output (from audit_logs run_id=$MIGRATION_RUN_ID) ==="
           python - <<'PY'
           import json, os, psycopg
-          url = os.environ["DATABASE_URL"].replace("postgresql+psycopg://", "postgresql://", 1)
+          from pathlib import Path
+          from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+          raw = os.environ["DATABASE_URL"].replace("postgresql+psycopg://", "postgresql://", 1)
+          parts = urlsplit(raw)
+          qs = dict(parse_qsl(parts.query, keep_blank_values=True))
+          rcert = qs.get("sslrootcert")
+          if rcert and not Path(rcert).is_file():
+              qs.pop("sslrootcert", None)
+              qs["sslmode"] = "require"
+          url = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(qs), parts.fragment))
+
           with psycopg.connect(url) as conn:
               with conn.cursor() as cur:
                   cur.execute(
