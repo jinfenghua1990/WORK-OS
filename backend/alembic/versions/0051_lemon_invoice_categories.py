@@ -29,14 +29,24 @@ def upgrade():
         sa.Column("created_by", sa.BigInteger(), sa.ForeignKey("users.id"), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False))
     op.execute("ALTER TABLE public.historical_invoice_categories ENABLE ROW LEVEL SECURITY")
-    op.execute("REVOKE ALL ON public.historical_invoice_categories FROM PUBLIC, anon, authenticated")
+    op.execute("REVOKE ALL ON public.historical_invoice_categories FROM PUBLIC")
+    op.execute("""DO $$ BEGIN
+      IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+        REVOKE ALL ON public.historical_invoice_categories FROM anon;
+      END IF;
+      IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+        REVOKE ALL ON public.historical_invoice_categories FROM authenticated;
+      END IF;
+    END $$""")
     role = os.environ.get("B2B_RUNTIME_ROLE", "workos_business_app")
     if role:
         bind = op.get_bind()
-        quoted = bind.dialect.identifier_preparer.quote_identifier(role)
-        bind.exec_driver_sql(f"GRANT SELECT, INSERT ON historical_invoice_categories TO {quoted}")
-        bind.exec_driver_sql(f"DROP POLICY IF EXISTS historical_categories_app ON historical_invoice_categories")
-        bind.exec_driver_sql(f"CREATE POLICY historical_categories_app ON historical_invoice_categories TO {quoted} USING (true) WITH CHECK (true)")
+        role_exists = bind.execute(sa.text("SELECT 1 FROM pg_roles WHERE rolname = :r"), {"r": role}).scalar()
+        if role_exists:
+            quoted = bind.dialect.identifier_preparer.quote_identifier(role)
+            bind.exec_driver_sql(f"GRANT SELECT, INSERT ON historical_invoice_categories TO {quoted}")
+            bind.exec_driver_sql(f"DROP POLICY IF EXISTS historical_categories_app ON historical_invoice_categories")
+            bind.exec_driver_sql(f"CREATE POLICY historical_categories_app ON historical_invoice_categories TO {quoted} USING (true) WITH CHECK (true)")
 
 
 def downgrade():

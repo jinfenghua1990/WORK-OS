@@ -26,13 +26,22 @@ def upgrade():
         sa.Column('created_at',sa.DateTime(timezone=True),server_default=sa.func.now(),nullable=False),
         sa.UniqueConstraint('entity_id','period_ym',name='uq_historical_trial_entity_period'))
     op.execute('ALTER TABLE public.historical_trial_balances ENABLE ROW LEVEL SECURITY')
-    op.execute('REVOKE ALL ON public.historical_trial_balances FROM PUBLIC, anon, authenticated')
+    op.execute('REVOKE ALL ON public.historical_trial_balances FROM PUBLIC')
+    op.execute("""DO $$ BEGIN
+      IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+        REVOKE ALL ON public.historical_trial_balances FROM anon;
+      END IF;
+      IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+        REVOKE ALL ON public.historical_trial_balances FROM authenticated;
+      END IF;
+    END $$""")
     role = os.environ.get('B2B_RUNTIME_ROLE','workos_business_app')
     if role:
         bind=op.get_bind()
-        quoted=bind.dialect.identifier_preparer.quote_identifier(role)
-        bind.exec_driver_sql(f'GRANT SELECT, INSERT ON historical_trial_balances TO {quoted}')
-        bind.exec_driver_sql(f'CREATE POLICY historical_trial_app ON historical_trial_balances TO {quoted} USING (true) WITH CHECK (true)')
+        if bind.execute(sa.text("SELECT 1 FROM pg_roles WHERE rolname = :r"), {"r": role}).scalar():
+            quoted=bind.dialect.identifier_preparer.quote_identifier(role)
+            bind.exec_driver_sql(f'GRANT SELECT, INSERT ON historical_trial_balances TO {quoted}')
+            bind.exec_driver_sql(f'CREATE POLICY historical_trial_app ON historical_trial_balances TO {quoted} USING (true) WITH CHECK (true)')
 
 
 def downgrade():
