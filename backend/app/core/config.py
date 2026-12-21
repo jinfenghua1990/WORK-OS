@@ -29,6 +29,8 @@ class Settings(BaseSettings):
 
     # Optional, explicitly enabled local read-only LemonCloud connection.
     lemonclaw_read_enabled: bool = False
+    lemonclaw_subject_auto_refresh: bool = True
+    lemonclaw_subject_refresh_seconds: int = Field(default=21600, ge=3600)
     lemonclaw_allow_production_read: bool = False
     lemonclaw_cloud_bootstrap: bool = False
     lemonclaw_api_key: str | None = Field(default=None, repr=False)
@@ -36,6 +38,8 @@ class Settings(BaseSettings):
     lemonclaw_expected_asid: str | None = None
     lemonclaw_expected_serviceid: str | None = None
     lemonclaw_entity_id: int | None = None
+    lemonclaw_invoice_live_enabled: bool = False
+    lemonclaw_invoice_eiscid: str | None = None
 
     database_url: str = Field(...)
     test_database_url: str | None = None

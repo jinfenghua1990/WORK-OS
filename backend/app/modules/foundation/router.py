@@ -5,7 +5,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.core.cache import get_or_set
+from app.core.cache import get_or_set, invalidate as invalidate_cache
 from app.core.config import get_settings
 from app.core.errors import AppError
 from app.core.database import get_db
@@ -294,11 +294,14 @@ def list_parties(
     _: CurrentUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> list[PartyOut]:
-    stmt = select(Party).order_by(Party.id.desc())
-    if role:
-        stmt = stmt.where(Party.party_roles.contains([role]))
-    rows = db.execute(stmt).scalars().all()
-    return [PartyOut.model_validate(r) for r in rows]
+    def load() -> list[PartyOut]:
+        stmt = select(Party).order_by(Party.id.desc())
+        if role:
+            stmt = stmt.where(Party.party_roles.contains([role]))
+        rows = db.execute(stmt).scalars().all()
+        return [PartyOut.model_validate(r) for r in rows]
+
+    return get_or_set(f"foundation:parties:{role or 'all'}", REFERENCE_CACHE_TTL_SECONDS, load)
 
 
 @router.post("/parties", response_model=PartyOut, status_code=201)
@@ -327,8 +330,11 @@ def create_currency(
 
 @router.get("/uoms", response_model=list[UomOut])
 def list_uoms(_: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)) -> list[UomOut]:
-    rows = db.execute(select(Uom).order_by(Uom.code)).scalars().all()
-    return [UomOut.model_validate(r) for r in rows]
+    def load() -> list[UomOut]:
+        rows = db.execute(select(Uom).order_by(Uom.code)).scalars().all()
+        return [UomOut.model_validate(r) for r in rows]
+
+    return get_or_set("foundation:uoms", REFERENCE_CACHE_TTL_SECONDS, load)
 
 
 @router.post("/uoms", response_model=UomOut, status_code=201)
@@ -463,4 +469,5 @@ def bind_employee(party_id: int, payload: EmployeeBinding,
         action="party.employee.bind", resource_type="party", resource_id=party.id,
         after_snapshot={"employee_user_id": user.id}, ip_address=actor.ip_address)
     db.commit()
+    invalidate_cache("foundation:parties")
     return PartyOut.model_validate(party)

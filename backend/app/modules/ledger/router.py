@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Query
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.modules.foundation.deps import CurrentUser, get_current_user, require_roles
-from app.modules.ledger import service
+from app.modules.ledger import service, monthly_bookkeeper
 from app.modules.ledger.models import (
     Account,
     AccountingPeriod,
@@ -476,3 +477,40 @@ def get_trial_balance(
     db: Session = Depends(get_db),
 ) -> TrialBalanceOut:
     return service.compute_trial_balance(db, entity_id=entity_id, period_ym=period_ym)
+
+
+# ---- Rule-Based Monthly Auto-Bookkeeping ----
+
+class MonthlyBookkeepApplyIn(BaseModel):
+    entity_id: int = 1
+    period_ym: str = Field(min_length=7, max_length=7)
+    rebuild_drafts: bool = False
+
+
+@router.get("/monthly-bookkeep/preview")
+def preview_monthly_bookkeep_route(
+    entity_id: int = Query(default=1),
+    period_ym: str = Query(...),
+    _: CurrentUser = Depends(require_roles(*LEDGER_READ_ROLES)),
+    db: Session = Depends(get_db),
+) -> dict:
+    preview = monthly_bookkeeper.preview_monthly_bookkeep(db, entity_id=entity_id, period_ym=period_ym)
+    comparison = monthly_bookkeeper.compare_with_lemon_period(db, entity_id=entity_id, period_ym=period_ym)
+    return {"preview": preview, "comparison": comparison}
+
+
+@router.post("/monthly-bookkeep/apply")
+def apply_monthly_bookkeep_route(
+    payload: MonthlyBookkeepApplyIn,
+    actor: CurrentUser = Depends(require_roles(*APPROVER_ROLES)),
+    db: Session = Depends(get_db),
+) -> dict:
+    return monthly_bookkeeper.apply_monthly_bookkeep(
+        db,
+        entity_id=payload.entity_id,
+        period_ym=payload.period_ym,
+        actor_user_id=actor.id,
+        actor_username=actor.username,
+        ip_address=actor.ip_address,
+        rebuild_drafts=payload.rebuild_drafts,
+    )

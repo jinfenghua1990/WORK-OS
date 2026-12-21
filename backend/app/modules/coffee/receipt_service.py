@@ -7,6 +7,7 @@ from decimal import Decimal
 from sqlalchemy import case, func, or_, select
 from sqlalchemy.orm import Session
 
+from app.core.cache import get_or_set
 from app.core.errors import AppError
 from app.core.precision import parse_decimal, quantize_money, quantize_price, quantize_qty
 from app.modules.evidence.models import EvidenceFile
@@ -70,8 +71,22 @@ def _next_doc_no(db: Session, prefix: str, ref_date: date, model_cls: type, attr
     return f"{head}{seq:04d}"
 
 
+REFERENCE_CACHE_TTL_SECONDS = 60.0
+
+
 def _uom_map(db: Session) -> dict[str, int]:
-    return {u.code: u.decimal_places for u in db.execute(select(Uom)).scalars().all()}
+    # 远程库单次往返约 250ms，计量单位几乎不变，短 TTL 缓存避免每次请求都往返一次。
+    def load() -> dict[str, int]:
+        return {u.code: u.decimal_places for u in db.execute(select(Uom)).scalars().all()}
+
+    return dict(get_or_set("coffee:uom_decimals", REFERENCE_CACHE_TTL_SECONDS, load))
+
+
+def _warehouse_names(db: Session) -> dict[int, str]:
+    def load() -> dict[int, str]:
+        return {w.id: w.name for w in db.execute(select(Warehouse)).scalars().all()}
+
+    return dict(get_or_set("coffee:warehouse_names", REFERENCE_CACHE_TTL_SECONDS, load))
 
 
 def _check_evidence_ids(db: Session, ids: list[int], entity_id: int) -> list[int]:
@@ -650,37 +665,37 @@ def serialize_direct_goods_receipts(
     *,
     actor: CurrentUser | None = None,
     finance_summaries: dict | None = None,
+    sources: dict[int, PurchaseSource] | None = None,
+    warehouse_names: dict[int, str] | None = None,
+    uom_map: dict[str, int] | None = None,
 ) -> list[DirectGoodsReceiptOut]:
     if not rows:
         return []
     r_ids = [r.id for r in rows]
-    wh_ids = {r.warehouse_id for r in rows}
+    wh_map = warehouse_names if warehouse_names is not None else _warehouse_names(db)
     src_ids = {r.purchase_source_id for r in rows if r.purchase_source_id is not None}
 
-    wh_map = {w.id: w.name for w in db.execute(select(Warehouse).where(Warehouse.id.in_(wh_ids))).scalars().all()}
-    src_map = (
-        {s.id: s for s in db.execute(select(PurchaseSource).where(PurchaseSource.id.in_(src_ids))).scalars().all()}
-        if src_ids
-        else {}
-    )
-    lines = db.execute(
-        select(GoodsReceiptLine)
+    if sources is not None:
+        src_map = sources
+    else:
+        src_map = (
+            {s.id: s for s in db.execute(select(PurchaseSource).where(PurchaseSource.id.in_(src_ids))).scalars().all()}
+            if src_ids
+            else {}
+        )
+    # 行项目与货品档案一次联表取回，避免快照缺失时再单独查询一次货品表
+    line_rows = db.execute(
+        select(GoodsReceiptLine, Item)
+        .outerjoin(Item, Item.id == GoodsReceiptLine.item_id)
         .where(GoodsReceiptLine.receipt_id.in_(r_ids))
         .order_by(GoodsReceiptLine.receipt_id, GoodsReceiptLine.line_no)
-    ).scalars().all()
-    item_ids = {ln.item_id for ln in lines}
-    item_map = (
-        {it.id: it for it in db.execute(select(Item).where(Item.id.in_(item_ids))).scalars().all()}
-        if item_ids
-        else {}
-    )
-    uom_map = _uom_map(db)
+    ).all()
+    uom_map = uom_map if uom_map is not None else _uom_map(db)
 
     lines_by_r: dict[int, list[DirectGoodsReceiptLineOut]] = {}
     qty_sum_by_r: dict[int, Decimal] = {}
     types_by_r: dict[int, list[str]] = {}
-    for ln in lines:
-        it = item_map.get(ln.item_id)
+    for ln, it in line_rows:
         sku = ln.sku_snapshot or (it.sku_code if it else "")
         iname = ln.product_name_snapshot or (it.name if it else "")
         itype = ln.inventory_type_snapshot or (it.item_type if it else "finished")
@@ -805,7 +820,10 @@ def list_direct_goods_receipts(
         filters.append(GoodsReceipt.id.in_(sub))
     if search.strip():
         kw = search.strip()
-        src_sub = select(PurchaseSource.id).where(PurchaseSource.platform_order_no.contains(kw, autoescape=True))
+        src_sub = select(PurchaseSource.id).where(or_(
+            PurchaseSource.platform_order_no.icontains(kw, autoescape=True),
+            PurchaseSource.supplier_name.icontains(kw, autoescape=True),
+        ))
         line_sub = select(GoodsReceiptLine.receipt_id).where(
             or_(
                 GoodsReceiptLine.sku_snapshot.contains(kw, autoescape=True),
@@ -891,7 +909,10 @@ def list_direct_goods_receipts(
         .order_by(GoodsReceipt.receipt_date.desc(), GoodsReceipt.id.desc())
         .offset(start).limit(page_size)
     ).all()
-    serialized = serialize_direct_goods_receipts(db, list(rows), actor=actor, finance_summaries=finance_summaries)
+    serialized = serialize_direct_goods_receipts(
+        db, list(rows), actor=actor, finance_summaries=finance_summaries,
+        sources={src.id: src for src in sources},
+    )
     return DirectGoodsReceiptListOut(
         items=serialized,
         total=total,

@@ -16,10 +16,39 @@ const status:Record<string,string>={unassigned:"未归属",partial:"部分归属
 const claimLabel:Record<string,string>={unassigned_business:"待分配业务",available:"待项目领取",claimed:"已领取",blocked_red:"待关联原蓝票",not_required:"无需领取"};
 const canFinance=(u:UserProfile)=>u.roles.some(r=>["owner","finance_approver","finance_clerk"].includes(r));
 const err=(e:unknown)=>e instanceof Error?e.message:"请求失败";
+
+function HistoricalCategoryTag({id,category}:{id:number;category:string}) {
+    const [open,setOpen]=useState(false);
+    const [rows,setRows]=useState<{id:number;period_ym:string;voucher_no:string;voucher_date:string;status:string;attributed_lines:{subject_code:string;subject_name:string}[];voucher_lines:{subject_code:string;subject_name:string;memo:string;debit:string;credit:string}[]}[]>([]);
+    const [loading,setLoading]=useState(false);
+    const [error,setError]=useState("");
+    useEffect(()=>{
+        if(!open)return;
+        let active=true;setLoading(true);setError("");setRows([]);
+        apiFetch<typeof rows>("/api/v1/ledger/historical/invoice-categories/"+id+"/voucher-references")
+          .then(r=>{if(active)setRows(r)}).catch(e=>{if(active)setError(err(e))})
+          .finally(()=>{if(active)setLoading(false)});
+        return ()=>{active=false};
+    },[open,id]);
+    return <>
+      <Button type="link" size="small" onClick={()=>setOpen(true)}><Tag color="blue">{category}</Tag></Button>
+      <Modal width={900} open={open} title={"柠檬云历史分类 · "+category} onCancel={()=>setOpen(false)} footer={null}>
+        <p>按凭证摘要中的完整发票号码查找来源引用。</p>
+        {error&&<Alert type="error" message={error}/>}
+        <Table size="small" rowKey="id" loading={loading} dataSource={rows} pagination={false}
+          locale={{emptyText:"凭证摘要未发现完整发票号码"}}
+          columns={[{title:"期间",dataIndex:"period_ym"},{title:"凭证号",dataIndex:"voucher_no"},{title:"日期",dataIndex:"voucher_date"},
+            {title:"摘要引用科目",render:(_,r)=>r.attributed_lines.map(l=>l.subject_code+" "+l.subject_name).join("、")||r.status}]}
+          expandable={{expandedRowRender:r=><Table size="small" rowKey={(_,i)=>String(i)} pagination={false}
+            dataSource={r.voucher_lines} columns={[{title:"科目",render:(_,l)=>l.subject_code+" "+l.subject_name},
+              {title:"摘要",dataIndex:"memo"},{title:"借方",dataIndex:"debit"},{title:"贷方",dataIndex:"credit"}]}/>}}/>
+      </Modal>
+    </>;
+}
 type Money={net:string;tax:string};
 type Classification=Money&{target_id:number};
 type Allocation=Money&{id:number;business_line_id:number;business_line_code?:string;business_line_name?:string;classification_status:string;classifications:Classification[];claim_status?:"claimed"|"unclaimed"|"blocked_red"|"not_required";claim_targets?:ClaimTarget[]};
-type Invoice=Money&{voucher_ap_enabled?:boolean;id:number;entity_id:number;invoice_no:string;invoice_type?:string;direction:string;issue_date:string;counterparty_name:string;currency:string;item_summary?:string;raw_invoice_fields?:Record<string,string>;total:string;remaining_net:string;remaining_tax:string;version:number;assignment_status:string;legacy_business_line_id:number|null;allocations:Allocation[];is_red?:boolean;original_invoice_no?:string|null;red_offset_status?:"none"|"partial"|"full"|"red";red_offset_invoice_nos?:string[];business_line_name?:string|null;claim_status?:"unassigned_business"|"available"|"claimed"|"blocked_red"|"not_required";claimed_project_code?:string|null;claimed_project_name?:string|null;claimed_at?:string|null;claimed_by_name?:string|null};
+type Invoice=Money&{historical_category?:{category:string;source_voucher:string;source_sha256:string}|null;voucher_ap_enabled?:boolean;id:number;entity_id:number;invoice_no:string;invoice_type?:string;direction:string;issue_date:string;counterparty_name:string;currency:string;item_summary?:string;raw_invoice_fields?:Record<string,string>;total:string;remaining_net:string;remaining_tax:string;version:number;assignment_status:string;legacy_business_line_id:number|null;allocations:Allocation[];is_red?:boolean;original_invoice_no?:string|null;red_offset_status?:"none"|"partial"|"full"|"red";red_offset_invoice_nos?:string[];business_line_name?:string|null;claim_status?:"unassigned_business"|"available"|"claimed"|"blocked_red"|"not_required";claimed_project_code?:string|null;claimed_project_name?:string|null;claimed_at?:string|null;claimed_by_name?:string|null};
 type ClaimTarget={claim_id?:number;target_id:number;code:string|null;name:string|null;kind:string|null;net:string;tax:string;account_id?:number|null;payer_type?:string;payer_user_id?:number|null;payer_user_name?:string|null;reimbursement_intent?:string;claimed_at?:string|null;claimed_by_name?:string|null};
 type CoffeePurchaseLink={link_id:number;source_id:number;order_no:string;platform_code:string;amount:string};
 type CoffeePurchaseSource={id:number;order_no:string;platform_code:string;supplier_name:string;paid_amount:string|null};
@@ -93,6 +122,7 @@ export function FinanceAssignmentPage({currentUser,direction:fixedDirection}:{cu
         </Space>
         <Table rowKey="id" size="small" loading={busy} pagination={false} dataSource={items} columns={[
             {title:"发票号码",dataIndex:"invoice_no"},{title:"开票日期",dataIndex:"issue_date"},{title:"往来单位",dataIndex:"counterparty_name"},{title:"开票内容",dataIndex:"item_summary",ellipsis:true},
+            {title:"柠檬云历史分类",width:150,render:(_,r)=>r.historical_category?<HistoricalCategoryTag id={r.id} category={r.historical_category.category}/>:"—"},
             {title:"币种",dataIndex:"currency",width:64},{title:"含税金额",dataIndex:"total",align:"right"},{title:"待分未税",dataIndex:"remaining_net",align:"right"},{title:"待分税额",dataIndex:"remaining_tax",align:"right"},
             {title:"归属",width:110,render:(_,r)=><Space size={4}><Tag color={r.assignment_status==="unassigned"?"red":r.assignment_status==="partial"?"orange":"green"}>{status[r.assignment_status]}</Tag>{r.legacy_business_line_id&&!r.allocations.length?<Tag>旧字段</Tag>:null}</Space>},
             {title:"所属业务线",width:150,render:(_,r)=>r.business_line_name?<Space size={4} wrap>{r.business_line_name.split("/").map((n,i)=><Tag key={i}>{n}</Tag>)}</Space>:<span className="muted">—</span>},
@@ -220,6 +250,7 @@ export function SharedInvoicePage({currentUser,onNavigate}:{currentUser:UserProf
                         render:(_:unknown,r:Invoice)=>{const value=r.raw_invoice_fields?.[key]||(key==="货物或应税劳务名称"?r.item_summary:"");return <Tooltip title={value||"该票种原始清单未提供此字段"}><span>{value||"—"}</span></Tooltip>}
                     })),
                     {title:"开票内容",dataIndex:"item_summary",width:200,ellipsis:true},
+                    {title:"柠檬云历史分类",width:145,render:(_,r)=>r.historical_category?<HistoricalCategoryTag id={r.id} category={r.historical_category.category}/>:"—"},
                     {title:"税率",width:90,render:(_,r)=><Tooltip title={r.raw_invoice_fields?.["税率"]||"该票种原始清单未提供此字段"}>{r.raw_invoice_fields?.["税率"]||"—"}</Tooltip>},
                     {title:"所属业务（可调整）",width:170,ellipsis:true,render:(_,r)=><Tooltip title={r.business_line_name||"暂无业务归属"}><span>{r.business_line_name||"—"}</span></Tooltip>},
                     {title:"公共分摊归属",width:200,render:(_,r)=>{
@@ -348,6 +379,10 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
             options={[{value:"unclaimed",label:"待领取"},{value:"claimed",label:"已领取"},{value:"blocked_red",label:"待关联原蓝票"},{value:"all",label:"全部"}]}/>
           <Tag color="orange">待领取 {items.filter(r=>r.claim_status==="unclaimed").length}</Tag>
           <Tag color="green">已领取 {items.filter(r=>r.claim_status==="claimed").length}</Tag>
+          {!coffeeInput&&<>
+            <Button disabled={!items.some(r=>r.claim_status==="unclaimed")} onClick={()=>setPick(prev=>Array.from(new Set([...prev,...items.filter(r=>r.claim_status==="unclaimed").map(r=>r.id)])))}>全选本页</Button>
+            {pick.length>0&&<Button onClick={()=>setPick([])}>取消选择</Button>}
+          </>}
           {!coffeeInput&&claimFilter==="claimed"&&<span className="muted">已领取未税合计 {claimedNet.toFixed(2)}</span>}
           {claimFilter==="blocked_red"&&<span className="muted">红票需先关联原蓝票才能领取</span>}
           {coffeeInput?<span className="muted">仅接收会计已分配的取得发票；点击领取选择实际采购订单，可分次核对，红票跟随原蓝票冲减。</span>:<>

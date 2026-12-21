@@ -333,7 +333,7 @@ function AuthenticatedWorkbench({
         return <ProjectInvoiceInbox key="coffee-output" businessCode="coffee" initialDirection="output" />;
       case "/projects/exhibitions": {
         const focusId = Number(new URLSearchParams(location.search).get("project"));
-        return <ExhibitionWorkspace key={`meetings-${focusId > 0 ? focusId : 0}`} currentUser={user} initialProjectId={focusId > 0 ? focusId : undefined} />;
+        return <ExhibitionWorkspace key={`meetings-${focusId > 0 ? focusId : 0}`} currentUser={user} initialProjectId={focusId > 0 ? focusId : undefined} onNavigate={goPath} />;
       }
       case "/projects/meetings/calendar":
         return <MeetingCalendar currentUser={user} />;
@@ -410,7 +410,21 @@ function AuthenticatedWorkbench({
       case "/lemon/finance":
         return <LemonFinancePage onNavigate={goPath} currentUser={user} />;
       case "/lemon/invoice":
-        return <LemonInvoicePage onNavigate={goPath} currentUser={user} />;
+        return <LemonInvoicePage onNavigate={goPath} currentUser={user} initialSection="home" standalone />;
+      case "/lemon/invoice/issue":
+        return <LemonInvoicePage onNavigate={goPath} currentUser={user} initialSection="issue" standalone />;
+      case "/lemon/invoice/red":
+        return <LemonInvoicePage onNavigate={goPath} currentUser={user} initialSection="red" standalone />;
+      case "/lemon/invoice/query":
+        return <InvoiceRegisterPage key="output-query" direction="output" currentUser={user} onNotify={showToast} onNavigate={goPath} showRedRushAction />;
+      case "/lemon/invoice/customers":
+        return <LemonInvoicePage onNavigate={goPath} currentUser={user} initialSection="customers" standalone />;
+      case "/lemon/invoice/items":
+        return <LemonInvoicePage onNavigate={goPath} currentUser={user} initialSection="items" standalone />;
+      case "/lemon/invoice/extras":
+        return <LemonInvoicePage onNavigate={goPath} currentUser={user} initialSection="extras" standalone />;
+      case "/lemon/invoice/settings":
+        return <LemonInvoicePage onNavigate={goPath} currentUser={user} initialSection="connection" standalone />;
       case "/tax-integration":
         return <Navigate replace to="/lemon/finance" />;
       case "/treasury/accountant-pack":

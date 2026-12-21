@@ -468,7 +468,7 @@ def create_business_line(db: Session, req: BusinessLineCreateRequest, actor: Cur
     return row
 
 
-def create_party(db: Session, req: PartyCreateRequest, actor: CurrentUser) -> Party:
+def create_party(db: Session, req: PartyCreateRequest, actor: CurrentUser, *, commit: bool = True) -> Party:
     if db.execute(select(Party).where(Party.code == req.code)).scalar_one_or_none():
         raise AppError("DUPLICATE_PARTY", f"往来单位编码 {req.code} 已存在", status_code=409)
     if req.entity_id is not None:
@@ -511,8 +511,10 @@ def create_party(db: Session, req: PartyCreateRequest, actor: CurrentUser) -> Pa
         after_snapshot={"code": row.code, "name": row.name, "roles": row.party_roles, "tax_id": row.normalized_tax_id},
         ip_address=actor.ip_address,
     )
-    db.commit()
-    db.refresh(row)
+    if commit:
+        db.commit()
+        db.refresh(row)
+        invalidate_cache("foundation:parties")
     return row
 
 
@@ -555,6 +557,7 @@ def create_uom(db: Session, req: UomCreateRequest, actor: CurrentUser) -> Uom:
         ip_address=actor.ip_address,
     )
     db.commit()
+    invalidate_cache("foundation:uoms", "coffee:uom_decimals")
     db.refresh(row)
     return row
 

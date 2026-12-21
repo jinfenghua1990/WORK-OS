@@ -167,6 +167,7 @@ jobs:
             LEMONCLAW_READ_ENABLED=true
             LEMONCLAW_ALLOW_PRODUCTION_READ=true
             LEMONCLAW_CLOUD_BOOTSTRAP=true
+            LEMONCLAW_INVOICE_LIVE_ENABLED=true
             LEMONCLAW_LAUNCHER_PATH=/app/vendor/lemonclaw/launcher/lemonclaw_launcher.py
             LEMONCLAW_API_KEY=${{ secrets.LEMONCLAW_API_KEY }}
             LEMONCLAW_EXPECTED_ASID=${{ secrets.LEMONCLAW_EXPECTED_ASID }}

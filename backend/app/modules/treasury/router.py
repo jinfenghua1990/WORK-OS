@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from decimal import Decimal
 from typing import Literal
+from .account_choices import choices, save_choices
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from pydantic import BaseModel
-from sqlalchemy import String, and_, cast, func, or_, select, true
+from sqlalchemy import String, and_, cast, func, or_, select, text, true
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -74,7 +76,7 @@ def treasury_status(_: CurrentUser = Depends(get_current_user), db: Session = De
             "bank_accounts": db.execute(select(func.count(BankAccount.id))).scalar_one(),
             "bank_transactions": db.execute(select(func.count(BankTransaction.id))).scalar_one(),
             "unclaimed_bank_transactions": db.execute(
-                select(func.count(BankTransaction.id)).where(BankTransaction.claim_status == "unclaimed")
+                select(func.count(BankTransaction.id)).where(BankTransaction.claim_status == "unclaimed", BankTransaction.journal_entry_id.is_(None))
             ).scalar_one(),
             "input_invoices": db.execute(select(func.count(Invoice.id)).where(Invoice.direction == "input")).scalar_one(),
             "output_invoices": db.execute(select(func.count(Invoice.id)).where(Invoice.direction == "output")).scalar_one(),
@@ -172,7 +174,20 @@ def list_bank_transactions(
         .order_by(BankTransaction.tx_date.desc(), BankTransaction.id.desc())
         .limit(limit)
     )
-    return service.serialize_bank_transactions(db, list(db.execute(stmt).scalars().all()), storage)
+    result = service.serialize_bank_transactions(db, list(db.execute(stmt).scalars().all()), storage)
+    selected = choices(db, "bank", [t.id for t in result])
+    from app.modules.ledger.models import Account, JournalLine
+    booked = {}
+    entry_ids = {t.journal_entry_id for t in result if t.journal_entry_id}
+    if entry_ids:
+        for jid,code,name in db.execute(select(JournalLine.entry_id,Account.code,Account.name)
+                .join(Account,Account.id == JournalLine.account_id).where(JournalLine.entry_id.in_(entry_ids))):
+            if not code.startswith("1002"):
+                booked.setdefault(jid,{})[code] = name
+    for t in result:
+        t.accounting_account_id = selected.get(t.id)
+        t.booked_subjects = booked.get(t.journal_entry_id,{})
+    return result
 
 
 @router.get("/bank-transactions/summary", response_model=BankTxSummaryOut)
@@ -295,6 +310,7 @@ def invoice_register(
     year: int | None = Query(default=None, ge=1900, le=9999),
     month: int | None = Query(default=None, ge=1, le=12),
     assignment: Literal["all", "unassigned", "recorded"] = "all",
+    subject_state: Literal["指定","待确认","自动","关联凭证"] | None = None,
     search: str = Query(default="", max_length=120),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=100),
@@ -336,8 +352,40 @@ def invoice_register(
             )
         )
     from app.modules.business_bridge.models import alloc
-    from app.modules.business_bridge.router import finance_view, red_blocked
+    from app.modules.business_bridge.router import finance_view, red_blocked, register_cache
     from app.modules.business_bridge.rules import state
+    from app.modules.ledger.models import Account, JournalEntry, JournalLine
+    from app.modules.ledger.monthly_bookkeeper import has_invoice_account_column, suggest_invoice_account
+    if subject_state == "关联凭证":
+        filters.append(Invoice.journal_entry_id.is_not(None))
+    elif subject_state:
+        candidates = db.scalars(select(Invoice).where(
+            *filters, Invoice.journal_entry_id.is_(None), Invoice.tax_status != "void")).all()
+        ids = [i.id for i in candidates]
+        from app.modules.ledger.historical_subject_snapshot import read_subject_snapshot, matching_invoice_rows
+        historical_auto = set()
+        for owner_id in {i.entity_id for i in candidates}:
+            owner = db.get(Entity, owner_id)
+            try:
+                snapshot = read_subject_snapshot(owner_id, owner.name) if owner else None
+                matched_rows = matching_invoice_rows(snapshot, (i for i in candidates if i.entity_id == owner_id)) if snapshot else {}
+                historical_auto.update(iid for iid,r in matched_rows.items() if r.get('subjects') or
+                    (r.get('group_match') and '推断' not in r['group_match'].get('status', '')))
+            except (ValueError, OSError):
+                pass
+        manual = {}
+        if has_invoice_account_column(db):
+            manual.update(db.execute(text("SELECT id,accounting_account_id FROM invoices WHERE id=ANY(:ids) AND accounting_account_id IS NOT NULL"),{"ids":ids}).all())
+        manual.update(choices(db, "invoice", ids))
+        names = {}
+        if subject_state != "指定":
+            for iid, name in db.execute(select(InvoiceLine.invoice_id,InvoiceLine.item_name).where(
+                    InvoiceLine.invoice_id.in_(ids)).order_by(InvoiceLine.line_no)):
+                if name:
+                    names.setdefault(iid,[]).append(name)
+        matched = [i.id for i in candidates if ("指定" if manual.get(i.id) else
+            "自动" if i.id in historical_auto or suggest_invoice_account(direction,names.get(i.id,[]),i.invoice_type or "").get("matched_rule") else "待确认") == subject_state]
+        filters.append(Invoice.id.in_(matched))
     active = select(alloc.c.id).where(alloc.c.invoice_id==Invoice.id,alloc.c.active.is_(True)).exists()
     # A correlated EXISTS subquery re-runs the allocation probe for every
     # invoice row, which is the single most expensive statement on this route
@@ -362,15 +410,105 @@ def invoice_register(
     rows = db.execute(select(Invoice).where(*filters).order_by(Invoice.issue_date.desc(), Invoice.id.desc())
                       .offset((page - 1) * page_size).limit(page_size)).scalars().all()
     raw_fields_by_invoice = invoice_display_fields(db, rows, storage)
-    # Most invoices have no allocation. Resolve that case in one query instead
-    # of loading the full finance view separately for every row.
-    allocated_ids = set(db.execute(select(alloc.c.invoice_id).where(
-        alloc.c.invoice_id.in_([row.id for row in rows]), alloc.c.active.is_(True)
-    )).scalars()) if rows else set()
+    # Batch enrichment (zero N+1 queries): invoice_lines, accounts, linked vouchers, optional accounting_account_id
+    page_inv_ids = [row.id for row in rows]
+    inv_items_map: dict[int, list[str]] = {}
+    if page_inv_ids:
+        for iid, iname in db.execute(
+            select(InvoiceLine.invoice_id, InvoiceLine.item_name)
+            .where(InvoiceLine.invoice_id.in_(page_inv_ids))
+            .order_by(InvoiceLine.invoice_id, InvoiceLine.line_no)
+        ).all():
+            if iname:
+                inv_items_map.setdefault(int(iid), []).append(str(iname))
+    acc_by_id: dict[int, tuple[str, str]] = {}
+    acc_by_code: dict[str, str] = {}
+    for aid, acode, aname in db.execute(select(Account.id, Account.code, Account.name)).all():
+        acc_by_id[int(aid)] = (str(acode), str(aname))
+        acc_by_code[str(acode)] = str(aname)
+    has_acc_col = has_invoice_account_column(db)
+    override_acc_map: dict[int, int] = {}
+    if has_acc_col and page_inv_ids:
+        for iid, aid in db.execute(
+            text("SELECT id, accounting_account_id FROM invoices WHERE id = ANY(:ids) AND accounting_account_id IS NOT NULL"),
+            {"ids": page_inv_ids},
+        ).all():
+            override_acc_map[int(iid)] = int(aid)
+    override_acc_map.update(choices(db, "invoice", page_inv_ids))
+    je_ids = sorted({int(row.journal_entry_id) for row in rows if row.journal_entry_id is not None})
+    je_info_map: dict[int, dict[str, object]] = {}
+    if je_ids:
+        for jid, jno, jst, jpy in db.execute(
+            select(JournalEntry.id, JournalEntry.entry_no, JournalEntry.status, JournalEntry.period_ym)
+            .where(JournalEntry.id.in_(je_ids))
+        ).all():
+            je_info_map[int(jid)] = {
+                "entry_no": str(jno),
+                "status": str(jst),
+                "period_ym": str(jpy),
+                "primary_code": None,
+                "primary_name": None,
+            }
+        # Pick primary non-VAT / non-settlement account from linked journal lines
+        for jid, aid in db.execute(
+            select(JournalLine.entry_id, JournalLine.account_id)
+            .where(JournalLine.entry_id.in_(je_ids))
+            .order_by(JournalLine.entry_id, JournalLine.line_no)
+        ).all():
+            info = je_info_map.get(int(jid))
+            if not info:
+                continue
+            pair = acc_by_id.get(int(aid))
+            if not pair:
+                continue
+            code, name = pair
+            if code.startswith(("2221", "2241", "1002", "1001", "2202", "2203", "3103")):
+                continue
+            info.setdefault("subjects", {})[code] = name
+            info["primary_code"] = code
+            info["primary_name"] = name
+        for info in je_info_map.values():
+            if len(info.get("subjects", {})) > 1:
+                info["primary_code"] = info["primary_name"] = None
+    cache = register_cache(db, rows) if rows else None
+    from app.modules.ledger.historical_classification import invoice_history_hints
+    from app.modules.ledger.historical_subject_snapshot import read_subject_snapshot
+    from itertools import groupby
+    history_hints = {}
+    snapshot_hints = {}
+    for owner_id, group in groupby(sorted(rows, key=lambda r:r.entity_id), key=lambda r:r.entity_id):
+        group_rows = list(group)
+        owner = db.get(Entity, owner_id)
+        try:
+            snapshot = read_subject_snapshot(owner_id, owner.name) if owner else None
+        except (ValueError, OSError):
+            snapshot = None
+        if snapshot:
+            current_by_id = {inv.id:inv for inv in group_rows}
+            def still_matches(r):
+                inv = current_by_id.get(r.get('local_id'))
+                if not inv or inv.invoice_no != r['number'] or inv.direction != r['direction']:
+                    return False
+                try:
+                    return str(inv.issue_date) == str(r['date'])[:10] and inv.total_amount == Decimal(str(r['total']).replace(',', ''))
+                except (ValueError, ArithmeticError):
+                    return False
+            snapshot_hints.update({r['local_id']:{'status':r['status'],'subjects':r['subjects'],
+                'candidates':r['subject_candidates'],'total':r['total'],'date':r['date'],
+                'voucher_context':r['voucher_context'],'memo_vouchers':r['memo_vouchers'],
+                  'line_comparison':r.get('line_comparison'),
+                  'group_match':r.get('group_match'),
+                  'linked_voucher_lines':r.get('linked_voucher_lines', []),
+                  'generated_at':snapshot['generated_at']} for r in snapshot['invoices'] if still_matches(r)})
+            missing = [r for r in group_rows if r.id not in snapshot_hints]
+            if missing:
+                history_hints.update(invoice_history_hints(db, owner_id, missing))
+        else:
+            history_hints.update(invoice_history_hints(db, owner_id, group_rows))
     items=[]
     for inv, dto in zip(rows,service.serialize_invoices(db,list(rows))):
-        if inv.id in allocated_ids:
-            bridge_view=finance_view(db,inv)
+        if inv.id in cache["groups"]:
+            bridge_view=finance_view(db,inv,register=cache)
         else:
             try:
                 assignment_status=state(inv.amount_excl_tax,inv.tax_amount,[])
@@ -382,11 +520,33 @@ def invoice_register(
                          "allocations":[],"legacy_only":inv.business_line_id is not None}
         allocs=bridge_view["allocations"]
         raw_key = (inv.import_batch_id, inv.invoice_no) if inv.import_batch_id is not None else None
+        sug = suggest_invoice_account(inv.direction, inv_items_map.get(int(inv.id), []), inv.invoice_type or "")
+        sug_code = str(sug["account"])
+        sug_name = acc_by_code.get(sug_code, str(sug["label"]))
+        ov_aid = override_acc_map.get(int(inv.id))
+        ov_pair = acc_by_id.get(ov_aid) if ov_aid is not None else None
+        je_info = je_info_map.get(int(inv.journal_entry_id)) if inv.journal_entry_id is not None else None
         items.append({**dto.model_dump(),"raw_invoice_fields":raw_fields_by_invoice.get(raw_key, {}) if raw_key else {},
             "allocation_status":bridge_view["assignment_status"],
             "project_claim_status":bridge_view["claim_status"],
             "project_claims":[claim for allocation in allocs for claim in allocation["claim_targets"]],
-            "allocation_count":len(allocs),"legacy_only":bridge_view["legacy_only"]})
+            "allocation_count":len(allocs),"legacy_only":bridge_view["legacy_only"],
+            "accounting_account_id": ov_aid,
+            "accounting_account_code": ov_pair[0] if ov_pair else None,
+            "accounting_account_name": ov_pair[1] if ov_pair else None,
+            "booked_account_code": je_info["primary_code"] if je_info else None,
+            "booked_account_name": je_info["primary_name"] if je_info else None,
+            "suggested_account_code": sug_code,
+            "suggested_account_name": sug_name,
+            "suggested_matched_rule": bool(sug.get("matched_rule", True)),
+            "journal_entry_id": int(inv.journal_entry_id) if inv.journal_entry_id is not None else None,
+            "journal_entry_no": je_info["entry_no"] if je_info else None,
+            "journal_entry_status": je_info["status"] if je_info else None,
+            "journal_entry_period_ym": je_info["period_ym"] if je_info else None,
+            "booked_subjects": je_info.get("subjects", {}) if je_info else {},
+            "historical_subject_hints": history_hints.get(inv.id, []),
+            "cloud_subject_snapshot": snapshot_hints.get(inv.id),
+            "accounting_account_editable": not inv.journal_entry_id and inv.tax_status != "void"})
     return {"items": items, "total": total,
             "scope_total": scope_total, "unassigned": unassigned, "page": page, "page_size": page_size}
 
@@ -833,3 +993,29 @@ def list_supplement_links(entity_id: int, db: Session = Depends(get_db),
     return [{"id":r.id,"invoice_id":r.invoice_id,"cohort_id":r.cohort_id,
              "reconciliation_id":r.reconciliation_period_id,"sales_reference":r.sales_reference,
              "sales_order_id":r.sales_order_id,"amount":str(r.amount)} for r in rows]
+
+
+class InvoiceAccountingAccountIn(BaseModel):
+    accounting_account_id: int | None = None
+
+
+@router.patch("/invoices/{invoice_id}/accounting-account")
+def set_invoice_accounting_account(
+    invoice_id: int,
+    payload: InvoiceAccountingAccountIn,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES)),
+) -> dict[str, object]:
+    return save_choices(db, "invoice", [invoice_id], payload.accounting_account_id, actor)
+
+
+class AccountSelection(BaseModel):
+    kind: Literal["invoice", "bank"]
+    ids: list[int]
+    account_id: int | None
+
+
+@router.patch("/account-selection")
+def set_account_selection(payload: AccountSelection, db: Session = Depends(get_db),
+                          actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES))):
+    return save_choices(db, payload.kind, payload.ids, payload.account_id, actor)

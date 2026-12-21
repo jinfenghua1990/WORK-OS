@@ -7,6 +7,7 @@ from fastapi.responses import Response
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.core.cache import get_or_set, invalidate as invalidate_cache
 from app.core.database import get_db
 from app.core.errors import AppError
 from app.modules.coffee import cost_correction, finance_recon_service, receipt_service, service
@@ -77,6 +78,7 @@ from app.modules.coffee.b2b import router as b2b_router
 router.include_router(b2b_router)
 
 OPS_WRITE_ROLES = ("owner", "finance_approver", "finance_clerk", "ops_clerk")
+REFERENCE_CACHE_TTL_SECONDS = 60.0
 
 
 @router.get("/status")
@@ -109,18 +111,24 @@ def list_warehouses(
     db: Session = Depends(get_db),
     _: CurrentUser = Depends(get_current_user),
 ) -> list[WarehouseOut]:
-    stmt = select(Warehouse).order_by(Warehouse.entity_id, Warehouse.code)
-    if entity_id is not None:
-        stmt = stmt.where(Warehouse.entity_id == entity_id)
-    rows = db.execute(stmt).scalars().all()
-    ids = [str(r.id) for r in rows]
-    links = db.scalars(select(EvidenceLink).where(
-        EvidenceLink.target_type == "coffee_warehouse", EvidenceLink.target_id.in_(ids),
-        EvidenceLink.relation_role == "warehouse_archive_source")).all() if ids else []
-    files = {}
-    for link in links:
-        files.setdefault(link.target_id, []).append(link.evidence_file_id)
-    return [WarehouseOut.model_validate(r).model_copy(update={"archive_file_ids": files.get(str(r.id), [])}) for r in rows]
+    def load() -> list[WarehouseOut]:
+        stmt = select(Warehouse).order_by(Warehouse.entity_id, Warehouse.code)
+        if entity_id is not None:
+            stmt = stmt.where(Warehouse.entity_id == entity_id)
+        rows = db.execute(stmt).scalars().all()
+        ids = [str(r.id) for r in rows]
+        links = db.scalars(select(EvidenceLink).where(
+            EvidenceLink.target_type == "coffee_warehouse", EvidenceLink.target_id.in_(ids),
+            EvidenceLink.relation_role == "warehouse_archive_source")).all() if ids else []
+        files = {}
+        for link in links:
+            files.setdefault(link.target_id, []).append(link.evidence_file_id)
+        return [WarehouseOut.model_validate(r).model_copy(update={"archive_file_ids": files.get(str(r.id), [])}) for r in rows]
+
+    return get_or_set(
+        f"coffee:warehouses:{entity_id if entity_id is not None else 'all'}",
+        REFERENCE_CACHE_TTL_SECONDS, load,
+    )
 
 
 @router.post("/warehouses", response_model=WarehouseOut)
@@ -129,7 +137,9 @@ def create_warehouse(
     db: Session = Depends(get_db),
     actor: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES)),
 ) -> WarehouseOut:
-    return WarehouseOut.model_validate(service.create_warehouse(db, payload, actor))
+    created = service.create_warehouse(db, payload, actor)
+    invalidate_cache("coffee:warehouses", "coffee:warehouse_names")
+    return WarehouseOut.model_validate(created)
 
 
 @router.get("/warehouses/export")
@@ -168,6 +178,7 @@ def update_warehouse(warehouse_id: int, payload: WarehouseUpdateRequest,
     )
     db.commit()
     db.refresh(wh)
+    invalidate_cache("coffee:warehouses", "coffee:warehouse_names")
     return WarehouseOut.model_validate(wh)
 
 
@@ -183,7 +194,10 @@ async def import_warehouses(
     data = await file.read(10 * 1024 * 1024 + 1)
     if len(data) > 10 * 1024 * 1024:
         raise AppError("WAREHOUSE_IMPORT_TOO_LARGE", "仓库档案文件不能超过 10 MB", status_code=422)
-    return import_archive(db, actor, data, file.filename or "", entity_id, confirm)
+    result = import_archive(db, actor, data, file.filename or "", entity_id, confirm)
+    if confirm:
+        invalidate_cache("coffee:warehouses", "coffee:warehouse_names")
+    return result
 
 
 @router.get("/items", response_model=list[ItemOut])
@@ -193,12 +207,18 @@ def list_items(
     db: Session = Depends(get_db),
     _: CurrentUser = Depends(get_current_user),
 ) -> list[ItemOut]:
-    stmt = select(Item).where(Item.is_active.is_(True)).order_by(Item.entity_id, Item.item_type, Item.sku_code)
-    if entity_id is not None:
-        stmt = stmt.where(Item.entity_id == entity_id)
-    if item_type:
-        stmt = stmt.where(Item.item_type == item_type)
-    return service.serialize_items(db, list(db.execute(stmt).scalars().all()))
+    def load() -> list[ItemOut]:
+        stmt = select(Item).where(Item.is_active.is_(True)).order_by(Item.entity_id, Item.item_type, Item.sku_code)
+        if entity_id is not None:
+            stmt = stmt.where(Item.entity_id == entity_id)
+        if item_type:
+            stmt = stmt.where(Item.item_type == item_type)
+        return service.serialize_items(db, list(db.execute(stmt).scalars().all()))
+
+    return get_or_set(
+        f"coffee:items:{entity_id if entity_id is not None else 'all'}:{item_type or 'all'}",
+        REFERENCE_CACHE_TTL_SECONDS, load,
+    )
 
 
 @router.post("/items", response_model=ItemOut)
@@ -208,19 +228,23 @@ def create_item(
     actor: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES)),
 ) -> ItemOut:
     it = service.create_item(db, payload, actor)
+    invalidate_cache("coffee:items")
     return service.serialize_items(db, [it])[0]
 
 
 @router.patch("/items/{item_id}", response_model=ItemOut)
 def edit_item(item_id: int, payload: ItemEditRequest, db: Session = Depends(get_db),
               actor: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES))):
-    return service.edit_item(db, item_id, payload, actor)
+    updated = service.edit_item(db, item_id, payload, actor)
+    invalidate_cache("coffee:items")
+    return updated
 
 
 @router.delete("/items/{item_id}")
 def delete_item(item_id: int, entity_id: int, db: Session = Depends(get_db),
                 actor: CurrentUser = Depends(require_roles("owner"))):
     service.delete_item(db, entity_id, item_id, actor)
+    invalidate_cache("coffee:items")
     return {"ok": True}
 
 
@@ -238,7 +262,10 @@ async def import_items(
     data = await file.read(10 * 1024 * 1024 + 1)
     if len(data) > 10 * 1024 * 1024:
         raise AppError("ITEM_IMPORT_TOO_LARGE", "货品档案文件不能超过 10 MB", status_code=422)
-    return import_archive(db, actor, data, file.filename or "", entity_id, item_type, uom_code, confirm)
+    result = import_archive(db, actor, data, file.filename or "", entity_id, item_type, uom_code, confirm)
+    if confirm:
+        invalidate_cache("coffee:items")
+    return result
 
 
 @router.get("/item-mappings", response_model=list[ItemExternalMappingOut])
@@ -872,3 +899,14 @@ def process_receipt_original(
         raw_bytes=data, filename=ef.original_filename, dry_run=dry_run,
         auto_confirm=auto_confirm, actor=actor, storage=storage,
     )
+
+
+@router.get("/inventory-summary")
+def inventory_summary(
+    entity_id: int | None = None,
+    period_ym: str | None = Query(default=None, max_length=7),
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(get_current_user),
+) -> dict:
+    from app.modules.coffee.inventory_summary import get_inventory_summary
+    return get_inventory_summary(db, entity_id=entity_id, period_ym=period_ym)

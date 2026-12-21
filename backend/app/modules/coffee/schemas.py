@@ -514,6 +514,7 @@ class SalesDispatchBatchRequest(StrictDecimalModel):
     dispatch_date: date | None = None
     sales_order_ids: list[int] = Field(default_factory=list)
     allow_negative: bool = True
+    use_order_quantity: bool = False
     note: str = Field(default="", max_length=500)
 
 

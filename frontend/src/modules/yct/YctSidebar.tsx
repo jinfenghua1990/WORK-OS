@@ -2,7 +2,7 @@ import { selectedPath, sidebarTarget } from "./yctRoute";
 import { useEffect, useState } from "react";
 import { useLocation } from "react-router-dom";
 import {
-  AppstoreOutlined, ShoppingCartOutlined, ShopOutlined, InboxOutlined, SwapOutlined,
+  AppstoreOutlined, ShoppingCartOutlined, SwapOutlined,
   BankOutlined, BookOutlined, FileDoneOutlined, TeamOutlined, LaptopOutlined,
   BarChartOutlined, AuditOutlined, DatabaseOutlined, ApiOutlined, SettingOutlined,
   RightOutlined, ArrowUpOutlined,
@@ -19,7 +19,7 @@ const account = (key: typeof accountingTabs[number]["key"], label?: string): Lin
   link(label ?? accountingTabs.find(item => item.key === key)!.label, accountingPath(key));
 
 const icons = {
-  采购管理: ShoppingCartOutlined, 销售管理: ShopOutlined, 库存管理: InboxOutlined,
+  进销存: ShoppingCartOutlined,
   应收应付: SwapOutlined, 资金管理: BankOutlined, 财务处理: BookOutlined,
   薪酬管理: TeamOutlined, 资产管理: LaptopOutlined, 财务报表: BarChartOutlined,
   税务管理: AuditOutlined, 基础资料: DatabaseOutlined, 系统设置: SettingOutlined,
@@ -41,21 +41,10 @@ const invoices = [
 const books = accountingPath("books");
 type Menu = { [K in keyof typeof catalog]: Partial<Record<keyof typeof catalog[K], Link[]>> };
 const links: Menu = {
-  采购管理: {
-    采购报表: [link("采购汇总表","/yct/overview?tab=coffee-profit&metric=purchase","采购分析")],
-    采购单据: [link("采购入库单","/coffee/purchase/receipts")],
-    采购列表: [link("采购入库单列表","/coffee/purchase/records","入库记录")],
-  },
-  销售管理: {
-    销售单据: [link("销售报价单","/coffee/quotation"),link("销售订单","/coffee/sales")],
-    销售列表: [link("销售明细表","/coffee/sales/details","销售单明细")],
-    销售报表: [link("销售利润表","/yct/overview?tab=coffee-profit&metric=profit","咖啡成本与利润")],
-  },
-  库存管理: {
-    存货核算: [link("商品成本","/yct/overview?tab=coffee-profit&metric=cost")],
-    库存列表: [link("正品库存","/coffee/inventory/finished"),link("赠品库存","/coffee/inventory/gift"),
-      link("耗材库存","/coffee/inventory/consumable"),link("库存流水","/coffee/inventory/movements")],
-    库存报表: [link("库存周转","/coffee/analytics/turnover")],
+  进销存: {
+    进销存汇总: [
+      link("进销存汇总表","/yct/inventory-summary","采购汇总","销售利润","库存成本"),
+    ],
   },
   应收应付: {
     应收应付单据: [account("subledger")],

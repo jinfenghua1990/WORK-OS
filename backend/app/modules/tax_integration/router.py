@@ -19,7 +19,7 @@ from app.modules.business_bridge.models import alloc, classify
 from app.modules.treasury.models import Invoice
 from .models import TaxConnection, TaxIssueRequest, TaxSyncJob, TaxVerification, TaxBankAccountMapping, TaxSubjectMapping
 from app.modules.treasury.models import BankAccount
-from . import lemon_read, bank_reconciliation as bank_reconciliation_service
+from . import lemon_read, lemon_invoice, bank_reconciliation as bank_reconciliation_service, historical_backfill
 from .lemon_read import read_finance, read_report, read_voucher_detail
 from . import cloud_invoice_import
 from app.modules.evidence.router import get_storage
@@ -532,3 +532,209 @@ def bank_reconciliation(entity_id: int, period_id: int, bank_id: str = Query(max
     result = read_report(entity, "bank", period_id, page, bank_id)
     result["rows"] = bank_reconciliation_service.compare(db, entity_id, local, result["rows"])
     return result
+
+
+@router.get("/historical-backfill/summary")
+def historical_backfill_summary(
+    entity_id: int = Query(default=1),
+    before_period: str = Query(default="2026-06"),
+    period_ym: str | None = Query(default=None),
+    category: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(require_roles(*READ)),
+):
+    entity_check(db, entity_id)
+    return historical_backfill.build_historical_backfill_report(
+        db,
+        entity_id=entity_id,
+        before_period=before_period,
+        period_ym=period_ym or None,
+        category=category or None,
+    )
+
+
+class BackfillApplyIn(BaseModel):
+    entity_id: int = 1
+    before_period: str = Field(default="2026-06", min_length=7, max_length=7)
+
+
+@router.get("/historical-backfill/preview")
+def historical_backfill_preview(entity_id: int = Query(default=1),
+        before_period: str = Query(default="2026-06"),
+        db: Session = Depends(get_db), _: CurrentUser = Depends(require_roles(*READ))):
+    entity_check(db, entity_id)
+    return historical_backfill.preview_historical_backfill(db, entity_id, before_period)
+
+
+@router.post("/historical-backfill/apply")
+def historical_backfill_apply(
+    payload: BackfillApplyIn,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles("owner", "finance_approver")),
+):
+    entity_check(db, payload.entity_id)
+    return historical_backfill.apply_historical_backfill(
+        db,
+        entity_id=payload.entity_id,
+        before_period=payload.before_period,
+        actor_user_id=actor.id,
+        actor_username=actor.username,
+        ip_address=actor.ip_address,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Cloud Invoicing (LemonCloud invoice Skill) — formal 5-step pipeline
+# ---------------------------------------------------------------------------
+
+class CloudInvoiceTaxResolveRowIn(BaseModel):
+    item_name: str = Field(min_length=1, max_length=200)
+    spec: str = Field(default="", max_length=100)
+    unit: str = Field(default="", max_length=40)
+    tax_rate_text: str = Field(default="", max_length=20)
+    tax_classification_code: str = Field(default="", max_length=40)
+
+
+class CloudInvoiceTaxResolveIn(BaseModel):
+    entity_id: int = Field(default=1, gt=0)
+    rows: list[CloudInvoiceTaxResolveRowIn] = Field(min_length=1, max_length=100)
+
+
+class CloudInvoiceLineIn(BaseModel):
+    item_name: str = Field(min_length=1, max_length=200)
+    item_tax_classification_code: str = Field(min_length=1, max_length=40)
+    item_tax_classification_short_name: str = Field(min_length=1, max_length=100)
+    spec: str = Field(default="", max_length=100)
+    unit: str = Field(default="", max_length=40)
+    quantity: float | None = None
+    unit_price: float | None = None
+    tax_rate_type: int
+    amount: str
+    tax: str
+    amount_include_tax: str
+
+
+class CloudInvoicePayloadIn(BaseModel):
+    entity_id: int = Field(default=1, gt=0)
+    invoice_type: Literal[0, 1] = 0
+    buyer_type: Literal[1, 2] = 2
+    buyer_name: str = Field(min_length=1, max_length=150)
+    buyer_tax_id: str = Field(default="", max_length=32)
+    customer_id: str = Field(default="", max_length=64)
+    delivery_email: str = Field(default="", max_length=100)
+    delivery_phone: str = Field(default="", max_length=40)
+    remark: str = Field(default="", max_length=300)
+    issuer: str = Field(default="", max_length=40)
+    giving_up_reason: Literal[1, 2] | None = None
+    flow_id: str = Field(default="", max_length=128)
+    lines: list[CloudInvoiceLineIn] = Field(min_length=1, max_length=100)
+
+
+class CloudInvoiceSaveDraftIn(CloudInvoicePayloadIn):
+    batch_id: str = Field(min_length=1, max_length=128)
+    retry: bool = False
+
+
+class CloudInvoiceIssueIn(CloudInvoicePayloadIn):
+    batch_id: str = Field(min_length=1, max_length=128)
+    confirmation_text: str = Field(min_length=1, max_length=100)
+    idempotency_key: str = Field(default="", max_length=128)
+    api_key_last_four: str = Field(default="", max_length=4)
+
+
+@router.get("/cloud-invoice/status")
+def cloud_invoice_status(
+    entity_id: int = Query(default=1, gt=0),
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(require_roles(*READ)),
+):
+    entity = entity_check(db, entity_id)
+    return lemon_invoice.get_invoice_status(entity)
+
+
+@router.get("/cloud-invoice/dashboard-summary")
+def cloud_invoice_dashboard_summary(
+    entity_id: int = Query(default=1, gt=0),
+    scope: Literal["month", "quarter", "year"] = Query(default="month"),
+    date_from: str | None = Query(default=None),
+    date_to: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(require_roles(*READ)),
+):
+    entity_check(db, entity_id)
+    return lemon_invoice.get_dashboard_summary(
+        db, entity_id, scope=scope, date_from=date_from or None, date_to=date_to or None
+    )
+
+
+@router.get("/cloud-invoice/company")
+def cloud_invoice_company(
+    entity_id: int = Query(default=1, gt=0),
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(require_roles(*READ)),
+):
+    entity = entity_check(db, entity_id)
+    return lemon_invoice.fetch_seller_company(entity)
+
+
+@router.get("/cloud-invoice/customers")
+def cloud_invoice_customers(
+    entity_id: int = Query(default=1, gt=0),
+    keyword: str = Query(..., min_length=1, max_length=100),
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(require_roles(*READ)),
+):
+    entity = entity_check(db, entity_id)
+    return lemon_invoice.search_buyers(entity, keyword)
+
+
+@router.post("/cloud-invoice/tax-items/resolve")
+def cloud_invoice_resolve_tax_items(
+    payload: CloudInvoiceTaxResolveIn,
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(require_roles(*WRITE)),
+):
+    entity = entity_check(db, payload.entity_id)
+    return lemon_invoice.resolve_tax_items(entity, [r.model_dump() for r in payload.rows])
+
+
+@router.post("/cloud-invoice/preview")
+def cloud_invoice_preview(
+    payload: CloudInvoicePayloadIn,
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(require_roles(*WRITE)),
+):
+    entity = entity_check(db, payload.entity_id)
+    return lemon_invoice.create_remote_preview(entity, payload.model_dump())
+
+
+@router.post("/cloud-invoice/save-draft")
+def cloud_invoice_save_draft(
+    payload: CloudInvoiceSaveDraftIn,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*WRITE)),
+):
+    entity = entity_check(db, payload.entity_id)
+    return lemon_invoice.save_remote_draft(entity, payload.model_dump(), actor, db)
+
+
+@router.post("/cloud-invoice/issue")
+def cloud_invoice_issue(
+    payload: CloudInvoiceIssueIn,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles("owner", "finance_approver")),
+):
+    entity = entity_check(db, payload.entity_id)
+    return lemon_invoice.issue_formal_invoice(entity, payload.model_dump(), actor, db)
+
+
+@router.get("/cloud-invoice/issue-result")
+def cloud_invoice_issue_result(
+    entity_id: int = Query(default=1, gt=0),
+    eiscid: str = Query(default=""),
+    invoice_id: str = Query(..., min_length=1, max_length=128),
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(require_roles(*READ)),
+):
+    entity = entity_check(db, entity_id)
+    return lemon_invoice.poll_issue_result(entity, eiscid, invoice_id)

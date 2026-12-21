@@ -290,6 +290,8 @@ def update_bank_tx_dimensions(
     tx = db.execute(select(BankTransaction).where(BankTransaction.id == tx_id).with_for_update()).scalar_one_or_none()
     if not tx:
         raise AppError("BANK_TX_NOT_FOUND", f"银行流水 ID {tx_id} 不存在", status_code=404)
+    if tx.journal_entry_id:
+        raise AppError("SOURCE_LOCKED", "流水已关联凭证，请先核对原凭证", status_code=409)
     if tx.claim_status != "unclaimed":
         raise AppError(
             "BANK_TX_DIMENSIONS_LOCKED",
@@ -605,6 +607,8 @@ def claim_bank_transaction(
     tx = db.execute(select(BankTransaction).where(BankTransaction.id == tx_id).with_for_update()).scalar_one_or_none()
     if not tx:
         raise AppError("BANK_TX_NOT_FOUND", f"银行流水 ID {tx_id} 不存在", status_code=404)
+    if tx.journal_entry_id:
+        raise AppError("SOURCE_LOCKED", "流水已关联凭证，请先核对原凭证", status_code=409)
     if tx.claim_status != "unclaimed":
         raise AppError("BANK_TX_ALREADY_CLAIMED", f"该银行流水当前状态为 {tx.claim_status}，不可重复认领", status_code=409)
 
@@ -3067,7 +3071,11 @@ def bank_tx_conditions(
     if period_ym:
         conditions.append(BankTransaction.period_ym == period_ym)
     if claim_status:
-        conditions.append(BankTransaction.claim_status == claim_status)
+        conditions.append(BankTransaction.claim_status == ("unclaimed" if claim_status=="linked" else claim_status))
+        if claim_status == "linked":
+            conditions.append(BankTransaction.journal_entry_id.is_not(None))
+        elif claim_status == "unclaimed":
+            conditions.append(BankTransaction.journal_entry_id.is_(None))
     if direction:
         conditions.append(BankTransaction.direction == direction)
     if keyword and keyword.strip():
@@ -3122,10 +3130,14 @@ def summarize_bank_transactions(
         keyword=keyword,
     )
 
+    from sqlalchemy import case
+    status_key = case(((BankTransaction.claim_status == "unclaimed") &
+                       BankTransaction.journal_entry_id.is_not(None), "linked"),
+                      else_=BankTransaction.claim_status).label("display_status")
     status_rows = db.execute(
-        select(BankTransaction.claim_status, func.count(BankTransaction.id))
+        select(status_key, func.count(BankTransaction.id))
         .where(*status_conditions)
-        .group_by(BankTransaction.claim_status)
+        .group_by(status_key)
     ).all()
     period_rows = db.execute(
         select(BankTransaction.period_ym, func.count(BankTransaction.id))

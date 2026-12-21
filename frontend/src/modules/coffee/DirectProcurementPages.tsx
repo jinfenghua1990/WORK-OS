@@ -24,7 +24,7 @@ import {
 } from "antd";
 import { PlusOutlined, ReloadOutlined, UploadOutlined } from "@ant-design/icons";
 import dayjs from "dayjs";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { notifyIfSessionExpired } from "../../shared/api/client";
 import { l1Api, type EntityItem, type PartyItem, type UserProfile } from "../../shared/api/l1";
 import { useLockedTableHeight } from "../../shared/hooks/useLockedTableHeight";
@@ -171,7 +171,15 @@ export function CoffeePurchaseReceiptsPage({
   const canWrite = currentUser.roles.some((r) => writeRoles.includes(r));
   const canFinance = currentUser.roles.some((r) => financeWriteRoles.includes(r));
   const canClaimInvoice = currentUser.roles.includes("owner") || currentUser.roles.includes("ops_clerk");
-  const [claimReceipt,setClaimReceipt] = useState<DirectGoodsReceiptDTO|null>(null);
+  const [claimReceipts,setClaimReceipts] = useState<DirectGoodsReceiptDTO[]|null>(null);
+  const [selectedReceiptIds,setSelectedReceiptIds] = useState<number[]>([]);
+  const canBatchSelect = canWrite || canClaimInvoice;
+  const invoiceRemaining = (r: DirectGoodsReceiptDTO) => {
+    const lineTotal = r.lines.reduce((total, line) => total + Number(line.line_cost_total || 0), 0);
+    const cost = Number(r.finance_summary?.purchase_cost_amount ?? lineTotal);
+    const linked = Number(r.finance_summary?.invoice_amount ?? 0);
+    return Math.max(0, Math.round((cost - linked) * 100) / 100);
+  };
 
   const [, setEntities] = useState<EntityItem[]>([]);
   const [entityId, setEntityId] = useState<number>();
@@ -321,17 +329,28 @@ export function CoffeePurchaseReceiptsPage({
     setDetailRecon(null);
     setDetailMovements([]);
     try {
-      const fresh = await coffeeReceiptApi.getDirectReceipt(row.id);
-      if (reqId !== detailReqRef.current) return;
-      setDetailRow(fresh);
-      const [src, recon, mvs] = await Promise.all([
-        fresh.purchase_source_id ? coffeeReceiptApi.purchaseSource(fresh.purchase_source_id) : Promise.resolve(null),
-        fresh.purchase_source_id ? coffeeReceiptApi.getFinanceReconciliation(fresh.purchase_source_id) : Promise.resolve(null),
-        coffeeReceiptApi.inventoryMovements({ entity_id: fresh.entity_id, receipt_id: fresh.id }),
+      // 列表行已带采购来源，明细与来源、财务核对、库存流水并行读取，少等一轮往返
+      const sourceId = row.purchase_source_id;
+      const [fresh, src, recon, mvs] = await Promise.all([
+        coffeeReceiptApi.getDirectReceipt(row.id),
+        sourceId ? coffeeReceiptApi.purchaseSource(sourceId) : Promise.resolve(null),
+        sourceId ? coffeeReceiptApi.getFinanceReconciliation(sourceId) : Promise.resolve(null),
+        coffeeReceiptApi.inventoryMovements({ entity_id: row.entity_id, receipt_id: row.id }),
       ]);
       if (reqId !== detailReqRef.current) return;
-      setDetailSource(src);
-      setDetailRecon(recon);
+      setDetailRow(fresh);
+      if (!sourceId && fresh.purchase_source_id) {
+        const [lateSrc, lateRecon] = await Promise.all([
+          coffeeReceiptApi.purchaseSource(fresh.purchase_source_id),
+          coffeeReceiptApi.getFinanceReconciliation(fresh.purchase_source_id),
+        ]);
+        if (reqId !== detailReqRef.current) return;
+        setDetailSource(lateSrc);
+        setDetailRecon(lateRecon);
+      } else {
+        setDetailSource(src);
+        setDetailRecon(recon);
+      }
       setDetailMovements(mvs.filter((m) => m.source_id === String(fresh.id)));
     } catch (e) {
       if (reqId === detailReqRef.current) {
@@ -347,6 +366,7 @@ export function CoffeePurchaseReceiptsPage({
   const loadList = useCallback(async () => {
     const reqId = ++listReqRef.current;
     setLoading(true);
+    setSelectedReceiptIds([]);
     try {
       const res = await coffeeReceiptApi.listDirectReceipts({
         entity_id: entityId,
@@ -524,6 +544,33 @@ export function CoffeePurchaseReceiptsPage({
     }
   };
 
+  const confirmSelectedDrafts = async () => {
+    if (actionBusyRef.current) return;
+    const drafts = listData.items.filter(r => selectedReceiptIds.includes(r.id) && r.status === "draft");
+    if (!drafts.length) return;
+    actionBusyRef.current = true;
+    setActionBusy(true);
+    let ok = 0;
+    const failures: string[] = [];
+    for (const receipt of drafts) {
+      const label = receipt.erp_receipt_no || receipt.receipt_no;
+      if (!receipt.lines.length || receipt.lines.some(l => !items.some(i => i.id === l.item_id && i.is_active && receivingId(i, warehouses) === receipt.warehouse_id))) {
+        failures.push(`${label}：请先编辑草稿，核对商品与所属逻辑仓`);
+        continue;
+      }
+      try {
+        await coffeeReceiptApi.confirmDirectReceipt(receipt.id);
+        ok += 1;
+      } catch (e) {
+        failures.push(`${label}：${e instanceof Error ? e.message : "确认入库失败"}`);
+      }
+    }
+    actionBusyRef.current = false;
+    setActionBusy(false);
+    onNotify(failures.length ? `已确认入库 ${ok} 张，未完成 ${failures.length} 张：${failures.join("；")}` : `已确认入库 ${ok} 张草稿入库单`);
+    await loadList();
+  };
+
   const handleReverse = async () => {
     if (actionBusyRef.current || !revTarget || !revReason.trim()) return;
     actionBusyRef.current = true;
@@ -661,7 +708,46 @@ export function CoffeePurchaseReceiptsPage({
     window.addEventListener("resize", calc);
     return () => window.removeEventListener("resize", calc);
   }, []);
-  const detailH = Math.max(140, Math.round(modH * 0.20));
+  const detailHeightKey = "wos.coffee.receipts.detail-height";
+  const [detailHeight, setDetailHeight] = useState<number | null>(() => {
+    try {
+      const saved = Number(localStorage.getItem(detailHeightKey));
+      return Number.isFinite(saved) && saved >= 120 ? saved : null;
+    } catch { return null; }
+  });
+  const detailHeightRef = useRef(detailHeight);
+  detailHeightRef.current = detailHeight;
+  const splitDragRef = useRef<{ startY: number; startHeight: number; pointerId: number; lastHeight: number } | null>(null);
+  const clampDetailHeight = (value: number) => Math.max(120, Math.min(Math.round(value), Math.max(160, modH - 240)));
+  const detailH = clampDetailHeight(detailHeight ?? Math.round(modH * 0.20));
+  const persistDetailHeight = (value: number | null) => {
+    try {
+      if (value === null) localStorage.removeItem(detailHeightKey);
+      else localStorage.setItem(detailHeightKey, String(value));
+    } catch { /* ignore */ }
+  };
+  const startSplitDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    splitDragRef.current = { startY: event.clientY, startHeight: detailH, pointerId: event.pointerId, lastHeight: detailH };
+    try { event.currentTarget.setPointerCapture(event.pointerId); } catch { /* ignore */ }
+    event.currentTarget.classList.add("is-dragging");
+  };
+  const moveSplitDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = splitDragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    // 向上拖动放大下方明细区
+    drag.lastHeight = clampDetailHeight(drag.startHeight - (event.clientY - drag.startY));
+    setDetailHeight(drag.lastHeight);
+  };
+  const endSplitDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = splitDragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    splitDragRef.current = null;
+    event.currentTarget.classList.remove("is-dragging");
+    try { if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId); } catch { /* ignore */ }
+    persistDetailHeight(drag.lastHeight);
+  };
   const receiptColumns: ColumnsType<DirectGoodsReceiptDTO> = [
             {
               title: "入库单号",
@@ -696,12 +782,20 @@ export function CoffeePurchaseReceiptsPage({
                 </Tooltip>
               ),
             },
-            { title: "供应商／工厂", dataIndex: "supplier_name", width: 155, render: v => v || "—" },
+            { title: "供应商／工厂", dataIndex: "supplier_name", width: 155, ellipsis: true, render: v => v || "—" },
             { title: "下单日期", dataIndex: "order_date", width: 105, render: v => v || "—" },
             { title: "到货日期", dataIndex: "receipt_date", width: 105 },
-            { title: "SKU", width: 145, render: (_, r) => r.lines.map(l=>l.sku_code).join("、") || "—" },
-            { title: "货品名称", width: 200, render: (_, r) => r.lines.map(l=>l.item_name).join("、") || "—" },
-            { title: "货品明细", width: 260, render: (_, r) => <div>{r.lines.map(l=><div key={l.id}>{l.sku_code} · {l.item_name} · {l.qty_received} {l.uom_code} · {l.line_cost_total}</div>)}</div> },
+            { title: "SKU", width: 145, ellipsis: true, render: (_, r) => r.lines.map(l=>l.sku_code).join("、") || "—" },
+            { title: "货品名称", width: 200, ellipsis: true, render: (_, r) => r.lines.map(l=>l.item_name).join("、") || "—" },
+            {
+              title: "货品明细",
+              width: 260,
+              ellipsis: { showTitle: false },
+              render: (_, r) => {
+                const detail = r.lines.map(l => `${l.sku_code} · ${l.item_name} · ${l.qty_received} ${l.uom_code} · ${l.line_cost_total}`).join("；");
+                return <Tooltip title={detail}><span>{detail || "—"}</span></Tooltip>;
+              },
+            },
             { title: "采购金额", width: 110, align: "right", render: (_, r) =>
               r.lines.reduce((total, line) => total + Number(line.line_cost_total || 0), 0).toLocaleString("zh-CN", {minimumFractionDigits:2,maximumFractionDigits:2}) },
             {
@@ -739,11 +833,11 @@ export function CoffeePurchaseReceiptsPage({
               title: "取得发票",
               width: 115,
               render: (_, r) => {
-                if (r.status !== "posted") return "—";
+                if (r.status === "reversed") return "—";
                 const status = r.finance_summary?.invoice_status;
-                return <Tag color={status === "linked" ? "green" : !status ? "default" : status === "unobtained" ? "red" : "orange"}>
+                return <Space direction="vertical" size={0}><Tag color={status === "linked" ? "green" : !status ? "default" : status === "unobtained" ? "red" : "orange"}>
                   {status ? invStatusText[status] ?? status : "待核实"}
-                </Tag>;
+                </Tag>{r.finance_summary?.invoice_amount && <small>¥{r.finance_summary.invoice_amount}</small>}</Space>;
               },
             },
             {
@@ -762,7 +856,7 @@ export function CoffeePurchaseReceiptsPage({
               render: (_, r) => (
                 <Space size={0} onClick={e=>e.stopPropagation()}>
                   <Button size="small" type="link" onClick={() => void openDetail(r)}>详情</Button>
-                  {canClaimInvoice && r.status==="posted" && r.purchase_source_id && <Button size="small" type="link" onClick={e=>{e.stopPropagation();setClaimReceipt(r);}}>认领发票</Button>}
+                  {canClaimInvoice && (r.status==="draft" || r.status==="posted") && r.purchase_source_id && <Button size="small" type="link" onClick={e=>{e.stopPropagation();setClaimReceipts([r]);}}>关联发票</Button>}
                   {canWrite && r.status === "draft" && (
                     <>
                       <Button size="small" type="link" onClick={() => void openEditForm(r)}>编辑</Button>
@@ -789,6 +883,10 @@ export function CoffeePurchaseReceiptsPage({
     const ai=firstColumns.indexOf(String(a.title)), bi=firstColumns.indexOf(String(b.title));
     return (ai < 0 ? firstColumns.length : ai) - (bi < 0 ? firstColumns.length : bi);
   }).map(c => ({...c, fixed: undefined}));
+
+  const selectedRows = listData.items.filter(r => selectedReceiptIds.includes(r.id));
+  const selectedLinkable = selectedRows.filter(r => r.status === "posted" && r.purchase_source_id && invoiceRemaining(r) > 0);
+  const selectedDrafts = selectedRows.filter(r => r.status === "draft");
 
   return (
     <div ref={wrapRef} style={{ height: modH, display: "flex", flexDirection: "column", overflow: "hidden" }}>
@@ -928,7 +1026,7 @@ export function CoffeePurchaseReceiptsPage({
           <Input.Search
             allowClear
             style={{ width: 210 }}
-            placeholder="单号/ERP号/订单号/SKU"
+            placeholder="单号/ERP号/订单号/SKU/供应商/商品"
             value={kw}
             onChange={(e) => {
               setKw(e.target.value);
@@ -949,28 +1047,75 @@ export function CoffeePurchaseReceiptsPage({
         <div className="receipt-list-scroll">
         <ConfigurableTable<DirectGoodsReceiptDTO>
           tableKey="coffee_purchase_receipt_columns_v2" rows={listData.items} rowKey={r=>r.id} defaultPageSize={0}
+          resizable
+          toolbarExtra={canBatchSelect ? (
+            <Space size={6}>
+              {canClaimInvoice && (
+                <Tooltip title={selectedRows.length > 0 && selectedLinkable.length === 0 ? "所选采购单暂无可关联发票：草稿需先确认入库，或已无剩余可关联金额" : undefined}>
+                  <span>
+                    <Button size="small" type="primary" disabled={!selectedLinkable.length} onClick={() => {
+                      if (!selectedLinkable.length) return;
+                      if (selectedDrafts.length) onNotify(`已忽略 ${selectedDrafts.length} 张草稿：草稿需先确认入库后才能关联发票`);
+                      setClaimReceipts(selectedLinkable);
+                    }}>关联发票{selectedLinkable.length ? `（已选 ${selectedLinkable.length}）` : selectedDrafts.length ? "（草稿需先入库）" : ""}</Button>
+                  </span>
+                </Tooltip>
+              )}
+              {canWrite && selectedDrafts.length > 0 && (
+                <Popconfirm
+                  title={`确认将所选 ${selectedDrafts.length} 张草稿按实收数量入库并按配方扣减耗材？`}
+                  onConfirm={() => void confirmSelectedDrafts()}
+                >
+                  <Button size="small" disabled={actionBusy}>确认入库（{selectedDrafts.length} 张草稿）</Button>
+                </Popconfirm>
+              )}
+              {!!selectedReceiptIds.length && <Button size="small" onClick={() => setSelectedReceiptIds([])}>取消选择</Button>}
+            </Space>
+          ) : undefined}
           columns={orderedReceiptColumns.map(c=>({key:String(c.title),label:String(c.title),render:()=>null,
+            width: typeof c.width==="number" ? c.width : undefined,
             locked:c.title==="入库单号",defaultVisible:!["SKU","货品名称","货品明细"].includes(String(c.title))}))}
-          renderTable={visible => (
+          renderTable={(visible, api) => {
+            const columns: ColumnsType<DirectGoodsReceiptDTO> = visible.map(def => {
+              const base = orderedReceiptColumns.find(c => String(c.title) === def.key)!;
+              const width = api.widthOf(def.key);
+              return {
+                ...base,
+                key: def.key,
+                width,
+                title: api.resizeTitle(def.key, String(base.title)),
+                onHeaderCell: () => api.headerCellProps(def.key),
+              };
+            });
+            const totalWidth = columns.reduce((sum, col) => sum + (typeof col.width === "number" ? col.width : 140), 0) + (canBatchSelect ? 38 : 0);
+            return (
         <Table<DirectGoodsReceiptDTO>
-          className="wos-table-compact"
+          className="wos-table-compact receipt-list-table"
           size="small"
           rowKey="id"
           loading={loading}
           dataSource={listData.items}
-          scroll={{ x: 1660 }}
+          scroll={{ x: totalWidth }}
           sticky
           pagination={false}
+          rowSelection={canBatchSelect ? {
+            selectedRowKeys: selectedReceiptIds,
+            columnWidth: 38,
+            onChange: (keys) => setSelectedReceiptIds(keys.map(Number)),
+          } : undefined}
           onRow={(r) => ({
             onMouseDown: (e) => { if (e.detail > 1) e.preventDefault(); },
             onDoubleClick: () => editReceipt(r),
-            onClick: () => { if (detailRow?.id !== r.id) void openDetail(r); },
+            onClick: (e) => {
+              if ((e.target as HTMLElement).closest(".ant-table-selection-column")) return;
+              if (detailRow?.id !== r.id) void openDetail(r);
+            },
           })}
           rowClassName={(r) => (detailRow?.id === r.id ? "ant-table-row-selected" : "")}
-          columns={visible.map(def => orderedReceiptColumns.find(c => c.title === def.key)!)}
-
+          columns={columns}
         />
-          )} />
+            );
+          }} />
         </div>
         <div className="receipt-list-pagination">
           <Pagination size="small" current={page} pageSize={50} total={listData.total}
@@ -1287,8 +1432,23 @@ export function CoffeePurchaseReceiptsPage({
         )}
       </Modal>
 
+      {/* 可拖动分隔条：DIY 调整明细区高度，双击恢复自动比例 */}
+      <div className="receipt-splitter" role="separator" aria-orientation="horizontal" tabIndex={0}
+        aria-label="调整下方明细区高度" title="拖动调整下方明细区高度，双击恢复自动高度"
+        onPointerDown={startSplitDrag} onPointerMove={moveSplitDrag} onPointerUp={endSplitDrag} onPointerCancel={endSplitDrag}
+        onDoubleClick={() => { setDetailHeight(null); persistDetailHeight(null); }}
+        onKeyDown={(event) => {
+          if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+          event.preventDefault();
+          const next = clampDetailHeight(detailH + (event.key === "ArrowUp" ? 16 : -16));
+          setDetailHeight(next);
+          persistDetailHeight(next);
+        }}>
+        <span className="receipt-splitter-grip" aria-hidden="true" />
+      </div>
+
       {/* 入库单详情固定在列表下方；完整单据信息不挤占商品表格 */}
-      <div className="card" style={{ marginTop: 8, padding: "6px 12px 8px", height: detailH, flex: "none", display: "flex", flexDirection: "column", overflow: "hidden" }}>
+      <div className="card" style={{ marginTop: 0, padding: "6px 12px 8px", height: detailH, flex: "none", display: "flex", flexDirection: "column", overflow: "hidden" }}>
         <div style={{ flex: 1, minHeight: 0, overflow: "auto" }}>
         {detailRow ? (
           <>
@@ -1383,9 +1543,13 @@ export function CoffeePurchaseReceiptsPage({
                       <Space wrap style={{ marginBottom: 8 }}>
                         <span>采购金额 <strong>¥{detailRecon.summary.purchase_cost_amount ?? "—"}</strong></span>
                         <span>已关联发票 <strong>¥{detailRecon.summary.invoice_amount ?? "—"}</strong></span>
+                        {detailRecon.summary.purchase_cost_amount && detailRecon.summary.invoice_amount &&
+                          Number(detailRecon.summary.purchase_cost_amount) !== Number(detailRecon.summary.invoice_amount) && (
+                          <Tag color="orange">发票与采购差额 ¥{(Number(detailRecon.summary.invoice_amount) - Number(detailRecon.summary.purchase_cost_amount)).toFixed(2)}</Tag>
+                        )}
                         <Tag color={detailRecon.summary.invoice_status === "linked" ? "green" : "orange"}>{invStatusText[detailRecon.summary.invoice_status]}</Tag>
-                        {currentUser.roles.includes("owner") && detailRow.status === "posted" && detailRecon.summary.purchase_cost_amount && detailRecon.summary.invoice_amount && Number(detailRecon.summary.purchase_cost_amount) !== Number(detailRecon.summary.invoice_amount) && (
-                          <Popconfirm title="确认按已到票金额修正采购成本？" description="请确认已全部到票。将仅重算关联采购批次与出库成本；已过账销售通过原开放月份的差额凭证调整，关账月份拒绝修改。实际付款和原始凭证不变。" onConfirm={async () => {
+                        {currentUser.roles.includes("owner") && (detailRow.status === "posted" || detailRow.status === "draft") && detailRecon.summary.purchase_cost_amount && detailRecon.summary.invoice_amount && Number(detailRecon.summary.purchase_cost_amount) !== Number(detailRecon.summary.invoice_amount) && (
+                          <Popconfirm title="确认按已到票金额修正采购成本？" description="请确认已全部到票且差额属于采购成本。草稿将按原明细金额比例分摊，已入库单据将重算关联批次与出库成本。实际付款和原始凭证不变。" onConfirm={async () => {
                             if (correctingCost || !detailRow.purchase_source_id) return;
                             setCorrectingCost(true);
                             try {
@@ -1404,10 +1568,15 @@ export function CoffeePurchaseReceiptsPage({
                         <Button size="small" icon={<ReloadOutlined />} loading={actionBusy} onClick={() => void refreshRecon()}>
                           重新核对
                         </Button>
+                        {canClaimInvoice && (detailRow.status === "draft" || detailRow.status === "posted") && detailRow.purchase_source_id && (
+                          <Button size="small" type="primary" onClick={() => setClaimReceipts([detailRow])}>
+                            关联发票
+                          </Button>
+                        )}
                         {canFinance && (
                           <Button
                             size="small"
-                            type="primary"
+                            type={canClaimInvoice ? "default" : "primary"}
                             onClick={() => {
                               setLinkModalOpen(true);
                               void searchCandidates(linkKind, "");
@@ -1519,7 +1688,7 @@ export function CoffeePurchaseReceiptsPage({
         </div>
       </div>
 
-      {claimReceipt && <PurchaseInvoiceClaimModal key={claimReceipt.id} receipt={claimReceipt} onClose={()=>setClaimReceipt(null)} onSaved={()=>{void loadList();if(detailRow?.id===claimReceipt.id)void openDetail(claimReceipt);}}/>}
+      {claimReceipts && <PurchaseInvoiceClaimModal key={claimReceipts.map(r=>r.id).join("-")} receipts={claimReceipts} onClose={()=>setClaimReceipts(null)} onSaved={()=>{const ids=claimReceipts.map(r=>r.id);void loadList();if(detailRow&&ids.includes(detailRow.id))void openDetail(detailRow);}}/>}
 
       {/* 冲销弹窗 */}
       <Modal

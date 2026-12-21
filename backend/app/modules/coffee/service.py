@@ -9,6 +9,7 @@ from typing import Any
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
+from app.core.cache import get_or_set
 from app.core.config import get_settings
 from app.core.errors import AppError
 from app.core.precision import parse_decimal, quantize_money, quantize_price, quantize_qty, quantize_rate, quantize_tax_rate
@@ -93,7 +94,10 @@ def _get_uom_decimals(db: Session, uom_code: str) -> int:
 
 
 def _get_uom_map(db: Session) -> dict[str, int]:
-    return {u.code: u.decimal_places for u in db.execute(select(Uom)).scalars().all()}
+    def load() -> dict[str, int]:
+        return {u.code: u.decimal_places for u in db.execute(select(Uom)).scalars().all()}
+
+    return dict(get_or_set("coffee:uom_decimals", 60.0, load))
 
 
 # ---------------------------------------------------------------------------
@@ -2212,12 +2216,20 @@ def dispatch_sales_orders(
         lines = db.execute(
             select(SalesOrderLedgerLine).where(SalesOrderLedgerLine.sales_order_id == so.id).order_by(SalesOrderLedgerLine.line_no)
         ).scalars().all()
+        if payload.use_order_quantity:
+            for line in lines:
+                if not line.actual_outbound_qty:
+                    line.actual_outbound_qty = line.qty
         quantities = [(line, sales_dispatch_qty(so, line)) for line in lines]
         if not any(q for _, q in quantities):
+            if payload.sales_order_ids:
+                raise AppError("SALES_OUTBOUND_QTY_REQUIRED",
+                               f"销售单 {so.order_no} 的实际出库数量为零，请先核对并填写实际发货数量",
+                               status_code=409)
             skipped_cnt += 1
             continue
         # For unattended batches, only a recorded shipment date is authoritative.
-        disp_date = so.ship_date or (payload.dispatch_date if payload.sales_order_ids else None)
+        disp_date = so.ship_date or (payload.dispatch_date if payload.sales_order_ids or payload.use_order_quantity else None)
         if not disp_date:
             if payload.sales_order_ids:
                 raise AppError("SALES_DISPATCH_DATE_REQUIRED", f"销售单 {so.order_no} 缺少实际出库日期", status_code=409)

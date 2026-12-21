@@ -1,3 +1,4 @@
+import {AccountChoice} from "./AccountChoice";
 import { RegisterColumnSettings } from "./RegisterColumnSettings";
 import { queueRequest } from "../../app/InvoiceTasks";
 import { FileDropZone } from "../../shared/components/FileUpload";
@@ -6,21 +7,24 @@ import { InfoCircleOutlined } from "@ant-design/icons";
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { apiFetch, notifyIfSessionExpired } from "../../shared/api/client";
 import { l1Api, type BusinessLineItem, type EntityItem, type UserProfile } from "../../shared/api/l1";
+import { l2Api, type AccountItem } from "../../shared/api/l2";
 import { l3Api, type InvoiceDTO, type InvoiceLineDTO, type InvoiceRegisterDTO, type InvoiceImportPreview, type InvoiceImportBatch, type InvoiceImportRecord, type InvoicePreviewDTO } from "../../shared/api/l3";
 import { useLockedTableHeight } from "../../shared/hooks/useLockedTableHeight";
 import { InvoicePreview } from "./InvoicePreview";
+import { buildQuickInvoiceUrl, copyAndOpenLemonRedRush } from "../../shared/utils/quickInvoice";
 
 type Props = {
   direction: "input" | "output";
   currentUser: UserProfile;
   onNotify: (message: string) => void;
   onNavigate: (path: string) => void;
+  showRedRushAction?: boolean;
 };
 type ImportEntry = { key:string; name:string; preview?:InvoiceImportPreview; error?:string; loading?:boolean; posted?:boolean };
 
 const readRoles = ["owner","finance_approver","finance_clerk","viewer"];
-type AdjustableColumn = "ownership" | "claim" | "business";
-const defaultInvoiceWidths: Record<AdjustableColumn,number> = {ownership:165,claim:220,business:180};
+type AdjustableColumn = "ownership" | "claim" | "business" | "account";
+const defaultInvoiceWidths: Record<AdjustableColumn,number> = {ownership:165,claim:220,business:180,account:236};
 function ResizeInvoiceHeading({label,width,onWidth}:{label:string;width:number;onWidth:(width:number)=>void}) {
   const drag=useRef<{x:number;width:number}|null>(null);
   function start(e:ReactPointerEvent<HTMLSpanElement>){
@@ -72,7 +76,7 @@ const rateText=(value:string)=>{
   return n<=1?`${Number((n*100).toFixed(4))}%`:`${n}%`;
 };
 
-export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}: Props) {
+export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,showRedRushAction=false}: Props) {
   const widthKey="wos.invoice.column-widths."+direction;
   const [columnWidths,setColumnWidths]=useState<Record<AdjustableColumn,number>>(()=>{
     try{
@@ -87,6 +91,9 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
   const canWrite = currentUser.roles.some(r=>writeRoles.includes(r));
   const [entities,setEntities] = useState<EntityItem[]>([]);
   const [lines,setLines] = useState<BusinessLineItem[]>([]);
+  const [accounts,setAccounts] = useState<AccountItem[]>([]);
+  const [subjectState,setSubjectState]=useState<string>();
+  const [showSubject,setShowSubject]=useState(()=>localStorage.getItem(widthKey+".subject")!=="hide");
   const [entityId,setEntityId] = useState<number>();
   const [year,setYear] = useState<number>();
   const [month,setMonth] = useState<number>();
@@ -305,23 +312,37 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
   useEffect(()=>{
     if (!canRead) return;
     let active=true;
-    Promise.all([l1Api.entities(),l1Api.businessLines()]).then(([e,b])=>{
-      if(active){setEntities(e);setLines(b)}
+    Promise.all([l1Api.entities(),l1Api.businessLines(),l2Api.accounts()]).then(([e,b,a])=>{
+      if(active){setEntities(e);setLines(b);setAccounts(a)}
     }).catch(e=>{if(active)onNotify(e instanceof Error?e.message:"档案读取失败")});
     return ()=>{active=false};
   },[canRead,onNotify,reload]);
+
+  const accountOptions=useMemo(()=>{
+    const parents=new Set(accounts.map(a=>a.parent_code).filter(Boolean));
+    const activeLeaves=accounts.filter(a=>a.is_active&&!parents.has(a.code)&&
+      (direction==="output"?a.category==="revenue":(["asset","expense","cost"].includes(a.category)&&!/^100[12]/.test(a.code))));
+    const priority=(code:string)=>
+      direction==="output"
+        ? (code==="5001"||code==="5051"||code.startsWith("5301")?0:1)
+        : (code==="1405"||code==="1411"||code==="1601"||code==="5401"||code.startsWith("5601")||code.startsWith("5602")||code.startsWith("5603")?0:1);
+    return [...activeLeaves]
+      .sort((x,y)=>priority(x.code)-priority(y.code)||x.code.localeCompare(y.code))
+      .map(a=>({value:a.id,label:`${a.code} ${a.name}`}));
+  },[accounts,direction]);
+
   useEffect(()=>{
     if(!canRead){setLoading(false);return;}
     let active=true;
     setLoading(true);setFailure("");setData(empty);
-    l3Api.invoiceRegister(direction,{entity_id:entityId,year,month,assignment,search,page,page_size:pageSize})
+    l3Api.invoiceRegister(direction,{entity_id:entityId,year,month,subject_state:subjectState,assignment,search,page,page_size:pageSize})
       .then(result=>{if(active)setData(result)})
       .catch(e=>{if(active)setFailure(e instanceof Error?e.message:"发票加载失败")})
       .finally(()=>{if(active)setLoading(false)});
     return ()=>{active=false};
-  },[canRead,direction,entityId,year,month,assignment,search,page,pageSize,reload]);
+  },[canRead,direction,entityId,year,month,subjectState,assignment,search,page,pageSize,reload]);
   // A selection made under one filter must not silently survive a different scope.
-  useEffect(()=>{setSelectedIds([])},[direction,entityId,year,month,assignment,search]);
+  useEffect(()=>{setSelectedIds([])},[direction,entityId,year,month,subjectState,assignment,search]);
   // 按屏幕剩余高度设置每页行数；表格按实际列宽显示，列多时使用横向滚动条。
   // Measure the stable page container rather than the loading table.
   useEffect(()=>{
@@ -408,10 +429,12 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
         </Space>}
       </div>
       <div className="wos-header-actions">
+        <Button onClick={()=>{localStorage.setItem(widthKey+".subject",showSubject?"hide":"show");setShowSubject(!showSubject)}}>{showSubject?"隐藏":"显示"}科目</Button>
         <RegisterColumnSettings columns={rawColumns} onChange={setRawColumns}
           options={RAW_INVOICE_COLUMNS.map(([value,label])=>({value,label}))} onReset={()=>setRawColumns(defaults)}/>
         <Button onClick={()=>setReload(n=>n+1)}>刷新</Button>
         <Button onClick={()=>void history()}>导入批次</Button><Button onClick={()=>onNavigate(`/evidence/files?category=${direction}`)}>原件中心</Button>
+        {direction==="output"&&<Button onClick={()=>onNavigate(buildQuickInvoiceUrl({source:"销项发票台账"}))}>快速开票</Button>}
         {canWrite&&<Button type="primary" onClick={()=>{setImportEntries([]);setSelectedImport(undefined);setUploadEntity(entities.find(e=>e.id===entityId&&e.is_active)?.id??entities.find(e=>e.is_active)?.id);setUploadOpen(true)}}>导入{title}</Button>}
       </div>
     </div>
@@ -429,6 +452,8 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
           onChange={e=>{const v=e.target.value;setKeyword(v);if(!v){setSearch("");setPage(1)}}}
           onSearch={v=>{setSearch(v.trim());setPage(1)}}
         />
+        <Select allowClear placeholder="科目状态" style={{width:125}} value={subjectState}
+          onChange={v=>{setSubjectState(v);setPage(1);setSelectedIds([])}} options={["自动","指定","待确认","关联凭证"].map(value=>({value,label:value}))}/>
         {canWrite&&<>
           <Select
             style={{width:150}}
@@ -439,6 +464,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
             options={activeLines.map(l=>({value:l.id,label:l.name}))}
             onChange={v=>{setBatchLineId(v);setBatchClear(false)}}
           />
+          <AccountChoice batch kind="invoice" ids={selectedIds.filter(id=>data.items.some(r=>r.id===id&&!r.journal_entry_id&&r.tax_status!=="void"))} options={accountOptions} notify={onNotify} refresh={()=>{setSelectedIds([]);setReload(n=>n+1)}}/>
           <Button type="primary" disabled={selectedIds.length===0||batchClear||!batchLineId} onClick={()=>{setBatchError("");setBatchOpen(true)}}>批量归属</Button>
           <Button danger disabled={selectedIds.length===0} onClick={()=>{setBatchClear(true);setBatchLineId(undefined);setBatchError("");setBatchOpen(true)}}>清除</Button>
           <Button onClick={selectPageRows} disabled={!data.items.some(r=>r.tax_status!=="void")}>全选本页</Button>
@@ -489,9 +515,14 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
               onChange={v=>void changeBusinessLine(r,v)}
             />
           ):businessName(r.business_line_id)},
-          {title:"操作",width:145,render:(_,r)=><Space size={0}>
+          {title:"操作",width:direction==="output"&&showRedRushAction?195:145,render:(_,r)=><Space size={0}>
             <Button size="small" type="link" disabled={!canWrite||r.tax_status==="void"} onClick={()=>void openSplit(r)}>分配/撤回</Button>
             <Button size="small" type="link" onClick={()=>void openFace(r)}>详情</Button>
+            {direction==="output"&&showRedRushAction&&!r.is_red&&r.tax_status!=="void"&&(
+              <Tooltip title="复制原发票号码并打开柠檬云去红冲（Skill 暂未开放红冲接口）">
+                <Button size="small" type="link" danger onClick={()=>void copyAndOpenLemonRedRush(r.invoice_no,onNotify)}>去红冲</Button>
+              </Tooltip>
+            )}
           </Space>},
           {title:"红蓝字 / 对冲",width:150,ellipsis:{showTitle:false},render:(_,r)=>{
             if(r.tax_status==="void"){
@@ -509,6 +540,89 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate}:
             return <Tag color="blue">蓝字</Tag>;
           }},
 
+          ...(showSubject?[{title:heading("account","会计科目（可调整）"),width:columnWidths.account,
+            render:(_:unknown,r:InvoiceDTO)=>{
+              const subjects=Object.entries(r.booked_subjects??{});
+                const historical=r.historical_subject_hints??[];
+                const snapshot=r.cloud_subject_snapshot;
+                const comparison=snapshot?.line_comparison;
+                const group=snapshot?.group_match;
+                if(group&&!r.journal_entry_id&&!r.accounting_account_id){
+                  return <div style={{display:"flex",alignItems:"center",gap:2}}>
+                    <div style={{flex:1,minWidth:0}}><AccountChoice kind="invoice" ids={[r.id]} notify={onNotify}
+                      refresh={()=>setReload(n=>n+1)} locked={!canWrite||r.tax_status==="void"} options={accountOptions}
+                      hint={`${group.status.includes("推断")?"推断待复核":"自动"} · ${group.subject_name}`}/></div>
+                    <Button type="text" size="small" icon={<InfoCircleOutlined/>} aria-label="查看柠檬云凭证依据"
+                      onClick={()=>Modal.info({title:"柠檬云凭证匹配",width:600,
+                    content:<div><p>{group.period} · {group.voucher_no}</p>
+                      <p>{group.subject_code} {group.subject_name}</p>
+                      <p>{group.count} 张发票汇总 · 金额 {group.net} · 税额 {group.tax} · 合计 {group.gross}</p>
+                      <p>{group.status} · {group.status.includes("推断")?"仅按金额唯一拆分，请核对原始凭证。":group.count>1?"凭证按批次记账，单张发票尚无独立凭证。":"来源凭证已包含该票号码。"}</p>
+                      {comparison&&(comparison.cloud_only.length>0||comparison.local_only.length>0)&&<p>本地明细与云端存在差异，请先核对原件。</p>}
+                    </div>})}/></div>;
+                }
+                if(comparison&&(comparison.cloud_only.length||comparison.local_only.length)){
+                  return <Button type="link" size="small" onClick={()=>Modal.info({title:"柠檬云与本地明细差异",width:640,
+                    content:<div><p>快照时间 {snapshot?.generated_at}，请核对原件后调整。</p>
+                      {([["仅柠檬云",comparison.cloud_only],["仅本地",comparison.local_only]] as const).map(([label,rows])=>
+                        <div key={label}><strong>{label}</strong>{rows.length?rows.map((l,i)=><p key={i}>
+                          {l.name} · 金额 {l.net} · 税额 {l.tax} · 税率 {l.rate==="None"?"未知":l.rate} · {l.count} 条</p>):<p>无</p>}</div>)}
+                    </div>})}>明细差异待核对</Button>;
+                }
+                if(!r.journal_entry_id&&!r.accounting_account_id&&snapshot&&
+                  (snapshot.subjects.length||snapshot.candidates.length)){
+                  const lines=snapshot.subjects.length?snapshot.subjects:snapshot.candidates;
+                  const businessLines=lines.filter(l=>/^(140[35]|1601|5001|5051|5301|540[12]|560[123]|5711)/.test(l.subject_code));
+                  const displayLines=businessLines.length?businessLines:lines;
+                  const names=[...new Set(displayLines.map(l=>l.subject_name))];
+                  const sameTotal=Number(String(snapshot.total).replace(/,/g,""))===Number(r.total_amount);
+                  return <Button type="link" size="small" onClick={()=>Modal.info({title:"柠檬云历史科目快照",content:<div>
+                    <p>{snapshot.status} · {snapshot.generated_at}</p>
+                    {!sameTotal&&<p>云端与本地金额不同，需核对原件。</p>}
+                    {snapshot.voucher_context?.map(v=><p key={v.period+v.number}>云端关联凭证 · {v.period} {v.number}</p>)}
+                    {snapshot.memo_vouchers?.map(v=><p key={v.period+v.number}>候选凭证 · {v.period} {v.number} · {v.status}</p>)}
+                    {lines.map((l,i)=><p key={i}>{l.subject_code} {l.subject_name} · 借 {l.debit} / 贷 {l.credit}</p>)}
+                  </div>})}>{!sameTotal?"金额待核实 · ":snapshot.subjects.length?"柠檬云凭证 · ":"历史候选 · "}
+                    {names.length>1?`涉及 ${names.length} 个科目`:displayLines[0].subject_name}</Button>;
+                }
+                if(!r.journal_entry_id&&!r.accounting_account_id&&snapshot?.linked_voucher_lines?.length){
+                  const linked=snapshot.linked_voucher_lines;
+                  const business=linked.filter(l=>/^(140[35]|1601|5001|5051|5301|540[12]|560[123]|5711)/.test(l.subject_code));
+                  if(business.length>0)return <Button size="small" type="link" onClick={()=>Modal.info({
+                    title:"柠檬云关联凭证科目",width:620,content:<div>
+                      {snapshot.voucher_context.map(v=><p key={v.period+v.number}>{v.period} · {v.number}</p>)}
+                      <p>凭证包含多个业务科目，尚无法确定本张发票对应的分录。</p>
+                      {linked.map((l,i)=><p key={i}>{l.subject_code} {l.subject_name} · 借 {l.debit} / 贷 {l.credit}</p>)}
+                    </div>})}>{new Set(business.map(l=>l.subject_code)).size>1
+                      ?`柠檬云多科目（${new Set(business.map(l=>l.subject_code)).size}）`:"关联科目待核对"}</Button>;
+                }
+                if(!r.journal_entry_id&&!r.accounting_account_id&&snapshot?.voucher_context?.length){
+                  return <Button type="link" size="small" onClick={()=>Modal.info({
+                    title:"柠檬云关联凭证",content:<div>
+                      {snapshot.voucher_context.map(v=><p key={v.period+v.number}>{v.period} · {v.number}</p>)}
+                      <p>已找到关联凭证，当前资料尚不足以确定本张发票的会计分录。</p>
+                    </div>})}>已关联 · 待核对分录</Button>;
+                }
+                if(!r.journal_entry_id&&!r.accounting_account_id&&historical.length)return <Button size="small" type="link"
+                  onClick={()=>Modal.info({title:"柠檬云历史科目核对",width:620,content:historical.map((h,i)=><div key={i}>
+                    <p>{h.period} · {h.voucher_no} · {h.status}</p>
+                    {Object.entries(h.subjects).map(([code,name])=><Tag key={code}>{code} {name}</Tag>)}
+                  </div>)})}>历史候选 · {Object.entries(historical[0].subjects).map(([c,n])=>c+" "+n).join("、")||"待核实"}</Button>;
+              if(subjects.length>1)return <Button size="small" type="link" onClick={()=>Modal.info({title:"关联凭证涉及的科目",content:subjects.map(([k,n])=><p key={k}>{k} {n}</p>)})}>凭证多科目（{subjects.length}）</Button>;
+              const hint=r.journal_entry_id?(r.journal_entry_status==="posted"?"已过账 · ":"关联凭证 · ")+(r.booked_account_code??"") +" "+(r.booked_account_name??""):
+                r.accounting_account_code?"指定 · "+r.accounting_account_code+" "+r.accounting_account_name:
+                  snapshot?(snapshot.status==="未匹配凭证ID"&&!snapshot.voucher_context.length?"云端未关联凭证":"柠檬云科目待核实"):r.suggested_account_code?(r.suggested_matched_rule?"自动 · ":"待确认 · ")+r.suggested_account_code+" "+r.suggested_account_name:"未匹配";
+              return <AccountChoice kind="invoice" ids={[r.id]} notify={onNotify} refresh={()=>setReload(n=>n+1)}
+                locked={!canWrite||!!r.journal_entry_id||r.tax_status==="void"} options={accountOptions} value={r.accounting_account_id} hint={hint}/>;
+            }}]:[]),
+          {title:"关联凭证",width:155,render:(_,r)=>{
+            if(r.journal_entry_id&&r.journal_entry_no){
+              const stLabel=r.journal_entry_status==="posted"?"已过账":r.journal_entry_status==="reversed"?"已冲销":"草稿";
+              const color=r.journal_entry_status==="posted"?"green":r.journal_entry_status==="reversed"?"default":"blue";
+              return <Tag color={color} style={{cursor:"pointer"}} onClick={()=>onNavigate(`/yct/accounting?tab=journals${r.journal_entry_period_ym?`&period=${r.journal_entry_period_ym}`:""}`)}>{r.journal_entry_no} · {stLabel}</Tag>;
+            }
+            return <span style={{color:"#8c8c8c"}}>未制证</span>;
+          }},
           ...extraInvoiceColumns,
         ]}/>
       </div>

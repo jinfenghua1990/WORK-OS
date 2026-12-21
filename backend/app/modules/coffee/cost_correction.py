@@ -13,7 +13,6 @@ from app.modules.treasury.models import Invoice
 from app.modules.ledger.models import JournalEntry
 from app.modules.ledger import service as ledger
 from app.modules.ledger.schemas import JournalEntryCreateRequest, JournalLineIn
-from app.modules.business_bridge.router import lock_invoice_families
 from . import service as inventory
 from .finance_recon_service import build_reconciliation_detail, _invoice_available_amount
 from .models import (PurchaseSource, GoodsReceipt, GoodsReceiptLine, InventoryLot,
@@ -57,21 +56,10 @@ def correct_purchase_cost(db: Session, source_id, payload, actor):
         f"psrc:{src.entity_id}:{src.platform_code}:{src.platform_order_no}", 0))))
     receipts = db.scalars(select(GoodsReceipt).where(
         GoodsReceipt.purchase_source_id == source_id).order_by(GoodsReceipt.id).with_for_update()).all()
-    if not receipts or any(r.entity_id != src.entity_id or r.po_id is not None or r.status != "posted"
-        or r.journal_entry_id or r.packaging_journal_entry_id or r.subledger_item_id for r in receipts):
-        reject("仅全部已入库、未关联会计凭证且无冲销的采购订单支持修正")
-    # Lock all relevant warehouses before inspecting FIFO facts. The normal outbound path
-    # takes the same warehouse locks. A direct receipt's packaging consumption stays in its own warehouse.
-    for wid in sorted({r.warehouse_id for r in receipts}):
-        inventory.lock_stock(db, src.entity_id, wid)
-    checked_months = set()
-    def check_period(day):
-        month = day.strftime("%Y-%m")
-        if month not in checked_months:
-            inventory._check_inventory_period(db, src.entity_id, day)
-            checked_months.add(month)
-    for r in receipts:
-        check_period(r.receipt_date)
+    if (not receipts or len({r.status for r in receipts}) != 1 or
+        any(r.entity_id != src.entity_id or r.po_id is not None or r.status not in ("draft", "posted")
+            or r.journal_entry_id or r.packaging_journal_entry_id or r.subledger_item_id for r in receipts)):
+        reject("仅全部草稿或全部已入库、未关联会计凭证且无冲销的采购订单支持修正")
     lines = db.scalars(select(GoodsReceiptLine).where(GoodsReceiptLine.receipt_id.in_(
         [r.id for r in receipts])).order_by(GoodsReceiptLine.receipt_id, GoodsReceiptLine.id).with_for_update()).all()
     if not lines:
@@ -84,6 +72,7 @@ def correct_purchase_cost(db: Session, source_id, payload, actor):
     if not links or any(l.status != "active" for l in links):
         reject("发票尚未全部确认关联")
     locked_targets = {l.target_id for l in links}
+    from app.modules.business_bridge.router import lock_invoice_families
     lock_invoice_families(db, sorted(locked_targets))
     links = db.scalars(select(CoffeePurchaseFinanceLink).where(
         CoffeePurchaseFinanceLink.purchase_source_id == src.id,
@@ -108,6 +97,33 @@ def correct_purchase_cost(db: Session, source_id, payload, actor):
     if old == target:
         return build_reconciliation_detail(db, src, actor=actor)
 
+    if receipts[0].status == "draft":
+        plan = allocate_line_costs(lines, target)
+        before = {"purchase_amount": str(old), "lines": [
+            {"id": ln.id, "unit_cost": str(ln.unit_cost), "amount": str(ln.line_cost_total)} for ln in lines]}
+        for ln, unit, amount in plan:
+            ln.unit_cost, ln.line_cost_total = unit, amount
+        write_audit_log(db, actor_user_id=actor.id, actor_username=actor.username,
+            action="coffee.purchase_cost.correct_draft_from_invoice", resource_type="purchase_source",
+            resource_id=src.id, before_snapshot=before,
+            after_snapshot={"purchase_amount": str(target), "invoice_ids": [l.target_id for l in links],
+                "lines": [{"id": ln.id, "unit_cost": str(unit), "amount": str(amount)}
+                          for ln, unit, amount in plan]}, ip_address=actor.ip_address)
+        db.commit()
+        return build_reconciliation_detail(db, src, actor=actor)
+
+    # Lock all relevant warehouses before inspecting FIFO facts. The normal outbound path
+    # takes the same warehouse locks. A direct receipt's packaging consumption stays in its own warehouse.
+    for wid in sorted({r.warehouse_id for r in receipts}):
+        inventory.lock_stock(db, src.entity_id, wid)
+    checked_months = set()
+    def check_period(day):
+        month = day.strftime("%Y-%m")
+        if month not in checked_months:
+            inventory._check_inventory_period(db, src.entity_id, day)
+            checked_months.add(month)
+    for r in receipts:
+        check_period(r.receipt_date)
     receipt_map = {r.id: r for r in receipts}
     lots = db.scalars(select(InventoryLot).where(InventoryLot.entity_id == src.entity_id,
         InventoryLot.source_type == "goods_receipt", InventoryLot.source_id.in_(

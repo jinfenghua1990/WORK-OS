@@ -169,6 +169,8 @@ class BankTxSummaryOut(BaseModel):
 
 
 class BankTransactionOut(StrictDecimalModel):
+    booked_subjects: dict[str,str] = Field(default_factory=dict)
+    accounting_account_id: int | None = None
     id: int
     entity_id: int
     bank_account_id: int

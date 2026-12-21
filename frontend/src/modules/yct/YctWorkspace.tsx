@@ -15,6 +15,7 @@ import { AccountsAndPeriodsPage, ApprovalsAndClosePage, JournalsPage, SubledgerP
 import HistoricalVouchersPage from "../ledger/HistoricalVouchersPage";
 import TrialBalancePage from "../finance/TrialBalancePage";
 import AccountingBooksPage from "../ledger/AccountingBooksPage";
+import MonthlyBookkeepPanel from "../ledger/MonthlyBookkeepPanel";
 import AgingAnalysisPanel from "../ledger/AgingAnalysisPanel";
 import CloudFinanceRead from "../treasury/CloudFinanceRead";
 import LemonFinancePage from "../treasury/LemonFinancePage";
@@ -24,6 +25,8 @@ import InvoiceAnomaliesPanel from "../treasury/InvoiceAnomaliesPanel";
 import VatSummaryPanel from "../treasury/VatSummaryPanel";
 import CloseReadinessPanel from "../ledger/CloseReadinessPanel";
 import ParallelTestPanel from "../treasury/ParallelTestPanel";
+import HistoricalBackfillPanel from "../treasury/HistoricalBackfillPanel";
+import YctInventorySummaryPage from "./YctInventorySummaryPage";
 
 interface YctProps {
   path: string;
@@ -65,6 +68,10 @@ export default function YctWorkspace({ path, currentUser, onNavigate, onNotify }
 
   if (!canViewFinance) {
     return <p role="alert">当前账号无业财税票访问权限。</p>;
+  }
+
+  if (clean === "/yct/inventory-summary") {
+    return <YctInventorySummaryPage />;
   }
 
   if (clean === "/yct/overview") {
@@ -229,6 +236,7 @@ export default function YctWorkspace({ path, currentUser, onNavigate, onNotify }
   if (clean === "/yct/accounting") {
     const pages = {
       journals: <JournalsPage currentUser={currentUser} onNotify={onNotify} onNavigate={onNavigate} />,
+      "monthly-bookkeep": <MonthlyBookkeepPanel onNavigate={onNavigate} />,
       historical: <HistoricalVouchersPage currentUser={currentUser} onNotify={onNotify} />,
       books: <AccountingBooksPage />,
       trial: <TrialBalancePage />,
@@ -293,6 +301,11 @@ export default function YctWorkspace({ path, currentUser, onNavigate, onNotify }
           key: "parallel-test",
           label: "自动化测试与对账",
           children: <ParallelTestPanel />,
+        },
+        {
+          key: "historical-backfill",
+          label: "历史反推与缺口分析",
+          children: <HistoricalBackfillPanel />,
         },
         {
           key: "skill-matrix",

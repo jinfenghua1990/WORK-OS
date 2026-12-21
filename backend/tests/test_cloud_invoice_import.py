@@ -75,3 +75,14 @@ def test_confirm_links_snapshot_and_creates_local_invoice(monkeypatch):
     assert db.committed and db.added.relation_role == "cloud_snapshot"
     assert archived[0]["file_category"] == "cloud_invoice_snapshot"
     assert result == {"invoice_id": 9, "snapshot_id": 7, "original_pending": True}
+def test_same_invoice_lines_checks_multiplicity_and_rate():
+    from decimal import Decimal
+    from types import SimpleNamespace
+    from app.modules.tax_integration.cloud_invoice_import import same_invoice_lines
+    source = {'item_name':'咖啡', 'amount_excl_tax':'100', 'tax_amount':'13', 'tax_rate':'0.13'}
+    local = SimpleNamespace(item_name='咖啡', amount_excl_tax=Decimal('100'),
+        tax_amount=Decimal('13'), tax_rate=Decimal('0.13'))
+    assert same_invoice_lines([source], [local])
+    assert not same_invoice_lines([source, source], [local])
+    local.tax_rate = Decimal('0.06')
+    assert not same_invoice_lines([source], [local])

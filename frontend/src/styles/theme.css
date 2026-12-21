@@ -2439,3 +2439,24 @@ body,
 .wos-upload-files > div { display: flex; align-items: center; gap: 8px; padding: 8px; border: 1px solid var(--border-hairline); border-radius: 6px; }
 .wos-upload-files > div > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wos-upload-files small { margin-left: auto; white-space: nowrap; color: var(--text-muted); }
+
+/* DIY 表格：拖动表头右缘调整列宽、双击自适应、表头拖拽排序 */
+.diy-col-title { position: relative; display: block; min-width: 0; }
+.diy-col-resize-handle { position: absolute; right: -10px; top: -6px; bottom: -6px; width: 12px; cursor: col-resize; touch-action: none; user-select: none; z-index: 2; outline: none; }
+.diy-col-resize-handle::after { content: ""; position: absolute; right: 5px; top: 6px; bottom: 6px; width: 2px; border-radius: 1px; background: transparent; transition: background-color .12s ease; }
+.ant-table-thead > tr > th:hover > .diy-col-title > .diy-col-resize-handle::after { background: var(--border-strong, #cbd5e1); }
+.ant-table-thead > tr > th > .diy-col-title > .diy-col-resize-handle:hover::after,
+.ant-table-thead > tr > th > .diy-col-title > .diy-col-resize-handle:focus-visible::after { background: var(--brand-primary, #3567d6); }
+.diy-col-dragging { opacity: .5; }
+.diy-col-drag-over { background: #e8f1ff !important; box-shadow: inset 2px 0 0 var(--brand-primary, #3567d6); }
+
+/* 采购入库：列表与明细区之间的可拖动分隔条（DIY 高度，双击恢复自动） */
+.receipt-splitter { flex: none; height: 10px; display: flex; align-items: center; justify-content: center; cursor: row-resize; touch-action: none; user-select: none; outline: none; }
+.receipt-splitter-grip { width: 46px; height: 4px; border-radius: 2px; background: var(--border-hairline, #d9dee8); transition: background-color .12s ease, width .12s ease; }
+.receipt-splitter:hover .receipt-splitter-grip, .receipt-splitter:focus-visible .receipt-splitter-grip, .receipt-splitter.is-dragging .receipt-splitter-grip { background: var(--brand-primary, #3567d6); width: 72px; }
+
+/* 采购入库列表：关闭自动换行，单元格单行显示，超出省略 */
+.receipt-list-table .ant-table-thead > tr > th,
+.receipt-list-table .ant-table-tbody > tr > td { white-space: nowrap; }
+.receipt-list-table .ant-table-tbody > tr > td { overflow: hidden; text-overflow: ellipsis; }
+.receipt-list-table .ant-table-thead > tr > th .diy-col-title { overflow: hidden; text-overflow: ellipsis; }

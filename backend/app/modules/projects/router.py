@@ -37,6 +37,7 @@ from . import contract_attachments as attachments
 from . import expense_references as refs
 from . import detail_previews as previews
 from . import funding_settlement as funding_close
+from . import auto_match as exhibition_auto_match
 from app.modules.evidence.router import get_storage
 from app.core.storage import StorageBackend
 from .models import (
@@ -3243,3 +3244,47 @@ def cooperation_overview(db:Session=Depends(get_db),user:CurrentUser=Depends(get
         t["project_count"]+=1;t["funding_count"]+=s["funding_count"];t["issue_count"]+=len(s["issues"])
     return {"projects":projects,"totals":[{k:str(v) if isinstance(v,Decimal) else v for k,v in t.items()} for t in totals.values()],
             "creatable_projects":creatable}
+
+
+class AutoMatchSelectionItem(BaseModel):
+    id: int = Field(gt=0)
+    project_id: int = Field(gt=0)
+
+
+class AutoMatchApplyIn(BaseModel):
+    entity_id: int = Field(default=1, gt=0)
+    bank_items: list[AutoMatchSelectionItem] = Field(default_factory=list)
+    invoice_items: list[AutoMatchSelectionItem] = Field(default_factory=list)
+
+
+@router.get("/auto-match/preview")
+def auto_match_preview(
+    entity_id: int = Query(1, gt=0),
+    db: Session = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+):
+    if not (user.roles & (FINANCE_ROLES | {"owner", "auditor", "viewer"})):
+        # Also allow users who have any visible project in this entity
+        has_scope = db.execute(
+            select(ExhibitionProject.id).where(ExhibitionProject.entity_id == entity_id).limit(1)
+        ).first()
+        if not has_scope:
+            fail("FORBIDDEN", "无权预览会务自动识别结果", 403)
+    return exhibition_auto_match.preview_exhibition_auto_match(db, entity_id=entity_id)
+
+
+@router.post("/auto-match/apply")
+def auto_match_apply(
+    payload: AutoMatchApplyIn,
+    db: Session = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+):
+    if not (user.roles & (FINANCE_ROLES | {"owner"})):
+        fail("FORBIDDEN", "仅财务或管理员可执行会务流水/发票自动归属", 403)
+    return exhibition_auto_match.apply_exhibition_auto_match(
+        db,
+        entity_id=payload.entity_id,
+        bank_items=[item.model_dump() for item in payload.bank_items],
+        invoice_items=[item.model_dump() for item in payload.invoice_items],
+        current_user=user,
+    )

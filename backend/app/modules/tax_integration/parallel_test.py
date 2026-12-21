@@ -13,7 +13,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.errors import AppError
-from app.modules.coffee.models import GoodsReceipt, GoodsReceiptLine, SalesOrderLedger
+from app.modules.coffee.models import GoodsReceipt, GoodsReceiptLine, InventoryMovement, SalesOrderLedger
 from app.modules.ledger.account_codes import (
     COST_MAIN,
     EXPENSE_ADMIN,
@@ -117,7 +117,21 @@ def run_parallel_test(db: Session, entity, period_ym: str) -> dict:
     sales_count = int(sales_row[0] or 0)
     sales_total = _q2(Decimal(str(sales_row[1] or 0)))
 
-    # 2. Purchase receipt cost
+    # 2. Actual outbound COGS (FIFO InventoryMovement.movement_type == 'outbound') + purchase receipt reference
+    outbound_row = db.execute(
+        select(
+            func.count(InventoryMovement.id),
+            func.coalesce(func.sum(func.abs(InventoryMovement.total_cost)), 0),
+        ).where(
+            InventoryMovement.entity_id == eid,
+            InventoryMovement.movement_date >= start,
+            InventoryMovement.movement_date <= end,
+            InventoryMovement.movement_type == "outbound",
+        )
+    ).one()
+    outbound_count = int(outbound_row[0] or 0)
+    outbound_cost = _q2(Decimal(str(outbound_row[1] or 0)))
+
     receipt_row = db.execute(
         select(
             func.count(GoodsReceiptLine.id),
@@ -206,9 +220,10 @@ def run_parallel_test(db: Session, entity, period_ym: str) -> dict:
         diff = _q2(w_val - l_val)
         return _money(l_val), _money(diff), ("match" if diff == ZERO else "diff")
 
-    w_profit = _q2(out_excl - receipt_cost)
+    w_profit = _q2(out_excl - outbound_cost)
+    sales_l, sales_d, sales_s = _diff(sales_total, "revenue")
     rev_l, rev_d, rev_s = _diff(out_excl, "revenue")
-    cost_l, cost_d, cost_s = _diff(receipt_cost, "cost")
+    cost_l, cost_d, cost_s = _diff(outbound_cost, "cost")
     prof_l, prof_d, prof_s = _diff(w_profit, "profit")
 
     comparisons = [
@@ -216,10 +231,10 @@ def run_parallel_test(db: Session, entity, period_ym: str) -> dict:
             "key": "sales_ledger",
             "item": "销售收入（咖啡业务单据参考）",
             "workos_value": _money(sales_total),
-            "lemon_value": rev_l,
-            "diff": rev_d,
-            "status": rev_s,
-            "note": f"有效销售单 {sales_count} 笔",
+            "lemon_value": sales_l,
+            "diff": sales_d,
+            "status": sales_s,
+            "note": f"有效销售单 {sales_count} 笔（含税）",
         },
         {
             "key": "output_revenue",
@@ -232,12 +247,12 @@ def run_parallel_test(db: Session, entity, period_ym: str) -> dict:
         },
         {
             "key": "cost_main",
-            "item": f"采购入库成本（{COST_MAIN} 主营业务成本参考）",
-            "workos_value": _money(receipt_cost),
+            "item": f"销售出库成本（{COST_MAIN} 主营业务成本）",
+            "workos_value": _money(outbound_cost),
             "lemon_value": cost_l,
             "diff": cost_d,
             "status": cost_s,
-            "note": "来自已过账入库单",
+            "note": f"已确认出库 {outbound_count} 笔（同期采购入库参考 {_money(receipt_cost)}）",
         },
         {
             "key": "input_tax",

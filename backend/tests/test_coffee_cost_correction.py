@@ -168,3 +168,44 @@ def test_consumable_invoice_correction_preserves_packaging_quantity(ctx, pg_clie
     assert len(moves) == 1
     assert Decimal(moves[0]["qty_delta"]) == Decimal("-60")
     assert Decimal(moves[0]["total_cost"]) == Decimal("588")
+
+def test_draft_invoice_claim_and_reprice_before_receipt(ctx, pg_client):
+    db, _, entity, actor = ctx
+    c = pg_client
+    c.app.dependency_overrides[get_current_user] = lambda: actor
+    suffix = secrets.token_hex(3).upper()
+
+    def post(path, data=None):
+        response = c.post(path, json=data)
+        assert response.status_code in (200, 201), response.text
+        return response.json()
+
+    eid = entity.id
+    post("/api/v1/ledger/periods", {"entity_id": eid, "period_ym": "2026-12"})
+    wh = post("/api/v1/coffee/warehouses", {"entity_id": eid, "code": "D-" + suffix, "name": "Draft"})["id"]
+    item = post("/api/v1/coffee/items", {"entity_id": eid, "sku_code": "D-" + suffix,
+        "name": "Test", "item_type": "consumable", "uom_code": "pcs", "packaging_mode": "none",
+        "logical_warehouse_id": wh})
+    receipt = post("/api/v1/coffee/direct-goods-receipts", {"entity_id": eid, "warehouse_id": wh,
+        "receipt_date": "2026-12-10", "source": {"platform_code": "pdd", "platform_order_no": "D-" + suffix,
+        "paid_amount": "1000.00"}, "lines": [{"item_id": item["id"], "qty_received": "100", "unit_cost": "10"}]})
+    inv = post("/api/v1/treasury/invoices/input", {"entity_id": eid, "invoice_no": "DINV-" + suffix,
+        "invoice_type": "数电普通发票", "issue_date": "2026-12-12", "counterparty_name": "Test",
+        "currency_code": "CNY", "exchange_rate": "1",
+        "lines": [{"item_name": "Test", "tax_rate": "0", "amount_excl_tax": "980.00", "tax_amount": "0"}]})
+    line = next(x["id"] for x in c.get("/api/v1/foundation/business-lines").json() if x["code"] == "coffee")
+    allocation = c.put(f"/api/v1/business-bridge/finance/invoices/{inv['id']}/allocations", json={
+        "version": 0, "reason": "test", "splits": [{"business_line_id": line, "net": "980.00", "tax": "0"}]})
+    assert allocation.status_code == 200, allocation.text
+    inbox = c.get(f"/api/v1/business-bridge/project/inbox?entity_id={eid}&business_line_id={line}&direction=input").json()
+    alloc = next(row["id"] for row in inbox if row["invoice_id"] == inv["id"])
+    sid = receipt["purchase_source_id"]
+    post("/api/v1/business-bridge/project/coffee-purchase-claims", {"entity_id": eid,
+        "business_line_id": line, "allocation_id": alloc, "purchase_source_id": sid,
+        "amount": "980.00", "reason": "test"})
+    result = post(f"/api/v1/coffee/purchase-sources/{sid}/correct-cost", {
+        "expected_purchase_amount": "1000.00", "expected_invoice_amount": "980.00"})
+    assert Decimal(result["summary"]["purchase_cost_amount"]) == Decimal("980")
+    posted = post(f"/api/v1/coffee/direct-goods-receipts/{receipt['id']}/confirm")
+    assert Decimal(posted["lines"][0]["unit_cost"]) == Decimal("9.8")
+    assert Decimal(c.get(f"/api/v1/coffee/purchase-sources/{sid}").json()["paid_amount"]) == Decimal("1000")

@@ -1,4 +1,5 @@
 import { Button, Modal, Select, Table, Tag, Upload, Alert } from "antd";
+import HistoricalClassificationPanel from "./HistoricalClassificationPanel";
 import { UploadOutlined, ReloadOutlined } from "@ant-design/icons";
 import { useEffect, useState } from "react";
 import { apiFetch, notifyIfSessionExpired } from "../../shared/api/client";
@@ -83,6 +84,7 @@ export default function HistoricalVouchersPage({ currentUser, onNotify }: {
   }
   return <section style={{ padding: 20 }}>
     <h2>历史凭证台账</h2>
+    <HistoricalClassificationPanel entity={entity}/>
     <Alert type="info" showIcon message="历史凭证保留原始分录及红字金额。导入后可查询，尚不计入正式过账余额。" style={{ marginBottom: 16 }} />
     <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginBottom: 16 }}>
       <Select placeholder="选择经营主体" style={{ minWidth: 240 }} value={entity} onChange={v => { setEntity(v); setRows([]); setTotal(0); setPage(1); }}

@@ -2,6 +2,7 @@
 import hashlib
 import json
 import re
+from collections import Counter, defaultdict
 from datetime import date
 from decimal import Decimal, InvalidOperation
 
@@ -11,7 +12,7 @@ from app.core.errors import AppError
 from app.modules.evidence import service as evidence
 from app.modules.evidence.models import EvidenceLink
 from app.modules.treasury import service as treasury
-from app.modules.treasury.models import Invoice
+from app.modules.treasury.models import Invoice, InvoiceLine
 from app.modules.treasury.schemas import InvoiceCreateRequest
 from .lemon_read import read_invoice_snapshot, read_period_invoices
 
@@ -66,6 +67,14 @@ def normalize(entity_id, direction, period_id, number, header, entries):
 
 def encoded(snapshot):
     return json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def same_invoice_lines(snapshot_lines, local_lines):
+    """Compare all lines with multiplicity and exact decimal values."""
+    source = Counter((str(l['item_name']).strip(), Decimal(str(l['amount_excl_tax'])),
+                      Decimal(str(l['tax_amount'])), Decimal(str(l['tax_rate']))) for l in snapshot_lines)
+    local = Counter((l.item_name.strip(), l.amount_excl_tax, l.tax_amount, l.tax_rate) for l in local_lines)
+    return bool(source) and source == local
 
 
 def preview(db, entity, direction, period_id, number):
@@ -128,6 +137,10 @@ def preview_period(db, entity, direction, period_id):
             )
         )
     } if numbers else {}
+    local_lines = defaultdict(list)
+    if local_map:
+        for line in db.scalars(select(InvoiceLine).where(InvoiceLine.invoice_id.in_([i.id for i in local_map.values()]))):
+            local_lines[line.invoice_id].append(line)
 
     counts = {"total": 0, "new": 0, "duplicate": 0, "mismatch": 0, "review": 0}
     items = []
@@ -182,7 +195,9 @@ def preview_period(db, entity, direction, period_id):
         if existing is not None:
             same_total = Decimal(str(existing.total_amount)) == cloud_total_dec
             same_date = existing.issue_date.isoformat() == snapshot["issue_date"]
-            if same_total and same_date:
+            same_lines = same_invoice_lines(snapshot['lines'], local_lines[existing.id])
+            same_partner = (existing.counterparty_name or '').strip() == snapshot['counterparty_name'].strip()
+            if same_total and same_date and same_lines and same_partner:
                 counts["duplicate"] += 1
                 items.append({
                     "invoice_no": no,
@@ -192,7 +207,7 @@ def preview_period(db, entity, direction, period_id):
                     "local_total": str(existing.total_amount),
                     "cloud_status": raw_status,
                     "classification": "duplicate",
-                    "reason": "本地已存在且金额日期一致，自动跳过",
+                    "reason": "本地已存在且金额、日期、对方及明细一致，自动跳过",
                     "existing_id": existing.id,
                     "digest": digest,
                 })
@@ -202,6 +217,10 @@ def preview_period(db, entity, direction, period_id):
                     diffs.append(f"金额不一致（云端 {snapshot['total']} / 本地 {existing.total_amount}）")
                 if not same_date:
                     diffs.append(f"日期不一致（云端 {snapshot['issue_date']} / 本地 {existing.issue_date.isoformat()}）")
+                if not same_lines:
+                    diffs.append("品名、税率或明细金额不一致")
+                if not same_partner:
+                    diffs.append("交易对方名称不一致")
                 counts["mismatch"] += 1
                 items.append({
                     "invoice_no": no,

@@ -30,6 +30,11 @@ from app.core.login_limits import LoginAttemptLimiter
 from app.core.performance import RequestPerformanceMiddleware, recent_latency
 from app.core.system_models import SystemMeta
 from app.modules.ledger.historical import router as historical_router
+from app.modules.ledger.historical_classification import router as historical_classification_router
+from app.modules.ledger.historical_invoice_categories import router as historical_invoice_categories_router
+from app.modules.ledger.historical_trial import router as historical_trial_router
+from app.modules.ledger.historical_workflow import router as historical_workflow_router
+from app.modules.ledger.historical_operational_drafts import router as historical_operational_drafts_router
 from app.modules import accountant_pack, analytics, coffee, evidence, foundation, ledger, projects, treasury
 from app.modules.business_bridge.router import router as business_bridge_router
 from app.modules.data_rebuild.router import router as data_rebuild_router
@@ -94,6 +99,12 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             ):
                 t = threading.Thread(target=target, args=(stop,), daemon=True, name=f"workos-queue-{key}")
                 register_worker(key, t)
+                t.start()
+            from app.modules.ledger.subject_refresh_worker import local_runtime, refresh_worker
+            if local_runtime(settings) and settings.lemonclaw_read_enabled and settings.lemonclaw_subject_auto_refresh:
+                t = threading.Thread(target=refresh_worker, args=(stop, settings), daemon=True,
+                                     name="workos-lemon-subject-refresh")
+                register_worker("lemon-subject-refresh", t)
                 t.start()
         try:
             yield
@@ -298,12 +309,23 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                          "/api/v1/tax-integration/cloud-finance/invoice-preview",
                          "/api/v1/tax-integration/cloud-finance/invoice-sync-preview",
                          "/api/v1/tax-integration/cloud-finance/voucher-push-preview",
-                         "/api/v1/tax-integration/cloud-finance/parallel-test"}
+                         "/api/v1/tax-integration/cloud-finance/parallel-test",
+                         "/api/v1/tax-integration/historical-backfill/summary",
+                         "/api/v1/tax-integration/cloud-invoice/status",
+                         "/api/v1/tax-integration/cloud-invoice/dashboard-summary",
+                         "/api/v1/tax-integration/cloud-invoice/company",
+                         "/api/v1/tax-integration/cloud-invoice/customers",
+                         "/api/v1/tax-integration/cloud-invoice/issue-result"}
     tax_read_router.routes.extend(route for route in tax_integration_source_router.routes
                                   if (route.path in allowed_tax_reads and route.methods == {"GET"})
                                   or (route.path in {"/api/v1/tax-integration/cloud-finance/invoice-confirm",
                                                       "/api/v1/tax-integration/cloud-finance/invoice-sync-confirm",
-                                                      "/api/v1/tax-integration/cloud-finance/subject-mapping"}
+                                                      "/api/v1/tax-integration/cloud-finance/subject-mapping",
+                                                      "/api/v1/tax-integration/historical-backfill/apply",
+                                                      "/api/v1/tax-integration/cloud-invoice/tax-items/resolve",
+                                                      "/api/v1/tax-integration/cloud-invoice/preview",
+                                                      "/api/v1/tax-integration/cloud-invoice/save-draft",
+                                                      "/api/v1/tax-integration/cloud-invoice/issue"}
                                       and route.methods == {"POST"}))
     app.include_router(tax_read_router)
 
@@ -317,6 +339,11 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         structured_queue_router,
         ledger.router,
         historical_router,
+        historical_classification_router,
+        historical_invoice_categories_router,
+        historical_trial_router,
+        historical_workflow_router,
+        historical_operational_drafts_router,
         treasury.router,
         coffee.router,
         projects.router,
