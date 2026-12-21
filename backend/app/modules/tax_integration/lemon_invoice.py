@@ -340,6 +340,22 @@ def _extract_candidates(listing: dict[str, Any]) -> list[dict[str, Any]]:
     return []
 
 
+def _extract_eiscid(obj: dict[str, Any] | None) -> str:
+    if not isinstance(obj, dict):
+        return ""
+    for key in ("eiscid", "eiscId", "eisCompanyId", "companyId", "company_id", "serviceid", "serviceId", "id"):
+        val = obj.get(key)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    for nested_key in ("current", "account", "company", "data", "result"):
+        nested = obj.get(nested_key)
+        if isinstance(nested, dict):
+            found = _extract_eiscid(nested)
+            if found:
+                return found
+    return ""
+
+
 def _ensure_invoice_context(cfg, entity) -> dict[str, Any]:
     if not bool(getattr(cfg, "lemonclaw_invoice_live_enabled", False)):
         raise AppError(
@@ -369,8 +385,7 @@ def _ensure_invoice_context(cfg, entity) -> dict[str, Any]:
     chosen: dict[str, Any] | None = None
     if configured_eiscid:
         for c in candidates:
-            cid = str(c.get("eiscid") or c.get("companyId") or c.get("id") or "")
-            if cid == configured_eiscid:
+            if _extract_eiscid(c) == configured_eiscid:
                 chosen = c
                 break
         if chosen is None:
@@ -394,13 +409,26 @@ def _ensure_invoice_context(cfg, entity) -> dict[str, Any]:
         else:
             raise AppError("LEMON_INVOICE_COMPANY_NOT_FOUND", "柠檬云云发票未返回可用销方企业", status_code=404)
 
-    eiscid = str(chosen.get("eiscid") or chosen.get("companyId") or chosen.get("id") or "").strip()
-    if not eiscid:
-        raise AppError("LEMON_INVOICE_COMPANY_NOT_FOUND", "未能识别云发票销方标识 eiscid", status_code=409)
+    eiscid = configured_eiscid or _extract_eiscid(chosen)
 
     sel_index = chosen.get("index") or chosen.get("selectionId")
+    sel_resp: dict[str, Any] | None = None
     if sel_index is not None:
-        _run_cli(["account", "select", "--product", "invoice", "--index", str(sel_index)])
+        sel_resp = _run_cli(["account", "select", "--product", "invoice", "--index", str(sel_index)])
+
+    if not eiscid and sel_resp is not None:
+        eiscid = _extract_eiscid(sel_resp)
+
+    if not eiscid:
+        cur_resp = _run_cli(["account", "current"])
+        eiscid = _extract_eiscid(cur_resp)
+
+    if not eiscid:
+        raise AppError(
+            "LEMON_INVOICE_COMPANY_NOT_FOUND",
+            f"未能识别云发票销方标识 eiscid（候选字段：{sorted(chosen.keys())}）",
+            status_code=409,
+        )
 
     detail_resp = _run_cli(
         ["action", "run", "invoice", "company-detail", "--json-stdin"],
