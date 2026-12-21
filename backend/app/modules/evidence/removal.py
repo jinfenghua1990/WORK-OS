@@ -534,7 +534,7 @@ def execute(db: Session, storage, file_ids: list[int], fingerprint: str, confirm
         purchase_only_lock = _lock(db, file_ids)
         db.expire_all()
         plan, files, bids, snapshot, targets = _plan(db, file_ids)
-        if purchase_only_lock and any(plan["business_impact"][k] for k in
+        if purchase_only_lock is True and any(plan["business_impact"][k] for k in
                                       ("bank_transactions", "invoices", "sales_orders", "items")):
             fail("采购原件关联其他业务，无法使用采购范围删除")
         if not plan["can_remove"]:
