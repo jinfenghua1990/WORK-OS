@@ -343,6 +343,36 @@ class LemonInvoiceTests(unittest.TestCase):
             self.assertEqual(seller["companyId"], "comp-runtime-001")
             self.assertEqual(seller["taxpayerType"], 2)
 
+        # Case 4: company-detail returns UUID under "id" (no companyId/eiscid)
+        def fake_cli_detail_id(args, payload=None, stdin_text=None):
+            if args == ["auth", "status"]:
+                return {"status": "authenticated"}
+            if args[:2] == ["account", "list"]:
+                return {"ok": True, "result": {"candidates": [{"index": 1, "accountSetName": "浙江柴本网络科技有限公司"}]}}
+            if args[:2] == ["account", "select"]:
+                return {"ok": True}
+            if args[:2] == ["account", "current"]:
+                return {"ok": True, "result": {"activeProduct": "invoice", "current": {}}}
+            if args[:4] == ["action", "run", "invoice", "company-detail"]:
+                return {
+                    "state": 1000,
+                    "data": {
+                        "id": "comp-uuid-001",
+                        "companyName": "浙江柴本网络科技有限公司",
+                        "uscic": "91331021MA2HJK362B",
+                        "taxpayerType": 2,
+                    },
+                }
+            raise AssertionError(f"unexpected call: {args}")
+
+        with patch.object(lemon_invoice, "get_settings", return_value=cfg), \
+             patch.object(lemon_invoice, "_run_cli", side_effect=fake_cli_detail_id):
+            seller = lemon_invoice.fetch_seller_company(_fake_entity())
+            self.assertEqual(seller["eiscid"], "comp-uuid-001")
+            self.assertEqual(seller["companyId"], "comp-uuid-001")
+            inv_empty, _ = lemon_invoice.build_lemon_invoice_payload({**seller, "companyId": ""}, _base_req())
+            self.assertNotIn("companyId", inv_empty)
+
 
 if __name__ == "__main__":
     unittest.main()

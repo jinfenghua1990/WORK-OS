@@ -439,8 +439,8 @@ def _ensure_invoice_context(cfg, entity) -> dict[str, Any]:
     if taxpayer_type not in (1, 2):
         raise AppError("LEMON_INVOICE_TAXPAYER_UNKNOWN", "销方纳税人类型缺失或未知，无法组装正式开票校验上下文", status_code=422)
 
-    resolved_eiscid = str(data.get("eiscid") or data.get("companyId") or eiscid or "").strip()
-    company_id = str(data.get("companyId") or data.get("eiscid") or resolved_eiscid).strip()
+    resolved_eiscid = _extract_eiscid(data) or eiscid
+    company_id = str(data.get("companyId") or data.get("id") or data.get("eiscid") or resolved_eiscid).strip()
     seller_name = str(data.get("companyName") or data.get("name") or entity.name).strip()
     seller_uscic = str(data.get("uscic") or data.get("taxNo") or "").strip()
     if not seller_uscic:
@@ -719,8 +719,9 @@ def build_lemon_invoice_payload(
         "additionInfoTemplate": "",
         "givingUpOnePercentTaxRateDiscountReasonType": reason,
         "customerId": str(req.get("customer_id") or ""),
-        "companyId": seller["companyId"],
     }
+    if seller.get("companyId"):
+        invoice_obj["companyId"] = seller["companyId"]
     return invoice_obj, {"sellerTaxpayerType": seller_taxpayer_type}
 
 
