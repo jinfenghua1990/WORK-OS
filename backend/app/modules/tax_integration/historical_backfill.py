@@ -3,17 +3,63 @@ from __future__ import annotations
 
 import re
 from collections import Counter, defaultdict
+from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.core.errors import AppError
 from app.modules.foundation.service import write_audit_log
 
 PERIOD_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+BIZ_SUBJECT_RE = re.compile(r"^(140[35]|1601|5001|5051|5301|540[12]|560[123]|5711)")
 CENT = Decimal("0.01")
+
+JOURNAL_ENTRY_FK_TABLES: tuple[tuple[str, str], ...] = (
+    ("invoices", "journal_entry_id"),
+    ("bank_transactions", "journal_entry_id"),
+    ("journal_entries", "reversed_by_entry_id"),
+    ("journal_entries", "reverses_entry_id"),
+    ("subledger_items", "journal_entry_id"),
+    ("subledger_settlements", "journal_entry_id"),
+    ("expense_allocations", "journal_entry_id"),
+    ("expense_allocations", "recall_journal_entry_id"),
+    ("invoice_tax_events", "journal_entry_id"),
+    ("operating_expenses", "journal_entry_id"),
+    ("personal_advances", "journal_entry_id"),
+    ("tax_reconciliation_periods", "journal_entry_id"),
+    ("goods_receipts", "journal_entry_id"),
+    ("goods_receipts", "packaging_journal_entry_id"),
+    ("inventory_movements", "journal_entry_id"),
+    ("stocktakes", "journal_entry_id"),
+    ("sales_dispatches", "journal_entry_id"),
+    ("bank_tx_allocations", "journal_entry_id"),
+)
+
+
+def next_period_ym(period_ym: str) -> str:
+    ym = (period_ym or "").strip()
+    if not PERIOD_RE.match(ym):
+        raise AppError("INVALID_PERIOD", "会计期间格式须为 YYYY-MM", status_code=422)
+    year, month = int(ym[:4]), int(ym[5:7])
+    if month == 12:
+        return f"{year + 1:04d}-01"
+    return f"{year:04d}-{month + 1:02d}"
+
+
+def _max_allowed_before_period(today: date | None = None) -> str:
+    ref = today or date.today()
+    return next_period_ym(f"{ref.year:04d}-{ref.month:02d}")
+
+
+def _validate_before_period(before_period: str | None, *, today: date | None = None) -> str:
+    bp = (before_period or "2026-06").strip()
+    max_bp = _max_allowed_before_period(today=today)
+    if not PERIOD_RE.match(bp) or bp > max_bp:
+        raise AppError("INVALID_PERIOD", f"截止期间格式须为有效的 YYYY-MM（不超过 {max_bp}）", status_code=422)
+    return bp
 
 # Ordered by classification priority (first matching rule wins).
 # Strictly follows 《小企业会计准则》 codes.
@@ -576,9 +622,7 @@ def existing_journal_conflicts(db, entity_id, rows):
 
 
 def preview_historical_backfill(db, entity_id, before_period):
-    bp = (before_period or "2026-06").strip()
-    if not PERIOD_RE.match(bp) or bp > "2026-06":
-        raise AppError("INVALID_PERIOD", "截止期间须为有效的 2026-06 或以前月份", status_code=422)
+    bp = _validate_before_period(before_period)
     rows = db.execute(text("""
         SELECT id, period_ym, voucher_no, lines FROM historical_vouchers
         WHERE entity_id=:entity_id AND period_ym < :bp ORDER BY period_ym,id
@@ -613,9 +657,7 @@ def apply_historical_backfill(
     ip_address: str | None = None,
 ) -> dict[str, Any]:
     """Backfill draft journals only. Expense claims require independent source documents."""
-    bp = (before_period or "2026-06").strip()
-    if not PERIOD_RE.match(bp) or bp > "2026-06":
-        raise AppError("INVALID_PERIOD", "截止期间格式须为 YYYY-MM", status_code=422)
+    bp = _validate_before_period(before_period)
 
     db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
                {"key": f"historical-journal-backfill:{entity_id}"})
@@ -808,4 +850,536 @@ def apply_historical_backfill(
         "flipped_red_lines": flipped_lines,
         "created_expenses": created_expenses,
         "skipped_expenses": skipped_expenses,
+    }
+
+
+def inspect_rule_bookkeep_drafts(
+    db: Session,
+    entity_id: int,
+    through_period: str,
+) -> dict[str, Any]:
+    tp = (through_period or "").strip()
+    if not PERIOD_RE.match(tp):
+        raise AppError("INVALID_PERIOD", "截止期间格式须为 YYYY-MM", status_code=422)
+
+    rows = db.execute(
+        text(
+            """
+            SELECT id, entry_no, period_ym, status, source_type
+            FROM journal_entries
+            WHERE entity_id = :entity_id
+              AND source_type LIKE 'rule_bookkeep:%'
+              AND period_ym <= :through_period
+            ORDER BY period_ym, id
+            """
+        ),
+        {"entity_id": entity_id, "through_period": tp},
+    ).mappings().all()
+
+    by_status: Counter[str] = Counter(str(r["status"]) for r in rows)
+    draft_ids = [int(r["id"]) for r in rows if r["status"] == "draft"]
+    entry_nos = [str(r["entry_no"]) for r in rows if r["status"] == "draft"]
+    non_draft_entries = [
+        {"id": int(r["id"]), "entry_no": str(r["entry_no"]), "period_ym": str(r["period_ym"]), "status": str(r["status"])}
+        for r in rows
+        if r["status"] != "draft"
+    ]
+
+    fk_counts: dict[str, int] = {}
+    if draft_ids:
+        for table_name, col_name in JOURNAL_ENTRY_FK_TABLES:
+            cnt = int(
+                db.execute(
+                    text(f"SELECT COUNT(*) FROM {table_name} WHERE {col_name} = ANY(:ids)"),
+                    {"ids": draft_ids},
+                ).scalar()
+                or 0
+            )
+            if cnt > 0:
+                fk_counts[f"{table_name}.{col_name}"] = cnt
+
+    return {
+        "entity_id": entity_id,
+        "through_period": tp,
+        "total": len(rows),
+        "by_status": dict(by_status),
+        "draft_ids": draft_ids,
+        "draft_entry_nos": entry_nos,
+        "non_draft_entries": non_draft_entries,
+        "fk_counts": fk_counts,
+    }
+
+
+def remove_rule_bookkeep_drafts(
+    db: Session,
+    entity_id: int,
+    through_period: str,
+    actor: Any,
+) -> dict[str, Any]:
+    """Delete superseded rule_bookkeep draft journals <= through_period and unlink invoices."""
+    tp = (through_period or "").strip()
+    if not PERIOD_RE.match(tp):
+        raise AppError("INVALID_PERIOD", "截止期间格式须为 YYYY-MM", status_code=422)
+
+    db.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+        {"key": f"historical-journal-backfill:{entity_id}"},
+    )
+
+    info = inspect_rule_bookkeep_drafts(db, entity_id, tp)
+    if info["non_draft_entries"]:
+        raise AppError(
+            "RULE_BOOKKEEP_NOT_DRAFT",
+            f"存在 {len(info['non_draft_entries'])} 张非草稿状态的 rule_bookkeep 凭证，拒绝删除",
+            status_code=409,
+        )
+
+    unexpected_fks = {
+        k: v for k, v in info["fk_counts"].items() if k != "invoices.journal_entry_id" and v > 0
+    }
+    if unexpected_fks:
+        raise AppError(
+            "RULE_BOOKKEEP_UNEXPECTED_FK",
+            f"除发票外仍有其他业务表引用 rule_bookkeep 草稿凭证，拒绝自动删除：{unexpected_fks}",
+            status_code=409,
+        )
+
+    draft_ids: list[int] = info["draft_ids"]
+    if not draft_ids:
+        return {
+            "entity_id": entity_id,
+            "through_period": tp,
+            "deleted_journals": 0,
+            "unlinked_invoices": 0,
+            "fk_counts": {},
+        }
+
+    unlinked_invoice_ids = [
+        int(r[0])
+        for r in db.execute(
+            text(
+                """
+                UPDATE invoices
+                SET journal_entry_id = NULL
+                WHERE entity_id = :entity_id AND journal_entry_id = ANY(:ids)
+                RETURNING id
+                """
+            ),
+            {"entity_id": entity_id, "ids": draft_ids},
+        ).fetchall()
+    ]
+
+    deleted_rows = db.execute(
+        text(
+            """
+            DELETE FROM journal_entries
+            WHERE entity_id = :entity_id
+              AND id = ANY(:ids)
+              AND status = 'draft'
+              AND source_type LIKE 'rule_bookkeep:%'
+            RETURNING id, entry_no
+            """
+        ),
+        {"entity_id": entity_id, "ids": draft_ids},
+    ).mappings().all()
+
+    write_audit_log(
+        db,
+        actor_user_id=actor.id,
+        actor_username=actor.username,
+        action="ledger.rule_draft_superseded",
+        resource_type="ledger_migration",
+        resource_id=f"{entity_id}:{tp}",
+        before_snapshot={
+            "deleted_entry_ids": [int(r["id"]) for r in deleted_rows],
+            "deleted_entry_nos": [str(r["entry_no"]) for r in deleted_rows],
+            "unlinked_invoice_ids": unlinked_invoice_ids,
+        },
+        after_snapshot={"deleted_journals": len(deleted_rows), "unlinked_invoices": len(unlinked_invoice_ids)},
+        ip_address=getattr(actor, "ip_address", None),
+    )
+    db.commit()
+
+    return {
+        "entity_id": entity_id,
+        "through_period": tp,
+        "deleted_journals": len(deleted_rows),
+        "unlinked_invoices": len(unlinked_invoice_ids),
+        "unlinked_invoice_ids": unlinked_invoice_ids,
+        "fk_counts": info["fk_counts"],
+    }
+
+
+def post_lemon_migration(
+    db: Session,
+    entity_id: int,
+    through_period: str,
+    actor: Any,
+    note: str = "用户2026-12-21授权：柠檬云已审核凭证原样迁移为正式凭证，免双人审批",
+) -> dict[str, Any]:
+    """Post all draft LemonCloud backfill journals <= through_period in a single transaction."""
+    from app.modules.ledger import service as ledger_service
+    from app.modules.ledger.models import JournalEntry
+
+    tp = (through_period or "").strip()
+    if not PERIOD_RE.match(tp):
+        raise AppError("INVALID_PERIOD", "截止期间格式须为 YYYY-MM", status_code=422)
+
+    db.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+        {"key": f"lemon-migration-post:{entity_id}"},
+    )
+
+    entries = (
+        db.scalars(
+            select(JournalEntry)
+            .where(
+                JournalEntry.entity_id == entity_id,
+                JournalEntry.idempotency_key.like("lemon_hist_v1:%"),
+                JournalEntry.status == "draft",
+                JournalEntry.period_ym <= tp,
+            )
+            .order_by(JournalEntry.period_ym, JournalEntry.entry_date, JournalEntry.id)
+            .with_for_update()
+        )
+        .all()
+    )
+
+    total_debit = Decimal("0.00")
+    total_credit = Decimal("0.00")
+    periods_seen: set[str] = set()
+    try:
+        for entry in entries:
+            posted = ledger_service._post_journal_entry_internal(db, entry, actor)
+            total_debit += _to_dec(posted.total_base_debit)
+            total_credit += _to_dec(posted.total_base_credit)
+            periods_seen.add(str(posted.period_ym))
+
+        write_audit_log(
+            db,
+            actor_user_id=actor.id,
+            actor_username=actor.username,
+            action="ledger.lemon_migration_post",
+            resource_type="ledger_migration",
+            resource_id=f"{entity_id}:{tp}",
+            after_snapshot={
+                "posted_count": len(entries),
+                "total_base_debit": _fmt(total_debit),
+                "total_base_credit": _fmt(total_credit),
+                "periods": sorted(periods_seen),
+                "note": note,
+            },
+            ip_address=getattr(actor, "ip_address", None),
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+    return {
+        "entity_id": entity_id,
+        "through_period": tp,
+        "posted_count": len(entries),
+        "total_base_debit": _fmt(total_debit),
+        "total_base_credit": _fmt(total_credit),
+        "periods": sorted(periods_seen),
+    }
+
+
+def link_invoices_to_lemon_journals(
+    db: Session,
+    entity_id: int,
+    through_period: str,
+    actor: Any,
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Link Category A (exact single) and Category B (exact non-inferred group) invoices to LemonCloud journals."""
+    from app.modules.foundation.models import Entity
+    from app.modules.ledger.historical_subject_snapshot import read_subject_snapshot
+
+    tp = (through_period or "").strip()
+    if not PERIOD_RE.match(tp):
+        raise AppError("INVALID_PERIOD", "截止期间格式须为 YYYY-MM", status_code=422)
+
+    entity = db.get(Entity, entity_id)
+    if not entity:
+        raise AppError("ENTITY_NOT_FOUND", f"主体 {entity_id} 不存在", status_code=404)
+
+    snapshot = read_subject_snapshot(entity_id, entity.name, db=db)
+    if not snapshot:
+        raise AppError("SUBJECT_SNAPSHOT_MISSING", "未找到历史科目快照，无法关联发票与凭证", status_code=404)
+
+    # Index historical_vouchers -> journal_entries
+    hv_rows = db.execute(
+        text(
+            """
+            SELECT hv.id AS hv_id,
+                   hv.period_ym,
+                   hv.voucher_no,
+                   hv.source_header->>'凭证ID' AS cloud_vid,
+                   je.id AS je_id,
+                   je.entry_no,
+                   je.status AS je_status
+            FROM historical_vouchers hv
+            LEFT JOIN journal_entries je
+              ON je.entity_id = hv.entity_id
+             AND je.idempotency_key = ('lemon_hist_v1:' || hv.entity_id::text || ':' || hv.id::text)
+            WHERE hv.entity_id = :entity_id
+              AND hv.period_ym <= :through_period
+            """
+        ),
+        {"entity_id": entity_id, "through_period": tp},
+    ).mappings().all()
+
+    by_hv_id: dict[int, dict[str, Any]] = {}
+    by_period_vno: dict[tuple[str, str], dict[str, Any]] = {}
+    by_period_cid: dict[tuple[str, str], dict[str, Any]] = {}
+    for r in hv_rows:
+        item = dict(r)
+        by_hv_id[int(r["hv_id"])] = item
+        p_ym = str(r["period_ym"] or "").strip()
+        v_no = str(r["voucher_no"] or "").strip()
+        c_vid = str(r["cloud_vid"] or "").strip()
+        if p_ym and v_no:
+            by_period_vno[(p_ym, v_no)] = item
+        if p_ym and c_vid:
+            by_period_cid[(p_ym, c_vid)] = item
+
+    inv_rows = db.execute(
+        text(
+            """
+            SELECT id, entity_id, invoice_no, direction, issue_date, total_amount,
+                   tax_status, journal_entry_id
+            FROM invoices
+            WHERE entity_id = :entity_id
+            """
+        ),
+        {"entity_id": entity_id},
+    ).mappings().all()
+    inv_by_id = {int(r["id"]): dict(r) for r in inv_rows}
+
+    to_link: list[tuple[int, int, str, str]] = []  # (invoice_id, je_id, cat, entry_no)
+    counts = {
+        "linked_A": 0,
+        "linked_B": 0,
+        "already_linked": 0,
+        "unmatched_or_not_AB": 0,
+        "unresolved_voucher": 0,
+        "out_of_cutover": 0,
+    }
+
+    for r in snapshot.get("invoices") or []:
+        local_id = r.get("local_id")
+        if local_id is None:
+            counts["unmatched_or_not_AB"] += 1
+            continue
+        inv = inv_by_id.get(int(local_id))
+        if not inv:
+            counts["unmatched_or_not_AB"] += 1
+            continue
+        if (inv["invoice_no"], inv["direction"]) != (r.get("number"), r.get("direction")):
+            counts["unmatched_or_not_AB"] += 1
+            continue
+        if inv["tax_status"] == "void":
+            counts["unmatched_or_not_AB"] += 1
+            continue
+        if inv["journal_entry_id"] is not None:
+            counts["already_linked"] += 1
+            continue
+
+        lc = r.get("line_comparison") or {}
+        if lc.get("cloud_only") or lc.get("local_only"):
+            counts["unmatched_or_not_AB"] += 1
+            continue
+
+        cat_key: str | None = None
+        hv_target: dict[str, Any] | None = None
+        target_period: str | None = None
+
+        subs = r.get("subjects") or []
+        grp = r.get("group_match")
+        if subs:
+            biz = sorted(
+                {
+                    str(l.get("subject_code") or "").strip()
+                    for l in subs
+                    if BIZ_SUBJECT_RE.match(str(l.get("subject_code") or "").strip())
+                }
+            )
+            same_total = abs(
+                _to_dec(str(r.get("total", 0)).replace(",", "")) - _to_dec(inv["total_amount"])
+            ) < Decimal("0.01")
+            vc = r.get("voucher_context") or []
+            if len(biz) == 1 and same_total and len(vc) == 1:
+                cat_key = "A"
+                p_ym = str(vc[0].get("period") or "").strip()
+                v_no = str(vc[0].get("number") or "").strip()
+                c_vid = str(r.get("cloud_voucher_id") or "").strip()
+                target_period = p_ym
+                if p_ym > tp:
+                    counts["out_of_cutover"] += 1
+                    continue
+                cand = by_period_vno.get((p_ym, v_no))
+                if cand and c_vid and cand.get("cloud_vid") and str(cand["cloud_vid"]) != c_vid:
+                    cand = by_period_cid.get((p_ym, c_vid))
+                elif not cand and c_vid:
+                    cand = by_period_cid.get((p_ym, c_vid))
+                hv_target = cand
+        elif grp and "推断" not in str(grp.get("status") or ""):
+            cat_key = "B"
+            p_ym = str(grp.get("period") or "").strip()
+            v_no = str(grp.get("voucher_no") or "").strip()
+            g_vid = grp.get("voucher_id")
+            target_period = p_ym
+            if p_ym > tp:
+                counts["out_of_cutover"] += 1
+                continue
+            cand = None
+            if g_vid is not None:
+                c0 = by_hv_id.get(int(g_vid))
+                if c0 and c0["period_ym"] == p_ym and (not v_no or c0["voucher_no"] == v_no):
+                    cand = c0
+            if not cand and p_ym and v_no:
+                cand = by_period_vno.get((p_ym, v_no))
+            hv_target = cand
+
+        if not cat_key:
+            counts["unmatched_or_not_AB"] += 1
+            continue
+        if not hv_target or not target_period:
+            counts["unresolved_voucher"] += 1
+            continue
+
+        if dry_run:
+            counts[f"linked_{cat_key}"] += 1
+            to_link.append((int(inv["id"]), int(hv_target["je_id"] or 0), cat_key, str(hv_target.get("entry_no") or f"LM-{hv_target['hv_id']}")))
+        else:
+            if not hv_target.get("je_id") or hv_target.get("je_status") != "posted":
+                counts["unresolved_voucher"] += 1
+                continue
+            counts[f"linked_{cat_key}"] += 1
+            to_link.append((int(inv["id"]), int(hv_target["je_id"]), cat_key, str(hv_target["entry_no"])))
+
+    # Bank transactions in snapshot are heuristic candidates ("候选待复核"), never auto-linked unless confirmed exact.
+    btxs = snapshot.get("bank_transactions") or []
+    bank_candidate_skipped = sum(1 for b in btxs if b.get("references"))
+    bank_unmatched = len(btxs) - bank_candidate_skipped
+
+    written = 0
+    if not dry_run and to_link:
+        for inv_id, je_id, cat_key, entry_no in to_link:
+            res = db.execute(
+                text(
+                    """
+                    UPDATE invoices
+                    SET journal_entry_id = :je_id
+                    WHERE id = :inv_id AND entity_id = :entity_id AND journal_entry_id IS NULL
+                    """
+                ),
+                {"je_id": je_id, "inv_id": inv_id, "entity_id": entity_id},
+            )
+            if res.rowcount:
+                written += 1
+                write_audit_log(
+                    db,
+                    actor_user_id=actor.id,
+                    actor_username=actor.username,
+                    action="treasury.voucher_link",
+                    resource_type="invoice",
+                    resource_id=inv_id,
+                    after_snapshot={"journal_entry_id": je_id, "entry_no": entry_no, "category": cat_key},
+                    ip_address=getattr(actor, "ip_address", None),
+                )
+        db.commit()
+
+    return {
+        "entity_id": entity_id,
+        "through_period": tp,
+        "dry_run": dry_run,
+        "linked_total": len(to_link) if dry_run else written,
+        **counts,
+        "bank_linked": 0,
+        "bank_candidate_skipped": bank_candidate_skipped,
+        "bank_unmatched": bank_unmatched,
+    }
+
+
+def lock_migrated_periods(
+    db: Session,
+    entity_id: int,
+    through_period: str,
+    actor: Any,
+) -> dict[str, Any]:
+    """Close and lock all accounting_periods <= through_period after verifying zero draft journals."""
+    tp = (through_period or "").strip()
+    if not PERIOD_RE.match(tp):
+        raise AppError("INVALID_PERIOD", "截止期间格式须为 YYYY-MM", status_code=422)
+
+    db.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+        {"key": f"lemon-migration-lock:{entity_id}"},
+    )
+
+    remaining_drafts = int(
+        db.execute(
+            text(
+                """
+                SELECT COUNT(*)
+                FROM journal_entries
+                WHERE entity_id = :entity_id
+                  AND period_ym <= :through_period
+                  AND status = 'draft'
+                """
+            ),
+            {"entity_id": entity_id, "through_period": tp},
+        ).scalar()
+        or 0
+    )
+    if remaining_drafts > 0:
+        raise AppError(
+            "PERIOD_LOCK_DRAFT_REMAINING",
+            f"截至 {tp} 仍有 {remaining_drafts} 张未过账草稿凭证，禁止锁账",
+            status_code=409,
+        )
+
+    now = datetime.now(timezone.utc)
+    locked_periods = [
+        str(r[0])
+        for r in db.execute(
+            text(
+                """
+                UPDATE accounting_periods
+                SET status = 'closed',
+                    locked_at = :now,
+                    locked_by = :locked_by,
+                    updated_at = :now
+                WHERE entity_id = :entity_id
+                  AND period_ym <= :through_period
+                  AND status <> 'closed'
+                RETURNING period_ym
+                """
+            ),
+            {"entity_id": entity_id, "through_period": tp, "now": now, "locked_by": actor.id},
+        ).fetchall()
+    ]
+    locked_periods.sort()
+
+    write_audit_log(
+        db,
+        actor_user_id=actor.id,
+        actor_username=actor.username,
+        action="period.migration_lock",
+        resource_type="accounting_period",
+        resource_id=f"{entity_id}:{tp}",
+        after_snapshot={"through_period": tp, "locked_count": len(locked_periods), "locked_periods": locked_periods},
+        ip_address=getattr(actor, "ip_address", None),
+    )
+    db.commit()
+
+    return {
+        "entity_id": entity_id,
+        "through_period": tp,
+        "locked_count": len(locked_periods),
+        "locked_periods": locked_periods,
     }
