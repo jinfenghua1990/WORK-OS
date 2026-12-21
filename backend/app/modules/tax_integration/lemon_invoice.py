@@ -414,7 +414,7 @@ def _ensure_invoice_context(cfg, entity) -> dict[str, Any]:
     sel_index = chosen.get("index") or chosen.get("selectionId")
     sel_resp: dict[str, Any] | None = None
     if sel_index is not None:
-        sel_resp = _run_cli(["account", "select", "--product", "invoice", "--index", str(sel_index)])
+        sel_resp = _run_cli(["account", "select", "--index", str(sel_index)])
 
     if not eiscid and sel_resp is not None:
         eiscid = _extract_eiscid(sel_resp)
@@ -423,16 +423,12 @@ def _ensure_invoice_context(cfg, entity) -> dict[str, Any]:
         cur_resp = _run_cli(["account", "current"])
         eiscid = _extract_eiscid(cur_resp)
 
-    if not eiscid:
-        raise AppError(
-            "LEMON_INVOICE_COMPANY_NOT_FOUND",
-            f"未能识别云发票销方标识 eiscid（候选字段：{sorted(chosen.keys())}）",
-            status_code=409,
-        )
-
+    # Per official LemonClaw SKILL.md, `account list --product invoice` omits `eiscid`;
+    # Runtime injects the selected company's `eiscid` automatically on `action run invoice ...`.
+    detail_body: dict[str, Any] = {"eiscid": eiscid} if eiscid else {}
     detail_resp = _run_cli(
         ["action", "run", "invoice", "company-detail", "--json-stdin"],
-        payload={"body": {"eiscid": eiscid}},
+        payload={"body": detail_body},
     )
     if detail_resp.get("state") != 1000:
         msg = _extract_msg(detail_resp, "查询销方企业详情失败")
@@ -443,14 +439,15 @@ def _ensure_invoice_context(cfg, entity) -> dict[str, Any]:
     if taxpayer_type not in (1, 2):
         raise AppError("LEMON_INVOICE_TAXPAYER_UNKNOWN", "销方纳税人类型缺失或未知，无法组装正式开票校验上下文", status_code=422)
 
-    company_id = str(data.get("companyId") or data.get("eiscid") or eiscid).strip()
+    resolved_eiscid = str(data.get("eiscid") or data.get("companyId") or eiscid or "").strip()
+    company_id = str(data.get("companyId") or data.get("eiscid") or resolved_eiscid).strip()
     seller_name = str(data.get("companyName") or data.get("name") or entity.name).strip()
     seller_uscic = str(data.get("uscic") or data.get("taxNo") or "").strip()
     if not seller_uscic:
         raise AppError("LEMON_INVOICE_SELLER_TAXID_MISSING", "销方税号缺失，无法发起正式开票", status_code=422)
 
     return {
-        "eiscid": eiscid,
+        "eiscid": resolved_eiscid,
         "companyId": company_id,
         "name": seller_name,
         "uscic": seller_uscic,
@@ -748,9 +745,12 @@ def search_buyers(entity, keyword: str) -> dict[str, Any]:
     with lemon_read._lock:
         try:
             seller = _ensure_invoice_context(cfg, entity)
+            search_body: dict[str, Any] = {"filterWord": clean}
+            if seller["eiscid"]:
+                search_body["eiscid"] = seller["eiscid"]
             resp = _run_cli(
                 ["action", "run", "invoice", "customer-search", "--json-stdin"],
-                payload={"body": {"eiscid": seller["eiscid"], "filterWord": clean}},
+                payload={"body": search_body},
             )
             if resp.get("state") != 1000:
                 raise AppError("LEMON_CUSTOMER_SEARCH_FAILED", _extract_msg(resp, "查询购方客户失败"), status_code=502)
@@ -784,9 +784,12 @@ def resolve_tax_items(entity, rows: list[dict[str, Any]]) -> dict[str, Any]:
     with lemon_read._lock:
         try:
             seller = _ensure_invoice_context(cfg, entity)
+            resolve_body: dict[str, Any] = {"rows": payload_rows}
+            if seller["eiscid"]:
+                resolve_body["eiscid"] = seller["eiscid"]
             resp = _run_cli(
                 ["action", "run", "invoice", "tax-item-batch-resolve", "--json-stdin"],
-                payload={"body": {"eiscid": seller["eiscid"], "rows": payload_rows}},
+                payload={"body": resolve_body},
             )
             if resp.get("state") != 1000:
                 raise AppError("LEMON_TAX_RESOLVE_FAILED", _extract_msg(resp, "商品批量赋码失败"), status_code=502)
@@ -856,17 +859,17 @@ def create_remote_preview(entity, req: dict[str, Any]) -> dict[str, Any]:
                 if not flow_id:
                     raise AppError("LEMON_FLOW_FAILED", "未能获取柠檬云开票流程号 flowId", status_code=502)
 
+            preview_body: dict[str, Any] = {
+                "mode": "immediate",
+                "flowId": flow_id,
+                "invoice": invoice_obj,
+                "validationContext": validation_ctx,
+            }
+            if seller["eiscid"]:
+                preview_body["eiscid"] = seller["eiscid"]
             prev_resp = _run_cli(
                 ["action", "run", "invoice", "invoice-preview", "--json-stdin"],
-                payload={
-                    "body": {
-                        "mode": "immediate",
-                        "flowId": flow_id,
-                        "eiscid": seller["eiscid"],
-                        "invoice": invoice_obj,
-                        "validationContext": validation_ctx,
-                    }
-                },
+                payload={"body": preview_body},
             )
             if not prev_resp.get("ok"):
                 err_msg = _extract_msg(prev_resp, "生成柠檬云发票预览失败")
@@ -896,13 +899,14 @@ def save_remote_draft(entity, req: dict[str, Any], user, db: Session) -> dict[st
             seller = _ensure_invoice_context(cfg, entity)
             invoice_obj, validation_ctx = build_lemon_invoice_payload(seller, req)
             body: dict[str, Any] = {
-                "eiscid": seller["eiscid"],
                 "batchId": batch_id,
                 "invoice": invoice_obj,
                 "validationContext": validation_ctx,
                 "confirmationText": "保存草稿",
                 "skillContext": {"aiTool": "work-os", "model": "work-os-ui"},
             }
+            if seller["eiscid"]:
+                body["eiscid"] = seller["eiscid"]
             if req.get("retry"):
                 body["retry"] = True
             resp = _run_cli(
@@ -961,22 +965,22 @@ def issue_formal_invoice(entity, req: dict[str, Any], user, db: Session) -> dict
                 if not idem_key:
                     raise AppError("LEMON_IDEM_KEY_FAILED", "未能生成单票幂等 ID", status_code=502)
 
+            issue_body: dict[str, Any] = {
+                "invoice": invoice_obj,
+                "validationContext": validation_ctx,
+                "idempotencyKey": idem_key,
+                "mode": "immediate",
+                "batchId": batch_id,
+                "confirmationText": confirmation_text,
+                "aiTool": "work-os",
+                "model": "work-os-ui",
+                "apiKeyLastFour": api_key_last_four,
+            }
+            if seller["eiscid"]:
+                issue_body["eiscid"] = seller["eiscid"]
             resp = _run_cli(
                 ["action", "run", "invoice", "invoice-issue", "--json-stdin"],
-                payload={
-                    "body": {
-                        "eiscid": seller["eiscid"],
-                        "invoice": invoice_obj,
-                        "validationContext": validation_ctx,
-                        "idempotencyKey": idem_key,
-                        "mode": "immediate",
-                        "batchId": batch_id,
-                        "confirmationText": confirmation_text,
-                        "aiTool": "work-os",
-                        "model": "work-os-ui",
-                        "apiKeyLastFour": api_key_last_four,
-                    }
-                },
+                payload={"body": issue_body},
             )
 
             state = resp.get("state")
@@ -1044,9 +1048,12 @@ def poll_issue_result(entity, eiscid: str, invoice_id: str) -> dict[str, Any]:
         try:
             seller = _ensure_invoice_context(cfg, entity)
             target_eiscid = (eiscid or "").strip() or seller["eiscid"]
+            poll_body: dict[str, Any] = {"invoiceId": clean_inv_id}
+            if target_eiscid:
+                poll_body["eiscid"] = target_eiscid
             resp = _run_cli(
                 ["action", "run", "invoice", "invoice-issue-result", "--json-stdin"],
-                payload={"body": {"eiscid": target_eiscid, "invoiceId": clean_inv_id}},
+                payload={"body": poll_body},
             )
             if resp.get("state") != 1000:
                 return {

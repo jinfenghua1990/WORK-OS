@@ -292,27 +292,56 @@ class LemonInvoiceTests(unittest.TestCase):
         with patch.object(lemon_invoice, "get_settings", return_value=cfg), \
              patch.object(lemon_invoice, "_run_cli", side_effect=fake_cli_current):
             seller = lemon_invoice.fetch_seller_company(_fake_entity())
-            self.assertEqual(seller["eiscid"], "svc-999")
-            self.assertIn(["account", "select", "--product", "invoice", "--index", "2"], called)
+            self.assertEqual(seller["eiscid"], "comp-999")
+            self.assertIn(["account", "select", "--index", "2"], called)
             self.assertIn(["account", "current"], called)
 
-        # Case 3: still missing after select + current -> diagnostic field names only
-        def fake_cli_missing(args, payload=None, stdin_text=None):
+        # Case 3: real LemonClaw SKILL.md flow — account list omits eiscid, Runtime injects it on company-detail
+        called_runtime = []
+
+        def fake_cli_runtime_inject(args, payload=None, stdin_text=None):
+            called_runtime.append((args, payload))
             if args == ["auth", "status"]:
                 return {"status": "authenticated"}
             if args[:2] == ["account", "list"]:
-                return {"ok": True, "result": {"candidates": [{"fooKey": "val", "name": "浙江柴本网络科技有限公司"}]}}
+                return {
+                    "ok": True,
+                    "result": {
+                        "candidates": [
+                            {
+                                "index": 1,
+                                "accountSetName": "浙江柴本网络科技有限公司",
+                                "product": "invoice",
+                                "productName": "云发票",
+                                "accountSource": "normal",
+                            }
+                        ]
+                    },
+                }
+            if args[:2] == ["account", "select"]:
+                self.assertEqual(args, ["account", "select", "--index", "1"])
+                return {"ok": True}
             if args[:2] == ["account", "current"]:
-                return {"ok": True, "result": {"current": {}}}
+                return {"ok": True, "result": {"activeProduct": "invoice", "current": {}}}
+            if args[:4] == ["action", "run", "invoice", "company-detail"]:
+                self.assertEqual(payload, {"body": {}})
+                return {
+                    "state": 1000,
+                    "data": {
+                        "companyId": "comp-runtime-001",
+                        "companyName": "浙江柴本网络科技有限公司",
+                        "uscic": "91331021MA2HJK362B",
+                        "taxpayerType": 2,
+                    },
+                }
             raise AssertionError(f"unexpected call: {args}")
 
         with patch.object(lemon_invoice, "get_settings", return_value=cfg), \
-             patch.object(lemon_invoice, "_run_cli", side_effect=fake_cli_missing):
-            with self.assertRaises(AppError) as ctx:
-                lemon_invoice.fetch_seller_company(_fake_entity())
-            self.assertEqual(ctx.exception.status_code, 409)
-            self.assertIn("fooKey", ctx.exception.message)
-            self.assertNotIn("val", ctx.exception.message)
+             patch.object(lemon_invoice, "_run_cli", side_effect=fake_cli_runtime_inject):
+            seller = lemon_invoice.fetch_seller_company(_fake_entity())
+            self.assertEqual(seller["eiscid"], "comp-runtime-001")
+            self.assertEqual(seller["companyId"], "comp-runtime-001")
+            self.assertEqual(seller["taxpayerType"], 2)
 
 
 if __name__ == "__main__":
