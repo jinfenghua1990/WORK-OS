@@ -598,7 +598,14 @@ def run_preview(db: Session, entity_id: int, through_arg: str) -> dict[str, Any]
         or 0
     )
 
-    dummy_actor = CurrentUser(id=0, username="preview", display_name="preview", email="", roles=frozenset({"owner"}))
+    dummy_actor = CurrentUser(
+        id=0,
+        username="preview",
+        display_name="preview",
+        email="",
+        roles=frozenset({"owner"}),
+        ip_address=None,
+    )
     link_prev = historical_backfill.link_invoices_to_lemon_journals(
         db, entity_id, cutover, dummy_actor, dry_run=True
     )
