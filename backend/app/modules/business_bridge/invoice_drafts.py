@@ -1,7 +1,7 @@
 """Invoice-backed expense drafts. No posting or external API calls here."""
 from decimal import Decimal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from app.core.errors import AppError
@@ -22,6 +22,7 @@ class DraftOptions(BaseModel):
     prepare_purchase: bool = False
     confirm: bool = False
     preview: dict | None = None
+    summary: str | None = Field(default=None, max_length=255)
 
 
 def check(ok, reason):
@@ -69,10 +70,17 @@ def build(db, inv, options, receipts=None, *, batch=False):
     taxes = [a for a in leaves if a.code == VAT_INPUT]
     check(not vat or len(taxes) == 1, "无法唯一确定进项税额科目")
 
+    summary = (options.summary or "").strip()
+    for_account = next((a for a in leaves if a.id == options.account_id), None)
+    if for_account and for_account.category == "expense" and any(
+            active_line(db, p["business_line_id"]).code == "coffee" for p in parts):
+        from app.modules.coffee.invoice_pool import coffee_pool_view
+        check(not coffee_pool_view(db, inv).get("coffee_purchase_links"),
+              "发票已关联咖啡采购，请先核对原关联，避免重复记账")
     def item(acc, business, project, debit=0, payable=0):
         check(project or not acc.requires_project, "科目要求指定项目")
         return JournalLineIn(account_id=acc.id, business_line_id=business, project_id=project,
-                             party_id=party.id, memo=inv.invoice_no, orig_debit=debit, orig_credit=payable)
+                             party_id=party.id, memo=summary or inv.invoice_no, orig_debit=debit, orig_credit=payable)
 
     lines, names, refs = [], [], []
     for part in parts:
@@ -91,7 +99,7 @@ def build(db, inv, options, receipts=None, *, batch=False):
                 check(link.payer_type == "company", "请走垫付报销或项目资金流程")
                 project, account_id = link.project_id, link.account_id
             cost = claim["net"] if vat else claim["net"] + claim["tax"]
-            if line.code == "coffee":
+            if line.code == "coffee" and not (for_account and for_account.category == "expense"):
                 docs, costs = purchase_receipt(db, inv, cost, claim["net"] + claim["tax"])
                 stock = {a.code:a for a in leaves if a.category == "asset"}
                 check(all(code in stock for code in costs), "请核对成品和耗材库存明细科目")
@@ -112,7 +120,7 @@ def build(db, inv, options, receipts=None, *, batch=False):
     ref = " 入库单 " + "、".join(refs) if refs else ""
     label = "/".join(names)
     return JournalEntryCreateRequest(entity_id=inv.entity_id, entry_date=inv.issue_date,
-        description=f"{label} {inv.invoice_no}{ref} {party.name}"[:500], evidence_file_id=inv.evidence_file_id,
+        description=summary or f"{label} {inv.invoice_no}{ref} {party.name}"[:500], evidence_file_id=inv.evidence_file_id,
         source_type=SOURCE, source_id=str(inv.id), idempotency_key=f"{SOURCE}:{inv.id}", lines=lines)
 
 

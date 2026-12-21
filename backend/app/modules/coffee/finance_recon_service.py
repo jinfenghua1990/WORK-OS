@@ -857,6 +857,7 @@ def create_manual_finance_link(
     actor: CurrentUser,
     *,
     project_claim: bool = False,
+    commit: bool = True,
 ) -> FinanceLinkRecordOut:
     if project_claim:
         from app.modules.business_bridge.router import check_scope
@@ -933,6 +934,22 @@ def create_manual_finance_link(
             CoffeePurchaseFinanceLink.status != "released",
         )
     ).scalar_one_or_none()
+    if project_claim and kind == "invoice":
+        # Serialize claims across different invoices for the same purchase source.
+        db.execute(select(PurchaseSource.id).where(PurchaseSource.id == source.id).with_for_update()).one()
+        purchase_total = db.scalar(select(func.coalesce(func.sum(GoodsReceiptLine.line_cost_total), 0))
+            .join(GoodsReceipt, GoodsReceipt.id == GoodsReceiptLine.receipt_id)
+            .where(GoodsReceipt.purchase_source_id == source.id, GoodsReceipt.entity_id == eid,
+                   GoodsReceipt.po_id.is_(None), GoodsReceipt.status.in_(("draft", "posted"))))
+        used_query = select(func.coalesce(func.sum(CoffeePurchaseFinanceLink.linked_amount), 0)).where(
+            CoffeePurchaseFinanceLink.purchase_source_id == source.id,
+            CoffeePurchaseFinanceLink.link_kind == "invoice", CoffeePurchaseFinanceLink.status == "active")
+        if existing:
+            used_query = used_query.where(CoffeePurchaseFinanceLink.id != existing.id)
+        remaining = quantize_money(Decimal(purchase_total or 0) - Decimal(db.scalar(used_query) or 0))
+        if linked_amt > remaining:
+            raise AppError("PURCHASE_INVOICE_LIMIT",
+                f"采购金额可继续关联余额为 {max(Decimal('0'), remaining)} 元，请核对金额", status_code=409)
     if existing:
         existing.status = "active"
         existing.match_mode = "manual"
@@ -971,7 +988,10 @@ def create_manual_finance_link(
         },
         ip_address=actor.ip_address,
     )
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     detail = build_reconciliation_detail(db, source, None if project_claim else actor, auto_refresh=False)
     for rec in detail.links:
         if rec.id == lk.id:

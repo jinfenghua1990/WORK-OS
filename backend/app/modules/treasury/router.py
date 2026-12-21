@@ -367,7 +367,7 @@ def invoice_register(
         for owner_id in {i.entity_id for i in candidates}:
             owner = db.get(Entity, owner_id)
             try:
-                snapshot = read_subject_snapshot(owner_id, owner.name) if owner else None
+                snapshot = read_subject_snapshot(owner_id, owner.name, db=db) if owner else None
                 matched_rows = matching_invoice_rows(snapshot, (i for i in candidates if i.entity_id == owner_id)) if snapshot else {}
                 historical_auto.update(iid for iid,r in matched_rows.items() if r.get('subjects') or
                     (r.get('group_match') and '推断' not in r['group_match'].get('status', '')))
@@ -480,7 +480,7 @@ def invoice_register(
         group_rows = list(group)
         owner = db.get(Entity, owner_id)
         try:
-            snapshot = read_subject_snapshot(owner_id, owner.name) if owner else None
+            snapshot = read_subject_snapshot(owner_id, owner.name, db=db) if owner else None
         except (ValueError, OSError):
             snapshot = None
         if snapshot:

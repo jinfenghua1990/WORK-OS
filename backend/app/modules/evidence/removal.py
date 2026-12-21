@@ -31,7 +31,24 @@ def fail(message: str, code: str = "EVIDENCE_REMOVE_BLOCKED") -> None:
     raise AppError(code, message, status_code=409)
 
 
-def _lock(db: Session) -> None:
+def _lock(db: Session, file_ids: list[int] | None = None) -> bool:
+    # Purchase-only removal does not mutate unrelated historical invoice tables.
+    # Lock the relevant writers and the selected evidence rows; FK checks protect
+    # references from other tables during deletion.
+    if file_ids:
+        files = db.scalars(select(EvidenceFile).where(EvidenceFile.id.in_(file_ids))).all()
+        if len(files) == len(set(file_ids)) and all(f.file_category in (
+                "purchase_inbound_finished", "purchase_inbound_consumable") for f in files):
+            names = ("evidence_files", "evidence_links", "import_batches", "import_raw_rows",
+                     "import_staged_rows", "goods_receipts", "goods_receipt_lines",
+                     "purchase_sources", "coffee_purchase_finance_links", "inventory_lots",
+                     "inventory_movements", "fifo_consumptions", "inventory_issues",
+                     "accounting_periods", "approval_requests", "journal_entries", "subledger_items")
+            db.execute(text("SET LOCAL lock_timeout = '3s'"))
+            db.execute(text("LOCK TABLE " + ", ".join(_qualified(db, "public", n) for n in sorted(names))
+                            + " IN SHARE ROW EXCLUSIVE MODE"))
+            db.execute(select(EvidenceFile.id).where(EvidenceFile.id.in_(file_ids)).with_for_update()).all()
+            return True
     # Existing writers do not share an advisory lock. A short table lock protects
     # the dependency scan and atomic removal against concurrent imports/posting.
     tables = db.execute(text("""
@@ -43,6 +60,7 @@ def _lock(db: Session) -> None:
     db.execute(text("SET LOCAL lock_timeout = '3s'"))
     names = ", ".join(_qualified(db, schema, table) for schema, table in tables)
     db.execute(text(f"LOCK TABLE {names} IN SHARE ROW EXCLUSIVE MODE"))
+    return False
 
 
 def _external_fk(db: Session, parent, ids: list[int], allowed: set[tuple[str, str, str]]) -> list[str]:
@@ -204,13 +222,39 @@ def _plan(db: Session, file_ids: list[int], *, allow_source_outbound: bool = Fal
     ).order_by(InventoryLot.id)).all() if receipt_str_ids else []
     lot_ids = [lot.id for lot in lots]
     movements = db.scalars(select(InventoryMovement).where(
-        InventoryMovement.source_type == "goods_receipt", InventoryMovement.source_id.in_(receipt_str_ids),
+        InventoryMovement.source_type.in_(("goods_receipt", "goods_receipt_reversal")),
+        InventoryMovement.source_id.in_(receipt_str_ids),
     ).order_by(InventoryMovement.id)).all() if receipt_str_ids else []
     movement_ids = [m.id for m in movements]
-    if any(lot.remaining_qty < lot.original_qty for lot in lots) or (
+    # A fully reversed receipt can be removed together with its exact opposite
+    # movements. Never remove consumed lots or an incomplete reversal chain.
+    reversed_ids = {str(r.id) for r in receipts if r.status == "reversed"}
+    originals, reversals = {}, {}
+    reversible_chain = True
+    for m in movements:
+        if m.source_id not in reversed_ids:
+            if m.source_type != "goods_receipt":
+                reversible_chain = False
+            continue
+        key = (m.source_id, m.source_line_id, m.item_id, m.warehouse_id)
+        group = originals if m.source_type == "goods_receipt" else reversals
+        if key in group or (m.source_type == "goods_receipt" and m.movement_type != "purchase_in") or (
+                m.source_type == "goods_receipt_reversal" and m.movement_type != "reversal"):
+            reversible_chain = False
+        group[key] = m
+    if originals.keys() != reversals.keys():
+        reversible_chain = False
+    for key in originals.keys() & reversals.keys():
+        a, b = originals[key], reversals[key]
+        if a.qty_delta != -b.qty_delta or a.total_cost != -b.total_cost or a.unit_cost != b.unit_cost:
+            reversible_chain = False
+    if any((lot.remaining_qty != 0 if lot.source_id in reversed_ids else
+            lot.remaining_qty != lot.original_qty) for lot in lots):
+        reversible_chain = False
+    if not reversible_chain or (
         lot_ids and db.scalar(select(func.count()).select_from(FifoConsumption).where(FifoConsumption.lot_id.in_(lot_ids)))
     ):
-        blockers.append("采购入库生成的库存批次已被出库或包材消耗，禁止删除")
+        blockers.append("采购入库批次存在消耗、未完整冲销或异常流水，禁止删除")
     if any(m.journal_entry_id is not None for m in movements):
         blockers.append("采购入库库存流水已关联财务凭证，禁止删除")
     if receipt_ids and db.scalar(select(func.count()).select_from(CoffeePurchaseFinanceLink).where(
@@ -487,9 +531,12 @@ def execute(db: Session, storage, file_ids: list[int], fingerprint: str, confirm
     if confirmation not in ACCEPTED_CONFIRMATIONS or not reason.strip():
         fail("请输入删除原因及确认文字", "EVIDENCE_REMOVE_CONFIRMATION")
     try:
-        _lock(db)
+        purchase_only_lock = _lock(db, file_ids)
         db.expire_all()
         plan, files, bids, snapshot, targets = _plan(db, file_ids)
+        if purchase_only_lock and any(plan["business_impact"][k] for k in
+                                      ("bank_transactions", "invoices", "sales_orders", "items")):
+            fail("采购原件关联其他业务，无法使用采购范围删除")
         if not plan["can_remove"]:
             fail("存在下游引用、已认领/出库或已结账记录，未删除任何文件")
         if fingerprint != plan["fingerprint"]:

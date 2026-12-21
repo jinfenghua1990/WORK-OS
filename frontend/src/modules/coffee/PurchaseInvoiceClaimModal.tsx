@@ -3,6 +3,8 @@ import { Alert, Button, Checkbox, Input, Modal, Space, Table, Tag, Tooltip, Typo
 import { apiFetch } from "../../shared/api/client";
 import { l1Api } from "../../shared/api/l1";
 import type { DirectGoodsReceiptDTO } from "../../shared/api/coffee";
+import { l3Api, type InvoicePreviewDTO } from "../../shared/api/l3";
+import { InvoicePreview } from "../treasury/InvoicePreview";
 
 type PoolRow = {
   id: number;
@@ -89,6 +91,16 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved }
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [results, setResults] = useState<Outcome[]>([]);
+  const [preview, setPreview] = useState<{ row: PoolRow; data: InvoicePreviewDTO | null; loading: boolean; error: string } | null>(null);
+  async function previewInvoice(row: PoolRow) {
+    setPreview({ row, data: null, loading: true, error: "" });
+    try {
+      const data = await l3Api.invoiceFacePreview(row.invoice_id);
+      setPreview(current => current?.row.id === row.id ? { row, data, loading: false, error: "" } : current);
+    } catch (e) {
+      setPreview(current => current?.row.id === row.id ? { row, data: null, loading: false, error: msg(e) } : current);
+    }
+  }
   const pageSize = 100;
 
   const fetchRows = useCallback(async (lineId: number, after: number, filterSupplier: string) => {
@@ -171,10 +183,6 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved }
   function distribute(invoice: PoolRow, base: PurchaseOrder[]): Record<number, string> {
     let left = centsOf(Number(invoice.coffee_available_amount ?? 0));
     const nextAmounts: Record<number, string> = {};
-    if (base.length === 1 && base[0].linkedInvoice === 0 && left > 0) {
-      nextAmounts[base[0].sourceId] = (left / 100).toFixed(2);
-      return nextAmounts;
-    }
     for (const order of base) {
       if (left <= 0) break;
       const remain = centsOf(order.remaining);
@@ -207,6 +215,10 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved }
       }
       const cents = centsOf(Number(raw));
       if (cents <= 0) continue;
+      if (cents > centsOf(order.remaining)) {
+        firstError ||= `采购单 ${order.orderNo} 已关联 ¥${money(order.linkedInvoice)}，本次最多可关联 ¥${money(order.remaining)}`;
+        continue;
+      }
       list.push({ order, amount: (cents / 100).toFixed(2), cents });
     }
     const total = list.reduce((sum, item) => sum + item.cents, 0);
@@ -272,12 +284,14 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved }
   }
 
   const visible = rows.filter((r) => [r.invoice_no, r.counterparty_name, r.item_summary].join(" ").includes(search.trim()));
-  const hasRemaining = orders.length > 0;
+  const hasRemaining = orders.some(o => centsOf(o.remaining) > 0);
   const okText = selectedInvoice
     ? `确认关联${entries.length ? `（${entries.length} 张采购单 · ¥${money(totalCents / 100)}）` : ""}`
     : "请先选择发票";
 
-  return <Modal open title="采购入库 · 关联取得发票" width={1040} onCancel={() => { if (!saving) onClose(); }} cancelButtonProps={{ disabled: saving }} closable={!saving} maskClosable={false}
+  return <><Modal open title="采购入库 · 关联取得发票" width="min(1200px, 96vw)" style={{ top: "2vh" }}
+    styles={{ body: { maxHeight: "80vh", overflowY: "auto" } }}
+    onCancel={() => { if (!saving) onClose(); }} cancelButtonProps={{ disabled: saving }} closable={!saving} maskClosable={false}
     keyboard={!saving} onOk={() => void submit()} okText={okText} cancelText="关闭" confirmLoading={saving}
     okButtonProps={{ disabled: saving || loading || !line || !selectedInvoice || !entries.length || Boolean(validationError) }}>
     <Space direction="vertical" size={10} style={{ width: "100%" }}>
@@ -302,13 +316,15 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved }
               { title: "采购金额减已关联", align: "right", width: 108, render: (_, o) => o.remaining > 0 ? `¥${money(o.remaining)}` : <Tag color="orange" style={{ marginInlineEnd: 0 }}>{o.linkedInvoice > o.purchaseCost ? `超出 ¥${money(o.linkedInvoice - o.purchaseCost)}` : "金额已匹配"}</Tag> },
               {
                 title: "本次关联金额", width: 140,
-                render: (_, o) => <Input size="small" prefix="¥" value={amounts[o.sourceId] ?? ""} disabled={saving}
+                render: (_, o) => <Input size="small" prefix="¥" value={amounts[o.sourceId] ?? ""} disabled={saving || centsOf(o.remaining) <= 0}
+                      placeholder={centsOf(o.remaining) <= 0 ? "已匹配" : ""}
                       onChange={(e) => setAmounts((prev) => ({ ...prev, [o.sourceId]: e.target.value }))} />,
               },
             ]}
           />}
 
 
+      {!hasRemaining && orders.length > 0 && <Alert type="success" showIcon message="所选采购单金额已全部匹配，无需继续关联。" />}
       {hasRemaining && <>
         <Space wrap style={{ width: "100%", justifyContent: "space-between" }}>
           <Space wrap size={12}>
@@ -347,6 +363,8 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved }
 
         <Table<PoolRow>
           size="small" rowKey="id" loading={loading} dataSource={visible} pagination={{ pageSize: 6, showSizeChanger: false }}
+          tableLayout="fixed"
+          scroll={{ x: 1060 }}
           rowSelection={{
             type: "radio",
             selectedRowKeys: selectedId ? [selectedId] : [],
@@ -357,13 +375,15 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved }
             },
             getCheckboxProps: () => ({ disabled: saving }),
           }}
-          onRow={(row) => ({ onClick: () => pickInvoice(row), style: { cursor: "pointer" } })}
+          onRow={(row) => ({ onClick: () => pickInvoice(row), onDoubleClick: () => void previewInvoice(row), style: { cursor: "pointer" } })}
           columns={[
-            { title: "发票号码", dataIndex: "invoice_no", width: 160 },
-            { title: "开票日期", dataIndex: "issue_date", width: 96 },
-            { title: "供应商", dataIndex: "counterparty_name", width: 150, ellipsis: true },
-            { title: "商品", dataIndex: "item_summary", ellipsis: true },
-            { title: "可关联含税", dataIndex: "coffee_available_amount", width: 104, align: "right", render: (v: string) => v ?? "—" },
+            { title: "发票号码", dataIndex: "invoice_no", width: 215, render: (v: string) => <span className="mono" style={{ whiteSpace: "nowrap" }}>{v}</span> },
+            { title: "开票日期", dataIndex: "issue_date", width: 112, render: (v: string) => <span style={{ whiteSpace: "nowrap" }}>{v}</span> },
+            { title: "供应商", dataIndex: "counterparty_name", width: 185, ellipsis: true },
+            { title: "商品", dataIndex: "item_summary", width: 230, ellipsis: { showTitle: false },
+              render: (v: string) => <Tooltip title={v}><span style={{ whiteSpace: "nowrap" }}>{v}</span></Tooltip> },
+            { title: "可关联含税", dataIndex: "coffee_available_amount", width: 112, align: "right", render: (v: string) => v ? money(Number(v)) : "—" },
+            { title: "预览", width: 82, render: (_, r) => <Button size="small" type="link" style={{ paddingInline: 0, whiteSpace: "nowrap" }} onClick={e => { e.stopPropagation(); void previewInvoice(r); }}>查看发票</Button> },
             {
               title: "已关联采购单", width: 150,
               render: (_, r) => {
@@ -379,10 +399,14 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved }
           ]}
         />
         <Space>
-          <span className="muted">仅显示财务已分配到咖啡项目、尚有可关联余额的取得发票。已选 {selectedId ? 1 : 0} 张发票。</span>
+          <span className="muted">双击发票或点击「查看发票」预览票面。仅显示咖啡项目尚有可关联余额的取得发票。已选 {selectedId ? 1 : 0} 张发票。</span>
           {next !== null && <Button size="small" disabled={saving || loading} onClick={() => void more()}>加载更多发票</Button>}
         </Space>
       </>}
     </Space>
-  </Modal>;
+  </Modal>
+  {preview && <InvoicePreview data={preview.data} loading={preview.loading} error={preview.error}
+    close={() => setPreview(null)} project="采购入库核对"
+    actions={<Button type="primary" size="small" onClick={() => setPreview(null)}>关闭预览</Button>} />}
+  </>;
 }

@@ -20,6 +20,8 @@ from .rules import validate_splits, state
 from app.modules.coffee.invoice_pool import coffee_lines, coffee_requires_claim, coffee_cap_expression, coffee_used_expression, coffee_pool_view
 
 router = APIRouter(prefix="/api/v1/business-bridge", tags=["business-bridge"])
+from .coffee_invoice_receipt import router as coffee_invoice_receipt_router
+router.include_router(coffee_invoice_receipt_router)
 FINANCE = ("owner","finance_approver","finance_clerk")
 READ = (*FINANCE,"viewer")
 CODES = {"coffee","exhibition","alsvid","shared"}
@@ -531,10 +533,58 @@ def inbox(entity_id:int,business_line_id:int,claim:str=Query("all",pattern="^(al
         .where(revisions.c.invoice_id.in_(invoice_ids))).all())
     entity_names = dict(db.execute(select(Entity.id, Entity.name).where(
         Entity.id.in_({i.entity_id for i in invoices.values()}))).all())
+    # Enrich inbox rows with accounting subject / local journal / optional LemonCloud snapshot summary.
+    from app.modules.ledger.models import Account, JournalEntry
+    from app.modules.ledger.monthly_bookkeeper import has_invoice_account_column
+    from app.modules.ledger.historical_subject_snapshot import read_subject_snapshot, matching_invoice_rows
+    has_acc_col = has_invoice_account_column(db)
+    acc_ids = {getattr(i, "accounting_account_id", None) for i in invoices.values()} if has_acc_col else set()
+    acc_ids.discard(None)
+    acc_map = {a.id: (a.code, a.name) for a in db.scalars(select(Account).where(Account.id.in_(acc_ids)))} if acc_ids else {}
+    je_ids = {i.journal_entry_id for i in invoices.values() if i.journal_entry_id}
+    je_map = {
+        j.id: (j.entry_no, j.status, j.period_ym)
+        for j in db.scalars(select(JournalEntry).where(JournalEntry.id.in_(je_ids)))
+    } if je_ids else {}
+    snap_by_inv = {}
+    for eid_val in {i.entity_id for i in invoices.values()}:
+        ename = entity_names.get(eid_val)
+        if not ename:
+            continue
+        try:
+            snap = read_subject_snapshot(eid_val, ename, db=db)
+        except (ValueError, OSError):
+            snap = None
+        if snap:
+            snap_by_inv.update(matching_invoice_rows(snap, [i for i in invoices.values() if i.entity_id == eid_val]))
+    import re as _re
+    _biz_re = _re.compile(r"^(140[35]|1601|5001|5051|5301|540[12]|560[123]|5711)")
+    def _snap_label(row):
+        if not row:
+            return None, None
+        vc = row.get("voucher_context") or []
+        vref = f"{vc[0].get('period','')} · {vc[0].get('number','')}" if vc else None
+        grp = row.get("group_match")
+        if grp:
+            tag = "推断 · " if "推断" in str(grp.get("status", "")) else "云端 · "
+            return f"{tag}{grp.get('subject_code','')} {grp.get('subject_name','')}".strip(), vref or f"{grp.get('period','')} · {grp.get('voucher_no','')}"
+        subs = row.get("subjects") or row.get("subject_candidates") or []
+        if subs:
+            biz = [l for l in subs if _biz_re.match(str(l.get("subject_code", "")))]
+            disp = biz or subs
+            names = list(dict.fromkeys(str(l.get("subject_name", "")).strip() for l in disp))
+            label = f"涉及 {len(names)} 个科目" if len(names) > 1 else names[0]
+            return f"云端 · {label}", vref
+        linked = row.get("linked_voucher_lines") or []
+        biz = {str(l.get("subject_code", "")) for l in linked if _biz_re.match(str(l.get("subject_code", "")))}
+        if len(biz) > 1:
+            return f"柠檬云多科目（{len(biz)}）", vref
+        if vref:
+            return "已关联 · 待核对", vref
+        return None, None
     coffee_views = {}
     if line_code == "coffee" and direction == "input":
         from app.modules.coffee.models import CoffeePurchaseFinanceLink, PurchaseSource
-        from app.modules.coffee.invoice_pool import coffee_cap_expression
         caps = dict(db.execute(select(Invoice.id, coffee_cap_expression()).select_from(Invoice)
             .join(alloc, alloc.c.invoice_id == Invoice.id)
             .where(Invoice.id.in_(invoice_ids), alloc.c.business_line_id == business_line_id,
@@ -583,6 +633,10 @@ def inbox(entity_id:int,business_line_id:int,claim:str=Query("all",pattern="^(al
             red_status, red_flushed = "full", flushed
         else:
             red_status, red_flushed = "partial", flushed
+        ov_aid = getattr(i, "accounting_account_id", None) if has_acc_col else None
+        ov_pair = acc_map.get(ov_aid) if ov_aid else None
+        je_info = je_map.get(i.journal_entry_id) if i.journal_entry_id else None
+        cloud_label, cloud_vref = _snap_label(snap_by_inv.get(i.id))
         result.append({**view, "invoice_id": i.id, "invoice_no": i.invoice_no, "direction": i.direction,
             "issue_date": i.issue_date, "counterparty_name": i.counterparty_name, "currency": i.currency_code,
             "entity_id": i.entity_id, "entity_name": entity_names.get(i.entity_id, f"主体 #{i.entity_id}"),
@@ -590,7 +644,16 @@ def inbox(entity_id:int,business_line_id:int,claim:str=Query("all",pattern="^(al
             "assignment_status": view["classification_status"], "tax_status": i.tax_status,
             "red_offset_status": red_status, "red_flushed_amount": str(red_flushed),
             "red_offset_invoice_nos": [x[0] for x in refs], "is_red": i.is_red,
-            "original_invoice_no": i.original_invoice_no, "version": revision_map.get(i.id, 0)})
+            "original_invoice_no": i.original_invoice_no, "version": revision_map.get(i.id, 0),
+            "accounting_account_id": ov_aid,
+            "accounting_account_code": ov_pair[0] if ov_pair else None,
+            "accounting_account_name": ov_pair[1] if ov_pair else None,
+            "journal_entry_id": i.journal_entry_id,
+            "journal_entry_no": je_info[0] if je_info else None,
+            "journal_entry_status": je_info[1] if je_info else None,
+            "journal_entry_period_ym": je_info[2] if je_info else None,
+            "cloud_subject_label": cloud_label,
+            "cloud_voucher_ref": cloud_vref})
     return result
 
 
@@ -617,6 +680,7 @@ class CoffeePurchaseClaim(BaseModel):
     business_line_id:int
     allocation_id:int
     purchase_source_id:int
+    goods_receipt_id:int|None=None
     amount:str=Field(min_length=1,max_length=40)
     reason:str=Field(min_length=1,max_length=500)
 
@@ -644,7 +708,7 @@ def claim_coffee_purchase(p:CoffeePurchaseClaim,db:Session=Depends(get_db),u:Cur
     # Amount is the absolute total for this order-invoice pair, not an additive request.
     # The same submission is therefore idempotent.
     try:
-        req=FinanceLinkCreateRequest(link_kind="invoice",target_id=inv.id,linked_amount=p.amount,
+        req=FinanceLinkCreateRequest(link_kind="invoice",target_id=inv.id,goods_receipt_id=p.goods_receipt_id,linked_amount=p.amount,
                                      match_basis=p.reason.strip())
     except (ValueError, AppError):
         fail("INVALID_AMOUNT","请输入有效的正数含税领取金额，精确到分",422)
@@ -1223,7 +1287,10 @@ def invoice_expense_draft(invoice_id: int, options: invoice_drafts.DraftOptions,
         if journal.status == "posted" and journal.source_type == invoice_drafts.SOURCE:
             result["payable"] = invoice_drafts.payable_view(db, inv, journal)
         return result
-    if not options.prepare_purchase and any(active_line(db, a["business_line_id"]).code == "coffee" for a in allocations(db, inv.id)):
+    from app.modules.ledger.models import Account
+    selected_account = db.get(Account, options.account_id) if options.account_id else None
+    expense_selected = bool(selected_account and getattr(selected_account, "category", None) == "expense")
+    if not options.prepare_purchase and not expense_selected and any(active_line(db, a["business_line_id"]).code == "coffee" for a in allocations(db, inv.id)):
         return {"coffee": invoice_drafts.coffee_entries(db, inv)}
     guard(db, inv, options.version)
     receipts = []

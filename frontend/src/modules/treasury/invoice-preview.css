@@ -237,3 +237,14 @@
   border-radius: 6px;
   font-size: var(--wos-size-body);
 }
+.invoice-preview .preview-processing-detail {
+  padding: 14px 12px;
+  border: 1px solid #dbe4f1;
+  border-radius: 6px;
+  margin-top: 8px;
+  background: #fff;
+}
+.invoice-claim-inline > strong {
+  display: block;
+  margin-bottom: 10px;
+}

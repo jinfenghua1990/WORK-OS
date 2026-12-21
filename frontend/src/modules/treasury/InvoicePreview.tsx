@@ -55,6 +55,7 @@ export function InvoicePreview({
   close,
   project,
   actions,
+  processing,
 }: {
   data: InvoicePreviewDTO | null;
   loading: boolean;
@@ -62,6 +63,7 @@ export function InvoicePreview({
   close: () => void;
   project: string;
   actions?: React.ReactNode;
+  processing?: React.ReactNode;
 }) {
   return (
     <Modal open onCancel={close} footer={null} width={1120} title="发票模拟预览" destroyOnClose className="invoice-preview-modal">
@@ -177,6 +179,7 @@ export function InvoicePreview({
             <span>项目归属：{project || "待归属"}</span>
             <Space style={{ marginLeft: "auto" }}>{actions}</Space>
           </div>
+          {processing && <div className="preview-processing-detail">{processing}</div>}
         </div>
       )}
     </Modal>

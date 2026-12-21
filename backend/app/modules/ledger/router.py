@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -300,6 +300,18 @@ def list_journals(
         stmt = stmt.where(JournalEntry.status == status)
     entries = db.execute(stmt).scalars().all()
     return service.serialize_journal_entries(db, entries)
+
+@router.get("/journals/{entry_id}", response_model=JournalEntryOut)
+def get_journal_entry(
+    entry_id: int,
+    entity_id: int | None = None,
+    _: CurrentUser = Depends(require_roles(*LEDGER_READ_ROLES)),
+    db: Session = Depends(get_db),
+) -> JournalEntryOut:
+    entry = db.get(JournalEntry, entry_id)
+    if entry is None or (entity_id is not None and entry.entity_id != entity_id):
+        raise HTTPException(status_code=404, detail="凭证不存在")
+    return service.serialize_journal_entries(db, [entry])[0]
 
 
 @router.post("/journals", response_model=JournalEntryOut, status_code=201)

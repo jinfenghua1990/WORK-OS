@@ -885,6 +885,18 @@ export function CoffeePurchaseReceiptsPage({
   }).map(c => ({...c, fixed: undefined}));
 
   const selectedRows = listData.items.filter(r => selectedReceiptIds.includes(r.id));
+  const selectedTotals = useMemo(() => {
+    let cents = 0;
+    const quantities: Record<string, number> = {};
+    for (const receipt of selectedRows) {
+      for (const line of receipt.lines) {
+        cents += Math.round(Number(line.line_cost_total || 0) * 100);
+        const unit = line.uom_code || "未标单位";
+        quantities[unit] = (quantities[unit] || 0) + Number(line.qty_received || 0);
+      }
+    }
+    return { amount: cents / 100, quantities };
+  }, [selectedRows]);
   const selectedLinkable = selectedRows.filter(r => r.status === "posted" && r.purchase_source_id && invoiceRemaining(r) > 0);
   const selectedDrafts = selectedRows.filter(r => r.status === "draft");
 
@@ -1118,6 +1130,18 @@ export function CoffeePurchaseReceiptsPage({
           }} />
         </div>
         <div className="receipt-list-pagination">
+          {mode === "receipts" && canBatchSelect && (
+            <Space size={[12, 4]} wrap style={{ marginRight: "auto" }} aria-live="polite">
+              <Tag color="blue">已选 {selectedRows.length} 张</Tag>
+              <span>采购金额合计 <strong>¥{selectedTotals.amount.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong></span>
+              <span>实收数量合计 <strong>{
+                Object.entries(selectedTotals.quantities).length
+                  ? Object.entries(selectedTotals.quantities).map(([unit, qty]) =>
+                    qty.toLocaleString("zh-CN", { maximumFractionDigits: 4 }) + " " + unit).join(" · ")
+                  : "0"
+              }</strong></span>
+            </Space>
+          )}
           <Pagination size="small" current={page} pageSize={50} total={listData.total}
             showSizeChanger={false} showTotal={(total) => `共 ${total} 条`} onChange={setPage} />
         </div>

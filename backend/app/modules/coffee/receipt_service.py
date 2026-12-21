@@ -231,6 +231,9 @@ def create_direct_goods_receipt(
     db: Session,
     payload: DirectGoodsReceiptCreateRequest,
     actor: CurrentUser,
+    *,
+    commit: bool = True,
+    auto_match: bool = True,
 ) -> DirectGoodsReceiptOut:
     wh = db.get(Warehouse, payload.warehouse_id)
     if not wh or wh.entity_id != payload.entity_id or not wh.is_active:
@@ -282,7 +285,8 @@ def create_direct_goods_receipt(
             )
         )
 
-    run_conservative_auto_match(db, src, actor.id)
+    if auto_match:
+        run_conservative_auto_match(db, src, actor.id)
     write_audit_log(
         db,
         actor_user_id=actor.id,
@@ -298,7 +302,10 @@ def create_direct_goods_receipt(
         },
         ip_address=actor.ip_address,
     )
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     return serialize_direct_goods_receipts(db, [gr], actor=actor)[0]
 
 
@@ -534,7 +541,9 @@ def reverse_direct_goods_receipt(
     receipt_id: int,
     reason: str,
     actor: CurrentUser,
-) -> DirectGoodsReceiptOut:
+    *,
+    commit: bool = True,
+) -> DirectGoodsReceiptOut | GoodsReceipt:
     gr = db.execute(
         select(GoodsReceipt)
         .where(GoodsReceipt.id == receipt_id)
@@ -655,6 +664,9 @@ def reverse_direct_goods_receipt(
         after_snapshot={"receipt_no": gr.receipt_no, "reason": gr.reverse_reason},
         ip_address=actor.ip_address,
     )
+    if not commit:
+        db.flush()
+        return gr
     db.commit()
     return serialize_direct_goods_receipts(db, [gr], actor=actor)[0]
 
@@ -799,6 +811,8 @@ def list_direct_goods_receipts(
         filters.append(GoodsReceipt.warehouse_id == warehouse_id)
     if status:
         filters.append(GoodsReceipt.status == status)
+    else:
+        filters.append(GoodsReceipt.status != "reversed")
     if date_from is not None:
         filters.append(GoodsReceipt.receipt_date >= date_from)
     if date_to is not None:

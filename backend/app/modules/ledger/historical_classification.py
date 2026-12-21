@@ -1322,7 +1322,7 @@ def subject_snapshot(entity_id: int, _: CurrentUser = Depends(require_roles(*REA
     if not entity:
         raise AppError('ENTITY_NOT_FOUND', '主体不存在', status_code=404)
     try:
-        data = read_subject_snapshot(entity_id, entity.name)
+        data = read_subject_snapshot(entity_id, entity.name, db=db)
     except (ValueError, OSError):
         raise AppError('SUBJECT_SNAPSHOT_INVALID', '本地历史科目台账校验失败', status_code=409)
     if not data:

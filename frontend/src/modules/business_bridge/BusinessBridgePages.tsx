@@ -5,9 +5,15 @@ import { apiFetch } from "../../shared/api/client";
 import { l1Api, type UserProfile } from "../../shared/api/l1";
 import { l3Api, type InvoicePreviewDTO } from "../../shared/api/l3";
 import { InvoicePreview } from "../treasury/InvoicePreview";
+import { InvoiceProcessingPanel } from "../treasury/InvoiceProcessingPanel";
+import { InvoiceVoucherSubjectModal } from "../treasury/InvoiceVoucherSubjectModal";
+import { JournalVoucherPreviewModal } from "../treasury/JournalVoucherPreviewModal";
+import { type InvoiceDTO } from "../../shared/api/l3";
+import { l2Api, type AccountItem } from "../../shared/api/l2";
 import { InvoiceClaimModal } from "../../shared/components/InvoiceClaimModal";
 import { SharedInvoiceTable } from "../../shared/components/SharedInvoiceTable";
 import { useLockedTableHeight } from "../../shared/hooks/useLockedTableHeight";
+import { CoffeeInvoiceReceiptModal } from "./CoffeeInvoiceReceiptModal";
 
 const base="/api/v1/business-bridge";
 const get=<T,>(path:string)=>apiFetch<T>(base+path);
@@ -52,7 +58,7 @@ type Invoice=Money&{historical_category?:{category:string;source_voucher:string;
 type ClaimTarget={claim_id?:number;target_id:number;code:string|null;name:string|null;kind:string|null;net:string;tax:string;account_id?:number|null;payer_type?:string;payer_user_id?:number|null;payer_user_name?:string|null;reimbursement_intent?:string;claimed_at?:string|null;claimed_by_name?:string|null};
 type CoffeePurchaseLink={link_id:number;source_id:number;order_no:string;platform_code:string;amount:string};
 type CoffeePurchaseSource={id:number;order_no:string;platform_code:string;supplier_name:string;paid_amount:string|null};
-type InboxRow=Allocation&{coffee_allocated_amount?:string;coffee_linked_amount?:string;coffee_available_amount?:string;coffee_purchase_links?:CoffeePurchaseLink[];invoice_id:number;invoice_no:string;direction:string;issue_date:string;counterparty_name:string;currency:string;entity_id:number;entity_name?:string;item_summary:string;tax_rates:string[];tax_status?:string;red_offset_status?:"none"|"partial"|"full"|"red";red_flushed_amount?:string;red_offset_invoice_nos?:string[];assignment_status:string;version:number;claim_status:"claimed"|"unclaimed"|"blocked_red"|"not_required";claim_targets:ClaimTarget[];is_red?:boolean;original_invoice_no?:string|null};
+type InboxRow=Allocation&{coffee_allocated_amount?:string;coffee_linked_amount?:string;coffee_available_amount?:string;coffee_purchase_links?:CoffeePurchaseLink[];invoice_id:number;invoice_no:string;direction:string;issue_date:string;counterparty_name:string;currency:string;entity_id:number;entity_name?:string;item_summary:string;tax_rates:string[];tax_status?:string;red_offset_status?:"none"|"partial"|"full"|"red";red_flushed_amount?:string;red_offset_invoice_nos?:string[];assignment_status:string;version:number;claim_status:"claimed"|"unclaimed"|"blocked_red"|"not_required";claim_targets:ClaimTarget[];is_red?:boolean;original_invoice_no?:string|null;accounting_account_id?:number|null;accounting_account_code?:string|null;accounting_account_name?:string|null;journal_entry_id?:number|null;journal_entry_no?:string|null;journal_entry_status?:string|null;journal_entry_period_ym?:string|null;cloud_subject_label?:string|null;cloud_voucher_ref?:string|null};
 type Scope={entity_id:number;entity_name:string;business_line_id:number;business_line_code:string;business_line_name:string;can_classify:boolean};
 type Target={id:number;code:string;name:string;kind:string;meeting_address?:string};
 type EditRow=Money&{target:number|undefined};
@@ -277,7 +283,7 @@ export function SharedInvoicePage({currentUser,onNavigate}:{currentUser:UserProf
     </div>;
 }
 
-function CoffeePurchaseClaimModal({row,query,entityId,lineId,onClose,onSaved}:{row:InboxRow;query:string;entityId:number;lineId:number;onClose:()=>void;onSaved:(message:string)=>void}){
+function CoffeePurchaseClaimModal({row,query,entityId,lineId,onClose,onSaved,embedded=false}:{row:InboxRow;query:string;entityId:number;lineId:number;onClose:()=>void;onSaved:(message:string)=>void;embedded?:boolean}){
     const [sources,setSources]=useState<CoffeePurchaseSource[]>([]);
     const [sourceId,setSourceId]=useState<number>();
     const [amount,setAmount]=useState(row.coffee_available_amount??"");
@@ -309,8 +315,7 @@ function CoffeePurchaseClaimModal({row,query,entityId,lineId,onClose,onSaved}:{r
       }catch(e){setFailure(err(e))}
       finally{setBusy(false)}
     }
-    return <Modal open title="领取到采购订单" onCancel={onClose} onOk={()=>void submit()} okText="确认领取" confirmLoading={busy}
-      okButtonProps={{disabled:!sourceId||!amount.trim()||!reason.trim()}} destroyOnClose>
+    const content=<>
       <Space direction="vertical" style={{width:"100%"}} size={10}>
         <div>发票：{row.invoice_no} · {row.counterparty_name}</div>
         <Alert type="info" message={`咖啡归属有效金额 ¥${row.coffee_allocated_amount??"—"}，已领取 ¥${row.coffee_linked_amount??"—"}，剩余可领取 ¥${row.coffee_available_amount??"—"}`} />
@@ -323,7 +328,14 @@ function CoffeePurchaseClaimModal({row,query,entityId,lineId,onClose,onSaved}:{r
         <Input.TextArea value={reason} onChange={e=>setReason(e.target.value)} placeholder="核对依据（必填）" rows={2}/>
         <span className="muted">仅建立采购单与原发票的核对关系，不新增发票、银行付款或会计凭证。个人报销仍以实际付款为准。</span>
       </Space>
-    </Modal>;
+    </>;
+    if(embedded)return <div className="invoice-claim-inline">
+      <strong>领取到采购订单</strong>{content}
+      <Space style={{marginTop:10}}><Button onClick={onClose}>收起</Button>
+        <Button type="primary" loading={busy} disabled={!sourceId||!amount.trim()||!reason.trim()} onClick={()=>void submit()}>确认领取</Button></Space>
+    </div>;
+    return <Modal open title="领取到采购订单" onCancel={onClose} onOk={()=>void submit()} okText="确认领取" confirmLoading={busy}
+      okButtonProps={{disabled:!sourceId||!amount.trim()||!reason.trim()}} destroyOnClose>{content}</Modal>;
 }
 
 export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCode:"coffee"|"exhibition"|"alsvid";initialDirection?:"input"|"output"}){
@@ -341,6 +353,10 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
     const [claimOpen,setClaimOpen]=useState(false);
     const [editingClaim,setEditingClaim]=useState<{row:InboxRow;claim:ClaimTarget}|null>(null);
     const [face,setFace]=useState<{row:InboxRow;data:InvoicePreviewDTO|null;loading:boolean;error:string}|null>(null);
+    const [receiptInvoice,setReceiptInvoice]=useState<InboxRow|null>(null);
+    const [cloudRow,setCloudRow]=useState<InvoiceDTO|null>(null);
+    const [cloudAccounts,setCloudAccounts]=useState<AccountItem[]>([]);
+    const [voucher,setVoucher]=useState<{id:number;entity:number;period?:string|null}|null>(null);
     const [failure,setFailure]=useState("");const [busy,setBusy]=useState(false);const [notice,setNotice]=useState("");
     const [cursor,setCursor]=useState(0);
     const listGeneration=useRef(0);
@@ -368,6 +384,8 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
     const picked=items.filter(r=>pick.includes(r.id));
     const entityName=(id:number)=>scopes.find(s=>s.entity_id===id)?.entity_name??`主体 #${id}`;
     async function openFace(row:InboxRow){
+        setReceiptInvoice(null);
+        if(coffeeInput)setCoffeeRow(null);
         setFace({row,data:null,loading:true,error:""});
         try{setFace({row,data:await l3Api.invoiceFacePreview(row.invoice_id),loading:false,error:""})}
         catch(e){setFace({row,data:null,loading:false,error:e instanceof Error?e.message:"无法读取发票原件"})}
@@ -408,7 +426,24 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
             {title:"已领取含税",width:108,align:"right",render:(_,r)=>r.coffee_linked_amount??"—"},
             {title:"待领取含税",width:108,align:"right",render:(_,r)=>r.coffee_available_amount??"—"},
             {title:"采购订单",width:180,render:(_,r)=><Space wrap size={[2,2]}>{(r.coffee_purchase_links??[]).map(p=><Tooltip key={p.link_id} title={p.platform_code+" "+p.order_no+" · ¥"+p.amount}><Tag color="blue">{p.order_no}</Tag></Tooltip>)}{!r.coffee_purchase_links?.length&&<span className="muted">—</span>}</Space>},
-            {title:"操作",width:88,render:(_,r)=><Button size="small" type="link" disabled={!selected?.can_classify||r.claim_status==="blocked_red"||r.claim_status==="not_required"} onClick={()=>setCoffeeRow(r)}>{r.claim_status==="claimed"?"核对领取":"领取"}</Button>},
+            {title:"会计科目 / 凭证",width:210,ellipsis:{showTitle:false},render:(_,r)=>{
+              if(r.journal_entry_id&&r.journal_entry_no){
+                const st=r.journal_entry_status==="posted"?"已过账":r.journal_entry_status==="reversed"?"已冲销":"草稿";
+                return <Tag color={r.journal_entry_status==="posted"?"green":"blue"} style={{cursor:"pointer"}}
+                  onClick={()=>setVoucher({id:r.journal_entry_id!,entity:r.entity_id,period:r.journal_entry_period_ym})}>{r.journal_entry_no} · {st}</Tag>;
+              }
+              if(r.accounting_account_code){
+                const txt=`指定 · ${r.accounting_account_code} ${r.accounting_account_name??""}`.trim();
+                return <Tooltip title={txt}><Tag color="blue" style={{maxWidth:196,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",cursor:"pointer"}} onClick={()=>void openFace(r)}>{txt}</Tag></Tooltip>;
+              }
+              if(r.cloud_subject_label){
+                return <Tooltip title={[r.cloud_subject_label,r.cloud_voucher_ref].filter(Boolean).join(" · ")}>
+                  <Button size="small" type="link" style={{padding:0,maxWidth:196,overflow:"hidden",textOverflow:"ellipsis"}} onClick={()=>void openFace(r)}>{r.cloud_subject_label}</Button>
+                </Tooltip>;
+              }
+              return <span className="muted">待设置</span>;
+            }},
+            {title:"操作",width:88,render:(_,r)=><Button size="small" type="link" disabled={!selected?.can_classify||r.claim_status==="blocked_red"||r.claim_status==="not_required"||r.is_red} onClick={()=>void openFace(r)}>{r.claim_status==="claimed"?"核对领取":"领取"}</Button>},
           ]:[
             {title:"领取状态",width:92,fixed:"left",render:(_,r)=>r.claim_status==="claimed"?<Tag color="green">已领取</Tag>
               :r.claim_status==="blocked_red"?<Tag color="volcano">待关联原蓝票</Tag>:<Tag color="orange">待领取</Tag>},
@@ -449,8 +484,6 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
       <div className="card" style={{padding:"6px 8px",marginTop:8}}>
         {pool}
       </div>
-      {coffeeInput&&coffeeRow&&entity&&line&&<CoffeePurchaseClaimModal key={coffeeRow.id} row={coffeeRow} entityId={entity} lineId={line} query={query}
-        onClose={()=>setCoffeeRow(null)} onSaved={msg=>{setCoffeeRow(null);setNotice(msg);setClaimFilter("all");setCursor(0);void reload("all")}}/>}
       {!salesReadOnly&&!coffeeInput&&<InvoiceClaimModal
         open={claimOpen}
         entityId={entity}
@@ -477,8 +510,25 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
           await reload("claimed");
         }}
       />}
-      {face&&<InvoicePreview data={face.data} loading={face.loading} error={face.error} close={()=>setFace(null)}
+      {face&&<InvoicePreview data={face.data} loading={face.loading} error={face.error} close={()=>{setFace(null);setCoffeeRow(null);setReceiptInvoice(null)}}
+        processing={coffeeInput&&entity&&line?(receiptInvoice?.id===face.row.id?<CoffeeInvoiceReceiptModal embedded key={receiptInvoice.id} entityId={entity} lineId={line}
+          allocationId={receiptInvoice.id} available={receiptInvoice.coffee_available_amount??""} onClose={()=>setReceiptInvoice(null)}
+          onSaved={msg=>{setReceiptInvoice(null);setFace(null);setCoffeeRow(null);setNotice(msg);void reload()}}/>
+          :coffeeRow?.id===face.row.id?<CoffeePurchaseClaimModal embedded key={coffeeRow.id} row={coffeeRow} entityId={entity} lineId={line} query={query}
+          onClose={()=>setCoffeeRow(null)} onSaved={msg=>{setCoffeeRow(null);setFace(null);setNotice(msg);setClaimFilter("all");setCursor(0);void reload("all")}}/>
+          :<InvoiceProcessingPanel key={face.row.invoice_id} id={face.row.invoice_id} entityId={face.row.entity_id} invoiceNo={face.row.invoice_no}
+            canWrite={!!selected?.can_classify} onChanged={()=>void reload()}
+            onPurchase={selected?.can_classify&&!face.row.is_red&&face.row.claim_status!=="blocked_red"?()=>setCoffeeRow(face.row):undefined}
+            onCloud={r=>{setCloudRow(r);void l2Api.accounts().then(setCloudAccounts)}}
+            onVoucher={(id,entity,period)=>setVoucher({id,entity,period})}/>):undefined}
         project={coffeeInput?(face.row.coffee_purchase_links??[]).map(p=>p.order_no).join("、")||"未领取":face.row.claim_targets.map(c=>`${c.code??""} ${c.name??""}`.trim()).filter(Boolean).join("、")||(salesReadOnly?"无需领取":"未领取")}
-        actions={<Button size="small" type="primary" onClick={()=>setFace(null)}>关闭</Button>}/>}
+        actions={<Space>
+          {coffeeRow&&<Button size="small" onClick={()=>setReceiptInvoice(coffeeRow)}>匹配 / 新建入库单</Button>}
+          <Button size="small" type="primary" onClick={()=>setFace(null)}>关闭</Button>
+        </Space>}/>}
+      <InvoiceVoucherSubjectModal invoice={cloudRow} direction="input" canWrite={!!selected?.can_classify}
+        accountOptions={cloudAccounts.map(a=>({value:a.id,code:a.code,label:a.code+" "+a.name}))}
+        onClose={()=>setCloudRow(null)} onSaved={()=>void reload()} onNotify={setNotice}/>
+      <JournalVoucherPreviewModal entryId={voucher?.id??null} entityId={voucher?.entity} period={voucher?.period} onClose={()=>setVoucher(null)}/>
     </div>
 }
