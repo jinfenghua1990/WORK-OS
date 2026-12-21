@@ -853,6 +853,14 @@ def apply_historical_backfill(
     }
 
 
+UNLINKABLE_RULE_BOOKKEEP_FKS = frozenset(
+    {
+        "invoices.journal_entry_id",
+        "bank_transactions.journal_entry_id",
+    }
+)
+
+
 def inspect_rule_bookkeep_drafts(
     db: Session,
     entity_id: int,
@@ -916,7 +924,7 @@ def remove_rule_bookkeep_drafts(
     through_period: str,
     actor: Any,
 ) -> dict[str, Any]:
-    """Delete superseded rule_bookkeep draft journals <= through_period and unlink invoices."""
+    """Delete superseded rule_bookkeep draft journals <= through_period and unlink invoices/bank_transactions."""
     tp = (through_period or "").strip()
     if not PERIOD_RE.match(tp):
         raise AppError("INVALID_PERIOD", "截止期间格式须为 YYYY-MM", status_code=422)
@@ -935,12 +943,12 @@ def remove_rule_bookkeep_drafts(
         )
 
     unexpected_fks = {
-        k: v for k, v in info["fk_counts"].items() if k != "invoices.journal_entry_id" and v > 0
+        k: v for k, v in info["fk_counts"].items() if k not in UNLINKABLE_RULE_BOOKKEEP_FKS and v > 0
     }
     if unexpected_fks:
         raise AppError(
             "RULE_BOOKKEEP_UNEXPECTED_FK",
-            f"除发票外仍有其他业务表引用 rule_bookkeep 草稿凭证，拒绝自动删除：{unexpected_fks}",
+            f"除发票与银行流水外仍有其他业务表引用 rule_bookkeep 草稿凭证，拒绝自动删除：{unexpected_fks}",
             status_code=409,
         )
 
@@ -951,6 +959,7 @@ def remove_rule_bookkeep_drafts(
             "through_period": tp,
             "deleted_journals": 0,
             "unlinked_invoices": 0,
+            "unlinked_bank_transactions": 0,
             "fk_counts": {},
         }
 
@@ -960,6 +969,21 @@ def remove_rule_bookkeep_drafts(
             text(
                 """
                 UPDATE invoices
+                SET journal_entry_id = NULL
+                WHERE entity_id = :entity_id AND journal_entry_id = ANY(:ids)
+                RETURNING id
+                """
+            ),
+            {"entity_id": entity_id, "ids": draft_ids},
+        ).fetchall()
+    ]
+
+    unlinked_bank_tx_ids = [
+        int(r[0])
+        for r in db.execute(
+            text(
+                """
+                UPDATE bank_transactions
                 SET journal_entry_id = NULL
                 WHERE entity_id = :entity_id AND journal_entry_id = ANY(:ids)
                 RETURNING id
@@ -994,8 +1018,13 @@ def remove_rule_bookkeep_drafts(
             "deleted_entry_ids": [int(r["id"]) for r in deleted_rows],
             "deleted_entry_nos": [str(r["entry_no"]) for r in deleted_rows],
             "unlinked_invoice_ids": unlinked_invoice_ids,
+            "unlinked_bank_tx_ids": unlinked_bank_tx_ids,
         },
-        after_snapshot={"deleted_journals": len(deleted_rows), "unlinked_invoices": len(unlinked_invoice_ids)},
+        after_snapshot={
+            "deleted_journals": len(deleted_rows),
+            "unlinked_invoices": len(unlinked_invoice_ids),
+            "unlinked_bank_transactions": len(unlinked_bank_tx_ids),
+        },
         ip_address=getattr(actor, "ip_address", None),
     )
     db.commit()
@@ -1006,6 +1035,8 @@ def remove_rule_bookkeep_drafts(
         "deleted_journals": len(deleted_rows),
         "unlinked_invoices": len(unlinked_invoice_ids),
         "unlinked_invoice_ids": unlinked_invoice_ids,
+        "unlinked_bank_transactions": len(unlinked_bank_tx_ids),
+        "unlinked_bank_tx_ids": unlinked_bank_tx_ids,
         "fk_counts": info["fk_counts"],
     }
 
@@ -1019,7 +1050,7 @@ def post_lemon_migration(
 ) -> dict[str, Any]:
     """Post all draft LemonCloud backfill journals <= through_period in a single transaction."""
     from app.modules.ledger import service as ledger_service
-    from app.modules.ledger.models import JournalEntry
+    from app.modules.ledger.models import AccountingPeriod, JournalEntry
 
     tp = (through_period or "").strip()
     if not PERIOD_RE.match(tp):
@@ -1045,10 +1076,48 @@ def post_lemon_migration(
         .all()
     )
 
+    needed_periods: set[str] = set()
+    for entry in entries:
+        if getattr(entry, "period_ym", None):
+            needed_periods.add(str(entry.period_ym))
+        entry_date = getattr(entry, "entry_date", None)
+        if entry_date is not None and hasattr(entry_date, "strftime"):
+            needed_periods.add(entry_date.strftime("%Y-%m"))
+
     total_debit = Decimal("0.00")
     total_credit = Decimal("0.00")
     periods_seen: set[str] = set()
+    created_periods: list[str] = []
     try:
+        if needed_periods:
+            existing_periods = {
+                str(r[0])
+                for r in db.execute(
+                    text(
+                        """
+                        SELECT period_ym
+                        FROM accounting_periods
+                        WHERE entity_id = :entity_id AND period_ym = ANY(:periods)
+                        """
+                    ),
+                    {"entity_id": entity_id, "periods": sorted(needed_periods)},
+                ).fetchall()
+            }
+            missing_periods = sorted(needed_periods - existing_periods)
+            for ym in missing_periods:
+                db.add(
+                    AccountingPeriod(
+                        entity_id=entity_id,
+                        period_ym=ym,
+                        status="open",
+                        is_opening=False,
+                        created_by=actor.id,
+                    )
+                )
+            if missing_periods:
+                db.flush()
+                created_periods = missing_periods
+
         for entry in entries:
             posted = ledger_service._post_journal_entry_internal(db, entry, actor)
             total_debit += _to_dec(posted.total_base_debit)
@@ -1067,6 +1136,7 @@ def post_lemon_migration(
                 "total_base_debit": _fmt(total_debit),
                 "total_base_credit": _fmt(total_credit),
                 "periods": sorted(periods_seen),
+                "created_periods": created_periods,
                 "note": note,
             },
             ip_address=getattr(actor, "ip_address", None),
@@ -1083,6 +1153,7 @@ def post_lemon_migration(
         "total_base_debit": _fmt(total_debit),
         "total_base_credit": _fmt(total_credit),
         "periods": sorted(periods_seen),
+        "created_periods": created_periods,
     }
 
 

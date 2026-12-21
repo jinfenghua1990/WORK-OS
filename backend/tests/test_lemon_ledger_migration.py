@@ -48,6 +48,7 @@ def test_post_lemon_migration_posts_only_lemon_drafts_and_preserves_direct_dual_
         id=101,
         entity_id=1,
         entry_no="LM-202606-513",
+        entry_date=date(2026, 6, 30),
         period_ym="2026-06",
         status="draft",
         total_base_debit=Decimal("100.00"),
@@ -57,6 +58,7 @@ def test_post_lemon_migration_posts_only_lemon_drafts_and_preserves_direct_dual_
         id=102,
         entity_id=1,
         entry_no="LM-202609-572",
+        entry_date=date(2026, 9, 30),
         period_ym="2026-09",
         status="draft",
         total_base_debit=Decimal("250.50"),
@@ -65,6 +67,10 @@ def test_post_lemon_migration_posts_only_lemon_drafts_and_preserves_direct_dual_
 
     db = MagicMock()
     db.scalars.return_value.all.return_value = [e1, e2]
+    db.execute.side_effect = [
+        MagicMock(),  # advisory lock
+        MagicMock(fetchall=lambda: [("2026-09",)]),  # existing accounting_periods
+    ]
 
     posted_ids: list[int] = []
 
@@ -87,6 +93,9 @@ def test_post_lemon_migration_posts_only_lemon_drafts_and_preserves_direct_dual_
     assert res["total_base_debit"] == "350.50"
     assert res["total_base_credit"] == "350.50"
     assert res["periods"] == ["2026-06", "2026-09"]
+    assert res["created_periods"] == ["2026-06"]
+    db.add.assert_called_once()
+    db.flush.assert_called_once()
     db.commit.assert_called_once()
     assert len(audits) == 1
     assert audits[0]["action"] == "ledger.lemon_migration_post"
@@ -122,7 +131,7 @@ def test_remove_rule_bookkeep_drafts_unlinks_invoices_and_rejects_posted_or_unex
         historical_backfill.remove_rule_bookkeep_drafts(db_posted, 1, "2026-09", actor)
     assert err_posted.value.code == "RULE_BOOKKEEP_NOT_DRAFT"
 
-    # Case 2: rejects unexpected non-invoice FK reference
+    # Case 2: rejects unexpected non-invoice/bank FK reference
     db_fk = MagicMock()
     monkeypatch.setattr(
         historical_backfill,
@@ -133,14 +142,14 @@ def test_remove_rule_bookkeep_drafts_unlinks_invoices_and_rejects_posted_or_unex
             "draft_ids": [20],
             "draft_entry_nos": ["RB-2"],
             "non_draft_entries": [],
-            "fk_counts": {"invoices.journal_entry_id": 1, "bank_transactions.journal_entry_id": 2},
+            "fk_counts": {"invoices.journal_entry_id": 1, "subledger_items.journal_entry_id": 2},
         },
     )
     with pytest.raises(AppError) as err_fk:
         historical_backfill.remove_rule_bookkeep_drafts(db_fk, 1, "2026-09", actor)
     assert err_fk.value.code == "RULE_BOOKKEEP_UNEXPECTED_FK"
 
-    # Case 3: succeeds when only invoices.journal_entry_id references drafts
+    # Case 3: succeeds when invoices.journal_entry_id and bank_transactions.journal_entry_id reference drafts
     db_ok = MagicMock()
     monkeypatch.setattr(
         historical_backfill,
@@ -151,12 +160,13 @@ def test_remove_rule_bookkeep_drafts_unlinks_invoices_and_rejects_posted_or_unex
             "draft_ids": [31, 32],
             "draft_entry_nos": ["RB-202607-1", "RB-202608-1"],
             "non_draft_entries": [],
-            "fk_counts": {"invoices.journal_entry_id": 2},
+            "fk_counts": {"invoices.journal_entry_id": 2, "bank_transactions.journal_entry_id": 1},
         },
     )
     exec_results = [
         MagicMock(),  # advisory lock
         MagicMock(fetchall=lambda: [(501,), (502,)]),  # UPDATE invoices RETURNING id
+        MagicMock(fetchall=lambda: [(701,)]),  # UPDATE bank_transactions RETURNING id
         MagicMock(
             mappings=lambda: MagicMock(
                 all=lambda: [
@@ -174,8 +184,11 @@ def test_remove_rule_bookkeep_drafts_unlinks_invoices_and_rejects_posted_or_unex
     assert res["deleted_journals"] == 2
     assert res["unlinked_invoices"] == 2
     assert res["unlinked_invoice_ids"] == [501, 502]
+    assert res["unlinked_bank_transactions"] == 1
+    assert res["unlinked_bank_tx_ids"] == [701]
     db_ok.commit.assert_called_once()
     assert audits[0]["action"] == "ledger.rule_draft_superseded"
+    assert audits[0]["before_snapshot"]["unlinked_bank_tx_ids"] == [701]
 
 
 def test_link_invoices_to_lemon_journals_links_only_A_and_B(monkeypatch):

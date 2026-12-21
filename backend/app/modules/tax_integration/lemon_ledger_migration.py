@@ -651,7 +651,7 @@ def run_preview(db: Session, entity_id: int, through_arg: str) -> dict[str, Any]
             live_cmp["all_match"]
             and bool(backfill_prev["ready"])
             and len(rb_info["non_draft_entries"]) == 0
-            and all(k == "invoices.journal_entry_id" for k in rb_info["fk_counts"].keys())
+            and all(k in historical_backfill.UNLINKABLE_RULE_BOOKKEEP_FKS for k in rb_info["fk_counts"].keys())
         ),
     }
 
