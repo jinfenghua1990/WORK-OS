@@ -248,3 +248,38 @@
   display: block;
   margin-bottom: 10px;
 }
+
+.invoice-desk {
+  display:grid;
+  grid-template-columns:minmax(0, 46fr) minmax(0, 54fr);
+  grid-template-areas:"paper controls" "footer footer";
+  gap:14px;
+  align-items:start;
+}
+.invoice-desk .desk-paper {grid-area:paper;min-width:0;position:sticky;top:0}
+.invoice-desk .preview-processing-detail {grid-area:controls;min-width:0;margin:0;padding:16px}
+.invoice-desk .preview-processing {grid-area:footer;margin:0;padding:8px 12px}
+.invoice-desk .preview-notice {margin:0 0 6px;gap:8px}
+.invoice-desk .preview-notice span {flex:1;min-width:80px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.invoice-desk:not(.expanded) .invoice-paper-scroll {max-height:calc(100vh - 270px);overflow:auto}
+.invoice-desk:not(.expanded) .invoice-paper {min-width:620px;zoom:.82;padding:14px}
+.invoice-desk:not(.expanded) .invoice-paper-heading {min-height:72px}
+.invoice-desk:not(.expanded) .invoice-paper-table tbody tr:first-child {height:42px}
+.invoice-desk:not(.expanded) .invoice-paper-table :is(td,th) {padding:6px 3px}
+.invoice-desk.expanded {display:block}
+.invoice-desk.expanded .desk-paper {position:static;max-width:1100px;margin:auto}
+.invoice-desk .finance-form {display:grid;gap:12px;min-width:0}
+.finance-form .desk-fields {display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px}
+.finance-form .desk-field {display:grid;gap:5px;min-width:0;color:#44536b}
+.finance-form .desk-field .ant-select {width:100%;min-width:0}
+.finance-form .desk-wide {grid-column:1/-1}
+.finance-form .desk-section {padding-top:12px;border-top:1px solid #e8edf4}
+.finance-form .desk-actions {display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.finance-form .desk-actions strong {margin-right:auto}
+.finance-form .desk-history {background:#f6f9fc;padding:10px 12px;border-radius:6px;overflow-wrap:anywhere}
+@media(max-width:1160px){
+ .invoice-desk {display:flex;flex-direction:column}
+ .invoice-desk .desk-paper,.invoice-desk .preview-processing-detail,.invoice-desk .preview-processing {position:static;width:100%}
+ .invoice-desk:not(.expanded) .invoice-paper-scroll {max-height:40vh}
+}
+@media(max-width:650px){.finance-form .desk-fields {grid-template-columns:minmax(0,1fr)}}

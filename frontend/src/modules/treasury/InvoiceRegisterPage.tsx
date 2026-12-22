@@ -117,6 +117,11 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
   const [failure,setFailure] = useState("");
   const [preview,setPreview] = useState<InvoiceDTO|null>(null);
   const [splitRow,setSplitRow] = useState<InvoiceDTO|null>(null);
+  const deskGuard=useRef({busy:false,dirty:false});
+  function leaveDesk(){
+    return !deskGuard.current.busy&&(!deskGuard.current.dirty||window.confirm("当前有未保存的选择或预览，确定离开这张发票？"));
+  }
+  const [deskVersion,refreshDesk]=useState(0);
   const [face,setFace] = useState<{row:InvoiceDTO;data:InvoicePreviewDTO|null;loading:boolean;error:string}|null>(null);
   const [subjectModalRow,setSubjectModalRow] = useState<InvoiceDTO|null>(null);
   const [previewEntry,setPreviewEntry] = useState<{id:number;entityId:number;period?:string|null}|null>(null);
@@ -230,7 +235,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
       });
       setReload(n=>n+1);
       onNotify(rows.length?`发票 ${row.invoice_no} 归属分配已更新`:"发票归属已撤回");
-      setSplitModal(null);
+      setSplitModal(null);refreshDesk(v=>v+1);
     }catch(e){
       setSplitModal(prev=>prev?{...prev,saving:false,error:e instanceof Error?e.message:"保存归属失败"}:null);
     }
@@ -306,6 +311,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
 
   const faceReqRef = useRef(0);
   async function openFace(row:InvoiceDTO){
+    deskGuard.current={busy:false,dirty:false};
     const reqId = ++faceReqRef.current;
     setFace({row,data:null,loading:true,error:""});
     try{
@@ -758,16 +764,20 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
       </div>
       {batchError&&<Alert style={{marginTop:12}} type="error" showIcon message={batchError}/>}
     </Modal>
-    {face&&<InvoicePreview data={face.data} loading={face.loading} error={face.error} close={()=>setFace(null)}
-      project={businessName(face.row.business_line_id)}
-      processing={direction==="input"?<InvoiceProcessingPanel key={face.row.id} id={face.row.id} entityId={face.row.entity_id}
+    {face&&<InvoicePreview key={face.row.id} data={face.data} loading={face.loading} error={face.error} close={()=>{if(!leaveDesk())return;faceReqRef.current++;setFace(null)}}
+      project=""
+      processing={<InvoiceProcessingPanel onGuard={(busy,dirty)=>{deskGuard.current={busy,dirty}}} direction={direction} onSplit={()=>void openSplit(face.row)} key={face.row.id+"-"+deskVersion} id={face.row.id} entityId={face.row.entity_id}
         invoiceNo={face.row.invoice_no} canWrite={canWrite} onChanged={()=>setReload(n=>n+1)}
-        onCloud={setSubjectModalRow} onVoucher={(id,entity,period)=>setPreviewEntry({id,entityId:entity,period})}/>:undefined}
+        onCloud={setSubjectModalRow} onVoucher={(id,entity,period)=>setPreviewEntry({id,entityId:entity,period})}/>}
       actions={<>
         {face.row.evidence_file_id&&<a href={`/api/v1/evidence/files/${face.row.evidence_file_id}/download`} target="_blank" rel="noreferrer">下载归档原件</a>}
         {face.row.import_batch_id&&<Button size="small" onClick={()=>onNavigate(`/evidence/imports?batch=${face.row.import_batch_id}`)}>导入批次</Button>}
         <Button size="small" onClick={()=>setPreview(face.row)}>台账明细</Button>
-        <Button size="small" type="primary" onClick={()=>setFace(null)}>关闭</Button>
+        {([-1,1] as const).map(step=>{
+          const pos=data.items.findIndex(x=>x.id===face.row.id);
+          const next=pos<0?undefined:data.items[pos+step];
+          return <Button key={step} size="small" disabled={!next} onClick={()=>{if(next&&leaveDesk()){setSplitRow(next);void openFace(next)}}}>{step<0?"上一张":"下一张"}</Button>
+        })}
       </>}/>}
     <JournalVoucherPreviewModal entryId={previewEntry?.id??null} entityId={previewEntry?.entityId} period={previewEntry?.period} onClose={()=>setPreviewEntry(null)}/>
     <InvoiceVoucherSubjectModal
@@ -776,7 +786,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
       accountOptions={accountOptions}
       canWrite={canWrite}
       onClose={()=>setSubjectModalRow(null)}
-      onSaved={()=>setReload(n=>n+1)}
+      onSaved={()=>{setReload(n=>n+1);refreshDesk(v=>v+1)}}
       onNotify={onNotify}
       onOpenVoucher={periodYm=>onNavigate(`/yct/accounting?tab=journals${periodYm?`&period=${periodYm}`:""}`)}
     />

@@ -159,7 +159,7 @@ function Sources({sources}:{sources:Source[]}){
   </details>)}</>
 }
 
-export function BatchDraft({rows,reload}:{rows:(Row&{total:string})[];reload:()=>Promise<void>}){
+export function BatchDraft({rows,reload,single}:{single?:{account?:number;party?:number};rows:(Row&{total:string})[];reload:()=>Promise<void>}){
   const [open,setOpen]=useState(false),[busy,setBusy]=useState(false),[err,setErr]=useState("");
   const [choices,setChoices]=useState<Choice[]>([]);
   const [info,setInfo]=useState<Record<number,{items:Detail[];projects:Option[];bank:Option[]}>>({});
@@ -180,13 +180,13 @@ export function BatchDraft({rows,reload}:{rows:(Row&{total:string})[];reload:()=
   }
   async function pick(ids:number[]){
     if(ids.length>50)throw Error("每次最多合并 50 张发票");
-    const next={...info};
+    const next:typeof info=single?{}:{...info};
     for(const id of ids)if(!next[id])next[id]=await apiFetch<typeof info[number]>(route+"input-details/"+id);
     setInfo(next);setPreview(undefined);
     setChoices(ids.map(id=>{
       const r=eligible.find(x=>x.id===id)!;
       const supplier=partyOptions("supplier",r.entity_id).filter(x=>x.label===r.counterparty_name);
-      return choices.find(c=>c.id===id)??{id,version:r.version,mode:"supplier",detail:{},party_id:r.party_id??(supplier.length===1?supplier[0].value:undefined)};
+      return (single?undefined:choices.find(c=>c.id===id))??{id,version:r.version,mode:"supplier",detail:{},account_id:single?.account,party_id:r.party_id??single?.party??(supplier.length===1?supplier[0].value:undefined)};
     }));
   }
   async function save(){
@@ -197,16 +197,18 @@ export function BatchDraft({rows,reload}:{rows:(Row&{total:string})[];reload:()=
   const selectProps={showSearch:true,optionFilterProp:"label",style:{width:240},disabled:busy};
   return <>
     {rows.length>0&&!rows[0].voucher_batch_enabled?<Alert type="warning" showIcon message="后端尚未更新，重启服务后可按品目或合并制单"/>:
-    <Button type="primary" disabled={!eligible.length} onClick={()=>run(async()=>{
+    <Button type={single?"default":"primary"} disabled={!eligible.length||busy} onClick={()=>run(async()=>{
       setOpen(true);setPreview(undefined);setChoices([]);setInfo({});setAccounts([]);setParties([]);
       const [a,p]=await Promise.all([l2Api.accounts(),l1Api.parties()]);setAccounts(a);setParties(p)
-    })}>按品目 / 合并制单</Button>}
-    <Modal width={960} open={open} title="进项制单 · 同主体同月份" onCancel={()=>!busy&&setOpen(false)}
-      confirmLoading={busy} okButtonProps={{disabled:!choices.length}} okText={preview?"确认生成草稿":"预览合并分录"} onOk={()=>run(save)}>
+      if(single) await pick([eligible[0].id]);
+    })}>{single?"付款 / 垫付 / 按明细制单":"按品目 / 合并制单"}</Button>}
+    <Modal width={960} open={open} title={single?"结算方式与明细制单":"进项制单 · 同主体同月份"} onCancel={()=>!busy&&setOpen(false)}
+      confirmLoading={busy} okButtonProps={{disabled:busy||!choices.length}} okText={preview?"确认生成草稿":single?"预览分录":"预览合并分录"} onOk={()=>run(save)}>
       <Space direction="vertical" style={{width:"100%"}}>
-        <Alert type="info" message="从当前列表选票。先确认抵扣状态和供应商，已报销或已记账的费用请勿重复制单。"/>
+        {single&&<span className="muted">此方式按明细生成摘要，请在分录预览中核对。已报销或已记账的费用请勿重复制单。</span>}
+        {!single&&<><Alert type="info" message="从当前列表选票。先确认抵扣状态和供应商，已报销或已记账的费用请勿重复制单。"/>
         <Select mode="multiple" showSearch optionFilterProp="label" style={{width:"100%"}} disabled={busy} placeholder="选择已完整分配的进项发票"
-          value={choices.map(c=>c.id)} onChange={ids=>run(()=>pick(ids))} options={eligible.map(r=>({value:r.id,label:r.issue_date+" · "+r.invoice_no+" · "+r.counterparty_name+" · ¥"+r.total}))}/>
+          value={choices.map(c=>c.id)} onChange={ids=>run(()=>pick(ids))} options={eligible.map(r=>({value:r.id,label:r.issue_date+" · "+r.invoice_no+" · "+r.counterparty_name+" · ¥"+r.total}))}/></>}
         {choices.map(c=>{
           const r=rows.find(x=>x.id===c.id);
           if(!r)return null;
@@ -221,7 +223,7 @@ export function BatchDraft({rows,reload}:{rows:(Row&{total:string})[];reload:()=
               <Select {...selectProps} value={c.mode} options={Object.entries(modes).map(([value,label])=>({value,label}))} onChange={mode=>change(c,{mode,creditor:undefined,tx_id:undefined})}/>
               {["employee","other"].includes(c.mode)&&<Select {...selectProps} placeholder="选择垫付方" value={c.creditor} options={partyOptions(c.mode,r.entity_id)} onChange={creditor=>change(c,{creditor})}/>}
               {c.mode==="bank"&&<Select {...selectProps} placeholder="选择已上传的付款流水" options={info[c.id].bank} value={c.tx_id} onChange={tx_id=>change(c,{tx_id})}/>}
-              {shared?<Select {...selectProps} placeholder={r.allocations.length>1?"公共分摊部分科目":"整票费用科目"} options={costs} value={c.account_id} onChange={account_id=>change(c,{account_id,detail:{}})}/>:<span>沿用项目领取或采购入库科目</span>}
+              {shared?<Select {...selectProps} placeholder={r.allocations.length>1?"公共分摊部分科目":"整票费用科目"} options={costs} value={c.account_id} onChange={account_id=>change(c,{account_id,detail:{}})}/>:<span>{c.account_id?"已选科目 · "+accounts.find(a=>a.id===c.account_id)?.name:"沿用项目领取或采购入库科目"}</span>}
             </Space></div>
             {projects.length>=2&&<div style={{marginBottom:10}}>
               <Button size="small" disabled={busy||shares.length>=30}

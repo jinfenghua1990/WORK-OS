@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { Button, Modal, Space, Tag } from "antd";
 import type { InvoicePreviewDTO, InvoicePreviewLineDTO } from "../../shared/api/l3";
 import "./invoice-preview.css";
@@ -65,8 +66,13 @@ export function InvoicePreview({
   actions?: React.ReactNode;
   processing?: React.ReactNode;
 }) {
+  const [large,setLarge]=useState(false);
+  if(!loading&&!data&&processing)return <Modal open centered onCancel={close} maskClosable={false} footer={null} width={820} title="发票与财务处理">
+    <p role="alert">{error||"票面暂不可用，请核对原始文件。"}</p>
+    {processing}<Space wrap style={{marginTop:12}}>{actions}</Space>
+  </Modal>;
   return (
-    <Modal open onCancel={close} footer={null} width={1120} title="发票模拟预览" destroyOnClose className="invoice-preview-modal">
+    <Modal open centered maskClosable={false} onCancel={close} footer={null} width={processing?"min(96vw, 1560px)":1060} title={processing?"发票与财务处理":"发票模拟预览"} destroyOnClose className="invoice-preview-modal">
       {loading ? (
         <p>正在读取原始文件…</p>
       ) : error ? (
@@ -74,10 +80,12 @@ export function InvoicePreview({
       ) : !data ? (
         <p>无法读取发票明细，请检查原始文件。</p>
       ) : (
-        <div className="invoice-preview">
+        <div className={processing ? "invoice-preview invoice-desk"+(large?" expanded":"") : "invoice-preview"}>
+          <section className="desk-paper">
           <div className="preview-notice">
             <strong>模拟票面 · 非税务原件</strong>
-            <span>{data.restored ? `根据原始 Excel 数据还原，原始文件：${data.source}` : "根据发票台账明细还原"}</span>
+            {processing&&<Button size="small" onClick={()=>setLarge(!large)}>{large?"恢复分屏":"放大票面"}</Button>}
+            <span title={data.source}>{data.restored ? `根据原始 Excel 数据还原，原始文件：${data.source}` : "根据发票台账明细还原"}</span>
           </div>
           <div className="invoice-paper-scroll">
             <article className="invoice-paper" aria-label="发票模拟票面">
@@ -174,10 +182,11 @@ export function InvoicePreview({
               </div>
             )}
           </div>
+          </section>
           <div className="preview-processing">
             <Tag color={data.record.is_red ? "red" : "blue"}>{data.record.is_red ? "红字发票" : "财务加工"}</Tag>
-            <span>项目归属：{project || "待归属"}</span>
-            <Space style={{ marginLeft: "auto" }}>{actions}</Space>
+            {project&&<span>项目归属：{project}</span>}
+            <Space wrap style={{ marginLeft: "auto" }}>{actions}</Space>
           </div>
           {processing && <div className="preview-processing-detail">{processing}</div>}
         </div>
