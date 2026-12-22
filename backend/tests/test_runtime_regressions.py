@@ -93,10 +93,20 @@ def test_authenticated_monitor_shows_production_runtime_without_connection_detai
     monkeypatch.setattr("app.core.capacity.get_raw_engine", lambda _: raw_engine)
     app = create_app(settings)
     db = Mock()
-    db.execute.return_value.one.side_effect = [("18.1", "42 MB", 42_000_000), (0, 0), (0, None)]
-    db.execute.return_value.fetchall.return_value = []
-    db.execute.return_value.scalar.return_value = 0
-    monkeypatch.setattr("app.main.check_db_health", lambda _: (True, "0034_advance_split"))
+    db.execute.return_value.mappings.return_value.one.return_value = {
+        "db_version": "18.1",
+        "db_size": "42 MB",
+        "db_size_bytes": 42_000_000,
+        "conn_total": 0,
+        "conn_active": 0,
+        "conn_idle": 0,
+        "import_batches_total": 0,
+        "import_batches_attention": 0,
+        "pending_approvals": 0,
+        "audit_logs_total": 0,
+        "latest_audit_at": None,
+        "revision": "0034_advance_split",
+    }
     app.dependency_overrides[get_db] = lambda: db
     with TestClient(app) as client:
         assert client.get("/api/v1/system/monitor").status_code == 401

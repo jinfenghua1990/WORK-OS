@@ -57,9 +57,16 @@ export function CockpitPage({ onNavigate }: { onNavigate: (path: string) => void
     void l1Api.roadmap().then(r => setStages(r.stages), reportError);
     void loadMonitor();
     const timer = window.setInterval(() => {
-      void loadMonitor();
+      if (document.visibilityState === "visible") void loadMonitor();
     }, 30000);
-    return () => window.clearInterval(timer);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void loadMonitor();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, [loadMonitor]);
 
   const runtime = monitor?.runtime;

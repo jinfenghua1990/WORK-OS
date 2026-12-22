@@ -75,7 +75,7 @@ def test_health_and_roadmap_against_postgres_test_db(caplog) -> None:
                             records.append(entry)
                 return records[-1]
 
-            assert latest_metrics("/api/v1/health")["sql_count"] == 2
+            assert latest_metrics("/api/v1/health")["sql_count"] == 1
 
             roadmap_res = client.get("/api/v1/meta/roadmap")
             assert roadmap_res.status_code == 200
@@ -116,7 +116,7 @@ def test_health_and_roadmap_against_postgres_test_db(caplog) -> None:
                     1, "monitor", "Monitor", None, frozenset({"owner"}), None
                 )
                 monitor_res = client.get("/api/v1/system/monitor")
-                assert latest_metrics("/api/v1/system/monitor")["sql_count"] == 6
+                assert latest_metrics("/api/v1/system/monitor")["sql_count"] == 1
                 for prefix in ("foundation", "evidence", "ledger", "treasury", "coffee", "projects", "analytics"):
                     mod_res = client.get(f"/api/v1/{prefix}/status")
                     assert mod_res.status_code == 200

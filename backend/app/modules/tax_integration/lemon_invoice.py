@@ -14,6 +14,7 @@ and valid LemonClaw authentication is available. Never logs or embeds full API k
 from __future__ import annotations
 
 import calendar
+import hashlib
 import json
 import os
 import re
@@ -27,6 +28,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.cache import get_or_set
 from app.core.config import get_settings
 from app.core.errors import AppError
 from app.modules.foundation.service import write_audit_log
@@ -250,10 +252,20 @@ def get_dashboard_summary(
 # 2. CLI runner & context management (reuses lemon_read._lock)
 # ---------------------------------------------------------------------------
 
-def _run_cli(args: list[str], payload: dict[str, Any] | None = None, stdin_text: str | None = None) -> dict[str, Any]:
+def _run_cli(args: list[str], payload: dict[str, Any] | None = None, stdin_text: str | None = None, *, _bypass_cache: bool = False) -> dict[str, Any]:
     cfg = get_settings()
     if not cfg.lemonclaw_launcher_path or not Path(cfg.lemonclaw_launcher_path).is_file():
         raise AppError("LEMON_UNAVAILABLE", "本机 LemonClaw Skill 启动器不可用", status_code=503)
+    if args == ["auth", "status"] and not _bypass_cache:
+        # Status checks are read-only and spawn the launcher process; cache the
+        # outcome so every open page does not pay the CLI/network round trip.
+        fingerprint = json.dumps([
+            cfg.lemonclaw_launcher_path,
+            bool(getattr(cfg, "lemonclaw_api_key", None)),
+            getattr(cfg, "lemonclaw_invoice_eiscid", None),
+        ], sort_keys=True)
+        key = "lemon:auth_status:" + hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()[:16]
+        return dict(get_or_set(key, 30.0, lambda: _run_cli(args, payload, stdin_text, _bypass_cache=True)))
     input_data = stdin_text if stdin_text is not None else (json.dumps(payload, ensure_ascii=False) if payload is not None else None)
     try:
         result = subprocess.run(
@@ -262,7 +274,7 @@ def _run_cli(args: list[str], payload: dict[str, Any] | None = None, stdin_text:
             capture_output=True,
             text=True,
             encoding="utf-8",
-            timeout=90,
+            timeout=15 if args == ["auth", "status"] else 90,
             env={**os.environ, "PYTHONUTF8": "1"},
         )
         raw_out = (result.stdout or "").strip()

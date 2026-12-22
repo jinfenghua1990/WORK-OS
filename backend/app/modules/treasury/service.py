@@ -6,7 +6,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import Numeric, String, cast, func, literal, null, or_, select, union_all
 from sqlalchemy.orm import Session
 
 from app.core.cache import get_or_set
@@ -111,6 +111,21 @@ def _get_currency_map(db: Session) -> dict[str, int]:
         return tuple((c.code, c.minor_unit) for c in db.execute(select(Currency)).scalars().all())
 
     return dict(get_or_set("treasury:currency_map", 300.0, load))
+
+
+def _get_account_maps(db: Session) -> tuple[dict[int, tuple[str, str]], dict[str, str]]:
+    # Chart of accounts is small, slowly changing reference data. Page loads
+    # need both id and code lookups for every register row.
+    def load() -> tuple[tuple[int, str, str], ...]:
+        return tuple(
+            (int(aid), str(code), str(name))
+            for aid, code, name in db.execute(select(Account.id, Account.code, Account.name)).all()
+        )
+
+    rows = get_or_set("treasury:account_maps", 60.0, load)
+    by_id = {aid: (code, name) for aid, code, name in rows}
+    by_code = {code: name for _, code, name in rows}
+    return by_id, by_code
 
 
 def _parse_iso_date(val: str | None) -> date | None:
@@ -3377,37 +3392,57 @@ def serialize_invoices(db: Session, rows: list[Invoice]) -> list[InvoiceOut]:
             )
         )
 
-    link_sums = dict(
-        db.execute(
-            select(InvoiceSubledgerLink.invoice_id, func.coalesce(func.sum(InvoiceSubledgerLink.linked_amount), 0))
-            .where(InvoiceSubledgerLink.invoice_id.in_(inv_ids))
-            .group_by(InvoiceSubledgerLink.invoice_id)
-        ).all()
-    )
-    bound_ids = set(
-        db.execute(
-            select(PersonalAdvanceItem.invoice_id).where(
-                PersonalAdvanceItem.invoice_id.in_(inv_ids),
-                PersonalAdvanceItem.is_active_binding.is_(True),
-            )
-        ).scalars().all()
-    )
+    # One round trip resolves linked-subledger totals, active advance binding
+    # flags and red-invoice offsets for the page.
+    combined = [
+        select(
+            literal("link").label("kind"),
+            InvoiceSubledgerLink.invoice_id.label("invoice_id"),
+            func.coalesce(func.sum(InvoiceSubledgerLink.linked_amount), 0).label("amount"),
+            cast(null(), String).label("ref"),
+        )
+        .where(InvoiceSubledgerLink.invoice_id.in_(inv_ids))
+        .group_by(InvoiceSubledgerLink.invoice_id),
+        select(
+            literal("bound").label("kind"),
+            PersonalAdvanceItem.invoice_id.label("invoice_id"),
+            cast(null(), Numeric).label("amount"),
+            cast(null(), String).label("ref"),
+        )
+        .where(
+            PersonalAdvanceItem.invoice_id.in_(inv_ids),
+            PersonalAdvanceItem.is_active_binding.is_(True),
+        ),
+    ]
     blue_ids = [r.id for r in rows if not r.is_red]
-    red_refs_map: dict[int, list[str]] = {}
-    red_sum_map: dict[int, Decimal] = {}
     if blue_ids:
-        red_rows = db.execute(
-            select(Invoice.original_invoice_id, Invoice.invoice_no, Invoice.total_amount).where(
+        combined.append(
+            select(
+                literal("red").label("kind"),
+                Invoice.original_invoice_id.label("invoice_id"),
+                func.abs(Invoice.total_amount).label("amount"),
+                Invoice.invoice_no.label("ref"),
+            ).where(
                 Invoice.original_invoice_id.in_(blue_ids),
                 Invoice.is_red.is_(True),
                 Invoice.tax_status != "void",
             )
-        ).all()
-        for orig_id, red_no, red_amt in red_rows:
-            if orig_id is None:
-                continue
-            red_refs_map.setdefault(orig_id, []).append(red_no)
-            red_sum_map[orig_id] = red_sum_map.get(orig_id, Decimal("0")) + abs(Decimal(red_amt))
+        )
+    link_sums: dict[int, Decimal] = {}
+    bound_ids: set[int] = set()
+    red_refs_map: dict[int, list[str]] = {}
+    red_sum_map: dict[int, Decimal] = {}
+    for kind, inv_id, amount, ref in db.execute(union_all(*combined)).all():
+        if inv_id is None:
+            continue
+        inv_id = int(inv_id)
+        if kind == "link":
+            link_sums[inv_id] = amount
+        elif kind == "bound":
+            bound_ids.add(inv_id)
+        else:
+            red_refs_map.setdefault(inv_id, []).append(ref)
+            red_sum_map[inv_id] = red_sum_map.get(inv_id, Decimal("0")) + abs(Decimal(amount))
 
     out: list[InvoiceOut] = []
     for r in rows:

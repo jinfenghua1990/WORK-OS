@@ -189,6 +189,7 @@ def ensure_period_open(db: Session, entity_id: int, target_date: date) -> Accoun
 # ---------------------------------------------------------------------------
 
 def create_account(db: Session, payload: AccountCreateRequest, actor: CurrentUser) -> Account:
+    from app.core.cache import invalidate as invalidate_cache
     code = payload.code.strip()
     if is_forbidden(code):
         raise AppError("INVALID_ACCOUNT_STANDARD", f"小企业会计准则禁止使用科目 {code}", status_code=400)
@@ -221,6 +222,7 @@ def create_account(db: Session, payload: AccountCreateRequest, actor: CurrentUse
     )
     db.commit()
     db.refresh(acc)
+    invalidate_cache("treasury:account_maps")
     return acc
 
 

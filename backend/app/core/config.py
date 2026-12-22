@@ -63,6 +63,9 @@ class Settings(BaseSettings):
     raw_db_enabled: bool = False
     raw_db_pool_size: int = Field(default=2, ge=1, le=20)
     raw_db_max_overflow: int = Field(default=2, ge=0, le=20)
+    raw_db_pool_timeout: float = Field(default=15, gt=0, le=120)
+    raw_db_pool_recycle: int = Field(default=-1, ge=-1)
+    raw_db_pool_pre_ping: bool = True
     storage_backend: Literal["local", "r2"] = "local"
     evidence_max_upload_bytes: int = Field(default=64 * 1024 * 1024, ge=1024)
     local_storage_root: Path = Path("./.local/storage")

@@ -4,6 +4,7 @@ from collections.abc import Generator
 from time import perf_counter
 
 from sqlalchemy import Engine, MetaData, create_engine, event, text
+from sqlalchemy.engine import make_url
 from sqlalchemy.pool import QueuePool
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
@@ -56,6 +57,17 @@ def _record_sql(context, failed: bool = False) -> None:
 def build_engine(database_url: str) -> Engine:
     """Create a PostgreSQL engine without weakening stale-connection checks."""
     settings = get_settings()
+    connect_args: dict[str, object] = {}
+    if make_url(database_url).get_backend_name() == "postgresql":
+        # The local runtime reaches Supabase through a high-latency tunnel.
+        # Keep idle TCP sessions alive so the pool does not have to pay the
+        # multi-second TLS/authentication handshake on every request burst.
+        connect_args = {
+            "keepalives": 1,
+            "keepalives_idle": 30,
+            "keepalives_interval": 10,
+            "keepalives_count": 5,
+        }
     result = create_engine(
         database_url,
         poolclass=TimedQueuePool,
@@ -65,6 +77,7 @@ def build_engine(database_url: str) -> Engine:
         pool_timeout=settings.db_pool_timeout,
         pool_recycle=settings.db_pool_recycle,
         pool_use_lifo=settings.db_pool_use_lifo,
+        connect_args=connect_args,
         future=True,
     )
 
@@ -112,3 +125,32 @@ def check_db_health(db: Session) -> tuple[bool, str | None]:
         )
     ).scalar_one_or_none()
     return True, revision
+
+
+def health_snapshot(db: Session) -> tuple[str | None, dict[str, str] | None]:
+    """Resolve connectivity, Alembic revision and baseline metadata in one round trip."""
+    row = db.execute(
+        text(
+            """
+            SELECT
+                (SELECT version_num FROM alembic_version LIMIT 1) AS revision,
+                meta.app_version, meta.schema_epoch, meta.base_currency
+            FROM (SELECT 1 AS anchor) AS anchor
+            LEFT JOIN (
+                SELECT app_version, schema_epoch, base_currency
+                FROM system_meta
+                ORDER BY id
+                LIMIT 1
+            ) AS meta ON TRUE
+            """
+        )
+    ).mappings().one()
+    meta = None
+    if row["app_version"] is not None:
+        meta = {
+            "app_version": str(row["app_version"]),
+            "schema_epoch": str(row["schema_epoch"]),
+            "base_currency": str(row["base_currency"]),
+        }
+    revision = row["revision"]
+    return (str(revision) if revision is not None else None), meta

@@ -146,29 +146,58 @@ def money_dict(r):
 def register_cache(db, invoices):
     """Request-scoped prefetch for the register. No cached data on write paths."""
     from collections import defaultdict
+    from types import SimpleNamespace
     from app.modules.projects.models import ExhibitionInvoiceLink
-    from app.modules.coffee.invoice_pool import coffee_cap_expression, coffee_used_expression, coffee_requires_claim
     ids = [inv.id for inv in invoices]
     groups, children = defaultdict(list), defaultdict(list)
-    allocations_page = rows(db, select(alloc).where(alloc.c.invoice_id.in_(ids),
-        alloc.c.active.is_(True)).order_by(alloc.c.id))
-    for a in allocations_page:
-        groups[a["invoice_id"]].append(a)
+    alloc_columns = [column.name for column in alloc.columns]
+    claim_count = (
+        select(func.count())
+        .select_from(classify)
+        .where(classify.c.allocation_id == alloc.c.id, classify.c.active.is_(True))
+        .correlate(alloc)
+        .scalar_subquery()
+    )
+    # Resolve allocations, business lines, active-claim presence and coffee
+    # pool quantities in one round trip instead of four separate lookups.
+    page_rows = db.execute(
+        select(
+            alloc,
+            BusinessLine.id.label("line_id"),
+            BusinessLine.code.label("line_code"),
+            BusinessLine.name.label("line_name"),
+            claim_count.label("claim_count"),
+            coffee_requires_claim().label("coffee_required"),
+            coffee_cap_expression().label("coffee_cap"),
+            coffee_used_expression().label("coffee_used"),
+        )
+        .join(BusinessLine, BusinessLine.id == alloc.c.business_line_id)
+        .join(Invoice, Invoice.id == alloc.c.invoice_id)
+        .where(alloc.c.invoice_id.in_(ids), alloc.c.active.is_(True))
+        .order_by(alloc.c.id)
+    ).mappings().all()
+    allocations_page = []
+    lines = {}
+    coffee = {}
+    has_claims = False
+    for row in page_rows:
+        allocation = {name: row[name] for name in alloc_columns}
+        allocations_page.append(allocation)
+        groups[allocation["invoice_id"]].append(allocation)
+        line_id = int(row["line_id"])
+        if line_id not in lines:
+            lines[line_id] = SimpleNamespace(id=line_id, code=row["line_code"], name=row["line_name"])
+        if row["claim_count"]:
+            has_claims = True
+        if row["coffee_required"]:
+            coffee[allocation["invoice_id"]] = "claimed" if row["coffee_used"] >= row["coffee_cap"] else "unclaimed"
     claims = rows(db, select(classify).where(classify.c.active.is_(True),
-        classify.c.allocation_id.in_([a["id"] for a in allocations_page])).order_by(classify.c.id)) if groups else []
+        classify.c.allocation_id.in_([a["id"] for a in allocations_page])).order_by(classify.c.id)) if has_claims else []
     for c in claims:
         children[c["allocation_id"]].append(c)
     links = {l.claim_id:l for l in db.scalars(select(ExhibitionInvoiceLink).where(
         ExhibitionInvoiceLink.claim_id.in_([c["id"] for c in claims])))} if claims else {}
     users = {c["created_by"] for c in claims} | {l.payer_user_id for l in links.values()}
-    lines = {l.id:l for l in db.scalars(select(BusinessLine).where(
-        BusinessLine.id.in_({a["business_line_id"] for a in allocations_page})))} if groups else {}
-    coffee = {}
-    if any(l.code=="coffee" for l in lines.values()):
-        for iid, cap, used in db.execute(select(Invoice.id,coffee_cap_expression(),coffee_used_expression())
-                .join(alloc,alloc.c.invoice_id==Invoice.id).where(Invoice.id.in_(ids),
-                alloc.c.active.is_(True),coffee_requires_claim())):
-            coffee[iid] = "claimed" if used >= cap else "unclaimed"
     return dict(groups=groups,children=children,links=links,lines=lines,coffee=coffee,
         invoices={inv.id:inv for inv in invoices},
         users={u.id:u for u in db.scalars(select(User).where(User.id.in_(users)))} if users else {},

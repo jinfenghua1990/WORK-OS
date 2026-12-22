@@ -21,6 +21,21 @@ from typing import Any
 
 _LOCK = threading.Lock()
 _STORE: dict[str, tuple[float, Any]] = {}
+# A page load can fire many requests at once. Without a per-key lock, every
+# request that misses the cache would run the same expensive loader (for
+# example, a remote session-profile query) in parallel. Keep one loader per
+# key and let the other callers reuse its result.
+_KEY_LOCKS: dict[str, threading.RLock] = {}
+_KEY_LOCKS_GUARD = threading.Lock()
+
+
+def _key_lock(key: str) -> threading.RLock:
+    with _KEY_LOCKS_GUARD:
+        lock = _KEY_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _KEY_LOCKS[key] = lock
+        return lock
 
 
 def get(key: str) -> Any | None:
@@ -44,10 +59,16 @@ def get_or_set(key: str, ttl_seconds: float, loader: Callable[[], Any]) -> Any:
     cached = get(key)
     if cached is not None:
         return cached
-    value = loader()
-    if value is not None:
-        set(key, value, ttl_seconds)
-    return value
+    lock = _key_lock(key)
+    with lock:
+        # Another request may have populated the entry while we waited.
+        cached = get(key)
+        if cached is not None:
+            return cached
+        value = loader()
+        if value is not None:
+            set(key, value, ttl_seconds)
+        return value
 
 
 def invalidate(*prefixes: str) -> None:

@@ -18,7 +18,9 @@ from app.modules.foundation.schemas import UserOut
 # A short-lived per-process cache avoids one remote DB round trip on every API
 # call. Writes that revoke sessions, change roles or disable users invalidate
 # the relevant keys immediately; other workers see the change within the TTL.
-SESSION_PROFILE_TTL_SECONDS = 15.0
+# The cache is single-flight (see app.core.cache.get_or_set), so a burst of
+# requests after expiry performs one validation instead of one per request.
+SESSION_PROFILE_TTL_SECONDS = 60.0
 
 
 @dataclass(frozen=True)

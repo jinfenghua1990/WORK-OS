@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 from typing import Literal
-from .account_choices import choices, save_choices
+from .account_choices import choices, save_choices, ACTION as ACCOUNT_CHOICE_ACTION
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from pydantic import BaseModel
@@ -16,7 +16,8 @@ from app.modules.ledger import service as ledger_service
 from app.modules.ledger.schemas import ApprovalRequestOut
 from app.modules.treasury import service, invoice_import as invoice_import_service, invoice_preview
 from app.modules.evidence.router import get_storage
-from app.modules.evidence.invoice_projection import invoice_display_fields
+from app.modules.evidence.invoice_projection import DISPLAY_KEY, invoice_display_fields
+from app.modules.evidence.models import ImportStagedRow
 from app.core.storage import StorageBackend
 from app.modules.foundation.models import Entity
 from app.modules.treasury.models import (
@@ -387,32 +388,53 @@ def invoice_register(
             "自动" if i.id in historical_auto or suggest_invoice_account(direction,names.get(i.id,[]),i.invoice_type or "").get("matched_rule") else "待确认") == subject_state]
         filters.append(Invoice.id.in_(matched))
     active = select(alloc.c.id).where(alloc.c.invoice_id==Invoice.id,alloc.c.active.is_(True)).exists()
-    # A correlated EXISTS subquery re-runs the allocation probe for every
-    # invoice row, which is the single most expensive statement on this route
-    # (~700ms over the remote pooler). Resolve the active-allocation invoice
-    # ids once and aggregate from that instead.
-    scope_filter = and_(*filters) if filters else true()
-    allocated_scope_ids = set(
-        db.execute(
-            select(alloc.c.invoice_id)
-            .select_from(alloc)
-            .join(Invoice, Invoice.id == alloc.c.invoice_id)
-            .where(alloc.c.active.is_(True), scope_filter)
-        ).scalars()
-    )
-    scope_total = db.execute(select(func.count(Invoice.id)).where(*filters)).scalar_one()
-    unassigned = scope_total - len(allocated_scope_ids)
+    scope_total, allocated_total = db.execute(
+        select(
+            func.count(func.distinct(Invoice.id)),
+            func.count(func.distinct(alloc.c.invoice_id)),
+        )
+        .select_from(Invoice)
+        .outerjoin(alloc, and_(alloc.c.invoice_id == Invoice.id, alloc.c.active.is_(True)))
+        .where(*filters)
+    ).one()
+    scope_total = int(scope_total or 0)
+    unassigned = scope_total - int(allocated_total or 0)
     total = unassigned if assignment == "unassigned" else scope_total - unassigned if assignment == "recorded" else scope_total
     if assignment == "unassigned":
         filters.append(~active)
     elif assignment == "recorded":
         filters.append(active)
-    rows = db.execute(select(Invoice).where(*filters).order_by(Invoice.issue_date.desc(), Invoice.id.desc())
-                      .offset((page - 1) * page_size).limit(page_size)).scalars().all()
+    display_col = (
+        select(ImportStagedRow.normalized_data[DISPLAY_KEY])
+        .where(
+            ImportStagedRow.batch_id == Invoice.import_batch_id,
+            ImportStagedRow.source_key == Invoice.invoice_no,
+        )
+        .order_by(ImportStagedRow.id.desc())
+        .limit(1)
+        .correlate(Invoice)
+        .scalar_subquery()
+    )
+    page_rows = db.execute(
+        select(Invoice, Entity.name, display_col)
+        .select_from(Invoice)
+        .join(Entity, Entity.id == Invoice.entity_id)
+        .where(*filters)
+        .order_by(Invoice.issue_date.desc(), Invoice.id.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    ).all()
+    rows = [row[0] for row in page_rows]
     if not rows:
         return {"items": [], "total": total, "scope_total": scope_total,
                 "unassigned": unassigned, "page": page, "page_size": page_size}
-    raw_fields_by_invoice = invoice_display_fields(db, rows, storage)
+    entity_names = {int(row[0].entity_id): row[1] for row in page_rows}
+    prefetched_displays = {
+        (row[0].import_batch_id, row[0].invoice_no): row[2]
+        for row in page_rows
+        if row[0].import_batch_id is not None and isinstance(row[2], dict)
+    }
+    raw_fields_by_invoice = invoice_display_fields(db, rows, storage, prefetched=prefetched_displays)
     # Batch enrichment (zero N+1 queries): reuse serialized invoice_lines, accounts, linked vouchers, optional accounting_account_id
     serialized_invoices = service.serialize_invoices(db, list(rows))
     page_inv_ids = [row.id for row in rows]
@@ -420,42 +442,65 @@ def invoice_register(
         int(inv.id): [str(ln.item_name) for ln in dto.lines if ln.item_name]
         for inv, dto in zip(rows, serialized_invoices)
     }
-    acc_by_id: dict[int, tuple[str, str]] = {}
-    acc_by_code: dict[str, str] = {}
-    for aid, acode, aname in db.execute(select(Account.id, Account.code, Account.name)).all():
-        acc_by_id[int(aid)] = (str(acode), str(aname))
-        acc_by_code[str(acode)] = str(aname)
     has_acc_col = has_invoice_account_column(db)
-    override_acc_map: dict[int, int] = {}
-    if has_acc_col and page_inv_ids:
-        for iid, aid in db.execute(
-            text("SELECT id, accounting_account_id FROM invoices WHERE id = ANY(:ids) AND accounting_account_id IS NOT NULL"),
-            {"ids": page_inv_ids},
-        ).all():
-            override_acc_map[int(iid)] = int(aid)
-    override_acc_map.update(choices(db, "invoice", page_inv_ids))
+    acc_by_id, acc_by_code = service._get_account_maps(db)
+    override_acc_map: dict[int, int | None] = {}
+    if page_inv_ids:
+        branches = []
+        if has_acc_col:
+            branches.append(
+                "SELECT 'column' AS kind, id::text AS invoice_id, accounting_account_id::bigint AS account_id "
+                "FROM invoices WHERE id = ANY(:ids) AND accounting_account_id IS NOT NULL"
+            )
+        branches.append(
+            "SELECT 'choice' AS kind, resource_id AS invoice_id, "
+            "(after_snapshot->>'account_id')::bigint AS account_id FROM ("
+            "SELECT DISTINCT ON (resource_id) resource_id, after_snapshot FROM audit_logs "
+            "WHERE action = :action AND resource_type = 'invoice' AND resource_id = ANY(:sids) "
+            "ORDER BY resource_id, id DESC) latest"
+        )
+        column_map: dict[int, int] = {}
+        choice_map: dict[int, int | None] = {}
+        combined_params = {
+            "ids": page_inv_ids,
+            "sids": [str(i) for i in page_inv_ids],
+            "action": ACCOUNT_CHOICE_ACTION,
+        }
+        for kind, iid, aid in db.execute(text(" UNION ALL ".join(branches)), combined_params).all():
+            if kind == "choice":
+                choice_map[int(iid)] = int(aid) if aid is not None else None
+            elif aid is not None:
+                column_map[int(iid)] = int(aid)
+        override_acc_map.update(column_map)
+        override_acc_map.update(choice_map)
     je_ids = sorted({int(row.journal_entry_id) for row in rows if row.journal_entry_id is not None})
     je_info_map: dict[int, dict[str, object]] = {}
     if je_ids:
-        for jid, jno, jst, jpy in db.execute(
-            select(JournalEntry.id, JournalEntry.entry_no, JournalEntry.status, JournalEntry.period_ym)
+        je_rows = db.execute(
+            select(
+                JournalEntry.id,
+                JournalEntry.entry_no,
+                JournalEntry.status,
+                JournalEntry.period_ym,
+                JournalLine.account_id,
+            )
+            .outerjoin(JournalLine, JournalLine.entry_id == JournalEntry.id)
             .where(JournalEntry.id.in_(je_ids))
-        ).all():
-            je_info_map[int(jid)] = {
-                "entry_no": str(jno),
-                "status": str(jst),
-                "period_ym": str(jpy),
-                "primary_code": None,
-                "primary_name": None,
-            }
-        # Pick primary non-VAT / non-settlement account from linked journal lines
-        for jid, aid in db.execute(
-            select(JournalLine.entry_id, JournalLine.account_id)
-            .where(JournalLine.entry_id.in_(je_ids))
-            .order_by(JournalLine.entry_id, JournalLine.line_no)
-        ).all():
+            .order_by(JournalEntry.id, JournalLine.line_no)
+        ).all()
+        for jid, jno, jst, jpy, aid in je_rows:
             info = je_info_map.get(int(jid))
-            if not info:
+            if info is None:
+                info = {
+                    "entry_no": str(jno),
+                    "status": str(jst),
+                    "period_ym": str(jpy),
+                    "primary_code": None,
+                    "primary_name": None,
+                    "subjects": {},
+                }
+                je_info_map[int(jid)] = info
+            if aid is None:
                 continue
             pair = acc_by_id.get(int(aid))
             if not pair:
@@ -463,7 +508,7 @@ def invoice_register(
             code, name = pair
             if code.startswith(("2221", "2241", "1002", "1001", "2202", "2203", "3103")):
                 continue
-            info.setdefault("subjects", {})[code] = name
+            info["subjects"][code] = name
             info["primary_code"] = code
             info["primary_name"] = name
         for info in je_info_map.values():
@@ -477,9 +522,9 @@ def invoice_register(
     snapshot_hints = {}
     for owner_id, group in groupby(sorted(rows, key=lambda r:r.entity_id), key=lambda r:r.entity_id):
         group_rows = list(group)
-        owner = db.get(Entity, owner_id)
+        owner_name = entity_names.get(int(owner_id))
         try:
-            snapshot = read_subject_snapshot(owner_id, owner.name, db=db) if owner else None
+            snapshot = read_subject_snapshot(owner_id, owner_name, db=db) if owner_name else None
         except (ValueError, OSError):
             snapshot = None
         if snapshot:

@@ -7,6 +7,7 @@ import json
 
 from sqlalchemy import BigInteger, CheckConstraint, Column, MetaData, String, Table, create_engine, select
 from sqlalchemy.dialects.postgresql import JSONB, insert
+from sqlalchemy.engine import make_url
 from app.core.deployment_targets import checked_url, same_database, supabase_project, validate_raw_cleanup_target
 from app.core.config import get_settings
 
@@ -45,14 +46,32 @@ def target_url(settings=None):
 
 
 @lru_cache(maxsize=4)
-def _engine(url, pool_size, overflow):
-    return create_engine(url, pool_pre_ping=True, pool_size=pool_size, max_overflow=overflow,
-                         pool_timeout=15, hide_parameters=True, connect_args={"connect_timeout": 5})
+def _engine(url, pool_size, overflow, pool_pre_ping=True, pool_recycle=-1, pool_timeout=15):
+    connect_args: dict[str, object] = {"connect_timeout": 5}
+    if make_url(url).get_backend_name() == "postgresql":
+        # Raw evidence lives in a second remote PostgreSQL database; keep idle
+        # TCP sessions alive so chunk reads do not pay a fresh TLS/auth setup.
+        connect_args.update({
+            "keepalives": 1,
+            "keepalives_idle": 30,
+            "keepalives_interval": 10,
+            "keepalives_count": 5,
+        })
+    return create_engine(url, pool_pre_ping=pool_pre_ping, pool_size=pool_size, max_overflow=overflow,
+                         pool_timeout=pool_timeout, pool_recycle=pool_recycle,
+                         hide_parameters=True, connect_args=connect_args)
 
 
 def get_raw_engine(settings=None):
     settings = settings or get_settings()
-    return _engine(target_url(settings), settings.raw_db_pool_size, settings.raw_db_max_overflow)
+    return _engine(
+        target_url(settings),
+        settings.raw_db_pool_size,
+        settings.raw_db_max_overflow,
+        settings.raw_db_pool_pre_ping,
+        settings.raw_db_pool_recycle,
+        settings.raw_db_pool_timeout,
+    )
 
 
 def get_raw_cleanup_engine(settings=None):

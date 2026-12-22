@@ -23,9 +23,11 @@ def client_for(roles, database):
     )
     return TestClient(app)
 
-def mock_result(*, count=None, rows=None):
+def mock_result(*, count=None, rows=None, one=None):
     result = Mock()
     result.scalar_one.return_value = count
+    result.one.return_value = one
+    result.all.return_value = rows or []
     scalar_result = MagicMock()
     scalar_result.all.return_value = rows or []
     scalar_result.__iter__.return_value = iter(rows or [])
@@ -36,7 +38,7 @@ def mock_result(*, count=None, rows=None):
 def test_register_direction_scope_and_page(direction):
     db = Mock()
     db.execute.side_effect = [
-        mock_result(rows=list(range(11))), mock_result(count=20),
+        mock_result(one=(20, 11)),
         mock_result(rows=[]),
     ]
     with client_for(["finance_clerk"], db) as c:
