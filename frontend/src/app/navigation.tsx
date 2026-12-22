@@ -66,6 +66,7 @@ export interface NavDomain {
   defaultPath: string;
   badge?: number;
   group: NavGroup;
+  hiddenInTopBar?: boolean;
   sections: NavSection[];
 }
 
@@ -737,6 +738,7 @@ export const NAV_DOMAINS: NavDomain[] = [
     icon: ic(BookOutlined),
     defaultPath: "/accounting/overview",
     group: "finance",
+    hiddenInTopBar: true,
     sections: [
       {
         title: "一、总览与建账",

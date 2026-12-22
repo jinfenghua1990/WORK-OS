@@ -242,7 +242,9 @@ function AuthenticatedWorkbench({
 
   const currentItem = useMemo(() => findNavItem(location.pathname), [location.pathname]);
   const currentDomain = useMemo(() => findDomainByPath(
-    isYctShortcut(location.pathname, location.search) ? "/yct/overview" : location.pathname
+    isYctShortcut(location.pathname, location.search) || location.pathname.startsWith("/accounting/")
+      ? "/yct/overview"
+      : location.pathname
   ), [location.pathname, location.search]);
 
   useEffect(() => {
@@ -465,9 +467,9 @@ function AuthenticatedWorkbench({
           </div>
 
           <nav className="wos-l1-nav" aria-label="一级导航">
-            {NAV_DOMAINS.map((d, i) => {
+            {NAV_DOMAINS.filter((d) => !d.hiddenInTopBar).map((d, i, visibleDomains) => {
               const active = d.key === currentDomain.key;
-              const prev = NAV_DOMAINS[i - 1];
+              const prev = visibleDomains[i - 1];
               const newGroup = prev && prev.group !== d.group;
               return (
                 <Fragment key={d.key}>
