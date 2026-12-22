@@ -68,10 +68,10 @@ def validate_live_runtime(settings):
         raw = checked_url(settings.raw_database_url)
         if same_database(business, raw):
             raise ValueError("Self-hosted mode requires distinct business and raw databases")
-    else:
-        business_ref, raw_ref = APPROVED_SUPABASE_PROJECTS
-        supabase_url(settings.database_url, business_ref)
-        supabase_url(settings.raw_database_url, raw_ref)
+        return
+    business_ref, raw_ref = APPROVED_SUPABASE_PROJECTS
+    supabase_url(settings.database_url, business_ref)
+    supabase_url(settings.raw_database_url, raw_ref)
     if (settings.storage_backend != "r2"
             or settings.r2_bucket != "work-os-production"
             or (settings.r2_endpoint_url or "").rstrip("/") !=
