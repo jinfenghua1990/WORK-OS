@@ -398,6 +398,7 @@ function AuthenticatedWorkbench({
       case "/accounting/setup":
       case "/accounting/vouchers":
       case "/accounting/voucher-templates":
+        return <Navigate replace to="/yct/accounting?tab=monthly-bookkeep" />;
       case "/accounting/cashier":
       case "/accounting/ar-ap":
       case "/accounting/invoices":
