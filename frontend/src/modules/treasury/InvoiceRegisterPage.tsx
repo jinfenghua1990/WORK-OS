@@ -577,7 +577,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
               <Button size="small" onClick={()=>void openSplit(splitRow)}>分配业务线</Button>
             )}
             <Button size="small" onClick={()=>setSubjectModalRow(splitRow)}>AI推荐科目</Button>
-            <Button size="small" onClick={()=>onNavigate("/yct/finance?tab=bank")}>联查银行流水</Button>
+            <Button size="small" onClick={()=>onNavigate("/treasury/bank")}>联查银行流水</Button>
             {splitRow.journal_entry_id&&(
               <Button size="small" onClick={()=>setPreviewEntry({id:splitRow.journal_entry_id!,entityId:splitRow.entity_id,period:splitRow.journal_entry_period_ym})}>
                 联查凭证 {splitRow.journal_entry_no||`#${splitRow.journal_entry_id}`}
@@ -641,12 +641,32 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
           ...(showSubject?[{title:heading("account","会计科目"),width:columnWidths.account,
             render:(_:unknown,r:InvoiceDTO)=>{
               const booked=r.journal_entry_id
-                ? (r.journal_entry_status==="posted"?"已过账 · ":"关联凭证 · ")+(r.booked_account_code??"")+" "+(r.booked_account_name??"")
-                : r.accounting_account_code ? "已指定 · "+r.accounting_account_code+" "+(r.accounting_account_name??"") : "";
+                ? (r.journal_entry_status==="posted"?"已过账 · ":"关联凭证 · ")+(r.booked_account_code?`${r.booked_account_code} ${r.booked_account_name??""}`:"多科目")
+                : r.accounting_account_code ? `已指定 · ${r.accounting_account_code} ${r.accounting_account_name??""}` : "";
               const cloud=r.cloud_subject_snapshot;
-              const reference=cloud?.subjects?.length ? "柠檬云凭证" : cloud?.group_match ? "柠檬云汇总待核对" : "";
+              const isAuxiliary=(code?:string)=>!code||/^(2221|2241|1002|1001|2202|2203|3103)/.test(code);
+              const pickPrimary=(list?:Array<{subject_code?:string;subject_name?:string}>)=>{
+                const seen=new Map<string,string>();
+                for(const x of list??[]){
+                  const c=(x.subject_code??"").trim();
+                  if(!c||isAuxiliary(c)) continue;
+                  const n=(x.subject_name??"").trim();
+                  seen.set(c, n.startsWith(c)?n:`${c} ${n}`.trim());
+                }
+                return Array.from(seen.values());
+              };
+              const cloudSubjects=pickPrimary(cloud?.subjects?.length ? cloud.subjects : cloud?.linked_voucher_lines);
+              const reference=cloudSubjects.length===1
+                ? `已记账 · ${cloudSubjects[0]}`
+                : cloudSubjects.length>1
+                  ? `已记账 · 多科目（${cloudSubjects.length}）`
+                  : cloud?.subjects?.length || cloud?.voucher_context?.length
+                    ? "已记账 · 柠檬云凭证"
+                    : cloud?.group_match ? "已记账 · 汇总凭证" : "";
+              const display=booked||reference||"未指定";
+              const tip=booked||(cloudSubjects.length?`已记账科目：${cloudSubjects.join(" / ")}`:reference)||"未指定";
               return <div style={{display:"flex",alignItems:"center",gap:4}}>
-                <span style={{flex:1,minWidth:0,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}} title={booked||reference||"未指定"}>{booked||reference||"未指定"}</span>
+                <span style={{flex:1,minWidth:0,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",color:display==="未指定"?"#8c8c8c":undefined}} title={tip}>{display}</span>
                 <Button type="link" size="small" onClick={(e)=>{e.stopPropagation();setSubjectModalRow(r)}}>AI推荐科目</Button>
               </div>;
             }}]:[]),
