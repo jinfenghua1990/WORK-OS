@@ -74,7 +74,7 @@ def seed(db,code):
 @pytest.mark.parametrize("code",["shared","exhibition","coffee"])
 def test_invoice_to_bank(db,code):
     seed(db,code)
-    opts=DraftOptions(version=0,party_id=1,account_id=1,prepare_purchase=code=="coffee")
+    opts=DraftOptions(version=0,party_id=1,account_id=None if code=="coffee" else 1,prepare_purchase=code=="coffee")
     opts.preview=bridge.invoice_expense_draft(1,opts,db,maker)["preview"]
     opts.confirm=True
     bridge.invoice_expense_draft(1,opts,db,maker)
@@ -104,7 +104,7 @@ def test_invoice_to_bank(db,code):
 
 def draft(db, code):
     seed(db,code)
-    options = DraftOptions(version=0, account_id=1, prepare_purchase=True)
+    options = DraftOptions(version=0, account_id=None if code=="coffee" else 1, prepare_purchase=True)
     options.preview = bridge.invoice_expense_draft(1, options, db, maker)["preview"]
     options.confirm = True
     bridge.invoice_expense_draft(1, options, db, maker)
@@ -320,3 +320,10 @@ def test_duplicate_bank_across_invoices(db):
         batch.draft(db,batch.Batch(rows=[dict(id=i,version=0,account_id=1,mode="bank",tx_id=1)
                                          for i in (1,2)]),maker)
     assert db.get(BankTransaction,1).claim_status=="unclaimed"
+
+def test_linked_coffee_purchase_cannot_be_expensed(db):
+    seed(db, "coffee")
+    options = DraftOptions(version=0, account_id=1, prepare_purchase=True)
+    with pytest.raises(AppError, match="发票已关联咖啡采购"):
+        bridge.invoice_expense_draft(1, options, db, maker)
+    assert db.scalar(select(JournalEntry.id)) is None

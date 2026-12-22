@@ -409,6 +409,9 @@ def invoice_register(
         filters.append(active)
     rows = db.execute(select(Invoice).where(*filters).order_by(Invoice.issue_date.desc(), Invoice.id.desc())
                       .offset((page - 1) * page_size).limit(page_size)).scalars().all()
+    if not rows:
+        return {"items": [], "total": total, "scope_total": scope_total,
+                "unassigned": unassigned, "page": page, "page_size": page_size}
     raw_fields_by_invoice = invoice_display_fields(db, rows, storage)
     # Batch enrichment (zero N+1 queries): invoice_lines, accounts, linked vouchers, optional accounting_account_id
     page_inv_ids = [row.id for row in rows]

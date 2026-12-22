@@ -607,10 +607,10 @@ def claim_bank_transaction(
     tx = db.execute(select(BankTransaction).where(BankTransaction.id == tx_id).with_for_update()).scalar_one_or_none()
     if not tx:
         raise AppError("BANK_TX_NOT_FOUND", f"银行流水 ID {tx_id} 不存在", status_code=404)
-    if tx.journal_entry_id:
-        raise AppError("SOURCE_LOCKED", "流水已关联凭证，请先核对原凭证", status_code=409)
     if tx.claim_status != "unclaimed":
         raise AppError("BANK_TX_ALREADY_CLAIMED", f"该银行流水当前状态为 {tx.claim_status}，不可重复认领", status_code=409)
+    if tx.journal_entry_id:
+        raise AppError("SOURCE_LOCKED", "流水已关联凭证，请先核对原凭证", status_code=409)
 
     mode = payload.resolved_mode
     if mode not in ACCOUNTING_MODES:
