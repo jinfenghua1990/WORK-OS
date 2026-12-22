@@ -11,7 +11,8 @@ import {
   SafetyCertificateOutlined,
   SwapOutlined,
 } from "@ant-design/icons";
-import { Modal } from "antd";
+import { Descriptions, Modal, Space, Table, Tag } from "antd";
+import { SplitDetailLayout } from "../../shared/components/SplitDetailLayout";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { localTodayISO } from "../../shared/utils/date";
 import {
@@ -494,6 +495,7 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
     setLocalCreate(open);
   }
   const [busy, setBusy] = useState(false);
+  const [splitJournal, setSplitJournal] = useState<JournalEntryItem | null>(null);
 
   // Create form state
   const [entryType, setEntryType] = useState<"manual" | "opening">("manual");
@@ -830,8 +832,66 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
           </form>
       </Modal>
 
+      <SplitDetailLayout
+        open={!!splitJournal}
+        storageKey="workos.journals.splitHeight"
+        defaultHeight={250}
+        onClose={() => setSplitJournal(null)}
+        title={
+          splitJournal ? (
+            <Space size={8} wrap>
+              <span>凭证分录预览</span>
+              <span className="mono">{splitJournal.entry_no}</span>
+              <Tag color={splitJournal.status === "posted" ? "success" : splitJournal.status === "reversed" ? "default" : "warning"}>
+                {splitJournal.status === "posted" ? "已过账锁定" : splitJournal.status === "reversed" ? "已红冲" : "草稿"}
+              </Tag>
+              <span style={{ fontWeight: 400, color: "#64748b" }}>
+                {splitJournal.entry_date}（{splitJournal.period_ym}） · 借 ¥{splitJournal.total_base_debit} / 贷 ¥{splitJournal.total_base_credit}
+              </span>
+            </Space>
+          ) : "凭证分录预览"
+        }
+        extra={
+          splitJournal?.evidence_file_id ? (
+            <a href={`/api/v1/evidence/files/${splitJournal.evidence_file_id}/download`} target="_blank" rel="noreferrer">
+              下载关联原件 #{splitJournal.evidence_file_id}
+            </a>
+          ) : undefined
+        }
+        detail={
+          splitJournal && (
+            <Space direction="vertical" size={8} style={{ display: "flex" }}>
+              <Descriptions size="small" column={4} bordered>
+                <Descriptions.Item label="凭证号">{splitJournal.entry_no}</Descriptions.Item>
+                <Descriptions.Item label="日期 / 期间">{splitJournal.entry_date}（{splitJournal.period_ym}）</Descriptions.Item>
+                <Descriptions.Item label="类型">{splitJournal.entry_type}</Descriptions.Item>
+                <Descriptions.Item label="本位币合计">
+                  <strong>借 ¥{splitJournal.total_base_debit} / 贷 ¥{splitJournal.total_base_credit}</strong>
+                </Descriptions.Item>
+                <Descriptions.Item label="摘要" span={4}>{splitJournal.description}</Descriptions.Item>
+              </Descriptions>
+              <Table
+                size="small"
+                rowKey="id"
+                pagination={false}
+                dataSource={splitJournal.lines}
+                columns={[
+                  { title: "行号", dataIndex: "line_no", width: 56 },
+                  { title: "科目", width: 220, render: (_: unknown, ln: JournalEntryItem["lines"][number]) => `${ln.account_code} ${ln.account_name}` },
+                  { title: "往来单位", dataIndex: "party_name", width: 150, render: (v?: string | null) => v || "—" },
+                  { title: "币种", dataIndex: "currency_code", width: 64 },
+                  { title: "借方 (本位币)", dataIndex: "base_debit", align: "right", width: 120, render: (v: string) => Number(v) > 0 ? <strong>¥{v}</strong> : "—" },
+                  { title: "贷方 (本位币)", dataIndex: "base_credit", align: "right", width: 120, render: (v: string) => Number(v) > 0 ? <strong>¥{v}</strong> : "—" },
+                  { title: "行摘要", dataIndex: "memo", render: (v?: string | null) => v || "—" },
+                ]}
+              />
+            </Space>
+          )
+        }
+      >
+        {({ bottomHeight }) => (
       <div className="card">
-        <div className="wos-table-wrap">
+        <div className="wos-table-wrap" style={{ maxHeight: `calc(100vh - ${220 + bottomHeight}px)`, overflow: "auto" }}>
           <table className="wos-table">
             <thead>
               <tr>
@@ -851,7 +911,11 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
                 </tr>
               ) : (
                 journals.map((je) => (
-                  <tr key={je.id}>
+                  <tr
+                    key={je.id}
+                    onClick={() => setSplitJournal(je)}
+                    style={splitJournal?.id === je.id ? { background: "#e8f2ff", cursor: "pointer" } : { cursor: "pointer" }}
+                  >
                     <td>
                       <div className="cell-primary mono">{je.entry_no}</div>
                       <div className="cell-sub mono">
@@ -960,6 +1024,8 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
           </table>
         </div>
       </div>
+        )}
+      </SplitDetailLayout>
     </div>
   );
 }
