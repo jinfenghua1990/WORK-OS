@@ -55,8 +55,19 @@ def _load_business_line_names(db: Session) -> dict[int, str]:
     return {int(r[0]): str(r[1]) for r in rows}
 
 
+_INVOICE_ACCOUNT_COLUMN_CACHE: set[str] = set()
+
+
 def has_invoice_account_column(db: Session) -> bool:
     """Runtime guard: check whether additive migration 0057 column exists on invoices."""
+    bind = db.get_bind()
+    cache_key = ""
+    if bind is not None:
+        url = getattr(bind, "url", None) or getattr(getattr(bind, "engine", None), "url", None)
+        if url is not None:
+            cache_key = f"{url.drivername}://{url.host}:{url.port}/{url.database}"
+            if cache_key in _INVOICE_ACCOUNT_COLUMN_CACHE:
+                return True
     val = db.execute(
         text(
             """
@@ -68,7 +79,10 @@ def has_invoice_account_column(db: Session) -> bool:
             """
         )
     ).scalar()
-    return bool(val)
+    found = bool(val)
+    if found and cache_key:
+        _INVOICE_ACCOUNT_COLUMN_CACHE.add(cache_key)
+    return found
 
 
 def suggest_invoice_account(direction: str, item_names: list[str], invoice_type: str) -> dict[str, Any]:
