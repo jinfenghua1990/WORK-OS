@@ -1,5 +1,5 @@
 # Run the local Work-OS backend outside the terminal that launched it.
-# Registered as scheduled task "WorkOS-V2-Backend-8380"; can also be run manually.
+# Manual/alternative launcher; the logon task "WorkOS-8086-Backend" uses scripts\run-backend.cmd.
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot

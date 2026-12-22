@@ -10,7 +10,7 @@ def test_refresh_is_local_8086_only(monkeypatch):
     monkeypatch.delenv('K_SERVICE', raising=False)
     settings = SimpleNamespace(app_env='production', app_host='127.0.0.1', app_port=8086)
     assert local_runtime(settings)
-    settings.app_port = 8380
+    settings.app_port = 8087
     assert not local_runtime(settings)
     settings.app_port = 8086
     monkeypatch.setenv('K_SERVICE', 'work-os')

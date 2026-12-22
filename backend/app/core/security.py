@@ -12,11 +12,8 @@ SESSION_TTL_HOURS = 24 * 7
 def session_cookie_name(request) -> str:
     # Use the listening socket, independent of the client-supplied Host header.
     server = request.scope.get("server")
-    if server and server[0] in ("127.0.0.1", "::1"):
-        if server[1] in (8086, 18086, 18087, 18088):
-            return "workos_8086_session"
-        if server[1] == 8380:
-            return "workos_8380_session"
+    if server and server[0] in ("127.0.0.1", "::1") and server[1] in (8086, 18086, 18087, 18088):
+        return "workos_8086_session"
     return SESSION_COOKIE_NAME
 
 

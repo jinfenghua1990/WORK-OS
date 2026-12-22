@@ -27,7 +27,7 @@ Work-OS 2.0 是集团级多业务财务与经营管理模块化单体平台：
 | 数据库 | PostgreSQL（正式 Supabase 双库为 17.12，详见 §5） | 本机程序与 Cloud Run 使用同一对正式 Supabase；仅 CI 使用临时测试库 |
 | 对象存储 | Cloudflare R2 | 本机及 Cloud Run 使用同一正式 R2；本地文件适配器仅用于隔离测试 |
 | 自动化测试 | Pytest + Playwright | 隔离测试库 `workos_v2_test` |
-| 容器部署 | Docker（单端口统一对外 `8380`） | 本机开发与正式上线统一使用 `8380`（彻底隔离旧系统 `8082`） |
+| 容器部署 | Docker（单端口统一对外 `8086`） | 本机开发与 Docker 本机部署统一使用 `8086`（彻底隔离旧系统 `8082`） |
 
 ---
 
@@ -120,7 +120,7 @@ Windows 本机只运行程序，使用与 Cloud Run 完全相同的正式 Supaba
 | Supabase Business | 正式业务库：日常查询、采购、销售、库存、财务核算、成本和利润 |
 | Supabase Originals | 原始数据层：完整未加工解析行、凭证追溯与重新计算 |
 | Cloudflare R2 | 完整原始文件及附件；沿用现有配置 |
-| Windows 本机 | 本机运行程序，端口 8380，与 Cloud Run 共用正式云端数据；代码本地开发，数据库测试由 CI 隔离运行 |
+| Windows 本机 | 本机运行程序，端口 8086，与 Cloud Run 共用正式云端数据；代码本地开发，数据库测试由 CI 隔离运行 |
 | GitHub | 代码版本及开发规范管理，不存放业务数据或数据库密钥 |
 | Neon | 暂停使用，不作为目标运行依赖；暂不删除旧库 |
 | Hetzner CX23 | 优先运行 ALSVID 独立站，不作为 WORK-OS 默认运行入口 |
