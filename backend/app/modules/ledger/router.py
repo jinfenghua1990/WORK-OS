@@ -497,16 +497,32 @@ class MonthlyBookkeepApplyIn(BaseModel):
     entity_id: int = 1
     period_ym: str = Field(min_length=7, max_length=7)
     rebuild_drafts: bool = False
+    vat_pending_mode: str = Field(default="deduct", pattern="^(deduct|defer)$")
+
+
+@router.get("/monthly-bookkeep/todo-summary")
+def monthly_bookkeep_todo_summary_route(
+    entity_id: int = Query(default=1),
+    _: CurrentUser = Depends(require_roles(*LEDGER_READ_ROLES)),
+    db: Session = Depends(get_db),
+) -> dict:
+    return monthly_bookkeeper.get_todo_summary(db, entity_id=entity_id)
 
 
 @router.get("/monthly-bookkeep/preview")
 def preview_monthly_bookkeep_route(
     entity_id: int = Query(default=1),
     period_ym: str = Query(...),
+    vat_pending_mode: str = Query(default="deduct", pattern="^(deduct|defer)$"),
     _: CurrentUser = Depends(require_roles(*LEDGER_READ_ROLES)),
     db: Session = Depends(get_db),
 ) -> dict:
-    preview = monthly_bookkeeper.preview_monthly_bookkeep(db, entity_id=entity_id, period_ym=period_ym)
+    preview = monthly_bookkeeper.preview_monthly_bookkeep(
+        db,
+        entity_id=entity_id,
+        period_ym=period_ym,
+        vat_pending_mode=vat_pending_mode,
+    )
     comparison = monthly_bookkeeper.compare_with_lemon_period(db, entity_id=entity_id, period_ym=period_ym)
     return {"preview": preview, "comparison": comparison}
 
@@ -525,4 +541,5 @@ def apply_monthly_bookkeep_route(
         actor_username=actor.username,
         ip_address=actor.ip_address,
         rebuild_drafts=payload.rebuild_drafts,
+        vat_pending_mode=payload.vat_pending_mode,
     )

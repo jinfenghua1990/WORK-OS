@@ -1,6 +1,6 @@
 export const accountingTabs = [
   { key: "journals", label: "凭证与总分类账" },
-  { key: "monthly-bookkeep", label: "月度规则做账（科目+项目）" },
+  { key: "monthly-bookkeep", label: "待处理与月度智能做账" },
   { key: "historical", label: "历史凭证核对" },
   { key: "books", label: "完整科目余额表与明细账" },
   { key: "trial", label: "科目发生额试算表" },

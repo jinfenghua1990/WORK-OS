@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Alert, Button, Card, Col, Input, Popconfirm, Row, Select, Space, Statistic, Table, Tabs, Tag, Typography } from "antd";
+import { Alert, Badge, Button, Card, Col, Input, Popconfirm, Row, Segmented, Select, Space, Statistic, Table, Tabs, Tag, Typography } from "antd";
 import { apiFetch } from "../../shared/api/client";
 import { l1Api, type EntityItem } from "../../shared/api/l1";
 
@@ -22,7 +22,37 @@ type VoucherItem = {
   total_credit: string;
   source_invoice_ids: number[];
   source_bank_ids: number[];
+  needs_confirmation?: boolean;
   lines: VoucherLine[];
+};
+
+type ReadinessIssue = {
+  key: string;
+  severity: "blocker" | "confirm" | "info";
+  category: string;
+  title: string;
+  count: number;
+  amount?: string | null;
+  detail: string;
+  target_path: string | null;
+  action_label: string;
+};
+
+type SkippedInvoice = {
+  reason: string;
+  direction?: string;
+  invoice_ids: number[];
+  counterparty: string;
+  amount: string;
+  note: string;
+};
+
+type SkippedBankTxn = {
+  reason: string;
+  bank_ids: number[];
+  counterparty: string;
+  amount: string;
+  note: string;
 };
 
 type ProjectSummaryRow = {
@@ -55,11 +85,31 @@ type PreviewPayload = {
     entity_id: number;
     period_ym: string;
     prior_template_period: string | null;
+    prior_template_source?: "posted_ledger" | "historical_vouchers" | null;
+    vat_pending_mode?: "deduct" | "defer";
+    readiness_level: "blocked" | "confirm" | "ready";
+    blocker_count: number;
+    confirm_count: number;
     voucher_count: number;
     total_debit: string;
     total_credit: string;
-    skipped_invoices: { reason: string; invoice_ids: number[]; counterparty: string; amount: string; note: string }[];
+    skipped_invoices: SkippedInvoice[];
+    skipped_bank_txns?: SkippedBankTxn[];
+    incomplete?: boolean;
+    issues: ReadinessIssue[];
     warnings: string[];
+    stats?: {
+      input_total: number;
+      input_ready: number;
+      output_total: number;
+      output_ready: number;
+      bank_total: number;
+      bank_auto: number;
+      passenger_eticket_deduct_count: number;
+      passenger_eticket_deduct_tax: string;
+      pending_special_vat_count: number;
+      pending_special_vat_tax: string;
+    };
     project_summary: ProjectSummaryRow[];
     vouchers: VoucherItem[];
   };
@@ -72,6 +122,17 @@ type PreviewPayload = {
     match_rate_pct: number;
     rows: ComparisonRow[];
   };
+};
+
+type TodoSummary = {
+  entity_id: number;
+  period_ym: string;
+  open_periods: string[];
+  readiness_level: "blocked" | "confirm" | "ready";
+  blocker_count: number;
+  confirm_count: number;
+  total_issue_count: number;
+  voucher_count: number;
 };
 
 type ApplyResult = {
@@ -88,10 +149,33 @@ type ApplyResult = {
   total_credit: string;
 };
 
+const READINESS_META = {
+  blocked: {
+    type: "error" as const,
+    tagColor: "error",
+    label: "红灯 · 缺少关键资料",
+    desc: "下方有必须补齐的红灯阻塞项（如未分配项目、未识别银行流水或未知明细科目），暂不自动结转损益。请先点“前往处理”补齐后重新体检。",
+  },
+  confirm: {
+    type: "warning" as const,
+    tagColor: "warning",
+    label: "黄灯 · 可预览并生成草稿（待核对）",
+    desc: "全部红灯项已清空，已自动生成含结转损益的完整草稿凭证；仍有少量需月度确认项（如工资/社保沿用上月模板、待认证专票或季末结转提醒），核对无误即可写入草稿并过账。",
+  },
+  ready: {
+    type: "success" as const,
+    tagColor: "success",
+    label: "绿灯 · 资料齐全可直接做账",
+    desc: "本期票据、银行流水与项目维度全部齐备，可直接写入草稿凭证并在“凭证与总分类账”审核过账。",
+  },
+};
+
 export default function MonthlyBookkeepPanel({ onNavigate }: { onNavigate?: (target: string) => void }) {
   const [entities, setEntities] = useState<EntityItem[]>([]);
   const [entityId, setEntityId] = useState<number>();
-  const [periodYm, setPeriodYm] = useState("2026-07");
+  const [periodYm, setPeriodYm] = useState("");
+  const [openPeriods, setOpenPeriods] = useState<string[]>([]);
+  const [vatPendingMode, setVatPendingMode] = useState<"deduct" | "defer">("deduct");
   const [loading, setLoading] = useState(false);
   const [applying, setApplying] = useState(false);
   const [error, setError] = useState<string>();
@@ -117,55 +201,95 @@ export default function MonthlyBookkeepPanel({ onNavigate }: { onNavigate?: (tar
   }, []);
 
   const loadPreview = useCallback(
-    async (eid?: number, py?: string) => {
+    async (eid?: number, py?: string, vatMode?: "deduct" | "defer") => {
       const targetEntity = eid ?? entityId;
-      const targetPeriod = (py ?? periodYm).trim() || "2026-07";
-      if (!targetEntity) return;
+      const targetPeriod = (py ?? periodYm).trim();
+      const targetVat = vatMode ?? vatPendingMode;
+      if (!targetEntity || !targetPeriod) return;
       setLoading(true);
       setError(undefined);
       try {
         const qs = new URLSearchParams({
           entity_id: String(targetEntity),
           period_ym: targetPeriod,
+          vat_pending_mode: targetVat,
         });
         const res = await apiFetch<PreviewPayload>(`/api/v1/ledger/monthly-bookkeep/preview?${qs.toString()}`);
         setData(res);
+        window.dispatchEvent(new Event("workos:bookkeep-todo-refresh"));
       } catch (e) {
         setData(undefined);
-        setError(e instanceof Error ? e.message : "加载月度规则做账预览失败");
+        setError(e instanceof Error ? e.message : "加载月度智能做账体检失败");
       } finally {
         setLoading(false);
       }
     },
-    [entityId, periodYm]
+    [entityId, periodYm, vatPendingMode]
   );
 
   useEffect(() => {
-    if (entityId) {
-      void loadPreview(entityId, periodYm);
-    }
+    if (!entityId) return;
+    let active = true;
+    apiFetch<TodoSummary>(`/api/v1/ledger/monthly-bookkeep/todo-summary?entity_id=${entityId}`)
+      .then((summary) => {
+        if (!active) return;
+        setOpenPeriods(summary.open_periods || []);
+        const nextPeriod = periodYm.trim() || summary.period_ym;
+        setPeriodYm(nextPeriod);
+        void loadPreview(entityId, nextPeriod, vatPendingMode);
+      })
+      .catch(() => {
+        if (!active) return;
+        const fallback = periodYm.trim() || "2026-10";
+        setPeriodYm(fallback);
+        void loadPreview(entityId, fallback, vatPendingMode);
+      });
+    return () => {
+      active = false;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [entityId]);
 
-  const handleApply = useCallback(async (rebuild = false) => {
-    if (!entityId) return;
-    const targetPeriod = periodYm.trim() || "2026-07";
-    setApplying(true);
-    setError(undefined);
+  const handleSelectPeriod = (nextPeriod: string) => {
+    setPeriodYm(nextPeriod);
     setApplyResult(undefined);
-    try {
-      const res = await apiFetch<ApplyResult>("/api/v1/ledger/monthly-bookkeep/apply", {
-        method: "POST",
-        body: JSON.stringify({ entity_id: entityId, period_ym: targetPeriod, rebuild_drafts: rebuild }),
-      });
-      setApplyResult(res);
-      await loadPreview(entityId, targetPeriod);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "写入草稿凭证失败");
-    } finally {
-      setApplying(false);
+    void loadPreview(entityId, nextPeriod, vatPendingMode);
+  };
+
+  const handleVatModeChange = (val: "deduct" | "defer") => {
+    setVatPendingMode(val);
+    if (entityId && periodYm.trim()) {
+      void loadPreview(entityId, periodYm, val);
     }
-  }, [entityId, periodYm, loadPreview]);
+  };
+
+  const handleApply = useCallback(
+    async (rebuild = false) => {
+      if (!entityId || !periodYm.trim()) return;
+      const targetPeriod = periodYm.trim();
+      setApplying(true);
+      setError(undefined);
+      setApplyResult(undefined);
+      try {
+        const res = await apiFetch<ApplyResult>("/api/v1/ledger/monthly-bookkeep/apply", {
+          method: "POST",
+          body: JSON.stringify({
+            entity_id: entityId,
+            period_ym: targetPeriod,
+            rebuild_drafts: rebuild,
+            vat_pending_mode: vatPendingMode,
+          }),
+        });
+        setApplyResult(res);
+        await loadPreview(entityId, targetPeriod, vatPendingMode);
+      } catch (e) {
+        setError(e instanceof Error ? e.message : "写入草稿凭证失败");
+      } finally {
+        setApplying(false);
+      }
+    },
+    [entityId, periodYm, vatPendingMode, loadPreview]
+  );
 
   const totalInvRefs = data
     ? data.preview.vouchers.reduce((sum, v) => sum + v.source_invoice_ids.length, 0)
@@ -173,22 +297,34 @@ export default function MonthlyBookkeepPanel({ onNavigate }: { onNavigate?: (tar
   const totalBankRefs = data
     ? data.preview.vouchers.reduce((sum, v) => sum + v.source_bank_ids.length, 0)
     : 0;
+  const issues = data?.preview.issues ?? [];
+  const readiness = data ? READINESS_META[data.preview.readiness_level] : null;
+  const skippedBankTxns = data?.preview.skipped_bank_txns ?? [];
 
   return (
     <Space direction="vertical" size="middle" style={{ display: "flex" }}>
-      <Alert
-        type="info"
-        showIcon
-        message="月度规则做账（科目 + 项目双维度联动）"
-        description="按《小企业会计准则》将已分配业务线/项目的发票（票根）与银行流水自动汇总生成草稿凭证，并将 business_line_id / project_id 写入 journal_lines，同时回填发票与流水的 journal_entry_id 防止重复制证。"
-      />
+      <Card size="small" styles={{ body: { padding: "12px 16px" } }}>
+        <Space direction="vertical" size={8} style={{ width: "100%" }}>
+          <Space wrap align="center" style={{ justifyContent: "space-between", width: "100%" }}>
+            <Typography.Text strong>每月自助做账 5 步标准流程（内置财务引擎，无需外接财务 API）</Typography.Text>
+            <Tag color="blue">小企业会计准则 · 自动科目+项目双维度</Tag>
+          </Space>
+          <Space wrap size={[6, 6]}>
+            <Tag color="processing">1. 导入全月进销项发票 + 完整公户流水</Tag>
+            <Tag color="processing">2. 给发票和银行流水做项目/业务线分类</Tag>
+            <Tag color="processing">3. 在本页点“重新体检”清空全部红灯项</Tag>
+            <Tag color="processing">4. 核对黄灯项（社保变动/专票认证/工资）并生成草稿</Tag>
+            <Tag color="processing">5. 审核过账并月结（季末补录成本/未开票）</Tag>
+          </Space>
+        </Space>
+      </Card>
 
       <Card size="small">
-        <Space wrap>
+        <Space wrap size={[8, 10]}>
           <Select
             value={entityId}
             placeholder="选择经营主体"
-            style={{ minWidth: 240 }}
+            style={{ minWidth: 220 }}
             options={entities.map((e) => ({ value: e.id, label: e.name }))}
             onChange={setEntityId}
           />
@@ -197,43 +333,95 @@ export default function MonthlyBookkeepPanel({ onNavigate }: { onNavigate?: (tar
             <Input
               value={periodYm}
               onChange={(e) => setPeriodYm(e.target.value)}
+              onPressEnter={() => loadPreview()}
               placeholder="YYYY-MM"
-              style={{ width: 120 }}
+              style={{ width: 112 }}
             />
           </Space>
-          <Button type="primary" loading={loading} disabled={!entityId} onClick={() => loadPreview()}>
-            预览规则做账
+          {openPeriods.length > 0 && (
+            <Space size={4} wrap>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>未结期间：</Typography.Text>
+              {openPeriods.slice(0, 6).map((p) => (
+                <Button
+                  key={p}
+                  size="small"
+                  type={periodYm === p ? "primary" : "default"}
+                  onClick={() => handleSelectPeriod(p)}
+                >
+                  {p}
+                </Button>
+              ))}
+            </Space>
+          )}
+          <Button type="primary" loading={loading} disabled={!entityId || !periodYm.trim()} onClick={() => loadPreview()}>
+            重新体检并试算
           </Button>
           <Popconfirm
             title="确认生成草稿并关联票据流水？"
-            description={`将 ${periodYm.trim() || "2026-07"} 规则凭证写入草稿（含项目/业务线辅助维度），并回填未关联发票与流水的 journal_entry_id。`}
+            description={`将 ${periodYm.trim()} 规则凭证写入草稿（含项目/业务线辅助维度），并回填未关联发票与流水的 journal_entry_id。`}
             okText="确认写入"
             cancelText="取消"
-            onConfirm={()=>handleApply(false)}
+            onConfirm={() => handleApply(false)}
           >
-            <Button danger loading={applying} disabled={!entityId || loading || data?.preview.entity_id!==entityId || data.preview.period_ym!==periodYm.trim()}>
-              一键写入草稿并关联票据流水（幂等）
+            <Button
+              danger
+              loading={applying}
+              disabled={
+                !entityId ||
+                loading ||
+                data?.preview.entity_id !== entityId ||
+                data.preview.period_ym !== periodYm.trim() ||
+                !data.preview.voucher_count
+              }
+            >
+              一键写入草稿（幂等）
             </Button>
           </Popconfirm>
-          <Popconfirm title="重建本月全部规则草稿？"
-            description={`将删除并重新生成所选主体 ${periodYm.trim()} 的规则草稿，原草稿的人工修改将丢失。已过账期间或含已过账规则凭证时禁止重建。`}
-            okText="确认重建" cancelText="取消" onConfirm={()=>handleApply(true)}>
-            <Button danger loading={applying} disabled={!entityId || loading || data?.preview.entity_id!==entityId ||
-              data.preview.period_ym!==periodYm.trim() || !data.preview.voucher_count}>重建规则草稿</Button>
+          <Popconfirm
+            title="重建本月全部规则草稿？"
+            description={`将删除并重新生成所选主体 ${periodYm.trim()} 的规则草稿，原草稿的人工修改将丢失。存在红灯项或已过账凭证时禁止重建。`}
+            okText="确认重建"
+            cancelText="取消"
+            onConfirm={() => handleApply(true)}
+          >
+            <Button
+              danger
+              loading={applying}
+              disabled={
+                !entityId ||
+                loading ||
+                data?.preview.entity_id !== entityId ||
+                data.preview.period_ym !== periodYm.trim() ||
+                data.preview.incomplete ||
+                !data.preview.voucher_count
+              }
+            >
+              重建规则草稿
+            </Button>
           </Popconfirm>
-          <Tag color="blue">准则：小企业会计准则</Tag>
         </Space>
-        <Space wrap style={{ marginTop: 10 }}>
-          <Typography.Text type="secondary" style={{ fontSize: 12 }}>快速入口：</Typography.Text>
-          <Button size="small" onClick={() => onNavigate?.("/yct/invoices?tab=input")}>
-            去分配进项发票（票根）
-          </Button>
-          <Button size="small" onClick={() => onNavigate?.("/yct/invoices?tab=assign")}>
-            去发票分配与拆分
-          </Button>
-          <Button size="small" onClick={() => onNavigate?.("/yct/finance?tab=bank")}>
-            去认领银行流水
-          </Button>
+
+        <Space wrap size={[12, 8]} style={{ marginTop: 12, width: "100%", justifyContent: "space-between" }}>
+          <Space size={8} wrap>
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>待认证专票入账口径：</Typography.Text>
+            <Segmented
+              size="small"
+              value={vatPendingMode}
+              onChange={(v) => handleVatModeChange(v as "deduct" | "defer")}
+              options={[
+                { label: "按已认证抵扣 (222100101)", value: "deduct" },
+                { label: "暂挂待认证 (2221020)", value: "defer" },
+              ]}
+            />
+          </Space>
+          <Space wrap size={6}>
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>快捷处理：</Typography.Text>
+            <Button size="small" onClick={() => onNavigate?.("/yct/invoices?tab=assign")}>发票项目分配</Button>
+            <Button size="small" onClick={() => onNavigate?.("/yct/invoices?tab=input")}>进项发票科目</Button>
+            <Button size="small" onClick={() => onNavigate?.("/yct/finance?tab=bank")}>银行流水认领与科目</Button>
+            <Button size="small" onClick={() => onNavigate?.("/yct/accounting?tab=journals")}>凭证审核与过账</Button>
+            <Button size="small" onClick={() => onNavigate?.("/yct/overview?tab=close-readiness")}>关账检查</Button>
+          </Space>
         </Space>
       </Card>
 
@@ -246,18 +434,38 @@ export default function MonthlyBookkeepPanel({ onNavigate }: { onNavigate?: (tar
           closable
           onClose={() => setApplyResult(undefined)}
           message={`规则做账写入完成（${applyResult.period_ym}）`}
-          description={`扫描凭证 ${applyResult.total_vouchers} 张：新增草稿 ${applyResult.created_journals} 张、跳过已存在 ${applyResult.skipped_journals} 张、升级项目维度草稿 ${applyResult.updated_draft_dimensions} 张、回填关联发票 ${applyResult.linked_invoices} 张、回填关联流水 ${applyResult.linked_bank_txns} 笔。`}
+          description={`扫描凭证 ${applyResult.total_vouchers} 张：新增草稿 ${applyResult.created_journals} 张、跳过已存在 ${applyResult.skipped_journals} 张、回填关联发票 ${applyResult.linked_invoices} 张、回填关联流水 ${applyResult.linked_bank_txns} 笔。`}
         />
       )}
 
-      {data && (
+      {data && readiness && (
         <>
+          <Alert
+            type={readiness.type}
+            showIcon
+            message={
+              <Space wrap>
+                <span>{data.preview.period_ym} 数据完整度体检：</span>
+                <Tag color={readiness.tagColor}>{readiness.label}</Tag>
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  红灯阻塞 {data.preview.blocker_count} 项 · 黄灯待确认 {data.preview.confirm_count} 项
+                </Typography.Text>
+              </Space>
+            }
+            description={readiness.desc}
+          />
+
           <Row gutter={[12, 12]}>
             <Col xs={12} md={6} lg={5}>
               <Card size="small">
                 <Statistic title="规则生成凭证" value={data.preview.voucher_count} suffix="张" />
                 <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                   上期模板：{data.preview.prior_template_period || "无"}
+                  {data.preview.prior_template_source === "posted_ledger"
+                    ? "（正式总账）"
+                    : data.preview.prior_template_source === "historical_vouchers"
+                      ? "（历史镜像）"
+                      : ""}
                 </Typography.Text>
               </Card>
             </Col>
@@ -269,83 +477,107 @@ export default function MonthlyBookkeepPanel({ onNavigate }: { onNavigate?: (tar
                 </Typography.Text>
               </Card>
             </Col>
+            <Col xs={12} md={6} lg={5}>
+              <Card size="small">
+                <Statistic title="发票入账覆盖" value={totalInvRefs} suffix="张" />
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  进项 {data.preview.stats?.input_ready ?? 0}/{data.preview.stats?.input_total ?? 0} · 销项 {data.preview.stats?.output_ready ?? 0}/{data.preview.stats?.output_total ?? 0}
+                </Typography.Text>
+              </Card>
+            </Col>
+            <Col xs={12} md={6} lg={5}>
+              <Card size="small">
+                <Statistic title="银行流水自动识别" value={data.preview.stats?.bank_auto ?? totalBankRefs} suffix={`/${data.preview.stats?.bank_total ?? totalBankRefs} 笔`} />
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  关联制证 {totalBankRefs} 笔 · 对冲跳过 {skippedBankTxns.length} 组
+                </Typography.Text>
+              </Card>
+            </Col>
             <Col xs={12} md={6} lg={4}>
               <Card size="small">
-                <Statistic title="关联发票数" value={totalInvRefs} suffix="张" />
-                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                  跳过红冲/对冲 {data.preview.skipped_invoices.length} 组
-                </Typography.Text>
-              </Card>
-            </Col>
-            <Col xs={12} md={6} lg={5}>
-              <Card size="small">
-                <Statistic title="关联银行流水" value={totalBankRefs} suffix="笔" />
-                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                  自动回填 journal_entry_id
-                </Typography.Text>
-              </Card>
-            </Col>
-            <Col xs={12} md={6} lg={5}>
-              <Card size="small">
                 <Statistic
-                  title="柠檬云科目匹配率"
-                  value={data.comparison.has_lemon_mirror ? data.comparison.match_rate_pct : "—"}
-                  suffix={data.comparison.has_lemon_mirror ? "%" : undefined}
+                  title="客运电子客票抵税"
+                  value={data.preview.stats?.passenger_eticket_deduct_tax ?? "0.00"}
+                  prefix="¥"
                 />
                 <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                  {data.comparison.has_lemon_mirror
-                    ? `一致 ${data.comparison.exact_match_accounts} / ${data.comparison.total_accounts} 科目`
-                    : "当期暂无柠檬云镜像"}
+                  已自动拆分 {data.preview.stats?.passenger_eticket_deduct_count ?? 0} 张（9%）
                 </Typography.Text>
               </Card>
             </Col>
           </Row>
 
-          {data.preview.warnings.length > 0 && (
-            <Alert
-              type="warning"
-              showIcon
-              message={`规则预警（${data.preview.warnings.length} 项）`}
-              description={
-                <ul style={{ margin: 0, paddingLeft: 18 }}>
-                  {data.preview.warnings.map((w, i) => (
-                    <li key={i}>{w}</li>
-                  ))}
-                </ul>
-              }
-            />
-          )}
-
           <Tabs
+            defaultActiveKey={issues.length > 0 ? "issues" : "vouchers"}
             items={[
               {
-                key: "projects",
-                label: `分项目/业务线财务汇总 (${data.preview.project_summary.length})`,
-                children: (
-                  <Table<ProjectSummaryRow>
-                    size="small"
-                    rowKey={(r) => String(r.business_line_id ?? "shared")}
-                    pagination={false}
-                    dataSource={data.preview.project_summary}
-                    columns={[
-                      { title: "业务线 / 项目", dataIndex: "business_line_name", width: 160 },
-                      { title: "收入 (5001)", dataIndex: "revenue", align: "right", render: (v: string) => `¥${v}` },
-                      { title: "成本/税金 (5401/5403)", dataIndex: "cost", align: "right", render: (v: string) => `¥${v}` },
-                      { title: "费用 (5602)", dataIndex: "expense", align: "right", render: (v: string) => `¥${v}` },
-                      { title: "库存商品 (1405)", dataIndex: "inventory", align: "right", render: (v: string) => `¥${v}` },
-                      { title: "周转材料 (1411)", dataIndex: "turnover_material", align: "right", render: (v: string) => `¥${v}` },
-                      { title: "进项税额 (222100101)", dataIndex: "input_vat", align: "right", render: (v: string) => `¥${v}` },
-                      {
-                        title: "损益影响",
-                        dataIndex: "net_profit_impact",
-                        align: "right",
-                        render: (v: string) => (
-                          <Typography.Text type={Number(v) >= 0 ? "success" : "danger"}>¥{v}</Typography.Text>
-                        ),
-                      },
-                    ]}
-                  />
+                key: "issues",
+                label: (
+                  <Space size={6}>
+                    <span>待处理问题清单</span>
+                    <Badge
+                      count={issues.length}
+                      showZero
+                      style={{
+                        backgroundColor:
+                          data.preview.blocker_count > 0 ? "#dc2626" : data.preview.confirm_count > 0 ? "#d97706" : "#16a34a",
+                      }}
+                    />
+                  </Space>
                 ),
+                children:
+                  issues.length === 0 ? (
+                    <Alert type="success" showIcon message="本期无待处理问题，全部资料齐全，可直接写入草稿并过账。" />
+                  ) : (
+                    <Table<ReadinessIssue>
+                      size="small"
+                      rowKey={(r) => `${r.severity}-${r.key}`}
+                      pagination={false}
+                      dataSource={issues}
+                      columns={[
+                        {
+                          title: "级别",
+                          dataIndex: "severity",
+                          width: 96,
+                          render: (v: "blocker" | "confirm" | "info") => (
+                            <Tag color={v === "blocker" ? "error" : v === "confirm" ? "warning" : "processing"}>
+                              {v === "blocker" ? "红灯阻塞" : v === "confirm" ? "黄灯确认" : "提示"}
+                            </Tag>
+                          ),
+                        },
+                        { title: "环节", dataIndex: "category", width: 96 },
+                        { title: "待处理事项", dataIndex: "title", width: 220 },
+                        {
+                          title: "数量/金额",
+                          width: 120,
+                          render: (_: unknown, r: ReadinessIssue) => (
+                            <Space direction="vertical" size={0}>
+                              <span>{r.count} 项</span>
+                              {r.amount && <Typography.Text type="secondary" style={{ fontSize: 12 }}>¥{r.amount}</Typography.Text>}
+                            </Space>
+                          ),
+                        },
+                        { title: "说明与处理建议", dataIndex: "detail" },
+                        {
+                          title: "操作",
+                          width: 112,
+                          render: (_: unknown, r: ReadinessIssue) =>
+                            r.target_path ? (
+                              <Button
+                                size="small"
+                                type={r.severity === "blocker" ? "primary" : "default"}
+                                danger={r.severity === "blocker"}
+                                onClick={() => onNavigate?.(r.target_path!)}
+                              >
+                                {r.action_label}
+                              </Button>
+                            ) : (
+                              <Typography.Text type="secondary">—</Typography.Text>
+                            ),
+                        },
+                      ]}
+                    />
+                  ),
               },
               {
                 key: "vouchers",
@@ -358,7 +590,17 @@ export default function MonthlyBookkeepPanel({ onNavigate }: { onNavigate?: (tar
                     dataSource={data.preview.vouchers}
                     columns={[
                       { title: "日期", dataIndex: "entry_date", width: 96 },
-                      { title: "规则类型", dataIndex: "rule_key", width: 140 },
+                      {
+                        title: "规则类型",
+                        dataIndex: "rule_key",
+                        width: 145,
+                        render: (v: string, r: VoucherItem) => (
+                          <Space size={4} wrap>
+                            <span>{v}</span>
+                            {r.needs_confirmation && <Tag color="warning">待核对</Tag>}
+                          </Space>
+                        ),
+                      },
                       { title: "摘要", dataIndex: "description", width: 240 },
                       {
                         title: "借方金额",
@@ -384,8 +626,7 @@ export default function MonthlyBookkeepPanel({ onNavigate }: { onNavigate?: (tar
                             {r.lines.map((ln, idx) => (
                               <Tag key={idx}>
                                 {ln.code}
-                                {ln.business_line_name ? `·${ln.business_line_name}` : ""}
-                                {" "}
+                                {ln.business_line_name ? `·${ln.business_line_name}` : ""}{" "}
                                 {Number(ln.debit) > 0 ? `借${ln.debit}` : `贷${ln.credit}`}
                               </Tag>
                             ))}
@@ -397,41 +638,115 @@ export default function MonthlyBookkeepPanel({ onNavigate }: { onNavigate?: (tar
                 ),
               },
               {
-                key: "compare",
-                label: `与柠檬云逐科目对照 (${data.comparison.rows.length})`,
+                key: "projects",
+                label: `分项目/业务线财务汇总 (${data.preview.project_summary.length})`,
                 children: (
-                  <Table<ComparisonRow>
+                  <Table<ProjectSummaryRow>
                     size="small"
-                    rowKey="code"
+                    rowKey={(r) => String(r.business_line_id ?? "shared")}
                     pagination={false}
-                    dataSource={data.comparison.rows}
+                    dataSource={data.preview.project_summary}
                     columns={[
+                      { title: "业务线 / 项目", dataIndex: "business_line_name", width: 160 },
+                      { title: "收入 (5001)", dataIndex: "revenue", align: "right", render: (v: string) => `¥${v}` },
+                      { title: "成本/税金 (5401/5403)", dataIndex: "cost", align: "right", render: (v: string) => `¥${v}` },
+                      { title: "费用 (5602)", dataIndex: "expense", align: "right", render: (v: string) => `¥${v}` },
+                      { title: "库存商品 (1405)", dataIndex: "inventory", align: "right", render: (v: string) => `¥${v}` },
+                      { title: "周转材料 (1411)", dataIndex: "turnover_material", align: "right", render: (v: string) => `¥${v}` },
+                      { title: "进项税额 (2221)", dataIndex: "input_vat", align: "right", render: (v: string) => `¥${v}` },
                       {
-                        title: "状态",
-                        dataIndex: "status",
-                        width: 80,
-                        render: (v: string) => (
-                          <Tag color={v === "match" ? "success" : "warning"}>{v === "match" ? "一致" : "差异"}</Tag>
-                        ),
-                      },
-                      { title: "科目编码", dataIndex: "code", width: 110 },
-                      { title: "科目名称", dataIndex: "name", width: 210 },
-                      { title: "WORK-OS 借", dataIndex: "workos_debit", align: "right" },
-                      { title: "WORK-OS 贷", dataIndex: "workos_credit", align: "right" },
-                      { title: "柠檬云 借", dataIndex: "lemon_debit", align: "right" },
-                      { title: "柠檬云 贷", dataIndex: "lemon_credit", align: "right" },
-                      {
-                        title: "净额差",
-                        dataIndex: "net_diff",
+                        title: "损益影响",
+                        dataIndex: "net_profit_impact",
                         align: "right",
                         render: (v: string) => (
-                          <Typography.Text type={v === "0.00" ? "secondary" : "danger"}>{v}</Typography.Text>
+                          <Typography.Text type={Number(v) >= 0 ? "success" : "danger"}>¥{v}</Typography.Text>
                         ),
                       },
                     ]}
                   />
                 ),
               },
+              {
+                key: "skipped",
+                label: `自动跳过与对冲 (${data.preview.skipped_invoices.length + skippedBankTxns.length})`,
+                children: (
+                  <Space direction="vertical" size="middle" style={{ display: "flex" }}>
+                    {data.preview.skipped_invoices.length > 0 && (
+                      <Table<SkippedInvoice>
+                        size="small"
+                        rowKey={(r, i) => `${r.reason}-${i}`}
+                        pagination={false}
+                        dataSource={data.preview.skipped_invoices}
+                        columns={[
+                          { title: "方向", dataIndex: "direction", width: 70, render: (v?: string) => v || "发票" },
+                          { title: "原因", dataIndex: "reason", width: 150 },
+                          { title: "对方名称", dataIndex: "counterparty", width: 220 },
+                          { title: "金额", dataIndex: "amount", width: 100, align: "right", render: (v: string) => `¥${v}` },
+                          { title: "说明", dataIndex: "note" },
+                        ]}
+                      />
+                    )}
+                    {skippedBankTxns.length > 0 && (
+                      <Table<SkippedBankTxn>
+                        size="small"
+                        rowKey={(r, i) => `${r.reason}-${i}`}
+                        pagination={false}
+                        dataSource={skippedBankTxns}
+                        columns={[
+                          { title: "流水ID", dataIndex: "bank_ids", width: 110, render: (ids: number[]) => ids.map((x) => `#${x}`).join(", ") },
+                          { title: "原因", dataIndex: "reason", width: 180 },
+                          { title: "对方户名", dataIndex: "counterparty", width: 220 },
+                          { title: "金额", dataIndex: "amount", width: 100, align: "right", render: (v: string) => `¥${v}` },
+                          { title: "说明", dataIndex: "note" },
+                        ]}
+                      />
+                    )}
+                    {data.preview.skipped_invoices.length === 0 && skippedBankTxns.length === 0 && (
+                      <Typography.Text type="secondary">本期暂无红冲对冲或小额验证跳过的单据。</Typography.Text>
+                    )}
+                  </Space>
+                ),
+              },
+              ...(data.comparison.has_lemon_mirror
+                ? [
+                    {
+                      key: "compare",
+                      label: `与柠檬云逐科目对照 (${data.comparison.match_rate_pct}%)`,
+                      children: (
+                        <Table<ComparisonRow>
+                          size="small"
+                          rowKey="code"
+                          pagination={false}
+                          dataSource={data.comparison.rows}
+                          columns={[
+                            {
+                              title: "状态",
+                              dataIndex: "status",
+                              width: 80,
+                              render: (v: string) => (
+                                <Tag color={v === "match" ? "success" : "warning"}>{v === "match" ? "一致" : "差异"}</Tag>
+                              ),
+                            },
+                            { title: "科目编码", dataIndex: "code", width: 110 },
+                            { title: "科目名称", dataIndex: "name", width: 210 },
+                            { title: "WORK-OS 借", dataIndex: "workos_debit", align: "right" },
+                            { title: "WORK-OS 贷", dataIndex: "workos_credit", align: "right" },
+                            { title: "柠檬云 借", dataIndex: "lemon_debit", align: "right" },
+                            { title: "柠檬云 贷", dataIndex: "lemon_credit", align: "right" },
+                            {
+                              title: "净额差",
+                              dataIndex: "net_diff",
+                              align: "right",
+                              render: (v: string) => (
+                                <Typography.Text type={v === "0.00" ? "secondary" : "danger"}>{v}</Typography.Text>
+                              ),
+                            },
+                          ]}
+                        />
+                      ),
+                    },
+                  ]
+                : []),
             ]}
           />
         </>

@@ -2,14 +2,28 @@ import { selectedPath, sidebarTarget } from "./yctRoute";
 import { useEffect, useState } from "react";
 import { useLocation } from "react-router-dom";
 import {
-  AppstoreOutlined, ShoppingCartOutlined, SwapOutlined,
+  AlertOutlined, AppstoreOutlined, ShoppingCartOutlined, SwapOutlined,
   BankOutlined, BookOutlined, FileDoneOutlined, TeamOutlined, LaptopOutlined,
   BarChartOutlined, AuditOutlined, DatabaseOutlined, ApiOutlined, SettingOutlined,
   RightOutlined, ArrowUpOutlined,
 } from "@ant-design/icons";
+import { apiFetch } from "../../shared/api/client";
 import { accountingTabs, accountingPath } from "./accountingTabs";
 import catalog from "./demoMenu.json";
 import "./YctSidebar.css";
+
+type TodoSummary = {
+  entity_id: number;
+  period_ym: string;
+  open_periods: string[];
+  readiness_level: "blocked" | "confirm" | "ready";
+  blocker_count: number;
+  confirm_count: number;
+  total_issue_count: number;
+  voucher_count: number;
+};
+
+const TODO_BOOKKEEP_PATH = accountingPath("monthly-bookkeep");
 
 type Link = { label: string; path: string; aliases?: string[]; endpoint?: string };
 const link = (label: string, path: string, ...aliases: string[]): Link => ({ label, path, aliases });
@@ -25,6 +39,7 @@ const icons = {
   税务管理: AuditOutlined, 基础资料: DatabaseOutlined, 系统设置: SettingOutlined,
 };
 const shortcuts = [
+  link("待处理问题与智能做账", TODO_BOOKKEEP_PATH, "待处理", "数据体检", "智能做账", "月度规则做账"),
   tab("overview","cockpit","经营总览"), tab("overview","monthly","月度结算与异常"),
   tab("overview","close-readiness","关账检查与预警","ledger/books/close-readiness"),
 ];
@@ -111,7 +126,23 @@ export function YctSidebar({go}: {go:(path:string)=>void}) {
   const [query,setQuery] = useState("");
   const [full,setFull] = useState(false);
   const [missing,setMissing] = useState<string[]>([]);
+  const [todo,setTodo] = useState<TodoSummary | null>(null);
   const needle = query.trim().toLowerCase();
+  useEffect(() => {
+    let active = true;
+    const loadTodo = () => {
+      apiFetch<TodoSummary>("/api/v1/ledger/monthly-bookkeep/todo-summary?entity_id=1")
+        .then(res => { if (active) setTodo(res); })
+        .catch(() => {});
+    };
+    loadTodo();
+    const onRefresh = () => loadTodo();
+    window.addEventListener("workos:bookkeep-todo-refresh", onRefresh);
+    return () => {
+      active = false;
+      window.removeEventListener("workos:bookkeep-todo-refresh", onRefresh);
+    };
+  },[]);
   useEffect(() => {
     if (active) setClosed(prev => prev[active] ? {...prev,[active]:false} : prev);
   },[active]);
@@ -144,6 +175,26 @@ export function YctSidebar({go}: {go:(path:string)=>void}) {
         <button onClick={()=>{setQuery("");setClosed({});}}>展开</button>
         <button onClick={()=>{setQuery("");setClosed(Object.fromEntries(groups.map(g=>[g.name,true])));}}>收起</button>
       </div>
+      <button
+        className="yct-todo"
+        data-level={todo?.readiness_level ?? "idle"}
+        aria-current={selected===TODO_BOOKKEEP_PATH?"page":undefined}
+        title={todo ? `${todo.period_ym} 待处理：红灯阻塞 ${todo.blocker_count} 项，黄灯确认 ${todo.confirm_count} 项` : "查看每月待处理问题并一键智能做账"}
+        onClick={()=>{setQuery("");setClosed(p=>({...p,财务工作台:false}));go(sidebarTarget(TODO_BOOKKEEP_PATH));}}
+      >
+        <AlertOutlined />
+        <span className="yct-todo-label">待处理 · 智能做账</span>
+        {todo && (
+          <span className="yct-todo-badge" data-level={todo.readiness_level}>
+            {todo.blocker_count > 0
+              ? `${todo.period_ym.slice(5)}月 缺${todo.blocker_count}`
+              : todo.confirm_count > 0
+                ? `${todo.period_ym.slice(5)}月 核${todo.confirm_count}`
+                : `${todo.period_ym.slice(5)}月 可做账`}
+          </span>
+        )}
+        <RightOutlined />
+      </button>
       <button className="yct-invoice" onClick={()=>{setQuery("");setClosed(p=>({...p,税务管理:false}));go(invoices[0].path);}}>
         <FileDoneOutlined />发票管理<RightOutlined />
       </button>
@@ -161,9 +212,16 @@ export function YctSidebar({go}: {go:(path:string)=>void}) {
             {title && (title!==name || full) && <div className="yct-section">{title}</div>}
             {items.map(({label,path})=>{
               const offline=missing.includes(path);
+              const isTodoItem = path === TODO_BOOKKEEP_PATH;
               return <button key={path} disabled={offline} title={offline?"本地服务尚未加载对应接口":label}
                 aria-current={selected===path?"page":undefined} onClick={()=>{setQuery("");go(sidebarTarget(path));}}>
-                {label}{offline?<small>待更新</small>:!path.startsWith("/yct/")&&<ArrowUpOutlined rotate={45} title="复用现有模块"/>}
+                {label}
+                {offline ? <small>待更新</small>
+                  : isTodoItem && todo ? (
+                    <span className="yct-todo-badge" data-level={todo.readiness_level}>
+                      {todo.blocker_count > 0 ? `缺${todo.blocker_count}` : todo.confirm_count > 0 ? `核${todo.confirm_count}` : "就绪"}
+                    </span>
+                  ) : !path.startsWith("/yct/") && <ArrowUpOutlined rotate={45} title="复用现有模块"/>}
               </button>;
             })}
             {pending.map(label=><button key={label} disabled title="尚未配置独立页面">{label}<small>未配置</small></button>)}

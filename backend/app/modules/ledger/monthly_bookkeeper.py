@@ -85,41 +85,29 @@ def suggest_invoice_account(direction: str, item_names: list[str], invoice_type:
     return _classify_input_invoice(item_names, invoice_type)
 
 
+def _prev_period_ym(period_ym: str) -> str:
+    y_s, m_s = period_ym.strip().split("-")
+    y, m = int(y_s), int(m_s)
+    if m == 1:
+        return f"{y - 1:04d}-12"
+    return f"{y:04d}-{m - 1:02d}"
+
+
+def _is_deductible_invoice(invoice_type: str) -> tuple[bool, bool]:
+    """Return (is_special_vat, is_passenger_eticket) under PRC VAT rules."""
+    t = str(invoice_type or "")
+    is_special = "专用发票" in t
+    is_passenger = ("航空运输电子客票" in t) or ("铁路电子客票" in t)
+    return is_special, is_passenger
+
+
 def _load_prior_recurring_templates(db: Session, entity_id: int, period_ym: str) -> dict[str, Any]:
-    """Read recurring payroll / social / depreciation templates strictly from the latest period < period_ym."""
-    latest_period = db.execute(
-        text(
-            """
-            SELECT MAX(period_ym)
-            FROM historical_vouchers
-            WHERE entity_id = :entity_id AND period_ym < :period_ym
-            """
-        ),
-        {"entity_id": entity_id, "period_ym": period_ym},
-    ).scalar()
+    """Read recurring payroll / social / depreciation templates strictly from the latest period < period_ym.
 
-    templates: dict[str, Any] = {
-        "source_period": latest_period,
-        "vouchers": {},
-        "social_pay_unit": ZERO,
-        "social_pay_personal": ZERO,
-        "social_pay_total": ZERO,
-    }
-    if not latest_period:
-        return templates
-
-    rows = db.execute(
-        text(
-            """
-            SELECT voucher_no, lines
-            FROM historical_vouchers
-            WHERE entity_id = :entity_id AND period_ym = :p
-            ORDER BY voucher_no, id
-            """
-        ),
-        {"entity_id": entity_id, "p": latest_period},
-    ).mappings().all()
-
+    Prefers formally posted `journal_entries` (WORK-OS native ledger) so updates after
+    LemonCloud handoff propagate month-over-month; falls back to `historical_vouchers`
+    only for keys not found in posted journals.
+    """
     keywords = {
         "payroll_accrue": "计提工资",
         "payroll_pay": "发放工资",
@@ -128,37 +116,174 @@ def _load_prior_recurring_templates(db: Session, entity_id: int, period_ym: str)
         "depreciation": "计提折旧",
     }
 
-    for r in rows:
-        lines = r["lines"] if isinstance(r["lines"], list) else []
-        memo_join = " ".join(str(ln.get("memo") or "").strip() for ln in lines)
-        for key, kw in keywords.items():
-            if kw in memo_join and key not in templates["vouchers"]:
-                norm_lines = []
-                for ln in lines:
-                    code = str(ln.get("subject_code") or "").strip()
-                    d = _dec(ln.get("debit"))
-                    c = _dec(ln.get("credit"))
-                    if code and (d > ZERO or c > ZERO):
-                        norm_lines.append({"code": code, "debit": d, "credit": c, "memo": kw})
-                if norm_lines:
-                    templates["vouchers"][key] = norm_lines
-                    if key == "social_pay":
-                        unit_amt = sum((l["debit"] for l in norm_lines if l["code"] == "2211002"), ZERO)
-                        pers_amt = sum((l["debit"] for l in norm_lines if l["code"] == "1221005"), ZERO)
-                        templates["social_pay_unit"] = unit_amt
-                        templates["social_pay_personal"] = pers_amt
-                        templates["social_pay_total"] = unit_amt + pers_amt
+    templates: dict[str, Any] = {
+        "source_period": None,
+        "source_kind": None,
+        "vouchers": {},
+        "social_pay_unit": ZERO,
+        "social_pay_personal": ZERO,
+        "social_pay_total": ZERO,
+    }
+
+    def _record_social_split(norm_lines: list[dict[str, Any]]) -> None:
+        unit_amt = sum((l["debit"] for l in norm_lines if l["code"] == "2211002"), ZERO)
+        pers_amt = sum((l["debit"] for l in norm_lines if l["code"] == "1221005"), ZERO)
+        templates["social_pay_unit"] = unit_amt
+        templates["social_pay_personal"] = pers_amt
+        templates["social_pay_total"] = unit_amt + pers_amt
+
+    # 1. Preferred source: latest posted period in native `journal_entries`
+    posted_period = db.execute(
+        text(
+            """
+            SELECT MAX(je.period_ym)
+            FROM journal_entries je
+            WHERE je.entity_id = :entity_id
+              AND je.status = 'posted'
+              AND je.period_ym < :period_ym
+              AND (
+                je.description LIKE '%计提工资%' OR je.description LIKE '%发放工资%'
+                OR je.description LIKE '%计提社保%' OR je.description LIKE '%缴纳社保%'
+                OR je.description LIKE '%计提折旧%'
+                OR EXISTS (
+                    SELECT 1 FROM journal_lines jl
+                    WHERE jl.entry_id = je.id AND (
+                        jl.memo LIKE '%计提工资%' OR jl.memo LIKE '%发放工资%'
+                        OR jl.memo LIKE '%计提社保%' OR jl.memo LIKE '%缴纳社保%'
+                        OR jl.memo LIKE '%计提折旧%'
+                    )
+                )
+              )
+            """
+        ),
+        {"entity_id": entity_id, "period_ym": period_ym},
+    ).scalar()
+
+    if posted_period:
+        templates["source_period"] = str(posted_period)
+        templates["source_kind"] = "posted_ledger"
+        je_rows = db.execute(
+            text(
+                """
+                SELECT je.id, je.description, a.code, jl.base_debit, jl.base_credit, jl.memo
+                FROM journal_entries je
+                JOIN journal_lines jl ON jl.entry_id = je.id
+                JOIN accounts a ON a.id = jl.account_id
+                WHERE je.entity_id = :entity_id
+                  AND je.status = 'posted'
+                  AND je.period_ym = :p
+                ORDER BY je.id, jl.line_no
+                """
+            ),
+            {"entity_id": entity_id, "p": str(posted_period)},
+        ).mappings().all()
+        by_je: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        desc_by_je: dict[int, str] = {}
+        for r in je_rows:
+            eid = int(r["id"])
+            desc_by_je[eid] = str(r["description"] or "")
+            by_je[eid].append(dict(r))
+
+        for eid, lines in by_je.items():
+            text_join = desc_by_je.get(eid, "") + " " + " ".join(str(ln.get("memo") or "").strip() for ln in lines)
+            for key, kw in keywords.items():
+                if kw in text_join and key not in templates["vouchers"]:
+                    norm_lines = []
+                    for ln in lines:
+                        code = str(ln.get("code") or "").strip()
+                        d = _dec(ln.get("base_debit"))
+                        c = _dec(ln.get("base_credit"))
+                        if code and (d > ZERO or c > ZERO):
+                            norm_lines.append({"code": code, "debit": d, "credit": c, "memo": kw})
+                    if norm_lines:
+                        templates["vouchers"][key] = norm_lines
+                        if key == "social_pay":
+                            _record_social_split(norm_lines)
+
+    # 2. Fallback source: `historical_vouchers` for any missing keys
+    if len(templates["vouchers"]) < len(keywords):
+        latest_hist = db.execute(
+            text(
+                """
+                SELECT MAX(period_ym)
+                FROM historical_vouchers
+                WHERE entity_id = :entity_id AND period_ym < :period_ym
+                """
+            ),
+            {"entity_id": entity_id, "period_ym": period_ym},
+        ).scalar()
+        if latest_hist:
+            if not templates["source_period"]:
+                templates["source_period"] = str(latest_hist)
+                templates["source_kind"] = "historical_vouchers"
+            rows = db.execute(
+                text(
+                    """
+                    SELECT voucher_no, lines
+                    FROM historical_vouchers
+                    WHERE entity_id = :entity_id AND period_ym = :p
+                    ORDER BY voucher_no, id
+                    """
+                ),
+                {"entity_id": entity_id, "p": str(latest_hist)},
+            ).mappings().all()
+            for r in rows:
+                lines = r["lines"] if isinstance(r["lines"], list) else []
+                memo_join = " ".join(str(ln.get("memo") or "").strip() for ln in lines)
+                for key, kw in keywords.items():
+                    if kw in memo_join and key not in templates["vouchers"]:
+                        norm_lines = []
+                        for ln in lines:
+                            code = str(ln.get("subject_code") or "").strip()
+                            d = _dec(ln.get("debit"))
+                            c = _dec(ln.get("credit"))
+                            if code and (d > ZERO or c > ZERO):
+                                norm_lines.append({"code": code, "debit": d, "credit": c, "memo": kw})
+                        if norm_lines:
+                            templates["vouchers"][key] = norm_lines
+                            if key == "social_pay":
+                                _record_social_split(norm_lines)
 
     return templates
 
 
-def _classify_input_invoice(item_names: list[str], invoice_type: str) -> dict[str, Any]:
-    """Deterministic 《小企业会计准则》 classification from invoice_lines.item_name.
+def _classify_input_invoice(
+    item_names: list[str],
+    invoice_type: str,
+    bl_name: str = "",
+    counterparty: str = "",
+) -> dict[str, Any]:
+    """Deterministic 《小企业会计准则》 classification from invoice_lines.item_name + business line.
 
     Never falls back to 1405 inventory: unmatched invoices go to 5602 with matched_rule=False
-    so a clear warning is emitted for manual review.
+    so a clear blocker/warning is emitted for manual review.
     """
     joined = " | ".join(n.strip() for n in item_names if n)
+    inv_t = str(invoice_type or "")
+    cp = str(counterparty or "")
+    is_exhibition = "会务" in str(bl_name or "")
+
+    # Exhibition project direct fulfillment cost (会务履约成本 -> 5401)
+    if is_exhibition:
+        if any(
+            k in joined
+            for k in (
+                "会议服务", "会展", "展览", "旅游服务", "表演", "演艺", "演出",
+                "活动策划", "搭建", "物料制作", "舞美", "摄影", "摄像",
+                "酒店", "住宿", "宾馆",
+            )
+        ) or (
+            "服务费" in joined
+            and any(k in cp for k in ("旅游", "旅行社", "酒店", "饭店", "会展", "演出", "演艺", "智能", "文化", "传媒"))
+        ):
+            return {
+                "category": "exhibition_cost",
+                "account": "5401",
+                "credit_mode": "bank_or_owner",
+                "allow_vat_deduct": True,
+                "matched_rule": True,
+                "label": "会务履约成本",
+            }
 
     if any(k in joined for k in ("*纸制品*", "包装盒", "纸盒", "*印刷品*", "*塑料制品*", "*日用杂品*")):
         return {
@@ -169,7 +294,7 @@ def _classify_input_invoice(item_names: list[str], invoice_type: str) -> dict[st
             "matched_rule": True,
             "label": "周转材料",
         }
-    if any(k in joined for k in ("仓储", "物流", "快递", "货运")):
+    if any(k in joined for k in ("仓储", "物流", "快递", "货运", "收派", "速运", "顺丰", "运费", "配送")):
         return {
             "category": "warehouse_cost",
             "account": "5401",
@@ -178,7 +303,7 @@ def _classify_input_invoice(item_names: list[str], invoice_type: str) -> dict[st
             "matched_rule": True,
             "label": "仓储物流成本",
         }
-    if any(k in joined for k in ("软件服务", "信息技术", "技术服务", "广告发布", "推广服务", "云服务")):
+    if any(k in joined for k in ("软件服务", "信息技术", "技术服务", "广告发布", "推广服务", "云服务", "WMS", "API", "系统服务", "SaaS", "服务器", "域名")):
         return {
             "category": "it_service",
             "account": "5602019",
@@ -196,9 +321,16 @@ def _classify_input_invoice(item_names: list[str], invoice_type: str) -> dict[st
             "matched_rule": True,
             "label": "代理服务费",
         }
-    if any(
-        k in joined
-        for k in ("住宿", "酒店", "宾馆", "机票", "航空", "铁路", "高铁", "火车", "*代收转付境内机票费*", "旅客运输")
+    if (
+        any(
+            k in joined
+            for k in (
+                "住宿", "酒店", "宾馆", "机票", "航空", "铁路", "高铁", "火车",
+                "*代收转付境内机票费*", "旅客运输", "退票", "改签", "车票", "客票",
+            )
+        )
+        or "铁路电子客票" in inv_t
+        or "航空运输电子客票" in inv_t
     ):
         return {
             "category": "travel",
@@ -438,29 +570,203 @@ def _invoice_parts(inv, allocations):
     return parts
 
 
-def preview_monthly_bookkeep(db: Session, entity_id: int, period_ym: str) -> dict[str, Any]:
-    """Build balanced draft vouchers for period_ym purely from WORK-OS data + prior-period templates."""
+def screen_drafts(candidates, parts, items, bank_rows, business_names=None):
+    """Hold the whole voucher if any of its source documents needs review."""
+    banks = {b["id"]: b for b in bank_rows}
+    ready, pending = [], []
+    business_names = business_names or {}
+    def payment_key(row, party, amount):
+        return (str(row.get(party) or "").strip(), _dec(row[amount]))
+    from collections import Counter
+    payments = Counter(payment_key(b, "counterparty_raw", "amount") for b in bank_rows if b.get("direction") == "out")
+    invoices = Counter((str(ps[0].get("counterparty_name") or "").strip(),
+                        sum((_dec(p.get("total_amount")) for p in ps), ZERO))
+                       for ps in parts.values() if ps and ps[0].get("direction") == "input")
+    for voucher in candidates:
+        problems = []
+        for iid in voucher["source_invoice_ids"]:
+            pieces = parts.get(iid) or []
+            if not pieces or not any(str(x or "").strip() for x in items.get(iid, [])):
+                problems.append(f"发票 #{iid} 请补充商品或服务明细")
+            if any(not p.get("business_line_id") for p in pieces):
+                problems.append(f"发票 #{iid} 请确认所属业务")
+            for piece in pieces:
+                if "会务" in business_names.get(piece.get("business_line_id"), ""):
+                    if not piece.get("project_id"):
+                        problems.append(f"发票 #{iid} 请关联会务合同对应项目")
+                    if voucher["rule_key"] in {"input_travel", "input_transport"}:
+                        problems.append(f"发票 #{iid} 请核对会务履约用途并确认差旅科目")
+                    break
+        for bid in voucher["source_bank_ids"]:
+            bank = banks.get(bid) or {}
+            if not bank.get("bank_code"):
+                problems.append(f"流水 #{bid} 请补充银行账户对应科目")
+            if not bank.get("business_line_id"):
+                problems.append(f"流水 #{bid} 请确认所属业务")
+            if voucher["rule_key"] == "bank_inflow":
+                problems.append(f"流水 #{bid} 请核对收款性质并确认对应科目")
+            if voucher["rule_key"] in {"social_pay", "tax_pay"}:
+                problems.append(f"流水 #{bid} 请核对当期缴款明细及科目")
+            if voucher["source_invoice_ids"] and bank:
+                key = payment_key(bank, "counterparty_raw", "amount")
+                if payments[key] != 1 or invoices[key] != 1:
+                    problems.append(f"流水 #{bid} 同名同额匹配不唯一，请核对付款对应发票")
+                if any(p.get("business_line_id") != bank.get("business_line_id") or
+                       p.get("project_id") != bank.get("project_id")
+                       for iid in voucher["source_invoice_ids"] for p in parts.get(iid, [])):
+                    problems.append(f"流水 #{bid} 请核对发票与付款的业务及项目归属")
+            if bank.get("bank_code") and not any(l["code"] == bank["bank_code"] for l in voucher.get("lines", [])):
+                problems.append(f"流水 #{bid} 凭证银行科目与账户不符，请核对")
+            if voucher["rule_key"] == "bank_outflow":
+                problems.append(f"流水 #{bid} 请匹配付款单据或确认会计科目")
+        if voucher["rule_key"] in {"payroll_accrue", "payroll_pay", "social_accrue", "depreciation"}:
+            problems.append(f"{voucher['description']} 仅有上期模板，请核对本月明细并单独制单")
+        if problems:
+            pending.extend(problems)
+        else:
+            ready.append(voucher)
+    covered = {bid for v in candidates for bid in v["source_bank_ids"]}
+    pending.extend(f"流水 #{bid} 未生成草稿，请核对对应单据及科目" for bid in sorted(set(banks)-covered))
+    return ready, list(dict.fromkeys(pending))
+
+
+def missing_sources(counts):
+    return [f"本月未查到{label}，请补充导入或核实本月无此业务。"
+            for key, label in (("purchases", "进项发票"), ("sales", "销项发票"), ("bank", "银行流水"))
+            if not counts[key]]
+
+
+def invoice_ready(invoice, pieces, items, names, warnings):
+    iid = invoice["id"]
+    category = "manual_account"
+    if invoice["direction"] == "input" and not invoice.get("accounting_account_id"):
+        category = _classify_input_invoice(items.get(iid, []), invoice["invoice_type"] or "")["category"]
+    candidate = dict(source_invoice_ids=[iid], source_bank_ids=[], rule_key="input_" + category)
+    _, issues = screen_drafts([candidate], {iid: pieces}, items, [], names)
+    warnings.extend(issues)
+    return not issues
+
+
+PLATFORM_INFLOW_KEYWORDS = (
+    "平安银行电子商务",
+    "支付宝",
+    "财付通",
+    "微信支付",
+    "得物",
+    "淘宝",
+    "天猫",
+    "拼多多",
+    "抖音",
+    "京东",
+    "有赞",
+    "小红书",
+)
+
+
+def preview_monthly_bookkeep(
+    db: Session,
+    entity_id: int,
+    period_ym: str,
+    vat_pending_mode: str = "deduct",
+) -> dict[str, Any]:
+    """Build balanced draft vouchers and three-tier completeness diagnostics for period_ym.
+
+    Generates vouchers purely from WORK-OS documents + strictly prior-period templates.
+    NEVER reads target-period LemonCloud historical_vouchers.
+    """
+    from collections import Counter
+
     start, end = _period_bounds(period_ym)
+    today = date.today()
     bl_names = _load_business_line_names(db)
     warnings: list[str] = []
+    issues: list[dict[str, Any]] = []
     skipped_invoices: list[dict[str, Any]] = []
+    skipped_bank_txns: list[dict[str, Any]] = []
+    vat_mode = "defer" if vat_pending_mode == "defer" else "deduct"
+
+    def _add_issue(
+        key: str,
+        severity: str,
+        category: str,
+        title: str,
+        count: int,
+        detail: str,
+        target_path: str,
+        action_label: str = "前往处理",
+        amount: Decimal | None = None,
+    ) -> None:
+        item: dict[str, Any] = {
+            "key": key,
+            "severity": severity,  # "blocker" | "confirm" | "info"
+            "category": category,
+            "title": title,
+            "count": int(count),
+            "detail": detail,
+            "action_label": action_label,
+            "target_path": target_path,
+        }
+        if amount is not None:
+            item["amount"] = _fmt(amount)
+        issues.append(item)
+        tag = "阻塞" if severity == "blocker" else ("确认" if severity == "confirm" else "提示")
+        warnings.append(f"[{tag}] {title}：{detail}")
+
+    # --- Pre-Check 0: Prior period closed check & period in progress ---
+    prev_ym = _prev_period_ym(period_ym)
+    prev_status = db.execute(
+        text("SELECT status FROM accounting_periods WHERE entity_id = :eid AND period_ym = :p"),
+        {"eid": entity_id, "p": prev_ym},
+    ).scalar()
+    if prev_status is not None and str(prev_status) != "closed":
+        _add_issue(
+            "prior_period_open",
+            "blocker",
+            "期间与关账",
+            f"上一期间 {prev_ym} 尚未关账",
+            1,
+            f"为保证期初余额与社保/工资/折旧基数连续，建议先完成 {prev_ym} 凭证过账与关账，再做 {period_ym} 损益结转。",
+            "/yct/accounting?tab=approvals",
+            "前往关账",
+        )
+
+    if today < end:
+        _add_issue(
+            "period_in_progress",
+            "confirm",
+            "期间与关账",
+            f"期间 {period_ym} 尚未结束（今日 {today.isoformat()}）",
+            1,
+            "本月尚未到月末，发票与银行流水可能仍在陆续发生，建议月底补齐单据后再正式过账与关账。",
+            "/yct/finance?tab=bank",
+            "查看流水",
+        )
 
     prior_tpl = _load_prior_recurring_templates(db, entity_id, period_ym)
     has_acc_col = has_invoice_account_column(db)
+    acc_rows = db.execute(text("SELECT id, code, name FROM accounts WHERE is_active")).fetchall()
     acc_by_id: dict[int, tuple[str, str]] = {
-        int(aid): (str(code).strip(), str(name).strip())
-        for aid, code, name in db.execute(text("SELECT id, code, name FROM accounts WHERE is_active")).fetchall()
-        if code
+        int(aid): (str(code).strip(), str(name).strip()) for aid, code, name in acc_rows if code
     }
+    acc_by_code: dict[str, tuple[int, str]] = {
+        str(code).strip(): (int(aid), str(name).strip()) for aid, code, name in acc_rows if code
+    }
+    related_2241_map: dict[str, str] = {}
+    for code, (_, name) in acc_by_code.items():
+        if code.startswith("2241") and len(code) > 4 and "-" in name:
+            party = name.split("-", 1)[1].strip()
+            if party:
+                related_2241_map[party] = code
+
     acc_select = "i.accounting_account_id," if has_acc_col else "NULL::bigint AS accounting_account_id,"
 
     prefix = f"rule_bookkeep_v1:{entity_id}:{period_ym}:"
-    # Load invoices with business_line_id (falling back to active biz_invoice_allocations) and project_id
     inv_rows = db.execute(
         text(
             f"""
             SELECT i.id, i.direction, i.invoice_no, i.invoice_type, i.is_red, i.issue_date,
                    i.counterparty_name, i.amount_excl_tax, i.tax_amount, i.total_amount, i.remark,
+                   i.tax_status,
                    {acc_select}
                    i.business_line_id,
                    i.project_id
@@ -499,6 +805,7 @@ def preview_monthly_bookkeep(db: Session, entity_id: int, period_ym: str) -> dic
         text(
             """
             SELECT id, tx_date, direction, amount, counterparty_raw, raw_summary, claim_status,
+                   bank_account_id,
                    (SELECT a.code FROM bank_accounts ba JOIN accounts a ON a.id=ba.gl_account_id
                     WHERE ba.id=bank_transactions.bank_account_id) AS bank_code,
                    business_line_id, project_id
@@ -518,7 +825,9 @@ def preview_monthly_bookkeep(db: Session, entity_id: int, period_ym: str) -> dic
     sales_stat = db.execute(
         text(
             """
-            SELECT COUNT(*) AS cnt, COALESCE(SUM(total_sales_amount), 0) AS amt
+            SELECT COUNT(*) AS cnt,
+                   COALESCE(SUM(total_sales_amount), 0) AS amt,
+                   SUM(CASE WHEN trim(COALESCE(order_status, '')) IN ('', '待核对') THEN 1 ELSE 0 END) AS unchecked_cnt
             FROM sales_order_ledger
             WHERE entity_id = :entity_id AND order_date >= :start AND order_date <= :end
             """
@@ -526,144 +835,126 @@ def preview_monthly_bookkeep(db: Session, entity_id: int, period_ym: str) -> dic
         {"entity_id": entity_id, "start": start, "end": end},
     ).mappings().first()
 
-    # --- Rule 1: Red-Ink Filtering (BOTH input AND output) ---
+    receipt_stat = db.execute(
+        text(
+            """
+            SELECT COUNT(DISTINCT gr.id) AS draft_cnt,
+                   COALESCE(SUM(grl.line_cost_total), 0) AS draft_cost
+            FROM goods_receipts gr
+            LEFT JOIN goods_receipt_lines grl ON grl.receipt_id = gr.id
+            WHERE gr.entity_id = :entity_id AND gr.period_ym = :p AND gr.status = 'draft'
+            """
+        ),
+        {"entity_id": entity_id, "p": period_ym},
+    ).mappings().first()
+
+    if today >= end:
+        if not bank_rows:
+            _add_issue(
+                "bank_missing",
+                "confirm",
+                "银行流水",
+                f"{period_ym} 暂无未入账银行流水",
+                0,
+                "请确认本月银行对账单是否已导入（如本月确无公户收付可忽略）。",
+                "/yct/finance?tab=bank",
+                "导入流水",
+            )
+        else:
+            max_tx_date = max(b["tx_date"] for b in bank_rows)
+            if (end - max_tx_date).days > 10:
+                _add_issue(
+                    "bank_coverage_early",
+                    "confirm",
+                    "银行流水",
+                    f"银行流水最晚仅到 {max_tx_date.isoformat()}",
+                    len(bank_rows),
+                    f"距月末（{end.isoformat()}）超过 10 天，请确认月末是否有遗漏未导入的银行流水。",
+                    "/yct/finance?tab=bank",
+                    "核对流水",
+                )
+
+    # --- Rule 1: Red-Ink Filtering & Allocation Splits ---
     from app.modules.treasury.account_choices import choices
+
     invoice_choices = choices(db, "invoice", inv_ids)
-    inv_rows = [{**r, "accounting_account_id":invoice_choices.get(r["id"],r["accounting_account_id"])} for r in inv_rows]
+    inv_rows = [{**r, "accounting_account_id": invoice_choices.get(r["id"], r["accounting_account_id"])} for r in inv_rows]
     bank_choices = choices(db, "bank", [r["id"] for r in bank_rows])
     input_all = [dict(r) for r in inv_rows if r["direction"] == "input"]
     output_all = [dict(r) for r in inv_rows if r["direction"] == "output"]
 
-    valid_inputs = _filter_red_blue_pairs(input_all, "进项", skipped_invoices, warnings)
-    valid_outputs = _filter_red_blue_pairs(output_all, "销项", skipped_invoices, warnings)
+    source_counts = db.execute(text("""
+        SELECT count(*) FILTER (WHERE direction='input') AS purchases,
+               count(*) FILTER (WHERE direction='output') AS sales,
+               (SELECT count(*) FROM bank_transactions WHERE entity_id=:eid AND tx_date BETWEEN :start AND :end) AS bank
+        FROM invoices WHERE entity_id=:eid AND issue_date BETWEEN :start AND :end AND tax_status <> 'void'
+    """), {"eid":entity_id, "start":start, "end":end}).mappings().one()
+    for message in missing_sources(source_counts):
+        is_bank = "银行流水" in message
+        _add_issue("source_" + ("bank" if is_bank else "input" if "进项" in message else "output"),
+                   "confirm", "原始单据", message, 1, "请核对原始单据覆盖期间，避免漏记。",
+                   "/yct/finance?tab=bank" if is_bank else "/yct/invoices", "核对资料")
+
+    red_warnings: list[str] = []
+    valid_inputs = _filter_red_blue_pairs(input_all, "进项", skipped_invoices, red_warnings)
+    valid_outputs = _filter_red_blue_pairs(output_all, "销项", skipped_invoices, red_warnings)
+    cross_reds = [s for s in skipped_invoices if s["reason"] == "cross_period_red_unmatched"]
+    if cross_reds:
+        _add_issue(
+            "cross_period_red",
+            "blocker",
+            "进项发票",
+            f"存在 {len(cross_reds)} 张跨期红字发票待人工核销",
+            len(cross_reds),
+            "；".join(f"{x['counterparty']}（{x['amount']}）" for x in cross_reds[:3]),
+            "/yct/invoices?tab=anomalies",
+            "前往核销",
+            amount=sum((abs(_dec(x["amount"])) for x in cross_reds), ZERO),
+        )
 
     splits = defaultdict(list)
     if inv_ids:
-        for row in db.execute(text("""
-            SELECT a.invoice_id, a.business_line_id, l.project_id,
-                   coalesce(c.net,a.net) AS net, coalesce(c.tax,a.tax) AS tax
-            FROM biz_invoice_allocations a
-            LEFT JOIN biz_invoice_classifications c ON c.allocation_id=a.id AND c.active
-            LEFT JOIN exhibition_invoice_links l ON l.claim_id=c.id
-            WHERE a.invoice_id=ANY(:ids) AND a.active ORDER BY a.id,c.id
-        """), {"ids":inv_ids}).mappings():
+        for row in db.execute(
+            text(
+                """
+                SELECT a.invoice_id, a.business_line_id, l.project_id,
+                       coalesce(c.net,a.net) AS net, coalesce(c.tax,a.tax) AS tax
+                FROM biz_invoice_allocations a
+                LEFT JOIN biz_invoice_classifications c ON c.allocation_id=a.id AND c.active
+                LEFT JOIN exhibition_invoice_links l ON l.claim_id=c.id
+                WHERE a.invoice_id=ANY(:ids) AND a.active ORDER BY a.id,c.id
+                """
+            ),
+            {"ids": inv_ids},
+        ).mappings():
             splits[row["invoice_id"]].append(row)
-    parts = {v["id"]:_invoice_parts(v,splits[v["id"]]) for v in valid_inputs + valid_outputs}
+    parts = {v["id"]: _invoice_parts(v, splits[v["id"]]) for v in valid_inputs + valid_outputs}
 
-    # --- Rule 2: Bank Transaction Matching ---
-    bank_matched_map: dict[int, int] = {}  # invoice_id -> bank_txn_id
-    bank_vouchers: list[dict[str, Any]] = []
-    social_paid_via_bank = False
-
-    for b in bank_rows:
-        bid = int(b["id"])
-        amt = _dec(b["amount"])
-        cp = str(b["counterparty_raw"] or "").strip()
-        summ = str(b["raw_summary"] or "").strip()
-        b_bl = int(b["business_line_id"]) if b.get("business_line_id") is not None else None
-        b_proj = int(b["project_id"]) if b.get("project_id") is not None else None
-        if bank_choices.get(bid) and b["claim_status"] == "unclaimed":
-            if bank_choices[bid] not in acc_by_id:
-                raise AppError("ACCOUNT_INVALID", f"流水 #{bid} 指定科目失效", status_code=422)
-            code = acc_by_id[bank_choices[bid]][0]
-            if b["direction"] == "out" and cp and code != "2202" and any(
-                    str(i["counterparty_name"] or "").strip() == cp and _dec(i["total_amount"]) == amt
-                    for i in valid_inputs):
-                raise AppError("BANK_MATCH_REVIEW", f"流水 #{bid} 与进项同名同额，请核实后取消指定或选择应付账款，避免重复计费", status_code=409)
-            bank = b["bank_code"]
-            if not bank or bank == code:
-                raise AppError("BANK_ACCOUNT_INVALID", "请核对银行账户与对方科目", status_code=422)
-            debit, credit = (bank,code) if b["direction"] == "in" else (code,bank)
-            dims = {"business_line_id":b_bl,"project_id":b_proj,"memo":summ or cp}
-            bank_vouchers.append(_make_voucher(voucher_key=f"bank_manual_{bid}",rule_key="bank_manual",
-                entry_date=end,description=f"银行流水指定科目 - {cp}",bl_names=bl_names,source_bank_ids=[bid],
-                lines=[{**dims,"code":debit,"debit":amt,"credit":ZERO},
-                       {**dims,"code":credit,"debit":ZERO,"credit":amt}]))
-            continue
-        if b["direction"] == "in":
-            bank_vouchers.append(
-                _make_voucher(
-                    voucher_key=f"bank_in_{bid}",
-                    rule_key="bank_inflow",
-                    entry_date=end,
-                    description=f"收货款/平台清算 - {cp}",
-                    lines=[
-                        {"code": "1002001", "debit": amt, "credit": ZERO, "memo": f"收货款 {cp}", "business_line_id": b_bl, "project_id": b_proj},
-                        {"code": "2203", "debit": ZERO, "credit": amt, "memo": f"收货款 {cp}", "business_line_id": b_bl, "project_id": b_proj},
-                    ],
-                    bl_names=bl_names,
-                    source_bank_ids=[bid],
-                )
-            )
-        else:
-            if any(k in cp for k in ("国库", "TIPS")) or any(k in summ for k in ("社保", "税")):
-                if prior_tpl["social_pay_total"] > ZERO and amt == prior_tpl["social_pay_total"]:
-                    social_paid_via_bank = True
-                    bank_vouchers.append(
-                        _make_voucher(
-                            voucher_key=f"social_pay_{bid}",
-                            rule_key="social_pay",
-                            entry_date=end,
-                            description=f"缴纳社保（银行扣款 #{bid}，沿用 {prior_tpl['source_period']} 单位/个人拆分）",
-                            lines=[
-                                {"code": "2211002", "debit": prior_tpl["social_pay_unit"], "credit": ZERO, "memo": "缴纳社保-单位", "business_line_id": b_bl, "project_id": b_proj},
-                                {"code": "1221005", "debit": prior_tpl["social_pay_personal"], "credit": ZERO, "memo": "缴纳社保-个人代扣", "business_line_id": b_bl, "project_id": b_proj},
-                                {"code": "1002001", "debit": ZERO, "credit": amt, "memo": "缴纳社保", "business_line_id": b_bl, "project_id": b_proj},
-                            ],
-                            bl_names=bl_names,
-                            source_bank_ids=[bid],
-                        )
-                    )
-                else:
-                    bank_vouchers.append(
-                        _make_voucher(
-                            voucher_key=f"tax_pay_{bid}",
-                            rule_key="tax_pay",
-                            entry_date=end,
-                            description=f"缴纳税金及附加（TIPS扣款 #{bid}）",
-                            lines=[
-                                {"code": "5403", "debit": amt, "credit": ZERO, "memo": "缴纳税金及附加", "business_line_id": b_bl, "project_id": b_proj},
-                                {"code": "1002001", "debit": ZERO, "credit": amt, "memo": "缴纳税金及附加", "business_line_id": b_bl, "project_id": b_proj},
-                            ],
-                            bl_names=bl_names,
-                            source_bank_ids=[bid],
-                        )
-                    )
-            else:
-                matched = None
-                for inv in valid_inputs:
-                    iid = int(inv["id"])
-                    if iid in bank_matched_map:
-                        continue
-                    icp = str(inv["counterparty_name"] or "").strip()
-                    if cp and icp == cp and _dec(inv["total_amount"]) == amt:
-                        matched = inv
-                        break
-                if matched:
-                    bank_matched_map[int(matched["id"])] = bid
-                else:
-                    bank_vouchers.append(
-                        _make_voucher(
-                            voucher_key=f"bank_out_{bid}",
-                            rule_key="bank_outflow",
-                            entry_date=end,
-                            description=f"银行付款 - {cp}",
-                            lines=[
-                                {"code": "2202", "debit": amt, "credit": ZERO, "memo": f"付货款 {cp}", "business_line_id": b_bl, "project_id": b_proj},
-                                {"code": "1002001", "debit": ZERO, "credit": amt, "memo": f"付货款 {cp}", "business_line_id": b_bl, "project_id": b_proj},
-                            ],
-                            bl_names=bl_names,
-                            source_bank_ids=[bid],
-                        )
-                    )
-
-    # --- Rule 3: Input Invoice Classification & Grouping (preserving per-project dimensions) ---
-    input_vouchers: list[dict[str, Any]] = []
-    grouped: dict[tuple[str, str], list[tuple[dict[str, Any], dict[str, Any]]]] = defaultdict(list)
+    # Pre-check invoice completeness & classify input invoices BEFORE bank matching
+    unalloc_inv_ids: list[int] = []
+    no_items_inv_ids: list[int] = []
+    missing_acc_invs: list[dict[str, Any]] = []
+    classified_inputs: dict[int, dict[str, Any]] = {}
+    ready_inputs: list[dict[str, Any]] = []
+    ready_outputs: list[dict[str, Any]] = []
 
     for inv in valid_inputs:
         iid = int(inv["id"])
-        cls = _classify_input_invoice(inv_items[iid], str(inv["invoice_type"] or ""))
+        pieces = parts.get(iid) or []
+        if any(not p.get("business_line_id") for p in pieces):
+            unalloc_inv_ids.append(iid)
+            continue
+        if not any(str(x or "").strip() for x in inv_items.get(iid, [])):
+            no_items_inv_ids.append(iid)
+            continue
+        first_bl = pieces[0].get("business_line_id")
+        bl_name = bl_names.get(int(first_bl), "") if first_bl is not None else ""
+        cls = _classify_input_invoice(
+            inv_items[iid],
+            str(inv["invoice_type"] or ""),
+            bl_name=bl_name,
+            counterparty=str(inv.get("counterparty_name") or ""),
+        )
         override_aid = int(inv["accounting_account_id"]) if inv.get("accounting_account_id") is not None else None
         if override_aid is not None and override_aid not in acc_by_id:
             raise AppError("ACCOUNT_INVALID", f"发票 #{iid} 指定科目失效", status_code=422)
@@ -676,30 +967,476 @@ def preview_monthly_bookkeep(db: Session, entity_id: int, period_ym: str) -> dic
                 "matched_rule": True,
                 "category": "manual_account",
                 "manual_code": o_code,
-                "allow_vat_deduct": cls["allow_vat_deduct"] and o_code not in {"5602016", "5603002"},
+                "allow_vat_deduct": o_code not in {"5602016", "5603002"},
             }
         if not cls.get("matched_rule", True):
-            warnings.append(
-                f"进项发票 #{iid}（{inv['counterparty_name']}，¥{_fmt(_dec(inv['total_amount']))}，明细：{' / '.join(inv_items[iid])[:60] or '无'}）未命中明确分类规则，暂归入 5602 待人工确认。"
+            missing_acc_invs.append(inv)
+            skipped_invoices.append(
+                {
+                    "reason": "missing_account",
+                    "direction": "进项",
+                    "invoice_ids": [iid],
+                    "counterparty": inv["counterparty_name"],
+                    "amount": _fmt(_dec(inv["total_amount"])),
+                    "note": f"未自动识别明细（{' / '.join(inv_items[iid][:2])}），请在进项发票指定科目",
+                }
             )
+            continue
+        classified_inputs[iid] = cls
+        ready_inputs.append(inv)
+
+    for inv in valid_outputs:
+        iid = int(inv["id"])
+        pieces = parts.get(iid) or []
+        if any(not p.get("business_line_id") for p in pieces):
+            unalloc_inv_ids.append(iid)
+            continue
+        if not any(str(x or "").strip() for x in inv_items.get(iid, [])):
+            no_items_inv_ids.append(iid)
+            continue
+        ready_outputs.append(inv)
+
+    if unalloc_inv_ids:
+        _add_issue(
+            "unallocated_invoices",
+            "blocker",
+            "发票分类",
+            f"有 {len(unalloc_inv_ids)} 张发票尚未分配业务线",
+            len(unalloc_inv_ids),
+            f"发票 ID：{', '.join('#' + str(x) for x in unalloc_inv_ids[:6])}。请先完成项目分类分配。",
+            "/yct/invoices?tab=assign",
+            "前往分配",
+        )
+    if no_items_inv_ids:
+        _add_issue(
+            "invoice_missing_items",
+            "blocker",
+            "进项发票",
+            f"有 {len(no_items_inv_ids)} 张发票缺少商品/服务明细",
+            len(no_items_inv_ids),
+            f"发票 ID：{', '.join('#' + str(x) for x in no_items_inv_ids[:6])}，无法判断入账科目，请补充明细或手工指定科目。",
+            "/yct/invoices?tab=input",
+            "补充明细",
+        )
+    if missing_acc_invs:
+        _add_issue(
+            "missing_invoice_account",
+            "blocker",
+            "进项发票",
+            f"有 {len(missing_acc_invs)} 张进项发票需手工确认科目",
+            len(missing_acc_invs),
+            "；".join(
+                f"{x['counterparty_name']}（¥{_fmt(_dec(x['total_amount']))} · {'/'.join(inv_items[int(x['id'])][:1])}）"
+                for x in missing_acc_invs[:4]
+            ),
+            "/yct/invoices?tab=input",
+            "指定科目",
+            amount=sum((_dec(x["total_amount"]) for x in missing_acc_invs), ZERO),
+        )
+
+    # --- Rule 2: Smart Bank Transaction Classification & Matching ---
+    bank_matched_map: dict[int, tuple[int, str]] = {}  # invoice_id -> (bank_txn_id, bank_code)
+    bank_vouchers: list[dict[str, Any]] = []
+    social_paid_via_bank = False
+
+    verify_skip_ids: set[int] = set()
+    tiny_ins = [b for b in bank_rows if b["direction"] == "in" and _dec(b["amount"]) <= Decimal("1.00") and not bank_choices.get(int(b["id"]))]
+    tiny_outs = [b for b in bank_rows if b["direction"] == "out" and _dec(b["amount"]) <= Decimal("1.00") and not bank_choices.get(int(b["id"]))]
+    for bout in tiny_outs:
+        if int(bout["id"]) in verify_skip_ids:
+            continue
+        for bin_ in tiny_ins:
+            if int(bin_["id"]) in verify_skip_ids:
+                continue
+            if (
+                bout["tx_date"] == bin_["tx_date"]
+                and str(bout["counterparty_raw"] or "").strip() == str(bin_["counterparty_raw"] or "").strip()
+                and _dec(bout["amount"]) == _dec(bin_["amount"])
+            ):
+                verify_skip_ids.add(int(bout["id"]))
+                verify_skip_ids.add(int(bin_["id"]))
+                skipped_bank_txns.append(
+                    {
+                        "reason": "same_day_verify_offset",
+                        "bank_ids": [int(bout["id"]), int(bin_["id"])],
+                        "counterparty": str(bout["counterparty_raw"] or "").strip(),
+                        "amount": _fmt(_dec(bout["amount"])),
+                        "note": "同日同对手方小额（≤1元）一进一出账户验证，自动对冲不入账",
+                    }
+                )
+                break
+
+    out_payment_counts = Counter(
+        (str(b["counterparty_raw"] or "").strip(), _dec(b["amount"]))
+        for b in bank_rows
+        if b["direction"] == "out" and int(b["id"]) not in verify_skip_ids
+    )
+    ready_input_counts = Counter(
+        (str(inv["counterparty_name"] or "").strip(), _dec(inv["total_amount"]))
+        for inv in ready_inputs
+    )
+
+    tips_rows = [
+        b
+        for b in bank_rows
+        if b["direction"] == "out"
+        and int(b["id"]) not in verify_skip_ids
+        and not bank_choices.get(int(b["id"]))
+        and (
+            any(k in str(b["counterparty_raw"] or "") for k in ("国库", "TIPS"))
+            or any(k in str(b["raw_summary"] or "") for k in ("社保", "税"))
+        )
+    ]
+    has_exact_social_in_tips = any(
+        prior_tpl["social_pay_total"] > ZERO and _dec(b["amount"]) == prior_tpl["social_pay_total"]
+        for b in tips_rows
+    )
+
+    bank_gl_invalid_rows: list[dict[str, Any]] = []
+    bank_unalloc_rows: list[dict[str, Any]] = []
+    bank_tips_review_rows: list[dict[str, Any]] = []
+    bank_inflow_review_rows: list[dict[str, Any]] = []
+    bank_outflow_review_rows: list[dict[str, Any]] = []
+    bank_owner_repay_rows: list[dict[str, Any]] = []
+    bank_tax_est_rows: list[dict[str, Any]] = []
+
+    has_leaf_1002001 = "1002001" in acc_by_code
+
+    for b in bank_rows:
+        bid = int(b["id"])
+        if bid in verify_skip_ids:
+            continue
+        amt = _dec(b["amount"])
+        cp = str(b["counterparty_raw"] or "").strip()
+        summ = str(b["raw_summary"] or "").strip()
+        b_bl = int(b["business_line_id"]) if b.get("business_line_id") is not None else None
+        b_proj = int(b["project_id"]) if b.get("project_id") is not None else None
+        bank_code = str(b.get("bank_code") or "").strip()
+
+        if not bank_code or (bank_code == "1002" and has_leaf_1002001):
+            bank_gl_invalid_rows.append(dict(b))
+            continue
+        if b_bl is None:
+            bank_unalloc_rows.append(dict(b))
+            continue
+
+        if bank_choices.get(bid) and b["claim_status"] == "unclaimed":
+            if bank_choices[bid] not in acc_by_id:
+                raise AppError("ACCOUNT_INVALID", f"流水 #{bid} 指定科目失效", status_code=422)
+            code = acc_by_id[bank_choices[bid]][0]
+            if b["direction"] == "out" and cp and code != "2202" and any(
+                str(i["counterparty_name"] or "").strip() == cp and _dec(i["total_amount"]) == amt
+                for i in ready_inputs
+            ):
+                raise AppError("BANK_MATCH_REVIEW", f"流水 #{bid} 与进项同名同额，请核实后取消指定或选择应付账款，避免重复计费", status_code=409)
+            if bank_code == code:
+                raise AppError("BANK_ACCOUNT_INVALID", "请核对银行账户与对方科目", status_code=422)
+            debit, credit = (bank_code, code) if b["direction"] == "in" else (code, bank_code)
+            dims = {"business_line_id": b_bl, "project_id": b_proj, "memo": summ or cp}
+            bank_vouchers.append(
+                _make_voucher(
+                    voucher_key=f"bank_manual_{bid}",
+                    rule_key="bank_manual",
+                    entry_date=end,
+                    description=f"银行流水指定科目 - {cp}",
+                    bl_names=bl_names,
+                    source_bank_ids=[bid],
+                    lines=[
+                        {**dims, "code": debit, "debit": amt, "credit": ZERO},
+                        {**dims, "code": credit, "debit": ZERO, "credit": amt},
+                    ],
+                )
+            )
+            continue
+
+        if b["direction"] == "in" and any(k in (summ + cp) for k in ("结息", "利息")):
+            bank_vouchers.append(
+                _make_voucher(
+                    voucher_key=f"bank_interest_{bid}",
+                    rule_key="bank_interest",
+                    entry_date=end,
+                    description=f"银行结息收入 - {cp or summ}",
+                    lines=[
+                        {"code": bank_code, "debit": amt, "credit": ZERO, "memo": f"银行结息 {summ}", "business_line_id": b_bl, "project_id": b_proj},
+                        {"code": "5603001", "debit": ZERO, "credit": amt, "memo": f"银行利息收入 {summ}", "business_line_id": b_bl, "project_id": b_proj},
+                    ],
+                    bl_names=bl_names,
+                    source_bank_ids=[bid],
+                )
+            )
+            continue
+
+        if any(k in (cp + summ) for k in ("手续费", "账户管理费", "短信费", "年费", "橙E付")):
+            if b["direction"] == "in":
+                lines = [
+                    {"code": bank_code, "debit": amt, "credit": ZERO, "memo": f"冲回手续费 {cp}", "business_line_id": b_bl, "project_id": b_proj},
+                    {"code": "5603002", "debit": ZERO, "credit": amt, "memo": f"冲回手续费 {cp}", "business_line_id": b_bl, "project_id": b_proj},
+                ]
+                desc = f"银行/支付手续费退回 - {cp}"
+            else:
+                lines = [
+                    {"code": "5603002", "debit": amt, "credit": ZERO, "memo": f"银行手续费 {cp}", "business_line_id": b_bl, "project_id": b_proj},
+                    {"code": bank_code, "debit": ZERO, "credit": amt, "memo": f"银行手续费 {cp}", "business_line_id": b_bl, "project_id": b_proj},
+                ]
+                desc = f"银行/支付手续费 - {cp}"
+            bank_vouchers.append(
+                _make_voucher(
+                    voucher_key=f"bank_fee_{bid}",
+                    rule_key="bank_fee",
+                    entry_date=end,
+                    description=desc,
+                    lines=lines,
+                    bl_names=bl_names,
+                    source_bank_ids=[bid],
+                )
+            )
+            continue
+
+        if b["direction"] == "in":
+            if any(k in cp for k in PLATFORM_INFLOW_KEYWORDS):
+                bank_vouchers.append(
+                    _make_voucher(
+                        voucher_key=f"bank_in_{bid}",
+                        rule_key="bank_inflow",
+                        entry_date=end,
+                        description=f"电商平台清算回款 - {cp}",
+                        lines=[
+                            {"code": bank_code, "debit": amt, "credit": ZERO, "memo": f"平台回款 {cp}", "business_line_id": b_bl, "project_id": b_proj},
+                            {"code": "2203", "debit": ZERO, "credit": amt, "memo": f"平台回款 {cp}", "business_line_id": b_bl, "project_id": b_proj},
+                        ],
+                        bl_names=bl_names,
+                        source_bank_ids=[bid],
+                    )
+                )
+            else:
+                bank_inflow_review_rows.append(dict(b))
+            continue
+
+        if any(k in cp for k in ("国库", "TIPS")) or any(k in summ for k in ("社保", "税")):
+            if prior_tpl["social_pay_total"] > ZERO and amt == prior_tpl["social_pay_total"]:
+                social_paid_via_bank = True
+                bank_vouchers.append(
+                    _make_voucher(
+                        voucher_key=f"social_pay_{bid}",
+                        rule_key="social_pay",
+                        entry_date=end,
+                        description=f"缴纳社保（银行扣款 #{bid}，沿用 {prior_tpl['source_period']} 单位/个人拆分）",
+                        lines=[
+                            {"code": "2211002", "debit": prior_tpl["social_pay_unit"], "credit": ZERO, "memo": "缴纳社保-单位", "business_line_id": b_bl, "project_id": b_proj},
+                            {"code": "1221005", "debit": prior_tpl["social_pay_personal"], "credit": ZERO, "memo": "缴纳社保-个人代扣", "business_line_id": b_bl, "project_id": b_proj},
+                            {"code": bank_code, "debit": ZERO, "credit": amt, "memo": "缴纳社保", "business_line_id": b_bl, "project_id": b_proj},
+                        ],
+                        bl_names=bl_names,
+                        source_bank_ids=[bid],
+                    )
+                )
+            elif ("印花税" in summ) or (has_exact_social_in_tips and len(tips_rows) <= 2 and amt < Decimal("200.00")):
+                bank_tax_est_rows.append(dict(b))
+                bank_vouchers.append(
+                    _make_voucher(
+                        voucher_key=f"tax_pay_{bid}",
+                        rule_key="tax_pay",
+                        entry_date=end,
+                        description=f"缴纳税金及附加（TIPS扣款 #{bid}，请核对税票）",
+                        lines=[
+                            {"code": "5403", "debit": amt, "credit": ZERO, "memo": "缴纳税金及附加", "business_line_id": b_bl, "project_id": b_proj},
+                            {"code": bank_code, "debit": ZERO, "credit": amt, "memo": "缴纳税金及附加", "business_line_id": b_bl, "project_id": b_proj},
+                        ],
+                        bl_names=bl_names,
+                        source_bank_ids=[bid],
+                    )
+                )
+            else:
+                bank_tips_review_rows.append(dict(b))
+            continue
+
+        matched_2241 = related_2241_map.get(cp)
+        if matched_2241:
+            bank_owner_repay_rows.append(dict(b))
+            bank_vouchers.append(
+                _make_voucher(
+                    voucher_key=f"bank_owner_{bid}",
+                    rule_key="bank_owner_repay",
+                    entry_date=end,
+                    description=f"往来还款/垫付结算 - {cp}（{matched_2241}）",
+                    lines=[
+                        {"code": matched_2241, "debit": amt, "credit": ZERO, "memo": f"归还往来款 {cp}", "business_line_id": b_bl, "project_id": b_proj},
+                        {"code": bank_code, "debit": ZERO, "credit": amt, "memo": f"归还往来款 {cp}", "business_line_id": b_bl, "project_id": b_proj},
+                    ],
+                    bl_names=bl_names,
+                    source_bank_ids=[bid],
+                )
+            )
+            continue
+
+        pair_key = (cp, amt)
+        matched = None
+        if cp and out_payment_counts[pair_key] == 1 and ready_input_counts[pair_key] == 1:
+            for inv in ready_inputs:
+                iid = int(inv["id"])
+                if iid in bank_matched_map:
+                    continue
+                if str(inv["counterparty_name"] or "").strip() == cp and _dec(inv["total_amount"]) == amt:
+                    matched = inv
+                    break
+        if matched:
+            bank_matched_map[int(matched["id"])] = (bid, bank_code)
+        else:
+            bank_outflow_review_rows.append(dict(b))
+
+    if bank_gl_invalid_rows:
+        _add_issue(
+            "bank_gl_invalid",
+            "blocker",
+            "基础资料",
+            f"银行账户未绑定末级银行科目（影响 {len(bank_gl_invalid_rows)} 笔流水）",
+            len(bank_gl_invalid_rows),
+            "当前公户绑定了一级科目 1002 或为空，请绑定末级科目（如 1002001 银行存款-农商行）后再试算。",
+            "/yct/accounting?tab=accounts",
+            "核对科目",
+            amount=sum((_dec(x["amount"]) for x in bank_gl_invalid_rows), ZERO),
+        )
+    if bank_unalloc_rows:
+        _add_issue(
+            "unallocated_bank_txns",
+            "blocker",
+            "银行流水",
+            f"有 {len(bank_unalloc_rows)} 笔银行流水尚未分配业务线",
+            len(bank_unalloc_rows),
+            f"流水 ID：{', '.join('#' + str(x['id']) for x in bank_unalloc_rows[:6])}，请先完成业务线归属。",
+            "/yct/finance?tab=bank",
+            "前往归属",
+            amount=sum((_dec(x["amount"]) for x in bank_unalloc_rows), ZERO),
+        )
+    if bank_tips_review_rows:
+        base_hint = f"（上期社保基数为 ¥{_fmt(prior_tpl['social_pay_total'])}）" if prior_tpl["social_pay_total"] > ZERO else ""
+        _add_issue(
+            "bank_tips_review",
+            "blocker",
+            "银行流水",
+            f"有 {len(bank_tips_review_rows)} 笔 TIPS/税费社保扣款需确认拆分或税种",
+            len(bank_tips_review_rows),
+            f"金额与上期社保不一致{base_hint}：" + "；".join(
+                f"#{x['id']}（{x['tx_date']} ¥{_fmt(_dec(x['amount']))}）" for x in bank_tips_review_rows[:4]
+            ) + "。请核对缴税/社保回单并指定科目，避免误入税金及附加。",
+            "/yct/finance?tab=bank",
+            "指定科目",
+            amount=sum((_dec(x["amount"]) for x in bank_tips_review_rows), ZERO),
+        )
+    if bank_inflow_review_rows:
+        _add_issue(
+            "bank_inflow_review",
+            "blocker",
+            "银行流水",
+            f"有 {len(bank_inflow_review_rows)} 笔非电商平台收款需确认往来性质",
+            len(bank_inflow_review_rows),
+            "；".join(
+                f"#{x['id']} {x['counterparty_raw']}（¥{_fmt(_dec(x['amount']))}）" for x in bank_inflow_review_rows[:4]
+            ) + "。请确认是客户预收(2203)、个人借款(2241)还是其他收入并指定科目。",
+            "/yct/finance?tab=bank",
+            "确认收款科目",
+            amount=sum((_dec(x["amount"]) for x in bank_inflow_review_rows), ZERO),
+        )
+    if bank_outflow_review_rows:
+        _add_issue(
+            "bank_outflow_review",
+            "blocker",
+            "银行流水",
+            f"有 {len(bank_outflow_review_rows)} 笔对外付款未匹配当月发票",
+            len(bank_outflow_review_rows),
+            "；".join(
+                f"#{x['id']} {x['counterparty_raw']}（¥{_fmt(_dec(x['amount']))}）" for x in bank_outflow_review_rows[:4]
+            ) + "。请确认是预付/付应付货款(2202)、会务预付还是费用支出并指定科目。",
+            "/yct/finance?tab=bank",
+            "确认付款科目",
+            amount=sum((_dec(x["amount"]) for x in bank_outflow_review_rows), ZERO),
+        )
+    if bank_owner_repay_rows:
+        _add_issue(
+            "bank_owner_repay_confirm",
+            "confirm",
+            "银行流水",
+            f"已自动识别 {len(bank_owner_repay_rows)} 笔关联方/法人往来还款（2241）",
+            len(bank_owner_repay_rows),
+            "；".join(
+                f"#{x['id']} {x['counterparty_raw']}（¥{_fmt(_dec(x['amount']))}）" for x in bank_owner_repay_rows[:3]
+            ) + "。已按其他应付款冲减生成草稿，请核对是否属实。",
+            "/yct/finance?tab=bank",
+            "核对流水",
+            amount=sum((_dec(x["amount"]) for x in bank_owner_repay_rows), ZERO),
+        )
+    if bank_tax_est_rows:
+        _add_issue(
+            "bank_tax_est_confirm",
+            "confirm",
+            "银行流水",
+            f"已暂估 {len(bank_tax_est_rows)} 笔 TIPS 税款入税金及附加（5403）",
+            len(bank_tax_est_rows),
+            "；".join(
+                f"#{x['id']}（{x['tx_date']} ¥{_fmt(_dec(x['amount']))}）" for x in bank_tax_est_rows[:3]
+            ) + "。如实际为增值税/个税/工会经费，请前往银行流水改选对应税费科目。",
+            "/yct/finance?tab=bank",
+            "核对税种",
+            amount=sum((_dec(x["amount"]) for x in bank_tax_est_rows), ZERO),
+        )
+
+    # --- Rule 3: Input Invoice Classification & Grouping (preserving per-project dimensions) ---
+    input_vouchers: list[dict[str, Any]] = []
+    grouped: dict[tuple[str, str], list[tuple[dict[str, Any], dict[str, Any]]]] = defaultdict(list)
+
+    pending_spec_count = 0
+    pending_spec_tax = ZERO
+    passenger_deduct_count = 0
+    passenger_deduct_tax = ZERO
+    fixed_asset_candidates: list[dict[str, Any]] = []
+    exhibition_no_project_ids: list[int] = []
+
+    def _vat_account_for_invoice(inv_row: dict[str, Any], cls_row: dict[str, Any], tax_val: Decimal) -> str | None:
+        if inv_row.get("tax_status") in {"non_deductible", "void"}:
+            return None
+        is_spec, is_pass = _is_deductible_invoice(str(inv_row.get("invoice_type") or ""))
+        if not ((is_spec or is_pass) and cls_row["allow_vat_deduct"] and tax_val > ZERO):
+            return None
+        if is_spec and str(inv_row.get("tax_status") or "pending") == "pending" and vat_mode == "defer":
+            return "2221020"
+        return "222100101"
+
+    for inv in ready_inputs:
+        iid = int(inv["id"])
+        cls = classified_inputs[iid]
+        is_spec, is_pass = _is_deductible_invoice(str(inv.get("invoice_type") or ""))
+        tax_tot = _dec(inv["tax_amount"])
+        if is_spec and str(inv.get("tax_status") or "pending") == "pending" and cls["allow_vat_deduct"] and tax_tot > ZERO:
+            pending_spec_count += 1
+            pending_spec_tax += tax_tot
+        if is_pass and cls["allow_vat_deduct"] and tax_tot > ZERO:
+            passenger_deduct_count += 1
+            passenger_deduct_tax += tax_tot
+        if cls["category"] == "office" and _dec(inv["amount_excl_tax"]) >= Decimal("2000.00"):
+            fixed_asset_candidates.append(inv)
+        for piece in parts[iid]:
+            bl_name = bl_names.get(int(piece["business_line_id"]), "") if piece.get("business_line_id") is not None else ""
+            if "会务" in bl_name and not piece.get("project_id"):
+                exhibition_no_project_ids.append(iid)
+                break
+
         if iid in bank_matched_map:
-            matched_bid = bank_matched_map[iid]
+            matched_bid, matched_bank_code = bank_matched_map[iid]
             lines = []
             for piece in parts[iid]:
                 i_bl, i_proj = piece["business_line_id"], piece["project_id"]
                 net = _dec(piece["amount_excl_tax"])
                 tax = _dec(piece["tax_amount"])
                 tot = _dec(piece["total_amount"])
-                is_spec = "专用发票" in str(piece["invoice_type"] or "")
-                deduct = is_spec and cls["allow_vat_deduct"] and tax > ZERO
-                if deduct:
+                vat_code = _vat_account_for_invoice(piece, cls, tax)
+                if vat_code:
                     lines.append({"code": cls["account"], "debit": net, "credit": ZERO, "memo": f"{cls['label']}_{piece['invoice_no']}", "business_line_id": i_bl, "project_id": i_proj})
-                    lines.append({"code": "222100101", "debit": tax, "credit": ZERO, "memo": f"进项税_{piece['invoice_no']}", "business_line_id": i_bl, "project_id": i_proj})
+                    lines.append({"code": vat_code, "debit": tax, "credit": ZERO, "memo": f"{'待认证进项税' if vat_code == '2221020' else '进项税'}_{piece['invoice_no']}", "business_line_id": i_bl, "project_id": i_proj})
                 else:
                     lines.append({"code": cls["account"], "debit": tot, "credit": ZERO, "memo": f"{cls['label']}_{piece['invoice_no']}", "business_line_id": i_bl, "project_id": i_proj})
                 lines.append({"code": "2202", "debit": ZERO, "credit": tot, "memo": f"应付_{piece['counterparty_name']}", "business_line_id": i_bl, "project_id": i_proj})
                 lines.append({"code": "2202", "debit": tot, "credit": ZERO, "memo": f"付_{piece['counterparty_name']}", "business_line_id": i_bl, "project_id": i_proj})
-                lines.append({"code": "1002001", "debit": ZERO, "credit": tot, "memo": f"付_{piece['counterparty_name']}", "business_line_id": i_bl, "project_id": i_proj})
+                lines.append({"code": matched_bank_code, "debit": ZERO, "credit": tot, "memo": f"付_{piece['counterparty_name']}", "business_line_id": i_bl, "project_id": i_proj})
             input_vouchers.append(
                 _make_voucher(
                     voucher_key=f"input_bank_{iid}",
@@ -716,7 +1453,6 @@ def preview_monthly_bookkeep(db: Session, entity_id: int, period_ym: str) -> dic
             if cls["category"] == "manual_account":
                 g_key = ("manual_account", str(cls["manual_code"]))
             elif cls["category"] == "packaging":
-                is_spec = "专用发票" in str(inv["invoice_type"] or "")
                 g_key = ("packaging", "专票" if is_spec else "普票")
             elif cls["category"] == "agent_service":
                 g_key = ("agent_service", str(inv["counterparty_name"] or "").strip())
@@ -724,6 +1460,8 @@ def preview_monthly_bookkeep(db: Session, entity_id: int, period_ym: str) -> dic
                 g_key = ("inventory", _supplier_group_key(str(inv["counterparty_name"] or "")))
             elif cls["category"] == "office":
                 g_key = ("office", "all")
+            elif cls["category"] == "exhibition_cost":
+                g_key = ("exhibition_cost", "all")
             elif cls["category"] == "warehouse_cost":
                 g_key = ("warehouse_cost", str(inv["counterparty_name"] or "").strip())
             elif cls["category"] in (
@@ -755,11 +1493,10 @@ def preview_monthly_bookkeep(db: Session, entity_id: int, period_ym: str) -> dic
             net = _dec(inv["amount_excl_tax"])
             tax = _dec(inv["tax_amount"])
             tot = _dec(inv["total_amount"])
-            is_spec = "专用发票" in str(inv["invoice_type"] or "")
-            deduct = is_spec and cls["allow_vat_deduct"] and tax > ZERO
-            if deduct:
+            vat_code = _vat_account_for_invoice(inv, cls, tax)
+            if vat_code:
                 debit_totals[(cls["account"], i_bl, i_proj)] += net
-                debit_totals[("222100101", i_bl, i_proj)] += tax
+                debit_totals[(vat_code, i_bl, i_proj)] += tax
             else:
                 debit_totals[(cls["account"], i_bl, i_proj)] += tot
             credit_code = "2202" if cls["credit_mode"] == "ap_only" else "2241001"
@@ -768,7 +1505,12 @@ def preview_monthly_bookkeep(db: Session, entity_id: int, period_ym: str) -> dic
         lines = []
         for (code, bl_id, proj_id), amt in sorted(debit_totals.items(), key=lambda x: (x[0][0], x[0][1] or 0, x[0][2] or 0)):
             if amt > ZERO:
-                memo = f"进项税额（{len(inv_nos)}张）" if code == "222100101" else f"{label}（{subkey}）"
+                if code == "222100101":
+                    memo = f"进项税额（{len(inv_nos)}张）"
+                elif code == "2221020":
+                    memo = f"待认证进项税额（{len(inv_nos)}张）"
+                else:
+                    memo = f"{label}（{subkey}）"
                 lines.append({"code": code, "debit": amt, "credit": ZERO, "memo": memo, "business_line_id": bl_id, "project_id": proj_id})
         for (code, bl_id, proj_id), amt in sorted(credit_totals.items(), key=lambda x: (x[0][0], x[0][1] or 0, x[0][2] or 0)):
             if amt > ZERO:
@@ -788,14 +1530,58 @@ def preview_monthly_bookkeep(db: Session, entity_id: int, period_ym: str) -> dic
             )
         )
 
+    if pending_spec_count > 0:
+        mode_desc = (
+            "当前按【已勾选认证】计入 222100101 进项税额；如尚未在电子税务局勾选认证，可上方切换为【暂挂待认证 2221020】。"
+            if vat_mode == "deduct"
+            else "当前按【暂挂待认证】计入 2221020 待认证进项税额；完成税局勾选后可切回抵扣。"
+        )
+        _add_issue(
+            "pending_special_vat",
+            "confirm",
+            "税务与成本",
+            f"有 {pending_spec_count} 张增值税专票尚未在系统标记认证（税额 ¥{_fmt(pending_spec_tax)}）",
+            pending_spec_count,
+            mode_desc,
+            "/yct/invoices?tab=input",
+            "查看专票",
+            amount=pending_spec_tax,
+        )
+    if fixed_asset_candidates:
+        _add_issue(
+            "fixed_asset_review",
+            "confirm",
+            "进项发票",
+            f"有 {len(fixed_asset_candidates)} 张单张≥¥2,000 设备/办公类发票需确认是否入固定资产",
+            len(fixed_asset_candidates),
+            "；".join(
+                f"{x['counterparty_name']}（不含税 ¥{_fmt(_dec(x['amount_excl_tax']))}）" for x in fixed_asset_candidates[:3]
+            ) + "。如需资本化入 1601 固定资产，请在进项发票指定科目并同步调整下月折旧。",
+            "/yct/invoices?tab=input",
+            "复核资产",
+            amount=sum((_dec(x["amount_excl_tax"]) for x in fixed_asset_candidates), ZERO),
+        )
+    if exhibition_no_project_ids:
+        _add_issue(
+            "exhibition_missing_project",
+            "confirm",
+            "发票分类",
+            f"有 {len(exhibition_no_project_ids)} 张会务项目发票尚未关联具体会务合同/项目",
+            len(exhibition_no_project_ids),
+            "已按会务履约成本/差旅正常生成草稿，如需按单场会务核算项目毛利，建议补挂会务项目。",
+            "/projects/exhibitions",
+            "关联会务项目",
+        )
+
     # --- Rule 4: Output Invoices (preserving per-project and manual account dimensions) ---
     output_vouchers: list[dict[str, Any]] = []
-    if valid_outputs:
+    invoiced_output_total = ZERO
+    if ready_outputs:
         out_by_dim: dict[tuple[str, int | None, int | None], dict[str, Decimal]] = defaultdict(
             lambda: {"net": ZERO, "tax": ZERO, "tot": ZERO}
         )
         out_iids: list[int] = []
-        for o in (piece for invoice in valid_outputs for piece in parts[invoice["id"]]):
+        for o in (piece for invoice in ready_outputs for piece in parts[invoice["id"]]):
             out_iids.append(int(o["id"]))
             o_bl = int(o["business_line_id"]) if o.get("business_line_id") is not None else None
             o_proj = int(o["project_id"]) if o.get("project_id") is not None else None
@@ -808,6 +1594,7 @@ def preview_monthly_bookkeep(db: Session, entity_id: int, period_ym: str) -> dic
             tot = _dec(o["total_amount"])
             if net + tax != tot:
                 tax = tot - net
+            invoiced_output_total += tot
             out_by_dim[(rev_code, o_bl, o_proj)]["net"] += net
             out_by_dim[(rev_code, o_bl, o_proj)]["tax"] += tax
             out_by_dim[(rev_code, o_bl, o_proj)]["tot"] += tot
@@ -818,54 +1605,119 @@ def preview_monthly_bookkeep(db: Session, entity_id: int, period_ym: str) -> dic
             lines.append({"code": rev_code, "debit": ZERO, "credit": vals["net"], "memo": "主营业务收入" if rev_code == "5001" else rev_code, "business_line_id": bl_id, "project_id": proj_id})
             lines.append({"code": "222100105", "debit": ZERO, "credit": vals["tax"], "memo": "应交增值税-销项税额", "business_line_id": bl_id, "project_id": proj_id})
 
-        nos = "_".join(str(o["invoice_no"]) for o in valid_outputs[:3])
+        nos = "_".join(str(o["invoice_no"]) for o in ready_outputs[:3])
         output_vouchers.append(
             _make_voucher(
                 voucher_key="output_sales_summary",
                 rule_key="output_sales",
                 entry_date=end,
-                description=f"销项开票收入（{len(valid_outputs)}张）_{nos}",
+                description=f"销项开票收入（{len(ready_outputs)}张）_{nos}",
                 lines=lines,
                 bl_names=bl_names,
                 source_invoice_ids=out_iids,
             )
         )
 
-    if sales_stat and int(sales_stat["cnt"] or 0) > 0:
-        warnings.append(
-            f"业务销售订单台账 {period_ym} 共有 {sales_stat['cnt']} 单 / ¥{_fmt(_dec(sales_stat['amt']))}，"
-            f"远大于当月已开票销项金额；按现有规则仅以已开票金额确认 5001 收入，未开票订单需人工确认是否补计无票收入。"
+    month_num = int(period_ym.split("-")[1])
+    is_quarter_end = month_num in (3, 6, 9, 12)
+    sales_cnt = int((sales_stat or {}).get("cnt") or 0)
+    sales_amt = _dec((sales_stat or {}).get("amt") or 0)
+    unchecked_sales_cnt = int((sales_stat or {}).get("unchecked_cnt") or 0)
+    draft_gr_cnt = int((receipt_stat or {}).get("draft_cnt") or 0)
+    draft_gr_cost = _dec((receipt_stat or {}).get("draft_cost") or 0)
+
+    if sales_cnt > 0 or draft_gr_cnt > 0 or is_quarter_end:
+        detail_parts = []
+        if sales_cnt > 0:
+            detail_parts.append(
+                f"咖啡销售台账 {sales_cnt} 单（¥{_fmt(sales_amt)}，其中 {unchecked_sales_cnt} 单待核对），已开票销项 ¥{_fmt(invoiced_output_total)}"
+            )
+        else:
+            detail_parts.append("本月尚未导入咖啡销售台账")
+        if draft_gr_cnt > 0:
+            detail_parts.append(f"采购入库单有 {draft_gr_cnt} 张（¥{_fmt(draft_gr_cost)}）仍为草稿未确认")
+        if is_quarter_end:
+            detail_parts.append("本月为季末，按历史惯例需核对并补录【无票收入(5001)】与【结转销售成本(5401/1405)】。")
+        else:
+            detail_parts.append("非季末月如按季结转无票收入与销售成本，可核对台账后直接结账。")
+        _add_issue(
+            "sales_unbilled_cogs",
+            "confirm",
+            "税务与成本",
+            "季末无票收入与销售成本结转提醒" if is_quarter_end else "销售台账与采购入库核对提醒",
+            sales_cnt + draft_gr_cnt,
+            "；".join(detail_parts),
+            "/coffee/sales",
+            "查看销售台账",
+            amount=sales_amt if sales_amt > ZERO else draft_gr_cost,
+        )
+
+    if month_num == 12:
+        _add_issue(
+            "year_end_profit_transfer",
+            "confirm",
+            "期间与关账",
+            "12 月年末结转利润分配提醒（3103 -> 3104006）",
+            1,
+            "完成 12 月全月损益结转后，关账前需补录年末结转凭证，将【3103 本年利润】余额转入【3104006 利润分配-未分配利润】。",
+            "/yct/accounting?tab=journals&entry=create",
+            "前往制单",
         )
 
     # --- Rule 5: Recurring Monthly Templates ---
     recurring_vouchers: list[dict[str, Any]] = []
+    src_kind_label = "正式总账" if prior_tpl.get("source_kind") == "posted_ledger" else "柠檬云历史"
     tpl_map = [
-        ("payroll_accrue", "计提工资（沿用上期模板）"),
-        ("payroll_pay", "发放工资（沿用上期模板）"),
-        ("social_accrue", "计提社保（沿用上期模板）"),
-        ("depreciation", "计提折旧（沿用上期模板）"),
+        ("payroll_accrue", "计提工资"),
+        ("payroll_pay", "发放工资"),
+        ("social_accrue", "计提社保"),
+        ("depreciation", "计提折旧"),
     ]
+    tpl_summary_parts: list[str] = []
     for tkey, tlabel in tpl_map:
         tpl_lines = prior_tpl["vouchers"].get(tkey)
         if tpl_lines:
-            recurring_vouchers.append(
-                _make_voucher(
-                    voucher_key=tkey,
-                    rule_key=tkey,
-                    entry_date=end,
-                    description=f"{tlabel} · 来源 {prior_tpl['source_period']}",
-                    lines=tpl_lines,
-                    bl_names=bl_names,
-                )
+            v = _make_voucher(
+                voucher_key=tkey,
+                rule_key=tkey,
+                entry_date=end,
+                description=f"{tlabel}（沿用 {prior_tpl['source_period']} {src_kind_label}模板）",
+                lines=tpl_lines,
+                bl_names=bl_names,
             )
-    if "depreciation" in prior_tpl["vouchers"]:
-        warnings.append(
-            f"折旧凭证暂沿用上期（{prior_tpl['source_period']}）模板金额；因 WORK-OS 尚未建立固定资产卡片模块，新增/报废资产导致的折旧变动需人工复核。"
-        )
-    if not social_paid_via_bank and "social_pay" in prior_tpl["vouchers"]:
-        warnings.append("本月银行流水中未匹配到与上期金额一致的社保扣款，未自动生成缴纳社保凭证。")
+            v["needs_confirmation"] = True
+            recurring_vouchers.append(v)
+            tpl_summary_parts.append(f"{tlabel} ¥{v['total_debit']}")
 
-    all_pre_close = input_vouchers + output_vouchers + bank_vouchers + recurring_vouchers
+    if recurring_vouchers:
+        _add_issue(
+            "recurring_template_confirm",
+            "confirm",
+            "薪酬折旧",
+            f"根据 {prior_tpl['source_period']}（{src_kind_label}）发现 {len(recurring_vouchers)} 项待核对事项",
+            len(recurring_vouchers),
+            "包含：" + "、".join(tpl_summary_parts) + "。请按当月工资表、社保明细或折旧表单独制单，上期金额仅供参考。",
+            "/yct/accounting?tab=journals",
+            "核对草稿",
+        )
+    if not social_paid_via_bank and "social_pay" in prior_tpl["vouchers"] and not bank_tips_review_rows:
+        _add_issue(
+            "social_pay_missing",
+            "confirm",
+            "薪酬折旧",
+            "本月未匹配到银行社保扣款流水",
+            1,
+            f"上期社保扣款基数为 ¥{_fmt(prior_tpl['social_pay_total'])}，本月未发现对应扣款，请确认是否漏导银行流水或社保已跨月扣缴。",
+            "/yct/finance?tab=bank",
+            "核对流水",
+            amount=prior_tpl["social_pay_total"],
+        )
+
+    all_pre_close = input_vouchers + output_vouchers + bank_vouchers
+    blocker_count = sum(1 for x in issues if x["severity"] == "blocker")
+    confirm_count = sum(1 for x in issues if x["severity"] == "confirm")
+    incomplete = blocker_count > 0 or confirm_count > 0
+    readiness_level = "blocked" if blocker_count > 0 else ("confirm" if confirm_count > 0 else "ready")
 
     # --- Project / Business Line Summary (from pre-closing rule-generated lines) ---
     proj_agg: dict[int | None, dict[str, Decimal]] = defaultdict(
@@ -894,7 +1746,7 @@ def preview_monthly_bookkeep(db: Session, entity_id: int, period_ym: str) -> dic
                 proj_agg[bl_id]["inventory"] += d - c
             elif code.startswith("1411"):
                 proj_agg[bl_id]["turnover_material"] += d - c
-            elif code == "222100101":
+            elif code in ("222100101", "2221020"):
                 proj_agg[bl_id]["input_vat"] += d - c
 
     project_summary = []
@@ -914,7 +1766,7 @@ def preview_monthly_bookkeep(db: Session, entity_id: int, period_ym: str) -> dic
             }
         )
 
-    # --- Rule 6: Month-End P&L Closing to 3103 (grouped by code + business_line_id + project_id) ---
+    # --- Rule 6: Month-End P&L Closing to 3103 (generated whenever blocker_count == 0) ---
     rev_balances: dict[tuple[str, int | None, int | None], Decimal] = defaultdict(Decimal)
     exp_balances: dict[tuple[str, int | None, int | None], Decimal] = defaultdict(Decimal)
     for v in all_pre_close:
@@ -956,23 +1808,29 @@ def preview_monthly_bookkeep(db: Session, entity_id: int, period_ym: str) -> dic
         if amt > ZERO:
             exp_lines.append({"code": code, "debit": ZERO, "credit": amt, "memo": f"{period_ym} 结转损益", "business_line_id": bl_id, "project_id": proj_id})
             exp_by_dim[(bl_id, proj_id)] += amt
+        elif amt < ZERO:
+            exp_lines.append({"code": code, "debit": -amt, "credit": ZERO, "memo": f"{period_ym} 结转损益", "business_line_id": bl_id, "project_id": proj_id})
+            exp_by_dim[(bl_id, proj_id)] += amt
     if exp_lines:
-        debit_3103 = [
-            {"code": "3103", "debit": amt, "credit": ZERO, "memo": f"{period_ym} 结转损益", "business_line_id": bl_id, "project_id": proj_id}
-            for (bl_id, proj_id), amt in sorted(exp_by_dim.items(), key=lambda x: (x[0][0] or 0, x[0][1] or 0))
-        ]
-        closing_vouchers.append(
-            _make_voucher(
-                voucher_key="close_expense",
-                rule_key="close_pnl",
-                entry_date=end,
-                description=f"{period_ym} 结转损益（成本费用）",
-                lines=debit_3103 + exp_lines,
-                bl_names=bl_names,
+        net_3103_lines = []
+        for (bl_id, proj_id), amt in sorted(exp_by_dim.items(), key=lambda x: (x[0][0] or 0, x[0][1] or 0)):
+            if amt > ZERO:
+                net_3103_lines.append({"code": "3103", "debit": amt, "credit": ZERO, "memo": f"{period_ym} 结转损益", "business_line_id": bl_id, "project_id": proj_id})
+            elif amt < ZERO:
+                net_3103_lines.append({"code": "3103", "debit": ZERO, "credit": -amt, "memo": f"{period_ym} 结转损益", "business_line_id": bl_id, "project_id": proj_id})
+        if net_3103_lines:
+            closing_vouchers.append(
+                _make_voucher(
+                    voucher_key="close_expense",
+                    rule_key="close_pnl",
+                    entry_date=end,
+                    description=f"{period_ym} 结转损益（成本费用）",
+                    lines=net_3103_lines + exp_lines,
+                    bl_names=bl_names,
+                )
             )
-        )
 
-    vouchers = all_pre_close + closing_vouchers
+    vouchers = all_pre_close if incomplete else all_pre_close + closing_vouchers
     grand_debit = sum((_dec(v["total_debit"]) for v in vouchers), ZERO)
     grand_credit = sum((_dec(v["total_credit"]) for v in vouchers), ZERO)
 
@@ -980,13 +1838,64 @@ def preview_monthly_bookkeep(db: Session, entity_id: int, period_ym: str) -> dic
         "entity_id": entity_id,
         "period_ym": period_ym,
         "prior_template_period": prior_tpl["source_period"],
+        "prior_template_source": prior_tpl.get("source_kind"),
+        "vat_pending_mode": vat_mode,
+        "readiness_level": readiness_level,
+        "blocker_count": blocker_count,
+        "confirm_count": confirm_count,
         "voucher_count": len(vouchers),
         "total_debit": _fmt(grand_debit),
         "total_credit": _fmt(grand_credit),
+        "incomplete": incomplete,
+        "issues": issues,
         "skipped_invoices": skipped_invoices,
+        "skipped_bank_txns": skipped_bank_txns,
         "warnings": warnings,
+        "stats": {
+            "input_total": len(input_all),
+            "input_ready": len(ready_inputs),
+            "output_total": len(output_all),
+            "output_ready": len(ready_outputs),
+            "bank_total": len(bank_rows),
+            "bank_auto": len(bank_vouchers) + len(bank_matched_map) + len(verify_skip_ids),
+            "passenger_eticket_deduct_count": passenger_deduct_count,
+            "passenger_eticket_deduct_tax": _fmt(passenger_deduct_tax),
+            "pending_special_vat_count": pending_spec_count,
+            "pending_special_vat_tax": _fmt(pending_spec_tax),
+        },
         "project_summary": project_summary,
         "vouchers": vouchers,
+    }
+
+
+def get_todo_summary(db: Session, entity_id: int = 1) -> dict[str, Any]:
+    """Return compact pending-issues summary for the earliest open period (for sidebar badge & entry)."""
+    open_periods = [
+        str(r[0])
+        for r in db.execute(
+            text(
+                """
+                SELECT period_ym
+                FROM accounting_periods
+                WHERE entity_id = :eid AND status = 'open'
+                ORDER BY period_ym ASC
+                """
+            ),
+            {"eid": entity_id},
+        ).fetchall()
+    ]
+    target_period = open_periods[0] if open_periods else date.today().strftime("%Y-%m")
+    preview = preview_monthly_bookkeep(db, entity_id=entity_id, period_ym=target_period)
+    return {
+        "entity_id": entity_id,
+        "period_ym": target_period,
+        "open_periods": open_periods,
+        "readiness_level": preview["readiness_level"],
+        "blocker_count": preview["blocker_count"],
+        "confirm_count": preview["confirm_count"],
+        "total_issue_count": preview["blocker_count"] + preview["confirm_count"],
+        "voucher_count": preview["voucher_count"],
+        "top_issues": preview["issues"][:5],
     }
 
 
@@ -998,6 +1907,7 @@ def apply_monthly_bookkeep(
     actor_username: str,
     ip_address: str | None = None,
     rebuild_drafts: bool = False,
+    vat_pending_mode: str = "deduct",
 ) -> dict[str, Any]:
     """Idempotently persist rule-generated draft vouchers (with project/business_line dimensions)
     and backfill `journal_entry_id` onto linked invoices and bank_transactions.
@@ -1012,7 +1922,14 @@ def apply_monthly_bookkeep(
     for table, column in (("invoices", "issue_date"), ("bank_transactions", "tx_date")):
         db.execute(text(f"SELECT id FROM {table} WHERE entity_id=:eid AND {column} BETWEEN :start AND :end ORDER BY id FOR UPDATE"),
                    {"eid":entity_id, "start":start, "end":end})
-    preview = preview_monthly_bookkeep(db, entity_id=entity_id, period_ym=period_ym)
+    preview = preview_monthly_bookkeep(
+        db,
+        entity_id=entity_id,
+        period_ym=period_ym,
+        vat_pending_mode=vat_pending_mode,
+    )
+    if rebuild_drafts and preview.get("incomplete"):
+        raise AppError("INCOMPLETE_MONTH", "请先补齐预览中提示的资料，保留现有草稿", status_code=409)
     for key in ("voucher_key", "source_invoice_ids", "source_bank_ids"):
         values = [value for v in preview["vouchers"] for value in ([v[key]] if key == "voucher_key" else v[key])]
         if len(values) != len(set(values)):
