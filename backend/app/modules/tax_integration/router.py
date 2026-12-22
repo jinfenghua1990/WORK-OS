@@ -738,3 +738,79 @@ def cloud_invoice_issue_result(
 ):
     entity = entity_check(db, entity_id)
     return lemon_invoice.poll_issue_result(entity, eiscid, invoice_id)
+
+
+class ContractMarkInvoicedIn(BaseModel):
+    invoice_no: str = Field(default="", max_length=128)
+    invoice_id: str = Field(default="", max_length=128)
+    amount: str = Field(default="", max_length=64)
+
+
+@router.get("/cloud-invoice/contracts")
+def cloud_invoice_contracts(
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(require_roles(*READ)),
+):
+    rows = db.execute(
+        select(ExhibitionContract, ExhibitionProject.name.label("project_name"), Party.name.label("party_name"), Party.tax_id.label("party_tax_id"))
+        .join(ExhibitionProject, ExhibitionProject.id == ExhibitionContract.project_id)
+        .outerjoin(Party, Party.id == ExhibitionContract.party_id)
+        .where(ExhibitionContract.direction == "income")
+        .order_by(ExhibitionContract.id.desc())
+        .limit(200)
+    ).all()
+    items = []
+    for c, project_name, party_name, party_tax_id in rows:
+        note = c.note or ""
+        items.append(
+            {
+                "id": c.id,
+                "contract_no": c.contract_no,
+                "name": c.name,
+                "project_id": c.project_id,
+                "project_name": project_name or "",
+                "party_name": party_name or "",
+                "party_tax_id": party_tax_id or "",
+                "gross_amount": f"{c.gross_amount:.2f}",
+                "status": c.status,
+                "invoiced": "[已开票" in note,
+                "note": note,
+            }
+        )
+    return {"items": items}
+
+
+@router.post("/cloud-invoice/contracts/{contract_id}/mark-invoiced")
+def cloud_invoice_mark_contract_invoiced(
+    contract_id: int,
+    payload: ContractMarkInvoicedIn,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*WRITE)),
+):
+    contract = db.get(ExhibitionContract, contract_id)
+    if not contract:
+        raise AppError(404, "CONTRACT_NOT_FOUND", f"未找到合同 #{contract_id}")
+    ref = (payload.invoice_no or payload.invoice_id or "").strip() or "云发票"
+    from datetime import date
+    tag = f"[已开票 {ref} | {date.today().isoformat()}]"
+    note = contract.note or ""
+    if ref not in note:
+        contract.note = f"{note}\n{tag}".strip() if note else tag
+        write_audit_log(
+            db,
+            actor_user_id=actor.id,
+            action="contract_mark_invoiced",
+            resource_type="exhibition_contract",
+            resource_id=str(contract.id),
+            before_data={"note": note},
+            after_data={"note": contract.note, "invoice_no": payload.invoice_no, "invoice_id": payload.invoice_id},
+        )
+        db.commit()
+    return {
+        "ok": True,
+        "contract_id": contract.id,
+        "contract_no": contract.contract_no,
+        "name": contract.name,
+        "invoiced": True,
+        "note": contract.note,
+    }

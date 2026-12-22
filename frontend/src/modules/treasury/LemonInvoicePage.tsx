@@ -191,6 +191,20 @@ type IssueOutcomeState = {
   message: string;
 };
 
+type ContractOption = {
+  id: number;
+  contract_no: string;
+  name: string;
+  project_id: number;
+  project_name: string;
+  party_name: string;
+  party_tax_id: string;
+  gross_amount: string;
+  status: string;
+  invoiced: boolean;
+  note: string;
+};
+
 type IssueResultState = {
   ok: boolean;
   invoiceId: string;
@@ -418,7 +432,24 @@ export default function LemonInvoicePage({
   const [givingUpReason, setGivingUpReason] = useState<1 | 2 | undefined>(undefined);
   const [lines, setLines] = useState<InvoiceLineItem[]>(initialSheetLines);
   const [checkedIds, setCheckedIds] = useState<string[]>([]);
-  const [buyerMoreOpen, setBuyerMoreOpen] = useState(false);
+  const [buyerMoreOpen, setBuyerMoreOpen] = useState(true);
+  const [contracts, setContracts] = useState<ContractOption[]>([]);
+  const [selectedContractId, setSelectedContractId] = useState<number | undefined>(undefined);
+  const selectedContractRef = useRef<ContractOption | null>(null);
+  const syncedContractInvoiceRef = useRef<string>("");
+
+  const loadContracts = useCallback(async () => {
+    try {
+      const res = await apiFetch<{ items: ContractOption[] }>("/api/v1/tax-integration/cloud-invoice/contracts");
+      setContracts(res.items || []);
+    } catch {
+      // ignore if user has no access
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadContracts();
+  }, [loadContracts]);
   const [sellerMoreOpen, setSellerMoreOpen] = useState(false);
   const [bottomOpen, setBottomOpen] = useState(true);
   const [prefillSource, setPrefillSource] = useState<string>("");
@@ -926,6 +957,29 @@ export default function LemonInvoicePage({
         pollTimerRef.current = window.setTimeout(() => {
           void pollIssueResult(eiscid, invoiceId);
         }, 5000);
+      } else if (
+        res.ok &&
+        !res.shouldContinuePolling &&
+        (res.invoiceState === 1 || !!res.digitalInvoiceCode || (res.invoiceStateText && res.invoiceStateText.includes("成功")))
+      ) {
+        const picked = selectedContractRef.current;
+        const syncKey = `${picked?.id || ""}:${res.digitalInvoiceCode || res.invoiceId}`;
+        if (picked && syncedContractInvoiceRef.current !== syncKey) {
+          syncedContractInvoiceRef.current = syncKey;
+          try {
+            await apiFetch(`/api/v1/tax-integration/cloud-invoice/contracts/${picked.id}/mark-invoiced`, {
+              method: "POST",
+              body: JSON.stringify({
+                invoice_no: res.digitalInvoiceCode || "",
+                invoice_id: res.invoiceId || "",
+              }),
+            });
+            setNotice(`开票成功，已自动同步标记至合同「${picked.name}」（${picked.contract_no}）。`);
+            void loadContracts();
+          } catch {
+            // do not mask invoice success
+          }
+        }
       }
     } catch (e) {
       setIssueResult({
@@ -1385,13 +1439,39 @@ export default function LemonInvoicePage({
                         )}
                         <div style={{ display: "grid", gridTemplateColumns: "96px 1fr", alignItems: "center", gap: 8 }}>
                           <label style={{ fontSize: 12, textAlign: "right", color: "#374151" }}>关联单号：</label>
-                          <Input
+                          <Select
                             size="small"
-                            maxLength={80}
-                            value={contract}
-                            placeholder="会务合同号 / 咖啡销售单号"
-                            onChange={(e) => {
-                              setContract(e.target.value);
+                            showSearch
+                            allowClear
+                            style={{ width: "100%" }}
+                            placeholder="自动带出合同列表，搜索合同号/合同名称选择"
+                            value={selectedContractId}
+                            optionFilterProp="label"
+                            options={contracts.map((c) => ({
+                              value: c.id,
+                              label: `${c.contract_no} · ${c.name}${c.gross_amount ? ` (¥${c.gross_amount})` : ""}${c.invoiced ? " [已开票]" : ""}`,
+                            }))}
+                            onChange={(val) => {
+                              setSelectedContractId(val);
+                              const picked = contracts.find((c) => c.id === val) ?? null;
+                              selectedContractRef.current = picked;
+                              if (picked) {
+                                setContract(picked.contract_no || picked.name);
+                                setRemark((prev) => {
+                                  const clean = prev.trim();
+                                  if (!clean) return picked.name;
+                                  if (clean.includes(picked.name)) return clean;
+                                  return `${picked.name}；${clean}`;
+                                });
+                                if (!buyer.trim() && picked.party_name) {
+                                  setBuyer(picked.party_name);
+                                }
+                                if (!taxId.trim() && picked.party_tax_id) {
+                                  setTaxId(picked.party_tax_id);
+                                }
+                              } else {
+                                setContract("");
+                              }
                               invalidatePreview();
                             }}
                           />
