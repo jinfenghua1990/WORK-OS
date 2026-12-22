@@ -5,6 +5,7 @@ import { RegisterColumnSettings } from "./RegisterColumnSettings";
 import { queueRequest } from "../../app/InvoiceTasks";
 import { FileDropZone } from "../../shared/components/FileUpload";
 import { SplitDetailLayout } from "../../shared/components/SplitDetailLayout";
+import { FilterPresetsBar } from "../../shared/components/FilterPresetsBar";
 import { Alert, Button, Descriptions, Input, Modal, Select, Space, Spin, Table, Tag, Tooltip } from "antd";
 import { InfoCircleOutlined } from "@ant-design/icons";
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
@@ -489,6 +490,41 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
           </Tooltip>
         </>}
       </Space>
+      <FilterPresetsBar
+        storageKey={`workos.invoice.${direction}.filterPresets`}
+        onNotify={onNotify}
+        current={{
+          entityId,
+          year,
+          month,
+          assignment,
+          keyword: search,
+          subjectState,
+        }}
+        builtinPresets={(() => {
+          const now = new Date();
+          return [
+            { id: "all", label: "全部", builtin: true, values: { entityId: undefined, year: undefined, month: undefined, assignment: "all", keyword: "", subjectState: undefined } },
+            { id: "unassigned", label: "未归属", builtin: true, values: { entityId, year, month, assignment: "unassigned", keyword: "", subjectState: undefined } },
+            { id: "subject-pending", label: "科目待确认", builtin: true, values: { entityId, year, month, assignment: "all", keyword: "", subjectState: "待确认" } },
+            { id: "linked-journal", label: "已关联凭证", builtin: true, values: { entityId, year, month, assignment: "all", keyword: "", subjectState: "关联凭证" } },
+            { id: "subject-assigned", label: "已指定科目", builtin: true, values: { entityId, year, month, assignment: "all", keyword: "", subjectState: "指定" } },
+            { id: "this-month", label: "本月", builtin: true, values: { entityId, year: now.getFullYear(), month: now.getMonth() + 1, assignment: "all", keyword: "", subjectState: undefined } },
+          ];
+        })()}
+        onApply={(v) => {
+          setEntityId(typeof v.entityId === "number" ? v.entityId : undefined);
+          setYear(typeof v.year === "number" ? v.year : undefined);
+          setMonth(typeof v.month === "number" ? v.month : undefined);
+          setAssignment(typeof v.assignment === "string" && v.assignment ? v.assignment : "all");
+          const kw = typeof v.keyword === "string" ? v.keyword : "";
+          setKeyword(kw);
+          setSearch(kw);
+          setSubjectState(typeof v.subjectState === "string" && v.subjectState ? v.subjectState : undefined);
+          setPage(1);
+          setSelectedIds([]);
+        }}
+      />
       {failure&&<Alert style={{marginTop:10}} showIcon type="error" message="发票加载失败" description={failure} action={<Button size="small" onClick={()=>setReload(n=>n+1)}>重试</Button>}/>}
       {batchResult&&(batchResult.skipped.length>0)&&<Alert style={{marginTop:10}} closable onClose={()=>setBatchResult(null)} showIcon type="warning" message={`批量归属完成：成功 ${batchResult.updated} 张，跳过 ${batchResult.skipped.length} 张`} description={<div style={{maxHeight:120,overflow:"auto"}}>{batchResult.skipped.map(s=><div key={s.id}>发票 {s.invoice_no}：{s.reason==="VOID_INVOICE"?"作废发票不可调整归属":s.reason}</div>)}</div>}/>}
       {loading&&data.items.length===0&&<div role="status" aria-live="polite" style={{display:"grid",placeContent:"center",justifyItems:"center",gap:12,minHeight:180,flex:1,color:"var(--text-secondary)"}}><Spin size="large"/><span>正在加载发票数据，请稍候…</span></div>}

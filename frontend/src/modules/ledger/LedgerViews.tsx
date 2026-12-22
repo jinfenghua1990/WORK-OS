@@ -13,6 +13,7 @@ import {
 } from "@ant-design/icons";
 import { Button, Descriptions, Modal, Space, Table, Tag } from "antd";
 import { SplitDetailLayout } from "../../shared/components/SplitDetailLayout";
+import { FilterPresetsBar } from "../../shared/components/FilterPresetsBar";
 import { useRowArrowNav } from "../../shared/hooks/useRowArrowNav";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { localTodayISO } from "../../shared/utils/date";
@@ -483,6 +484,11 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
   const [journals, setJournals] = useState<JournalEntryItem[]>([]);
   const [trialBalance, setTrialBalance] = useState<TrialBalanceDTO | null>(null);
   const [periodFilter, setPeriodFilter] = useState("");
+  const [statusFilter, setStatusFilter] = useState<string>("all");
+  const filteredJournals = useMemo(
+    () => (statusFilter === "all" ? journals : journals.filter((j) => j.status === statusFilter)),
+    [journals, statusFilter],
+  );
   const [params, setParams] = useSearchParams();
   const navigate = useNavigate();
   const [localCreate, setLocalCreate] = useState(false);
@@ -498,7 +504,7 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
   }
   const [busy, setBusy] = useState(false);
   const [splitJournal, setSplitJournal] = useState<JournalEntryItem | null>(null);
-  useRowArrowNav(journals, splitJournal, setSplitJournal, showCreate);
+  useRowArrowNav(filteredJournals, splitJournal, setSplitJournal, showCreate);
 
   const autoBalanceLine = (idx: number) => {
     setLines((prev) => {
@@ -666,6 +672,28 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
             <ReloadOutlined />
           </button>
         </div>
+      </div>
+
+      <div className="card" style={{ padding: "4px 12px", marginBottom: 8 }}>
+        <FilterPresetsBar
+          storageKey="workos.journals.filterPresets"
+          onNotify={onNotify}
+          current={{ periodFilter, statusFilter }}
+          builtinPresets={(() => {
+            const currentYm = localTodayISO().slice(0, 7);
+            return [
+              { id: "all", label: "全部", builtin: true, values: { periodFilter: "", statusFilter: "all" } },
+              { id: "draft", label: "草稿待审", builtin: true, values: { periodFilter, statusFilter: "draft" } },
+              { id: "posted", label: "已过账", builtin: true, values: { periodFilter, statusFilter: "posted" } },
+              { id: "reversed", label: "已红冲", builtin: true, values: { periodFilter, statusFilter: "reversed" } },
+              { id: "this-month", label: "本月", builtin: true, values: { periodFilter: currentYm, statusFilter: "all" } },
+            ];
+          })()}
+          onApply={(v) => {
+            setPeriodFilter(typeof v.periodFilter === "string" ? v.periodFilter : "");
+            setStatusFilter(typeof v.statusFilter === "string" && v.statusFilter ? v.statusFilter : "all");
+          }}
+        />
       </div>
 
       <Modal open={showCreate} title="新建凭证（手工 / 期初）" footer={null} onCancel={() => setShowCreate(false)} width={940}>
@@ -948,14 +976,14 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
               </tr>
             </thead>
             <tbody>
-              {journals.length === 0 ? (
+              {filteredJournals.length === 0 ? (
                 <tr>
                   <td colSpan={5} style={{ textAlign: "center", color: "var(--text-muted)", padding: 28 }}>
                     当前条件下暂无记账凭证（真实起账前保持干净空账；可先在「科目体系与期间」开启账期后录入规范期初单据）
                   </td>
                 </tr>
               ) : (
-                journals.map((je) => (
+                filteredJournals.map((je) => (
                   <tr
                     key={je.id}
                     onClick={() => setSplitJournal(je)}

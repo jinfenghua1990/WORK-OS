@@ -1,6 +1,7 @@
 import {AccountChoice} from "./AccountChoice";
 import { FileUploadButton } from "../../shared/components/FileUpload";
 import { SplitDetailLayout } from "../../shared/components/SplitDetailLayout";
+import { FilterPresetsBar } from "../../shared/components/FilterPresetsBar";
 import { useRowArrowNav } from "../../shared/hooks/useRowArrowNav";
 import { PageLoading } from "../../shared/components/RequestActivity";
 import { isLocalQueueAvailable, submitImportFiles } from "../../app/InvoiceTasks";
@@ -1097,6 +1098,50 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
             {canWrite&&<Button disabled={!selectableTxs.length} onClick={toggleAllVisible}>{allVisibleSelected?"取消选择":"全选本页"}</Button>}
             <Button onClick={()=>{setYear(undefined);setMonth(undefined);setPeriodFilter(undefined);setOwner(undefined);setBusiness(undefined);setReceipt(undefined);setKeyword("");setAccountFilter(undefined);setDirFilter("");setStatusFilter("");setSubjectState(undefined);setSelectedIds([])}}>重置</Button>
           </Space>
+        </div>
+        <div style={{ padding: "0 16px 6px", borderBottom: "1px solid var(--border-hairline)" }}>
+          <FilterPresetsBar
+            storageKey="workos.bank.filterPresets"
+            onNotify={onNotify}
+            current={{
+              year,
+              month,
+              owner,
+              receipt,
+              subjectState,
+              business,
+              dirFilter,
+              keyword,
+              accountFilter,
+              statusFilter,
+            }}
+            builtinPresets={[
+              { id: "all", label: "全部", builtin: true, values: { year: undefined, month: undefined, owner: undefined, receipt: undefined, subjectState: undefined, business: undefined, dirFilter: "", keyword: "", accountFilter: undefined, statusFilter: "" } },
+              { id: "unclaimed", label: "待核算", builtin: true, values: { year, month, owner: undefined, receipt: undefined, subjectState: undefined, business: undefined, dirFilter: "", keyword: "", accountFilter, statusFilter: "unclaimed" } },
+              { id: "unassigned", label: "未归属", builtin: true, values: { year, month, owner: "未归属", receipt: undefined, subjectState: undefined, business: undefined, dirFilter: "", keyword: "", accountFilter, statusFilter: "" } },
+              { id: "subject-pending", label: "科目待确认", builtin: true, values: { year, month, owner: undefined, receipt: undefined, subjectState: "待确认", business: undefined, dirFilter: "", keyword: "", accountFilter, statusFilter: "" } },
+              { id: "pending-approval", label: "双人审批中", builtin: true, values: { year, month, owner: undefined, receipt: undefined, subjectState: undefined, business: undefined, dirFilter: "", keyword: "", accountFilter, statusFilter: "pending_approval" } },
+              { id: "dir-in", label: "仅收入(+)", builtin: true, values: { year, month, owner: undefined, receipt: undefined, subjectState: undefined, business: undefined, dirFilter: "in", keyword: "", accountFilter, statusFilter: "" } },
+              { id: "dir-out", label: "仅支出(-)", builtin: true, values: { year, month, owner: undefined, receipt: undefined, subjectState: undefined, business: undefined, dirFilter: "out", keyword: "", accountFilter, statusFilter: "" } },
+            ]}
+            onApply={(v) => {
+              const nextYear = typeof v.year === "string" && v.year ? v.year : undefined;
+              const nextMonth = typeof v.month === "string" && v.month ? v.month : undefined;
+              setYear(nextYear);
+              setMonth(nextMonth);
+              setPeriodFilter(nextYear && nextMonth ? `${nextYear}-${nextMonth}` : undefined);
+              setOwner(typeof v.owner === "string" && v.owner ? v.owner : undefined);
+              setReceipt(typeof v.receipt === "string" && v.receipt ? v.receipt : undefined);
+              setSubjectState(typeof v.subjectState === "string" && v.subjectState ? v.subjectState : undefined);
+              setBusiness(typeof v.business === "number" ? v.business : undefined);
+              setDirFilter(typeof v.dirFilter === "string" ? v.dirFilter : "");
+              setKeyword(typeof v.keyword === "string" ? v.keyword : "");
+              setAccountFilter(typeof v.accountFilter === "number" ? v.accountFilter : undefined);
+              setStatusFilter(typeof v.statusFilter === "string" ? v.statusFilter : "");
+              setPage(1);
+              setSelectedIds([]);
+            }}
+          />
         </div>
 
         <div
