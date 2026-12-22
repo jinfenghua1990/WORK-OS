@@ -25,9 +25,16 @@ interface SplitDetailLayoutProps {
   defaultHeight?: number;
 }
 
-const MIN_HEIGHT = 160;
+const MIN_HEIGHT = 140;
 const MAX_HEIGHT = 480;
 const COLLAPSED_HEIGHT = 38;
+
+function defaultBottomHeight(): number {
+  if (typeof window === "undefined") return 220;
+  // 顶部列表约占 70%，底部详情面板约占 30%
+  const avail = Math.max(420, window.innerHeight - 200);
+  return Math.max(MIN_HEIGHT, Math.min(MAX_HEIGHT, Math.round(avail * 0.3)));
+}
 
 export function SplitDetailLayout({
   children,
@@ -39,7 +46,7 @@ export function SplitDetailLayout({
   emptyText = "点击上方列表中的任意一行，在此固定查看明细与一键联查",
   onClose,
   storageKey = "workos.splitDetail.height",
-  defaultHeight = 240,
+  defaultHeight,
 }: SplitDetailLayoutProps) {
   const [collapsed, setCollapsed] = useState(false);
   const [height, setHeight] = useState<number>(() => {
@@ -51,7 +58,7 @@ export function SplitDetailLayout({
     } catch {
       // ignore storage errors
     }
-    return defaultHeight;
+    return defaultHeight ?? defaultBottomHeight();
   });
   const draggingRef = useRef(false);
   const startYRef = useRef(0);

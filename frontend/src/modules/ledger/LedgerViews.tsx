@@ -900,7 +900,6 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
       <SplitDetailLayout
         open={!!splitJournal}
         storageKey="workos.journals.splitHeight"
-        defaultHeight={250}
         onClose={() => setSplitJournal(null)}
         title={
           splitJournal ? (

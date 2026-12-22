@@ -561,7 +561,6 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
       <SplitDetailLayout
         open={!!splitRow}
         storageKey={`workos.invoice.${direction}.splitHeight`}
-        defaultHeight={250}
         onClose={()=>setSplitRow(null)}
         title={splitRow?(
           <Space size={8} wrap>
