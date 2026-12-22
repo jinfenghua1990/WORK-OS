@@ -1,8 +1,6 @@
 name: Deploy WORK-OS to CX23 (Independent)
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 concurrency:
