@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Alert, Badge, Button, Card, Col, Input, Popconfirm, Row, Segmented, Select, Space, Statistic, Table, Tabs, Tag, Typography } from "antd";
+import { Checkbox, Modal, Alert, Badge, Button, Card, Col, Input, Popconfirm, Row, Segmented, Select, Space, Statistic, Table, Tabs, Tag, Typography } from "antd";
 import { apiFetch } from "../../shared/api/client";
 import { l1Api, type EntityItem } from "../../shared/api/l1";
 
@@ -82,6 +82,7 @@ type ComparisonRow = {
 
 type PreviewPayload = {
   preview: {
+    version: string;
     entity_id: number;
     period_ym: string;
     prior_template_period: string | null;
@@ -160,7 +161,7 @@ const READINESS_META = {
     type: "warning" as const,
     tagColor: "warning",
     label: "黄灯 · 可预览并生成草稿（待核对）",
-    desc: "全部红灯项已清空，已自动生成含结转损益的完整草稿凭证；仍有少量需月度确认项（如工资/社保沿用上月模板、待认证专票或季末结转提醒），核对无误即可写入草稿并过账。",
+    desc: "点击一键自动做账，逐项核实后可生成草稿。本期暂缓损益结转。",
   },
   ready: {
     type: "success" as const,
@@ -177,6 +178,8 @@ export default function MonthlyBookkeepPanel({ onNavigate }: { onNavigate?: (tar
   const [openPeriods, setOpenPeriods] = useState<string[]>([]);
   const [vatPendingMode, setVatPendingMode] = useState<"deduct" | "defer">("deduct");
   const [loading, setLoading] = useState(false);
+  const [reviewOpen, setReviewOpen] = useState(false);
+  const [checked, setChecked] = useState<string[]>([]);
   const [applying, setApplying] = useState(false);
   const [error, setError] = useState<string>();
   const [applyResult, setApplyResult] = useState<ApplyResult>();
@@ -206,6 +209,8 @@ export default function MonthlyBookkeepPanel({ onNavigate }: { onNavigate?: (tar
       const targetPeriod = (py ?? periodYm).trim();
       const targetVat = vatMode ?? vatPendingMode;
       if (!targetEntity || !targetPeriod) return;
+      setReviewOpen(false);
+      setChecked([]);
       setLoading(true);
       setError(undefined);
       try {
@@ -277,6 +282,8 @@ export default function MonthlyBookkeepPanel({ onNavigate }: { onNavigate?: (tar
             entity_id: entityId,
             period_ym: targetPeriod,
             rebuild_drafts: rebuild,
+            preview_version: data?.preview.version,
+            confirmed_issues: checked,
             vat_pending_mode: vatPendingMode,
           }),
         });
@@ -288,7 +295,7 @@ export default function MonthlyBookkeepPanel({ onNavigate }: { onNavigate?: (tar
         setApplying(false);
       }
     },
-    [entityId, periodYm, vatPendingMode, loadPreview]
+    [entityId, periodYm, vatPendingMode, loadPreview, data, checked]
   );
 
   const totalInvRefs = data
@@ -298,6 +305,8 @@ export default function MonthlyBookkeepPanel({ onNavigate }: { onNavigate?: (tar
     ? data.preview.vouchers.reduce((sum, v) => sum + v.source_bank_ids.length, 0)
     : 0;
   const issues = data?.preview.issues ?? [];
+  const blocked = issues.some(i => i.severity === "blocker");
+  const pending = issues.filter(i => i.severity === "confirm");
   const readiness = data ? READINESS_META[data.preview.readiness_level] : null;
   const skippedBankTxns = data?.preview.skipped_bank_txns ?? [];
 
@@ -356,30 +365,40 @@ export default function MonthlyBookkeepPanel({ onNavigate }: { onNavigate?: (tar
           <Button type="primary" loading={loading} disabled={!entityId || !periodYm.trim()} onClick={() => loadPreview()}>
             重新体检并试算
           </Button>
-          <Popconfirm
-            title="确认生成草稿并关联票据流水？"
-            description={`将 ${periodYm.trim()} 规则凭证写入草稿（含项目/业务线辅助维度），并回填未关联发票与流水的 journal_entry_id。`}
-            okText="确认写入"
-            cancelText="取消"
-            onConfirm={() => handleApply(false)}
-          >
-            <Button
-              danger
-              loading={applying}
-              disabled={
-                !entityId ||
-                loading ||
-                data?.preview.entity_id !== entityId ||
-                data.preview.period_ym !== periodYm.trim() ||
-                !data.preview.voucher_count
-              }
-            >
-              一键写入草稿（幂等）
-            </Button>
-          </Popconfirm>
+          <Button type="primary" loading={applying}
+            disabled={!data || loading || data.preview.entity_id !== entityId ||
+              data.preview.period_ym !== periodYm.trim() || data.preview.vat_pending_mode !== vatPendingMode}
+            onClick={() => {
+              setError(undefined);
+              setChecked([]);
+              if (blocked || pending.length || !data?.preview.voucher_count) setReviewOpen(true);
+              else void handleApply(false);
+            }}>一键自动做账</Button>
+          <Typography.Text type="secondary">仅生成草稿，审核后过账</Typography.Text>
+          <Modal open={reviewOpen} width={680} title={blocked ? "资料不足，不能做账" : !data?.preview.voucher_count ? "暂无可生成的凭证" : "请逐项确认资料齐全"}
+            onCancel={() => setReviewOpen(false)}
+            footer={<Space>
+              <Button onClick={() => setReviewOpen(false)}>返回</Button>
+              {blocked || !data?.preview.voucher_count ?
+                <Button type="primary" onClick={() => void loadPreview()}>补齐后重新检查</Button> :
+                <Button type="primary" disabled={!pending.every(i => checked.includes(i.key))}
+                  onClick={() => { setReviewOpen(false); void handleApply(false); }}>确认并生成草稿</Button>}
+            </Space>}>
+            <Space direction="vertical" style={{width:"100%"}}>
+              <Typography.Text>{periodYm} · {blocked ? "请先补齐以下资料，本次未写入凭证。" : "请按实际情况核对，缺少资料请先补齐。待确认月份暂不自动结转损益。"}</Typography.Text>
+              {(blocked ? issues.filter(i => i.severity === "blocker") : pending).map(i =>
+                <Alert key={i.key} type={blocked ? "error" : "warning"} message={i.title}
+                  description={<><div>{i.detail}</div>
+                    {!blocked && <Checkbox checked={checked.includes(i.key)} onChange={e =>
+                      setChecked(e.target.checked ? [...checked,i.key] : checked.filter(k => k !== i.key))}>
+                      {i.key.startsWith("source_") ? "已核实本月无此业务" : "已核实此项，资料齐全"}</Checkbox>}
+                    {i.target_path && onNavigate && <Button type="link" onClick={() => {setReviewOpen(false);onNavigate(i.target_path!);}}>{i.action_label}</Button>}
+                  </>}/>)}
+            </Space>
+          </Modal>
           <Popconfirm
             title="重建本月全部规则草稿？"
-            description={`将删除并重新生成所选主体 ${periodYm.trim()} 的规则草稿，原草稿的人工修改将丢失。存在红灯项或已过账凭证时禁止重建。`}
+            description={`将删除并重新生成所选主体 ${periodYm.trim()} 的规则草稿，原草稿的人工修改将丢失。存在待补、待确认事项或已过账凭证时禁止重建。`}
             okText="确认重建"
             cancelText="取消"
             onConfirm={() => handleApply(true)}

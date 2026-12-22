@@ -1899,6 +1899,27 @@ def get_todo_summary(db: Session, entity_id: int = 1) -> dict[str, Any]:
     }
 
 
+def review_version(preview):
+    import hashlib
+    import json
+    fields = {k: v for k, v in preview.items() if k != "version"}
+    return hashlib.sha256(json.dumps(fields, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def require_ready(preview, version, confirmed):
+    issues = preview.get("issues", [])
+    blockers = [i["title"] for i in issues if i["severity"] == "blocker"]
+    if blockers or preview.get("blocker_count"):
+        raise AppError("MISSING_DOCUMENTS", "资料不足，不能做账。请先处理：" + "、".join(blockers), status_code=409)
+    if not preview.get("vouchers"):
+        raise AppError("NO_DRAFTS", "没有可生成的凭证，请核查期间及单据。", status_code=409)
+    if version != review_version(preview):
+        raise AppError("STALE_PREVIEW", "资料已变化，请重新体检后再做账。", status_code=409)
+    required = {i["key"] for i in issues if i["severity"] == "confirm"}
+    if required != set(confirmed or []):
+        raise AppError("REVIEW_REQUIRED", "请逐项核实待确认事项，缺资料请先补齐。", status_code=409)
+
+
 def apply_monthly_bookkeep(
     db: Session,
     entity_id: int,
@@ -1907,6 +1928,8 @@ def apply_monthly_bookkeep(
     actor_username: str,
     ip_address: str | None = None,
     rebuild_drafts: bool = False,
+    preview_version: str | None = None,
+    confirmed_issues: list[str] | None = None,
     vat_pending_mode: str = "deduct",
 ) -> dict[str, Any]:
     """Idempotently persist rule-generated draft vouchers (with project/business_line dimensions)
@@ -1928,6 +1951,7 @@ def apply_monthly_bookkeep(
         period_ym=period_ym,
         vat_pending_mode=vat_pending_mode,
     )
+    require_ready(preview, preview_version, confirmed_issues)
     if rebuild_drafts and preview.get("incomplete"):
         raise AppError("INCOMPLETE_MONTH", "请先补齐预览中提示的资料，保留现有草稿", status_code=409)
     for key in ("voucher_key", "source_invoice_ids", "source_bank_ids"):
@@ -2143,6 +2167,8 @@ def apply_monthly_bookkeep(
         actor_user_id=actor_user_id,
         actor_username=actor_username,
         action="ledger.monthly_bookkeep_apply",
+        after_snapshot={"confirmed_issues": confirmed_issues or [], "preview_version": preview_version,
+                        "period": period_ym, "rebuild": rebuild_drafts, "vat_mode": vat_pending_mode},
         resource_type="ledger",
         resource_id=f"{entity_id}:{period_ym}",
         ip_address=ip_address,

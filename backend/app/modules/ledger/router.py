@@ -494,6 +494,8 @@ def get_trial_balance(
 # ---- Rule-Based Monthly Auto-Bookkeeping ----
 
 class MonthlyBookkeepApplyIn(BaseModel):
+    preview_version: str = Field(pattern="^[a-f0-9]{64}$")
+    confirmed_issues: list[str] = Field(default_factory=list, max_length=100)
     entity_id: int = 1
     period_ym: str = Field(min_length=7, max_length=7)
     rebuild_drafts: bool = False
@@ -523,6 +525,7 @@ def preview_monthly_bookkeep_route(
         period_ym=period_ym,
         vat_pending_mode=vat_pending_mode,
     )
+    preview["version"] = monthly_bookkeeper.review_version(preview)
     comparison = monthly_bookkeeper.compare_with_lemon_period(db, entity_id=entity_id, period_ym=period_ym)
     return {"preview": preview, "comparison": comparison}
 
@@ -541,5 +544,7 @@ def apply_monthly_bookkeep_route(
         actor_username=actor.username,
         ip_address=actor.ip_address,
         rebuild_drafts=payload.rebuild_drafts,
+        preview_version=payload.preview_version,
+        confirmed_issues=payload.confirmed_issues,
         vat_pending_mode=payload.vat_pending_mode,
     )

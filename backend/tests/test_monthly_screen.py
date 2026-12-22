@@ -44,3 +44,24 @@ def test_incomplete_invoice_excluded_before_grouping():
     assert invoice_ready(inv, [dict(business_line_id=1)], {1:["咖啡"]}, {}, warnings)
     assert not invoice_ready(dict(inv,id=2), [{}], {}, {}, warnings)
     assert len(warnings)==2
+
+
+def test_review_gate():
+    import pytest
+    from app.core.errors import AppError
+    from app.modules.ledger.monthly_bookkeeper import review_version, require_ready
+    p = dict(vouchers=[{"amount":"10"}], issues=[])
+    require_ready(p, review_version(p), [])
+    p["issues"] = [dict(key="source_bank", severity="confirm", title="银行")]
+    with pytest.raises(AppError, match=".*"):
+        require_ready(p, review_version(p), [])
+    version = review_version(p)
+    require_ready(p, version, ["source_bank"])
+    p["vouchers"][0]["amount"]="12"
+    with pytest.raises(AppError) as err:
+        require_ready(p, version, ["source_bank"])
+    assert err.value.code=="STALE_PREVIEW"
+    p["issues"][0]["severity"]="blocker"
+    with pytest.raises(AppError) as err:
+        require_ready(p, review_version(p), ["source_bank"])
+    assert err.value.code=="MISSING_DOCUMENTS"
