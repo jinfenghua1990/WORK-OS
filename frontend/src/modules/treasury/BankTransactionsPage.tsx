@@ -1355,7 +1355,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
             }
           >
             {({ bottomHeight }) => (
-              <div className="wos-invoice-register-table wos-locked-table-wrap" style={{ padding: "0 12px" }}>
+              <div className="wos-invoice-register-table" style={{ padding: "0 12px", flex: "none", minWidth: 0 }}>
                 {loading && !loaded.length ? <PageLoading label="正在加载银行流水…" /> :
                   <Table<BankTransactionDTO> size="small" className="wos-table-compact" rowKey="id" dataSource={txs} loading={loading}
                     scroll={{ x: "max-content", y: Math.max(180, tableMaxHeight - 48 - bottomHeight) }}
