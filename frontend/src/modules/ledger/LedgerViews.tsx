@@ -1,4 +1,4 @@
-import { useSearchParams } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import {
   AuditOutlined,
   CheckCircleOutlined,
@@ -11,7 +11,7 @@ import {
   SafetyCertificateOutlined,
   SwapOutlined,
 } from "@ant-design/icons";
-import { Descriptions, Modal, Space, Table, Tag } from "antd";
+import { Button, Descriptions, Modal, Space, Table, Tag } from "antd";
 import { SplitDetailLayout } from "../../shared/components/SplitDetailLayout";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { localTodayISO } from "../../shared/utils/date";
@@ -483,6 +483,7 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
   const [trialBalance, setTrialBalance] = useState<TrialBalanceDTO | null>(null);
   const [periodFilter, setPeriodFilter] = useState("");
   const [params, setParams] = useSearchParams();
+  const navigate = useNavigate();
   const [localCreate, setLocalCreate] = useState(false);
   const linkedCreate = params.get("tab") === "journals" && params.get("entry") === "create";
   const showCreate = linkedCreate || localCreate;
@@ -852,11 +853,19 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
           ) : "凭证分录预览"
         }
         extra={
-          splitJournal?.evidence_file_id ? (
-            <a href={`/api/v1/evidence/files/${splitJournal.evidence_file_id}/download`} target="_blank" rel="noreferrer">
-              下载关联原件 #{splitJournal.evidence_file_id}
-            </a>
-          ) : undefined
+          splitJournal && (
+            <Space size={6} wrap>
+              <Button size="small" onClick={() => navigate("/yct/invoices?tab=input")}>联查进项发票</Button>
+              <Button size="small" onClick={() => navigate("/yct/invoices?tab=output")}>联查销项发票</Button>
+              <Button size="small" onClick={() => navigate("/yct/finance?tab=bank")}>联查银行流水</Button>
+              <Button size="small" onClick={() => navigate("/yct/accounting?tab=monthly-bookkeep")}>联查智能做账</Button>
+              {splitJournal.evidence_file_id && (
+                <a href={`/api/v1/evidence/files/${splitJournal.evidence_file_id}/download`} target="_blank" rel="noreferrer">
+                  下载原件 #{splitJournal.evidence_file_id}
+                </a>
+              )}
+            </Space>
+          )
         }
         detail={
           splitJournal && (
