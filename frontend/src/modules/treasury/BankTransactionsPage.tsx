@@ -1161,6 +1161,19 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
             <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--brand-primary)" }}>
               已选 {selectedIds.length} 条待核算流水
             </span>
+            {(() => {
+              const sel = txs.filter((t) => selectedIds.includes(t.id));
+              const sumIn = sel.filter((t) => t.direction === "in").reduce((acc, t) => acc + Number(t.amount || 0), 0);
+              const sumOut = sel.filter((t) => t.direction === "out").reduce((acc, t) => acc + Number(t.amount || 0), 0);
+              const net = sumIn - sumOut;
+              return (
+                <Space size={6} wrap>
+                  <Tag color="green" style={{ marginInlineEnd: 0 }}>转入 +¥{formatAmount(sumIn.toFixed(2))}</Tag>
+                  <Tag color="red" style={{ marginInlineEnd: 0 }}>转出 -¥{formatAmount(sumOut.toFixed(2))}</Tag>
+                  <Tag color={net >= 0 ? "blue" : "orange"} style={{ marginInlineEnd: 0 }}>净额 {net >= 0 ? "+" : ""}¥{formatAmount(net.toFixed(2))}</Tag>
+                </Space>
+              );
+            })()}
             <Select
               style={{ width: 150 }}
               size="small"
@@ -1241,9 +1254,17 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
                   <Button size="small" type="primary" onClick={() => setDetailTx(previewTx)}>
                     打开完整详情 / 核算
                   </Button>
+                  {onNavigate && (
+                    <Button
+                      size="small"
+                      onClick={() => onNavigate(previewTx.direction === "in" ? "/yct/invoices?tab=output" : "/yct/invoices?tab=input")}
+                    >
+                      {previewTx.direction === "in" ? "联查销项发票" : "联查进项发票"}
+                    </Button>
+                  )}
                   {onNavigate && previewTx.journal_entry_id && (
                     <Button size="small" onClick={() => onNavigate("/yct/accounting?tab=journals")}>
-                      查看关联凭证 #{previewTx.journal_entry_id}
+                      联查关联凭证 #{previewTx.journal_entry_id}
                     </Button>
                   )}
                 </Space>
