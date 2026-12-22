@@ -3333,12 +3333,7 @@ def auto_match_preview(
     user: CurrentUser = Depends(get_current_user),
 ):
     if not (user.roles & (FINANCE_ROLES | {"owner", "auditor", "viewer"})):
-        # Also allow users who have any visible project in this entity
-        has_scope = db.execute(
-            select(ExhibitionProject.id).where(ExhibitionProject.entity_id == entity_id).limit(1)
-        ).first()
-        if not has_scope:
-            fail("FORBIDDEN", "无权预览会务自动识别结果", 403)
+        fail("FORBIDDEN", "无权预览会务自动识别结果", 403)
     return exhibition_auto_match.preview_exhibition_auto_match(db, entity_id=entity_id)
 
 

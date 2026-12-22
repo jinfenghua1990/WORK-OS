@@ -42,6 +42,8 @@ from app.modules.ledger.schemas import (
     TrialBalanceRowOut,
 )
 
+REPORTABLE_JOURNAL_STATUSES: tuple[str, ...] = ("posted", "reversed")
+
 DEFAULT_CONTROL_ACCOUNT_CODE = {
     "ar": "1122",
     "ap": "2202",
@@ -282,7 +284,7 @@ def evaluate_period_close_checks(
         select(func.count(JournalEntry.id)).where(
             JournalEntry.entity_id == period.entity_id,
             JournalEntry.period_ym == period.period_ym,
-            JournalEntry.status.in_(("posted", "reversed")),
+            JournalEntry.status.in_(REPORTABLE_JOURNAL_STATUSES),
             JournalEntry.total_base_debit != JournalEntry.total_base_credit,
         )
     ).scalar_one()
@@ -432,6 +434,27 @@ def _build_journal_lines_models(
     if len(accounts) != len(acc_ids):
         missing = sorted(acc_ids - set(accounts.keys()))
         raise AppError("ACCOUNT_NOT_FOUND", f"存在无效的会计科目 ID: {missing}", status_code=400)
+
+    party_ids = {ln.party_id for ln in lines_in if ln.party_id is not None}
+    if party_ids:
+        parties = {
+            p.id: p for p in db.execute(select(Party).where(Party.id.in_(party_ids))).scalars().all()
+        }
+        missing_p = sorted(party_ids - set(parties.keys()))
+        if missing_p:
+            raise AppError("PARTY_NOT_FOUND", f"存在无效的往来单位 ID: {missing_p}", status_code=400)
+
+    project_ids = {ln.project_id for ln in lines_in if ln.project_id is not None}
+    if project_ids:
+        from app.modules.projects.models import ExhibitionProject
+        projects = {
+            p.id: p
+            for p in db.execute(select(ExhibitionProject).where(ExhibitionProject.id.in_(project_ids))).scalars().all()
+        }
+        for pid in sorted(project_ids):
+            proj = projects.get(pid)
+            if not proj or proj.entity_id != entity.id:
+                raise AppError("PROJECT_ENTITY_MISMATCH", f"项目 ID {pid} 不存在或不属于当前经营主体", status_code=409)
 
     zero_base = quantize_money("0", minor_unit=base_minor)
     total_base_debit = zero_base
@@ -723,7 +746,13 @@ def submit_journal_for_approval(db: Session, entry_id: int, note: str, actor: Cu
     return req
 
 
-def delete_draft_journal_entry(db: Session, entry_id: int, actor: CurrentUser) -> None:
+def delete_draft_journal_entry(
+    db: Session,
+    entry_id: int,
+    actor: CurrentUser,
+    *,
+    commit: bool = True,
+) -> None:
     entry = db.execute(select(JournalEntry).where(JournalEntry.id == entry_id).with_for_update().execution_options(populate_existing=True)).scalar_one_or_none()
     if not entry:
         raise AppError("JOURNAL_NOT_FOUND", f"凭证 ID {entry_id} 不存在", status_code=404)
@@ -771,7 +800,10 @@ def delete_draft_journal_entry(db: Session, entry_id: int, actor: CurrentUser) -
         before_snapshot=snap,
         ip_address=actor.ip_address,
     )
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
 
 
 def post_journal_entry_direct(
@@ -873,6 +905,66 @@ def reverse_journal_entry(
                 status_code=409,
             )
         sl_item.status = "cancelled"
+
+    # Guard against orphaning operational business documents that require dedicated reversal flows,
+    # and roll back direct BankTransaction / Invoice journal links in the same transaction.
+    from app.modules.coffee.models import GoodsReceipt, InventoryMovement, SalesDispatch, Stocktake
+    from app.modules.treasury.models import (
+        BankTransaction,
+        BankTxAllocation,
+        ExpenseAllocation,
+        Invoice,
+        InvoiceTaxEvent,
+        OperatingExpense,
+        PersonalAdvance,
+        TaxReconciliationPeriod,
+    )
+
+    linked_blockers: list[tuple[str, bool]] = [
+        ("发票税务认证事件", bool(db.scalar(select(InvoiceTaxEvent.id).where(InvoiceTaxEvent.journal_entry_id == orig.id).limit(1)))),
+        ("经营费用单", bool(db.scalar(select(OperatingExpense.id).where(OperatingExpense.journal_entry_id == orig.id).limit(1)))),
+        ("费用分摊单", bool(db.scalar(select(ExpenseAllocation.id).where(
+            or_(ExpenseAllocation.journal_entry_id == orig.id, ExpenseAllocation.recall_journal_entry_id == orig.id)
+        ).limit(1)))),
+        ("员工垫付单", bool(db.scalar(select(PersonalAdvance.id).where(PersonalAdvance.journal_entry_id == orig.id).limit(1)))),
+        ("税务核对期间", bool(db.scalar(select(TaxReconciliationPeriod.id).where(TaxReconciliationPeriod.journal_entry_id == orig.id).limit(1)))),
+        ("银行流水拆分单", bool(db.scalar(select(BankTxAllocation.id).where(BankTxAllocation.journal_entry_id == orig.id).limit(1)))),
+        ("采购入库单", bool(db.scalar(select(GoodsReceipt.id).where(
+            or_(GoodsReceipt.journal_entry_id == orig.id, GoodsReceipt.packaging_journal_entry_id == orig.id)
+        ).limit(1)))),
+        ("库存出入库单", bool(db.scalar(select(InventoryMovement.id).where(InventoryMovement.journal_entry_id == orig.id).limit(1)))),
+        ("库存盘点单", bool(db.scalar(select(Stocktake.id).where(Stocktake.journal_entry_id == orig.id).limit(1)))),
+        ("销售出库单", bool(db.scalar(select(SalesDispatch.id).where(SalesDispatch.journal_entry_id == orig.id).limit(1)))),
+    ]
+    blocked_labels = [label for label, exists in linked_blockers if exists]
+    if blocked_labels:
+        raise AppError(
+            "LINKED_BUSINESS_DOCUMENT_EXISTS",
+            f"该凭证已关联业务单据（{'、'.join(blocked_labels)}），禁止单独红冲，请通过对应业务模块更正或冲销",
+            status_code=409,
+        )
+
+    direct_bank_txs = db.execute(
+        select(BankTransaction)
+        .where(
+            BankTransaction.journal_entry_id == orig.id,
+            BankTransaction.subledger_settlement_id.is_(None),
+        )
+        .with_for_update()
+    ).scalars().all()
+    for tx in direct_bank_txs:
+        ensure_period_open(db, tx.entity_id, tx.tx_date)
+        tx.claim_status = "unclaimed"
+        tx.accounting_mode = None
+        tx.journal_entry_id = None
+        tx.claimed_by = None
+        tx.claimed_at = None
+
+    direct_invoices = db.execute(
+        select(Invoice).where(Invoice.journal_entry_id == orig.id).with_for_update()
+    ).scalars().all()
+    for inv in direct_invoices:
+        inv.journal_entry_id = None
     orig_lines = db.execute(
         select(JournalLine).where(JournalLine.entry_id == orig.id).order_by(JournalLine.line_no)
     ).scalars().all()
@@ -1663,7 +1755,7 @@ def compute_trial_balance(db: Session, entity_id: int, period_ym: str | None = N
         .join(JournalEntry, JournalEntry.id == JournalLine.entry_id)
         .where(
             JournalEntry.entity_id == entity_id,
-            JournalEntry.status.in_(("posted", "reversed")),
+            JournalEntry.status.in_(REPORTABLE_JOURNAL_STATUSES),
         )
         .group_by(Account.id, Account.code, Account.name, Account.category, Account.normal_side)
         .order_by(Account.code)

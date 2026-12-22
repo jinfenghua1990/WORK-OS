@@ -142,7 +142,7 @@ def create_close_pnl_voucher(
         JournalEntryCreateRequest(
             entity_id=entity_id,
             entry_date=date.fromisoformat(plan["entry_date"]),
-            entry_type="closing",
+            entry_type="auto",
             description=f"{period_ym} 期末结转损益",
             source_type="closing_pnl",
             source_id=f"{entity_id}:{period_ym}",

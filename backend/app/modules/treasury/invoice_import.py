@@ -221,6 +221,8 @@ def confirm(db,storage,batch_id,actor,*,commit=True):
             counterparty_name=r["counterparty_name"],currency_code="CNY",exchange_rate="1",remark=r["remark"],
             evidence_file_id=ef.id,lines=r["lines"])
         inv=service.create_invoice(db,direction=direction,payload=payload,actor=actor,commit=False,import_context=import_context)
+        if r.get("is_void"):
+            inv.tax_status="void"
         inv.import_batch_id=batch.id;inv.source_system="invoice_register"
         created+=1
     # Confirmation can encounter invoices posted after this batch was previewed.

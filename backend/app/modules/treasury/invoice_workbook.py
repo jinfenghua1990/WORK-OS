@@ -131,8 +131,10 @@ def parse_workbook(data:bytes,direction:str,entity_name:str,entity_tax_id:str|No
             if own!=entity_name.strip() or not other: raise ValueError("本方名称与经营主体不一致或缺少对方名称")
             if entity_tax_id and own_tax and own_tax.upper()!=entity_tax_id.strip().upper(): raise ValueError("本方税号与经营主体不一致")
             if pick(r,"币种") not in ("","CNY","人民币"): raise ValueError("当前仅支持人民币税务发票导出表")
-            if pick(r,"发票状态") not in ("","正常","正常发票","有效","全额红冲","部分红冲","已红冲","已红冲-全额","已红冲-部分","已作废","作废"):
+            inv_status_raw=pick(r,"发票状态")
+            if inv_status_raw not in ("","正常","正常发票","有效","全额红冲","部分红冲","已红冲","已红冲-全额","已红冲-部分","已作废","作废"):
                 raise ValueError("发票状态需人工核验")
+            is_void=inv_status_raw in ("已作废","作废")
             net=amount(r.get("金额"),"未税金额"); tax=amount(r.get("税额"),"税额"); gross=amount(r.get("价税合计"),"价税合计")
             if net+tax!=gross or gross==0: raise ValueError("价税合计不平或为零")
             red=gross<0
@@ -168,7 +170,7 @@ def parse_workbook(data:bytes,direction:str,entity_name:str,entity_tax_id:str|No
             if original: original=identifier(original)
             invoices.append({"row":i,"invoice_no":no,"invoice_code":code,"invoice_type":pick(r,"发票票种","票种","发票类型") or "数电发票",
                 "issue_date":parse_date(r.get("开票日期")).isoformat(),"counterparty_name":other,
-                "is_red":red,"original_invoice_no":original or None,"net":str(net),"tax":str(tax),"gross":str(gross),
+                "is_red":red,"is_void":is_void,"original_invoice_no":original or None,"net":str(net),"tax":str(tax),"gross":str(gross),
                 "remark":remark,"lines":lines})
         except (ValueError, ArithmeticError) as exc: errors.append(f"发票基础信息第{i}行：{exc}")
     if not base: errors.append("没有发票基础信息")

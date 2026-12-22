@@ -12,8 +12,10 @@ concurrency:
 jobs:
   verify:
     uses: ./.github/workflows/verify.yml
+  full-regression:
+    uses: ./.github/workflows/full-regression.yml
   deploy:
-    needs: verify
+    needs: [verify, full-regression]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: production

@@ -7,6 +7,8 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from app.modules.ledger.service import REPORTABLE_JOURNAL_STATUSES
+
 ZERO = Decimal("0.00")
 
 
@@ -55,7 +57,7 @@ def get_payroll_overview(db: Session, entity_id: int = 1) -> dict[str, Any]:
             JOIN journal_lines jl ON jl.entry_id = je.id
             JOIN accounts a ON a.id = jl.account_id
             WHERE je.entity_id = :eid
-              AND je.status IN ('posted', 'draft')
+              AND je.status IN ('posted', 'reversed', 'draft')
               AND (
                 a.code IN ('5602001', '5602020', '2211001', '2211002', '2211003', '1221005')
                 OR je.description LIKE '%工资%'
@@ -105,18 +107,18 @@ def get_payroll_overview(db: Session, entity_id: int = 1) -> dict[str, Any]:
                 monthly[p]["social_unit_accrued"] = _dec(monthly[p]["social_unit_accrued"]) + d
         elif code == "2211001":
             monthly[p]["salary_paid"] = _dec(monthly[p]["salary_paid"]) + d
-            if status == "posted":
+            if status in REPORTABLE_JOURNAL_STATUSES:
                 bal_2211001 += c - d
         elif code == "2211002":
             monthly[p]["social_paid_total"] = _dec(monthly[p]["social_paid_total"]) + d
-            if status == "posted":
+            if status in REPORTABLE_JOURNAL_STATUSES:
                 bal_2211002 += c - d
         elif code == "2211003":
             monthly[p]["union_fee_accrued"] = _dec(monthly[p]["union_fee_accrued"]) + c - d
         elif code == "1221005":
             monthly[p]["social_personal_deducted"] = _dec(monthly[p]["social_personal_deducted"]) + c
             monthly[p]["social_paid_total"] = _dec(monthly[p]["social_paid_total"]) + d
-            if status == "posted":
+            if status in REPORTABLE_JOURNAL_STATUSES:
                 bal_1221005 += d - c
 
         v = vouchers.setdefault(
@@ -207,7 +209,7 @@ def get_fixed_assets_overview(db: Session, entity_id: int = 1) -> dict[str, Any]
             JOIN journal_lines jl ON jl.entry_id = je.id
             JOIN accounts a ON a.id = jl.account_id
             WHERE je.entity_id = :eid
-              AND je.status IN ('posted', 'draft')
+              AND je.status IN ('posted', 'reversed', 'draft')
               AND (
                 a.code LIKE '1601%'
                 OR a.code LIKE '1602%'
@@ -234,7 +236,7 @@ def get_fixed_assets_overview(db: Session, entity_id: int = 1) -> dict[str, Any]
         status = str(r["status"])
 
         if code.startswith("1601"):
-            if status == "posted":
+            if status in REPORTABLE_JOURNAL_STATUSES:
                 original_cost += d - c
             if d > ZERO:
                 monthly_depr[p]["asset_addition"] += d
@@ -252,7 +254,7 @@ def get_fixed_assets_overview(db: Session, entity_id: int = 1) -> dict[str, Any]
                     }
                 )
         elif code.startswith("1602"):
-            if status == "posted":
+            if status in REPORTABLE_JOURNAL_STATUSES:
                 accum_depr += c - d
             if c > ZERO:
                 monthly_depr[p]["depr_charge"] += c

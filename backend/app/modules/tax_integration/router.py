@@ -702,10 +702,10 @@ def cloud_invoice_resolve_tax_items(
 def cloud_invoice_preview(
     payload: CloudInvoicePayloadIn,
     db: Session = Depends(get_db),
-    _: CurrentUser = Depends(require_roles(*WRITE)),
+    actor: CurrentUser = Depends(require_roles(*WRITE)),
 ):
     entity = entity_check(db, payload.entity_id)
-    return lemon_invoice.create_remote_preview(entity, payload.model_dump())
+    return lemon_invoice.create_remote_preview(entity, payload.model_dump(), actor, db)
 
 
 @router.post("/cloud-invoice/save-draft")
@@ -744,6 +744,7 @@ class ContractMarkInvoicedIn(BaseModel):
     invoice_no: str = Field(default="", max_length=128)
     invoice_id: str = Field(default="", max_length=128)
     amount: str = Field(default="", max_length=64)
+    buyer_name: str = Field(default="", max_length=255)
 
 
 @router.get("/cloud-invoice/contracts")
@@ -787,23 +788,45 @@ def cloud_invoice_mark_contract_invoiced(
     db: Session = Depends(get_db),
     actor: CurrentUser = Depends(require_roles(*WRITE)),
 ):
-    contract = db.get(ExhibitionContract, contract_id)
+    from datetime import date as _date
+    from sqlalchemy import select as _select
+    from app.modules.foundation.models import Party as _Party
+
+    contract = db.execute(
+        _select(ExhibitionContract).where(ExhibitionContract.id == contract_id).with_for_update()
+    ).scalar_one_or_none()
     if not contract:
-        raise AppError(404, "CONTRACT_NOT_FOUND", f"未找到合同 #{contract_id}")
+        raise AppError("CONTRACT_NOT_FOUND", f"未找到合同 #{contract_id}", status_code=404)
+    req_buyer = payload.buyer_name.strip()
+    if req_buyer and contract.party_id:
+        party = db.get(_Party, contract.party_id)
+        party_name = (party.name or "").strip() if party else ""
+        if party_name and party_name != req_buyer:
+            raise AppError(
+                "CONTRACT_BUYER_MISMATCH",
+                f"购方「{req_buyer}」与合同往来单位「{party_name}」不一致，拒绝标记已开票",
+                status_code=409,
+            )
     ref = (payload.invoice_no or payload.invoice_id or "").strip() or "云发票"
-    from datetime import date
-    tag = f"[已开票 {ref} | {date.today().isoformat()}]"
+    tag = f"[已开票 {ref} | {_date.today().isoformat()}]"
     note = contract.note or ""
     if ref not in note:
         contract.note = f"{note}\n{tag}".strip() if note else tag
         write_audit_log(
             db,
             actor_user_id=actor.id,
+            actor_username=actor.username,
             action="contract_mark_invoiced",
             resource_type="exhibition_contract",
-            resource_id=str(contract.id),
-            before_data={"note": note},
-            after_data={"note": contract.note, "invoice_no": payload.invoice_no, "invoice_id": payload.invoice_id},
+            resource_id=contract.id,
+            before_snapshot={"note": note},
+            after_snapshot={
+                "note": contract.note,
+                "invoice_no": payload.invoice_no,
+                "invoice_id": payload.invoice_id,
+                "buyer_name": req_buyer,
+            },
+            ip_address=actor.ip_address,
         )
         db.commit()
     return {

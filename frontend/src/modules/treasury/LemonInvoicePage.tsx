@@ -434,16 +434,18 @@ export default function LemonInvoicePage({
   const [checkedIds, setCheckedIds] = useState<string[]>([]);
   const [buyerMoreOpen, setBuyerMoreOpen] = useState(true);
   const [contracts, setContracts] = useState<ContractOption[]>([]);
+  const [contractsError, setContractsError] = useState<string>("");
   const [selectedContractId, setSelectedContractId] = useState<number | undefined>(undefined);
   const selectedContractRef = useRef<ContractOption | null>(null);
   const syncedContractInvoiceRef = useRef<string>("");
 
   const loadContracts = useCallback(async () => {
     try {
+      setContractsError("");
       const res = await apiFetch<{ items: ContractOption[] }>("/api/v1/tax-integration/cloud-invoice/contracts");
       setContracts(res.items || []);
-    } catch {
-      // ignore if user has no access
+    } catch (e) {
+      setContractsError(e instanceof Error ? e.message : "合同列表加载失败");
     }
   }, []);
 
@@ -656,6 +658,9 @@ export default function LemonInvoicePage({
     setTaxId("");
     setCustomerId("");
     setContract("");
+    setSelectedContractId(undefined);
+    selectedContractRef.current = null;
+    syncedContractInvoiceRef.current = "";
     setReceiverName("");
     setDeliveryEmail("");
     setDeliveryPhone("");
@@ -965,19 +970,28 @@ export default function LemonInvoicePage({
         const picked = selectedContractRef.current;
         const syncKey = `${picked?.id || ""}:${res.digitalInvoiceCode || res.invoiceId}`;
         if (picked && syncedContractInvoiceRef.current !== syncKey) {
-          syncedContractInvoiceRef.current = syncKey;
-          try {
-            await apiFetch(`/api/v1/tax-integration/cloud-invoice/contracts/${picked.id}/mark-invoiced`, {
-              method: "POST",
-              body: JSON.stringify({
-                invoice_no: res.digitalInvoiceCode || "",
-                invoice_id: res.invoiceId || "",
-              }),
-            });
-            setNotice(`开票成功，已自动同步标记至合同「${picked.name}」（${picked.contract_no}）。`);
-            void loadContracts();
-          } catch {
-            // do not mask invoice success
+          const currentBuyer = buyer.trim();
+          if (picked.party_name && currentBuyer && picked.party_name.trim() !== currentBuyer) {
+            setNotice(
+              `发票已开具成功，但当前购方「${currentBuyer}」与所选合同甲方「${picked.party_name}」不一致，已跳过自动标记合同，请人工核对。`
+            );
+          } else {
+            try {
+              await apiFetch(`/api/v1/tax-integration/cloud-invoice/contracts/${picked.id}/mark-invoiced`, {
+                method: "POST",
+                body: JSON.stringify({
+                  invoice_no: res.digitalInvoiceCode || "",
+                  invoice_id: res.invoiceId || "",
+                  buyer_name: currentBuyer,
+                }),
+              });
+              syncedContractInvoiceRef.current = syncKey;
+              setNotice(`开票成功，已自动同步标记至合同「${picked.name}」（${picked.contract_no}）。`);
+              void loadContracts();
+            } catch (syncErr) {
+              const reason = syncErr instanceof Error ? syncErr.message : "合同回写失败";
+              setNotice(`开票已成功，但自动标记合同「${picked.name}」失败（${reason}），请稍后手动核对合同开票状态。`);
+            }
           }
         }
       }
@@ -1043,6 +1057,9 @@ export default function LemonInvoicePage({
     setBuyerType(rec.buyerType ?? 2);
     setTaxIncluded(rec.taxIncluded);
     setContract(rec.contract);
+    setSelectedContractId(undefined);
+    selectedContractRef.current = null;
+    syncedContractInvoiceRef.current = "";
     setBuyer(rec.buyer);
     setTaxId(rec.taxId);
     setReceiverName(rec.receiverName || "");
@@ -1444,7 +1461,8 @@ export default function LemonInvoicePage({
                             showSearch
                             allowClear
                             style={{ width: "100%" }}
-                            placeholder="自动带出合同列表，搜索合同号/合同名称选择"
+                            placeholder={contractsError ? `合同加载失败：${contractsError}` : "自动带出合同列表，搜索合同号/合同名称选择"}
+                            status={contractsError ? "warning" : undefined}
                             value={selectedContractId}
                             optionFilterProp="label"
                             options={contracts.map((c) => ({
@@ -1455,18 +1473,14 @@ export default function LemonInvoicePage({
                               setSelectedContractId(val);
                               const picked = contracts.find((c) => c.id === val) ?? null;
                               selectedContractRef.current = picked;
+                              syncedContractInvoiceRef.current = "";
                               if (picked) {
                                 setContract(picked.contract_no || picked.name);
-                                setRemark((prev) => {
-                                  const clean = prev.trim();
-                                  if (!clean) return picked.name;
-                                  if (clean.includes(picked.name)) return clean;
-                                  return `${picked.name}；${clean}`;
-                                });
-                                if (!buyer.trim() && picked.party_name) {
+                                setRemark(picked.name);
+                                if (picked.party_name) {
                                   setBuyer(picked.party_name);
                                 }
-                                if (!taxId.trim() && picked.party_tax_id) {
+                                if (picked.party_tax_id) {
                                   setTaxId(picked.party_tax_id);
                                 }
                               } else {

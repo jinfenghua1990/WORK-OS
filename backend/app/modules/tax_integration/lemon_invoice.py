@@ -31,6 +31,7 @@ from sqlalchemy.orm import Session
 from app.core.cache import get_or_set
 from app.core.config import get_settings
 from app.core.errors import AppError
+from app.modules.foundation.models import AuditLog
 from app.modules.foundation.service import write_audit_log
 from app.modules.treasury.models import Invoice
 from . import lemon_cloud_bootstrap, lemon_read
@@ -401,7 +402,12 @@ def _ensure_invoice_context(cfg, entity) -> dict[str, Any]:
                 chosen = c
                 break
         if chosen is None:
-            # Allow direct company-detail query if CLI list hides/paginates it
+            if candidates:
+                raise AppError(
+                    "LEMON_INVOICE_EISCID_NOT_FOUND",
+                    f"配置的 LEMONCLAW_INVOICE_EISCID 未出现在可用销方企业列表中，已拒绝继续开票",
+                    status_code=409,
+                )
             chosen = {"eiscid": configured_eiscid, "name": entity.name}
     else:
         exact = [
@@ -410,12 +416,16 @@ def _ensure_invoice_context(cfg, entity) -> dict[str, Any]:
         ]
         if len(exact) == 1:
             chosen = exact[0]
-        elif len(candidates) == 1:
-            chosen = candidates[0]
-        elif len(candidates) > 1:
+        elif len(exact) > 1:
             raise AppError(
                 "LEMON_INVOICE_COMPANY_AMBIGUOUS",
-                f"柠檬云云发票存在多个可选企业，请在环境变量配置 LEMONCLAW_INVOICE_EISCID 指定目标企业",
+                "柠檬云云发票存在多个同名可选企业，请在环境变量配置 LEMONCLAW_INVOICE_EISCID 指定目标企业",
+                status_code=409,
+            )
+        elif candidates:
+            raise AppError(
+                "LEMON_INVOICE_COMPANY_MISMATCH",
+                f"柠檬云云发票候选企业名称与当前主体「{entity.name}」不匹配，请核对主体名称或配置 LEMONCLAW_INVOICE_EISCID",
                 status_code=409,
             )
         else:
@@ -453,10 +463,26 @@ def _ensure_invoice_context(cfg, entity) -> dict[str, Any]:
 
     resolved_eiscid = _extract_eiscid(data) or eiscid
     company_id = str(data.get("companyId") or data.get("id") or data.get("eiscid") or resolved_eiscid).strip()
-    seller_name = str(data.get("companyName") or data.get("name") or entity.name).strip()
+    seller_name = str(data.get("companyName") or data.get("name") or "").strip()
     seller_uscic = str(data.get("uscic") or data.get("taxNo") or "").strip()
     if not seller_uscic:
         raise AppError("LEMON_INVOICE_SELLER_TAXID_MISSING", "销方税号缺失，无法发起正式开票", status_code=422)
+    expected_name = str(getattr(entity, "name", "") or "").strip()
+    if expected_name and seller_name and seller_name != expected_name:
+        raise AppError(
+            "LEMON_INVOICE_SELLER_NAME_MISMATCH",
+            f"柠檬云销方名称「{seller_name}」与当前主体「{expected_name}」不一致，已拒绝开票",
+            status_code=409,
+        )
+    expected_tax_id = str(getattr(entity, "tax_id", "") or "").strip()
+    if expected_tax_id and seller_uscic.upper() != expected_tax_id.upper():
+        raise AppError(
+            "LEMON_INVOICE_SELLER_TAXID_MISMATCH",
+            f"柠檬云销方税号「{seller_uscic}」与主体主数据税号不一致，已拒绝开票",
+            status_code=409,
+        )
+    if not seller_name:
+        seller_name = expected_name
 
     return {
         "eiscid": resolved_eiscid,
@@ -626,6 +652,13 @@ def build_lemon_invoice_payload(
             raise AppError(
                 "LINE_SUM_MISMATCH",
                 f"第 {idx + 1} 行不含税金额({amount}) + 税额({tax}) ≠ 含税金额({gross})",
+                status_code=422,
+            )
+        expected_tax = (amount * rate).quantize(CENT, rounding=ROUND_HALF_UP)
+        if abs(tax - expected_tax) > CENT:
+            raise AppError(
+                "LINE_TAX_CALC_MISMATCH",
+                f"第 {idx + 1} 行税额({tax})与不含税金额({amount})×税率({rate})计算值({expected_tax})偏差超过 0.01",
                 status_code=422,
             )
 
@@ -854,12 +887,34 @@ def resolve_tax_items(entity, rows: list[dict[str, Any]]) -> dict[str, Any]:
             _restore_acc_context_if_configured(cfg)
 
 
-def create_remote_preview(entity, req: dict[str, Any]) -> dict[str, Any]:
+def _canonical_invoice_hash(entity_id: int, seller_uscic: str, invoice_obj: dict[str, Any]) -> str:
+    canonical = {
+        "entity_id": int(entity_id),
+        "seller_uscic": (seller_uscic or "").strip().upper(),
+        "invoiceType": invoice_obj.get("invoiceType"),
+        "buyer": invoice_obj.get("buyer"),
+        "standardEntryDtos": invoice_obj.get("standardEntryDtos"),
+        "totalAmount": invoice_obj.get("totalAmount"),
+        "totalTaxAmount": invoice_obj.get("totalTaxAmount"),
+        "totalAmountWithTax": invoice_obj.get("totalAmountWithTax"),
+        "remark": invoice_obj.get("remark") or "",
+    }
+    raw = json.dumps(canonical, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def create_remote_preview(
+    entity,
+    req: dict[str, Any],
+    user=None,
+    db: Session | None = None,
+) -> dict[str, Any]:
     cfg = get_settings()
     with lemon_read._lock:
         try:
             seller = _ensure_invoice_context(cfg, entity)
             invoice_obj, validation_ctx = build_lemon_invoice_payload(seller, req)
+            payload_hash = _canonical_invoice_hash(int(entity.id), seller["uscic"], invoice_obj)
 
             flow_id = str(req.get("flow_id") or "").strip()
             if not flow_id:
@@ -888,11 +943,32 @@ def create_remote_preview(entity, req: dict[str, Any]) -> dict[str, Any]:
                 err_msg = _extract_msg(prev_resp, "生成柠檬云发票预览失败")
                 raise AppError("LEMON_PREVIEW_FAILED", err_msg, status_code=422)
             pdata = prev_resp.get("data") or {}
+            batch_id = str(pdata.get("batchId") or "").strip()
+            if db is not None and batch_id:
+                write_audit_log(
+                    db,
+                    actor_user_id=getattr(user, "id", None),
+                    actor_username=getattr(user, "username", "system"),
+                    action="lemon_invoice_preview",
+                    resource_type="lemon_invoice_preview",
+                    resource_id=batch_id,
+                    after_snapshot={
+                        "entity_id": int(entity.id),
+                        "batch_id": batch_id,
+                        "seller_uscic": seller["uscic"],
+                        "payload_hash": payload_hash,
+                        "buyer": invoice_obj["buyer"]["name"],
+                        "total_gross": invoice_obj["totalAmountWithTax"],
+                    },
+                    ip_address=getattr(user, "ip_address", None),
+                )
+                db.commit()
             return {
                 "eiscid": seller["eiscid"],
                 "seller": seller,
                 "flowId": flow_id,
-                "batchId": pdata.get("batchId"),
+                "batchId": batch_id or pdata.get("batchId"),
+                "payloadHash": payload_hash,
                 "previewUrl": pdata.get("previewUrl"),
                 "markdown": pdata.get("markdown"),
                 "invoice": invoice_obj,
@@ -966,17 +1042,83 @@ def issue_formal_invoice(entity, req: dict[str, Any], user, db: Session) -> dict
         try:
             seller = _ensure_invoice_context(cfg, entity)
             invoice_obj, validation_ctx = build_lemon_invoice_payload(seller, req)
+            payload_hash = _canonical_invoice_hash(int(entity.id), seller["uscic"], invoice_obj)
 
-            if provided_idem:
-                idem_key = provided_idem
-            else:
-                key_resp = _run_cli(
-                    ["action", "run", "invoice", "idempotency-key-generate", "--json-stdin"],
-                    payload={"body": {}},
+            # H-3: Require server-persisted preview snapshot matching this exact batchId & payload hash
+            preview_log = db.execute(
+                select(AuditLog)
+                .where(
+                    AuditLog.action == "lemon_invoice_preview",
+                    AuditLog.resource_type == "lemon_invoice_preview",
+                    AuditLog.resource_id == batch_id,
                 )
-                idem_key = str((key_resp.get("data") or {}).get("idempotencyKey") or "").strip()
-                if not idem_key:
-                    raise AppError("LEMON_IDEM_KEY_FAILED", "未能生成单票幂等 ID", status_code=502)
+                .order_by(AuditLog.id.desc())
+                .limit(1)
+            ).scalar_one_or_none()
+            preview_snap = (preview_log.after_snapshot or {}) if preview_log else {}
+            if (
+                not preview_log
+                or int(preview_snap.get("entity_id") or 0) != int(entity.id)
+                or str(preview_snap.get("seller_uscic") or "").strip().upper() != seller["uscic"].strip().upper()
+                or str(preview_snap.get("payload_hash") or "") != payload_hash
+            ):
+                raise AppError(
+                    "PREVIEW_SNAPSHOT_MISMATCH",
+                    "开票内容与最新预览快照不一致或预览已失效，请重新生成预览并确认后再提交",
+                    status_code=409,
+                )
+
+            # H-2: Persist idempotency attempt BEFORE invoking provider so timeout/retry reuses the exact same key
+            attempt_resource_id = f"{int(entity.id)}:{batch_id}:{payload_hash[:16]}"
+            existing_attempt = db.execute(
+                select(AuditLog)
+                .where(
+                    AuditLog.action == "lemon_invoice_issue_attempt",
+                    AuditLog.resource_type == "lemon_invoice_attempt",
+                    AuditLog.resource_id == attempt_resource_id,
+                )
+                .order_by(AuditLog.id.desc())
+                .limit(1)
+            ).scalar_one_or_none()
+            persisted_idem = str(((existing_attempt.after_snapshot or {}) if existing_attempt else {}).get("idempotency_key") or "").strip()
+
+            if persisted_idem:
+                if provided_idem and provided_idem != persisted_idem:
+                    raise AppError(
+                        "IDEMPOTENCY_KEY_CONFLICT",
+                        "该预览批次已记录提交尝试，请复用原幂等键重试或重新生成预览",
+                        status_code=409,
+                    )
+                idem_key = persisted_idem
+            else:
+                if provided_idem:
+                    idem_key = provided_idem
+                else:
+                    key_resp = _run_cli(
+                        ["action", "run", "invoice", "idempotency-key-generate", "--json-stdin"],
+                        payload={"body": {}},
+                    )
+                    idem_key = str((key_resp.get("data") or {}).get("idempotencyKey") or "").strip()
+                    if not idem_key:
+                        raise AppError("LEMON_IDEM_KEY_FAILED", "未能生成单票幂等 ID", status_code=502)
+                write_audit_log(
+                    db,
+                    actor_user_id=user.id,
+                    actor_username=user.username,
+                    action="lemon_invoice_issue_attempt",
+                    resource_type="lemon_invoice_attempt",
+                    resource_id=attempt_resource_id,
+                    after_snapshot={
+                        "entity_id": int(entity.id),
+                        "batch_id": batch_id,
+                        "payload_hash": payload_hash,
+                        "idempotency_key": idem_key,
+                        "buyer": invoice_obj["buyer"]["name"],
+                        "total_gross": invoice_obj["totalAmountWithTax"],
+                    },
+                    ip_address=user.ip_address,
+                )
+                db.commit()
 
             issue_body: dict[str, Any] = {
                 "invoice": invoice_obj,
@@ -1042,7 +1184,7 @@ def issue_formal_invoice(entity, req: dict[str, Any], user, db: Session) -> dict
                 "outcome": outcome,
                 "eiscid": seller["eiscid"],
                 "invoiceId": invoice_id,
-                "idempotencyKey": idem_key if outcome in ("auth_required", "quota_exceeded") else None,
+                "idempotencyKey": idem_key,
                 "authLink": auth_link,
                 "validationFailureType": failure_type or None,
                 "message": message,

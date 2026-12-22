@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.core.errors import AppError
 from app.modules.ledger.models import Account, JournalEntry, JournalLine
+from app.modules.ledger.service import REPORTABLE_JOURNAL_STATUSES
 
 ZERO = Decimal("0.00")
 
@@ -62,7 +63,7 @@ def full_account_balance_sheet(db: Session, entity_id: int, period_ym: str) -> d
         .join(JournalEntry, JournalEntry.id == JournalLine.entry_id)
         .where(
             JournalEntry.entity_id == entity_id,
-            JournalEntry.status == "posted",
+            JournalEntry.status.in_(REPORTABLE_JOURNAL_STATUSES),
             JournalEntry.entry_date <= period_end,
         )
     ).all()
@@ -178,7 +179,7 @@ def account_subsidiary_ledger(db: Session, entity_id: int, account_id: int, peri
         .join(JournalEntry, JournalEntry.id == JournalLine.entry_id)
         .where(
             JournalEntry.entity_id == entity_id,
-            JournalEntry.status == "posted",
+            JournalEntry.status.in_(REPORTABLE_JOURNAL_STATUSES),
             JournalLine.account_id == account_id,
             JournalEntry.entry_date <= period_end,
         )
@@ -391,7 +392,7 @@ def cash_flow_statement(db: Session, entity_id: int, period_ym: str) -> dict:
         .join(JournalEntry, JournalEntry.id == JournalLine.entry_id)
         .where(
             JournalEntry.entity_id == entity_id,
-            JournalEntry.status == "posted",
+            JournalEntry.status.in_(REPORTABLE_JOURNAL_STATUSES),
             JournalEntry.entry_date <= period_end,
         )
         .order_by(JournalEntry.entry_date.asc(), JournalEntry.id.asc())
@@ -470,7 +471,7 @@ def export_vouchers_csv(db: Session, entity_id: int, period_ym: str) -> str:
         .join(JournalEntry, JournalEntry.id == JournalLine.entry_id)
         .where(
             JournalEntry.entity_id == entity_id,
-            JournalEntry.status == "posted",
+            JournalEntry.status.in_(REPORTABLE_JOURNAL_STATUSES),
             JournalEntry.period_ym == period_ym,
             JournalEntry.entry_date <= period_end,
         )
@@ -518,26 +519,26 @@ def closing_pnl_preview(db: Session, entity_id: int, period_ym: str) -> dict:
         p_cr = Decimal(r["period_credit"])
         if cat in ("revenue", "income"):
             net = p_cr - p_dr
-            if net > 0:
+            if net != 0:
                 rev_total += net
                 lines.append({
                     "account_id": r["account_id"],
                     "account_code": r["account_code"],
                     "account_name": r["account_name"],
-                    "debit": f"{net:.2f}",
-                    "credit": "0.00",
+                    "debit": f"{net:.2f}" if net > 0 else "0.00",
+                    "credit": f"{-net:.2f}" if net < 0 else "0.00",
                     "memo": f"结转{period_ym}收入至本年利润",
                 })
         elif cat in ("expense", "expenses", "cost", "costs"):
             net = p_dr - p_cr
-            if net > 0:
+            if net != 0:
                 exp_total += net
                 lines.append({
                     "account_id": r["account_id"],
                     "account_code": r["account_code"],
                     "account_name": r["account_name"],
-                    "debit": "0.00",
-                    "credit": f"{net:.2f}",
+                    "debit": f"{-net:.2f}" if net < 0 else "0.00",
+                    "credit": f"{net:.2f}" if net > 0 else "0.00",
                     "memo": f"结转{period_ym}成本费用至本年利润",
                 })
 

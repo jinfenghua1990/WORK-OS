@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import secrets
 from datetime import date, datetime, timezone
@@ -20,7 +22,7 @@ from app.modules.foundation.deps import CurrentUser
 from app.modules.foundation.models import BusinessLine, Currency, Entity, Party
 from app.modules.foundation.service import write_audit_log
 from app.modules.ledger import service as ledger_service
-from app.modules.ledger.models import Account, ApprovalRequest, SubledgerItem
+from app.modules.ledger.models import Account, AccountingPeriod, ApprovalRequest, SubledgerItem
 from app.modules.ledger.schemas import (
     JournalEntryCreateRequest,
     JournalLineIn,
@@ -94,6 +96,36 @@ STANDARD_TAX_RATES = [
 def _gen_no(prefix: str, ref_date: date | None = None) -> str:
     d = ref_date or datetime.now(timezone.utc).date()
     return f"{prefix}-{d.strftime('%Y%m')}-{secrets.token_hex(6).upper()}"
+
+
+def _resolve_bank_import_source_key(
+    staged_source_key: str | None,
+    norm: dict[str, Any],
+    raw_d: dict[str, Any],
+    batch_id: int,
+    row_number: int,
+) -> str:
+    explicit = str(staged_source_key or norm.get("source_key") or "").strip()
+    if explicit:
+        return explicit[:128]
+    biz_date = str(norm.get("biz_date") or raw_d.get("交易日期") or "").strip()
+    amount = str(norm.get("amount") or raw_d.get("交易金额") or raw_d.get("发生额") or "").strip()
+    if biz_date and amount:
+        fingerprint = {
+            "d": biz_date,
+            "dir": str(norm.get("direction") or raw_d.get("借贷标志") or "").strip().lower(),
+            "amt": amount,
+            "cur": str(norm.get("currency_code") or "CNY").strip().upper(),
+            "acct": str(norm.get("account_ref") or raw_d.get("账号") or "").strip(),
+            "cp": str(norm.get("counterparty") or raw_d.get("对方户名") or "").strip(),
+            "sum": str(norm.get("summary") or raw_d.get("摘要") or "").strip(),
+            "bal": str(norm.get("balance") or raw_d.get("账户余额") or raw_d.get("余额") or "").strip(),
+        }
+        digest = hashlib.sha256(
+            json.dumps(fingerprint, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()[:32]
+        return f"auto:{digest}"
+    return f"batch{batch_id}:r{row_number}"[:128]
 
 
 def _get_entity_and_minor(db: Session, entity_id: int) -> tuple[Entity, int]:
@@ -1177,7 +1209,7 @@ def _discard_bank_tx_draft(db: Session, tx: BankTransaction, req: ApprovalReques
     if not restore_je:
         tx.accounting_mode = None
     db.flush()
-    ledger_service.delete_draft_journal_entry(db, je_id, actor)
+    ledger_service.delete_draft_journal_entry(db, je_id, actor, commit=False)
     write_audit_log(
         db,
         actor_user_id=actor.id,
@@ -1297,6 +1329,21 @@ def create_invoice(
     rate = quantize_rate(payload.exchange_rate, field_name="exchange_rate")
     if curr == entity.base_currency and rate != Decimal("1.00000000"):
         raise AppError("BASE_CURRENCY_RATE_INVALID", f"本位币({curr})汇率必须为 1.00000000", status_code=400)
+
+    if import_context is None:
+        closed_period = db.execute(
+            select(AccountingPeriod.id).where(
+                AccountingPeriod.entity_id == entity.id,
+                AccountingPeriod.period_ym == payload.issue_date.strftime("%Y-%m"),
+                AccountingPeriod.status == "closed",
+            ).limit(1)
+        ).first()
+        if closed_period is not None:
+            raise AppError(
+                "PERIOD_CLOSED",
+                f"会计期间 {payload.issue_date.strftime('%Y-%m')} 已关账，禁止手工补录该期间发票",
+                status_code=409,
+            )
 
     inv_no = payload.invoice_no.strip()
     dup = db.execute(
@@ -2910,7 +2957,9 @@ def sync_from_posted_imports(
                     db.flush()
                     bank_accounts_created += 1
 
-                source_key = (staged.source_key or norm.get("source_key") or f"batch{batch.id}:r{staged.row_number}").strip()[:128]
+                source_key = _resolve_bank_import_source_key(
+                    staged.source_key, norm, raw_d, batch.id, staged.row_number
+                )
                 if (eff_entity_id, source_key) in seen_bank_keys:
                     bank_tx_skipped += 1
                     continue
@@ -3222,8 +3271,11 @@ def _bank_original_rows(
         .order_by(ImportStagedRow.row_number)
     ):
         norm = staged.normalized_data or {}
-        key = str(staged.source_key or norm.get("source_key") or f"batch{staged.batch_id}:r{staged.row_number}").strip()[:128]
-        by_key.setdefault((staged.batch_id, key), (raw, norm))
+        legacy_key = str(staged.source_key or norm.get("source_key") or f"batch{staged.batch_id}:r{staged.row_number}").strip()[:128]
+        by_key.setdefault((staged.batch_id, legacy_key), (raw, norm))
+        stable_key = _resolve_bank_import_source_key(staged.source_key, norm, {}, staged.batch_id, staged.row_number)
+        if stable_key != legacy_key:
+            by_key.setdefault((staged.batch_id, stable_key), (raw, norm))
     result = {}
     grids = {}
     reader = RawPayloadReader(storage)
