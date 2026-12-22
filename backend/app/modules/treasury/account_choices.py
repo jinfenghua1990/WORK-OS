@@ -28,6 +28,9 @@ def save_choices(db, kind, ids, aid, actor):
     if any(r.journal_entry_id or (r.tax_status == "void" if kind == "invoice" else
             r.claim_status != "unclaimed") for r in rows):
         raise AppError("SOURCE_LOCKED", "包含已关联凭证、已处理或作废单据，本次未修改", status_code=409)
+    if kind == "invoice":
+        from app.modules.ledger.historical_subject_snapshot import guard_posted_invoice_refs
+        guard_posted_invoice_refs(db, rows)
     acc = db.get(Account, aid) if aid is not None else None
     if aid is not None and (not acc or not acc.is_active or db.scalar(select(Account.id).where(
             Account.parent_code == acc.code).limit(1)) or kind == "bank" and acc.code.startswith("1002")):

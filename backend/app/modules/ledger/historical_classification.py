@@ -946,10 +946,19 @@ def bank_subject_register(entity_id: int, period: str | None = Query(default=Non
     vouchers = {v.id:v for v in db.scalars(select(HistoricalVoucher).where(
         HistoricalVoucher.entity_id == entity_id, HistoricalVoucher.id.in_(ids)))} if ids else {}
     proposals = bank_subject_proposal([r for r in review if r['candidate_transaction_ids']], vouchers)
+    from .models import JournalEntry
+    posted = {source: jid for source, jid in db.execute(
+        select(JournalEntry.source_id, JournalEntry.id).where(
+            JournalEntry.entity_id == entity_id, JournalEntry.status == "posted",
+            JournalEntry.idempotency_key.startswith("lemon_hist_v1:", autoescape=True),
+            JournalEntry.source_id.in_([str(i) for i in ids])))}
     result = defaultdict(list)
     for r in proposals:
         for tx_id in r['candidate_transaction_ids']:
-            result[tx_id].append({'status':r['status'], 'voucher_no':r['voucher_no'], 'period':r['period'],
+            verified = (r['status'] == '双向唯一候选' and r.get('counterpart_evidence')
+                        and r['counterpart_lines'] and all(l.get('subject_code') for l in r['counterpart_lines']))
+            result[tx_id].append({'posted_journal_id': posted.get(str(r['voucher_id'])) if verified else None,
+                'status':r['status'], 'voucher_no':r['voucher_no'], 'period':r['period'],
                 'evidence':r.get('counterpart_evidence'), 'bank_line_no':r['line_no'],
                 'subjects':{str(l['subject_code']):str(l.get('subject_name') or '')
                             for l in r['counterpart_lines'] if l.get('subject_code')}})

@@ -9,6 +9,9 @@ interface SplitDetailLayoutProps {
   open: boolean;
   /** Keep the bottom pane fixed in place even before a row is clicked */
   alwaysFixed?: boolean;
+  expanded?: boolean;
+  preserveDetail?: boolean;
+  focusRequest?: number;
   /** Title shown in the bottom pane header */
   title: ReactNode;
   /** Extra action buttons shown in the bottom pane header */
@@ -23,6 +26,7 @@ interface SplitDetailLayoutProps {
   storageKey?: string;
   /** Default bottom pane height in px */
   defaultHeight?: number;
+  availableHeight?: number;
 }
 
 const MIN_HEIGHT = 140;
@@ -40,6 +44,9 @@ export function SplitDetailLayout({
   children,
   open,
   alwaysFixed = true,
+  expanded = false,
+  preserveDetail = false,
+  focusRequest,
   title,
   extra,
   detail,
@@ -47,6 +54,7 @@ export function SplitDetailLayout({
   onClose,
   storageKey = "workos.splitDetail.height",
   defaultHeight,
+  availableHeight,
 }: SplitDetailLayoutProps) {
   const [collapsed, setCollapsed] = useState(false);
   const [height, setHeight] = useState<number>(() => {
@@ -64,19 +72,18 @@ export function SplitDetailLayout({
   const startYRef = useRef(0);
   const startHeightRef = useRef(height);
   const visible = alwaysFixed || open;
-  const activeHeight = collapsed ? COLLAPSED_HEIGHT : height;
+  const activeHeight = collapsed ? COLLAPSED_HEIGHT : Math.min(height, Math.max(MIN_HEIGHT, availableHeight ?? MAX_HEIGHT));
 
   useEffect(() => {
-    if (open && collapsed) {
+    if (open || expanded) {
       setCollapsed(false);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open]);
+  }, [open, focusRequest, expanded]);
 
   useEffect(() => {
     if (!visible || collapsed) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && open) onClose();
+      if (e.key === "Escape" && open && !e.defaultPrevented && !document.querySelector(".ant-select-open, .ant-modal-wrap:not([style*='display: none'])")) onClose();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -88,7 +95,7 @@ export function SplitDetailLayout({
       if (collapsed) setCollapsed(false);
       draggingRef.current = true;
       startYRef.current = e.clientY;
-      startHeightRef.current = height;
+      startHeightRef.current = activeHeight;
       const onMove = (ev: MouseEvent) => {
         if (!draggingRef.current) return;
         const delta = startYRef.current - ev.clientY;
@@ -112,7 +119,7 @@ export function SplitDetailLayout({
       window.addEventListener("mousemove", onMove);
       window.addEventListener("mouseup", onUp);
     },
-    [height, collapsed, storageKey]
+    [activeHeight, collapsed, storageKey]
   );
 
   return (
@@ -120,6 +127,7 @@ export function SplitDetailLayout({
       {children({ bottomHeight: visible ? activeHeight + 10 : 0, isOpen: visible && !collapsed })}
       {visible && (
         <>
+          {expanded && <div aria-hidden style={{position:"fixed",inset:0,zIndex:949,background:"#0f172a80"}}/>}
           <div
             role="separator"
             aria-orientation="horizontal"
@@ -135,7 +143,8 @@ export function SplitDetailLayout({
           />
           <div
             style={{
-              height: activeHeight,
+              ...(expanded ? { position:"fixed", inset:"2vh 2vw", zIndex:950, boxShadow:"0 8px 36px #0f172a33" } : {height: activeHeight}),
+
               border: "1px solid #d9e2ef",
               borderRadius: 8,
               background: "#fafcff",
@@ -143,7 +152,7 @@ export function SplitDetailLayout({
               flexDirection: "column",
               overflow: "hidden",
               flexShrink: 0,
-              boxShadow: "0 -2px 10px rgba(15, 23, 42, 0.04)",
+              ...(!expanded ? {boxShadow: "0 -2px 10px rgba(15, 23, 42, 0.04)"} : {}),
             }}
           >
             <div
@@ -165,18 +174,18 @@ export function SplitDetailLayout({
               </Typography.Text>
               <Space size={6}>
                 {!collapsed && extra}
-                <Button
+                {!expanded && <Button
                   size="small"
                   type="text"
                   icon={collapsed ? undefined : <CloseOutlined />}
                   onClick={() => setCollapsed((c) => !c)}
                 >
                   {collapsed ? "展开分屏" : "折叠"}
-                </Button>
+                </Button>}
               </Space>
             </div>
-            {!collapsed && (
-              <div style={{ flex: 1, overflow: "auto", padding: "10px 14px" }}>
+            {(!collapsed || preserveDetail) && (
+              <div hidden={collapsed && !expanded} style={{ flex: 1, minHeight:0, overflow: "auto", padding: preserveDetail ? "0" : "10px 14px" }}>
                 {open && detail ? (
                   detail
                 ) : (

@@ -3,8 +3,8 @@ import { useEffect, useState } from "react";
 import { apiFetch, ApiError } from "../../shared/api/client";
 import type { JournalEntryItem, JournalLineItem } from "../../shared/api/l2";
 
-export function JournalVoucherPreviewModal({ entryId, entityId, period, onClose }: {
-  entryId:number|null; entityId?:number; period?:string|null; onClose:()=>void
+export function JournalVoucherPreviewModal({ entryId, entityId, period, onClose, embedded=false }: {
+  entryId:number|null; entityId?:number; period?:string|null; onClose?:()=>void; embedded?:boolean
 }) {
   const [entry,setEntry] = useState<JournalEntryItem|null>(null);
   const [error,setError] = useState("");
@@ -29,8 +29,7 @@ export function JournalVoucherPreviewModal({ entryId, entityId, period, onClose 
     return ()=>{active=false;};
   },[entryId,entityId,period]);
   const status=entry?.status;
-  return <Modal open={entryId!==null} onCancel={onClose} title="关联记账凭证" width={850} centered
-    footer={null} destroyOnClose>
+  const content=<div style={{overflowX:"auto"}}>
     {loading?<Spin/>:error?<Alert type="error" showIcon message={error}/>:entry&&<>
       <Descriptions size="small" bordered column={2} items={[
         {key:"no",label:"凭证号",children:entry.entry_no},
@@ -52,5 +51,6 @@ export function JournalVoucherPreviewModal({ entryId, entityId, period, onClose 
           <Table.Summary.Cell index={4} align="right">{entry.total_base_credit}</Table.Summary.Cell>
         </Table.Summary.Row>}/>
     </>}
-  </Modal>;
+  </div>;
+  return embedded?content:<Modal open={entryId!==null} onCancel={onClose} title="关联记账凭证" width={850} centered footer={null} destroyOnClose>{content}</Modal>;
 }

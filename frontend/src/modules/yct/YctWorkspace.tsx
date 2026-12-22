@@ -1,14 +1,9 @@
 import { useLocation } from "react-router-dom";
 import { accountingPath, accountingTab, accountingTabs } from "./accountingTabs";
 import { useEffect, useState } from "react";
-import { Alert, Card, Select, Space, Table, Tabs, Tag } from "antd";
+import { Card, Select, Space, Table, Tabs, Tag } from "antd";
 import { l1Api, type EntityItem, type UserProfile } from "../../shared/api/l1";
-import { CockpitPage } from "../overview/OverviewAndPlannedViews";
-import { CoffeeCostProfitAnalyticsPage } from "../coffee/CoffeeAnalyticsPages";
-import { InvoiceRegisterPage } from "../treasury/InvoiceRegisterPage";
-import { FinanceAssignmentPage } from "../business_bridge/BusinessBridgePages";
-import { BankTransactionsPage } from "../treasury/BankTransactionsPage";
-import { OperatingExpensesPage, PersonalAdvancesPage, TaxReconciliationPage } from "../treasury/TreasuryViews";
+import { TaxReconciliationPage } from "../treasury/TreasuryViews";
 import { AccountantPackPage } from "../treasury/AccountantPackPage";
 import FinancialReconciliationPage from "../reconciliation/FinancialReconciliationPage";
 import { AccountsAndPeriodsPage, ApprovalsAndClosePage, JournalsPage, SubledgerPage } from "../ledger/LedgerViews";
@@ -19,7 +14,6 @@ import MonthlyBookkeepPanel from "../ledger/MonthlyBookkeepPanel";
 import AgingAnalysisPanel from "../ledger/AgingAnalysisPanel";
 import CloudFinanceRead from "../treasury/CloudFinanceRead";
 import LemonFinancePage from "../treasury/LemonFinancePage";
-import LemonInvoicePage from "../treasury/LemonInvoicePage";
 import VoucherPushPreviewPanel from "../treasury/VoucherPushPreviewPanel";
 import InvoiceAnomaliesPanel from "../treasury/InvoiceAnomaliesPanel";
 import VatSummaryPanel from "../treasury/VatSummaryPanel";
@@ -70,247 +64,7 @@ export default function YctWorkspace({ path, currentUser, onNavigate, onNotify }
     return <p role="alert">当前账号无业财税票访问权限。</p>;
   }
 
-  if (clean === "/yct/inventory-summary") {
-    return <YctInventorySummaryPage />;
-  }
-
-  if (clean === "/yct/overview") {
-    return (
-      <Space direction="vertical" size="middle" style={{ display: "flex" }}>
-        <Alert
-          type="info"
-          showIcon
-          message="业财税票 · 业务总览（实时汇总，复用现有数据底座）"
-          description="以下数据直接读取现有业务与财务接口，不重复录单；原有 13 个一级菜单全部保留。"
-        />
-        <Tabs
-          activeKey={tab || "cockpit"} onChange={switchTab}
-          items={[
-            { key: "cockpit", label: "经营总览", children: <CockpitPage onNavigate={onNavigate} /> },
-            {
-              key: "coffee-profit",
-              label: "咖啡成本与利润",
-              children: <CoffeeCostProfitAnalyticsPage currentUser={currentUser} onNotify={onNotify} />,
-            },
-            {
-              key: "monthly",
-              label: "月度结算与异常",
-              children: <FinancialReconciliationPage path="/finance-reconciliation/monthly" onNavigate={onNavigate} />,
-            },
-            {
-              key: "close-readiness",
-              label: "关账检查与预警",
-              children: <CloseReadinessPanel onNavigate={onNavigate} />,
-            },
-          ]}
-        />
-      </Space>
-    );
-  }
-
-  if (clean === "/yct/invoices") {
-    return (
-      <Space direction="vertical" size="middle" style={{ display: "flex" }}>
-        <Alert
-          type="info"
-          showIcon
-          message="统一发票池（手工导入与柠檬云核对共用同一套发票账）"
-          description="柠檬云 Skill 已实测支持读取云财务已有进/销项发票与核对金额一致；主动向税局采票目前不在 Skill 动作清单内。"
-        />
-        <Tabs
-          activeKey={tab || "input"} onChange={switchTab}
-          items={[
-            {
-              key: "input",
-              label: "进项发票（取得）",
-              children: (
-                <InvoiceRegisterPage
-                  key="yct-input"
-                  direction="input"
-                  currentUser={currentUser}
-                  onNotify={onNotify}
-                  onNavigate={onNavigate}
-                />
-              ),
-            },
-            {
-              key: "output",
-              label: "销项发票（开具）",
-              children: (
-                <InvoiceRegisterPage
-                  key="yct-output"
-                  direction="output"
-                  currentUser={currentUser}
-                  onNotify={onNotify}
-                  onNavigate={onNavigate}
-                />
-              ),
-            },
-            {
-              key: "assign",
-              label: "发票分配与认领",
-              children: <FinanceAssignmentPage currentUser={currentUser} />,
-            },
-            {
-              key: "recon",
-              label: "发票对账",
-              children: <FinancialReconciliationPage path="/finance-reconciliation/invoices" onNavigate={onNavigate} />,
-            },
-            {
-              key: "anomalies",
-              label: "红冲与跨期核销",
-              children: <InvoiceAnomaliesPanel canWrite={canImportInvoice} />,
-            },
-            {
-              key: "lemon-sync",
-              label: "柠檬云发票核对（只读）",
-              children: (
-                <Space direction="vertical" size="small" style={{ display: "flex" }}>
-                  <Select
-                    value={entityId}
-                    placeholder="选择经营主体"
-                    style={{ minWidth: 240 }}
-                    options={entities.map((e) => ({ value: e.id, label: e.name }))}
-                    onChange={setEntityId}
-                  />
-                  <CloudFinanceRead
-                    key={entityId}
-                    entity={entityId}
-                    canWrite={canImportInvoice}
-                    onNavigate={onNavigate}
-                  />
-                </Space>
-              ),
-            },
-          ]}
-        />
-      </Space>
-    );
-  }
-
-  if (clean === "/yct/finance") {
-    return (
-      <Tabs
-        activeKey={tab || "bank"} onChange={switchTab}
-        items={[
-          {
-            key: "bank",
-            label: "银行流水与认领",
-            children: <BankTransactionsPage currentUser={currentUser} onNotify={onNotify} onNavigate={onNavigate} />,
-          },
-          {
-            key: "advances",
-            label: "个人垫付报销",
-            children: <PersonalAdvancesPage currentUser={currentUser} onNotify={onNotify} onNavigate={onNavigate} />,
-          },
-          {
-            key: "expenses",
-            label: "经营费用管理",
-            children: <OperatingExpensesPage currentUser={currentUser} onNotify={onNotify} onNavigate={onNavigate} />,
-          },
-          {
-            key: "recon-bank",
-            label: "银行对账",
-            children: <FinancialReconciliationPage path="/finance-reconciliation/bank" onNavigate={onNavigate} />,
-          },
-          {
-            key: "recon-ar",
-            label: "往来对账",
-            children: <FinancialReconciliationPage path="/finance-reconciliation/receivables" onNavigate={onNavigate} />,
-          },
-          {
-            key: "aging",
-            label: "应收应付账龄分析",
-            children: <AgingAnalysisPanel />,
-          },
-          {
-            key: "recon-biz",
-            label: "业务对账",
-            children: <FinancialReconciliationPage path="/finance-reconciliation/business" onNavigate={onNavigate} />,
-          },
-        ]}
-      />
-    );
-  }
-
-  if (clean === "/yct/accounting") {
-    const pages = {
-      journals: <JournalsPage currentUser={currentUser} onNotify={onNotify} onNavigate={onNavigate} />,
-      "monthly-bookkeep": <MonthlyBookkeepPanel onNavigate={onNavigate} />,
-      historical: <HistoricalVouchersPage currentUser={currentUser} onNotify={onNotify} />,
-      books: <AccountingBooksPage />,
-      trial: <TrialBalancePage />,
-      subledger: <SubledgerPage currentUser={currentUser} onNotify={onNotify} onNavigate={onNavigate} />,
-      accounts: <AccountsAndPeriodsPage currentUser={currentUser} onNotify={onNotify} onNavigate={onNavigate} />,
-      approvals: <ApprovalsAndClosePage currentUser={currentUser} onNotify={onNotify} onNavigate={onNavigate} />,
-    };
-    return (
-      <Tabs
-        activeKey={accountingTab(search)}
-        onChange={key => onNavigate(accountingPath(key))}
-        items={accountingTabs.map(tab => ({ ...tab, children: pages[tab.key] }))}
-      />
-    );
-  }
-
-  if (clean === "/yct/tax") {
-    return (
-      <Tabs
-        activeKey={tab || "tax-recon"} onChange={switchTab}
-        items={[
-          {
-            key: "vat-summary",
-            label: "增值税与附加税底稿",
-            children: <VatSummaryPanel />,
-          },
-          {
-            key: "tax-recon",
-            label: "未开票与税务对账",
-            children: <TaxReconciliationPage currentUser={currentUser} onNotify={onNotify} onNavigate={onNavigate} />,
-          },
-          {
-            key: "pack",
-            label: "本月处理清单与底稿",
-            children: <AccountantPackPage onNavigate={onNavigate} />,
-          },
-        ]}
-      />
-    );
-  }
-
-  return (
-    <Tabs
-      activeKey={tab || "lemon-finance"} onChange={switchTab}
-      items={[
-        {
-          key: "lemon-finance",
-          label: "柠檬云云财务",
-          children: <LemonFinancePage onNavigate={onNavigate} currentUser={currentUser} />,
-        },
-        {
-          key: "lemon-invoice",
-          label: "柠檬云云发票",
-          children: <LemonInvoicePage onNavigate={onNavigate} currentUser={currentUser} />,
-        },
-        {
-          key: "voucher-push-preview",
-          label: "凭证推送预检（只读）",
-          children: <VoucherPushPreviewPanel />,
-        },
-        {
-          key: "parallel-test",
-          label: "自动化测试与对账",
-          children: <ParallelTestPanel />,
-        },
-        {
-          key: "historical-backfill",
-          label: "历史反推与缺口分析",
-          children: <HistoricalBackfillPanel />,
-        },
-        {
-          key: "skill-matrix",
-          label: "Skill 实测状态（5 项）",
-          children: (
+  if (clean === "/foundation/skill-status") return (
             <Card size="small" title="柠檬云 5 大 Skill 接入与实测总表">
               <Table<{ id: number; name: string; status: string; color: string; details: string[] }>
                 size="small"
@@ -386,7 +140,165 @@ export default function YctWorkspace({ path, currentUser, onNavigate, onNotify }
                 ]}
               />
             </Card>
-          ),
+  );
+
+  if (clean === "/yct/inventory-summary") {
+    return <YctInventorySummaryPage />;
+  }
+
+  if (clean === "/yct/overview") {
+    return (
+      <Space direction="vertical" size="middle" style={{ display: "flex" }}>
+        <Tabs
+          activeKey={tab || "monthly"} onChange={switchTab}
+          items={[
+            {
+              key: "monthly",
+              label: "月度结算与异常",
+              children: <FinancialReconciliationPage path="/finance-reconciliation/monthly" onNavigate={onNavigate} />,
+            },
+            {
+              key: "close-readiness",
+              label: "关账检查与预警",
+              children: <CloseReadinessPanel onNavigate={onNavigate} />,
+            },
+          ]}
+        />
+      </Space>
+    );
+  }
+
+  if (clean === "/yct/invoices") {
+    return (
+      <Space direction="vertical" size="middle" style={{ display: "flex" }}>
+        <Tabs
+          activeKey={tab || "anomalies"} onChange={switchTab}
+          items={[
+            {
+              key: "anomalies",
+              label: "红冲与跨期核销",
+              children: <InvoiceAnomaliesPanel canWrite={canImportInvoice} />,
+            },
+            {
+              key: "lemon-sync",
+              label: "柠檬云发票核对（只读）",
+              children: (
+                <Space direction="vertical" size="small" style={{ display: "flex" }}>
+                  <Select
+                    value={entityId}
+                    placeholder="选择经营主体"
+                    style={{ minWidth: 240 }}
+                    options={entities.map((e) => ({ value: e.id, label: e.name }))}
+                    onChange={setEntityId}
+                  />
+                  <CloudFinanceRead
+                    key={entityId}
+                    entity={entityId}
+                    canWrite={canImportInvoice}
+                    onNavigate={onNavigate}
+                  />
+                </Space>
+              ),
+            },
+          ]}
+        />
+      </Space>
+    );
+  }
+
+  if (clean === "/yct/finance") {
+    return (
+      <Tabs
+        activeKey={tab || "recon-ar"} onChange={switchTab}
+        items={[
+          {
+            key: "recon-ar",
+            label: "往来对账",
+            children: <FinancialReconciliationPage path="/finance-reconciliation/receivables" onNavigate={onNavigate} />,
+          },
+          {
+            key: "aging",
+            label: "应收应付账龄分析",
+            children: <AgingAnalysisPanel />,
+          },
+          {
+            key: "recon-biz",
+            label: "业务对账",
+            children: <FinancialReconciliationPage path="/finance-reconciliation/business" onNavigate={onNavigate} />,
+          },
+        ]}
+      />
+    );
+  }
+
+  if (clean === "/yct/accounting") {
+    const pages = {
+      journals: <JournalsPage currentUser={currentUser} onNotify={onNotify} onNavigate={onNavigate} />,
+      "monthly-bookkeep": <MonthlyBookkeepPanel onNavigate={onNavigate} />,
+      historical: <HistoricalVouchersPage currentUser={currentUser} onNotify={onNotify} />,
+      books: <AccountingBooksPage />,
+      trial: <TrialBalancePage />,
+      subledger: <SubledgerPage currentUser={currentUser} onNotify={onNotify} onNavigate={onNavigate} />,
+      accounts: <AccountsAndPeriodsPage currentUser={currentUser} onNotify={onNotify} onNavigate={onNavigate} />,
+      approvals: <ApprovalsAndClosePage currentUser={currentUser} onNotify={onNotify} onNavigate={onNavigate} />,
+    };
+    return (
+      <Tabs
+        activeKey={accountingTab(search)}
+        onChange={key => onNavigate(accountingPath(key))}
+        items={accountingTabs.map(tab => ({ ...tab, children: pages[tab.key] }))}
+      />
+    );
+  }
+
+  if (clean === "/yct/tax") {
+    return (
+      <Tabs
+        activeKey={tab || "tax-recon"} onChange={switchTab}
+        items={[
+          {
+            key: "vat-summary",
+            label: "增值税与附加税底稿",
+            children: <VatSummaryPanel />,
+          },
+          {
+            key: "tax-recon",
+            label: "未开票与税务对账",
+            children: <TaxReconciliationPage currentUser={currentUser} onNotify={onNotify} onNavigate={onNavigate} />,
+          },
+          {
+            key: "pack",
+            label: "本月处理清单与底稿",
+            children: <AccountantPackPage onNavigate={onNavigate} />,
+          },
+        ]}
+      />
+    );
+  }
+
+  return (
+    <Tabs
+      activeKey={tab || "lemon-finance"} onChange={switchTab}
+      items={[
+        {
+          key: "lemon-finance",
+          label: "柠檬云云财务",
+          children: <LemonFinancePage onNavigate={onNavigate} currentUser={currentUser} />,
+        },
+        {
+          key: "voucher-push-preview",
+          label: "凭证推送预检（只读）",
+          children: <VoucherPushPreviewPanel />,
+        },
+        {
+          key: "parallel-test",
+          label: "自动化测试与对账",
+          children: <ParallelTestPanel />,
+        },
+        {
+          key: "historical-backfill",
+          label: "历史反推与缺口分析",
+          children: <HistoricalBackfillPanel />,
         },
       ]}
     />

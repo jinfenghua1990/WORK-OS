@@ -1,18 +1,16 @@
 import {AccountChoice} from "./AccountChoice";
-import {InvoiceVoucherSubjectModal} from "./InvoiceVoucherSubjectModal";
-import {JournalVoucherPreviewModal} from "./JournalVoucherPreviewModal";
 import { RegisterColumnSettings } from "./RegisterColumnSettings";
 import { queueRequest } from "../../app/InvoiceTasks";
 import { FileDropZone } from "../../shared/components/FileUpload";
 import { SplitDetailLayout } from "../../shared/components/SplitDetailLayout";
 import { FilterPresetsBar } from "../../shared/components/FilterPresetsBar";
-import { Alert, Button, Descriptions, Input, Modal, Select, Space, Spin, Table, Tag, Tooltip } from "antd";
+import { Alert, Button, Input, Modal, Select, Space, Spin, Table, Tag, Tooltip } from "antd";
 import { InfoCircleOutlined } from "@ant-design/icons";
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
-import { apiFetch, notifyIfSessionExpired } from "../../shared/api/client";
+import { notifyIfSessionExpired } from "../../shared/api/client";
 import { l1Api, type BusinessLineItem, type EntityItem, type UserProfile } from "../../shared/api/l1";
 import { l2Api, type AccountItem } from "../../shared/api/l2";
-import { l3Api, type InvoiceDTO, type InvoiceLineDTO, type InvoiceRegisterDTO, type InvoiceImportPreview, type InvoiceImportBatch, type InvoiceImportRecord, type InvoicePreviewDTO } from "../../shared/api/l3";
+import { l3Api, type InvoiceDTO, type InvoiceRegisterDTO, type InvoiceImportPreview, type InvoiceImportBatch, type InvoiceImportRecord, type InvoicePreviewDTO } from "../../shared/api/l3";
 import { useLockedTableHeight } from "../../shared/hooks/useLockedTableHeight";
 import { useRowArrowNav } from "../../shared/hooks/useRowArrowNav";
 import { InvoicePreview } from "./InvoicePreview";
@@ -50,10 +48,6 @@ function ResizeInvoiceHeading({label,width,onWidth}:{label:string;width:number;o
   </span>;
 }
 const writeRoles = ["owner","finance_approver","finance_clerk"];
-const taxLabels: Record<string, string> = {
-  pending: "待认证", verified_deductible: "已认证可抵扣",
-  non_deductible: "不可抵扣", void: "作废",
-};
 const empty: InvoiceRegisterDTO = {items:[],total:0,scope_total:0,unassigned:0,page:1,page_size:50};
 const RATE_COLORS: Record<string,string> = {"13":"blue","9":"cyan","6":"purple","3":"orange","1":"gold","0":"default"};
 const RAW_INVOICE_COLUMNS = [
@@ -117,16 +111,13 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
   const [reload,setReload] = useState(0);
   const [loading,setLoading] = useState(true);
   const [failure,setFailure] = useState("");
-  const [preview,setPreview] = useState<InvoiceDTO|null>(null);
-  const [splitRow,setSplitRow] = useState<InvoiceDTO|null>(null);
+  const [expanded,setExpanded]=useState(false);
   const deskGuard=useRef({busy:false,dirty:false});
   function leaveDesk(){
     return !deskGuard.current.busy&&(!deskGuard.current.dirty||window.confirm("当前有未保存的选择或预览，确定离开这张发票？"));
   }
-  const [deskVersion,refreshDesk]=useState(0);
   const [face,setFace] = useState<{row:InvoiceDTO;data:InvoicePreviewDTO|null;loading:boolean;error:string}|null>(null);
-  const [subjectModalRow,setSubjectModalRow] = useState<InvoiceDTO|null>(null);
-  const [previewEntry,setPreviewEntry] = useState<{id:number;entityId:number;period?:string|null}|null>(null);
+  const splitRow=face?.row??null;
   const [uploading,setUploading] = useState(false);
   const [uploadOpen,setUploadOpen] = useState(false);
   const [uploadEntity,setUploadEntity] = useState<number>();
@@ -136,16 +127,6 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
   const importLock = useRef(false);
   const [batches,setBatches]=useState<InvoiceImportBatch[]>([]);
   const [historyOpen,setHistoryOpen]=useState(false);
-  const [savingId,setSavingId]=useState<number|null>(null);
-  const [splitModal,setSplitModal]=useState<{
-    row: InvoiceDTO;
-    version: number;
-    rows: {target:number|undefined;net:string;tax:string}[];
-    reason: string;
-    loading: boolean;
-    saving: boolean;
-    error: string;
-  }|null>(null);
   const [selectedIds,setSelectedIds]=useState<number[]>([]);
   const [batchLineId,setBatchLineId]=useState<number>();
   const [batchClear,setBatchClear]=useState(false);
@@ -193,69 +174,10 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
   }
 
   function selectPageRows(){
-    const pageIds=data.items.filter(r=>r.tax_status!=="void").map(r=>r.id);
+    const pageIds=data.items.filter(r=>!r.journal_entry_id&&r.tax_status!=="void").map(r=>r.id);
     setSelectedIds(prev=>Array.from(new Set([...prev,...pageIds])));
   }
 
-  async function openSplit(row:InvoiceDTO){
-    setSplitModal({
-      row,
-      version:0,
-      rows:[{target:row.business_line_id??undefined,net:row.amount_excl_tax,tax:row.tax_amount}],
-      reason:"财务归属分配",
-      loading:true,
-      saving:false,
-      error:"",
-    });
-    try{
-      const detail=await apiFetch<{version:number;net:string;tax:string;allocations:{business_line_id:number;net:string;tax:string}[]}>(`/api/v1/business-bridge/finance/invoices/${row.id}`);
-      const initialRows=detail.allocations.length
-        ? detail.allocations.map(a=>({target:a.business_line_id,net:a.net,tax:a.tax}))
-        : [{target:row.business_line_id??undefined,net:detail.net,tax:detail.tax}];
-      setSplitModal(prev=>prev?{...prev,version:detail.version,rows:initialRows,loading:false}:null);
-    }catch(e){
-      setSplitModal(prev=>prev?{...prev,loading:false,error:e instanceof Error?e.message:"读取归属明细失败"}:null);
-    }
-  }
-
-  async function submitSplit(){
-    if(!splitModal||!canWrite)return;
-    const {row,version,rows,reason}=splitModal;
-    if(!reason.trim()||rows.some(r=>!r.target||!r.net.trim()||!r.tax.trim())){
-      setSplitModal(prev=>prev?{...prev,error:"请完整填写归属项目、未税金额、税额和原因"}:null);
-      return;
-    }
-    setSplitModal(prev=>prev?{...prev,saving:true,error:""}:null);
-    try{
-      await apiFetch(`/api/v1/business-bridge/finance/invoices/${row.id}/allocations`,{
-        method:"PUT",
-        body:JSON.stringify({
-          version,
-          reason:reason.trim(),
-          splits:rows.map(r=>({business_line_id:r.target,net:r.net.trim(),tax:r.tax.trim()})),
-        }),
-      });
-      setReload(n=>n+1);
-      onNotify(rows.length?`发票 ${row.invoice_no} 归属分配已更新`:"发票归属已撤回");
-      setSplitModal(null);refreshDesk(v=>v+1);
-    }catch(e){
-      setSplitModal(prev=>prev?{...prev,saving:false,error:e instanceof Error?e.message:"保存归属失败"}:null);
-    }
-  }
-
-  async function changeBusinessLine(row:InvoiceDTO, businessLineId:number|undefined){
-    if(!canWrite)return;
-    setSavingId(row.id);
-    try{
-      const updated=await l3Api.updateInvoiceBusinessLine(row.id, businessLineId ?? null);
-      setReload(n=>n+1);
-      onNotify(`发票 ${row.invoice_no} 归属已更新为「${businessName(updated.business_line_id)}」`);
-    }catch(e){
-      onNotify(e instanceof Error?e.message:"更新归属失败");
-    }finally{
-      setSavingId(null);
-    }
-  }
   async function history(){
     try{setBatches(await l3Api.invoiceImportBatches(direction));setHistoryOpen(true)}
     catch(e){onNotify(e instanceof Error?e.message:"读取批次失败")}
@@ -311,19 +233,46 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
     }finally{importLock.current=false;setUploading(false);setImportProgress("")}
   }
 
-  const faceReqRef = useRef(0);
-  async function openFace(row:InvoiceDTO){
-    deskGuard.current={busy:false,dirty:false};
-    const reqId = ++faceReqRef.current;
-    setFace({row,data:null,loading:true,error:""});
-    try{
-      const data = await l3Api.invoiceFacePreview(row.id);
-      if (reqId === faceReqRef.current) setFace({row,data,loading:false,error:""});
+  const [focusRequest,setFocusRequest]=useState(0);
+  function selectInvoice(row:InvoiceDTO, enlarge=false){
+    if(splitRow?.id!==row.id){
+      if(!leaveDesk())return;
+      deskGuard.current={busy:false,dirty:false};
+      setFace({row,data:null,loading:true,error:""});
     }
-    catch(e){
-      if (reqId === faceReqRef.current) setFace({row,data:null,loading:false,error:e instanceof Error?e.message:"无法读取发票原件"});
-    }
+    setFocusRequest(n=>n+1);
+    if(enlarge)setExpanded(true);
   }
+  function closeDesk(){
+    if(expanded){setExpanded(false);return}
+    clearInvoice();
+  }
+  function clearInvoice(){
+    if(!leaveDesk())return false;
+    deskGuard.current={busy:false,dirty:false};
+    setExpanded(false);
+    setFace(null);
+    return true;
+  }
+  const selectedInvoiceId=splitRow?.id;
+  useEffect(()=>{
+    if(!selectedInvoiceId)return;
+    let active=true;
+    const timer=window.setTimeout(()=>{
+      l3Api.invoiceFacePreview(selectedInvoiceId).then(data=>{
+        if(active)setFace(f=>f?.row.id===selectedInvoiceId?{...f,data,loading:false}:f);
+      }).catch(e=>{
+        if(active)setFace(f=>f?.row.id===selectedInvoiceId?{...f,error:e instanceof Error?e.message:"无法读取票面",loading:false}:f);
+      });
+    },130);
+    return ()=>{active=false;clearTimeout(timer)};
+  },[selectedInvoiceId]);
+  useEffect(()=>{
+    if(!expanded)return;
+    const old=document.body.style.overflow;
+    document.body.style.overflow="hidden";
+    return ()=>{document.body.style.overflow=old};
+  },[expanded]);
 
   useEffect(()=>{
     if (!canRead) return;
@@ -371,15 +320,14 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
     return ()=>window.removeEventListener("resize",measure);
   },[wrapRef]);
   useEffect(()=>{
-    if(sizePinned)return;
+    if(sizePinned||selectedInvoiceId||autoRows===pageSize)return;
     setPageSize(autoRows);
     setPage(1);
-  },[autoRows,sizePinned]);
+  },[autoRows,sizePinned,!!selectedInvoiceId]);
 
   const entityName=(id:number)=>entities.find(e=>e.id===id)?.name??`主体 #${id}`;
   const businessName=(id:number|null)=>id===null?"—":lines.find(b=>b.id===id)?.name??`业务 #${id}`;
   const isOffsetRow=(r:InvoiceDTO)=>r.red_offset_status==="full"||r.red_offset_status==="red";
-  const itemSummary=(r:InvoiceDTO)=>r.lines.map(l=>l.item_name).filter(Boolean).join("；")||r.remark||"—";
   const ownership=(r:InvoiceDTO)=>{
     if(r.allocation_status==="invalid")return <Tag color="red">归属异常待核对</Tag>;
     if(r.legacy_only)return <Tag color="orange">旧归属待确认</Tag>;
@@ -435,7 +383,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
   useEffect(() => {
     const calc = () => {
       const top = tableWrapRef.current?.getBoundingClientRect().top ?? 220;
-      setTableMaxH(Math.max(260, Math.floor(window.innerHeight - top - 112)));
+      setTableMaxH(Math.max(232, Math.floor(window.innerHeight - top - 116)));
     };
     calc();
     const timer = window.setTimeout(calc, 80);
@@ -446,7 +394,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
     };
   }, [tableWrapRef, selectedIds.length, loading]);
 
-  useRowArrowNav(data.items, splitRow, setSplitRow, !!preview || !!face || !!subjectModalRow || !!previewEntry || uploadOpen || historyOpen || batchOpen);
+  useRowArrowNav(data.items,splitRow,r=>selectInvoice(r),expanded||uploadOpen||historyOpen||batchOpen);
   if(!canRead) return <Alert type="warning" showIcon message="当前账号无权读取完整财务发票清单" description="后续业务负责人通过本项目财务单据入口查看自己的分配记录。"/>;
   return <div ref={wrapRef} className="wos-locked-page" style={{minHeight:modH,overflow:"visible"}}>
     <div className="wos-page-header">
@@ -463,7 +411,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
         <Button onClick={()=>{localStorage.setItem(widthKey+".subject",showSubject?"hide":"show");setShowSubject(!showSubject)}}>{showSubject?"隐藏":"显示"}科目</Button>
         <RegisterColumnSettings columns={rawColumns} onChange={setRawColumns}
           options={RAW_INVOICE_COLUMNS.map(([value,label])=>({value,label}))} onReset={()=>setRawColumns(defaults)}/>
-        <Button onClick={()=>setReload(n=>n+1)}>刷新</Button>
+        <Button onClick={()=>{if(clearInvoice())setReload(n=>n+1)}}>刷新</Button>
         <Button onClick={()=>void history()}>导入批次</Button><Button onClick={()=>onNavigate(`/evidence/files?category=${direction}`)}>原件中心</Button>
         {direction==="output"&&<Button onClick={()=>onNavigate(buildQuickInvoiceUrl({source:"销项发票台账"}))}>快速开票</Button>}
         {canWrite&&<Button type="primary" onClick={()=>{setImportEntries([]);setSelectedImport(undefined);setUploadEntity(entities.find(e=>e.id===entityId&&e.is_active)?.id??entities.find(e=>e.is_active)?.id);setUploadOpen(true)}}>导入{title}</Button>}
@@ -471,20 +419,20 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
     </div>
     <div className="card wos-locked-card" style={{padding:"8px 12px", marginTop:10, flex:"none",overflow:"visible"}}>
       <Space size={[6,6]} wrap align="center">
-        <Select placeholder="全部主体" allowClear style={{width:155}} value={entityId} options={entities.map(e=>({value:e.id,label:e.name}))} onChange={v=>{setEntityId(v);setPage(1)}}/>
-        <Select placeholder="年份" allowClear style={{width:95}} value={year} options={Array.from({length:30},(_,i)=>new Date().getFullYear()+1-i).map(y=>({value:y,label:`${y} 年`}))} onChange={v=>{setYear(v);setPage(1)}}/>
-        <Select placeholder="月份" allowClear style={{width:85}} value={month} options={Array.from({length:12},(_,i)=>({value:i+1,label:`${i+1} 月`}))} onChange={v=>{setMonth(v);setPage(1)}}/>
-        <Select style={{width:110}} value={assignment} options={[{value:"all",label:"全部归属"},{value:"unassigned",label:"未归属"},{value:"recorded",label:"已归属"}]} onChange={v=>{setAssignment(v);setPage(1)}}/>
+        <Select placeholder="全部主体" allowClear style={{width:155}} value={entityId} options={entities.map(e=>({value:e.id,label:e.name}))} onChange={v=>{if(!clearInvoice())return;setEntityId(v);setPage(1)}}/>
+        <Select placeholder="年份" allowClear style={{width:95}} value={year} options={Array.from({length:30},(_,i)=>new Date().getFullYear()+1-i).map(y=>({value:y,label:`${y} 年`}))} onChange={v=>{if(!clearInvoice())return;setYear(v);setPage(1)}}/>
+        <Select placeholder="月份" allowClear style={{width:85}} value={month} options={Array.from({length:12},(_,i)=>({value:i+1,label:`${i+1} 月`}))} onChange={v=>{if(!clearInvoice())return;setMonth(v);setPage(1)}}/>
+        <Select style={{width:110}} value={assignment} options={[{value:"all",label:"全部归属"},{value:"unassigned",label:"未归属"},{value:"recorded",label:"已归属"}]} onChange={v=>{if(!clearInvoice())return;setAssignment(v);setPage(1)}}/>
         <Input.Search
           allowClear
           value={keyword}
           placeholder="关键词：号码/单位/开票内容"
           style={{width:220}}
-          onChange={e=>{const v=e.target.value;setKeyword(v);if(!v){setSearch("");setPage(1)}}}
-          onSearch={v=>{setSearch(v.trim());setPage(1)}}
+          onChange={e=>{const v=e.target.value;if(!v&&search&&!clearInvoice())return;setKeyword(v);if(!v){setSearch("");setPage(1)}}}
+          onSearch={v=>{if(!clearInvoice())return;setSearch(v.trim());setPage(1)}}
         />
         <Select allowClear placeholder="科目状态" style={{width:125}} value={subjectState}
-          onChange={v=>{setSubjectState(v);setPage(1);setSelectedIds([])}} options={["自动","指定","待确认","关联凭证"].map(value=>({value,label:value}))}/>
+          onChange={v=>{if(!clearInvoice())return;setSubjectState(v);setPage(1);setSelectedIds([])}} options={["自动","指定","待确认","关联凭证"].map(value=>({value,label:value}))}/>
         {canWrite&&<>
           <Select
             style={{width:150}}
@@ -498,7 +446,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
           <AccountChoice batch kind="invoice" ids={selectedIds.filter(id=>data.items.some(r=>r.id===id&&!r.journal_entry_id&&r.tax_status!=="void"))} options={accountOptions} notify={onNotify} refresh={()=>{setSelectedIds([]);setReload(n=>n+1)}}/>
           <Button type="primary" disabled={selectedIds.length===0||batchClear||!batchLineId} onClick={()=>{setBatchError("");setBatchOpen(true)}}>批量归属</Button>
           <Button danger disabled={selectedIds.length===0} onClick={()=>{setBatchClear(true);setBatchLineId(undefined);setBatchError("");setBatchOpen(true)}}>清除</Button>
-          <Button onClick={selectPageRows} disabled={!data.items.some(r=>r.tax_status!=="void")}>全选本页</Button>
+          <Button onClick={selectPageRows} disabled={!data.items.some(r=>!r.journal_entry_id&&r.tax_status!=="void")}>全选本页</Button>
           {selectedIds.length>0&&<Button onClick={()=>setSelectedIds([])}>取消</Button>}
           <Tooltip title="可先按关键词筛选（支持发票号码、往来单位、开票内容/备注），再点「全选本页」批量归属；勾选跨页保留，单次最多 500 张。">
             <InfoCircleOutlined style={{color:"#8c8c8c"}}/>
@@ -528,6 +476,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
           ];
         })()}
         onApply={(v) => {
+          if(!clearInvoice())return;
           setEntityId(typeof v.entityId === "number" ? v.entityId : undefined);
           setYear(typeof v.year === "number" ? v.year : undefined);
           setMonth(typeof v.month === "number" ? v.month : undefined);
@@ -559,71 +508,47 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
         </div>;
       })()}
       <SplitDetailLayout
-        open={!!splitRow}
-        storageKey={`workos.invoice.${direction}.splitHeight`}
-        onClose={()=>setSplitRow(null)}
-        title={splitRow?(
-          <Space size={8} wrap>
-            <span>发票详情预览</span>
-            <Tag color={splitRow.is_red?"red":"blue"}>{splitRow.is_red?"红字":"蓝字"}</Tag>
-            <span>{splitRow.invoice_no}</span>
-            <span style={{fontWeight:400,color:"#64748b"}}>{splitRow.issue_date} · {splitRow.counterparty_name||"—"} · ¥{splitRow.total_amount}</span>
-          </Space>
-        ):"发票详情预览"}
-        extra={splitRow&&(
-          <Space size={6} wrap>
-            <Button size="small" type="primary" onClick={()=>void openFace(splitRow)}>票面 / 处理</Button>
-            {canWrite&&splitRow.tax_status!=="void"&&(
-              <Button size="small" onClick={()=>void openSplit(splitRow)}>分配业务线</Button>
-            )}
-            <Button size="small" onClick={()=>setSubjectModalRow(splitRow)}>AI推荐科目</Button>
-            <Button size="small" onClick={()=>onNavigate("/treasury/bank")}>联查银行流水</Button>
-            {splitRow.journal_entry_id&&(
-              <Button size="small" onClick={()=>setPreviewEntry({id:splitRow.journal_entry_id!,entityId:splitRow.entity_id,period:splitRow.journal_entry_period_ym})}>
-                联查凭证 {splitRow.journal_entry_no||`#${splitRow.journal_entry_id}`}
-              </Button>
-            )}
-          </Space>
-        )}
-        detail={splitRow&&(
-          <Space direction="vertical" size={8} style={{display:"flex"}}>
-            <Descriptions size="small" column={4} bordered>
-              <Descriptions.Item label="发票号码" span={2}>{splitRow.invoice_no}</Descriptions.Item>
-              <Descriptions.Item label="开票日期 / 期间">{splitRow.issue_date}（{splitRow.period_ym}）</Descriptions.Item>
-              <Descriptions.Item label="票种">{splitRow.invoice_type||"—"}</Descriptions.Item>
-              <Descriptions.Item label={direction==="input"?"销售方":"购买方"} span={2}>{splitRow.counterparty_name||"—"}</Descriptions.Item>
-              <Descriptions.Item label="所属业务">{businessName(splitRow.business_line_id)}</Descriptions.Item>
-              <Descriptions.Item label="价税合计"><strong>¥{splitRow.total_amount}</strong>（税 ¥{splitRow.tax_amount}）</Descriptions.Item>
-              <Descriptions.Item label="备注" span={4}>{splitRow.remark||"—"}</Descriptions.Item>
-            </Descriptions>
-            <Table<InvoiceLineDTO>
-              size="small"
-              rowKey="id"
-              pagination={false}
-              dataSource={splitRow.lines}
-              columns={[
-                {title:"行号",dataIndex:"line_no",width:58},
-                {title:"货物或应税劳务/服务名称",dataIndex:"item_name"},
-                {title:"税率",dataIndex:"tax_rate",width:86,render:(v:string)=>rateText(v)},
-                {title:"未税金额",dataIndex:"amount_excl_tax",align:"right",width:110},
-                {title:"税额",dataIndex:"tax_amount",align:"right",width:95},
-                {title:"价税合计",dataIndex:"total_amount",align:"right",width:110},
-              ]}
-            />
-          </Space>
-        )}
+        open={!!face}
+        alwaysFixed={false}
+        expanded={expanded}
+        preserveDetail
+        focusRequest={focusRequest}
+        availableHeight={tableMaxH-110}
+        defaultHeight={Math.min(460,Math.max(270,Math.round(window.innerHeight*.4)))}
+        storageKey={`workos.invoice.${direction}.deskHeight`}
+        onClose={closeDesk}
+        title={splitRow&&<span title={splitRow.counterparty_name??""}>发票与财务处理　{splitRow.invoice_no}　{splitRow.counterparty_name}</span>}
+        extra={face&&<>
+          {([-1,1] as const).map(step=>{
+            const pos=data.items.findIndex(x=>x.id===face.row.id);
+            const next=pos<0?undefined:data.items[pos+step];
+            return <Button key={step} size="small" disabled={!next} onClick={()=>next&&selectInvoice(next)}>{step<0?"上一张":"下一张"}</Button>
+          })}
+          <Button size="small" type="primary" onClick={()=>setExpanded(v=>!v)}>{expanded?"还原分屏":"放大处理"}</Button>
+          {!expanded&&<Button size="small" onClick={closeDesk}>关闭</Button>}
+        </>}
+        detail={face&&<InvoicePreview embedded key={face.row.id} data={face.data} loading={face.loading} error={face.error} close={closeDesk} project=""
+          processing={<InvoiceProcessingPanel unified initialRow={face.row} initialAccounts={accounts} onGuard={(busy,dirty)=>{deskGuard.current={busy,dirty}}}
+            direction={direction} id={face.row.id} entityId={face.row.entity_id} invoiceNo={face.row.invoice_no}
+            canWrite={canWrite&&!face.row.journal_entry_id} onChanged={()=>setReload(n=>n+1)}
+            onBank={()=>{if(leaveDesk())onNavigate("/treasury/bank")}}/>}
+          actions={<>
+            {face.row.evidence_file_id&&<a href={`/api/v1/evidence/files/${face.row.evidence_file_id}/download`} target="_blank" rel="noreferrer">下载归档原件</a>}
+            {face.row.import_batch_id&&<Button size="small" onClick={()=>{if(leaveDesk())onNavigate(`/evidence/imports?batch=${face.row.import_batch_id}`)}}>导入批次</Button>}
+          </>}/>}
       >
       {({bottomHeight})=>(
       <div ref={tableWrapRef} className="wos-invoice-register-table wos-locked-table-wrap" style={{marginTop:10,display:loading&&data.items.length===0?"none":"block",flex:"none",overflow:"visible"}}>
-      <Table<InvoiceDTO> className="wos-table-compact" size="small" rowKey="id" loading={loading} dataSource={data.items} scroll={{x:"max-content",y:Math.max(200,tableMaxH-bottomHeight)}}
+      <Table<InvoiceDTO> className="wos-table-compact" size="small" rowKey="id" loading={loading} dataSource={data.items} scroll={{x:"max-content",y:Math.max(80,tableMaxH-bottomHeight)}}
         rowSelection={canWrite?{
           selectedRowKeys:selectedIds,
           preserveSelectedRowKeys:true,
           onChange:keys=>setSelectedIds(keys as number[]),
-          getCheckboxProps:r=>({disabled:r.tax_status==="void",name:r.invoice_no}),
+          getCheckboxProps:r=>({disabled:!!r.journal_entry_id||r.tax_status==="void",name:r.invoice_no}),
         }:undefined}
         pagination={{current:page,pageSize,total:data.total,showSizeChanger:true,pageSizeOptions:pageSizeOptions,showTotal:n=>`共 ${n} 张`}}
         onChange={p=>{
+          if(!clearInvoice())return;
           const nextSize=p.pageSize??pageSize;
           if(nextSize!==pageSize)setSizePinned(true);
           setPage(nextSize!==pageSize?1:p.current??1);
@@ -631,8 +556,8 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
         }}
         locale={{emptyText:failure?"读取失败":loading?"正在读取":"当前范围暂无发票台账数据"}}
         onRow={r=>({
-          onClick:()=>setSplitRow(r),
-          onDoubleClick:()=>void openFace(r),
+          onClick:e=>{if(!(e.target as HTMLElement).closest("button,a,.ant-checkbox-wrapper,.ant-table-selection-column"))selectInvoice(r)},
+          onDoubleClick:e=>{if(!(e.target as HTMLElement).closest("button,a,.ant-table-selection-column"))selectInvoice(r,true)},
           style:splitRow?.id===r.id?{background:"#e8f2ff",cursor:"pointer"}:{cursor:"pointer"},
         })}
         rowClassName={r=>isOffsetRow(r)?"wos-row-red-offset":r.red_offset_status==="partial"?"wos-row-red-partial":""}
@@ -641,7 +566,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
           ...(showSubject?[{title:heading("account","会计科目"),width:columnWidths.account,
             render:(_:unknown,r:InvoiceDTO)=>{
               const booked=r.journal_entry_id
-                ? (r.journal_entry_status==="posted"?"已过账 · ":"关联凭证 · ")+(r.booked_account_code?`${r.booked_account_code} ${r.booked_account_name??""}`:"多科目")
+                ? (r.journal_entry_status==="posted"?"":r.journal_entry_status==="reversed"?"已冲销 · ":"草稿 · ")+(r.booked_account_code?`${r.booked_account_code} ${r.booked_account_name??""}`:"多科目")
                 : r.accounting_account_code ? `已指定 · ${r.accounting_account_code} ${r.accounting_account_name??""}` : "";
               const cloud=r.cloud_subject_snapshot;
               const isAuxiliary=(code?:string)=>!code||/^(2221|2241|1002|1001|2202|2203|3103)/.test(code);
@@ -657,34 +582,19 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
               };
               const cloudSubjects=pickPrimary(cloud?.subjects?.length ? cloud.subjects : cloud?.linked_voucher_lines);
               const reference=cloudSubjects.length===1
-                ? `已记账 · ${cloudSubjects[0]}`
+                ? `${cloud?.voucher_context?.length?"云端":"参考"} · ${cloudSubjects[0]}`
                 : cloudSubjects.length>1
-                  ? `已记账 · 多科目（${cloudSubjects.length}）`
+                  ? `${cloud?.voucher_context?.length?"云端":"参考"} · 多科目（${cloudSubjects.length}）`
                   : cloud?.subjects?.length || cloud?.voucher_context?.length
-                    ? "已记账 · 柠檬云凭证"
-                    : cloud?.group_match ? "已记账 · 汇总凭证" : "";
+                    ? "云端 · 柠檬云凭证"
+                    : cloud?.group_match ? "参考 · 汇总推测" : "";
               const display=booked||reference||"未指定";
-              const tip=booked||(cloudSubjects.length?`已记账科目：${cloudSubjects.join(" / ")}`:reference)||"未指定";
-              return <div style={{display:"flex",alignItems:"center",gap:4}}>
-                <span style={{flex:1,minWidth:0,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",color:display==="未指定"?"#8c8c8c":undefined}} title={tip}>{display}</span>
-                <Button type="link" size="small" onClick={(e)=>{e.stopPropagation();setSubjectModalRow(r)}}>AI推荐科目</Button>
-              </div>;
+              const tip=booked||(cloudSubjects.length?`${cloud?.voucher_context?.length?"云端凭证科目":"云端参考科目（待核实）"}：${cloudSubjects.join(" / ")}`:reference)||"未指定";
+              return <button type="button" className="desk-cell-link" title={tip} onClick={()=>selectInvoice(r,true)}>{display==="未指定"&&canWrite&&!r.journal_entry_id?"选择科目":display}</button>;
             }}]:[]),
-          {title:heading("business","所属业务（可调整）"),width:columnWidths.business,render:(_,r)=>canWrite&&r.tax_status!=="void"&&(r.allocation_count??0)<2&&r.allocation_status!=="partial"&&r.allocation_status!=="invalid"?(
-            <Select
-              size="small"
-              allowClear
-              placeholder="未归属 · 点击选择"
-              style={{width:"100%"}}
-              loading={savingId===r.id}
-              value={r.legacy_only?undefined:r.business_line_id??undefined}
-              options={activeLines.map(l=>({value:l.id,label:l.name}))}
-              onChange={v=>void changeBusinessLine(r,v)}
-            />
-          ):businessName(r.business_line_id)},
-          {title:"操作",width:direction==="output"&&showRedRushAction?195:145,render:(_,r)=><Space size={0}>
-            <Button size="small" type="link" disabled={!canWrite||r.tax_status==="void"} onClick={()=>void openSplit(r)}>分配/撤回</Button>
-            <Button size="small" type="link" onClick={()=>void openFace(r)}>详情</Button>
+          {title:heading("business","所属业务"),width:columnWidths.business,ellipsis:true,render:(_,r)=>(r.allocation_count??0)>1?`已拆分 ${r.allocation_count} 项`:businessName(r.business_line_id)},
+          {title:"操作",width:direction==="output"&&showRedRushAction?155:92,render:(_,r)=><Space size={0}>
+            <Button size="small" type="link" onClick={()=>selectInvoice(r,true)}>{r.journal_entry_id||!canWrite||r.tax_status==="void"?"查看":"处理"}</Button>
             {direction==="output"&&showRedRushAction&&!r.is_red&&r.tax_status!=="void"&&(
               <Tooltip title="复制原发票号码并打开柠檬云去红冲（Skill 暂未开放红冲接口）">
                 <Button size="small" type="link" danger onClick={()=>void copyAndOpenLemonRedRush(r.invoice_no,onNotify)}>去红冲</Button>
@@ -710,15 +620,15 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
             if(r.journal_entry_id&&r.journal_entry_no){
               const stLabel=r.journal_entry_status==="posted"?"已过账":r.journal_entry_status==="reversed"?"已冲销":"草稿";
               const color=r.journal_entry_status==="posted"?"green":r.journal_entry_status==="reversed"?"default":"blue";
-              return <Tag color={color} style={{cursor:"pointer"}} onClick={()=>r.journal_entry_id&&setPreviewEntry({id:r.journal_entry_id,entityId:r.entity_id,period:r.journal_entry_period_ym})}>{r.journal_entry_no} · {stLabel}</Tag>;
+              return <Tag color={color} style={{cursor:"pointer"}} onClick={e=>{e.stopPropagation();selectInvoice(r,true)}}>{r.journal_entry_no} · {stLabel}</Tag>;
             }
             const cloud=r.cloud_subject_snapshot;
             const refs=cloud?.voucher_context??[];
             if(refs.length||cloud?.group_match)return <Space size={2} wrap>
-              {refs.map(v=><Button key={v.period+v.number} size="small" type="link" onClick={()=>setSubjectModalRow(r)}>柠檬云 {v.period} · {v.number}</Button>)}
-              {!refs.length&&cloud?.group_match&&<Button size="small" type="link" onClick={()=>setSubjectModalRow(r)}>柠檬云 {cloud.group_match.voucher_no} · 汇总</Button>}
+              {refs.map(v=><Button key={v.period+v.number} size="small" type="link" onClick={()=>selectInvoice(r,true)}>柠檬云 {v.period} · {v.number}</Button>)}
+              {!refs.length&&cloud?.group_match&&<Button size="small" type="link" onClick={()=>selectInvoice(r,true)}>柠檬云 {cloud.group_match.voucher_no} · 汇总参考</Button>}
             </Space>;
-            if(cloud?.memo_vouchers?.length)return <Button size="small" type="link" onClick={()=>setSubjectModalRow(r)}>柠檬云候选 · 待核实</Button>;
+            if(cloud?.memo_vouchers?.length)return <Button size="small" type="link" onClick={()=>selectInvoice(r,true)}>柠檬云候选 · 待核实</Button>;
             return <span style={{color:"#8c8c8c"}}>未制证</span>;
           }},
           {title:heading("claim","业务认领"),width:columnWidths.claim,render:(_,r)=>{
@@ -775,56 +685,6 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
         {title:"发票数",dataIndex:"total"},{title:"操作",render:(_,r)=><Button type="link" onClick={()=>void reopen(r.batch_id)}>查看</Button>}
       ]}/>
     </Modal>
-    <Modal open={!!preview} onCancel={()=>setPreview(null)} footer={<Button onClick={()=>setPreview(null)}>关闭</Button>} width={960} title={`${title} · 台账明细预览（非税务原件）`}>
-      {preview&&<>
-        <Space wrap>{ownership(preview)}<Tag>{entityName(preview.entity_id)}</Tag><Tag>{preview.invoice_type}</Tag><Tag color={preview.is_red?"red":"blue"}>{preview.is_red?"红字":"蓝字"}</Tag>{preview.evidence_file_id&&<a href={`/api/v1/evidence/files/${preview.evidence_file_id}/download`} target="_blank" rel="noreferrer">下载归档原件</a>}{preview.import_batch_id&&<Button type="link" onClick={()=>onNavigate(`/evidence/imports?batch=${preview.import_batch_id}`)}>导入批次</Button>}</Space>
-        <p>发票号码：{preview.invoice_no}　开票日期：{preview.issue_date}　发票代码：{preview.invoice_code||"—"}</p>
-        <p>{direction==="input"?"销售方":"购买方"}：{preview.counterparty_name||"—"}　币种：{preview.currency_code}　所属业务：{businessName(preview.business_line_id)}</p>
-        {preview.is_red&&<p>原蓝字发票：{preview.original_invoice_no||"待关联核验"}</p>}
-        {!preview.is_red&&(preview.red_offset_status==="full"||preview.red_offset_status==="partial")&&(
-          <p style={{color:"#cf1322"}}>红冲状态：{preview.red_offset_status==="full"?"已全额红冲对冲":"部分红冲"}（已冲减 {preview.red_flushed_amount}，关联红票：{preview.red_offset_invoice_nos?.join(", ")||"—"}）</p>
-        )}
-        <Table<InvoiceLineDTO> size="small" rowKey="id" pagination={false} dataSource={preview.lines} columns={[
-          {title:"行号",dataIndex:"line_no",width:65},{title:"货物或服务",dataIndex:"item_name"},{title:"税率（小数）",dataIndex:"tax_rate",width:125},{title:"未税金额",dataIndex:"amount_excl_tax",align:"right"},{title:"税额",dataIndex:"tax_amount",align:"right"},{title:"价税合计",dataIndex:"total_amount",align:"right"},
-        ]}/>
-        <p style={{textAlign:"right"}}>未税合计：{preview.amount_excl_tax}　税额：{preview.tax_amount}　<strong>价税合计：{preview.total_amount}</strong></p>
-        <p>备注：{preview.remark||"—"}　账务关联金额：{preview.linked_subledger_total}（不等于实际付款）</p>
-        {direction==="input"&&<p>认证状态：{taxLabels[preview.tax_status]??preview.tax_status}</p>}
-        <Alert type="info" showIcon message="业务归属确认及项目内部归纳将在下一增量实现，此处不产生分配、过账或核销。"/>
-      </>}
-    </Modal>
-    {splitModal&&<Modal
-      open
-      title={`分配 / 撤回归属 · ${splitModal.row.invoice_no}`}
-      width={780}
-      confirmLoading={splitModal.saving}
-      onCancel={()=>{if(!splitModal.saving)setSplitModal(null)}}
-      footer={<Space>
-        <Button disabled={splitModal.saving} onClick={()=>setSplitModal(null)}>取消</Button>
-        <Button danger disabled={splitModal.saving||splitModal.loading} onClick={()=>setSplitModal(p=>p?{...p,rows:[]}:null)}>清空全部（撤回）</Button>
-        <Button type="primary" loading={splitModal.saving} disabled={splitModal.loading} onClick={()=>void submitSplit()}>确认保存</Button>
-      </Space>}
-    >
-      <div style={{marginBottom:10,padding:"8px 12px",background:"#fafafa",borderRadius:6,fontSize:13}}>
-        <div><strong>{direction==="input"?"销售方":"购买方"}：</strong>{splitModal.row.counterparty_name}　<strong>未税：</strong>{splitModal.row.amount_excl_tax}　<strong>税额：</strong>{splitModal.row.tax_amount}　<strong>价税合计：</strong>{splitModal.row.total_amount}</div>
-        <div style={{marginTop:4}}><strong>开票内容：</strong>{itemSummary(splitModal.row)}</div>
-      </div>
-      {splitModal.error&&<Alert type="error" showIcon message={splitModal.error} style={{marginBottom:10}}/>}
-      {splitModal.rows.map((item,idx)=><Space key={idx} style={{display:"flex",marginBottom:8}} wrap>
-        <Select
-          style={{width:240}}
-          placeholder="选择归属业务线"
-          value={item.target}
-          options={lines.filter(l=>l.is_active&&["coffee","exhibition","alsvid","shared"].includes(l.code)).map(l=>({value:l.id,label:l.name}))}
-          onChange={v=>setSplitModal(p=>p?{...p,rows:p.rows.map((x,i)=>i===idx?{...x,target:v}:x)}:null)}
-        />
-        <Input style={{width:140}} value={item.net} placeholder="未税金额" onChange={e=>setSplitModal(p=>p?{...p,rows:p.rows.map((x,i)=>i===idx?{...x,net:e.target.value}:x)}:null)}/>
-        <Input style={{width:120}} value={item.tax} placeholder="税额" onChange={e=>setSplitModal(p=>p?{...p,rows:p.rows.map((x,i)=>i===idx?{...x,tax:e.target.value}:x)}:null)}/>
-        <Button danger onClick={()=>setSplitModal(p=>p?{...p,rows:p.rows.filter((_,i)=>i!==idx)}:null)}>移除</Button>
-      </Space>)}
-      <Button size="small" onClick={()=>setSplitModal(p=>p?{...p,rows:[...p.rows,{target:undefined,net:"",tax:"0"}]}:null)}>+ 增加拆分行</Button>
-      <Input.TextArea rows={2} style={{marginTop:10}} value={splitModal.reason} placeholder="分配或撤回原因（必填）" onChange={e=>setSplitModal(p=>p?{...p,reason:e.target.value}:null)}/>
-    </Modal>}
     <Modal open={batchOpen} title={batchClear?"批量清除归属":"批量设置归属"} onCancel={()=>{if(!batchBusy)setBatchOpen(false)}} onOk={()=>void submitBatch()} okText="确认执行" cancelText="取消" confirmLoading={batchBusy} okButtonProps={{danger:batchClear}} maskClosable={!batchBusy} closable={!batchBusy}>
       <Alert type={batchClear?"warning":"info"} showIcon message={batchClear?`将把已选 ${selectedIds.length} 张发票的归属清空为「未归属」。`:`将把已选 ${selectedIds.length} 张发票的归属设置为「${businessName(batchLineId??null)}」。`}/>
       <div style={{marginTop:12,fontSize:13,color:"#595959"}}>
@@ -834,31 +694,5 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
       </div>
       {batchError&&<Alert style={{marginTop:12}} type="error" showIcon message={batchError}/>}
     </Modal>
-    {face&&<InvoicePreview key={face.row.id} data={face.data} loading={face.loading} error={face.error} close={()=>{if(!leaveDesk())return;faceReqRef.current++;setFace(null)}}
-      project=""
-      processing={<InvoiceProcessingPanel onGuard={(busy,dirty)=>{deskGuard.current={busy,dirty}}} direction={direction} onSplit={()=>void openSplit(face.row)} key={face.row.id+"-"+deskVersion} id={face.row.id} entityId={face.row.entity_id}
-        invoiceNo={face.row.invoice_no} canWrite={canWrite} onChanged={()=>setReload(n=>n+1)}
-        onCloud={setSubjectModalRow} onVoucher={(id,entity,period)=>setPreviewEntry({id,entityId:entity,period})}/>}
-      actions={<>
-        {face.row.evidence_file_id&&<a href={`/api/v1/evidence/files/${face.row.evidence_file_id}/download`} target="_blank" rel="noreferrer">下载归档原件</a>}
-        {face.row.import_batch_id&&<Button size="small" onClick={()=>onNavigate(`/evidence/imports?batch=${face.row.import_batch_id}`)}>导入批次</Button>}
-        <Button size="small" onClick={()=>setPreview(face.row)}>台账明细</Button>
-        {([-1,1] as const).map(step=>{
-          const pos=data.items.findIndex(x=>x.id===face.row.id);
-          const next=pos<0?undefined:data.items[pos+step];
-          return <Button key={step} size="small" disabled={!next} onClick={()=>{if(next&&leaveDesk()){setSplitRow(next);void openFace(next)}}}>{step<0?"上一张":"下一张"}</Button>
-        })}
-      </>}/>}
-    <JournalVoucherPreviewModal entryId={previewEntry?.id??null} entityId={previewEntry?.entityId} period={previewEntry?.period} onClose={()=>setPreviewEntry(null)}/>
-    <InvoiceVoucherSubjectModal
-      invoice={subjectModalRow}
-      direction={direction}
-      accountOptions={accountOptions}
-      canWrite={canWrite}
-      onClose={()=>setSubjectModalRow(null)}
-      onSaved={()=>{setReload(n=>n+1);refreshDesk(v=>v+1)}}
-      onNotify={onNotify}
-      onOpenVoucher={periodYm=>onNavigate(`/yct/accounting?tab=journals${periodYm?`&period=${periodYm}`:""}`)}
-    />
   </div>;
 }

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button, Modal, Space, Tag } from "antd";
 import type { InvoicePreviewDTO, InvoicePreviewLineDTO } from "../../shared/api/l3";
 import "./invoice-preview.css";
@@ -56,7 +56,7 @@ export function InvoicePreview({
   close,
   project,
   actions,
-  processing,
+  processing, embedded=false,
 }: {
   data: InvoicePreviewDTO | null;
   loading: boolean;
@@ -64,31 +64,35 @@ export function InvoicePreview({
   close: () => void;
   project: string;
   actions?: React.ReactNode;
-  processing?: React.ReactNode;
+  processing?: React.ReactNode; embedded?:boolean;
 }) {
   const [large,setLarge]=useState(false);
-  if(!loading&&!data&&processing)return <Modal open centered onCancel={close} maskClosable={false} footer={null} width={820} title="发票与财务处理">
-    <p role="alert">{error||"票面暂不可用，请核对原始文件。"}</p>
-    {processing}<Space wrap style={{marginTop:12}}>{actions}</Space>
-  </Modal>;
-  return (
-    <Modal open centered maskClosable={false} onCancel={close} footer={null} width={processing?"min(96vw, 1560px)":1060} title={processing?"发票与财务处理":"发票模拟预览"} destroyOnClose className="invoice-preview-modal">
-      {loading ? (
-        <p>正在读取原始文件…</p>
-      ) : error ? (
-        <p style={{ color: "#cf1322" }}>{error}</p>
-      ) : !data ? (
-        <p>无法读取发票明细，请检查原始文件。</p>
-      ) : (
-        <div className={processing ? "invoice-preview invoice-desk"+(large?" expanded":"") : "invoice-preview"}>
-          <section className="desk-paper">
+  const [zoom,setZoom]=useState(1);
+  const [ratio,setRatio]=useState(()=>{try{return Math.max(28,Math.min(60,Number(localStorage.getItem("invoice.paper.share"))||40))}catch{return 40}});
+  const paper=useRef<HTMLElement>(null);
+  const [paperWidth,setPaperWidth]=useState(520);
+  useEffect(()=>{
+    if(!embedded||!paper.current)return;
+    const observer=new ResizeObserver(([entry])=>{if(entry.contentRect.width)setPaperWidth(entry.contentRect.width)});
+    observer.observe(paper.current);
+    return ()=>observer.disconnect();
+  },[embedded]);
+  const content=<div className={processing ? "invoice-preview invoice-desk"+(embedded?" embedded-desk":large?" expanded":"") : "invoice-preview"}
+      style={embedded?{gridTemplateColumns:`minmax(0,${ratio}fr) 9px minmax(0,${100-ratio}fr)`}:undefined}>
+          <section ref={paper} className="desk-paper">
+          {loading?<p>正在读取票面…</p>:!data||error?<p role="alert">{error||"票面暂不可用，请核对原始文件。"}</p>:<>
           <div className="preview-notice">
             <strong>模拟票面 · 非税务原件</strong>
-            {processing&&<Button size="small" onClick={()=>setLarge(!large)}>{large?"恢复分屏":"放大票面"}</Button>}
+            {embedded?<Space size={2}>
+              <Button size="small" aria-label="缩小票面" disabled={zoom<=0.6} onClick={()=>setZoom(v=>Math.max(0.6,v-0.1))}>−</Button>
+              <Button size="small" title="恢复自适应" onClick={()=>setZoom(1)}>{Math.round(zoom*100)}%</Button>
+              <Button size="small" aria-label="放大票面" disabled={zoom>=2} onClick={()=>setZoom(v=>Math.min(2,v+0.1))}>＋</Button>
+            </Space>:processing&&<Button size="small" onClick={()=>setLarge(!large)}>{large?"恢复分屏":"放大票面"}</Button>}
             <span title={data.source}>{data.restored ? `根据原始 Excel 数据还原，原始文件：${data.source}` : "根据发票台账明细还原"}</span>
           </div>
           <div className="invoice-paper-scroll">
-            <article className="invoice-paper" aria-label="发票模拟票面">
+            <article style={embedded?{zoom:Math.max(.42,Math.min(1,(paperWidth-16)/720))*zoom,minWidth:720,boxSizing:"border-box"}:undefined}
+              onDoubleClick={embedded?()=>setZoom(z=>z===1?1.5:1):undefined} className="invoice-paper" aria-label="发票模拟票面">
               <div className="invoice-paper-heading">
                 <div className="invoice-watermark" aria-hidden="true">模拟预览</div>
                 <h2>{show(data.record.type)}</h2>
@@ -182,16 +186,27 @@ export function InvoicePreview({
               </div>
             )}
           </div>
+          </>}
           </section>
+          {embedded&&<div className="desk-divider" role="separator" aria-label="拖动调整票面宽度" aria-orientation="vertical"
+            onPointerDown={e=>e.currentTarget.setPointerCapture(e.pointerId)}
+            onPointerMove={e=>{
+              if(!e.currentTarget.hasPointerCapture(e.pointerId))return;
+              const box=e.currentTarget.parentElement!.getBoundingClientRect();
+              const share=Math.min(60,Math.max(28,Math.round(100*(e.clientX-box.left)/box.width)));
+              setRatio(share);
+              try{localStorage.setItem("invoice.paper.share",String(share))}catch{/* optional */}
+            }}/>}
           <div className="preview-processing">
-            <Tag color={data.record.is_red ? "red" : "blue"}>{data.record.is_red ? "红字发票" : "财务加工"}</Tag>
+            {data&&<Tag color={data.record.is_red ? "red" : "blue"}>{data.record.is_red ? "红字发票" : "财务加工"}</Tag>}
             {project&&<span>项目归属：{project}</span>}
             <Space wrap style={{ marginLeft: "auto" }}>{actions}</Space>
           </div>
           {processing && <div className="preview-processing-detail">{processing}</div>}
-        </div>
-      )}
-    </Modal>
+        </div>;
+  if(embedded)return content;
+  return (<Modal open centered maskClosable={false} onCancel={close} footer={null} width={processing?"min(96vw, 1560px)":1060} title={processing?"发票与财务处理":"发票模拟预览"} destroyOnClose className="invoice-preview-modal">
+    {content}</Modal>
   );
 }
 

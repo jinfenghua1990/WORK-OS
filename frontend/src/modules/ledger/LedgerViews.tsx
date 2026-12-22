@@ -918,9 +918,9 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
         extra={
           splitJournal && (
             <Space size={6} wrap>
-              <Button size="small" onClick={() => navigate("/yct/invoices?tab=input")}>联查进项发票</Button>
-              <Button size="small" onClick={() => navigate("/yct/invoices?tab=output")}>联查销项发票</Button>
-              <Button size="small" onClick={() => navigate("/yct/finance?tab=bank")}>联查银行流水</Button>
+              <Button size="small" onClick={() => navigate("/treasury/invoices-in")}>联查进项发票</Button>
+              <Button size="small" onClick={() => navigate("/treasury/invoices-out")}>联查销项发票</Button>
+              <Button size="small" onClick={() => navigate("/treasury/bank")}>联查银行流水</Button>
               <Button size="small" onClick={() => navigate("/yct/accounting?tab=monthly-bookkeep")}>联查智能做账</Button>
               {splitJournal.evidence_file_id && (
                 <a href={`/api/v1/evidence/files/${splitJournal.evidence_file_id}/download`} target="_blank" rel="noreferrer">
@@ -1109,6 +1109,8 @@ export function SubledgerPage({ onNotify }: LedgerPageProps) {
   const [entities, setEntities] = useState<EntityItem[]>([]);
   const [entityId, setEntityId] = useState<number | null>(null);
   const [parties, setParties] = useState<PartyItem[]>([]);
+  const [queryParams] = useSearchParams();
+  const requestedEntity = Number(queryParams.get("entity_id"));
   const [items, setItems] = useState<SubledgerItemDTO[]>([]);
   const [settlements, setSettlements] = useState<SubledgerSettlementDTO[]>([]);
   const [typeFilter, setTypeFilter] = useState<string>("all");
@@ -1134,12 +1136,12 @@ export function SubledgerPage({ onNotify }: LedgerPageProps) {
       const [ents, pts] = await Promise.all([l1Api.entities(), l1Api.parties()]);
       setEntities(ents);
       setParties(pts);
-      if (ents.length > 0 && entityId === null) setEntityId(ents[0].id);
+      if (ents.length > 0 && entityId === null) setEntityId(ents.find(e => e.id === requestedEntity)?.id ?? ents[0].id);
 
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "加载往来基础数据失败");
     }
-  }, [entityId, onNotify]);
+  }, [entityId, onNotify, requestedEntity]);
 
   const subledgerReqRef = useRef(0);
   const loadSubledger = useCallback(

@@ -156,7 +156,7 @@ export function PayrollOverviewPage({ onNavigate }: { onNavigate?: (path: string
             <Button onClick={() => onNavigate?.("/yct/accounting?tab=journals&entry=create")}>
               手工新增工资/社保凭证
             </Button>
-            <Button onClick={() => onNavigate?.("/yct/finance?tab=bank")}>
+            <Button onClick={() => onNavigate?.("/treasury/bank")}>
               核对银行社保扣款
             </Button>
           </Space>
@@ -317,7 +317,7 @@ export function FixedAssetsOverviewPage({ onNavigate }: { onNavigate?: (path: st
             <Button type="primary" onClick={() => onNavigate?.("/yct/accounting?tab=monthly-bookkeep")}>
               去智能做账核对折旧
             </Button>
-            <Button onClick={() => onNavigate?.("/yct/invoices?tab=input")}>
+            <Button onClick={() => onNavigate?.("/treasury/invoices-in")}>
               复核大额设备进项发票
             </Button>
             <Button onClick={() => onNavigate?.("/yct/accounting?tab=journals&entry=create")}>

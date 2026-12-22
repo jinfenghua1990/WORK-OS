@@ -11,15 +11,16 @@ type Options={invoice:{number:string;supplier:string;total:string;lines:Line[]};
 type DraftLine={line_no:number;item_id?:number;qty:string;cost:string};
 const message=(e:unknown)=>e instanceof Error?e.message:"操作失败";
 
-export function CoffeeInvoiceReceiptModal({entityId,lineId,allocationId,available,onClose,onSaved,embedded=false}:{
+export function CoffeeInvoiceReceiptModal({entityId,lineId,allocationId,available,onClose,onSaved,onBusy,embedded=false}:{
   entityId:number;lineId:number;allocationId:number;available:string;
-  onClose:()=>void;onSaved:(message:string)=>void;embedded?:boolean;
+  onClose:()=>void;onSaved:(message:string)=>void;onBusy?:(value:boolean)=>void;embedded?:boolean;
 }){
   const [data,setData]=useState<Options>();
   const [search,setSearch]=useState("");
   const [query,setQuery]=useState("");
   const [loading,setLoading]=useState(false);
   const [busy,setBusy]=useState(false);
+  useEffect(()=>{onBusy?.(busy);return ()=>onBusy?.(false)},[busy,onBusy]);
   const [error,setError]=useState("");
   const [tab,setTab]=useState("match");
   const [source,setSource]=useState<number>();
@@ -118,7 +119,7 @@ export function CoffeeInvoiceReceiptModal({entityId,lineId,allocationId,availabl
     </>}
   </>;
   if(embedded)return <div className="invoice-claim-inline"><strong>匹配或建立采购入库单</strong>{content}
-    <Space><Button onClick={onClose}>收起</Button><Button type="primary" loading={busy} disabled={disabled} onClick={()=>void submit()}>
+    <Space><Button disabled={busy} onClick={onClose}>收起</Button><Button type="primary" loading={busy} disabled={disabled} onClick={()=>void submit()}>
       {tab==="match"?"确认关联":"创建草稿并关联"}</Button></Space></div>;
   return <Modal open width={900} title="根据发票匹配或建立采购入库单" onCancel={onClose}
     onOk={()=>void submit()} confirmLoading={busy} okText={tab==="match"?"确认关联":"创建草稿并关联"}

@@ -34,7 +34,6 @@ const ExhibitionWorkspace = lazy(() => import("../modules/projects/ExhibitionWor
 const MeetingCalendar = lazy(() => import("../modules/projects/MeetingCalendar").then(m => ({ default: m.MeetingCalendar })));
 const LemonFinancePage = lazy(() => import("../modules/treasury/LemonFinancePage"));
 const LemonInvoicePage = lazy(() => import("../modules/treasury/LemonInvoicePage"));
-const AccountingBlueprintPage = lazy(() => import("../modules/accounting/AccountingBlueprintPage"));
 const PayrollOverviewPage = lazy(() => import("../modules/accounting/PayrollAndAssetsPages").then(m => ({ default: m.PayrollOverviewPage })));
 const FixedAssetsOverviewPage = lazy(() => import("../modules/accounting/PayrollAndAssetsPages").then(m => ({ default: m.FixedAssetsOverviewPage })));
 const YctWorkspace = lazy(() => import("../modules/yct/YctWorkspace"));
@@ -242,7 +241,7 @@ function AuthenticatedWorkbench({
 
   const currentItem = useMemo(() => findNavItem(location.pathname), [location.pathname]);
   const currentDomain = useMemo(() => findDomainByPath(
-    isYctShortcut(location.pathname, location.search) || location.pathname.startsWith("/accounting/")
+    isYctShortcut(location.pathname, location.search)
       ? "/yct/overview"
       : location.pathname
   ), [location.pathname, location.search]);
@@ -389,6 +388,8 @@ function AuthenticatedWorkbench({
         return user.roles.some(r => ["owner", "finance_approver", "finance_clerk", "auditor", "viewer"].includes(r))
           ? <FinancialReconciliationPage path={location.pathname} onNavigate={goPath} />
           : <p role="alert">当前账号无财务对账权限。</p>;
+      case "/foundation/skill-status":
+      case "/yct/inventory-summary":
       case "/yct/overview":
       case "/yct/invoices":
       case "/yct/finance":
@@ -396,24 +397,10 @@ function AuthenticatedWorkbench({
       case "/yct/tax":
       case "/yct/connect":
         return <YctWorkspace path={routePath} currentUser={user} onNavigate={goPath} onNotify={showToast} />;
-      case "/accounting/overview":
-      case "/accounting/setup":
-      case "/accounting/vouchers":
-      case "/accounting/voucher-templates":
-        return <Navigate replace to="/yct/accounting?tab=monthly-bookkeep" />;
-      case "/accounting/cashier":
-      case "/accounting/ar-ap":
-      case "/accounting/invoices":
-      case "/accounting/tax":
-      case "/accounting/inventory-cost":
       case "/accounting/fixed-assets":
         return <FixedAssetsOverviewPage onNavigate={goPath} />;
       case "/accounting/payroll":
         return <PayrollOverviewPage onNavigate={goPath} />;
-      case "/accounting/closing":
-      case "/accounting/reports":
-      case "/accounting/lemon-sync":
-        return <AccountingBlueprintPage path={routePath} onNavigate={goPath} />;
       case "/lemon/finance":
         return <LemonFinancePage onNavigate={goPath} currentUser={user} />;
       case "/lemon/invoice":
@@ -467,7 +454,7 @@ function AuthenticatedWorkbench({
           </div>
 
           <nav className="wos-l1-nav" aria-label="一级导航">
-            {NAV_DOMAINS.filter((d) => !d.hiddenInTopBar).map((d, i, visibleDomains) => {
+            {NAV_DOMAINS.map((d, i, visibleDomains) => {
               const active = d.key === currentDomain.key;
               const prev = visibleDomains[i - 1];
               const newGroup = prev && prev.group !== d.group;

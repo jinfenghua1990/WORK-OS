@@ -1,9 +1,20 @@
-import { useState } from "react";
+import { useState, useEffect, useRef } from "react";
 import { l3Api } from "../../shared/api/l3";
 import { Alert, Button, Input, Modal, Select, Space, Table } from "antd";
 import { apiFetch } from "../../shared/api/client";
 import { l1Api, type PartyItem } from "../../shared/api/l1";
 import { l2Api, type AccountItem } from "../../shared/api/l2";
+
+type InlineProps = { inline?:boolean; onDismiss?:()=>void; onBusy?:(value:boolean)=>void };
+function DraftFrame({inline,onDismiss,onBusy,busy,...props}: InlineProps & {busy:boolean} & Omit<React.ComponentProps<typeof Modal>, "footer"> & {footer?:React.ReactNode}){
+  useEffect(()=>{onBusy?.(busy);return ()=>onBusy?.(false)},[busy,onBusy]);
+  if(!inline)return <Modal {...props}/>;
+  return <div className="desk-history desk-wide">
+    <div className="desk-actions"><strong>{props.title}</strong><Button size="small" disabled={busy} onClick={onDismiss}>收起</Button></div>
+    {props.children}
+    {props.footer===undefined?<Button type="primary" loading={busy} {...props.okButtonProps} onClick={props.onOk}>{props.okText}</Button>:props.footer}
+  </div>;
+}
 
 type Row = {
   id:number; voucher_batch_enabled?:boolean; voucher_ap_enabled?:boolean; version:number; is_red?:boolean; tax_status?:string; tax:string; issue_date:string; entity_id:number; direction:string; invoice_no:string;
@@ -16,7 +27,7 @@ type Payable = {id:number;number:string;remaining:string;status:string;pending:n
 type Result = {sources?:Source[];payable?:Payable;preview?:{description:string; entry_date:string; lines:Line[]}; coffee?:string[]; entry?:string; status?:string};
 const labels:Record<string,string> = {draft:"草稿",posted:"已过账",reversed:"已冲销"};
 
-export function InvoiceDraft({row, reload}:{row:Row;reload:()=>Promise<void>}) {
+export function InvoiceDraft({row, reload, ...frame}:InlineProps & {row:Row;reload:()=>Promise<void>}) {
   const [open,setOpen]=useState(false);
   const [busy,setBusy]=useState(false);
   const [error,setError]=useState("");
@@ -61,6 +72,8 @@ export function InvoiceDraft({row, reload}:{row:Row;reload:()=>Promise<void>}) {
   }
   const coffee=row.allocations.length===1&&row.allocations.some(a=>a.business_line_code==="coffee");
   const shared=row.allocations.some(a=>a.business_line_code==="shared");
+  const started=useRef(false);
+  useEffect(()=>{if(frame.inline&&!started.current){started.current=true;void run(true)}},[frame.inline]);
   if(row.direction!=="input" || !row.allocations.length) return null;
   if((!coffee||pending)&&!row.journal_entry_id){
     if(row.is_red||row.tax_status==="void")return <span>需复核</span>;
@@ -71,6 +84,7 @@ export function InvoiceDraft({row, reload}:{row:Row;reload:()=>Promise<void>}) {
     try {
       if(start){
         setSent(false);setTxId(undefined);setParties([]);setAccounts([]);setOpen(true);setTax(undefined);setDate(row.issue_date);setResult({});setAccount(undefined);setParty(row.party_id);
+        if(frame.inline&&pending)return;
         if((!coffee||prepare||pending)&&!row.journal_entry_id){
           const [a,p]=await Promise.all([l2Api.accounts(),l1Api.parties()]);
           setAccounts(a);const suppliers=p.filter(x=>x.is_active&&x.party_roles.includes("supplier")&&(!x.entity_id||x.entity_id===row.entity_id));
@@ -91,8 +105,8 @@ export function InvoiceDraft({row, reload}:{row:Row;reload:()=>Promise<void>}) {
   const parents=new Set(accounts.map(a=>a.parent_code));
   const name=(a:AccountItem)=>a.code+" "+a.name;
   return <span onClick={e=>e.stopPropagation()} onDoubleClick={e=>e.stopPropagation()}>
-    <Button type="link" size="small" onClick={()=>run(true)}>{row.journal_entry_id?(row.voucher_ap_enabled?"凭证/核销":"查凭证"):pending?"待确认":coffee?(row.voucher_ap_enabled?"采购制单":"查凭证"):"制单"}</Button>
-    <Modal open={open} title={"进项凭证 · "+row.invoice_no} onCancel={()=>!busy&&setOpen(false)}
+    {!frame.inline&&<Button type="link" size="small" onClick={()=>run(true)}>{row.journal_entry_id?(row.voucher_ap_enabled?"凭证/核销":"查凭证"):pending?"待确认":coffee?(row.voucher_ap_enabled?"采购制单":"查凭证"):"制单"}</Button>}
+    <DraftFrame {...frame} busy={busy} open={open} title={frame.inline&&pending?"税务复核":"进项凭证 · "+row.invoice_no} onCancel={()=>!busy&&setOpen(false)}
       footer={result.entry||result.coffee||pending||(coffee&&!accounts.length)||row.journal_entry_id?null:<Button type="primary" loading={busy} onClick={()=>run(false,!!result.preview)}>
         {result.preview?"确认生成草稿":"预览分录"}</Button>}>
       <Space direction="vertical" style={{width:"100%"}}>
@@ -113,8 +127,9 @@ export function InvoiceDraft({row, reload}:{row:Row;reload:()=>Promise<void>}) {
         result.coffee?<><Alert type="info" message="采购入库凭证" description={result.coffee.join("，")||"未找到已有凭证。请先完成采购领取并核对入库成本。"}/>
           {row.voucher_ap_enabled&&!result.coffee.length&&!row.is_red&&row.tax_status!=="void"&&<Button onClick={()=>run(true,false,true)}>核对入库并制单</Button>}</>:
         (!coffee||pending||accounts.length>0)&&!row.journal_entry_id&&<>
+          {!(frame.inline&&pending)&&<>
           <Alert type="info" message={row.voucher_ap_enabled?"复核过账后自动登记应付账款并关联此发票。已付款、已入账或个人垫付请勿重复制单。":"当前后端版本制单不会自动建立应付，请先更新后端。"}/>
-          <div>票面往来单位 · {row.counterparty_name}</div>
+          <div>票面往来单位 · {row.counterparty_name}</div></>}
           {pending&&(submitted?<Alert type="success" message="税务状态已送审，复核通过后请刷新发票列表。"/>:<>
             <div>抵扣状态待确认 · 选择处理方式与确认日期后送审</div>
             <Select style={{width:"100%"}} placeholder="请选择抵扣状态" value={tax} onChange={setTax}
@@ -122,6 +137,7 @@ export function InvoiceDraft({row, reload}:{row:Row;reload:()=>Promise<void>}) {
             <Space><Input type="date" min={row.issue_date} value={date} onChange={e=>setDate(e.target.value)}/>
               <Button disabled={!date||!tax||busy||date<row.issue_date} onClick={submitTax}>提交税务复核</Button></Space>
           </>)}
+          {!(frame.inline&&pending)&&<>
           {!row.party_id&&row.counterparty_name&&!parties.some(p=>p.name===row.counterparty_name)&&
             <Button disabled={busy||!accounts.length} onClick={addSupplier}>按票面名称新建供应商</Button>}
           <Select style={{width:"100%"}} showSearch optionFilterProp="label" placeholder="确认供应商"
@@ -130,6 +146,7 @@ export function InvoiceDraft({row, reload}:{row:Row;reload:()=>Promise<void>}) {
           {shared?<Select style={{width:"100%"}} showSearch optionFilterProp="label" placeholder="选择费用明细科目，如福利费"
             value={account} options={accounts.filter(a=>a.is_active&&a.category==="expense"&&!parents.has(a.code)).map(a=>({value:a.id,label:name(a)}))}
             onChange={v=>{setAccount(v);setResult({})}}/>:<div>{coffee?"依据已确认入库单区分成品和耗材":"会务项目和科目沿用领取记录"}</div>}
+          </>}
           {result.preview&&<>
             <div>{result.preview.entry_date} · {result.preview.description}</div>
             <Table<Line> size="small" pagination={false} rowKey="account_id" dataSource={result.preview.lines}
@@ -138,7 +155,7 @@ export function InvoiceDraft({row, reload}:{row:Row;reload:()=>Promise<void>}) {
           </>}
         </>}
       </Space>
-    </Modal>
+    </DraftFrame>
   </span>
 }
 
@@ -159,7 +176,7 @@ function Sources({sources}:{sources:Source[]}){
   </details>)}</>
 }
 
-export function BatchDraft({rows,reload,single}:{single?:{account?:number;party?:number};rows:(Row&{total:string})[];reload:()=>Promise<void>}){
+export function BatchDraft({rows,reload,single,...frame}:InlineProps & {single?:{account?:number;party?:number};rows:(Row&{total:string})[];reload:()=>Promise<void>}){
   const [open,setOpen]=useState(false),[busy,setBusy]=useState(false),[err,setErr]=useState("");
   const [choices,setChoices]=useState<Choice[]>([]);
   const [info,setInfo]=useState<Record<number,{items:Detail[];projects:Option[];bank:Option[]}>>({});
@@ -192,17 +209,20 @@ export function BatchDraft({rows,reload,single}:{single?:{account?:number;party?
   async function save(){
     const res=await apiFetch<{entry?:string;preview?:Preview}>(route+"input-batch",{method:"POST",body:JSON.stringify({rows:choices,preview})});
     setPreview(res.preview);
-    if(res.entry){setOpen(false);Modal.success({title:"已生成草稿 "+res.entry,content:"请到凭证与总分类账提交双人复核。"});await reload()}
+    if(res.entry){setOpen(false);if(!frame.inline)Modal.success({title:"已生成草稿 "+res.entry,content:"请到凭证与总分类账提交双人复核。"});await reload()}
   }
-  const selectProps={showSearch:true,optionFilterProp:"label",style:{width:240},disabled:busy};
-  return <>
-    {rows.length>0&&!rows[0].voucher_batch_enabled?<Alert type="warning" showIcon message="后端尚未更新，重启服务后可按品目或合并制单"/>:
-    <Button type={single?"default":"primary"} disabled={!eligible.length||busy} onClick={()=>run(async()=>{
+  const begin=()=>run(async()=>{
       setOpen(true);setPreview(undefined);setChoices([]);setInfo({});setAccounts([]);setParties([]);
       const [a,p]=await Promise.all([l2Api.accounts(),l1Api.parties()]);setAccounts(a);setParties(p)
       if(single) await pick([eligible[0].id]);
-    })}>{single?"付款 / 垫付 / 按明细制单":"按品目 / 合并制单"}</Button>}
-    <Modal width={960} open={open} title={single?"结算方式与明细制单":"进项制单 · 同主体同月份"} onCancel={()=>!busy&&setOpen(false)}
+    });
+  const started=useRef(false);
+  useEffect(()=>{if(frame.inline&&!started.current){started.current=true;void begin()}},[frame.inline]);
+  const selectProps={showSearch:true,optionFilterProp:"label",style:{width:240},disabled:busy};
+  return <>
+    {!frame.inline&&(rows.length>0&&!rows[0].voucher_batch_enabled?<Alert type="warning" showIcon message="后端尚未更新，重启服务后可按品目或合并制单"/>:
+    <Button type={single?"default":"primary"} disabled={!eligible.length||busy} onClick={begin}>{single?"付款 / 垫付 / 按明细制单":"按品目 / 合并制单"}</Button>)}
+    <DraftFrame {...frame} busy={busy} width={960} open={open} title={single?"结算方式与明细制单":"进项制单 · 同主体同月份"} onCancel={()=>!busy&&setOpen(false)}
       confirmLoading={busy} okButtonProps={{disabled:busy||!choices.length}} okText={preview?"确认生成草稿":single?"预览分录":"预览合并分录"} onOk={()=>run(save)}>
       <Space direction="vertical" style={{width:"100%"}}>
         {single&&<span className="muted">此方式按明细生成摘要，请在分录预览中核对。已报销或已记账的费用请勿重复制单。</span>}
@@ -253,6 +273,6 @@ export function BatchDraft({rows,reload,single}:{single?:{account?:number;party?
             {title:"项目 ID",dataIndex:"project_id"},{title:"借方",dataIndex:"orig_debit"},{title:"贷方",dataIndex:"orig_credit"}]}/>
           <Sources sources={preview.sources}/></>}
       </Space>
-    </Modal>
+    </DraftFrame>
   </>
 }

@@ -118,6 +118,8 @@ def guard(db,inv,expected,*,allow_unopened=False):
         ensure_period_open(db,inv.entity_id,inv.issue_date)
     if inv.journal_entry_id is not None:
         fail("POSTED","已生成凭证的发票须走财务调整流程，不在这里改归属")
+    from app.modules.ledger.historical_subject_snapshot import guard_posted_invoice_refs
+    guard_posted_invoice_refs(db, [inv])
 
 def guard_reimbursement(db, inv):
     from app.modules.treasury.models import PersonalAdvanceItem

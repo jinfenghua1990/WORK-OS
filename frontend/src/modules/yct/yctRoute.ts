@@ -1,7 +1,7 @@
 const defaults: Record<string, string> = {
-  "/yct/overview": "cockpit",
-  "/yct/invoices": "input",
-  "/yct/finance": "bank",
+  "/yct/overview": "monthly",
+  "/yct/invoices": "anomalies",
+  "/yct/finance": "recon-ar",
   "/yct/tax": "tax-recon",
   "/yct/accounting": "journals",
   "/yct/connect": "lemon-finance",

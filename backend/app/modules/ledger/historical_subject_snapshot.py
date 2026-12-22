@@ -77,3 +77,41 @@ def matching_invoice_rows(snapshot, invoices):
         if same:
             matches[inv.id] = row
     return matches
+
+def guard_posted_invoice_refs(db, invoices):
+    """Check the same Lemon backfill references used by the invoice register."""
+    import re
+    from sqlalchemy import select
+    from app.core.errors import AppError
+    from app.modules.foundation.models import Entity
+    from app.modules.ledger.models import JournalEntry
+    for eid in {i.entity_id for i in invoices}:
+        group = [i for i in invoices if i.entity_id == eid]
+        owner = db.get(Entity, eid)
+        if not owner:
+            raise AppError("OWNER_MISSING", "无法核实发票主体", status_code=409)
+        cache = db.info.setdefault("invoice_refs", {})
+        key = (db.get_transaction(), eid)
+        if key not in cache:
+            snapshot = read_subject_snapshot(eid, owner.name, db=db)
+            cache[key] = {r["local_id"]: r for r in (snapshot or {}).get("invoices", []) if r.get("local_id")}
+        index = cache[key]
+        matched = matching_invoice_rows({"invoices":[index[i.id] for i in group if i.id in index]}, group)
+        refs = set()
+        for inv in group:
+            row = matched.get(inv.id, {})
+            refs.update((str(v["period"]), str(v["number"])) for v in row.get("voucher_context") or []
+                        if v.get("period") and v.get("number"))
+            number = (row.get("group_match") or {}).get("voucher_no")
+            if number:
+                refs.add((inv.period_ym, str(number)))
+        if not refs:
+            continue
+        query = select(JournalEntry.period_ym, JournalEntry.description).where(
+            JournalEntry.entity_id == eid, JournalEntry.status == "posted",
+            JournalEntry.source_type.like("lemon_backfill:%"),
+            JournalEntry.period_ym.in_({period for period, _ in refs}))
+        for period, desc in db.execute(query):
+            match = re.search(r"\]\s*([^\s]+)", desc or "")
+            if match and (period, match.group(1)) in refs:
+                raise AppError("POSTED", "发票已过账，禁止调整业务归属或会计科目", status_code=409)

@@ -260,7 +260,7 @@
 .invoice-desk .preview-processing-detail {grid-area:controls;min-width:0;margin:0;padding:16px}
 .invoice-desk .preview-processing {grid-area:footer;margin:0;padding:8px 12px}
 .invoice-desk .preview-notice {margin:0 0 6px;gap:8px}
-.invoice-desk .preview-notice span {flex:1;min-width:80px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.invoice-desk .preview-notice > span {flex:1;min-width:80px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .invoice-desk:not(.expanded) .invoice-paper-scroll {max-height:calc(100vh - 270px);overflow:auto}
 .invoice-desk:not(.expanded) .invoice-paper {min-width:620px;zoom:.82;padding:14px}
 .invoice-desk:not(.expanded) .invoice-paper-heading {min-height:72px}
@@ -283,3 +283,42 @@
  .invoice-desk:not(.expanded) .invoice-paper-scroll {max-height:40vh}
 }
 @media(max-width:650px){.finance-form .desk-fields {grid-template-columns:minmax(0,1fr)}}
+
+/* One mounted desk for the register's docked and enlarged views. */
+.invoice-preview.invoice-desk.embedded-desk {
+  display:grid; height:100%; min-height:0; gap:0; align-items:stretch;
+  grid-template-areas:"paper divider controls" "footer footer footer";
+  grid-template-rows:minmax(0,1fr) auto; background:#f5f7fb;
+}
+.embedded-desk .desk-paper {position:static;display:flex;flex-direction:column;min-height:0;padding:8px;box-sizing:border-box}
+.invoice-desk.embedded-desk .invoice-paper-scroll {overflow:auto;flex:1;min-height:0;max-height:none;padding:0}
+.invoice-desk.embedded-desk .preview-processing-detail {position:static;overflow:auto;min-height:0;border:0;border-radius:0;padding:14px;box-sizing:border-box}
+.invoice-desk.embedded-desk .preview-processing {border-top:1px solid #dae3f0;border-radius:0;padding:5px 12px}
+.embedded-desk .desk-divider {grid-area:divider;cursor:col-resize;touch-action:none;background:linear-gradient(90deg,transparent 4px,#ced8e6 4px 5px,transparent 5px)}
+.embedded-desk .desk-divider:hover {background:#cee0ff}
+.embedded-desk .desk-share {display:grid;grid-template-columns:minmax(120px,2fr) 1fr 1fr auto;gap:6px}
+.embedded-desk summary {cursor:pointer;color:#305da3;padding:5px 0}
+.embedded-desk .desk-field {min-width:0;overflow-wrap:anywhere}
+.embedded-desk .desk-actions {font-variant-numeric:tabular-nums}
+.embedded-desk .desk-actions strong {color:#172d4a}
+.embedded-desk .desk-actions:first-child {padding:8px 10px;background:#eef4ff;border-radius:6px}
+.embedded-desk .finance-form {gap:10px;grid-template-columns:minmax(0,1fr)}
+.embedded-desk .desk-save {position:sticky;bottom:-14px;z-index:2;justify-content:flex-end;background:white;padding:8px 0}
+.embedded-desk .desk-history {overflow:auto;max-width:100%;box-sizing:border-box}
+.embedded-desk .desk-fields {gap:8px 12px}
+.embedded-desk .desk-field {grid-template-columns:minmax(0,1fr)}
+.embedded-desk .desk-field .ant-select {max-width:100%}
+.embedded-desk .preview-processing-detail {container-type:inline-size}
+@container (max-width:480px) {
+  .embedded-desk .desk-fields {grid-template-columns:minmax(0,1fr)}
+  .embedded-desk .desk-share {grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+}
+.desk-cell-link {display:block;width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left;cursor:pointer;font:inherit;color:inherit;background:none;padding:0;border:0}
+.desk-cell-link:hover {color:#315fca;text-decoration:underline}
+@media(max-width:800px){
+  .invoice-preview.invoice-desk.embedded-desk {display:flex;flex-direction:column;overflow:auto}
+  .embedded-desk .desk-divider {display:none}
+  .embedded-desk .desk-paper {flex:none;height:35vh}
+  .invoice-desk.embedded-desk .preview-processing-detail {flex:none;order:1}
+  .invoice-desk.embedded-desk .preview-processing {order:2}
+}

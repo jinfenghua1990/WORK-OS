@@ -192,6 +192,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
   const [parties, setParties] = useState<PartyItem[]>([]);
   const [meetingProjects,setMeetingProjects]=useState<{id:number;entity_id:number;business_line_id:number;project_no:string;name:string;status:string}[]>([]);
   const [postable, setPostable] = useState<PostableAccountDTO[]>([]);
+  const [balances, setBalances] = useState<{entity:number; ar:string; ap:string}>();
   const [subledgers, setSubledgers] = useState<SubledgerItemDTO[]>([]);
 
   const [keyword, setKeyword] = useState("");
@@ -240,7 +241,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
 
   const [dialog, setDialog] = useState<ClaimDialogState | null>(null);
   const [detailTx, setDetailTx] = useState<BankTransactionDTO | null>(null);
-  const [previewTx, setPreviewTx] = useState<BankTransactionDTO | null>(null);
+  const [activeTx, setPreviewTx] = useState<BankTransactionDTO | null>();
 
   const tableAnchorRef = useRef<HTMLDivElement | null>(null);
   const [tableMaxHeight, setTableMaxHeight] = useState(480);
@@ -311,9 +312,18 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
   useEffect(() => {
     if (entityId === undefined) return;
     let alive = true;
+
+    setBalances(undefined);
+    // The settlement picker only returns the latest 100 rows. Use full aging totals.
+    Promise.all(["ar", "ap"].map(kind =>
+      apiFetch<{summary:{total_open:string}}>(`/api/v1/ledger/books/aging?entity_id=${entityId}&item_type=${kind}`)
+    )).then(([ar, ap]) => {
+      if (alive) setBalances({entity:entityId, ar:ar.summary.total_open, ap:ap.summary.total_open});
+    }).catch(() => { if (alive) setBalances(undefined); });
     Promise.all([l3Api.bankAccounts(entityId), l2Api.subledgerItems({ entity_id: entityId })])
       .then(([accts, sls]) => {
         if (!alive) return;
+
         setAccounts(accts);
         setSubledgers(sls.filter((s) => s.status === "open" || s.status === "partial"));
       })
@@ -424,7 +434,40 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
     return t.allocations?.some(a=>(a.business_line_id??t.business_line_id)!==shared&&!(a.project_id??t.project_id))?"部分领取":"已领取";
   };
   const [subjectState,setSubjectState]=useState<string>();
-  const txs=loaded.filter(t=>(!subjectState||subjectState===(t.journal_entry_id?"关联凭证":t.accounting_account_id?"指定":"待确认"))&&(!year||t.period_ym.startsWith(year))&&(!month||t.period_ym.endsWith("-"+month))&&
+  type HistoricalBankHint={posted_journal_id?:number;status:string;voucher_no:string;period:string;subjects:Record<string,string>;evidence?:string;bank_line_no?:number};
+  const [bankHints,setBankHints]=useState<Record<string,HistoricalBankHint[]>>({});
+  const [historyTick,setHistoryTick]=useState(0);
+  const [historyBusy,setHistoryBusy]=useState(false);
+  const [historyLoaded,setHistoryLoaded]=useState(false);
+  useEffect(()=>{setBankHints({});setHistoryBusy(false);setHistoryLoaded(false)},[entityId]);
+  useEffect(()=>{
+    if(!entityId)return;
+    let active=true;setHistoryBusy(true);
+    apiFetch<{rows:Record<string,HistoricalBankHint[]>}>(`/api/v1/ledger/historical/bank-subject-register?entity_id=${entityId}`)
+      .then(r=>r.rows)
+      .catch(()=>apiFetch<{bank_rows:Record<string,HistoricalBankHint[]>}>(`/api/v1/ledger/historical/subject-snapshot?entity_id=${entityId}`).then(r=>r.bank_rows))
+      .then(rows=>{if(active){setBankHints(rows||{});setHistoryLoaded(true)}})
+      .catch(e=>{if(active)onNotify(String(e))})
+      .finally(()=>{if(active)setHistoryBusy(false)});
+    return ()=>{active=false};
+  },[entityId,historyTick]);
+  const lemonMatch = (t:BankTransactionDTO) => {
+    const refs=bankHints[String(t.id)];
+    if(t.allocations?.length || t.claim_status!=="unclaimed" || refs?.length!==1) return;
+    const h=refs[0];
+    if(t.journal_entry_id){
+      const compatible = h.posted_journal_id===t.journal_entry_id ||
+        (!("posted_journal_id" in h) && h.status==="双向唯一候选" && !!h.evidence);
+      const codes=Object.keys(h.subjects);
+      if(compatible && h.period===t.period_ym && codes.length && codes.every(c=>t.booked_subjects?.[c]))
+        return {...h,posted_journal_id:t.journal_entry_id};
+      return;
+    }
+    const legacy = !("posted_journal_id" in h) && h.status==="双向唯一候选" && !!h.evidence && !t.accounting_account_id;
+    return (h.posted_journal_id || legacy) && h.period===t.period_ym && Object.keys(h.subjects).length ? h : undefined;
+  };
+  const subjectLabel=([code,name]:[string,string])=>name.trim().startsWith(code+" ") ? name.trim() : code+" "+name;
+  const txs=loaded.filter(t=>(!subjectState||subjectState===(t.journal_entry_id||lemonMatch(t)?.posted_journal_id?"关联凭证":lemonMatch(t)?"历史匹配":t.accounting_account_id?"指定":"待确认"))&&(!year||t.period_ym.startsWith(year))&&(!month||t.period_ym.endsWith("-"+month))&&
     (!owner||ownership(t)===owner)&&(!receipt||received(t)===receipt)&&(!business||linesOf(t).includes(business)));
   const current=Math.min(page,Math.max(1,Math.ceil(txs.length/size)));
   const visible=txs.slice((current-1)*size,current*size);
@@ -700,23 +743,6 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
   );
   const subjectOptions=postableOptions.filter(a=>!a.label.startsWith("1002"));
   const [showSubject,setShowSubject]=useState(()=>localStorage.getItem("bank.subject")!=="hide");
-  type HistoricalBankHint={status:string;voucher_no:string;period:string;subjects:Record<string,string>;evidence?:string;bank_line_no?:number};
-  const [bankHints,setBankHints]=useState<Record<string,HistoricalBankHint[]>>({});
-  const [historyTick,setHistoryTick]=useState(0);
-  const [historyBusy,setHistoryBusy]=useState(false);
-  const [historyLoaded,setHistoryLoaded]=useState(false);
-  useEffect(()=>{setBankHints({});setHistoryBusy(false);setHistoryLoaded(false)},[entityId]);
-  useEffect(()=>{
-    if(!entityId)return;
-    let active=true;setHistoryBusy(true);
-    apiFetch<{bank_rows:Record<string,HistoricalBankHint[]>}>(`/api/v1/ledger/historical/subject-snapshot?entity_id=${entityId}`)
-      .then(r=>r.bank_rows)
-      .catch(()=>apiFetch<{rows:Record<string,HistoricalBankHint[]>}>(`/api/v1/ledger/historical/bank-subject-register?entity_id=${entityId}`).then(r=>r.rows))
-      .then(rows=>{if(active){setBankHints(rows||{});setHistoryLoaded(true)}})
-      .catch(e=>{if(active)onNotify(String(e))})
-      .finally(()=>{if(active)setHistoryBusy(false)});
-    return ()=>{active=false};
-  },[entityId,historyTick]);
   const partyOptions = useMemo(
     () => parties.filter((p) => p.is_active).map((p) => ({ value: p.id, label: p.name })),
     [parties],
@@ -977,7 +1003,40 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
       }
     : null;
 
-  useRowArrowNav(txs, previewTx, setPreviewTx, !!detailTx || batchConfirmOpen);
+  const previewTx = activeTx === null ? null : visible.find(t=>t.id===activeTx?.id) ?? visible[0] ?? null;
+  const renderBusiness = (t: BankTransactionDTO, i: number) =>
+    projectIds(t).length || t.allocations?.length
+      ? linesOf(t).map(id=>blMap[id]??"#"+id).join("、") || "—"
+      : bankColumns.find(c=>c.key==="business_line")!.render(t,i);
+  const renderSubject = (t: BankTransactionDTO, detail=false) => {
+    const posted=lemonMatch(t);
+    if(posted){
+      const names=Object.entries(posted.subjects).map(subjectLabel);
+      return <Tooltip title={posted.period+" "+posted.voucher_no+" · "+names.join("、")}>
+        <Tag color="green">柠檬云 · {detail||names.length===1?names.join("、"):"多科目（"+names.length+"）"}</Tag>
+      </Tooltip>;
+    }
+    const booked=Object.entries(t.booked_subjects??{}).map(([k,n])=>k+" "+n);
+    if(booked.length)return <Tooltip title={booked.join("、")}><Tag>{booked.length===1?booked[0]:"多科目（"+booked.length+"）"}</Tag></Tooltip>;
+    const historical=bankHints[String(t.id)]??[];
+    if(!detail&&!t.allocations?.length&&!t.accounting_account_id&&historical.some(h=>Object.keys(h.subjects).length)){
+      const names=[...new Set(historical.flatMap(h=>Object.entries(h.subjects).map(subjectLabel)))];
+      return <Tooltip title={historical.map(h=>h.period+" "+h.voucher_no+" · "+h.status).join("、")}>
+        <Button type="link" size="small" onClick={()=>Modal.info({title:"历史科目候选",content:historical.map((h,i)=><p key={i}>
+          {h.period} {h.voucher_no} · {h.status} · {h.evidence||"待核实"} · {Object.entries(h.subjects).map(subjectLabel).join("、")||"待核实"}</p>)})}>
+          候选 · {names.length===1?names[0]:`多科目（${names.length}）`}</Button></Tooltip>;
+    }
+    const parts=t.allocations??[];
+    if(parts.length>1)return <Tooltip title={parts.map(a=>a.account_code+" "+a.account_name).join("、")}><Tag>多科目（{parts.length}）</Tag></Tooltip>;
+    const hint=parts.length?parts[0].account_code+" "+parts[0].account_name:t.accounting_account_id?undefined:t.journal_entry_id?"已关联凭证":
+      historyBusy&&!historyLoaded?"正在加载历史科目…":
+      t.direction==="in"?"待确认 · 2203 预收账款":/国库|TIPS|社保|税/.test((t.counterparty_raw??"")+(t.raw_summary??""))?"待确认 · 税费或社保":"待确认 · 2202 应付账款";
+    return <AccountChoice kind="bank" ids={[t.id]} notify={onNotify} options={subjectOptions} value={t.accounting_account_id}
+      locked={!canWrite||!!t.journal_entry_id||t.claim_status!=="unclaimed"||!!parts.length} hint={detail && bankHints[String(t.id)]?.some(h=>Object.keys(h.subjects).length) && !parts.length && !t.journal_entry_id ? "请选择科目" : hint} refresh={()=>void loadTxData()}/>;
+  };
+  const previewMatch=previewTx ? lemonMatch(previewTx) : undefined;
+  const counterIndex = previewTx?.original_headers?.findIndex(h=>/^(对方账号|对方帐号|对手账号|对手方账号|交易对方账号)$/.test(h?.trim())) ?? -1;
+  useRowArrowNav(visible, previewTx, setPreviewTx, !!detailTx || batchConfirmOpen);
   return (
     <div>
       <div className="wos-page-header">
@@ -1004,6 +1063,9 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
           </div>
         </div>
         <div className="wos-header-actions">
+          {onNavigate && entityId && <Button onClick={() => onNavigate("/ledger/subledger?entity_id=" + entityId)}>
+            往来核销{balances?.entity === entityId && <span>本位币 · 应收 {balances.ar} · 应付 {balances.ap}</span>}
+          </Button>}
           <RegisterColumnSettings columns={displayedKeys} onChange={changeColumns}
             options={Array.from(raw,([value,label])=>({value,label}))}
             onReset={()=>{setOrder([]);setHidden([]);setWidths({});try{localStorage.removeItem("bank.columnWidths")}catch{}}}/>
@@ -1026,13 +1088,13 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
             disabled={syncing||!!bankProgress} onFiles={importStatements}>
             导入银行流水
           </FileUploadButton>}
-          <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void loadTxData()}>
+          <Button icon={<ReloadOutlined />} loading={loading} onClick={() => { setLookupTick(v => v + 1); void loadTxData(); }}>
             刷新
           </Button>
           <Button
             type={previewTx ? "primary" : "default"}
             ghost={!!previewTx}
-            onClick={() => setPreviewTx((prev) => (prev ? null : visible[0] ?? txs[0] ?? null))}
+            onClick={() => setPreviewTx(previewTx ? null : undefined)}
           >
             {previewTx ? "收起分屏" : "上下分屏"}
           </Button>
@@ -1070,7 +1132,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
             <Select allowClear placeholder="全部归属" style={{width:116}} value={owner} onChange={setOwner} options={["已归属","部分归属","未归属"].map(value=>({value,label:value}))}/>
             <Select allowClear placeholder="项目领取" style={{width:140}} value={receipt} onChange={setReceipt} options={["待分配业务","待项目领取","部分领取","已领取","无需领取"].map(value=>({value,label:value}))}/>
         <Select allowClear placeholder="科目状态" style={{width:125}} value={subjectState}
-          onChange={v=>{setSubjectState(v);setPage(1);setSelectedIds([])}} options={["指定","待确认","关联凭证"].map(value=>({value,label:value}))}/>
+          onChange={v=>{setSubjectState(v);setPage(1);setSelectedIds([])}} options={["指定","待确认","关联凭证","历史匹配"].map(value=>({value,label:value}))}/>
             <Button onClick={()=>{localStorage.setItem("bank.subject",showSubject?"hide":"show");setShowSubject(!showSubject)}}>{showSubject?"隐藏":"显示"}科目</Button>
             <Button disabled={!entityId} loading={historyBusy} onClick={()=>setHistoryTick(t=>t+1)}>刷新历史科目</Button>
             {canWrite&&<AccountChoice batch kind="bank" ids={selectedIds} options={subjectOptions} notify={onNotify} refresh={()=>void loadTxData()}/>}
@@ -1280,6 +1342,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
 
         <div ref={tableAnchorRef}>
           <SplitDetailLayout
+            alwaysFixed={false}
             open={!!previewTx}
             storageKey="workos.bank.splitHeight"
             defaultHeight={230}
@@ -1287,13 +1350,13 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
             title={
               previewTx ? (
                 <Space size={8} wrap>
-                  <span>流水详情预览</span>
+                  <span>流水财务处理</span>
                   <Tag color={previewTx.direction === "in" ? "green" : "red"}>
                     {previewTx.direction === "in" ? "转入" : "转出"} {previewTx.currency_code} {formatAmount(previewTx.amount)}
                   </Tag>
                   <span style={{ fontWeight: 400, color: "#64748b" }}>{previewTx.tx_date} · {previewTx.counterparty_raw || "未知对手方"}</span>
                 </Space>
-              ) : "流水详情预览"
+              ) : "流水财务处理"
             }
             extra={
               previewTx && (
@@ -1304,7 +1367,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
                   {onNavigate && (
                     <Button
                       size="small"
-                      onClick={() => onNavigate(previewTx.direction === "in" ? "/yct/invoices?tab=output" : "/yct/invoices?tab=input")}
+                      onClick={() => onNavigate(previewTx.direction === "in" ? "/treasury/invoices-out" : "/treasury/invoices-in")}
                     >
                       {previewTx.direction === "in" ? "联查销项发票" : "联查进项发票"}
                     </Button>
@@ -1319,77 +1382,54 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
             }
             detail={
               previewTx && (
-                <Descriptions size="small" column={4} bordered>
-                  <Descriptions.Item label="对手方户名" span={2}>{previewTx.counterparty_raw || "—"}</Descriptions.Item>
-                  <Descriptions.Item label="交易日期 / 期间">{previewTx.tx_date}（{previewTx.period_ym}）</Descriptions.Item>
-                  <Descriptions.Item label="金额">
-                    <span style={{ fontWeight: 600, color: previewTx.direction === "in" ? "#16a34a" : "#dc2626" }}>
-                      {previewTx.direction === "in" ? "+" : "-"}{previewTx.currency_code} {formatAmount(previewTx.amount)}
-                    </span>
-                  </Descriptions.Item>
-                  <Descriptions.Item label="对方账号">{previewTx.raw_account_ref || "—"}</Descriptions.Item>
-                  <Descriptions.Item label="归属 / 业务线">
-                    {linesOf(previewTx).map((id) => blMap[id] ?? `#${id}`).join("、") || "未归属"}
+                <Descriptions key={previewTx.id} size="small" column={{xs:1,sm:2,md:2,lg:3,xl:4,xxl:4}} bordered
+                  styles={{label:{padding:"4px 8px",whiteSpace:"nowrap"},content:{padding:"4px 8px"}}}>
+                  <Descriptions.Item label="所属业务">{renderBusiness(previewTx,visible.indexOf(previewTx))}</Descriptions.Item>
+                  <Descriptions.Item label="会计科目" span={2}>
+                    <div style={{display:"flex",alignItems:"center",flexWrap:"wrap",gap:6,width:"100%"}}>
+                      <div style={{flex:"1 1 210px",minWidth:0}}>{renderSubject(previewTx,true)}</div>
+                      {!previewTx.journal_entry_id && !previewMatch?.posted_journal_id && <BankHistoricalReference id={previewTx.id}/>}
+                    </div>
                   </Descriptions.Item>
                   <Descriptions.Item label="核算状态">
-                    {previewTx.journal_entry_id && previewTx.claim_status === "unclaimed"
-                      ? "已关联凭证"
-                      : CLAIM_STATUS_LABELS[previewTx.claim_status]?.label ?? previewTx.claim_status}
+                    {previewMatch ? (previewMatch.posted_journal_id ? "已过账" : "历史匹配")+" · 柠檬云 "+previewMatch.period+" "+previewMatch.voucher_no+(previewMatch.posted_journal_id ? " · #"+previewMatch.posted_journal_id : "") : previewTx.journal_entry_id ? "关联凭证 #"+previewTx.journal_entry_id : CLAIM_STATUS_LABELS[previewTx.claim_status]?.label ?? previewTx.claim_status}
                   </Descriptions.Item>
-                  <Descriptions.Item label="项目领取">
-                    {projectIds(previewTx).map((id) => meetingProjects.find((p) => p.id === id && p.entity_id === previewTx.entity_id)?.project_no ?? `#${id}`).join("、") || received(previewTx)}
-                  </Descriptions.Item>
-                  <Descriptions.Item label="银行摘要" span={2}>{previewTx.raw_summary || "—"}</Descriptions.Item>
-                  <Descriptions.Item label="已入账 / 候选科目" span={2}>
-                    {Object.entries(previewTx.booked_subjects ?? {}).map(([k, n]) => `${k} ${n}`).join("、") ||
-                      (bankHints[String(previewTx.id)] ?? [])
-                        .flatMap((h) => Object.entries(h.subjects).map(([c, n]) => `${c} ${n}`))
-                        .filter((v, i, arr) => arr.indexOf(v) === i)
-                        .join("、") ||
-                      (previewTx.allocations ?? []).map((a) => `${a.account_code} ${a.account_name}`).join("、") ||
-                      "—"}
-                  </Descriptions.Item>
-                  <Descriptions.Item label="处理备注" span={4}>{previewTx.processing_memo || "—"}</Descriptions.Item>
+                  <Descriptions.Item label="本方账户">{previewTx.raw_account_ref || "—"}</Descriptions.Item>
+                  <Descriptions.Item label="对方账号">{previewTx.original_cells?.[counterIndex] || "—"}</Descriptions.Item>
+                  <Descriptions.Item label="银行摘要">{previewTx.raw_summary || "—"}</Descriptions.Item>
+                  <Descriptions.Item label="项目">{projectIds(previewTx).map(id=>meetingProjects.find(p=>p.id===id&&p.entity_id===previewTx.entity_id)?.project_no??"#"+id).join("、")||received(previewTx)}</Descriptions.Item>
+                  {!!previewTx.allocations?.length && <Descriptions.Item label="分摊明细" span={4}>{previewTx.allocations.map(a=>a.account_code+" "+a.account_name+" · "+formatAmount(a.amount)).join("、")}</Descriptions.Item>}
+                  {!lemonMatch(previewTx) && (bankHints[String(previewTx.id)]??[]).filter(h=>Object.keys(h.subjects).length).map((h,i)=>
+                    <Descriptions.Item key={i} label="历史参考" span={4}>{h.period} {h.voucher_no} · {h.status} · {Object.entries(h.subjects).map(subjectLabel).join("、")}</Descriptions.Item>)}
+                  {previewTx.processing_memo && <Descriptions.Item label="处理备注" span={4}>{previewTx.processing_memo}</Descriptions.Item>}
                 </Descriptions>
               )
             }
           >
             {({ bottomHeight }) => (
               <div className="wos-invoice-register-table" style={{ padding: "0 12px", flex: "none", minWidth: 0 }}>
+                <style>{`
+                  .bank-single-line .ant-table-tbody > tr.ant-table-row > td.ant-table-cell { padding: 2px 6px !important; line-height: 20px; white-space: nowrap; }
+                  .bank-single-line .ant-table-thead > tr > th.ant-table-cell { padding: 5px 6px !important; }
+                  .bank-single-line .ant-pagination.ant-table-pagination { margin: 6px 0; }
+                `}</style>
                 {loading && !loaded.length ? <PageLoading label="正在加载银行流水…" /> :
-                  <Table<BankTransactionDTO> size="small" className="wos-table-compact" rowKey="id" dataSource={txs} loading={loading}
-                    scroll={{ x: "max-content", y: Math.max(180, tableMaxHeight - 48 - bottomHeight) }}
+                  <Table<BankTransactionDTO> size="small" className="wos-table-compact bank-single-line" rowKey="id" dataSource={txs} loading={loading}
+                    scroll={{ x: "max-content", y: Math.max(180, tableMaxHeight - 60 - bottomHeight) }}
                     onRow={t => ({
                       onClick: () => setPreviewTx(t),
                       onDoubleClick: () => setDetailTx(t),
                       style: previewTx?.id === t.id ? { background: "#e8f2ff" } : { cursor: "pointer" },
                     })}
               pagination={{current,pageSize:size,showSizeChanger:true,pageSizeOptions:[25,50,100],showTotal:n=>"共 "+n+" 笔",onChange:(p,s)=>{setPage(p);setSize(s);setSelectedIds([])}}}
-              rowSelection={canWrite?{selectedRowKeys:selectedIds,onChange:keys=>setSelectedIds(keys.map(Number)),getCheckboxProps:t=>({disabled:batchBusy||!!t.journal_entry_id||t.claim_status!=="unclaimed"||!!projectIds(t).length})}:undefined}
+              rowSelection={canWrite?{selectedRowKeys:selectedIds,onChange:keys=>setSelectedIds(keys.map(Number)),getCheckboxProps:t=>({disabled:batchBusy||!!lemonMatch(t)||!!t.journal_entry_id||t.claim_status!=="unclaimed"||!!projectIds(t).length})}:undefined}
               columns={[
                 {...adjust("owner","归属状态",115),render:(_,t)=><Tag color={ownership(t)==="已归属"?"green":ownership(t)==="未归属"?"red":"orange"}>{ownership(t)}</Tag>},
                 {...adjust("receipt","项目领取",160),render:(_,t)=><><Tag color={received(t)==="已领取"?"green":received(t).includes("领取")&&received(t)!=="无需领取"?"orange":"default"}>{received(t)}</Tag>{projectIds(t).map(id=><Tag key={id} color="blue">{meetingProjects.find(p=>p.id===id&&p.entity_id===t.entity_id)?.project_no??"#"+id}</Tag>)}</>},
-                {...adjust("business","所属业务（可调整）",180),render:(_,t,i)=>projectIds(t).length||t.allocations?.length?linesOf(t).map(id=>blMap[id]??"#"+id).join("、")||"—":bankColumns.find(c=>c.key==="business_line")!.render(t,i)},
+                {...adjust("business","所属业务（可调整）",180),render:(_,t,i)=>renderBusiness(t,i)},
                 ...systemColumns(["actions"]),
                 ...(showSubject?[{...adjust("account","会计科目（可调整）",236),render:(_:unknown,t:BankTransactionDTO)=>{
-                  const booked=Object.entries(t.booked_subjects??{}).map(([k,n])=>k+" "+n);
-                  if(booked.length)return <Tooltip title={booked.join("、")}><Tag>{booked.length===1?booked[0]:"多科目（"+booked.length+"）"}</Tag></Tooltip>;
-                  const historical=bankHints[String(t.id)]??[];
-                  if(!t.accounting_account_id&&historical.some(h=>Object.keys(h.subjects).length)){
-                    const names=[...new Set(historical.flatMap(h=>Object.entries(h.subjects).map(([c,n])=>c+" "+n)))];
-                    return <Tooltip title={historical.map(h=>h.period+" "+h.voucher_no+" · "+h.status).join("、")}>
-                      <Button type="link" size="small" onClick={()=>Modal.info({title:"历史科目候选",content:historical.map((h,i)=><p key={i}>
-                        {h.period} {h.voucher_no} · {h.status} · {h.evidence||"待核实"} · {Object.entries(h.subjects).map(([c,n])=>c+" "+n).join("、")||"待核实"}</p>)})}>
-                        候选 · {names.length===1?names[0]:`多科目（${names.length}）`}</Button></Tooltip>;
-                  }
-                  const parts=t.allocations??[];
-                  if(parts.length>1)return <Tooltip title={parts.map(a=>a.account_code+" "+a.account_name).join("、")}><Tag>多科目（{parts.length}）</Tag></Tooltip>;
-                  const hint=parts.length?parts[0].account_code+" "+parts[0].account_name:t.journal_entry_id?"已关联凭证":t.accounting_account_id?undefined:
-                    historyBusy&&!historyLoaded?"正在加载历史科目…":
-                    t.direction==="in"?"待确认 · 2203 预收账款":/国库|TIPS|社保|税/.test((t.counterparty_raw??"")+(t.raw_summary??""))?"待确认 · 税费或社保":"待确认 · 2202 应付账款";
-                  return <><AccountChoice kind="bank" ids={[t.id]} notify={onNotify} options={subjectOptions} value={t.accounting_account_id}
-                    locked={!canWrite||!!t.journal_entry_id||t.claim_status!=="unclaimed"||!!parts.length} hint={hint} refresh={()=>void loadTxData()}/>
-                    {!t.journal_entry_id&&<BankHistoricalReference id={t.id}/>}</>;
+                  return renderSubject(t);
                 }}]:[]),
                 ...(loaded.some(t=>!t.original_headers?.length)?systemColumns(["tx_meta","amount","raw_summary","counterparty_raw"]):[]),
                 ...displayedKeys.map(key=>({key,title:raw.get(key),ellipsis:true,width:Math.max(120,Math.min(310,...visible.map(t=>(cells.get(t.id)?.get(key)?.length??0)*13+28))),render:(_:unknown,t:BankTransactionDTO)=>cells.get(t.id)?.get(key)??""})),
