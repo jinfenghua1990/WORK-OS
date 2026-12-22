@@ -453,8 +453,8 @@ def _build_journal_lines_models(
         }
         for pid in sorted(project_ids):
             proj = projects.get(pid)
-            if not proj or proj.entity_id != entity.id:
-                raise AppError("PROJECT_ENTITY_MISMATCH", f"项目 ID {pid} 不存在或不属于当前经营主体", status_code=409)
+            if proj is not None and proj.entity_id != entity.id:
+                raise AppError("PROJECT_ENTITY_MISMATCH", f"项目 ID {pid} 不属于当前经营主体", status_code=409)
 
     zero_base = quantize_money("0", minor_unit=base_minor)
     total_base_debit = zero_base

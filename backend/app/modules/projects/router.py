@@ -3110,8 +3110,8 @@ def settlement(project_id: int, db: Session = Depends(get_db), user: CurrentUser
         "project": as_dict(project),
         "figures": {
             **agg,
-            "receivables": str(max(income - paid_in, Decimal("0"))),
-            "payables": str(max(expense_commit - paid_out, Decimal("0"))),
+            "receivables": str(max(income - paid_in, Decimal("0.0000"))),
+            "payables": str(max(expense_commit - paid_out, Decimal("0.0000"))),
             "funding_balance": str(funding_received + paid_in - paid_out),
             "business_profit": str(income - actual),
             "budget_remaining": str(Decimal(agg["budget_total"]) - actual),

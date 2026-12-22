@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import types
 import unittest
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from app.core.errors import AppError
@@ -161,9 +162,22 @@ class LemonInvoiceTests(unittest.TestCase):
             raise AssertionError(f"unexpected CLI call: {args}")
 
         db = MagicMock()
+        preview_snap_holder = {"log": None}
+        attempt_holder = {"log": None}
+
+        def fake_write_audit(_db, **kw):
+            if kw.get("action") == "lemon_invoice_preview":
+                preview_snap_holder["log"] = SimpleNamespace(after_snapshot=kw.get("after_snapshot"))
+            elif kw.get("action") == "lemon_invoice_issue_attempt":
+                attempt_holder["log"] = SimpleNamespace(after_snapshot=kw.get("after_snapshot"))
+
+        db.execute.side_effect = [
+            MagicMock(scalar_one_or_none=MagicMock(side_effect=lambda: preview_snap_holder["log"])),
+            MagicMock(scalar_one_or_none=MagicMock(side_effect=lambda: attempt_holder["log"])),
+        ]
         with patch.object(lemon_invoice, "get_settings", return_value=cfg), \
              patch.object(lemon_invoice, "_run_cli", side_effect=fake_cli), \
-             patch.object(lemon_invoice, "write_audit_log"):
+             patch.object(lemon_invoice, "write_audit_log", side_effect=fake_write_audit):
             entity = _fake_entity()
             user = _fake_user()
 
@@ -174,7 +188,7 @@ class LemonInvoiceTests(unittest.TestCase):
             self.assertTrue(resolved["items"][0]["ok"])
             self.assertEqual(resolved["items"][0]["tax_rate_type"], 3)
 
-            prev = lemon_invoice.create_remote_preview(entity, _base_req())
+            prev = lemon_invoice.create_remote_preview(entity, _base_req(), user, db)
             self.assertEqual(prev["batchId"], "batch-456")
 
             draft = lemon_invoice.save_remote_draft(entity, {**_base_req(), "batch_id": "batch-456"}, user, db)
@@ -228,9 +242,33 @@ class LemonInvoiceTests(unittest.TestCase):
             raise AssertionError(f"unexpected call: {args}")
 
         db = MagicMock()
+        seller_ctx = {
+            "eiscid": "eisc-001",
+            "companyId": "comp-777",
+            "name": "浙江柴本网络科技有限公司",
+            "uscic": "91331021MA2HJK362B",
+            "taxpayerType": 2,
+        }
+        inv_obj, _ = lemon_invoice.build_lemon_invoice_payload(seller_ctx, _base_req())
+        phash = lemon_invoice._canonical_invoice_hash(1, "91331021MA2HJK362B", inv_obj)
+        preview_log = SimpleNamespace(
+            after_snapshot={"entity_id": 1, "batch_id": "batch-1", "seller_uscic": "91331021MA2HJK362B", "payload_hash": phash}
+        )
+        attempt_holder = {"log": None}
+
+        def fake_write_audit2(_db, **kw):
+            if kw.get("action") == "lemon_invoice_issue_attempt":
+                attempt_holder["log"] = SimpleNamespace(after_snapshot=kw.get("after_snapshot"))
+
+        db.execute.side_effect = [
+            MagicMock(scalar_one_or_none=MagicMock(return_value=preview_log)),
+            MagicMock(scalar_one_or_none=MagicMock(side_effect=lambda: attempt_holder["log"])),
+            MagicMock(scalar_one_or_none=MagicMock(return_value=preview_log)),
+            MagicMock(scalar_one_or_none=MagicMock(side_effect=lambda: attempt_holder["log"])),
+        ]
         with patch.object(lemon_invoice, "get_settings", return_value=cfg), \
              patch.object(lemon_invoice, "_run_cli", side_effect=fake_cli), \
-             patch.object(lemon_invoice, "write_audit_log"):
+             patch.object(lemon_invoice, "write_audit_log", side_effect=fake_write_audit2):
             out1 = lemon_invoice.issue_formal_invoice(
                 _fake_entity(),
                 {**_base_req(), "batch_id": "batch-1", "confirmation_text": "确认开票"},
