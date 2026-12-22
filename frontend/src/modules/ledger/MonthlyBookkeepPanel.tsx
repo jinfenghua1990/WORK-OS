@@ -166,8 +166,8 @@ const READINESS_META = {
   ready: {
     type: "success" as const,
     tagColor: "success",
-    label: "绿灯 · 资料齐全可直接做账",
-    desc: "本期票据、银行流水与项目维度全部齐备，可直接写入草稿凭证并在“凭证与总分类账”审核过账。",
+    label: "绿灯 · 资料齐全可预览凭证",
+    desc: "本期票据、银行流水与项目维度全部齐备，可预览并确认生成草稿凭证并在“凭证与总分类账”审核过账。",
   },
 };
 
@@ -310,6 +310,65 @@ export default function MonthlyBookkeepPanel({ onNavigate }: { onNavigate?: (tar
   const readiness = data ? READINESS_META[data.preview.readiness_level] : null;
   const skippedBankTxns = data?.preview.skipped_bank_txns ?? [];
 
+  const voucherPreview = data && (
+    <Table<VoucherItem>
+      size="small"
+      rowKey="voucher_key"
+      pagination={false} scroll={{x:1150}}
+      dataSource={data.preview.vouchers}
+      columns={[
+        { title: "日期", dataIndex: "entry_date", width: 96 },
+        {
+          title: "规则类型",
+          dataIndex: "rule_key",
+          width: 145,
+          render: (v: string, r: VoucherItem) => (
+            <Space size={4} wrap>
+              <span>{v}</span>
+              {r.needs_confirmation && <Tag color="warning">待核对</Tag>}
+            </Space>
+          ),
+        },
+        { title: "摘要", dataIndex: "description", width: 240 },
+        {
+          title: "借方金额",
+          dataIndex: "total_debit",
+          width: 100,
+          align: "right",
+          render: (v: string) => `¥${v}`,
+        },
+        {
+          title: "贷方金额", dataIndex: "total_credit", width: 100, align: "right",
+          render: (v: string) => `¥${v}`,
+        },
+        {
+          title: "关联单据",
+          width: 110,
+          render: (_: unknown, r: VoucherItem) => (
+            <Space size={4} wrap>
+              {r.source_invoice_ids.length > 0 && <Tag color="blue">票 {r.source_invoice_ids.length}</Tag>}
+              {r.source_bank_ids.length > 0 && <Tag color="green">流 {r.source_bank_ids.length}</Tag>}
+            </Space>
+          ),
+        },
+        {
+          title: "分录明细（科目 | 项目 | 借/贷）",
+          render: (_: unknown, r: VoucherItem) => (
+            <Space size={[4, 4]} wrap>
+              {r.lines.map((ln, idx) => (
+                <Tag key={idx}>
+                  {ln.code}
+                  {ln.business_line_name ? `·${ln.business_line_name}` : ""}{" "}
+                  {Number(ln.debit) !== 0 ? `借${ln.debit}` : `贷${ln.credit}`}
+                </Tag>
+              ))}
+            </Space>
+          ),
+        },
+      ]}
+    />
+  );
+
   return (
     <Space direction="vertical" size="middle" style={{ display: "flex" }}>
       <Card size="small" styles={{ body: { padding: "12px 16px" } }}>
@@ -371,21 +430,20 @@ export default function MonthlyBookkeepPanel({ onNavigate }: { onNavigate?: (tar
             onClick={() => {
               setError(undefined);
               setChecked([]);
-              if (blocked || pending.length || !data?.preview.voucher_count) setReviewOpen(true);
-              else void handleApply(false);
+              setReviewOpen(true);
             }}>一键自动做账</Button>
-          <Typography.Text type="secondary">仅生成草稿，审核后过账</Typography.Text>
-          <Modal open={reviewOpen} width={680} title={blocked ? "资料不足，不能做账" : !data?.preview.voucher_count ? "暂无可生成的凭证" : "请逐项确认资料齐全"}
+          <Typography.Text type="secondary">先预览，确认后生成草稿</Typography.Text>
+          <Modal open={reviewOpen} width={blocked ? 680 : 1220} styles={{body:{maxHeight:"68vh",overflow:"auto"}}} title={blocked ? "资料不足，不能做账" : !data?.preview.voucher_count ? "暂无可生成的凭证" : "凭证预览 · 尚未保存"}
             onCancel={() => setReviewOpen(false)}
             footer={<Space>
               <Button onClick={() => setReviewOpen(false)}>返回</Button>
               {blocked || !data?.preview.voucher_count ?
                 <Button type="primary" onClick={() => void loadPreview()}>补齐后重新检查</Button> :
-                <Button type="primary" disabled={!pending.every(i => checked.includes(i.key))}
+                <Button type="primary" disabled={applying || loading || !pending.every(i => checked.includes(i.key))}
                   onClick={() => { setReviewOpen(false); void handleApply(false); }}>确认并生成草稿</Button>}
             </Space>}>
             <Space direction="vertical" style={{width:"100%"}}>
-              <Typography.Text>{periodYm} · {blocked ? "请先补齐以下资料，本次未写入凭证。" : "请按实际情况核对，缺少资料请先补齐。待确认月份暂不自动结转损益。"}</Typography.Text>
+              <Typography.Text>{periodYm} · {blocked ? "请先补齐以下资料，本次未写入凭证。" : !data?.preview.voucher_count ? "请核查期间和单据。" : pending.length ? "请逐项核实后检查下方凭证。本期暂不自动结转损益。" : "请核对分录。返回不会保存，确认后只生成草稿。"}</Typography.Text>
               {(blocked ? issues.filter(i => i.severity === "blocker") : pending).map(i =>
                 <Alert key={i.key} type={blocked ? "error" : "warning"} message={i.title}
                   description={<><div>{i.detail}</div>
@@ -394,6 +452,10 @@ export default function MonthlyBookkeepPanel({ onNavigate }: { onNavigate?: (tar
                       {i.key.startsWith("source_") ? "已核实本月无此业务" : "已核实此项，资料齐全"}</Checkbox>}
                     {i.target_path && onNavigate && <Button type="link" onClick={() => {setReviewOpen(false);onNavigate(i.target_path!);}}>{i.action_label}</Button>}
                   </>}/>)}
+              {!blocked && data && data.preview.voucher_count > 0 && <>
+                <Typography.Text strong>试算 {data.preview.voucher_count} 张　借方 ¥{data.preview.total_debit}　贷方 ¥{data.preview.total_credit}</Typography.Text>
+                {voucherPreview}
+              </>}
             </Space>
           </Modal>
           <Popconfirm
@@ -546,7 +608,7 @@ export default function MonthlyBookkeepPanel({ onNavigate }: { onNavigate?: (tar
                 ),
                 children:
                   issues.length === 0 ? (
-                    <Alert type="success" showIcon message="本期无待处理问题，全部资料齐全，可直接写入草稿并过账。" />
+                    <Alert type="success" showIcon message="本期无待处理问题，全部资料齐全，确认后生成草稿，审核后过账。" />
                   ) : (
                     <Table<ReadinessIssue>
                       size="small"
@@ -601,60 +663,7 @@ export default function MonthlyBookkeepPanel({ onNavigate }: { onNavigate?: (tar
               {
                 key: "vouchers",
                 label: `规则凭证预览（科目 + 项目）(${data.preview.vouchers.length})`,
-                children: (
-                  <Table<VoucherItem>
-                    size="small"
-                    rowKey="voucher_key"
-                    pagination={false}
-                    dataSource={data.preview.vouchers}
-                    columns={[
-                      { title: "日期", dataIndex: "entry_date", width: 96 },
-                      {
-                        title: "规则类型",
-                        dataIndex: "rule_key",
-                        width: 145,
-                        render: (v: string, r: VoucherItem) => (
-                          <Space size={4} wrap>
-                            <span>{v}</span>
-                            {r.needs_confirmation && <Tag color="warning">待核对</Tag>}
-                          </Space>
-                        ),
-                      },
-                      { title: "摘要", dataIndex: "description", width: 240 },
-                      {
-                        title: "借方金额",
-                        dataIndex: "total_debit",
-                        width: 100,
-                        align: "right",
-                        render: (v: string) => `¥${v}`,
-                      },
-                      {
-                        title: "关联单据",
-                        width: 110,
-                        render: (_: unknown, r: VoucherItem) => (
-                          <Space size={4} wrap>
-                            {r.source_invoice_ids.length > 0 && <Tag color="blue">票 {r.source_invoice_ids.length}</Tag>}
-                            {r.source_bank_ids.length > 0 && <Tag color="green">流 {r.source_bank_ids.length}</Tag>}
-                          </Space>
-                        ),
-                      },
-                      {
-                        title: "分录明细（科目 | 项目 | 借/贷）",
-                        render: (_: unknown, r: VoucherItem) => (
-                          <Space size={[4, 4]} wrap>
-                            {r.lines.map((ln, idx) => (
-                              <Tag key={idx}>
-                                {ln.code}
-                                {ln.business_line_name ? `·${ln.business_line_name}` : ""}{" "}
-                                {Number(ln.debit) > 0 ? `借${ln.debit}` : `贷${ln.credit}`}
-                              </Tag>
-                            ))}
-                          </Space>
-                        ),
-                      },
-                    ]}
-                  />
-                ),
+                children: voucherPreview,
               },
               {
                 key: "projects",
