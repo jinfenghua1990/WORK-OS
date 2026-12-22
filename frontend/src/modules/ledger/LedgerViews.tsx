@@ -13,6 +13,7 @@ import {
 } from "@ant-design/icons";
 import { Button, Descriptions, Modal, Space, Table, Tag } from "antd";
 import { SplitDetailLayout } from "../../shared/components/SplitDetailLayout";
+import { useRowArrowNav } from "../../shared/hooks/useRowArrowNav";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { localTodayISO } from "../../shared/utils/date";
 import {
@@ -497,6 +498,24 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
   }
   const [busy, setBusy] = useState(false);
   const [splitJournal, setSplitJournal] = useState<JournalEntryItem | null>(null);
+  useRowArrowNav(journals, splitJournal, setSplitJournal, showCreate);
+
+  const autoBalanceLine = (idx: number) => {
+    setLines((prev) => {
+      const otherDebit = prev.reduce((s, x, i) => (i === idx ? s : s + (Number(x.orig_debit) || 0) * (Number(x.exchange_rate) || 1)), 0);
+      const otherCredit = prev.reduce((s, x, i) => (i === idx ? s : s + (Number(x.orig_credit) || 0) * (Number(x.exchange_rate) || 1)), 0);
+      const diff = Number((otherCredit - otherDebit).toFixed(2));
+      const rate = Number(prev[idx]?.exchange_rate) || 1;
+      if (diff === 0) return prev;
+      return prev.map((x, i) => {
+        if (i !== idx) return x;
+        if (diff > 0) {
+          return { ...x, orig_debit: (diff / rate).toFixed(2), orig_credit: "0" };
+        }
+        return { ...x, orig_debit: "0", orig_credit: (Math.abs(diff) / rate).toFixed(2) };
+      });
+    });
+  };
 
   // Create form state
   const [entryType, setEntryType] = useState<"manual" | "opening">("manual");
@@ -754,7 +773,14 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
                         <input
                           className="wos-input mono"
                           style={{ width: 110 }}
+                          title="按 = 一键找平差额"
                           value={ln.orig_debit}
+                          onKeyDown={(e) => {
+                            if (e.key === "=") {
+                              e.preventDefault();
+                              autoBalanceLine(idx);
+                            }
+                          }}
                           onChange={(e) =>
                             setLines((prev) =>
                               prev.map((x, i) => (i === idx ? { ...x, orig_debit: e.target.value } : x)),
@@ -766,7 +792,14 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
                         <input
                           className="wos-input mono"
                           style={{ width: 110 }}
+                          title="按 = 一键找平差额"
                           value={ln.orig_credit}
+                          onKeyDown={(e) => {
+                            if (e.key === "=") {
+                              e.preventDefault();
+                              autoBalanceLine(idx);
+                            }
+                          }}
                           onChange={(e) =>
                             setLines((prev) =>
                               prev.map((x, i) => (i === idx ? { ...x, orig_credit: e.target.value } : x)),
@@ -824,6 +857,9 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
                 </button>
                 <span className={`pill ${draftTotals.balanced ? "pill-success" : "pill-warning"}`}>
                   本位币借方 ¥{draftTotals.debit} / 贷方 ¥{draftTotals.credit}（差额 {draftTotals.diff}）
+                </span>
+                <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                  提示：金额框按 = 一键找平
                 </span>
               </div>
               <button type="submit" className="btn btn-primary" disabled={busy}>

@@ -1,6 +1,7 @@
 import {AccountChoice} from "./AccountChoice";
 import { FileUploadButton } from "../../shared/components/FileUpload";
 import { SplitDetailLayout } from "../../shared/components/SplitDetailLayout";
+import { useRowArrowNav } from "../../shared/hooks/useRowArrowNav";
 import { PageLoading } from "../../shared/components/RequestActivity";
 import { isLocalQueueAvailable, submitImportFiles } from "../../app/InvoiceTasks";
 import {
@@ -975,6 +976,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
       }
     : null;
 
+  useRowArrowNav(txs, previewTx, setPreviewTx, !!detailTx || batchConfirmOpen);
   return (
     <div>
       <div className="wos-page-header">

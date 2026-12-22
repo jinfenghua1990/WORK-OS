@@ -13,6 +13,7 @@ import { l1Api, type BusinessLineItem, type EntityItem, type UserProfile } from 
 import { l2Api, type AccountItem } from "../../shared/api/l2";
 import { l3Api, type InvoiceDTO, type InvoiceLineDTO, type InvoiceRegisterDTO, type InvoiceImportPreview, type InvoiceImportBatch, type InvoiceImportRecord, type InvoicePreviewDTO } from "../../shared/api/l3";
 import { useLockedTableHeight } from "../../shared/hooks/useLockedTableHeight";
+import { useRowArrowNav } from "../../shared/hooks/useRowArrowNav";
 import { InvoicePreview } from "./InvoicePreview";
 import { InvoiceProcessingPanel } from "./InvoiceProcessingPanel";
 import { buildQuickInvoiceUrl, copyAndOpenLemonRedRush } from "../../shared/utils/quickInvoice";
@@ -423,6 +424,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
     };
   });
 
+  useRowArrowNav(data.items, splitRow, setSplitRow, !!preview || !!face || !!subjectModalRow || !!previewEntry || uploadOpen || historyOpen || batchOpen);
   if(!canRead) return <Alert type="warning" showIcon message="当前账号无权读取完整财务发票清单" description="后续业务负责人通过本项目财务单据入口查看自己的分配记录。"/>;
   return <div ref={wrapRef} className="wos-locked-page" style={{minHeight:modH,overflow:"visible"}}>
     <div className="wos-page-header">
