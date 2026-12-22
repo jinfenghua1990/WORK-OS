@@ -141,13 +141,14 @@ def get_close_readiness(db: Session, entity_id: int, period_ym: str) -> dict:
         "/yct/tax",
     )
 
-    # 5. Unclaimed bank transactions in period
+    # 5. Unclaimed bank transactions in period (ignore rows already linked to a rule/journal entry)
     unclaimed_bank_count = int(
         db.scalar(
             select(func.count(BankTransaction.id)).where(
                 BankTransaction.entity_id == entity_id,
                 BankTransaction.period_ym == period,
                 BankTransaction.claim_status == "unclaimed",
+                BankTransaction.journal_entry_id.is_(None),
             )
         )
         or 0
@@ -155,11 +156,11 @@ def get_close_readiness(db: Session, entity_id: int, period_ym: str) -> dict:
     add_check(
         "unclaimed_bank_tx",
         "资金与财务",
-        "未认领银行流水",
+        "未入账/未认领银行流水",
         unclaimed_bank_count,
         "warning",
-        f"当期有 {unclaimed_bank_count} 笔银行流水尚未认领。" if unclaimed_bank_count else "当期银行流水已全部处理。",
-        "/yct/finance",
+        f"当期有 {unclaimed_bank_count} 笔银行流水尚未认领或关联记账凭证。" if unclaimed_bank_count else "当期银行流水已全部处理。",
+        "/yct/finance?tab=bank",
     )
 
     # 6. Overdue open subledger items
@@ -211,7 +212,7 @@ def get_close_readiness(db: Session, entity_id: int, period_ym: str) -> dict:
             select(JournalEntry.id).where(
                 JournalEntry.entity_id == entity_id,
                 JournalEntry.period_ym == period,
-                JournalEntry.source_type == "smart_sales",
+                JournalEntry.source_type.in_(("smart_sales", "rule_bookkeep:output_sales")),
                 JournalEntry.status != "reversed",
             ).limit(1)
         )
@@ -242,7 +243,10 @@ def get_close_readiness(db: Session, entity_id: int, period_ym: str) -> dict:
             select(JournalEntry.id).where(
                 JournalEntry.entity_id == entity_id,
                 JournalEntry.period_ym == period,
-                JournalEntry.source_type == "smart_purchase",
+                (
+                    (JournalEntry.source_type == "smart_purchase")
+                    | (JournalEntry.source_type.like("rule_bookkeep:input_%"))
+                ),
                 JournalEntry.status != "reversed",
             ).limit(1)
         )
@@ -258,13 +262,13 @@ def get_close_readiness(db: Session, entity_id: int, period_ym: str) -> dict:
         "/yct/accounting",
     )
 
-    # 8. P&L closing check
+    # 8. P&L closing check (supports both legacy closing_pnl and rule_bookkeep:close_pnl)
     has_closing_pnl = bool(
         db.scalar(
             select(JournalEntry.id).where(
                 JournalEntry.entity_id == entity_id,
                 JournalEntry.period_ym == period,
-                JournalEntry.source_type == "closing_pnl",
+                JournalEntry.source_type.in_(("closing_pnl", "rule_bookkeep:close_pnl")),
                 JournalEntry.status != "reversed",
             ).limit(1)
         )
