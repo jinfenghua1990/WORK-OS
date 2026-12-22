@@ -5,14 +5,18 @@ import { type ReactNode, useCallback, useEffect, useRef, useState } from "react"
 interface SplitDetailLayoutProps {
   /** Top master table/list content */
   children: (opts: { bottomHeight: number; isOpen: boolean }) => ReactNode;
-  /** Whether the bottom detail pane is open */
+  /** Whether the bottom detail pane is open (kept for backwards compatibility) */
   open: boolean;
+  /** Keep the bottom pane fixed in place even before a row is clicked */
+  alwaysFixed?: boolean;
   /** Title shown in the bottom pane header */
   title: ReactNode;
   /** Extra action buttons shown in the bottom pane header */
   extra?: ReactNode;
   /** Detail content inside the bottom pane */
   detail: ReactNode;
+  /** Placeholder shown inside fixed bottom pane when no row is selected */
+  emptyText?: string;
   /** Called when user clicks close or presses Escape */
   onClose: () => void;
   /** Storage key for persisting preferred height */
@@ -23,17 +27,21 @@ interface SplitDetailLayoutProps {
 
 const MIN_HEIGHT = 160;
 const MAX_HEIGHT = 480;
+const COLLAPSED_HEIGHT = 38;
 
 export function SplitDetailLayout({
   children,
   open,
+  alwaysFixed = true,
   title,
   extra,
   detail,
+  emptyText = "点击上方列表中的任意一行，在此固定查看明细与一键联查",
   onClose,
   storageKey = "workos.splitDetail.height",
-  defaultHeight = 250,
+  defaultHeight = 240,
 }: SplitDetailLayoutProps) {
+  const [collapsed, setCollapsed] = useState(false);
   const [height, setHeight] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem(storageKey));
@@ -48,19 +56,29 @@ export function SplitDetailLayout({
   const draggingRef = useRef(false);
   const startYRef = useRef(0);
   const startHeightRef = useRef(height);
+  const visible = alwaysFixed || open;
+  const activeHeight = collapsed ? COLLAPSED_HEIGHT : height;
 
   useEffect(() => {
-    if (!open) return;
+    if (open && collapsed) {
+      setCollapsed(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+
+  useEffect(() => {
+    if (!visible || collapsed) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape" && open) onClose();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
+  }, [visible, collapsed, open, onClose]);
 
   const onDragStart = useCallback(
     (e: React.MouseEvent) => {
       e.preventDefault();
+      if (collapsed) setCollapsed(false);
       draggingRef.current = true;
       startYRef.current = e.clientY;
       startHeightRef.current = height;
@@ -87,18 +105,18 @@ export function SplitDetailLayout({
       window.addEventListener("mousemove", onMove);
       window.addEventListener("mouseup", onUp);
     },
-    [height, storageKey]
+    [height, collapsed, storageKey]
   );
 
   return (
     <div style={{ display: "flex", flexDirection: "column", minHeight: 0 }}>
-      {children({ bottomHeight: open ? height + 10 : 0, isOpen: open })}
-      {open && (
+      {children({ bottomHeight: visible ? activeHeight + 10 : 0, isOpen: visible && !collapsed })}
+      {visible && (
         <>
           <div
             role="separator"
             aria-orientation="horizontal"
-            title="拖动调整分屏高度"
+            title="拖动调整上下分屏高度"
             onMouseDown={onDragStart}
             style={{
               height: 8,
@@ -110,7 +128,7 @@ export function SplitDetailLayout({
           />
           <div
             style={{
-              height,
+              height: activeHeight,
               border: "1px solid #d9e2ef",
               borderRadius: 8,
               background: "#fafcff",
@@ -128,22 +146,48 @@ export function SplitDetailLayout({
                 justifyContent: "space-between",
                 gap: 8,
                 padding: "7px 14px",
-                borderBottom: "1px solid #e5ebf3",
+                borderBottom: collapsed ? "none" : "1px solid #e5ebf3",
                 background: "#f1f5fb",
                 flexShrink: 0,
+                height: COLLAPSED_HEIGHT,
+                boxSizing: "border-box",
               }}
             >
-              <Typography.Text strong style={{ fontSize: 13 }}>
+              <Typography.Text strong style={{ fontSize: 13, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                 {title}
               </Typography.Text>
               <Space size={6}>
-                {extra}
-                <Button size="small" type="text" icon={<CloseOutlined />} onClick={onClose}>
-                  收起分屏
+                {!collapsed && extra}
+                <Button
+                  size="small"
+                  type="text"
+                  icon={collapsed ? undefined : <CloseOutlined />}
+                  onClick={() => setCollapsed((c) => !c)}
+                >
+                  {collapsed ? "展开分屏" : "折叠"}
                 </Button>
               </Space>
             </div>
-            <div style={{ flex: 1, overflow: "auto", padding: "10px 14px" }}>{detail}</div>
+            {!collapsed && (
+              <div style={{ flex: 1, overflow: "auto", padding: "10px 14px" }}>
+                {open && detail ? (
+                  detail
+                ) : (
+                  <div
+                    style={{
+                      height: "100%",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      color: "#94a3b8",
+                      fontSize: 13,
+                    }}
+                  >
+                    {emptyText}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </>
       )}
