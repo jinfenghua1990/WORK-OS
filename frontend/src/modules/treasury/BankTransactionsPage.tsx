@@ -698,20 +698,21 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
   const [showSubject,setShowSubject]=useState(()=>localStorage.getItem("bank.subject")!=="hide");
   type HistoricalBankHint={status:string;voucher_no:string;period:string;subjects:Record<string,string>;evidence?:string;bank_line_no?:number};
   const [bankHints,setBankHints]=useState<Record<string,HistoricalBankHint[]>>({});
-  const [loadHistory,setLoadHistory]=useState(false);
+  const [historyTick,setHistoryTick]=useState(0);
   const [historyBusy,setHistoryBusy]=useState(false);
-  useEffect(()=>{setLoadHistory(false);setBankHints({});setHistoryBusy(false)},[entityId]);
+  const [historyLoaded,setHistoryLoaded]=useState(false);
+  useEffect(()=>{setBankHints({});setHistoryBusy(false);setHistoryLoaded(false)},[entityId]);
   useEffect(()=>{
-    if(!entityId||!loadHistory)return;
+    if(!entityId)return;
     let active=true;setHistoryBusy(true);
     apiFetch<{bank_rows:Record<string,HistoricalBankHint[]>}>(`/api/v1/ledger/historical/subject-snapshot?entity_id=${entityId}`)
       .then(r=>r.bank_rows)
       .catch(()=>apiFetch<{rows:Record<string,HistoricalBankHint[]>}>(`/api/v1/ledger/historical/bank-subject-register?entity_id=${entityId}`).then(r=>r.rows))
-      .then(rows=>{if(active)setBankHints(rows)})
+      .then(rows=>{if(active){setBankHints(rows||{});setHistoryLoaded(true)}})
       .catch(e=>{if(active)onNotify(String(e))})
       .finally(()=>{if(active)setHistoryBusy(false)});
     return ()=>{active=false};
-  },[entityId,loadHistory]);
+  },[entityId,historyTick]);
   const partyOptions = useMemo(
     () => parties.filter((p) => p.is_active).map((p) => ({ value: p.id, label: p.name })),
     [parties],
@@ -1059,7 +1060,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
         <Select allowClear placeholder="科目状态" style={{width:125}} value={subjectState}
           onChange={v=>{setSubjectState(v);setPage(1);setSelectedIds([])}} options={["指定","待确认","关联凭证"].map(value=>({value,label:value}))}/>
             <Button onClick={()=>{localStorage.setItem("bank.subject",showSubject?"hide":"show");setShowSubject(!showSubject)}}>{showSubject?"隐藏":"显示"}科目</Button>
-            <Button disabled={!entityId} loading={historyBusy} onClick={()=>{setLoadHistory(false);setTimeout(()=>setLoadHistory(true),0)}}>加载历史科目</Button>
+            <Button disabled={!entityId} loading={historyBusy} onClick={()=>setHistoryTick(t=>t+1)}>刷新历史科目</Button>
             {canWrite&&<AccountChoice batch kind="bank" ids={selectedIds} options={subjectOptions} notify={onNotify} refresh={()=>void loadTxData()}/>}
             <Select allowClear placeholder="所属业务" style={{width:136}} value={business} onChange={setBusiness} options={standardBusinessLines.map(b=>({value:b.id,label:b.name}))}/>
             <Select
@@ -1234,6 +1235,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
                   const parts=t.allocations??[];
                   if(parts.length>1)return <Tooltip title={parts.map(a=>a.account_code+" "+a.account_name).join("、")}><Tag>多科目（{parts.length}）</Tag></Tooltip>;
                   const hint=parts.length?parts[0].account_code+" "+parts[0].account_name:t.journal_entry_id?"已关联凭证":t.accounting_account_id?undefined:
+                    historyBusy&&!historyLoaded?"正在加载历史科目…":
                     t.direction==="in"?"待确认 · 2203 预收账款":/国库|TIPS|社保|税/.test((t.counterparty_raw??"")+(t.raw_summary??""))?"待确认 · 税费或社保":"待确认 · 2202 应付账款";
                   return <><AccountChoice kind="bank" ids={[t.id]} notify={onNotify} options={subjectOptions} value={t.accounting_account_id}
                     locked={!canWrite||!!t.journal_entry_id||t.claim_status!=="unclaimed"||!!parts.length} hint={hint} refresh={()=>void loadTxData()}/>
