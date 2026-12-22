@@ -77,8 +77,8 @@ const links: Menu = {
     账簿: [link("总账与科目明细账",books+"&book=ledger","总账","明细账"),link("科目余额表",books),account("trial")],
     期末处理: [account("approvals")],
   },
-  薪酬管理: {薪酬管理: [link("薪酬管理（规划）","/accounting/payroll")]},
-  资产管理: {资产管理: [link("固定资产（规划）","/accounting/fixed-assets")]},
+  薪酬管理: {薪酬管理: [link("薪酬与五险一金","/accounting/payroll","薪酬管理","工资","社保")]},
+  资产管理: {资产管理: [link("固定资产与折旧","/accounting/fixed-assets","固定资产","折旧")]},
   财务报表: {财务报表: [
     link("资产负债表与利润表",books+"&book=statements","资产负债表","利润表"),
     link("现金流量表",books+"&book=cashflow"),tab("tax","pack","本月处理清单与底稿"),

@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.modules.foundation.deps import CurrentUser, get_current_user, require_roles
-from app.modules.ledger import service, monthly_bookkeeper
+from app.modules.ledger import service, monthly_bookkeeper, payroll_assets
 from app.modules.ledger.models import (
     Account,
     AccountingPeriod,
@@ -528,6 +528,24 @@ def preview_monthly_bookkeep_route(
     preview["version"] = monthly_bookkeeper.review_version(preview)
     comparison = monthly_bookkeeper.compare_with_lemon_period(db, entity_id=entity_id, period_ym=period_ym)
     return {"preview": preview, "comparison": comparison}
+
+
+@router.get("/payroll-overview")
+def payroll_overview_route(
+    entity_id: int = Query(default=1),
+    _: CurrentUser = Depends(require_roles(*LEDGER_READ_ROLES)),
+    db: Session = Depends(get_db),
+) -> dict:
+    return payroll_assets.get_payroll_overview(db, entity_id=entity_id)
+
+
+@router.get("/fixed-assets-overview")
+def fixed_assets_overview_route(
+    entity_id: int = Query(default=1),
+    _: CurrentUser = Depends(require_roles(*LEDGER_READ_ROLES)),
+    db: Session = Depends(get_db),
+) -> dict:
+    return payroll_assets.get_fixed_assets_overview(db, entity_id=entity_id)
 
 
 @router.post("/monthly-bookkeep/apply")

@@ -35,6 +35,8 @@ const MeetingCalendar = lazy(() => import("../modules/projects/MeetingCalendar")
 const LemonFinancePage = lazy(() => import("../modules/treasury/LemonFinancePage"));
 const LemonInvoicePage = lazy(() => import("../modules/treasury/LemonInvoicePage"));
 const AccountingBlueprintPage = lazy(() => import("../modules/accounting/AccountingBlueprintPage"));
+const PayrollOverviewPage = lazy(() => import("../modules/accounting/PayrollAndAssetsPages").then(m => ({ default: m.PayrollOverviewPage })));
+const FixedAssetsOverviewPage = lazy(() => import("../modules/accounting/PayrollAndAssetsPages").then(m => ({ default: m.FixedAssetsOverviewPage })));
 const YctWorkspace = lazy(() => import("../modules/yct/YctWorkspace"));
 const AccountantPackPage = lazy(() => import("../modules/treasury/AccountantPackPage").then(m => ({ default: m.AccountantPackPage })));
 const InvoiceRegisterPage = lazy(() => import("../modules/treasury/InvoiceRegisterPage").then(m => ({ default: m.InvoiceRegisterPage })));
@@ -402,7 +404,9 @@ function AuthenticatedWorkbench({
       case "/accounting/tax":
       case "/accounting/inventory-cost":
       case "/accounting/fixed-assets":
+        return <FixedAssetsOverviewPage onNavigate={goPath} />;
       case "/accounting/payroll":
+        return <PayrollOverviewPage onNavigate={goPath} />;
       case "/accounting/closing":
       case "/accounting/reports":
       case "/accounting/lemon-sync":
