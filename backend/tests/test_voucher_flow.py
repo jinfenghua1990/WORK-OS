@@ -327,3 +327,27 @@ def test_linked_coffee_purchase_cannot_be_expensed(db):
     with pytest.raises(AppError, match="发票已关联咖啡采购"):
         bridge.invoice_expense_draft(1, options, db, maker)
     assert db.scalar(select(JournalEntry.id)) is None
+
+
+def test_imported_close_requires_posted_profit_and_loss_lines(db):
+    from app.modules.ledger.models import JournalLine
+    from app.modules.ledger.close_readiness import _closing_entry
+
+    seed(db, "shared")
+    entry = JournalEntry(id=42, entity_id=1, period_ym="2026-09",
+                         source_type="lemon_backfill:closing_equity", status="posted")
+    db.add_all([entry, Account(id=42, code="3103", category="equity", name="本年利润"),
+                JournalLine(id=41, entry_id=42, account_id=42, base_debit=100, base_credit=0)])
+    other = JournalLine(id=42, entry_id=42, account_id=2, base_credit=100, base_debit=0)
+    db.add(other)
+    db.flush()
+    query = _closing_entry(1, "2026-09")
+    assert db.scalar(query) is None
+    other.account_id = 1
+    db.flush()
+    assert db.scalar(query) == 42
+    assert db.scalar(_closing_entry(2, "2026-09")) is None
+    assert db.scalar(_closing_entry(1, "2026-10")) is None
+    entry.status = "reversed"
+    db.flush()
+    assert db.scalar(query) is None

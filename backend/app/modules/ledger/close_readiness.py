@@ -10,8 +10,31 @@ from sqlalchemy.orm import Session
 
 from app.core.errors import AppError
 from app.modules.coffee.models import GoodsReceipt, SalesOrderLedger
-from app.modules.ledger.models import JournalEntry, SubledgerItem
+from app.modules.ledger.models import Account, JournalEntry, JournalLine, SubledgerItem
 from app.modules.treasury.models import BankTransaction, Invoice
+
+
+def _closing_entry(entity_id: int, period: str):
+    # Lemon groups equity transfers and P&L closing together. Require both legs.
+    def has_line(condition):
+        return select(JournalLine.id).join(Account, Account.id == JournalLine.account_id).where(
+            JournalLine.entry_id == JournalEntry.id,
+            (JournalLine.base_debit > 0) | (JournalLine.base_credit > 0),
+            condition,
+        ).exists()
+
+    imported = (
+        (JournalEntry.source_type == "lemon_backfill:closing_equity")
+        & (JournalEntry.status == "posted")
+        & has_line(Account.code == "3103")
+        & has_line(Account.category.in_(("revenue", "expense")))
+    )
+    return select(JournalEntry.id).where(
+        JournalEntry.entity_id == entity_id,
+        JournalEntry.period_ym == period,
+        JournalEntry.status != "reversed",
+        JournalEntry.source_type.in_(("closing_pnl", "rule_bookkeep:close_pnl")) | imported,
+    ).limit(1)
 
 
 def _period_bounds(period_ym: str) -> tuple[date, date]:
@@ -262,17 +285,8 @@ def get_close_readiness(db: Session, entity_id: int, period_ym: str) -> dict:
         "/yct/accounting",
     )
 
-    # 8. P&L closing check (supports both legacy closing_pnl and rule_bookkeep:close_pnl)
-    has_closing_pnl = bool(
-        db.scalar(
-            select(JournalEntry.id).where(
-                JournalEntry.entity_id == entity_id,
-                JournalEntry.period_ym == period,
-                JournalEntry.source_type.in_(("closing_pnl", "rule_bookkeep:close_pnl")),
-                JournalEntry.status != "reversed",
-            ).limit(1)
-        )
-    )
+    # 8. P&L closing check
+    has_closing_pnl = db.scalar(_closing_entry(entity_id, period)) is not None
     posted_count = int(
         db.scalar(
             select(func.count(JournalEntry.id)).where(
