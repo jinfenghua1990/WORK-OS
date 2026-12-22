@@ -111,7 +111,8 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
   // 用户手动选过每页条数后不再自动改写；否则按屏幕可用高度自适应。
   const [sizePinned,setSizePinned] = useState(false);
   const [autoRows,setAutoRows] = useState(20);
-  const { wrapRef, tableWrapRef, modH, tableBodyH } = useLockedTableHeight();
+  const { wrapRef, tableWrapRef, modH } = useLockedTableHeight();
+  const [tableMaxH, setTableMaxH] = useState(560);
   const [data,setData] = useState<InvoiceRegisterDTO>(empty);
   const [reload,setReload] = useState(0);
   const [loading,setLoading] = useState(true);
@@ -431,6 +432,20 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
     };
   });
 
+  useEffect(() => {
+    const calc = () => {
+      const top = tableWrapRef.current?.getBoundingClientRect().top ?? 220;
+      setTableMaxH(Math.max(260, Math.floor(window.innerHeight - top - 112)));
+    };
+    calc();
+    const timer = window.setTimeout(calc, 80);
+    window.addEventListener("resize", calc);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("resize", calc);
+    };
+  }, [tableWrapRef, selectedIds.length, loading]);
+
   useRowArrowNav(data.items, splitRow, setSplitRow, !!preview || !!face || !!subjectModalRow || !!previewEntry || uploadOpen || historyOpen || batchOpen);
   if(!canRead) return <Alert type="warning" showIcon message="当前账号无权读取完整财务发票清单" description="后续业务负责人通过本项目财务单据入口查看自己的分配记录。"/>;
   return <div ref={wrapRef} className="wos-locked-page" style={{minHeight:modH,overflow:"visible"}}>
@@ -601,7 +616,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
       >
       {({bottomHeight})=>(
       <div ref={tableWrapRef} className="wos-invoice-register-table wos-locked-table-wrap" style={{marginTop:10,display:loading&&data.items.length===0?"none":"block",flex:"none",overflow:"visible"}}>
-      <Table<InvoiceDTO> className="wos-table-compact" size="small" rowKey="id" loading={loading} dataSource={data.items} scroll={{x:"max-content",y:Math.max(180,tableBodyH-bottomHeight)}}
+      <Table<InvoiceDTO> className="wos-table-compact" size="small" rowKey="id" loading={loading} dataSource={data.items} scroll={{x:"max-content",y:Math.max(200,tableMaxH-bottomHeight)}}
         rowSelection={canWrite?{
           selectedRowKeys:selectedIds,
           preserveSelectedRowKeys:true,
