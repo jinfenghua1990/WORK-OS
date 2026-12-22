@@ -677,6 +677,27 @@ PLATFORM_INFLOW_KEYWORDS = (
 )
 
 
+def _closing_lines(period, balances, *, revenue):
+    """Reverse each signed balance, including refunds, then offset by dimension."""
+    def line(code, business, project, debit):
+        return {"code": code, "debit": max(debit, ZERO), "credit": max(-debit, ZERO),
+                "memo": f"{period} 结转损益", "business_line_id": business, "project_id": project}
+
+    details = []
+    offsets = defaultdict(Decimal)
+    for (code, business, project), amount in sorted(
+        balances.items(), key=lambda x: (x[0][0], x[0][1] or 0, x[0][2] or 0)
+    ):
+        if amount:
+            debit = amount if revenue else -amount
+            details.append(line(code, business, project, debit))
+            offsets[business, project] -= debit
+    profit = [line("3103", b, p, amount) for (b, p), amount in sorted(
+        offsets.items(), key=lambda x: (x[0][0] or 0, x[0][1] or 0)
+    ) if amount]
+    return details + profit if revenue else profit + details
+
+
 def preview_monthly_bookkeep(
     db: Session,
     entity_id: int,
@@ -1795,54 +1816,15 @@ def preview_monthly_bookkeep(
             elif code.startswith(("5401", "5403", "5601", "5602", "5603", "5711")):
                 exp_balances[(code, bl_id, proj_id)] += d - c
 
-    closing_vouchers: list[dict[str, Any]] = []
-    rev_lines = []
-    rev_by_dim: dict[tuple[int | None, int | None], Decimal] = defaultdict(Decimal)
-    for (code, bl_id, proj_id), amt in sorted(rev_balances.items(), key=lambda x: (x[0][0], x[0][1] or 0, x[0][2] or 0)):
-        if amt > ZERO:
-            rev_lines.append({"code": code, "debit": amt, "credit": ZERO, "memo": f"{period_ym} 结转损益", "business_line_id": bl_id, "project_id": proj_id})
-            rev_by_dim[(bl_id, proj_id)] += amt
-    if rev_lines:
-        for (bl_id, proj_id), amt in sorted(rev_by_dim.items(), key=lambda x: (x[0][0] or 0, x[0][1] or 0)):
-            rev_lines.append({"code": "3103", "debit": ZERO, "credit": amt, "memo": f"{period_ym} 结转损益", "business_line_id": bl_id, "project_id": proj_id})
-        closing_vouchers.append(
-            _make_voucher(
-                voucher_key="close_revenue",
-                rule_key="close_pnl",
-                entry_date=end,
-                description=f"{period_ym} 结转损益（收入）",
-                lines=rev_lines,
-                bl_names=bl_names,
-            )
-        )
-
-    exp_lines = []
-    exp_by_dim: dict[tuple[int | None, int | None], Decimal] = defaultdict(Decimal)
-    for (code, bl_id, proj_id), amt in sorted(exp_balances.items(), key=lambda x: (x[0][0], x[0][1] or 0, x[0][2] or 0)):
-        if amt > ZERO:
-            exp_lines.append({"code": code, "debit": ZERO, "credit": amt, "memo": f"{period_ym} 结转损益", "business_line_id": bl_id, "project_id": proj_id})
-            exp_by_dim[(bl_id, proj_id)] += amt
-        elif amt < ZERO:
-            exp_lines.append({"code": code, "debit": -amt, "credit": ZERO, "memo": f"{period_ym} 结转损益", "business_line_id": bl_id, "project_id": proj_id})
-            exp_by_dim[(bl_id, proj_id)] += amt
-    if exp_lines:
-        net_3103_lines = []
-        for (bl_id, proj_id), amt in sorted(exp_by_dim.items(), key=lambda x: (x[0][0] or 0, x[0][1] or 0)):
-            if amt > ZERO:
-                net_3103_lines.append({"code": "3103", "debit": amt, "credit": ZERO, "memo": f"{period_ym} 结转损益", "business_line_id": bl_id, "project_id": proj_id})
-            elif amt < ZERO:
-                net_3103_lines.append({"code": "3103", "debit": ZERO, "credit": -amt, "memo": f"{period_ym} 结转损益", "business_line_id": bl_id, "project_id": proj_id})
-        if net_3103_lines:
-            closing_vouchers.append(
-                _make_voucher(
-                    voucher_key="close_expense",
-                    rule_key="close_pnl",
-                    entry_date=end,
-                    description=f"{period_ym} 结转损益（成本费用）",
-                    lines=net_3103_lines + exp_lines,
-                    bl_names=bl_names,
-                )
-            )
+    closing_vouchers = []
+    for key, label, balances in (("close_revenue", "收入", rev_balances),
+                                 ("close_expense", "成本费用", exp_balances)):
+        lines = _closing_lines(period_ym, balances, revenue=key == "close_revenue")
+        if lines:
+            closing_vouchers.append(_make_voucher(
+                voucher_key=key, rule_key="close_pnl", entry_date=end,
+                description=f"{period_ym} 结转损益（{label}）", lines=lines, bl_names=bl_names,
+            ))
 
     vouchers = all_pre_close if incomplete else all_pre_close + closing_vouchers
     grand_debit = sum((_dec(v["total_debit"]) for v in vouchers), ZERO)

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Checkbox, Modal, Alert, Badge, Button, Card, Col, Input, Popconfirm, Row, Segmented, Select, Space, Statistic, Table, Tabs, Tag, Typography } from "antd";
 import { apiFetch } from "../../shared/api/client";
 import { l1Api, type EntityItem } from "../../shared/api/l1";
@@ -203,12 +203,26 @@ export default function MonthlyBookkeepPanel({ onNavigate }: { onNavigate?: (tar
     };
   }, []);
 
+  const generation = useRef(0);
+  const saving = useRef(false);
+  const invalidate = useCallback(() => {
+    generation.current++;
+    setData(undefined);
+    setReviewOpen(false);
+    setChecked([]);
+    setApplyResult(undefined);
+    setError(undefined);
+    setLoading(false);
+  }, []);
+
   const loadPreview = useCallback(
     async (eid?: number, py?: string, vatMode?: "deduct" | "defer") => {
       const targetEntity = eid ?? entityId;
       const targetPeriod = (py ?? periodYm).trim();
       const targetVat = vatMode ?? vatPendingMode;
       if (!targetEntity || !targetPeriod) return;
+      const request = ++generation.current;
+      setData(undefined);
       setReviewOpen(false);
       setChecked([]);
       setLoading(true);
@@ -220,13 +234,15 @@ export default function MonthlyBookkeepPanel({ onNavigate }: { onNavigate?: (tar
           vat_pending_mode: targetVat,
         });
         const res = await apiFetch<PreviewPayload>(`/api/v1/ledger/monthly-bookkeep/preview?${qs.toString()}`);
+        if (request !== generation.current) return;
         setData(res);
         window.dispatchEvent(new Event("workos:bookkeep-todo-refresh"));
       } catch (e) {
+        if (request !== generation.current) return;
         setData(undefined);
         setError(e instanceof Error ? e.message : "加载月度智能做账体检失败");
       } finally {
-        setLoading(false);
+        if (request === generation.current) setLoading(false);
       }
     },
     [entityId, periodYm, vatPendingMode]
@@ -235,19 +251,19 @@ export default function MonthlyBookkeepPanel({ onNavigate }: { onNavigate?: (tar
   useEffect(() => {
     if (!entityId) return;
     let active = true;
+    const initial = generation.current;
     apiFetch<TodoSummary>(`/api/v1/ledger/monthly-bookkeep/todo-summary?entity_id=${entityId}`)
       .then((summary) => {
         if (!active) return;
         setOpenPeriods(summary.open_periods || []);
-        const nextPeriod = periodYm.trim() || summary.period_ym;
+        if (initial !== generation.current) return;
+        const nextPeriod = summary.period_ym || "";
         setPeriodYm(nextPeriod);
         void loadPreview(entityId, nextPeriod, vatPendingMode);
       })
       .catch(() => {
         if (!active) return;
-        const fallback = periodYm.trim() || "2026-10";
-        setPeriodYm(fallback);
-        void loadPreview(entityId, fallback, vatPendingMode);
+        if (initial === generation.current) setError("未能获取会计期间，请手动输入月份后重新试算。");
       });
     return () => {
       active = false;
@@ -262,6 +278,7 @@ export default function MonthlyBookkeepPanel({ onNavigate }: { onNavigate?: (tar
   };
 
   const handleVatModeChange = (val: "deduct" | "defer") => {
+    invalidate();
     setVatPendingMode(val);
     if (entityId && periodYm.trim()) {
       void loadPreview(entityId, periodYm, val);
@@ -270,7 +287,11 @@ export default function MonthlyBookkeepPanel({ onNavigate }: { onNavigate?: (tar
 
   const handleApply = useCallback(
     async (rebuild = false) => {
-      if (!entityId || !periodYm.trim()) return;
+      if (saving.current || loading || !entityId || !data || !periodYm.trim() ||
+          data.preview.entity_id !== entityId || data.preview.period_ym !== periodYm.trim() ||
+          data.preview.vat_pending_mode !== vatPendingMode || data.preview.blocker_count ||
+          !data.preview.voucher_count || (rebuild && data.preview.incomplete)) return;
+      saving.current = true;
       const targetPeriod = periodYm.trim();
       setApplying(true);
       setError(undefined);
@@ -292,10 +313,11 @@ export default function MonthlyBookkeepPanel({ onNavigate }: { onNavigate?: (tar
       } catch (e) {
         setError(e instanceof Error ? e.message : "写入草稿凭证失败");
       } finally {
+        saving.current = false;
         setApplying(false);
       }
     },
-    [entityId, periodYm, vatPendingMode, loadPreview, data, checked]
+    [entityId, periodYm, vatPendingMode, loadPreview, data, checked, loading]
   );
 
   const totalInvRefs = data
@@ -380,7 +402,7 @@ export default function MonthlyBookkeepPanel({ onNavigate }: { onNavigate?: (tar
           <Space wrap size={[6, 6]}>
             <Tag color="processing">1. 导入全月进销项发票 + 完整公户流水</Tag>
             <Tag color="processing">2. 给发票和银行流水做项目/业务线分类</Tag>
-            <Tag color="processing">3. 在本页点“重新体检”清空全部红灯项</Tag>
+            <Tag color="processing">3. 补齐资料后重新体检，核对红灯项</Tag>
             <Tag color="processing">4. 核对黄灯项（社保变动/专票认证/工资）并生成草稿</Tag>
             <Tag color="processing">5. 审核过账并月结（季末补录成本/未开票）</Tag>
           </Space>
@@ -394,13 +416,15 @@ export default function MonthlyBookkeepPanel({ onNavigate }: { onNavigate?: (tar
             placeholder="选择经营主体"
             style={{ minWidth: 220 }}
             options={entities.map((e) => ({ value: e.id, label: e.name }))}
-            onChange={setEntityId}
+            disabled={applying}
+            onChange={id => { invalidate(); setPeriodYm(""); setOpenPeriods([]); setEntityId(id); }}
           />
           <Space size={4}>
             <Typography.Text type="secondary">会计期间：</Typography.Text>
             <Input
               value={periodYm}
-              onChange={(e) => setPeriodYm(e.target.value)}
+              disabled={applying}
+              onChange={(e) => { invalidate(); setPeriodYm(e.target.value); }}
               onPressEnter={() => loadPreview()}
               placeholder="YYYY-MM"
               style={{ width: 112 }}
@@ -414,6 +438,7 @@ export default function MonthlyBookkeepPanel({ onNavigate }: { onNavigate?: (tar
                   key={p}
                   size="small"
                   type={periodYm === p ? "primary" : "default"}
+                  disabled={applying}
                   onClick={() => handleSelectPeriod(p)}
                 >
                   {p}
@@ -421,7 +446,7 @@ export default function MonthlyBookkeepPanel({ onNavigate }: { onNavigate?: (tar
               ))}
             </Space>
           )}
-          <Button type="primary" loading={loading} disabled={!entityId || !periodYm.trim()} onClick={() => loadPreview()}>
+          <Button type="primary" loading={loading} disabled={applying || !entityId || !periodYm.trim()} onClick={() => loadPreview()}>
             重新体检并试算
           </Button>
           <Button type="primary" loading={applying}
@@ -473,6 +498,7 @@ export default function MonthlyBookkeepPanel({ onNavigate }: { onNavigate?: (tar
                 loading ||
                 data?.preview.entity_id !== entityId ||
                 data.preview.period_ym !== periodYm.trim() ||
+                data.preview.vat_pending_mode !== vatPendingMode ||
                 data.preview.incomplete ||
                 !data.preview.voucher_count
               }
@@ -487,6 +513,7 @@ export default function MonthlyBookkeepPanel({ onNavigate }: { onNavigate?: (tar
             <Typography.Text type="secondary" style={{ fontSize: 12 }}>待认证专票入账口径：</Typography.Text>
             <Segmented
               size="small"
+              disabled={applying}
               value={vatPendingMode}
               onChange={(v) => handleVatModeChange(v as "deduct" | "defer")}
               options={[

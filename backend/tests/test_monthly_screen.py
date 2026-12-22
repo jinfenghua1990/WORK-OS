@@ -65,3 +65,17 @@ def test_review_gate():
     with pytest.raises(AppError) as err:
         require_ready(p, review_version(p), ["source_bank"])
     assert err.value.code=="MISSING_DOCUMENTS"
+
+
+def test_refunds_reverse_income_without_netting_projects():
+    from app.modules.ledger.monthly_bookkeeper import _closing_lines
+    lines = _closing_lines("2026-10", {("5001", 1, 2): -90, ("5001", 1, 3): 90}, revenue=True)
+    assert [(r["code"], r["project_id"], r["debit"], r["credit"]) for r in lines] == [
+        ("5001", 2, 0, 90), ("5001", 3, 90, 0), ("3103", 2, 90, 0), ("3103", 3, 0, 90)]
+
+
+def test_zero_net_expense_closes_both_accounts_without_zero_profit_line():
+    from app.modules.ledger.monthly_bookkeeper import _closing_lines
+    lines = _closing_lines("2026-10", {("5601", 1, None): 20, ("5602", 1, None): -20}, revenue=False)
+    assert [(r["code"], r["debit"], r["credit"]) for r in lines] == [
+        ("5601", 0, 20), ("5602", 20, 0)]
