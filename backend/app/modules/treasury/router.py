@@ -413,17 +413,13 @@ def invoice_register(
         return {"items": [], "total": total, "scope_total": scope_total,
                 "unassigned": unassigned, "page": page, "page_size": page_size}
     raw_fields_by_invoice = invoice_display_fields(db, rows, storage)
-    # Batch enrichment (zero N+1 queries): invoice_lines, accounts, linked vouchers, optional accounting_account_id
+    # Batch enrichment (zero N+1 queries): reuse serialized invoice_lines, accounts, linked vouchers, optional accounting_account_id
+    serialized_invoices = service.serialize_invoices(db, list(rows))
     page_inv_ids = [row.id for row in rows]
-    inv_items_map: dict[int, list[str]] = {}
-    if page_inv_ids:
-        for iid, iname in db.execute(
-            select(InvoiceLine.invoice_id, InvoiceLine.item_name)
-            .where(InvoiceLine.invoice_id.in_(page_inv_ids))
-            .order_by(InvoiceLine.invoice_id, InvoiceLine.line_no)
-        ).all():
-            if iname:
-                inv_items_map.setdefault(int(iid), []).append(str(iname))
+    inv_items_map: dict[int, list[str]] = {
+        int(inv.id): [str(ln.item_name) for ln in dto.lines if ln.item_name]
+        for inv, dto in zip(rows, serialized_invoices)
+    }
     acc_by_id: dict[int, tuple[str, str]] = {}
     acc_by_code: dict[str, str] = {}
     for aid, acode, aname in db.execute(select(Account.id, Account.code, Account.name)).all():
@@ -509,7 +505,7 @@ def invoice_register(
         else:
             history_hints.update(invoice_history_hints(db, owner_id, group_rows))
     items=[]
-    for inv, dto in zip(rows,service.serialize_invoices(db,list(rows))):
+    for inv, dto in zip(rows, serialized_invoices):
         if inv.id in cache["groups"]:
             bridge_view=finance_view(db,inv,register=cache)
         else:
