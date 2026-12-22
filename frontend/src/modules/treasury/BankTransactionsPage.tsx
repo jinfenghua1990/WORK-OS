@@ -1,5 +1,6 @@
 import {AccountChoice} from "./AccountChoice";
 import { FileUploadButton } from "../../shared/components/FileUpload";
+import { SplitDetailLayout } from "../../shared/components/SplitDetailLayout";
 import { PageLoading } from "../../shared/components/RequestActivity";
 import { isLocalQueueAvailable, submitImportFiles } from "../../app/InvoiceTasks";
 import {
@@ -237,6 +238,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
 
   const [dialog, setDialog] = useState<ClaimDialogState | null>(null);
   const [detailTx, setDetailTx] = useState<BankTransactionDTO | null>(null);
+  const [previewTx, setPreviewTx] = useState<BankTransactionDTO | null>(null);
 
   const tableAnchorRef = useRef<HTMLDivElement | null>(null);
   const [tableMaxHeight, setTableMaxHeight] = useState(480);
@@ -1024,6 +1026,13 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
           <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void loadTxData()}>
             刷新
           </Button>
+          <Button
+            type={previewTx ? "primary" : "default"}
+            ghost={!!previewTx}
+            onClick={() => setPreviewTx((prev) => (prev ? null : visible[0] ?? txs[0] ?? null))}
+          >
+            {previewTx ? "收起分屏" : "上下分屏"}
+          </Button>
         </div>
       </div>
 
@@ -1210,10 +1219,83 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
         )}
 
         <div ref={tableAnchorRef}>
-          <div className="wos-invoice-register-table wos-locked-table-wrap" style={{padding:"0 12px"}}>
-            {loading&&!loaded.length?<PageLoading label="正在加载银行流水…"/>:
-            <Table<BankTransactionDTO> size="small" className="wos-table-compact" rowKey="id" dataSource={txs} loading={loading}
-              scroll={{x:"max-content",y:tableMaxHeight-48}} onRow={t=>({onDoubleClick:()=>setDetailTx(t)})}
+          <SplitDetailLayout
+            open={!!previewTx}
+            storageKey="workos.bank.splitHeight"
+            defaultHeight={230}
+            onClose={() => setPreviewTx(null)}
+            title={
+              previewTx ? (
+                <Space size={8} wrap>
+                  <span>流水详情预览</span>
+                  <Tag color={previewTx.direction === "in" ? "green" : "red"}>
+                    {previewTx.direction === "in" ? "转入" : "转出"} {previewTx.currency_code} {formatAmount(previewTx.amount)}
+                  </Tag>
+                  <span style={{ fontWeight: 400, color: "#64748b" }}>{previewTx.tx_date} · {previewTx.counterparty_raw || "未知对手方"}</span>
+                </Space>
+              ) : "流水详情预览"
+            }
+            extra={
+              previewTx && (
+                <Space size={6}>
+                  <Button size="small" type="primary" onClick={() => setDetailTx(previewTx)}>
+                    打开完整详情 / 核算
+                  </Button>
+                  {onNavigate && previewTx.journal_entry_id && (
+                    <Button size="small" onClick={() => onNavigate("/yct/accounting?tab=journals")}>
+                      查看关联凭证 #{previewTx.journal_entry_id}
+                    </Button>
+                  )}
+                </Space>
+              )
+            }
+            detail={
+              previewTx && (
+                <Descriptions size="small" column={4} bordered>
+                  <Descriptions.Item label="对手方户名" span={2}>{previewTx.counterparty_raw || "—"}</Descriptions.Item>
+                  <Descriptions.Item label="交易日期 / 期间">{previewTx.tx_date}（{previewTx.period_ym}）</Descriptions.Item>
+                  <Descriptions.Item label="金额">
+                    <span style={{ fontWeight: 600, color: previewTx.direction === "in" ? "#16a34a" : "#dc2626" }}>
+                      {previewTx.direction === "in" ? "+" : "-"}{previewTx.currency_code} {formatAmount(previewTx.amount)}
+                    </span>
+                  </Descriptions.Item>
+                  <Descriptions.Item label="对方账号">{previewTx.raw_account_ref || "—"}</Descriptions.Item>
+                  <Descriptions.Item label="归属 / 业务线">
+                    {linesOf(previewTx).map((id) => blMap[id] ?? `#${id}`).join("、") || "未归属"}
+                  </Descriptions.Item>
+                  <Descriptions.Item label="核算状态">
+                    {previewTx.journal_entry_id && previewTx.claim_status === "unclaimed"
+                      ? "已关联凭证"
+                      : CLAIM_STATUS_LABELS[previewTx.claim_status]?.label ?? previewTx.claim_status}
+                  </Descriptions.Item>
+                  <Descriptions.Item label="项目领取">
+                    {projectIds(previewTx).map((id) => meetingProjects.find((p) => p.id === id && p.entity_id === previewTx.entity_id)?.project_no ?? `#${id}`).join("、") || received(previewTx)}
+                  </Descriptions.Item>
+                  <Descriptions.Item label="银行摘要" span={2}>{previewTx.raw_summary || "—"}</Descriptions.Item>
+                  <Descriptions.Item label="已入账 / 候选科目" span={2}>
+                    {Object.entries(previewTx.booked_subjects ?? {}).map(([k, n]) => `${k} ${n}`).join("、") ||
+                      (bankHints[String(previewTx.id)] ?? [])
+                        .flatMap((h) => Object.entries(h.subjects).map(([c, n]) => `${c} ${n}`))
+                        .filter((v, i, arr) => arr.indexOf(v) === i)
+                        .join("、") ||
+                      (previewTx.allocations ?? []).map((a) => `${a.account_code} ${a.account_name}`).join("、") ||
+                      "—"}
+                  </Descriptions.Item>
+                  <Descriptions.Item label="处理备注" span={4}>{previewTx.processing_memo || "—"}</Descriptions.Item>
+                </Descriptions>
+              )
+            }
+          >
+            {({ bottomHeight }) => (
+              <div className="wos-invoice-register-table wos-locked-table-wrap" style={{ padding: "0 12px" }}>
+                {loading && !loaded.length ? <PageLoading label="正在加载银行流水…" /> :
+                  <Table<BankTransactionDTO> size="small" className="wos-table-compact" rowKey="id" dataSource={txs} loading={loading}
+                    scroll={{ x: "max-content", y: Math.max(180, tableMaxHeight - 48 - bottomHeight) }}
+                    onRow={t => ({
+                      onClick: () => setPreviewTx(t),
+                      onDoubleClick: () => setDetailTx(t),
+                      style: previewTx?.id === t.id ? { background: "#e8f2ff" } : { cursor: "pointer" },
+                    })}
               pagination={{current,pageSize:size,showSizeChanger:true,pageSizeOptions:[25,50,100],showTotal:n=>"共 "+n+" 笔",onChange:(p,s)=>{setPage(p);setSize(s);setSelectedIds([])}}}
               rowSelection={canWrite?{selectedRowKeys:selectedIds,onChange:keys=>setSelectedIds(keys.map(Number)),getCheckboxProps:t=>({disabled:batchBusy||!!t.journal_entry_id||t.claim_status!=="unclaimed"||!!projectIds(t).length})}:undefined}
               columns={[
@@ -1244,7 +1326,9 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
                 ...(loaded.some(t=>!t.original_headers?.length)?systemColumns(["tx_meta","amount","raw_summary","counterparty_raw"]):[]),
                 ...displayedKeys.map(key=>({key,title:raw.get(key),ellipsis:true,width:Math.max(120,Math.min(310,...visible.map(t=>(cells.get(t.id)?.get(key)?.length??0)*13+28))),render:(_:unknown,t:BankTransactionDTO)=>cells.get(t.id)?.get(key)??""})),
               ]}/>}
-          </div>
+              </div>
+            )}
+          </SplitDetailLayout>
         </div>
       </div>
 
