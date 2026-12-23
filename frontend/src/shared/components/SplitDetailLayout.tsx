@@ -1,6 +1,6 @@
 import { CloseOutlined } from "@ant-design/icons";
 import { Button, Space, Typography } from "antd";
-import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 
 interface SplitDetailLayoutProps {
   /** Top master table/list content */
@@ -10,6 +10,7 @@ interface SplitDetailLayoutProps {
   /** Keep the bottom pane fixed in place even before a row is clicked */
   alwaysFixed?: boolean;
   expanded?: boolean;
+  windowed?: boolean;
   preserveDetail?: boolean;
   focusRequest?: number;
   /** Title shown in the bottom pane header */
@@ -30,21 +31,14 @@ interface SplitDetailLayoutProps {
 }
 
 const MIN_HEIGHT = 140;
-const MAX_HEIGHT = 480;
 const COLLAPSED_HEIGHT = 38;
-
-function defaultBottomHeight(): number {
-  if (typeof window === "undefined") return 220;
-  // 顶部列表约占 70%，底部详情面板约占 30%
-  const avail = Math.max(420, window.innerHeight - 200);
-  return Math.max(MIN_HEIGHT, Math.min(MAX_HEIGHT, Math.round(avail * 0.3)));
-}
 
 export function SplitDetailLayout({
   children,
   open,
   alwaysFixed = true,
   expanded = false,
+  windowed = false,
   preserveDetail = false,
   focusRequest,
   title,
@@ -52,27 +46,21 @@ export function SplitDetailLayout({
   detail,
   emptyText = "点击上方列表中的任意一行，在此固定查看明细与一键联查",
   onClose,
-  storageKey = "workos.splitDetail.height",
-  defaultHeight,
-  availableHeight,
 }: SplitDetailLayoutProps) {
   const [collapsed, setCollapsed] = useState(false);
-  const [height, setHeight] = useState<number>(() => {
-    try {
-      const saved = Number(localStorage.getItem(storageKey));
-      if (Number.isFinite(saved) && saved >= MIN_HEIGHT && saved <= MAX_HEIGHT) {
-        return saved;
-      }
-    } catch {
-      // ignore storage errors
-    }
-    return defaultHeight ?? defaultBottomHeight();
-  });
-  const draggingRef = useRef(false);
-  const startYRef = useRef(0);
-  const startHeightRef = useRef(height);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [remainingHeight, setRemainingHeight] = useState(() => Math.max(240, window.innerHeight - 200));
   const visible = alwaysFixed || open;
-  const activeHeight = collapsed ? COLLAPSED_HEIGHT : Math.min(height, Math.max(MIN_HEIGHT, availableHeight ?? MAX_HEIGHT));
+  const activeHeight = collapsed ? COLLAPSED_HEIGHT : Math.max(MIN_HEIGHT, Math.round((remainingHeight - 10) * 0.5));
+  useEffect(() => {
+    const measure = () => {
+      const top = containerRef.current?.getBoundingClientRect().top ?? 200;
+      setRemainingHeight(Math.max(240, window.innerHeight - top - 18));
+    };
+    measure();
+    window.addEventListener("resize", measure);
+    return () => window.removeEventListener("resize", measure);
+  }, [visible]);
 
   useEffect(() => {
     if (open || expanded) {
@@ -89,41 +77,8 @@ export function SplitDetailLayout({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [visible, collapsed, open, onClose]);
 
-  const onDragStart = useCallback(
-    (e: React.MouseEvent) => {
-      e.preventDefault();
-      if (collapsed) setCollapsed(false);
-      draggingRef.current = true;
-      startYRef.current = e.clientY;
-      startHeightRef.current = activeHeight;
-      const onMove = (ev: MouseEvent) => {
-        if (!draggingRef.current) return;
-        const delta = startYRef.current - ev.clientY;
-        const next = Math.max(MIN_HEIGHT, Math.min(MAX_HEIGHT, startHeightRef.current + delta));
-        setHeight(next);
-      };
-      const onUp = () => {
-        if (!draggingRef.current) return;
-        draggingRef.current = false;
-        window.removeEventListener("mousemove", onMove);
-        window.removeEventListener("mouseup", onUp);
-        setHeight((curr) => {
-          try {
-            localStorage.setItem(storageKey, String(curr));
-          } catch {
-            // ignore storage errors
-          }
-          return curr;
-        });
-      };
-      window.addEventListener("mousemove", onMove);
-      window.addEventListener("mouseup", onUp);
-    },
-    [activeHeight, collapsed, storageKey]
-  );
-
   return (
-    <div style={{ display: "flex", flexDirection: "column", minHeight: 0 }}>
+    <div ref={containerRef} style={{ display: "flex", flexDirection: "column", minHeight: 0 }}>
       {children({ bottomHeight: visible ? activeHeight + 10 : 0, isOpen: visible && !collapsed })}
       {visible && (
         <>
@@ -131,11 +86,10 @@ export function SplitDetailLayout({
           <div
             role="separator"
             aria-orientation="horizontal"
-            title="拖动调整上下分屏高度"
-            onMouseDown={onDragStart}
+            title="上下分屏"
             style={{
               height: 8,
-              cursor: "row-resize",
+              cursor: "default",
               background: "linear-gradient(to bottom, transparent 3px, #d0d7e2 3px, #d0d7e2 5px, transparent 5px)",
               flexShrink: 0,
               margin: "2px 0",
@@ -143,7 +97,7 @@ export function SplitDetailLayout({
           />
           <div
             style={{
-              ...(expanded ? { position:"fixed", inset:"2vh 2vw", zIndex:950, boxShadow:"0 8px 36px #0f172a33" } : {height: activeHeight}),
+              ...(expanded ? { position:"fixed", inset:0, ...(windowed ? {width:"min(85vw, 1680px)",height:"fit-content",maxHeight:"85vh",margin:"auto",boxSizing:"border-box"} : {}), zIndex:950, boxShadow:"0 8px 36px #0f172a33" } : {height: activeHeight}),
 
               border: "1px solid #d9e2ef",
               borderRadius: 8,
@@ -185,7 +139,7 @@ export function SplitDetailLayout({
               </Space>
             </div>
             {(!collapsed || preserveDetail) && (
-              <div hidden={collapsed && !expanded} style={{ flex: 1, minHeight:0, overflow: "auto", padding: preserveDetail ? "0" : "10px 14px" }}>
+              <div className={windowed?"split-detail-window":undefined} hidden={collapsed && !expanded} style={{ flex: windowed?"0 1 auto":1, minHeight:0, overflow: "auto", padding: preserveDetail ? "0" : "10px 14px" }}>
                 {open && detail ? (
                   detail
                 ) : (
