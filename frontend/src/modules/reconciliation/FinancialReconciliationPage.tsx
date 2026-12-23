@@ -6,7 +6,7 @@ import { l3Api, type BankAccountDTO, type BankTxSummaryDTO, type InvoiceDTO, typ
 type Statement = { bank_account_id: number; period_ym: string; currency_code: string; opening_balance: string; closing_balance: string; status: string; evidence_file_id: number | null };
 type BankCheck = { account: BankAccountDTO; statement?: Statement; summary: BankTxSummaryDTO };
 type Data = { banks: BankCheck[]; invoices: InvoiceDTO[]; items: SubledgerItemDTO[]; tax: TaxReconPeriodDTO[] };
-type Props = { path: string; onNavigate: (path: string) => void };
+type Props = { path: string; onNavigate: (path: string) => void; embedded?: boolean };
 const root = "/finance-reconciliation";
 const pages = [
   [root, "对账总览"], [root + "/bank", "银行对账"], [root + "/receivables", "往来对账"],
@@ -43,7 +43,7 @@ function bankDifference(row: BankCheck): bigint | null {
   const outgoing = totals.filter(d => d.direction === "out").reduce((a, d) => a + units(d.total_amount), 0n);
   return units(row.statement.opening_balance) + incoming - outgoing - units(row.statement.closing_balance);
 }
-export default function FinancialReconciliationPage({ path, onNavigate }: Props) {
+export default function FinancialReconciliationPage({ path, onNavigate, embedded = false }: Props) {
   const [entities, setEntities] = useState<EntityItem[]>([]);
   const [entity, setEntity] = useState<number>();
   const [month, setMonth] = useState(currentMonth);
@@ -67,7 +67,7 @@ export default function FinancialReconciliationPage({ path, onNavigate }: Props)
     let active = true;
     setLoading(true); setData(null); setError("");
     const needBanks = view === root || view === root + "/bank";
-    const needInvoices = view === root || view === root + "/invoices";
+    const needInvoices = view === root || view === root + "/invoices" || view === root + "/business";
     const needItems = view === root || view === root + "/receivables";
     const needTax = view === root || view === root + "/monthly";
     const query = new URLSearchParams({ entity_id: String(entity), period_ym: month });
@@ -102,8 +102,8 @@ export default function FinancialReconciliationPage({ path, onNavigate }: Props)
   const bankRows = data?.banks ?? [];
   const invoiceRows = data?.invoices ?? [];
   return <div>
-    <div className="wos-page-header"><div><h1 className="wos-page-title">财务对账</h1>
-      <p className="wos-page-subtitle">按经营主体与期间核对，差异回到原业务处理。</p></div></div>
+    {!embedded && <div className="wos-page-header"><div><h1 className="wos-page-title">财务对账</h1>
+      <p className="wos-page-subtitle">按经营主体与期间核对，差异回到原业务处理。</p></div></div>}
     <div className="card" style={{ marginBottom: 16 }}>
       <div className="wos-toolbar" style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
         <label>经营主体 <select className="wos-input" value={entity ?? ""} onChange={e => setEntity(Number(e.target.value))}>
@@ -113,9 +113,9 @@ export default function FinancialReconciliationPage({ path, onNavigate }: Props)
         <label>期间 <input className="wos-input" type="month" value={month} onChange={e => setMonth(e.target.value)} /></label>
         <button className="btn" onClick={() => setRefresh(n => n + 1)}>刷新</button>
       </div>
-      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 12 }}>
+      {!embedded && <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 12 }}>
         {pages.map(([p, label]) => <button key={p} className={view === p ? "btn btn-primary" : "btn"} onClick={() => onNavigate(p)}>{label}</button>)}
-      </div>
+      </div>}
     </div>
     {error && <p role="alert">{error}</p>}
     {loading && <p>正在读取对账数据…</p>}
@@ -214,11 +214,39 @@ export default function FinancialReconciliationPage({ path, onNavigate }: Props)
             <td>{i.counterparty_name}</td><td>{i.total_amount} {i.currency_code}</td><td>{i.allocation_status ? ({ unassigned: "未分配", partial: "部分分配", assigned: "已分配", invalid: "异常" }[i.allocation_status]) : "待核实"}</td><td>{i.is_red ? "是" : "否"}</td></tr>)}
         </tbody></table><p>{link("取得发票", "/treasury/invoices-in")} {link("开具发票", "/treasury/invoices-out")}</p>
       </div>}
-      {view === root + "/business" && <div className="card"><h2>业务核对入口</h2>
-        <p>查看来源单据并处理差异。</p>
-        <p>咖啡 {link("采购入库记录", "/coffee/purchase/records")} {link("销售单", "/coffee/sales")}</p>
-        <p>会务 {link("会务清单", "/projects/exhibitions")}</p>
-      </div>}
+      {view === root + "/business" && (() => {
+        const grouped = new Map<string, { label: string; inCnt: number; outCnt: number; unassigned: number; totalUnits: bigint }>();
+        for (const inv of invoiceRows) {
+          const key = inv.business_line_id ? `业务线 #${inv.business_line_id}` : "未归属业务";
+          const cur = grouped.get(key) ?? { label: key, inCnt: 0, outCnt: 0, unassigned: 0, totalUnits: 0n };
+          if (inv.direction === "input") cur.inCnt += 1;
+          else cur.outCnt += 1;
+          if (inv.allocation_status === "unassigned" || inv.allocation_status === "invalid") cur.unassigned += 1;
+          try { cur.totalUnits += units(inv.total_amount); } catch { /* ignore */ }
+          grouped.set(key, cur);
+        }
+        const summaryRows = Array.from(grouped.values());
+        return <div className="card">
+          <h2>本期业务线票据核对</h2>
+          <p>按业务线汇总本期进/销项发票数量与价税合计，差异请直接进入对应业务台账核对。</p>
+          {summaryRows.length === 0 ? <p style={{ color: "#64748b" }}>本期暂无发票记录。</p> : (
+            <table className="wos-table">
+              <thead><tr><th>业务归属</th><th>取得发票（进项）</th><th>开具发票（销项）</th><th>未分配/异常</th><th>价税合计</th></tr></thead>
+              <tbody>
+                {summaryRows.map(r => <tr key={r.label}>
+                  <td>{r.label}</td><td>{r.inCnt} 张</td><td>{r.outCnt} 张</td><td>{r.unassigned} 张</td><td>{amount(r.totalUnits)}</td>
+                </tr>)}
+              </tbody>
+            </table>
+          )}
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 12 }}>
+            {link("咖啡采购入库", "/coffee/purchase/records")}
+            {link("咖啡销售单", "/coffee/sales")}
+            {link("会务清单", "/projects/exhibitions")}
+            {link("公共分摊发票", "/shared/invoices")}
+          </div>
+        </div>;
+      })()}
       {view === root + "/monthly" && <div className="card"><h2>月度税务与结账</h2>
         {data.tax.length === 0 ? <p>本期暂无税务对账记录。</p> : <table className="wos-table">
           <thead><tr><th>税率</th><th>应税未税销售</th><th>净开票</th><th>未开票调整</th><th>状态</th></tr></thead>

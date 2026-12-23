@@ -376,6 +376,17 @@ function AuthenticatedWorkbench({
         return <CoffeeCostProfitAnalyticsPage currentUser={user} onNotify={showToast} />;
       case "/coffee/quotation":
         return <CoffeeQuotationPage currentUser={user} onNotify={showToast} />;
+      case "/analytics/overview":
+      case "/analytics/statements":
+        return <Navigate replace to="/yct/accounting?tab=books&book=statements" />;
+      case "/analytics/project-profit":
+        return <CoffeeCostProfitAnalyticsPage currentUser={user} onNotify={showToast} />;
+      case "/analytics/inventory":
+        return <CoffeeTurnoverAnalyticsPage currentUser={user} onNotify={showToast} />;
+      case "/projects/alsvid":
+        return <Navigate replace to="/projects/alsvid/invoices" />;
+      case "/external/boundaries":
+        return <StorageArchitecturePage />;
       case "/finance/reports":
         return user.roles.some(r => ["owner", "finance_approver", "finance_clerk", "auditor", "viewer"].includes(r))
           ? <TrialBalancePage /> : <p role="alert">当前账号无财务查看权限。</p>;

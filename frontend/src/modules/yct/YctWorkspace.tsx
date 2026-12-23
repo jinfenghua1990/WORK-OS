@@ -1,5 +1,5 @@
 import { useLocation } from "react-router-dom";
-import { accountingPath, accountingTab, accountingTabs } from "./accountingTabs";
+import { accountingTab } from "./accountingTabs";
 import { useEffect, useState } from "react";
 import { Card, Select, Space, Table, Tabs, Tag } from "antd";
 import { l1Api, type EntityItem, type UserProfile } from "../../shared/api/l1";
@@ -154,7 +154,7 @@ export default function YctWorkspace({ path, currentUser, onNavigate, onNotify }
             {
               key: "monthly",
               label: "月度结算与异常",
-              children: <FinancialReconciliationPage path="/finance-reconciliation/monthly" onNavigate={onNavigate} />,
+              children: <FinancialReconciliationPage path="/finance-reconciliation/monthly" onNavigate={onNavigate} embedded />,
             },
             {
               key: "close-readiness",
@@ -213,7 +213,7 @@ export default function YctWorkspace({ path, currentUser, onNavigate, onNotify }
           {
             key: "recon-ar",
             label: "往来对账",
-            children: <FinancialReconciliationPage path="/finance-reconciliation/receivables" onNavigate={onNavigate} />,
+            children: <FinancialReconciliationPage path="/finance-reconciliation/receivables" onNavigate={onNavigate} embedded />,
           },
           {
             key: "aging",
@@ -223,7 +223,7 @@ export default function YctWorkspace({ path, currentUser, onNavigate, onNotify }
           {
             key: "recon-biz",
             label: "业务对账",
-            children: <FinancialReconciliationPage path="/finance-reconciliation/business" onNavigate={onNavigate} />,
+            children: <FinancialReconciliationPage path="/finance-reconciliation/business" onNavigate={onNavigate} embedded />,
           },
         ]}
       />
@@ -240,13 +240,7 @@ export default function YctWorkspace({ path, currentUser, onNavigate, onNotify }
       accounts: <AccountsAndPeriodsPage currentUser={currentUser} onNotify={onNotify} onNavigate={onNavigate} />,
       approvals: <ApprovalsAndClosePage currentUser={currentUser} onNotify={onNotify} onNavigate={onNavigate} />,
     };
-    return (
-      <Tabs
-        activeKey={accountingTab(search)}
-        onChange={key => onNavigate(accountingPath(key))}
-        items={accountingTabs.map(tab => ({ ...tab, children: pages[tab.key] }))}
-      />
-    );
+    return pages[accountingTab(search)];
   }
 
   if (clean === "/yct/tax") {
