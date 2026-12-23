@@ -2288,43 +2288,123 @@ def dispatch_sales_orders(
     inv_finished_acc = ledger_service.get_account_by_code(db, "1405")
     inv_non_finished_acc = None
 
-    # Pre-check: aggregate required qty per SKU across the batch and compare with warehouse stock,
-    # so every shortage is reported at once and nothing is deducted when stock is insufficient.
-    if not payload.allow_negative:
-        need: dict[int, Decimal] = {}
-        item_cache: dict[int, Item] = {}
-        for so in orders:
-            if so.dispatch_status != "pending" or str(so.id) in existing:
-                continue
+    # Pre-check: simulate date-aware FIFO across the entire batch before mutating inventory,
+    # so every shortage (including receipt_date > dispatch_date mismatches) is reported at once.
+    if not payload.allow_negative and orders:
+        pending_orders = [so for so in orders if so.dispatch_status == "pending" and str(so.id) not in existing]
+        pending_ids = [so.id for so in pending_orders]
+        lines_by_order: dict[int, list[SalesOrderLedgerLine]] = {}
+        if pending_ids:
             for ln in db.execute(
-                select(SalesOrderLedgerLine).where(SalesOrderLedgerLine.sales_order_id == so.id)
+                select(SalesOrderLedgerLine)
+                .where(SalesOrderLedgerLine.sales_order_id.in_(pending_ids))
+                .order_by(SalesOrderLedgerLine.sales_order_id, SalesOrderLedgerLine.line_no)
             ).scalars().all():
-                q = ln.actual_outbound_qty if ln.actual_outbound_qty else (ln.qty if payload.use_order_quantity else None)
-                if not q:
+                lines_by_order.setdefault(ln.sales_order_id, []).append(ln)
+
+        item_ids_needed = {ln.item_id for lns in lines_by_order.values() for ln in lns if ln.item_id}
+        item_cache: dict[int, Item] = (
+            {it.id: it for it in db.execute(select(Item).where(Item.id.in_(item_ids_needed))).scalars().all()}
+            if item_ids_needed
+            else {}
+        )
+        sku_cache: dict[str, Item | None] = {}
+        demands: list[tuple[int, date, Decimal]] = []
+        total_need: dict[int, Decimal] = {}
+
+        for so in pending_orders:
+            so_lines = lines_by_order.get(so.id, [])
+            disp_date = so.ship_date or (payload.dispatch_date if payload.sales_order_ids or payload.use_order_quantity else None)
+            if not disp_date:
+                continue
+            for ln in so_lines:
+                raw_q = ln.actual_outbound_qty if ln.actual_outbound_qty else (ln.qty if payload.use_order_quantity else None)
+                if not raw_q:
                     continue
-                it = db.execute(select(Item).where(Item.id == ln.item_id)).scalar_one_or_none() if ln.item_id else _resolve_item_by_sku(db, entity.id, ln.sku_code)
+                if so.order_status and "取消" in so.order_status:
+                    continue
+                q = Decimal(str(raw_q))
+                if q <= Decimal("0"):
+                    continue
+                if ln.item_id and ln.item_id in item_cache:
+                    it = item_cache[ln.item_id]
+                else:
+                    if ln.sku_code not in sku_cache:
+                        sku_cache[ln.sku_code] = _resolve_item_by_sku(db, entity.id, ln.sku_code)
+                    it = sku_cache[ln.sku_code]
+                    if it:
+                        item_cache[it.id] = it
                 if not it:
                     continue
-                item_cache[it.id] = it
-                need[it.id] = need.get(it.id, Decimal("0")) + Decimal(str(q))
-        shortages: list[str] = []
-        for item_id, req in need.items():
-            avail = db.scalar(
-                select(func.coalesce(func.sum(InventoryLot.remaining_qty), 0)).where(
+                demands.append((it.id, disp_date, q))
+                total_need[it.id] = total_need.get(it.id, Decimal("0")) + q
+
+        if total_need:
+            lot_rows = db.execute(
+                select(InventoryLot.item_id, InventoryLot.receipt_date, InventoryLot.remaining_qty)
+                .where(
                     InventoryLot.entity_id == entity.id,
                     InventoryLot.warehouse_id == wh.id,
-                    InventoryLot.item_id == item_id,
+                    InventoryLot.item_id.in_(set(total_need.keys())),
+                    InventoryLot.remaining_qty > 0,
+                    ~select(GoodsReceipt.id).where(
+                        InventoryLot.source_type == "goods_receipt",
+                        GoodsReceipt.id.cast(InventoryLot.source_id.type) == InventoryLot.source_id,
+                        GoodsReceipt.entity_id == entity.id,
+                        GoodsReceipt.status == "reversed",
+                    ).exists(),
                 )
-            ) or Decimal("0")
-            if Decimal(str(avail)) < req:
-                it = item_cache[item_id]
-                shortages.append(f"{it.sku_code} {it.name}: 需要 {req.normalize():f}, 库存 {Decimal(str(avail)).normalize():f}, 缺 {(req - Decimal(str(avail))).normalize():f}")
-        if shortages:
-            raise AppError(
-                "SALES_STOCK_INSUFFICIENT",
-                f"库存不足,无法出库(共 {len(shortages)} 个 SKU 缺货,未扣减任何库存):\n" + "\n".join(shortages[:20]),
-                status_code=409,
-            )
+                .order_by(InventoryLot.receipt_date.asc(), InventoryLot.id.asc())
+            ).all()
+            sim_lots: dict[int, list[list[Any]]] = {}
+            initial_total: dict[int, Decimal] = {}
+            for item_id, rec_date, rem_qty in lot_rows:
+                rem = Decimal(str(rem_qty))
+                sim_lots.setdefault(item_id, []).append([rec_date, rem])
+                initial_total[item_id] = initial_total.get(item_id, Decimal("0")) + rem
+
+            short_by_item: dict[int, Decimal] = {}
+            earliest_short_date: dict[int, date] = {}
+            date_mismatch_items: set[int] = set()
+
+            for item_id, disp_date, q in demands:
+                rem_need = q
+                lots_for_item = sim_lots.get(item_id, [])
+                for lot_entry in lots_for_item:
+                    if rem_need <= Decimal("0"):
+                        break
+                    if lot_entry[0] > disp_date or lot_entry[1] <= Decimal("0"):
+                        continue
+                    take = min(lot_entry[1], rem_need)
+                    lot_entry[1] -= take
+                    rem_need -= take
+                if rem_need > Decimal("0"):
+                    short_by_item[item_id] = short_by_item.get(item_id, Decimal("0")) + rem_need
+                    if item_id not in earliest_short_date or disp_date < earliest_short_date[item_id]:
+                        earliest_short_date[item_id] = disp_date
+                    if any(le[0] > disp_date and le[1] > Decimal("0") for le in lots_for_item):
+                        date_mismatch_items.add(item_id)
+
+            if short_by_item:
+                shortages: list[str] = []
+                for item_id, short_qty in sorted(short_by_item.items(), key=lambda kv: item_cache[kv[0]].sku_code):
+                    it = item_cache[item_id]
+                    req = total_need[item_id]
+                    tot_avail = initial_total.get(item_id, Decimal("0"))
+                    if item_id in date_mismatch_items:
+                        shortages.append(
+                            f"{it.sku_code} {it.name}: 需要 {req.normalize():f}, 仓库总库存 {tot_avail.normalize():f}, "
+                            f"按出库日({earliest_short_date[item_id]})FIFO缺 {short_qty.normalize():f}（部分批次入库日期晚于销售出库日）"
+                        )
+                    else:
+                        shortages.append(
+                            f"{it.sku_code} {it.name}: 需要 {req.normalize():f}, 库存 {tot_avail.normalize():f}, 缺 {short_qty.normalize():f}"
+                        )
+                raise AppError(
+                    "SALES_STOCK_INSUFFICIENT",
+                    f"库存不足，无法出库（共 {len(shortages)} 个 SKU 缺货，未扣减任何库存）：\n" + "\n".join(shortages[:20]),
+                    status_code=409,
+                )
 
     dispatched: list[SalesDispatch] = []
     skipped_cnt = 0
