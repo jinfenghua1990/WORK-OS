@@ -454,7 +454,7 @@ export const NAV_DOMAINS: NavDomain[] = [
           {
             path: "/yct/accounting",
             label: "会计中心",
-            subtitle: "凭证总账、历史凭证、试算表、往来核销与关账",
+            subtitle: "凭证总账、试算表、往来核销与关账",
             icon: ic(BookOutlined),
             domainKey: "yct",
             domainLabel: "业财税票",
@@ -502,14 +502,6 @@ export const NAV_DOMAINS: NavDomain[] = [
             subtitle: "制单/复核岗位强制分离审批队列及会计期间月结硬阻断清单",
             icon: ic(AuditOutlined),
             badge: 2,
-            domainKey: "yct",
-            domainLabel: "业财税票",
-          },
-          {
-            path: "/ledger/historical",
-            label: "历史凭证台账",
-            subtitle: "查询历史凭证及分录，保留来源与红字金额",
-            icon: ic(BookOutlined),
             domainKey: "yct",
             domainLabel: "业财税票",
           },

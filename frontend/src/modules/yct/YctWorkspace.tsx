@@ -7,7 +7,6 @@ import { TaxReconciliationPage } from "../treasury/TreasuryViews";
 import { AccountantPackPage } from "../treasury/AccountantPackPage";
 import FinancialReconciliationPage from "../reconciliation/FinancialReconciliationPage";
 import { AccountsAndPeriodsPage, ApprovalsAndClosePage, JournalsPage, SubledgerPage } from "../ledger/LedgerViews";
-import HistoricalVouchersPage from "../ledger/HistoricalVouchersPage";
 import TrialBalancePage from "../finance/TrialBalancePage";
 import AccountingBooksPage from "../ledger/AccountingBooksPage";
 import MonthlyBookkeepPanel from "../ledger/MonthlyBookkeepPanel";
@@ -235,7 +234,6 @@ export default function YctWorkspace({ path, currentUser, onNavigate, onNotify }
     const pages = {
       journals: <JournalsPage currentUser={currentUser} onNotify={onNotify} onNavigate={onNavigate} />,
       "monthly-bookkeep": <MonthlyBookkeepPanel onNavigate={onNavigate} />,
-      historical: <HistoricalVouchersPage currentUser={currentUser} onNotify={onNotify} />,
       books: <AccountingBooksPage />,
       trial: <TrialBalancePage />,
       subledger: <SubledgerPage currentUser={currentUser} onNotify={onNotify} onNavigate={onNavigate} />,
