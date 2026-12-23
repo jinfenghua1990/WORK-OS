@@ -27,7 +27,8 @@ def _read_from_db(db, entity_id: int, account_name: str):
     cached = _DB_CACHE.get(key)
     if cached is not None and (now - cached[0]) < _DB_CACHE_TTL:
         return cached[1]
-    exists = db.execute(text("SELECT to_regclass('public.historical_subject_snapshots')")).scalar()
+    from sqlalchemy import inspect as _sa_inspect
+    exists = _sa_inspect(db.get_bind()).has_table("historical_subject_snapshots")
     if not exists:
         return None
     row = db.execute(
