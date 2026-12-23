@@ -361,13 +361,19 @@ export default function HistoricalClassificationPanel({entity}:{entity?:number})
     voucher_id:number;period:string;voucher_no:string;line_no:number;subject_code:string;memo:string;
     category:string;status:string;business_candidates:string[];direct_invoice_ids:number[]}[]}>({total:0,summary:{},rows:[]});
   const [attributionLoading,setAttributionLoading]=useState(false);
+  const [attributionError,setAttributionError]=useState("");
   useEffect(()=>{
     if(!attributionOpen||!entity)return;
     const q=new URLSearchParams({entity_id:String(entity),offset:String((attributionPage-1)*50),limit:"50"});
     if(attributionStatus)q.set("status",attributionStatus);
     setAttributionLoading(true);
+    setAttributionError("");
     apiFetch<typeof attributionData>("/api/v1/ledger/historical/business-attribution-review?"+q)
-      .then(setAttributionData).catch(()=>setAttributionData({total:0,summary:{},rows:[]}))
+      .then(setAttributionData)
+      .catch(e=>{
+        setAttributionData({total:0,summary:{},rows:[]});
+        setAttributionError(String(e?.message||e||"业务归属复核加载失败"));
+      })
       .finally(()=>setAttributionLoading(false));
   },[attributionOpen,entity,attributionPage,attributionStatus]);
   const [payableResult,setPayableResult]=useState<{net:string;lines:{source_code:string;name:string;debit:string;credit:string;party_candidates:number[]}[] }>();
@@ -603,6 +609,7 @@ export default function HistoricalClassificationPanel({entity}:{entity?:number})
     </Modal>
     <Modal open={attributionOpen} title="历史分录业务归属核对" width="min(1200px, 95vw)" footer={null} onCancel={()=>setAttributionOpen(false)}>
       <Alert type="info" showIcon message="按分录摘要完整票号核对已有发票分配。仅凭证内其他分录引用的发票不会自动归属。"/>
+      {attributionError&&<Alert type="error" showIcon message={attributionError} style={{marginTop:8}}/>}
       <div style={{margin:"12px 0"}}>
         <Button onClick={()=>{setAttributionStatus(undefined);setAttributionPage(1)}}>全部</Button>
         {Object.entries(attributionData.summary).map(([status,count])=><Button key={status}

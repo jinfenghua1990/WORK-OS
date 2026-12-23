@@ -222,6 +222,7 @@ class InvoiceLineIn(StrictDecimalModel):
     quantity: Decimal | str | None = None
     unit_price: Decimal | str | None = None
     tax_rate: Decimal | str = Decimal("0.130000")
+    tax_treatment: Literal["taxable", "zero_rate", "exempt", "non_taxable"] | None = None
     amount_excl_tax: Decimal | str
     tax_amount: Decimal | str
 
@@ -243,6 +244,7 @@ class InvoiceLineOut(StrictDecimalModel):
     line_no: int
     item_name: str
     tax_rate: str
+    tax_treatment: str | None = None
     amount_excl_tax: str
     tax_amount: str
     total_amount: str

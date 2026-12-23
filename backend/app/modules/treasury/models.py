@@ -203,6 +203,7 @@ class InvoiceLine(Base):
     quantity: Mapped[Decimal | None] = mapped_column(Numeric(20, 6), nullable=True)
     unit_price: Mapped[Decimal | None] = mapped_column(Numeric(20, 6), nullable=True)
     tax_rate: Mapped[Decimal] = mapped_column(Numeric(10, 6), default=Decimal("0.130000"), nullable=False)
+    tax_treatment: Mapped[str | None] = mapped_column(String(24), nullable=True)
     amount_excl_tax: Mapped[Decimal] = mapped_column(Numeric(20, 4), nullable=False)
     tax_amount: Mapped[Decimal] = mapped_column(Numeric(20, 4), nullable=False)
     total_amount: Mapped[Decimal] = mapped_column(Numeric(20, 4), nullable=False)

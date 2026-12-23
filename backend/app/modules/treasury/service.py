@@ -1378,6 +1378,7 @@ def create_invoice(
                 quantity=ln.quantity,
                 unit_price=ln.unit_price,
                 tax_rate=tr,
+                tax_treatment=ln.tax_treatment,
                 amount_excl_tax=excl,
                 tax_amount=tax,
                 total_amount=line_total,

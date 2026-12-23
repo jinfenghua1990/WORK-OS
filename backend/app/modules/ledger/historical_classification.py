@@ -341,6 +341,7 @@ def business_attribution_review(vouchers, invoice_rows):
 def historical_business_attribution(entity_id: int, status: str | None = None,
         offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=200),
         _: CurrentUser = Depends(require_roles(*READ)), db: Session = Depends(get_db)):
+    from collections import Counter
     from .historical_invoice_categories import coverage_rows
     vouchers = db.scalars(select(HistoricalVoucher).where(HistoricalVoucher.entity_id == entity_id,
         HistoricalVoucher.period_ym < "2026-06").order_by(
