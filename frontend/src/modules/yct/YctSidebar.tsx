@@ -47,27 +47,28 @@ const groups: Group[] = [
   {name:"凭证管理", Icon:BookOutlined, sections:[{title:"",items:[
     link("凭证管理",accountingPath("journals"),"查看凭证","新增凭证","凭证与总分类账"),
   ]}]},
-  {name:"账簿与报表", Icon:BarChartOutlined, sections:[
-    {title:"账簿",items:[
-      link("账簿查询",books,"总账","明细账","科目余额表","科目发生额试算表"),
-    ]},
-    {title:"财务报表",items:[
-      link("财务报表",books+"&book=statements","资产负债表","利润表","现金流量表"),
-    ]},
-  ]},
+  {name:"账簿与报表", Icon:BarChartOutlined, sections:[{title:"",items:[
+    link("账簿查询",books,"总账","明细账","科目余额表","科目发生额试算表"),
+    link("财务报表",books+"&book=statements","资产负债表","利润表","现金流量表"),
+  ]}]},
   {name:"应收应付", Icon:SwapOutlined, sections:[{title:"",items:[
     account("subledger"),tab("finance","aging","应收应付账龄分析","ledger/books/aging"),
   ]}]},
-  {name:"期末与税务", Icon:AuditOutlined, sections:[
-    {title:"期末处理",items:[account("approvals"),tab("tax","pack","本月处理清单与底稿")]},
-    {title:"税务",items:[tab("tax","vat-summary","增值税与附加税底稿","treasury/vat-summary"),tab("tax","tax-recon","未开票与税务对账")]},
-  ]},
-  {name:"其他业务", Icon:ShoppingCartOutlined, sections:[
-    {title:"业务汇总",items:[link("进销存汇总表","/yct/inventory-summary","采购汇总","销售利润","库存成本")]},
-    {title:"薪酬与资产",items:[link("薪酬与五险一金","/accounting/payroll","薪酬管理","工资","社保"),link("固定资产与折旧","/accounting/fixed-assets","固定资产","折旧")]},
-    {title:"基础资料",items:[link("科目体系与期间",accountingPath("accounts"),"科目"),link("科目期初余额",books+"&book=balance&entry=opening","录入期初余额")]},
-    {title:"外部对接",items:[tab("connect","lemon-finance","柠檬云财务"),tab("connect","voucher-push-preview","凭证推送预检（只读）")]},
-  ]},
+  {name:"期末与税务", Icon:AuditOutlined, sections:[{title:"",items:[
+    account("approvals"),
+    tab("tax","pack","本月处理清单与底稿"),
+    tab("tax","vat-summary","增值税与附加税底稿","treasury/vat-summary"),
+    tab("tax","tax-recon","未开票与税务对账"),
+  ]}]},
+  {name:"其他业务", Icon:ShoppingCartOutlined, sections:[{title:"",items:[
+    link("进销存汇总表","/yct/inventory-summary","采购汇总","销售利润","库存成本"),
+    link("薪酬与五险一金","/accounting/payroll","薪酬管理","工资","社保"),
+    link("固定资产与折旧","/accounting/fixed-assets","固定资产","折旧"),
+    link("科目体系与期间",accountingPath("accounts"),"科目"),
+    link("科目期初余额",books+"&book=balance&entry=opening","录入期初余额"),
+    tab("connect","lemon-finance","柠檬云财务"),
+    tab("connect","voucher-push-preview","凭证推送预检（只读）"),
+  ]}]},
 ];
 
 export function isYctShortcut(page: string, search: string) {
