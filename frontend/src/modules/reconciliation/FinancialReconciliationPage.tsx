@@ -68,7 +68,7 @@ export default function FinancialReconciliationPage({ path, onNavigate }: Props)
     setLoading(true); setData(null); setError("");
     const needBanks = view === root || view === root + "/bank";
     const needInvoices = view === root || view === root + "/invoices";
-    const needItems = view === root + "/receivables";
+    const needItems = view === root || view === root + "/receivables";
     const needTax = view === root || view === root + "/monthly";
     const query = new URLSearchParams({ entity_id: String(entity), period_ym: month });
     async function load() {
@@ -120,13 +120,75 @@ export default function FinancialReconciliationPage({ path, onNavigate }: Props)
     {error && <p role="alert">{error}</p>}
     {loading && <p>正在读取对账数据…</p>}
     {!loading && !error && data && <>
-      {view === root && <div className="card">
-        <h2>核对入口</h2>
-        <p>银行账户 {bankRows.length} 个，余额差异 {bankRows.filter(b => bankDifference(b) !== null && bankDifference(b) !== 0n).length} 个，待核实 {bankRows.filter(b => bankDifference(b) === null).length} 个。</p>
-        <p>本期已读取发票 {invoiceRows.length} 张（每个方向最多 1000 张）。税务对账草稿 {data.tax.filter(t => t.status === "draft").length} 条。</p>
-        <p>余额算术一致仍需核实银行账面余额、未达账项与资料完整性。</p>
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>{pages.slice(1).map(([p, label]) => <span key={p}>{link(label, p)}</span>)}</div>
-      </div>}
+      {view === root && (() => {
+        const diffBanks = bankRows.filter(b => bankDifference(b) !== null && bankDifference(b) !== 0n).length;
+        const pendingBanks = bankRows.filter(b => bankDifference(b) === null).length;
+        const inCount = invoiceRows.filter(i => i.direction === "input").length;
+        const outCount = invoiceRows.filter(i => i.direction === "output").length;
+        const unassignedInv = invoiceRows.filter(i => i.allocation_status === "unassigned" || i.allocation_status === "invalid").length;
+        const openItems = data.items.filter(i => i.status === "open" || i.status === "partial");
+        const draftTax = data.tax.filter(t => t.status === "draft").length;
+        const cardStyle = {
+          flex: "1 1 200px",
+          padding: 14,
+          borderRadius: 8,
+          border: "1px solid #e5e7eb",
+          background: "#fff",
+          cursor: "pointer",
+        } as const;
+        return <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+          <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
+            <div style={cardStyle} onClick={() => onNavigate(root + "/bank")}>
+              <div style={{ fontSize: 12, color: "#64748b" }}>银行余额核对</div>
+              <div style={{ fontSize: 22, fontWeight: 700, margin: "4px 0" }}>{bankRows.length} 个账户</div>
+              <div style={{ fontSize: 12, color: diffBanks > 0 ? "#cf1322" : "#64748b" }}>
+                余额差异 {diffBanks} · 待补对账单 {pendingBanks}
+              </div>
+            </div>
+            <div style={cardStyle} onClick={() => onNavigate(root + "/invoices")}>
+              <div style={{ fontSize: 12, color: "#64748b" }}>本期发票核对</div>
+              <div style={{ fontSize: 22, fontWeight: 700, margin: "4px 0" }}>{invoiceRows.length} 张</div>
+              <div style={{ fontSize: 12, color: unassignedInv > 0 ? "#d97706" : "#64748b" }}>
+                进项 {inCount} / 销项 {outCount} · 未分配 {unassignedInv}
+              </div>
+            </div>
+            <div style={cardStyle} onClick={() => onNavigate(root + "/receivables")}>
+              <div style={{ fontSize: 12, color: "#64748b" }}>往来未核销</div>
+              <div style={{ fontSize: 22, fontWeight: 700, margin: "4px 0" }}>{openItems.length} 笔</div>
+              <div style={{ fontSize: 12, color: "#64748b" }}>点击查看应收应付明细</div>
+            </div>
+            <div style={cardStyle} onClick={() => onNavigate(root + "/monthly")}>
+              <div style={{ fontSize: 12, color: "#64748b" }}>月度税务与结账</div>
+              <div style={{ fontSize: 22, fontWeight: 700, margin: "4px 0" }}>{data.tax.length} 条记录</div>
+              <div style={{ fontSize: 12, color: draftTax > 0 ? "#d97706" : "#64748b" }}>
+                草稿待确认 {draftTax} 条
+              </div>
+            </div>
+          </div>
+
+          <div className="card">
+            <h2 style={{ marginBottom: 8 }}>本期银行账户核对概况</h2>
+            {bankRows.length === 0 ? <p style={{ color: "#64748b" }}>暂无银行账户记录。</p> : (
+              <table className="wos-table">
+                <thead><tr><th>账户</th><th>本期流水笔数</th><th>对账单期初</th><th>对账单期末</th><th>差额</th><th>核对状态</th></tr></thead>
+                <tbody>
+                  {bankRows.map(b => {
+                    const diff = bankDifference(b);
+                    return <tr key={b.account.id}>
+                      <td>{b.account.account_name}</td>
+                      <td>{b.summary.total} 笔</td>
+                      <td>{b.statement?.opening_balance ?? "—"}</td>
+                      <td>{b.statement?.closing_balance ?? "—"}</td>
+                      <td>{diff === null ? "—" : amount(diff)}</td>
+                      <td>{diff === null ? "未上传对账单/无流水" : diff === 0n ? "算术一致" : "存在差额"}</td>
+                    </tr>;
+                  })}
+                </tbody>
+              </table>
+            )}
+          </div>
+        </div>;
+      })()}
       {view === root + "/bank" && <div className="card"><h2>银行余额核对</h2>
         <p>期初 + 收入 − 支出与对账单期末余额比较。流水完整性和账面余额仍需财务核实。</p>
         <table className="wos-table"><thead><tr><th>账户</th><th>期初</th><th>期末</th><th>差额</th><th>状态</th></tr></thead><tbody>
