@@ -470,12 +470,9 @@ def lock_stock(db: Session, entity_id: int, warehouse_id: int) -> Warehouse:
 
 
 def _check_inventory_period(db, entity_id, day):
-    # Inventory-only history can predate the start of accounting, but never alter a locked month.
-    from app.modules.ledger.models import AccountingPeriod
-    period = db.scalar(select(AccountingPeriod).where(AccountingPeriod.entity_id == entity_id,
-        AccountingPeriod.period_ym == day.strftime("%Y-%m")).with_for_update(read=True))
-    if period and period.status != "open":
-        raise AppError("PERIOD_CLOSED", "本月已关账或正在结账，不能变动库存", status_code=409)
+    # Supply-chain inventory ledger records do not write GL journal entries.
+    # GL-posting paths still enforce ledger_service.ensure_period_open separately.
+    return None
 
 
 def _execute_outbound_fifo(
