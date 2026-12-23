@@ -27,6 +27,7 @@ const HistoricalVouchersPage = lazy(() => import("../modules/ledger/HistoricalVo
 const JournalsPage = lazy(() => import("../modules/ledger/LedgerViews").then(m => ({ default: m.JournalsPage })));
 const SubledgerPage = lazy(() => import("../modules/ledger/LedgerViews").then(m => ({ default: m.SubledgerPage })));
 const BankTransactionsPage = lazy(() => import("../modules/treasury/BankTransactionsPage").then(m => ({ default: m.BankTransactionsPage })));
+const ReconciliationHubPage = lazy(() => import("../modules/treasury/ReconciliationHubPage"));
 const OperatingExpensesPage = lazy(() => import("../modules/treasury/TreasuryViews").then(m => ({ default: m.OperatingExpensesPage })));
 const PersonalAdvancesPage = lazy(() => import("../modules/treasury/TreasuryViews").then(m => ({ default: m.PersonalAdvancesPage })));
 const TaxReconciliationPage = lazy(() => import("../modules/treasury/TreasuryViews").then(m => ({ default: m.TaxReconciliationPage })));
@@ -291,6 +292,7 @@ function AuthenticatedWorkbench({
         : currentItem.path;
     switch (routePath) {
       case "/":
+      case "/cockpit":
         return <CockpitPage onNavigate={goPath} />;
       case "/foundation/master-data":
         return <MasterDataPage onNotify={showToast} />;
@@ -316,6 +318,8 @@ function AuthenticatedWorkbench({
         return <SubledgerPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       case "/ledger/accounts":
         return <AccountsAndPeriodsPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
+      case "/treasury/reconcile-hub":
+        return <ReconciliationHubPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       case "/treasury/bank":
         return <BankTransactionsPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       case "/treasury/expenses":
@@ -489,7 +493,7 @@ function AuthenticatedWorkbench({
         <div className="wos-top-controls">
           {user.roles.some(r=>["owner","finance_approver","finance_clerk","ops_clerk"].includes(r))&&<InvoiceTasks key={user.id} finance={user.roles.some(r=>["owner","finance_approver","finance_clerk"].includes(r))}/>}
           <BuildUpdateNotice />
-          {user.roles.includes("owner") && <DatabaseCapacityNotice onNavigate={() => goPath("/cockpit")} />}
+          {user.roles.includes("owner") && <DatabaseCapacityNotice onNavigate={() => goPath("/")} />}
           <button className="wos-search-trigger" onClick={() => setCmdOpen(true)}>
             <SearchOutlined />
             <span>搜索</span>

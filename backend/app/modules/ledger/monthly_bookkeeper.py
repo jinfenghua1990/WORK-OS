@@ -773,7 +773,7 @@ def preview_monthly_bookkeep(
             f"期间 {period_ym} 尚未结束（今日 {today.isoformat()}）",
             1,
             "本月尚未到月末，发票与银行流水可能仍在陆续发生，建议月底补齐单据后再正式过账与关账。",
-            "/yct/finance?tab=bank",
+            "/treasury/bank",
             "查看流水",
         )
 
@@ -892,7 +892,7 @@ def preview_monthly_bookkeep(
                 f"{period_ym} 暂无未入账银行流水",
                 0,
                 "请确认本月银行对账单是否已导入（如本月确无公户收付可忽略）。",
-                "/yct/finance?tab=bank",
+                "/treasury/bank",
                 "导入流水",
             )
         else:
@@ -905,7 +905,7 @@ def preview_monthly_bookkeep(
                     f"银行流水最晚仅到 {max_tx_date.isoformat()}",
                     len(bank_rows),
                     f"距月末（{end.isoformat()}）超过 10 天，请确认月末是否有遗漏未导入的银行流水。",
-                    "/yct/finance?tab=bank",
+                    "/treasury/bank",
                     "核对流水",
                 )
 
@@ -928,7 +928,7 @@ def preview_monthly_bookkeep(
         is_bank = "银行流水" in message
         _add_issue("source_" + ("bank" if is_bank else "input" if "进项" in message else "output"),
                    "confirm", "原始单据", message, 1, "请核对原始单据覆盖期间，避免漏记。",
-                   "/yct/finance?tab=bank" if is_bank else "/yct/invoices", "核对资料")
+                   "/treasury/bank" if is_bank else "/yct/invoices", "核对资料")
 
     red_warnings: list[str] = []
     valid_inputs = _filter_red_blue_pairs(input_all, "进项", skipped_invoices, red_warnings)
@@ -1039,7 +1039,7 @@ def preview_monthly_bookkeep(
             f"有 {len(unalloc_inv_ids)} 张发票尚未分配业务线",
             len(unalloc_inv_ids),
             f"发票 ID：{', '.join('#' + str(x) for x in unalloc_inv_ids[:6])}。请先完成项目分类分配。",
-            "/yct/invoices?tab=assign",
+            "/treasury/invoices-assignment",
             "前往分配",
         )
     if no_items_inv_ids:
@@ -1050,7 +1050,7 @@ def preview_monthly_bookkeep(
             f"有 {len(no_items_inv_ids)} 张发票缺少商品/服务明细",
             len(no_items_inv_ids),
             f"发票 ID：{', '.join('#' + str(x) for x in no_items_inv_ids[:6])}，无法判断入账科目，请补充明细或手工指定科目。",
-            "/yct/invoices?tab=input",
+            "/treasury/invoices-in",
             "补充明细",
         )
     if missing_acc_invs:
@@ -1064,7 +1064,7 @@ def preview_monthly_bookkeep(
                 f"{x['counterparty_name']}（¥{_fmt(_dec(x['total_amount']))} · {'/'.join(inv_items[int(x['id'])][:1])}）"
                 for x in missing_acc_invs[:4]
             ),
-            "/yct/invoices?tab=input",
+            "/treasury/invoices-in",
             "指定科目",
             amount=sum((_dec(x["total_amount"]) for x in missing_acc_invs), ZERO),
         )
@@ -1339,7 +1339,7 @@ def preview_monthly_bookkeep(
             f"有 {len(bank_unalloc_rows)} 笔银行流水尚未分配业务线",
             len(bank_unalloc_rows),
             f"流水 ID：{', '.join('#' + str(x['id']) for x in bank_unalloc_rows[:6])}，请先完成业务线归属。",
-            "/yct/finance?tab=bank",
+            "/treasury/bank",
             "前往归属",
             amount=sum((_dec(x["amount"]) for x in bank_unalloc_rows), ZERO),
         )
@@ -1354,7 +1354,7 @@ def preview_monthly_bookkeep(
             f"金额与上期社保不一致{base_hint}：" + "；".join(
                 f"#{x['id']}（{x['tx_date']} ¥{_fmt(_dec(x['amount']))}）" for x in bank_tips_review_rows[:4]
             ) + "。请核对缴税/社保回单并指定科目，避免误入税金及附加。",
-            "/yct/finance?tab=bank",
+            "/treasury/bank",
             "指定科目",
             amount=sum((_dec(x["amount"]) for x in bank_tips_review_rows), ZERO),
         )
@@ -1368,7 +1368,7 @@ def preview_monthly_bookkeep(
             "；".join(
                 f"#{x['id']} {x['counterparty_raw']}（¥{_fmt(_dec(x['amount']))}）" for x in bank_inflow_review_rows[:4]
             ) + "。请确认是客户预收(2203)、个人借款(2241)还是其他收入并指定科目。",
-            "/yct/finance?tab=bank",
+            "/treasury/bank",
             "确认收款科目",
             amount=sum((_dec(x["amount"]) for x in bank_inflow_review_rows), ZERO),
         )
@@ -1382,7 +1382,7 @@ def preview_monthly_bookkeep(
             "；".join(
                 f"#{x['id']} {x['counterparty_raw']}（¥{_fmt(_dec(x['amount']))}）" for x in bank_outflow_review_rows[:4]
             ) + "。请确认是预付/付应付货款(2202)、会务预付还是费用支出并指定科目。",
-            "/yct/finance?tab=bank",
+            "/treasury/bank",
             "确认付款科目",
             amount=sum((_dec(x["amount"]) for x in bank_outflow_review_rows), ZERO),
         )
@@ -1396,7 +1396,7 @@ def preview_monthly_bookkeep(
             "；".join(
                 f"#{x['id']} {x['counterparty_raw']}（¥{_fmt(_dec(x['amount']))}）" for x in bank_owner_repay_rows[:3]
             ) + "。已按其他应付款冲减生成草稿，请核对是否属实。",
-            "/yct/finance?tab=bank",
+            "/treasury/bank",
             "核对流水",
             amount=sum((_dec(x["amount"]) for x in bank_owner_repay_rows), ZERO),
         )
@@ -1410,7 +1410,7 @@ def preview_monthly_bookkeep(
             "；".join(
                 f"#{x['id']}（{x['tx_date']} ¥{_fmt(_dec(x['amount']))}）" for x in bank_tax_est_rows[:3]
             ) + "。如实际为增值税/个税/工会经费，请前往银行流水改选对应税费科目。",
-            "/yct/finance?tab=bank",
+            "/treasury/bank",
             "核对税种",
             amount=sum((_dec(x["amount"]) for x in bank_tax_est_rows), ZERO),
         )
@@ -1578,7 +1578,7 @@ def preview_monthly_bookkeep(
             f"有 {pending_spec_count} 张增值税专票尚未在系统标记认证（税额 ¥{_fmt(pending_spec_tax)}）",
             pending_spec_count,
             mode_desc,
-            "/yct/invoices?tab=input",
+            "/treasury/invoices-in",
             "查看专票",
             amount=pending_spec_tax,
         )
@@ -1592,7 +1592,7 @@ def preview_monthly_bookkeep(
             "；".join(
                 f"{x['counterparty_name']}（不含税 ¥{_fmt(_dec(x['amount_excl_tax']))}）" for x in fixed_asset_candidates[:3]
             ) + "。如需资本化入 1601 固定资产，请在进项发票指定科目并同步调整下月折旧。",
-            "/yct/invoices?tab=input",
+            "/treasury/invoices-in",
             "复核资产",
             amount=sum((_dec(x["amount_excl_tax"]) for x in fixed_asset_candidates), ZERO),
         )
@@ -1743,7 +1743,7 @@ def preview_monthly_bookkeep(
             "本月未匹配到银行社保扣款流水",
             1,
             f"上期社保扣款基数为 ¥{_fmt(prior_tpl['social_pay_total'])}，本月未发现对应扣款，请确认是否漏导银行流水或社保已跨月扣缴。",
-            "/yct/finance?tab=bank",
+            "/treasury/bank",
             "核对流水",
             amount=prior_tpl["social_pay_total"],
         )

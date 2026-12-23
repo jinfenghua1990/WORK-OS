@@ -183,7 +183,7 @@ def get_close_readiness(db: Session, entity_id: int, period_ym: str) -> dict:
         unclaimed_bank_count,
         "warning",
         f"当期有 {unclaimed_bank_count} 笔银行流水尚未认领或关联记账凭证。" if unclaimed_bank_count else "当期银行流水已全部处理。",
-        "/yct/finance?tab=bank",
+        "/treasury/bank",
     )
 
     # 6. Overdue open subledger items

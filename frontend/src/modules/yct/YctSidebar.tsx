@@ -150,7 +150,7 @@ export function YctSidebar({go}: {go:(path:string)=>void}) {
             {items.map(({label,path})=>{
               const offline=missing.includes(path);
               const isTodoItem = path === TODO_BOOKKEEP_PATH;
-              return <button key={path} disabled={offline} title={offline?"本地服务尚未加载对应接口":label}
+              return <button key={path} title={offline?"本地接口待刷新，点击仍可进入页面":label}
                 aria-current={menuSelected===path?"page":undefined} onClick={()=>{setQuery("");go(sidebarTarget(path));}}>
                 <span className="yct-label">{label}</span>
                 {offline ? <small>待更新</small>

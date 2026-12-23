@@ -433,6 +433,9 @@ export default function LemonInvoicePage({
   const [lines, setLines] = useState<InvoiceLineItem[]>(initialSheetLines);
   const [checkedIds, setCheckedIds] = useState<string[]>([]);
   const [buyerMoreOpen, setBuyerMoreOpen] = useState(true);
+  const [specialBizType, setSpecialBizType] = useState<string | undefined>(undefined);
+  const [diffTaxMode, setDiffTaxMode] = useState<string | undefined>(undefined);
+  const [reducedTaxMode, setReducedTaxMode] = useState<string | undefined>(undefined);
   const [contracts, setContracts] = useState<ContractOption[]>([]);
   const [contractsError, setContractsError] = useState<string>("");
   const [selectedContractId, setSelectedContractId] = useState<number | undefined>(undefined);
@@ -1298,15 +1301,62 @@ export default function LemonInvoicePage({
                     </Space>
                     <Space size={6}>
                       <span style={{ fontSize: 13, color: "#374151" }}>特定业务：</span>
-                      <Select size="small" disabled placeholder="非必选" style={{ width: 96 }} options={[]} />
+                      <Select
+                        size="small"
+                        allowClear
+                        placeholder="非必选"
+                        style={{ width: 118 }}
+                        value={specialBizType}
+                        onChange={(v) => {
+                          setSpecialBizType(v);
+                          invalidatePreview();
+                        }}
+                        options={[
+                          { value: "building", label: "建筑服务" },
+                          { value: "real_estate_lease", label: "不动产租赁" },
+                          { value: "real_estate_sale", label: "不动产销售" },
+                          { value: "cargo_transport", label: "货物运输服务" },
+                          { value: "passenger_transport", label: "旅客运输服务" },
+                          { value: "agri_purchase", label: "农产品收购" },
+                        ]}
+                      />
                     </Space>
                     <Space size={6}>
                       <span style={{ fontSize: 13, color: "#374151" }}>差额征税：</span>
-                      <Select size="small" disabled placeholder="非必选" style={{ width: 96 }} options={[]} />
+                      <Select
+                        size="small"
+                        allowClear
+                        placeholder="非必选"
+                        style={{ width: 118 }}
+                        value={diffTaxMode}
+                        onChange={(v) => {
+                          setDiffTaxMode(v);
+                          invalidatePreview();
+                        }}
+                        options={[
+                          { value: "full", label: "全额开票" },
+                          { value: "diff_deduct", label: "差额开票" },
+                        ]}
+                      />
                     </Space>
                     <Space size={6}>
                       <span style={{ fontSize: 13, color: "#374151" }}>减按征税：</span>
-                      <Select size="small" disabled placeholder="非必选" style={{ width: 96 }} options={[]} />
+                      <Select
+                        size="small"
+                        allowClear
+                        placeholder="非必选"
+                        style={{ width: 124 }}
+                        value={reducedTaxMode}
+                        onChange={(v) => {
+                          setReducedTaxMode(v);
+                          invalidatePreview();
+                        }}
+                        options={[
+                          { value: "1.5pct", label: "减按 1.5% 征收" },
+                          { value: "1.0pct", label: "减按 1% 征收" },
+                          { value: "0.5pct", label: "减按 0.5% 征收" },
+                        ]}
+                      />
                     </Space>
                   </Space>
 
@@ -2158,16 +2208,26 @@ export default function LemonInvoicePage({
             )}
             <Button
               loading={draftBusy}
-              disabled={!status?.ready || !remotePreview}
-              onClick={() => void handleSaveRemoteDraft()}
+              onClick={() => {
+                if (!status?.ready || !remotePreview) {
+                  setPreviewOpen(false);
+                  setFormError("正式开票通道尚未接通柠檬云远程草稿，已支持点击「保存本地草稿」或前往「设置」查看接入诊断。");
+                  return;
+                }
+                void handleSaveRemoteDraft();
+              }}
             >
               推送柠檬云草稿
             </Button>
             <Button onClick={handleSaveLocalDraft}>保存本地草稿</Button>
             <Button
               type="primary"
-              disabled={!status?.ready || !canFormalIssue || !remotePreview}
               onClick={() => {
+                if (!status?.ready || !canFormalIssue || !remotePreview) {
+                  setPreviewOpen(false);
+                  void handleClickIssueButton();
+                  return;
+                }
                 setPreviewOpen(false);
                 setConfirmInput("");
                 setConfirmOpen(true);

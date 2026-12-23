@@ -1,4 +1,4 @@
-import { useLocation } from "react-router-dom";
+import { Navigate, useLocation } from "react-router-dom";
 import { accountingTab } from "./accountingTabs";
 import { useEffect, useState } from "react";
 import { Card, Select, Space, Table, Tabs, Tag } from "antd";
@@ -146,10 +146,14 @@ export default function YctWorkspace({ path, currentUser, onNavigate, onNotify }
   }
 
   if (clean === "/yct/overview") {
+    if (tab === "coffee-profit") {
+      return <Navigate replace to="/coffee/analytics/profit" />;
+    }
+    const activeOverviewTab = tab === "close-readiness" ? "close-readiness" : "monthly";
     return (
       <Space direction="vertical" size="middle" style={{ display: "flex" }}>
         <Tabs
-          activeKey={tab || "monthly"} onChange={switchTab}
+          activeKey={activeOverviewTab} onChange={switchTab}
           items={[
             {
               key: "monthly",
@@ -168,10 +172,14 @@ export default function YctWorkspace({ path, currentUser, onNavigate, onNotify }
   }
 
   if (clean === "/yct/invoices") {
+    if (tab === "input") return <Navigate replace to="/treasury/invoices-in" />;
+    if (tab === "output") return <Navigate replace to="/treasury/invoices-out" />;
+    if (tab === "assign") return <Navigate replace to="/treasury/invoices-assignment" />;
+    const activeInvTab = tab === "lemon-sync" ? "lemon-sync" : "anomalies";
     return (
       <Space direction="vertical" size="middle" style={{ display: "flex" }}>
         <Tabs
-          activeKey={tab || "anomalies"} onChange={switchTab}
+          activeKey={activeInvTab} onChange={switchTab}
           items={[
             {
               key: "anomalies",
@@ -206,9 +214,13 @@ export default function YctWorkspace({ path, currentUser, onNavigate, onNotify }
   }
 
   if (clean === "/yct/finance") {
+    if (tab === "bank") return <Navigate replace to="/treasury/bank" />;
+    if (tab === "expenses") return <Navigate replace to="/treasury/expenses" />;
+    if (tab === "advances") return <Navigate replace to="/treasury/advances" />;
+    const activeFinTab = tab === "aging" || tab === "recon-biz" ? tab : "recon-ar";
     return (
       <Tabs
-        activeKey={tab || "recon-ar"} onChange={switchTab}
+        activeKey={activeFinTab} onChange={switchTab}
         items={[
           {
             key: "recon-ar",
@@ -244,9 +256,10 @@ export default function YctWorkspace({ path, currentUser, onNavigate, onNotify }
   }
 
   if (clean === "/yct/tax") {
+    const activeTaxTab = tab === "vat-summary" || tab === "pack" ? tab : "tax-recon";
     return (
       <Tabs
-        activeKey={tab || "tax-recon"} onChange={switchTab}
+        activeKey={activeTaxTab} onChange={switchTab}
         items={[
           {
             key: "vat-summary",
@@ -268,9 +281,13 @@ export default function YctWorkspace({ path, currentUser, onNavigate, onNotify }
     );
   }
 
+  const activeConnectTab =
+    tab === "voucher-push-preview" || tab === "parallel-test" || tab === "historical-backfill"
+      ? tab
+      : "lemon-finance";
   return (
     <Tabs
-      activeKey={tab || "lemon-finance"} onChange={switchTab}
+      activeKey={activeConnectTab} onChange={switchTab}
       items={[
         {
           key: "lemon-finance",

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Alert, Button, Card, Col, Input, Row, Select, Space, Statistic, Table, Tag } from "antd";
+import { Alert, Button, Card, Col, Input, Modal, Row, Select, Space, Statistic, Table, Tag } from "antd";
 import { apiFetch } from "../../shared/api/client";
 import { l1Api, type EntityItem } from "../../shared/api/l1";
 
@@ -62,6 +62,18 @@ export default function VoucherPushPreviewPanel() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string>();
   const [data, setData] = useState<PushPreviewResult>();
+  const [pushModalOpen, setPushModalOpen] = useState(false);
+
+  const exportReadyJson = () => {
+    if (!data) return;
+    const blob = new Blob([JSON.stringify(data.rows.filter((r) => r.ready), null, 2)], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `voucher-push-ready-${data.period_ym}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
 
   useEffect(() => {
     let active = true;
@@ -129,11 +141,47 @@ export default function VoucherPushPreviewPanel() {
           <Button type="primary" loading={loading} disabled={!entityId} onClick={runPreview}>
             执行只读预检
           </Button>
-          <Button disabled title="待确认科目映射及开启草稿写入授权后开放">
-            推送草稿至柠檬云（未启用）
+          <Button
+            onClick={() => {
+              if (!data && entityId) void runPreview();
+              setPushModalOpen(true);
+            }}
+          >
+            推送草稿 / 导出就绪清单
           </Button>
         </Space>
       </Card>
+
+      <Modal
+        open={pushModalOpen}
+        title="推送草稿至柠檬云 · 状态与导出"
+        onCancel={() => setPushModalOpen(false)}
+        footer={[
+          <Button key="close" onClick={() => setPushModalOpen(false)}>
+            关闭
+          </Button>,
+          <Button key="export" type="primary" disabled={!data || data.ready === 0} onClick={exportReadyJson}>
+            导出就绪凭证 JSON ({data?.ready ?? 0} 张)
+          </Button>,
+        ]}
+      >
+        <Space direction="vertical" size="small" style={{ display: "flex" }}>
+          <Alert
+            type="info"
+            showIcon
+            message={data?.push_enabled ? "柠檬云草稿写入通道已开启" : "当前处于安全只读保护模式（未开启柠檬云远端写入）"}
+            description="本系统已正式接管日常做账，历史柠檬云账套保持只读核对；如需核对或备份，可直接导出当前期间满足映射条件的就绪凭证清单。"
+          />
+          {data && (
+            <div>
+              期间 <strong>{data.period_ym}</strong>：共 <strong>{data.total}</strong> 张凭证，就绪{" "}
+              <strong style={{ color: "#389e0d" }}>{data.ready}</strong> 张，阻断{" "}
+              <strong style={{ color: data.blocked > 0 ? "#cf1322" : undefined }}>{data.blocked}</strong> 张（未映射科目{" "}
+              {data.unmapped_accounts.length} 个）。
+            </div>
+          )}
+        </Space>
+      </Modal>
 
       {error && <Alert type="error" showIcon message={error} />}
 

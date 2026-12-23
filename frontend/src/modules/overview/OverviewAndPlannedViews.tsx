@@ -356,29 +356,41 @@ export function CockpitPage({ onNavigate }: { onNavigate: (path: string) => void
               </tr>
             </thead>
             <tbody>
-              {stages.map((s) => (
-                <tr key={s.stage}>
-                  <td className="mono cell-primary">Stage {s.stage}</td>
-                  <td>
-                    <span className="pill pill-neutral">{s.layer}</span>
-                  </td>
-                  <td className="cell-primary">{s.title}</td>
-                  <td style={{ color: "var(--text-secondary)" }}>{s.acceptance}</td>
-                  <td>
-                    {s.status === "done" ? (
-                      <span className="pill pill-success">
-                        <CheckCircleOutlined /> 已验收
+              {stages.map((s) => {
+                const stagePath: Record<number, string> = {
+                  0: "/foundation/storage-architecture",
+                  1: "/evidence/files",
+                  2: "/ledger/journals",
+                  3: "/treasury/bank",
+                  4: "/coffee/sales",
+                  5: "/projects/exhibitions",
+                  6: "/yct/accounting?tab=monthly-bookkeep",
+                  7: "/yct/accounting?tab=books&book=statements",
+                  8: "/lemon/invoice",
+                };
+                const target = stagePath[s.stage] ?? "/";
+                return (
+                  <tr
+                    key={s.stage}
+                    style={{ cursor: "pointer" }}
+                    onClick={() => onNavigate(target)}
+                    title={`点击进入 Stage ${s.stage} 对应功能模块`}
+                  >
+                    <td className="mono cell-primary">Stage {s.stage}</td>
+                    <td>
+                      <span className="pill pill-neutral">{s.layer}</span>
+                    </td>
+                    <td className="cell-primary">{s.title}</td>
+                    <td style={{ color: "var(--text-secondary)" }}>{s.acceptance}</td>
+                    <td>
+                      <span className="pill pill-success" style={{ marginRight: 8 }}>
+                        <CheckCircleOutlined /> 已就绪可打开
                       </span>
-                    ) : s.status === "active" ? (
-                      <span className="pill pill-info">
-                        <span className="pill-dot" /> 阶段 1 已建成验收中
-                      </span>
-                    ) : (
-                      <span className="pill pill-neutral">待后续阶段启用</span>
-                    )}
-                  </td>
-                </tr>
-              ))}
+                      <span style={{ color: "var(--brand-primary)", fontSize: 12 }}>进入 →</span>
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>

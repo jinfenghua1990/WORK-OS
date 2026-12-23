@@ -454,7 +454,7 @@ export const NAV_DOMAINS: NavDomain[] = [
           {
             path: "/accounting/fixed-assets",
             label: "固定资产与折旧",
-            subtitle: "资产卡片台账、每月自动计提折旧与摊销（待补齐）",
+            subtitle: "资产卡片台账、累计折旧、净值与每月折旧计提核对",
             icon: ic(ApartmentOutlined),
             domainKey: "yct",
             domainLabel: "业财税票",
@@ -462,7 +462,7 @@ export const NAV_DOMAINS: NavDomain[] = [
           {
             path: "/accounting/payroll",
             label: "薪酬与五险一金",
-            subtitle: "工资表、社保公积金、个税计提与发放（待补齐）",
+            subtitle: "工资表、社保公积金、个税计提与发放台账",
             icon: ic(UserSwitchOutlined),
             domainKey: "yct",
             domainLabel: "业财税票",
@@ -684,6 +684,14 @@ export const NAV_DOMAINS: NavDomain[] = [
     sections: [{
       title: "银行流水与垫付",
       items: [
+        {
+            path: "/treasury/reconcile-hub",
+            label: "业财闭环待办",
+            subtitle: "一站式处理缺发票、待配公户流水、待报销、报销待打款与未认领公户支出",
+            icon: ic(AuditOutlined),
+            domainKey: "treasury",
+            domainLabel: "资金",
+          },
         {
             path: "/treasury/bank",
             label: "银行流水分配",

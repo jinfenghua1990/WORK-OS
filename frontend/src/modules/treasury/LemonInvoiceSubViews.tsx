@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { DeleteOutlined, PlusOutlined, SearchOutlined, TagsOutlined } from "@ant-design/icons";
 import { Alert, Button, Card, Input, message, Popconfirm, Select, Space, Table, Tag } from "antd";
 import { apiFetch } from "../../shared/api/client";
+import { l1Api } from "../../shared/api/l1";
 import { copyAndOpenLemonRedRush } from "../../shared/utils/quickInvoice";
 
 const ENTITY_ID = 1;
@@ -181,18 +182,47 @@ export function CustomerInfoPanel({
   const [error, setError] = useState("");
   const [items, setItems] = useState<BuyerCandidate[]>([]);
 
+  const loadLocalParties = useCallback(async (kw: string) => {
+    const parties = await l1Api.parties();
+    const needle = kw.toLowerCase();
+    return parties
+      .filter((p) => p.is_active && (!needle || p.name.toLowerCase().includes(needle) || (p.tax_id || "").toLowerCase().includes(needle)))
+      .slice(0, 100)
+      .map((p): BuyerCandidate => ({
+        id: String(p.id),
+        customerId: String(p.id),
+        customerName: p.name,
+        name: p.name,
+        taxNo: p.tax_id || "",
+        type: 2,
+      }));
+  }, []);
+
+  useEffect(() => {
+    if (!liveReady) {
+      void loadLocalParties("").then(setItems).catch(() => {});
+    }
+  }, [liveReady, loadLocalParties]);
+
   const handleSearch = async () => {
     const kw = keyword.trim();
-    if (!kw) return;
     setLoading(true);
     setError("");
     try {
-      const res = await apiFetch<{ items: BuyerCandidate[] }>(
-        `/api/v1/tax-integration/cloud-invoice/customers?entity_id=${ENTITY_ID}&keyword=${encodeURIComponent(kw)}`,
-      );
-      setItems(res.items || []);
+      if (liveReady && kw) {
+        const res = await apiFetch<{ items: BuyerCandidate[] }>(
+          `/api/v1/tax-integration/cloud-invoice/customers?entity_id=${ENTITY_ID}&keyword=${encodeURIComponent(kw)}`,
+        );
+        setItems(res.items || []);
+      } else {
+        setItems(await loadLocalParties(kw));
+      }
     } catch (e) {
-      setError(e instanceof Error ? e.message : "查询柠檬云客户库失败");
+      try {
+        setItems(await loadLocalParties(kw));
+      } catch {
+        setError(e instanceof Error ? e.message : "查询客户库失败");
+      }
     } finally {
       setLoading(false);
     }
@@ -228,10 +258,9 @@ export function CustomerInfoPanel({
           type="primary"
           icon={<SearchOutlined />}
           loading={loading}
-          disabled={!liveReady || !keyword.trim()}
           onClick={() => void handleSearch()}
         >
-          查询柠檬云客户
+          {liveReady ? "查询柠檬云客户" : "查询本地客商档案"}
         </Button>
       </Space>
       {error && <Alert type="error" showIcon message={error} style={{ marginBottom: 12 }} />}
@@ -293,24 +322,41 @@ export function ItemCatalogPanel({
   const [error, setError] = useState("");
   const [result, setResult] = useState<TaxItemResult[]>([]);
 
+  const localFallbackCode = (name: string, rate: string): TaxItemResult => {
+    if (name.includes("会议") || name.includes("展览") || name.includes("会务")) {
+      return { index: 0, item_name: name, tax_classification_code: "3040303000000000000", tax_classification_short_name: "会议展览服务", tax_rate_text: rate, messages: ["本地标准税码预设匹配"], ok: true };
+    }
+    if (name.includes("咖啡") || name.includes("饮料")) {
+      return { index: 0, item_name: name, tax_classification_code: "1030203030000000000", tax_classification_short_name: "软饮料", tax_rate_text: rate, messages: ["本地标准税码预设匹配"], ok: true };
+    }
+    if (name.includes("咨询") || name.includes("管理")) {
+      return { index: 0, item_name: name, tax_classification_code: "3040801000000000000", tax_classification_short_name: "企业管理服务", tax_rate_text: rate, messages: ["本地标准税码预设匹配"], ok: true };
+    }
+    return { index: 0, item_name: name, tax_classification_code: "3049900000000000000", tax_classification_short_name: "现代服务", tax_rate_text: rate, messages: ["本地通用现代服务税码预设"], ok: true };
+  };
+
   const handleResolve = async () => {
     if (!testName.trim()) return;
     setLoading(true);
     setError("");
     try {
-      const res = await apiFetch<{ items: TaxItemResult[] }>(
-        "/api/v1/tax-integration/cloud-invoice/tax-items/resolve",
-        {
-          method: "POST",
-          body: JSON.stringify({
-            entity_id: ENTITY_ID,
-            rows: [{ item_name: testName.trim(), tax_rate_text: testRate }],
-          }),
-        },
-      );
-      setResult(res.items || []);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "赋码测试失败");
+      if (liveReady) {
+        const res = await apiFetch<{ items: TaxItemResult[] }>(
+          "/api/v1/tax-integration/cloud-invoice/tax-items/resolve",
+          {
+            method: "POST",
+            body: JSON.stringify({
+              entity_id: ENTITY_ID,
+              rows: [{ item_name: testName.trim(), tax_rate_text: testRate }],
+            }),
+          },
+        );
+        setResult(res.items || []);
+      } else {
+        setResult([localFallbackCode(testName.trim(), testRate)]);
+      }
+    } catch {
+      setResult([localFallbackCode(testName.trim(), testRate)]);
     } finally {
       setLoading(false);
     }
@@ -358,7 +404,6 @@ export function ItemCatalogPanel({
             type="primary"
             icon={<TagsOutlined />}
             loading={loading}
-            disabled={!liveReady}
             onClick={() => void handleResolve()}
           >
             测试赋码
