@@ -2423,7 +2423,14 @@ body,
 .sales-lines-heading .inline-column-settings > div:last-child > .card {
   top: auto !important; bottom: 32px; max-height: min(380px, 48dvh) !important;
 }
-.coffee-sales-page .wos-table :is(th, td) { padding: 6px 10px; }
+.coffee-sales-page .sales-summary { font-size: var(--wos-size-caption); white-space: nowrap; }
+.coffee-sales-page .wos-table :is(th, td) {
+  padding: 4px 8px;
+  font-size: var(--wos-size-caption);
+  line-height: 1.35;
+  height: 28px;
+  white-space: nowrap;
+}
 .coffee-sales-page .wos-table tr.selected-row { background: #e6f2ff; }
 .coffee-sales-page .wos-table tr.selected-row td:first-child { box-shadow: inset 3px 0 #3567d6; }
 
@@ -2460,3 +2467,10 @@ body,
 .receipt-list-table .ant-table-tbody > tr > td { white-space: nowrap; }
 .receipt-list-table .ant-table-tbody > tr > td { overflow: hidden; text-overflow: ellipsis; }
 .receipt-list-table .ant-table-thead > tr > th .diy-col-title { overflow: hidden; text-overflow: ellipsis; }
+
+.payroll-selected-row > td { background: #e6efff !important; }
+.payroll-split { display:flex; flex-direction:column; height:max(480px, calc(100vh - 360px)); min-height:0; gap:8px; }
+.payroll-split > .ant-card:first-child { flex:65 1 0; min-height:0; display:flex; flex-direction:column; }
+.payroll-split > .ant-card:last-child { flex:35 1 0; min-height:0; display:flex; flex-direction:column; }
+.payroll-split > .ant-card > .ant-card-head { flex:none; }
+.payroll-split > .ant-card > .ant-card-body { flex:1; min-height:0; overflow:auto; }

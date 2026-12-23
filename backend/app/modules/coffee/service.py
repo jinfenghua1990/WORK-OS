@@ -2411,6 +2411,29 @@ def serialize_sales_dispatches(db: Session, rows: list[SalesDispatch]) -> list[S
     ]
 
 
+def _infer_platform(platform: str, shop_name: str) -> str:
+    if platform and platform.strip():
+        return platform.strip()
+    s = (shop_name or "").strip()
+    upper = s.upper()
+    for prefix, label in (
+        ("PDD-", "拼多多"),
+        ("TM-", "天猫"),
+        ("TB-", "淘宝"),
+        ("DY-", "抖音"),
+        ("JD-", "京东"),
+        ("京喜-", "京喜"),
+        ("得物-", "得物"),
+        ("XHS-", "小红书"),
+        ("小红书-", "小红书"),
+        ("WX-", "微信"),
+        ("1688-", "1688"),
+    ):
+        if upper.startswith(prefix.upper()):
+            return label
+    return ""
+
+
 def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[SalesOrderLedgerOut]:
     if not rows:
         return []
@@ -2544,7 +2567,7 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
             id=r.id,
             entity_id=r.entity_id,
             order_no=r.order_no,
-            platform=r.platform,
+            platform=_infer_platform(r.platform, r.shop_name or str(r.raw_31_json.get("销售渠道") or "").strip()),
             shop_name=r.shop_name or str(r.raw_31_json.get("销售渠道") or "").strip(),
             order_status=r.order_status,
             order_date=r.order_date,
@@ -2557,7 +2580,7 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
             sku_count=len(totals_map.get(r.id, {}).get("sku", set())),
             actual_outbound_qty=str(quantize_qty(Decimal(totals_map.get(r.id, {}).get("outbound", 0)), decimal_places=4)),
             actual_sales_date=_parse_iso_date(str(r.raw_31_json.get("实际销售日期") or r.raw_31_json.get("销售日期") or "")) or r.pay_date,
-            sales_source=str(r.raw_31_json.get("销售来源") or r.raw_31_json.get("来源") or r.platform or ""),
+            sales_source=str(r.raw_31_json.get("销售来源") or r.raw_31_json.get("来源") or _infer_platform(r.platform, r.shop_name or str(r.raw_31_json.get("销售渠道") or "").strip()) or ""),
             fifo_cost_total=str(quantize_money(Decimal(totals_map[r.id]['cost']), minor_unit=2)) if totals_map.get(r.id, {}).get('cost_complete') and totals_map[r.id]['outbound'] > 0 else None,
             amount_difference=str(quantize_money(r.total_sales_amount - sum((Decimal(line.line_amount) for line in lines_map.get(r.id, [])), Decimal("0")), minor_unit=2)),
             gross_profit=(str(quantize_money(r.total_sales_amount - Decimal(totals_map[r.id]["cost"]), minor_unit=2)) if totals_map.get(r.id, {}).get("complete") else None),
