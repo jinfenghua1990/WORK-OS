@@ -35,8 +35,11 @@ import {
   type CoffeeItemDTO,
   type DirectGoodsReceiptDTO,
   type DirectGoodsReceiptListDTO,
+  type DirectReceiptPackagingDTO,
+  type DirectReceiptPackagingRequirementDTO,
   type ErpReceiptImportResultDTO,
   type FinanceCandidateDTO,
+  type FinanceCheckSummaryDTO,
   type FinanceReconciliationDetailDTO,
   type InventoryBalanceRowDTO,
   type InventoryIssueDTO,
@@ -66,6 +69,48 @@ const finOverallLabel: Record<string, { text: string; color: string }> = {
   partial: { text: "部分关联", color: "orange" },
   incomplete: { text: "未完成", color: "red" },
 };
+
+function describeFinanceMissing(fs: FinanceCheckSummaryDTO): string[] {
+  const missing: string[] = [];
+  if (fs.invoice_status === "unobtained") missing.push("缺发票");
+  else if (fs.invoice_status === "partial") missing.push("发票不全");
+  else if (fs.invoice_status === "amount_mismatch") missing.push("发票金额异常");
+  else if (fs.invoice_status === "pending_confirm") missing.push("发票待确认");
+
+  if (fs.payment_status === "partial") {
+    missing.push("部分报销");
+  } else if (fs.payment_status === "unpaid" || fs.payment_status === "unlinked") {
+    if (fs.personal_payment_status === "not_required") missing.push("待关联公户付款");
+    else if (fs.expense_status === "approved") missing.push("报销待打款");
+    else if (fs.expense_status === "in_review") missing.push("报销审核中");
+    else if (fs.expense_status === "unsubmitted") missing.push("报销未提交");
+    else missing.push("待报销");
+  }
+
+  if (fs.pending_confirm_count > 0) missing.push(`待确认 ${fs.pending_confirm_count} 项`);
+  return missing;
+}
+
+function renderFinanceStatusTag(fs?: FinanceCheckSummaryDTO | null) {
+  if (!fs) return <Tag color="red">缺发票 · 待报销</Tag>;
+  const detailTip = [
+    `发票：${invStatusText[fs.invoice_status] ?? fs.invoice_status}`,
+    `付款：${payStatusText[fs.payment_status] ?? fs.payment_status}`,
+    `垫付：${paStatusText[fs.personal_advance_status] ?? fs.personal_advance_status}`,
+    `报销：${expStatusText[fs.expense_status] ?? fs.expense_status}`,
+  ].join(" ｜ ");
+  if (fs.overall_status === "completed") {
+    return <Tooltip title={detailTip}><Tag color="green">已完成</Tag></Tooltip>;
+  }
+  const missing = describeFinanceMissing(fs);
+  const fallback = finOverallLabel[fs.overall_status] ?? { text: fs.overall_status, color: "default" };
+  const color = fs.overall_status === "incomplete" ? "red" : "orange";
+  return (
+    <Tooltip title={detailTip}>
+      <Tag color={color}>{missing.length > 0 ? missing.join(" · ") : fallback.text}</Tag>
+    </Tooltip>
+  );
+}
 
 const paStatusText: Record<string, string> = {
   unlinked: "未关联",
@@ -234,6 +279,7 @@ export function CoffeePurchaseReceiptsPage({
   const [detailSource, setDetailSource] = useState<PurchaseSourceDTO | null>(null);
   const [detailMovements, setDetailMovements] = useState<InventoryMovementDTO[]>([]);
   const [detailRecon, setDetailRecon] = useState<FinanceReconciliationDetailDTO | null>(null);
+  const [detailPackaging, setDetailPackaging] = useState<DirectReceiptPackagingDTO | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [correctingCost, setCorrectingCost] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
@@ -327,18 +373,21 @@ export function CoffeePurchaseReceiptsPage({
     setDetailLoading(true);
     setDetailSource(null);
     setDetailRecon(null);
+    setDetailPackaging(null);
     setDetailMovements([]);
     try {
-      // 列表行已带采购来源，明细与来源、财务核对、库存流水并行读取，少等一轮往返
+      // 列表行已带采购来源，明细与来源、财务核对、库存流水、关联耗材并行读取，少等一轮往返
       const sourceId = row.purchase_source_id;
-      const [fresh, src, recon, mvs] = await Promise.all([
+      const [fresh, src, recon, mvs, pkg] = await Promise.all([
         coffeeReceiptApi.getDirectReceipt(row.id),
         sourceId ? coffeeReceiptApi.purchaseSource(sourceId) : Promise.resolve(null),
         sourceId ? coffeeReceiptApi.getFinanceReconciliation(sourceId) : Promise.resolve(null),
         coffeeReceiptApi.inventoryMovements({ entity_id: row.entity_id, receipt_id: row.id }),
+        coffeeReceiptApi.getDirectReceiptPackaging(row.id).catch(() => null),
       ]);
       if (reqId !== detailReqRef.current) return;
       setDetailRow(fresh);
+      setDetailPackaging(pkg);
       if (!sourceId && fresh.purchase_source_id) {
         const [lateSrc, lateRecon] = await Promise.all([
           coffeeReceiptApi.purchaseSource(fresh.purchase_source_id),
@@ -816,18 +865,8 @@ export function CoffeePurchaseReceiptsPage({
             },
             {
               title: "财务状态",
-              width: 120,
-              render: (_, r) => {
-                const fs = r.finance_summary;
-                if (!fs) return <Tag color="red">未完成</Tag>;
-                const st = finOverallLabel[fs.overall_status] ?? { text: fs.overall_status, color: "default" };
-                return (
-                  <Space size={4}>
-                    <Tag color={st.color}>{st.text}</Tag>
-                    {fs.pending_confirm_count > 0 && <Tag color="orange">待确认 {fs.pending_confirm_count}</Tag>}
-                  </Space>
-                );
-              },
+              width: 155,
+              render: (_, r) => renderFinanceStatusTag(r.finance_summary),
             },
             {
               title: "取得发票",
@@ -1515,6 +1554,105 @@ export function CoffeePurchaseReceiptsPage({
                   ),
                 },
                 {
+                  key: "packaging",
+                  label: (() => {
+                    if (!detailPackaging) return "关联耗材出库";
+                    if (detailRow.status === "draft" && detailPackaging.requirements.length > 0) {
+                      return (
+                        <Space size={4}>
+                          <span>耗材预检</span>
+                          <Tag color={detailPackaging.ready_to_confirm ? "green" : "red"} style={{ marginInlineEnd: 0 }}>
+                            {detailPackaging.ready_to_confirm ? "充足" : "库存不足"}
+                          </Tag>
+                        </Space>
+                      );
+                    }
+                    return `关联耗材出库 (${detailPackaging.linked_issues.length})`;
+                  })(),
+                  children: detailRow.status === "draft" ? (
+                    detailPackaging && detailPackaging.requirements.length > 0 ? (
+                      <div>
+                        <Alert
+                          type={detailPackaging.ready_to_confirm ? "success" : "warning"}
+                          showIcon
+                          style={{ marginBottom: 8 }}
+                          message={
+                            detailPackaging.ready_to_confirm
+                              ? `关联耗材库存充足（截至 ${detailRow.receipt_date}），确认入库时将自动生成对应的耗材出库单并扣减耗材库存。`
+                              : `关联耗材库存不足（截至 ${detailRow.receipt_date}），当前无法确认入库，请先完成耗材入库并确保耗材入库日期不晚于成品入库日期。`
+                          }
+                        />
+                        <Table<DirectReceiptPackagingRequirementDTO>
+                          className="wos-table-compact"
+                          size="small"
+                          rowKey={(r) => `${r.consumable_item_id}-${r.warehouse_id ?? 0}`}
+                          pagination={false}
+                          loading={detailLoading}
+                          dataSource={detailPackaging.requirements}
+                          scroll={{ x: 860 }}
+                          columns={[
+                            { title: "耗材 SKU", dataIndex: "sku_code", width: 150 },
+                            { title: "耗材名称", dataIndex: "item_name", width: 210, ellipsis: true },
+                            { title: "耗材仓", dataIndex: "warehouse_name", width: 120, render: (v: string) => v || "未设置" },
+                            { title: "需扣减", dataIndex: "required_qty", align: "right", width: 85 },
+                            { title: `截止 ${detailRow.receipt_date} 可用`, dataIndex: "available_on_date", align: "right", width: 130 },
+                            { title: "总库存", dataIndex: "total_on_hand", align: "right", width: 85 },
+                            { title: "缺口", dataIndex: "shortage_qty", align: "right", width: 85, render: (v: string) => (Number(v) > 0 ? <strong style={{ color: "#cf1322" }}>{v}</strong> : "0") },
+                            {
+                              title: "校验状态",
+                              width: 115,
+                              render: (_, r) => {
+                                if (r.warehouse_unassigned) return <Tag color="red">未设耗材仓</Tag>;
+                                if (r.date_mismatch) return <Tag color="orange">耗材日期偏晚</Tag>;
+                                if (Number(r.shortage_qty) > 0) return <Tag color="red">库存不足</Tag>;
+                                return <Tag color="green">库存充足</Tag>;
+                              },
+                            },
+                            { title: "关联成品", width: 140, ellipsis: true, render: (_, r) => r.finished_skus.join("、") },
+                          ]}
+                        />
+                      </div>
+                    ) : (
+                      <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="该草稿未涉及需要扣减的包材配方" />
+                    )
+                  ) : detailPackaging && detailPackaging.linked_issues.length > 0 ? (
+                    <Table<InventoryIssueDTO>
+                      className="wos-table-compact"
+                      size="small"
+                      rowKey="id"
+                      pagination={false}
+                      loading={detailLoading}
+                      dataSource={detailPackaging.linked_issues}
+                      scroll={{ x: 860 }}
+                      columns={[
+                        { title: "耗材出库单号", dataIndex: "issue_no", width: 165 },
+                        { title: "出库日期", dataIndex: "issue_date", width: 105 },
+                        { title: "耗材仓", dataIndex: "warehouse_name", width: 120 },
+                        { title: "耗材 SKU / 名称", render: (_, r) => `${r.sku_code} ${r.item_name}` },
+                        { title: "领用数量", dataIndex: "qty", align: "right", width: 90 },
+                        {
+                          title: "FIFO 成本",
+                          dataIndex: "total_cost",
+                          align: "right",
+                          width: 100,
+                          render: (v?: string | null) => (v != null ? `¥${v}` : "—"),
+                        },
+                        { title: "状态", width: 80, render: (_, r) => <Tag color={r.status === "confirmed" ? "green" : "default"}>{r.status === "confirmed" ? "已确认" : "草稿"}</Tag> },
+                        { title: "备注", dataIndex: "note", ellipsis: true },
+                      ]}
+                    />
+                  ) : (
+                    <Empty
+                      image={Empty.PRESENTED_IMAGE_SIMPLE}
+                      description={
+                        detailRow.inventory_types.includes("finished")
+                          ? "该入库单暂无自动生成的耗材出库单（历史入库单在配置耗材配方前过账，未自动领用）"
+                          : "非成品入库单，无需扣减耗材"
+                      }
+                    />
+                  ),
+                },
+                {
                   key: "receipt-info",
                   label: "单据信息",
                   children: (
@@ -1529,11 +1667,7 @@ export function CoffeePurchaseReceiptsPage({
                       </Descriptions.Item>
                       <Descriptions.Item label="到货日期">{detailRow.receipt_date}</Descriptions.Item>
                       <Descriptions.Item label="财务核对">
-                        {detailRecon ? (
-                          <Tag color={finOverallLabel[detailRecon.summary.overall_status]?.color}>
-                            {finOverallLabel[detailRecon.summary.overall_status]?.text}
-                          </Tag>
-                        ) : "—"}
+                        {detailRecon ? renderFinanceStatusTag(detailRecon.summary) : "—"}
                       </Descriptions.Item>
                     </Descriptions>
                   ),
@@ -2071,6 +2205,13 @@ export function CoffeeSimpleInventoryPage({
                       { title: "仓库", dataIndex: "warehouse_name", width: 130 },
                       { title: "SKU / 名称", render: (_, r) => `${r.sku_code} ${r.item_name}` },
                       { title: "数量", dataIndex: "qty", align: "right", width: 90 },
+                      {
+                        title: "FIFO 成本",
+                        dataIndex: "total_cost",
+                        align: "right",
+                        width: 100,
+                        render: (v?: string | null) => (v != null ? `¥${v}` : "—"),
+                      },
                       { title: "原因", width: 85, render: (_, r) => issueReasonText[r.reason_type] ?? r.reason_type },
                       { title: "状态", width: 85, render: (_, r) => <Tag color={r.status === "confirmed" ? "green" : "default"}>{r.status === "confirmed" ? "已确认" : "草稿"}</Tag> },
                       { title: "备注", dataIndex: "note", ellipsis: true },

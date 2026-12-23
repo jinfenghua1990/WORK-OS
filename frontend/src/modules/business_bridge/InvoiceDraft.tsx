@@ -84,7 +84,7 @@ export function InvoiceDraft({row, reload, ...frame}:InlineProps & {row:Row;relo
     try {
       if(start){
         setSent(false);setTxId(undefined);setParties([]);setAccounts([]);setOpen(true);setTax(undefined);setDate(row.issue_date);setResult({});setAccount(undefined);setParty(row.party_id);
-        if(frame.inline&&pending)return;
+        if(frame.inline&&pending&&!row.journal_entry_id)return;
         if((!coffee||prepare||pending)&&!row.journal_entry_id){
           const [a,p]=await Promise.all([l2Api.accounts(),l1Api.parties()]);
           setAccounts(a);const suppliers=p.filter(x=>x.is_active&&x.party_roles.includes("supplier")&&(!x.entity_id||x.entity_id===row.entity_id));

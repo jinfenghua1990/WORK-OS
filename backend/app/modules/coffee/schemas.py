@@ -742,8 +742,35 @@ class InventoryIssueOut(StrictDecimalModel):
     evidence_file_ids: list[int] = Field(default_factory=list)
     note: str
     movement_id: int | None = None
+    total_cost: str | None = None
     confirmed_at: datetime | None = None
     created_at: datetime
+
+
+class DirectReceiptPackagingRequirementOut(StrictDecimalModel):
+    consumable_item_id: int
+    sku_code: str
+    item_name: str
+    warehouse_id: int | None = None
+    warehouse_name: str = ""
+    uom_code: str = "PCS"
+    required_qty: str
+    available_on_date: str
+    total_on_hand: str
+    shortage_qty: str
+    date_mismatch: bool = False
+    warehouse_unassigned: bool = False
+    finished_skus: list[str] = Field(default_factory=list)
+
+
+class DirectReceiptPackagingOut(StrictDecimalModel):
+    receipt_id: int
+    receipt_no: str
+    receipt_date: date
+    status: str
+    ready_to_confirm: bool
+    requirements: list[DirectReceiptPackagingRequirementOut] = Field(default_factory=list)
+    linked_issues: list[InventoryIssueOut] = Field(default_factory=list)
 
 
 class FinanceLinkRecordOut(StrictDecimalModel):

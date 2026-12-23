@@ -190,103 +190,61 @@ def get_payroll_overview(db: Session, entity_id: int = 1) -> dict[str, Any]:
 
 
 def get_fixed_assets_overview(db: Session, entity_id: int = 1) -> dict[str, Any]:
-    """Build live fixed-assets & depreciation ledger overview from posted/draft journal entries."""
-    rows = db.execute(
-        text(
-            """
-            SELECT je.id AS entry_id,
-                   je.period_ym,
-                   je.entry_date,
-                   je.entry_no,
-                   je.status,
-                   je.description,
-                   a.code,
-                   a.name AS account_name,
-                   jl.base_debit,
-                   jl.base_credit,
-                   jl.memo
-            FROM journal_entries je
-            JOIN journal_lines jl ON jl.entry_id = je.id
-            JOIN accounts a ON a.id = jl.account_id
-            WHERE je.entity_id = :eid
-              AND je.status IN ('posted', 'reversed', 'draft')
-              AND (
-                a.code LIKE '1601%'
-                OR a.code LIKE '1602%'
-                OR a.code IN ('5602007', '5601007')
-              )
-            ORDER BY je.period_ym DESC, je.entry_date DESC, je.id DESC, jl.line_no ASC
-            """
-        ),
-        {"eid": entity_id},
-    ).mappings().all()
+    """Ledger-based asset movements. Drafts never enter balances or depreciation totals."""
+    from datetime import date
 
-    original_cost = ZERO
-    accum_depr = ZERO
-    acquisitions: list[dict[str, Any]] = []
-    monthly_depr: dict[str, dict[str, Decimal]] = defaultdict(
-        lambda: {"depr_charge": ZERO, "asset_addition": ZERO}
-    )
+    rows = db.execute(text("""
+        SELECT je.id AS entry_id, je.period_ym, je.entry_date, je.entry_no,
+               je.status, je.description, a.code, a.name AS account_name,
+               jl.base_debit, jl.base_credit, jl.memo, jl.line_no
+        FROM journal_entries je
+        JOIN journal_lines jl ON jl.entry_id = je.id
+        JOIN accounts a ON a.id = jl.account_id
+        WHERE je.entity_id = :eid
+          AND je.status IN ('posted', 'reversed')
+          AND (a.code LIKE '1601%' OR a.code LIKE '1602%')
+        ORDER BY je.period_ym DESC, je.entry_date DESC, je.id DESC, jl.line_no
+    """), {"eid": entity_id}).mappings().all()
 
+    original_cost = accum_depr = ZERO
+    acquisitions = []
+    monthly = defaultdict(lambda: {"depr_charge": ZERO, "asset_addition": ZERO})
+    entries = {}
     for r in rows:
-        p = str(r["period_ym"])
-        code = str(r["code"])
-        d = _dec(r["base_debit"])
-        c = _dec(r["base_credit"])
-        status = str(r["status"])
-
+        period, code = str(r["period_ym"]), str(r["code"])
+        d, c = _dec(r["base_debit"]), _dec(r["base_credit"])
+        eid = int(r["entry_id"])
+        entries.setdefault(eid, {"entry_id": eid, "period_ym": period,
+            "entry_no": str(r["entry_no"]), "status": str(r["status"]),
+            "entry_date": str(r["entry_date"]), "description": str(r["description"] or "")})
         if code.startswith("1601"):
-            if status in REPORTABLE_JOURNAL_STATUSES:
-                original_cost += d - c
+            original_cost += d - c
+            monthly[period]["asset_addition"] += d - c
             if d > ZERO:
-                monthly_depr[p]["asset_addition"] += d
-                acquisitions.append(
-                    {
-                        "entry_id": int(r["entry_id"]),
-                        "period_ym": p,
-                        "entry_date": str(r["entry_date"]),
-                        "entry_no": str(r["entry_no"]),
-                        "status": status,
-                        "account_code": code,
-                        "account_name": str(r["account_name"]),
-                        "amount": _fmt(d),
-                        "description": str(r["memo"] or r["description"] or ""),
-                    }
-                )
-        elif code.startswith("1602"):
-            if status in REPORTABLE_JOURNAL_STATUSES:
-                accum_depr += c - d
-            if c > ZERO:
-                monthly_depr[p]["depr_charge"] += c
+                acquisitions.append({"entry_id": eid, "period_ym": period,
+                    "entry_date": str(r["entry_date"]), "entry_no": str(r["entry_no"]),
+                    "status": str(r["status"]), "account_code": code,
+                    "account_name": str(r["account_name"]), "amount": _fmt(d),
+                    "description": str(r["memo"] or r["description"] or "")})
+        else:
+            accum_depr += c - d
+            monthly[period]["depr_charge"] += c - d
 
-    depr_rows = []
-    for p in sorted(monthly_depr.keys(), reverse=True):
-        item = monthly_depr[p]
-        depr_rows.append(
-            {
-                "period_ym": p,
-                "asset_addition": _fmt(item["asset_addition"]),
-                "depr_charge": _fmt(item["depr_charge"]),
-            }
-        )
-
-    latest_depr = next((r for r in depr_rows if _dec(r["depr_charge"]) > ZERO), None)
-    open_periods = _open_periods(db, entity_id)
-    depr_periods = {r["period_ym"] for r in depr_rows if _dec(r["depr_charge"]) > ZERO}
-    missing_open_periods = [p for p in open_periods if p not in depr_periods]
-    net_book_value = original_cost - accum_depr
-
+    periods = [{"period_ym": p, "asset_addition": _fmt(v["asset_addition"]),
+                "depr_charge": _fmt(v["depr_charge"])}
+               for p, v in sorted(monthly.items(), reverse=True)]
+    latest = next((r for r in periods if _dec(r["depr_charge"]) > ZERO), None)
+    depr_periods = {r["period_ym"] for r in periods if _dec(r["depr_charge"]) != ZERO}
+    current = date.today().strftime("%Y-%m")
+    review = [p for p in _open_periods(db, entity_id)
+              if p <= current and p not in depr_periods and original_cost > ZERO]
     return {
         "entity_id": entity_id,
-        "summary": {
-            "original_cost_1601": _fmt(original_cost),
+        "summary": {"original_cost_1601": _fmt(original_cost),
             "accum_depreciation_1602": _fmt(accum_depr),
-            "net_book_value": _fmt(net_book_value),
-            "latest_depr_period": latest_depr["period_ym"] if latest_depr else None,
-            "latest_monthly_depr": latest_depr["depr_charge"] if latest_depr else "0.00",
-            "acquisition_count": len(acquisitions),
-            "missing_open_periods": missing_open_periods,
-        },
-        "acquisitions": acquisitions,
-        "monthly": depr_rows,
+            "net_book_value": _fmt(original_cost - accum_depr),
+            "latest_depr_period": latest["period_ym"] if latest else None,
+            "latest_monthly_depr": latest["depr_charge"] if latest else "0.00",
+            "acquisition_count": len(acquisitions), "missing_open_periods": review},
+        "acquisitions": acquisitions, "monthly": periods, "vouchers": list(entries.values())
     }

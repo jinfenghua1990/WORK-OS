@@ -197,11 +197,11 @@ export function InvoicePreview({
               setRatio(share);
               try{localStorage.setItem("invoice.paper.share",String(share))}catch{/* optional */}
             }}/>}
-          <div className="preview-processing">
+          {!embedded&&<div className="preview-processing">
             {data&&<Tag color={data.record.is_red ? "red" : "blue"}>{data.record.is_red ? "红字发票" : "财务加工"}</Tag>}
             {project&&<span>项目归属：{project}</span>}
             <Space wrap style={{ marginLeft: "auto" }}>{actions}</Space>
-          </div>
+          </div>}
           {processing && <div className="preview-processing-detail">{processing}</div>}
         </div>;
   if(embedded)return content;

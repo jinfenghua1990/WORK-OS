@@ -77,14 +77,25 @@ export function isYctShortcut(page: string, search: string) {
   return groups.some(group => group.sections.some(section => section.items.some(item => item.path.split("?")[0] === page)));
 }
 
-export function YctSidebar({go}: {go:(path:string)=>void}) {
-  const {pathname, search} = useLocation();
+function menuPath(pathname: string, search: string) {
   const selected = selectedPath(pathname.replace(/\/$/,""), search);
-  const menuSelected = selected.startsWith("/finance-reconciliation") || selected.startsWith("/yct/finance?tab=recon-") ? "/finance-reconciliation"
+  return selected.startsWith("/finance-reconciliation") || selected.startsWith("/yct/finance?tab=recon-") ? "/finance-reconciliation"
     : selected.endsWith("&entry=opening") ? selected
     : selected.startsWith("/yct/accounting?tab=books") ? (selected.includes("&book=statements") || selected.includes("&book=cashflow") ? books+"&book=statements" : books)
     : selected.startsWith("/yct/accounting?tab=journals") ? accountingPath("journals")
     : selected === "/yct/overview?tab=close-readiness" ? "/yct/overview?tab=monthly" : selected;
+}
+
+export function yctWorkspaceTab(page: string, search: string) {
+  if (!page.startsWith("/yct/") && !isYctShortcut(page, search)) return;
+  const path = menuPath(page, search);
+  const item = groups.flatMap(g => g.sections.flatMap(s => s.items)).find(i => i.path === path);
+  if (item) return { path: sidebarTarget(item.path), label: item.label };
+}
+
+export function YctSidebar({go}: {go:(path:string)=>void}) {
+  const {pathname, search} = useLocation();
+  const menuSelected = menuPath(pathname, search);
   const active = groups.find(g => g.sections.some(s => s.items.some(l => l.path === menuSelected)))?.name;
   const [closed,setClosed] = useState<Record<string,boolean>>({});
   const [query,setQuery] = useState("");

@@ -990,6 +990,101 @@ def target_expense_payers(target_id: int, entity_id: int, business_line_id: int,
             expense_payers(db, u, project.entity_id, project.business_line_id, project.id)]
 
 
+class DeskAssignment(BaseModel):
+    version: int = Field(ge=0)
+    business_line_id: int = Field(gt=0)
+    account_id: int = Field(gt=0)
+    target_id: int | None = Field(default=None, gt=0)
+
+
+@router.get("/finance/invoices/{invoice_id}/meetings")
+def desk_meetings(invoice_id: int, business_line_id: int, db: Session = Depends(get_db),
+                  u: CurrentUser = Depends(require_roles(*FINANCE))):
+    from app.modules.projects.models import ExhibitionProject, ExhibitionProjectSession, ExhibitionTargetLink
+    from app.modules.projects.router import ensure_edit
+    inv = invoice(db, invoice_id)
+    check_scope(db, u, inv.entity_id, business_line_id, True)
+    if active_line(db, business_line_id).code != "exhibition":
+        fail("TARGET_SCOPE", "请选择会务业务", 422)
+    query = (select(ExhibitionProject, targets.c.id)
+        .join_from(ExhibitionProject, ExhibitionTargetLink, ExhibitionTargetLink.project_id == ExhibitionProject.id)
+        .join(targets, targets.c.id == ExhibitionTargetLink.target_id)
+        .where(ExhibitionTargetLink.contract_id.is_(None), targets.c.active.is_(True),
+               targets.c.entity_id == inv.entity_id, targets.c.business_line_id == business_line_id,
+               ExhibitionProject.entity_id == inv.entity_id, ExhibitionProject.business_line_id == business_line_id,
+               ExhibitionProject.status.notin_(["archived","settled","cancelled"]))
+        .order_by(ExhibitionProject.id.desc()))
+    options = []
+    eligible = list(db.execute(query))
+    project_ids = [project.id for project, _ in eligible]
+    sessions = {}
+    if project_ids:
+        for session in db.scalars(select(ExhibitionProjectSession).where(
+                ExhibitionProjectSession.project_id.in_(project_ids)).order_by(ExhibitionProjectSession.id)):
+            sessions.setdefault(session.project_id, []).append(session)
+    def place(city, venue):
+        parts = list(dict.fromkeys(str(x or "").strip() for x in (city, venue) if str(x or "").strip()))
+        return " · ".join(parts)
+    for project, target_id in eligible:
+        try:
+            ensure_edit(db, u, project, "invoice")
+        except AppError as exc:
+            if exc.status_code != 403:
+                raise
+            continue
+        places = list(dict.fromkeys(x for x in [
+            place(project.city, project.venue),
+            *(place(row.city, row.venue) for row in sessions.get(project.id, []))
+        ] if x))
+        address = " / ".join(places)
+        options.append({"value":target_id, "label":f"{project.project_no} · {project.name} · {address or '地点未填写'}", "address":address})
+    return options
+
+
+@router.put("/finance/invoices/{invoice_id}/assignment")
+def save_desk_assignment(invoice_id: int, p: DeskAssignment, db: Session = Depends(get_db),
+                         u: CurrentUser = Depends(require_roles(*FINANCE))):
+    from app.modules.projects.router import InvoiceLinkIn, link_project_invoice_impl
+    from app.modules.projects.models import ExhibitionInvoiceLink
+    from app.modules.treasury.account_choices import save_choices
+    inv = invoice(db, invoice_id, True)
+    guard(db, inv, p.version)
+    guard_reimbursement(db, inv)
+    if inv.direction != "input" or inv.is_red:
+        fail("INVALID_INPUT", "仅支持正常取得发票", 422)
+    meeting = active_line(db, p.business_line_id).code == "exhibition"
+    if meeting != (p.target_id is not None):
+        fail("TARGET_SCOPE", "请核对业务和具体会议", 422)
+    assign_whole_invoice(db, inv, p.business_line_id, u)
+    if meeting:
+        project = meeting_for_target(db, u, p.target_id, inv.entity_id, p.business_line_id)
+        if project.status in {"archived","settled","cancelled"}:
+            fail("PROJECT_CLOSED", "会议已关闭")
+        part, = allocations(db, inv.id)
+        prior = classifications(db, part["id"])
+        if prior:
+            if len(prior) != 1 or prior[0]["target_id"] != p.target_id:
+                fail("CLAIM_CONFLICT", "原认领与所选项目不一致，请核对原认领")
+            claim_id = prior[0]["id"]
+            link = db.scalar(select(ExhibitionInvoiceLink).where(
+                ExhibitionInvoiceLink.claim_id == claim_id).with_for_update())
+            if link and (link.contract_id or link.expense_id):
+                fail("LINKED", "已有合同或支出明细，请从原单核对")
+        else:
+            result = claim_batch_impl(Claim(entity_id=inv.entity_id, business_line_id=p.business_line_id,
+                allocation_ids=[part["id"]], target_id=p.target_id, reason="发票处理认领会议"), db, u, commit=False)
+            if result["skipped"]:
+                fail("STALE_VERSION", "认领已变化，请刷新")
+            claim_id = result["invoices"][0]["claim_id"]
+            link = None
+        link_project_invoice_impl(project.id, claim_id, InvoiceLinkIn(account_id=p.account_id,
+            note=link.note if link else "发票处理认领会议"), db, u, commit=False)
+    if version(db, inv.id) == p.version:
+        bump(db, inv.id, p.version)
+    # save_choices performs the only commit, including the claim and both audit records.
+    return save_choices(db, "invoice", [inv.id], p.account_id, u)
+
+
 @router.post("/project/contract-claims")
 def claim_to_contract(p: ContractClaim, db: Session = Depends(get_db), u: CurrentUser = Depends(get_current_user)):
     from app.modules.projects.router import InvoiceLinkIn, link_project_invoice_impl, expense_payment_intent, ensure_edit

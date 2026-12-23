@@ -287,13 +287,12 @@
 /* One mounted desk for the register's docked and enlarged views. */
 .invoice-preview.invoice-desk.embedded-desk {
   display:grid; height:100%; min-height:0; gap:0; align-items:stretch;
-  grid-template-areas:"paper divider controls" "footer footer footer";
-  grid-template-rows:minmax(0,1fr) auto; background:#f5f7fb;
+  grid-template-areas:"paper divider controls";
+  grid-template-rows:minmax(0,1fr); background:#f5f7fb;
 }
 .embedded-desk .desk-paper {position:static;display:flex;flex-direction:column;min-height:0;padding:8px;box-sizing:border-box}
 .invoice-desk.embedded-desk .invoice-paper-scroll {overflow:auto;flex:1;min-height:0;max-height:none;padding:0}
 .invoice-desk.embedded-desk .preview-processing-detail {position:static;overflow:auto;min-height:0;border:0;border-radius:0;padding:14px;box-sizing:border-box}
-.invoice-desk.embedded-desk .preview-processing {border-top:1px solid #dae3f0;border-radius:0;padding:5px 12px}
 .embedded-desk .desk-divider {grid-area:divider;cursor:col-resize;touch-action:none;background:linear-gradient(90deg,transparent 4px,#ced8e6 4px 5px,transparent 5px)}
 .embedded-desk .desk-divider:hover {background:#cee0ff}
 .embedded-desk .desk-share {display:grid;grid-template-columns:minmax(120px,2fr) 1fr 1fr auto;gap:6px}
@@ -302,7 +301,13 @@
 .embedded-desk .desk-actions {font-variant-numeric:tabular-nums}
 .embedded-desk .desk-actions strong {color:#172d4a}
 .embedded-desk .desk-actions:first-child {padding:8px 10px;background:#eef4ff;border-radius:6px}
-.embedded-desk .finance-form {gap:10px;grid-template-columns:minmax(0,1fr)}
+.split-detail-window .invoice-preview.invoice-desk.embedded-desk {
+  height:auto;min-height:min(420px,calc(85vh - 40px));max-height:calc(85vh - 40px);
+  grid-template-rows:minmax(0,auto);
+}
+.split-detail-window .desk-paper .invoice-paper-scroll {flex:1 1 auto}
+.embedded-desk .desk-section {padding-top:7px}
+.embedded-desk .finance-form {gap:7px;grid-template-columns:minmax(0,1fr)}
 .embedded-desk .desk-save {position:sticky;bottom:-14px;z-index:2;justify-content:flex-end;background:white;padding:8px 0}
 .embedded-desk .desk-history {overflow:auto;max-width:100%;box-sizing:border-box}
 .embedded-desk .desk-fields {gap:8px 12px}
@@ -320,5 +325,18 @@
   .embedded-desk .desk-divider {display:none}
   .embedded-desk .desk-paper {flex:none;height:35vh}
   .invoice-desk.embedded-desk .preview-processing-detail {flex:none;order:1}
-  .invoice-desk.embedded-desk .preview-processing {order:2}
 }
+
+.embedded-desk .finance-form .desk-section-business,
+.embedded-desk .finance-form .desk-section-funds,
+.embedded-desk .finance-form .desk-section-journal {
+  padding: 8px 10px; border: 1px solid; border-radius: 6px;
+}
+.embedded-desk .finance-form .desk-section-business { background:#edf4ff; border-color:#c6dafc; color:#1d4e91; }
+.embedded-desk .finance-form .desk-section-funds { background:#eff9f5; border-color:#c1e6d6; color:#176149; }
+.embedded-desk .finance-form .desk-section-journal { background:#f7f2ff; border-color:#dccdf5; color:#5c3e8b; }
+.embedded-desk .finance-form .desk-section-business strong { color:#1d4e91; }
+.embedded-desk .finance-form .desk-section-funds strong { color:#176149; }
+.embedded-desk .finance-form .desk-section-journal strong { color:#5c3e8b; }
+.embedded-desk .finance-form .desk-field { color:#344660; }
+.embedded-desk .finance-form details > summary { background:#f1f5fb; border-radius:5px; padding:6px 9px; }

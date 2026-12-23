@@ -1,3 +1,5 @@
+import {SplitDetailLayout} from "../../shared/components/SplitDetailLayout";
+import {JournalVoucherPreviewModal} from "../treasury/JournalVoucherPreviewModal";
 import { useCallback, useEffect, useState } from "react";
 import { Alert, Button, Card, Col, Row, Select, Space, Statistic, Table, Tabs, Tag, Typography } from "antd";
 import { apiFetch } from "../../shared/api/client";
@@ -83,6 +85,7 @@ type FixedAssetsOverviewPayload = {
   };
   acquisitions: AssetAcquisitionRow[];
   monthly: AssetMonthlyRow[];
+  vouchers: {entry_id:number;period_ym:string;entry_no:string;entry_date:string;status:string;description:string}[];
 };
 
 function useActiveEntities() {
@@ -111,6 +114,7 @@ function useActiveEntities() {
 export function PayrollOverviewPage({ onNavigate }: { onNavigate?: (path: string) => void }) {
   const { entities, entityId, setEntityId } = useActiveEntities();
   const [data, setData] = useState<PayrollOverviewPayload>();
+  const [selectedPeriod, setSelectedPeriod] = useState<string>();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string>();
 
@@ -122,6 +126,7 @@ export function PayrollOverviewPage({ onNavigate }: { onNavigate?: (path: string
     try {
       const res = await apiFetch<PayrollOverviewPayload>(`/api/v1/ledger/payroll-overview?entity_id=${target}`);
       setData(res);
+      setSelectedPeriod(prev => prev && res.monthly.some(row => row.period_ym === prev) ? prev : res.monthly[0]?.period_ym);
     } catch (e) {
       setError(e instanceof Error ? e.message : "加载薪酬与社保总账数据失败");
     } finally {
@@ -145,7 +150,7 @@ export function PayrollOverviewPage({ onNavigate }: { onNavigate?: (path: string
               placeholder="选择经营主体"
               style={{ minWidth: 220 }}
               options={entities.map((e) => ({ value: e.id, label: e.name }))}
-              onChange={setEntityId}
+              onChange={(value) => { setSelectedPeriod(undefined); setData(undefined); setEntityId(value); }}
             />
             <Button loading={loading} onClick={() => load()}>刷新</Button>
           </Space>
@@ -203,18 +208,16 @@ export function PayrollOverviewPage({ onNavigate }: { onNavigate?: (path: string
             </Col>
           </Row>
 
-          <Tabs
-            items={[
-              {
-                key: "monthly",
-                label: `月度薪酬社保台账 (${data.monthly.length})`,
-                children: (
+          <div className="payroll-split">
+            <Card size="small" title={`月度薪酬社保台账（${data.monthly.length}）`} extra={<Typography.Text type="secondary">点击月份查看对应凭证</Typography.Text>}>
                   <Table<PayrollMonthlyRow>
                     size="small"
                     rowKey="period_ym"
                     loading={loading}
-                    pagination={{ pageSize: 12 }}
+                    pagination={false}
                     dataSource={data.monthly}
+                    onRow={(row) => ({ onClick: () => setSelectedPeriod(row.period_ym), style: { cursor: "pointer" } })}
+                    rowClassName={(row) => row.period_ym === selectedPeriod ? "payroll-selected-row" : ""}
                     columns={[
                       { title: "期间", dataIndex: "period_ym", width: 96 },
                       { title: "计提工资 (5602001)", dataIndex: "salary_accrued", align: "right", render: (v: string) => `¥${v}` },
@@ -226,18 +229,15 @@ export function PayrollOverviewPage({ onNavigate }: { onNavigate?: (path: string
                       { title: "凭证数", dataIndex: "voucher_count", width: 76, align: "center" },
                     ]}
                   />
-                ),
-              },
-              {
-                key: "vouchers",
-                label: `相关凭证与分录明细 (${data.vouchers.length})`,
-                children: (
+            </Card>
+            <Card size="small" title={selectedPeriod ? `${selectedPeriod} 相关凭证与分录明细` : "全部相关凭证与分录明细"}
+              extra={selectedPeriod && <Button size="small" onClick={() => setSelectedPeriod(undefined)}>查看全部凭证（{data.vouchers.length}）</Button>}>
                   <Table<PayrollVoucher>
                     size="small"
                     rowKey="entry_id"
                     loading={loading}
-                    pagination={{ pageSize: 10 }}
-                    dataSource={data.vouchers}
+                    pagination={false}
+                    dataSource={selectedPeriod ? data.vouchers.filter(v => v.period_ym === selectedPeriod) : data.vouchers}
                     columns={[
                       { title: "期间", dataIndex: "period_ym", width: 88 },
                       { title: "凭证号", dataIndex: "entry_no", width: 136 },
@@ -262,162 +262,80 @@ export function PayrollOverviewPage({ onNavigate }: { onNavigate?: (path: string
                       },
                     ]}
                   />
-                ),
-              },
-            ]}
-          />
+            </Card>
+          </div>
         </>
       )}
     </Space>
   );
 }
 
-export function FixedAssetsOverviewPage({ onNavigate }: { onNavigate?: (path: string) => void }) {
-  const { entities, entityId, setEntityId } = useActiveEntities();
-  const [data, setData] = useState<FixedAssetsOverviewPayload>();
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string>();
-
-  const load = useCallback(async (eid?: number) => {
-    const target = eid ?? entityId;
-    if (!target) return;
-    setLoading(true);
-    setError(undefined);
-    try {
-      const res = await apiFetch<FixedAssetsOverviewPayload>(`/api/v1/ledger/fixed-assets-overview?entity_id=${target}`);
-      setData(res);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "加载固定资产与折旧总账数据失败");
-    } finally {
-      setLoading(false);
-    }
-  }, [entityId]);
-
-  useEffect(() => {
-    if (entityId) void load(entityId);
-  }, [entityId, load]);
-
-  return (
-    <Space direction="vertical" size="middle" style={{ display: "flex" }}>
-      <Card size="small">
-        <Space wrap style={{ width: "100%", justifyContent: "space-between" }}>
-          <Space wrap>
-            <Typography.Title level={4} style={{ margin: 0 }}>固定资产与折旧</Typography.Title>
-            <Tag color="success">已接通正式总账</Tag>
-            <Select
-              value={entityId}
-              placeholder="选择经营主体"
-              style={{ minWidth: 220 }}
-              options={entities.map((e) => ({ value: e.id, label: e.name }))}
-              onChange={setEntityId}
-            />
-            <Button loading={loading} onClick={() => load()}>刷新</Button>
-          </Space>
-          <Space wrap>
-            <Button type="primary" onClick={() => onNavigate?.("/yct/accounting?tab=monthly-bookkeep")}>
-              去智能做账核对折旧
-            </Button>
-            <Button onClick={() => onNavigate?.("/treasury/invoices-in")}>
-              复核大额设备进项发票
-            </Button>
-            <Button onClick={() => onNavigate?.("/yct/accounting?tab=journals&entry=create")}>
-              手工新增资产/折旧凭证
-            </Button>
-          </Space>
-        </Space>
-      </Card>
-
-      {error && <Alert type="error" showIcon message={error} />}
-
-      {data && (
-        <>
-          {data.summary.missing_open_periods.length > 0 && (
-            <Alert
-              type="warning"
-              showIcon
-              message={`以下未结期间尚未计提折旧：${data.summary.missing_open_periods.join("、")}`}
-              description={`上期月度折旧参考额为 ¥${data.summary.latest_monthly_depr}（${data.summary.latest_depr_period ?? "—"}），如当月有新增固定资产（单张 ≥ ¥2,000 设备）请同步调整折旧额。`}
-            />
-          )}
-
-          <Row gutter={[12, 12]}>
-            <Col xs={12} md={6}>
-              <Card size="small">
-                <Statistic title="固定资产原值 (1601)" value={data.summary.original_cost_1601} prefix="¥" />
-                <Typography.Text type="secondary" style={{ fontSize: 12 }}>购置记录 {data.summary.acquisition_count} 笔</Typography.Text>
-              </Card>
-            </Col>
-            <Col xs={12} md={6}>
-              <Card size="small">
-                <Statistic title="累计折旧 (1602)" value={data.summary.accum_depreciation_1602} prefix="¥" />
-                <Typography.Text type="secondary" style={{ fontSize: 12 }}>已过账累计计提</Typography.Text>
-              </Card>
-            </Col>
-            <Col xs={12} md={6}>
-              <Card size="small">
-                <Statistic title="固定资产账面净值" value={data.summary.net_book_value} prefix="¥" />
-                <Typography.Text type="secondary" style={{ fontSize: 12 }}>1601 原值 - 1602 累计折旧</Typography.Text>
-              </Card>
-            </Col>
-            <Col xs={12} md={6}>
-              <Card size="small">
-                <Statistic title={`最近月度折旧（${data.summary.latest_depr_period ?? "—"}）`} value={data.summary.latest_monthly_depr} prefix="¥" />
-                <Typography.Text type="secondary" style={{ fontSize: 12 }}>借 5602007 / 贷 1602</Typography.Text>
-              </Card>
-            </Col>
-          </Row>
-
-          <Tabs
-            items={[
-              {
-                key: "acquisitions",
-                label: `固定资产购置台账 (1601) (${data.acquisitions.length})`,
-                children: (
-                  <Table<AssetAcquisitionRow>
-                    size="small"
-                    rowKey={(r) => `${r.entry_id}-${r.account_code}-${r.amount}`}
-                    loading={loading}
-                    pagination={{ pageSize: 12 }}
-                    dataSource={data.acquisitions}
-                    columns={[
-                      { title: "期间", dataIndex: "period_ym", width: 88 },
-                      { title: "日期", dataIndex: "entry_date", width: 100 },
-                      { title: "凭证号", dataIndex: "entry_no", width: 140 },
-                      {
-                        title: "状态",
-                        dataIndex: "status",
-                        width: 78,
-                        render: (s: string) => <Tag color={s === "posted" ? "success" : "warning"}>{s === "posted" ? "已过账" : "草稿"}</Tag>,
-                      },
-                      { title: "科目", width: 140, render: (_: unknown, r: AssetAcquisitionRow) => `${r.account_code} ${r.account_name}` },
-                      { title: "原值金额", dataIndex: "amount", align: "right", width: 110, render: (v: string) => `¥${v}` },
-                      { title: "摘要/说明", dataIndex: "description" },
-                    ]}
-                  />
-                ),
-              },
-              {
-                key: "monthly",
-                label: `月度增加与折旧汇总 (${data.monthly.length})`,
-                children: (
-                  <Table<AssetMonthlyRow>
-                    size="small"
-                    rowKey="period_ym"
-                    loading={loading}
-                    pagination={{ pageSize: 12 }}
-                    dataSource={data.monthly}
-                    columns={[
-                      { title: "期间", dataIndex: "period_ym", width: 110 },
-                      { title: "本期新增固定资产 (1601借)", dataIndex: "asset_addition", align: "right", render: (v: string) => `¥${v}` },
-                      { title: "本期计提折旧 (1602贷)", dataIndex: "depr_charge", align: "right", render: (v: string) => `¥${v}` },
-                    ]}
-                  />
-                ),
-              },
-            ]}
-          />
-        </>
-      )}
-    </Space>
-  );
+export function FixedAssetsOverviewPage({onNavigate}: {onNavigate?: (path:string)=>void}) {
+  const {entities,entityId,setEntityId}=useActiveEntities();
+  const [data,setData]=useState<FixedAssetsOverviewPayload>();
+  const [loading,setLoading]=useState(false);
+  const [error,setError]=useState("");
+  const [entry,setEntry]=useState<{id:number;period:string;no:string}>();
+  const [period,setPeriod]=useState<string>();
+  const [tab,setTab]=useState("monthly");
+  const [revision,setRevision]=useState(0);
+  useEffect(()=>{
+    if(!entityId)return;
+    let active=true;
+    setLoading(true);setError("");setData(undefined);setEntry(undefined);setPeriod(undefined);
+    apiFetch<FixedAssetsOverviewPayload>("/api/v1/ledger/fixed-assets-overview?entity_id="+entityId)
+      .then(d=>{if(active)setData(d)}).catch(e=>{if(active)setError(e instanceof Error?e.message:"读取失败")})
+      .finally(()=>{if(active)setLoading(false)});
+    return ()=>{active=false};
+  },[entityId,revision]);
+  const pick=(id:number,p:string,no:string)=>setEntry({id,period:p,no});
+  return <Space direction="vertical" size="middle" style={{display:"flex"}}>
+    <Card size="small"><Space wrap style={{width:"100%",justifyContent:"space-between"}}>
+      <Space wrap><Typography.Title level={4} style={{margin:0}}>固定资产与折旧</Typography.Title>
+        <Tag color="blue">总账核对</Tag>
+        <Select value={entityId} style={{minWidth:220}} options={entities.map(e=>({value:e.id,label:e.name}))} onChange={setEntityId}/>
+        <Button loading={loading} onClick={()=>setRevision(n=>n+1)}>刷新</Button>
+      </Space>
+      <Space wrap><Button onClick={()=>onNavigate?.("/yct/accounting?tab=monthly-bookkeep")}>智能做账</Button>
+        <Button onClick={()=>onNavigate?.("/treasury/invoices-in")}>核对设备发票</Button>
+        <Button onClick={()=>onNavigate?.("/yct/accounting?tab=journals&entry=create")}>新增凭证</Button></Space>
+    </Space></Card>
+    {error&&<Alert type="error" showIcon message={error}/>}
+    {data&&!Array.isArray(data.vouchers)&&<Alert type="warning" showIcon message="资产统计服务版本尚未更新，请更新后端后刷新。"/>}
+    {data&&Array.isArray(data.vouchers)&&<>
+      <Row gutter={[12,12]}>
+        {[
+          ["固定资产原值",data.summary.original_cost_1601,"1601 余额"],
+          ["累计折旧",data.summary.accum_depreciation_1602,"1602 余额"],
+          ["账面净值",data.summary.net_book_value,"原值减累计折旧"],
+          ["最近折旧净变动",data.summary.latest_monthly_depr,data.summary.latest_depr_period??"暂无记录"]
+        ].map(([label,value,note])=><Col key={label} xs={12} md={6}><Card size="small">
+          <Statistic title={label} value={value} prefix="¥"/><Typography.Text type="secondary">{note}</Typography.Text>
+        </Card></Col>)}
+      </Row>
+      <Alert type="info" showIcon message="本页依据已过账及冲销分录计算。资产卡片的启用日期、使用年限和残值需另行核实。"/>
+      {!!data.summary.missing_open_periods.length&&<Alert type="warning" showIcon
+        message={"以下未结期间未见折旧净变动，需核对："+data.summary.missing_open_periods.join("、")}
+        description="是否需要计提以资产启用、处置及折旧政策为准。"/>}
+      <SplitDetailLayout open alwaysFixed onClose={()=>setEntry(undefined)}
+        title={entry?"凭证明细 · "+entry.no:"凭证明细"}
+        detail={entry&&entityId?<JournalVoucherPreviewModal embedded entryId={entry.id} entityId={entityId} period={entry.period}/>:<Typography.Text type="secondary">选择凭证号查看分录。</Typography.Text>}>
+        {({bottomHeight})=><Tabs activeKey={tab} onChange={setTab} items={[
+          {key:"monthly",label:"月度变动",children:<Table size="small" rowKey="period_ym" dataSource={data.monthly} pagination={false}
+            scroll={{y:Math.max(130,window.innerHeight-bottomHeight-420)}} onRow={r=>({onClick:()=>{setPeriod(r.period_ym);setTab("vouchers")},style:{cursor:"pointer"}})}
+            columns={[{title:"期间",dataIndex:"period_ym"},{title:"原值净变动",dataIndex:"asset_addition",align:"right"},
+              {title:"折旧净变动",dataIndex:"depr_charge",align:"right"},{title:"查看",render:(_,r)=><Button type="link" onClick={()=>{setPeriod(r.period_ym);setTab("vouchers")}}>期间凭证</Button>}]}/>},
+          {key:"assets",label:"资产增加记录",children:<Table<AssetAcquisitionRow> size="small" rowKey={(_,i)=>String(i)} dataSource={data.acquisitions} pagination={{pageSize:15}}
+            columns={[{title:"期间",dataIndex:"period_ym"},{title:"凭证",render:(_,r)=><Button type="link" onClick={()=>pick(r.entry_id,r.period_ym,r.entry_no)}>{r.entry_no}</Button>},
+              {title:"科目",dataIndex:"account_name"},{title:"借方金额",dataIndex:"amount",align:"right"},{title:"摘要",dataIndex:"description"}]}/>},
+          {key:"vouchers",label:"关联凭证",children:<><Select allowClear placeholder="全部期间" value={period} onChange={setPeriod}
+            options={data.monthly.map(r=>({value:r.period_ym,label:r.period_ym}))} style={{minWidth:150,marginBottom:8}}/>
+            <Table size="small" rowKey="entry_id" dataSource={data.vouchers.filter(r=>!period||r.period_ym===period)} pagination={{pageSize:15}}
+              onRow={r=>({onClick:()=>pick(r.entry_id,r.period_ym,r.entry_no),style:{cursor:"pointer"}})}
+              columns={[{title:"期间",dataIndex:"period_ym"},{title:"凭证号",render:(_,r)=><Button type="link" onClick={()=>pick(r.entry_id,r.period_ym,r.entry_no)}>{r.entry_no}</Button>},
+                {title:"状态",render:(_,r)=>r.status==="reversed"?"已冲销":"已过账"},{title:"摘要",dataIndex:"description"}]}/></> }
+        ]}/>}
+      </SplitDetailLayout>
+    </>}
+  </Space>;
 }

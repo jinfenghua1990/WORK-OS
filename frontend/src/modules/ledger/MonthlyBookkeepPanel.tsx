@@ -524,6 +524,7 @@ export default function MonthlyBookkeepPanel({ onNavigate }: { onNavigate?: (tar
           </Space>
           <Space wrap size={6}>
             <Typography.Text type="secondary" style={{ fontSize: 12 }}>快捷处理：</Typography.Text>
+            <Button size="small" onClick={() => onNavigate?.("/yct/accounting?tab=books&book=balance&entry=smart")}>业务生成凭证预检</Button>
             <Button size="small" onClick={() => onNavigate?.("/treasury/invoices-assignment")}>发票项目分配</Button>
             <Button size="small" onClick={() => onNavigate?.("/treasury/invoices-in")}>进项发票科目</Button>
             <Button size="small" onClick={() => onNavigate?.("/treasury/bank")}>银行流水认领与科目</Button>

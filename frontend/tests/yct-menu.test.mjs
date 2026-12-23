@@ -33,3 +33,10 @@ test("每个已配置入口有路由，业财内页只高亮一个子菜单",()=
     assert.equal(html.split('aria-current="page"')[1].split("</button>")[0].replace(/<[^>]*>/g,"").slice(1), item.label, item.path);
   }
 });
+test("workspace tabs preserve every sidebar destination and label",()=>{
+  for (const item of items) {
+    const target = sidebarTarget(item.path);
+    const [page,search=""] = target.split("?");
+    assert.deepEqual(mod.exports.yctWorkspaceTab(page,search),{path:target,label:item.label},target);
+  }
+});

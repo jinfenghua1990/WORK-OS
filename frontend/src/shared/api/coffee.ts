@@ -600,8 +600,35 @@ export interface InventoryIssueDTO {
   evidence_file_ids: number[];
   note: string;
   movement_id: number | null;
+  total_cost?: string | null;
   confirmed_at: string | null;
   created_at: string;
+}
+
+export interface DirectReceiptPackagingRequirementDTO {
+  consumable_item_id: number;
+  sku_code: string;
+  item_name: string;
+  warehouse_id: number | null;
+  warehouse_name: string;
+  uom_code: string;
+  required_qty: string;
+  available_on_date: string;
+  total_on_hand: string;
+  shortage_qty: string;
+  date_mismatch: boolean;
+  warehouse_unassigned: boolean;
+  finished_skus: string[];
+}
+
+export interface DirectReceiptPackagingDTO {
+  receipt_id: number;
+  receipt_no: string;
+  receipt_date: string;
+  status: string;
+  ready_to_confirm: boolean;
+  requirements: DirectReceiptPackagingRequirementDTO[];
+  linked_issues: InventoryIssueDTO[];
 }
 
 export interface FinanceLinkRecordDTO {
@@ -652,6 +679,10 @@ export const coffeeReceiptApi = {
     return req<DirectGoodsReceiptListDTO>(q ? `/api/v1/coffee/direct-goods-receipts?${q}` : "/api/v1/coffee/direct-goods-receipts");
   },
   getDirectReceipt: (id: number) => req<DirectGoodsReceiptDTO>(`/api/v1/coffee/direct-goods-receipts/${id}`),
+  getDirectReceiptPackaging: (id: number, packagingWarehouseId?: number) => {
+    const qs = packagingWarehouseId ? `?packaging_warehouse_id=${packagingWarehouseId}` : "";
+    return req<DirectReceiptPackagingDTO>(`/api/v1/coffee/direct-goods-receipts/${id}/packaging${qs}`);
+  },
   createDirectReceipt: (payload: unknown) =>
     req<DirectGoodsReceiptDTO>("/api/v1/coffee/direct-goods-receipts", { method: "POST", body: JSON.stringify(payload) }),
   updateDirectReceipt: (id: number, payload: unknown) =>

@@ -33,6 +33,7 @@ from app.modules.coffee.schemas import (
     DirectGoodsReceiptOut,
     DirectGoodsReceiptReverseRequest,
     DirectGoodsReceiptUpdateRequest,
+    DirectReceiptPackagingOut,
     FinanceCandidateOut,
     FinanceLinkCreateRequest,
     FinanceLinkRecordOut,
@@ -673,6 +674,18 @@ def get_direct_goods_receipt(
         raise AppError("RECEIPT_NOT_FOUND", "入库单不存在", status_code=404)
     receipt_service.require_direct_receipt(gr)
     return receipt_service.serialize_direct_goods_receipts(db, [gr], actor=actor)[0]
+
+
+@router.get("/direct-goods-receipts/{receipt_id}/packaging", response_model=DirectReceiptPackagingOut)
+def get_direct_goods_receipt_packaging(
+    receipt_id: int,
+    packaging_warehouse_id: int | None = None,
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(get_current_user),
+) -> DirectReceiptPackagingOut:
+    return receipt_service.get_direct_receipt_packaging(
+        db, receipt_id, packaging_warehouse_id=packaging_warehouse_id
+    )
 
 
 @router.patch("/direct-goods-receipts/{receipt_id}", response_model=DirectGoodsReceiptOut)

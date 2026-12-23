@@ -1,4 +1,4 @@
-import { YctSidebar, isYctShortcut } from "../modules/yct/YctSidebar";
+import { YctSidebar, yctWorkspaceTab, isYctShortcut } from "../modules/yct/YctSidebar";
 import { lazy as taxFinanceLazy } from "react";
 const TrialBalancePage = taxFinanceLazy(() => import("../modules/finance/TrialBalancePage"));
 const FinancialReconciliationPage = taxFinanceLazy(() => import("../modules/reconciliation/FinancialReconciliationPage"));
@@ -47,6 +47,7 @@ const CoffeeWarehouseArchivePage = lazy(() => import("../modules/coffee/CoffeeVi
 const CoffeePurchaseReceiptsPage = lazy(() => import("../modules/coffee/DirectProcurementPages").then(m => ({ default: m.CoffeePurchaseReceiptsPage })));
 const CoffeeSimpleInventoryPage = lazy(() => import("../modules/coffee/DirectProcurementPages").then(m => ({ default: m.CoffeeSimpleInventoryPage })));
 const CoffeeTurnoverAnalyticsPage = lazy(() => import("../modules/coffee/CoffeeAnalyticsPages").then(m => ({ default: m.CoffeeTurnoverAnalyticsPage })));
+const ProjectProfitPage = lazy(() => import("../modules/overview/ProjectProfitPage"));
 const CoffeeCostProfitAnalyticsPage = lazy(() => import("../modules/coffee/CoffeeAnalyticsPages").then(m => ({ default: m.CoffeeCostProfitAnalyticsPage })));
 const CoffeeQuotationPage = lazy(() => import("../modules/coffee/CoffeeQuotationPage").then(m => ({ default: m.CoffeeQuotationPage })));
 const FinanceAssignmentPage = lazy(() => import("../modules/business_bridge/BusinessBridgePages").then(m => ({ default: m.FinanceAssignmentPage })));
@@ -248,11 +249,12 @@ function AuthenticatedWorkbench({
       : location.pathname
   ), [location.pathname, location.search]);
 
+  const activeTab = yctWorkspaceTab(location.pathname, location.search)?.path ?? currentItem.path;
   useEffect(() => {
     setOpenTabs((prev) =>
-      prev.includes(currentItem.path) ? prev : ["/", ...prev.slice(1).slice(-6), currentItem.path],
+      prev.includes(activeTab) ? prev : ["/", ...prev.slice(1).slice(-6), activeTab],
     );
-  }, [currentItem.path]);
+  }, [activeTab]);
 
   // 导航到折叠分组内的页面时自动展开
   useEffect(() => {
@@ -266,8 +268,8 @@ function AuthenticatedWorkbench({
   }, [currentItem.path]);
 
   const goPath = useCallback(
-    (path: string) => {
-      navigate(path);
+    (path: string, state?: unknown) => {
+      navigate(path, {state});
     },
     [navigate],
   );
@@ -276,7 +278,7 @@ function AuthenticatedWorkbench({
     if (path === "/") return;
     const next = openTabs.filter((p) => p !== path);
     setOpenTabs(next);
-    if (currentItem.path === path) navigate(next[next.length - 1] || "/");
+    if (activeTab === path) navigate(next[next.length - 1] || "/");
   };
 
   const renderPage = () => {
@@ -386,7 +388,7 @@ function AuthenticatedWorkbench({
       case "/analytics/statements":
         return <Navigate replace to="/yct/accounting?tab=books&book=statements" />;
       case "/analytics/project-profit":
-        return <CoffeeCostProfitAnalyticsPage currentUser={user} onNotify={showToast} />;
+        return <ProjectProfitPage />;
       case "/analytics/inventory":
         return <CoffeeTurnoverAnalyticsPage currentUser={user} onNotify={showToast} />;
       case "/projects/alsvid":
@@ -580,8 +582,9 @@ function AuthenticatedWorkbench({
           <div className="wos-tabbar">
             <div className="wos-tabs-scroll">
               {openTabs.map((path) => {
-                const item = findNavItem(path);
-                const active = path === currentItem.path;
+                const [page, search = ""] = path.split("?");
+                const item = yctWorkspaceTab(page, search) ?? findNavItem(page);
+                const active = path === activeTab;
                 return (
                   <div
                     key={path}

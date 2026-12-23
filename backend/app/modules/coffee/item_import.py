@@ -141,6 +141,7 @@ def import_archive(db, actor, data, filename, entity_id, item_type, uom_code, co
         if original.file_category != category or original.entity_id != entity_id:
             raise AppError("ITEM_IMPORT_SOURCE_CONFLICT", "相同文件已归档至其他主体或分类", status_code=409)
         warehouse_id = service.default_receiving_warehouse_id(db, entity_id, item_type)
+        created_items = []
         for row in rows:
             if row["status"] != "new":
                 continue
@@ -149,8 +150,12 @@ def import_archive(db, actor, data, filename, entity_id, item_type, uom_code, co
                 category=row["archive_fields"].get("品类", ""),
                 logical_warehouse_id=warehouse_id, packaging_mode="none"), actor, commit=False)
             item.archive_fields = row["archive_fields"]
+            created_items.append(item)
             db.add(EvidenceLink(evidence_file_id=original.id,target_type="coffee_item",
                                 target_id=str(item.id),relation_role="item_archive_source",created_by=actor.id))
+        db.flush()
+        for item in created_items:
+            service.sync_item_packaging_bom_from_archive(db, item, actor)
         db.commit()
     except Exception:
         db.rollback()

@@ -2820,9 +2820,23 @@ def register_invoice_expense(project_id: int, claim_id: int, payload: InvoiceExp
     return expense_rows(db, project_id)
 
 
+def _guard_claim_invoice(db, claim_id):
+    from app.modules.business_bridge.router import invoice, guard, version
+    iid = db.scalar(select(biz_alloc.c.invoice_id).join_from(
+        biz_alloc, biz_classify, biz_classify.c.allocation_id == biz_alloc.c.id
+    ).where(biz_classify.c.id == claim_id, biz_classify.c.active.is_(True), biz_alloc.c.active.is_(True)))
+    if not iid:
+        fail("CLAIM_NOT_FOUND", "发票领取记录不存在或已撤回", 404)
+    inv = invoice(db, iid, True)
+    db.refresh(inv)
+    guard(db, inv, version(db, iid), allow_unopened=True)
+
+
 @router.put("/projects/{project_id}/invoices/{claim_id}")
 def link_project_invoice(project_id: int, claim_id: int, payload: InvoiceLinkIn,
     db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    ensure_edit(db, user, get_project(db, project_id), "invoice")
+    _guard_claim_invoice(db, claim_id)
     return link_project_invoice_impl(project_id, claim_id, payload, db, user)
 
 
@@ -2952,6 +2966,8 @@ def link_project_invoice_impl(project_id: int, claim_id: int, payload: InvoiceLi
 def unlink_project_invoice(
     project_id: int, claim_id: int, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)
 ):
+    ensure_edit(db, user, get_project(db, project_id), "invoice")
+    _guard_claim_invoice(db, claim_id)
     project = get_project_for_write(db, project_id)
     ensure_edit(db, user, project, "invoice")
     link = db.execute(

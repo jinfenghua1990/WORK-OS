@@ -70,6 +70,7 @@ from app.modules.foundation.deps import CurrentUser
 from app.modules.foundation.models import Currency, Entity, Party, Uom
 from app.modules.foundation.service import write_audit_log
 from app.modules.ledger import service as ledger_service
+from app.modules.ledger.models import AccountingPeriod
 from app.modules.ledger.schemas import JournalEntryCreateRequest, JournalLineIn, SubledgerItemCreateRequest
 
 
@@ -286,6 +287,8 @@ def create_packaging_bom(db: Session, payload: PackagingBomCreateRequest, actor:
         created_by=actor.id,
     )
     db.add(bom)
+    if fin.packaging_mode != "bom":
+        fin.packaging_mode = "bom"
     db.commit()
     db.refresh(bom)
     return bom
@@ -787,13 +790,13 @@ def consume_packaging(db, gr, ln_in, it, uom_map, actor, base_minor, *, packagin
     pkg_cost_sum = Decimal("0")
     packaging_snapshot = []
     qty_rec = ln_in.qty_received
-    # Packaging BOM deduction on receipt date (unless packaging_mode == 'none')
-    if it.item_type == "finished" and it.packaging_mode == "bom":
+    # Packaging BOM deduction on receipt date whenever active BOM rows exist or packaging_mode == 'bom'
+    if it.item_type == "finished":
         boms = db.execute(
             select(PackagingBom).where(PackagingBom.finished_item_id == it.id, PackagingBom.is_active.is_(True))
             .order_by(PackagingBom.consumable_item_id)
         ).scalars().all()
-        if not boms:
+        if not boms and it.packaging_mode == "bom":
             raise AppError("PACKAGING_BOM_REQUIRED", f"{it.sku_code} 未设置有效包材配方，不能确认入库", status_code=409)
         for bom in boms:
             con_item = db.execute(select(Item).where(Item.id == bom.consumable_item_id)).scalar_one()
@@ -1410,6 +1413,90 @@ def get_stock_summary(db: Session, entity_id: int | None = None) -> list[StockSu
     return out
 
 
+def sync_item_packaging_bom_from_archive(db: Session, item: Item, actor: CurrentUser) -> int:
+    """Keep PackagingBom in sync with 货品档案 archive_fields ('关联耗材编号' / '关联正品编号')."""
+    created = 0
+    fields = item.archive_fields or {}
+    if item.item_type == "finished":
+        con_sku = str(fields.get("关联耗材编号") or "").strip()
+        if not con_sku:
+            return 0
+        con = db.execute(
+            select(Item).where(
+                Item.entity_id == item.entity_id,
+                Item.sku_code == con_sku,
+                Item.item_type == "consumable",
+                Item.is_active.is_(True),
+            )
+        ).scalar_one_or_none()
+        if not con:
+            return 0
+        dup = db.execute(
+            select(PackagingBom).where(
+                PackagingBom.finished_item_id == item.id,
+                PackagingBom.consumable_item_id == con.id,
+            )
+        ).scalar_one_or_none()
+        if not dup:
+            db.add(
+                PackagingBom(
+                    entity_id=item.entity_id,
+                    finished_item_id=item.id,
+                    consumable_item_id=con.id,
+                    qty_per_unit=Decimal("1"),
+                    is_active=True,
+                    note="由货品档案[关联耗材编号]自动同步,默认1:1",
+                    created_by=actor.id,
+                )
+            )
+            created += 1
+        elif not dup.is_active:
+            dup.is_active = True
+        if item.packaging_mode != "bom":
+            item.packaging_mode = "bom"
+    elif item.item_type == "consumable":
+        target_skus: set[str] = set()
+        fin_sku = str(fields.get("关联正品编号") or "").strip()
+        if fin_sku:
+            target_skus.add(fin_sku)
+        fin_items = db.execute(
+            select(Item).where(
+                Item.entity_id == item.entity_id,
+                Item.item_type == "finished",
+                Item.is_active.is_(True),
+            )
+        ).scalars().all()
+        for fin in fin_items:
+            linked_con = str((fin.archive_fields or {}).get("关联耗材编号") or "").strip()
+            if fin.sku_code in target_skus or linked_con == item.sku_code:
+                dup = db.execute(
+                    select(PackagingBom).where(
+                        PackagingBom.finished_item_id == fin.id,
+                        PackagingBom.consumable_item_id == item.id,
+                    )
+                ).scalar_one_or_none()
+                if not dup:
+                    db.add(
+                        PackagingBom(
+                            entity_id=item.entity_id,
+                            finished_item_id=fin.id,
+                            consumable_item_id=item.id,
+                            qty_per_unit=Decimal("1"),
+                            is_active=True,
+                            note="由货品档案[关联耗材编号]自动同步,默认1:1",
+                            created_by=actor.id,
+                        )
+                    )
+                    created += 1
+                elif not dup.is_active:
+                    dup.is_active = True
+                if fin.packaging_mode != "bom":
+                    fin.packaging_mode = "bom"
+    if created:
+        db.flush()
+    return created
+
+
 def edit_item(db, item_id, payload, actor):
     db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended("coffee:item-import:" + str(payload.entity_id), 0))))
     item = db.scalar(select(Item).where(Item.id == item_id, Item.entity_id == payload.entity_id,
@@ -1437,6 +1524,7 @@ def edit_item(db, item_id, payload, actor):
     item.name, item.category, item.barcode = payload.name.strip(), payload.category.strip(), barcode
     item.archive_fields = {**item.archive_fields, **attrs}
     db.flush()
+    sync_item_packaging_bom_from_archive(db, item, actor)
     write_audit_log(db, actor_user_id=actor.id, actor_username=actor.username,
                     action="coffee.item.edit", resource_type="item", resource_id=item.id,
                     before_snapshot=before, after_snapshot=snapshot(), ip_address=actor.ip_address)
@@ -2200,6 +2288,44 @@ def dispatch_sales_orders(
     inv_finished_acc = ledger_service.get_account_by_code(db, "1405")
     inv_non_finished_acc = None
 
+    # Pre-check: aggregate required qty per SKU across the batch and compare with warehouse stock,
+    # so every shortage is reported at once and nothing is deducted when stock is insufficient.
+    if not payload.allow_negative:
+        need: dict[int, Decimal] = {}
+        item_cache: dict[int, Item] = {}
+        for so in orders:
+            if so.dispatch_status != "pending" or str(so.id) in existing:
+                continue
+            for ln in db.execute(
+                select(SalesOrderLedgerLine).where(SalesOrderLedgerLine.sales_order_id == so.id)
+            ).scalars().all():
+                q = ln.actual_outbound_qty if ln.actual_outbound_qty else (ln.qty if payload.use_order_quantity else None)
+                if not q:
+                    continue
+                it = db.execute(select(Item).where(Item.id == ln.item_id)).scalar_one_or_none() if ln.item_id else _resolve_item_by_sku(db, entity.id, ln.sku_code)
+                if not it:
+                    continue
+                item_cache[it.id] = it
+                need[it.id] = need.get(it.id, Decimal("0")) + Decimal(str(q))
+        shortages: list[str] = []
+        for item_id, req in need.items():
+            avail = db.scalar(
+                select(func.coalesce(func.sum(InventoryLot.remaining_qty), 0)).where(
+                    InventoryLot.entity_id == entity.id,
+                    InventoryLot.warehouse_id == wh.id,
+                    InventoryLot.item_id == item_id,
+                )
+            ) or Decimal("0")
+            if Decimal(str(avail)) < req:
+                it = item_cache[item_id]
+                shortages.append(f"{it.sku_code} {it.name}: 需要 {req.normalize():f}, 库存 {Decimal(str(avail)).normalize():f}, 缺 {(req - Decimal(str(avail))).normalize():f}")
+        if shortages:
+            raise AppError(
+                "SALES_STOCK_INSUFFICIENT",
+                f"库存不足,无法出库(共 {len(shortages)} 个 SKU 缺货,未扣减任何库存):\n" + "\n".join(shortages[:20]),
+                status_code=409,
+            )
+
     dispatched: list[SalesDispatch] = []
     skipped_cnt = 0
     neg_orders = 0
@@ -2232,7 +2358,19 @@ def dispatch_sales_orders(
                 raise AppError("SALES_DISPATCH_DATE_REQUIRED", f"销售单 {so.order_no} 缺少实际出库日期", status_code=409)
             skipped_cnt += 1
             continue
-        ledger_service.ensure_period_open(db, entity.id, disp_date)
+        period_ym = disp_date.strftime("%Y-%m")
+        period = db.scalar(
+            select(AccountingPeriod).where(
+                AccountingPeriod.entity_id == entity.id,
+                AccountingPeriod.period_ym == period_ym,
+            )
+        )
+        # Allow supply-chain FIFO inventory deduction for historical closed periods without writing GL into closed periods.
+        post_gl_for_order = True
+        if period and period.status == "closed":
+            post_gl_for_order = False
+        else:
+            ledger_service.ensure_period_open(db, entity.id, disp_date)
 
         order_qty = Decimal("0")
         order_cost = quantize_money("0", minor_unit=base_minor)
@@ -2278,7 +2416,7 @@ def dispatch_sales_orders(
                 has_neg = True
 
         je_id: int | None = None
-        if order_cost > Decimal("0"):
+        if post_gl_for_order and order_cost > Decimal("0"):
             je_lines = [
                 JournalLineIn(
                     account_id=cogs_acc.id,

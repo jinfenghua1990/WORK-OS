@@ -4,6 +4,7 @@ import {
   Button,
   Drawer,
   Input,
+  Modal,
   Popconfirm,
   Select,
   Space,
@@ -20,7 +21,8 @@ import {
   ReloadOutlined,
   UserSwitchOutlined,
 } from "@ant-design/icons";
-import { l1Api, type EntityItem, type UserProfile } from "../../shared/api/l1";
+import { l1Api, type EntityItem, type PartyItem, type UserProfile } from "../../shared/api/l1";
+import { l2Api, type AccountItem } from "../../shared/api/l2";
 import {
   l3Api,
   type BankTransactionDTO,
@@ -112,6 +114,24 @@ export default function ReconciliationHubPage({ currentUser, onNotify, onNavigat
 
   // Selection for pending_reimburse queue
   const [selectedReimburseIds, setSelectedReimburseIds] = useState<number[]>([]);
+
+  // One-click batch reimbursement modal
+  const [reimburseOpen, setReimburseOpen] = useState(false);
+  const [reimburseLoading, setReimburseLoading] = useState(false);
+  const [reimburseBusy, setReimburseBusy] = useState(false);
+  const [reimburseError, setReimburseError] = useState("");
+  const [employees, setEmployees] = useState<PartyItem[]>([]);
+  const [expenseAccounts, setExpenseAccounts] = useState<AccountItem[]>([]);
+  const [reimburseEmployeeId, setReimburseEmployeeId] = useState<number | undefined>(undefined);
+  const [reimburseExpAccId, setReimburseExpAccId] = useState<number | undefined>(undefined);
+  const [reimburseDate, setReimburseDate] = useState(() => {
+    const d = new Date();
+    return [d.getFullYear(), String(d.getMonth() + 1).padStart(2, "0"), String(d.getDate()).padStart(2, "0")].join("-");
+  });
+  const [reimburseMemo, setReimburseMemo] = useState("");
+  const [reimburseInvoices, setReimburseInvoices] = useState<
+    Array<{ invoice_id: number; invoice_no: string; party_name: string; amount: string; receipt_nos: string[] }>
+  >([]);
 
   // Inline invoice claim modal
   const [claimReceipts, setClaimReceipts] = useState<DirectGoodsReceiptDTO[]>([]);
@@ -264,6 +284,121 @@ export default function ReconciliationHubPage({ currentUser, onNotify, onNavigat
     () => selectedReimburseRows.reduce((s, r) => s + receiptAmount(r), 0),
     [selectedReimburseRows],
   );
+
+  const openBatchReimburseModal = async () => {
+    if (!entityId || selectedReimburseRows.length === 0) return;
+    setReimburseOpen(true);
+    setReimburseLoading(true);
+    setReimburseError("");
+    setReimburseInvoices([]);
+    setReimburseMemo(`咖啡采购个人垫付报销（${selectedReimburseRows.length} 笔入库单）`);
+    try {
+      const sourceIds = Array.from(
+        new Set(selectedReimburseRows.map((r) => r.purchase_source_id).filter((id): id is number => Boolean(id))),
+      );
+      const [ptys, accs, reconList] = await Promise.all([
+        l1Api.parties(),
+        l2Api.accounts("expense"),
+        Promise.all(sourceIds.map((sid) => coffeeReceiptApi.getFinanceReconciliation(sid))),
+      ]);
+      const emps = ptys.filter(
+        (p) => p.is_active && p.party_roles.includes("employee") && (p.entity_id == null || p.entity_id === entityId),
+      );
+      setEmployees(emps);
+      setExpenseAccounts(accs);
+      if (emps.length > 0) setReimburseEmployeeId((prev) => prev ?? emps[0].id);
+      if (accs.length > 0) setReimburseExpAccId((prev) => prev ?? accs[0].id);
+
+      const sourceReceiptNos = new Map<number, string[]>();
+      for (const r of selectedReimburseRows) {
+        if (!r.purchase_source_id) continue;
+        const arr = sourceReceiptNos.get(r.purchase_source_id) ?? [];
+        arr.push(r.receipt_no);
+        sourceReceiptNos.set(r.purchase_source_id, arr);
+      }
+
+      const invMap = new Map<
+        number,
+        { invoice_id: number; invoice_no: string; party_name: string; amount: string; receipt_nos: string[] }
+      >();
+      for (const detail of reconList) {
+        const rnos = sourceReceiptNos.get(detail.purchase_source_id) ?? [];
+        for (const lk of detail.links) {
+          if (lk.link_kind !== "invoice" || lk.status !== "active") continue;
+          const existing = invMap.get(lk.target_id);
+          if (existing) {
+            for (const rn of rnos) {
+              if (!existing.receipt_nos.includes(rn)) existing.receipt_nos.push(rn);
+            }
+          } else {
+            invMap.set(lk.target_id, {
+              invoice_id: lk.target_id,
+              invoice_no: lk.doc_no,
+              party_name: lk.party_name || "—",
+              amount: lk.linked_amount ?? lk.amount,
+              receipt_nos: [...rnos],
+            });
+          }
+        }
+      }
+      const invRows = Array.from(invMap.values());
+      setReimburseInvoices(invRows);
+      if (invRows.length === 0) {
+        setReimburseError("所选采购单尚未找到已确认关联的进项发票，请先在「缺发票」中关联发票。");
+      }
+    } catch (e) {
+      setReimburseError(e instanceof Error ? e.message : "加载报销单据信息失败");
+    } finally {
+      setReimburseLoading(false);
+    }
+  };
+
+  const submitBatchReimburse = async () => {
+    if (!entityId || !reimburseEmployeeId || !reimburseExpAccId || reimburseInvoices.length === 0) return;
+    setReimburseBusy(true);
+    setReimburseError("");
+    try {
+      const res = await l3Api.createPersonalAdvance({
+        entity_id: entityId,
+        employee_party_id: reimburseEmployeeId,
+        claim_date: reimburseDate,
+        currency_code: "CNY",
+        memo: reimburseMemo.trim() || `咖啡采购个人垫付报销（${selectedReimburseRows.length} 笔）`,
+        items: reimburseInvoices.map((inv) => ({
+          invoice_id: inv.invoice_id,
+          claim_mode: "expense",
+          expense_account_id: reimburseExpAccId,
+          amount: inv.amount,
+          memo: `采购入库 ${inv.receipt_nos.join("/")} 报销发票 ${inv.invoice_no}`,
+        })),
+      });
+      const sourceIds = Array.from(
+        new Set(selectedReimburseRows.map((r) => r.purchase_source_id).filter((id): id is number => Boolean(id))),
+      );
+      let linkedSources = 0;
+      for (const sid of sourceIds) {
+        try {
+          await coffeeReceiptApi.linkFinanceRecord(sid, {
+            link_kind: "personal_advance",
+            target_id: res.advance.id,
+          });
+          linkedSources += 1;
+        } catch {
+          // continue linking remaining purchase sources
+        }
+      }
+      onNotify(
+        `已生成报销单 ${res.advance.advance_no}（含 ${reimburseInvoices.length} 张发票），并自动关联 ${linkedSources} 笔采购单`,
+      );
+      setReimburseOpen(false);
+      setSelectedReimburseIds([]);
+      await loadAll();
+    } catch (e) {
+      setReimburseError(e instanceof Error ? e.message : "生成个人垫付报销单失败");
+    } finally {
+      setReimburseBusy(false);
+    }
+  };
 
   const openReconDrawer = async (r: DirectGoodsReceiptDTO, defaultKind: "bank_tx" | "personal_advance" | "operating_expense" | "invoice" = "bank_tx") => {
     setDrawerReceipt(r);
@@ -621,8 +756,18 @@ export default function ReconciliationHubPage({ currentUser, onNotify, onNavigat
                     已选 <b>{selectedReimburseRows.length}</b> 笔，合计 <b className="mono-num">¥{fmtMoney(selectedReimburseTotal)}</b>
                   </span>
                 )}
-                <Button type="primary" size="small" onClick={() => onNavigate("/treasury/advances")}>
-                  去个人垫付报销建单{selectedReimburseRows.length > 0 ? ` (${selectedReimburseRows.length})` : ""}
+                {canFinance && (
+                  <Button
+                    type="primary"
+                    size="small"
+                    disabled={selectedReimburseRows.length === 0}
+                    onClick={() => void openBatchReimburseModal()}
+                  >
+                    一键生成报销单{selectedReimburseRows.length > 0 ? ` (${selectedReimburseRows.length})` : ""}
+                  </Button>
+                )}
+                <Button size="small" onClick={() => onNavigate("/treasury/advances")}>
+                  前往个人垫付报销
                 </Button>
               </Space>
             </div>
@@ -752,6 +897,95 @@ export default function ReconciliationHubPage({ currentUser, onNotify, onNavigat
           </>
         )}
       </div>
+
+      {/* 一键生成个人垫付报销单弹窗 */}
+      <Modal
+        title={`一键生成个人垫付报销单（已选 ${selectedReimburseRows.length} 笔采购单）`}
+        width={720}
+        open={reimburseOpen}
+        onCancel={() => { if (!reimburseBusy) setReimburseOpen(false); }}
+        onOk={() => void submitBatchReimburse()}
+        okText={`确认生成报销单（${reimburseInvoices.length} 张发票）`}
+        cancelText="取消"
+        confirmLoading={reimburseBusy}
+        okButtonProps={{
+          disabled:
+            reimburseLoading ||
+            !reimburseEmployeeId ||
+            !reimburseExpAccId ||
+            reimburseInvoices.length === 0,
+        }}
+      >
+        {reimburseError && <Alert type="error" showIcon message={reimburseError} style={{ marginBottom: 12 }} />}
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12, marginBottom: 12 }}>
+          <label>
+            报销人（垫付人）
+            <Select
+              style={{ width: "100%", marginTop: 4 }}
+              placeholder="选择员工/垫付人"
+              value={reimburseEmployeeId}
+              onChange={setReimburseEmployeeId}
+              options={employees.map((e) => ({ value: e.id, label: e.name }))}
+            />
+          </label>
+          <label>
+            申请日期
+            <Input
+              type="date"
+              style={{ marginTop: 4 }}
+              value={reimburseDate}
+              onChange={(e) => setReimburseDate(e.target.value)}
+            />
+          </label>
+          <label>
+            费用科目
+            <Select
+              style={{ width: "100%", marginTop: 4 }}
+              placeholder="选择费用科目"
+              value={reimburseExpAccId}
+              onChange={setReimburseExpAccId}
+              options={expenseAccounts.map((a) => ({ value: a.id, label: `${a.code} ${a.name}` }))}
+            />
+          </label>
+          <label>
+            报销备注
+            <Input
+              style={{ marginTop: 4 }}
+              value={reimburseMemo}
+              onChange={(e) => setReimburseMemo(e.target.value)}
+            />
+          </label>
+        </div>
+        <div style={{ marginBottom: 8, fontWeight: 600 }}>
+          自动带入的已关联发票（{reimburseInvoices.length} 张，合计 ¥
+          {fmtMoney(reimburseInvoices.reduce((s, i) => s + Number(i.amount || 0), 0))}）
+        </div>
+        <Table
+          size="small"
+          loading={reimburseLoading}
+          rowKey="invoice_id"
+          pagination={false}
+          scroll={{ y: 240 }}
+          dataSource={reimburseInvoices}
+          columns={[
+            { title: "发票号", dataIndex: "invoice_no", width: 150, render: (v: string) => <span className="mono">{v}</span> },
+            { title: "销方/供应商", dataIndex: "party_name", ellipsis: true },
+            {
+              title: "来源入库单",
+              dataIndex: "receipt_nos",
+              width: 170,
+              render: (arr: string[]) => <span className="mono">{arr.join("、")}</span>,
+            },
+            {
+              title: "报销金额",
+              dataIndex: "amount",
+              width: 110,
+              align: "right",
+              render: (v: string) => <span className="mono-num">¥{fmtMoney(Number(v || 0))}</span>,
+            },
+          ]}
+        />
+      </Modal>
 
       {/* 关联进项发票弹窗（复用咖啡进项关联组件） */}
       {claimReceipts.length > 0 && (
