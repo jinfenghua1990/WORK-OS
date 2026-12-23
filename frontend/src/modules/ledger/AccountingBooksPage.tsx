@@ -1,3 +1,4 @@
+import TrialBalancePage from "../finance/TrialBalancePage";
 import { useSearchParams } from "react-router-dom";
 import { openingTrial, downloadBook } from "./bookTools";
 import { useRef, useEffect, useState } from "react";
@@ -103,7 +104,7 @@ function currentYm() {
   return `${parts.find((p) => p.type === "year")!.value}-${parts.find((p) => p.type === "month")!.value}`;
 }
 
-export default function AccountingBooksPage() {
+export default function AccountingBooksPage({ defaultBook = "balance" }: { defaultBook?: string } = {}) {
   const [entities, setEntities] = useState<EntityItem[]>([]);
   const [entityId, setEntityId] = useState<number>();
   const [periodYm, setPeriodYm] = useState(currentYm);
@@ -111,10 +112,14 @@ export default function AccountingBooksPage() {
   const [accountId, setAccountId] = useState<number>();
   const [params, setParams] = useSearchParams();
   const book = params.get("book") ?? "";
-  const activeTab = ["ledger", "statements", "cashflow"].includes(book) ? book : "balance";
+  const activeTab = ["ledger", "statements", "cashflow", "trial"].includes(book)
+    ? book
+    : ["ledger", "statements", "cashflow", "trial"].includes(defaultBook)
+      ? defaultBook
+      : "balance";
   const setActiveTab = (key: string) => {
     const next = new URLSearchParams(params);
-    next.set("tab", "books");
+    if (next.has("tab")) next.set("tab", "books");
     next.delete("entry");
     next.set("book", key);
     setParams(next);
@@ -429,6 +434,7 @@ export default function AccountingBooksPage() {
         activeKey={activeTab}
         onChange={setActiveTab}
         items={[
+          {key:"trial",label:"科目发生额试算表",children:<TrialBalancePage />},
           {
             key: "balance",
             label: "完整科目余额表（期初/本期/累计/期末）",

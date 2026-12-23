@@ -37,6 +37,7 @@ const LemonFinancePage = lazy(() => import("../modules/treasury/LemonFinancePage
 const LemonInvoicePage = lazy(() => import("../modules/treasury/LemonInvoicePage"));
 const PayrollOverviewPage = lazy(() => import("../modules/accounting/PayrollAndAssetsPages").then(m => ({ default: m.PayrollOverviewPage })));
 const FixedAssetsOverviewPage = lazy(() => import("../modules/accounting/PayrollAndAssetsPages").then(m => ({ default: m.FixedAssetsOverviewPage })));
+const AccountingBooksPage = lazy(() => import("../modules/ledger/AccountingBooksPage"));
 const YctWorkspace = lazy(() => import("../modules/yct/YctWorkspace"));
 const AccountantPackPage = lazy(() => import("../modules/treasury/AccountantPackPage").then(m => ({ default: m.AccountantPackPage })));
 const InvoiceRegisterPage = lazy(() => import("../modules/treasury/InvoiceRegisterPage").then(m => ({ default: m.InvoiceRegisterPage })));
@@ -381,6 +382,7 @@ function AuthenticatedWorkbench({
       case "/coffee/quotation":
         return <CoffeeQuotationPage currentUser={user} onNotify={showToast} />;
       case "/analytics/overview":
+        return <AccountingBooksPage defaultBook="statements" />;
       case "/analytics/statements":
         return <Navigate replace to="/yct/accounting?tab=books&book=statements" />;
       case "/analytics/project-profit":

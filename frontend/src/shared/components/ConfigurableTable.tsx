@@ -45,6 +45,12 @@ export interface ConfigurableTableRenderApi {
   resetLayout: () => void;
 }
 
+export interface ConfigurableTableRowSelection<T> {
+  selectedKeys: Array<string | number>;
+  onChange: (nextKeys: Array<string | number>) => void;
+  getCheckboxProps?: (row: T) => { disabled?: boolean; title?: string };
+}
+
 interface ConfigurableTableProps<T> {
   tableKey: string;
   columns: TableColumnDef<T>[];
@@ -57,6 +63,8 @@ interface ConfigurableTableProps<T> {
   onRowClick?: (row: T) => void;
   onRowDoubleClick?: (row: T) => void;
   rowClassName?: (row: T) => string;
+  /** Optional fixed leftmost checkbox selection column (unaffected by column prefs). */
+  rowSelection?: ConfigurableTableRowSelection<T>;
   /** Optional extra content on the left side of the column-config bar */
   settingsHost?: HTMLDivElement | null;
   toolbarExtra?: ReactNode;
@@ -129,6 +137,7 @@ export function ConfigurableTable<T>({
   onRowClick,
   onRowDoubleClick,
   rowClassName,
+  rowSelection,
   settingsHost,
   toolbarExtra,
   hint,
@@ -591,6 +600,49 @@ export function ConfigurableTable<T>({
         </div>
       </div>
   );
+  const selectedKeySet = useMemo(
+    () => new Set(rowSelection?.selectedKeys ?? []),
+    [rowSelection?.selectedKeys],
+  );
+  const selectablePageKeys = useMemo(() => {
+    if (!rowSelection) return [];
+    return pagedRows
+      .filter((row) => !rowSelection.getCheckboxProps?.(row)?.disabled)
+      .map((row) => rowKey(row));
+  }, [pagedRows, rowSelection, rowKey]);
+  const allPageSelected =
+    selectablePageKeys.length > 0 && selectablePageKeys.every((k) => selectedKeySet.has(k));
+  const somePageSelected =
+    selectablePageKeys.some((k) => selectedKeySet.has(k)) && !allPageSelected;
+  const headerCheckboxRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (headerCheckboxRef.current) {
+      headerCheckboxRef.current.indeterminate = somePageSelected;
+    }
+  }, [somePageSelected]);
+
+  const toggleAllPageRows = (checked: boolean) => {
+    if (!rowSelection) return;
+    const pageKeySet = new Set(selectablePageKeys);
+    if (checked) {
+      const merged = new Set(rowSelection.selectedKeys);
+      selectablePageKeys.forEach((k) => merged.add(k));
+      rowSelection.onChange(Array.from(merged));
+    } else {
+      rowSelection.onChange(rowSelection.selectedKeys.filter((k) => !pageKeySet.has(k)));
+    }
+  };
+
+  const toggleSingleRow = (key: string | number, checked: boolean) => {
+    if (!rowSelection) return;
+    if (checked) {
+      if (selectedKeySet.has(key)) return;
+      rowSelection.onChange([...rowSelection.selectedKeys, key]);
+    } else {
+      rowSelection.onChange(rowSelection.selectedKeys.filter((k) => k !== key));
+    }
+  };
+
   return (
     <div ref={wrapRef} style={{ position: "relative" }}>
       {settingsHost ? createPortal(controls, settingsHost) : controls}
@@ -600,6 +652,22 @@ export function ConfigurableTable<T>({
         <table className="wos-table">
           <thead>
             <tr>
+              {rowSelection && (
+                <th
+                  style={{ width: 38, minWidth: 38, textAlign: "center", padding: "0 6px" }}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <input
+                    ref={headerCheckboxRef}
+                    type="checkbox"
+                    aria-label="全选本页可选项"
+                    disabled={selectablePageKeys.length === 0}
+                    checked={allPageSelected}
+                    onChange={(e) => toggleAllPageRows(e.target.checked)}
+                    style={{ cursor: selectablePageKeys.length === 0 ? "not-allowed" : "pointer" }}
+                  />
+                </th>
+              )}
               {visibleDefs.map((col) => {
                 const dragProps = headerCellProps(col.key);
                 return (
@@ -623,23 +691,44 @@ export function ConfigurableTable<T>({
             </tr>
           </thead>
           <tbody>
-            {pagedRows.map((row, rIdx) => (
+            {pagedRows.map((row, rIdx) => {
+              const key = rowKey(row);
+              const cbProps = rowSelection?.getCheckboxProps?.(row);
+              const isChecked = rowSelection ? selectedKeySet.has(key) : false;
+              return (
               <tr
-                key={rowKey(row)}
+                key={key}
                 onClick={onRowClick ? () => onRowClick(row) : undefined}
                 onDoubleClick={onRowDoubleClick ? () => onRowDoubleClick(row) : undefined}
                 className={rowClassName ? rowClassName(row) : undefined}
               >
+                {rowSelection && (
+                  <td
+                    style={{ width: 38, textAlign: "center", padding: "0 6px" }}
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <input
+                      type="checkbox"
+                      aria-label={`选择行 ${String(key)}`}
+                      disabled={cbProps?.disabled}
+                      title={cbProps?.title}
+                      checked={isChecked}
+                      onChange={(e) => toggleSingleRow(key, e.target.checked)}
+                      style={{ cursor: cbProps?.disabled ? "not-allowed" : "pointer" }}
+                    />
+                  </td>
+                )}
                 {visibleDefs.map((col) => (
                   <td key={col.key} className={col.align === "right" ? "align-right" : undefined}>
                     {col.render(row, startIdx + rIdx)}
                   </td>
                 ))}
               </tr>
-            ))}
+              );
+            })}
             {rows.length === 0 && (
               <tr>
-                <td colSpan={Math.max(1, visibleDefs.length)} style={{ textAlign: "center", padding: 32, color: "var(--text-muted)" }}>
+                <td colSpan={Math.max(1, visibleDefs.length + (rowSelection ? 1 : 0))} style={{ textAlign: "center", padding: 32, color: "var(--text-muted)" }}>
                   {loading ? "正在加载数据..." : emptyText}
                 </td>
               </tr>

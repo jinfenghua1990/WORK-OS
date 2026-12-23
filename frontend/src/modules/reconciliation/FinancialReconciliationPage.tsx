@@ -52,6 +52,7 @@ export default function FinancialReconciliationPage({ path, onNavigate, embedded
   const [refresh, setRefresh] = useState(0);
   const [loading, setLoading] = useState(false);
   const view = pages.find(([p]) => p === path)?.[0] || root;
+  const subSuffix = typeof window !== "undefined" && new URLSearchParams(window.location.search).get("from") === "yct" ? "?from=yct" : "";
   useEffect(() => {
     let active = true;
     l1Api.entities().then(rows => {
@@ -114,7 +115,7 @@ export default function FinancialReconciliationPage({ path, onNavigate, embedded
         <button className="btn" onClick={() => setRefresh(n => n + 1)}>刷新</button>
       </div>
       {!embedded && <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 12 }}>
-        {pages.map(([p, label]) => <button key={p} className={view === p ? "btn btn-primary" : "btn"} onClick={() => onNavigate(p)}>{label}</button>)}
+        {pages.map(([p, label]) => <button key={p} className={view === p ? "btn btn-primary" : "btn"} onClick={() => onNavigate(p + subSuffix)}>{label}</button>)}
       </div>}
     </div>
     {error && <p role="alert">{error}</p>}
@@ -138,26 +139,26 @@ export default function FinancialReconciliationPage({ path, onNavigate, embedded
         } as const;
         return <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
           <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
-            <div style={cardStyle} onClick={() => onNavigate(root + "/bank")}>
+            <div style={cardStyle} onClick={() => onNavigate(root + "/bank" + subSuffix)}>
               <div style={{ fontSize: 12, color: "#64748b" }}>银行余额核对</div>
               <div style={{ fontSize: 22, fontWeight: 700, margin: "4px 0" }}>{bankRows.length} 个账户</div>
               <div style={{ fontSize: 12, color: diffBanks > 0 ? "#cf1322" : "#64748b" }}>
                 余额差异 {diffBanks} · 待补对账单 {pendingBanks}
               </div>
             </div>
-            <div style={cardStyle} onClick={() => onNavigate(root + "/invoices")}>
+            <div style={cardStyle} onClick={() => onNavigate(root + "/invoices" + subSuffix)}>
               <div style={{ fontSize: 12, color: "#64748b" }}>本期发票核对</div>
               <div style={{ fontSize: 22, fontWeight: 700, margin: "4px 0" }}>{invoiceRows.length} 张</div>
               <div style={{ fontSize: 12, color: unassignedInv > 0 ? "#d97706" : "#64748b" }}>
                 进项 {inCount} / 销项 {outCount} · 未分配 {unassignedInv}
               </div>
             </div>
-            <div style={cardStyle} onClick={() => onNavigate(root + "/receivables")}>
+            <div style={cardStyle} onClick={() => onNavigate(root + "/receivables" + subSuffix)}>
               <div style={{ fontSize: 12, color: "#64748b" }}>往来未核销</div>
               <div style={{ fontSize: 22, fontWeight: 700, margin: "4px 0" }}>{openItems.length} 笔</div>
               <div style={{ fontSize: 12, color: "#64748b" }}>点击查看应收应付明细</div>
             </div>
-            <div style={cardStyle} onClick={() => onNavigate(root + "/monthly")}>
+            <div style={cardStyle} onClick={() => onNavigate(root + "/monthly" + subSuffix)}>
               <div style={{ fontSize: 12, color: "#64748b" }}>月度税务与结账</div>
               <div style={{ fontSize: 22, fontWeight: 700, margin: "4px 0" }}>{data.tax.length} 条记录</div>
               <div style={{ fontSize: 12, color: draftTax > 0 ? "#d97706" : "#64748b" }}>

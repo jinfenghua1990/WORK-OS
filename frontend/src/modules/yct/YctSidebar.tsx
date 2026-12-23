@@ -73,6 +73,7 @@ const groups: Group[] = [
 
 export function isYctShortcut(page: string, search: string) {
   if (new URLSearchParams(search).get("from") !== "yct") return false;
+  if (page.startsWith("/finance-reconciliation")) return true;
   return groups.some(group => group.sections.some(section => section.items.some(item => item.path.split("?")[0] === page)));
 }
 
@@ -80,6 +81,7 @@ export function YctSidebar({go}: {go:(path:string)=>void}) {
   const {pathname, search} = useLocation();
   const selected = selectedPath(pathname.replace(/\/$/,""), search);
   const menuSelected = selected.startsWith("/finance-reconciliation") || selected.startsWith("/yct/finance?tab=recon-") ? "/finance-reconciliation"
+    : selected.endsWith("&entry=opening") ? selected
     : selected.startsWith("/yct/accounting?tab=books") ? (selected.includes("&book=statements") || selected.includes("&book=cashflow") ? books+"&book=statements" : books)
     : selected.startsWith("/yct/accounting?tab=journals") ? accountingPath("journals")
     : selected === "/yct/overview?tab=close-readiness" ? "/yct/overview?tab=monthly" : selected;

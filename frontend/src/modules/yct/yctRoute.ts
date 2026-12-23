@@ -15,7 +15,7 @@ export function sidebarTarget(path: string) {
 export function selectedPath(page: string, search: string) {
   const params = new URLSearchParams(search);
   const key = params.get("tab") || defaults[page];
-  if (!page.startsWith("/yct/")) {
+  if (!key || !page.startsWith("/yct/")) {
     const section = params.get("section");
     return page + (section ? "?section=" + section : "");
   }
@@ -27,7 +27,7 @@ export function selectedPath(page: string, search: string) {
     return page + "?tab=journals&entry=create";
   }
   const book = params.get("book");
-  const detail = page === "/yct/accounting" && key === "books" && ["ledger","statements","cashflow"].includes(book ?? "");
+  const detail = page === "/yct/accounting" && key === "books" && ["ledger","statements","cashflow","trial"].includes(book ?? "");
   const entry = params.get("entry");
   if (page === "/yct/accounting" && key === "books" && book === "balance" && (entry === "smart" || entry === "opening")) {
     return page + "?tab=books&book=balance&entry=" + entry;

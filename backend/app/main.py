@@ -322,10 +322,12 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                          "/api/v1/tax-integration/cloud-finance/voucher-push-preview",
                          "/api/v1/tax-integration/cloud-finance/parallel-test",
                          "/api/v1/tax-integration/historical-backfill/summary",
+                         "/api/v1/tax-integration/historical-backfill/preview",
                          "/api/v1/tax-integration/cloud-invoice/status",
                          "/api/v1/tax-integration/cloud-invoice/dashboard-summary",
                          "/api/v1/tax-integration/cloud-invoice/company",
                          "/api/v1/tax-integration/cloud-invoice/customers",
+                         "/api/v1/tax-integration/cloud-invoice/contracts",
                          "/api/v1/tax-integration/cloud-invoice/issue-result"}
     tax_read_router.routes.extend(route for route in tax_integration_source_router.routes
                                   if (route.path in allowed_tax_reads and route.methods == {"GET"})
@@ -336,7 +338,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                                                       "/api/v1/tax-integration/cloud-invoice/tax-items/resolve",
                                                       "/api/v1/tax-integration/cloud-invoice/preview",
                                                       "/api/v1/tax-integration/cloud-invoice/save-draft",
-                                                      "/api/v1/tax-integration/cloud-invoice/issue"}
+                                                      "/api/v1/tax-integration/cloud-invoice/issue",
+                                                      "/api/v1/tax-integration/cloud-invoice/contracts/{contract_id}/mark-invoiced"}
                                       and route.methods == {"POST"}))
     app.include_router(tax_read_router)
 
