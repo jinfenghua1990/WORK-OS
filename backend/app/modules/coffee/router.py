@@ -719,6 +719,16 @@ def reverse_direct_goods_receipt(
     return receipt_service.reverse_direct_goods_receipt(db, receipt_id, payload.reason, actor)
 
 
+@router.post("/direct-goods-receipts/{receipt_id}/return-to-draft", response_model=DirectGoodsReceiptOut)
+def return_direct_goods_receipt_to_draft(
+    receipt_id: int,
+    payload: DirectGoodsReceiptReverseRequest,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES)),
+) -> DirectGoodsReceiptOut:
+    return receipt_service.return_direct_goods_receipt_to_draft(db, receipt_id, payload.reason, actor)
+
+
 @router.get("/inventory/balances", response_model=list[InventoryBalanceRowOut])
 def list_inventory_balances(
     entity_id: int | None = None,

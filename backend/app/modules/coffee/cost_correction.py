@@ -128,6 +128,30 @@ def correct_purchase_cost(db: Session, source_id, payload, actor):
     lots = db.scalars(select(InventoryLot).where(InventoryLot.entity_id == src.entity_id,
         InventoryLot.source_type == "goods_receipt", InventoryLot.source_id.in_(
             [str(r.id) for r in receipts])).order_by(InventoryLot.id).with_for_update()).all()
+    # A receipt returned to draft retains the prior, exhausted batch for audit.
+    # Its latest confirmation creates one new lot per current receipt line.
+    receipt_ids = [str(r.id) for r in receipts]
+    reverse_rows = db.execute(select(InventoryMovement.source_id, func.max(InventoryMovement.id)).where(
+        InventoryMovement.entity_id == src.entity_id,
+        InventoryMovement.source_type == "goods_receipt_reversal",
+        InventoryMovement.source_id.in_(receipt_ids), InventoryMovement.movement_type == "reversal",
+        InventoryMovement.qty_delta < 0,
+    ).group_by(InventoryMovement.source_id)).all()
+    reversal_cutoffs = dict(reverse_rows)
+    line_counts = defaultdict(int)
+    for ln in lines:
+        line_counts[str(ln.receipt_id)] += 1
+    current_lots = []
+    for rid in receipt_ids:
+        r_lots = [lot for lot in lots if lot.source_id == rid]
+        if rid in reversal_cutoffs:
+            count = line_counts[rid]
+            historic = r_lots[:-count] if count else r_lots
+            if any(lot.remaining_qty != 0 for lot in historic):
+                reject("历史退回批次仍有结存，不能自动修正")
+            r_lots = r_lots[-count:] if count else []
+        current_lots.extend(r_lots)
+    lots = current_lots
     by_key = defaultdict(list)
     for lot in lots:
         by_key[(int(lot.source_id), lot.item_id, lot.original_qty, lot.unit_cost)].append(lot)
@@ -135,6 +159,7 @@ def correct_purchase_cost(db: Session, source_id, payload, actor):
         InventoryMovement.entity_id == src.entity_id, InventoryMovement.source_type == "goods_receipt",
         InventoryMovement.source_id.in_([str(r.id) for r in receipts]),
         InventoryMovement.movement_type == "purchase_in").with_for_update()).all()
+    in_mvs = [m for m in in_mvs if m.id > reversal_cutoffs.get(m.source_id, 0)]
     in_by_line = {m.source_line_id: m for m in in_mvs}
     if len(lots) != len(lines) or len(in_mvs) != len(lines) or len(in_by_line) != len(lines):
         reject("采购批次与明细数量不一致")

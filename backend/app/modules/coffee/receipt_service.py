@@ -678,12 +678,21 @@ def confirm_direct_goods_receipt(db: Session, receipt_id: int, actor: CurrentUse
             status_code=409,
         )
 
+    latest_reversal_id = db.scalar(select(func.max(InventoryMovement.id)).where(
+        InventoryMovement.entity_id == gr.entity_id,
+        InventoryMovement.source_type == "goods_receipt_reversal",
+        InventoryMovement.source_id == str(gr.id),
+        InventoryMovement.movement_type == "reversal",
+        InventoryMovement.qty_delta < 0,
+    ))
+    cycle_suffix = f":r{latest_reversal_id}" if latest_reversal_id else ""
+
     for ln in lines:
         it = items[ln.item_id]
         dp = uom_map.get(it.uom_code, 0)
         qty_rec = quantize_qty(ln.qty_received, decimal_places=dp)
 
-        idem_key = f"gr_in:{gr.id}:{ln.id}"
+        idem_key = f"gr_in:{gr.id}:{ln.id}{cycle_suffix}"
         exists_mv = db.execute(
             select(InventoryMovement).where(InventoryMovement.idempotency_key == idem_key)
         ).scalar_one_or_none()
@@ -743,7 +752,7 @@ def confirm_direct_goods_receipt(db: Session, receipt_id: int, actor: CurrentUse
         fin_item = items[line.item_id]
         _, snapshot = inventory.consume_packaging(
             db, gr, line, fin_item, uom_map, actor, 2,
-            packaging_warehouse_id=packaging_warehouse_id,
+            packaging_warehouse_id=packaging_warehouse_id, cycle_suffix=cycle_suffix,
         )
         for snap in snapshot:
             mv_id = snap["movement_id"]
@@ -831,9 +840,17 @@ def reverse_direct_goods_receipt(
         raise AppError("RECEIPT_POSTED_TO_LEDGER", "入库单已关联会计凭证或应付，请先核对财务冲销", status_code=409)
     reverse_day = max(gr.receipt_date, date.today())
     inventory._check_inventory_period(db, gr.entity_id, reverse_day)
+    previous_reversal_id = db.scalar(select(func.max(InventoryMovement.id)).where(
+        InventoryMovement.entity_id == gr.entity_id,
+        InventoryMovement.source_type == "goods_receipt_reversal",
+        InventoryMovement.source_id == str(gr.id),
+        InventoryMovement.movement_type == "reversal",
+        InventoryMovement.qty_delta < 0,
+    )) or 0
     used = db.scalars(select(InventoryMovement).where(
         InventoryMovement.entity_id == gr.entity_id, InventoryMovement.source_type == "goods_receipt",
-        InventoryMovement.source_id == str(gr.id), InventoryMovement.movement_type == "packaging_use")).all()
+        InventoryMovement.source_id == str(gr.id), InventoryMovement.movement_type == "packaging_use",
+        InventoryMovement.id > previous_reversal_id)).all()
     for wid in sorted({gr.warehouse_id, *(mv.warehouse_id for mv in used)}):
         inventory.lock_stock(db, gr.entity_id, wid)
     for mv in used:
@@ -865,7 +882,7 @@ def reverse_direct_goods_receipt(
     lots = db.scalars(select(InventoryLot).where(
         InventoryLot.entity_id == gr.entity_id, InventoryLot.warehouse_id == gr.warehouse_id,
         InventoryLot.source_type == "goods_receipt", InventoryLot.source_id == str(gr.id)
-    ).order_by(InventoryLot.id).with_for_update()).all()
+    ).order_by(InventoryLot.id.desc()).limit(len(lines)).with_for_update()).all()
     if not lines or sorted((x.item_id, x.qty_received, x.unit_cost) for x in lines) != sorted(
             (x.item_id, x.original_qty, x.unit_cost) for x in lots):
         raise AppError("RECEIPT_LOT_MISMATCH", "原入库批次与明细不一致，请核对", status_code=409)
@@ -873,7 +890,22 @@ def reverse_direct_goods_receipt(
         raise AppError("RECEIPT_LOT_USED", "原批次已有出库，不能用其他批次库存冲销", status_code=409)
     for lot in lots:
         lot.remaining_qty = Decimal("0")
+    in_movements = db.scalars(select(InventoryMovement).where(
+        InventoryMovement.entity_id == gr.entity_id,
+        InventoryMovement.source_type == "goods_receipt",
+        InventoryMovement.source_id == str(gr.id),
+        InventoryMovement.movement_type == "purchase_in",
+        InventoryMovement.id > previous_reversal_id,
+    ).with_for_update()).all()
+    current_by_line = {mv.source_line_id: mv for mv in in_movements}
+    if len(current_by_line) != len(lines) or len(in_movements) != len(lines):
+        raise AppError("RECEIPT_MOVEMENT_MISMATCH", "原入库流水与明细不一致，请核对", status_code=409)
     for ln in lines:
+        original = current_by_line.get(ln.id)
+        if (not original or original.item_id != ln.item_id or original.warehouse_id != gr.warehouse_id
+                or original.qty_delta != ln.qty_received or original.unit_cost != ln.unit_cost
+                or original.total_cost != ln.line_cost_total):
+            raise AppError("RECEIPT_MOVEMENT_MISMATCH", "原入库流水与明细不一致，请核对", status_code=409)
         on_hand = Decimal(
             db.execute(
                 select(func.coalesce(func.sum(InventoryMovement.qty_delta), 0)).where(
@@ -892,7 +924,7 @@ def reverse_direct_goods_receipt(
                 status_code=409,
             )
 
-        idem_key = f"gr_rev:{gr.id}:{ln.id}"
+        idem_key = f"gr_rev:{gr.id}:{ln.id}:m{original.id}"
         exists_rev = db.execute(
             select(InventoryMovement).where(InventoryMovement.idempotency_key == idem_key)
         ).scalar_one_or_none()
@@ -940,6 +972,33 @@ def reverse_direct_goods_receipt(
     )
     if not commit:
         db.flush()
+        return gr
+    db.commit()
+    return serialize_direct_goods_receipts(db, [gr], actor=actor)[0]
+
+
+def return_direct_goods_receipt_to_draft(
+    db: Session, receipt_id: int, reason: str, actor: CurrentUser, *, commit: bool = True,
+) -> DirectGoodsReceiptOut | GoodsReceipt:
+    """Reverse the active stock cycle and retain the original receipt and finance links."""
+    gr = reverse_direct_goods_receipt(db, receipt_id, reason, actor, commit=False)
+    if not isinstance(gr, GoodsReceipt) or gr.status != "reversed":
+        raise AppError("RECEIPT_NOT_POSTED", "仅已入库单据可退回草稿", status_code=409)
+    gr.status = "draft"
+    gr.confirmed_by = None
+    gr.confirmed_at = None
+    gr.reversed_by = None
+    gr.reversed_at = None
+    gr.reverse_reason = ""
+    write_audit_log(
+        db, actor_user_id=actor.id, actor_username=actor.username,
+        action="coffee.goods_receipt.return_to_draft", resource_type="goods_receipt",
+        resource_id=gr.id,
+        after_snapshot={"receipt_no": gr.receipt_no, "reason": reason.strip()},
+        ip_address=actor.ip_address,
+    )
+    db.flush()
+    if not commit:
         return gr
     db.commit()
     return serialize_direct_goods_receipts(db, [gr], actor=actor)[0]

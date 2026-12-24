@@ -785,7 +785,7 @@ def create_goods_receipt(db: Session, payload: GoodsReceiptCreateRequest, actor:
     return gr
 
 
-def consume_packaging(db, gr, ln_in, it, uom_map, actor, base_minor, *, packaging_warehouse_id=None):
+def consume_packaging(db, gr, ln_in, it, uom_map, actor, base_minor, *, packaging_warehouse_id=None, cycle_suffix=""):
     """Consume materials by actual received quantity, once per receipt line and BOM row."""
     pkg_cost_sum = Decimal("0")
     packaging_snapshot = []
@@ -828,7 +828,7 @@ def consume_packaging(db, gr, ln_in, it, uom_map, actor, base_minor, *, packagin
                     source_type="goods_receipt",
                     source_id=str(gr.id),
                     source_line_id=ln_in.id,
-                    idempotency_key=f"pkg:{ln_in.id}:{bom.id}",
+                    idempotency_key=f"pkg:{ln_in.id}:{bom.id}{cycle_suffix}",
                     note=f"成品 {it.sku_code} 入库触发耗材领用 · {packaging_wh.name}",
                     actor=actor,
                     base_minor=base_minor,
