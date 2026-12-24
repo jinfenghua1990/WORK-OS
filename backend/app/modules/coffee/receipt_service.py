@@ -40,6 +40,7 @@ from .schemas import (
     DirectGoodsReceiptListOut,
     DirectGoodsReceiptOut,
     DirectGoodsReceiptUpdateRequest,
+    DirectGoodsReceiptSplitRequest,
     DirectReceiptPackagingOut,
     DirectReceiptPackagingRequirementOut,
     InventoryBalanceRowOut,
@@ -426,6 +427,60 @@ def update_direct_goods_receipt(
     if commit: db.commit()
     else: db.flush()
     return serialize_direct_goods_receipts(db, [gr], actor=actor)[0]
+
+
+def split_direct_goods_receipt(db: Session, receipt_id: int, payload: DirectGoodsReceiptSplitRequest, actor: CurrentUser) -> list[DirectGoodsReceiptOut]:
+    """Split a draft without posting stock or duplicating its purchase source."""
+    gr = db.execute(select(GoodsReceipt).where(GoodsReceipt.id == receipt_id).with_for_update()).scalar_one_or_none()
+    if not gr:
+        raise AppError("RECEIPT_NOT_FOUND", "入库单不存在", status_code=404)
+    require_direct_receipt(gr)
+    if gr.status != "draft":
+        raise AppError("RECEIPT_NOT_DRAFT", "仅草稿入库单可以拆分", status_code=409)
+    lines = db.scalars(select(GoodsReceiptLine).where(GoodsReceiptLine.receipt_id == gr.id).order_by(GoodsReceiptLine.line_no).with_for_update()).all()
+    requested = {part.line_id: part.qty for part in payload.lines}
+    if len(requested) != len(payload.lines) or not set(requested).issubset({line.id for line in lines}):
+        raise AppError("INVALID_SPLIT_LINES", "拆分明细重复或不属于该入库单", status_code=400)
+    units = _uom_map(db)
+    plan = []
+    for line in lines:
+        qty = requested.get(line.id, Decimal("0"))
+        precision = units.get(line.uom_code, 0)
+        if qty < 0 or qty > line.qty_received or quantize_qty(qty, decimal_places=precision) != qty:
+            raise AppError("INVALID_SPLIT_QTY", f"SKU {line.sku_snapshot} 的拆分数量无效或超出原数量", status_code=400)
+        if qty:
+            plan.append((line, qty))
+    if not plan or all(requested.get(line.id, Decimal("0")) == line.qty_received for line in lines):
+        raise AppError("INVALID_SPLIT_QTY", "拆分后原单和新单都必须至少保留一项商品", status_code=400)
+    new = GoodsReceipt(receipt_no=_next_doc_no(db, "GR", gr.receipt_date, GoodsReceipt, "receipt_no"),
+        erp_receipt_no=None, entity_id=gr.entity_id, po_id=None, purchase_source_id=gr.purchase_source_id,
+        warehouse_id=gr.warehouse_id, receipt_date=gr.receipt_date, period_ym=gr.period_ym, status="draft",
+        evidence_file_id=gr.evidence_file_id, evidence_file_ids=list(gr.evidence_file_ids or []),
+        note=gr.note, created_by=actor.id)
+    db.add(new); db.flush()
+    details = []
+    for index, (line, qty) in enumerate(plan, 1):
+        old_qty, old_amount = line.qty_received, line.line_cost_total
+        split_amount = old_amount if qty == old_qty else quantize_money(old_amount * qty / old_qty, minor_unit=4)
+        db.add(GoodsReceiptLine(receipt_id=new.id, line_no=index, po_line_id=None, item_id=line.item_id,
+            sku_snapshot=line.sku_snapshot, product_name_snapshot=line.product_name_snapshot,
+            inventory_type_snapshot=line.inventory_type_snapshot, uom_code=line.uom_code,
+            qty_received=qty, unit_cost=line.unit_cost, line_cost_total=split_amount, note=line.note))
+        details.append({"line_id": line.id, "sku": line.sku_snapshot, "original_qty": str(old_qty),
+                        "split_qty": str(qty), "original_amount": str(old_amount), "split_amount": str(split_amount)})
+        if qty == old_qty:
+            db.delete(line)
+        else:
+            line.qty_received = old_qty - qty
+            line.line_cost_total = old_amount - split_amount
+    write_audit_log(db, actor_user_id=actor.id, actor_username=actor.username,
+        action="coffee.goods_receipt.split_draft", resource_type="goods_receipt", resource_id=gr.id,
+        after_snapshot={"original_receipt_no": gr.receipt_no, "new_receipt_no": new.receipt_no,
+                        "new_receipt_id": new.id, "lines": details}, ip_address=actor.ip_address)
+    db.flush()
+    result = serialize_direct_goods_receipts(db, [gr, new], actor=actor)
+    db.commit()
+    return result
 
 
 def _build_packaging_requirements(

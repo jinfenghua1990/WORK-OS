@@ -503,3 +503,31 @@ def test_correct_posted_consumable_receipt_is_atomic(pg_client: TestClient) -> N
     assert saved["status"] == "posted" and saved["receipt_date"] == "2026-12-05"
     balances = c.get(f"/api/v1/coffee/inventory/balances?entity_id={eid}").json()
     assert float(next(b["on_hand_qty"] for b in balances if b["item_id"] == item)) == 12
+
+def test_split_draft_receipt_preserves_quantities_amount_and_source(pg_client: TestClient) -> None:
+    c = pg_client
+    _login(c)
+    ctx = _setup_entity_wh_items(c, secrets.token_hex(3).upper())
+    eid, wid, item = ctx["entity_id"], ctx["wh"]["id"], ctx["cons"]["id"]
+    payload = {"entity_id": eid, "warehouse_id": wid, "receipt_date": "2026-12-10",
+               "source": {"platform_code": "taobao", "platform_order_no": "SPLIT-" + secrets.token_hex(6)},
+               "lines": [{"item_id": item, "inventory_type": "consumable", "qty_received": "10", "unit_cost": "2"}]}
+    created = c.post("/api/v1/coffee/direct-goods-receipts", json=payload)
+    assert created.status_code == 200, created.text
+    original = created.json()
+    line_id = original["lines"][0]["id"]
+    for bad in ("0", "10", "11", "1.5"):
+        response = c.post(f"/api/v1/coffee/direct-goods-receipts/{original['id']}/split", json={"lines": [{"line_id": line_id, "qty": bad}]})
+        assert response.status_code == 400, response.text
+    response = c.post(f"/api/v1/coffee/direct-goods-receipts/{original['id']}/split", json={"lines": [{"line_id": line_id, "qty": "3"}]})
+    assert response.status_code == 200, response.text
+    rows = response.json()
+    assert len(rows) == 2 and all(row["status"] == "draft" for row in rows)
+    assert all(row["purchase_source_id"] == original["purchase_source_id"] for row in rows)
+    assert sum(float(row["lines"][0]["qty_received"]) for row in rows) == 10
+    assert sum(float(row["lines"][0]["line_cost_total"]) for row in rows) == 20
+    assert c.get(f"/api/v1/coffee/inventory/balances?entity_id={eid}").json() == []
+    posted = c.post(f"/api/v1/coffee/direct-goods-receipts/{rows[0]['id']}/confirm")
+    assert posted.status_code == 200, posted.text
+    blocked = c.post(f"/api/v1/coffee/direct-goods-receipts/{rows[0]['id']}/split", json={"lines": [{"line_id": rows[0]["lines"][0]["id"], "qty": "1"}]})
+    assert blocked.status_code == 409

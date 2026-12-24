@@ -34,6 +34,7 @@ from app.modules.coffee.schemas import (
     DirectGoodsReceiptReverseRequest,
     DirectGoodsReceiptReturnBatchRequest,
     DirectGoodsReceiptUpdateRequest,
+    DirectGoodsReceiptSplitRequest,
     DirectReceiptPackagingOut,
     FinanceCandidateOut,
     FinanceLinkCreateRequest,
@@ -705,6 +706,14 @@ def correct_posted_consumable_receipt(
     db: Session = Depends(get_db), actor: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES)),
 ) -> DirectGoodsReceiptOut:
     return receipt_service.correct_posted_consumable_receipt(db, receipt_id, payload, actor)
+
+
+@router.post("/direct-goods-receipts/{receipt_id}/split", response_model=list[DirectGoodsReceiptOut])
+def split_direct_goods_receipt(
+    receipt_id: int, payload: DirectGoodsReceiptSplitRequest,
+    db: Session = Depends(get_db), actor: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES)),
+) -> list[DirectGoodsReceiptOut]:
+    return receipt_service.split_direct_goods_receipt(db, receipt_id, payload, actor)
 
 
 @router.post("/direct-goods-receipts/{receipt_id}/confirm", response_model=DirectGoodsReceiptOut)

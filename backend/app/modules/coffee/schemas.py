@@ -613,6 +613,20 @@ class DirectGoodsReceiptUpdateRequest(StrictDecimalModel):
     lines: list[DirectGoodsReceiptLineIn] | None = None
 
 
+class DirectGoodsReceiptSplitLine(StrictDecimalModel):
+    line_id: int
+    qty: Decimal | str
+
+    @field_validator("qty", mode="before")
+    @classmethod
+    def _parse_qty(cls, v: object) -> Decimal:
+        return parse_decimal(v, field_name="split_qty")
+
+
+class DirectGoodsReceiptSplitRequest(StrictDecimalModel):
+    lines: list[DirectGoodsReceiptSplitLine] = Field(min_length=1)
+
+
 class DirectGoodsReceiptReverseRequest(StrictDecimalModel):
     reason: str = Field(min_length=1, max_length=500)
 
