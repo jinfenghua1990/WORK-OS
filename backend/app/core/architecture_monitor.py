@@ -74,7 +74,7 @@ def probe_business(db: Session, settings: Settings | None = None) -> dict:
         bind = db.get_bind()
         url = make_url(bind.engine.url if hasattr(bind, "engine") else bind.url)
         host = (url.host or "").lower().rstrip(".")
-        neon = bool(settings and settings.db_provider == "neon" and host in (
+        neon = bool(settings and getattr(settings, "db_provider", None) == "neon" and host in (
             WORKOS_NEON_HOST, WORKOS_NEON_HOST.replace("biic3rj8.", "biic3rj8-pooler.")))
         matched = neon or matches_project(url, BUSINESS_REF)
         if neon:
@@ -112,7 +112,7 @@ def probe_business(db: Session, settings: Settings | None = None) -> dict:
 
 
 def probe_originals(settings: Settings) -> dict:
-    if settings.db_provider == "neon" and not settings.raw_db_enabled:
+    if getattr(settings, "db_provider", None) == "neon" and not settings.raw_db_enabled:
         return row("originals", "ok", name="业务库内原始解析行", details={"连接说明": "原始解析行与业务数据存于同一数据库"})
     details = {"目标项目": ORIGINALS_NAME, "目标项目 ref": ORIGINALS_REF, "目标区域": "东京 ap-northeast-1"}
     if not settings.raw_db_enabled:
