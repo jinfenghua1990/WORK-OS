@@ -98,3 +98,45 @@ def test_return_rejects_consumed_receipt_without_changing_state(ctx, pg_client):
     failed = client.post(f"/api/v1/coffee/direct-goods-receipts/{rid}/return-to-draft", json={"reason": "退回"})
     assert failed.status_code == 409, failed.text
     assert client.get(f"/api/v1/coffee/direct-goods-receipts/{rid}").json()["status"] == "posted"
+
+
+def test_batch_rolls_back_every_receipt_if_any_lot_was_consumed(ctx, pg_client):
+    _, _, entity, actor = ctx
+    client = pg_client
+    client.app.dependency_overrides[get_current_user] = lambda: actor
+    suffix = secrets.token_hex(4)
+    def post(path, data=None):
+        response = client.post(path, json=data)
+        assert response.status_code in (200, 201), response.text
+        return response.json()
+    eid = entity.id
+    post("/api/v1/ledger/periods", {"entity_id": eid, "period_ym": "2026-12"})
+    wh = post("/api/v1/coffee/warehouses", {"entity_id": eid, "code": "RB-" + suffix, "name": "批量退回测试仓"})["id"]
+    receipts = []
+    for index in range(2):
+        code = f"RB-{suffix}-{index}"
+        item = post("/api/v1/coffee/items", {"entity_id": eid, "sku_code": code, "name": code,
+            "item_type": "finished", "uom_code": "pcs", "packaging_mode": "none", "logical_warehouse_id": wh})
+        receipt = post("/api/v1/coffee/direct-goods-receipts", {"entity_id": eid, "warehouse_id": wh,
+            "receipt_date": "2026-12-10", "source": {"platform_code": "pdd", "platform_order_no": code},
+            "lines": [{"item_id": item["id"], "qty_received": "10", "unit_cost": "2"}]})
+        post(f"/api/v1/coffee/direct-goods-receipts/{receipt['id']}/confirm")
+        receipts.append((receipt, item))
+    second, item = receipts[1]
+    issue = post("/api/v1/coffee/inventory/issues", {"entity_id": eid, "warehouse_id": wh, "item_id": item["id"],
+        "inventory_type": "finished", "qty": "1", "issue_date": "2026-12-11", "reason_type": "other"})
+    post(f"/api/v1/coffee/inventory/issues/{issue['id']}/confirm")
+    ids = [receipt["id"] for receipt, _ in receipts]
+    failed = client.post("/api/v1/coffee/direct-goods-receipts/return-to-draft-batch", json={
+        "reason": "批量退回", "receipt_ids": ids})
+    assert failed.status_code == 409, failed.text
+    for receipt, _ in receipts:
+        assert client.get(f"/api/v1/coffee/direct-goods-receipts/{receipt['id']}").json()["status"] == "posted"
+    balances = client.get(f"/api/v1/coffee/inventory/balances?entity_id={eid}").json()
+    by_item = {row["item_id"]: Decimal(row["on_hand_qty"]) for row in balances}
+    assert by_item[receipts[0][1]["id"]] == 10
+    assert by_item[item["id"]] == 9
+    success = post("/api/v1/coffee/direct-goods-receipts/return-to-draft-batch", {
+        "reason": "批量退回", "receipt_ids": [receipts[0][0]["id"]]})
+    assert len(success) == 1 and success[0]["status"] == "draft"
+    assert client.get(f"/api/v1/coffee/direct-goods-receipts/{second['id']}").json()["status"] == "posted"

@@ -616,6 +616,10 @@ class DirectGoodsReceiptReverseRequest(StrictDecimalModel):
     reason: str = Field(min_length=1, max_length=500)
 
 
+class DirectGoodsReceiptReturnBatchRequest(DirectGoodsReceiptReverseRequest):
+    receipt_ids: list[int] = Field(min_length=1, max_length=100)
+
+
 class DirectGoodsReceiptLineOut(StrictDecimalModel):
     id: int
     line_no: int

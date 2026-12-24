@@ -1004,6 +1004,44 @@ def return_direct_goods_receipt_to_draft(
     return serialize_direct_goods_receipts(db, [gr], actor=actor)[0]
 
 
+def return_finished_receipts_to_draft_batch(
+    db: Session, receipt_ids: list[int], reason: str, actor: CurrentUser,
+) -> list[DirectGoodsReceiptOut]:
+    """Return the complete selected set atomically, retaining finance associations."""
+    ids = sorted(set(receipt_ids))
+    if len(ids) != len(receipt_ids) or not ids:
+        raise AppError("INVALID_RECEIPT_SELECTION", "入库单列表无效或包含重复项", status_code=400)
+    try:
+        receipts = db.scalars(select(GoodsReceipt).where(GoodsReceipt.id.in_(ids))
+            .order_by(GoodsReceipt.id).with_for_update().execution_options(populate_existing=True)).all()
+        if len(receipts) != len(ids) or len({r.entity_id for r in receipts}) != 1:
+            raise AppError("INVALID_RECEIPT_SELECTION", "入库单不存在或不属于同一经营主体", status_code=409)
+        kinds = db.execute(select(GoodsReceiptLine.receipt_id, GoodsReceiptLine.inventory_type_snapshot)
+            .where(GoodsReceiptLine.receipt_id.in_(ids))).all()
+        if set(rid for rid, _ in kinds) != set(ids) or any(kind != "finished" for _, kind in kinds):
+            raise AppError("INVALID_RECEIPT_SELECTION", "仅支持仅含正品明细的入库单", status_code=409)
+        if any(r.status != "posted" or r.po_id is not None or not r.purchase_source_id for r in receipts):
+            raise AppError("INVALID_RECEIPT_SELECTION", "单据状态已变化，请刷新后重试", status_code=409)
+        # Acquire receipt and packaging warehouse locks in one order.
+        packaging_warehouses = db.scalars(select(InventoryMovement.warehouse_id).where(
+            InventoryMovement.entity_id == receipts[0].entity_id,
+            InventoryMovement.source_type == "goods_receipt",
+            InventoryMovement.source_id.in_([str(rid) for rid in ids]),
+            InventoryMovement.movement_type == "packaging_use",
+        ).distinct()).all()
+        for warehouse_id in sorted({*(r.warehouse_id for r in receipts), *packaging_warehouses}):
+            inventory.lock_stock(db, receipts[0].entity_id, warehouse_id)
+        for rid in ids:
+            return_direct_goods_receipt_to_draft(db, rid, reason, actor, commit=False)
+        db.flush()
+        result = serialize_direct_goods_receipts(db, list(receipts), actor=actor)
+        db.commit()
+        return result
+    except Exception:
+        db.rollback()
+        raise
+
+
 def serialize_direct_goods_receipts(
     db: Session,
     rows: list[GoodsReceipt],

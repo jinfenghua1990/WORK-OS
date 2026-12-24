@@ -32,6 +32,7 @@ from app.modules.coffee.schemas import (
     DirectGoodsReceiptListOut,
     DirectGoodsReceiptOut,
     DirectGoodsReceiptReverseRequest,
+    DirectGoodsReceiptReturnBatchRequest,
     DirectGoodsReceiptUpdateRequest,
     DirectReceiptPackagingOut,
     FinanceCandidateOut,
@@ -727,6 +728,15 @@ def return_direct_goods_receipt_to_draft(
     actor: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES)),
 ) -> DirectGoodsReceiptOut:
     return receipt_service.return_direct_goods_receipt_to_draft(db, receipt_id, payload.reason, actor)
+
+
+@router.post("/direct-goods-receipts/return-to-draft-batch", response_model=list[DirectGoodsReceiptOut])
+def return_finished_receipts_to_draft_batch(
+    payload: DirectGoodsReceiptReturnBatchRequest,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles("owner")),
+) -> list[DirectGoodsReceiptOut]:
+    return receipt_service.return_finished_receipts_to_draft_batch(db, payload.receipt_ids, payload.reason, actor)
 
 
 @router.get("/inventory/balances", response_model=list[InventoryBalanceRowOut])
