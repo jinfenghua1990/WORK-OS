@@ -675,6 +675,7 @@ def invoice_register(
             "project_claim_status":bridge_view["claim_status"],
             "coffee_linked_amount":cache["coffee_amounts"].get(inv.id, {}).get("linked"),
             "coffee_available_amount":cache["coffee_amounts"].get(inv.id, {}).get("available"),
+            "coffee_order_links":cache["coffee_orders"].get(inv.id, []),
             "project_claims":[claim for allocation in allocs for claim in allocation["claim_targets"]],
             "allocation_count":len(allocs),"legacy_only":bridge_view["legacy_only"],
             "accounting_account_id": ov_aid,

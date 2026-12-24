@@ -204,8 +204,27 @@ def register_cache(db, invoices):
         children[c["allocation_id"]].append(c)
     links = {l.claim_id:l for l in db.scalars(select(ExhibitionInvoiceLink).where(
         ExhibitionInvoiceLink.claim_id.in_([c["id"] for c in claims])))} if claims else {}
+    from app.modules.coffee.models import CoffeePurchaseFinanceLink, PurchaseSource
+    coffee_orders = defaultdict(list)
+    if ids:
+        order_links = db.execute(select(CoffeePurchaseFinanceLink, PurchaseSource).join(
+            PurchaseSource, PurchaseSource.id == CoffeePurchaseFinanceLink.purchase_source_id
+        ).join(Invoice, Invoice.id == CoffeePurchaseFinanceLink.target_id).where(
+            CoffeePurchaseFinanceLink.target_id.in_(ids),
+            CoffeePurchaseFinanceLink.link_kind == "invoice",
+            CoffeePurchaseFinanceLink.status.in_(("active", "pending_confirm")),
+            CoffeePurchaseFinanceLink.entity_id == Invoice.entity_id,
+            PurchaseSource.entity_id == Invoice.entity_id,
+        ).order_by(CoffeePurchaseFinanceLink.id)).all()
+        for link, source in order_links:
+            coffee_orders[link.target_id].append({
+                "link_id": link.id, "source_id": source.id,
+                "order_no": source.platform_order_no, "platform_code": source.platform_code,
+                "supplier_name": source.supplier_name, "status": link.status,
+                "amount": str(link.linked_amount) if link.linked_amount is not None else None,
+            })
     users = {c["created_by"] for c in claims} | {l.payer_user_id for l in links.values()}
-    return dict(groups=groups,children=children,links=links,lines=lines,coffee=coffee,coffee_amounts=coffee_amounts,
+    return dict(groups=groups,children=children,links=links,lines=lines,coffee=coffee,coffee_amounts=coffee_amounts,coffee_orders=coffee_orders,
         invoices={inv.id:inv for inv in invoices},
         users={u.id:u for u in db.scalars(select(User).where(User.id.in_(users)))} if users else {},
         targets={t["id"]:t for t in rows(db,select(targets).where(

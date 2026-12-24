@@ -187,20 +187,26 @@ def test_invoice_register_tracks_partial_full_and_released_coffee_links(ctx, pg_
     before = register_row()
     assert before["project_claim_status"] == "available"
     assert Decimal(before["coffee_linked_amount"]) == 0
+    assert before["coffee_order_links"] == []
     link = post(f"/api/v1/coffee/purchase-sources/{sources[0]}/finance-links", {"link_kind": "invoice",
         "target_id": inv["id"], "linked_amount": "100.00", "match_basis": "采购关联测试"})
     partial = register_row()
     assert partial["project_claim_status"] == "available"
     assert Decimal(partial["coffee_linked_amount"]) == 100
     assert Decimal(partial["coffee_available_amount"]) == 100
+    assert len(partial["coffee_order_links"]) == 1
+    assert partial["coffee_order_links"][0]["source_id"] == sources[0]
+    assert Decimal(partial["coffee_order_links"][0]["amount"]) == 100
     post(f"/api/v1/coffee/purchase-sources/{sources[1]}/finance-links", {"link_kind": "invoice",
         "target_id": inv["id"], "linked_amount": "100.00", "match_basis": "采购关联测试"})
     claimed = register_row()
     assert claimed["project_claim_status"] == "claimed"
     assert Decimal(claimed["coffee_linked_amount"]) == 200
     assert Decimal(claimed["coffee_available_amount"]) == 0
+    assert {link["source_id"] for link in claimed["coffee_order_links"]} == set(sources)
     post(f"/api/v1/coffee/purchase-sources/{sources[0]}/finance-links/{link['id']}/release", {"reason": "解除测试"})
     released = register_row()
     assert released["project_claim_status"] == "available"
     assert Decimal(released["coffee_linked_amount"]) == 100
     assert Decimal(released["coffee_available_amount"]) == 100
+    assert [link["source_id"] for link in released["coffee_order_links"]] == [sources[1]]
