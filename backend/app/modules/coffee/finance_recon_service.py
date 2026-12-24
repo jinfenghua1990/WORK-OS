@@ -88,6 +88,13 @@ def _bank_status_label(st: str) -> str:
     }.get(st, st)
 
 
+def _is_non_historical_posted_je(db: Session, je_id: int | None) -> bool:
+    if not je_id:
+        return False
+    je_src = db.scalar(select(JournalEntry.source_type).where(JournalEntry.id == je_id))
+    return not str(je_src or "").startswith("lemon_backfill:")
+
+
 def _upsert_auto_link(
     db: Session,
     *,
@@ -108,7 +115,7 @@ def _upsert_auto_link(
     target = db.get(model, target_id, with_for_update=True, populate_existing=True)
     if not target or target.currency_code != "CNY" or source.currency_code != "CNY":
         return
-    if link_kind == "invoice" and (target.journal_entry_id or coffee_invoice_cap(db, target) <= 0):
+    if link_kind == "invoice" and (_is_non_historical_posted_je(db, target.journal_entry_id) or coffee_invoice_cap(db, target) <= 0):
         return
     if status == "active" and (not linked_amount or linked_amount > _available(db, link_kind, target, source.id)):
         status, match_mode = "pending_confirm", "candidate"
@@ -895,10 +902,8 @@ def create_manual_finance_link(
         target = db.get(Invoice, tid, with_for_update=True, populate_existing=True)
         if not target or target.entity_id != eid or target.direction != "input":
             raise AppError("TARGET_NOT_FOUND", "取得发票不存在或不属于当前经营主体", status_code=404)
-        if target.journal_entry_id:
-            je_src = db.scalar(select(JournalEntry.source_type).where(JournalEntry.id == target.journal_entry_id))
-            if not str(je_src or "").startswith("lemon_backfill:"):
-                raise AppError("INVOICE_POSTED", "请先处理关联凭证，再修改采购领取", status_code=409)
+        if _is_non_historical_posted_je(db, target.journal_entry_id):
+            raise AppError("INVOICE_POSTED", "请先处理关联凭证，再修改采购领取", status_code=409)
         if target.tax_status == "void":
             raise AppError("VOID_INVOICE", "作废发票不可关联", status_code=409)
         if source.currency_code != "CNY" or target.currency_code != "CNY":
@@ -1027,10 +1032,8 @@ def release_finance_link(
         return
     if lk.link_kind == "invoice" and lk.status == "active":
         je_id = db.scalar(select(Invoice.journal_entry_id).where(Invoice.id == lk.target_id))
-        if je_id:
-            je_src = db.scalar(select(JournalEntry.source_type).where(JournalEntry.id == je_id))
-            if not str(je_src or "").startswith("lemon_backfill:"):
-                raise AppError("INVOICE_POSTED", "已关联凭证，不能直接撤销采购领取", status_code=409)
+        if _is_non_historical_posted_je(db, je_id):
+            raise AppError("INVOICE_POSTED", "已关联凭证，不能直接撤销采购领取", status_code=409)
     lk.status = "released"
     lk.released_by = actor.id
     lk.released_at = datetime.now(timezone.utc)
