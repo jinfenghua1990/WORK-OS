@@ -1057,6 +1057,8 @@ def correct_posted_consumable_receipt(db: Session, receipt_id: int, payload: Dir
         InventoryMovement.item_id.in_(item_ids), InventoryMovement.inventory_type == "consumable",
         InventoryMovement.movement_date >= min(gr.receipt_date, payload.receipt_date),
         InventoryMovement.qty_delta < 0,
+        or_(InventoryMovement.source_type.is_(None), InventoryMovement.source_type != "goods_receipt_reversal",
+            InventoryMovement.source_id.is_(None), InventoryMovement.source_id != str(gr.id)),
     ).limit(1))
     if later_outbound:
         raise AppError("LATER_CONSUMPTION_EXISTS", "相关耗材在影响期间已有出库，请先核对历史批次和成本后再更正", status_code=409)
