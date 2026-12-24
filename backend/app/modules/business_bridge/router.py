@@ -181,6 +181,7 @@ def register_cache(db, invoices):
     allocations_page = []
     lines = {}
     coffee = {}
+    coffee_amounts = {}
     has_claims = False
     for row in page_rows:
         allocation = {name: row[name] for name in alloc_columns}
@@ -193,6 +194,10 @@ def register_cache(db, invoices):
             has_claims = True
         if row["coffee_required"]:
             coffee[allocation["invoice_id"]] = "claimed" if row["coffee_used"] >= row["coffee_cap"] else "unclaimed"
+            coffee_amounts[allocation["invoice_id"]] = {
+                "linked": str(row["coffee_used"]),
+                "available": str(max(Decimal("0"), row["coffee_cap"] - row["coffee_used"])),
+            }
     claims = rows(db, select(classify).where(classify.c.active.is_(True),
         classify.c.allocation_id.in_([a["id"] for a in allocations_page])).order_by(classify.c.id)) if has_claims else []
     for c in claims:
@@ -200,7 +205,7 @@ def register_cache(db, invoices):
     links = {l.claim_id:l for l in db.scalars(select(ExhibitionInvoiceLink).where(
         ExhibitionInvoiceLink.claim_id.in_([c["id"] for c in claims])))} if claims else {}
     users = {c["created_by"] for c in claims} | {l.payer_user_id for l in links.values()}
-    return dict(groups=groups,children=children,links=links,lines=lines,coffee=coffee,
+    return dict(groups=groups,children=children,links=links,lines=lines,coffee=coffee,coffee_amounts=coffee_amounts,
         invoices={inv.id:inv for inv in invoices},
         users={u.id:u for u in db.scalars(select(User).where(User.id.in_(users)))} if users else {},
         targets={t["id"]:t for t in rows(db,select(targets).where(

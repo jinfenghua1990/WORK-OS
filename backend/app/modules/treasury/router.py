@@ -673,6 +673,8 @@ def invoice_register(
         items.append({**dto.model_dump(),"raw_invoice_fields":raw_fields_by_invoice.get(raw_key, {}) if raw_key else {},
             "allocation_status":bridge_view["assignment_status"],
             "project_claim_status":bridge_view["claim_status"],
+            "coffee_linked_amount":cache["coffee_amounts"].get(inv.id, {}).get("linked"),
+            "coffee_available_amount":cache["coffee_amounts"].get(inv.id, {}).get("available"),
             "project_claims":[claim for allocation in allocs for claim in allocation["claim_targets"]],
             "allocation_count":len(allocs),"legacy_only":bridge_view["legacy_only"],
             "accounting_account_id": ov_aid,

@@ -146,3 +146,61 @@ def test_batch_rolls_back_every_receipt_if_any_lot_was_consumed(ctx, pg_client):
         "reason": "批量退回", "receipt_ids": [receipts[0][0]["id"]]})
     assert len(success) == 1 and success[0]["status"] == "draft"
     assert client.get(f"/api/v1/coffee/direct-goods-receipts/{second['id']}").json()["status"] == "posted"
+
+
+def test_invoice_register_tracks_partial_full_and_released_coffee_links(ctx, pg_client):
+    _, _, entity, actor = ctx
+    client = pg_client
+    client.app.dependency_overrides[get_current_user] = lambda: actor
+    suffix = secrets.token_hex(4)
+    def post(path, data=None):
+        response = client.post(path, json=data)
+        assert response.status_code in (200, 201), response.text
+        return response.json()
+    eid = entity.id
+    post("/api/v1/ledger/periods", {"entity_id": eid, "period_ym": "2026-12"})
+    wh = post("/api/v1/coffee/warehouses", {"entity_id": eid, "code": "IV-" + suffix, "name": "发票测试仓"})["id"]
+    item = post("/api/v1/coffee/items", {"entity_id": eid, "sku_code": "IV-" + suffix,
+        "name": "包装材料", "item_type": "consumable", "uom_code": "pcs", "packaging_mode": "none",
+        "logical_warehouse_id": wh})
+    sources = []
+    for index in range(2):
+        receipt = post("/api/v1/coffee/direct-goods-receipts", {"entity_id": eid, "warehouse_id": wh,
+            "receipt_date": "2026-12-10", "source": {"platform_code": "pdd",
+            "platform_order_no": f"IV-{suffix}-{index}"},
+            "lines": [{"item_id": item["id"], "qty_received": "10", "unit_cost": "10"}]})
+        post(f"/api/v1/coffee/direct-goods-receipts/{receipt['id']}/confirm")
+        sources.append(receipt["purchase_source_id"])
+    number = "IV-" + suffix
+    inv = post("/api/v1/treasury/invoices/input", {"entity_id": eid, "invoice_no": number,
+        "invoice_type": "数电普通发票", "issue_date": "2026-12-12", "counterparty_name": "测试供应商",
+        "currency_code": "CNY", "exchange_rate": "1", "lines": [{"item_name": "材料",
+        "tax_rate": "0", "amount_excl_tax": "200.00", "tax_amount": "0"}]})
+    business_line = next(x["id"] for x in client.get("/api/v1/foundation/business-lines").json() if x["code"] == "coffee")
+    allocation = client.put(f"/api/v1/business-bridge/finance/invoices/{inv['id']}/allocations", json={
+        "version": 0, "reason": "采购关联测试", "splits": [{"business_line_id": business_line, "net": "200.00", "tax": "0"}]})
+    assert allocation.status_code == 200, allocation.text
+    def register_row():
+        response = client.get("/api/v1/treasury/invoice-register/input", params={"entity_id": eid, "search": number})
+        assert response.status_code == 200, response.text
+        return next(row for row in response.json()["items"] if row["id"] == inv["id"])
+    before = register_row()
+    assert before["project_claim_status"] == "available"
+    assert Decimal(before["coffee_linked_amount"]) == 0
+    link = post(f"/api/v1/coffee/purchase-sources/{sources[0]}/finance-links", {"link_kind": "invoice",
+        "target_id": inv["id"], "linked_amount": "100.00", "match_basis": "采购关联测试"})
+    partial = register_row()
+    assert partial["project_claim_status"] == "available"
+    assert Decimal(partial["coffee_linked_amount"]) == 100
+    assert Decimal(partial["coffee_available_amount"]) == 100
+    post(f"/api/v1/coffee/purchase-sources/{sources[1]}/finance-links", {"link_kind": "invoice",
+        "target_id": inv["id"], "linked_amount": "100.00", "match_basis": "采购关联测试"})
+    claimed = register_row()
+    assert claimed["project_claim_status"] == "claimed"
+    assert Decimal(claimed["coffee_linked_amount"]) == 200
+    assert Decimal(claimed["coffee_available_amount"]) == 0
+    post(f"/api/v1/coffee/purchase-sources/{sources[0]}/finance-links/{link['id']}/release", {"reason": "解除测试"})
+    released = register_row()
+    assert released["project_claim_status"] == "available"
+    assert Decimal(released["coffee_linked_amount"]) == 100
+    assert Decimal(released["coffee_available_amount"]) == 100
