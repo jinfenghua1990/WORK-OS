@@ -818,6 +818,7 @@ def reverse_direct_goods_receipt(
     actor: CurrentUser,
     *,
     commit: bool = True,
+    return_to_draft: bool = False,
 ) -> DirectGoodsReceiptOut | GoodsReceipt:
     gr = db.execute(
         select(GoodsReceipt)
@@ -838,7 +839,9 @@ def reverse_direct_goods_receipt(
     ).scalars().all()
     if gr.journal_entry_id or gr.subledger_item_id or gr.packaging_journal_entry_id:
         raise AppError("RECEIPT_POSTED_TO_LEDGER", "入库单已关联会计凭证或应付，请先核对财务冲销", status_code=409)
-    reverse_day = max(gr.receipt_date, date.today())
+    # A return removes an erroneous posting from its original stock period.
+    # Its audit entry retains the actual time of the operation.
+    reverse_day = gr.receipt_date if return_to_draft else max(gr.receipt_date, date.today())
     inventory._check_inventory_period(db, gr.entity_id, reverse_day)
     previous_reversal_id = db.scalar(select(func.max(InventoryMovement.id)).where(
         InventoryMovement.entity_id == gr.entity_id,
@@ -981,7 +984,7 @@ def return_direct_goods_receipt_to_draft(
     db: Session, receipt_id: int, reason: str, actor: CurrentUser, *, commit: bool = True,
 ) -> DirectGoodsReceiptOut | GoodsReceipt:
     """Reverse the active stock cycle and retain the original receipt and finance links."""
-    gr = reverse_direct_goods_receipt(db, receipt_id, reason, actor, commit=False)
+    gr = reverse_direct_goods_receipt(db, receipt_id, reason, actor, commit=False, return_to_draft=True)
     if not isinstance(gr, GoodsReceipt) or gr.status != "reversed":
         raise AppError("RECEIPT_NOT_POSTED", "仅已入库单据可退回草稿", status_code=409)
     gr.status = "draft"

@@ -45,13 +45,13 @@ def test_return_and_reconfirm_preserves_invoice_and_consumes_packaging_once(ctx,
     inv = post("/api/v1/treasury/invoices/input", {"entity_id": eid, "invoice_no": "RT-" + suffix,
         "invoice_type": "数电普通发票", "issue_date": "2026-12-12", "counterparty_name": "测试供应商",
         "currency_code": "CNY", "exchange_rate": "1", "lines": [{"item_name": "商品",
-        "tax_rate": "0", "amount_excl_tax": "200.00", "tax_amount": "0"}]})
+        "tax_rate": "0", "amount_excl_tax": "198.00", "tax_amount": "0"}]})
     business_line = next(x["id"] for x in client.get("/api/v1/foundation/business-lines").json() if x["code"] == "coffee")
     allocation = client.put(f"/api/v1/business-bridge/finance/invoices/{inv['id']}/allocations", json={
-        "version": 0, "reason": "退回测试", "splits": [{"business_line_id": business_line, "net": "200.00", "tax": "0"}]})
+        "version": 0, "reason": "退回测试", "splits": [{"business_line_id": business_line, "net": "198.00", "tax": "0"}]})
     assert allocation.status_code == 200, allocation.text
     link = post(f"/api/v1/coffee/purchase-sources/{sid}/finance-links", {"link_kind": "invoice",
-        "target_id": inv["id"], "linked_amount": "200.00", "match_basis": "退回测试"})
+        "target_id": inv["id"], "linked_amount": "198.00", "match_basis": "退回测试"})
 
     def balances():
         rows = client.get(f"/api/v1/coffee/inventory/balances?entity_id={eid}").json()
@@ -65,10 +65,16 @@ def test_return_and_reconfirm_preserves_invoice_and_consumes_packaging_once(ctx,
         assert result["purchase_source_id"] == sid
         assert balances().get(finished["id"], 0) == 0
         assert balances()[consumable["id"]] == 100
+        reversals = client.get(f"/api/v1/coffee/inventory/movements?entity_id={eid}&receipt_id={rid}&movement_type=reversal").json()
+        assert reversals and all(row["movement_date"] == "2026-12-10" for row in reversals)
         assert post(f"/api/v1/coffee/direct-goods-receipts/{rid}/confirm")["status"] == "posted"
 
     recon = client.get(f"/api/v1/coffee/purchase-sources/{sid}/finance-reconciliation").json()
     assert any(row["id"] == link["id"] and row["status"] != "released" for row in recon["links"])
+    assert balances()[finished["id"]] == 10
+    assert balances()[consumable["id"]] == 90
+    post(f"/api/v1/coffee/purchase-sources/{sid}/correct-cost", {
+        "expected_purchase_amount": "200.00", "expected_invoice_amount": "198.00"})
     assert balances()[finished["id"]] == 10
     assert balances()[consumable["id"]] == 90
 
