@@ -16,7 +16,11 @@ from app.modules.foundation.models import Party, Uom
 from app.modules.foundation.service import write_audit_log
 
 from . import service as inventory
-from .finance_recon_service import build_reconciliation_detail, run_conservative_auto_match
+from .finance_recon_service import (
+    build_reconciliation_detail,
+    build_reconciliation_summaries_batch,
+    run_conservative_auto_match,
+)
 from .models import (
     CoffeePurchaseFinanceLink,
     FifoConsumption,
@@ -322,6 +326,7 @@ def update_direct_goods_receipt(
     receipt_id: int,
     payload: DirectGoodsReceiptUpdateRequest,
     actor: CurrentUser,
+    *, commit: bool = True,
 ) -> DirectGoodsReceiptOut:
     gr = db.execute(
         select(GoodsReceipt).where(GoodsReceipt.id == receipt_id).with_for_update()
@@ -329,16 +334,22 @@ def update_direct_goods_receipt(
     if not gr:
         raise AppError("RECEIPT_NOT_FOUND", "入库单不存在", status_code=404)
     require_direct_receipt(gr)
-    if gr.status in ("posted", "reversed") and payload.model_fields_set == {"note"}:
-        before = {"note": gr.note}
-        if payload.note is not None:
+    if gr.status in ("posted", "reversed") and payload.model_fields_set <= {"note", "order_date"}:
+        src = db.get(PurchaseSource, gr.purchase_source_id) if gr.purchase_source_id else None
+        if "order_date" in payload.model_fields_set and src is None:
+            raise AppError("SOURCE_NOT_FOUND", "采购来源不存在，无法修改下单日期", status_code=409)
+        before = {"note": gr.note, "order_date": src.order_date if src else None}
+        if "note" in payload.model_fields_set and payload.note is not None:
             gr.note = payload.note.strip()
+        if "order_date" in payload.model_fields_set:
+            src.order_date = payload.order_date
         write_audit_log(db, actor_user_id=actor.id, actor_username=actor.username,
                         action="coffee.goods_receipt.update_metadata", resource_type="goods_receipt",
                         resource_id=gr.id, before_snapshot=before,
-                        after_snapshot={"note": gr.note},
+                        after_snapshot={"note": gr.note, "order_date": src.order_date if src else None},
                         ip_address=actor.ip_address)
-        db.commit()
+        if commit: db.commit()
+        else: db.flush()
         return serialize_direct_goods_receipts(db, [gr], actor=actor)[0]
     if gr.status != "draft":
         raise AppError("RECEIPT_NOT_DRAFT", "仅草稿状态入库单允许编辑；已入库单据请使用冲销", status_code=409)
@@ -364,7 +375,16 @@ def update_direct_goods_receipt(
     if payload.note is not None:
         gr.note = payload.note.strip()
     if payload.source is not None:
+        original_source_id = gr.purchase_source_id
         src, _ = get_or_create_purchase_source(db, entity_id=gr.entity_id, src_in=payload.source, actor=actor)
+        if src.id == original_source_id and "order_date" in payload.source.model_fields_set:
+            previous_order_date = src.order_date
+            if previous_order_date != payload.source.order_date:
+                src.order_date = payload.source.order_date
+                write_audit_log(db, actor_user_id=actor.id, actor_username=actor.username,
+                                action="coffee.purchase_source.order_date.correct", resource_type="purchase_source",
+                                resource_id=src.id, before_snapshot={"order_date": previous_order_date},
+                                after_snapshot={"order_date": src.order_date}, ip_address=actor.ip_address)
         gr.purchase_source_id = src.id
     if payload.lines is not None:
         if not payload.lines:
@@ -403,7 +423,8 @@ def update_direct_goods_receipt(
         after_snapshot={"receipt_no": gr.receipt_no},
         ip_address=actor.ip_address,
     )
-    db.commit()
+    if commit: db.commit()
+    else: db.flush()
     return serialize_direct_goods_receipts(db, [gr], actor=actor)[0]
 
 
@@ -1007,6 +1028,49 @@ def return_direct_goods_receipt_to_draft(
     return serialize_direct_goods_receipts(db, [gr], actor=actor)[0]
 
 
+def correct_posted_consumable_receipt(db: Session, receipt_id: int, payload: DirectGoodsReceiptUpdateRequest, actor: CurrentUser) -> DirectGoodsReceiptOut:
+    """Replace an unused consumable receipt stock cycle in one transaction."""
+    gr = db.execute(select(GoodsReceipt).where(GoodsReceipt.id == receipt_id).with_for_update()).scalar_one_or_none()
+    if not gr or gr.status != "posted":
+        raise AppError("RECEIPT_NOT_POSTED", "仅已入库耗材单可使用此更正", status_code=409)
+    lines = db.scalars(select(GoodsReceiptLine).where(GoodsReceiptLine.receipt_id == gr.id)).all()
+    if not lines or any(line.inventory_type_snapshot != "consumable" for line in lines):
+        raise AppError("NOT_CONSUMABLE_RECEIPT", "仅纯耗材入库单可使用此更正", status_code=409)
+    if payload.lines is None or any(line.inventory_type != "consumable" for line in payload.lines):
+        raise AppError("NOT_CONSUMABLE_RECEIPT", "更正明细必须全部为耗材", status_code=409)
+    src = db.get(PurchaseSource, gr.purchase_source_id) if gr.purchase_source_id else None
+    if not src or not payload.source or payload.source.platform_code.strip().lower() != src.platform_code or payload.source.platform_order_no.strip() != src.platform_order_no:
+        raise AppError("SOURCE_CHANGE_UNSUPPORTED", "已入库单不能更换采购平台或订单号", status_code=409)
+    if payload.receipt_date is None or payload.warehouse_id is None:
+        raise AppError("MISSING_RECEIPT_FIELDS", "请填写到货日期和收货仓库", status_code=400)
+    from app.modules.ledger.models import AccountingPeriod
+    affected_periods = {gr.receipt_date.strftime("%Y-%m"), payload.receipt_date.strftime("%Y-%m")}
+    closed = db.scalar(select(AccountingPeriod.id).where(
+        AccountingPeriod.entity_id == gr.entity_id, AccountingPeriod.period_ym.in_(affected_periods),
+        AccountingPeriod.status != "open"))
+    if closed:
+        raise AppError("PERIOD_LOCKED", "原日期或更正日期所属会计期间已关闭或正在结账，不能直接更正", status_code=409)
+    item_ids = {line.item_id for line in lines} | {line.item_id for line in payload.lines}
+    later_outbound = db.scalar(select(InventoryMovement.id).where(
+        InventoryMovement.entity_id == gr.entity_id,
+        InventoryMovement.warehouse_id.in_({gr.warehouse_id, payload.warehouse_id}),
+        InventoryMovement.item_id.in_(item_ids), InventoryMovement.inventory_type == "consumable",
+        InventoryMovement.movement_date >= min(gr.receipt_date, payload.receipt_date),
+        InventoryMovement.qty_delta < 0,
+    ).limit(1))
+    if later_outbound:
+        raise AppError("LATER_CONSUMPTION_EXISTS", "相关耗材在影响期间已有出库，请先核对历史批次和成本后再更正", status_code=409)
+    try:
+        return_direct_goods_receipt_to_draft(db, receipt_id, "更正已入库耗材采购单", actor, commit=False)
+        update_direct_goods_receipt(db, receipt_id, payload, actor, commit=False)
+        result = confirm_direct_goods_receipt(db, receipt_id, actor, commit=False)
+        db.commit()
+        return result
+    except Exception:
+        db.rollback()
+        raise
+
+
 def return_finished_receipts_to_draft_batch(
     db: Session, receipt_ids: list[int], reason: str, actor: CurrentUser,
 ) -> list[DirectGoodsReceiptOut]:
@@ -1109,10 +1173,38 @@ def serialize_direct_goods_receipts(
 
     fin_by_src = finance_summaries
     if fin_by_src is None:
-        fin_by_src = {
-            sid: build_reconciliation_detail(db, src, actor=actor, auto_refresh=False).summary
-            for sid, src in src_map.items()
-        }
+        if len(src_map) > 1:
+            src_ids_list = list(src_map.keys())
+            links_by_src: dict[int, list[CoffeePurchaseFinanceLink]] = {}
+            for link in db.scalars(
+                select(CoffeePurchaseFinanceLink)
+                .where(
+                    CoffeePurchaseFinanceLink.purchase_source_id.in_(src_ids_list),
+                    CoffeePurchaseFinanceLink.status != "released",
+                )
+                .order_by(CoffeePurchaseFinanceLink.id)
+            ).all():
+                links_by_src.setdefault(link.purchase_source_id, []).append(link)
+            costs_by_src = dict(
+                db.execute(
+                    select(GoodsReceipt.purchase_source_id, func.sum(GoodsReceiptLine.line_cost_total))
+                    .join(GoodsReceiptLine, GoodsReceiptLine.receipt_id == GoodsReceipt.id)
+                    .where(
+                        GoodsReceipt.purchase_source_id.in_(src_ids_list),
+                        GoodsReceipt.status != "reversed",
+                        GoodsReceipt.po_id.is_(None),
+                    )
+                    .group_by(GoodsReceipt.purchase_source_id)
+                ).all()
+            )
+            fin_by_src = build_reconciliation_summaries_batch(
+                db, list(src_map.values()), links_by_src, costs_by_src
+            )
+        else:
+            fin_by_src = {
+                sid: build_reconciliation_detail(db, src, actor=actor, auto_refresh=False, include_links=False).summary
+                for sid, src in src_map.items()
+            }
 
     out: list[DirectGoodsReceiptOut] = []
     for r in rows:
@@ -1257,13 +1349,9 @@ def list_direct_goods_receipts(
         .join(GoodsReceiptLine, GoodsReceiptLine.receipt_id == GoodsReceipt.id)
         .where(GoodsReceipt.purchase_source_id.in_(source_ids), GoodsReceipt.status != "reversed", GoodsReceipt.po_id.is_(None))
         .group_by(GoodsReceipt.purchase_source_id)).all()) if source_ids else {}
-    finance_summaries = {
-        src.id: build_reconciliation_detail(
-            db, src, actor=actor, auto_refresh=False, preloaded_links=links_by_source.get(src.id, []),
-            preloaded_purchase_cost=purchase_costs.get(src.id, Decimal("0"))
-        ).summary
-        for src in sources
-    }
+    finance_summaries = build_reconciliation_summaries_batch(
+        db, list(sources), links_by_source, purchase_costs
+    )
     if finance_status:
         matching_source_ids = {
             sid for sid, summary in finance_summaries.items() if summary.overall_status == finance_status
@@ -1641,7 +1729,8 @@ def _parse_erp_rows(raw_bytes: bytes, filename: str) -> list[dict[str, str]]:
 
 def _normalize_procurement_rows(rows: list[dict[str, str]]) -> list[dict[str, str]]:
     """Accept the confirmed WORK-OS procurement detail workbook as well as ERP exports."""
-    if not rows or "采购订单号" not in rows[0]:
+    order_key = next((key for key in ("平台采购单号", "平台采购订单号", "采购订单号") if rows and key in rows[0]), None)
+    if not order_key:
         return rows
 
     def pick(row: dict[str, str], *keys: str) -> str:
@@ -1653,14 +1742,16 @@ def _normalize_procurement_rows(rows: list[dict[str, str]]) -> list[dict[str, st
 
     normalized: list[dict[str, str]] = []
     for row in rows:
-        order_no = pick(row, "采购订单号")
+        order_no = pick(row, order_key)
         sku = pick(row, "SKU", "货品编号", "耗材编码")
         # The confirmed workbook has no receipt number. Use a stable order-based key so
         # all SKU lines in one purchase order form one receipt and repeat imports dedupe.
-        receipt_no = pick(row, "入库单号") or (f"PUR-{order_no}" if order_no else "")
+        source_receipt_no = pick(row, "系统入库单号", "入库单号")
+        receipt_no = source_receipt_no or (f"PUR-{order_no}" if order_no else "")
         normalized.append(
             {
                 "申请单号": receipt_no,
+                "_系统生成入库单号": "true" if not source_receipt_no else "false",
                 "入库类型": "采购入库",
                 "审核状态": "已收货",
                 "往来单位": pick(row, "供应商／工厂", "供应商/工厂", "供应商", "工厂"),
@@ -1696,7 +1787,7 @@ def import_erp_goods_receipts(
     item_type: str = "finished",
     storage=None,
 ) -> dict[str, object]:
-    if item_type not in ("finished", "gift", "consumable"):
+    if item_type not in ("finished", "consumable"):
         raise AppError("ITEM_TYPE_INVALID", "商品类型无效", status_code=400)
     wh = db.get(Warehouse, warehouse_id)
     if not wh or wh.entity_id != entity_id or not wh.is_active:
@@ -1809,9 +1900,12 @@ def import_erp_goods_receipts(
             plat = "1688"
         total_qty = sum((Decimal(r.get("入库数量", "0") or "0") for r in rows), Decimal("0"))
         total_amt = sum((Decimal(r.get("采购总金额", "0") or "0") for r in rows), Decimal("0"))
+        source_no_taken = db.execute(select(GoodsReceipt.id).where(GoodsReceipt.receipt_no == erp_no)).first() is not None
+        system_number_required = first.get("_系统生成入库单号") == "true" or source_no_taken
         preview_items.append(
             {
-                "erp_receipt_no": erp_no,
+                "erp_receipt_no": erp_no if first.get("_系统生成入库单号") != "true" else "系统自动编号",
+                "system_receipt_no": "提交后生成" if system_number_required else erp_no,
                 "receipt_date": rec_date.isoformat(),
                 "platform_code": plat,
                 "platform_order_no": primary_order,
@@ -1934,8 +2028,9 @@ def import_erp_goods_receipts(
             actor=actor,
         )
 
+        needs_system_number = first.get("_系统生成入库单号") == "true"
         taken_no = db.execute(select(GoodsReceipt.id).where(GoodsReceipt.receipt_no == erp_no)).first()
-        receipt_no = _next_doc_no(db, "GR", rec_date, GoodsReceipt, "receipt_no") if taken_no else erp_no
+        receipt_no = _next_doc_no(db, "GR", rec_date, GoodsReceipt, "receipt_no") if needs_system_number or taken_no else erp_no
         gr = GoodsReceipt(
             receipt_no=receipt_no,
             erp_receipt_no=erp_no,

@@ -699,6 +699,14 @@ def update_direct_goods_receipt(
     return receipt_service.update_direct_goods_receipt(db, receipt_id, payload, actor)
 
 
+@router.post("/direct-goods-receipts/{receipt_id}/correct-consumable", response_model=DirectGoodsReceiptOut)
+def correct_posted_consumable_receipt(
+    receipt_id: int, payload: DirectGoodsReceiptUpdateRequest,
+    db: Session = Depends(get_db), actor: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES)),
+) -> DirectGoodsReceiptOut:
+    return receipt_service.correct_posted_consumable_receipt(db, receipt_id, payload, actor)
+
+
 @router.post("/direct-goods-receipts/{receipt_id}/confirm", response_model=DirectGoodsReceiptOut)
 def confirm_direct_goods_receipt(
     receipt_id: int,

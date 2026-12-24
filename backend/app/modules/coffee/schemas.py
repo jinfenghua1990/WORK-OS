@@ -54,7 +54,7 @@ class ItemCreateRequest(StrictDecimalModel):
     entity_id: int
     sku_code: str = Field(min_length=1, max_length=64)
     name: str = Field(min_length=1, max_length=255)
-    item_type: Literal["finished", "gift", "consumable"]
+    item_type: Literal["finished", "consumable"]
     category: str = Field(default="", max_length=64)
     uom_code: str = Field(default="PCS", min_length=1, max_length=16)
     barcode: str = Field(default="", max_length=64)
@@ -580,7 +580,7 @@ class PurchaseSourceOut(StrictDecimalModel):
 
 class DirectGoodsReceiptLineIn(StrictDecimalModel):
     item_id: int
-    inventory_type: Literal["finished", "gift", "consumable"] | None = None
+    inventory_type: Literal["finished", "consumable"] | None = None
     qty_received: Decimal | str
     unit_cost: Decimal | str = Decimal("0")
     note: str = Field(default="", max_length=300)
@@ -603,6 +603,7 @@ class DirectGoodsReceiptCreateRequest(StrictDecimalModel):
 
 
 class DirectGoodsReceiptUpdateRequest(StrictDecimalModel):
+    order_date: date | None = None
     warehouse_id: int | None = None
     receipt_date: date | None = None
     erp_receipt_no: str | None = Field(default=None, max_length=64)
@@ -715,10 +716,10 @@ class InventoryIssueCreateRequest(StrictDecimalModel):
     entity_id: int
     warehouse_id: int
     item_id: int
-    inventory_type: Literal["finished", "gift", "consumable"] | None = None
+    inventory_type: Literal["finished", "consumable"] | None = None
     qty: Decimal | str
     issue_date: date
-    reason_type: Literal["sale", "gift", "internal_use", "damage", "other"] = "other"
+    reason_type: Literal["sale", "internal_use", "damage", "other"] = "other"
     evidence_file_ids: list[int] = Field(default_factory=list)
     note: str = Field(default="", max_length=500)
 

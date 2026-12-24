@@ -475,3 +475,31 @@ def test_erp_receipt_csv_import_and_dedup(pg_client: TestClient) -> None:
     assert by_sku[f"SKU-A-{sfx}"] == "31"
     assert by_sku[f"SKU-B-{sfx}"] == "100"
     assert by_sku[f"SKU-C-{sfx}"] == "100"
+
+def test_correct_posted_consumable_receipt_is_atomic(pg_client: TestClient) -> None:
+    c = pg_client
+    _login(c)
+    ctx = _setup_entity_wh_items(c, secrets.token_hex(3).upper())
+    eid, wid, item = ctx["entity_id"], ctx["wh"]["id"], ctx["cons"]["id"]
+    source = {"platform_code": "taobao", "platform_order_no": "CORRECT-" + secrets.token_hex(6), "order_date": "2026-12-01"}
+    payload = {"entity_id": eid, "warehouse_id": wid, "receipt_date": "2026-12-10", "source": source,
+               "lines": [{"item_id": item, "inventory_type": "consumable", "qty_received": "10", "unit_cost": "2"}]}
+    created = c.post("/api/v1/coffee/direct-goods-receipts", json=payload)
+    assert created.status_code == 200, created.text
+    rid = created.json()["id"]
+    response = c.post(f"/api/v1/coffee/direct-goods-receipts/{rid}/confirm")
+    assert response.status_code == 200, response.text
+    correction = {**payload, "receipt_date": "2026-12-05", "lines": [{"item_id": item, "inventory_type": "consumable", "qty_received": "12", "unit_cost": "2"}]}
+    response = c.post(f"/api/v1/coffee/direct-goods-receipts/{rid}/correct-consumable", json=correction)
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "posted"
+    assert response.json()["receipt_date"] == "2026-12-05"
+    balances = c.get(f"/api/v1/coffee/inventory/balances?entity_id={eid}").json()
+    assert float(next(b["on_hand_qty"] for b in balances if b["item_id"] == item)) == 12
+    invalid = {**correction, "lines": [{"item_id": item, "inventory_type": "consumable", "qty_received": "0", "unit_cost": "2"}]}
+    rejected = c.post(f"/api/v1/coffee/direct-goods-receipts/{rid}/correct-consumable", json=invalid)
+    assert rejected.status_code == 400, rejected.text
+    saved = c.get(f"/api/v1/coffee/direct-goods-receipts/{rid}").json()
+    assert saved["status"] == "posted" and saved["receipt_date"] == "2026-12-05"
+    balances = c.get(f"/api/v1/coffee/inventory/balances?entity_id={eid}").json()
+    assert float(next(b["on_hand_qty"] for b in balances if b["item_id"] == item)) == 12
