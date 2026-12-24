@@ -28,6 +28,14 @@ page.on("response", (resp) => {
   }
 });
 
+async function dismissAnyOpenModal() {
+  const closeBtn = page.locator(".ant-modal-wrap:visible .ant-modal-close");
+  if (await closeBtn.count()) {
+    await closeBtn.first().click().catch(() => {});
+    await page.waitForTimeout(200);
+  }
+}
+
 async function waitPageSettled() {
   try {
     await page.waitForFunction(
@@ -126,6 +134,7 @@ try {
         const urlNow = page.url().replace(BASE_URL, "");
         console.log(`[${ok ? "PASS" : "FAIL"}] ${l1Label} -> ${l2Label} (${urlNow}) :: ${note}`);
         results.push({ l1: l1Label, l2: l2Label, url: urlNow, ok, note });
+        await dismissAnyOpenModal();
       }
     } else {
       // Expand any collapsed collapsible sections
@@ -195,6 +204,7 @@ try {
         const urlNow = page.url().replace(BASE_URL, "");
         console.log(`[${ok ? "PASS" : "FAIL"}] ${l1Label} -> ${l2Label} (${urlNow}) :: ${note}`);
         results.push({ l1: l1Label, l2: l2Label, url: urlNow, ok, note });
+        await dismissAnyOpenModal();
       }
     }
   }
