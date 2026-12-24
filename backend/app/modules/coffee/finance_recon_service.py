@@ -896,7 +896,9 @@ def create_manual_finance_link(
         if not target or target.entity_id != eid or target.direction != "input":
             raise AppError("TARGET_NOT_FOUND", "取得发票不存在或不属于当前经营主体", status_code=404)
         if target.journal_entry_id:
-            raise AppError("INVOICE_POSTED", "请先处理关联凭证，再修改采购领取", status_code=409)
+            je_src = db.scalar(select(JournalEntry.source_type).where(JournalEntry.id == target.journal_entry_id))
+            if not str(je_src or "").startswith("lemon_backfill:"):
+                raise AppError("INVOICE_POSTED", "请先处理关联凭证，再修改采购领取", status_code=409)
         if target.tax_status == "void":
             raise AppError("VOID_INVOICE", "作废发票不可关联", status_code=409)
         if source.currency_code != "CNY" or target.currency_code != "CNY":
@@ -1023,9 +1025,12 @@ def release_finance_link(
         raise AppError("LINK_NOT_FOUND", "财务关联记录不存在", status_code=404)
     if lk.status == "released":
         return
-    if lk.link_kind == "invoice" and lk.status == "active" and db.scalar(
-            select(Invoice.journal_entry_id).where(Invoice.id == lk.target_id)):
-        raise AppError("INVOICE_POSTED", "已关联凭证，不能直接撤销采购领取", status_code=409)
+    if lk.link_kind == "invoice" and lk.status == "active":
+        je_id = db.scalar(select(Invoice.journal_entry_id).where(Invoice.id == lk.target_id))
+        if je_id:
+            je_src = db.scalar(select(JournalEntry.source_type).where(JournalEntry.id == je_id))
+            if not str(je_src or "").startswith("lemon_backfill:"):
+                raise AppError("INVOICE_POSTED", "已关联凭证，不能直接撤销采购领取", status_code=409)
     lk.status = "released"
     lk.released_by = actor.id
     lk.released_at = datetime.now(timezone.utc)
