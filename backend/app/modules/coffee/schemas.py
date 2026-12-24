@@ -480,6 +480,7 @@ class SalesDispatchOut(StrictDecimalModel):
 
 
 class SalesOrderLedgerOut(StrictDecimalModel):
+    source_fields: dict = Field(default_factory=dict)
     id: int
     entity_id: int
     order_no: str

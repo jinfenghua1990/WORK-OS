@@ -781,6 +781,25 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
   const selectedDispatchIdSet = new Set(selectedDispatchIds);
   const activeSelectedOrders = filteredPendingOrders.filter(order => selectedDispatchIdSet.has(order.id));
   const activeSelectedIds = activeSelectedOrders.map(order => order.id);
+  const [sourceFields, setSourceFields] = useState<Record<number, import("../../shared/api/coffee").SalesSourceFields>>({});
+  const sourceIds = (detailMode ? pageOrders.map(order => order.id) : selectedOrder ? [selectedOrder.id] : []).join(",");
+  useEffect(() => {
+    const controller = new AbortController();
+    setSourceFields({});
+    if (sourceIds) {
+      void coffeeApi.salesSourceFields(sourceIds.split(",").map(Number), controller.signal)
+        .then(fields => { if (!controller.signal.aborted) setSourceFields(fields); })
+        .catch(err => { if (!controller.signal.aborted) onNotify(err instanceof Error ? err.message : "读取销售原始字段失败"); });
+    }
+    return () => controller.abort();
+  }, [sourceIds, onNotify]);
+  const sourceValue = (orderId: number, field: string, lineNo?: number) => {
+    const source = sourceFields[orderId];
+    const value = lineNo === undefined ? orders.find(order => order.id === orderId)?.source_fields?.[field] : source?.lines[lineNo]?.[field];
+    return value === null || value === undefined || value === "" ? "—" : String(value);
+  };
+  const orderSourceColumns = ["下单时间", "网店订单号", "发货仓库", "物流公司", "物流单号", "地址"];
+  const lineSourceColumns = ["单价", "优惠", "折扣", "金额", "分摊后单价", "分摊金额", "分摊后金额", "费用分摊", "货品级发货时间"];
   const [lineSettings, setLineSettings] = useState<HTMLDivElement | null>(null);
   const orderScroll = useRef<HTMLDivElement>(null);
   const lineScroll = useRef<HTMLDivElement>(null);
@@ -998,11 +1017,13 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
               { key: "platform", label: "平台", render: ({order}) => order.platform || "—" },
               { key: "shop_name", label: "店铺", render: ({order}) => order.shop_name || "—" },
               { key: "order_status", label: "订单状态", render: ({order}) => order.order_status || "—" },
+              ...orderSourceColumns.map(field => ({ key: `source_${field}`, label: field, render: ({order}: {order: SalesOrderLedgerDTO}) => sourceValue(order.id, field) })),
               { key: "sku_code", label: "SKU", render: ({line}) => <span className="mono">{line.sku_code}</span> },
               { key: "goods_name", label: "商品名称", render: ({line}) => line.goods_name || "—" },
               { key: "qty", label: "销售数量", align: "right", render: ({line}) => line.qty },
               { key: "unit_price", label: "实际成交单价", align: "right", render: ({line}) => line.unit_price },
               { key: "line_amount", label: "明细成交金额", align: "right", render: ({line}) => line.line_amount },
+              ...lineSourceColumns.map(field => ({ key: `source_${field}`, label: field, render: ({order,line}: {order: SalesOrderLedgerDTO; line: {line_no: number}}) => sourceValue(order.id, field, line.line_no) })),
               { key: "amount_difference", label: "订单与明细差额（仅首行）", align: "right", render: ({order,first}) => first ? order.amount_difference ?? "—" : "—" },
               { key: "actual_outbound_qty", label: "实际出库数量", align: "right", render: ({line}) => line.actual_outbound_qty },
               { key: "fifo_unit_cost", label: "出库单位成本", align: "right", render: ({line}) => line.fifo_unit_cost ?? "待核对" },
@@ -1034,6 +1055,7 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
             { key: "order_date", label: "销售日期", render: (order) => <span className="mono">{order.order_date}</span> },
             { key: "actual_sales_date", label: "实际销售日期", render: (order) => <span className="mono">{order.actual_sales_date ?? "—"}</span> },
             { key: "platform", label: "平台 / 店铺", render: (order) => [order.platform, order.shop_name].filter(Boolean).join(" / ") || "—" },
+            ...orderSourceColumns.map(field => ({ key: `source_${field}`, label: field, render: (order: SalesOrderLedgerDTO) => sourceValue(order.id, field) })),
             { key: "total_qty", label: "销售总数量", align: "right", render: (order) => <span className="mono-num">{order.total_qty}</span> },
             { key: "sku_count", label: "SKU种类", align: "right", render: (order) => <span className="mono-num">{order.sku_count}</span> },
             { key: "total_sales_amount", label: "订单金额", align: "right", render: (order) => <span className="mono-num wos-value-income">{order.total_sales_amount}</span> },
@@ -1091,6 +1113,7 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
               { key: "qty", label: "销售数量", align: "right", render: (line) => <span className="mono-num">{line.qty}</span> },
               { key: "unit_price", label: "实际成交单价", align: "right", render: (line) => <span className="mono-num">{line.unit_price}</span> },
               { key: "line_amount", label: "实际成交金额", align: "right", render: (line) => <span className="mono-num wos-value-income">{line.line_amount}</span> },
+              ...lineSourceColumns.map(field => ({ key: `source_${field}`, label: field, render: (line: {line_no: number}) => sourceValue(selectedOrder.id, field, line.line_no) })),
               { key: "actual_outbound_qty", label: "实际出库数量", align: "right", render: (line) => <span className="mono-num">{Number(line.actual_outbound_qty) > 0 ? line.actual_outbound_qty : "—"}</span> },
               { key: "fifo_unit_cost", label: "出库单位成本", align: "right", render: (line) => line.fifo_unit_cost ?? "待出库" },
               { key: "fifo_cost_total", label: "出库成本", align: "right", render: (line) => line.fifo_cost_total ?? "待出库" },
