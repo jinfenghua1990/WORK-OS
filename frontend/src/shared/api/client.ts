@@ -43,6 +43,10 @@ export function notifyIfSessionExpired(status: number, url: string): void {
   }
 }
 
+export function notifyCoffeeInvoiceLinksChanged(): void {
+  window.dispatchEvent(new Event("workos:coffee-invoice-links-changed"));
+}
+
 export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   window.dispatchEvent(new Event("workos:request-start"));
   try {
