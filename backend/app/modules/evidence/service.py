@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.core.errors import AppError
 from app.core.precision import parse_decimal, quantize_money
-from app.core.storage import R2StorageBackend, StorageBackend
+from app.core.storage import LocalStorageBackend, R2StorageBackend, StorageBackend
 from app.core.archive_layout import archive_key
 from app.core.storage import ArchiveKeyConflict
 from app.modules.evidence.sales_template import SALES_HEADERS, read_sales_workbook
@@ -109,7 +109,7 @@ def archive_evidence_file(
             or existing.file_category.removeprefix("import_") != file_category.removeprefix("import_")
         ):
             raise AppError("PERIOD_DUPLICATE_CONFLICT", "相同文件已归档到其他或待核验期间/分类，请核对旧原件，不重复导入", status_code=409)
-        if isinstance(storage, R2StorageBackend) and existing.storage_backend == "r2":
+        if isinstance(storage, (R2StorageBackend, LocalStorageBackend)) and existing.storage_backend == storage.backend_name:
             # Keep the registered key and filename. Re-upload can restore a
             # missing object at that exact key, never replace a different file.
             storage.put_archive_bytes(data, object_key=existing.object_key, content_type=existing.content_type)
@@ -132,7 +132,7 @@ def archive_evidence_file(
         return existing, True
 
     mime = content_type or "application/octet-stream"
-    if isinstance(storage, R2StorageBackend):
+    if isinstance(storage, (R2StorageBackend, LocalStorageBackend)):
         period_code = (period_metadata or {}).get("period_code")
         key = archive_key(file_category, period_code, filename, digest)
         try:

@@ -107,6 +107,24 @@ class LocalStorageBackend:
             deduplicated=False,
         )
 
+    def put_archive_bytes(self, data: bytes, *, object_key: str, content_type: str) -> StoredObject:
+        if not data:
+            raise ValueError("Cannot archive empty file")
+        digest = compute_sha256(data)
+        target = self._resolve_key(object_key)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with target.open("xb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            duplicate = False
+        except FileExistsError:
+            if compute_sha256(target.read_bytes()) != digest:
+                raise ArchiveKeyConflict(object_key) from None
+            duplicate = True
+        return StoredObject(digest, self.backend_name, object_key, len(data), duplicate)
+
     def get_bytes(self, object_key: str, *, expected_sha256: str | None = None) -> bytes:
         target = self._resolve_key(object_key)
         if not target.exists():
