@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Alert, Button, Checkbox, Input, Modal, Space, Table, Tag, Tooltip, Typography } from "antd";
-import { apiFetch } from "../../shared/api/client";
+import { apiFetch, notifyCoffeeInvoiceLinksChanged } from "../../shared/api/client";
 import { l1Api } from "../../shared/api/l1";
 import type { DirectGoodsReceiptDTO } from "../../shared/api/coffee";
 import { l3Api, type InvoicePreviewDTO } from "../../shared/api/l3";
@@ -89,6 +89,7 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved }
   const [fallbackNotice, setFallbackNotice] = useState("");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
   const [error, setError] = useState("");
   const [results, setResults] = useState<Outcome[]>([]);
   const [preview, setPreview] = useState<{ row: PoolRow; data: InvoicePreviewDTO | null; loading: boolean; error: string } | null>(null);
@@ -229,7 +230,8 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved }
   }, [orders, amounts, selectedInvoice, availableCents]);
 
   async function submit() {
-    if (!line || !selectedInvoice || !entries.length || validationError || saving) return;
+    if (!line || !selectedInvoice || !entries.length || validationError || savingRef.current) return;
+    savingRef.current = true;
     setSaving(true);
     setError("");
     const invoice = selectedInvoice;
@@ -269,7 +271,10 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved }
     setSelectedId(null);
     setAmounts({});
     const anyOk = outcomes.some((o) => o.ok);
-    if (anyOk) onSaved();
+    if (anyOk) {
+      notifyCoffeeInvoiceLinksChanged();
+      onSaved();
+    }
     if (anyOk) {
       // 刷新发票池：已关联的发票可关联余额减少，领满后自动移出列表
       try {
@@ -280,6 +285,7 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved }
         setError(msg(e));
       }
     }
+    savingRef.current = false;
     setSaving(false);
   }
 
@@ -295,10 +301,6 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved }
     keyboard={!saving} onOk={() => void submit()} okText={okText} cancelText="关闭" confirmLoading={saving}
     okButtonProps={{ disabled: saving || loading || !line || !selectedInvoice || !entries.length || Boolean(validationError) }}>
     <Space direction="vertical" size={10} style={{ width: "100%" }}>
-      <Alert type="info" showIcon
-        message="一张发票可同时关联多张采购单：先勾选采购入库单打开本窗口，选择一张取得发票后按可关联余额自动拆分，可逐单修改金额；未领完可继续选择下一张发票。"
-        description="草稿和已入库单均可关联。系统展示发票金额与采购金额差额，成本修正需确认，付款记录和原始凭证保持不变。" />
-
       <Typography.Text strong>
         已选 {receipts.length} 张采购入库单 · {orders.length} 个采购订单
         {supplier ? ` · 供应商：${supplier}` : suppliers.length > 1 ? ` · 供应商：${suppliers.join("、")}` : ""}
