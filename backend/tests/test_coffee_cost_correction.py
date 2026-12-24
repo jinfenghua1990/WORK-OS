@@ -17,7 +17,7 @@ def test_1000_to_980():
     assert Decimal("40") * result[0][1] == Decimal("392")
 
 
-def test_proportional_split_and_zero_gift():
+def test_proportional_split_preserves_zero_cost_lines():
     result = allocate_line_costs([line("10", "600"), line("5", "400"), line("1", "0")], Decimal("980"))
     assert [row[2] for row in result] == [Decimal("588"), Decimal("392"), Decimal("0")]
     assert sum(row[2] for row in result) == Decimal("980")

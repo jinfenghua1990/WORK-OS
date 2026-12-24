@@ -8,11 +8,10 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.errors import AppError
 from app.modules.foundation.deps import CurrentUser, get_current_user
-from app.modules.treasury.models import Invoice, InvoiceLine
+from app.modules.treasury.models import InvoiceLine
 from app.modules.coffee.models import GoodsReceipt, GoodsReceiptLine, PurchaseSource, Item, Warehouse
 from app.modules.coffee.schemas import DirectGoodsReceiptCreateRequest, FinanceLinkCreateRequest
 from app.modules.coffee import receipt_service, finance_recon_service
-from app.modules.coffee.invoice_pool import coffee_invoice_cap
 from .models import alloc
 import re
 

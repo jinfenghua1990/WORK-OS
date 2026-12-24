@@ -509,6 +509,7 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
   }
   const [busy, setBusy] = useState(false);
   const [splitJournal, setSplitJournal] = useState<JournalEntryItem | null>(null);
+  const requestedJournalId = Number(params.get("journalId")) || undefined;
   useRowArrowNav(filteredJournals, splitJournal, setSplitJournal, showCreate);
 
   const autoBalanceLine = (idx: number) => {
@@ -574,6 +575,7 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
         ]);
         if (reqId !== ledgerReqRef.current) return;
         setJournals(jlist);
+        setSplitJournal(requestedJournalId ? jlist.find(j => j.id === requestedJournalId) ?? null : null);
         setTrialBalance(tb);
       } catch (err) {
         if (reqId === ledgerReqRef.current) {
@@ -581,7 +583,7 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
         }
       }
     },
-    [onNotify],
+    [onNotify, requestedJournalId],
   );
 
   useEffect(() => {

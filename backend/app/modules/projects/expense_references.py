@@ -6,7 +6,7 @@ from sqlalchemy import select, or_
 from app.core.errors import AppError
 from app.modules.business_bridge.models import alloc, classify
 from app.modules.treasury.models import Invoice
-from .models import (ExhibitionContract, ExhibitionCostClaim, ExhibitionCostTarget, ExhibitionExpense,
+from .models import (ExhibitionContract, ExhibitionCostClaim, ExhibitionCostTarget,
                      ExhibitionExpensePayerSplit, ExhibitionInvoiceLink, ExhibitionPayment, ExhibitionTargetLink, ExhibitionExpensePaymentRef)
 from . import finance_links as fin
 from .conference_verification import verify

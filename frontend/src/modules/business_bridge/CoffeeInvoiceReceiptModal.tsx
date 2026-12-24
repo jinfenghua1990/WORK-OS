@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Alert, Button, Input, Modal, Select, Space, Table, Tabs } from "antd";
-import { apiFetch } from "../../shared/api/client";
+import { apiFetch, notifyCoffeeInvoiceLinksChanged } from "../../shared/api/client";
 
 const base="/api/v1/business-bridge/project";
 type Line={line_no:number;name:string;spec:string|null;unit:string|null;quantity:string|null;net:string;suggested_item_id:number|null};
@@ -60,6 +60,7 @@ export function CoffeeInvoiceReceiptModal({entityId,lineId,allocationId,availabl
         await apiFetch(base+"/coffee-purchase-claims",{method:"POST",body:JSON.stringify({
           entity_id:entityId,business_line_id:lineId,allocation_id:allocationId,purchase_source_id:source,goods_receipt_id:receiptId,
           amount,reason:"从发票预览核对已有采购入库单"})});
+        notifyCoffeeInvoiceLinksChanged();
         onSaved("已关联已有采购入库单");
       }else{
         if(!platform.trim()||!order.trim()||!supplier.trim()||!warehouse||!date||
@@ -71,6 +72,7 @@ export function CoffeeInvoiceReceiptModal({entityId,lineId,allocationId,availabl
               source:{platform_code:platform.trim(),platform_order_no:order.trim(),supplier_name:supplier.trim()},
               note:"从发票 "+data.invoice.number+" 核对创建草稿",
               lines:lines.map(l=>({item_id:l.item_id,qty_received:l.qty,unit_cost:l.cost}))}})});
+        notifyCoffeeInvoiceLinksChanged();
         onSaved("已创建入库草稿 "+result.receipt_no+" 并关联发票");
       }
     }catch(e){setError(message(e))}finally{setBusy(false)}

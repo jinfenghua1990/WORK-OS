@@ -6,7 +6,7 @@ from .account_choices import choices, save_choices, ACTION as ACCOUNT_CHOICE_ACT
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from pydantic import BaseModel
-from sqlalchemy import String, and_, cast, func, or_, select, text, true
+from sqlalchemy import String, and_, cast, func, or_, select, text
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -370,7 +370,7 @@ def invoice_register(
     from app.modules.business_bridge.models import alloc
     from app.modules.business_bridge.router import finance_view, red_blocked, register_cache
     from app.modules.business_bridge.rules import state
-    from app.modules.ledger.models import Account, JournalEntry, JournalLine
+    from app.modules.ledger.models import JournalEntry, JournalLine
     from app.modules.ledger.monthly_bookkeeper import has_invoice_account_column, suggest_invoice_account
     if subject_state == "关联凭证":
         filters.append(Invoice.journal_entry_id.is_not(None))
@@ -488,47 +488,6 @@ def invoice_register(
                 column_map[int(iid)] = int(aid)
         override_acc_map.update(column_map)
         override_acc_map.update(choice_map)
-    je_ids = sorted({int(row.journal_entry_id) for row in rows if row.journal_entry_id is not None})
-    je_info_map: dict[int, dict[str, object]] = {}
-    if je_ids:
-        je_rows = db.execute(
-            select(
-                JournalEntry.id,
-                JournalEntry.entry_no,
-                JournalEntry.status,
-                JournalEntry.period_ym,
-                JournalLine.account_id,
-            )
-            .outerjoin(JournalLine, JournalLine.entry_id == JournalEntry.id)
-            .where(JournalEntry.id.in_(je_ids))
-            .order_by(JournalEntry.id, JournalLine.line_no)
-        ).all()
-        for jid, jno, jst, jpy, aid in je_rows:
-            info = je_info_map.get(int(jid))
-            if info is None:
-                info = {
-                    "entry_no": str(jno),
-                    "status": str(jst),
-                    "period_ym": str(jpy),
-                    "primary_code": None,
-                    "primary_name": None,
-                    "subjects": {},
-                }
-                je_info_map[int(jid)] = info
-            if aid is None:
-                continue
-            pair = acc_by_id.get(int(aid))
-            if not pair:
-                continue
-            code, name = pair
-            if code.startswith(("2221", "2241", "1002", "1001", "2202", "2203", "3103")):
-                continue
-            info["subjects"][code] = name
-            info["primary_code"] = code
-            info["primary_name"] = name
-        for info in je_info_map.values():
-            if len(info.get("subjects", {})) > 1:
-                info["primary_code"] = info["primary_name"] = None
     cache = register_cache(db, rows) if rows else None
     from app.modules.ledger.historical_classification import invoice_history_hints
     from app.modules.ledger.historical_subject_snapshot import read_subject_snapshot
@@ -565,7 +524,7 @@ def invoice_register(
         else:
             history_hints.update(invoice_history_hints(db, owner_id, group_rows))
 
-    # Resolve LemonCloud snapshot voucher references (e.g. 2026-09 记-3) to their posted WORK-OS journal_entries
+    # Resolve both direct journal_entry_id and LemonCloud snapshot voucher references in ONE round trip
     snap_ref_periods: set[str] = set()
     snap_ref_entities: set[int] = set()
     for inv in rows:
@@ -582,11 +541,26 @@ def invoice_register(
         if gm and gm.get("voucher_no") and inv.period_ym:
             snap_ref_entities.add(int(inv.entity_id))
             snap_ref_periods.add(str(inv.period_ym))
+
+    je_ids = sorted({int(row.journal_entry_id) for row in rows if row.journal_entry_id is not None})
+    je_info_map: dict[int, dict[str, object]] = {}
     snap_je_lookup: dict[tuple[int, str, str], int] = {}
+    je_conds = []
+    if je_ids:
+        je_conds.append(JournalEntry.id.in_(je_ids))
     if snap_ref_entities and snap_ref_periods:
+        je_conds.append(
+            and_(
+                JournalEntry.entity_id.in_(list(snap_ref_entities)),
+                JournalEntry.period_ym.in_(list(snap_ref_periods)),
+                JournalEntry.status == "posted",
+                JournalEntry.source_type.like("lemon_backfill:%"),
+            )
+        )
+    if je_conds:
         import re as _re
-        extra_je_ids: list[int] = []
-        for jid, jeid, jno, jst, jpy, jdesc in db.execute(
+        seen_snap_headers: set[int] = set()
+        for jid, jeid, jno, jst, jpy, jdesc, jsrc, aid in db.execute(
             select(
                 JournalEntry.id,
                 JournalEntry.entity_id,
@@ -594,21 +568,17 @@ def invoice_register(
                 JournalEntry.status,
                 JournalEntry.period_ym,
                 JournalEntry.description,
-            ).where(
-                JournalEntry.entity_id.in_(list(snap_ref_entities)),
-                JournalEntry.period_ym.in_(list(snap_ref_periods)),
-                JournalEntry.status == "posted",
-                JournalEntry.source_type.like("lemon_backfill:%"),
+                JournalEntry.source_type,
+                JournalLine.account_id,
             )
+            .outerjoin(JournalLine, JournalLine.entry_id == JournalEntry.id)
+            .where(or_(*je_conds))
+            .order_by(JournalEntry.id, JournalLine.line_no)
         ).all():
-            m = _re.search(r"\]\s*([^\s]+)", str(jdesc or ""))
-            if not m:
-                continue
-            vno = m.group(1).strip()
-            key = (int(jeid), str(jpy), vno)
-            snap_je_lookup[key] = int(jid)
-            if int(jid) not in je_info_map:
-                je_info_map[int(jid)] = {
+            jid_int = int(jid)
+            info = je_info_map.get(jid_int)
+            if info is None:
+                info = {
                     "entry_no": str(jno),
                     "status": str(jst),
                     "period_ym": str(jpy),
@@ -616,27 +586,33 @@ def invoice_register(
                     "primary_name": None,
                     "subjects": {},
                 }
-                extra_je_ids.append(int(jid))
-        if extra_je_ids:
-            for jid, aid in db.execute(
-                select(JournalLine.entry_id, JournalLine.account_id)
-                .where(JournalLine.entry_id.in_(extra_je_ids))
-                .order_by(JournalLine.entry_id, JournalLine.line_no)
-            ).all():
-                info = je_info_map.get(int(jid))
-                pair = acc_by_id.get(int(aid)) if aid is not None else None
-                if not info or not pair:
-                    continue
-                code, name = pair
-                if code.startswith(("2221", "2241", "1002", "1001", "2202", "2203", "3103")):
-                    continue
-                info["subjects"][code] = name
-                info["primary_code"] = code
-                info["primary_name"] = name
-            for jid in extra_je_ids:
-                info = je_info_map.get(jid)
-                if info and len(info.get("subjects", {})) > 1:
-                    info["primary_code"] = info["primary_name"] = None
+                je_info_map[jid_int] = info
+            if (
+                jid_int not in seen_snap_headers
+                and snap_ref_entities
+                and int(jeid) in snap_ref_entities
+                and str(jpy) in snap_ref_periods
+                and str(jst) == "posted"
+                and str(jsrc or "").startswith("lemon_backfill:")
+            ):
+                seen_snap_headers.add(jid_int)
+                m = _re.search(r"\]\s*([^\s]+)", str(jdesc or ""))
+                if m:
+                    snap_je_lookup[(int(jeid), str(jpy), m.group(1).strip())] = jid_int
+            if aid is None:
+                continue
+            pair = acc_by_id.get(int(aid))
+            if not pair:
+                continue
+            code, name = pair
+            if code.startswith(("2221", "2241", "1002", "1001", "2202", "2203", "3103")):
+                continue
+            info["subjects"][code] = name
+            info["primary_code"] = code
+            info["primary_name"] = name
+        for info in je_info_map.values():
+            if len(info.get("subjects", {})) > 1:
+                info["primary_code"] = info["primary_name"] = None
 
     items=[]
     for inv, dto in zip(rows, serialized_invoices):
@@ -673,6 +649,9 @@ def invoice_register(
         items.append({**dto.model_dump(),"raw_invoice_fields":raw_fields_by_invoice.get(raw_key, {}) if raw_key else {},
             "allocation_status":bridge_view["assignment_status"],
             "project_claim_status":bridge_view["claim_status"],
+            "coffee_linked_amount":cache["coffee_amounts"].get(inv.id, {}).get("linked"),
+            "coffee_available_amount":cache["coffee_amounts"].get(inv.id, {}).get("available"),
+            "coffee_order_links":cache["coffee_orders"].get(inv.id, []),
             "project_claims":[claim for allocation in allocs for claim in allocation["claim_targets"]],
             "allocation_count":len(allocs),"legacy_only":bridge_view["legacy_only"],
             "accounting_account_id": ov_aid,

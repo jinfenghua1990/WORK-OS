@@ -41,7 +41,6 @@ from app.modules.coffee.schemas import (
     InventoryOutboundRequest,
     ItemCreateRequest,
     ItemExternalMappingCreateRequest,
-    ItemExternalMappingOut,
     ItemOut,
     PackagingBomCreateRequest,
     PackagingBomOut,
@@ -61,7 +60,6 @@ from app.modules.coffee.schemas import (
     StocktakeLineOut,
     StocktakeOut,
     WarehouseCreateRequest,
-    WarehouseOut,
 )
 from app.modules.evidence.sales_template import SALES_HEADERS, allocated_amount
 from app.modules.evidence.raw_payloads import RawPayloadReader
@@ -98,7 +96,7 @@ def _get_uom_map(db: Session) -> dict[str, int]:
     def load() -> dict[str, int]:
         return {u.code: u.decimal_places for u in db.execute(select(Uom)).scalars().all()}
 
-    return dict(get_or_set("coffee:uom_decimals", 60.0, load))
+    return dict(get_or_set("coffee:uom_decimals", 300.0, load))
 
 
 # ---------------------------------------------------------------------------
@@ -144,7 +142,6 @@ def create_warehouse(db: Session, payload: WarehouseCreateRequest, actor: Curren
 def default_receiving_warehouse_id(db: Session, entity_id: int, item_type: str) -> int | None:
     warehouse_name = {
         "finished": "B2C-常州仓",
-        "gift": "B2C-常州仓",
         "consumable": "B2C-河北工厂仓",
     }.get(item_type)
     if warehouse_name is None:
@@ -785,7 +782,7 @@ def create_goods_receipt(db: Session, payload: GoodsReceiptCreateRequest, actor:
     return gr
 
 
-def consume_packaging(db, gr, ln_in, it, uom_map, actor, base_minor, *, packaging_warehouse_id=None):
+def consume_packaging(db, gr, ln_in, it, uom_map, actor, base_minor, *, packaging_warehouse_id=None, cycle_suffix=""):
     """Consume materials by actual received quantity, once per receipt line and BOM row."""
     pkg_cost_sum = Decimal("0")
     packaging_snapshot = []
@@ -828,7 +825,7 @@ def consume_packaging(db, gr, ln_in, it, uom_map, actor, base_minor, *, packagin
                     source_type="goods_receipt",
                     source_id=str(gr.id),
                     source_line_id=ln_in.id,
-                    idempotency_key=f"pkg:{ln_in.id}:{bom.id}",
+                    idempotency_key=f"pkg:{ln_in.id}:{bom.id}{cycle_suffix}",
                     note=f"成品 {it.sku_code} 入库触发耗材领用 · {packaging_wh.name}",
                     actor=actor,
                     base_minor=base_minor,
@@ -2524,7 +2521,7 @@ def dispatch_sales_orders(
                 je_lines.append(
                     JournalLineIn(
                         account_id=inv_non_finished_acc.id,
-                        memo=f"销售出库赠品/耗材 {so.order_no}",
+                        memo=f"销售关联耗材出库 {so.order_no}",
                         currency_code=entity.base_currency,
                         orig_debit=Decimal("0"),
                         orig_credit=non_finished_cost,

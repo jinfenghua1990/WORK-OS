@@ -405,7 +405,7 @@ def _ensure_invoice_context(cfg, entity) -> dict[str, Any]:
             if candidates:
                 raise AppError(
                     "LEMON_INVOICE_EISCID_NOT_FOUND",
-                    f"配置的 LEMONCLAW_INVOICE_EISCID 未出现在可用销方企业列表中，已拒绝继续开票",
+                    "配置的 LEMONCLAW_INVOICE_EISCID 未出现在可用销方企业列表中，已拒绝继续开票",
                     status_code=409,
                 )
             chosen = {"eiscid": configured_eiscid, "name": entity.name}

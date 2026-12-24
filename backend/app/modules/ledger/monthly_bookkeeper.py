@@ -58,16 +58,21 @@ def _load_business_line_names(db: Session) -> dict[int, str]:
 _INVOICE_ACCOUNT_COLUMN_CACHE: set[str] = set()
 
 
+def _invoice_account_cache_key(db: Session) -> str:
+    bind = db.get_bind()
+    if bind is None:
+        return ""
+    url = getattr(bind, "url", None) or getattr(getattr(bind, "engine", None), "url", None)
+    if url is None:
+        return ""
+    return f"{url.drivername}://{url.host}:{url.port}/{url.database}"
+
+
 def has_invoice_account_column(db: Session) -> bool:
     """Runtime guard: check whether additive migration 0057 column exists on invoices."""
-    bind = db.get_bind()
-    cache_key = ""
-    if bind is not None:
-        url = getattr(bind, "url", None) or getattr(getattr(bind, "engine", None), "url", None)
-        if url is not None:
-            cache_key = f"{url.drivername}://{url.host}:{url.port}/{url.database}"
-            if cache_key in _INVOICE_ACCOUNT_COLUMN_CACHE:
-                return True
+    cache_key = _invoice_account_cache_key(db)
+    if cache_key and cache_key in _INVOICE_ACCOUNT_COLUMN_CACHE:
+        return True
     val = db.execute(
         text(
             """
@@ -83,6 +88,176 @@ def has_invoice_account_column(db: Session) -> bool:
     if found and cache_key:
         _INVOICE_ACCOUNT_COLUMN_CACHE.add(cache_key)
     return found
+
+
+_PREVIEW_OVERVIEW_TAIL = """
+    ,
+    sales AS (
+        SELECT COUNT(*) AS cnt,
+               COALESCE(SUM(s.total_sales_amount), 0) AS amt,
+               SUM(CASE WHEN trim(COALESCE(s.order_status, '')) IN ('', '待核对') THEN 1 ELSE 0 END) AS unchecked_cnt
+        FROM sales_order_ledger s, period_ctx p
+        WHERE s.entity_id = :entity_id AND s.order_date >= p.start_date AND s.order_date <= p.end_date
+    ),
+    receipt AS (
+        SELECT COUNT(DISTINCT gr.id) AS draft_cnt,
+               COALESCE(SUM(grl.line_cost_total), 0) AS draft_cost
+        FROM goods_receipts gr
+        LEFT JOIN goods_receipt_lines grl ON grl.receipt_id = gr.id
+        CROSS JOIN period_ctx p
+        WHERE gr.entity_id = :entity_id AND gr.period_ym = p.period_ym AND gr.status = 'draft'
+    ),
+    sources AS (
+        SELECT count(*) FILTER (WHERE i.direction = 'input') AS purchases,
+               count(*) FILTER (WHERE i.direction = 'output') AS sales,
+               (SELECT count(*) FROM bank_transactions bt, period_ctx p2
+                 WHERE bt.entity_id = :entity_id
+                   AND bt.tx_date BETWEEN p2.start_date AND p2.end_date) AS bank
+        FROM invoices i, period_ctx p
+        WHERE i.entity_id = :entity_id
+          AND i.issue_date BETWEEN p.start_date AND p.end_date
+          AND i.tax_status <> 'void'
+    ),
+    bl AS (
+        SELECT array_agg(id) AS ids, array_agg(name) AS names FROM business_lines
+    ),
+    acc AS (
+        SELECT array_agg(id) AS ids, array_agg(code) AS codes, array_agg(name) AS names
+        FROM accounts WHERE is_active
+    )
+    SELECT p.period_ym, p.start_date, p.end_date, p.prev_ym, p.open_periods,
+           (SELECT ap.status FROM accounting_periods ap
+             WHERE ap.entity_id = :entity_id AND ap.period_ym = p.prev_ym) AS prev_status,
+           EXISTS (
+               SELECT 1 FROM information_schema.columns ic
+               WHERE ic.table_schema = 'public'
+                 AND ic.table_name = 'invoices'
+                 AND ic.column_name = 'accounting_account_id'
+           ) AS has_acc_col,
+           sales.cnt AS sales_cnt, sales.amt AS sales_amt, sales.unchecked_cnt,
+           receipt.draft_cnt, receipt.draft_cost,
+           sources.purchases, sources.sales, sources.bank,
+           bl.ids AS bl_ids, bl.names AS bl_names,
+           acc.ids AS acc_ids, acc.codes AS acc_codes, acc.names AS acc_names
+    FROM period_ctx p
+    CROSS JOIN sales
+    CROSS JOIN receipt
+    CROSS JOIN sources
+    CROSS JOIN bl
+    CROSS JOIN acc
+"""
+
+
+def _overview_from_row(db: Session, row: Any) -> dict[str, Any]:
+    bl_ids = row["bl_ids"] or []
+    bl_names = {int(i): str(n) for i, n in zip(bl_ids, row["bl_names"] or [])}
+    acc_rows = [
+        (int(aid), code, name)
+        for aid, code, name in zip(
+            row["acc_ids"] or [], row["acc_codes"] or [], row["acc_names"] or []
+        )
+        if code
+    ]
+    acc_by_id = {
+        aid: (str(code).strip(), str(name).strip()) for aid, code, name in acc_rows
+    }
+    acc_by_code = {
+        str(code).strip(): (aid, str(name).strip()) for aid, code, name in acc_rows
+    }
+    has_acc_col = bool(row["has_acc_col"])
+    if has_acc_col:
+        cache_key = _invoice_account_cache_key(db)
+        if cache_key:
+            _INVOICE_ACCOUNT_COLUMN_CACHE.add(cache_key)
+    return {
+        "period_ym": str(row["period_ym"]),
+        "start": row["start_date"],
+        "end": row["end_date"],
+        "prev_ym": str(row["prev_ym"]),
+        "prev_status": row["prev_status"],
+        "open_periods": [str(x) for x in (row["open_periods"] or [])],
+        "has_acc_col": has_acc_col,
+        "bl_names": bl_names,
+        "acc_by_id": acc_by_id,
+        "acc_by_code": acc_by_code,
+        "sales_stat": {
+            "cnt": row["sales_cnt"],
+            "amt": row["sales_amt"],
+            "unchecked_cnt": row["unchecked_cnt"],
+        },
+        "receipt_stat": {
+            "draft_cnt": row["draft_cnt"],
+            "draft_cost": row["draft_cost"],
+        },
+        "source_counts": {
+            "purchases": row["purchases"],
+            "sales": row["sales"],
+            "bank": row["bank"],
+        },
+    }
+
+
+def _load_preview_overview(
+    db: Session, entity_id: int, period_ym: str, start: date, end: date, prev_ym: str
+) -> dict[str, Any]:
+    sql = """
+    WITH period_ctx AS (
+        SELECT CAST(:period_ym AS text) AS period_ym,
+               CAST(:start AS date) AS start_date,
+               CAST(:end AS date) AS end_date,
+               CAST(:prev_ym AS text) AS prev_ym,
+               CAST(NULL AS text[]) AS open_periods
+    )
+    """ + _PREVIEW_OVERVIEW_TAIL
+    row = db.execute(
+        text(sql),
+        {
+            "entity_id": entity_id,
+            "period_ym": period_ym,
+            "start": start,
+            "end": end,
+            "prev_ym": prev_ym,
+        },
+    ).mappings().one()
+    return _overview_from_row(db, row)
+
+
+def _load_todo_overview(
+    db: Session, entity_id: int, fallback_period: str
+) -> dict[str, Any]:
+    sql = """
+    WITH open_periods AS (
+        SELECT period_ym
+        FROM accounting_periods
+        WHERE entity_id = :entity_id AND status = 'open'
+        ORDER BY period_ym ASC
+    ),
+    open_agg AS (
+        SELECT COALESCE(array_agg(period_ym ORDER BY period_ym), ARRAY[]::text[]) AS periods,
+               COUNT(*) AS cnt
+        FROM open_periods
+    ),
+    chosen AS (
+        SELECT CASE WHEN cnt > 0 THEN periods[1] ELSE CAST(:fallback_period AS text) END AS period_ym,
+               periods
+        FROM open_agg
+    ),
+    period_ctx AS (
+        SELECT period_ym,
+               periods AS open_periods,
+               make_date(substr(period_ym, 1, 4)::int, substr(period_ym, 6, 2)::int, 1) AS start_date,
+               (make_date(substr(period_ym, 1, 4)::int, substr(period_ym, 6, 2)::int, 1)
+                 + INTERVAL '1 month - 1 day')::date AS end_date,
+               to_char(make_date(substr(period_ym, 1, 4)::int, substr(period_ym, 6, 2)::int, 1)
+                 - INTERVAL '1 month', 'YYYY-MM') AS prev_ym
+        FROM chosen
+    )
+    """ + _PREVIEW_OVERVIEW_TAIL
+    row = db.execute(
+        text(sql),
+        {"entity_id": entity_id, "fallback_period": fallback_period},
+    ).mappings().one()
+    return _overview_from_row(db, row)
 
 
 def suggest_invoice_account(direction: str, item_names: list[str], invoice_type: str) -> dict[str, Any]:
@@ -703,6 +878,8 @@ def preview_monthly_bookkeep(
     entity_id: int,
     period_ym: str,
     vat_pending_mode: str = "deduct",
+    *,
+    _preloaded_overview: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build balanced draft vouchers and three-tier completeness diagnostics for period_ym.
 
@@ -711,9 +888,16 @@ def preview_monthly_bookkeep(
     """
     from collections import Counter
 
-    start, end = _period_bounds(period_ym)
+    if _preloaded_overview is not None and _preloaded_overview.get("period_ym") == period_ym:
+        overview = _preloaded_overview
+        start, end = overview["start"], overview["end"]
+    else:
+        start, end = _period_bounds(period_ym)
+        overview = _load_preview_overview(
+            db, entity_id, period_ym, start, end, _prev_period_ym(period_ym)
+        )
     today = date.today()
-    bl_names = _load_business_line_names(db)
+    bl_names = overview["bl_names"]
     warnings: list[str] = []
     issues: list[dict[str, Any]] = []
     skipped_invoices: list[dict[str, Any]] = []
@@ -748,11 +932,8 @@ def preview_monthly_bookkeep(
         warnings.append(f"[{tag}] {title}：{detail}")
 
     # --- Pre-Check 0: Prior period closed check & period in progress ---
-    prev_ym = _prev_period_ym(period_ym)
-    prev_status = db.execute(
-        text("SELECT status FROM accounting_periods WHERE entity_id = :eid AND period_ym = :p"),
-        {"eid": entity_id, "p": prev_ym},
-    ).scalar()
+    prev_ym = overview["prev_ym"]
+    prev_status = overview["prev_status"]
     if prev_status is not None and str(prev_status) != "closed":
         _add_issue(
             "prior_period_open",
@@ -778,14 +959,9 @@ def preview_monthly_bookkeep(
         )
 
     prior_tpl = _load_prior_recurring_templates(db, entity_id, period_ym)
-    has_acc_col = has_invoice_account_column(db)
-    acc_rows = db.execute(text("SELECT id, code, name FROM accounts WHERE is_active")).fetchall()
-    acc_by_id: dict[int, tuple[str, str]] = {
-        int(aid): (str(code).strip(), str(name).strip()) for aid, code, name in acc_rows if code
-    }
-    acc_by_code: dict[str, tuple[int, str]] = {
-        str(code).strip(): (int(aid), str(name).strip()) for aid, code, name in acc_rows if code
-    }
+    has_acc_col = overview["has_acc_col"]
+    acc_by_id = overview["acc_by_id"]
+    acc_by_code = overview["acc_by_code"]
     related_2241_map: dict[str, str] = {}
     for code, (_, name) in acc_by_code.items():
         if code.startswith("2241") and len(code) > 4 and "-" in name:
@@ -804,7 +980,22 @@ def preview_monthly_bookkeep(
                    i.tax_status,
                    {acc_select}
                    i.business_line_id,
-                   i.project_id
+                   i.project_id,
+                   ARRAY(SELECT il.item_name FROM invoice_lines il
+                          WHERE il.invoice_id = i.id
+                          ORDER BY il.line_no, il.id) AS item_names,
+                   COALESCE((
+                       SELECT jsonb_agg(jsonb_build_object(
+                           'business_line_id', a.business_line_id,
+                           'project_id', l.project_id,
+                           'net', COALESCE(c.net, a.net)::text,
+                           'tax', COALESCE(c.tax, a.tax)::text
+                       ) ORDER BY a.id, c.id)
+                       FROM biz_invoice_allocations a
+                       LEFT JOIN biz_invoice_classifications c ON c.allocation_id=a.id AND c.active
+                       LEFT JOIN exhibition_invoice_links l ON l.claim_id=c.id
+                       WHERE a.invoice_id=i.id AND a.active
+                   ), '[]'::jsonb) AS allocation_rows
             FROM invoices i
             WHERE i.entity_id = :entity_id
               AND i.tax_status IS DISTINCT FROM 'void'
@@ -820,21 +1011,18 @@ def preview_monthly_bookkeep(
 
     inv_ids = [int(r["id"]) for r in inv_rows]
     inv_items: dict[int, list[str]] = defaultdict(list)
-    if inv_ids:
-        item_rows = db.execute(
-            text(
-                """
-                SELECT invoice_id, item_name
-                FROM invoice_lines
-                WHERE invoice_id = ANY(:ids)
-                ORDER BY invoice_id, line_no, id
-                """
-            ),
-            {"ids": inv_ids},
-        ).fetchall()
-        for iid, iname in item_rows:
-            if iname and iname not in inv_items[int(iid)]:
-                inv_items[int(iid)].append(str(iname))
+    splits = defaultdict(list)
+    for row in inv_rows:
+        iid = int(row["id"])
+        for iname in (row["item_names"] or []):
+            if iname and iname not in inv_items[iid]:
+                inv_items[iid].append(str(iname))
+        for alloc_row in (row["allocation_rows"] or []):
+            splits[iid].append(alloc_row)
+    inv_rows = [
+        {k: v for k, v in r.items() if k not in ("item_names", "allocation_rows")}
+        for r in inv_rows
+    ]
 
     bank_rows = db.execute(
         text(
@@ -857,31 +1045,8 @@ def preview_monthly_bookkeep(
         {"entity_id": entity_id, "start": start, "end": end, "prefix": prefix},
     ).mappings().all()
 
-    sales_stat = db.execute(
-        text(
-            """
-            SELECT COUNT(*) AS cnt,
-                   COALESCE(SUM(total_sales_amount), 0) AS amt,
-                   SUM(CASE WHEN trim(COALESCE(order_status, '')) IN ('', '待核对') THEN 1 ELSE 0 END) AS unchecked_cnt
-            FROM sales_order_ledger
-            WHERE entity_id = :entity_id AND order_date >= :start AND order_date <= :end
-            """
-        ),
-        {"entity_id": entity_id, "start": start, "end": end},
-    ).mappings().first()
-
-    receipt_stat = db.execute(
-        text(
-            """
-            SELECT COUNT(DISTINCT gr.id) AS draft_cnt,
-                   COALESCE(SUM(grl.line_cost_total), 0) AS draft_cost
-            FROM goods_receipts gr
-            LEFT JOIN goods_receipt_lines grl ON grl.receipt_id = gr.id
-            WHERE gr.entity_id = :entity_id AND gr.period_ym = :p AND gr.status = 'draft'
-            """
-        ),
-        {"entity_id": entity_id, "p": period_ym},
-    ).mappings().first()
+    sales_stat = overview["sales_stat"]
+    receipt_stat = overview["receipt_stat"]
 
     if today >= end:
         if not bank_rows:

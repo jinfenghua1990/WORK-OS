@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef, useState } from "react";
+import { useTabActive } from "../components/TabActivity";
 
 /**
  * 锁定整个列表页在当前视口内：
@@ -7,12 +8,14 @@ import { useLayoutEffect, useRef, useState } from "react";
  * - 底部分页栏固定保留在页面底部
  */
 export function useLockedTableHeight(bottomGap = 18) {
+  const tabActive = useTabActive();
   const wrapRef = useRef<HTMLDivElement>(null);
   const tableWrapRef = useRef<HTMLDivElement>(null);
   const [modH, setModH] = useState(640);
   const [tableBodyH, setTableBodyH] = useState(400);
 
   useLayoutEffect(() => {
+    if (!tabActive) return;
     const calcMod = () => {
       const top = wrapRef.current?.getBoundingClientRect().top ?? 90;
       setModH(Math.max(420, Math.floor(window.innerHeight - top - bottomGap)));
@@ -20,9 +23,10 @@ export function useLockedTableHeight(bottomGap = 18) {
     calcMod();
     window.addEventListener("resize", calcMod);
     return () => window.removeEventListener("resize", calcMod);
-  }, [bottomGap]);
+  }, [bottomGap, tabActive]);
 
   useLayoutEffect(() => {
+    if (!tabActive) return;
     const el = tableWrapRef.current;
     if (!el) return;
     const measure = () => {
@@ -38,7 +42,7 @@ export function useLockedTableHeight(bottomGap = 18) {
     const ro = new ResizeObserver(measure);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [modH]);
+  }, [modH, tabActive]);
 
   return { wrapRef, tableWrapRef, modH, tableBodyH };
 }

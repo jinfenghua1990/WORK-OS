@@ -2,6 +2,8 @@
 import json
 import os
 import subprocess
+import sys
+import logging
 from pathlib import Path
 from threading import Lock
 
@@ -36,7 +38,7 @@ def _run(args, payload=None):
         raise AppError("LEMON_UNAVAILABLE", "本机 Skill 启动器不可用", status_code=503)
     try:
         result = subprocess.run(
-            ["python", cfg.lemonclaw_launcher_path, *args],
+            [str(Path(sys.executable).with_name("python.exe")) if os.name == "nt" else sys.executable, cfg.lemonclaw_launcher_path, *args],
             input=json.dumps(payload) if payload is not None else None,
             capture_output=True, text=True, encoding="utf-8", timeout=60,
             env={**os.environ, "PYTHONUTF8": "1"},
@@ -49,6 +51,7 @@ def _run(args, payload=None):
             raise ValueError("provider failure")
         return data
     except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+        logging.getLogger(__name__).warning("LemonClaw read failed: stage=%s error=%s", args[:2], type(exc).__name__)
         raise AppError("LEMON_UNAVAILABLE", "柠檬云只读查询失败，请检查本机 Skill 认证及网络", status_code=503) from exc
 
 

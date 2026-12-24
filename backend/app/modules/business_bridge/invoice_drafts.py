@@ -204,7 +204,7 @@ def purchase_receipt(db, inv, cost, gross):
         items.extend(rows)
     types = {x.inventory_type_snapshot for x in items}
     check(types and types <= {"finished","consumable"} and all(x.line_cost_total >= 0 for x in items),
-          "赠品或成本异常，请核对成本明细")
+          "成本异常，请核对成本明细")
     check(sum(x.line_cost_total for x in items) == cost, "入库成本与发票计入库存的金额不符，请核对税额及成本")
     costs = {INVENTORY_FINISHED if t == "finished" else INVENTORY_MATERIAL:
              sum(x.line_cost_total for x in items if x.inventory_type_snapshot == t) for t in types}

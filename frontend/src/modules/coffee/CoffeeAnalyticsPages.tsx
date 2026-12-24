@@ -38,7 +38,6 @@ const fmtMoney = (value: number | null): string => {
 
 const invTypeMeta: Record<string, { text: string; color: string }> = {
   finished: { text: "正品", color: "blue" },
-  gift: { text: "赠品", color: "gold" },
   consumable: { text: "耗材", color: "green" },
 };
 
@@ -680,7 +679,7 @@ export function CoffeeCostProfitAnalyticsPage({ onNotify }: AnalyticsPageProps) 
               </Col>
               <Col xs={12} md={6}>
                 <div className="card kpi-card">
-                  <div className="kpi-top"><span>耗材 / 赠品采购金额</span></div>
+                  <div className="kpi-top"><span>耗材采购金额</span></div>
                   <div className="kpi-value">{fmtMoney(purchaseStats.nonFinishedAmount)}</div>
                 </div>
               </Col>

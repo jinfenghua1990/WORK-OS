@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import date
+from decimal import Decimal
 
 from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
 from fastapi.responses import Response
@@ -13,6 +14,7 @@ from app.core.errors import AppError
 from app.modules.coffee import cost_correction, finance_recon_service, receipt_service, service
 from app.modules.coffee.models import (
     GoodsReceipt,
+    GoodsReceiptLine,
     InventoryIssue,
     InventoryLot,
     InventoryMovement,
@@ -32,7 +34,9 @@ from app.modules.coffee.schemas import (
     DirectGoodsReceiptListOut,
     DirectGoodsReceiptOut,
     DirectGoodsReceiptReverseRequest,
+    DirectGoodsReceiptReturnBatchRequest,
     DirectGoodsReceiptUpdateRequest,
+    DirectGoodsReceiptSplitRequest,
     DirectReceiptPackagingOut,
     FinanceCandidateOut,
     FinanceLinkCreateRequest,
@@ -79,7 +83,7 @@ from app.modules.coffee.b2b import router as b2b_router
 router.include_router(b2b_router)
 
 OPS_WRITE_ROLES = ("owner", "finance_approver", "finance_clerk", "ops_clerk")
-REFERENCE_CACHE_TTL_SECONDS = 60.0
+REFERENCE_CACHE_TTL_SECONDS = 300.0
 
 
 @router.get("/status")
@@ -591,7 +595,8 @@ def list_purchase_sources(
     db: Session = Depends(get_db),
     _: CurrentUser = Depends(get_current_user),
 ) -> list[PurchaseSourceOut]:
-    stmt = select(PurchaseSource).order_by(PurchaseSource.id.desc()).limit(limit)
+    stats = receipt_service.purchase_source_stats_columns()
+    stmt = select(PurchaseSource, *stats).order_by(PurchaseSource.id.desc()).limit(limit)
     if entity_id is not None:
         stmt = stmt.where(PurchaseSource.entity_id == entity_id)
     if platform_code:
@@ -599,8 +604,11 @@ def list_purchase_sources(
     if search.strip():
         kw = search.strip()
         stmt = stmt.where(PurchaseSource.platform_order_no.contains(kw, autoescape=True))
-    rows = db.execute(stmt).scalars().all()
-    return [receipt_service.serialize_purchase_source(db, r) for r in rows]
+    rows = db.execute(stmt).all()
+    return [
+        receipt_service.purchase_source_out_from_stats(src, payer_name, rcnt)
+        for src, payer_name, rcnt in rows
+    ]
 
 
 @router.get("/purchase-sources/{source_id}", response_model=PurchaseSourceOut)
@@ -609,10 +617,10 @@ def get_purchase_source(
     db: Session = Depends(get_db),
     _: CurrentUser = Depends(get_current_user),
 ) -> PurchaseSourceOut:
-    src = db.get(PurchaseSource, source_id)
+    src = receipt_service.get_purchase_source_out(db, source_id)
     if not src:
         raise AppError("SOURCE_NOT_FOUND", "采购来源记录不存在", status_code=404)
-    return receipt_service.serialize_purchase_source(db, src)
+    return src
 
 
 @router.get("/direct-goods-receipts", response_model=DirectGoodsReceiptListOut)
@@ -669,11 +677,34 @@ def get_direct_goods_receipt(
     db: Session = Depends(get_db),
     actor: CurrentUser = Depends(get_current_user),
 ) -> DirectGoodsReceiptOut:
-    gr = db.get(GoodsReceipt, receipt_id)
-    if not gr:
+    cost_sq = (
+        select(func.coalesce(func.sum(GoodsReceiptLine.line_cost_total), 0))
+        .join(GoodsReceipt, GoodsReceipt.id == GoodsReceiptLine.receipt_id)
+        .where(
+            GoodsReceipt.purchase_source_id == PurchaseSource.id,
+            GoodsReceipt.status != "reversed",
+            GoodsReceipt.entity_id == PurchaseSource.entity_id,
+            GoodsReceipt.po_id.is_(None),
+        )
+        .correlate(PurchaseSource)
+        .scalar_subquery()
+    )
+    row = db.execute(
+        select(GoodsReceipt, PurchaseSource, cost_sq)
+        .outerjoin(PurchaseSource, PurchaseSource.id == GoodsReceipt.purchase_source_id)
+        .where(GoodsReceipt.id == receipt_id)
+    ).first()
+    if not row:
         raise AppError("RECEIPT_NOT_FOUND", "入库单不存在", status_code=404)
+    gr, src, cost = row
     receipt_service.require_direct_receipt(gr)
-    return receipt_service.serialize_direct_goods_receipts(db, [gr], actor=actor)[0]
+    return receipt_service.serialize_direct_goods_receipts(
+        db,
+        [gr],
+        actor=actor,
+        sources={src.id: src} if src else {},
+        purchase_costs={src.id: Decimal(cost or 0)} if src else {},
+    )[0]
 
 
 @router.get("/direct-goods-receipts/{receipt_id}/packaging", response_model=DirectReceiptPackagingOut)
@@ -698,6 +729,22 @@ def update_direct_goods_receipt(
     return receipt_service.update_direct_goods_receipt(db, receipt_id, payload, actor)
 
 
+@router.post("/direct-goods-receipts/{receipt_id}/correct-consumable", response_model=DirectGoodsReceiptOut)
+def correct_posted_consumable_receipt(
+    receipt_id: int, payload: DirectGoodsReceiptUpdateRequest,
+    db: Session = Depends(get_db), actor: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES)),
+) -> DirectGoodsReceiptOut:
+    return receipt_service.correct_posted_consumable_receipt(db, receipt_id, payload, actor)
+
+
+@router.post("/direct-goods-receipts/{receipt_id}/split", response_model=list[DirectGoodsReceiptOut])
+def split_direct_goods_receipt(
+    receipt_id: int, payload: DirectGoodsReceiptSplitRequest,
+    db: Session = Depends(get_db), actor: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES)),
+) -> list[DirectGoodsReceiptOut]:
+    return receipt_service.split_direct_goods_receipt(db, receipt_id, payload, actor)
+
+
 @router.post("/direct-goods-receipts/{receipt_id}/confirm", response_model=DirectGoodsReceiptOut)
 def confirm_direct_goods_receipt(
     receipt_id: int,
@@ -716,7 +763,26 @@ def reverse_direct_goods_receipt(
     db: Session = Depends(get_db),
     actor: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES)),
 ) -> DirectGoodsReceiptOut:
-    return receipt_service.reverse_direct_goods_receipt(db, receipt_id, payload.reason, actor)
+    return receipt_service.return_direct_goods_receipt_to_draft(db, receipt_id, payload.reason, actor)
+
+
+@router.post("/direct-goods-receipts/{receipt_id}/return-to-draft", response_model=DirectGoodsReceiptOut)
+def return_direct_goods_receipt_to_draft(
+    receipt_id: int,
+    payload: DirectGoodsReceiptReverseRequest,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES)),
+) -> DirectGoodsReceiptOut:
+    return receipt_service.return_direct_goods_receipt_to_draft(db, receipt_id, payload.reason, actor)
+
+
+@router.post("/direct-goods-receipts/return-to-draft-batch", response_model=list[DirectGoodsReceiptOut])
+def return_finished_receipts_to_draft_batch(
+    payload: DirectGoodsReceiptReturnBatchRequest,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles("owner")),
+) -> list[DirectGoodsReceiptOut]:
+    return receipt_service.return_finished_receipts_to_draft_batch(db, payload.receipt_ids, payload.reason, actor)
 
 
 @router.get("/inventory/balances", response_model=list[InventoryBalanceRowOut])

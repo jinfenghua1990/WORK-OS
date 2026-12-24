@@ -17,7 +17,7 @@ from app.modules.projects.models import ExhibitionContract, ExhibitionProject, E
 from app.modules.coffee.models import SalesOrderLedger
 from app.modules.business_bridge.models import alloc, classify
 from app.modules.treasury.models import Invoice
-from .models import TaxConnection, TaxIssueRequest, TaxSyncJob, TaxVerification, TaxBankAccountMapping, TaxSubjectMapping
+from .models import TaxIssueRequest, TaxSyncJob, TaxVerification, TaxBankAccountMapping, TaxSubjectMapping
 from app.modules.treasury.models import BankAccount
 from . import lemon_read, lemon_invoice, bank_reconciliation as bank_reconciliation_service, historical_backfill
 from .lemon_read import read_finance, read_report, read_voucher_detail
@@ -699,7 +699,7 @@ def cloud_invoice_resolve_tax_items(
 
 
 @router.post("/cloud-invoice/preview")
-def cloud_invoice_preview(
+def cloud_invoice_issue_preview(
     payload: CloudInvoicePayloadIn,
     db: Session = Depends(get_db),
     actor: CurrentUser = Depends(require_roles(*WRITE)),

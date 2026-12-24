@@ -5,8 +5,9 @@ const FinancialReconciliationPage = taxFinanceLazy(() => import("../modules/reco
 import { PageLoading } from "../shared/components/RequestActivity";
 import InvoiceTasks from "./InvoiceTasks";
 import { CheckCircleOutlined, CloseOutlined, DownOutlined, LogoutOutlined, RightOutlined, SearchOutlined } from "@ant-design/icons";
-import { Component, Fragment, lazy, type ReactNode, Suspense, useCallback, useEffect, useMemo, useState } from "react";
-import { BrowserRouter, Navigate, useLocation, useNavigate } from "react-router-dom";
+import { Component, Fragment, lazy, type ReactNode, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { BrowserRouter, Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
+import { TabActivity } from "../shared/components/TabActivity";
 import { ALL_NAV_ITEMS, findDomainByPath, findNavItem, NAV_DOMAINS } from "./navigation";
 import { LoginView } from "../modules/foundation/LoginView";
 import { DatabaseCapacityNotice } from "../modules/overview/DatabaseCapacity";
@@ -46,6 +47,7 @@ const CoffeeSalesPage = lazy(() => import("../modules/coffee/CoffeeViews").then(
 const CoffeeWarehouseArchivePage = lazy(() => import("../modules/coffee/CoffeeViews").then(m => ({ default: m.CoffeeWarehouseArchivePage })));
 const CoffeePurchaseReceiptsPage = lazy(() => import("../modules/coffee/DirectProcurementPages").then(m => ({ default: m.CoffeePurchaseReceiptsPage })));
 const CoffeeSimpleInventoryPage = lazy(() => import("../modules/coffee/DirectProcurementPages").then(m => ({ default: m.CoffeeSimpleInventoryPage })));
+const CoffeeConsumableOutboundPage = lazy(() => import("../modules/coffee/DirectProcurementPages").then(m => ({ default: m.CoffeeConsumableOutboundPage })));
 const CoffeeTurnoverAnalyticsPage = lazy(() => import("../modules/coffee/CoffeeAnalyticsPages").then(m => ({ default: m.CoffeeTurnoverAnalyticsPage })));
 const ProjectProfitPage = lazy(() => import("../modules/overview/ProjectProfitPage"));
 const CoffeeCostProfitAnalyticsPage = lazy(() => import("../modules/coffee/CoffeeAnalyticsPages").then(m => ({ default: m.CoffeeCostProfitAnalyticsPage })));
@@ -194,6 +196,8 @@ function BuildUpdateNotice() {
 const environment = appEnv === "production" ? "正式环境" :
   appEnv === "development" || appEnv === "test" ? "测试环境" : "";
 
+const cachedTabPaths = new Set(["/coffee/purchase/finished", "/coffee/purchase/consumable", "/treasury/bank", "/treasury/invoices-in"]);
+
 function AuthenticatedWorkbench({
   user,
   onLogout,
@@ -206,6 +210,9 @@ function AuthenticatedWorkbench({
 
   const [cmdOpen, setCmdOpen] = useState(false);
   const [openTabs, setOpenTabs] = useState<string[]>(["/"]);
+  const cachedPages = useRef(new Map<string, { location: typeof location; page: ReactNode }>());
+  const mainRef = useRef<HTMLElement>(null);
+  const tabScroll = useRef(new Map<string, number>());
   const [toast, setToast] = useState<string | null>(null);
   // 可折叠二级分组：key = domain:sectionTitle，缺省为展开
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({});
@@ -252,8 +259,25 @@ function AuthenticatedWorkbench({
   const activeTab = yctWorkspaceTab(location.pathname, location.search)?.path ?? currentItem.path;
   useEffect(() => {
     setOpenTabs((prev) =>
-      prev.includes(activeTab) ? prev : ["/", ...prev.slice(1).slice(-6), activeTab],
+      prev.includes(activeTab) ? prev : [...prev, activeTab],
     );
+  }, [activeTab]);
+
+  useEffect(() => {
+    const keep = new Set([...openTabs, activeTab]);
+    for (const path of cachedPages.current.keys()) {
+      if (!keep.has(path)) cachedPages.current.delete(path);
+    }
+    for (const path of tabScroll.current.keys()) {
+      if (!keep.has(path)) tabScroll.current.delete(path);
+    }
+  }, [openTabs, activeTab]);
+
+  useLayoutEffect(() => {
+    const main = mainRef.current;
+    if (!main) return;
+    main.scrollTop = tabScroll.current.get(activeTab) ?? 0;
+    return () => { tabScroll.current.set(activeTab, main.scrollTop); };
   }, [activeTab]);
 
   // 导航到折叠分组内的页面时自动展开
@@ -276,6 +300,8 @@ function AuthenticatedWorkbench({
 
   const closeTab = (path: string) => {
     if (path === "/") return;
+    cachedPages.current.delete(path);
+    tabScroll.current.delete(path);
     const next = openTabs.filter((p) => p !== path);
     setOpenTabs(next);
     if (activeTab === path) navigate(next[next.length - 1] || "/");
@@ -361,16 +387,18 @@ function AuthenticatedWorkbench({
         return <CoffeeItemArchivePage key={location.search} initialImport={new URLSearchParams(location.search).get("import")} currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       case "/coffee/warehouses":
         return <CoffeeWarehouseArchivePage key={location.search} initialImport={new URLSearchParams(location.search).get("import")} currentUser={user} onNotify={showToast} />;
-      case "/coffee/purchase/receipts":
-        return <CoffeePurchaseReceiptsPage key="receipts" mode="receipts" currentUser={user} onNotify={showToast} />;
+      case "/coffee/purchase/finished":
+        return <CoffeePurchaseReceiptsPage key="receipts-finished" mode="receipts" inventoryType="finished" currentUser={user} onNotify={showToast} />;
+      case "/coffee/purchase/consumable":
+        return <CoffeePurchaseReceiptsPage key="receipts-consumable" mode="receipts" inventoryType="consumable" currentUser={user} onNotify={showToast} />;
       case "/coffee/purchase/records":
         return <CoffeePurchaseReceiptsPage key="records" mode="records" currentUser={user} onNotify={showToast} />;
       case "/coffee/inventory/finished":
         return <CoffeeSimpleInventoryPage key="inv-fin" mode="finished" currentUser={user} onNotify={showToast} />;
-      case "/coffee/inventory/gift":
-        return <CoffeeSimpleInventoryPage key="inv-gift" mode="gift" currentUser={user} onNotify={showToast} />;
       case "/coffee/inventory/consumable":
         return <CoffeeSimpleInventoryPage key="inv-cons" mode="consumable" currentUser={user} onNotify={showToast} />;
+      case "/coffee/inventory/consumable-outbounds":
+        return <CoffeeConsumableOutboundPage onNotify={showToast} />;
       case "/coffee/inventory/movements":
         return <CoffeeSimpleInventoryPage key="inv-mov" mode="movements" currentUser={user} onNotify={showToast} />;
       case "/coffee/sales":
@@ -448,6 +476,11 @@ function AuthenticatedWorkbench({
         return <PlannedStagePage navItem={currentItem} onNavigate={goPath} />;
     }
   };
+
+  if (cachedTabPaths.has(activeTab)) {
+    cachedPages.current.set(activeTab, { location, page: renderPage() });
+  }
+  const renderedTabs = openTabs.includes(activeTab) ? openTabs : [...openTabs, activeTab];
 
   const handleLogoutClick = async () => {
     try {
@@ -589,6 +622,7 @@ function AuthenticatedWorkbench({
                   <div
                     key={path}
                     className={`wos-tab-chip ${active ? "active" : ""}`}
+                    title={cachedTabPaths.has(path) ? "切换标签时保留当前页面；如需最新数据，请点击页面内的刷新。" : undefined}
                     onClick={() => navigate(path)}
                   >
                     <span>{item.label}</span>
@@ -609,11 +643,22 @@ function AuthenticatedWorkbench({
             </div>
           </div>
 
-          <main className="wos-main">
+          <main className="wos-main" ref={mainRef}>
             <div className="wos-page-container">
-              <Suspense fallback={<PageLoading label="正在加载页面…"/>}>
+              {renderedTabs.map(path => {
+                const saved = cachedPages.current.get(path);
+                if (!saved) return null;
+                return <TabActivity key={path} active={path === activeTab}>
+                  <Suspense fallback={<PageLoading label="正在加载页面…"/>}>
+                    <PageBoundary>
+                      <Routes location={saved.location}><Route path="*" element={saved.page} /></Routes>
+                    </PageBoundary>
+                  </Suspense>
+                </TabActivity>;
+              })}
+              {!cachedTabPaths.has(activeTab) && <Suspense fallback={<PageLoading label="正在加载页面…"/>}>
                 <PageBoundary key={location.pathname}>{renderPage()}</PageBoundary>
-              </Suspense>
+              </Suspense>}
             </div>
           </main>
         </div>

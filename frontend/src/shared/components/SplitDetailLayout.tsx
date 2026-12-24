@@ -1,6 +1,7 @@
 import { CloseOutlined } from "@ant-design/icons";
 import { Button, Space, Typography } from "antd";
 import { type ReactNode, useEffect, useRef, useState } from "react";
+import { useTabActive } from "./TabActivity";
 
 interface SplitDetailLayoutProps {
   /** Top master table/list content */
@@ -47,12 +48,14 @@ export function SplitDetailLayout({
   emptyText = "点击上方列表中的任意一行，在此固定查看明细与一键联查",
   onClose,
 }: SplitDetailLayoutProps) {
+  const tabActive = useTabActive();
   const [collapsed, setCollapsed] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const [remainingHeight, setRemainingHeight] = useState(() => Math.max(240, window.innerHeight - 200));
   const visible = alwaysFixed || open;
   const activeHeight = collapsed ? COLLAPSED_HEIGHT : Math.max(MIN_HEIGHT, Math.round((remainingHeight - 10) * 0.5));
   useEffect(() => {
+    if (!tabActive) return;
     const measure = () => {
       const top = containerRef.current?.getBoundingClientRect().top ?? 200;
       setRemainingHeight(Math.max(240, window.innerHeight - top - 18));
@@ -60,7 +63,7 @@ export function SplitDetailLayout({
     measure();
     window.addEventListener("resize", measure);
     return () => window.removeEventListener("resize", measure);
-  }, [visible]);
+  }, [visible, tabActive]);
 
   useEffect(() => {
     if (open || expanded) {
@@ -69,13 +72,15 @@ export function SplitDetailLayout({
   }, [open, focusRequest, expanded]);
 
   useEffect(() => {
-    if (!visible || collapsed) return;
+    if (!tabActive || !visible || collapsed) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && open && !e.defaultPrevented && !document.querySelector(".ant-select-open, .ant-modal-wrap:not([style*='display: none'])")) onClose();
+      const overlayOpen = Array.from(document.querySelectorAll(".ant-select-open, .ant-modal-wrap"))
+        .some(el => el.getClientRects().length > 0);
+      if (e.key === "Escape" && open && !e.defaultPrevented && !overlayOpen) onClose();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [visible, collapsed, open, onClose]);
+  }, [visible, collapsed, open, onClose, tabActive]);
 
   return (
     <div ref={containerRef} style={{ display: "flex", flexDirection: "column", minHeight: 0 }}>

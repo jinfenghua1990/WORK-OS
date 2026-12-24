@@ -1,5 +1,5 @@
 """Read the latest explicit account decision per source from immutable audit events."""
-from sqlalchemy import select, text
+from sqlalchemy import and_, or_, select, text
 from app.modules.foundation.models import AuditLog
 from app.modules.foundation.service import write_audit_log
 from app.modules.ledger.models import Account
@@ -17,6 +17,27 @@ def choices(db, kind, ids):
                AuditLog.resource_id.in_([str(x) for x in ids]))
         .distinct(AuditLog.resource_id).order_by(AuditLog.resource_id, AuditLog.id.desc()))
     return {int(key): data["account_id"] for key, data in rows}
+
+
+def choices_many(db, ids_by_kind):
+    """Batch explicit account choices for multiple resource kinds in one round trip."""
+    result = {kind: {} for kind in ids_by_kind}
+    filters = []
+    for kind, ids in ids_by_kind.items():
+        clean = sorted({str(x) for x in ids})
+        if clean:
+            filters.append(and_(AuditLog.resource_type == kind, AuditLog.resource_id.in_(clean)))
+    if not filters:
+        return result
+    rows = db.execute(
+        select(AuditLog.resource_type, AuditLog.resource_id, AuditLog.after_snapshot)
+        .where(AuditLog.action == ACTION, or_(*filters))
+        .distinct(AuditLog.resource_type, AuditLog.resource_id)
+        .order_by(AuditLog.resource_type, AuditLog.resource_id, AuditLog.id.desc())
+    )
+    for kind, key, data in rows:
+        result.setdefault(kind, {})[int(key)] = data["account_id"]
+    return result
 
 
 def save_choices(db, kind, ids, aid, actor):

@@ -154,9 +154,17 @@ export const NAV_DOMAINS: NavDomain[] = [
         collapsible: true,
         items: [
           {
-            path: "/coffee/purchase/receipts",
-            label: "采购入库",
-            subtitle: "商品到仓后按平台订单号与实收数量建单入库，自动核对公共财务",
+            path: "/coffee/purchase/finished",
+            label: "采购入库 - 正品",
+            subtitle: "正品采购入库与财务核对",
+            icon: ic(ShoppingCartOutlined),
+            domainKey: "coffee",
+            domainLabel: "B2C 咖啡项目",
+          },
+          {
+            path: "/coffee/purchase/consumable",
+            label: "采购入库 - 耗材",
+            subtitle: "耗材采购入库与财务核对",
             icon: ic(ShoppingCartOutlined),
             domainKey: "coffee",
             domainLabel: "B2C 咖啡项目",
@@ -184,18 +192,18 @@ export const NAV_DOMAINS: NavDomain[] = [
             domainLabel: "B2C 咖啡项目",
           },
           {
-            path: "/coffee/inventory/gift",
-            label: "赠品库存",
-            subtitle: "咖啡赠品按仓库 × SKU 实时结存与简单出库",
+            path: "/coffee/inventory/consumable",
+            label: "耗材库存",
+            subtitle: "包材耗材按仓库 × SKU 实时结存与简单出库",
             icon: ic(InboxOutlined),
             domainKey: "coffee",
             domainLabel: "B2C 咖啡项目",
           },
           {
-            path: "/coffee/inventory/consumable",
-            label: "耗材库存",
-            subtitle: "包材耗材按仓库 × SKU 实时结存与简单出库",
-            icon: ic(InboxOutlined),
+            path: "/coffee/inventory/consumable-outbounds",
+            label: "耗材出库单",
+            subtitle: "按正品采购入库单追溯 BOM 耗材出库明细",
+            icon: ic(ContainerOutlined),
             domainKey: "coffee",
             domainLabel: "B2C 咖啡项目",
           },
@@ -822,9 +830,8 @@ export function canonicalPath(pathname: string): string {
     case "/coffee/inventory/":
       return "/coffee/inventory/finished";
     case "/coffee/procurement":
-    case "/coffee/purchase/finished":
-    case "/coffee/purchase/consumable":
-      return "/coffee/purchase/receipts";
+    case "/coffee/purchase/receipts":
+      return "/coffee/purchase/finished";
     default:
       return path;
   }

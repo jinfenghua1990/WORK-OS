@@ -4,8 +4,8 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
-from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy import and_, func, select
+from sqlalchemy.orm import Session, aliased
 
 from app.core.errors import AppError
 from app.core.precision import quantize_money
@@ -23,7 +23,13 @@ from app.modules.treasury.models import (
 from app.modules.ledger.models import JournalEntry
 
 from .models import CoffeePurchaseFinanceLink, GoodsReceipt, GoodsReceiptLine, PurchaseSource
-from .invoice_pool import coffee_invoice_cap
+from .invoice_pool import (
+    _coffee_cap_subqueries,
+    _coffee_cap_value,
+    coffee_invoice_cap,
+    coffee_invoice_caps_batch,
+    load_invoices_with_caps,
+)
 from .order_reference import contains_order_reference
 from .schemas import (
     FinanceCandidateOut,
@@ -157,10 +163,12 @@ def _upsert_auto_link(
     db.flush()
 
 
-def _available(db, kind, target, exclude_source_id=None):
+def _available(db, kind, target, exclude_source_id=None, *, precomputed_total: Decimal | None = None):
     if target.currency_code != "CNY":
         return Decimal("0")
-    if kind == "invoice":
+    if precomputed_total is not None:
+        total = precomputed_total
+    elif kind == "invoice":
         total = coffee_invoice_cap(db, target)
     elif kind == "personal_advance":
         total = target.total_amount if target.status != "rejected" else Decimal("0")
@@ -176,8 +184,46 @@ def _available(db, kind, target, exclude_source_id=None):
     return max(Decimal("0"), total - (db.scalar(q) or Decimal("0")))
 
 
-def _invoice_available_amount(db, inv, exclude_source_id=None):
-    return Decimal("0") if inv.is_red else _available(db, "invoice", inv, exclude_source_id)
+def _invoice_available_amount(db, inv, exclude_source_id=None, *, precomputed_cap: Decimal | None = None):
+    return Decimal("0") if inv.is_red else _available(db, "invoice", inv, exclude_source_id, precomputed_total=precomputed_cap)
+
+
+def _invoice_available_amounts_batch(
+    db: Session,
+    invoices: list[Invoice],
+    exclude_source_id: int | None = None,
+) -> tuple[dict[int, Decimal], dict[int, Decimal]]:
+    """Return (available_by_inv_id, cap_by_inv_id) for N invoices in at most 2 SQL queries."""
+    if not invoices:
+        return {}, {}
+    caps = coffee_invoice_caps_batch(db, invoices)
+    blue_ids = [inv.id for inv in invoices if not inv.is_red and inv.currency_code == "CNY"]
+    used_by_id: dict[int, Decimal] = {}
+    if blue_ids:
+        q = (
+            select(
+                CoffeePurchaseFinanceLink.target_id,
+                func.coalesce(func.sum(CoffeePurchaseFinanceLink.linked_amount), 0),
+            )
+            .where(
+                CoffeePurchaseFinanceLink.link_kind == "invoice",
+                CoffeePurchaseFinanceLink.target_id.in_(blue_ids),
+                CoffeePurchaseFinanceLink.status == "active",
+            )
+            .group_by(CoffeePurchaseFinanceLink.target_id)
+        )
+        if exclude_source_id is not None:
+            q = q.where(CoffeePurchaseFinanceLink.purchase_source_id != exclude_source_id)
+        used_by_id = {int(tid): Decimal(amt or 0) for tid, amt in db.execute(q).all()}
+    avail = {
+        inv.id: (
+            Decimal("0")
+            if inv.is_red or inv.currency_code != "CNY"
+            else max(Decimal("0"), caps.get(inv.id, Decimal("0")) - used_by_id.get(inv.id, Decimal("0")))
+        )
+        for inv in invoices
+    }
+    return avail, caps
 
 
 def run_conservative_auto_match(db: Session, source: PurchaseSource, actor_id: int) -> None:
@@ -421,6 +467,85 @@ def personal_payment_status(*, is_personal: bool, payer_known: bool,
     return "paid" if settled_amount >= expected_amount else "partial"
 
 
+def build_reconciliation_summaries_batch(
+    db: Session,
+    sources: list[PurchaseSource],
+    links_by_source: dict[int, list[CoffeePurchaseFinanceLink]],
+    purchase_costs: dict[int, Decimal],
+    *,
+    preloaded_payers: dict[int, Party] | None = None,
+) -> dict[int, FinanceCheckSummaryOut]:
+    """Batch-compute FinanceCheckSummaryOut for many PurchaseSources in O(1) SQL round-trips."""
+    if not sources:
+        return {}
+    all_links = [lk for src in sources for lk in links_by_source.get(src.id, [])]
+    payer_ids = {src.payer_party_id for src in sources if src.payer_party_id is not None}
+    if preloaded_payers is not None:
+        payers_map = preloaded_payers
+    else:
+        payers_map = (
+            {p.id: p for p in db.scalars(select(Party).where(Party.id.in_(payer_ids))).all()}
+            if payer_ids else {}
+        )
+    pa_ids = {lk.target_id for lk in all_links if lk.link_kind == "personal_advance"}
+    oe_ids = {lk.target_id for lk in all_links if lk.link_kind == "operating_expense"}
+    inv_ids = {lk.target_id for lk in all_links if lk.link_kind == "invoice"}
+    bt_ids = {lk.target_id for lk in all_links if lk.link_kind == "bank_tx"}
+
+    pa_map = {o.id: o for o in db.scalars(select(PersonalAdvance).where(PersonalAdvance.id.in_(pa_ids))).all()} if pa_ids else {}
+    oe_map = {o.id: o for o in db.scalars(select(OperatingExpense).where(OperatingExpense.id.in_(oe_ids))).all()} if oe_ids else {}
+    if inv_ids:
+        inv_map, inv_caps, inv_total_active = load_invoices_with_caps(db, inv_ids)
+    else:
+        inv_map, inv_caps, inv_total_active = {}, {}, {}
+    bt_map = {o.id: o for o in db.scalars(select(BankTransaction).where(BankTransaction.id.in_(bt_ids))).all()} if bt_ids else {}
+
+    journal_ids = {bt.journal_entry_id for bt in bt_map.values() if bt.journal_entry_id is not None}
+    posted_je_entities: dict[int, int] = (
+        {
+            int(jid): int(jeid)
+            for jid, jeid in db.execute(
+                select(JournalEntry.id, JournalEntry.entity_id).where(
+                    JournalEntry.id.in_(journal_ids),
+                    JournalEntry.status == "posted",
+                )
+            ).all()
+        }
+        if journal_ids else {}
+    )
+
+    inv_source_active: dict[tuple[int, int], Decimal] = {}
+    for lk in all_links:
+        if lk.link_kind == "invoice" and lk.status == "active":
+            key = (int(lk.target_id), int(lk.purchase_source_id))
+            inv_source_active[key] = inv_source_active.get(key, Decimal("0")) + (lk.linked_amount or Decimal("0"))
+
+    batch_ctx = {
+        "payers_map": payers_map,
+        "pa_map": pa_map,
+        "oe_map": oe_map,
+        "inv_map": inv_map,
+        "bt_map": bt_map,
+        "posted_je_entities": posted_je_entities,
+        "inv_caps": inv_caps,
+        "inv_total_active": inv_total_active,
+        "inv_source_active": inv_source_active,
+    }
+    return {
+        src.id: build_reconciliation_detail(
+            db,
+            src,
+            actor=None,
+            auto_refresh=False,
+            preloaded_links=links_by_source.get(src.id, []),
+            preloaded_purchase_cost=purchase_costs.get(src.id, Decimal("0")),
+            include_links=False,
+            _batch_ctx=batch_ctx,
+        ).summary
+        for src in sources
+    }
+
+
 def build_reconciliation_detail(
     db: Session,
     source: PurchaseSource,
@@ -429,6 +554,8 @@ def build_reconciliation_detail(
     auto_refresh: bool = False,
     preloaded_links: list[CoffeePurchaseFinanceLink] | None = None,
     preloaded_purchase_cost: Decimal | None = None,
+    include_links: bool = True,
+    _batch_ctx: dict | None = None,
 ) -> FinanceReconciliationDetailOut:
     if auto_refresh and actor is not None:
         _require_finance_write(actor)
@@ -446,7 +573,7 @@ def build_reconciliation_detail(
             .order_by(CoffeePurchaseFinanceLink.id)
         ).scalars().all()
 
-    can_read = _can_read_finance(actor)
+    can_read = include_links and _can_read_finance(actor)
     out_links: list[FinanceLinkRecordOut] = []
 
     pa_statuses: list[str] = []
@@ -457,54 +584,69 @@ def build_reconciliation_detail(
     pay_active_total = Decimal("0")
     pay_pending = False
     personal_paid_total = Decimal("0")
-    payer = db.get(Party, source.payer_party_id) if source.payer_party_id else None
+    if _batch_ctx is not None:
+        payer = _batch_ctx["payers_map"].get(source.payer_party_id) if source.payer_party_id else None
+        pa_map = _batch_ctx["pa_map"]
+        oe_map = _batch_ctx["oe_map"]
+        inv_map = _batch_ctx["inv_map"]
+        bt_map = _batch_ctx["bt_map"]
+        pnames = {}
+        posted = {
+            jid
+            for jid, jeid in _batch_ctx["posted_je_entities"].items()
+            if jeid == source.entity_id
+        }
+    else:
+        payer = db.get(Party, source.payer_party_id) if source.payer_party_id else None
+        # Preload linked targets in 4 batched queries instead of per-link db.get() N+1
+        party_ids: set[int] = set()
+        pa_ids = {lk.target_id for lk in links if lk.link_kind == "personal_advance"}
+        oe_ids = {lk.target_id for lk in links if lk.link_kind == "operating_expense"}
+        inv_ids = {lk.target_id for lk in links if lk.link_kind == "invoice"}
+        bt_ids = {lk.target_id for lk in links if lk.link_kind == "bank_tx"}
+
+        pa_map = (
+            {o.id: o for o in db.scalars(select(PersonalAdvance).where(PersonalAdvance.id.in_(pa_ids))).all()}
+            if pa_ids else {}
+        )
+        oe_map = (
+            {o.id: o for o in db.scalars(select(OperatingExpense).where(OperatingExpense.id.in_(oe_ids))).all()}
+            if oe_ids else {}
+        )
+        if inv_ids:
+            inv_map, inv_caps_map, inv_used_other = load_invoices_with_caps(
+                db, inv_ids, exclude_source_id=source.id
+            )
+        else:
+            inv_map, inv_caps_map, inv_used_other = {}, {}, {}
+        bt_map = (
+            {o.id: o for o in db.scalars(select(BankTransaction).where(BankTransaction.id.in_(bt_ids))).all()}
+            if bt_ids else {}
+        )
+
+        if can_read:
+            for obj in pa_map.values():
+                party_ids.add(obj.employee_party_id)
+            for obj in oe_map.values():
+                if obj.party_id:
+                    party_ids.add(obj.party_id)
+            for obj in inv_map.values():
+                if obj.party_id:
+                    party_ids.add(obj.party_id)
+            for obj in bt_map.values():
+                if obj.party_id:
+                    party_ids.add(obj.party_id)
+        pnames = _party_name_map(db, party_ids) if can_read else {}
+        journal_ids = {bt.journal_entry_id for bt in bt_map.values() if bt.journal_entry_id is not None}
+        posted = set(db.scalars(select(JournalEntry.id).where(
+            JournalEntry.id.in_(journal_ids),
+            JournalEntry.status == "posted", JournalEntry.entity_id == source.entity_id))) if journal_ids else set()
+
     personal_payer_id = payer.id if payer and ("employee" in payer.party_roles or payer.employee_user_id is not None) else None
-
-    # Preload linked targets in 4 batched queries instead of per-link db.get() N+1
-    party_ids: set[int] = set()
-    pa_ids = {lk.target_id for lk in links if lk.link_kind == "personal_advance"}
-    oe_ids = {lk.target_id for lk in links if lk.link_kind == "operating_expense"}
-    inv_ids = {lk.target_id for lk in links if lk.link_kind == "invoice"}
-    bt_ids = {lk.target_id for lk in links if lk.link_kind == "bank_tx"}
-
-    pa_map: dict[int, PersonalAdvance] = (
-        {o.id: o for o in db.scalars(select(PersonalAdvance).where(PersonalAdvance.id.in_(pa_ids))).all()}
-        if pa_ids else {}
-    )
-    oe_map: dict[int, OperatingExpense] = (
-        {o.id: o for o in db.scalars(select(OperatingExpense).where(OperatingExpense.id.in_(oe_ids))).all()}
-        if oe_ids else {}
-    )
-    inv_map: dict[int, Invoice] = (
-        {o.id: o for o in db.scalars(select(Invoice).where(Invoice.id.in_(inv_ids))).all()}
-        if inv_ids else {}
-    )
-    bt_map: dict[int, BankTransaction] = (
-        {o.id: o for o in db.scalars(select(BankTransaction).where(BankTransaction.id.in_(bt_ids))).all()}
-        if bt_ids else {}
-    )
-
-    for obj in pa_map.values():
-        party_ids.add(obj.employee_party_id)
-    for obj in oe_map.values():
-        if obj.party_id:
-            party_ids.add(obj.party_id)
-    for obj in inv_map.values():
-        if obj.party_id:
-            party_ids.add(obj.party_id)
-    for obj in bt_map.values():
-        if obj.party_id:
-            party_ids.add(obj.party_id)
-
-    pnames = _party_name_map(db, party_ids)
     settled_items = {pa_map[lk.target_id].employee_subledger_item_id for lk in links
                      if lk.link_kind == "personal_advance" and lk.status == "active"
                      and lk.target_id in pa_map and pa_map[lk.target_id].status == "settled"}
     settled_items.discard(None)
-    journal_ids = {bt.journal_entry_id for bt in bt_map.values() if bt.journal_entry_id is not None}
-    posted = set(db.scalars(select(JournalEntry.id).where(
-        JournalEntry.id.in_(journal_ids),
-        JournalEntry.status == "posted", JournalEntry.entity_id == source.entity_id))) if journal_ids else set()
     active_personal_payers = {pa_map[lk.target_id].employee_party_id for lk in links
                               if lk.link_kind == "personal_advance" and lk.status == "active"
                               and lk.target_id in pa_map and pa_map[lk.target_id].status != "rejected"
@@ -587,8 +729,14 @@ def build_reconciliation_detail(
                     if inv.original_invoice_id not in active_blues:
                         inv_active_total -= abs(eff_amt)
                 else:
-                    eligible = _invoice_available_amount(db, inv, source.id)
-                    if eligible <= 0 and coffee_invoice_cap(db, inv) <= 0 and inv.tax_status != "void":
+                    if _batch_ctx is not None:
+                        cap_val = Decimal("0") if inv.currency_code != "CNY" else _batch_ctx["inv_caps"].get(inv.id, Decimal("0"))
+                        other_used = _batch_ctx["inv_total_active"].get(inv.id, Decimal("0")) - _batch_ctx["inv_source_active"].get((inv.id, source.id), Decimal("0"))
+                        eligible = Decimal("0") if inv.currency_code != "CNY" else max(Decimal("0"), cap_val - other_used)
+                    else:
+                        cap_val = Decimal("0") if inv.currency_code != "CNY" else inv_caps_map.get(inv.id, Decimal("0"))
+                        eligible = Decimal("0") if inv.currency_code != "CNY" else max(Decimal("0"), cap_val - inv_used_other.get(inv.id, Decimal("0")))
+                    if eligible <= 0 and cap_val <= 0 and inv.tax_status != "void":
                         inv_pending = True
                     inv_active_total += min(eff_amt, eligible)
             if can_read:
@@ -780,7 +928,7 @@ def search_finance_candidates(
         pnames = _party_name_map(db, {r.party_id for r in rows if r.party_id})
         for r in rows:
             out.append(
-                FinanceLinkCandidate := FinanceCandidateOut(
+                FinanceCandidateOut(
                     link_kind="operating_expense",
                     target_id=r.id,
                     doc_no=r.expense_no,
@@ -808,9 +956,10 @@ def search_finance_candidates(
                 | Invoice.counterparty_name.contains(kw, autoescape=True)
                 | Invoice.remark.contains(kw, autoescape=True)
             )
-        rows = db.execute(q.limit(30)).scalars().all()
+        rows = list(db.execute(q.limit(30)).scalars().all())
+        avail_by_id, _ = _invoice_available_amounts_batch(db, rows, exclude_source_id=source.id)
         for r in rows:
-            available = _invoice_available_amount(db, r, source.id)
+            available = avail_by_id.get(r.id, Decimal("0"))
             if available <= 0:
                 continue
             out.append(
@@ -857,6 +1006,86 @@ def search_finance_candidates(
     return out
 
 
+def _invoice_claim_context(
+    db: Session, inv: Invoice, source: PurchaseSource
+) -> tuple[Decimal, Decimal, CoffeePurchaseFinanceLink | None, Decimal, Decimal]:
+    """Fetch invoice cap/availability, live link and source budgets in one SQL round-trip.
+
+    Returns (coffee_cap, available_for_source, existing_link, source_purchase_total,
+    source_active_invoice_links_excluding_this_invoice).
+    """
+    assigned_sq, red_total_sq, red_coffee_sq = _coffee_cap_subqueries()
+    link = CoffeePurchaseFinanceLink
+    used_other_link = aliased(CoffeePurchaseFinanceLink)
+    source_used_link = aliased(CoffeePurchaseFinanceLink)
+    used_other_sq = (
+        select(func.coalesce(func.sum(used_other_link.linked_amount), 0))
+        .where(
+            used_other_link.link_kind == "invoice",
+            used_other_link.target_id == Invoice.id,
+            used_other_link.status == "active",
+            used_other_link.purchase_source_id != source.id,
+        )
+        .correlate(Invoice)
+        .scalar_subquery()
+    )
+    purchase_total_sq = (
+        select(func.coalesce(func.sum(GoodsReceiptLine.line_cost_total), 0))
+        .join(GoodsReceipt, GoodsReceipt.id == GoodsReceiptLine.receipt_id)
+        .where(
+            GoodsReceipt.purchase_source_id == source.id,
+            GoodsReceipt.entity_id == Invoice.entity_id,
+            GoodsReceipt.po_id.is_(None),
+            GoodsReceipt.status.in_(("draft", "posted")),
+        )
+        .correlate(Invoice)
+        .scalar_subquery()
+    )
+    source_used_sq = (
+        select(func.coalesce(func.sum(source_used_link.linked_amount), 0))
+        .where(
+            source_used_link.purchase_source_id == source.id,
+            source_used_link.link_kind == "invoice",
+            source_used_link.status == "active",
+            source_used_link.target_id != Invoice.id,
+        )
+        .correlate(Invoice)
+        .scalar_subquery()
+    )
+    existing_on = and_(
+        link.purchase_source_id == source.id,
+        link.link_kind == "invoice",
+        link.target_id == Invoice.id,
+        link.status != "released",
+    )
+    row = db.execute(
+        select(
+            link,
+            assigned_sq,
+            red_total_sq,
+            red_coffee_sq,
+            used_other_sq,
+            purchase_total_sq,
+            source_used_sq,
+        )
+        .select_from(Invoice)
+        .outerjoin(link, existing_on)
+        .where(Invoice.id == inv.id)
+    ).first()
+    if row is None:
+        return Decimal("0"), Decimal("0"), None, Decimal("0"), Decimal("0")
+    existing, assigned, red_total, red_coffee, used_other, purchase_total, source_used = row
+    cap = _coffee_cap_value(inv, assigned, red_total, red_coffee)
+    available = max(Decimal("0"), cap - Decimal(used_other or 0))
+    return (
+        cap,
+        available,
+        existing,
+        Decimal(purchase_total or 0),
+        Decimal(source_used or 0),
+    )
+
+
 def create_manual_finance_link(
     db: Session,
     source: PurchaseSource,
@@ -865,20 +1094,31 @@ def create_manual_finance_link(
     *,
     project_claim: bool = False,
     commit: bool = True,
+    scope_verified: bool = False,
+    locked_invoice: Invoice | None = None,
+    source_locked: bool = False,
 ) -> FinanceLinkRecordOut:
     if project_claim:
-        from app.modules.business_bridge.router import check_scope
-        from .invoice_pool import coffee_lines
-        line_id = db.scalar(coffee_lines())
-        if payload.link_kind != "invoice" or line_id is None:
+        if payload.link_kind != "invoice":
             raise AppError("FORBIDDEN", "仅咖啡项目取得发票可通过收件箱领取", status_code=403)
-        check_scope(db, actor, source.entity_id, line_id, True)
+        if not scope_verified:
+            from app.modules.business_bridge.router import check_scope
+            from .invoice_pool import coffee_lines
+            line_id = db.scalar(coffee_lines())
+            if line_id is None:
+                raise AppError("FORBIDDEN", "仅咖啡项目取得发票可通过收件箱领取", status_code=403)
+            check_scope(db, actor, source.entity_id, line_id, True)
     else:
         _require_finance_write(actor)
     eid = source.entity_id
     kind = payload.link_kind
     tid = payload.target_id
     linked_amt = payload.linked_amount
+    precomputed_total: Decimal | None = None
+    precomputed_available: Decimal | None = None
+    existing: CoffeePurchaseFinanceLink | None = None
+    purchase_total = Decimal("0")
+    source_used = Decimal("0")
     if payload.goods_receipt_id is not None:
         receipt = db.get(GoodsReceipt, payload.goods_receipt_id)
         if not receipt or receipt.purchase_source_id != source.id or receipt.entity_id != eid:
@@ -897,9 +1137,12 @@ def create_manual_finance_link(
         if linked_amt is None:
             linked_amt = Decimal(target.amount)
     elif kind == "invoice":
-        from app.modules.business_bridge.router import lock_invoice_families
-        lock_invoice_families(db, [tid])
-        target = db.get(Invoice, tid, with_for_update=True, populate_existing=True)
+        if locked_invoice is not None and locked_invoice.id == tid:
+            target = locked_invoice
+        else:
+            from app.modules.business_bridge.router import lock_invoice_families
+            lock_invoice_families(db, [tid])
+            target = db.get(Invoice, tid, with_for_update=True, populate_existing=True)
         if not target or target.entity_id != eid or target.direction != "input":
             raise AppError("TARGET_NOT_FOUND", "取得发票不存在或不属于当前经营主体", status_code=404)
         if _is_non_historical_posted_je(db, target.journal_entry_id):
@@ -910,15 +1153,22 @@ def create_manual_finance_link(
             raise AppError("CURRENCY_UNSUPPORTED", "咖啡采购发票核对仅支持人民币", status_code=409)
         if target.is_red:
             raise AppError("RED_INVOICE_LINK", "红票随原蓝票冲减，不单独领取到采购订单", status_code=409)
-        if coffee_invoice_cap(db, target) <= 0:
+        if project_claim and not source_locked:
+            # Keep the global lock order (invoice family first, then purchase
+            # source) while serializing source-level claim budgets before we
+            # read them.
+            db.execute(select(PurchaseSource.id).where(PurchaseSource.id == source.id).with_for_update()).one()
+            source_locked = True
+        precomputed_total, precomputed_available, existing, purchase_total, source_used = (
+            _invoice_claim_context(db, target, source)
+        )
+        if precomputed_total <= 0:
             raise AppError("COFFEE_INVOICE_NOT_ALLOCATED", "发票未分配到咖啡业务或已无可用金额，请先在会计发票池核对", status_code=409)
         if linked_amt is None:
-            existing_amount = db.scalar(select(CoffeePurchaseFinanceLink.linked_amount).where(
-                CoffeePurchaseFinanceLink.purchase_source_id == source.id,
-                CoffeePurchaseFinanceLink.link_kind == "invoice",
-                CoffeePurchaseFinanceLink.target_id == tid,
-                CoffeePurchaseFinanceLink.status != "released"))
-            linked_amt = existing_amount if existing_amount is not None else _available(db, kind, target, source.id)
+            if existing is not None and existing.linked_amount is not None:
+                linked_amt = existing.linked_amount
+            else:
+                linked_amt = precomputed_available
     elif kind == "bank_tx":
         target = db.get(BankTransaction, tid, with_for_update=True, populate_existing=True)
         if not target or target.entity_id != eid or target.direction != "out":
@@ -928,32 +1178,26 @@ def create_manual_finance_link(
     else:
         raise AppError("INVALID_LINK_KIND", "不支持的财务关联类型", status_code=400)
 
-    available = _available(db, kind, target, source.id)
+    available = (
+        precomputed_available
+        if precomputed_available is not None
+        else _available(db, kind, target, source.id, precomputed_total=precomputed_total)
+    )
     if linked_amt <= 0 or linked_amt > available or linked_amt != quantize_money(linked_amt):
         code = "INVOICE_AMOUNT_EXCEEDED" if kind == "invoice" else "LINK_AMOUNT_EXCEEDED"
         raise AppError(code, f"关联金额须为正数且精确到分，可用余额为 {available} 元", status_code=409)
 
-    existing = db.execute(
-        select(CoffeePurchaseFinanceLink).where(
-            CoffeePurchaseFinanceLink.purchase_source_id == source.id,
-            CoffeePurchaseFinanceLink.link_kind == kind,
-            CoffeePurchaseFinanceLink.target_id == tid,
-            CoffeePurchaseFinanceLink.status != "released",
-        )
-    ).scalar_one_or_none()
+    if kind != "invoice":
+        existing = db.execute(
+            select(CoffeePurchaseFinanceLink).where(
+                CoffeePurchaseFinanceLink.purchase_source_id == source.id,
+                CoffeePurchaseFinanceLink.link_kind == kind,
+                CoffeePurchaseFinanceLink.target_id == tid,
+                CoffeePurchaseFinanceLink.status != "released",
+            )
+        ).scalar_one_or_none()
     if project_claim and kind == "invoice":
-        # Serialize claims across different invoices for the same purchase source.
-        db.execute(select(PurchaseSource.id).where(PurchaseSource.id == source.id).with_for_update()).one()
-        purchase_total = db.scalar(select(func.coalesce(func.sum(GoodsReceiptLine.line_cost_total), 0))
-            .join(GoodsReceipt, GoodsReceipt.id == GoodsReceiptLine.receipt_id)
-            .where(GoodsReceipt.purchase_source_id == source.id, GoodsReceipt.entity_id == eid,
-                   GoodsReceipt.po_id.is_(None), GoodsReceipt.status.in_(("draft", "posted"))))
-        used_query = select(func.coalesce(func.sum(CoffeePurchaseFinanceLink.linked_amount), 0)).where(
-            CoffeePurchaseFinanceLink.purchase_source_id == source.id,
-            CoffeePurchaseFinanceLink.link_kind == "invoice", CoffeePurchaseFinanceLink.status == "active")
-        if existing:
-            used_query = used_query.where(CoffeePurchaseFinanceLink.id != existing.id)
-        remaining = quantize_money(Decimal(purchase_total or 0) - Decimal(db.scalar(used_query) or 0))
+        remaining = quantize_money(purchase_total - source_used)
         if linked_amt > remaining:
             raise AppError("PURCHASE_INVOICE_LIMIT",
                 f"采购金额可继续关联余额为 {max(Decimal('0'), remaining)} 元，请核对金额", status_code=409)
@@ -995,15 +1239,86 @@ def create_manual_finance_link(
         },
         ip_address=actor.ip_address,
     )
+    if kind == "invoice":
+        record = FinanceLinkRecordOut(
+            id=lk.id,
+            link_kind=lk.link_kind,
+            target_id=lk.target_id,
+            doc_no=target.invoice_no,
+            doc_date=target.issue_date.isoformat(),
+            party_name=target.counterparty_name,
+            amount=str(quantize_money(target.total_amount)),
+            linked_amount=str(quantize_money(lk.linked_amount)) if lk.linked_amount is not None else None,
+            live_status=target.tax_status,
+            live_status_label=_inv_status_label(target),
+            match_mode=lk.match_mode,
+            match_basis=lk.match_basis,
+            status=lk.status,
+            extra_info={"is_red": target.is_red, "original_invoice_no": target.original_invoice_no},
+            created_at=lk.created_at,
+        )
+    elif kind == "personal_advance":
+        pnames = _party_name_map(db, {target.employee_party_id})
+        record = FinanceLinkRecordOut(
+            id=lk.id,
+            link_kind=lk.link_kind,
+            target_id=lk.target_id,
+            doc_no=target.advance_no,
+            doc_date=target.claim_date.isoformat(),
+            party_name=pnames.get(target.employee_party_id, f"往来 #{target.employee_party_id}"),
+            amount=str(quantize_money(target.total_amount)),
+            linked_amount=str(quantize_money(lk.linked_amount)) if lk.linked_amount is not None else None,
+            live_status=target.status,
+            live_status_label=_adv_status_label(target.status),
+            match_mode=lk.match_mode,
+            match_basis=lk.match_basis,
+            status=lk.status,
+            extra_info={"memo": target.memo},
+            created_at=lk.created_at,
+        )
+    elif kind == "operating_expense":
+        pnames = _party_name_map(db, {target.party_id} if target.party_id else set())
+        record = FinanceLinkRecordOut(
+            id=lk.id,
+            link_kind=lk.link_kind,
+            target_id=lk.target_id,
+            doc_no=target.expense_no,
+            doc_date=target.expense_date.isoformat(),
+            party_name=pnames.get(target.party_id, "") if target.party_id else "",
+            amount=str(quantize_money(target.amount)),
+            linked_amount=str(quantize_money(lk.linked_amount)) if lk.linked_amount is not None else None,
+            live_status=target.allocation_status,
+            live_status_label="已过账费用" if target.journal_entry_id else "草稿费用",
+            match_mode=lk.match_mode,
+            match_basis=lk.match_basis,
+            status=lk.status,
+            extra_info={"description": target.description},
+            created_at=lk.created_at,
+        )
+    else:
+        pnames = _party_name_map(db, {target.party_id} if target.party_id and not target.counterparty_raw else set())
+        record = FinanceLinkRecordOut(
+            id=lk.id,
+            link_kind=lk.link_kind,
+            target_id=lk.target_id,
+            doc_no=f"BTX-{target.id}",
+            doc_date=target.tx_date.isoformat(),
+            party_name=target.counterparty_raw or (pnames.get(target.party_id, "") if target.party_id else ""),
+            amount=str(quantize_money(target.amount)),
+            linked_amount=str(quantize_money(lk.linked_amount)) if lk.linked_amount is not None else None,
+            live_status=target.claim_status,
+            live_status_label=_bank_status_label(target.claim_status),
+            match_mode=lk.match_mode,
+            match_basis=lk.match_basis,
+            status=lk.status,
+            extra_info={"raw_summary": target.raw_summary},
+            created_at=lk.created_at,
+        )
     if commit:
         db.commit()
     else:
         db.flush()
-    detail = build_reconciliation_detail(db, source, None if project_claim else actor, auto_refresh=False)
-    for rec in detail.links:
-        if rec.id == lk.id:
-            return rec
-    raise AppError("LINK_SERIALIZE_ERROR", "关联已保存但读取失败", status_code=500)
+    return record
 
 
 def release_finance_link(

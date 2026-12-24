@@ -10,7 +10,8 @@ from sqlalchemy import text
 REGISTER = Path(__file__).resolve().parents[4] / '.local' / 'lemon-subject-register.json'
 
 _DB_CACHE: dict[tuple[int, str], tuple[float, dict | None]] = {}
-_DB_CACHE_TTL = 30.0
+_DB_CACHE_TTL = 300.0
+_SNAPSHOT_TABLE_CACHE: set[str] = set()
 
 
 @lru_cache(maxsize=2)
@@ -21,15 +22,29 @@ def _read(path: str, modified: int, checksum: str):
     return json.loads(raw)
 
 
+def _has_snapshot_table(db) -> bool:
+    bind = db.get_bind()
+    cache_key = ""
+    if bind is not None:
+        url = getattr(bind, "url", None) or getattr(getattr(bind, "engine", None), "url", None)
+        if url is not None:
+            cache_key = f"{url.drivername}://{url.host}:{url.port}/{url.database}"
+            if cache_key in _SNAPSHOT_TABLE_CACHE:
+                return True
+    from sqlalchemy import inspect as _sa_inspect
+    exists = bool(_sa_inspect(bind).has_table("historical_subject_snapshots"))
+    if exists and cache_key:
+        _SNAPSHOT_TABLE_CACHE.add(cache_key)
+    return exists
+
+
 def _read_from_db(db, entity_id: int, account_name: str):
     key = (int(entity_id), str(account_name))
     now = time.monotonic()
     cached = _DB_CACHE.get(key)
     if cached is not None and (now - cached[0]) < _DB_CACHE_TTL:
         return cached[1]
-    from sqlalchemy import inspect as _sa_inspect
-    exists = _sa_inspect(db.get_bind()).has_table("historical_subject_snapshots")
-    if not exists:
+    if not _has_snapshot_table(db):
         return None
     row = db.execute(
         text(
@@ -47,6 +62,7 @@ def _read_from_db(db, entity_id: int, account_name: str):
 
 def invalidate_db_cache() -> None:
     _DB_CACHE.clear()
+    _SNAPSHOT_TABLE_CACHE.clear()
 
 
 def read_subject_snapshot(entity_id: int, account_name: str, db=None):

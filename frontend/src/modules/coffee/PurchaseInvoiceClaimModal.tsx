@@ -5,6 +5,7 @@ import { l1Api } from "../../shared/api/l1";
 import type { DirectGoodsReceiptDTO } from "../../shared/api/coffee";
 import { l3Api, type InvoicePreviewDTO } from "../../shared/api/l3";
 import { InvoicePreview } from "../treasury/InvoicePreview";
+import { buildInvoiceClaimPairs, centsOf, distributeInvoiceBudget } from "./purchaseInvoiceAllocation";
 
 type PoolRow = {
   id: number;
@@ -35,7 +36,6 @@ type Outcome = { sourceId: number; orderNo: string; invoiceNo: string; ok: boole
 const root = "/api/v1/business-bridge/project";
 const msg = (e: unknown) => (e instanceof Error ? e.message : "操作失败");
 const round2 = (n: number) => Math.round(n * 100) / 100;
-const centsOf = (n: number) => Math.round(n * 100);
 const money = (n: number) => n.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
 function buildOrders(receipts: DirectGoodsReceiptDTO[]): PurchaseOrder[] {
@@ -80,7 +80,7 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved }
   const [line, setLine] = useState<number>();
   const [rows, setRows] = useState<PoolRow[]>([]);
   const [next, setNext] = useState<number | null>(null);
-  const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [amounts, setAmounts] = useState<Record<number, string>>({});
   const [search, setSearch] = useState("");
   const suppliers = useMemo(() => Array.from(new Set(orders.map((o) => o.supplier).filter(Boolean))), [orders]);
@@ -149,7 +149,7 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved }
     if (!line) return;
     setOnlySupplier(checked);
     setFallbackNotice("");
-    setSelectedId(null);
+    setSelectedIds([]);
     setAmounts({});
     setNext(null);
     setLoading(true);
@@ -180,31 +180,33 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved }
     }
   }
 
-  /** 把所选发票的可关联余额按最早采购单优先拆分，逐单封顶“剩余可关联”。 */
-  function distribute(invoice: PoolRow, base: PurchaseOrder[]): Record<number, string> {
-    let left = centsOf(Number(invoice.coffee_available_amount ?? 0));
-    const nextAmounts: Record<number, string> = {};
-    for (const order of base) {
-      if (left <= 0) break;
-      const remain = centsOf(order.remaining);
-      if (remain <= 0) continue;
-      const give = Math.min(remain, left);
-      nextAmounts[order.sourceId] = (give / 100).toFixed(2);
-      left -= give;
+  function applySelectedInvoices(nextIds: number[], pool: PoolRow[] = rows, baseOrders: PurchaseOrder[] = orders) {
+    const deduped: number[] = [];
+    for (const id of nextIds) {
+      if (!deduped.includes(id) && pool.some((r) => r.id === id)) deduped.push(id);
     }
-    return nextAmounts;
+    setSelectedIds(deduped);
+    const chosen = deduped.map((id) => pool.find((r) => r.id === id)).filter((r): r is PoolRow => Boolean(r));
+    setAmounts(chosen.length ? distributeInvoiceBudget(chosen, baseOrders) : {});
   }
 
-  function pickInvoice(invoice: PoolRow) {
-    if (saving || invoice.id === selectedId) return;
-    setSelectedId(invoice.id);
-    setAmounts(distribute(invoice, orders));
+  function toggleInvoice(invoice: PoolRow) {
+    if (saving) return;
+    const exists = selectedIds.includes(invoice.id);
+    const nextIds = exists ? selectedIds.filter((id) => id !== invoice.id) : [...selectedIds, invoice.id];
+    applySelectedInvoices(nextIds);
   }
 
-  const selectedInvoice = rows.find((r) => r.id === selectedId) ?? null;
-  const availableCents = selectedInvoice ? centsOf(Number(selectedInvoice.coffee_available_amount ?? 0)) : 0;
+  const selectedInvoices = useMemo(
+    () => selectedIds.map((id) => rows.find((r) => r.id === id)).filter((r): r is PoolRow => Boolean(r)),
+    [selectedIds, rows],
+  );
+  const availableCents = useMemo(
+    () => selectedInvoices.reduce((sum, inv) => sum + Math.max(0, centsOf(Number(inv.coffee_available_amount ?? 0))), 0),
+    [selectedInvoices],
+  );
 
-  const { entries, validationError, totalCents } = useMemo(() => {
+  const { entries, validationError, totalCents, pairs } = useMemo(() => {
     const list: { order: PurchaseOrder; amount: string; cents: number }[] = [];
     let firstError = "";
     for (const order of orders) {
@@ -223,83 +225,103 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved }
       list.push({ order, amount: (cents / 100).toFixed(2), cents });
     }
     const total = list.reduce((sum, item) => sum + item.cents, 0);
-    if (!firstError && selectedInvoice && total > availableCents) {
-      firstError = `本次关联合计 ¥${money(total / 100)} 超过所选发票可关联余额 ¥${money(availableCents / 100)}`;
+    if (!firstError && selectedInvoices.length > 0 && total > availableCents) {
+      firstError = `本次关联合计 ¥${money(total / 100)} 超过所选 ${selectedInvoices.length} 张发票可关联余额合计 ¥${money(availableCents / 100)}`;
     }
-    return { entries: list, validationError: firstError, totalCents: total };
-  }, [orders, amounts, selectedInvoice, availableCents]);
+    const computedPairs = !firstError && selectedInvoices.length > 0 && list.length > 0
+      ? buildInvoiceClaimPairs(list, selectedInvoices)
+      : [];
+    return { entries: list, validationError: firstError, totalCents: total, pairs: computedPairs };
+  }, [orders, amounts, selectedInvoices, availableCents]);
 
   async function submit() {
-    if (!line || !selectedInvoice || !entries.length || validationError || savingRef.current) return;
+    if (!line || !selectedInvoices.length || !pairs.length || validationError || savingRef.current) return;
     savingRef.current = true;
     setSaving(true);
     setError("");
-    const invoice = selectedInvoice;
-    const outcomes: Outcome[] = [];
-    for (const entry of entries) {
-      try {
-        await apiFetch(root + "/coffee-purchase-claims", {
-          method: "POST",
-          body: JSON.stringify({
-            entity_id: entityId,
-            business_line_id: line,
-            allocation_id: invoice.id,
-            purchase_source_id: entry.order.sourceId,
-            amount: entry.amount,
-            reason: "采购入库关联发票：" + entry.order.orderNo,
-          }),
-        });
-        outcomes.push({ sourceId: entry.order.sourceId, orderNo: entry.order.orderNo, invoiceNo: invoice.invoice_no, ok: true, message: `已关联 ¥${entry.amount}` });
-      } catch (e) {
-        outcomes.push({ sourceId: entry.order.sourceId, orderNo: entry.order.orderNo, invoiceNo: invoice.invoice_no, ok: false, message: msg(e) });
+    try {
+      // 同一批分摊明细彼此独立；有限并发提交可把多轮远程往返压到约 1/4，
+      // 同时避免整页并发占用数据库连接池。结果按下标回填以保持原分摊顺序。
+      const outcomes: Outcome[] = new Array(pairs.length);
+      const linkedCents = new Map<number, number>();
+      let nextIndex = 0;
+      const worker = async () => {
+        while (nextIndex < pairs.length) {
+          const index = nextIndex;
+          nextIndex += 1;
+          const pair = pairs[index];
+          try {
+            await apiFetch(root + "/coffee-purchase-claims", {
+              method: "POST",
+              body: JSON.stringify({
+                entity_id: entityId,
+                business_line_id: line,
+                allocation_id: pair.invoice.id,
+                purchase_source_id: pair.order.sourceId,
+                amount: pair.amount,
+                reason: "采购入库关联发票：" + pair.order.orderNo,
+              }),
+            });
+            linkedCents.set(pair.order.sourceId, (linkedCents.get(pair.order.sourceId) ?? 0) + pair.cents);
+            outcomes[index] = {
+              sourceId: pair.order.sourceId,
+              orderNo: pair.order.orderNo,
+              invoiceNo: pair.invoice.invoice_no,
+              ok: true,
+              message: `已关联 ¥${pair.amount}`,
+            };
+          } catch (e) {
+            outcomes[index] = {
+              sourceId: pair.order.sourceId,
+              orderNo: pair.order.orderNo,
+              invoiceNo: pair.invoice.invoice_no,
+              ok: false,
+              message: msg(e),
+            };
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(4, pairs.length) }, () => worker()));
+      const nextOrders = orders.map((order) => {
+        const cents = linkedCents.get(order.sourceId);
+        if (!cents) return order;
+        const linkedInvoice = round2(order.linkedInvoice + cents / 100);
+        return { ...order, linkedInvoice, remaining: Math.max(0, round2(order.purchaseCost - linkedInvoice)) };
+      });
+      setOrders(nextOrders);
+      setResults(outcomes);
+      setSelectedIds([]);
+      setAmounts({});
+      const anyOk = outcomes.some((o) => o.ok);
+      if (anyOk) {
+        notifyCoffeeInvoiceLinksChanged();
+        onSaved();
+        // 刷新发票池：已关联的发票可关联余额减少，领满后自动移出列表
+        try {
+          const data = await fetchRows(line, 0, onlySupplier ? supplier : "");
+          setRows(data);
+          setNext(data.length === pageSize ? data[data.length - 1].id : null);
+        } catch (e) {
+          setError(msg(e));
+        }
       }
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
     }
-    const linkedCents = new Map<number, number>();
-    for (const outcome of outcomes) {
-      if (!outcome.ok) continue;
-      const entry = entries.find((item) => item.order.sourceId === outcome.sourceId);
-      if (entry) linkedCents.set(outcome.sourceId, entry.cents);
-    }
-    const nextOrders = orders.map((order) => {
-      const cents = linkedCents.get(order.sourceId);
-      if (!cents) return order;
-      const linkedInvoice = round2(order.linkedInvoice + cents / 100);
-      return { ...order, linkedInvoice, remaining: Math.max(0, round2(order.purchaseCost - linkedInvoice)) };
-    });
-    setOrders(nextOrders);
-    setResults(outcomes);
-    setSelectedId(null);
-    setAmounts({});
-    const anyOk = outcomes.some((o) => o.ok);
-    if (anyOk) {
-      notifyCoffeeInvoiceLinksChanged();
-      onSaved();
-    }
-    if (anyOk) {
-      // 刷新发票池：已关联的发票可关联余额减少，领满后自动移出列表
-      try {
-        const data = await fetchRows(line, 0, onlySupplier ? supplier : "");
-        setRows(data);
-        setNext(data.length === pageSize ? data[data.length - 1].id : null);
-      } catch (e) {
-        setError(msg(e));
-      }
-    }
-    savingRef.current = false;
-    setSaving(false);
   }
 
   const visible = rows.filter((r) => [r.invoice_no, r.counterparty_name, r.item_summary].join(" ").includes(search.trim()));
   const hasRemaining = orders.some(o => centsOf(o.remaining) > 0);
-  const okText = selectedInvoice
-    ? `确认关联${entries.length ? `（${entries.length} 张采购单 · ¥${money(totalCents / 100)}）` : ""}`
-    : "请先选择发票";
+  const okText = selectedInvoices.length > 0
+    ? `确认关联${entries.length ? `（${entries.length} 单 ← ${selectedInvoices.length} 票 · ¥${money(totalCents / 100)}）` : ""}`
+    : "请先勾选发票";
 
   return <><Modal open title="采购入库 · 关联取得发票" width="min(1200px, 96vw)" style={{ top: "2vh" }}
     styles={{ body: { maxHeight: "80vh", overflowY: "auto" } }}
     onCancel={() => { if (!saving) onClose(); }} cancelButtonProps={{ disabled: saving }} closable={!saving} maskClosable={false}
     keyboard={!saving} onOk={() => void submit()} okText={okText} cancelText="关闭" confirmLoading={saving}
-    okButtonProps={{ disabled: saving || loading || !line || !selectedInvoice || !entries.length || Boolean(validationError) }}>
+    okButtonProps={{ disabled: saving || loading || !line || !selectedInvoices.length || !pairs.length || Boolean(validationError) }}>
     <Space direction="vertical" size={10} style={{ width: "100%" }}>
       <Typography.Text strong>
         已选 {receipts.length} 张采购入库单 · {orders.length} 个采购订单
@@ -331,26 +353,48 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved }
         <Space wrap style={{ width: "100%", justifyContent: "space-between" }}>
           <Space wrap size={12}>
             <span>本次关联合计 <strong>¥{money(totalCents / 100)}</strong></span>
-            {selectedInvoice
+            {selectedInvoices.length > 0
               ? <>
-                  <span>所选发票可关联余额 <strong>¥{money(availableCents / 100)}</strong></span>
+                  <span>已选 <strong>{selectedInvoices.length}</strong> 张发票 · 可关联余额合计 <strong>¥{money(availableCents / 100)}</strong></span>
                   <span className="muted">关联后发票余额 ¥{money(Math.max(0, availableCents - totalCents) / 100)}</span>
                 </>
-              : <span className="muted">请在下表选择一张取得发票，系统会按余额自动填入各采购单</span>}
+              : <span className="muted">请在下表勾选一张或多张取得发票，系统会按勾选顺序自动分摊到各采购单</span>}
           </Space>
-          {selectedInvoice && <Button size="small" type="link" disabled={saving} onClick={() => setAmounts(distribute(selectedInvoice, orders))}>按余额重新分配</Button>}
+          {selectedInvoices.length > 0 && (
+            <Space size={4}>
+              <Button size="small" type="link" disabled={saving} onClick={() => setAmounts(distributeInvoiceBudget(selectedInvoices, orders))}>按余额重新分配</Button>
+              <Button size="small" type="link" disabled={saving} onClick={() => applySelectedInvoices([])}>清空已选</Button>
+            </Space>
+          )}
         </Space>
+
+        {selectedInvoices.length > 1 && pairs.length > 0 && !validationError && (
+          <Alert
+            type="info"
+            showIcon
+            message={`多票自动分摊预览（共 ${pairs.length} 笔关联，一键提交）：`}
+            description={
+              <Space size={[6, 4]} wrap>
+                {pairs.map((p, idx) => (
+                  <Tag key={`${p.order.sourceId}-${p.invoice.id}-${idx}`} color="blue" style={{ marginInlineEnd: 0 }}>
+                    {p.order.orderNo} ← {p.invoice.invoice_no}（¥{p.amount}）
+                  </Tag>
+                ))}
+              </Space>
+            }
+          />
+        )}
 
         {fallbackNotice && <Alert type="warning" showIcon message={fallbackNotice} />}
         {error && <Alert type="error" showIcon message={error} />}
-        {selectedInvoice && entries.map(({ order, cents }) => {
+        {selectedInvoices.length > 0 && entries.map(({ order, cents }) => {
         const difference = round2(order.linkedInvoice + cents / 100 - order.purchaseCost);
         return difference !== 0 ? <Alert key={order.sourceId} type="warning" showIcon
           message={`${order.orderNo} 关联后发票金额与采购金额相差 ¥${money(difference)}，请核对是否全部到票。`} /> : null;
       })}
       {validationError && <Alert type="warning" showIcon message={validationError} />}
         {results.length > 0 && <Alert showIcon type={results.every((x) => x.ok) ? "success" : "warning"}
-          message={`已关联 ${results.filter((x) => x.ok).length} 张采购单，未完成 ${results.filter((x) => !x.ok).length} 张`}
+          message={`已完成 ${results.filter((x) => x.ok).length} 笔关联，失败 ${results.filter((x) => !x.ok).length} 笔`}
           description={<div>{results.map((r, index) => <div key={index}>{r.orderNo} ← {r.invoiceNo}：{r.message}</div>)}</div>} />}
 
         <Space style={{ width: "100%", justifyContent: "space-between" }} wrap>
@@ -368,16 +412,13 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved }
           tableLayout="fixed"
           scroll={{ x: 1060 }}
           rowSelection={{
-            type: "radio",
-            selectedRowKeys: selectedId ? [selectedId] : [],
-            onChange: (keys) => {
-              const id = Number(keys[0]);
-              const row = rows.find((r) => r.id === id);
-              if (row) pickInvoice(row);
-            },
+            type: "checkbox",
+            preserveSelectedRowKeys: true,
+            selectedRowKeys: selectedIds,
+            onChange: (keys) => applySelectedInvoices(keys.map(Number)),
             getCheckboxProps: () => ({ disabled: saving }),
           }}
-          onRow={(row) => ({ onClick: () => pickInvoice(row), onDoubleClick: () => void previewInvoice(row), style: { cursor: "pointer" } })}
+          onRow={(row) => ({ onClick: () => toggleInvoice(row), onDoubleClick: () => void previewInvoice(row), style: { cursor: "pointer" } })}
           columns={[
             { title: "发票号码", dataIndex: "invoice_no", width: 215, render: (v: string) => <span className="mono" style={{ whiteSpace: "nowrap" }}>{v}</span> },
             { title: "开票日期", dataIndex: "issue_date", width: 112, render: (v: string) => <span style={{ whiteSpace: "nowrap" }}>{v}</span> },
@@ -401,7 +442,7 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved }
           ]}
         />
         <Space>
-          <span className="muted">双击发票或点击「查看发票」预览票面。仅显示咖啡项目尚有可关联余额的取得发票。已选 {selectedId ? 1 : 0} 张发票。</span>
+          <span className="muted">单击行勾选/取消，双击发票或点击「查看发票」预览票面。支持跨页勾选多张发票自动分摊，已选 {selectedInvoices.length} 张发票。</span>
           {next !== null && <Button size="small" disabled={saving || loading} onClick={() => void more()}>加载更多发票</Button>}
         </Space>
       </>}

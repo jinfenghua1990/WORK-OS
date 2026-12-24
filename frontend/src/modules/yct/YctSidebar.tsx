@@ -7,21 +7,9 @@ import {
   BarChartOutlined, AuditOutlined,
   RightOutlined,
 } from "@ant-design/icons";
-import { apiFetch } from "../../shared/api/client";
 import { accountingTabs, accountingPath } from "./accountingTabs";
 
 import "./YctSidebar.css";
-
-type TodoSummary = {
-  entity_id: number;
-  period_ym: string;
-  open_periods: string[];
-  readiness_level: "blocked" | "confirm" | "ready";
-  blocker_count: number;
-  confirm_count: number;
-  total_issue_count: number;
-  voucher_count: number;
-};
 
 const TODO_BOOKKEEP_PATH = accountingPath("monthly-bookkeep");
 
@@ -101,23 +89,7 @@ export function YctSidebar({go}: {go:(path:string)=>void}) {
   const [query,setQuery] = useState("");
 
   const [missing,setMissing] = useState<string[]>([]);
-  const [todo,setTodo] = useState<TodoSummary | null>(null);
   const needle = query.trim().toLowerCase();
-  useEffect(() => {
-    let active = true;
-    const loadTodo = () => {
-      apiFetch<TodoSummary>("/api/v1/ledger/monthly-bookkeep/todo-summary?entity_id=1")
-        .then(res => { if (active) setTodo(res); })
-        .catch(() => {});
-    };
-    loadTodo();
-    const onRefresh = () => loadTodo();
-    window.addEventListener("workos:bookkeep-todo-refresh", onRefresh);
-    return () => {
-      active = false;
-      window.removeEventListener("workos:bookkeep-todo-refresh", onRefresh);
-    };
-  },[]);
   useEffect(() => {
     if (active) setClosed(prev => prev[active] ? {...prev,[active]:false} : prev);
   },[active]);
@@ -162,17 +134,10 @@ export function YctSidebar({go}: {go:(path:string)=>void}) {
             {sections.length>1&&title&&<div className="yct-section-title">{title}</div>}
             {items.map(({label,path})=>{
               const offline=missing.includes(path);
-              const isTodoItem = path === TODO_BOOKKEEP_PATH;
               return <button key={path} title={offline?"本地接口待刷新，点击仍可进入页面":label}
                 aria-current={menuSelected===path?"page":undefined} onClick={()=>{setQuery("");go(sidebarTarget(path));}}>
                 <span className="yct-label">{label}</span>
-                {offline ? <small>待更新</small>
-                  : isTodoItem && todo ? (
-                    <span className="yct-todo-badge" data-level={todo.readiness_level}
-                      title={`${todo.period_ym} 待处理 ${todo.blocker_count} 项，待确认 ${todo.confirm_count} 项`}>
-                      {todo.blocker_count ? `待处理 ${todo.blocker_count}` : todo.confirm_count ? `待确认 ${todo.confirm_count}` : "就绪"}
-                    </span>
-                  ) : null}
+                {offline ? <small>待更新</small> : null}
               </button>;
             })}
           </div>)}

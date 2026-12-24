@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import { useTabActive } from "../components/TabActivity";
 
 /**
  * Bind ArrowUp / ArrowDown to move the active split-detail row selection
@@ -10,8 +11,9 @@ export function useRowArrowNav<T extends { id: number }>(
   onSelect: (row: T) => void,
   disabled = false
 ) {
+  const tabActive = useTabActive();
   useEffect(() => {
-    if (disabled || !rows.length) return;
+    if (!tabActive || disabled || !rows.length) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
       if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
@@ -44,5 +46,5 @@ export function useRowArrowNav<T extends { id: number }>(
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [rows, active, onSelect, disabled]);
+  }, [rows, active, onSelect, disabled, tabActive]);
 }

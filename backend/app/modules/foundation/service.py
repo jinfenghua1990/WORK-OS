@@ -378,7 +378,7 @@ def delete_user(db: Session, user_id: int, actor: CurrentUser) -> None:
         ip_address=actor.ip_address,
     )
     db.commit()
-    invalidate_cache("session:", "scopes:")
+    invalidate_cache("session:", "scopes:", f"foundation:table_pref:{user_id}:")
 
 
 def reset_password(db: Session, user_id: int, req: PasswordResetRequest, actor: CurrentUser) -> User:
@@ -535,7 +535,7 @@ def create_currency(db: Session, req: CurrencyCreateRequest, actor: CurrentUser)
         ip_address=actor.ip_address,
     )
     db.commit()
-    invalidate_cache("treasury:currency_map")
+    invalidate_cache("treasury:currency_map", "foundation:currencies")
     db.refresh(row)
     return row
 
@@ -588,5 +588,6 @@ def create_tax_rate(db: Session, req: TaxRateCreateRequest, actor: CurrentUser) 
         ip_address=actor.ip_address,
     )
     db.commit()
+    invalidate_cache("foundation:tax_rates")
     db.refresh(row)
     return row

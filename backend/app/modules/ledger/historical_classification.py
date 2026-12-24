@@ -743,7 +743,6 @@ def classify_workflow(line: dict) -> str:
     """Classify the accounting event; do not infer a project from a subject alone."""
     code = str(line.get("subject_code") or "").strip()
     memo = str(line.get("memo") or "")
-    name = str(line.get("subject_name") or "")
     if any(s in memo for s in ("结转损益", "转收入", "转费用", "结转本年利润")):
         return "期末损益结转"
     if "结转销售成本" in memo:

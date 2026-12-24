@@ -1,7 +1,6 @@
 """Source-backed auxiliary accounting references for historical vouchers."""
 from datetime import date, datetime
 from decimal import Decimal
-from collections import defaultdict
 import hashlib
 import json
 

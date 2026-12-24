@@ -154,7 +154,7 @@ def _get_account_maps(db: Session) -> tuple[dict[int, tuple[str, str]], dict[str
             for aid, code, name in db.execute(select(Account.id, Account.code, Account.name)).all()
         )
 
-    rows = get_or_set("treasury:account_maps", 60.0, load)
+    rows = get_or_set("treasury:account_maps", 300.0, load)
     by_id = {aid: (code, name) for aid, code, name in rows}
     by_code = {code: name for _, code, name in rows}
     return by_id, by_code
@@ -1049,7 +1049,7 @@ def reclassify_bank_transaction(
         )
     entity, base_minor = _get_entity_and_minor(db, tx.entity_id)
     ledger_service.ensure_period_open(db, tx.entity_id, tx.tx_date)
-    ba = db.execute(select(BankAccount).where(BankAccount.id == tx.bank_account_id)).scalar_one()
+    db.execute(select(BankAccount.id).where(BankAccount.id == tx.bank_account_id)).scalar_one()
     suspense_acc = _resolve_suspense_account(db)
 
     currencies = _get_currency_map(db)
@@ -2875,7 +2875,6 @@ def sync_from_posted_imports(
         raise AppError("ENTITY_NOT_FOUND", "未找到可用经营主体", status_code=404)
 
     currencies = _get_currency_map(db)
-    base_minor = currencies.get(default_entity.base_currency, 2)
     bank_gl_acc = ledger_service.get_account_by_code(db, "1002")
 
     stmt = (

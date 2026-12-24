@@ -276,7 +276,7 @@ export function ConfigurableTable<T>({
     event.preventDefault();
     event.stopPropagation();
     const th = event.currentTarget.closest("th");
-    const current = widthOf(key) ?? Math.round(th?.getBoundingClientRect().width ?? 120);
+    const current = Math.round(th?.getBoundingClientRect().width ?? widthOf(key) ?? 120);
     resizeRef.current = { key, startX: event.clientX, startWidth: current, pointerId: event.pointerId };
     try {
       event.currentTarget.setPointerCapture(event.pointerId);
@@ -398,13 +398,14 @@ export function ConfigurableTable<T>({
     const name = def?.titleText || (typeof def?.label === "string" ? def.label : key);
     return (
       <span className="diy-col-title" data-col-key={key}>
-        {label}
+        <span className="diy-col-label">{label}</span>
         <span
           role="separator"
           aria-label={`调整${name}列宽`}
           aria-orientation="vertical"
           tabIndex={0}
           className="diy-col-resize-handle"
+          title="拖动调整列宽；双击自适应"
           draggable={false}
           onPointerDown={(event) => startResize(event, key)}
           onPointerMove={moveResize}

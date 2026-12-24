@@ -16,10 +16,9 @@ CENT = Decimal("0.01")
 
 CAT_LABELS = {
     "finished": "正品（1405 库存商品）",
-    "gift": "赠品",
     "consumable": "耗材/包材（1403 原材料）",
 }
-CAT_ORDER = ("finished", "gift", "consumable")
+CAT_ORDER = ("finished", "consumable")
 
 
 def _q2(val: Decimal | None) -> Decimal:

@@ -1,7 +1,7 @@
 import { InvoiceDraft, BatchDraft } from "./InvoiceDraft";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Alert, Button, Input, Modal, Select, Space, Table, Tag, Tooltip } from "antd";
-import { apiFetch } from "../../shared/api/client";
+import { apiFetch, notifyCoffeeInvoiceLinksChanged } from "../../shared/api/client";
 import { l1Api, type UserProfile } from "../../shared/api/l1";
 import { l3Api, type InvoicePreviewDTO } from "../../shared/api/l3";
 import { InvoicePreview } from "../treasury/InvoicePreview";
@@ -311,6 +311,7 @@ function CoffeePurchaseClaimModal({row,query,entityId,lineId,onClose,onSaved,emb
         const result=await apiFetch<{order_no:string;amount:string}>(base+"/project/coffee-purchase-claims",{method:"POST",body:JSON.stringify({
           entity_id:entityId,business_line_id:lineId,allocation_id:row.id,purchase_source_id:sourceId,
           amount:amount.trim(),reason:reason.trim()})});
+        notifyCoffeeInvoiceLinksChanged();
         onSaved("已领取至采购订单 "+result.order_no+"（含税 "+result.amount+" 元）");
       }catch(e){setFailure(err(e))}
       finally{setBusy(false)}

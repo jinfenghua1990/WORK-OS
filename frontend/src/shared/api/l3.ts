@@ -139,6 +139,10 @@ export interface InvoiceDTO {
   allocation_status?: "unassigned" | "partial" | "assigned" | "invalid";
   allocation_count?: number;
   project_claim_status?: "unassigned_business" | "available" | "claimed" | "blocked_red" | "not_required";
+  coffee_linked_amount?: string | null;
+  coffee_available_amount?: string | null;
+  coffee_order_links?: {link_id:number;source_id:number;order_no:string;platform_code:string;
+    supplier_name:string;status:"active"|"pending_confirm";amount:string|null}[];
   project_claims?: {target_id:number;code:string|null;name:string|null;claimed_at?:string|null}[];
   legacy_only?: boolean;
   id: number;

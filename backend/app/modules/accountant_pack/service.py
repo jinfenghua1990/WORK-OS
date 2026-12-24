@@ -12,7 +12,6 @@ import ipaddress
 import json
 import logging
 import os
-from pathlib import Path
 import re
 import smtplib
 import socket
@@ -21,7 +20,7 @@ from typing import Any
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
-from sqlalchemy import select, text
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.core.config import REPO_ROOT, get_settings

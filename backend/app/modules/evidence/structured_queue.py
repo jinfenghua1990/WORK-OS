@@ -187,11 +187,11 @@ def submit(kind: Literal["item_archive", "warehouse_archive", "purchase_inbound"
                 raise ValueError()
             if params.get("period_code") is not None and not isinstance(params["period_code"], str):
                 raise ValueError()
-        if kind in ("item_archive", "purchase_inbound") and params.get("item_type") not in ("finished", "gift", "consumable"):
+        if kind in ("item_archive", "purchase_inbound") and params.get("item_type") not in ("finished", "consumable"):
             raise ValueError()
         if kind == "item_archive" and (not isinstance(params.get("uom_code"), str) or not params["uom_code"] or len(params["uom_code"]) > 32):
             raise ValueError()
-        if kind == "purchase_inbound" and (params["item_type"] == "gift" or isinstance(params.get("warehouse_id"), bool)
+        if kind == "purchase_inbound" and (isinstance(params.get("warehouse_id"), bool)
                 or not isinstance(params.get("warehouse_id"), int) or params["warehouse_id"] <= 0
                 or not isinstance(params.get("auto_confirm"), bool)):
             raise ValueError()

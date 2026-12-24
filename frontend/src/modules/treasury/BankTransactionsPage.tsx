@@ -2,6 +2,7 @@ import {cashFlowTotals,ledgerStatus,uniqueHistoricalAccount} from "./simpleLedge
 import {AccountChoice} from "./AccountChoice";
 import { FileUploadButton } from "../../shared/components/FileUpload";
 import { SplitDetailLayout } from "../../shared/components/SplitDetailLayout";
+import { useTabActive } from "../../shared/components/TabActivity";
 import { FilterPresetsBar } from "../../shared/components/FilterPresetsBar";
 import { useRowArrowNav } from "../../shared/hooks/useRowArrowNav";
 import { PageLoading } from "../../shared/components/RequestActivity";
@@ -184,6 +185,7 @@ function newAllocation(amount: string, businessLineId?: number | null): Allocati
 }
 
 export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: BankTransactionsPageProps) {
+  const tabActive = useTabActive();
   const canWrite = currentUser.roles.some((role) => WRITE_ROLES.includes(role));
 
   const [simpleLedger,setSimpleLedger]=useState(true);
@@ -256,6 +258,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
   }, []);
 
   useEffect(() => {
+    if (!tabActive) return;
     measureTable();
     const timer = window.setTimeout(measureTable, 80);
     const observer = new ResizeObserver(measureTable);
@@ -266,7 +269,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
       observer.disconnect();
       window.removeEventListener("resize", measureTable);
     };
-  }, [measureTable]);
+  }, [measureTable, tabActive]);
 
   useEffect(() => {
     measureTable();
@@ -1401,7 +1404,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
                     </Button>
                   )}
                   {onNavigate && previewTx.journal_entry_id && (
-                    <Button size="small" onClick={() => onNavigate("/yct/accounting?tab=journals")}>
+                    <Button size="small" onClick={() => onNavigate("/yct/accounting?tab=journals&journalId=" + previewTx.journal_entry_id)}>
                       联查关联凭证 #{previewTx.journal_entry_id}
                     </Button>
                   )}

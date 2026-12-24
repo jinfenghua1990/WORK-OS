@@ -19,7 +19,7 @@ export interface CoffeeItemDTO {
   entity_id: number;
   sku_code: string;
   name: string;
-  item_type: "finished" | "gift" | "consumable";
+  item_type: "finished" | "consumable";
   category: string;
   uom_code: string;
   barcode: string;
@@ -192,7 +192,7 @@ export interface StocktakeDTO {
   created_at: string;
 }
 
-import { notifyIfSessionExpired } from "./client";
+import { notifyCoffeeInvoiceLinksChanged, notifyIfSessionExpired } from "./client";
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -212,9 +212,13 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
     throw new Error(msg);
   }
   const text = await res.text();
-  if (!text) return undefined as T;
   try {
-    return JSON.parse(text) as T;
+    const value = text ? JSON.parse(text) as T : undefined as T;
+    if ((init?.method ?? "GET").toUpperCase() === "POST" &&
+        /\/coffee\/purchase-sources\/\d+\/(?:finance-links(?:\/\d+\/release)?|finance-reconciliation\/refresh)(?:\?|$)/.test(url)) {
+      notifyCoffeeInvoiceLinksChanged();
+    }
+    return value;
   } catch {
     throw new Error("服务响应格式异常，请稍后重试");
   }
@@ -276,7 +280,7 @@ export const coffeeApi = {
     entity_id: number;
     sku_code: string;
     name: string;
-    item_type: "finished" | "gift" | "consumable";
+    item_type: "finished" | "consumable";
     category?: string;
     uom_code: string;
     packaging_mode: "bom" | "none";
@@ -502,7 +506,7 @@ export interface DirectGoodsReceiptLineDTO {
   item_id: number;
   sku_code: string;
   item_name: string;
-  inventory_type: "finished" | "gift" | "consumable";
+  inventory_type: "finished" | "consumable";
   uom_code: string;
   qty_received: string;
   unit_cost: string;
@@ -573,7 +577,7 @@ export interface InventoryBalanceRowDTO {
   item_id: number;
   sku_code: string;
   item_name: string;
-  inventory_type: "finished" | "gift" | "consumable";
+  inventory_type: "finished" | "consumable";
   uom_code: string;
   in_qty: string;
   out_qty: string;
@@ -596,7 +600,7 @@ export interface InventoryIssueDTO {
   qty: string;
   issue_date: string;
   reason_type: string;
-  status: "draft" | "confirmed";
+  status: "draft" | "confirmed" | "reversed";
   evidence_file_ids: number[];
   note: string;
   movement_id: number | null;
@@ -687,6 +691,10 @@ export const coffeeReceiptApi = {
     req<DirectGoodsReceiptDTO>("/api/v1/coffee/direct-goods-receipts", { method: "POST", body: JSON.stringify(payload) }),
   updateDirectReceipt: (id: number, payload: unknown) =>
     req<DirectGoodsReceiptDTO>(`/api/v1/coffee/direct-goods-receipts/${id}`, { method: "PATCH", body: JSON.stringify(payload) }),
+  correctPostedConsumableReceipt: (id: number, payload: unknown) =>
+    req<DirectGoodsReceiptDTO>(`/api/v1/coffee/direct-goods-receipts/${id}/correct-consumable`, { method: "POST", body: JSON.stringify(payload) }),
+  splitDirectReceipt: (id: number, lines: {line_id: number; qty: string; expected_qty: string}[]) =>
+    req<DirectGoodsReceiptDTO[]>(`/api/v1/coffee/direct-goods-receipts/${id}/split`, { method: "POST", body: JSON.stringify({ lines }) }),
   confirmDirectReceipt: (id: number, packagingWarehouseId?: number) =>
     req<DirectGoodsReceiptDTO>(`/api/v1/coffee/direct-goods-receipts/${id}/confirm`, {
       method: "POST", body: JSON.stringify({ packaging_warehouse_id: packagingWarehouseId }),
@@ -695,6 +703,10 @@ export const coffeeReceiptApi = {
     req<DirectGoodsReceiptDTO>(`/api/v1/coffee/direct-goods-receipts/${id}/reverse`, {
       method: "POST",
       body: JSON.stringify({ reason }),
+    }),
+  returnFinishedReceiptsToDraft: (receiptIds: number[], reason: string) =>
+    req<DirectGoodsReceiptDTO[]>("/api/v1/coffee/direct-goods-receipts/return-to-draft-batch", {
+      method: "POST", body: JSON.stringify({ receipt_ids: receiptIds, reason }),
     }),
   inventoryBalances: (params: Record<string, string | number | undefined>) => {
     const qs = new URLSearchParams();
@@ -752,6 +764,7 @@ export const coffeeReceiptApi = {
 
 export interface ErpReceiptImportPreviewItemDTO {
   erp_receipt_no: string;
+  system_receipt_no: string;
   receipt_date: string;
   platform_code: string;
   platform_order_no: string;
@@ -781,7 +794,7 @@ export async function importErpGoodsReceipts(params: {
   packaging_warehouse_id?: number;
   dry_run: boolean;
   auto_confirm: boolean;
-  item_type?: "finished" | "gift" | "consumable";
+  item_type?: "finished" | "consumable";
   file: File;
 }): Promise<ErpReceiptImportResultDTO> {
   const { l1Api } = await import("./l1");

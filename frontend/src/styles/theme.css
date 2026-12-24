@@ -2330,6 +2330,10 @@ body,
 .receipt-filter-bar > .ant-tabs .ant-tabs-nav { margin: 0; }
 .receipt-filter-bar > .ant-tabs .ant-tabs-content-holder { display: none; }
 .receipt-filter-bar > .ant-space { flex: 1 1 auto; }
+.receipt-filter-bar { position: relative; z-index: 5; }
+.receipt-filter-bar .receipt-inline-table-controls { flex: 0 1 auto; margin-left: auto; min-width: 0; }
+.receipt-filter-bar .inline-column-settings { padding: 0 !important; background: transparent !important; border: 0 !important; }
+.receipt-filter-bar .inline-column-settings > :first-child { display: flex !important; }
 @media (max-width: 1000px) { .receipt-detail-hint { display: none; } }
 
 /* Compact page controls. Keep body, dialogs and editable forms independent. */
@@ -2382,7 +2386,8 @@ body,
 .wos-main .coffee-sales-card .wos-toolbar .wos-input { min-width: 0; width: 130px; }
 .wos-main .coffee-sales-card .wos-toolbar input:first-of-type { width: 175px; }
 .wos-main .coffee-sales-card .wos-toolbar input[type="date"] { width: 145px; }
-.wos-main .receipt-filter-bar { gap: 12px; }
+.wos-main .receipt-filter-bar { gap: 12px; overflow: visible !important; flex-wrap: wrap !important; }
+.wos-main .receipt-filter-bar > .ant-space { flex: 1 1 900px; flex-wrap: wrap !important; min-width: 0; max-width: 100%; }
 .receipt-filter-bar .ant-tabs-tab + .ant-tabs-tab { margin-left: 18px; }
 .wos-main .wos-compact-filters { display: flex; max-width: 100%; }
 @media (max-width: 1150px) {
@@ -2449,8 +2454,8 @@ body,
 
 /* DIY 表格：拖动表头右缘调整列宽、双击自适应、表头拖拽排序 */
 .diy-col-title { position: relative; display: block; min-width: 0; }
-.diy-col-resize-handle { position: absolute; right: -10px; top: -6px; bottom: -6px; width: 12px; cursor: col-resize; touch-action: none; user-select: none; z-index: 2; outline: none; }
-.diy-col-resize-handle::after { content: ""; position: absolute; right: 5px; top: 6px; bottom: 6px; width: 2px; border-radius: 1px; background: transparent; transition: background-color .12s ease; }
+.diy-col-resize-handle { position: absolute; right: -8px; top: -6px; bottom: -6px; width: 18px; cursor: col-resize; touch-action: none; user-select: none; z-index: 4; outline: none; }
+.diy-col-resize-handle::after { content: ""; position: absolute; right: 8px; top: 6px; bottom: 6px; width: 2px; border-radius: 1px; background: transparent; transition: background-color .12s ease; }
 .ant-table-thead > tr > th:hover > .diy-col-title > .diy-col-resize-handle::after { background: var(--border-strong, #cbd5e1); }
 .ant-table-thead > tr > th > .diy-col-title > .diy-col-resize-handle:hover::after,
 .ant-table-thead > tr > th > .diy-col-title > .diy-col-resize-handle:focus-visible::after { background: var(--brand-primary, #3567d6); }
@@ -2466,7 +2471,9 @@ body,
 .receipt-list-table .ant-table-thead > tr > th,
 .receipt-list-table .ant-table-tbody > tr > td { white-space: nowrap; }
 .receipt-list-table .ant-table-tbody > tr > td { overflow: hidden; text-overflow: ellipsis; }
-.receipt-list-table .ant-table-thead > tr > th .diy-col-title { overflow: hidden; text-overflow: ellipsis; }
+.receipt-list-table .ant-table-thead > tr > th .diy-col-title { overflow: visible; }
+.receipt-list-table .ant-table-thead > tr > th .diy-col-label { display: block; padding-right: 12px; overflow: hidden; text-overflow: ellipsis; }
+.receipt-list-table .ant-table-thead > tr > th .diy-col-resize-handle { right: 0; width: 12px; }
 
 .payroll-selected-row > td { background: #e6efff !important; }
 .payroll-split { display:flex; flex-direction:column; height:max(480px, calc(100vh - 360px)); min-height:0; gap:8px; }

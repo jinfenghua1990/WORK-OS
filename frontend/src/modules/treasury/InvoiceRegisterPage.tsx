@@ -1,3 +1,4 @@
+import { LemonInvoiceSync } from "./LemonInvoiceSync";
 import { useLocation } from "react-router-dom";
 import {eligibleInvoiceIds,selectedRows,invoiceTotals} from "./invoiceSelection";
 import {AccountChoice} from "./AccountChoice";
@@ -5,11 +6,12 @@ import { RegisterColumnSettings } from "./RegisterColumnSettings";
 import { queueRequest } from "../../app/InvoiceTasks";
 import { FileDropZone } from "../../shared/components/FileUpload";
 import { SplitDetailLayout } from "../../shared/components/SplitDetailLayout";
+import { useTabActive } from "../../shared/components/TabActivity";
 import { FilterPresetsBar } from "../../shared/components/FilterPresetsBar";
 import { Alert, Button, Input, Modal, Select, Space, Spin, Table, Tag, Tooltip } from "antd";
 import { InfoCircleOutlined } from "@ant-design/icons";
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
-import { notifyIfSessionExpired } from "../../shared/api/client";
+import { COFFEE_INVOICE_LINKS_CHANGED, notifyIfSessionExpired } from "../../shared/api/client";
 import { l1Api, type BusinessLineItem, type EntityItem, type UserProfile } from "../../shared/api/l1";
 import { l2Api, type AccountItem } from "../../shared/api/l2";
 import { l3Api, type InvoiceDTO, type InvoiceRegisterDTO, type InvoiceImportPreview, type InvoiceImportBatch, type InvoiceImportRecord, type InvoicePreviewDTO } from "../../shared/api/l3";
@@ -17,6 +19,7 @@ import { useLockedTableHeight } from "../../shared/hooks/useLockedTableHeight";
 import { useRowArrowNav } from "../../shared/hooks/useRowArrowNav";
 import { InvoicePreview } from "./InvoicePreview";
 import { InvoiceProcessingPanel } from "./InvoiceProcessingPanel";
+import { CoffeeInvoiceOrderLinks } from "./CoffeeInvoiceOrderLinks";
 import { buildQuickInvoiceUrl, copyAndOpenLemonRedRush } from "../../shared/utils/quickInvoice";
 
 type Props = {
@@ -79,6 +82,7 @@ const rateText=(value:string)=>{
 };
 
 export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,showRedRushAction=false}: Props) {
+  const tabActive = useTabActive();
   const widthKey="wos.invoice.column-widths."+direction;
   const [columnWidths,setColumnWidths]=useState<Record<AdjustableColumn,number>>(()=>{
     try{
@@ -98,6 +102,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
   const [showSubject,setShowSubject]=useState(()=>localStorage.getItem(widthKey+".subject")!=="hide");
   const lookup = useLocation().state?.bankLookup;
   const initialKeyword = typeof lookup?.keyword === "string" ? lookup.keyword : "";
+  const previousLookup = useRef<string | null>(lookup ? JSON.stringify(lookup) : null);
   const [entityId,setEntityId] = useState<number | undefined>(typeof lookup?.entityId === "number" ? lookup.entityId : undefined);
   const [year,setYear] = useState<number>();
   const [month,setMonth] = useState<number>();
@@ -113,6 +118,8 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
   const [tableMaxH, setTableMaxH] = useState(560);
   const [data,setData] = useState<InvoiceRegisterDTO>(empty);
   const [reload,setReload] = useState(0);
+  const [coffeeLinksVersion,setCoffeeLinksVersion] = useState(0);
+  const lastListScope = useRef("");
   const [loading,setLoading] = useState(true);
   const [failure,setFailure] = useState("");
   const [expanded,setExpanded]=useState(false);
@@ -122,6 +129,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
     return !deskGuard.current.busy&&(!deskGuard.current.dirty||window.confirm("当前有未保存的选择或预览，确定离开这张发票？"));
   }
   const [face,setFace] = useState<{row:InvoiceDTO;data:InvoicePreviewDTO|null;loading:boolean;error:string}|null>(null);
+  const [traceInvoice,setTraceInvoice] = useState<InvoiceDTO | null>(null);
   const splitRow=face?.row??null;
   const [uploading,setUploading] = useState(false);
   const [uploadOpen,setUploadOpen] = useState(false);
@@ -211,6 +219,12 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
     window.addEventListener("invoice:finished",refresh);
     return ()=>window.removeEventListener("invoice:finished",refresh);
   },[]);
+  useEffect(()=>{
+    if(direction!=="input")return;
+    const refresh=()=>setCoffeeLinksVersion(n=>n+1);
+    window.addEventListener(COFFEE_INVOICE_LINKS_CHANGED,refresh);
+    return ()=>window.removeEventListener(COFFEE_INVOICE_LINKS_CHANGED,refresh);
+  },[direction]);
   async function addImports(files:File[]){
     if(!uploadEntity||!canWrite||sending)return;
     const data=new FormData();
@@ -269,6 +283,20 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
     setFace(null);
     return true;
   }
+
+  // A bank-to-invoice lookup can target an already open tab. Apply that new
+  // navigation request without remounting the register on ordinary tab clicks.
+  useEffect(() => {
+    const next = lookup ? JSON.stringify(lookup) : null;
+    if (next === previousLookup.current) return;
+    previousLookup.current = next;
+    if (!lookup || !clearInvoice()) return;
+    const nextKeyword = typeof lookup.keyword === "string" ? lookup.keyword : "";
+    if (typeof lookup.entityId === "number") setEntityId(lookup.entityId);
+    setKeyword(nextKeyword);
+    setSearch(nextKeyword);
+    setPage(1);
+  }, [lookup?.entityId, lookup?.keyword]);
   const selectedInvoiceId=splitRow?.id;
   useEffect(()=>{
     if(!selectedInvoiceId)return;
@@ -314,18 +342,22 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
   useEffect(()=>{
     if(!canRead){setLoading(false);return;}
     let active=true;
-    setLoading(true);setFailure("");setData(empty);
+    const scope=JSON.stringify([direction,entityId,year,month,subjectState,assignment,search,page,pageSize]);
+    setLoading(true);setFailure("");
+    if(lastListScope.current!==scope)setData(empty);
+    lastListScope.current=scope;
     l3Api.invoiceRegister(direction,{entity_id:entityId,year,month,subject_state:subjectState,assignment,search,page,page_size:pageSize})
       .then(result=>{if(active)setData(result)})
       .catch(e=>{if(active)setFailure(e instanceof Error?e.message:"发票加载失败")})
       .finally(()=>{if(active)setLoading(false)});
     return ()=>{active=false};
-  },[canRead,direction,entityId,year,month,subjectState,assignment,search,page,pageSize,reload]);
+  },[canRead,direction,entityId,year,month,subjectState,assignment,search,page,pageSize,reload,coffeeLinksVersion]);
   // A selection made under one filter must not silently survive a different scope.
   useEffect(()=>{setSelectedIds([])},[direction,entityId,year,month,subjectState,assignment,search]);
   // 按屏幕剩余高度设置每页行数；表格按实际列宽显示，列多时使用横向滚动条。
   // Measure the stable page container rather than the loading table.
   useEffect(()=>{
+    if(!tabActive)return;
     const measure=()=>{
       const top=wrapRef.current?.getBoundingClientRect().top??100;
       setAutoRows(Math.max(5,Math.min(100,Math.floor((window.innerHeight-top-180)/39))));
@@ -333,7 +365,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
     measure();
     window.addEventListener("resize",measure);
     return ()=>window.removeEventListener("resize",measure);
-  },[wrapRef]);
+  },[wrapRef,tabActive]);
   useEffect(()=>{
     if(sizePinned||selectedInvoiceId||autoRows===pageSize)return;
     setPageSize(autoRows);
@@ -396,6 +428,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
   });
 
   useEffect(() => {
+    if (!tabActive) return;
     const calc = () => {
       const top = tableWrapRef.current?.getBoundingClientRect().top ?? 220;
       setTableMaxH(Math.max(232, Math.floor(window.innerHeight - top - 116)));
@@ -407,7 +440,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
       window.clearTimeout(timer);
       window.removeEventListener("resize", calc);
     };
-  }, [tableWrapRef, selectedIds.length, loading]);
+  }, [tableWrapRef, selectedIds.length, loading, tabActive]);
 
   useRowArrowNav(data.items,splitRow,r=>selectInvoice(r),expanded||uploadOpen||historyOpen||batchOpen);
   if(!canRead) return <Alert type="warning" showIcon message="当前账号无权读取完整财务发票清单" description="后续业务负责人通过本项目财务单据入口查看自己的分配记录。"/>;
@@ -419,7 +452,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
           <Tag color="blue" style={{marginInlineEnd:0}}>共 {data.scope_total}</Tag>
           <Tag color={data.unassigned?"red":"green"} style={{marginInlineEnd:0}}>未 {data.unassigned}</Tag>
           <Tag color="green" style={{marginInlineEnd:0}}>已 {data.scope_total-data.unassigned}</Tag>
-          {canWrite&&<Tag color={selectedIds.length?"blue":"default"} style={{marginInlineEnd:0}}>选 {selectedIds.length}</Tag>}
+          {canWrite&&<Tag color={selectedIds.length?"blue":"default"} style={{marginInlineEnd:0}}>选 {selectedIds.length}{editableIds.length!==selectedIds.length?"（可归属 "+editableIds.length+"）":""}</Tag>}
         </Space>}
       </div>
       <div className="wos-header-actions">
@@ -429,7 +462,8 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
         <Button onClick={()=>{if(clearInvoice())setReload(n=>n+1)}}>刷新</Button>
         <Button onClick={()=>void history()}>导入批次</Button><Button onClick={()=>onNavigate(`/evidence/files?category=${direction}`)}>原件中心</Button>
         {direction==="output"&&<Button onClick={()=>onNavigate(buildQuickInvoiceUrl({source:"销项发票台账"}))}>快速开票</Button>}
-        {canWrite&&<Button type="primary" onClick={()=>{setImportEntries([]);setSelectedImport(undefined);setUploadEntity(entities.find(e=>e.id===entityId&&e.is_active)?.id??entities.find(e=>e.is_active)?.id);setUploadOpen(true)}}>导入{title}</Button>}
+        {canWrite&&<LemonInvoiceSync entity={entityId} direction={direction} onNotify={onNotify} onDone={()=>setReload(n=>n+1)}/>}
+
       </div>
     </div>
     <div className="card wos-locked-card" style={{padding:"8px 12px", marginTop:10, flex:"none",overflow:"visible"}}>
@@ -459,7 +493,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
             onChange={v=>{setBatchLineId(v);setBatchClear(false)}}
           />
           <AccountChoice batch kind="invoice" ids={editableIds} excluded={selectedIds.length-editableIds.length} options={accountOptions} notify={onNotify} refresh={()=>{setSelectedIds([]);setReload(n=>n+1)}}/>
-          <Button type="primary" disabled={selectedIds.length===0||batchClear||!batchLineId} onClick={()=>{setBatchError("");setBatchOpen(true)}}>批量归属</Button>
+          <Button type="primary" disabled={editableIds.length===0||batchClear||!batchLineId} onClick={()=>{setBatchError("");setBatchOpen(true)}}>批量归属{editableIds.length>0?"（"+editableIds.length+"）":""}</Button>
           <Button danger disabled={selectedIds.length===0} onClick={()=>{setBatchClear(true);setBatchLineId(undefined);setBatchError("");setBatchOpen(true)}}>清除</Button>
           <Button onClick={selectPageRows} disabled={!data.items.some(r=>!r.journal_entry_id&&r.tax_status!=="void")}>全选本页</Button>
           {selectedIds.length>0&&<Button onClick={()=>setSelectedIds([])}>取消</Button>}
@@ -652,11 +686,23 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
             if(cloud?.memo_vouchers?.length)return <Button size="small" type="link" onClick={()=>selectInvoice(r,true)}>柠檬云候选 · 待核实</Button>;
             return <span style={{color:"#8c8c8c"}}>未制证</span>;
           }},
-          {title:heading("claim","业务认领"),width:columnWidths.claim,render:(_,r)=>{
+          {title:heading("claim","订单 / 业务关联"),width:columnWidths.claim,render:(_,r)=>{
             const claims=r.project_claims??[];
             const label:Record<string,string>={unassigned_business:"待分配业务",available:"待认领",claimed:"已认领",blocked_red:"待关联原蓝票",not_required:"无需认领"};
             const status=r.project_claim_status??"unassigned_business";
-            return <Space size={4} wrap><Tag color={status==="claimed"?"green":status==="available"?"orange":"default"}>{label[status]??status}</Tag>{claims.map((c,i)=><Tooltip key={`${c.target_id}-${i}`} title={[c.name,c.claimed_at?.slice(0,10)].filter(Boolean).join(" · ")}><Tag color="blue">{c.code||c.name||"项目"}</Tag></Tooltip>)}</Space>;
+            const orderLinks=r.coffee_order_links??[];
+            const activeOrders=orderLinks.filter(link=>link.status==="active");
+            const hasCoffee=r.coffee_linked_amount!=null || orderLinks.length>0;
+            const linkedCoffee=Number(r.coffee_linked_amount??0);
+            const remainingCoffee=Number(r.coffee_available_amount??0);
+            const partialCoffee=linkedCoffee>0 && remainingCoffee>0;
+            const coffeeHint=Number(r.coffee_linked_amount??0)>0
+              ? `咖啡采购已关联 ¥${Number(r.coffee_linked_amount).toFixed(2)}，剩余可关联 ¥${Number(r.coffee_available_amount??0).toFixed(2)}` : undefined;
+            const coffeeLabel = status==="blocked_red" ? label.blocked_red : partialCoffee ? "部分关联订单"
+              : activeOrders.length ? "已关联订单" : orderLinks.length ? "订单待确认" : "未关联订单";
+            return <Space size={4} wrap><Tooltip title={coffeeHint}><Tag color={hasCoffee?(activeOrders.length&&!partialCoffee&&remainingCoffee===0?"green":"orange"):status==="claimed"?"green":status==="available"?"orange":"default"}>{hasCoffee?coffeeLabel:label[status]??status}</Tag></Tooltip>
+              {orderLinks.length>0&&<Button type="link" size="small" onClick={e=>{e.stopPropagation();setTraceInvoice(r)}}>查看 {orderLinks.length} 单</Button>}
+              {claims.map((c,i)=><Tooltip key={`${c.target_id}-${i}`} title={[c.name,c.claimed_at?.slice(0,10)].filter(Boolean).join(" · ")}><Tag color="blue">{c.code||c.name||"项目"}</Tag></Tooltip>)}</Space>;
           }},
           ...extraInvoiceColumns,
         ]}/>
@@ -664,6 +710,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
       )}
       </SplitDetailLayout>
     </div>
+    {traceInvoice && <CoffeeInvoiceOrderLinks invoice={data.items.find(item=>item.id===traceInvoice.id) ?? traceInvoice} onClose={()=>setTraceInvoice(null)} />}
     <Modal centered open={uploadOpen} title={`导入${title}`} width={1100}
       onCancel={()=>{if(!uploading)setUploadOpen(false)}} closable={!uploading} maskClosable={!uploading}
       footer={<Space><Button disabled={uploading} onClick={()=>setUploadOpen(false)}>关闭</Button>
@@ -707,10 +754,10 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
       ]}/>
     </Modal>
     <Modal open={batchOpen} title={batchClear?"批量清除归属":"批量设置归属"} onCancel={()=>{if(!batchBusy){setBatchOpen(false);setBatchClear(false)}}} onOk={()=>void submitBatch()} okText="确认执行" cancelText="取消" confirmLoading={batchBusy} okButtonProps={{danger:batchClear}} maskClosable={!batchBusy} closable={!batchBusy}>
-      <Alert type={batchClear?"warning":"info"} showIcon message={batchClear?`将把已选 ${selectedIds.length} 张发票的归属清空为「未归属」。`:`将把已选 ${selectedIds.length} 张发票的归属设置为「${businessName(batchLineId??null)}」。`}/>
+      <Alert type={batchClear?"warning":"info"} showIcon message={batchClear?`将把已选 ${selectedIds.length} 张发票的归属清空为「未归属」。`:`将把 ${editableIds.length} 张可处理发票的归属设置为「${businessName(batchLineId??null)}」${selectedIds.length>editableIds.length?"，另有 "+(selectedIds.length-editableIds.length)+" 张因状态不符而跳过":""}。`}/>
       <div style={{marginTop:12,fontSize:13,color:"#595959"}}>
         <div>· 每张发票写入一条审计日志，整批在同一个事务内提交，失败则全部不生效。</div>
-        <div>· 作废发票会被跳过并在完成后列出。</div>
+        <div>· 红冲、作废及已关联凭证的发票不会批量设置归属。</div>
         <div>· 此操作同步业务发票池，不产生过账或核销。</div>
       </div>
       {batchError&&<Alert style={{marginTop:12}} type="error" showIcon message={batchError}/>}

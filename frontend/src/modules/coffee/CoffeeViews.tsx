@@ -78,7 +78,7 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport, cur
   const canEdit = currentUser.roles.some(r=>["owner","finance_approver","finance_clerk","ops_clerk"].includes(r));
   const draftKey = (i:CoffeeItemDTO)=>`coffee-draft:${currentUser.id}:${i.entity_id}:${i.id}`;
   const archiveValues = (i:CoffeeItemDTO):Record<string,string>=>{
-    const type=i.item_type==="consumable"?"耗材":i.item_type==="gift"?"赠品":"正品";
+    const type=i.item_type==="consumable"?"耗材":"正品";
     const extra=i.entity_id===1 ? archiveFields?.[[type,i.sku_code,i.barcode].join("|")] : undefined;
     return {类型:type,编码:i.sku_code,名称:i.name,条码:i.barcode,单位:uoms.find(u=>u.code===i.uom_code)?.name || i.uom_code,
       品类:i.category,...extra,...i.archive_fields,...(i.archive_fields && Object.keys(i.archive_fields).length ? {品类:i.category}: {})};
@@ -126,7 +126,7 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport, cur
   }
   const [importOpen,setImportOpen] = useState(initialImport==="goods"||initialImport==="consumable");
   const [importFiles,setImportFiles] = useState<File[]>([]);
-  const [importType,setImportType] = useState<"finished"|"gift"|"consumable">(initialImport==="consumable"?"consumable":"finished");
+  const [importType,setImportType] = useState<"finished"|"consumable">(initialImport==="consumable"?"consumable":"finished");
   const [importUom,setImportUom] = useState("pcs");
   const [preview,setPreview] = useState<Awaited<ReturnType<typeof coffeeApi.importItems>>|null>(null);
   const [importError,setImportError] = useState("");
@@ -134,7 +134,7 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport, cur
   // Item form
   const [sku, setSku] = useState("");
   const [name, setName] = useState("");
-  const [itemType, setItemType] = useState<"finished" | "gift" | "consumable">("finished");
+  const [itemType, setItemType] = useState<"finished" | "consumable">("finished");
   const [uomCode, setUomCode] = useState("pcs");
   const [pkgMode, setPkgMode] = useState<"bom" | "none">("bom");
   const [refCost, setRefCost] = useState("0");
@@ -219,7 +219,7 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport, cur
         latest_purchase_unit_cost: refCost,
         safety_stock_qty: safetyQty,
       });
-      onNotify(created.logical_warehouse_id!==newWarehouse ? "档案已创建，但云端未保存所属逻辑仓，请在服务升级后补设。" : `已新建${itemType === "finished" ? "咖啡成品" : itemType === "gift" ? "赠品" : "包材耗材"} ${sku}`);
+      onNotify(created.logical_warehouse_id!==newWarehouse ? "档案已创建，但云端未保存所属逻辑仓，请在服务升级后补设。" : `已新建${itemType === "finished" ? "咖啡成品" : "包材耗材"} ${sku}`);
       setNewWarehouse(undefined);
       setSku("");
       setName("");
@@ -327,7 +327,7 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport, cur
         <Button key="confirm" type="primary" loading={busy} disabled={!importFiles.length||!entityId||!uoms.some(u=>u.code===importUom)||!!preview?.counts.invalid||!!preview?.counts.conflict} onClick={()=>void doImport(true)}>提交后台导入</Button>
       ]}>
         <Alert type="info" showIcon message={importType==="consumable"?"支持 XLSX / CSV，填写耗材名称及条形码或耗材编码。仅新增耗材，不改变库存或成本。":"支持 XLSX / CSV。优先使用每行的单位、编码及档案分类字段。缺少单位列时使用下方默认单位。仅新增货品，不改变库存或成本。"} />
-        <div style={{display:"flex",gap:8,margin:"12px 0"}}>{importType==="consumable"?<span style={{alignSelf:"center"}}>类型：耗材</span>:<Select<"finished"|"gift"|"consumable"> value={importType} disabled={busy} onChange={v=>{setImportType(v);setPreview(null);}} options={[{value:"finished",label:"正品"},{value:"gift",label:"赠品"}]}/> }
+        <div style={{display:"flex",gap:8,margin:"12px 0"}}>{importType==="consumable"?<span style={{alignSelf:"center"}}>类型：耗材</span>:<span style={{alignSelf:"center"}}>类型：正品</span>}
           <Select value={importUom} disabled={busy} onChange={v=>{setImportUom(v);setPreview(null);}} options={uoms.map(u=>({value:u.code,label:u.name}))}/></div>
         <FileDropZone multiple disabled={busy} accept=".xlsx,.csv" files={importFiles} onFiles={files=>{setImportFiles(files);setPreview(null);setImportError("");}}/>
 
@@ -351,9 +351,8 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport, cur
           </label>
           <label className="wos-item-field">
             <span>货品类型</span>
-            <select className="wos-input" value={itemType} onChange={(e) => setItemType(e.target.value as "finished" | "gift" | "consumable")}>
+            <select className="wos-input" value={itemType} onChange={(e) => setItemType(e.target.value as "finished" | "consumable")}>
               <option value="finished">正品</option>
-              <option value="gift">赠品</option>
               <option value="consumable">耗材</option>
             </select>
           </label>
@@ -411,7 +410,7 @@ export function CoffeeWarehouseArchivePage({ onNotify, initialImport }: CoffeePa
   const stockType = (w:WarehouseDTO) => {
     if (!activeItems) return stockItems===null ? "读取失败" : "加载中…";
     const types = new Set(activeItems.filter(i=>receivingId(i,warehouses)===w.id).map(i=>i.item_type));
-    return ([["finished","正品"],["gift","赠品"],["consumable","耗材"]] as const)
+    return ([["finished","正品"],["consumable","耗材"]] as const)
       .filter(([key])=>types.has(key)).map(([,label])=>label).join("、") || "未关联";
   };
   const [code, setCode] = useState("");
