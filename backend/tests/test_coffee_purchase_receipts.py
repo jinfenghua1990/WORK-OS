@@ -533,3 +533,7 @@ def test_split_draft_receipt_preserves_quantities_amount_and_source(pg_client: T
     assert posted.status_code == 200, posted.text
     blocked = c.post(f"/api/v1/coffee/direct-goods-receipts/{rows[0]['id']}/split", json={"lines": [{"line_id": rows[0]["lines"][0]["id"], "qty": "1", "expected_qty": rows[0]["lines"][0]["qty_received"]}]})
     assert blocked.status_code == 409
+    other = c.post(f"/api/v1/coffee/direct-goods-receipts/{rows[1]['id']}/confirm")
+    assert other.status_code == 200, other.text
+    balances = c.get(f"/api/v1/coffee/inventory/balances?entity_id={eid}").json()
+    assert float(next(b["on_hand_qty"] for b in balances if b["item_id"] == item)) == 10
