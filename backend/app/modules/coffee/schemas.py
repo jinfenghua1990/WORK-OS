@@ -616,8 +616,9 @@ class DirectGoodsReceiptUpdateRequest(StrictDecimalModel):
 class DirectGoodsReceiptSplitLine(StrictDecimalModel):
     line_id: int
     qty: Decimal | str
+    expected_qty: Decimal | str
 
-    @field_validator("qty", mode="before")
+    @field_validator("qty", "expected_qty", mode="before")
     @classmethod
     def _parse_qty(cls, v: object) -> Decimal:
         return parse_decimal(v, field_name="split_qty")

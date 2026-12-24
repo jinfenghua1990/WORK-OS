@@ -441,6 +441,9 @@ def split_direct_goods_receipt(db: Session, receipt_id: int, payload: DirectGood
     requested = {part.line_id: part.qty for part in payload.lines}
     if len(requested) != len(payload.lines) or not set(requested).issubset({line.id for line in lines}):
         raise AppError("INVALID_SPLIT_LINES", "拆分明细重复或不属于该入库单", status_code=400)
+    expected = {part.line_id: part.expected_qty for part in payload.lines}
+    if any(line.id in expected and expected[line.id] != line.qty_received for line in lines):
+        raise AppError("RECEIPT_CHANGED", "单据数量已变化，请刷新后重新拆分", status_code=409)
     units = _uom_map(db)
     plan = []
     for line in lines:

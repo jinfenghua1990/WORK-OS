@@ -517,11 +517,13 @@ def test_split_draft_receipt_preserves_quantities_amount_and_source(pg_client: T
     original = created.json()
     line_id = original["lines"][0]["id"]
     for bad in ("0", "10", "11", "1.5"):
-        response = c.post(f"/api/v1/coffee/direct-goods-receipts/{original['id']}/split", json={"lines": [{"line_id": line_id, "qty": bad}]})
+        response = c.post(f"/api/v1/coffee/direct-goods-receipts/{original['id']}/split", json={"lines": [{"line_id": line_id, "qty": bad, "expected_qty": "10"}]})
         assert response.status_code == 400, response.text
-    response = c.post(f"/api/v1/coffee/direct-goods-receipts/{original['id']}/split", json={"lines": [{"line_id": line_id, "qty": "3"}]})
+    response = c.post(f"/api/v1/coffee/direct-goods-receipts/{original['id']}/split", json={"lines": [{"line_id": line_id, "qty": "3", "expected_qty": "10"}]})
     assert response.status_code == 200, response.text
     rows = response.json()
+    stale = c.post(f"/api/v1/coffee/direct-goods-receipts/{original['id']}/split", json={"lines": [{"line_id": line_id, "qty": "3", "expected_qty": "10"}]})
+    assert stale.status_code == 409
     assert len(rows) == 2 and all(row["status"] == "draft" for row in rows)
     assert all(row["purchase_source_id"] == original["purchase_source_id"] for row in rows)
     assert sum(float(row["lines"][0]["qty_received"]) for row in rows) == 10
@@ -529,5 +531,5 @@ def test_split_draft_receipt_preserves_quantities_amount_and_source(pg_client: T
     assert c.get(f"/api/v1/coffee/inventory/balances?entity_id={eid}").json() == []
     posted = c.post(f"/api/v1/coffee/direct-goods-receipts/{rows[0]['id']}/confirm")
     assert posted.status_code == 200, posted.text
-    blocked = c.post(f"/api/v1/coffee/direct-goods-receipts/{rows[0]['id']}/split", json={"lines": [{"line_id": rows[0]["lines"][0]["id"], "qty": "1"}]})
+    blocked = c.post(f"/api/v1/coffee/direct-goods-receipts/{rows[0]['id']}/split", json={"lines": [{"line_id": rows[0]["lines"][0]["id"], "qty": "1", "expected_qty": rows[0]["lines"][0]["qty_received"]}]})
     assert blocked.status_code == 409
