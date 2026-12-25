@@ -378,6 +378,36 @@ def update_direct_goods_receipt(
     if payload.source is not None:
         original_source_id = gr.purchase_source_id
         src, _ = get_or_create_purchase_source(db, entity_id=gr.entity_id, src_in=payload.source, actor=actor)
+        if src.id != original_source_id and original_source_id is not None:
+            active_linked = Decimal(
+                db.scalar(
+                    select(func.coalesce(func.sum(CoffeePurchaseFinanceLink.linked_amount), 0)).where(
+                        CoffeePurchaseFinanceLink.purchase_source_id == original_source_id,
+                        CoffeePurchaseFinanceLink.link_kind == "invoice",
+                        CoffeePurchaseFinanceLink.status == "active",
+                    )
+                ) or 0
+            )
+            if active_linked > Decimal("0"):
+                other_total = Decimal(
+                    db.scalar(
+                        select(func.coalesce(func.sum(GoodsReceiptLine.line_cost_total), 0))
+                        .join(GoodsReceipt, GoodsReceipt.id == GoodsReceiptLine.receipt_id)
+                        .where(
+                            GoodsReceipt.purchase_source_id == original_source_id,
+                            GoodsReceipt.id != gr.id,
+                            GoodsReceipt.entity_id == gr.entity_id,
+                            GoodsReceipt.po_id.is_(None),
+                            GoodsReceipt.status != "reversed",
+                        )
+                    ) or 0
+                )
+                if active_linked > other_total:
+                    raise AppError(
+                        "LINKED_INVOICE_EXCEEDS_PURCHASE",
+                        f"原采购订单已关联发票 ¥{quantize_money(active_linked)}，移出本入库单后剩余采购额 ¥{quantize_money(other_total)} 不足，请先解除或调整发票关联",
+                        status_code=409,
+                    )
         if src.id == original_source_id and "order_date" in payload.source.model_fields_set:
             previous_order_date = src.order_date
             if previous_order_date != payload.source.order_date:
@@ -394,6 +424,38 @@ def update_direct_goods_receipt(
         checked = _validate_receipt_lines(db, gr.entity_id, payload.lines, uom_map)
         for item, *_ in checked:
             inventory.check_receiving_warehouse(item, gr.warehouse_id)
+        if gr.purchase_source_id is not None:
+            active_linked = Decimal(
+                db.scalar(
+                    select(func.coalesce(func.sum(CoffeePurchaseFinanceLink.linked_amount), 0)).where(
+                        CoffeePurchaseFinanceLink.purchase_source_id == gr.purchase_source_id,
+                        CoffeePurchaseFinanceLink.link_kind == "invoice",
+                        CoffeePurchaseFinanceLink.status == "active",
+                    )
+                ) or 0
+            )
+            if active_linked > Decimal("0"):
+                other_total = Decimal(
+                    db.scalar(
+                        select(func.coalesce(func.sum(GoodsReceiptLine.line_cost_total), 0))
+                        .join(GoodsReceipt, GoodsReceipt.id == GoodsReceiptLine.receipt_id)
+                        .where(
+                            GoodsReceipt.purchase_source_id == gr.purchase_source_id,
+                            GoodsReceipt.id != gr.id,
+                            GoodsReceipt.entity_id == gr.entity_id,
+                            GoodsReceipt.po_id.is_(None),
+                            GoodsReceipt.status != "reversed",
+                        )
+                    ) or 0
+                )
+                new_receipt_total = sum((line_total for _, _, _, _, line_total, _ in checked), Decimal("0"))
+                new_source_total = quantize_money(other_total + new_receipt_total)
+                if active_linked > new_source_total:
+                    raise AppError(
+                        "LINKED_INVOICE_EXCEEDS_PURCHASE",
+                        f"该采购订单已关联发票 ¥{quantize_money(active_linked)}，修改后采购总额 ¥{new_source_total} 不足，请先调整或解除发票关联",
+                        status_code=409,
+                    )
         db.query(GoodsReceiptLine).where(GoodsReceiptLine.receipt_id == gr.id).delete()
         db.flush()
         for idx, (it, inv_type, qty, unit_cost, line_total, lnote) in enumerate(checked, 1):
@@ -908,15 +970,12 @@ def confirm_direct_goods_receipt(db: Session, receipt_id: int, actor: CurrentUse
     return serialize_direct_goods_receipts(db, [gr], actor=actor)[0]
 
 
-def reverse_direct_goods_receipt(
+def _reverse_direct_goods_receipt_stock(
     db: Session,
     receipt_id: int,
     reason: str,
     actor: CurrentUser,
-    *,
-    commit: bool = True,
-    return_to_draft: bool = False,
-) -> DirectGoodsReceiptOut | GoodsReceipt:
+) -> GoodsReceipt:
     gr = db.execute(
         select(GoodsReceipt)
         .where(GoodsReceipt.id == receipt_id)
@@ -926,8 +985,7 @@ def reverse_direct_goods_receipt(
     if not gr:
         raise AppError("RECEIPT_NOT_FOUND", "入库单不存在", status_code=404)
     require_direct_receipt(gr)
-    if gr.status == "reversed":
-        return serialize_direct_goods_receipts(db, [gr], actor=actor)[0]
+
     if gr.status != "posted":
         raise AppError("RECEIPT_NOT_POSTED", "仅已入库单据可执行冲销", status_code=409)
 
@@ -938,7 +996,7 @@ def reverse_direct_goods_receipt(
         raise AppError("RECEIPT_POSTED_TO_LEDGER", "入库单已关联会计凭证或应付，请先核对财务冲销", status_code=409)
     # A return removes an erroneous posting from its original stock period.
     # Its audit entry retains the actual time of the operation.
-    reverse_day = gr.receipt_date if return_to_draft else max(gr.receipt_date, date.today())
+    reverse_day = gr.receipt_date
     inventory._check_inventory_period(db, gr.entity_id, reverse_day)
     previous_reversal_id = db.scalar(select(func.max(InventoryMovement.id)).where(
         InventoryMovement.entity_id == gr.entity_id,
@@ -953,12 +1011,21 @@ def reverse_direct_goods_receipt(
         InventoryMovement.id > previous_reversal_id)).all()
     for wid in sorted({gr.warehouse_id, *(mv.warehouse_id for mv in used)}):
         inventory.lock_stock(db, gr.entity_id, wid)
+    parts_by_movement = {}
+    packaging_lots = {}
+    if used:
+        parts = db.scalars(select(FifoConsumption).where(
+            FifoConsumption.movement_id.in_([mv.id for mv in used]))).all()
+        for part in parts:
+            parts_by_movement.setdefault(part.movement_id, []).append(part)
+        packaging_lots = {lot.id: lot for lot in db.scalars(
+            select(InventoryLot).where(InventoryLot.id.in_({part.lot_id for part in parts}))).all()}
     for mv in used:
-        parts = db.scalars(select(FifoConsumption).where(FifoConsumption.movement_id == mv.id)).all()
+        parts = parts_by_movement.get(mv.id, [])
         if sum((part.qty_consumed for part in parts), Decimal("0")) != -mv.qty_delta:
             raise AppError("PACKAGING_LOT_MISMATCH", "耗材扣减记录不完整，无法冲销", status_code=409)
         for part in parts:
-            lot = db.get(InventoryLot, part.lot_id)
+            lot = packaging_lots.get(part.lot_id)
             if (not lot or lot.item_id != mv.item_id or lot.warehouse_id != mv.warehouse_id
                     or lot.entity_id != gr.entity_id or lot.remaining_qty + part.qty_consumed > lot.original_qty):
                 raise AppError("PACKAGING_LOT_MISMATCH", "耗材批次不一致，无法冲销", status_code=409)
@@ -1000,23 +1067,27 @@ def reverse_direct_goods_receipt(
     current_by_line = {mv.source_line_id: mv for mv in in_movements}
     if len(current_by_line) != len(lines) or len(in_movements) != len(lines):
         raise AppError("RECEIPT_MOVEMENT_MISMATCH", "原入库流水与明细不一致，请核对", status_code=409)
+    # Read stock balances and reversal keys once for the whole receipt.
+    balances = {(item_id, inventory_type): Decimal(qty) for item_id, inventory_type, qty in db.execute(
+        select(InventoryMovement.item_id, InventoryMovement.inventory_type,
+               func.coalesce(func.sum(InventoryMovement.qty_delta), 0))
+        .where(InventoryMovement.entity_id == gr.entity_id,
+               InventoryMovement.warehouse_id == gr.warehouse_id,
+               InventoryMovement.item_id.in_({ln.item_id for ln in lines}))
+        .group_by(InventoryMovement.item_id, InventoryMovement.inventory_type)).all()}
+    reverse_keys = {f"gr_rev:{gr.id}:{ln.id}:m{current_by_line[ln.id].id}"
+                    for ln in lines if ln.id in current_by_line}
+    existing_keys = set(db.scalars(select(InventoryMovement.idempotency_key).where(
+        InventoryMovement.idempotency_key.in_(reverse_keys))).all()) if reverse_keys else set()
+    next_number = None
     for ln in lines:
         original = current_by_line.get(ln.id)
         if (not original or original.item_id != ln.item_id or original.warehouse_id != gr.warehouse_id
                 or original.qty_delta != ln.qty_received or original.unit_cost != ln.unit_cost
                 or original.total_cost != ln.line_cost_total):
             raise AppError("RECEIPT_MOVEMENT_MISMATCH", "原入库流水与明细不一致，请核对", status_code=409)
-        on_hand = Decimal(
-            db.execute(
-                select(func.coalesce(func.sum(InventoryMovement.qty_delta), 0)).where(
-                    InventoryMovement.entity_id == gr.entity_id,
-                    InventoryMovement.warehouse_id == gr.warehouse_id,
-                    InventoryMovement.item_id == ln.item_id,
-                    InventoryMovement.inventory_type == ln.inventory_type_snapshot,
-                )
-            ).scalar_one()
-            or 0
-        )
+        balance_key = (ln.item_id, ln.inventory_type_snapshot)
+        on_hand = balances.get(balance_key, Decimal("0"))
         if on_hand < Decimal(ln.qty_received):
             raise AppError(
                 "INSUFFICIENT_STOCK_FOR_REVERSE",
@@ -1025,12 +1096,15 @@ def reverse_direct_goods_receipt(
             )
 
         idem_key = f"gr_rev:{gr.id}:{ln.id}:m{original.id}"
-        exists_rev = db.execute(
-            select(InventoryMovement).where(InventoryMovement.idempotency_key == idem_key)
-        ).scalar_one_or_none()
-        if exists_rev:
+        if idem_key in existing_keys:
             continue
-        mv_no = _next_doc_no(db, "MOV", reverse_day, InventoryMovement, "movement_no")
+        if next_number is None:
+            first_number = _next_doc_no(db, "MOV", reverse_day, InventoryMovement, "movement_no")
+            number_head, number_tail = first_number.rsplit("-", 1)
+            next_number = int(number_tail)
+        mv_no = f"{number_head}-{next_number:04d}"
+        next_number += 1
+        balances[balance_key] = on_hand - Decimal(ln.qty_received)
         db.add(
             InventoryMovement(
                 movement_no=mv_no,
@@ -1053,7 +1127,6 @@ def reverse_direct_goods_receipt(
                 created_by=actor.id,
             )
         )
-        db.flush()
 
     gr.status = "reversed"
     gr.reversed_by = actor.id
@@ -1070,18 +1143,16 @@ def reverse_direct_goods_receipt(
         after_snapshot={"receipt_no": gr.receipt_no, "reason": gr.reverse_reason, "reversed_issue_nos": reversed_issue_nos},
         ip_address=actor.ip_address,
     )
-    if not commit:
-        db.flush()
-        return gr
-    db.commit()
-    return serialize_direct_goods_receipts(db, [gr], actor=actor)[0]
+    # The caller must move this intermediate state to draft before committing.
+    db.flush()
+    return gr
 
 
 def return_direct_goods_receipt_to_draft(
     db: Session, receipt_id: int, reason: str, actor: CurrentUser, *, commit: bool = True,
 ) -> DirectGoodsReceiptOut | GoodsReceipt:
     """Reverse the active stock cycle and retain the original receipt and finance links."""
-    gr = reverse_direct_goods_receipt(db, receipt_id, reason, actor, commit=False, return_to_draft=True)
+    gr = _reverse_direct_goods_receipt_stock(db, receipt_id, reason, actor)
     if not isinstance(gr, GoodsReceipt) or gr.status != "reversed":
         raise AppError("RECEIPT_NOT_POSTED", "仅已入库单据可退回草稿", status_code=409)
     gr.status = "draft"
@@ -1958,11 +2029,12 @@ def import_erp_goods_receipts(
     import_skus = sorted({r.get("货品编号", "").strip() for r in raw_rows} - {""})
     items_by_sku = {}
     for start in range(0, len(import_skus), 1000):
-        items_by_sku.update({
-            item.sku_code: item for item in db.scalars(select(Item).where(
-                Item.entity_id == entity_id, Item.sku_code.in_(import_skus[start:start + 1000])
-            ))
-        })
+        item_query = select(Item).where(
+            Item.entity_id == entity_id, Item.sku_code.in_(import_skus[start:start + 1000])
+        )
+        if not dry_run:
+            item_query = item_query.with_for_update()
+        items_by_sku.update({item.sku_code: item for item in db.scalars(item_query)})
     for idx, r in enumerate(raw_rows, 2):
         if (r.get("币种") or r.get("currency") or "CNY").strip().upper() not in ("CNY", "人民币"):
             raise AppError("CNY_REQUIRED", f"第 {idx} 行非人民币", status_code=400)
@@ -2009,8 +2081,11 @@ def import_erp_goods_receipts(
     )
 
     sku_codes = {r.get("货品编号", "").strip() for r in raw_rows if r.get("货品编号", "").strip()}
-    for item in db.scalars(select(Item).where(Item.entity_id == entity_id, Item.sku_code.in_(sku_codes))):
-        inventory.check_receiving_warehouse(item, wh.id)
+    for item in items_by_sku.values():
+        # An unassigned item takes the warehouse selected for this import.
+        # Existing assignments remain protected from silent reassignment.
+        if item.logical_warehouse_id is not None:
+            inventory.check_receiving_warehouse(item, wh.id)
     existing_item_types = dict(
         db.execute(
             select(Item.sku_code, Item.item_type).where(
@@ -2233,6 +2308,8 @@ def import_erp_goods_receipts(
                 db.flush()
                 items_by_sku[sku] = it
 
+            if it.logical_warehouse_id is None:
+                it.logical_warehouse_id = wh.id
             inventory.check_receiving_warehouse(it, wh.id)
             dp = uom_map.get(it.uom_code, 0)
             qty = quantize_qty(qty_raw, decimal_places=dp)

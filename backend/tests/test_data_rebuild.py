@@ -185,6 +185,39 @@ def make_sales_batch(db, storage, entity, actor, token, *, verified_shipment=Fal
     assert coffee.sync_sales_ledger_from_imports(db, entity_id=entity.id, batch_ids=[batch.id], actor=actor).orders_created == 1
     return batch.id
 
+
+def test_sales_detail_warehouse_stock_uses_posted_movements(ctx):
+    db, storage, entity, actor = ctx
+    batch = make_sales_batch(db, storage, entity, actor, secrets.token_hex(5))
+    order = db.scalar(select(SalesOrderLedger).where(SalesOrderLedger.import_batch_id == batch))
+    line = db.scalar(select(SalesOrderLedgerLine).where(SalesOrderLedgerLine.sales_order_id == order.id))
+    item = db.get(Item, line.item_id)
+    sell = Warehouse(entity_id=entity.id, code="SELL", name="可售仓", is_sellable=True)
+    hold = Warehouse(entity_id=entity.id, code="HOLD", name="暂存仓", is_sellable=False)
+    db.add_all([sell, hold])
+    db.flush()
+    item.logical_warehouse_id = sell.id
+    for n, (warehouse, kind, qty) in enumerate([
+        (sell, "purchase_in", "10"), (sell, "outbound", "-4"),
+        (sell, "stocktake_gain", "1"), (hold, "purchase_in", "9"),
+    ]):
+        db.add(InventoryMovement(
+            movement_no=f"ST-{secrets.token_hex(6)}", entity_id=entity.id,
+            warehouse_id=warehouse.id, item_id=item.id, inventory_type="finished",
+            movement_date=date(2026, 3, 2), movement_type=kind, qty_delta=Decimal(qty),
+            created_by=actor.id,
+        ))
+    db.flush()
+    result = coffee.serialize_sales_orders(db, [order])[0].lines[0]
+    stock = {row.warehouse_id: row for row in result.warehouse_stock}
+    assert result.stock_warehouse_id == sell.id
+    assert Decimal(stock[sell.id].purchase_in_qty) == 10
+    assert Decimal(stock[sell.id].outbound_qty) == 4
+    assert Decimal(stock[sell.id].on_hand_qty) == 7
+    assert Decimal(result.available_qty) == Decimal(result.sellable_total_qty) == 7
+    assert Decimal(stock[hold.id].on_hand_qty) == 9
+    assert Decimal(stock[hold.id].available_qty) == 0
+
 @pytest.mark.parametrize("archived", [False, True])
 def test_sales_rebuild_only_selected_batch_and_dispatch_block(ctx, archived):
     db, storage, entity, actor = ctx

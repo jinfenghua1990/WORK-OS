@@ -277,6 +277,7 @@ def _run_cli(args: list[str], payload: dict[str, Any] | None = None, stdin_text:
             encoding="utf-8",
             timeout=15 if args == ["auth", "status"] else 90,
             env={**os.environ, "PYTHONUTF8": "1"},
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
         raw_out = (result.stdout or "").strip()
         if not raw_out:

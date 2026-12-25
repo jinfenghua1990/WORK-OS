@@ -27,7 +27,8 @@ def refresh(entity_id, destination):
         ]
         for command in commands:
             subprocess.run([sys.executable, *command], cwd=ROOT/'backend', check=True,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=600)
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=600,
+                           creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
         # Publish only after both read-only stages have completed successfully.
         for file in (source, vouchers, register):
             os.replace(file, destination/file.name)

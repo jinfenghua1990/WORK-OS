@@ -1,0 +1,248 @@
+"""Isolated SQLite regression tests for the 2026-12-25 logic audit fixes."""
+from __future__ import annotations
+
+from datetime import date, datetime, timezone
+from decimal import Decimal
+
+import pytest
+from sqlalchemy import BigInteger, create_engine
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.orm import sessionmaker
+
+from app.core.errors import AppError
+from app.modules.coffee.models import (
+    CoffeePurchaseFinanceLink,
+    GoodsReceipt,
+    GoodsReceiptLine,
+    Item,
+    PurchaseSource,
+    Warehouse,
+)
+from app.modules.coffee.receipt_service import update_direct_goods_receipt
+from app.modules.coffee.schemas import DirectGoodsReceiptLineIn, DirectGoodsReceiptUpdateRequest
+from app.modules.foundation.deps import CurrentUser
+from app.modules.foundation.models import AuditLog, BusinessLine, Currency, Entity, Party, Uom, User
+from app.modules.ledger.models import Account, AccountingPeriod, ApprovalRequest, JournalEntry, JournalLine
+from app.modules.ledger.schemas import JournalEntryCreateRequest, JournalLineIn
+from app.modules.ledger.service import create_journal_entry
+from app.modules.projects.models import ExhibitionContract, ExhibitionProject
+from app.modules.tax_integration.router import ContractMarkInvoicedIn, cloud_invoice_mark_contract_invoiced
+from app.modules.treasury.models import BankAccount, BankTransaction, Invoice, InvoiceTaxEvent
+from app.modules.treasury.schemas import BankTxAllocationIn, BankTxReclassifyRequest, InvoiceTaxCertChangeRequest
+from app.modules.treasury.service import (
+    _on_approve_tax_cert_change,
+    reclassify_bank_transaction,
+    submit_invoice_tax_cert_change,
+)
+
+
+@compiles(JSONB, "sqlite")
+def _compile_jsonb_sqlite(_type, _compiler, **_kw):
+    return "JSON"
+
+
+@compiles(BigInteger, "sqlite")
+def _compile_bigint_sqlite(_type, _compiler, **_kw):
+    return "INTEGER"
+
+
+def _make_session():
+    engine = create_engine("sqlite:///:memory:")
+    tables = [
+        Currency.__table__,
+        Uom.__table__,
+        Entity.__table__,
+        User.__table__,
+        BusinessLine.__table__,
+        Party.__table__,
+        AuditLog.__table__,
+        Account.__table__,
+        AccountingPeriod.__table__,
+        ApprovalRequest.__table__,
+        JournalEntry.__table__,
+        JournalLine.__table__,
+        BankAccount.__table__,
+        BankTransaction.__table__,
+        Invoice.__table__,
+        InvoiceTaxEvent.__table__,
+        Warehouse.__table__,
+        Item.__table__,
+        PurchaseSource.__table__,
+        GoodsReceipt.__table__,
+        GoodsReceiptLine.__table__,
+        CoffeePurchaseFinanceLink.__table__,
+        ExhibitionProject.__table__,
+        ExhibitionContract.__table__,
+    ]
+    for tbl in tables:
+        tbl.create(engine, checkfirst=True)
+    db = sessionmaker(bind=engine)()
+    db.add(Currency(code="CNY", name="人民币", symbol="¥", minor_unit=2))
+    db.add(Uom(code="PCS", name="个", decimal_places=0))
+    db.add(Entity(id=1, code="E1", name="主体一", base_currency="CNY"))
+    db.add(User(id=1, username="owner", password_hash="x", display_name="Owner"))
+    db.add(AccountingPeriod(id=1, entity_id=1, period_ym="2026-08", status="open"))
+    db.commit()
+    actor = CurrentUser(
+        id=1,
+        username="owner",
+        display_name="Owner",
+        email="owner@test.local",
+        roles=frozenset({"owner", "finance_approver", "finance_clerk"}),
+        ip_address="127.0.0.1",
+    )
+    return db, actor
+
+
+def test_manual_journal_rejects_parent_account_and_missing_required_party():
+    db, actor = _make_session()
+    db.add_all([
+        Account(id=10, code="5602", name="管理费用", category="expense", normal_side="debit", is_active=True),
+        Account(id=11, code="5602001", name="管理费用-办公费", category="expense", normal_side="debit", parent_code="5602", is_active=True),
+        Account(id=12, code="2202", name="应付账款", category="liability", normal_side="credit", requires_party=True, is_active=True),
+        Account(id=13, code="1001", name="库存现金", category="asset", normal_side="debit", is_active=True),
+    ])
+    db.commit()
+
+    # Non-leaf parent account 5602 rejected on manual entry
+    with pytest.raises(AppError) as exc1:
+        create_journal_entry(
+            db,
+            JournalEntryCreateRequest(
+                entity_id=1,
+                entry_date=date(2026, 8, 10),
+                entry_type="manual",
+                description="test parent",
+                lines=[
+                    JournalLineIn(account_id=10, currency_code="CNY", orig_debit=Decimal("100.00")),
+                    JournalLineIn(account_id=13, currency_code="CNY", orig_credit=Decimal("100.00")),
+                ],
+            ),
+            actor,
+        )
+    assert exc1.value.code == "ACCOUNT_NOT_LEAF"
+
+    # Missing required party on 2202 rejected on manual entry
+    with pytest.raises(AppError) as exc2:
+        create_journal_entry(
+            db,
+            JournalEntryCreateRequest(
+                entity_id=1,
+                entry_date=date(2026, 8, 10),
+                entry_type="manual",
+                description="test party",
+                lines=[
+                    JournalLineIn(account_id=11, currency_code="CNY", orig_debit=Decimal("100.00")),
+                    JournalLineIn(account_id=12, currency_code="CNY", orig_credit=Decimal("100.00")),
+                ],
+            ),
+            actor,
+        )
+    assert exc2.value.code == "PARTY_REQUIRED"
+
+
+def test_draft_receipt_edit_blocks_lowering_below_active_linked_invoices():
+    db, actor = _make_session()
+    db.add_all([
+        Warehouse(id=1, entity_id=1, code="WH1", name="主仓", is_active=True),
+        Item(id=1, entity_id=1, sku_code="HC-1", name="纸盒", item_type="consumable", uom_code="PCS", logical_warehouse_id=1, is_active=True),
+        PurchaseSource(id=10, entity_id=1, platform_code="1688", platform_order_no="ORD-1", currency_code="CNY", created_by=1),
+        GoodsReceipt(id=20, receipt_no="GR-1", entity_id=1, purchase_source_id=10, warehouse_id=1, receipt_date=date(2026, 8, 10), period_ym="2026-08", status="draft", created_by=1),
+        GoodsReceiptLine(id=30, receipt_id=20, line_no=1, item_id=1, sku_snapshot="HC-1", product_name_snapshot="纸盒", inventory_type_snapshot="consumable", uom_code="PCS", qty_received=Decimal("1000"), unit_cost=Decimal("1.4000"), line_cost_total=Decimal("1400.00")),
+        CoffeePurchaseFinanceLink(id=40, entity_id=1, purchase_source_id=10, link_kind="invoice", target_id=999, linked_amount=Decimal("1400.00"), match_mode="manual", match_basis="test", status="active", created_by=1, created_at=datetime.now(timezone.utc)),
+    ])
+    db.commit()
+
+    with pytest.raises(AppError) as exc:
+        update_direct_goods_receipt(
+            db,
+            20,
+            DirectGoodsReceiptUpdateRequest(
+                lines=[DirectGoodsReceiptLineIn(item_id=1, inventory_type="consumable", qty_received=Decimal("1000"), unit_cost=Decimal("1.0000"))]
+            ),
+            actor,
+        )
+    assert exc.value.code == "LINKED_INVOICE_EXCEEDS_PURCHASE"
+
+
+def test_tax_cert_transition_matrix_and_approval_conflict():
+    db, actor = _make_session()
+    inv_void = Invoice(
+        id=1, entity_id=1, invoice_no="INV-VOID", invoice_type="electronic_normal",
+        direction="input", issue_date=date(2026, 8, 5), period_ym="2026-08",
+        counterparty_name="S1", currency_code="CNY",
+        amount_excl_tax=Decimal("100.00"), tax_amount=Decimal("6.00"), total_amount=Decimal("106.00"),
+        base_amount_excl_tax=Decimal("100.00"), base_tax_amount=Decimal("6.00"), base_total_amount=Decimal("106.00"),
+        tax_status="void", is_red=False, source_key="t:1", created_by=1,
+    )
+    inv_pend = Invoice(
+        id=2, entity_id=1, invoice_no="INV-PEND", invoice_type="electronic_normal",
+        direction="input", issue_date=date(2026, 8, 5), period_ym="2026-08",
+        counterparty_name="S1", currency_code="CNY",
+        amount_excl_tax=Decimal("100.00"), tax_amount=Decimal("6.00"), total_amount=Decimal("106.00"),
+        base_amount_excl_tax=Decimal("100.00"), base_tax_amount=Decimal("6.00"), base_total_amount=Decimal("106.00"),
+        tax_status="pending", is_red=False, source_key="t:2", created_by=1,
+    )
+    db.add_all([inv_void, inv_pend])
+    db.commit()
+
+    with pytest.raises(AppError) as exc1:
+        submit_invoice_tax_cert_change(
+            db, 1, InvoiceTaxCertChangeRequest(to_status="verified_deductible", event_date=date(2026, 8, 10), tax_period_ym="2026-08"), actor
+        )
+    assert exc1.value.code == "INVALID_TAX_STATUS_TRANSITION"
+
+    req = submit_invoice_tax_cert_change(
+        db, 2, InvoiceTaxCertChangeRequest(to_status="verified_deductible", event_date=date(2026, 8, 10), tax_period_ym="2026-08"), actor
+    )
+    # Simulate concurrent status mutation before approval executes
+    inv_pend.tax_status = "non_deductible"
+    db.commit()
+    with pytest.raises(AppError) as exc2:
+        _on_approve_tax_cert_change(db, req, actor)
+    assert exc2.value.code == "TAX_STATUS_CONFLICT"
+
+
+def test_reclassify_bank_tx_requires_posted_suspense_journal():
+    db, actor = _make_session()
+    db.add_all([
+        Account(id=1, code="1002001", name="银行存款", category="asset", normal_side="debit", is_active=True),
+        Account(id=2, code="5602001", name="办公费", category="expense", normal_side="debit", is_active=True),
+        BankAccount(id=1, entity_id=1, account_code="BA1", account_name="基本户", bank_name="工行", currency_code="CNY", gl_account_id=1, is_active=True),
+        JournalEntry(id=50, entry_no="JE-50", entity_id=1, entry_date=date(2026, 8, 10), period_ym="2026-08", entry_type="auto", status="reversed", description="suspense", total_base_debit=Decimal("100.00"), total_base_credit=Decimal("100.00"), created_by=1),
+        BankTransaction(id=60, entity_id=1, bank_account_id=1, tx_date=date(2026, 8, 10), period_ym="2026-08", direction="out", amount=Decimal("100.00"), currency_code="CNY", claim_status="claimed_suspense", journal_entry_id=50, source_key="bt:60", created_by=1),
+    ])
+    db.commit()
+
+    with pytest.raises(AppError) as exc:
+        reclassify_bank_transaction(
+            db, 60, BankTxReclassifyRequest(allocations=[BankTxAllocationIn(account_id=2, amount=Decimal("100.00"))]), actor
+        )
+    assert exc.value.code == "SUSPENSE_JOURNAL_NOT_POSTED"
+
+
+def test_contract_mark_invoiced_guards_cancelled_and_amount_cap():
+    db, actor = _make_session()
+    db.add(BusinessLine(id=1, code="exhibition", name="会务项目", is_active=True))
+    db.flush()
+    db.add_all([
+        ExhibitionProject(id=1, entity_id=1, business_line_id=1, project_no="EX-1", name="展会一", project_type="meeting", created_by=1),
+        ExhibitionProject(id=2, entity_id=1, business_line_id=1, project_no="EX-2", name="展会二", project_type="meeting", created_by=1),
+        ExhibitionContract(id=10, project_id=1, contract_no="HT-10", name="已终止合同", direction="income", contract_role="income_main", gross_amount=Decimal("1000.00"), status="terminated", note="", created_by=1),
+        ExhibitionContract(id=11, project_id=2, contract_no="HT-11", name="有效合同", direction="income", contract_role="income_main", gross_amount=Decimal("1000.00"), status="signed", note="", created_by=1),
+    ])
+    db.commit()
+
+    with pytest.raises(AppError) as exc1:
+        cloud_invoice_mark_contract_invoiced(10, ContractMarkInvoicedIn(invoice_no="INV-1", amount="500.00"), db, actor)
+    assert exc1.value.code == "CONTRACT_CANCELLED"
+
+    res1 = cloud_invoice_mark_contract_invoiced(11, ContractMarkInvoicedIn(invoice_no="INV-1", amount="600.00"), db, actor)
+    assert res1["invoiced"] is True
+    assert "¥600.00" in res1["note"]
+
+    # Exceeding gross_amount (600 + 500 > 1000) is blocked
+    with pytest.raises(AppError) as exc2:
+        cloud_invoice_mark_contract_invoiced(11, ContractMarkInvoicedIn(invoice_no="INV-2", amount="500.00"), db, actor)
+    assert exc2.value.code == "CONTRACT_INVOICE_AMOUNT_EXCEEDED"

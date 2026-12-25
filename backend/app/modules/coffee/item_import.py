@@ -84,6 +84,8 @@ def import_archive(db, actor, data, filename, entity_id, item_type, uom_code, co
     units = list(db.scalars(select(Uom).where(Uom.is_active == True)))
     unit_names = {u.name: u.code for u in units}
     unit_codes = {u.code for u in units}
+    if "pcs" in unit_codes:
+        unit_names.setdefault("个", "pcs")
     type_labels = {"finished": "正品", "consumable": "耗材"}
     for row in rows:
         b,n,s = row["barcode"],row["name"],row["sku"]

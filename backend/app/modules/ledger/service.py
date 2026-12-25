@@ -8,6 +8,7 @@ from typing import Any
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from app.modules.ledger.account_codes import is_forbidden, FX_DIFFERENCE
@@ -167,11 +168,29 @@ def ensure_period_open(db: Session, entity_id: int, target_date: date) -> Accoun
         .with_for_update(read=True)
     ).scalar_one_or_none()
     if not period:
-        raise AppError(
-            "PERIOD_NOT_OPEN",
-            f"会计期间 {period_ym} 尚未开启，请先在「科目体系与期间」创建并开启该期间",
-            status_code=409,
-        )
+        # Missing periods are opened on first write, in the caller's transaction.
+        # The unique key handles concurrent first writes without reopening closed periods.
+        if db.get(Entity, entity_id) is None:
+            raise AppError("ENTITY_NOT_FOUND", f"主体 ID {entity_id} 不存在", status_code=404)
+        period_id = db.execute(
+            pg_insert(AccountingPeriod)
+            .values(entity_id=entity_id, period_ym=period_ym, status="open", is_opening=False)
+            .on_conflict_do_nothing(index_elements=["entity_id", "period_ym"])
+            .returning(AccountingPeriod.id)
+        ).scalar_one_or_none()
+        if period_id is not None:
+            write_audit_log(
+                db, actor_user_id=None, actor_username="system",
+                action="period.auto_open", resource_type="accounting_period", resource_id=period_id,
+                after_snapshot={"entity_id": entity_id, "period_ym": period_ym, "status": "open"},
+                flush=False,
+            )
+        period = db.execute(
+            select(AccountingPeriod).where(
+                AccountingPeriod.entity_id == entity_id,
+                AccountingPeriod.period_ym == period_ym,
+            ).with_for_update(read=True)
+        ).scalar_one()
     if period.status == "closed":
         raise AppError(
             "PERIOD_CLOSED",
@@ -426,6 +445,7 @@ def _build_journal_lines_models(
     entity: Entity,
     base_minor: int,
     lines_in: list[JournalLineIn],
+    enforce_postable: bool = False,
 ) -> tuple[list[JournalLine], Decimal, Decimal]:
     currencies = _get_currency_map(db)
     acc_ids = {ln.account_id for ln in lines_in}
@@ -457,6 +477,19 @@ def _build_journal_lines_models(
             if proj is not None and proj.entity_id != entity.id:
                 raise AppError("PROJECT_ENTITY_MISMATCH", f"项目 ID {pid} 不属于当前经营主体", status_code=409)
 
+    non_leaf_codes: set[str] = set()
+    if enforce_postable:
+        non_leaf_codes = {
+            c
+            for c in db.scalars(
+                select(Account.parent_code).where(
+                    Account.parent_code.is_not(None),
+                    Account.is_active.is_(True),
+                )
+            ).all()
+            if c
+        }
+
     zero_base = quantize_money("0", minor_unit=base_minor)
     total_base_debit = zero_base
     total_base_credit = zero_base
@@ -468,6 +501,31 @@ def _build_journal_lines_models(
             raise AppError("INVALID_ACCOUNT_STANDARD", f"科目 {acc.code} 不符合当前准则", status_code=409)
         if not acc.is_active:
             raise AppError("ACCOUNT_INACTIVE", f"第 {idx} 行会计科目 {acc.code} ({acc.name}) 已停用", status_code=400)
+        if enforce_postable:
+            if acc.code in non_leaf_codes:
+                raise AppError(
+                    "ACCOUNT_NOT_LEAF",
+                    f"第 {idx} 行会计科目 {acc.code} ({acc.name}) 为父级科目，请选择末级明细科目记账",
+                    status_code=400,
+                )
+            if acc.requires_party and ln.party_id is None:
+                raise AppError(
+                    "PARTY_REQUIRED",
+                    f"第 {idx} 行会计科目 {acc.code} ({acc.name}) 要求填写往来单位",
+                    status_code=400,
+                )
+            if acc.requires_business_line and ln.business_line_id is None:
+                raise AppError(
+                    "BUSINESS_LINE_REQUIRED",
+                    f"第 {idx} 行会计科目 {acc.code} ({acc.name}) 要求填写所属业务线",
+                    status_code=400,
+                )
+            if acc.requires_project and ln.project_id is None:
+                raise AppError(
+                    "PROJECT_REQUIRED",
+                    f"第 {idx} 行会计科目 {acc.code} ({acc.name}) 要求填写所属项目",
+                    status_code=400,
+                )
         curr = ln.currency_code.strip().upper()
         if curr != "CNY":
             raise AppError("CNY_REQUIRED", "仅支持人民币 CNY", status_code=400)
@@ -574,8 +632,12 @@ def create_journal_entry(
         if not ef:
             raise AppError("EVIDENCE_NOT_FOUND", f"挂接原件 ID {payload.evidence_file_id} 不存在", status_code=404)
 
+    enforce_postable = (
+        payload.entry_type in {"manual", "adjustment"}
+        and not str(payload.source_type or "").startswith("lemon_backfill:")
+    )
     built_lines, total_debit, total_credit = _build_journal_lines_models(
-        db, entity=entity, base_minor=base_minor, lines_in=payload.lines
+        db, entity=entity, base_minor=base_minor, lines_in=payload.lines, enforce_postable=enforce_postable
     )
 
     if auto_post:

@@ -999,6 +999,10 @@ def preview_monthly_bookkeep(
             FROM invoices i
             WHERE i.entity_id = :entity_id
               AND i.tax_status IS DISTINCT FROM 'void'
+              AND NOT EXISTS (
+                SELECT 1 FROM personal_advance_items pai
+                WHERE pai.invoice_id = i.id AND pai.is_active_binding IS TRUE
+              )
               AND (i.journal_entry_id IS NULL OR EXISTS (
                 SELECT 1 FROM journal_entries je WHERE je.id=i.journal_entry_id
                 AND je.entity_id=:entity_id AND starts_with(je.idempotency_key, :prefix)))
@@ -1008,6 +1012,49 @@ def preview_monthly_bookkeep(
         ),
         {"entity_id": entity_id, "start": start, "end": end, "prefix": prefix},
     ).mappings().all()
+
+    # Guard against double-booking historical invoices already attributed in LemonCloud subject snapshot
+    if inv_rows:
+        from app.modules.foundation.models import Entity as _Entity
+        from app.modules.ledger.historical_subject_snapshot import read_subject_snapshot
+        _owner_ent = db.get(_Entity, entity_id)
+        _snap = None
+        if _owner_ent is not None:
+            try:
+                _snap = read_subject_snapshot(entity_id, _owner_ent.name, db=db)
+            except (ValueError, OSError):
+                _snap = None
+        if _snap and isinstance(_snap.get("invoices"), list):
+            _snap_booked_ids: set[int] = set()
+            _by_id = {int(r["id"]): r for r in inv_rows}
+            for _sr in _snap["invoices"]:
+                _lid = _sr.get("local_id")
+                if _lid is None:
+                    continue
+                _inv_r = _by_id.get(int(_lid))
+                if not _inv_r:
+                    continue
+                if _inv_r["invoice_no"] != _sr.get("number") or _inv_r["direction"] != _sr.get("direction"):
+                    continue
+                if _sr.get("voucher_context") or _sr.get("group_match"):
+                    _snap_booked_ids.add(int(_lid))
+            if _snap_booked_ids:
+                _kept = []
+                for _r in inv_rows:
+                    if int(_r["id"]) in _snap_booked_ids:
+                        skipped_invoices.append(
+                            {
+                                "invoice_id": int(_r["id"]),
+                                "invoice_no": _r["invoice_no"],
+                                "direction": _r["direction"],
+                                "counterparty": _r["counterparty_name"],
+                                "total_amount": str(_r["total_amount"]),
+                                "reason": "历史柠檬云快照已关联记账凭证，跳过防重",
+                            }
+                        )
+                    else:
+                        _kept.append(_r)
+                inv_rows = _kept
 
     inv_ids = [int(r["id"]) for r in inv_rows]
     inv_items: dict[int, list[str]] = defaultdict(list)

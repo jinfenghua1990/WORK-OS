@@ -20,6 +20,7 @@ def _invoke(path, args, stdin=None):
             [sys.executable, str(path), *args], input=stdin, capture_output=True,
             text=True, encoding="utf-8", timeout=180,
             env={**os.environ, "PYTHONUTF8": "1"},
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
         data = json.loads(result.stdout)
         if not isinstance(data, dict):

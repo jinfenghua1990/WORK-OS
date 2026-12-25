@@ -6,7 +6,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.cache import get_or_set
@@ -54,6 +54,7 @@ from app.modules.coffee.schemas import (
     SalesOrderCreateRequest,
     SalesOrderLedgerOut,
     SalesOrderLineOut,
+    SalesWarehouseStockOut,
     SalesSyncResultOut,
     StockSummaryRowOut,
     StocktakeCreateRequest,
@@ -1521,6 +1522,38 @@ def sync_item_packaging_bom_from_archive(db: Session, item: Item, actor: Current
     return created
 
 
+def bulk_item_warehouse(db, payload, actor):
+    ids = {entry.id: entry.updated_at for entry in payload.items}
+    if len(ids) != len(payload.items):
+        raise AppError("DUPLICATE_ITEM", "货品选择重复", status_code=422)
+    db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended("coffee:item-import:" + str(payload.entity_id), 0))))
+    validate_item_warehouse(db, payload.entity_id, payload.warehouse_id)
+    rows = list(db.scalars(select(Item).where(
+        Item.entity_id == payload.entity_id, Item.id.in_(ids), Item.is_active.is_(True)
+    ).order_by(Item.id).with_for_update()))
+    if len(rows) != len(ids):
+        raise AppError("ITEM_NOT_FOUND", "部分货品不存在或已停用，请刷新后重试", status_code=404)
+    if any(item.updated_at != ids[item.id] for item in rows):
+        raise AppError("ITEM_CHANGED", "部分档案已被修改，请刷新后重试", status_code=409)
+    changed_at = datetime.now(timezone.utc)
+    for item in rows:
+        if item.logical_warehouse_id == payload.warehouse_id:
+            continue
+        before = item.logical_warehouse_id
+        item.logical_warehouse_id = payload.warehouse_id
+        item.updated_at = changed_at
+        write_audit_log(db, actor_user_id=actor.id, actor_username=actor.username,
+                        action="coffee.item.warehouse.bulk", resource_type="item", resource_id=item.id,
+                        before_snapshot={"logical_warehouse_id": before},
+                        after_snapshot={"logical_warehouse_id": payload.warehouse_id},
+                        ip_address=actor.ip_address, flush=False)
+    db.flush()
+    result = [{"id": item.id, "logical_warehouse_id": item.logical_warehouse_id,
+               "updated_at": item.updated_at.isoformat()} for item in rows]
+    db.commit()
+    return {"items": result}
+
+
 def edit_item(db, item_id, payload, actor):
     db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended("coffee:item-import:" + str(payload.entity_id), 0))))
     item = db.scalar(select(Item).where(Item.id == item_id, Item.entity_id == payload.entity_id,
@@ -1854,11 +1887,31 @@ OUTBOUND_COLUMNS = ("实际出库数量", "实际发货数量", "出库数量", 
 
 
 def sales_dispatch_qty(order, line):
-    # A sales quantity or completed order is not proof of shipment. Explicit zero stays zero.
     actual = line.actual_outbound_qty or Decimal("0")
+    if not actual and getattr(order, "source_system", None) == "sales_ledger_31":
+        actual = line.qty
     if actual < 0 or actual > line.qty:
         raise AppError("INVALID_OUTBOUND_QTY", f"{order.order_no} 第 {line.line_no} 行实发数量超出范围", status_code=409)
     return actual
+
+
+# ERP warehouse aliases are scoped to the entity's active sellable warehouses.
+def resolve_sales_warehouse(order, warehouses):
+    raw = str((order.raw_31_json or {}).get("发货仓库") or "").strip()
+    alias = {"常州-示范仓": "B2C-常州仓"}
+    name = alias.get(raw, raw)
+    matches = [w.id for w in warehouses if w.entity_id == order.entity_id and w.is_active and w.is_sellable and w.name == name]
+    return matches[0] if len(matches) == 1 else None
+
+
+def sales_dispatch_date(order, requested_date=None, explicit=False):
+    if order.ship_date:
+        return order.ship_date
+    if order.source_system == "sales_ledger_31":
+        raw = order.raw_31_json or {}
+        sale_date = _parse_iso_date(str(raw.get("实际销售日期") or raw.get("销售日期") or ""))
+        return sale_date or order.pay_date or order.order_date
+    return requested_date if explicit else None
 
 
 def _classify_order_dispatch_status(raw_status: str) -> str:
@@ -2291,6 +2344,8 @@ def dispatch_sales_orders(
     db: Session,
     payload: SalesDispatchBatchRequest,
     actor: CurrentUser,
+    *,
+    inventory_only: bool = False,
 ) -> SalesDispatchBatchResultOut:
     """Execute FIFO/PO-cost outbound for valid sales orders (supports negative stock outbound; skips cancelled)."""
     entity, base_minor = _get_entity_and_minor(db, payload.entity_id)
@@ -2338,11 +2393,11 @@ def dispatch_sales_orders(
 
         for so in pending_orders:
             so_lines = lines_by_order.get(so.id, [])
-            disp_date = so.ship_date or (payload.dispatch_date if payload.sales_order_ids or payload.use_order_quantity else None)
+            disp_date = sales_dispatch_date(so, payload.dispatch_date, bool(payload.sales_order_ids or payload.use_order_quantity))
             if not disp_date:
                 continue
             for ln in so_lines:
-                raw_q = ln.actual_outbound_qty if ln.actual_outbound_qty else (ln.qty if payload.use_order_quantity else None)
+                raw_q = sales_dispatch_qty(so, ln) or (ln.qty if payload.use_order_quantity else None)
                 if not raw_q:
                     continue
                 if so.order_status and "取消" in so.order_status:
@@ -2444,7 +2499,7 @@ def dispatch_sales_orders(
         lines = db.execute(
             select(SalesOrderLedgerLine).where(SalesOrderLedgerLine.sales_order_id == so.id).order_by(SalesOrderLedgerLine.line_no)
         ).scalars().all()
-        if payload.use_order_quantity:
+        if payload.use_order_quantity or so.source_system == "sales_ledger_31":
             for line in lines:
                 if not line.actual_outbound_qty:
                     line.actual_outbound_qty = line.qty
@@ -2456,8 +2511,8 @@ def dispatch_sales_orders(
                                status_code=409)
             skipped_cnt += 1
             continue
-        # For unattended batches, only a recorded shipment date is authoritative.
-        disp_date = so.ship_date or (payload.dispatch_date if payload.sales_order_ids or payload.use_order_quantity else None)
+        # ERP sales ledger uses its sales date when shipment date is absent.
+        disp_date = sales_dispatch_date(so, payload.dispatch_date, bool(payload.sales_order_ids or payload.use_order_quantity))
         if not disp_date:
             if payload.sales_order_ids:
                 raise AppError("SALES_DISPATCH_DATE_REQUIRED", f"销售单 {so.order_no} 缺少实际出库日期", status_code=409)
@@ -2472,7 +2527,7 @@ def dispatch_sales_orders(
         )
         # Allow supply-chain FIFO inventory deduction for historical closed periods without writing GL into closed periods.
         post_gl_for_order = True
-        if period and period.status == "closed":
+        if inventory_only or (period and period.status == "closed"):
             post_gl_for_order = False
         else:
             ledger_service.ensure_period_open(db, entity.id, disp_date)
@@ -2735,6 +2790,8 @@ def sales_order_source_fields(db: Session, order_ids: list[int]) -> dict:
 
 
 def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[SalesOrderLedgerOut]:
+    sales_warehouses = db.scalars(select(Warehouse).where(Warehouse.entity_id.in_({r.entity_id for r in rows}))).all() if rows else []
+
     if not rows:
         return []
     so_ids = [r.id for r in rows]
@@ -2796,6 +2853,53 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
     item_ids = {ln.item_id for ln in lines if ln.item_id}
     items = {it.id: it for it in db.execute(select(Item).where(Item.id.in_(item_ids))).scalars().all()} if item_ids else {}
     uom_map = _get_uom_map(db)
+    # Inventory is derived from posted stock movements, including reversals and
+    # transfers. Draft purchases and pending sales do not change on-hand stock.
+    entity_ids = {r.entity_id for r in rows}
+    order_entities = {r.id: r.entity_id for r in rows}
+    warehouses = {w.id: w for w in db.execute(select(Warehouse).where(Warehouse.entity_id.in_(entity_ids))).scalars()} if item_ids else {}
+    stock_rows = db.execute(
+        select(InventoryMovement.entity_id, InventoryMovement.item_id, InventoryMovement.warehouse_id,
+               func.sum(case((InventoryMovement.movement_type == "purchase_in", InventoryMovement.qty_delta), else_=0)),
+               func.sum(case((InventoryMovement.movement_type == "outbound", -InventoryMovement.qty_delta), else_=0)),
+               func.sum(InventoryMovement.qty_delta))
+        .where(InventoryMovement.entity_id.in_(entity_ids), InventoryMovement.item_id.in_(item_ids))
+        .group_by(InventoryMovement.entity_id, InventoryMovement.item_id, InventoryMovement.warehouse_id)
+    ).all() if item_ids else []
+    stock_by_item: dict[tuple[int, int], dict[int, tuple[Decimal, Decimal, Decimal]]] = {}
+    for eid, iid, wid, purchase, outbound, on_hand in stock_rows:
+        if wid in warehouses and warehouses[wid].entity_id == eid:
+            stock_by_item.setdefault((eid, iid), {})[wid] = (purchase, outbound, on_hand)
+
+    def line_stock(order_id, item_id):
+        item = items.get(item_id)
+        if not item or item.entity_id != order_entities.get(order_id):
+            return {}
+        dispatch = dispatch_facts.get(order_id)
+        wid = dispatch.warehouse_id if dispatch else item.logical_warehouse_id
+        wh = warehouses.get(wid)
+        if not wh or wh.entity_id != item.entity_id:
+            wid, wh = None, None
+        balances = stock_by_item.get((item.entity_id, item.id), {})
+        ids = set(balances) | ({wid} if wid is not None else set())
+        dp = uom_map.get(item.uom_code, 4)
+        fmt = lambda value: str(quantize_qty(value, decimal_places=dp))
+        result = []
+        for stock_wid in sorted(ids):
+            warehouse = warehouses[stock_wid]
+            purchase, outbound, on_hand = balances.get(stock_wid, (Decimal(0), Decimal(0), Decimal(0)))
+            sellable = warehouse.is_active and warehouse.is_sellable
+            result.append(SalesWarehouseStockOut(
+                warehouse_id=stock_wid, warehouse_name=warehouse.name, sellable=sellable,
+                purchase_in_qty=fmt(purchase), outbound_qty=fmt(outbound), on_hand_qty=fmt(on_hand),
+                available_qty=fmt(max(Decimal(0), on_hand) if sellable else Decimal(0)),
+            ))
+        selected = next((r for r in result if r.warehouse_id == wid), None)
+        total = sum((max(Decimal(0), q[2]) for k, q in balances.items()
+                     if warehouses[k].is_active and warehouses[k].is_sellable), Decimal(0))
+        return dict(stock_warehouse_id=wid, stock_warehouse_name=wh.name if wh else None,
+                    available_qty=selected.available_qty if selected else None,
+                    sellable_total_qty=fmt(total), warehouse_stock=result)
 
     lines_map: dict[int, list[SalesOrderLineOut]] = {}
     totals_map: dict[int, dict[str, Decimal | int]] = {}
@@ -2843,6 +2947,7 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
                 gross_profit=str(quantize_money(gross_profit, minor_unit=2)) if gross_profit is not None else None,
                 gross_margin=str(quantize_price(gross_margin)) if gross_margin is not None else None,
                 outbound_details=movement_details.get(key, []) if not ambiguous else [],
+                **line_stock(ln.sales_order_id, ln.item_id),
             )
         )
         totals = totals_map.setdefault(ln.sales_order_id, {"qty": Decimal("0"), "outbound": Decimal("0"), "sku": set(), "cost": Decimal("0"), "profit": Decimal("0"), "complete": True, "cost_complete": True, "error": False})
@@ -2865,6 +2970,7 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
     return [
         SalesOrderLedgerOut(
             source_fields={k: (r.raw_31_json or {})[k] for k in SALES_SOURCE_ORDER_FIELDS if k in (r.raw_31_json or {})},
+            dispatch_warehouse_id=resolve_sales_warehouse(r, sales_warehouses),
             id=r.id,
             entity_id=r.entity_id,
             order_no=r.order_no,

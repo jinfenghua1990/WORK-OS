@@ -52,7 +52,7 @@ from app.modules.coffee.schemas import (
     InventoryLotOut,
     InventoryMovementOut,
     InventoryOutboundRequest,
-    ItemCreateRequest, ItemEditRequest,
+    ItemCreateRequest, ItemEditRequest, BulkItemWarehouseRequest,
     ItemExternalMappingCreateRequest,
     ItemExternalMappingOut,
     ItemOut,
@@ -235,6 +235,14 @@ def create_item(
     it = service.create_item(db, payload, actor)
     invalidate_cache("coffee:items")
     return service.serialize_items(db, [it])[0]
+
+
+@router.post("/items/warehouse/bulk")
+def bulk_item_warehouse(payload: BulkItemWarehouseRequest, db: Session = Depends(get_db),
+                       actor: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES))):
+    result = service.bulk_item_warehouse(db, payload, actor)
+    invalidate_cache("coffee:items")
+    return result
 
 
 @router.patch("/items/{item_id}", response_model=ItemOut)

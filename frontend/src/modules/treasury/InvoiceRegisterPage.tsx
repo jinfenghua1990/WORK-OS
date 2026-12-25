@@ -710,7 +710,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
       )}
       </SplitDetailLayout>
     </div>
-    {traceInvoice && <CoffeeInvoiceOrderLinks invoice={data.items.find(item=>item.id===traceInvoice.id) ?? traceInvoice} onClose={()=>setTraceInvoice(null)} />}
+    {traceInvoice && <CoffeeInvoiceOrderLinks invoice={data.items.find(item=>item.id===traceInvoice.id) ?? traceInvoice} canRelease={currentUser.roles.some(role=>["owner", "finance_approver", "finance_clerk"].includes(role))} onReleased={()=>{setReload(v=>v+1); onNotify("已取消发票与订单关联");}} onClose={()=>setTraceInvoice(null)} />}
     <Modal centered open={uploadOpen} title={`导入${title}`} width={1100}
       onCancel={()=>{if(!uploading)setUploadOpen(false)}} closable={!uploading} maskClosable={!uploading}
       footer={<Space><Button disabled={uploading} onClick={()=>setUploadOpen(false)}>关闭</Button>

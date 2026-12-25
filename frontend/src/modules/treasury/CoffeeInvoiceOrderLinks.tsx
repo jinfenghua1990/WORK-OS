@@ -1,4 +1,4 @@
-import { Alert, Modal, Space, Table, Tag } from "antd";
+import { Alert, Button, Input, Modal, Space, Table, Tag } from "antd";
 import { useEffect, useMemo, useState } from "react";
 import { coffeeReceiptApi, type FinanceReconciliationDetailDTO } from "../../shared/api/coffee";
 import type { InvoiceDTO } from "../../shared/api/l3";
@@ -12,11 +12,24 @@ const paymentStatus: Record<string, string> = {
 const linkKind: Record<string, string> = { bank_tx: "银行流水", personal_advance: "个人垫付", operating_expense: "费用 / 报销" };
 const platform: Record<string, string> = { taobao: "淘宝", pdd: "拼多多", "1688": "1688", jd: "京东", other: "其他" };
 
-export function CoffeeInvoiceOrderLinks({ invoice, onClose }: { invoice: InvoiceDTO | null; onClose: () => void }) {
+export function CoffeeInvoiceOrderLinks({ invoice, onClose, canRelease, onReleased }: { invoice: InvoiceDTO | null; onClose: () => void; canRelease: boolean; onReleased: () => void }) {
   const orders = invoice?.coffee_order_links ?? [];
   const sourceKey = useMemo(() => [...new Set(orders.map(order => order.source_id))].sort((a,b)=>a-b).join(","), [orders]);
   const [rows, setRows] = useState<Trace[]>([]);
   const [loading, setLoading] = useState(false);
+  const [releaseOrder, setReleaseOrder] = useState<OrderLink | null>(null);
+  const [reason, setReason] = useState("");
+  const [releasing, setReleasing] = useState(false);
+  const [releaseError, setReleaseError] = useState("");
+  const release = async () => {
+    if (!releaseOrder || !reason.trim() || releasing) return;
+    setReleasing(true); setReleaseError("");
+    try {
+      await coffeeReceiptApi.releaseFinanceLink(releaseOrder.source_id, releaseOrder.link_id, reason.trim());
+      setReleaseOrder(null); setReason(""); onReleased(); onClose();
+    } catch (error) { setReleaseError(error instanceof Error ? error.message : "取消关联失败"); }
+    finally { setReleasing(false); }
+  };
 
   useEffect(() => {
     if (!invoice || !sourceKey) { setRows([]); return; }
@@ -39,7 +52,13 @@ export function CoffeeInvoiceOrderLinks({ invoice, onClose }: { invoice: Invoice
       { title: "供应商", dataIndex: "supplier_name", ellipsis: true, render: (v: string) => v || "—" },
       { title: "本票关联金额", dataIndex: "amount", align: "right", width: 130, render: (v: string | null) => v === null ? "待核实" : `¥${Number(v).toFixed(2)}` },
       { title: "关联状态", dataIndex: "status", width: 100, render: (v: string) => <Tag color={v === "active" ? "green" : "orange"}>{v === "active" ? "已关联" : "待确认"}</Tag> },
+      ...(canRelease ? [{ title: "操作", width: 100, render: (_: unknown, row: OrderLink) => <Button type="link" danger size="small" onClick={() => { setReleaseOrder(row); setReason(""); setReleaseError(""); }}>取消关联</Button> }] : []),
     ]} />
+    <Modal open={!!releaseOrder} title="取消发票与采购订单关联" onCancel={() => !releasing && setReleaseOrder(null)} onOk={() => void release()} confirmLoading={releasing} okText="确认取消关联" cancelText="返回" okButtonProps={{ danger: true, disabled: !reason.trim() }}>
+      <p>仅解除此发票与所选订单的关联，保留发票原件。已关联过账凭证的发票须先按财务流程处理。</p>
+      {releaseError && <Alert type="error" showIcon message={releaseError} />}
+      <Input.TextArea rows={3} value={reason} onChange={e => setReason(e.target.value)} placeholder="填写取消原因（记录审计日志）" />
+    </Modal>
     {orders.length > 0 && <div style={{ marginTop: 14 }}>
       <strong>订单付款及垫付记录</strong>
       {loading && <p>正在读取付款关联…</p>}
