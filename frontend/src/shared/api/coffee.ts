@@ -243,6 +243,11 @@ export interface B2BQuote {
 }
 
 export const coffeeApi = {
+  salesSourceFields: (ids: number[], signal?: AbortSignal) => {
+    const query = new URLSearchParams();
+    ids.forEach(id => query.append("order_ids", String(id)));
+    return req<Record<number, SalesSourceFields>>(`/api/v1/coffee/sales-orders/source-fields?${query}`, { signal });
+  },
   b2bQuotes: () => req<{ total: number; items: B2BQuote[] }>("/api/v1/coffee/b2b/quotations?limit=100"),
   saveB2BQuote: (payload: object, id?: number) => req<B2BQuote>(
     "/api/v1/coffee/b2b/quotations" + (id ? "/" + id : ""),
@@ -404,6 +409,11 @@ export const coffeeApi = {
     ),
 };
 
+export interface SalesSourceFields {
+  order: Record<string, string | number | null>;
+  lines: Record<number, Record<string, string | number | null>>;
+}
+
 export interface SalesOrderLineDTO {
   id: number;
   line_no: number;
@@ -440,6 +450,7 @@ export interface SalesDispatchDTO {
 }
 
 export interface SalesOrderLedgerDTO {
+  source_fields?: Record<string, string | number | null>;
   id: number;
   entity_id: number;
   order_no: string;

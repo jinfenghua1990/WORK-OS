@@ -502,6 +502,16 @@ def confirm_stocktake(
 # Stage 5: 31-Column Sales Order Ledger & FIFO Dispatches
 # ---------------------------------------------------------------------------
 
+@router.get("/sales-orders/source-fields")
+def sales_order_source_fields(
+    order_ids: list[int] = Query(default=[]),
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(get_current_user),
+) -> dict:
+    if len(order_ids) > 200:
+        raise AppError("TOO_MANY_ORDERS", "每次最多读取 200 个订单的原始字段", status_code=422)
+    return service.sales_order_source_fields(db, order_ids)
+
 @router.get("/sales-orders", response_model=list[SalesOrderLedgerOut])
 def list_sales_orders(
     entity_id: int | None = None,

@@ -42,7 +42,7 @@ class Settings(BaseSettings):
     lemonclaw_invoice_eiscid: str | None = None
 
     database_url: str = Field(...)
-    db_provider: Literal["supabase", "self_hosted"] = "supabase"
+    db_provider: Literal["supabase", "self_hosted", "neon"] = "supabase"
     test_database_url: str | None = None
     # Defaults match SQLAlchemy's existing pool behavior.
     db_pool_size: int = Field(default=5, ge=1, le=50)

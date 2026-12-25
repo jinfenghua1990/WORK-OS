@@ -1,5 +1,9 @@
 # WORK-OS 开发规范
 
+## 当前目标架构
+
+正式环境使用 Neon 单 PostgreSQL 数据库和 Cloudflare R2。业务及原始解析行存入同一数据库，原文件继续存入 R2。Neon 目标由 deployment_targets.py 校验。Supabase 两个旧库保留，未经授权不得删除。此次切换不迁移历史业务数据。以下历史双库规范仅用于维护旧数据和历史记录，涉及正式目标时以本节为准。
+
 所有后续开发必须遵守 [系统架构冻结规范 §5：双 Supabase 数据库架构](docs/01-ARCHITECTURE.md#5-双-supabase-数据库架构2026-12-13-冻结后续开发强制遵守)、[数据库设计](docs/02-DATABASE-DESIGN.md) 和 [业务与财务核心规则](docs/03-BUSINESS-RULES.md)。
 
 - 正式项目绑定必须按架构规范 §5 的项目 ID 校验：Business = `moltgkfigzzpnpcbhmxt`（WORK-OS-Production-Business）；Originals = `zkklsljbsnxxdjaydbxt`（WORK-OS-Production-Originals）。禁止混用或使用此前绑定的 Supabase 项目；不得擅自删除旧库。

@@ -1,0 +1,160 @@
+name: Sync 4 Team Accounts to Neon
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sync-users:
+    runs-on: ubuntu-24.04
+    environment: production
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install psycopg
+        run: python -m pip install --disable-pip-version-check "psycopg[binary]" sqlalchemy
+      - name: Sync 4 real accounts from Supabase to Neon
+        env:
+          SRC_DATABASE_URL: ${{ secrets.SUPABASE_BUSINESS_DATABASE_URL }}
+          DST_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+        run: |
+          python - <<'PY'
+          import os
+          from sqlalchemy import create_engine, text
+
+          def normalize_url(url: str) -> str:
+              if url.startswith("postgres://"):
+                  return "postgresql+psycopg://" + url[len("postgres://"):]
+              if url.startswith("postgresql://") and "+psycopg" not in url:
+                  return "postgresql+psycopg://" + url[len("postgresql://"):]
+              return url.replace("/opt/work-os/certs/supabase-ca.crt", "system")
+
+          TARGET_USERS = ("jinfenghua", "panchao", "kouwei", "璋烽搧閿?)
+          src = create_engine(normalize_url(os.environ["SRC_DATABASE_URL"]), hide_parameters=True)
+          dst = create_engine(normalize_url(os.environ["DST_DATABASE_URL"]), hide_parameters=True)
+
+          try:
+              with src.connect() as sc:
+                  src_rows = sc.execute(
+                      text("""
+                          SELECT username, display_name, email, phone, password_hash, is_active
+                          FROM users
+                          WHERE username = ANY(:names)
+                          ORDER BY id
+                      """),
+                      {"names": list(TARGET_USERS)},
+                  ).mappings().all()
+              if len(src_rows) != 4:
+                  raise SystemExit(f"Expected 4 source users, found {len(src_rows)}")
+
+              with dst.begin() as dc:
+                  owner_role_id = dc.execute(
+                      text("SELECT id FROM roles WHERE code = 'owner'")
+                  ).scalar_one_or_none()
+                  if owner_role_id is None:
+                      raise SystemExit("Role 'owner' does not exist in Neon database")
+
+                  # Check if bootstrap 'owner' user exists; if jinfenghua does not exist yet,
+                  # convert bootstrap 'owner' into 'jinfenghua' so Neon has ONLY the 4 real accounts
+                  # without violating any FK from audit_logs/entities.
+                  existing_jfh = dc.execute(
+                      text("SELECT id FROM users WHERE username = 'jinfenghua'")
+                  ).scalar_one_or_none()
+                  existing_bootstrap = dc.execute(
+                      text("SELECT id FROM users WHERE username = 'owner'")
+                  ).scalar_one_or_none()
+
+                  jfh_src = next(r for r in src_rows if r["username"] == "jinfenghua")
+                  if existing_bootstrap is not None and existing_jfh is None:
+                      dc.execute(
+                          text("""
+                              UPDATE users
+                              SET username = :username,
+                                  display_name = :display_name,
+                                  email = :email,
+                                  phone = :phone,
+                                  password_hash = :password_hash,
+                                  is_active = TRUE
+                              WHERE id = :uid
+                          """),
+                          {
+                              "uid": existing_bootstrap,
+                              "username": jfh_src["username"],
+                              "display_name": jfh_src["display_name"],
+                              "email": jfh_src["email"],
+                              "phone": jfh_src["phone"],
+                              "password_hash": jfh_src["password_hash"],
+                          },
+                      )
+                      print("Converted bootstrap 'owner' account into 'jinfenghua'")
+
+                  for row in src_rows:
+                      uid = dc.execute(
+                          text("SELECT id FROM users WHERE username = :u"),
+                          {"u": row["username"]},
+                      ).scalar_one_or_none()
+                      if uid is None:
+                          uid = dc.execute(
+                              text("""
+                                  INSERT INTO users (username, display_name, email, phone, password_hash, is_active)
+                                  VALUES (:username, :display_name, :email, :phone, :password_hash, TRUE)
+                                  RETURNING id
+                              """),
+                              {
+                                  "username": row["username"],
+                                  "display_name": row["display_name"],
+                                  "email": row["email"],
+                                  "phone": row["phone"],
+                                  "password_hash": row["password_hash"],
+                              },
+                          ).scalar_one()
+                      else:
+                          dc.execute(
+                              text("""
+                                  UPDATE users
+                                  SET display_name = :display_name,
+                                      email = :email,
+                                      phone = :phone,
+                                      password_hash = :password_hash,
+                                      is_active = TRUE
+                                  WHERE id = :uid
+                              """),
+                              {
+                                  "uid": uid,
+                                  "display_name": row["display_name"],
+                                  "email": row["email"],
+                                  "phone": row["phone"],
+                                  "password_hash": row["password_hash"],
+                              },
+                          )
+                      dc.execute(
+                          text("""
+                              INSERT INTO user_roles (user_id, role_id)
+                              VALUES (:uid, :rid)
+                              ON CONFLICT DO NOTHING
+                          """),
+                          {"uid": uid, "rid": owner_role_id},
+                      )
+
+                  final_rows = dc.execute(
+                      text("""
+                          SELECT u.id, u.username, u.display_name, u.email, u.is_active,
+                                 coalesce(string_agg(r.code, ',' ORDER BY r.code), '') AS roles
+                          FROM users u
+                          LEFT JOIN user_roles ur ON ur.user_id = u.id
+                          LEFT JOIN roles r ON r.id = ur.role_id
+                          GROUP BY u.id, u.username, u.display_name, u.email, u.is_active
+                          ORDER BY u.id
+                      """)
+                  ).all()
+                  print(f"FINAL NEON USERS ({len(final_rows)}):")
+                  for fr in final_rows:
+                      print(f"  id={fr[0]} | username={fr[1]} | name={fr[2]} | email={fr[3]} | active={fr[4]} | roles={fr[5]}")
+          finally:
+              src.dispose()
+              dst.dispose()
+          PY

@@ -8,6 +8,7 @@ from pathlib import Path
 from sqlalchemy.engine import make_url
 
 NEON_HOST = "ep-calm-poetry-bib77h2p-pooler.c-5.ap-southeast-1.aws.neon.tech"
+WORKOS_NEON_HOST = "ep-red-resonance-biic3rj8.c-5.ap-southeast-1.aws.neon.tech"
 APPROVED_SUPABASE_PROJECTS = ("moltgkfigzzpnpcbhmxt", "zkklsljbsnxxdjaydbxt")
 ROUTING_PARAMS = {"host", "hostaddr", "port", "service", "servicefile", "dbname", "database", "user", "password", "options"}
 
@@ -61,6 +62,13 @@ def validate_live_runtime(settings):
     """Validate approved dual-database runtime (Supabase default, or explicit self_hosted PostgreSQL)."""
     if settings.app_env == "test":
         raise ValueError("Test configuration cannot launch the live application")
+    if getattr(settings, "db_provider", "supabase") == "neon":
+        neon_single_targets({"DATABASE_URL": settings.database_url, "RAW_DB_ENABLED": str(settings.raw_db_enabled).lower()})
+        if (settings.storage_backend != "r2" or settings.r2_bucket != "work-os-production"
+                or (settings.r2_endpoint_url or "").rstrip("/") !=
+                "https://6023c5c1a7870ab69144389d71bca0a8.r2.cloudflarestorage.com"):
+            raise ValueError("Live application requires the shared production R2 bucket")
+        return
     if not settings.raw_db_enabled:
         raise ValueError("Live application requires the approved dual databases")
     if getattr(settings, "db_provider", "supabase") == "self_hosted":
@@ -79,9 +87,24 @@ def validate_live_runtime(settings):
         raise ValueError("Live application requires the shared production R2 bucket")
 
 
+def neon_single_targets(env):
+    """Validate the designated Neon production endpoint and derive its direct migration URL."""
+    if (env.get("RAW_DB_ENABLED") or "false").lower() != "false":
+        raise ValueError("Neon single database mode requires RAW_DB_ENABLED=false")
+    url = checked_url(env.get("DATABASE_URL"))
+    if ((url.host or "").lower() not in (WORKOS_NEON_HOST, WORKOS_NEON_HOST.replace("biic3rj8.", "biic3rj8-pooler."))
+            or url.database != "neondb" or url.port not in (None, 5432)
+            or url.query.get("sslmode") not in ("require", "verify-ca", "verify-full")):
+        raise ValueError("Unexpected Neon production target or missing TLS")
+    return {"provider": "neon", "raw_enabled": False, "business": url.set(drivername="postgresql+psycopg"),
+            "business_migration": url.set(drivername="postgresql+psycopg", host=WORKOS_NEON_HOST)}
+
+
 def production_targets(env):
     """Return validated app/migration URLs. Callers must never log the returned values."""
     provider = (env.get("DB_PROVIDER") or "neon").strip().lower()
+    if provider == "neon" and env.get("NEON_SINGLE_DATABASE") == "true":
+        return neon_single_targets(env)
     flag = (env.get("RAW_DB_ENABLED") or "false").strip().lower()
     if flag not in ("true", "false"):
         raise ValueError("RAW_DB_ENABLED must be explicitly true or false")

@@ -2646,6 +2646,45 @@ def _infer_platform(platform: str, shop_name: str) -> str:
     return ""
 
 
+SALES_SOURCE_ORDER_FIELDS = ("下单时间", "网店订单号", "发货仓库", "物流公司", "物流单号", "地址")
+SALES_SOURCE_LINE_FIELDS = ("单价", "优惠", "折扣", "金额", "分摊后单价", "分摊金额", "分摊后金额", "费用分摊", "货品级发货时间")
+
+
+def sales_order_source_fields(db: Session, order_ids: list[int]) -> dict:
+    """Read source rows on demand. Line numbers follow the import parser's enumeration."""
+    if not order_ids:
+        return {}
+    orders = list(db.scalars(select(SalesOrderLedger).where(SalesOrderLedger.id.in_(order_ids))))
+    result = {o.id: {"order": {}, "lines": {}} for o in orders}
+    by_batch: dict[int, dict[str, SalesOrderLedger]] = {}
+    for order in orders:
+        raw = order.raw_31_json or {}
+        result[order.id]["order"] = {k: raw[k] for k in SALES_SOURCE_ORDER_FIELDS if k in raw}
+        if order.import_batch_id is not None:
+            by_batch.setdefault(order.import_batch_id, {})[order.order_no] = order
+    if not by_batch:
+        return result
+    rows = db.execute(
+        select(ImportStagedRow, ImportRawRow)
+        .join(ImportRawRow, ImportRawRow.id == ImportStagedRow.raw_row_id)
+        .where(ImportStagedRow.batch_id.in_(by_batch), ImportStagedRow.source_key.in_(
+            {number for group in by_batch.values() for number in group}
+        ), ImportStagedRow.validation_status.in_(("valid", "warning")))
+        .order_by(ImportStagedRow.batch_id, ImportStagedRow.row_number)
+    ).all()
+    reader = RawPayloadReader()
+    line_numbers: Counter = Counter()
+    for (staged, _), raw in zip(rows, reader.iter_rows([row[1] for row in rows])):
+        order = by_batch[staged.batch_id].get(staged.source_key or "")
+        if order is None:
+            continue
+        line_numbers[order.id] += 1
+        result[order.id]["lines"][line_numbers[order.id]] = {
+            k: raw[k] for k in SALES_SOURCE_LINE_FIELDS if k in raw
+        }
+    return result
+
+
 def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[SalesOrderLedgerOut]:
     if not rows:
         return []
@@ -2776,6 +2815,7 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
 
     return [
         SalesOrderLedgerOut(
+            source_fields={k: (r.raw_31_json or {})[k] for k in SALES_SOURCE_ORDER_FIELDS if k in (r.raw_31_json or {})},
             id=r.id,
             entity_id=r.entity_id,
             order_no=r.order_no,
