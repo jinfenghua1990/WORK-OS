@@ -1,3 +1,4 @@
+import { YctSidebar, yctWorkspaceTab, isYctShortcut } from "../modules/yct/YctSidebar";
 import { Button as GuideButton, Card as GuideCard, Space as GuideSpace } from "antd";
 import { lazy as taxFinanceLazy } from "react";
 const TrialBalancePage = taxFinanceLazy(() => import("../modules/finance/TrialBalancePage"));
@@ -5,8 +6,9 @@ const FinancialReconciliationPage = taxFinanceLazy(() => import("../modules/reco
 import { PageLoading } from "../shared/components/RequestActivity";
 import InvoiceTasks from "./InvoiceTasks";
 import { CheckCircleOutlined, CloseOutlined, DownOutlined, LogoutOutlined, RightOutlined, SearchOutlined } from "@ant-design/icons";
-import { Component, Fragment, lazy, type ReactNode, Suspense, useCallback, useEffect, useMemo, useState } from "react";
-import { BrowserRouter, Navigate, useLocation, useNavigate } from "react-router-dom";
+import { Component, Fragment, lazy, type ReactNode, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { BrowserRouter, Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
+import { TabActivity } from "../shared/components/TabActivity";
 import { ALL_NAV_ITEMS, findDomainByPath, findNavItem, NAV_DOMAINS } from "./navigation";
 import { LoginView } from "../modules/foundation/LoginView";
 import { DatabaseCapacityNotice } from "../modules/overview/DatabaseCapacity";
@@ -27,12 +29,18 @@ const HistoricalVouchersPage = lazy(() => import("../modules/ledger/HistoricalVo
 const JournalsPage = lazy(() => import("../modules/ledger/LedgerViews").then(m => ({ default: m.JournalsPage })));
 const SubledgerPage = lazy(() => import("../modules/ledger/LedgerViews").then(m => ({ default: m.SubledgerPage })));
 const BankTransactionsPage = lazy(() => import("../modules/treasury/BankTransactionsPage").then(m => ({ default: m.BankTransactionsPage })));
+const ReconciliationHubPage = lazy(() => import("../modules/treasury/ReconciliationHubPage"));
 const OperatingExpensesPage = lazy(() => import("../modules/treasury/TreasuryViews").then(m => ({ default: m.OperatingExpensesPage })));
 const PersonalAdvancesPage = lazy(() => import("../modules/treasury/TreasuryViews").then(m => ({ default: m.PersonalAdvancesPage })));
 const TaxReconciliationPage = lazy(() => import("../modules/treasury/TreasuryViews").then(m => ({ default: m.TaxReconciliationPage })));
 const ExhibitionWorkspace = lazy(() => import("../modules/projects/ExhibitionWorkspace").then(m => ({ default: m.ExhibitionWorkspace })));
 const MeetingCalendar = lazy(() => import("../modules/projects/MeetingCalendar").then(m => ({ default: m.MeetingCalendar })));
-const TaxIntegrationPage = lazy(() => import("../modules/treasury/TaxIntegrationPage"));
+const LemonFinancePage = lazy(() => import("../modules/treasury/LemonFinancePage"));
+const LemonInvoicePage = lazy(() => import("../modules/treasury/LemonInvoicePage"));
+const PayrollOverviewPage = lazy(() => import("../modules/accounting/PayrollAndAssetsPages").then(m => ({ default: m.PayrollOverviewPage })));
+const FixedAssetsOverviewPage = lazy(() => import("../modules/accounting/PayrollAndAssetsPages").then(m => ({ default: m.FixedAssetsOverviewPage })));
+const AccountingBooksPage = lazy(() => import("../modules/ledger/AccountingBooksPage"));
+const YctWorkspace = lazy(() => import("../modules/yct/YctWorkspace"));
 const AccountantPackPage = lazy(() => import("../modules/treasury/AccountantPackPage").then(m => ({ default: m.AccountantPackPage })));
 const InvoiceRegisterPage = lazy(() => import("../modules/treasury/InvoiceRegisterPage").then(m => ({ default: m.InvoiceRegisterPage })));
 const CoffeeItemArchivePage = lazy(() => import("../modules/coffee/CoffeeViews").then(m => ({ default: m.CoffeeItemArchivePage })));
@@ -40,7 +48,9 @@ const CoffeeSalesPage = lazy(() => import("../modules/coffee/CoffeeViews").then(
 const CoffeeWarehouseArchivePage = lazy(() => import("../modules/coffee/CoffeeViews").then(m => ({ default: m.CoffeeWarehouseArchivePage })));
 const CoffeePurchaseReceiptsPage = lazy(() => import("../modules/coffee/DirectProcurementPages").then(m => ({ default: m.CoffeePurchaseReceiptsPage })));
 const CoffeeSimpleInventoryPage = lazy(() => import("../modules/coffee/DirectProcurementPages").then(m => ({ default: m.CoffeeSimpleInventoryPage })));
+const CoffeeConsumableOutboundPage = lazy(() => import("../modules/coffee/DirectProcurementPages").then(m => ({ default: m.CoffeeConsumableOutboundPage })));
 const CoffeeTurnoverAnalyticsPage = lazy(() => import("../modules/coffee/CoffeeAnalyticsPages").then(m => ({ default: m.CoffeeTurnoverAnalyticsPage })));
+const ProjectProfitPage = lazy(() => import("../modules/overview/ProjectProfitPage"));
 const CoffeeCostProfitAnalyticsPage = lazy(() => import("../modules/coffee/CoffeeAnalyticsPages").then(m => ({ default: m.CoffeeCostProfitAnalyticsPage })));
 const CoffeeQuotationPage = lazy(() => import("../modules/coffee/CoffeeQuotationPage").then(m => ({ default: m.CoffeeQuotationPage })));
 const FinanceAssignmentPage = lazy(() => import("../modules/business_bridge/BusinessBridgePages").then(m => ({ default: m.FinanceAssignmentPage })));
@@ -190,6 +200,8 @@ function BuildUpdateNotice() {
 const environment = appEnv === "production" ? "正式环境" :
   appEnv === "development" || appEnv === "test" ? "测试环境" : "";
 
+const cachedTabPaths = new Set(["/coffee/purchase/finished", "/coffee/purchase/consumable", "/treasury/bank", "/treasury/invoices-in"]);
+
 function AuthenticatedWorkbench({
   user,
   onLogout,
@@ -202,6 +214,9 @@ function AuthenticatedWorkbench({
 
   const [cmdOpen, setCmdOpen] = useState(false);
   const [openTabs, setOpenTabs] = useState<string[]>(["/"]);
+  const cachedPages = useRef(new Map<string, { location: typeof location; page: ReactNode }>());
+  const mainRef = useRef<HTMLElement>(null);
+  const tabScroll = useRef(new Map<string, number>());
   const [toast, setToast] = useState<string | null>(null);
   // 可折叠二级分组：key = domain:sectionTitle，缺省为展开
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({});
@@ -240,13 +255,35 @@ function AuthenticatedWorkbench({
 
   const canViewGuide = user.roles.some(role => ["owner", "finance_approver", "finance_clerk"].includes(role));
   const currentItem = useMemo(() => findNavItem(location.pathname), [location.pathname]);
-  const currentDomain = useMemo(() => findDomainByPath(location.pathname), [location.pathname]);
+  const currentDomain = useMemo(() => findDomainByPath(
+    isYctShortcut(location.pathname, location.search)
+      ? "/yct/overview"
+      : location.pathname
+  ), [location.pathname, location.search]);
 
+  const activeTab = yctWorkspaceTab(location.pathname, location.search)?.path ?? currentItem.path;
   useEffect(() => {
     setOpenTabs((prev) =>
-      prev.includes(currentItem.path) ? prev : ["/", ...prev.slice(1).slice(-6), currentItem.path],
+      prev.includes(activeTab) ? prev : [...prev, activeTab],
     );
-  }, [currentItem.path]);
+  }, [activeTab]);
+
+  useEffect(() => {
+    const keep = new Set([...openTabs, activeTab]);
+    for (const path of cachedPages.current.keys()) {
+      if (!keep.has(path)) cachedPages.current.delete(path);
+    }
+    for (const path of tabScroll.current.keys()) {
+      if (!keep.has(path)) tabScroll.current.delete(path);
+    }
+  }, [openTabs, activeTab]);
+
+  useLayoutEffect(() => {
+    const main = mainRef.current;
+    if (!main) return;
+    main.scrollTop = tabScroll.current.get(activeTab) ?? 0;
+    return () => { tabScroll.current.set(activeTab, main.scrollTop); };
+  }, [activeTab]);
 
   // 导航到折叠分组内的页面时自动展开
   useEffect(() => {
@@ -260,22 +297,27 @@ function AuthenticatedWorkbench({
   }, [currentItem.path]);
 
   const goPath = useCallback(
-    (path: string) => {
-      navigate(path);
+    (path: string, state?: unknown) => {
+      navigate(path, {state});
     },
     [navigate],
   );
 
   const closeTab = (path: string) => {
     if (path === "/") return;
+    cachedPages.current.delete(path);
+    tabScroll.current.delete(path);
     const next = openTabs.filter((p) => p !== path);
     setOpenTabs(next);
-    if (currentItem.path === path) navigate(next[next.length - 1] || "/");
+    if (activeTab === path) navigate(next[next.length - 1] || "/");
   };
 
   const renderPage = () => {
     if (location.pathname.replace(/\/$/, "") === "/coffee/inventory") {
       return <Navigate replace to={{ pathname: "/coffee/inventory/finished", search: location.search, hash: location.hash }} />;
+    }
+    if (location.pathname.replace(/\/$/, "") === "/tax-integration") {
+      return <Navigate replace to={{ pathname: "/lemon/finance", search: location.search, hash: location.hash }} />;
     }
     const rawPath = location.pathname.replace(/\/+$/, "") || "/";
     const routePath =
@@ -311,6 +353,7 @@ function AuthenticatedWorkbench({
     }
     switch (routePath) {
       case "/":
+      case "/cockpit":
         return <CockpitPage onNavigate={goPath} />;
       case "/foundation/master-data":
         return <MasterDataPage onNotify={showToast} />;
@@ -336,6 +379,8 @@ function AuthenticatedWorkbench({
         return <SubledgerPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       case "/ledger/accounts":
         return <AccountsAndPeriodsPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
+      case "/treasury/reconcile-hub":
+        return <ReconciliationHubPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       case "/treasury/bank":
         return <BankTransactionsPage currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       case "/treasury/expenses":
@@ -356,7 +401,7 @@ function AuthenticatedWorkbench({
         return <ProjectInvoiceInbox key="coffee-output" businessCode="coffee" initialDirection="output" />;
       case "/projects/exhibitions": {
         const focusId = Number(new URLSearchParams(location.search).get("project"));
-        return <ExhibitionWorkspace key={`meetings-${focusId > 0 ? focusId : 0}`} currentUser={user} initialProjectId={focusId > 0 ? focusId : undefined} />;
+        return <ExhibitionWorkspace key={`meetings-${focusId > 0 ? focusId : 0}`} currentUser={user} initialProjectId={focusId > 0 ? focusId : undefined} onNavigate={goPath} />;
       }
       case "/projects/meetings/calendar":
         return <MeetingCalendar currentUser={user} />;
@@ -374,16 +419,18 @@ function AuthenticatedWorkbench({
         return <CoffeeItemArchivePage key={location.search} initialImport={new URLSearchParams(location.search).get("import")} currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       case "/coffee/warehouses":
         return <CoffeeWarehouseArchivePage key={location.search} initialImport={new URLSearchParams(location.search).get("import")} currentUser={user} onNotify={showToast} />;
-      case "/coffee/purchase/receipts":
-        return <CoffeePurchaseReceiptsPage key="receipts" mode="receipts" currentUser={user} onNotify={showToast} />;
+      case "/coffee/purchase/finished":
+        return <CoffeePurchaseReceiptsPage key="receipts-finished" mode="receipts" inventoryType="finished" currentUser={user} onNotify={showToast} />;
+      case "/coffee/purchase/consumable":
+        return <CoffeePurchaseReceiptsPage key="receipts-consumable" mode="receipts" inventoryType="consumable" currentUser={user} onNotify={showToast} />;
       case "/coffee/purchase/records":
         return <CoffeePurchaseReceiptsPage key="records" mode="records" currentUser={user} onNotify={showToast} />;
       case "/coffee/inventory/finished":
         return <CoffeeSimpleInventoryPage key="inv-fin" mode="finished" currentUser={user} onNotify={showToast} />;
-      case "/coffee/inventory/gift":
-        return <CoffeeSimpleInventoryPage key="inv-gift" mode="gift" currentUser={user} onNotify={showToast} />;
       case "/coffee/inventory/consumable":
         return <CoffeeSimpleInventoryPage key="inv-cons" mode="consumable" currentUser={user} onNotify={showToast} />;
+      case "/coffee/inventory/consumable-outbounds":
+        return <CoffeeConsumableOutboundPage onNotify={showToast} />;
       case "/coffee/inventory/movements":
         return <CoffeeSimpleInventoryPage key="inv-mov" mode="movements" currentUser={user} onNotify={showToast} />;
       case "/coffee/sales":
@@ -396,6 +443,18 @@ function AuthenticatedWorkbench({
         return <CoffeeCostProfitAnalyticsPage currentUser={user} onNotify={showToast} />;
       case "/coffee/quotation":
         return <CoffeeQuotationPage currentUser={user} onNotify={showToast} />;
+      case "/analytics/overview":
+        return <AccountingBooksPage defaultBook="statements" />;
+      case "/analytics/statements":
+        return <Navigate replace to="/yct/accounting?tab=books&book=statements" />;
+      case "/analytics/project-profit":
+        return <ProjectProfitPage />;
+      case "/analytics/inventory":
+        return <CoffeeTurnoverAnalyticsPage currentUser={user} onNotify={showToast} />;
+      case "/projects/alsvid":
+        return <Navigate replace to="/projects/alsvid/invoices" />;
+      case "/external/boundaries":
+        return <StorageArchitecturePage />;
       case "/finance/reports":
         return user.roles.some(r => ["owner", "finance_approver", "finance_clerk", "auditor", "viewer"].includes(r))
           ? <TrialBalancePage /> : <p role="alert">当前账号无财务查看权限。</p>;
@@ -408,8 +467,39 @@ function AuthenticatedWorkbench({
         return user.roles.some(r => ["owner", "finance_approver", "finance_clerk", "auditor", "viewer"].includes(r))
           ? <FinancialReconciliationPage path={location.pathname} onNavigate={goPath} />
           : <p role="alert">当前账号无财务对账权限。</p>;
+      case "/foundation/skill-status":
+      case "/yct/inventory-summary":
+      case "/yct/overview":
+      case "/yct/invoices":
+      case "/yct/finance":
+      case "/yct/accounting":
+      case "/yct/tax":
+      case "/yct/connect":
+        return <YctWorkspace path={routePath} currentUser={user} onNavigate={goPath} onNotify={showToast} />;
+      case "/accounting/fixed-assets":
+        return <FixedAssetsOverviewPage onNavigate={goPath} />;
+      case "/accounting/payroll":
+        return <PayrollOverviewPage onNavigate={goPath} />;
+      case "/lemon/finance":
+        return <LemonFinancePage onNavigate={goPath} currentUser={user} />;
+      case "/lemon/invoice":
+        return <LemonInvoicePage onNavigate={goPath} currentUser={user} initialSection="home" standalone />;
+      case "/lemon/invoice/issue":
+        return <LemonInvoicePage onNavigate={goPath} currentUser={user} initialSection="issue" standalone />;
+      case "/lemon/invoice/red":
+        return <LemonInvoicePage onNavigate={goPath} currentUser={user} initialSection="red" standalone />;
+      case "/lemon/invoice/query":
+        return <InvoiceRegisterPage key="output-query" direction="output" currentUser={user} onNotify={showToast} onNavigate={goPath} showRedRushAction />;
+      case "/lemon/invoice/customers":
+        return <LemonInvoicePage onNavigate={goPath} currentUser={user} initialSection="customers" standalone />;
+      case "/lemon/invoice/items":
+        return <LemonInvoicePage onNavigate={goPath} currentUser={user} initialSection="items" standalone />;
+      case "/lemon/invoice/extras":
+        return <LemonInvoicePage onNavigate={goPath} currentUser={user} initialSection="extras" standalone />;
+      case "/lemon/invoice/settings":
+        return <LemonInvoicePage onNavigate={goPath} currentUser={user} initialSection="connection" standalone />;
       case "/tax-integration":
-        return <TaxIntegrationPage onNavigate={goPath} currentUser={user} />;
+        return <Navigate replace to="/lemon/finance" />;
       case "/treasury/accountant-pack":
         return <AccountantPackPage onNavigate={goPath} />;
       case "/treasury/tax-recon":
@@ -418,6 +508,11 @@ function AuthenticatedWorkbench({
         return <PlannedStagePage navItem={currentItem} onNavigate={goPath} />;
     }
   };
+
+  if (cachedTabPaths.has(activeTab)) {
+    cachedPages.current.set(activeTab, { location, page: renderPage() });
+  }
+  const renderedTabs = openTabs.includes(activeTab) ? openTabs : [...openTabs, activeTab];
 
   const handleLogoutClick = async () => {
     try {
@@ -443,9 +538,9 @@ function AuthenticatedWorkbench({
           </div>
 
           <nav className="wos-l1-nav" aria-label="一级导航">
-            {NAV_DOMAINS.filter(d => d.key !== "integration_guide" || canViewGuide).map((d, i, visible) => {
+            {NAV_DOMAINS.filter(d => d.key !== "integration_guide" || canViewGuide).map((d, i, visibleDomains) => {
               const active = d.key === currentDomain.key;
-              const prev = visible[i - 1];
+              const prev = visibleDomains[i - 1];
               const newGroup = prev && prev.group !== d.group;
               return (
                 <Fragment key={d.key}>
@@ -467,7 +562,7 @@ function AuthenticatedWorkbench({
         <div className="wos-top-controls">
           {user.roles.some(r=>["owner","finance_approver","finance_clerk","ops_clerk"].includes(r))&&<InvoiceTasks key={user.id} finance={user.roles.some(r=>["owner","finance_approver","finance_clerk"].includes(r))}/>}
           <BuildUpdateNotice />
-          {user.roles.includes("owner") && <DatabaseCapacityNotice onNavigate={() => goPath("/cockpit")} />}
+          {user.roles.includes("owner") && <DatabaseCapacityNotice onNavigate={() => goPath("/")} />}
           <button className="wos-search-trigger" onClick={() => setCmdOpen(true)}>
             <SearchOutlined />
             <span>搜索</span>
@@ -479,7 +574,7 @@ function AuthenticatedWorkbench({
             title={`账号: ${user.username}；姓名: ${user.display_name || user.username}；角色: ${user.roles.join(", ")}；项目权限: ${projectPermissionText || "未显示"}`}
           >
             <span className="wos-role-dot" />
-            {user.display_name || user.username} · {projectPermissionText || user.roles[0] || "user"}
+            {user.display_name || user.username}
           </span>
 
           <button
@@ -504,7 +599,7 @@ function AuthenticatedWorkbench({
               {currentDomain.tag && <span className="wos-side-domain-tag">{currentDomain.tag}</span>}
             </div>
 
-            {currentDomain.sections.map((sec, idx) => {
+            {currentDomain.key === "yct" ? <YctSidebar go={goPath} /> : currentDomain.sections.map((sec, idx) => {
               const secKey = `${currentDomain.key}:${sec.title ?? idx}`;
               const collapsible = Boolean(sec.collapsible && sec.title);
               const collapsed = collapsible && Boolean(collapsedSections[secKey]);
@@ -552,12 +647,14 @@ function AuthenticatedWorkbench({
           <div className="wos-tabbar">
             <div className="wos-tabs-scroll">
               {openTabs.map((path) => {
-                const item = findNavItem(path);
-                const active = path === currentItem.path;
+                const [page, search = ""] = path.split("?");
+                const item = yctWorkspaceTab(page, search) ?? findNavItem(page);
+                const active = path === activeTab;
                 return (
                   <div
                     key={path}
                     className={`wos-tab-chip ${active ? "active" : ""}`}
+                    title={cachedTabPaths.has(path) ? "切换标签时保留当前页面；如需最新数据，请点击页面内的刷新。" : undefined}
                     onClick={() => navigate(path)}
                   >
                     <span>{item.label}</span>
@@ -578,11 +675,22 @@ function AuthenticatedWorkbench({
             </div>
           </div>
 
-          <main className="wos-main">
+          <main className="wos-main" ref={mainRef}>
             <div className="wos-page-container">
-              <Suspense fallback={<PageLoading label="正在加载页面…"/>}>
+              {renderedTabs.map(path => {
+                const saved = cachedPages.current.get(path);
+                if (!saved) return null;
+                return <TabActivity key={path} active={path === activeTab}>
+                  <Suspense fallback={<PageLoading label="正在加载页面…"/>}>
+                    <PageBoundary>
+                      <Routes location={saved.location}><Route path="*" element={saved.page} /></Routes>
+                    </PageBoundary>
+                  </Suspense>
+                </TabActivity>;
+              })}
+              {!cachedTabPaths.has(activeTab) && <Suspense fallback={<PageLoading label="正在加载页面…"/>}>
                 <PageBoundary key={location.pathname}>{renderPage()}</PageBoundary>
-              </Suspense>
+              </Suspense>}
             </div>
           </main>
         </div>

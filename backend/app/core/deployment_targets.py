@@ -8,6 +8,8 @@ from pathlib import Path
 from sqlalchemy.engine import make_url
 
 NEON_HOST = "ep-calm-poetry-bib77h2p-pooler.c-5.ap-southeast-1.aws.neon.tech"
+WORKOS_NEON_HOST = "ep-red-resonance-biic3rj8.c-5.ap-southeast-1.aws.neon.tech"
+WORKOS_SUPABASE_SINGLE_REF = "wmfdbjlugftvftketftp"
 APPROVED_SUPABASE_PROJECTS = ("moltgkfigzzpnpcbhmxt", "zkklsljbsnxxdjaydbxt")
 ROUTING_PARAMS = {"host", "hostaddr", "port", "service", "servicefile", "dbname", "database", "user", "password", "options"}
 
@@ -46,6 +48,33 @@ def same_database(a, b):
     return ((a.host or "").lower(), a.port or 5432, a.database) == ((b.host or "").lower(), b.port or 5432, b.database)
 
 
+def single_database_runtime(settings) -> bool:
+    """True when original rows are stored inline in the approved single database."""
+    if getattr(settings, "raw_db_enabled", False):
+        return False
+    if getattr(settings, "db_provider", "supabase") != "supabase":
+        return False
+    try:
+        url = checked_url(settings.database_url)
+    except ValueError:
+        return False
+    return supabase_project(url) == WORKOS_SUPABASE_SINGLE_REF
+
+
+def raw_archive_ready(settings) -> bool:
+    """Whether original parsed rows can be persisted for the current runtime.
+
+    Dual-database mode archives rows in the separate Originals store; the
+    approved single database keeps them inline in the business database. A
+    non-production runtime may also keep them inline.
+    """
+    if getattr(settings, "raw_db_enabled", False):
+        return True
+    if getattr(settings, "app_env", "development") != "production":
+        return True
+    return single_database_runtime(settings)
+
+
 def supabase_url(value, expected, *, migration=False):
     url = checked_url(value)
     if not expected or supabase_project(url) != expected or url.database != "postgres":
@@ -58,11 +87,31 @@ def supabase_url(value, expected, *, migration=False):
 
 
 def validate_live_runtime(settings):
-    """Both local application and Cloud Run use one approved cloud data plane."""
+    """Validate approved dual-database runtime (Supabase default, or explicit self_hosted PostgreSQL)."""
     if settings.app_env == "test":
         raise ValueError("Test configuration cannot launch the live application")
+    if getattr(settings, "db_provider", "supabase") == "neon":
+        neon_single_targets({"DATABASE_URL": settings.database_url, "RAW_DB_ENABLED": str(settings.raw_db_enabled).lower()})
+        if (settings.storage_backend != "r2" or settings.r2_bucket != "work-os-production"
+                or (settings.r2_endpoint_url or "").rstrip("/") !=
+                "https://6023c5c1a7870ab69144389d71bca0a8.r2.cloudflarestorage.com"):
+            raise ValueError("Live application requires the shared production R2 bucket")
+        return
+    if single_database_runtime(settings):
+        supabase_url(settings.database_url, WORKOS_SUPABASE_SINGLE_REF)
+        if (settings.storage_backend != "r2" or settings.r2_bucket != "work-os-production"
+                or (settings.r2_endpoint_url or "").rstrip("/") !=
+                "https://6023c5c1a7870ab69144389d71bca0a8.r2.cloudflarestorage.com"):
+            raise ValueError("Live application requires the shared production R2 bucket")
+        return
     if not settings.raw_db_enabled:
-        raise ValueError("Live application requires the approved dual cloud databases")
+        raise ValueError("Live application requires the approved dual databases")
+    if getattr(settings, "db_provider", "supabase") == "self_hosted":
+        business = checked_url(settings.database_url)
+        raw = checked_url(settings.raw_database_url)
+        if same_database(business, raw):
+            raise ValueError("Self-hosted mode requires distinct business and raw databases")
+        return
     business_ref, raw_ref = APPROVED_SUPABASE_PROJECTS
     supabase_url(settings.database_url, business_ref)
     supabase_url(settings.raw_database_url, raw_ref)
@@ -73,9 +122,34 @@ def validate_live_runtime(settings):
         raise ValueError("Live application requires the shared production R2 bucket")
 
 
+def neon_single_targets(env):
+    """Validate the designated Neon production endpoint and derive its direct migration URL."""
+    if (env.get("RAW_DB_ENABLED") or "false").lower() != "false":
+        raise ValueError("Neon single database mode requires RAW_DB_ENABLED=false")
+    url = checked_url(env.get("DATABASE_URL"))
+    if ((url.host or "").lower() not in (WORKOS_NEON_HOST, WORKOS_NEON_HOST.replace("biic3rj8.", "biic3rj8-pooler."))
+            or url.database != "neondb" or url.port not in (None, 5432)
+            or url.query.get("sslmode") not in ("require", "verify-ca", "verify-full")):
+        raise ValueError("Unexpected Neon production target or missing TLS")
+    return {"provider": "neon", "raw_enabled": False, "business": url.set(drivername="postgresql+psycopg"),
+            "business_migration": url.set(drivername="postgresql+psycopg", host=WORKOS_NEON_HOST)}
+
+
 def production_targets(env):
     """Return validated app/migration URLs. Callers must never log the returned values."""
     provider = (env.get("DB_PROVIDER") or "neon").strip().lower()
+    if provider == "neon" and env.get("NEON_SINGLE_DATABASE") == "true":
+        return neon_single_targets(env)
+    if provider == "supabase" and env.get("SUPABASE_SINGLE_DATABASE") == "true":
+        if (env.get("RAW_DB_ENABLED") or "false").lower() != "false":
+            raise ValueError("Supabase single database mode requires RAW_DB_ENABLED=false")
+        business = supabase_url(env.get("DATABASE_URL"), WORKOS_SUPABASE_SINGLE_REF)
+        migration = supabase_url(env.get("DATABASE_MIGRATION_URL") or env.get("DATABASE_URL"),
+                                 WORKOS_SUPABASE_SINGLE_REF, migration=True)
+        if not same_database(business, migration):
+            raise ValueError("Migration target does not match application database")
+        return {"provider": "supabase", "raw_enabled": False, "business": business,
+                "business_migration": migration.set(drivername="postgresql+psycopg")}
     flag = (env.get("RAW_DB_ENABLED") or "false").strip().lower()
     if flag not in ("true", "false"):
         raise ValueError("RAW_DB_ENABLED must be explicitly true or false")

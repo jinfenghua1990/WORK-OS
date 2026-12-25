@@ -1,10 +1,10 @@
 # work-os
 
-Windows 本机运行与 Cloud Run 使用同一套正式云端数据：Supabase Business、Supabase Originals 和 Cloudflare R2。没有本机业务数据库、离线录单或联网同步账套。
+Windows 本机运行与 Cloud Run 使用同一套正式云端数据：Supabase 指定单库（项目 ref `wmfdbjlugftvftketftp`，业务表与原始解析行同库）和 Cloudflare R2（原件）。没有本机业务数据库、离线录单或联网同步账套。
 
 全新构建的多业务经营与集团财务一体化平台（Clean-room Rebuild）。
 
-**已确认的后续架构：** Google Cloud Run（正式程序运行，东京优先）+ Supabase 东京双库（Business / Originals）+ Cloudflare R2（原件）。Windows 本机开发测试优先，GitHub 管理版本及规范，群晖 NAS 用于备份；Neon 暂停使用，CX23 优先运行 ALSVID。双库迁移、正式切换与全链路验收仍需实际验证。详见[双库冻结规范](docs/01-ARCHITECTURE.md#5-双-supabase-数据库架构2026-12-13-冻结后续开发强制遵守)及[正式基础设施组合](docs/01-ARCHITECTURE.md#6-正式基础设施组合2026-12-14-确认)。
+**当前正式架构：** Google Cloud Run（正式程序运行）+ Supabase 单库 `wmfdbjlugftvftketftp` + Cloudflare R2（原件）。目标由 `backend/app/core/deployment_targets.py` 强制校验，配置模板见 `.env.example`。Windows 本机开发测试优先，GitHub 管理版本及规范，群晖 NAS 用于备份；Neon 与旧 Supabase 双库（Business / Originals）已停用，仅保留用于历史数据维护，未经授权不得删除。历史双库规范见[双库冻结规范](docs/01-ARCHITECTURE.md#5-双-supabase-数据库架构2026-12-13-冻结后续开发强制遵守)及[正式基础设施组合](docs/01-ARCHITECTURE.md#6-正式基础设施组合2026-12-14-确认)。
 
 ## 关键文档
 - [开发执行规则](AGENTS.md)
@@ -15,8 +15,8 @@ Windows 本机运行与 Cloud Run 使用同一套正式云端数据：Supabase B
 - [财务原始凭证与银行流水页面规范](docs/PATCH-03-10-IMPLEMENTATION.md#财务原始凭证与银行流水页面展示规范新增冻结要求)
 
 ## 本机运行与开发
-- 本机只运行程序，端口 `8380`；正式 Cloud Run 容器监听 `PORT`，默认 `8080`。
-- 按 `.env.example` 配置同一对正式 Supabase 项目及 R2 的运行账号；不提交密钥，不使用迁移管理员账号。
+- 本机只运行程序，端口 `8086`；正式 Cloud Run 容器监听 `PORT`，默认 `8080`。
+- 按 `.env.example` 配置正式 Supabase 单库及 R2 的运行账号；不提交密钥，不使用迁移管理员账号。
 - 启动不创建本地数据库、不执行数据库迁移。正式迁移由受控发布流程执行。
 - 自动化测试仅使用 CI 临时隔离数据库和测试文件，不接触正式业务，不是第二套账。
 

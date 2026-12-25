@@ -10,15 +10,13 @@ from app.core.errors import AppError
 from app.core.precision import quantize_money as money, quantize_price as price
 from app.modules.foundation.service import write_audit_log
 from app.modules.treasury.models import Invoice
-from app.modules.ledger.models import JournalEntry
 from app.modules.ledger import service as ledger
 from app.modules.ledger.schemas import JournalEntryCreateRequest, JournalLineIn
-from app.modules.business_bridge.router import lock_invoice_families
 from . import service as inventory
 from .finance_recon_service import build_reconciliation_detail, _invoice_available_amount
 from .models import (PurchaseSource, GoodsReceipt, GoodsReceiptLine, InventoryLot,
                      InventoryMovement, FifoConsumption, CoffeePurchaseFinanceLink,
-                     SalesDispatch, SalesOrderLedger, Item, Warehouse)
+                     SalesDispatch, SalesOrderLedger, Item)
 
 ZERO = Decimal("0")
 
@@ -26,7 +24,7 @@ def reject(message):
     raise AppError("COST_CORRECTION_BLOCKED", message, status_code=409)
 
 def allocate_line_costs(lines, target):
-    """Proportionally apportion cents, preserving zero-cost gifts and exact total."""
+    """Proportionally apportion cents while preserving zero-cost lines and exact total."""
     total = sum((ln.line_cost_total for ln in lines), ZERO)
     if total <= 0 or target <= 0:
         reject("采购成本或发票金额无有效正数，不能自动分摊")
@@ -57,21 +55,10 @@ def correct_purchase_cost(db: Session, source_id, payload, actor):
         f"psrc:{src.entity_id}:{src.platform_code}:{src.platform_order_no}", 0))))
     receipts = db.scalars(select(GoodsReceipt).where(
         GoodsReceipt.purchase_source_id == source_id).order_by(GoodsReceipt.id).with_for_update()).all()
-    if not receipts or any(r.entity_id != src.entity_id or r.po_id is not None or r.status != "posted"
-        or r.journal_entry_id or r.packaging_journal_entry_id or r.subledger_item_id for r in receipts):
-        reject("仅全部已入库、未关联会计凭证且无冲销的采购订单支持修正")
-    # Lock all relevant warehouses before inspecting FIFO facts. The normal outbound path
-    # takes the same warehouse locks. A direct receipt's packaging consumption stays in its own warehouse.
-    for wid in sorted({r.warehouse_id for r in receipts}):
-        inventory.lock_stock(db, src.entity_id, wid)
-    checked_months = set()
-    def check_period(day):
-        month = day.strftime("%Y-%m")
-        if month not in checked_months:
-            inventory._check_inventory_period(db, src.entity_id, day)
-            checked_months.add(month)
-    for r in receipts:
-        check_period(r.receipt_date)
+    if (not receipts or len({r.status for r in receipts}) != 1 or
+        any(r.entity_id != src.entity_id or r.po_id is not None or r.status not in ("draft", "posted")
+            or r.journal_entry_id or r.packaging_journal_entry_id or r.subledger_item_id for r in receipts)):
+        reject("仅全部草稿或全部已入库、未关联会计凭证且无冲销的采购订单支持修正")
     lines = db.scalars(select(GoodsReceiptLine).where(GoodsReceiptLine.receipt_id.in_(
         [r.id for r in receipts])).order_by(GoodsReceiptLine.receipt_id, GoodsReceiptLine.id).with_for_update()).all()
     if not lines:
@@ -84,6 +71,7 @@ def correct_purchase_cost(db: Session, source_id, payload, actor):
     if not links or any(l.status != "active" for l in links):
         reject("发票尚未全部确认关联")
     locked_targets = {l.target_id for l in links}
+    from app.modules.business_bridge.router import lock_invoice_families
     lock_invoice_families(db, sorted(locked_targets))
     links = db.scalars(select(CoffeePurchaseFinanceLink).where(
         CoffeePurchaseFinanceLink.purchase_source_id == src.id,
@@ -108,10 +96,61 @@ def correct_purchase_cost(db: Session, source_id, payload, actor):
     if old == target:
         return build_reconciliation_detail(db, src, actor=actor)
 
+    if receipts[0].status == "draft":
+        plan = allocate_line_costs(lines, target)
+        before = {"purchase_amount": str(old), "lines": [
+            {"id": ln.id, "unit_cost": str(ln.unit_cost), "amount": str(ln.line_cost_total)} for ln in lines]}
+        for ln, unit, amount in plan:
+            ln.unit_cost, ln.line_cost_total = unit, amount
+        write_audit_log(db, actor_user_id=actor.id, actor_username=actor.username,
+            action="coffee.purchase_cost.correct_draft_from_invoice", resource_type="purchase_source",
+            resource_id=src.id, before_snapshot=before,
+            after_snapshot={"purchase_amount": str(target), "invoice_ids": [l.target_id for l in links],
+                "lines": [{"id": ln.id, "unit_cost": str(unit), "amount": str(amount)}
+                          for ln, unit, amount in plan]}, ip_address=actor.ip_address)
+        db.commit()
+        return build_reconciliation_detail(db, src, actor=actor)
+
+    # Lock all relevant warehouses before inspecting FIFO facts. The normal outbound path
+    # takes the same warehouse locks. A direct receipt's packaging consumption stays in its own warehouse.
+    for wid in sorted({r.warehouse_id for r in receipts}):
+        inventory.lock_stock(db, src.entity_id, wid)
+    checked_months = set()
+    def check_period(day):
+        month = day.strftime("%Y-%m")
+        if month not in checked_months:
+            inventory._check_inventory_period(db, src.entity_id, day)
+            checked_months.add(month)
+    for r in receipts:
+        check_period(r.receipt_date)
     receipt_map = {r.id: r for r in receipts}
     lots = db.scalars(select(InventoryLot).where(InventoryLot.entity_id == src.entity_id,
         InventoryLot.source_type == "goods_receipt", InventoryLot.source_id.in_(
             [str(r.id) for r in receipts])).order_by(InventoryLot.id).with_for_update()).all()
+    # A receipt returned to draft retains the prior, exhausted batch for audit.
+    # Its latest confirmation creates one new lot per current receipt line.
+    receipt_ids = [str(r.id) for r in receipts]
+    reverse_rows = db.execute(select(InventoryMovement.source_id, func.max(InventoryMovement.id)).where(
+        InventoryMovement.entity_id == src.entity_id,
+        InventoryMovement.source_type == "goods_receipt_reversal",
+        InventoryMovement.source_id.in_(receipt_ids), InventoryMovement.movement_type == "reversal",
+        InventoryMovement.qty_delta < 0,
+    ).group_by(InventoryMovement.source_id)).all()
+    reversal_cutoffs = dict(reverse_rows)
+    line_counts = defaultdict(int)
+    for ln in lines:
+        line_counts[str(ln.receipt_id)] += 1
+    current_lots = []
+    for rid in receipt_ids:
+        r_lots = [lot for lot in lots if lot.source_id == rid]
+        if rid in reversal_cutoffs:
+            count = line_counts[rid]
+            historic = r_lots[:-count] if count else r_lots
+            if any(lot.remaining_qty != 0 for lot in historic):
+                reject("历史退回批次仍有结存，不能自动修正")
+            r_lots = r_lots[-count:] if count else []
+        current_lots.extend(r_lots)
+    lots = current_lots
     by_key = defaultdict(list)
     for lot in lots:
         by_key[(int(lot.source_id), lot.item_id, lot.original_qty, lot.unit_cost)].append(lot)
@@ -119,6 +158,7 @@ def correct_purchase_cost(db: Session, source_id, payload, actor):
         InventoryMovement.entity_id == src.entity_id, InventoryMovement.source_type == "goods_receipt",
         InventoryMovement.source_id.in_([str(r.id) for r in receipts]),
         InventoryMovement.movement_type == "purchase_in").with_for_update()).all()
+    in_mvs = [m for m in in_mvs if m.id > reversal_cutoffs.get(m.source_id, 0)]
     in_by_line = {m.source_line_id: m for m in in_mvs}
     if len(lots) != len(lines) or len(in_mvs) != len(lines) or len(in_by_line) != len(lines):
         reject("采购批次与明细数量不一致")
@@ -246,7 +286,7 @@ def correct_purchase_cost(db: Session, source_id, payload, actor):
         if delta:
             # Keep original posted entry untouched. A separate, balanced auto
             # adjustment in the original (still open) period reconciles FIFO COGS.
-            cogs = ledger.get_account_by_code(db, "6401")
+            cogs = ledger.get_account_by_code(db, "5401")
             inv = ledger.get_account_by_code(db, "1405")
             amount = abs(delta)
             debit, credit = (cogs, inv) if delta > 0 else (inv, cogs)

@@ -54,7 +54,7 @@ class ItemCreateRequest(StrictDecimalModel):
     entity_id: int
     sku_code: str = Field(min_length=1, max_length=64)
     name: str = Field(min_length=1, max_length=255)
-    item_type: Literal["finished", "gift", "consumable"]
+    item_type: Literal["finished", "consumable"]
     category: str = Field(default="", max_length=64)
     uom_code: str = Field(default="PCS", min_length=1, max_length=16)
     barcode: str = Field(default="", max_length=64)
@@ -480,6 +480,7 @@ class SalesDispatchOut(StrictDecimalModel):
 
 
 class SalesOrderLedgerOut(StrictDecimalModel):
+    source_fields: dict = Field(default_factory=dict)
     id: int
     entity_id: int
     order_no: str
@@ -514,6 +515,7 @@ class SalesDispatchBatchRequest(StrictDecimalModel):
     dispatch_date: date | None = None
     sales_order_ids: list[int] = Field(default_factory=list)
     allow_negative: bool = True
+    use_order_quantity: bool = False
     note: str = Field(default="", max_length=500)
 
 
@@ -531,6 +533,8 @@ class SalesDispatchBatchResultOut(StrictDecimalModel):
     skipped_count: int
     total_cogs_cost: str
     negative_stock_orders: int
+    # Orders dispatched without a cost entry because every outbound line cost 0.
+    cost_incomplete_orders: int = 0
     dispatches: list[SalesDispatchOut] = Field(default_factory=list)
 
 
@@ -579,7 +583,7 @@ class PurchaseSourceOut(StrictDecimalModel):
 
 class DirectGoodsReceiptLineIn(StrictDecimalModel):
     item_id: int
-    inventory_type: Literal["finished", "gift", "consumable"] | None = None
+    inventory_type: Literal["finished", "consumable"] | None = None
     qty_received: Decimal | str
     unit_cost: Decimal | str = Decimal("0")
     note: str = Field(default="", max_length=300)
@@ -602,6 +606,7 @@ class DirectGoodsReceiptCreateRequest(StrictDecimalModel):
 
 
 class DirectGoodsReceiptUpdateRequest(StrictDecimalModel):
+    order_date: date | None = None
     warehouse_id: int | None = None
     receipt_date: date | None = None
     erp_receipt_no: str | None = Field(default=None, max_length=64)
@@ -611,8 +616,27 @@ class DirectGoodsReceiptUpdateRequest(StrictDecimalModel):
     lines: list[DirectGoodsReceiptLineIn] | None = None
 
 
+class DirectGoodsReceiptSplitLine(StrictDecimalModel):
+    line_id: int
+    qty: Decimal | str
+    expected_qty: Decimal | str
+
+    @field_validator("qty", "expected_qty", mode="before")
+    @classmethod
+    def _parse_qty(cls, v: object) -> Decimal:
+        return parse_decimal(v, field_name="split_qty")
+
+
+class DirectGoodsReceiptSplitRequest(StrictDecimalModel):
+    lines: list[DirectGoodsReceiptSplitLine] = Field(min_length=1)
+
+
 class DirectGoodsReceiptReverseRequest(StrictDecimalModel):
     reason: str = Field(min_length=1, max_length=500)
+
+
+class DirectGoodsReceiptReturnBatchRequest(DirectGoodsReceiptReverseRequest):
+    receipt_ids: list[int] = Field(min_length=1, max_length=100)
 
 
 class DirectGoodsReceiptLineOut(StrictDecimalModel):
@@ -710,10 +734,10 @@ class InventoryIssueCreateRequest(StrictDecimalModel):
     entity_id: int
     warehouse_id: int
     item_id: int
-    inventory_type: Literal["finished", "gift", "consumable"] | None = None
+    inventory_type: Literal["finished", "consumable"] | None = None
     qty: Decimal | str
     issue_date: date
-    reason_type: Literal["sale", "gift", "internal_use", "damage", "other"] = "other"
+    reason_type: Literal["sale", "internal_use", "damage", "other"] = "other"
     evidence_file_ids: list[int] = Field(default_factory=list)
     note: str = Field(default="", max_length=500)
 
@@ -741,8 +765,35 @@ class InventoryIssueOut(StrictDecimalModel):
     evidence_file_ids: list[int] = Field(default_factory=list)
     note: str
     movement_id: int | None = None
+    total_cost: str | None = None
     confirmed_at: datetime | None = None
     created_at: datetime
+
+
+class DirectReceiptPackagingRequirementOut(StrictDecimalModel):
+    consumable_item_id: int
+    sku_code: str
+    item_name: str
+    warehouse_id: int | None = None
+    warehouse_name: str = ""
+    uom_code: str = "PCS"
+    required_qty: str
+    available_on_date: str
+    total_on_hand: str
+    shortage_qty: str
+    date_mismatch: bool = False
+    warehouse_unassigned: bool = False
+    finished_skus: list[str] = Field(default_factory=list)
+
+
+class DirectReceiptPackagingOut(StrictDecimalModel):
+    receipt_id: int
+    receipt_no: str
+    receipt_date: date
+    status: str
+    ready_to_confirm: bool
+    requirements: list[DirectReceiptPackagingRequirementOut] = Field(default_factory=list)
+    linked_issues: list[InventoryIssueOut] = Field(default_factory=list)
 
 
 class FinanceLinkRecordOut(StrictDecimalModel):

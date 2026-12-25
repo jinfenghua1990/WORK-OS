@@ -9,7 +9,6 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select, or_
-from sqlalchemy.orm import Session
 
 from app.core.errors import AppError
 from app.modules.foundation.deps import CurrentUser

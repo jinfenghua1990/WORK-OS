@@ -25,10 +25,20 @@ class Settings(BaseSettings):
     app_version: str = "2.0.0-stage0"
     app_env: Literal["development", "test", "production"] = "development"
     app_host: str = "127.0.0.1"
-    app_port: int = 8380
+    app_port: int = 8086
+
+    # Client-address attribution. Google's edge appends <client-ip>,<its own
+    # forwarding-rule ip> to X-Forwarded-For, so the caller is one entry before
+    # the edge's own hops. Raise this if another managed proxy is put in front.
+    trusted_edge_hops: int = Field(default=1, ge=0, le=8)
+    # None = honour X-Forwarded-For only behind the managed Google edge; on a
+    # direct local install the header is caller-controlled and must be ignored.
+    trust_forwarded_for: bool | None = None
 
     # Optional, explicitly enabled local read-only LemonCloud connection.
     lemonclaw_read_enabled: bool = False
+    lemonclaw_subject_auto_refresh: bool = True
+    lemonclaw_subject_refresh_seconds: int = Field(default=21600, ge=3600)
     lemonclaw_allow_production_read: bool = False
     lemonclaw_cloud_bootstrap: bool = False
     lemonclaw_api_key: str | None = Field(default=None, repr=False)
@@ -36,8 +46,20 @@ class Settings(BaseSettings):
     lemonclaw_expected_asid: str | None = None
     lemonclaw_expected_serviceid: str | None = None
     lemonclaw_entity_id: int | None = None
+    lemonclaw_invoice_live_enabled: bool = False
+    lemonclaw_invoice_eiscid: str | None = None
+    # Ceiling on paginated read-only LemonClaw calls. The provider returns at
+    # most `page_size` rows per page, so this bounds a single report to
+    # `lemonclaw_max_pages * page_size` rows. It must stay high enough for a
+    # real month: a cap that a normal period exceeds turns every scheduled run
+    # into a permanent failure instead of a completed read.
+    lemonclaw_max_pages: int = Field(default=200, ge=1, le=2000)
+    # A period that stays truncated after this many attempts is escalated to a
+    # human instead of being retried by every scheduled run forever.
+    lemonclaw_truncated_retry_limit: int = Field(default=3, ge=1, le=50)
 
     database_url: str = Field(...)
+    db_provider: Literal["supabase", "self_hosted", "neon"] = "supabase"
     test_database_url: str | None = None
     # Defaults match SQLAlchemy's existing pool behavior.
     db_pool_size: int = Field(default=5, ge=1, le=50)
@@ -58,6 +80,9 @@ class Settings(BaseSettings):
     raw_db_enabled: bool = False
     raw_db_pool_size: int = Field(default=2, ge=1, le=20)
     raw_db_max_overflow: int = Field(default=2, ge=0, le=20)
+    raw_db_pool_timeout: float = Field(default=15, gt=0, le=120)
+    raw_db_pool_recycle: int = Field(default=-1, ge=-1)
+    raw_db_pool_pre_ping: bool = True
     storage_backend: Literal["local", "r2"] = "local"
     evidence_max_upload_bytes: int = Field(default=64 * 1024 * 1024, ge=1024)
     local_storage_root: Path = Path("./.local/storage")

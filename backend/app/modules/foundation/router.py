@@ -5,7 +5,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.core.cache import get_or_set
+from app.core.cache import get_or_set, invalidate as invalidate_cache
 from app.core.config import get_settings
 from app.core.errors import AppError
 from app.core.database import get_db
@@ -60,16 +60,29 @@ def foundation_status() -> dict[str, object]:
 def login(payload: LoginRequest, request: Request, response: Response, db: Session = Depends(get_db)) -> UserOut:
     attempts = request.app.state.login_attempts
     attempt_key = "identifier:" + payload.username.strip().lower()
+    client_ip = get_client_ip(request)
+    ip_attempts = getattr(request.app.state, "login_ip_attempts", None)
+    ip_key = "ip:" + client_ip if client_ip else None
+    # Gate the source without charging it: a shared NAT address must not be
+    # locked out by its own successful logins, and one valid credential must
+    # not become a way to keep the bucket empty.
+    if ip_attempts is not None and ip_key and not ip_attempts.check(ip_key):
+        raise AppError("LOGIN_THROTTLED", "登录尝试过多，请稍后重试", status_code=429)
     if not attempts.allow(attempt_key):
         raise AppError("LOGIN_THROTTLED", "登录尝试过多，请稍后重试", status_code=429)
-    user, roles, raw_token = service.authenticate_user(
-        db,
-        username=payload.username,
-        password=payload.password,
-        ip_address=get_client_ip(request),
-        user_agent=request.headers.get("user-agent"),
-        attempts=attempts,
-    )
+    try:
+        user, roles, raw_token = service.authenticate_user(
+            db,
+            username=payload.username,
+            password=payload.password,
+            ip_address=client_ip,
+            user_agent=request.headers.get("user-agent"),
+            attempts=attempts,
+        )
+    except Exception:
+        if ip_attempts is not None and ip_key:
+            ip_attempts.allow(ip_key)
+        raise
     attempts.reset(attempt_key)
     settings = get_settings()
     response.set_cookie(
@@ -249,7 +262,8 @@ def list_audit_logs(
 
 
 # Reference data is read on almost every page and changes rarely.
-REFERENCE_CACHE_TTL_SECONDS = 60.0
+REFERENCE_CACHE_TTL_SECONDS = 300.0
+TABLE_PREFERENCE_CACHE_TTL_SECONDS = 300.0
 
 
 @router.get("/entities", response_model=list[EntityOut])
@@ -294,11 +308,14 @@ def list_parties(
     _: CurrentUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> list[PartyOut]:
-    stmt = select(Party).order_by(Party.id.desc())
-    if role:
-        stmt = stmt.where(Party.party_roles.contains([role]))
-    rows = db.execute(stmt).scalars().all()
-    return [PartyOut.model_validate(r) for r in rows]
+    def load() -> list[PartyOut]:
+        stmt = select(Party).order_by(Party.id.desc())
+        if role:
+            stmt = stmt.where(Party.party_roles.contains([role]))
+        rows = db.execute(stmt).scalars().all()
+        return [PartyOut.model_validate(r) for r in rows]
+
+    return get_or_set(f"foundation:parties:{role or 'all'}", REFERENCE_CACHE_TTL_SECONDS, load)
 
 
 @router.post("/parties", response_model=PartyOut, status_code=201)
@@ -312,8 +329,11 @@ def create_party(
 
 @router.get("/currencies", response_model=list[CurrencyOut])
 def list_currencies(_: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)) -> list[CurrencyOut]:
-    rows = db.execute(select(Currency).order_by(Currency.code)).scalars().all()
-    return [CurrencyOut.model_validate(r) for r in rows]
+    def load() -> list[CurrencyOut]:
+        rows = db.execute(select(Currency).order_by(Currency.code)).scalars().all()
+        return [CurrencyOut.model_validate(r) for r in rows]
+
+    return get_or_set("foundation:currencies", REFERENCE_CACHE_TTL_SECONDS, load)
 
 
 @router.post("/currencies", response_model=CurrencyOut, status_code=201)
@@ -327,8 +347,11 @@ def create_currency(
 
 @router.get("/uoms", response_model=list[UomOut])
 def list_uoms(_: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)) -> list[UomOut]:
-    rows = db.execute(select(Uom).order_by(Uom.code)).scalars().all()
-    return [UomOut.model_validate(r) for r in rows]
+    def load() -> list[UomOut]:
+        rows = db.execute(select(Uom).order_by(Uom.code)).scalars().all()
+        return [UomOut.model_validate(r) for r in rows]
+
+    return get_or_set("foundation:uoms", REFERENCE_CACHE_TTL_SECONDS, load)
 
 
 @router.post("/uoms", response_model=UomOut, status_code=201)
@@ -342,20 +365,23 @@ def create_uom(
 
 @router.get("/tax-rates", response_model=list[TaxRateOut])
 def list_tax_rates(_: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)) -> list[TaxRateOut]:
-    rows = db.execute(select(TaxRate).order_by(TaxRate.id)).scalars().all()
-    return [
-        TaxRateOut(
-            id=r.id,
-            code=r.code,
-            name=r.name,
-            rate=str(r.rate),
-            tax_basis=r.tax_basis,
-            effective_from=r.effective_from,
-            effective_to=r.effective_to,
-            is_active=r.is_active,
-        )
-        for r in rows
-    ]
+    def load() -> list[TaxRateOut]:
+        rows = db.execute(select(TaxRate).order_by(TaxRate.id)).scalars().all()
+        return [
+            TaxRateOut(
+                id=r.id,
+                code=r.code,
+                name=r.name,
+                rate=str(r.rate),
+                tax_basis=r.tax_basis,
+                effective_from=r.effective_from,
+                effective_to=r.effective_to,
+                is_active=r.is_active,
+            )
+            for r in rows
+        ]
+
+    return get_or_set("foundation:tax_rates", REFERENCE_CACHE_TTL_SECONDS, load)
 
 
 @router.post("/tax-rates", response_model=TaxRateOut, status_code=201)
@@ -393,13 +419,23 @@ def get_table_preference(
     actor: CurrentUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, object]:
-    pref = db.execute(
-        select(UserTablePreference).where(
-            UserTablePreference.user_id == actor.id,
-            UserTablePreference.table_key == table_key.strip()[:80],
-        )
-    ).scalar_one_or_none()
-    return {"table_key": table_key, "columns": pref.columns_json if pref else []}
+    key = table_key.strip()[:80]
+
+    def load() -> list[object]:
+        pref = db.execute(
+            select(UserTablePreference).where(
+                UserTablePreference.user_id == actor.id,
+                UserTablePreference.table_key == key,
+            )
+        ).scalar_one_or_none()
+        return pref.columns_json if pref else []
+
+    columns = get_or_set(
+        f"foundation:table_pref:{actor.id}:{key}",
+        TABLE_PREFERENCE_CACHE_TTL_SECONDS,
+        load,
+    )
+    return {"table_key": table_key, "columns": columns}
 
 
 @router.put("/table-preferences/{table_key}")
@@ -423,6 +459,7 @@ def save_table_preference(
         pref = UserTablePreference(user_id=actor.id, table_key=key, columns_json=cols)
         db.add(pref)
     db.commit()
+    invalidate_cache(f"foundation:table_pref:{actor.id}:{key}")
     return {"table_key": key, "columns": cols}
 
 
@@ -432,15 +469,17 @@ def reset_table_preference(
     actor: CurrentUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, object]:
+    key = table_key.strip()[:80]
     pref = db.execute(
         select(UserTablePreference).where(
             UserTablePreference.user_id == actor.id,
-            UserTablePreference.table_key == table_key.strip()[:80],
+            UserTablePreference.table_key == key,
         )
     ).scalar_one_or_none()
     if pref:
         db.delete(pref)
         db.commit()
+    invalidate_cache(f"foundation:table_pref:{actor.id}:{key}")
     return {"table_key": table_key, "columns": []}
 
 class EmployeeBinding(BaseModel):
@@ -463,4 +502,5 @@ def bind_employee(party_id: int, payload: EmployeeBinding,
         action="party.employee.bind", resource_type="party", resource_id=party.id,
         after_snapshot={"employee_user_id": user.id}, ip_address=actor.ip_address)
     db.commit()
+    invalidate_cache("foundation:parties")
     return PartyOut.model_validate(party)

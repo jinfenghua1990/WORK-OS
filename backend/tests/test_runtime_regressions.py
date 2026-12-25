@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, Mock
 
@@ -93,10 +94,20 @@ def test_authenticated_monitor_shows_production_runtime_without_connection_detai
     monkeypatch.setattr("app.core.capacity.get_raw_engine", lambda _: raw_engine)
     app = create_app(settings)
     db = Mock()
-    db.execute.return_value.one.side_effect = [("18.1", "42 MB", 42_000_000), (0, 0), (0, None)]
-    db.execute.return_value.fetchall.return_value = []
-    db.execute.return_value.scalar.return_value = 0
-    monkeypatch.setattr("app.main.check_db_health", lambda _: (True, "0034_advance_split"))
+    db.execute.return_value.mappings.return_value.one.return_value = {
+        "db_version": "18.1",
+        "db_size": "42 MB",
+        "db_size_bytes": 42_000_000,
+        "conn_total": 0,
+        "conn_active": 0,
+        "conn_idle": 0,
+        "import_batches_total": 0,
+        "import_batches_attention": 0,
+        "pending_approvals": 0,
+        "audit_logs_total": 0,
+        "latest_audit_at": None,
+        "revision": "0034_advance_split",
+    }
     app.dependency_overrides[get_db] = lambda: db
     with TestClient(app) as client:
         assert client.get("/api/v1/system/monitor").status_code == 401
@@ -615,3 +626,89 @@ def test_selected_consumable_warehouse_refuses_shortage(monkeypatch):
     assert exc.value.code == "INSUFFICIENT_STOCK"
     assert [c.args[2] for c in lock.call_args_list] == [13, 13]
     db.add.assert_not_called()
+
+
+def test_login_limiter_check_does_not_consume_budget():
+    limit = LoginAttemptLimiter(limit=2, window=300, capacity=8)
+    assert limit.check("ip:203.0.113.9")
+    assert limit.check("ip:203.0.113.9")
+    assert limit.allow("ip:203.0.113.9")
+    assert limit.allow("ip:203.0.113.9")
+    assert not limit.check("ip:203.0.113.9")
+    limit.reset("ip:203.0.113.9")
+    assert limit.check("ip:203.0.113.9")
+
+
+def _request_with_forwarded(value: str | None):
+    from starlette.datastructures import Headers
+    from app.modules.foundation.deps import get_client_ip
+
+    request = Mock()
+    request.headers = Headers({"x-forwarded-for": value} if value else {})
+    request.client = Mock(host="10.1.2.3")
+    return get_client_ip(request)
+
+
+def test_client_ip_uses_the_hop_before_the_edge(monkeypatch):
+    monkeypatch.setenv("K_SERVICE", "work-os")
+    # Google's edge appends <client-ip>,<its own forwarding-rule ip>; the caller
+    # is the entry before the edge's own hop, and a forged prefix never moves it.
+    assert _request_with_forwarded("8.8.8.8, 34.149.1.2") == "8.8.8.8"
+    assert _request_with_forwarded("1.1.1.1, 8.8.8.8, 34.149.1.2") == "8.8.8.8"
+    assert _request_with_forwarded("[2606:4700::1111]:443, 34.149.1.2") == "2606:4700::1111"
+    assert _request_with_forwarded("93.184.216.34:51000, 34.149.1.2") == "93.184.216.34"
+    # No caller entry before the edge hop, or an unparseable one: never fall
+    # back to a caller-supplied value, use the transport peer.
+    assert _request_with_forwarded("34.149.1.2") == "10.1.2.3"
+    assert _request_with_forwarded("not-an-ip, 34.149.1.2") == "10.1.2.3"
+    assert _request_with_forwarded(None) == "10.1.2.3"
+
+
+def test_client_ip_ignores_the_header_without_a_managed_edge(monkeypatch):
+    monkeypatch.delenv("K_SERVICE", raising=False)
+    # On a direct local install the header is entirely caller-controlled.
+    assert _request_with_forwarded("8.8.8.8, 34.149.1.2") == "10.1.2.3"
+
+
+def test_successful_login_does_not_charge_the_source_bucket(monkeypatch):
+    monkeypatch.setenv("K_SERVICE", "work-os")
+    app = create_app()
+    app.state.login_attempts = LoginAttemptLimiter(limit=100)
+    app.state.login_ip_attempts = LoginAttemptLimiter(limit=2, window=300, capacity=8)
+    app.dependency_overrides[get_db] = lambda: Mock()
+    user = Mock(id=1, username="alice", display_name="Alice", email=None,
+                phone=None, is_active=True, created_at=datetime(2026, 1, 1, tzinfo=timezone.utc))
+    monkeypatch.setattr(service, "authenticate_user",
+                        lambda *a, **k: (user, ["owner"], "token"))
+    with TestClient(app) as client:
+        body = {"username": "alice", "password": "good-password"}
+        headers = {"x-forwarded-for": "93.184.216.34, 34.149.1.2"}
+        for _ in range(5):
+            assert client.post("/api/v1/foundation/auth/login", json=body,
+                               headers=headers).status_code == 200
+        # Five successes must not exhaust a two-attempt source bucket.
+        assert app.state.login_ip_attempts.check("ip:93.184.216.34")
+
+
+def test_security_headers_survive_an_unhandled_error():
+    from fastapi import APIRouter
+
+    app = create_app()
+    app.dependency_overrides[get_db] = lambda: Mock()
+
+    boom_router = APIRouter()
+
+    @boom_router.get("/api/v1/boom")
+    def boom() -> dict:
+        raise RuntimeError("boom")
+
+    # The SPA catch-all already claims every path, so match this one first.
+    app.router.routes.insert(0, boom_router.routes[0])
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.get("/api/v1/boom", headers={"x-request-id": "client-supplied"})
+    assert response.status_code == 500
+    assert response.json()["code"] == "INTERNAL_ERROR"
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+    assert "Content-Security-Policy" in response.headers
+    assert response.headers["X-Request-ID"] != "client-supplied"

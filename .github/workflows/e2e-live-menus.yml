@@ -1,0 +1,41 @@
+name: Live E2E Menu Acceptance (Cloud Run)
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_url:
+        description: "Target WORK-OS URL"
+        required: false
+        default: "https://work-os.alsvidbike.com"
+  workflow_run:
+    workflows: ["Deploy WORK-OS Production to Cloud Run"]
+    types: [completed]
+
+permissions:
+  contents: read
+
+jobs:
+  e2e-menus:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-24.04
+    environment: production
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install Playwright Chromium
+        working-directory: frontend
+        run: |
+          npm install --no-save playwright@latest
+          npx playwright install --with-deps chromium
+      - name: Run full Level-1 & Level-2 live menu acceptance
+        working-directory: frontend
+        env:
+          WORKOS_BASE_URL: ${{ inputs.base_url || 'https://work-os.alsvidbike.com' }}
+          WORKOS_E2E_USERNAME: ${{ secrets.WORKOS_E2E_USERNAME }}
+          WORKOS_E2E_PASSWORD: ${{ secrets.WORKOS_E2E_PASSWORD }}
+        run: node e2e/live-menus-smoke.mjs

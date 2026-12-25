@@ -13,6 +13,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import { notifyIfSessionExpired } from "../../shared/api/client";
 import { apiFetch } from "../../shared/api/client";
 import { l1Api, type EntityItem, type UomItem, type UserProfile } from "../../shared/api/l1";
+import { buildQuickInvoiceUrl } from "../../shared/utils/quickInvoice";
 import {
   coffeeApi,
   coffeeReceiptApi,
@@ -77,7 +78,7 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport, cur
   const canEdit = currentUser.roles.some(r=>["owner","finance_approver","finance_clerk","ops_clerk"].includes(r));
   const draftKey = (i:CoffeeItemDTO)=>`coffee-draft:${currentUser.id}:${i.entity_id}:${i.id}`;
   const archiveValues = (i:CoffeeItemDTO):Record<string,string>=>{
-    const type=i.item_type==="consumable"?"耗材":i.item_type==="gift"?"赠品":"正品";
+    const type=i.item_type==="consumable"?"耗材":"正品";
     const extra=i.entity_id===1 ? archiveFields?.[[type,i.sku_code,i.barcode].join("|")] : undefined;
     return {类型:type,编码:i.sku_code,名称:i.name,条码:i.barcode,单位:uoms.find(u=>u.code===i.uom_code)?.name || i.uom_code,
       品类:i.category,...extra,...i.archive_fields,...(i.archive_fields && Object.keys(i.archive_fields).length ? {品类:i.category}: {})};
@@ -125,7 +126,7 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport, cur
   }
   const [importOpen,setImportOpen] = useState(initialImport==="goods"||initialImport==="consumable");
   const [importFiles,setImportFiles] = useState<File[]>([]);
-  const [importType,setImportType] = useState<"finished"|"gift"|"consumable">(initialImport==="consumable"?"consumable":"finished");
+  const [importType,setImportType] = useState<"finished"|"consumable">(initialImport==="consumable"?"consumable":"finished");
   const [importUom,setImportUom] = useState("pcs");
   const [preview,setPreview] = useState<Awaited<ReturnType<typeof coffeeApi.importItems>>|null>(null);
   const [importError,setImportError] = useState("");
@@ -133,7 +134,7 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport, cur
   // Item form
   const [sku, setSku] = useState("");
   const [name, setName] = useState("");
-  const [itemType, setItemType] = useState<"finished" | "gift" | "consumable">("finished");
+  const [itemType, setItemType] = useState<"finished" | "consumable">("finished");
   const [uomCode, setUomCode] = useState("pcs");
   const [pkgMode, setPkgMode] = useState<"bom" | "none">("bom");
   const [refCost, setRefCost] = useState("0");
@@ -218,7 +219,7 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport, cur
         latest_purchase_unit_cost: refCost,
         safety_stock_qty: safetyQty,
       });
-      onNotify(created.logical_warehouse_id!==newWarehouse ? "档案已创建，但云端未保存所属逻辑仓，请在服务升级后补设。" : `已新建${itemType === "finished" ? "咖啡成品" : itemType === "gift" ? "赠品" : "包材耗材"} ${sku}`);
+      onNotify(created.logical_warehouse_id!==newWarehouse ? "档案已创建，但云端未保存所属逻辑仓，请在服务升级后补设。" : `已新建${itemType === "finished" ? "咖啡成品" : "包材耗材"} ${sku}`);
       setNewWarehouse(undefined);
       setSku("");
       setName("");
@@ -326,7 +327,7 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport, cur
         <Button key="confirm" type="primary" loading={busy} disabled={!importFiles.length||!entityId||!uoms.some(u=>u.code===importUom)||!!preview?.counts.invalid||!!preview?.counts.conflict} onClick={()=>void doImport(true)}>提交后台导入</Button>
       ]}>
         <Alert type="info" showIcon message={importType==="consumable"?"支持 XLSX / CSV，填写耗材名称及条形码或耗材编码。仅新增耗材，不改变库存或成本。":"支持 XLSX / CSV。优先使用每行的单位、编码及档案分类字段。缺少单位列时使用下方默认单位。仅新增货品，不改变库存或成本。"} />
-        <div style={{display:"flex",gap:8,margin:"12px 0"}}>{importType==="consumable"?<span style={{alignSelf:"center"}}>类型：耗材</span>:<Select<"finished"|"gift"|"consumable"> value={importType} disabled={busy} onChange={v=>{setImportType(v);setPreview(null);}} options={[{value:"finished",label:"正品"},{value:"gift",label:"赠品"}]}/> }
+        <div style={{display:"flex",gap:8,margin:"12px 0"}}>{importType==="consumable"?<span style={{alignSelf:"center"}}>类型：耗材</span>:<span style={{alignSelf:"center"}}>类型：正品</span>}
           <Select value={importUom} disabled={busy} onChange={v=>{setImportUom(v);setPreview(null);}} options={uoms.map(u=>({value:u.code,label:u.name}))}/></div>
         <FileDropZone multiple disabled={busy} accept=".xlsx,.csv" files={importFiles} onFiles={files=>{setImportFiles(files);setPreview(null);setImportError("");}}/>
 
@@ -350,9 +351,8 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport, cur
           </label>
           <label className="wos-item-field">
             <span>货品类型</span>
-            <select className="wos-input" value={itemType} onChange={(e) => setItemType(e.target.value as "finished" | "gift" | "consumable")}>
+            <select className="wos-input" value={itemType} onChange={(e) => setItemType(e.target.value as "finished" | "consumable")}>
               <option value="finished">正品</option>
-              <option value="gift">赠品</option>
               <option value="consumable">耗材</option>
             </select>
           </label>
@@ -410,7 +410,7 @@ export function CoffeeWarehouseArchivePage({ onNotify, initialImport }: CoffeePa
   const stockType = (w:WarehouseDTO) => {
     if (!activeItems) return stockItems===null ? "读取失败" : "加载中…";
     const types = new Set(activeItems.filter(i=>receivingId(i,warehouses)===w.id).map(i=>i.item_type));
-    return ([["finished","正品"],["gift","赠品"],["consumable","耗材"]] as const)
+    return ([["finished","正品"],["consumable","耗材"]] as const)
       .filter(([key])=>types.has(key)).map(([,label])=>label).join("、") || "未关联";
   };
   const [code, setCode] = useState("");
@@ -640,9 +640,12 @@ export function CoffeeWarehouseArchivePage({ onNotify, initialImport }: CoffeePa
 // ============================================================================
 const SALES_FIRST_PAGE_SIZE = 50;
 
-export function CoffeeSalesPage({ onNotify, currentUser, detailMode = false }: CoffeePageProps & { detailMode?: boolean }) {
+export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode = false }: CoffeePageProps & { detailMode?: boolean }) {
+  const canDispatch = currentUser.roles.some(r => ["owner", "finance_approver", "finance_clerk", "ops_clerk"].includes(r));
   const [entityId, setEntityId] = useState<number | undefined>(undefined);
-  const [dispatchOrder,setDispatchOrder]=useState<SalesOrderLedgerDTO|null>(null);
+  const [dispatchModalMode, setDispatchModalMode] = useState<"single" | "batch" | "auto_oldest" | null>(null);
+  const [dispatchTargetOrders, setDispatchTargetOrders] = useState<SalesOrderLedgerDTO[]>([]);
+  const [dispatchEntityId, setDispatchEntityId] = useState<number | undefined>(undefined);
   const [dispatchWarehouses,setDispatchWarehouses]=useState<WarehouseDTO[]>([]);
   const [dispatchWarehouse,setDispatchWarehouse]=useState<number>();
   const [dispatchDate,setDispatchDate]=useState("");
@@ -650,6 +653,7 @@ export function CoffeeSalesPage({ onNotify, currentUser, detailMode = false }: C
   const [dispatchError,setDispatchError]=useState("");
   const [orders, setOrders] = useState<SalesOrderLedgerDTO[]>([]);
   const [selectedOrderId, setSelectedOrderId] = useState<number | null>(null);
+  const [selectedDispatchIds, setSelectedDispatchIds] = useState<number[]>([]);
   const [statusFilter, setStatusFilter] = useState<string>("");
   const [busy, setBusy] = useState(false);
   const [search, setSearch] = useState("");
@@ -676,6 +680,7 @@ export function CoffeeSalesPage({ onNotify, currentUser, detailMode = false }: C
     setPage(1);
     setOrders([]);
     setSelectedOrderId(null);
+    setSelectedDispatchIds([]);
     setExpandedLine(null);
     try {
       if (entityId === undefined) {
@@ -771,6 +776,29 @@ export function CoffeeSalesPage({ onNotify, currentUser, detailMode = false }: C
     const link = document.createElement("a"); link.href=url; link.download=detailMode?"销售单明细.csv":"销售单.csv"; link.click(); window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
   const selectedOrder = pageOrders.find(order => order.id === selectedOrderId) ?? pageOrders[0];
+  const filteredPendingOrders = displayOrders.filter(order => order.dispatch_status === "pending");
+  const selectedDispatchIdSet = new Set(selectedDispatchIds);
+  const activeSelectedOrders = filteredPendingOrders.filter(order => selectedDispatchIdSet.has(order.id));
+  const activeSelectedIds = activeSelectedOrders.map(order => order.id);
+  const [sourceFields, setSourceFields] = useState<Record<number, import("../../shared/api/coffee").SalesSourceFields>>({});
+  const sourceIds = (detailMode ? pageOrders.map(order => order.id) : selectedOrder ? [selectedOrder.id] : []).join(",");
+  useEffect(() => {
+    const controller = new AbortController();
+    setSourceFields({});
+    if (sourceIds) {
+      void coffeeApi.salesSourceFields(sourceIds.split(",").map(Number), controller.signal)
+        .then(fields => { if (!controller.signal.aborted) setSourceFields(fields); })
+        .catch(err => { if (!controller.signal.aborted) onNotify(err instanceof Error ? err.message : "读取销售原始字段失败"); });
+    }
+    return () => controller.abort();
+  }, [sourceIds, onNotify]);
+  const sourceValue = (orderId: number, field: string, lineNo?: number) => {
+    const source = sourceFields[orderId];
+    const value = lineNo === undefined ? orders.find(order => order.id === orderId)?.source_fields?.[field] : source?.lines[lineNo]?.[field];
+    return value === null || value === undefined || value === "" ? "—" : String(value);
+  };
+  const orderSourceColumns = ["下单时间", "网店订单号", "发货仓库", "物流公司", "物流单号", "地址"];
+  const lineSourceColumns = ["单价", "优惠", "折扣", "金额", "分摊后单价", "分摊金额", "分摊后金额", "费用分摊", "货品级发货时间"];
   const [lineSettings, setLineSettings] = useState<HTMLDivElement | null>(null);
   const orderScroll = useRef<HTMLDivElement>(null);
   const lineScroll = useRef<HTMLDivElement>(null);
@@ -780,31 +808,79 @@ export function CoffeeSalesPage({ onNotify, currentUser, detailMode = false }: C
     setExpandedLine(null);
   }, [selectedOrder?.id]);
 
-  const openDispatch = async (order: SalesOrderLedgerDTO) => {
-    setDispatchOrder(order);
+  const todayIso = () => {
+    const now = new Date();
+    return [now.getFullYear(), String(now.getMonth() + 1).padStart(2, "0"), String(now.getDate()).padStart(2, "0")].join("-");
+  };
+
+  const loadDispatchWarehouses = async (targetEntityId: number) => {
     setDispatchWarehouse(undefined);
     setDispatchWarehouses([]);
     setDispatchError("");
-    const now=new Date();
-    setDispatchDate(order.actual_sales_date??[now.getFullYear(),String(now.getMonth()+1).padStart(2,"0"),String(now.getDate()).padStart(2,"0")].join("-"));
     try {
-      const rows=await coffeeApi.warehouses(order.entity_id);
-      setDispatchWarehouses(rows.filter(w=>w.is_active&&w.is_sellable));
-    } catch(e) { setDispatchError(e instanceof Error?e.message:"仓库加载失败"); }
+      const rows = await coffeeApi.warehouses(targetEntityId);
+      setDispatchWarehouses(rows.filter(w => w.is_active && w.is_sellable));
+    } catch (e) {
+      setDispatchError(e instanceof Error ? e.message : "仓库加载失败");
+    }
   };
+
+  const openDispatchSingle = async (order: SalesOrderLedgerDTO) => {
+    setDispatchModalMode("single");
+    setDispatchTargetOrders([order]);
+    setDispatchEntityId(order.entity_id);
+    setDispatchDate(order.actual_sales_date ?? todayIso());
+    await loadDispatchWarehouses(order.entity_id);
+  };
+
+  const openDispatchBatch = async (targetOrders: SalesOrderLedgerDTO[]) => {
+    const pending = targetOrders.filter(o => o.dispatch_status === "pending");
+    if (!pending.length) return;
+    setDispatchModalMode("batch");
+    setDispatchTargetOrders(pending);
+    setDispatchEntityId(pending[0].entity_id);
+    setDispatchDate(todayIso());
+    await loadDispatchWarehouses(pending[0].entity_id);
+  };
+
+  const openDispatchAutoOldest = async (targetEntityId: number) => {
+    setDispatchModalMode("auto_oldest");
+    setDispatchTargetOrders([]);
+    setDispatchEntityId(targetEntityId);
+    setDispatchDate(todayIso());
+    await loadDispatchWarehouses(targetEntityId);
+  };
+
   const confirmDispatch = async () => {
-    if(!dispatchOrder||!dispatchWarehouse||!dispatchDate)return;
-    setDispatchBusy(true);setDispatchError("");
+    if (!dispatchModalMode || !dispatchEntityId || !dispatchWarehouse || !dispatchDate) return;
+    setDispatchBusy(true);
+    setDispatchError("");
     try {
-      const result=await apiFetch<{dispatched_count:number;skipped_count:number}>("/api/v1/coffee/sales-orders/dispatch",{
-        method:"POST",body:JSON.stringify({entity_id:dispatchOrder.entity_id,warehouse_id:dispatchWarehouse,
-          dispatch_date:dispatchDate,sales_order_ids:[dispatchOrder.id],allow_negative:false})
+      const result = await apiFetch<{ dispatched_count: number; skipped_count: number }>("/api/v1/coffee/sales-orders/dispatch", {
+        method: "POST",
+        body: JSON.stringify({
+          entity_id: dispatchEntityId,
+          warehouse_id: dispatchWarehouse,
+          dispatch_date: dispatchDate,
+          sales_order_ids: dispatchModalMode === "auto_oldest" ? [] : dispatchTargetOrders.map(o => o.id),
+          allow_negative: false,
+          use_order_quantity: true,
+        }),
       });
-      onNotify(result.dispatched_count?"销售出库成功":"订单已处理或不满足出库条件");
-      setDispatchOrder(null);
+      if (!result.dispatched_count) {
+        setDispatchError("未扣减库存。请核对订单出库状态、实际出库数量及已有出库记录。");
+        return;
+      }
+      onNotify(result.dispatched_count ? `已出库 ${result.dispatched_count} 单，跳过 ${result.skipped_count} 单` : "订单已处理或不满足出库条件");
+      setDispatchModalMode(null);
+      setDispatchTargetOrders([]);
+      setSelectedDispatchIds([]);
       await loadAll();
-    } catch(e) {setDispatchError(e instanceof Error?e.message:"出库失败");}
-    finally {setDispatchBusy(false);}
+    } catch (e) {
+      setDispatchError(e instanceof Error ? e.message : "出库失败");
+    } finally {
+      setDispatchBusy(false);
+    }
   };
   const renderStatus = (order: SalesOrderLedgerDTO) => {
     if (order.dispatch_status === "skipped_cancelled") return <span className="pill pill-neutral">已取消</span>;
@@ -852,6 +928,19 @@ export function CoffeeSalesPage({ onNotify, currentUser, detailMode = false }: C
             <CloudSyncOutlined /> 同步ERP销售数据
           </button>}
           <button className="btn" onClick={() => void loadAll()}><ReloadOutlined /> 刷新</button>
+          {!detailMode && canDispatch && (
+            <Button
+              type="primary"
+              disabled={activeSelectedOrders.length === 0 || busy}
+              onClick={() => void openDispatchBatch(activeSelectedOrders)}
+            >
+              批量出库{activeSelectedOrders.length > 0 ? ` (${activeSelectedOrders.length})` : ""}
+            </Button>
+          )}
+          <Button disabled={(!selectedOrder && entityId === undefined) || busy} onClick={() => {
+            const targetEntityId = selectedOrder?.entity_id ?? entityId;
+            if (targetEntityId !== undefined) void openDispatchAutoOldest(targetEntityId);
+          }}>按最早订单自动出库</Button>
           <button className="btn btn-export" disabled={!scopeReady} onClick={exportOrders}>导出</button>
         </div>
       </div>
@@ -879,6 +968,38 @@ export function CoffeeSalesPage({ onNotify, currentUser, detailMode = false }: C
         </div>
           <div ref={setSettingsHost} />
         </div>
+        {!detailMode && canDispatch && activeSelectedOrders.length > 0 && (
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 12,
+              flexWrap: "wrap",
+              padding: "6px 14px",
+              background: "#eff6ff",
+              borderBottom: "1px solid var(--border-hairline)",
+              fontSize: "var(--wos-size-body)",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+              <span>
+                已勾选 <b>{activeSelectedOrders.length}</b> 单待出库（合计销量 <b className="mono-num">{sum(activeSelectedOrders.map(o => o.total_qty), 4)}</b>）
+              </span>
+              {scopeReady && filteredPendingOrders.length > activeSelectedOrders.length && (
+                <Button size="small" type="link" style={{ padding: 0 }} onClick={() => setSelectedDispatchIds(filteredPendingOrders.map(o => o.id))}>
+                  全选当前筛选全部待出库 ({filteredPendingOrders.length} 单)
+                </Button>
+              )}
+              <Button size="small" type="link" style={{ padding: 0 }} onClick={() => setSelectedDispatchIds([])}>
+                清空勾选
+              </Button>
+            </div>
+            <Button type="primary" size="small" disabled={busy} onClick={() => void openDispatchBatch(activeSelectedOrders)}>
+              批量出库 ({activeSelectedOrders.length} 单)
+            </Button>
+          </div>
+        )}
         <div className="coffee-sales-scroll" ref={orderScroll}>
         {detailMode ? (
           <ConfigurableTable
@@ -895,11 +1016,13 @@ export function CoffeeSalesPage({ onNotify, currentUser, detailMode = false }: C
               { key: "platform", label: "平台", render: ({order}) => order.platform || "—" },
               { key: "shop_name", label: "店铺", render: ({order}) => order.shop_name || "—" },
               { key: "order_status", label: "订单状态", render: ({order}) => order.order_status || "—" },
+              ...orderSourceColumns.map(field => ({ key: `source_${field}`, label: field, render: ({order}: {order: SalesOrderLedgerDTO}) => sourceValue(order.id, field) })),
               { key: "sku_code", label: "SKU", render: ({line}) => <span className="mono">{line.sku_code}</span> },
               { key: "goods_name", label: "商品名称", render: ({line}) => line.goods_name || "—" },
               { key: "qty", label: "销售数量", align: "right", render: ({line}) => line.qty },
               { key: "unit_price", label: "实际成交单价", align: "right", render: ({line}) => line.unit_price },
               { key: "line_amount", label: "明细成交金额", align: "right", render: ({line}) => line.line_amount },
+              ...lineSourceColumns.map(field => ({ key: `source_${field}`, label: field, render: ({order,line}: {order: SalesOrderLedgerDTO; line: {line_no: number}}) => sourceValue(order.id, field, line.line_no) })),
               { key: "amount_difference", label: "订单与明细差额（仅首行）", align: "right", render: ({order,first}) => first ? order.amount_difference ?? "—" : "—" },
               { key: "actual_outbound_qty", label: "实际出库数量", align: "right", render: ({line}) => line.actual_outbound_qty },
               { key: "fifo_unit_cost", label: "出库单位成本", align: "right", render: ({line}) => line.fifo_unit_cost ?? "待核对" },
@@ -918,12 +1041,20 @@ export function CoffeeSalesPage({ onNotify, currentUser, detailMode = false }: C
           emptyText={loading ? "正在读取销售单…" : scopeReady ? "没有符合条件的销售单" : "读取失败，请刷新重试"}
           onRowClick={(order) => {setSelectedOrderId(order.id);setExpandedLine(null)}}
           rowClassName={(order) => order.id === selectedOrder?.id ? "selected-row" : ""}
+          rowSelection={canDispatch ? {
+            selectedKeys: activeSelectedIds,
+            onChange: (keys) => setSelectedDispatchIds(keys.map(Number)),
+            getCheckboxProps: (order) => ({
+              disabled: order.dispatch_status !== "pending",
+              title: order.dispatch_status !== "pending" ? "仅待出库订单支持批量出库" : "勾选加入批量出库",
+            }),
+          } : undefined}
           columns={[
             { key: "order_no", label: "ERP订单编号", render: (order) => <span className="mono cell-primary">{order.order_no}</span> },
             { key: "order_date", label: "销售日期", render: (order) => <span className="mono">{order.order_date}</span> },
             { key: "actual_sales_date", label: "实际销售日期", render: (order) => <span className="mono">{order.actual_sales_date ?? "—"}</span> },
-            { key: "platform", label: "平台 / 店铺", render: (order) => `${order.platform || "—"}${order.shop_name ? ` / ${order.shop_name}` : ""}` },
-            { key: "sales_source", label: "销售来源", render: (order) => order.sales_source || "—" },
+            { key: "platform", label: "平台 / 店铺", render: (order) => [order.platform, order.shop_name].filter(Boolean).join(" / ") || "—" },
+            ...orderSourceColumns.map(field => ({ key: `source_${field}`, label: field, render: (order: SalesOrderLedgerDTO) => sourceValue(order.id, field) })),
             { key: "total_qty", label: "销售总数量", align: "right", render: (order) => <span className="mono-num">{order.total_qty}</span> },
             { key: "sku_count", label: "SKU种类", align: "right", render: (order) => <span className="mono-num">{order.sku_count}</span> },
             { key: "total_sales_amount", label: "订单金额", align: "right", render: (order) => <span className="mono-num wos-value-income">{order.total_sales_amount}</span> },
@@ -933,6 +1064,21 @@ export function CoffeeSalesPage({ onNotify, currentUser, detailMode = false }: C
             { key: "dispatch_status", label: "出库状态", render: renderStatus },
             { key: "gross_profit", label: "销售毛利", align: "right", render: (order) => order.gross_profit === null ? (order.dispatch_status === "partial" ? "待全部出库" : "待核对") : <span className={`mono-num ${Number(order.gross_profit) < 0 ? "wos-value-negative" : "wos-value-positive"}`}>{order.gross_profit}</span> },
             { key: "gross_margin", label: "毛利率", align: "right", render: (order) => order.gross_margin === null ? "—" : `${(Number(order.gross_margin) * 100).toFixed(2)}%` },
+            ...(onNavigate ? [{
+              key: "quick_invoice",
+              label: "开票",
+              render: (order: SalesOrderLedgerDTO) => (
+                <Button size="small" type="link" onClick={(e) => {
+                  e.stopPropagation();
+                  onNavigate(buildQuickInvoiceUrl({
+                    contract: order.order_no,
+                    buyer: order.shop_name || order.platform || "",
+                    total: order.total_sales_amount,
+                    source: "咖啡销售单",
+                  }));
+                }}>快速开票</Button>
+              ),
+            }] : []),
           ]}
         />}
         </div>
@@ -946,8 +1092,10 @@ export function CoffeeSalesPage({ onNotify, currentUser, detailMode = false }: C
       {!detailMode && <section className="card sales-lines-panel" aria-label="销售单明细">
         <div className="sales-lines-heading">
           <strong>销售单明细{selectedOrder && ` · ${selectedOrder.order_no}（${selectedOrder.lines.length} 行）`}</strong>
-          {selectedOrder?.dispatch_status==="pending"&&currentUser.roles.some(r=>["owner","finance_approver","finance_clerk","ops_clerk"].includes(r))&&
-            <Button type="primary" size="small" onClick={()=>void openDispatch(selectedOrder)}>销售出库</Button>}
+          {selectedOrder?.dispatch_status==="pending"&&canDispatch&&
+            <Button type="primary" size="small" onClick={()=>void openDispatchSingle(selectedOrder)}>销售出库</Button>}
+          {selectedOrder&&onNavigate&&
+            <Button size="small" onClick={()=>onNavigate(buildQuickInvoiceUrl({contract:selectedOrder.order_no,buyer:selectedOrder.shop_name||selectedOrder.platform||"",total:selectedOrder.total_sales_amount,source:"咖啡销售单"}))}>快速开票</Button>}
           <div ref={setLineSettings} />
         </div>
         <div className="coffee-sales-scroll" ref={lineScroll}>
@@ -964,6 +1112,7 @@ export function CoffeeSalesPage({ onNotify, currentUser, detailMode = false }: C
               { key: "qty", label: "销售数量", align: "right", render: (line) => <span className="mono-num">{line.qty}</span> },
               { key: "unit_price", label: "实际成交单价", align: "right", render: (line) => <span className="mono-num">{line.unit_price}</span> },
               { key: "line_amount", label: "实际成交金额", align: "right", render: (line) => <span className="mono-num wos-value-income">{line.line_amount}</span> },
+              ...lineSourceColumns.map(field => ({ key: `source_${field}`, label: field, render: (line: {line_no: number}) => sourceValue(selectedOrder.id, field, line.line_no) })),
               { key: "actual_outbound_qty", label: "实际出库数量", align: "right", render: (line) => <span className="mono-num">{Number(line.actual_outbound_qty) > 0 ? line.actual_outbound_qty : "—"}</span> },
               { key: "fifo_unit_cost", label: "出库单位成本", align: "right", render: (line) => line.fifo_unit_cost ?? "待出库" },
               { key: "fifo_cost_total", label: "出库成本", align: "right", render: (line) => line.fifo_cost_total ?? "待出库" },
@@ -975,16 +1124,47 @@ export function CoffeeSalesPage({ onNotify, currentUser, detailMode = false }: C
         {selectedOrder?.lines.filter(line=>line.id===expandedLine).map(line=><div key={line.id} style={{padding:"12px 16px"}}><strong>{line.sku_code} 出库及库存批次</strong>{line.outbound_details?.length ? line.outbound_details.map(detail=><div key={detail.movement_no} style={{marginTop:8}}>{detail.date} · {detail.movement_no} · 出库 {detail.quantity}{detail.cost_error&&" · 成本异常"}{detail.batches.map(batch=><div key={batch.lot_id} style={{paddingLeft:16}}>批次 #{batch.lot_id} · 入库 {batch.receipt_date ?? "—"} · 数量 {batch.quantity} · 单位成本 {batch.unit_cost} · 成本 {batch.cost}</div>)}</div>) : <div>暂无可追溯出库批次</div>}</div>)}
         </div>
       </section>}
-      <Modal title={`销售出库 · ${dispatchOrder?.order_no??""}`} open={!!dispatchOrder}
-        onCancel={()=>{if(!dispatchBusy)setDispatchOrder(null)}} onOk={()=>void confirmDispatch()}
-        okText="确认出库并扣减库存" cancelText="取消" confirmLoading={dispatchBusy}
-        okButtonProps={{disabled:!dispatchWarehouse||!dispatchDate}}>
-        {dispatchError&&<Alert type="error" showIcon message={dispatchError} style={{marginBottom:12}}/>}
-        <div style={{display:"grid",gap:12}}>
-          <label>发货仓库<Select style={{width:"100%",marginTop:4}} placeholder="选择发货仓库"
+      <Modal
+        title={
+          dispatchModalMode === "auto_oldest"
+            ? "按最早订单自动出库"
+            : dispatchModalMode === "batch"
+              ? `批量销售出库（已选 ${dispatchTargetOrders.length} 单）`
+              : `销售出库 · ${dispatchTargetOrders[0]?.order_no ?? ""}`
+        }
+        open={dispatchModalMode !== null}
+        onCancel={() => { if (!dispatchBusy) setDispatchModalMode(null); }}
+        onOk={() => void confirmDispatch()}
+        okText={dispatchModalMode === "batch" ? `确认批量出库 (${dispatchTargetOrders.length} 单)` : "确认出库并扣减库存"}
+        cancelText="取消"
+        confirmLoading={dispatchBusy}
+        okButtonProps={{ disabled: !dispatchWarehouse || !dispatchDate }}
+      >
+        {dispatchError && <Alert type="error" showIcon message={dispatchError} style={{ marginBottom: 12 }} />}
+        <div style={{ display: "grid", gap: 12 }}>
+          {dispatchModalMode === "auto_oldest" && (
+            <Alert type="warning" showIcon message="将按订单日期从早到晚处理该主体全部待出库订单。未填写实际出库数量的明细按销售数量扣减，库存不足时停止。请确认这些订单已实际发货。" />
+          )}
+          {dispatchModalMode === "batch" && (
+            <Alert
+              type="info"
+              showIcon
+              message={`即将按订单日期从早到晚批量出库 ${dispatchTargetOrders.length} 单（合计销量 ${sum(dispatchTargetOrders.map(o => o.total_qty), 4)}）`}
+              description={
+                <div>
+                  <div>
+                    订单：{dispatchTargetOrders.slice(0, 5).map(o => o.order_no).join("、")}
+                    {dispatchTargetOrders.length > 5 ? ` 等共 ${dispatchTargetOrders.length} 单` : ""}
+                  </div>
+                  <div style={{ marginTop: 4 }}>未填写实际出库数量的明细按销售数量扣减，库存不足时整批中止。</div>
+                </div>
+              }
+            />
+          )}
+          <label>发货仓库<Select style={{ width: "100%", marginTop: 4 }} placeholder="选择发货仓库"
             value={dispatchWarehouse} onChange={setDispatchWarehouse}
-            options={dispatchWarehouses.map(w=>({value:w.id,label:w.name}))}/></label>
-          <label>出库日期<Input type="date" style={{marginTop:4}} value={dispatchDate} onChange={e=>setDispatchDate(e.target.value)}/></label>
+            options={dispatchWarehouses.map(w => ({ value: w.id, label: w.name }))} /></label>
+          <label>出库日期<Input type="date" style={{ marginTop: 4 }} value={dispatchDate} onChange={e => setDispatchDate(e.target.value)} /></label>
           <span>确认后扣减库存并按先进先出核算成本。已有实际发货日期时以原日期为准。</span>
         </div>
       </Modal>

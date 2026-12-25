@@ -1,0 +1,286 @@
+name: Lemon Ledger Migration
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Run mode: preview (read-only) or apply (backup + formal migration)"
+        required: true
+        default: preview
+        type: choice
+        options:
+          - preview
+          - apply
+      through_period:
+        description: "Cutover period YYYY-MM (or 'auto' to detect latest closed LemonCloud period)"
+        required: true
+        default: auto
+        type: string
+      confirm:
+        description: "Required for apply: enter 柠檬云原样迁移"
+        required: false
+        default: ""
+        type: string
+      skip_lock:
+        description: "Skip closing accounting_periods after reconciliation (apply only)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: lemon-ledger-migration
+  cancel-in-progress: false
+
+jobs:
+  migrate:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate apply confirmation input
+        if: inputs.mode == 'apply'
+        env:
+          CONFIRM_VALUE: ${{ inputs.confirm }}
+        run: |
+          if [ "$CONFIRM_VALUE" != "柠檬云原样迁移" ]; then
+            echo "ERROR: apply mode requires confirm='柠檬云原样迁移'"
+            exit 1
+          fi
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install backend dependencies for backup
+        if: inputs.mode == 'apply'
+        run: python -m pip install --disable-pip-version-check -r backend/requirements.txt
+
+      - name: Install psycopg for preview log readout
+        if: inputs.mode != 'apply'
+        run: python -m pip install --disable-pip-version-check "psycopg[binary]"
+
+      - name: Export pre-migration DB backup
+        if: inputs.mode == 'apply'
+        working-directory: backend
+        env:
+          APP_ENV: production
+          DATABASE_URL: ${{ secrets.SUPABASE_BUSINESS_DATABASE_URL }}
+          AUTH_SECRET_KEY: ${{ secrets.AUTH_SECRET_KEY }}
+        run: |
+          python -m app.modules.tax_integration.lemon_ledger_migration \
+            --mode backup \
+            --entity 1 \
+            --backup-out "$RUNNER_TEMP/backup_before_lemon_migration.json"
+
+      - name: Upload pre-migration backup artifact
+        if: inputs.mode == 'apply'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lemon-migration-backup-${{ github.run_id }}
+          path: ${{ runner.temp }}/backup_before_lemon_migration.json
+          retention-days: 90
+          if-no-files-found: error
+
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Run migration job in Tokyo Cloud Run
+        env:
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          GCP_REGION: ${{ vars.GCP_REGION }}
+          DATABASE_URL: ${{ secrets.SUPABASE_BUSINESS_DATABASE_URL }}
+          AUTH_SECRET_KEY: ${{ secrets.AUTH_SECRET_KEY }}
+          LEMONCLAW_API_KEY: ${{ secrets.LEMONCLAW_API_KEY }}
+          LEMONCLAW_EXPECTED_ASID: ${{ secrets.LEMONCLAW_EXPECTED_ASID }}
+          LEMONCLAW_EXPECTED_SERVICEID: ${{ secrets.LEMONCLAW_EXPECTED_SERVICEID }}
+          MIGRATION_MODE: ${{ inputs.mode }}
+          MIGRATION_THROUGH: ${{ inputs.through_period }}
+          MIGRATION_CONFIRM: ${{ inputs.confirm }}
+          MIGRATION_SKIP_LOCK: ${{ inputs.skip_lock }}
+          MIGRATION_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          PROJECT="${GCP_PROJECT_ID:-work-os-production}"
+          REGION="${GCP_REGION:-asia-northeast1}"
+
+          python - <<'PY'
+          import json, os, textwrap
+
+          runner_code = textwrap.dedent(r'''
+          import io, json, os, traceback
+          from contextlib import redirect_stdout, redirect_stderr
+          from sqlalchemy import text
+          from app.core.database import SessionLocal
+          from app.modules.tax_integration.lemon_ledger_migration import main
+
+          argv = [
+              "--mode", os.environ["MIGRATION_MODE"],
+              "--entity", "1",
+              "--through", os.environ["MIGRATION_THROUGH"],
+              "--actor", "jinfenghua",
+          ]
+          if os.environ.get("MIGRATION_CONFIRM"):
+              argv += ["--confirm", os.environ["MIGRATION_CONFIRM"]]
+          if os.environ.get("MIGRATION_SKIP_LOCK") == "true":
+              argv += ["--skip-lock"]
+
+          out_buf, err_buf = io.StringIO(), io.StringIO()
+          rc = 1
+          tb = ""
+          try:
+              with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                  rc = int(main(argv))
+          except BaseException:
+              tb = traceback.format_exc()
+              rc = 1
+
+          payload = {
+              "mode": os.environ["MIGRATION_MODE"],
+              "through": os.environ["MIGRATION_THROUGH"],
+              "rc": rc,
+              "stdout": out_buf.getvalue()[-60000:],
+              "stderr": err_buf.getvalue()[-20000:],
+              "traceback": tb[-20000:],
+          }
+          db = SessionLocal()
+          try:
+              db.execute(
+                  text("""
+                      INSERT INTO audit_logs (actor_user_id, actor_username, action, resource_type, resource_id, after_snapshot)
+                      VALUES (1, 'jinfenghua', 'ledger.migration_job_output', 'ledger_migration', :rid, CAST(:snap AS jsonb))
+                  """),
+                  {"rid": os.environ["MIGRATION_RUN_ID"], "snap": json.dumps(payload, ensure_ascii=False)},
+              )
+              db.commit()
+          finally:
+              db.close()
+          raise SystemExit(rc)
+          ''').lstrip()
+
+          env = {
+              "APP_ENV": "production",
+              "DATABASE_URL": os.environ["DATABASE_URL"],
+              "AUTH_SECRET_KEY": os.environ["AUTH_SECRET_KEY"],
+              "LEMONCLAW_READ_ENABLED": "true",
+              "LEMONCLAW_ALLOW_PRODUCTION_READ": "true",
+              "LEMONCLAW_CLOUD_BOOTSTRAP": "true",
+              "LEMONCLAW_LAUNCHER_PATH": "/app/vendor/lemonclaw/launcher/lemonclaw_launcher.py",
+              "LEMONCLAW_API_KEY": os.environ["LEMONCLAW_API_KEY"],
+              "LEMONCLAW_EXPECTED_ASID": os.environ["LEMONCLAW_EXPECTED_ASID"],
+              "LEMONCLAW_EXPECTED_SERVICEID": os.environ["LEMONCLAW_EXPECTED_SERVICEID"],
+              "LEMONCLAW_ENTITY_ID": "1",
+              "HOME": "/tmp",
+              "LEMONCLAW_CLI_HOME": "/opt/lemonclaw",
+              "LEMONCLAW_NO_AUTO_UPDATE": "1",
+              "LEMONCLAW_NO_SKILL_UPDATE_CHECK": "1",
+              "MIGRATION_MODE": os.environ["MIGRATION_MODE"],
+              "MIGRATION_THROUGH": os.environ["MIGRATION_THROUGH"],
+              "MIGRATION_CONFIRM": os.environ.get("MIGRATION_CONFIRM", ""),
+              "MIGRATION_SKIP_LOCK": os.environ.get("MIGRATION_SKIP_LOCK", "false"),
+              "MIGRATION_RUN_ID": os.environ["MIGRATION_RUN_ID"],
+              "MIGRATION_RUNNER_HEX": runner_code.encode("utf-8").hex(),
+          }
+          path = os.path.join(os.environ["RUNNER_TEMP"], "workos-migration-env.json")
+          with open(path, "w", encoding="utf-8") as f:
+              json.dump(env, f, ensure_ascii=False)
+          os.chmod(path, 0o600)
+          PY
+
+          IMAGE=$(gcloud run services describe work-os-production \
+            --project "$PROJECT" \
+            --region "$REGION" \
+            --format='value(spec.template.spec.containers[0].image)')
+
+          gcloud run jobs deploy workos-lemon-migration \
+            --project "$PROJECT" \
+            --region "$REGION" \
+            --image "$IMAGE" \
+            --service-account "work-os-production@work-os-production.iam.gserviceaccount.com" \
+            --env-vars-file "$RUNNER_TEMP/workos-migration-env.json" \
+            --command python \
+            --args='^|^-c|exec(bytes.fromhex(__import__("os").environ["MIGRATION_RUNNER_HEX"]).decode("utf-8"))' \
+            --task-timeout 900 \
+            --max-retries 0 \
+            --quiet \
+            --format=none
+
+          rm -f "$RUNNER_TEMP/workos-migration-env.json"
+
+          set +e
+          gcloud run jobs execute workos-lemon-migration \
+            --project "$PROJECT" \
+            --region "$REGION" \
+            --wait \
+            --quiet
+          RC=$?
+          set -e
+
+          echo "=== Migration Job Output (from audit_logs run_id=$MIGRATION_RUN_ID) ==="
+          python - <<'PY'
+          import json, os, psycopg
+          from pathlib import Path
+          from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+          raw = os.environ["DATABASE_URL"].replace("postgresql+psycopg://", "postgresql://", 1)
+          parts = urlsplit(raw)
+          qs = dict(parse_qsl(parts.query, keep_blank_values=True))
+          rcert = qs.get("sslrootcert")
+          if rcert and not Path(rcert).is_file():
+              qs.pop("sslrootcert", None)
+              qs["sslmode"] = "require"
+          url = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(qs), parts.fragment))
+
+          with psycopg.connect(url) as conn:
+              with conn.cursor() as cur:
+                  cur.execute(
+                      "SELECT after_snapshot FROM audit_logs "
+                      "WHERE action = 'ledger.migration_job_output' AND resource_id = %s "
+                      "ORDER BY id DESC LIMIT 1",
+                      (os.environ["MIGRATION_RUN_ID"],),
+                  )
+                  row = cur.fetchone()
+          if not row:
+              print("NO_AUDIT_OUTPUT_FOUND")
+          else:
+              snap = row[0] if isinstance(row[0], dict) else json.loads(row[0])
+              print("JOB_RC:", snap.get("rc"))
+              if snap.get("stdout"):
+                  print("--- STDOUT ---")
+                  print(snap["stdout"])
+              if snap.get("stderr"):
+                  print("--- STDERR ---")
+                  print(snap["stderr"])
+              if snap.get("traceback"):
+                  print("--- TRACEBACK ---")
+                  print(snap["traceback"])
+          PY
+
+          exit "$RC"
+
+      - name: Clean up ephemeral Cloud Run job
+        if: always()
+        env:
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          GCP_REGION: ${{ vars.GCP_REGION }}
+        run: |
+          PROJECT="${GCP_PROJECT_ID:-work-os-production}"
+          REGION="${GCP_REGION:-asia-northeast1}"
+          rm -f "$RUNNER_TEMP/workos-migration-env.json" || true
+          gcloud run jobs delete workos-lemon-migration \
+            --project "$PROJECT" \
+            --region "$REGION" \
+            --quiet || true

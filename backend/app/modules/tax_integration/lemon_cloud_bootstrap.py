@@ -5,6 +5,7 @@ are performed here. Business data actions remain subject to lemon_read's whiteli
 """
 import json
 import os
+import sys
 import subprocess
 from pathlib import Path
 
@@ -16,7 +17,7 @@ _initialized = False
 def _invoke(path, args, stdin=None):
     try:
         result = subprocess.run(
-            ["python", str(path), *args], input=stdin, capture_output=True,
+            [sys.executable, str(path), *args], input=stdin, capture_output=True,
             text=True, encoding="utf-8", timeout=180,
             env={**os.environ, "PYTHONUTF8": "1"},
         )
@@ -27,7 +28,12 @@ def _invoke(path, args, stdin=None):
             raise ValueError("launcher failure")
         return data
     except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
-        raise AppError("LEMON_BOOTSTRAP_FAILED", "云财务连接初始化失败，请检查认证和运行环境", status_code=503) from exc
+        stage = {("auth", "status"): "检查登录状态", ("auth", "save-key"): "密钥认证",
+                 ("account", "current"): "读取账套", ("account", "switch"): "切换账套"}.get(tuple(args[:2]), "启动")
+        reason = ("超时" if isinstance(exc, subprocess.TimeoutExpired) else
+                  "进程启动失败" if isinstance(exc, OSError) else
+                  "返回格式异常" if isinstance(exc, json.JSONDecodeError) else "执行失败")
+        raise AppError("LEMON_BOOTSTRAP_FAILED", f"云财务：{stage}（{reason}）", status_code=503) from None
 
 
 def _context(data):

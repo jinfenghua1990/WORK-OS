@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from hashlib import sha256
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
+from app.core.cache import get_or_set
 from app.modules.evidence.raw_db import get_raw_engine
 
 MB = 1_000_000
@@ -50,17 +52,24 @@ def read_business_size(db) -> int | None:
 
 def raw_capacity(settings) -> dict:
     configured = bool(settings.raw_test_database_url if settings.app_env == "test" else settings.raw_database_url)
-    size = None
-    if configured:
-        try:
-            with get_raw_engine(settings).connect() as conn:
-                value = conn.execute(text("SELECT pg_database_size(current_database())")).scalar_one()
-                size = int(value) if value is not None else None
-        except (SQLAlchemyError, RuntimeError, TypeError, ValueError):
-            # The raw database is optional until cutover. Do not make DB01 unavailable
-            # or turn missing data into zero usage. Never expose connection details.
-            size = None
-    return capacity_status(size, settings.raw_db_capacity_mb, configured=configured,
+    if not configured:
+        return capacity_status(None, settings.raw_db_capacity_mb, configured=False,
+                               enabled=settings.raw_db_enabled)
+    target = settings.raw_test_database_url if settings.app_env == "test" else settings.raw_database_url
+    key = "capacity:raw:" + sha256(str(target).encode()).hexdigest()[:24]
+    return dict(get_or_set(key, 60.0, lambda: _read_raw_capacity(settings)))
+
+
+def _read_raw_capacity(settings) -> dict:
+    try:
+        with get_raw_engine(settings).connect() as conn:
+            value = conn.execute(text("SELECT pg_database_size(current_database())")).scalar_one()
+            size = int(value) if value is not None else None
+    except (SQLAlchemyError, RuntimeError, TypeError, ValueError):
+        # The raw database is optional until cutover. Do not make DB01 unavailable
+        # or turn missing data into zero usage. Never expose connection details.
+        size = None
+    return capacity_status(size, settings.raw_db_capacity_mb, configured=True,
                            enabled=settings.raw_db_enabled)
 
 

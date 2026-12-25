@@ -108,10 +108,10 @@ def _journal_ok(db, order, dispatch, cost, dependencies):
         amount = j.total_base_debit
         actual = sorted((code, ln.base_debit, ln.base_credit, ln.currency_code,
                          ln.orig_debit, ln.orig_credit, ln.exchange_rate) for ln, code in lines)
-        positive = sorted([("6401", amount, ZERO, "CNY", amount, ZERO, Decimal("1")),
+        positive = sorted([("5401", amount, ZERO, "CNY", amount, ZERO, Decimal("1")),
                            ("1405", ZERO, amount, "CNY", ZERO, amount, Decimal("1"))])
         negative = sorted([("1405", amount, ZERO, "CNY", amount, ZERO, Decimal("1")),
-                           ("6401", ZERO, amount, "CNY", ZERO, amount, Decimal("1"))])
+                           ("5401", ZERO, amount, "CNY", ZERO, amount, Decimal("1"))])
         if actual == positive:
             signed += amount
         elif j.source_type == "sales_cost_correction" and actual == negative:

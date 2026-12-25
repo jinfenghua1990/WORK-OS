@@ -7,8 +7,10 @@ from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.modules.ledger.account_codes import is_forbidden, FX_DIFFERENCE
 from app.core.errors import AppError
 from app.core.precision import assert_balanced, quantize_money, quantize_rate
 from app.modules.evidence.models import EvidenceFile, EvidenceLink, ImportBatch
@@ -40,6 +42,8 @@ from app.modules.ledger.schemas import (
     TrialBalanceOut,
     TrialBalanceRowOut,
 )
+
+REPORTABLE_JOURNAL_STATUSES: tuple[str, ...] = ("posted", "reversed")
 
 DEFAULT_CONTROL_ACCOUNT_CODE = {
     "ar": "1122",
@@ -188,7 +192,10 @@ def ensure_period_open(db: Session, entity_id: int, target_date: date) -> Accoun
 # ---------------------------------------------------------------------------
 
 def create_account(db: Session, payload: AccountCreateRequest, actor: CurrentUser) -> Account:
+    from app.core.cache import invalidate as invalidate_cache
     code = payload.code.strip()
+    if is_forbidden(code):
+        raise AppError("INVALID_ACCOUNT_STANDARD", f"小企业会计准则禁止使用科目 {code}", status_code=400)
     if db.execute(select(Account).where(Account.code == code)).scalar_one_or_none():
         raise AppError("DUPLICATE_ACCOUNT_CODE", f"会计科目编码 {code} 已存在", status_code=409)
     acc = Account(
@@ -218,6 +225,7 @@ def create_account(db: Session, payload: AccountCreateRequest, actor: CurrentUse
     )
     db.commit()
     db.refresh(acc)
+    invalidate_cache("treasury:account_maps")
     return acc
 
 
@@ -277,7 +285,7 @@ def evaluate_period_close_checks(
         select(func.count(JournalEntry.id)).where(
             JournalEntry.entity_id == period.entity_id,
             JournalEntry.period_ym == period.period_ym,
-            JournalEntry.status.in_(("posted", "reversed")),
+            JournalEntry.status.in_(REPORTABLE_JOURNAL_STATUSES),
             JournalEntry.total_base_debit != JournalEntry.total_base_credit,
         )
     ).scalar_one()
@@ -428,6 +436,27 @@ def _build_journal_lines_models(
         missing = sorted(acc_ids - set(accounts.keys()))
         raise AppError("ACCOUNT_NOT_FOUND", f"存在无效的会计科目 ID: {missing}", status_code=400)
 
+    party_ids = {ln.party_id for ln in lines_in if ln.party_id is not None}
+    if party_ids:
+        parties = {
+            p.id: p for p in db.execute(select(Party).where(Party.id.in_(party_ids))).scalars().all()
+        }
+        missing_p = sorted(party_ids - set(parties.keys()))
+        if missing_p:
+            raise AppError("PARTY_NOT_FOUND", f"存在无效的往来单位 ID: {missing_p}", status_code=400)
+
+    project_ids = {ln.project_id for ln in lines_in if ln.project_id is not None}
+    if project_ids:
+        from app.modules.projects.models import ExhibitionProject
+        projects = {
+            p.id: p
+            for p in db.execute(select(ExhibitionProject).where(ExhibitionProject.id.in_(project_ids))).scalars().all()
+        }
+        for pid in sorted(project_ids):
+            proj = projects.get(pid)
+            if proj is not None and proj.entity_id != entity.id:
+                raise AppError("PROJECT_ENTITY_MISMATCH", f"项目 ID {pid} 不属于当前经营主体", status_code=409)
+
     zero_base = quantize_money("0", minor_unit=base_minor)
     total_base_debit = zero_base
     total_base_credit = zero_base
@@ -435,6 +464,8 @@ def _build_journal_lines_models(
 
     for idx, ln in enumerate(lines_in, start=1):
         acc = accounts[ln.account_id]
+        if is_forbidden(acc.code):
+            raise AppError("INVALID_ACCOUNT_STANDARD", f"科目 {acc.code} 不符合当前准则", status_code=409)
         if not acc.is_active:
             raise AppError("ACCOUNT_INACTIVE", f"第 {idx} 行会计科目 {acc.code} ({acc.name}) 已停用", status_code=400)
         curr = ln.currency_code.strip().upper()
@@ -498,12 +529,35 @@ def create_journal_entry(
     entity, base_minor = _get_entity_and_base_minor(db, payload.entity_id)
     ensure_period_open(db, entity.id, payload.entry_date)
 
-    if payload.idempotency_key:
-        existing = db.execute(
-            select(JournalEntry).where(JournalEntry.idempotency_key == payload.idempotency_key)
+    def existing_entry() -> JournalEntry | None:
+        if not payload.idempotency_key:
+            return None
+        # The column is globally unique, so a key reused across entities must
+        # never resolve to another entity's voucher.
+        return db.execute(
+            select(JournalEntry).where(
+                JournalEntry.idempotency_key == payload.idempotency_key,
+                JournalEntry.entity_id == entity.id,
+            )
         ).scalar_one_or_none()
-        if existing:
-            return existing
+
+    def resolve_conflict() -> JournalEntry:
+        # Returning the winner is only safe when this call owns the whole
+        # transaction. A ``commit=False`` caller has already written stock,
+        # FIFO layers or draft records that depend on *its own* entry; handing
+        # back someone else's voucher would leave those rows pointing at a
+        # voucher that does not describe them.
+        if commit:
+            winner = existing_entry()
+            if winner is not None:
+                return winner
+        raise AppError("JOURNAL_DUPLICATE", "凭证编号或幂等键冲突，请刷新后重试", status_code=409)
+
+    existing = existing_entry()
+    if existing:
+        if not commit:
+            raise AppError("JOURNAL_DUPLICATE", "凭证编号或幂等键冲突，请刷新后重试", status_code=409)
+        return existing
 
     if payload.entry_type == "opening":
         if not payload.evidence_file_id:
@@ -549,8 +603,17 @@ def create_journal_entry(
         evidence_file_id=payload.evidence_file_id,
         created_by=actor.id,
     )
-    db.add(entry)
-    db.flush()
+    try:
+        # A SAVEPOINT keeps the conflict local: rolling back the whole session
+        # here would silently discard stock, FIFO layer and draft rows that a
+        # ``commit=False`` caller has already written in this transaction.
+        with db.begin_nested():
+            db.add(entry)
+            db.flush()
+    except IntegrityError:
+        # A concurrent request already committed the same idempotency key (or
+        # the generated entry number).
+        return resolve_conflict()
 
     for ln in built_lines:
         ln.entry_id = entry.id
@@ -592,7 +655,14 @@ def create_journal_entry(
         ip_address=actor.ip_address,
     )
     if commit:
-        db.commit()
+        try:
+            db.commit()
+        except IntegrityError:
+            # A concurrent request committed the same idempotency key or entry
+            # number first. This call owns the transaction, so a full rollback
+            # is safe and the winner can be returned.
+            db.rollback()
+            return resolve_conflict()
         db.refresh(entry)
     return entry
 
@@ -607,6 +677,10 @@ def _post_journal_entry_internal(db: Session, entry: JournalEntry, actor: Curren
     if len(lines) < 2:
         raise AppError("INSUFFICIENT_JOURNAL_LINES", "凭证至少需要 2 条分录行", status_code=409)
 
+    account_ids = {line.account_id for line in lines}
+    bad = db.scalars(select(Account).where(Account.id.in_(account_ids))).all()
+    if any(is_forbidden(a.code) or not a.is_active for a in bad):
+        raise AppError("INVALID_ACCOUNT_STANDARD", "凭证含禁用或停用科目，拒绝过账", status_code=409)
     try:
         tot_d, tot_c = assert_balanced(
             [ln.base_debit for ln in lines],
@@ -619,6 +693,12 @@ def _post_journal_entry_internal(db: Session, entry: JournalEntry, actor: Curren
     if tot_d <= Decimal("0"):
         raise AppError("ZERO_JOURNAL_TOTAL", "凭证借贷合计金额必须大于 0", status_code=409)
 
+    if entry.source_type in {"smart_sales", "smart_purchase", "smart_bank"}:
+        from .smart_vouchers import validate_smart_draft
+        validate_smart_draft(db, entry, lines)
+    if entry.source_type == "input_expense":
+        from app.modules.business_bridge.invoice_drafts import before_post
+        before_post(db, entry, lines, actor)
     before = {"status": entry.status}
     entry.total_base_debit = tot_d
     entry.total_base_credit = tot_c
@@ -706,7 +786,13 @@ def submit_journal_for_approval(db: Session, entry_id: int, note: str, actor: Cu
     return req
 
 
-def delete_draft_journal_entry(db: Session, entry_id: int, actor: CurrentUser) -> None:
+def delete_draft_journal_entry(
+    db: Session,
+    entry_id: int,
+    actor: CurrentUser,
+    *,
+    commit: bool = True,
+) -> None:
     entry = db.execute(select(JournalEntry).where(JournalEntry.id == entry_id).with_for_update().execution_options(populate_existing=True)).scalar_one_or_none()
     if not entry:
         raise AppError("JOURNAL_NOT_FOUND", f"凭证 ID {entry_id} 不存在", status_code=404)
@@ -723,6 +809,26 @@ def delete_draft_journal_entry(db: Session, entry_id: int, actor: CurrentUser) -
     if pending:
         raise AppError("APPROVAL_PENDING", "该草稿凭证正在审批中，请先驳回后再删除", status_code=409)
     snap = {"entry_no": entry.entry_no, "period_ym": entry.period_ym, "description": entry.description}
+    if entry.source_type == "input_expense":
+        from app.modules.treasury.models import Invoice
+        invoices = db.scalars(select(Invoice).where(Invoice.journal_entry_id == entry.id).with_for_update()).all()
+        if invoices:
+            from app.modules.treasury.models import BankTransaction
+            for tx in db.scalars(select(BankTransaction).where(BankTransaction.journal_entry_id == entry.id).with_for_update()):
+                tx.claim_status = "unclaimed"
+                tx.journal_entry_id = None
+            for link in db.scalars(select(EvidenceLink).where(
+                    EvidenceLink.target_type == "journal_entry", EvidenceLink.target_id == str(entry.id),
+                    EvidenceLink.relation_role == "supporting_evidence")):
+                db.delete(link)
+            from app.modules.coffee.models import GoodsReceipt
+            for receipt in db.scalars(select(GoodsReceipt).where(
+                    GoodsReceipt.entity_id == entry.entity_id, GoodsReceipt.journal_entry_id == entry.id
+            ).with_for_update()):
+                receipt.journal_entry_id = None
+            for inv in invoices:
+                inv.journal_entry_id = None
+            db.flush()
     db.delete(entry)
     write_audit_log(
         db,
@@ -734,7 +840,10 @@ def delete_draft_journal_entry(db: Session, entry_id: int, actor: CurrentUser) -
         before_snapshot=snap,
         ip_address=actor.ip_address,
     )
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
 
 
 def post_journal_entry_direct(
@@ -747,7 +856,7 @@ def post_journal_entry_direct(
     entry = db.execute(select(JournalEntry).where(JournalEntry.id == entry_id).with_for_update().execution_options(populate_existing=True)).scalar_one_or_none()
     if not entry:
         raise AppError("JOURNAL_NOT_FOUND", f"凭证 ID {entry_id} 不存在", status_code=404)
-    if entry.entry_type in {"manual", "opening"}:
+    if entry.entry_type in {"manual", "opening"} or entry.source_type in {"smart_sales", "smart_purchase", "smart_bank", "input_expense"}:
         raise AppError(
             "DUAL_APPROVAL_REQUIRED",
             "手工调整凭证与规范期初凭证必须通过「提交双人审批」由另一位复核人批准过账，禁止单人直接过账",
@@ -791,6 +900,8 @@ def reverse_journal_entry(
     ensure_period_open(db, orig.entity_id, reversal_date)
     if reversal_date < orig.entry_date:
         raise AppError("INVALID_REVERSAL_DATE", "红字冲销日期不能早于原凭证日期", status_code=409)
+    if orig.source_type == "input_expense":
+        raise AppError("EXPENSE_REVERSAL", "请联动原发票和费用分摊做更正，禁止单独冲销", status_code=409)
     if orig.entry_type == "reversal" or orig.source_type == "personal_advance":
         raise AppError("REVERSAL_SOURCE_REQUIRED", "不能单独冲销反向凭证或员工垫付原凭证，须先核对关联应付", status_code=409)
     if orig.source_type == "sales_cost_correction" or (orig.source_type == "sales_dispatch" and db.scalar(
@@ -834,6 +945,66 @@ def reverse_journal_entry(
                 status_code=409,
             )
         sl_item.status = "cancelled"
+
+    # Guard against orphaning operational business documents that require dedicated reversal flows,
+    # and roll back direct BankTransaction / Invoice journal links in the same transaction.
+    from app.modules.coffee.models import GoodsReceipt, InventoryMovement, SalesDispatch, Stocktake
+    from app.modules.treasury.models import (
+        BankTransaction,
+        BankTxAllocation,
+        ExpenseAllocation,
+        Invoice,
+        InvoiceTaxEvent,
+        OperatingExpense,
+        PersonalAdvance,
+        TaxReconciliationPeriod,
+    )
+
+    linked_blockers: list[tuple[str, bool]] = [
+        ("发票税务认证事件", bool(db.scalar(select(InvoiceTaxEvent.id).where(InvoiceTaxEvent.journal_entry_id == orig.id).limit(1)))),
+        ("经营费用单", bool(db.scalar(select(OperatingExpense.id).where(OperatingExpense.journal_entry_id == orig.id).limit(1)))),
+        ("费用分摊单", bool(db.scalar(select(ExpenseAllocation.id).where(
+            or_(ExpenseAllocation.journal_entry_id == orig.id, ExpenseAllocation.recall_journal_entry_id == orig.id)
+        ).limit(1)))),
+        ("员工垫付单", bool(db.scalar(select(PersonalAdvance.id).where(PersonalAdvance.journal_entry_id == orig.id).limit(1)))),
+        ("税务核对期间", bool(db.scalar(select(TaxReconciliationPeriod.id).where(TaxReconciliationPeriod.journal_entry_id == orig.id).limit(1)))),
+        ("银行流水拆分单", bool(db.scalar(select(BankTxAllocation.id).where(BankTxAllocation.journal_entry_id == orig.id).limit(1)))),
+        ("采购入库单", bool(db.scalar(select(GoodsReceipt.id).where(
+            or_(GoodsReceipt.journal_entry_id == orig.id, GoodsReceipt.packaging_journal_entry_id == orig.id)
+        ).limit(1)))),
+        ("库存出入库单", bool(db.scalar(select(InventoryMovement.id).where(InventoryMovement.journal_entry_id == orig.id).limit(1)))),
+        ("库存盘点单", bool(db.scalar(select(Stocktake.id).where(Stocktake.journal_entry_id == orig.id).limit(1)))),
+        ("销售出库单", bool(db.scalar(select(SalesDispatch.id).where(SalesDispatch.journal_entry_id == orig.id).limit(1)))),
+    ]
+    blocked_labels = [label for label, exists in linked_blockers if exists]
+    if blocked_labels:
+        raise AppError(
+            "LINKED_BUSINESS_DOCUMENT_EXISTS",
+            f"该凭证已关联业务单据（{'、'.join(blocked_labels)}），禁止单独红冲，请通过对应业务模块更正或冲销",
+            status_code=409,
+        )
+
+    direct_bank_txs = db.execute(
+        select(BankTransaction)
+        .where(
+            BankTransaction.journal_entry_id == orig.id,
+            BankTransaction.subledger_settlement_id.is_(None),
+        )
+        .with_for_update()
+    ).scalars().all()
+    for tx in direct_bank_txs:
+        ensure_period_open(db, tx.entity_id, tx.tx_date)
+        tx.claim_status = "unclaimed"
+        tx.accounting_mode = None
+        tx.journal_entry_id = None
+        tx.claimed_by = None
+        tx.claimed_at = None
+
+    direct_invoices = db.execute(
+        select(Invoice).where(Invoice.journal_entry_id == orig.id).with_for_update()
+    ).scalars().all()
+    for inv in direct_invoices:
+        inv.journal_entry_id = None
     orig_lines = db.execute(
         select(JournalLine).where(JournalLine.entry_id == orig.id).order_by(JournalLine.line_no)
     ).scalars().all()
@@ -926,6 +1097,8 @@ def approve_request(db: Session, request_id: int, note: str, actor: CurrentUser)
         ).scalar_one_or_none()
         if not entry:
             raise AppError("JOURNAL_NOT_FOUND", "关联凭证不存在", status_code=404)
+        if entry.created_by == actor.id:
+            raise AppError("SELF_APPROVAL_FORBIDDEN", "制单人不能复核自己制作的凭证", status_code=403)
         _post_journal_entry_internal(db, entry, actor)
     elif req.approval_type == "period_close":
         period = db.execute(
@@ -1033,7 +1206,7 @@ def _resolve_account_by_id_or_code(db: Session, account_id: int | None, default_
         return acc
     acc = db.execute(select(Account).where(Account.code == default_code)).scalar_one_or_none()
     if not acc:
-        raise AppError("ACCOUNT_NOT_FOUND", f"默认科目 {default_code} 不存在", status_code=500)
+        raise AppError("ACCOUNT_NOT_FOUND", f"默认科目 {default_code} 不存在", status_code=422)
     return acc
 
 
@@ -1043,6 +1216,7 @@ def create_subledger_item(
     actor: CurrentUser,
     *,
     commit: bool = True,
+    existing_journal_id: int | None = None,
 ) -> SubledgerItem:
     if payload.idempotency_key:
         existing_sl = db.execute(
@@ -1077,9 +1251,9 @@ def create_subledger_item(
     base_amt = quantize_money(orig_amt * rate, minor_unit=base_minor, field_name="base_amount")
     ctrl_acc = _resolve_account_by_id_or_code(db, payload.account_id, DEFAULT_CONTROL_ACCOUNT_CODE[payload.item_type])
 
-    journal_id: int | None = None
+    journal_id = existing_journal_id
     if payload.auto_post_journal:
-        default_counter = "6001" if payload.item_type in {"ar", "advance_in"} else "6602"
+        default_counter = "5001" if payload.item_type in {"ar", "advance_in"} else "5602"
         counter_acc = _resolve_account_by_id_or_code(db, payload.counter_account_id, default_counter)
         is_debit_normal = payload.item_type in DEBIT_NORMAL_SUBLEDGER
         lines = [
@@ -1179,11 +1353,14 @@ def settle_subledger_item(
     payload: SubledgerSettleRequest,
     actor: CurrentUser,
     commit: bool = True,
+    approved_bank_tx=None,
 ) -> SubledgerSettlement:
     """Settle AR/AP item (full or partial), compute exact realized FX gain/loss, and post balanced JE."""
     item = db.execute(select(SubledgerItem).where(SubledgerItem.id == item_id).with_for_update().execution_options(populate_existing=True)).scalar_one_or_none()
     if not item:
         raise AppError("SUBLEDGER_NOT_FOUND", f"往来子账 ID {item_id} 不存在", status_code=404)
+    if item.source_type == "input_expense" and approved_bank_tx is None:
+        raise AppError("INVOICE_BANK_REQUIRED", "发票应付请通过银行流水提交核销审批", status_code=409)
     if item.status not in {"open", "partial"}:
         raise AppError("SUBLEDGER_NOT_SETTLEABLE", f"往来项 {item.item_no} 当前状态为 {item.status}，不可核销", status_code=409)
 
@@ -1220,12 +1397,12 @@ def settle_subledger_item(
     bank_base = quantize_money(settled_orig * settle_rate, minor_unit=base_minor, field_name="bank_base_amount")
 
     is_debit_normal = item.item_type in DEBIT_NORMAL_SUBLEDGER
-    # Convention: realized_fx_diff > 0 is FX GAIN (Credit 660302); < 0 is FX LOSS (Debit 660302)
+    # Convention: realized_fx_diff > 0 is FX GAIN (Credit 5603003); < 0 is FX LOSS (Debit 5603003)
     realized_fx = (bank_base - book_base) if is_debit_normal else (book_base - bank_base)
     realized_fx = quantize_money(realized_fx, minor_unit=base_minor)
 
     cash_acc = _resolve_account_by_id_or_code(db, payload.cash_account_id, "1002")
-    fx_acc = _resolve_account_by_id_or_code(db, payload.fx_account_id, "660302") if realized_fx != Decimal("0") else None
+    fx_acc = _resolve_account_by_id_or_code(db, payload.fx_account_id, FX_DIFFERENCE) if realized_fx != Decimal("0") else None
 
     # Build strictly balanced settlement journal entry (all base lines sum equal)
     now = datetime.now(timezone.utc)
@@ -1341,6 +1518,8 @@ def settle_subledger_item(
     db.add(je)
     db.flush()
     for ln in je_lines:
+        if approved_bank_tx is not None:
+            ln.project_id = approved_bank_tx.project_id
         ln.entry_id = je.id
         db.add(ln)
     db.flush()
@@ -1616,7 +1795,7 @@ def compute_trial_balance(db: Session, entity_id: int, period_ym: str | None = N
         .join(JournalEntry, JournalEntry.id == JournalLine.entry_id)
         .where(
             JournalEntry.entity_id == entity_id,
-            JournalEntry.status.in_(("posted", "reversed")),
+            JournalEntry.status.in_(REPORTABLE_JOURNAL_STATUSES),
         )
         .group_by(Account.id, Account.code, Account.name, Account.category, Account.normal_side)
         .order_by(Account.code)

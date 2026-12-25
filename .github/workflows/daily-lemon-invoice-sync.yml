@@ -1,0 +1,116 @@
+name: Daily Lemon Cloud Invoice Sync
+
+on:
+  schedule:
+    # 每天 UTC 22:00 = 北京时间 06:00 自动拉取最近 2 个会计期间的进项与销项发票
+    - cron: "0 22 * * *"
+  workflow_dispatch:
+    inputs:
+      months:
+        description: "同步最近几个月（填 0 表示全量历史回填）"
+        required: false
+        default: "2"
+        type: string
+      direction:
+        description: "发票方向"
+        required: false
+        default: "both"
+        type: choice
+        options:
+          - both
+          - input
+          - output
+      dry_run:
+        description: "仅预检不入库（dry-run）"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: daily-lemon-invoice-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  sync-invoices:
+    runs-on: ubuntu-24.04
+    environment: production
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install backend dependencies
+        run: pip install --no-cache-dir -r backend/requirements.txt
+
+      - name: Authenticate to Google Cloud via WIF
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Prepare verified LemonClaw Linux runtime
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/lemonclaw/runtimes/20261218.1/linux-x64 vendor/lemonclaw/runtime
+          gcloud storage cp gs://work-os-production-lemonclaw/lemonclaw-runtime-20261218.1-linux-x64.tar.gz vendor/lemonclaw/runtime/
+          echo "d6346bb8812545cf885905eb4f4a5548e989636fe168335dc6fa5d3012536b2a  vendor/lemonclaw/runtime/lemonclaw-runtime-20261218.1-linux-x64.tar.gz" | sha256sum -c -
+          tar -xzf vendor/lemonclaw/runtime/lemonclaw-runtime-20261218.1-linux-x64.tar.gz --strip-components=1 -C /tmp/lemonclaw/runtimes/20261218.1/linux-x64
+          cp vendor/lemonclaw/runtime-pin/sitecustomize.py /tmp/lemonclaw/runtimes/20261218.1/linux-x64/app/sitecustomize.py
+          LEMONCLAW_CLI_HOME=/tmp/lemonclaw LEMONCLAW_NO_AUTO_UPDATE=1 LEMONCLAW_NO_SKILL_UPDATE_CHECK=1 \
+            python vendor/lemonclaw/launcher/lemonclaw_launcher.py runtime install
+          test -s /tmp/lemonclaw/current.json
+
+      - name: Run read-only Lemon Cloud batch invoice sync
+        working-directory: backend
+        env:
+          APP_ENV: production
+          STORAGE_BACKEND: r2
+          R2_ENDPOINT_URL: ${{ vars.R2_ENDPOINT_URL }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_REGION: auto
+          DATABASE_URL: ${{ secrets.SUPABASE_DATABASE_URL }}
+          DB_PROVIDER: supabase
+          SUPABASE_SINGLE_DATABASE: "true"
+          RAW_DB_ENABLED: "false"
+          AUTH_SECRET_KEY: ${{ secrets.AUTH_SECRET_KEY }}
+          LEMONCLAW_CLI_HOME: /tmp/lemonclaw
+          LEMONCLAW_NO_AUTO_UPDATE: "1"
+          LEMONCLAW_NO_SKILL_UPDATE_CHECK: "1"
+          LEMONCLAW_READ_ENABLED: "true"
+          LEMONCLAW_ALLOW_PRODUCTION_READ: "true"
+          LEMONCLAW_CLOUD_BOOTSTRAP: "true"
+          LEMONCLAW_INVOICE_LIVE_ENABLED: "true"
+          LEMONCLAW_LAUNCHER_PATH: ${{ github.workspace }}/vendor/lemonclaw/launcher/lemonclaw_launcher.py
+          LEMONCLAW_API_KEY: ${{ secrets.LEMONCLAW_API_KEY }}
+          LEMONCLAW_EXPECTED_ASID: ${{ secrets.LEMONCLAW_EXPECTED_ASID }}
+          LEMONCLAW_EXPECTED_SERVICEID: ${{ secrets.LEMONCLAW_EXPECTED_SERVICEID }}
+          LEMONCLAW_ENTITY_ID: "1"
+          SYNC_MONTHS: ${{ inputs.months || '2' }}
+          SYNC_DIRECTION: ${{ inputs.direction || 'both' }}
+          SYNC_DRY_RUN: ${{ inputs.dry_run || false }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=""
+          if [ "$SYNC_DRY_RUN" = "true" ]; then
+            EXTRA_ARGS="--dry-run"
+          fi
+          python -m app.modules.tax_integration.daily_invoice_sync \
+            --entity-id 1 \
+            --months "$SYNC_MONTHS" \
+            --direction "$SYNC_DIRECTION" \
+            --delay-seconds 0.8 \
+            $EXTRA_ARGS

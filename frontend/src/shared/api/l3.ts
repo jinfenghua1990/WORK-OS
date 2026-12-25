@@ -62,6 +62,8 @@ export interface PostableAccountDTO {
 }
 
 export interface BankTransactionDTO {
+  booked_subjects?:Record<string,string>;
+  accounting_account_id?:number|null;
   id: number;
   entity_id: number;
   bank_account_id: number;
@@ -137,6 +139,10 @@ export interface InvoiceDTO {
   allocation_status?: "unassigned" | "partial" | "assigned" | "invalid";
   allocation_count?: number;
   project_claim_status?: "unassigned_business" | "available" | "claimed" | "blocked_red" | "not_required";
+  coffee_linked_amount?: string | null;
+  coffee_available_amount?: string | null;
+  coffee_order_links?: {link_id:number;source_id:number;order_no:string;platform_code:string;
+    supplier_name:string;status:"active"|"pending_confirm";amount:string|null}[];
   project_claims?: {target_id:number;code:string|null;name:string|null;claimed_at?:string|null}[];
   legacy_only?: boolean;
   id: number;
@@ -165,6 +171,30 @@ export interface InvoiceDTO {
   tax_cert_note: string;
   business_line_id: number | null;
   project_id: number | null;
+  accounting_account_id?: number | null;
+  accounting_account_code?: string | null;
+  historical_subject_hints?:{voucher_no:string;period:string;status:string;subjects:Record<string,string>}[];
+  cloud_subject_snapshot?:{status:string;total:string|number;date:string;generated_at:string;
+    linked_voucher_lines?:{subject_code:string;subject_name:string;debit:string;credit:string;memo?:string}[];
+    group_match?:{voucher_no:string;period:string;status:string;count:number;subject_code:string;
+      subject_name:string;net:string;tax:string;gross:string}|null;
+    line_comparison?:{cloud_only:{name:string;net:string;tax:string;rate:string;count:number}[];
+      local_only:{name:string;net:string;tax:string;rate:string;count:number}[]}|null;
+    voucher_context:{number:string;period:string}[];memo_vouchers:{number:string;period:string;status:string}[];
+    subjects:{subject_code:string;subject_name:string;debit:string;credit:string}[];
+    candidates:{subject_code:string;subject_name:string;debit:string;credit:string}[]}|null;
+  accounting_account_name?: string | null;
+  booked_subjects?:Record<string,string>;
+  booked_account_code?: string | null;
+  booked_account_name?: string | null;
+  suggested_account_code?: string | null;
+  suggested_account_name?: string | null;
+  suggested_matched_rule?: boolean;
+  journal_entry_id?: number | null;
+  journal_entry_no?: string | null;
+  journal_entry_status?: string | null;
+  journal_entry_period_ym?: string | null;
+  accounting_account_editable?: boolean;
   source_order_refs: string[];
   remark: string;
   import_batch_id: number | null;
@@ -320,6 +350,8 @@ export interface TaxReconPeriodDTO {
   net_invoiced_excl_tax: string;
   unbilled_adjustment: string;
   closing_unbilled_pool: string;
+  unbilled_tax_adjustment: string;
+  closing_unbilled_tax: string;
   evidence_file_id: number | null;
   status: "draft" | "confirmed";
   journal_entry_id: number | null;
@@ -339,32 +371,10 @@ export interface ImportSyncResultDTO {
   parties_created: number;
 }
 
-import { notifyIfSessionExpired } from "./client";
+import { notifyIfSessionExpired, requestJson } from "./client";
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    credentials: "include",
-    ...init,
-    headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
-  });
-  notifyIfSessionExpired(res.status, url);
-  if (!res.ok) {
-    let msg = `HTTP ${res.status}`;
-    try {
-      const err = await res.json();
-      msg = err.message || err.detail || msg;
-    } catch {
-      // ignore non-json
-    }
-    throw new Error(msg);
-  }
-  const text = await res.text();
-  if (!text) return undefined as T;
-  try {
-    return JSON.parse(text) as T;
-  } catch {
-    throw new Error("服务响应格式异常，请稍后重试");
-  }
+  return requestJson<T>(url, init, { emptyAsUndefined: true });
 }
 
 export interface InvoiceRegisterDTO {
@@ -402,7 +412,7 @@ export const l3Api = {
   invoiceImportBatch: (id:number)=>req<InvoiceImportPreview>(`/api/v1/treasury/invoice-import/batch/${id}`),
   confirmInvoiceImport: (id:number)=>req<{created:number;duplicates:number;already_confirmed:boolean}>(`/api/v1/treasury/invoice-import/${id}/confirm`,{method:"POST"}),
 
-  invoiceRegister: (direction: "input" | "output", params: {entity_id?:number; year?:number; assignment:string; search:string; page:number; page_size:number}) => {
+  invoiceRegister: (direction: "input" | "output", params: {entity_id?:number; year?:number; month?:number; subject_state?:string; assignment:string; search:string; page:number; page_size:number}) => {
     const query = new URLSearchParams();
     for (const [key,value] of Object.entries(params)) if (value !== undefined && value !== "") query.set(key, String(value));
     return req<InvoiceRegisterDTO>(`/api/v1/treasury/invoice-register/${direction}?${query}`);
@@ -609,4 +619,14 @@ export const l3Api = {
     }),
   taxCohorts: (entityId?: number) =>
     req<TaxUnbilledCohortDTO[]>(entityId ? `/api/v1/treasury/tax-unbilled-cohorts?entity_id=${entityId}` : "/api/v1/treasury/tax-unbilled-cohorts"),
+  setInvoiceAccountingAccount: (invoiceId: number, accountingAccountId: number | null) =>
+    req<{
+      id: number;
+      accounting_account_id: number | null;
+      accounting_account_code: string | null;
+      accounting_account_name: string | null;
+    }>(`/api/v1/treasury/invoices/${invoiceId}/accounting-account`, {
+      method: "PATCH",
+      body: JSON.stringify({ accounting_account_id: accountingAccountId }),
+    }),
 };

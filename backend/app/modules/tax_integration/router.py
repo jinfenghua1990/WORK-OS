@@ -17,11 +17,11 @@ from app.modules.projects.models import ExhibitionContract, ExhibitionProject, E
 from app.modules.coffee.models import SalesOrderLedger
 from app.modules.business_bridge.models import alloc, classify
 from app.modules.treasury.models import Invoice
-from .models import TaxConnection, TaxIssueRequest, TaxSyncJob, TaxVerification, TaxBankAccountMapping, TaxSubjectMapping
+from .models import TaxIssueRequest, TaxSyncJob, TaxVerification, TaxBankAccountMapping, TaxSubjectMapping
 from app.modules.treasury.models import BankAccount
-from . import lemon_read, bank_reconciliation as bank_reconciliation_service
+from . import lemon_read, lemon_invoice, bank_reconciliation as bank_reconciliation_service, historical_backfill
 from .lemon_read import read_finance, read_report, read_voucher_detail
-from . import cloud_invoice_import
+from . import cloud_invoice_import, daily_invoice_sync
 from app.modules.evidence.router import get_storage
 from app.core.storage import StorageBackend
 
@@ -76,6 +76,15 @@ def entity_check(db, entity_id):
     if not entity or not entity.is_active:
         raise AppError("ENTITY_INVALID", "经营主体不存在或已停用", status_code=422)
     return entity
+
+
+@router.get("/cloud-finance/default-entity")
+def cloud_default_entity(db: Session = Depends(get_db), _: CurrentUser = Depends(require_roles(*READ))):
+    configured_id = get_settings().lemonclaw_entity_id
+    if not configured_id:
+        raise AppError("LEMON_ENTITY_NOT_CONFIGURED", "尚未配置柠檬云绑定主体", status_code=503)
+    entity = entity_check(db, configured_id)
+    return {"id": entity.id, "name": entity.name}
 
 
 @router.get("/cloud-finance/periods")
@@ -158,6 +167,29 @@ def save_subject_mapping(payload: SubjectMappingIn, db: Session = Depends(get_db
     return {"cloud_code": row.cloud_code, "account_id": row.account_id}
 
 
+@router.get("/cloud-finance/voucher-push-preview")
+def cloud_voucher_push_preview(
+    entity_id: int,
+    period_ym: str = Query(min_length=7, max_length=7),
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(require_roles(*READ)),
+):
+    from .voucher_push import preview_voucher_push
+    entity_check(db, entity_id)
+    return preview_voucher_push(db, entity_id, period_ym)
+
+
+@router.get("/cloud-finance/parallel-test")
+def cloud_parallel_test(
+    entity_id: int,
+    period_ym: str = Query(min_length=7, max_length=7),
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(require_roles(*READ)),
+):
+    from .parallel_test import run_parallel_test
+    return run_parallel_test(db, entity_check(db, entity_id), period_ym)
+
+
 @router.get("/cloud-finance/trial-balance")
 def cloud_trial_balance(entity_id: int, period_id: int, db: Session = Depends(get_db),
                         _: CurrentUser = Depends(require_roles(*READ))):
@@ -233,6 +265,114 @@ def cloud_invoice_confirm(payload: CloudInvoiceConfirm, db: Session = Depends(ge
         raise AppError("CONFIRM_REQUIRED", "请先确认发票预览", status_code=422)
     return cloud_invoice_import.confirm(db, storage, entity_check(db, payload.entity_id),
         payload.direction, payload.period_id, payload.number, payload.digest, actor)
+
+
+@router.get("/cloud-finance/invoice-sync-preview")
+def cloud_invoice_sync_preview(entity_id: int, period_id: int, direction: Literal["input", "output"],
+                               db: Session = Depends(get_db), _: CurrentUser = Depends(require_roles(*READ))):
+    data = cloud_invoice_import.preview_period(db, entity_check(db, entity_id), direction, period_id)
+    # Strip internal snapshot payload before returning over HTTP.
+    clean_items = [{k: v for k, v in item.items() if k != "_snapshot"} for item in data["items"]]
+    return {"summary": data["summary"], "items": clean_items, "truncated": data["truncated"]}
+
+
+class CloudInvoiceSyncItem(BaseModel):
+    number: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9-]+$")
+    digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class CloudInvoiceSyncConfirm(BaseModel):
+    entity_id: int
+    period_id: int
+    direction: Literal["input", "output"]
+    items: list[CloudInvoiceSyncItem] = Field(min_length=1, max_length=200)
+    confirmed: bool = False
+
+
+@router.post("/cloud-finance/invoice-sync-confirm")
+def cloud_invoice_sync_confirm(payload: CloudInvoiceSyncConfirm, db: Session = Depends(get_db),
+                               storage: StorageBackend = Depends(get_storage),
+                               actor: CurrentUser = Depends(require_roles(*WRITE))):
+    if not payload.confirmed:
+        raise AppError("CONFIRM_REQUIRED", "请先确认批量同步预览", status_code=422)
+    return cloud_invoice_import.confirm_batch(
+        db,
+        storage,
+        entity_check(db, payload.entity_id),
+        payload.direction,
+        payload.period_id,
+        [{"number": x.number, "digest": x.digest} for x in payload.items],
+        actor,
+    )
+
+
+class CloudInvoiceRecentSyncRequest(BaseModel):
+    entity_id: int
+    mode: Literal["latest", "until"] = "latest"
+    months: int = Field(default=2, ge=1, le=12)
+    start_ym: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}$")
+    end_ym: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}$")
+    direction: Literal["both", "input", "output"] = "both"
+    confirmed: bool = False
+
+
+@router.get("/cloud-finance/invoice-sync-history")
+def cloud_invoice_sync_history(
+    entity_id: int,
+    limit: int = Query(default=10, ge=1, le=50),
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(require_roles(*READ)),
+):
+    entity_check(db, entity_id)
+    rows = db.scalars(
+        select(TaxSyncJob)
+        .where(TaxSyncJob.entity_id == entity_id, TaxSyncJob.status != "mock_completed")
+        .order_by(TaxSyncJob.created_at.desc(), TaxSyncJob.id.desc())
+        .limit(limit)
+    ).all()
+    return [
+        {
+            "id": r.id,
+            "period_ym": r.period_ym,
+            "direction": r.direction,
+            "status": r.status,
+            "created_at": r.created_at.isoformat() if r.created_at else None,
+        }
+        for r in rows
+    ]
+
+
+@router.post("/cloud-finance/invoice-sync-recent")
+def cloud_invoice_sync_recent(
+    payload: CloudInvoiceRecentSyncRequest,
+    db: Session = Depends(get_db),
+    storage: StorageBackend = Depends(get_storage),
+    actor: CurrentUser = Depends(require_roles(*WRITE)),
+):
+    if not payload.confirmed:
+        raise AppError("CONFIRM_REQUIRED", "请先确认同步操作", status_code=422)
+    if payload.mode == "until" and not payload.end_ym:
+        raise AppError("END_MONTH_REQUIRED", "请选择截止月份", status_code=422)
+    if payload.start_ym and payload.end_ym and payload.start_ym > payload.end_ym:
+        raise AppError("INVALID_MONTH_RANGE", "起始月份不能晚于截止月份", status_code=422)
+    entity = entity_check(db, payload.entity_id)
+    directions: tuple[Literal["input", "output"], ...] = (
+        ("input", "output") if payload.direction == "both" else (payload.direction,)
+    )
+    return daily_invoice_sync.sync_recent_periods(
+        db,
+        storage,
+        entity,
+        actor,
+        months=payload.months,
+        start_ym=payload.start_ym if payload.mode == "until" else None,
+        end_ym=payload.end_ym if payload.mode == "until" else None,
+        max_periods=12 if payload.mode == "until" else None,
+        directions=directions,
+        delay_seconds=0.4,
+        dry_run=False,
+        trigger=f"manual_{payload.mode}",
+    )
 
 
 def source_info(db, entity_id, kind, source_id, lock=False):
@@ -470,3 +610,337 @@ def bank_reconciliation(entity_id: int, period_id: int, bank_id: str = Query(max
     result = read_report(entity, "bank", period_id, page, bank_id)
     result["rows"] = bank_reconciliation_service.compare(db, entity_id, local, result["rows"])
     return result
+
+
+@router.get("/historical-backfill/summary")
+def historical_backfill_summary(
+    entity_id: int = Query(default=1),
+    before_period: str = Query(default="2026-06"),
+    period_ym: str | None = Query(default=None),
+    category: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(require_roles(*READ)),
+):
+    entity_check(db, entity_id)
+    return historical_backfill.build_historical_backfill_report(
+        db,
+        entity_id=entity_id,
+        before_period=before_period,
+        period_ym=period_ym or None,
+        category=category or None,
+    )
+
+
+class BackfillApplyIn(BaseModel):
+    entity_id: int = 1
+    before_period: str = Field(default="2026-06", min_length=7, max_length=7)
+
+
+@router.get("/historical-backfill/preview")
+def historical_backfill_preview(entity_id: int = Query(default=1),
+        before_period: str = Query(default="2026-06"),
+        db: Session = Depends(get_db), _: CurrentUser = Depends(require_roles(*READ))):
+    entity_check(db, entity_id)
+    return historical_backfill.preview_historical_backfill(db, entity_id, before_period)
+
+
+@router.post("/historical-backfill/apply")
+def historical_backfill_apply(
+    payload: BackfillApplyIn,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles("owner", "finance_approver")),
+):
+    entity_check(db, payload.entity_id)
+    return historical_backfill.apply_historical_backfill(
+        db,
+        entity_id=payload.entity_id,
+        before_period=payload.before_period,
+        actor_user_id=actor.id,
+        actor_username=actor.username,
+        ip_address=actor.ip_address,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Cloud Invoicing (LemonCloud invoice Skill) — formal 5-step pipeline
+# ---------------------------------------------------------------------------
+
+class CloudInvoiceTaxResolveRowIn(BaseModel):
+    item_name: str = Field(min_length=1, max_length=200)
+    spec: str = Field(default="", max_length=100)
+    unit: str = Field(default="", max_length=40)
+    tax_rate_text: str = Field(default="", max_length=20)
+    tax_classification_code: str = Field(default="", max_length=40)
+
+
+class CloudInvoiceTaxResolveIn(BaseModel):
+    entity_id: int = Field(default=1, gt=0)
+    rows: list[CloudInvoiceTaxResolveRowIn] = Field(min_length=1, max_length=100)
+
+
+class CloudInvoiceLineIn(BaseModel):
+    item_name: str = Field(min_length=1, max_length=200)
+    item_tax_classification_code: str = Field(min_length=1, max_length=40)
+    item_tax_classification_short_name: str = Field(min_length=1, max_length=100)
+    spec: str = Field(default="", max_length=100)
+    unit: str = Field(default="", max_length=40)
+    quantity: float | None = None
+    unit_price: float | None = None
+    tax_rate_type: int
+    amount: str
+    tax: str
+    amount_include_tax: str
+
+
+class CloudInvoicePayloadIn(BaseModel):
+    entity_id: int = Field(default=1, gt=0)
+    invoice_type: Literal[0, 1] = 0
+    buyer_type: Literal[1, 2] = 2
+    buyer_name: str = Field(min_length=1, max_length=150)
+    buyer_tax_id: str = Field(default="", max_length=32)
+    customer_id: str = Field(default="", max_length=64)
+    delivery_email: str = Field(default="", max_length=100)
+    delivery_phone: str = Field(default="", max_length=40)
+    remark: str = Field(default="", max_length=300)
+    issuer: str = Field(default="", max_length=40)
+    giving_up_reason: Literal[1, 2] | None = None
+    flow_id: str = Field(default="", max_length=128)
+    lines: list[CloudInvoiceLineIn] = Field(min_length=1, max_length=100)
+
+
+class CloudInvoiceSaveDraftIn(CloudInvoicePayloadIn):
+    batch_id: str = Field(min_length=1, max_length=128)
+    retry: bool = False
+
+
+class CloudInvoiceIssueIn(CloudInvoicePayloadIn):
+    batch_id: str = Field(min_length=1, max_length=128)
+    confirmation_text: str = Field(min_length=1, max_length=100)
+    idempotency_key: str = Field(default="", max_length=128)
+    api_key_last_four: str = Field(default="", max_length=4)
+
+
+@router.get("/cloud-invoice/status")
+def cloud_invoice_status(
+    entity_id: int = Query(default=1, gt=0),
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(require_roles(*READ)),
+):
+    entity = entity_check(db, entity_id)
+    return lemon_invoice.get_invoice_status(entity)
+
+
+@router.get("/cloud-invoice/dashboard-summary")
+def cloud_invoice_dashboard_summary(
+    entity_id: int = Query(default=1, gt=0),
+    scope: Literal["month", "quarter", "year"] = Query(default="month"),
+    date_from: str | None = Query(default=None),
+    date_to: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(require_roles(*READ)),
+):
+    entity_check(db, entity_id)
+    return lemon_invoice.get_dashboard_summary(
+        db, entity_id, scope=scope, date_from=date_from or None, date_to=date_to or None
+    )
+
+
+@router.get("/cloud-invoice/company")
+def cloud_invoice_company(
+    entity_id: int = Query(default=1, gt=0),
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(require_roles(*READ)),
+):
+    entity = entity_check(db, entity_id)
+    return lemon_invoice.fetch_seller_company(entity)
+
+
+@router.get("/cloud-invoice/customers")
+def cloud_invoice_customers(
+    entity_id: int = Query(default=1, gt=0),
+    keyword: str = Query(..., min_length=1, max_length=100),
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(require_roles(*READ)),
+):
+    entity = entity_check(db, entity_id)
+    return lemon_invoice.search_buyers(entity, keyword)
+
+
+@router.post("/cloud-invoice/tax-items/resolve")
+def cloud_invoice_resolve_tax_items(
+    payload: CloudInvoiceTaxResolveIn,
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(require_roles(*WRITE)),
+):
+    entity = entity_check(db, payload.entity_id)
+    return lemon_invoice.resolve_tax_items(entity, [r.model_dump() for r in payload.rows])
+
+
+@router.post("/cloud-invoice/preview")
+def cloud_invoice_issue_preview(
+    payload: CloudInvoicePayloadIn,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*WRITE)),
+):
+    entity = entity_check(db, payload.entity_id)
+    return lemon_invoice.create_remote_preview(entity, payload.model_dump(), actor, db)
+
+
+@router.post("/cloud-invoice/save-draft")
+def cloud_invoice_save_draft(
+    payload: CloudInvoiceSaveDraftIn,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*WRITE)),
+):
+    entity = entity_check(db, payload.entity_id)
+    return lemon_invoice.save_remote_draft(entity, payload.model_dump(), actor, db)
+
+
+@router.post("/cloud-invoice/issue")
+def cloud_invoice_issue(
+    payload: CloudInvoiceIssueIn,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles("owner", "finance_approver")),
+):
+    entity = entity_check(db, payload.entity_id)
+    return lemon_invoice.issue_formal_invoice(entity, payload.model_dump(), actor, db)
+
+
+@router.get("/cloud-invoice/issue-result")
+def cloud_invoice_issue_result(
+    entity_id: int = Query(default=1, gt=0),
+    eiscid: str = Query(default=""),
+    invoice_id: str = Query(..., min_length=1, max_length=128),
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(require_roles(*READ)),
+):
+    entity = entity_check(db, entity_id)
+    return lemon_invoice.poll_issue_result(entity, eiscid, invoice_id)
+
+
+class ContractMarkInvoicedIn(BaseModel):
+    invoice_no: str = Field(default="", max_length=128)
+    invoice_id: str = Field(default="", max_length=128)
+    amount: str = Field(default="", max_length=64)
+    buyer_name: str = Field(default="", max_length=255)
+
+
+@router.get("/cloud-invoice/contracts")
+def cloud_invoice_contracts(
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(require_roles(*READ)),
+):
+    rows = db.execute(
+        select(ExhibitionContract, ExhibitionProject.name.label("project_name"), Party.name.label("party_name"), Party.tax_id.label("party_tax_id"))
+        .join(ExhibitionProject, ExhibitionProject.id == ExhibitionContract.project_id)
+        .outerjoin(Party, Party.id == ExhibitionContract.party_id)
+        .where(ExhibitionContract.direction == "income")
+        .order_by(ExhibitionContract.id.desc())
+        .limit(200)
+    ).all()
+    items = []
+    for c, project_name, party_name, party_tax_id in rows:
+        note = c.note or ""
+        items.append(
+            {
+                "id": c.id,
+                "contract_no": c.contract_no,
+                "name": c.name,
+                "project_id": c.project_id,
+                "project_name": project_name or "",
+                "party_name": party_name or "",
+                "party_tax_id": party_tax_id or "",
+                "gross_amount": f"{c.gross_amount:.2f}",
+                "status": c.status,
+                "invoiced": "[已开票" in note,
+                "note": note,
+            }
+        )
+    return {"items": items}
+
+
+@router.post("/cloud-invoice/contracts/{contract_id}/mark-invoiced")
+def cloud_invoice_mark_contract_invoiced(
+    contract_id: int,
+    payload: ContractMarkInvoicedIn,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*WRITE)),
+):
+    from datetime import date as _date
+    from sqlalchemy import select as _select
+    from app.modules.foundation.models import Party as _Party
+
+    contract = db.execute(
+        _select(ExhibitionContract).where(ExhibitionContract.id == contract_id).with_for_update()
+    ).scalar_one_or_none()
+    if not contract:
+        raise AppError("CONTRACT_NOT_FOUND", f"未找到合同 #{contract_id}", status_code=404)
+    if contract.status in {"terminated", "cancelled"}:
+        raise AppError("CONTRACT_CANCELLED", f"合同 {contract.contract_no} 已终止或取消，禁止标记已开票", status_code=409)
+    req_buyer = payload.buyer_name.strip()
+    if req_buyer and contract.party_id:
+        party = db.get(_Party, contract.party_id)
+        party_name = (party.name or "").strip() if party else ""
+        if party_name and party_name != req_buyer:
+            raise AppError(
+                "CONTRACT_BUYER_MISMATCH",
+                f"购方「{req_buyer}」与合同往来单位「{party_name}」不一致，拒绝标记已开票",
+                status_code=409,
+            )
+    ref = (payload.invoice_no or payload.invoice_id or "").strip() or "云发票"
+    import re as _re
+    amt_str = (payload.amount or "").strip()
+    marked_amt: Decimal | None = None
+    if amt_str:
+        try:
+            marked_amt = Decimal(amt_str.replace(",", "")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        except Exception:
+            raise AppError("INVALID_INVOICE_AMOUNT", f"开票金额格式无效: {amt_str}", status_code=422)
+        if marked_amt <= Decimal("0"):
+            raise AppError("INVALID_INVOICE_AMOUNT", "开票金额必须大于 0", status_code=422)
+
+    note = contract.note or ""
+    exact_prefix = f"[已开票 {ref} |"
+    if exact_prefix not in note:
+        if marked_amt is not None and contract.gross_amount is not None and Decimal(contract.gross_amount) > Decimal("0"):
+            prev_total = sum(
+                (Decimal(m) for m in _re.findall(r"\[已开票\s+[^\]]*?\|\s*¥([0-9]+(?:\.[0-9]{1,2})?)", note)),
+                Decimal("0"),
+            )
+            if prev_total + marked_amt > Decimal(contract.gross_amount):
+                raise AppError(
+                    "CONTRACT_INVOICE_AMOUNT_EXCEEDED",
+                    f"合同累计标记开票金额 ¥{prev_total + marked_amt:.2f} 超过合同总额 ¥{Decimal(contract.gross_amount):.2f}",
+                    status_code=409,
+                )
+        tag = (
+            f"[已开票 {ref} | ¥{marked_amt:.2f} | {_date.today().isoformat()}]"
+            if marked_amt is not None
+            else f"[已开票 {ref} | {_date.today().isoformat()}]"
+        )
+        contract.note = f"{note}\n{tag}".strip() if note else tag
+        write_audit_log(
+            db,
+            actor_user_id=actor.id,
+            actor_username=actor.username,
+            action="contract_mark_invoiced",
+            resource_type="exhibition_contract",
+            resource_id=contract.id,
+            before_snapshot={"note": note},
+            after_snapshot={
+                "note": contract.note,
+                "invoice_no": payload.invoice_no,
+                "invoice_id": payload.invoice_id,
+                "buyer_name": req_buyer,
+            },
+            ip_address=actor.ip_address,
+        )
+        db.commit()
+    return {
+        "ok": True,
+        "contract_id": contract.id,
+        "contract_no": contract.contract_no,
+        "name": contract.name,
+        "invoiced": True,
+        "note": contract.note,
+    }

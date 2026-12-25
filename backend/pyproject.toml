@@ -24,8 +24,16 @@ dependencies = [
 dev = [
     "pytest>=8.0,<9.0",
     "httpx>=0.27,<1.0",
+    "ruff>=0.8,<1.0",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 140
+
+[tool.ruff.lint]
+select = ["E9", "F", "B006"]

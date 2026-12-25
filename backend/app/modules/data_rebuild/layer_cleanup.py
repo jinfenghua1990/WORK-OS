@@ -25,6 +25,9 @@ from app.modules.foundation.service import write_audit_log
 logger = logging.getLogger(__name__)
 CONFIRMATION = "确认清理所选层"
 LAYERS = {"business", "originals", "r2"}
+# Inline original rows are re-verified against the archived file before any
+# destructive step; larger files are refused rather than verified partially.
+MAX_VERIFY_FILE_BYTES = 30_000_000
 
 
 def _scope(db, entity_id, category, file_ids):
@@ -49,7 +52,59 @@ def _lock_scope(db, entity_id, category, file_ids):
     db.expire_all()
 
 
-def _raw_plan(db, files):
+def _verify_inline_rows(db, storage, files, batches, bids, warnings=None):
+    """Re-verify inline original rows against the archived file.
+
+    Single-database mode keeps original rows in the business database, so there
+    is no cross-database reference to check before deleting them. Compare the
+    stored rows with a fresh parse of the R2 original instead.
+
+    A proven mismatch always blocks the cleanup. When the comparison simply
+    cannot be performed (original missing from R2, too large to re-parse, or a
+    transient read failure) the caller is told instead of being locked out
+    forever: ``warnings`` collects those cases so the owner can acknowledge them
+    explicitly. Callers that pass no list keep the strict behaviour.
+    """
+    if get_settings().raw_db_enabled or storage is None:
+        return
+    from app.modules.evidence.archive_admin import parse_original_rows
+    from app.modules.evidence.raw_payloads import RawPayloadReader
+
+    def unverifiable(reason: str) -> None:
+        if warnings is None:
+            cleanup.fail(reason)
+        warnings.append(reason)
+
+    by_batch: dict[int, list[ImportRawRow]] = {}
+    for row in db.scalars(select(ImportRawRow).where(ImportRawRow.batch_id.in_(bids))
+                          .order_by(ImportRawRow.batch_id, ImportRawRow.row_number)):
+        by_batch.setdefault(row.batch_id, []).append(row)
+    files_by_id = {f.id: f for f in files}
+    for batch in batches:
+        rows = by_batch.get(batch.id) or []
+        if not rows or any(row.raw_archive_ref is not None for row in rows):
+            continue
+        ef = files_by_id.get(batch.evidence_file_id)
+        if ef is None or ef.storage_backend != "r2":
+            unverifiable(f"批次 #{batch.id} 的原件缺失或不在 R2，原始行无法核对")
+            continue
+        if ef.byte_size > MAX_VERIFY_FILE_BYTES:
+            unverifiable(f"批次 #{batch.id} 的原件超过 {MAX_VERIFY_FILE_BYTES} 字节，原始行未逐行核对")
+            continue
+        try:
+            data = storage.get_bytes(ef.object_key, expected_sha256=ef.sha256)
+            parsed = parse_original_rows(db, batch, ef, data)
+            stored = list(RawPayloadReader(storage).iter_rows(rows))
+        except Exception as exc:
+            # A read or parse failure says nothing about data integrity; it must
+            # not become a permanent block on a cleanup the owner still needs.
+            unverifiable(f"批次 #{batch.id} 的原件读取或解析失败（{type(exc).__name__}），原始行未核对")
+            continue
+        if parsed != stored:
+            cleanup.fail("原始行与已归档原件不一致，禁止清理")
+
+
+def _raw_plan(db, files, storage=None, warnings=None):
     ids = [f.id for f in files]
     batches = list(db.scalars(select(ImportBatch).where(ImportBatch.evidence_file_id.in_(ids)).order_by(ImportBatch.id)))
     bids = [b.id for b in batches]
@@ -91,6 +146,7 @@ def _raw_plan(db, files):
     if keys and db.scalar(select(func.count()).select_from(ImportRawRow).where(
             ImportRawRow.batch_id.not_in(bids), ImportRawRow.raw_archive_ref["sha256"].astext.in_(keys))):
         cleanup.fail("其他原始批次仍引用所选分块")
+    _verify_inline_rows(db, storage, files, batches, bids, warnings)
     return bids, rows, engine, found
 
 
@@ -119,8 +175,9 @@ def preview(db, storage, entity_id, category, file_ids, layers):
     if full and plan and plan["purchase_sources_retained"]:
         blockers.append("存在需保留的采购来源，不能彻底移除原件档案")
     raw_rows, batch_count, raw_keys = 0, 0, []
+    warnings: list[str] = []
     if "originals" in layers:
-        bids, rows, _, found = _raw_plan(db, files)
+        bids, rows, _, found = _raw_plan(db, files, storage, warnings)
         raw_rows, batch_count = len(rows), len(bids)
         raw_keys = [r.sha256 for r in found]
         if found:
@@ -143,9 +200,11 @@ def preview(db, storage, entity_id, category, file_ids, layers):
             except Exception:
                 blockers.append(f"文件 #{f.id} 的 R2 状态无法核实")
     snapshot = removal._snapshot(files)
+    warnings = sorted(set(warnings))
     signature = {"entity_id": entity_id, "category": category, "layers": layers, "files": snapshot,
                  "business": plan["fingerprint"] if plan else None, "raw_keys": raw_keys,
-                 "raw_rows": raw_rows, "batch_count": batch_count, "objects": objects, "blockers": blockers}
+                 "raw_rows": raw_rows, "batch_count": batch_count, "objects": objects,
+                 "blockers": blockers, "warnings": warnings}
     return {**(plan or {"entity_id": entity_id, "category": category, "file_ids": ids,
         "files": [{"id": f.id, "filename": f.original_filename} for f in files],
         "deleted": {}, "batches_reset": 0, "purchase_sources_retained": 0,
@@ -153,11 +212,13 @@ def preview(db, storage, entity_id, category, file_ids, layers):
         "raw_batches_to_delete": batch_count, "raw_chunks_to_delete": len(raw_keys),
         "r2_objects_to_delete": sum(o["exists"] for o in objects),
         "blockers": sorted(set(blockers)), "can_cleanup": not blockers,
+        "warnings": warnings, "requires_unverified_ack": bool(warnings),
         "fingerprint": hashlib.sha256(_json(signature).encode()).hexdigest()}
 
 
 def execute(db, storage, *, entity_id, category, file_ids, layers, fingerprint,
-            confirmation, reason, source_backup_confirmed, actor):
+            confirmation, reason, source_backup_confirmed, actor,
+            acknowledge_unverified: bool = False):
     if "owner" not in actor.roles:
         cleanup.fail("仅系统所有者可执行清理", "FORBIDDEN", 403)
     if confirmation != CONFIRMATION or not reason.strip() or not source_backup_confirmed:
@@ -171,11 +232,19 @@ def execute(db, storage, *, entity_id, category, file_ids, layers, fingerprint,
         plan = preview(db, storage, entity_id, category, file_ids, layers)
         if not plan["can_cleanup"] or plan["fingerprint"] != fingerprint:
             cleanup.fail("清理范围变化或存在限制，请重新预览", "CLEANUP_STALE")
+        if plan["warnings"] and not acknowledge_unverified:
+            cleanup.fail(
+                "部分原始行未能与原件逐行核对（" + "；".join(plan["warnings"]) +
+                "）。确认已自行核对后可显式传 acknowledge_unverified 继续",
+                "CLEANUP_UNVERIFIED", 409)
         _, files = _scope(db, entity_id, category, file_ids)
         identity = [(f.id, f.sha256, f.object_key) for f in files]
         raw_identity = None
         if "originals" in selected:
-            bids, rows, _, found = _raw_plan(db, files)
+            early_warnings: list[str] = []
+            bids, rows, _, found = _raw_plan(db, files, storage, early_warnings)
+            if sorted(set(early_warnings)) != plan["warnings"]:
+                cleanup.fail("原始行核对状态在清理期间变化，请重新预览", "CLEANUP_STALE")
             raw_identity = (bids, [row.id for row in rows], [row.sha256 for row in found])
         if "business" in selected:
             p, _, _ = cleanup._plan(db, entity_id, category, file_ids, allow_empty=True)
@@ -205,9 +274,14 @@ def execute(db, storage, *, entity_id, category, file_ids, layers, fingerprint,
                     cleanup.fail("清理期间产生新业务或关联，停止后续清理，请重新预览")
             if "originals" in selected:
                 current = "originals"
-                bids, rows, _, found = _raw_plan(db, files)
+                late_warnings: list[str] = []
+                bids, rows, _, found = _raw_plan(db, files, storage, late_warnings)
                 if raw_identity != (bids, [row.id for row in rows], [row.sha256 for row in found]):
                     cleanup.fail("原始批次或分块在清理期间变化，请重新预览")
+                # The acknowledgement covered exactly the warnings in the
+                # previewed fingerprint; a new one means the scope moved.
+                if sorted(set(late_warnings)) != plan["warnings"]:
+                    cleanup.fail("原始行核对状态在清理期间变化，请重新预览", "CLEANUP_STALE")
                 if found:
                     with _originals_cleanup_engine().begin() as conn:
                         for row in found:
@@ -249,6 +323,7 @@ def execute(db, storage, *, entity_id, category, file_ids, layers, fingerprint,
             write_audit_log(db, actor_user_id=actor.id, actor_username=actor.username,
                 action="system.cleanup_selected_layers", resource_type="entity", resource_id=entity_id,
                 after_snapshot={"layers": sorted(selected), "file_ids": file_ids, "reason": reason.strip(),
+                    "acknowledged_unverified": sorted(plan["warnings"]) if acknowledge_unverified else [],
                     "details": {k:v for k,v in details.items() if k != "business"}}, ip_address=actor.ip_address)
             db.commit()
             for layer in selected.intersection({"originals", "r2"}):

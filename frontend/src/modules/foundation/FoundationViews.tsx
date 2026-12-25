@@ -1,3 +1,4 @@
+import { useSearchParams } from "react-router-dom";
 import { PlusOutlined, ReloadOutlined, SafetyCertificateOutlined } from "@ant-design/icons";
 import { Modal } from "antd";
 import { useCallback, useEffect, useState, type FormEvent } from "react";
@@ -21,7 +22,18 @@ interface NotifyProps {
 }
 
 export function MasterDataPage({ onNotify }: NotifyProps) {
-  const [tab, setTab] = useState<"entities" | "parties" | "lines">("entities");
+  const [params, setParams] = useSearchParams();
+  const [localTab, setLocalTab] = useState<"entities" | "parties" | "lines">("entities");
+  const section = params.get("section");
+  const linked = params.get("from") === "yct";
+  const tab = linked ? (section === "parties" || section === "lines" ? section : "entities") : localTab;
+  function setTab(key: typeof localTab) {
+    if (!linked) return setLocalTab(key);
+    const next = new URLSearchParams(params);
+    if (key === "entities") next.delete("section");
+    else next.set("section", key);
+    setParams(next);
+  }
   const [entities, setEntities] = useState<EntityItem[]>([]);
   const [parties, setParties] = useState<PartyItem[]>([]);
   const [lines, setLines] = useState<BusinessLineItem[]>([]);
@@ -332,6 +344,13 @@ export function MasterDataPage({ onNotify }: NotifyProps) {
 }
 
 export function DictionariesPage({ onNotify }: NotifyProps) {
+  const [params] = useSearchParams();
+  const section = params.get("section");
+  useEffect(() => {
+    if (section === "currency" || section === "uom") {
+      document.getElementById("dictionary-" + section)?.scrollIntoView({block:"nearest"});
+    }
+  }, [section]);
   const [currencies, setCurrencies] = useState<CurrencyItem[]>([]);
   const [uoms, setUoms] = useState<UomItem[]>([]);
   const [taxRates, setTaxRates] = useState<TaxRateItem[]>([]);
@@ -400,7 +419,7 @@ export function DictionariesPage({ onNotify }: NotifyProps) {
       <div className="cockpit-grid">
         <div className="card">
           <div className="section-card-head">
-            <div className="section-card-title">币种与辅币精度 (currencies)</div>
+            <div id="dictionary-currency" className="section-card-title">币种与辅币精度 (currencies)</div>
           </div>
           <div className="wos-table-wrap">
             <table className="wos-table">
@@ -428,7 +447,7 @@ export function DictionariesPage({ onNotify }: NotifyProps) {
 
         <div className="card">
           <div className="section-card-head">
-            <div className="section-card-title">计量单位小数位 (uoms)</div>
+            <div id="dictionary-uom" className="section-card-title">计量单位小数位 (uoms)</div>
           </div>
           <div className="wos-table-wrap">
             <table className="wos-table">

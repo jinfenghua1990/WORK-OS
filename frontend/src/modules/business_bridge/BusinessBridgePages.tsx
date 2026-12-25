@@ -1,12 +1,19 @@
+import { InvoiceDraft, BatchDraft } from "./InvoiceDraft";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Alert, Button, Input, Modal, Select, Space, Table, Tag, Tooltip } from "antd";
-import { apiFetch } from "../../shared/api/client";
+import { apiFetch, notifyCoffeeInvoiceLinksChanged } from "../../shared/api/client";
 import { l1Api, type UserProfile } from "../../shared/api/l1";
 import { l3Api, type InvoicePreviewDTO } from "../../shared/api/l3";
 import { InvoicePreview } from "../treasury/InvoicePreview";
+import { InvoiceProcessingPanel } from "../treasury/InvoiceProcessingPanel";
+import { InvoiceVoucherSubjectModal } from "../treasury/InvoiceVoucherSubjectModal";
+import { JournalVoucherPreviewModal } from "../treasury/JournalVoucherPreviewModal";
+import { type InvoiceDTO } from "../../shared/api/l3";
+import { l2Api, type AccountItem } from "../../shared/api/l2";
 import { InvoiceClaimModal } from "../../shared/components/InvoiceClaimModal";
 import { SharedInvoiceTable } from "../../shared/components/SharedInvoiceTable";
 import { useLockedTableHeight } from "../../shared/hooks/useLockedTableHeight";
+import { CoffeeInvoiceReceiptModal } from "./CoffeeInvoiceReceiptModal";
 
 const base="/api/v1/business-bridge";
 const get=<T,>(path:string)=>apiFetch<T>(base+path);
@@ -15,14 +22,43 @@ const status:Record<string,string>={unassigned:"未归属",partial:"部分归属
 const claimLabel:Record<string,string>={unassigned_business:"待分配业务",available:"待项目领取",claimed:"已领取",blocked_red:"待关联原蓝票",not_required:"无需领取"};
 const canFinance=(u:UserProfile)=>u.roles.some(r=>["owner","finance_approver","finance_clerk"].includes(r));
 const err=(e:unknown)=>e instanceof Error?e.message:"请求失败";
+
+function HistoricalCategoryTag({id,category}:{id:number;category:string}) {
+    const [open,setOpen]=useState(false);
+    const [rows,setRows]=useState<{id:number;period_ym:string;voucher_no:string;voucher_date:string;status:string;attributed_lines:{subject_code:string;subject_name:string}[];voucher_lines:{subject_code:string;subject_name:string;memo:string;debit:string;credit:string}[]}[]>([]);
+    const [loading,setLoading]=useState(false);
+    const [error,setError]=useState("");
+    useEffect(()=>{
+        if(!open)return;
+        let active=true;setLoading(true);setError("");setRows([]);
+        apiFetch<typeof rows>("/api/v1/ledger/historical/invoice-categories/"+id+"/voucher-references")
+          .then(r=>{if(active)setRows(r)}).catch(e=>{if(active)setError(err(e))})
+          .finally(()=>{if(active)setLoading(false)});
+        return ()=>{active=false};
+    },[open,id]);
+    return <>
+      <Button type="link" size="small" onClick={()=>setOpen(true)}><Tag color="blue">{category}</Tag></Button>
+      <Modal width={900} open={open} title={"柠檬云历史分类 · "+category} onCancel={()=>setOpen(false)} footer={null}>
+        <p>按凭证摘要中的完整发票号码查找来源引用。</p>
+        {error&&<Alert type="error" message={error}/>}
+        <Table size="small" rowKey="id" loading={loading} dataSource={rows} pagination={false}
+          locale={{emptyText:"凭证摘要未发现完整发票号码"}}
+          columns={[{title:"期间",dataIndex:"period_ym"},{title:"凭证号",dataIndex:"voucher_no"},{title:"日期",dataIndex:"voucher_date"},
+            {title:"摘要引用科目",render:(_,r)=>r.attributed_lines.map(l=>l.subject_code+" "+l.subject_name).join("、")||r.status}]}
+          expandable={{expandedRowRender:r=><Table size="small" rowKey={(_,i)=>String(i)} pagination={false}
+            dataSource={r.voucher_lines} columns={[{title:"科目",render:(_,l)=>l.subject_code+" "+l.subject_name},
+              {title:"摘要",dataIndex:"memo"},{title:"借方",dataIndex:"debit"},{title:"贷方",dataIndex:"credit"}]}/>}}/>
+      </Modal>
+    </>;
+}
 type Money={net:string;tax:string};
 type Classification=Money&{target_id:number};
 type Allocation=Money&{id:number;business_line_id:number;business_line_code?:string;business_line_name?:string;classification_status:string;classifications:Classification[];claim_status?:"claimed"|"unclaimed"|"blocked_red"|"not_required";claim_targets?:ClaimTarget[]};
-type Invoice=Money&{id:number;entity_id:number;invoice_no:string;invoice_type?:string;direction:string;issue_date:string;counterparty_name:string;currency:string;item_summary?:string;raw_invoice_fields?:Record<string,string>;total:string;remaining_net:string;remaining_tax:string;version:number;assignment_status:string;legacy_business_line_id:number|null;allocations:Allocation[];is_red?:boolean;original_invoice_no?:string|null;red_offset_status?:"none"|"partial"|"full"|"red";red_offset_invoice_nos?:string[];business_line_name?:string|null;claim_status?:"unassigned_business"|"available"|"claimed"|"blocked_red"|"not_required";claimed_project_code?:string|null;claimed_project_name?:string|null;claimed_at?:string|null;claimed_by_name?:string|null};
+type Invoice=Money&{historical_category?:{category:string;source_voucher:string;source_sha256:string}|null;voucher_ap_enabled?:boolean;id:number;entity_id:number;invoice_no:string;invoice_type?:string;direction:string;issue_date:string;counterparty_name:string;currency:string;item_summary?:string;raw_invoice_fields?:Record<string,string>;total:string;remaining_net:string;remaining_tax:string;version:number;assignment_status:string;legacy_business_line_id:number|null;allocations:Allocation[];is_red?:boolean;original_invoice_no?:string|null;red_offset_status?:"none"|"partial"|"full"|"red";red_offset_invoice_nos?:string[];business_line_name?:string|null;claim_status?:"unassigned_business"|"available"|"claimed"|"blocked_red"|"not_required";claimed_project_code?:string|null;claimed_project_name?:string|null;claimed_at?:string|null;claimed_by_name?:string|null};
 type ClaimTarget={claim_id?:number;target_id:number;code:string|null;name:string|null;kind:string|null;net:string;tax:string;account_id?:number|null;payer_type?:string;payer_user_id?:number|null;payer_user_name?:string|null;reimbursement_intent?:string;claimed_at?:string|null;claimed_by_name?:string|null};
 type CoffeePurchaseLink={link_id:number;source_id:number;order_no:string;platform_code:string;amount:string};
 type CoffeePurchaseSource={id:number;order_no:string;platform_code:string;supplier_name:string;paid_amount:string|null};
-type InboxRow=Allocation&{coffee_allocated_amount?:string;coffee_linked_amount?:string;coffee_available_amount?:string;coffee_purchase_links?:CoffeePurchaseLink[];invoice_id:number;invoice_no:string;direction:string;issue_date:string;counterparty_name:string;currency:string;entity_id:number;entity_name?:string;item_summary:string;tax_rates:string[];tax_status?:string;red_offset_status?:"none"|"partial"|"full"|"red";red_flushed_amount?:string;red_offset_invoice_nos?:string[];assignment_status:string;version:number;claim_status:"claimed"|"unclaimed"|"blocked_red"|"not_required";claim_targets:ClaimTarget[];is_red?:boolean;original_invoice_no?:string|null};
+type InboxRow=Allocation&{coffee_allocated_amount?:string;coffee_linked_amount?:string;coffee_available_amount?:string;coffee_purchase_links?:CoffeePurchaseLink[];invoice_id:number;invoice_no:string;direction:string;issue_date:string;counterparty_name:string;currency:string;entity_id:number;entity_name?:string;item_summary:string;tax_rates:string[];tax_status?:string;red_offset_status?:"none"|"partial"|"full"|"red";red_flushed_amount?:string;red_offset_invoice_nos?:string[];assignment_status:string;version:number;claim_status:"claimed"|"unclaimed"|"blocked_red"|"not_required";claim_targets:ClaimTarget[];is_red?:boolean;original_invoice_no?:string|null;accounting_account_id?:number|null;accounting_account_code?:string|null;accounting_account_name?:string|null;journal_entry_id?:number|null;journal_entry_no?:string|null;journal_entry_status?:string|null;journal_entry_period_ym?:string|null;cloud_subject_label?:string|null;cloud_voucher_ref?:string|null};
 type Scope={entity_id:number;entity_name:string;business_line_id:number;business_line_code:string;business_line_name:string;can_classify:boolean};
 type Target={id:number;code:string;name:string;kind:string;meeting_address?:string};
 type EditRow=Money&{target:number|undefined};
@@ -76,7 +112,8 @@ export function FinanceAssignmentPage({currentUser,direction:fixedDirection}:{cu
         setLines(ls.filter(l=>l.is_active&&["coffee","exhibition","alsvid","shared"].includes(l.code)).map(l=>({value:l.id,label:l.name})))
     }).catch(e=>setFailure(err(e)))},[]);
     return <section>
-        <h2>发票业务归属</h2><Alert message="一级归属仅由财务维护；项目内部分类由项目自己完成。不生成会计凭证。" type="info"/>
+        <h2>发票业务归属</h2>
+        {items.length>0&&direction==="input"&&!items[0].voucher_ap_enabled&&<Alert type="warning" message="后端尚未更新，当前版本制单不会自动建立应付。请重启后端后刷新。"/>}<Alert message="财务分配业务归属后，会务和咖啡先在项目内领取。进项凭证复核过账后，在「凭证/核销」选择付款流水。" type="info"/>
         {failure&&<Alert type="error" message={failure}/>}
         <Space wrap style={{margin:"12px 0"}}>
         {!fixedDirection&&<Select value={direction} onChange={v=>{setDirection(v);setCursor(0)}} options={[{value:"input",label:"取得发票"},{value:"output",label:"开具发票"}]}/>}
@@ -86,10 +123,12 @@ export function FinanceAssignmentPage({currentUser,direction:fixedDirection}:{cu
         <Select value={claimFilter} style={{width:160}} onChange={v=>{setClaimFilter(v);setCursor(0)}}
           options={[{value:"all",label:"全部领取状态"},...Object.entries(claimLabel).map(([value,label])=>({value,label}))]}/>
         <Button onClick={()=>void reload()}>刷新</Button><Button disabled={cursor===0} onClick={()=>setCursor(0)}>首页</Button>
+        {direction==="input"&&canFinance(currentUser)&&<BatchDraft rows={items} reload={reload}/>}
         <Button disabled={items.length!==100} onClick={()=>setCursor(items[items.length-1].id)}>下一批</Button>
         </Space>
         <Table rowKey="id" size="small" loading={busy} pagination={false} dataSource={items} columns={[
             {title:"发票号码",dataIndex:"invoice_no"},{title:"开票日期",dataIndex:"issue_date"},{title:"往来单位",dataIndex:"counterparty_name"},{title:"开票内容",dataIndex:"item_summary",ellipsis:true},
+            {title:"柠檬云历史分类",width:150,render:(_,r)=>r.historical_category?<HistoricalCategoryTag id={r.id} category={r.historical_category.category}/>:"—"},
             {title:"币种",dataIndex:"currency",width:64},{title:"含税金额",dataIndex:"total",align:"right"},{title:"待分未税",dataIndex:"remaining_net",align:"right"},{title:"待分税额",dataIndex:"remaining_tax",align:"right"},
             {title:"归属",width:110,render:(_,r)=><Space size={4}><Tag color={r.assignment_status==="unassigned"?"red":r.assignment_status==="partial"?"orange":"green"}>{status[r.assignment_status]}</Tag>{r.legacy_business_line_id&&!r.allocations.length?<Tag>旧字段</Tag>:null}</Space>},
             {title:"所属业务线",width:150,render:(_,r)=>r.business_line_name?<Space size={4} wrap>{r.business_line_name.split("/").map((n,i)=><Tag key={i}>{n}</Tag>)}</Space>:<span className="muted">—</span>},
@@ -99,6 +138,7 @@ export function FinanceAssignmentPage({currentUser,direction:fixedDirection}:{cu
               return <Space size={4} wrap><Tag color={s.color}>{s.text}</Tag>
                 {r.claimed_project_code&&<Tag color="blue">{r.claimed_project_code}</Tag>}
                 {r.claimed_at&&<span className="muted">{r.claimed_at.slice(0,10)}</span>}</Space>}},
+            {title:"凭证",width:104,render:(_,r)=>canFinance(currentUser)?<InvoiceDraft row={r} reload={reload}/>:null},
             {title:"操作",width:110,render:(_,r)=><Button size="small" disabled={!canFinance(currentUser)} onClick={()=>setEdit(r)}>分配 / 撤回</Button>}
         ]}/>
         {edit&&<SplitEditor key={edit.id} title={"财务归属："+edit.invoice_no+"（未税 "+edit.net+" / 税 "+edit.tax+"）"} options={lines}
@@ -162,11 +202,13 @@ export function SharedInvoicePage({currentUser,onNavigate}:{currentUser:UserProf
         <div className="wos-page-header">
             <div className="wos-page-title-row" style={{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap"}}>
                 <h1 className="wos-page-title" style={{margin:0}}>公共分摊发票</h1>
+                {data.items.length>0&&!data.items[0].voucher_ap_enabled&&<Tag color="orange">后端待更新 · 暂不自动建立应付</Tag>}
                 {!loading&&!failure&&<Tag color="blue" style={{marginInlineEnd:0}}>共 {data.total}</Tag>}
             </div>
             <div className="wos-header-actions">
                 <Button onClick={()=>void reload()}>刷新</Button>
                 <Button onClick={()=>onNavigate("/treasury/invoices-assignment")}>多项目拆分归属</Button>
+                {canFinance(currentUser)&&<BatchDraft rows={data.items} reload={reload}/>}
                 <Button onClick={()=>onNavigate("/treasury/invoices-in")}>进项-取得发票</Button>
             </div>
         </div>
@@ -193,6 +235,7 @@ export function SharedInvoicePage({currentUser,onNavigate}:{currentUser:UserProf
                 locale={{emptyText:failure?"读取失败":loading?"正在读取":"当前范围暂无公共分摊发票"}}
                 onRow={r=>({onDoubleClick:()=>void openFace(r)})}
                 columns={[
+                    {title:"凭证",width:104,fixed:"left",render:(_,r)=>canFinance(currentUser)?<InvoiceDraft row={r} reload={reload}/>:null},
                     {title:"归属状态",width:110,fixed:"left",render:(_,r)=><Tag color={r.assignment_status==="unassigned"?"red":r.assignment_status==="partial"?"orange":"green"}>{status[r.assignment_status]??r.assignment_status}</Tag>},
                     {title:"发票号码",dataIndex:"invoice_no",width:170,ellipsis:true},
                     {title:"开票日期",dataIndex:"issue_date",width:110},
@@ -213,6 +256,7 @@ export function SharedInvoicePage({currentUser,onNavigate}:{currentUser:UserProf
                         render:(_:unknown,r:Invoice)=>{const value=r.raw_invoice_fields?.[key]||(key==="货物或应税劳务名称"?r.item_summary:"");return <Tooltip title={value||"该票种原始清单未提供此字段"}><span>{value||"—"}</span></Tooltip>}
                     })),
                     {title:"开票内容",dataIndex:"item_summary",width:200,ellipsis:true},
+                    {title:"柠檬云历史分类",width:145,render:(_,r)=>r.historical_category?<HistoricalCategoryTag id={r.id} category={r.historical_category.category}/>:"—"},
                     {title:"税率",width:90,render:(_,r)=><Tooltip title={r.raw_invoice_fields?.["税率"]||"该票种原始清单未提供此字段"}>{r.raw_invoice_fields?.["税率"]||"—"}</Tooltip>},
                     {title:"所属业务（可调整）",width:170,ellipsis:true,render:(_,r)=><Tooltip title={r.business_line_name||"暂无业务归属"}><span>{r.business_line_name||"—"}</span></Tooltip>},
                     {title:"公共分摊归属",width:200,render:(_,r)=>{
@@ -239,7 +283,7 @@ export function SharedInvoicePage({currentUser,onNavigate}:{currentUser:UserProf
     </div>;
 }
 
-function CoffeePurchaseClaimModal({row,query,entityId,lineId,onClose,onSaved}:{row:InboxRow;query:string;entityId:number;lineId:number;onClose:()=>void;onSaved:(message:string)=>void}){
+function CoffeePurchaseClaimModal({row,query,entityId,lineId,onClose,onSaved,embedded=false}:{row:InboxRow;query:string;entityId:number;lineId:number;onClose:()=>void;onSaved:(message:string)=>void;embedded?:boolean}){
     const [sources,setSources]=useState<CoffeePurchaseSource[]>([]);
     const [sourceId,setSourceId]=useState<number>();
     const [amount,setAmount]=useState(row.coffee_available_amount??"");
@@ -267,12 +311,12 @@ function CoffeePurchaseClaimModal({row,query,entityId,lineId,onClose,onSaved}:{r
         const result=await apiFetch<{order_no:string;amount:string}>(base+"/project/coffee-purchase-claims",{method:"POST",body:JSON.stringify({
           entity_id:entityId,business_line_id:lineId,allocation_id:row.id,purchase_source_id:sourceId,
           amount:amount.trim(),reason:reason.trim()})});
+        notifyCoffeeInvoiceLinksChanged();
         onSaved("已领取至采购订单 "+result.order_no+"（含税 "+result.amount+" 元）");
       }catch(e){setFailure(err(e))}
       finally{setBusy(false)}
     }
-    return <Modal open title="领取到采购订单" onCancel={onClose} onOk={()=>void submit()} okText="确认领取" confirmLoading={busy}
-      okButtonProps={{disabled:!sourceId||!amount.trim()||!reason.trim()}} destroyOnClose>
+    const content=<>
       <Space direction="vertical" style={{width:"100%"}} size={10}>
         <div>发票：{row.invoice_no} · {row.counterparty_name}</div>
         <Alert type="info" message={`咖啡归属有效金额 ¥${row.coffee_allocated_amount??"—"}，已领取 ¥${row.coffee_linked_amount??"—"}，剩余可领取 ¥${row.coffee_available_amount??"—"}`} />
@@ -285,7 +329,14 @@ function CoffeePurchaseClaimModal({row,query,entityId,lineId,onClose,onSaved}:{r
         <Input.TextArea value={reason} onChange={e=>setReason(e.target.value)} placeholder="核对依据（必填）" rows={2}/>
         <span className="muted">仅建立采购单与原发票的核对关系，不新增发票、银行付款或会计凭证。个人报销仍以实际付款为准。</span>
       </Space>
-    </Modal>;
+    </>;
+    if(embedded)return <div className="invoice-claim-inline">
+      <strong>领取到采购订单</strong>{content}
+      <Space style={{marginTop:10}}><Button onClick={onClose}>收起</Button>
+        <Button type="primary" loading={busy} disabled={!sourceId||!amount.trim()||!reason.trim()} onClick={()=>void submit()}>确认领取</Button></Space>
+    </div>;
+    return <Modal open title="领取到采购订单" onCancel={onClose} onOk={()=>void submit()} okText="确认领取" confirmLoading={busy}
+      okButtonProps={{disabled:!sourceId||!amount.trim()||!reason.trim()}} destroyOnClose>{content}</Modal>;
 }
 
 export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCode:"coffee"|"exhibition"|"alsvid";initialDirection?:"input"|"output"}){
@@ -303,6 +354,10 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
     const [claimOpen,setClaimOpen]=useState(false);
     const [editingClaim,setEditingClaim]=useState<{row:InboxRow;claim:ClaimTarget}|null>(null);
     const [face,setFace]=useState<{row:InboxRow;data:InvoicePreviewDTO|null;loading:boolean;error:string}|null>(null);
+    const [receiptInvoice,setReceiptInvoice]=useState<InboxRow|null>(null);
+    const [cloudRow,setCloudRow]=useState<InvoiceDTO|null>(null);
+    const [cloudAccounts,setCloudAccounts]=useState<AccountItem[]>([]);
+    const [voucher,setVoucher]=useState<{id:number;entity:number;period?:string|null}|null>(null);
     const [failure,setFailure]=useState("");const [busy,setBusy]=useState(false);const [notice,setNotice]=useState("");
     const [cursor,setCursor]=useState(0);
     const listGeneration=useRef(0);
@@ -330,6 +385,8 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
     const picked=items.filter(r=>pick.includes(r.id));
     const entityName=(id:number)=>scopes.find(s=>s.entity_id===id)?.entity_name??`主体 #${id}`;
     async function openFace(row:InboxRow){
+        setReceiptInvoice(null);
+        if(coffeeInput)setCoffeeRow(null);
         setFace({row,data:null,loading:true,error:""});
         try{setFace({row,data:await l3Api.invoiceFacePreview(row.invoice_id),loading:false,error:""})}
         catch(e){setFace({row,data:null,loading:false,error:e instanceof Error?e.message:"无法读取发票原件"})}
@@ -341,6 +398,10 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
             options={[{value:"unclaimed",label:"待领取"},{value:"claimed",label:"已领取"},{value:"blocked_red",label:"待关联原蓝票"},{value:"all",label:"全部"}]}/>
           <Tag color="orange">待领取 {items.filter(r=>r.claim_status==="unclaimed").length}</Tag>
           <Tag color="green">已领取 {items.filter(r=>r.claim_status==="claimed").length}</Tag>
+          {!coffeeInput&&<>
+            <Button disabled={!items.some(r=>r.claim_status==="unclaimed")} onClick={()=>setPick(prev=>Array.from(new Set([...prev,...items.filter(r=>r.claim_status==="unclaimed").map(r=>r.id)])))}>全选本页</Button>
+            {pick.length>0&&<Button onClick={()=>setPick([])}>取消选择</Button>}
+          </>}
           {!coffeeInput&&claimFilter==="claimed"&&<span className="muted">已领取未税合计 {claimedNet.toFixed(2)}</span>}
           {claimFilter==="blocked_red"&&<span className="muted">红票需先关联原蓝票才能领取</span>}
           {coffeeInput?<span className="muted">仅接收会计已分配的取得发票；点击领取选择实际采购订单，可分次核对，红票跟随原蓝票冲减。</span>:<>
@@ -366,7 +427,24 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
             {title:"已领取含税",width:108,align:"right",render:(_,r)=>r.coffee_linked_amount??"—"},
             {title:"待领取含税",width:108,align:"right",render:(_,r)=>r.coffee_available_amount??"—"},
             {title:"采购订单",width:180,render:(_,r)=><Space wrap size={[2,2]}>{(r.coffee_purchase_links??[]).map(p=><Tooltip key={p.link_id} title={p.platform_code+" "+p.order_no+" · ¥"+p.amount}><Tag color="blue">{p.order_no}</Tag></Tooltip>)}{!r.coffee_purchase_links?.length&&<span className="muted">—</span>}</Space>},
-            {title:"操作",width:88,render:(_,r)=><Button size="small" type="link" disabled={!selected?.can_classify||r.claim_status==="blocked_red"||r.claim_status==="not_required"} onClick={()=>setCoffeeRow(r)}>{r.claim_status==="claimed"?"核对领取":"领取"}</Button>},
+            {title:"会计科目 / 凭证",width:210,ellipsis:{showTitle:false},render:(_,r)=>{
+              if(r.journal_entry_id&&r.journal_entry_no){
+                const st=r.journal_entry_status==="posted"?"已过账":r.journal_entry_status==="reversed"?"已冲销":"草稿";
+                return <Tag color={r.journal_entry_status==="posted"?"green":"blue"} style={{cursor:"pointer"}}
+                  onClick={()=>setVoucher({id:r.journal_entry_id!,entity:r.entity_id,period:r.journal_entry_period_ym})}>{r.journal_entry_no} · {st}</Tag>;
+              }
+              if(r.accounting_account_code){
+                const txt=`指定 · ${r.accounting_account_code} ${r.accounting_account_name??""}`.trim();
+                return <Tooltip title={txt}><Tag color="blue" style={{maxWidth:196,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",cursor:"pointer"}} onClick={()=>void openFace(r)}>{txt}</Tag></Tooltip>;
+              }
+              if(r.cloud_subject_label){
+                return <Tooltip title={[r.cloud_subject_label,r.cloud_voucher_ref].filter(Boolean).join(" · ")}>
+                  <Button size="small" type="link" style={{padding:0,maxWidth:196,overflow:"hidden",textOverflow:"ellipsis"}} onClick={()=>void openFace(r)}>{r.cloud_subject_label}</Button>
+                </Tooltip>;
+              }
+              return <span className="muted">待设置</span>;
+            }},
+            {title:"操作",width:88,render:(_,r)=><Button size="small" type="link" disabled={!selected?.can_classify||r.claim_status==="blocked_red"||r.claim_status==="not_required"||r.is_red} onClick={()=>void openFace(r)}>{r.claim_status==="claimed"?"核对领取":"领取"}</Button>},
           ]:[
             {title:"领取状态",width:92,fixed:"left",render:(_,r)=>r.claim_status==="claimed"?<Tag color="green">已领取</Tag>
               :r.claim_status==="blocked_red"?<Tag color="volcano">待关联原蓝票</Tag>:<Tag color="orange">待领取</Tag>},
@@ -407,8 +485,6 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
       <div className="card" style={{padding:"6px 8px",marginTop:8}}>
         {pool}
       </div>
-      {coffeeInput&&coffeeRow&&entity&&line&&<CoffeePurchaseClaimModal key={coffeeRow.id} row={coffeeRow} entityId={entity} lineId={line} query={query}
-        onClose={()=>setCoffeeRow(null)} onSaved={msg=>{setCoffeeRow(null);setNotice(msg);setClaimFilter("all");setCursor(0);void reload("all")}}/>}
       {!salesReadOnly&&!coffeeInput&&<InvoiceClaimModal
         open={claimOpen}
         entityId={entity}
@@ -435,8 +511,25 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
           await reload("claimed");
         }}
       />}
-      {face&&<InvoicePreview data={face.data} loading={face.loading} error={face.error} close={()=>setFace(null)}
+      {face&&<InvoicePreview data={face.data} loading={face.loading} error={face.error} close={()=>{setFace(null);setCoffeeRow(null);setReceiptInvoice(null)}}
+        processing={coffeeInput&&entity&&line?(receiptInvoice?.id===face.row.id?<CoffeeInvoiceReceiptModal embedded key={receiptInvoice.id} entityId={entity} lineId={line}
+          allocationId={receiptInvoice.id} available={receiptInvoice.coffee_available_amount??""} onClose={()=>setReceiptInvoice(null)}
+          onSaved={msg=>{setReceiptInvoice(null);setFace(null);setCoffeeRow(null);setNotice(msg);void reload()}}/>
+          :coffeeRow?.id===face.row.id?<CoffeePurchaseClaimModal embedded key={coffeeRow.id} row={coffeeRow} entityId={entity} lineId={line} query={query}
+          onClose={()=>setCoffeeRow(null)} onSaved={msg=>{setCoffeeRow(null);setFace(null);setNotice(msg);setClaimFilter("all");setCursor(0);void reload("all")}}/>
+          :<InvoiceProcessingPanel key={face.row.invoice_id} id={face.row.invoice_id} entityId={face.row.entity_id} invoiceNo={face.row.invoice_no}
+            canWrite={!!selected?.can_classify} onChanged={()=>void reload()}
+            onPurchase={selected?.can_classify&&!face.row.is_red&&face.row.claim_status!=="blocked_red"?()=>setCoffeeRow(face.row):undefined}
+            onCloud={r=>{setCloudRow(r);void l2Api.accounts().then(setCloudAccounts)}}
+            onVoucher={(id,entity,period)=>setVoucher({id,entity,period})}/>):undefined}
         project={coffeeInput?(face.row.coffee_purchase_links??[]).map(p=>p.order_no).join("、")||"未领取":face.row.claim_targets.map(c=>`${c.code??""} ${c.name??""}`.trim()).filter(Boolean).join("、")||(salesReadOnly?"无需领取":"未领取")}
-        actions={<Button size="small" type="primary" onClick={()=>setFace(null)}>关闭</Button>}/>}
+        actions={<Space>
+          {coffeeRow&&<Button size="small" onClick={()=>setReceiptInvoice(coffeeRow)}>匹配 / 新建入库单</Button>}
+          <Button size="small" type="primary" onClick={()=>setFace(null)}>关闭</Button>
+        </Space>}/>}
+      <InvoiceVoucherSubjectModal invoice={cloudRow} direction="input" canWrite={!!selected?.can_classify}
+        accountOptions={cloudAccounts.map(a=>({value:a.id,code:a.code,label:a.code+" "+a.name}))}
+        onClose={()=>setCloudRow(null)} onSaved={()=>void reload()} onNotify={setNotice}/>
+      <JournalVoucherPreviewModal entryId={voucher?.id??null} entityId={voucher?.entity} period={voucher?.period} onClose={()=>setVoucher(null)}/>
     </div>
 }

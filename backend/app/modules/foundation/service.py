@@ -263,8 +263,15 @@ def update_user(db: Session, user_id: int, req: UserUpdateRequest, actor: Curren
         raise AppError("USER_NOT_FOUND", "账号不存在", status_code=404)
     before = {"username": user.username, "display_name": user.display_name, "email": user.email, "phone": user.phone,
               "is_active": user.is_active, "roles": get_user_roles(db, user_id)}
-    phone = normalize_phone(req.phone) if "phone" in req.model_fields_set else user.phone
-    email = req.email.strip() if req.email and req.email.strip() else None
+    # Only fields the caller actually sent may change; an omitted field keeps
+    # its stored value instead of being cleared by a schema default.
+    sent = req.model_fields_set
+    phone = normalize_phone(req.phone) if "phone" in sent else user.phone
+    if "email" in sent:
+        email = req.email.strip() if req.email and req.email.strip() else None
+    else:
+        email = user.email
+    is_active = req.is_active if "is_active" in sent else user.is_active
     # A changed username may not claim a different account's exact username,
     # even when that value already appeared as one of this account's old aliases.
     if req.username.strip() != user.username and db.scalar(select(User.id).where(User.username == req.username.strip(), User.id != user_id)) is not None:
@@ -273,20 +280,20 @@ def update_user(db: Session, user_id: int, req: UserUpdateRequest, actor: Curren
     role_rows = db.execute(select(Role).where(Role.code.in_(req.roles))).scalars().all()
     if len(role_rows) != len(set(req.roles)):
         raise AppError("INVALID_ROLE", "包含未定义的 RBAC 角色代码", status_code=400)
-    if actor.id == user_id and (not req.is_active or "owner" not in req.roles):
+    if actor.id == user_id and (not is_active or "owner" not in req.roles):
         raise AppError("SELF_LOCKOUT", "不能停用自己或移除自己的所有者角色", status_code=400)
 
     user.username = req.username.strip()
     user.display_name = req.display_name.strip()
     user.email = email
     user.phone = phone
-    user.is_active = req.is_active
+    user.is_active = is_active
     db.execute(delete(UserRole).where(UserRole.user_id == user_id))
     db.flush()
     for r in role_rows:
         db.add(UserRole(user_id=user_id, role_id=r.id))
     assigned = sorted(r.code for r in role_rows)
-    if not req.is_active:
+    if not is_active:
         db.execute(update(UserSession).where(UserSession.user_id == user_id,
                                              UserSession.revoked_at.is_(None)).values(revoked_at=datetime.now(timezone.utc)))
     write_audit_log(
@@ -378,7 +385,7 @@ def delete_user(db: Session, user_id: int, actor: CurrentUser) -> None:
         ip_address=actor.ip_address,
     )
     db.commit()
-    invalidate_cache("session:", "scopes:")
+    invalidate_cache("session:", "scopes:", f"foundation:table_pref:{user_id}:")
 
 
 def reset_password(db: Session, user_id: int, req: PasswordResetRequest, actor: CurrentUser) -> User:
@@ -468,7 +475,7 @@ def create_business_line(db: Session, req: BusinessLineCreateRequest, actor: Cur
     return row
 
 
-def create_party(db: Session, req: PartyCreateRequest, actor: CurrentUser) -> Party:
+def create_party(db: Session, req: PartyCreateRequest, actor: CurrentUser, *, commit: bool = True) -> Party:
     if db.execute(select(Party).where(Party.code == req.code)).scalar_one_or_none():
         raise AppError("DUPLICATE_PARTY", f"往来单位编码 {req.code} 已存在", status_code=409)
     if req.entity_id is not None:
@@ -511,8 +518,10 @@ def create_party(db: Session, req: PartyCreateRequest, actor: CurrentUser) -> Pa
         after_snapshot={"code": row.code, "name": row.name, "roles": row.party_roles, "tax_id": row.normalized_tax_id},
         ip_address=actor.ip_address,
     )
-    db.commit()
-    db.refresh(row)
+    if commit:
+        db.commit()
+        db.refresh(row)
+        invalidate_cache("foundation:parties")
     return row
 
 
@@ -533,7 +542,7 @@ def create_currency(db: Session, req: CurrencyCreateRequest, actor: CurrentUser)
         ip_address=actor.ip_address,
     )
     db.commit()
-    invalidate_cache("treasury:currency_map")
+    invalidate_cache("treasury:currency_map", "foundation:currencies")
     db.refresh(row)
     return row
 
@@ -555,6 +564,7 @@ def create_uom(db: Session, req: UomCreateRequest, actor: CurrentUser) -> Uom:
         ip_address=actor.ip_address,
     )
     db.commit()
+    invalidate_cache("foundation:uoms", "coffee:uom_decimals")
     db.refresh(row)
     return row
 
@@ -585,5 +595,6 @@ def create_tax_rate(db: Session, req: TaxRateCreateRequest, actor: CurrentUser) 
         ip_address=actor.ip_address,
     )
     db.commit()
+    invalidate_cache("foundation:tax_rates")
     db.refresh(row)
     return row

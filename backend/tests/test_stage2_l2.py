@@ -78,7 +78,7 @@ def test_stage2_l2_journals_dual_approval_cny_settlement_and_hard_close(stage2_c
     # 1. Verify seeded standard Chart of Accounts
     accounts = client.get("/api/v1/ledger/accounts").json()
     acc_by_code = {a["code"]: a["id"] for a in accounts}
-    assert {"1002", "1122", "2202", "4001", "6001", "6602", "660302"}.issubset(acc_by_code.keys())
+    assert {"1002", "1122", "2202", "4001", "5001", "5602", "560302"}.issubset(acc_by_code.keys())
 
     # Open periods 2026-10 (opening) and 2026-11
     p10 = client.post("/api/v1/ledger/periods", json={"entity_id": entity_id, "period_ym": "2026-10", "is_opening": True})
@@ -210,7 +210,7 @@ def test_stage2_l2_journals_dual_approval_cny_settlement_and_hard_close(stage2_c
             "entry_type": "manual",
             "description": "误计管理费测试凭证",
             "lines": [
-                {"account_id": acc_by_code["6602"], "orig_debit": "200.00", "orig_credit": "0"},
+                {"account_id": acc_by_code["5602"], "orig_debit": "200.00", "orig_credit": "0"},
                 {"account_id": acc_by_code["1002"], "orig_debit": "0", "orig_credit": "200.00"},
             ],
         },
@@ -335,7 +335,7 @@ def test_stage2_l2_journals_dual_approval_cny_settlement_and_hard_close(stage2_c
             "description": "向已关账期间强写测试",
             "lines": [
                 {"account_id": acc_by_code["1002"], "orig_debit": "10.00", "orig_credit": "0"},
-                {"account_id": acc_by_code["6001"], "orig_debit": "0", "orig_credit": "10.00"},
+                {"account_id": acc_by_code["5001"], "orig_debit": "0", "orig_credit": "10.00"},
             ],
         },
     )

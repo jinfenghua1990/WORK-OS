@@ -173,7 +173,7 @@ def test_direct_single_account_claim_requires_dual_approval(bank_client) -> None
 
     res = _claim(client, tx["id"], {
         "accounting_mode": "direct",
-        "allocations": [{"account_id": acc["660301"], "amount": "100.00", "memo": "手续费"}],
+        "allocations": [{"account_id": acc["560301"], "amount": "100.00", "memo": "手续费"}],
         "note": "直接记财务费用",
     })
     assert res.status_code == 200, res.text
@@ -185,7 +185,7 @@ def test_direct_single_account_claim_requires_dual_approval(bank_client) -> None
     assert after["claim_status"] == "pending_approval"
     assert after["accounting_mode"] == "direct"
     assert len(after["allocations"]) == 1
-    assert after["allocations"][0]["account_code"] == "660301"
+    assert after["allocations"][0]["account_code"] == "560301"
     assert after["allocations"][0]["amount"] == "100.00"
 
     draft = _journal(client, eid, body["journal_entry_id"])
@@ -193,7 +193,7 @@ def test_direct_single_account_claim_requires_dual_approval(bank_client) -> None
     assert draft["source_type"] == "bank_tx_direct"
     assert draft["total_base_debit"] == draft["total_base_credit"] == "100.00"
     codes = {ln["account_code"] for ln in draft["lines"]}
-    assert codes == {"1002", "660301"}
+    assert codes == {"1002", "560301"}
 
     # Self-approval is a hard block
     self_apr = client.post(f"/api/v1/ledger/approvals/{body['approval_request_id']}/approve", json={"note": "自审"})
@@ -212,7 +212,7 @@ def test_direct_single_account_claim_requires_dual_approval(bank_client) -> None
     # No second claim on an already claimed transaction
     again = _claim(client, tx["id"], {
         "accounting_mode": "direct",
-        "allocations": [{"account_id": acc["660301"], "amount": "100.00"}],
+        "allocations": [{"account_id": acc["560301"], "amount": "100.00"}],
     })
     assert again.status_code == 409
     assert again.json()["code"] == "BANK_TX_ALREADY_CLAIMED"
@@ -242,8 +242,8 @@ def test_split_allocations_must_sum_to_original_amount(bank_client) -> None:
     bad = _claim(client, tx["id"], {
         "accounting_mode": "direct",
         "allocations": [
-            {"account_id": acc["660301"], "amount": "60.00"},
-            {"account_id": acc["660103"], "amount": "30.00", "business_line_id": bl},
+            {"account_id": acc["560301"], "amount": "60.00"},
+            {"account_id": acc["5601013"], "amount": "30.00", "business_line_id": bl},
         ],
     })
     assert bad.status_code == 400
@@ -253,8 +253,8 @@ def test_split_allocations_must_sum_to_original_amount(bank_client) -> None:
     zero = _claim(client, tx["id"], {
         "accounting_mode": "direct",
         "allocations": [
-            {"account_id": acc["660301"], "amount": "0.00"},
-            {"account_id": acc["660103"], "amount": "100.00", "business_line_id": bl},
+            {"account_id": acc["560301"], "amount": "0.00"},
+            {"account_id": acc["5601013"], "amount": "100.00", "business_line_id": bl},
         ],
     })
     assert zero.status_code == 400
@@ -272,8 +272,8 @@ def test_split_allocations_must_sum_to_original_amount(bank_client) -> None:
     good = _claim(client, tx["id"], {
         "accounting_mode": "direct",
         "allocations": [
-            {"account_id": acc["660301"], "amount": "60.00", "memo": "手续费"},
-            {"account_id": acc["660103"], "amount": "40.00", "business_line_id": bl, "memo": "物流"},
+            {"account_id": acc["560301"], "amount": "60.00", "memo": "手续费"},
+            {"account_id": acc["5601013"], "amount": "40.00", "business_line_id": bl, "memo": "物流"},
         ],
     })
     assert good.status_code == 200, good.text
@@ -367,10 +367,10 @@ def test_auxiliary_dimensions_and_party_matching(bank_client) -> None:
         ],
     )
 
-    # 660103 requires a business line
+    # 5601013 requires a business line
     missing_bl = _claim(client, txs[f"BK-{suffix}-01"]["id"], {
         "accounting_mode": "direct",
-        "allocations": [{"account_id": acc["660103"], "amount": "100.00"}],
+        "allocations": [{"account_id": acc["5601013"], "amount": "100.00"}],
     })
     assert missing_bl.status_code == 400
     assert missing_bl.json()["code"] == "AUX_DIMENSION_REQUIRED"
@@ -378,7 +378,7 @@ def test_auxiliary_dimensions_and_party_matching(bank_client) -> None:
     with_bl = _claim(client, txs[f"BK-{suffix}-01"]["id"], {
         "accounting_mode": "direct",
         "business_line_id": bl,
-        "allocations": [{"account_id": acc["660103"], "amount": "100.00"}],
+        "allocations": [{"account_id": acc["5601013"], "amount": "100.00"}],
     })
     assert with_bl.status_code == 200, with_bl.text
 
@@ -554,7 +554,7 @@ def test_suspense_claim_parks_immediately_and_blocks_double_claim(bank_client) -
     # Reclassification is only allowed from the parked state
     not_parked = client.post(
         f"/api/v1/treasury/bank-transactions/{txs[f'BK-{suffix}-02']['id']}/reclassify",
-        json={"allocations": [{"account_id": ctx["accounts"]["660301"], "amount": "600.00"}]},
+        json={"allocations": [{"account_id": ctx["accounts"]["560301"], "amount": "600.00"}]},
     )
     assert not_parked.status_code == 409
     assert not_parked.json()["code"] == "RECLASSIFY_NOT_ALLOWED"
@@ -578,8 +578,8 @@ def test_reclassify_from_suspense_after_dual_approval(bank_client) -> None:
         f"/api/v1/treasury/bank-transactions/{tx['id']}/reclassify",
         json={
             "allocations": [
-                {"account_id": acc["6051"], "amount": "300.00", "business_line_id": bl, "memo": "其他业务收入"},
-                {"account_id": acc["660301"], "amount": "200.00", "memo": "手续费冲回"},
+                {"account_id": acc["5051"], "amount": "300.00", "business_line_id": bl, "memo": "其他业务收入"},
+                {"account_id": acc["560301"], "amount": "200.00", "memo": "手续费冲回"},
             ],
             "note": "查明后重分类",
         },
@@ -612,7 +612,7 @@ def test_reclassify_from_suspense_after_dual_approval(bank_client) -> None:
     # A settled transaction can no longer be reclassified
     again = client.post(
         f"/api/v1/treasury/bank-transactions/{tx['id']}/reclassify",
-        json={"allocations": [{"account_id": acc["660301"], "amount": "500.00"}]},
+        json={"allocations": [{"account_id": acc["560301"], "amount": "500.00"}]},
     )
     assert again.status_code == 409
     assert again.json()["code"] == "RECLASSIFY_NOT_ALLOWED"
@@ -636,7 +636,7 @@ def test_rejecting_direct_claim_discards_draft_and_returns_to_unclaimed(bank_cli
 
     res = _claim(client, tx["id"], {
         "accounting_mode": "direct",
-        "allocations": [{"account_id": acc["660301"], "amount": "100.00"}],
+        "allocations": [{"account_id": acc["560301"], "amount": "100.00"}],
     })
     assert res.status_code == 200, res.text
     body = res.json()
@@ -657,7 +657,7 @@ def test_rejecting_direct_claim_discards_draft_and_returns_to_unclaimed(bank_cli
     _login(client, "jinfenghua")
     retry = _claim(client, tx["id"], {
         "accounting_mode": "direct",
-        "allocations": [{"account_id": acc["660103"], "amount": "100.00", "business_line_id": ctx["business_line_id"]}],
+        "allocations": [{"account_id": acc["5601013"], "amount": "100.00", "business_line_id": ctx["business_line_id"]}],
     })
     assert retry.status_code == 200, retry.text
 
@@ -677,7 +677,7 @@ def test_rejecting_reclassify_restores_suspense_state(bank_client) -> None:
 
     res = client.post(
         f"/api/v1/treasury/bank-transactions/{tx['id']}/reclassify",
-        json={"allocations": [{"account_id": acc["660301"], "amount": "500.00"}]},
+        json={"allocations": [{"account_id": acc["560301"], "amount": "500.00"}]},
     )
     assert res.status_code == 200, res.text
     body = res.json()
@@ -728,7 +728,7 @@ def test_closed_period_blocks_claim_and_base_rate_must_be_one(bank_client) -> No
 
     blocked = _claim(client, closed_tx["id"], {
         "accounting_mode": "direct",
-        "allocations": [{"account_id": acc["660301"], "amount": "100.00"}],
+        "allocations": [{"account_id": acc["560301"], "amount": "100.00"}],
     })
     assert blocked.status_code == 409
     assert blocked.json()["code"] == "PERIOD_CLOSED"
@@ -737,14 +737,14 @@ def test_closed_period_blocks_claim_and_base_rate_must_be_one(bank_client) -> No
     bad_rate = _claim(client, open_tx["id"], {
         "accounting_mode": "direct",
         "settlement_rate": "7.10000000",
-        "allocations": [{"account_id": acc["660301"], "amount": "100.00"}],
+        "allocations": [{"account_id": acc["560301"], "amount": "100.00"}],
     })
     assert bad_rate.status_code == 400
     assert bad_rate.json()["code"] == "BASE_CURRENCY_RATE_INVALID"
 
     ok = _claim(client, open_tx["id"], {
         "accounting_mode": "direct",
-        "allocations": [{"account_id": acc["660301"], "amount": "100.00"}],
+        "allocations": [{"account_id": acc["560301"], "amount": "100.00"}],
     })
     assert ok.status_code == 200, ok.text
 

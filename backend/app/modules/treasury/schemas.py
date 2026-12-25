@@ -169,6 +169,8 @@ class BankTxSummaryOut(BaseModel):
 
 
 class BankTransactionOut(StrictDecimalModel):
+    booked_subjects: dict[str,str] = Field(default_factory=dict)
+    accounting_account_id: int | None = None
     id: int
     entity_id: int
     bank_account_id: int
@@ -220,6 +222,7 @@ class InvoiceLineIn(StrictDecimalModel):
     quantity: Decimal | str | None = None
     unit_price: Decimal | str | None = None
     tax_rate: Decimal | str = Decimal("0.130000")
+    tax_treatment: Literal["taxable", "zero_rate", "exempt", "non_taxable"] | None = None
     amount_excl_tax: Decimal | str
     tax_amount: Decimal | str
 
@@ -241,6 +244,7 @@ class InvoiceLineOut(StrictDecimalModel):
     line_no: int
     item_name: str
     tax_rate: str
+    tax_treatment: str | None = None
     amount_excl_tax: str
     tax_amount: str
     total_amount: str
@@ -556,6 +560,8 @@ class TaxReconPeriodOut(StrictDecimalModel):
     net_invoiced_excl_tax: str
     unbilled_adjustment: str
     closing_unbilled_pool: str
+    unbilled_tax_adjustment: str
+    closing_unbilled_tax: str
     evidence_file_id: int | None
     status: str
     journal_entry_id: int | None

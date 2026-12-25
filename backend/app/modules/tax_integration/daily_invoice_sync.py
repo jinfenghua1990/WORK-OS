@@ -1,0 +1,418 @@
+"""Scheduled & on-demand read-only Lemon Cloud batch invoice sync.
+
+Strictly complies with docs/business-rules/lemon-finance-integration.md:
+- Read-only against Lemon Cloud (never writes to Lemon Cloud).
+- Only imports verified 'new' invoices; duplicates are skipped, mismatch/review
+  items are left untouched for manual verification.
+- Gentle serial pacing with backoff to avoid rate-limit bursts.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import time
+from typing import Literal
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.core.config import get_settings
+from app.core.database import SessionLocal
+from app.core.errors import AppError
+from app.core.storage import StorageBackend, get_storage_backend
+from app.modules.foundation.deps import CurrentUser
+from app.modules.foundation.models import Entity, Role, User, UserRole
+from app.modules.foundation.service import get_user_roles, write_audit_log
+
+from . import cloud_invoice_import, lemon_read
+from .models import TaxSyncJob
+
+logger = logging.getLogger(__name__)
+
+
+def _call_with_backoff(fn, *, retries: int = 2, base_delay: float = 2.0):
+    last_exc: Exception | None = None
+    for attempt in range(retries + 1):
+        try:
+            return fn()
+        except AppError as exc:
+            last_exc = exc
+            # Only retry transient provider/network failures (503/502/429).
+            if exc.status_code not in (429, 502, 503, 504) or attempt >= retries:
+                raise
+            wait = base_delay * (2**attempt)
+            logger.warning("Lemon sync transient error (%s), retrying in %.1fs...", exc.code, wait)
+            time.sleep(wait)
+    assert last_exc is not None
+    raise last_exc
+
+
+def _period_ym(period: dict) -> str:
+    return f"{int(period.get('year') or 0):04d}-{int(period.get('month') or 0):02d}"
+
+
+def select_target_periods(
+    periods: list[dict],
+    *,
+    months: int = 2,
+    start_ym: str | None = None,
+    end_ym: str | None = None,
+    synced_yms: set[str] | None = None,
+    max_periods: int | None = None,
+) -> tuple[list[dict], int]:
+    """Select target periods sorted oldest-first.
+
+    - When `end_ym` or `start_ym` is provided: filters by [start_ym, end_ym].
+      If `start_ym` is omitted and `synced_yms` is provided, skips already-synced
+      historical periods while always re-checking the latest 2 periods <= end_ym.
+    - Otherwise: `months <= 0` returns all periods; `months > 0` returns latest `months`.
+    Returns `(selected_periods, remaining_skipped_by_cap)`.
+    """
+    ordered = sorted(
+        periods,
+        key=lambda p: (int(p.get("year") or 0), int(p.get("month") or 0), int(p.get("id") or 0)),
+    )
+    if start_ym or end_ym:
+        filtered = [
+            p for p in ordered
+            if (not start_ym or _period_ym(p) >= start_ym)
+            and (not end_ym or _period_ym(p) <= end_ym)
+        ]
+        if not start_ym and synced_yms:
+            always_recheck = {_period_ym(p) for p in filtered[-2:]}
+            filtered = [
+                p for p in filtered
+                if _period_ym(p) in always_recheck or _period_ym(p) not in synced_yms
+            ]
+    elif months <= 0:
+        filtered = ordered
+    else:
+        filtered = ordered[-months:]
+
+    remaining = 0
+    if max_periods and max_periods > 0 and len(filtered) > max_periods:
+        remaining = len(filtered) - max_periods
+        # Prioritize newest periods up to the cap so the user gets latest data first.
+        filtered = filtered[-max_periods:]
+    return filtered, remaining
+
+
+def _truncated_attempts(db: Session | None, entity_id: int, ym: str, direction: str) -> int:
+    """Count earlier runs that could not read this period in full."""
+    if db is None:
+        return 0
+    return int(db.scalar(
+        select(func.count()).select_from(TaxSyncJob).where(
+            TaxSyncJob.entity_id == entity_id,
+            TaxSyncJob.period_ym == ym,
+            TaxSyncJob.direction == direction,
+            TaxSyncJob.status == "truncated",
+        )
+    ) or 0)
+
+
+def sync_recent_periods(
+    db: Session,
+    storage: StorageBackend,
+    entity: Entity,
+    actor: CurrentUser,
+    *,
+    months: int = 2,
+    start_ym: str | None = None,
+    end_ym: str | None = None,
+    max_periods: int | None = None,
+    directions: tuple[Literal["input", "output"], ...] = ("input", "output"),
+    delay_seconds: float = 0.6,
+    dry_run: bool = False,
+    trigger: str = "scheduled",
+) -> dict:
+    """Sync verified new invoices across latest `months` or up to `end_ym` (all if months<=0)."""
+    all_periods = _call_with_backoff(lambda: lemon_read.read_finance(entity))
+    ordered_all = sorted(
+        all_periods,
+        key=lambda p: (int(p.get("year") or 0), int(p.get("month") or 0), int(p.get("id") or 0)),
+    )
+    latest_cloud_ym = _period_ym(ordered_all[-1]) if ordered_all else None
+
+    synced_yms: set[str] | None = None
+    if end_ym and not start_ym and db is not None:
+        # Consider a period already synced only when every requested direction completed.
+        done_rows = db.execute(
+            select(TaxSyncJob.period_ym, TaxSyncJob.direction).where(
+                TaxSyncJob.entity_id == entity.id,
+                TaxSyncJob.status == "completed",
+                TaxSyncJob.direction.in_(directions),
+            )
+        ).all()
+        by_ym: dict[str, set[str]] = {}
+        for ym_val, dir_val in done_rows:
+            by_ym.setdefault(ym_val, set()).add(dir_val)
+        needed = set(directions)
+        synced_yms = {ym_val for ym_val, dirs in by_ym.items() if needed.issubset(dirs)}
+
+    targets, remaining_periods = select_target_periods(
+        ordered_all,
+        months=months,
+        start_ym=start_ym,
+        end_ym=end_ym,
+        synced_yms=synced_yms,
+        max_periods=max_periods,
+    )
+
+    summary = {
+        "entity_id": entity.id,
+        "entity_name": entity.name,
+        "trigger": trigger,
+        "dry_run": dry_run,
+        "latest_cloud_period_ym": latest_cloud_ym,
+        "periods_checked": len(targets),
+        "remaining_periods": remaining_periods,
+        "imported_count": 0,
+        "duplicate_count": 0,
+        "mismatch_count": 0,
+        "review_count": 0,
+        "failed_count": 0,
+        "failed_periods": 0,
+        "truncated_periods": 0,
+        "manual_periods": 0,
+        "details": [],
+    }
+
+    retry_limit = get_settings().lemonclaw_truncated_retry_limit
+    for idx, period in enumerate(targets):
+        pid = int(period["id"])
+        ym = f"{int(period['year']):04d}-{int(period['month']):02d}"
+        for direction in directions:
+            prior_truncations = _truncated_attempts(db, entity.id, ym, direction)
+            if prior_truncations >= retry_limit:
+                # Retrying a period the provider cannot serve in full only keeps
+                # the scheduled job red forever. Escalate it to a human instead.
+                logger.error(
+                    "Lemon sync escalated for %s %s: %s truncated attempts; manual completion required",
+                    ym, direction, prior_truncations)
+                if not dry_run:
+                    db.add(
+                        TaxSyncJob(
+                            entity_id=entity.id,
+                            period_ym=ym,
+                            direction=direction,
+                            status="manual_required",
+                            triggered_by=actor.id,
+                        )
+                    )
+                    db.commit()
+                summary["manual_periods"] += 1
+                summary["details"].append(
+                    {
+                        "period_id": pid,
+                        "period_ym": ym,
+                        "direction": direction,
+                        "status": "manual_required",
+                        "prior_truncated_attempts": prior_truncations,
+                    }
+                )
+                continue
+            if (idx > 0 or direction != directions[0]) and delay_seconds > 0:
+                time.sleep(delay_seconds)
+            try:
+                preview = _call_with_backoff(
+                    lambda d=direction, p=pid: cloud_invoice_import.preview_period(db, entity, d, p)
+                )
+                counts = preview["summary"]
+                new_items = [
+                    {"number": it["invoice_no"], "digest": it["digest"]}
+                    for it in preview["items"]
+                    if it.get("classification") == "new" and it.get("digest")
+                ]
+                imported_n = 0
+                skipped_n = int(counts.get("duplicate", 0))
+                failed_n = 0
+                if not dry_run and new_items:
+                    for offset in range(0, len(new_items), 200):
+                        chunk = new_items[offset : offset + 200]
+                        res = cloud_invoice_import.confirm_batch(
+                            db, storage, entity, direction, pid, chunk, actor
+                        )
+                        imported_n += int(res["imported_count"])
+                        skipped_n += int(res["skipped_duplicate_count"])
+                        failed_n += int(res["failed_count"])
+                elif dry_run:
+                    imported_n = len(new_items)
+
+                status = "dry_run" if dry_run else ("completed" if failed_n == 0 else "partial")
+                truncated = bool(preview.get("truncated"))
+                if truncated:
+                    # The provider page cap was hit, so part of the period was
+                    # never read. Never record it as completed: the next run
+                    # must retry it instead of treating it as already synced.
+                    status = "dry_run" if dry_run else "truncated"
+                    summary["truncated_periods"] += 1
+                    logger.warning(
+                        "Lemon sync truncated for %s %s: cloud rows exceed the page cap; "
+                        "period left incomplete for a later retry", ym, direction)
+                if not dry_run:
+                    db.add(
+                        TaxSyncJob(
+                            entity_id=entity.id,
+                            period_ym=ym,
+                            direction=direction,
+                            status=status,
+                            triggered_by=actor.id,
+                        )
+                    )
+                    db.commit()
+
+                summary["imported_count"] += imported_n
+                summary["duplicate_count"] += skipped_n
+                summary["mismatch_count"] += int(counts.get("mismatch", 0))
+                summary["review_count"] += int(counts.get("review", 0))
+                summary["failed_count"] += failed_n
+                summary["details"].append(
+                    {
+                        "period_id": pid,
+                        "period_ym": ym,
+                        "direction": direction,
+                        "status": status,
+                        "cloud_total": int(counts.get("total", 0)),
+                        "new_candidates": len(new_items),
+                        "imported": imported_n,
+                        "duplicate": skipped_n,
+                        "mismatch": int(counts.get("mismatch", 0)),
+                        "review": int(counts.get("review", 0)),
+                        "failed": failed_n,
+                        "truncated": truncated,
+                    }
+                )
+            except Exception as exc:
+                db.rollback()
+                logger.warning("Daily sync failed for %s %s: %s", ym, direction, exc)
+                if not dry_run:
+                    db.add(
+                        TaxSyncJob(
+                            entity_id=entity.id,
+                            period_ym=ym,
+                            direction=direction,
+                            status="failed",
+                            triggered_by=actor.id,
+                        )
+                    )
+                    db.commit()
+                summary["failed_periods"] += 1
+                summary["details"].append(
+                    {
+                        "period_id": pid,
+                        "period_ym": ym,
+                        "direction": direction,
+                        "status": "failed",
+                        "error": str(exc)[:300],
+                    }
+                )
+
+    if not dry_run:
+        write_audit_log(
+            db,
+            actor_user_id=actor.id,
+            actor_username=actor.username,
+            action="tax.lemon_invoice.daily_sync",
+            resource_type="entity",
+            resource_id=entity.id,
+            after_snapshot={
+                "trigger": trigger,
+                "months": months,
+                "imported_count": summary["imported_count"],
+                "duplicate_count": summary["duplicate_count"],
+                "mismatch_count": summary["mismatch_count"],
+                "review_count": summary["review_count"],
+                "failed_count": summary["failed_count"],
+                "failed_periods": summary["failed_periods"],
+                "truncated_periods": summary["truncated_periods"],
+                "manual_periods": summary["manual_periods"],
+            },
+            ip_address=actor.ip_address,
+        )
+        db.commit()
+
+    return summary
+
+
+def _resolve_actor(db: Session, username: str | None = None) -> CurrentUser:
+    """Attribute the scheduled import to a real, active owner account.
+
+    The job writes invoices and audit records, so it must never borrow the
+    identity of an arbitrary user or claim roles it does not hold.
+    """
+    stmt = (
+        select(User)
+        .join(UserRole, UserRole.user_id == User.id)
+        .join(Role, Role.id == UserRole.role_id)
+        .where(User.is_active.is_(True), Role.code == "owner")
+    )
+    if username:
+        stmt = stmt.where(User.username == username)
+    user = db.execute(stmt.order_by(User.id.asc()).limit(1)).scalar_one_or_none()
+    if not user:
+        raise RuntimeError(
+            "未找到可归属的活跃 owner 账号，请使用 --actor-username 指定系统所有者"
+        )
+    return CurrentUser(
+        id=user.id,
+        username=user.username,
+        display_name=user.display_name,
+        email=user.email,
+        roles=frozenset(get_user_roles(db, user.id)),
+        ip_address="127.0.0.1",
+    )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Daily read-only Lemon Cloud invoice sync")
+    parser.add_argument("--entity-id", type=int, default=1)
+    parser.add_argument("--months", type=int, default=2, help="Number of latest periods (0 = all periods)")
+    parser.add_argument("--direction", choices=("both", "input", "output"), default="both")
+    parser.add_argument("--delay-seconds", type=float, default=0.6)
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--actor-username", type=str, default=None)
+    args = parser.parse_args()
+
+    settings = get_settings()
+    storage = get_storage_backend(settings)
+    directions: tuple[Literal["input", "output"], ...] = (
+        ("input", "output") if args.direction == "both" else (args.direction,)
+    )
+
+    db = SessionLocal()
+    try:
+        entity = db.get(Entity, args.entity_id)
+        if not entity:
+            raise RuntimeError(f"Entity {args.entity_id} not found")
+        actor = _resolve_actor(db, args.actor_username)
+        result = sync_recent_periods(
+            db,
+            storage,
+            entity,
+            actor,
+            months=args.months,
+            directions=directions,
+            delay_seconds=args.delay_seconds,
+            dry_run=args.dry_run,
+            trigger="scheduled_cli",
+        )
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        # Structural incompleteness must fail the job: a truncated period or a
+        # period that raised needs a human, not a silent green run. A period
+        # already escalated to `manual_required` has been handed over, so it no
+        # longer keeps every subsequent run red.
+        incomplete = result["failed_periods"] > 0 or result["truncated_periods"] > 0
+        if result["manual_periods"] > 0:
+            logger.error(
+                "Lemon sync escalated %s period(s) for manual completion; "
+                "raise lemonclaw_max_pages or complete them by hand",
+                result["manual_periods"])
+        return 1 if incomplete and not args.dry_run else 0
+    finally:
+        db.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

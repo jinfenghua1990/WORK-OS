@@ -1,3 +1,4 @@
+from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
@@ -15,35 +16,37 @@ def test_purchase_list_serializes_only_page_but_counts_all_matching_receipts(
         20: SimpleNamespace(overall_status="pending", invoice_status="missing", personal_payment_status="unpaid"),
     }
     groups = [(10, "posted", 2), (20, "posted", 1), (20, "draft", 2)]
+    source_rows = [(sources[0], None, Decimal("100.00")), (sources[1], None, Decimal("200.00"))]
     page_row = object()
     queried = []
-    finance_calls = []
+    batch_calls = []
 
     class FakeSession:
         def execute(self, stmt):
             sql = str(stmt)
-            assert "GROUP BY" in sql
-            if "goods_receipt_lines" in sql:
-                return SimpleNamespace(all=lambda: [])
-            return SimpleNamespace(all=lambda: groups)
+            if "GROUP BY" in sql:
+                return SimpleNamespace(all=lambda: groups)
+            assert "FROM purchase_sources" in sql
+            return SimpleNamespace(all=lambda: source_rows)
 
         def scalars(self, stmt):
             queried.append(stmt)
-            data = {1: sources, 2: []}.get(len(queried), [page_row])
+            data = {1: []}.get(len(queried), [page_row])
             return SimpleNamespace(all=lambda: data)
 
-    def finance(_, source, **kwargs):
-        assert kwargs["auto_refresh"] is False
-        assert kwargs["preloaded_links"] == []
-        finance_calls.append(source.id)
-        return SimpleNamespace(summary=summaries[source.id])
+    def finance_batch(_, batch_sources, links_by_source, purchase_costs, **kwargs):
+        assert [s.id for s in batch_sources] == [10, 20]
+        assert links_by_source == {}
+        assert purchase_costs == {10: Decimal("100.00"), 20: Decimal("200.00")}
+        batch_calls.append([s.id for s in batch_sources])
+        return summaries
 
     def serialize(_, rows, **kwargs):
         assert rows == [page_row]
         assert kwargs["finance_summaries"] == summaries
         return []
 
-    monkeypatch.setattr(service, "build_reconciliation_detail", finance)
+    monkeypatch.setattr(service, "build_reconciliation_summaries_batch", finance_batch)
     monkeypatch.setattr(service, "serialize_direct_goods_receipts", serialize)
 
     result = service.list_direct_goods_receipts(FakeSession(), finance_status=finance_status, page=2, page_size=1)
@@ -53,7 +56,7 @@ def test_purchase_list_serializes_only_page_but_counts_all_matching_receipts(
     assert result.incomplete_finance_count == (0 if finance_status else 3)
     assert result.missing_invoice_count == (0 if finance_status else 1)
     assert result.missing_personal_payment_count == (0 if finance_status else 1)
-    assert finance_calls == [10, 20]
+    assert batch_calls == [[10, 20]]
     sql = str(queried[-1].compile(compile_kwargs={"literal_binds": True}))
     assert f"LIMIT 1 OFFSET {offset}" in sql
     if finance_status:

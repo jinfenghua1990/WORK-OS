@@ -1,3 +1,4 @@
+import { useNavigate, useSearchParams } from "react-router-dom";
 import {
   AuditOutlined,
   CheckCircleOutlined,
@@ -10,7 +11,10 @@ import {
   SafetyCertificateOutlined,
   SwapOutlined,
 } from "@ant-design/icons";
-import { Modal } from "antd";
+import { Button, Descriptions, Modal, Space, Table, Tag } from "antd";
+import { SplitDetailLayout } from "../../shared/components/SplitDetailLayout";
+import { FilterPresetsBar } from "../../shared/components/FilterPresetsBar";
+import { useRowArrowNav } from "../../shared/hooks/useRowArrowNav";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { localTodayISO } from "../../shared/utils/date";
 import {
@@ -63,6 +67,10 @@ const SUBLEDGER_TYPE_LABELS: Record<string, string> = {
   advance_in: "预收账款",
   advance_out: "预付账款",
 };
+
+function readableJournalDescription(description: string) {
+  return description.replace(/^\[柠檬云反推[^\]]*\]\s*记-\d+\s*/, "").trim() || "记账记录";
+}
 
 // ============================================================================
 // 1. 双人审批与关账 (/ledger/approvals)
@@ -472,6 +480,7 @@ interface DraftLineState {
 }
 
 export function JournalsPage({ onNotify }: LedgerPageProps) {
+  const [showAccountingDetail, setShowAccountingDetail] = useState(false);
   const [entities, setEntities] = useState<EntityItem[]>([]);
   const [entityId, setEntityId] = useState<number | null>(null);
   const [accounts, setAccounts] = useState<AccountItem[]>([]);
@@ -480,8 +489,45 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
   const [journals, setJournals] = useState<JournalEntryItem[]>([]);
   const [trialBalance, setTrialBalance] = useState<TrialBalanceDTO | null>(null);
   const [periodFilter, setPeriodFilter] = useState("");
-  const [showCreate, setShowCreate] = useState(false);
+  const [statusFilter, setStatusFilter] = useState<string>("all");
+  const filteredJournals = useMemo(
+    () => (statusFilter === "all" ? journals : journals.filter((j) => j.status === statusFilter)),
+    [journals, statusFilter],
+  );
+  const [params, setParams] = useSearchParams();
+  const navigate = useNavigate();
+  const [localCreate, setLocalCreate] = useState(false);
+  const linkedCreate = params.get("tab") === "journals" && params.get("entry") === "create";
+  const showCreate = linkedCreate || localCreate;
+  function setShowCreate(open: boolean) {
+    if (linkedCreate && !open) {
+      const next = new URLSearchParams(params);
+      next.delete("entry");
+      setParams(next, { replace: true });
+    }
+    setLocalCreate(open);
+  }
   const [busy, setBusy] = useState(false);
+  const [splitJournal, setSplitJournal] = useState<JournalEntryItem | null>(null);
+  const requestedJournalId = Number(params.get("journalId")) || undefined;
+  useRowArrowNav(filteredJournals, splitJournal, setSplitJournal, showCreate);
+
+  const autoBalanceLine = (idx: number) => {
+    setLines((prev) => {
+      const otherDebit = prev.reduce((s, x, i) => (i === idx ? s : s + (Number(x.orig_debit) || 0) * (Number(x.exchange_rate) || 1)), 0);
+      const otherCredit = prev.reduce((s, x, i) => (i === idx ? s : s + (Number(x.orig_credit) || 0) * (Number(x.exchange_rate) || 1)), 0);
+      const diff = Number((otherCredit - otherDebit).toFixed(2));
+      const rate = Number(prev[idx]?.exchange_rate) || 1;
+      if (diff === 0) return prev;
+      return prev.map((x, i) => {
+        if (i !== idx) return x;
+        if (diff > 0) {
+          return { ...x, orig_debit: (diff / rate).toFixed(2), orig_credit: "0" };
+        }
+        return { ...x, orig_debit: "0", orig_credit: (Math.abs(diff) / rate).toFixed(2) };
+      });
+    });
+  };
 
   // Create form state
   const [entryType, setEntryType] = useState<"manual" | "opening">("manual");
@@ -529,6 +575,7 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
         ]);
         if (reqId !== ledgerReqRef.current) return;
         setJournals(jlist);
+        setSplitJournal(requestedJournalId ? jlist.find(j => j.id === requestedJournalId) ?? null : null);
         setTrialBalance(tb);
       } catch (err) {
         if (reqId === ledgerReqRef.current) {
@@ -536,7 +583,7 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
         }
       }
     },
-    [onNotify],
+    [onNotify, requestedJournalId],
   );
 
   useEffect(() => {
@@ -595,18 +642,20 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
       <div className="wos-page-header">
         <div>
           <div className="wos-page-title-row">
-            <h1 className="wos-page-title">双分录凭证与总分类账</h1>
-            {trialBalance && (
+            <h1 className="wos-page-title">记账凭证</h1>
+            {showAccountingDetail && trialBalance && (
               <span className={`pill ${trialBalance.balanced ? "pill-success" : "pill-danger"}`}>
                 试算平衡：借 ¥{trialBalance.total_debit} / 贷 ¥{trialBalance.total_credit}
               </span>
             )}
           </div>
           <p className="wos-page-subtitle">
-            刚性借贷平衡校验；手工/期初凭证强制双人复核过账；已过账凭证数据库级不可篡改，仅允许红字冲销
+            查看系统和财务生成的记账记录。日常收支请查看银行流水账，已过账记录不可直接修改。
           </p>
         </div>
         <div className="wos-header-actions">
+          <button className="btn" onClick={() => navigate("/treasury/bank")}>查看银行流水账</button>
+          <button className="btn" onClick={() => setShowAccountingDetail(v => !v)}>{showAccountingDetail ? "收起专业信息" : "显示专业信息"}</button>
           <select
             className="wos-input"
             value={entityId ?? ""}
@@ -625,13 +674,35 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
             value={periodFilter}
             onChange={(e) => setPeriodFilter(e.target.value)}
           />
-          <button className="btn btn-primary" onClick={() => setShowCreate(true)}>
+          {showAccountingDetail && <button className="btn" onClick={() => setShowCreate(true)}>
             <PlusOutlined /> 新建凭证（手工/期初）
-          </button>
+          </button>}
           <button className="btn" onClick={() => entityId && void loadLedger(entityId, periodFilter)}>
             <ReloadOutlined />
           </button>
         </div>
+      </div>
+
+      <div className="card" style={{ padding: "4px 12px", marginBottom: 8 }}>
+        <FilterPresetsBar
+          storageKey="workos.journals.filterPresets"
+          onNotify={onNotify}
+          current={{ periodFilter, statusFilter }}
+          builtinPresets={(() => {
+            const currentYm = localTodayISO().slice(0, 7);
+            return [
+              { id: "all", label: "全部", builtin: true, values: { periodFilter: "", statusFilter: "all" } },
+              { id: "draft", label: "草稿待审", builtin: true, values: { periodFilter, statusFilter: "draft" } },
+              { id: "posted", label: "已过账", builtin: true, values: { periodFilter, statusFilter: "posted" } },
+              { id: "reversed", label: "已红冲", builtin: true, values: { periodFilter, statusFilter: "reversed" } },
+              { id: "this-month", label: "本月", builtin: true, values: { periodFilter: currentYm, statusFilter: "all" } },
+            ];
+          })()}
+          onApply={(v) => {
+            setPeriodFilter(typeof v.periodFilter === "string" ? v.periodFilter : "");
+            setStatusFilter(typeof v.statusFilter === "string" && v.statusFilter ? v.statusFilter : "all");
+          }}
+        />
       </div>
 
       <Modal open={showCreate} title="新建凭证（手工 / 期初）" footer={null} onCancel={() => setShowCreate(false)} width={940}>
@@ -739,7 +810,14 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
                         <input
                           className="wos-input mono"
                           style={{ width: 110 }}
+                          title="按 = 一键找平差额"
                           value={ln.orig_debit}
+                          onKeyDown={(e) => {
+                            if (e.key === "=") {
+                              e.preventDefault();
+                              autoBalanceLine(idx);
+                            }
+                          }}
                           onChange={(e) =>
                             setLines((prev) =>
                               prev.map((x, i) => (i === idx ? { ...x, orig_debit: e.target.value } : x)),
@@ -751,7 +829,14 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
                         <input
                           className="wos-input mono"
                           style={{ width: 110 }}
+                          title="按 = 一键找平差额"
                           value={ln.orig_credit}
+                          onKeyDown={(e) => {
+                            if (e.key === "=") {
+                              e.preventDefault();
+                              autoBalanceLine(idx);
+                            }
+                          }}
                           onChange={(e) =>
                             setLines((prev) =>
                               prev.map((x, i) => (i === idx ? { ...x, orig_credit: e.target.value } : x)),
@@ -810,6 +895,9 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
                 <span className={`pill ${draftTotals.balanced ? "pill-success" : "pill-warning"}`}>
                   本位币借方 ¥{draftTotals.debit} / 贷方 ¥{draftTotals.credit}（差额 {draftTotals.diff}）
                 </span>
+                <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                  提示：金额框按 = 一键找平
+                </span>
               </div>
               <button type="submit" className="btn btn-primary" disabled={busy}>
                 保存草稿凭证
@@ -818,34 +906,111 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
           </form>
       </Modal>
 
+      <SplitDetailLayout
+        open={!!splitJournal}
+        storageKey="workos.journals.splitHeight"
+        onClose={() => setSplitJournal(null)}
+        title={
+          splitJournal ? (
+            <Space size={8} wrap>
+              <span>凭证详情</span>
+              <span className="mono">{splitJournal.entry_no}</span>
+              <Tag color={splitJournal.status === "posted" ? "success" : splitJournal.status === "reversed" ? "default" : "warning"}>
+                {splitJournal.status === "posted" ? "已过账" : splitJournal.status === "reversed" ? "已红冲" : "待审核"}
+              </Tag>
+              <span style={{ fontWeight: 400, color: "#64748b" }}>
+                {splitJournal.entry_date} · ¥{splitJournal.total_base_debit}
+              </span>
+            </Space>
+          ) : "凭证分录预览"
+        }
+        extra={
+          splitJournal && showAccountingDetail && (
+            <Space size={6} wrap>
+              <Button size="small" onClick={() => navigate("/treasury/invoices-in")}>联查进项发票</Button>
+              <Button size="small" onClick={() => navigate("/treasury/invoices-out")}>联查销项发票</Button>
+              <Button size="small" onClick={() => navigate("/treasury/bank")}>联查银行流水</Button>
+              <Button size="small" onClick={() => navigate("/yct/accounting?tab=monthly-bookkeep")}>联查智能做账</Button>
+              {splitJournal.evidence_file_id && (
+                <a href={`/api/v1/evidence/files/${splitJournal.evidence_file_id}/download`} target="_blank" rel="noreferrer">
+                  下载原件 #{splitJournal.evidence_file_id}
+                </a>
+              )}
+            </Space>
+          )
+        }
+        detail={
+          splitJournal && (
+            <Space direction="vertical" size={8} style={{ display: "flex" }}>
+              <div>
+                <strong>{showAccountingDetail ? splitJournal.description || "无摘要" : readableJournalDescription(splitJournal.description || "")}</strong>
+                <div className="cell-sub">凭证号 {splitJournal.entry_no} · {splitJournal.entry_date}</div>
+                {splitJournal.status === "posted" && <div className="cell-sub">已记账，记录已锁定。</div>}
+              </div>
+              {showAccountingDetail && <>
+              <Descriptions size="small" column={4} bordered>
+                <Descriptions.Item label="凭证号">{splitJournal.entry_no}</Descriptions.Item>
+                <Descriptions.Item label="日期 / 期间">{splitJournal.entry_date}（{splitJournal.period_ym}）</Descriptions.Item>
+                <Descriptions.Item label="类型">{splitJournal.entry_type}</Descriptions.Item>
+                <Descriptions.Item label="本位币合计">
+                  <strong>借 ¥{splitJournal.total_base_debit} / 贷 ¥{splitJournal.total_base_credit}</strong>
+                </Descriptions.Item>
+                <Descriptions.Item label="摘要" span={4}>{splitJournal.description}</Descriptions.Item>
+              </Descriptions>
+              <Table
+                size="small"
+                rowKey="id"
+                pagination={false}
+                dataSource={splitJournal.lines}
+                columns={[
+                  { title: "行号", dataIndex: "line_no", width: 56 },
+                  { title: "科目", width: 220, render: (_: unknown, ln: JournalEntryItem["lines"][number]) => `${ln.account_code} ${ln.account_name}` },
+                  { title: "往来单位", dataIndex: "party_name", width: 150, render: (v?: string | null) => v || "—" },
+                  { title: "币种", dataIndex: "currency_code", width: 64 },
+                  { title: "借方 (本位币)", dataIndex: "base_debit", align: "right", width: 120, render: (v: string) => Number(v) > 0 ? <strong>¥{v}</strong> : "—" },
+                  { title: "贷方 (本位币)", dataIndex: "base_credit", align: "right", width: 120, render: (v: string) => Number(v) > 0 ? <strong>¥{v}</strong> : "—" },
+                  { title: "行摘要", dataIndex: "memo", render: (v?: string | null) => v || "—" },
+                ]}
+              />
+              </>}
+              {!showAccountingDetail && <Button size="small" onClick={() => setShowAccountingDetail(true)}>查看会计分录</Button>}
+            </Space>
+          )
+        }
+      >
+        {({ bottomHeight }) => (
       <div className="card">
-        <div className="wos-table-wrap">
+        <div className="wos-table-wrap" style={{ maxHeight: `calc(100vh - ${220 + bottomHeight}px)`, overflow: "auto" }}>
           <table className="wos-table">
             <thead>
               <tr>
                 <th>凭证号 / 日期 / 类型</th>
-                <th>摘要与分录明细</th>
-                <th className="align-right">借贷合计 (本位币)</th>
+                <th>业务摘要</th>
+                <th className="align-right">凭证金额</th>
                 <th>状态</th>
                 <th className="align-right">操作</th>
               </tr>
             </thead>
             <tbody>
-              {journals.length === 0 ? (
+              {filteredJournals.length === 0 ? (
                 <tr>
                   <td colSpan={5} style={{ textAlign: "center", color: "var(--text-muted)", padding: 28 }}>
                     当前条件下暂无记账凭证（真实起账前保持干净空账；可先在「科目体系与期间」开启账期后录入规范期初单据）
                   </td>
                 </tr>
               ) : (
-                journals.map((je) => (
-                  <tr key={je.id}>
+                filteredJournals.map((je) => (
+                  <tr
+                    key={je.id}
+                    onClick={() => setSplitJournal(je)}
+                    style={splitJournal?.id === je.id ? { background: "#e8f2ff", cursor: "pointer" } : { cursor: "pointer" }}
+                  >
                     <td>
                       <div className="cell-primary mono">{je.entry_no}</div>
                       <div className="cell-sub mono">
-                        {je.entry_date} ({je.period_ym}) · {je.entry_type}
+                        {je.entry_date} · {({manual:"手工",auto:"自动",opening:"期初",reversal:"冲销"} as Record<string,string>)[je.entry_type]??je.entry_type}
                       </div>
-                      {je.evidence_file_id && (
+                      {showAccountingDetail && je.evidence_file_id && (
                         <div className="cell-sub">
                           <a href={`/api/v1/evidence/files/${je.evidence_file_id}/download`} target="_blank" rel="noreferrer">
                             关联原件 #{je.evidence_file_id}
@@ -854,19 +1019,12 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
                       )}
                     </td>
                     <td>
-                      <div style={{ fontWeight: 600, marginBottom: 4 }}>{je.description}</div>
-                      {je.lines.map((ln) => (
-                        <div key={ln.id} className="cell-sub mono" style={{ lineHeight: 1.55 }}>
-                          {ln.line_no}. [{ln.account_code} {ln.account_name}]{" "}
-                          {Number(ln.base_debit) > 0 ? `借 ${ln.currency_code} ${ln.orig_debit} (本位币 ${ln.base_debit})` : `贷 ${ln.currency_code} ${ln.orig_credit} (本位币 ${ln.base_credit})`}
-                          {ln.party_name ? ` · ${ln.party_name}` : ""}
-                          {ln.memo ? ` · ${ln.memo}` : ""}
-                        </div>
-                      ))}
+                      <div style={{ fontWeight: 600, marginBottom: 4 }}>{showAccountingDetail ? je.description : readableJournalDescription(je.description || "")}</div>
+                      <div className="cell-sub">点击查看凭证</div>
                     </td>
                     <td className="align-right mono-num">
-                      <div>借 ¥{je.total_base_debit}</div>
-                      <div>贷 ¥{je.total_base_credit}</div>
+                      <div>¥{je.total_base_debit}</div>
+                      {Number(je.total_base_debit)!==Number(je.total_base_credit)&&<div>贷 ¥{je.total_base_credit} · 不平衡</div>}
                     </td>
                     <td>
                       <span
@@ -874,11 +1032,11 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
                           je.status === "posted" ? "pill-success" : je.status === "reversed" ? "pill-neutral" : "pill-warning"
                         }`}
                       >
-                        {je.status === "posted" ? "已过账锁定" : je.status === "reversed" ? "已红冲" : "草稿"}
+                        {je.status === "posted" ? "已过账" : je.status === "reversed" ? "已红冲" : "待审核"}
                       </span>
                     </td>
                     <td className="align-right">
-                      <div style={{ display: "inline-flex", gap: 6 }}>
+                      <div style={{ display: "inline-flex", gap: 6 }} onClick={e => e.stopPropagation()}>
                         {je.status === "draft" && (
                           <>
                             <button
@@ -919,7 +1077,7 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
                             </button>
                           </>
                         )}
-                        {je.status === "posted" && (
+                        {showAccountingDetail && je.status === "posted" && (
                           <button
                             className="btn btn-sm"
                             disabled={busy}
@@ -948,6 +1106,8 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
           </table>
         </div>
       </div>
+        )}
+      </SplitDetailLayout>
     </div>
   );
 }
@@ -959,6 +1119,8 @@ export function SubledgerPage({ onNotify }: LedgerPageProps) {
   const [entities, setEntities] = useState<EntityItem[]>([]);
   const [entityId, setEntityId] = useState<number | null>(null);
   const [parties, setParties] = useState<PartyItem[]>([]);
+  const [queryParams] = useSearchParams();
+  const requestedEntity = Number(queryParams.get("entity_id"));
   const [items, setItems] = useState<SubledgerItemDTO[]>([]);
   const [settlements, setSettlements] = useState<SubledgerSettlementDTO[]>([]);
   const [typeFilter, setTypeFilter] = useState<string>("all");
@@ -984,12 +1146,12 @@ export function SubledgerPage({ onNotify }: LedgerPageProps) {
       const [ents, pts] = await Promise.all([l1Api.entities(), l1Api.parties()]);
       setEntities(ents);
       setParties(pts);
-      if (ents.length > 0 && entityId === null) setEntityId(ents[0].id);
+      if (ents.length > 0 && entityId === null) setEntityId(ents.find(e => e.id === requestedEntity)?.id ?? ents[0].id);
 
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "加载往来基础数据失败");
     }
-  }, [entityId, onNotify]);
+  }, [entityId, onNotify, requestedEntity]);
 
   const subledgerReqRef = useRef(0);
   const loadSubledger = useCallback(
@@ -1553,7 +1715,7 @@ export function AccountsAndPeriodsPage({ onNotify, onNavigate }: LedgerPageProps
           <form onSubmit={(e) => void handleCreateAccount(e)} style={{ display: "grid", gap: 10, marginTop: 8 }}>
             <input
               className="wos-input mono"
-              placeholder="科目编码(如660105)"
+              placeholder="科目编码(如560105)"
               value={accCode}
               onChange={(e) => setAccCode(e.target.value)}
               required

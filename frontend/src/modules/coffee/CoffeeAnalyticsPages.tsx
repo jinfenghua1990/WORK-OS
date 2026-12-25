@@ -1,3 +1,4 @@
+import { useSearchParams } from "react-router-dom";
 import { BarChartOutlined, PieChartOutlined, ReloadOutlined } from "@ant-design/icons";
 import { Alert, Button, Card, Col, Input, Row, Select, Table, Tabs, Tag, Typography } from "antd";
 import dayjs from "dayjs";
@@ -37,7 +38,6 @@ const fmtMoney = (value: number | null): string => {
 
 const invTypeMeta: Record<string, { text: string; color: string }> = {
   finished: { text: "正品", color: "blue" },
-  gift: { text: "赠品", color: "gold" },
   consumable: { text: "耗材", color: "green" },
 };
 
@@ -375,7 +375,17 @@ interface SalesProfitRow {
 
 export function CoffeeCostProfitAnalyticsPage({ onNotify }: AnalyticsPageProps) {
   const { entityId, loaded: entityLoaded } = useDefaultEntityId(onNotify);
-  const [tab, setTab] = useState<"purchase" | "cost" | "profit">("purchase");
+  const [params, setParams] = useSearchParams();
+  const [localTab, setLocalTab] = useState<"purchase" | "cost" | "profit">("purchase");
+  const metric = params.get("metric");
+  const linked = params.get("tab") === "coffee-profit";
+  const tab = linked ? (metric === "purchase" || metric === "cost" ? metric : "profit") : localTab;
+  function setTab(value: typeof localTab) {
+    if (!linked) return setLocalTab(value);
+    const next = new URLSearchParams(params);
+    next.set("metric", value);
+    setParams(next);
+  }
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(true);
   const [receipts, setReceipts] = useState<DirectGoodsReceiptDTO[]>([]);
@@ -669,7 +679,7 @@ export function CoffeeCostProfitAnalyticsPage({ onNotify }: AnalyticsPageProps) 
               </Col>
               <Col xs={12} md={6}>
                 <div className="card kpi-card">
-                  <div className="kpi-top"><span>耗材 / 赠品采购金额</span></div>
+                  <div className="kpi-top"><span>耗材采购金额</span></div>
                   <div className="kpi-value">{fmtMoney(purchaseStats.nonFinishedAmount)}</div>
                 </div>
               </Col>

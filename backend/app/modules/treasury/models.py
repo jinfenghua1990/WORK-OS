@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Any
 
 from sqlalchemy import (
     BigInteger,
@@ -203,6 +202,7 @@ class InvoiceLine(Base):
     quantity: Mapped[Decimal | None] = mapped_column(Numeric(20, 6), nullable=True)
     unit_price: Mapped[Decimal | None] = mapped_column(Numeric(20, 6), nullable=True)
     tax_rate: Mapped[Decimal] = mapped_column(Numeric(10, 6), default=Decimal("0.130000"), nullable=False)
+    tax_treatment: Mapped[str | None] = mapped_column(String(24), nullable=True)
     amount_excl_tax: Mapped[Decimal] = mapped_column(Numeric(20, 4), nullable=False)
     tax_amount: Mapped[Decimal] = mapped_column(Numeric(20, 4), nullable=False)
     total_amount: Mapped[Decimal] = mapped_column(Numeric(20, 4), nullable=False)
@@ -466,4 +466,20 @@ class BankTxAllocation(Base):
     memo: Mapped[str] = mapped_column(Text, default="", nullable=False)
     journal_entry_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("journal_entries.id"), nullable=True)
     created_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+class TaxSupplementLink(Base):
+    __tablename__ = "tax_supplement_links"
+    __table_args__ = (
+        UniqueConstraint("invoice_id", "cohort_id", "sales_reference", name="uq_tax_supplement_link"),
+        CheckConstraint("amount > 0", name="ck_tax_supplement_positive"),
+    )
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    invoice_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("invoices.id"), nullable=False, index=True)
+    cohort_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("tax_unbilled_cohorts.id"), nullable=False, index=True)
+    reconciliation_period_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("tax_reconciliation_periods.id"), nullable=False)
+    sales_order_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("sales_order_ledger.id"), nullable=True)
+    sales_reference: Mapped[str] = mapped_column(String(128), nullable=False)
+    amount: Mapped[Decimal] = mapped_column(Numeric(20, 4), nullable=False)
+    created_by: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)

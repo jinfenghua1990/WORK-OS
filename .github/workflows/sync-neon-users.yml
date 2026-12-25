@@ -1,0 +1,27 @@
+name: Sync 4 Team Accounts to Neon
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sync-users:
+    runs-on: ubuntu-24.04
+    environment: production
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install database driver
+        run: python -m pip install --disable-pip-version-check "psycopg[binary]" sqlalchemy
+      - name: Transfer four active owners and remove bootstrap account
+        working-directory: backend
+        env:
+          PYTHONPATH: .
+          SRC_DATABASE_URL: ${{ secrets.SUPABASE_BUSINESS_DATABASE_URL }}
+          DST_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+        run: python scripts/sync_neon_owners.py

@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import secrets
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import Numeric, String, cast, func, literal, null, or_, select, union_all
 from sqlalchemy.orm import Session
 
 from app.core.cache import get_or_set
@@ -20,7 +22,7 @@ from app.modules.foundation.deps import CurrentUser
 from app.modules.foundation.models import BusinessLine, Currency, Entity, Party
 from app.modules.foundation.service import write_audit_log
 from app.modules.ledger import service as ledger_service
-from app.modules.ledger.models import Account, ApprovalRequest, SubledgerItem
+from app.modules.ledger.models import Account, AccountingPeriod, ApprovalRequest, SubledgerItem
 from app.modules.ledger.schemas import (
     JournalEntryCreateRequest,
     JournalLineIn,
@@ -96,6 +98,36 @@ def _gen_no(prefix: str, ref_date: date | None = None) -> str:
     return f"{prefix}-{d.strftime('%Y%m')}-{secrets.token_hex(6).upper()}"
 
 
+def _resolve_bank_import_source_key(
+    staged_source_key: str | None,
+    norm: dict[str, Any],
+    raw_d: dict[str, Any],
+    batch_id: int,
+    row_number: int,
+) -> str:
+    explicit = str(staged_source_key or norm.get("source_key") or "").strip()
+    if explicit:
+        return explicit[:128]
+    biz_date = str(norm.get("biz_date") or raw_d.get("交易日期") or "").strip()
+    amount = str(norm.get("amount") or raw_d.get("交易金额") or raw_d.get("发生额") or "").strip()
+    if biz_date and amount:
+        fingerprint = {
+            "d": biz_date,
+            "dir": str(norm.get("direction") or raw_d.get("借贷标志") or "").strip().lower(),
+            "amt": amount,
+            "cur": str(norm.get("currency_code") or "CNY").strip().upper(),
+            "acct": str(norm.get("account_ref") or raw_d.get("账号") or "").strip(),
+            "cp": str(norm.get("counterparty") or raw_d.get("对方户名") or "").strip(),
+            "sum": str(norm.get("summary") or raw_d.get("摘要") or "").strip(),
+            "bal": str(norm.get("balance") or raw_d.get("账户余额") or raw_d.get("余额") or "").strip(),
+        }
+        digest = hashlib.sha256(
+            json.dumps(fingerprint, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()[:32]
+        return f"auto:{digest}"
+    return f"batch{batch_id}:r{row_number}"[:128]
+
+
 def _get_entity_and_minor(db: Session, entity_id: int) -> tuple[Entity, int]:
     entity = db.execute(select(Entity).where(Entity.id == entity_id)).scalar_one_or_none()
     if not entity:
@@ -111,6 +143,21 @@ def _get_currency_map(db: Session) -> dict[str, int]:
         return tuple((c.code, c.minor_unit) for c in db.execute(select(Currency)).scalars().all())
 
     return dict(get_or_set("treasury:currency_map", 300.0, load))
+
+
+def _get_account_maps(db: Session) -> tuple[dict[int, tuple[str, str]], dict[str, str]]:
+    # Chart of accounts is small, slowly changing reference data. Page loads
+    # need both id and code lookups for every register row.
+    def load() -> tuple[tuple[int, str, str], ...]:
+        return tuple(
+            (int(aid), str(code), str(name))
+            for aid, code, name in db.execute(select(Account.id, Account.code, Account.name)).all()
+        )
+
+    rows = get_or_set("treasury:account_maps", 300.0, load)
+    by_id = {aid: (code, name) for aid, code, name in rows}
+    by_code = {code: name for _, code, name in rows}
+    return by_id, by_code
 
 
 def _parse_iso_date(val: str | None) -> date | None:
@@ -290,6 +337,8 @@ def update_bank_tx_dimensions(
     tx = db.execute(select(BankTransaction).where(BankTransaction.id == tx_id).with_for_update()).scalar_one_or_none()
     if not tx:
         raise AppError("BANK_TX_NOT_FOUND", f"银行流水 ID {tx_id} 不存在", status_code=404)
+    if tx.journal_entry_id:
+        raise AppError("SOURCE_LOCKED", "流水已关联凭证，请先核对原凭证", status_code=409)
     if tx.claim_status != "unclaimed":
         raise AppError(
             "BANK_TX_DIMENSIONS_LOCKED",
@@ -607,6 +656,8 @@ def claim_bank_transaction(
         raise AppError("BANK_TX_NOT_FOUND", f"银行流水 ID {tx_id} 不存在", status_code=404)
     if tx.claim_status != "unclaimed":
         raise AppError("BANK_TX_ALREADY_CLAIMED", f"该银行流水当前状态为 {tx.claim_status}，不可重复认领", status_code=409)
+    if tx.journal_entry_id:
+        raise AppError("SOURCE_LOCKED", "流水已关联凭证，请先核对原凭证", status_code=409)
 
     mode = payload.resolved_mode
     if mode not in ACCOUNTING_MODES:
@@ -619,6 +670,8 @@ def claim_bank_transaction(
     if tx.currency_code != "CNY" or ba.currency_code != "CNY" or entity.base_currency != "CNY":
         raise AppError("CNY_REQUIRED", "仅支持人民币银行流水和账户", status_code=400)
     original_party_id = tx.party_id
+    original_dimensions = {"business_line_id": tx.business_line_id, "project_id": tx.project_id,
+                           "processing_memo": tx.processing_memo}
     if payload.business_line_id is not None:
         tx.business_line_id = payload.business_line_id
     if payload.project_id is not None:
@@ -899,7 +952,7 @@ def claim_bank_transaction(
     if not payload.subledger_item_id:
         raise AppError("SUBLEDGER_ITEM_REQUIRED", "核销应收/应付认领必须指定往来子账 ID (subledger_item_id)", status_code=400)
 
-    sl = db.execute(select(SubledgerItem).where(SubledgerItem.id == payload.subledger_item_id)).scalar_one_or_none()
+    sl = db.execute(select(SubledgerItem).where(SubledgerItem.id == payload.subledger_item_id).with_for_update()).scalar_one_or_none()
     if not sl or sl.entity_id != tx.entity_id:
         raise AppError("SUBLEDGER_NOT_FOUND", "目标往来子账不存在或不属于当前主体", status_code=404)
     if sl.status not in {"open", "partial"}:
@@ -916,7 +969,16 @@ def claim_bank_transaction(
 
     if tx.party_id is not None and tx.party_id != sl.party_id:
         raise AppError("BANK_PARTY_MISMATCH", "流水往来单位与待核销对象不一致", status_code=409)
-    remaining = sl.orig_amount - sl.settled_orig_amount
+    if sl.source_type == "input_expense":
+        from app.modules.business_bridge.invoice_drafts import validate_payment
+        if original_party_id not in (None, sl.party_id) or original_dimensions["business_line_id"] not in (None, sl.business_line_id):
+            raise AppError("AP_DIMENSION_CONFLICT", "原流水单位或业务归属冲突，请先核对", status_code=409)
+        validate_payment(db, sl, tx)
+    reserved = db.scalar(select(func.sum(BankTransaction.amount)).where(
+        BankTransaction.entity_id == sl.entity_id,
+        BankTransaction.claimed_subledger_item_id == sl.id,
+        BankTransaction.claim_status == "pending_approval")) or Decimal(0)
+    remaining = sl.orig_amount - sl.settled_orig_amount - reserved
     if tx.amount > remaining:
         raise AppError(
             "OVER_SETTLEMENT_BLOCKED",
@@ -947,6 +1009,7 @@ def claim_bank_transaction(
             "subledger_item_id": sl.id,
             "subledger_item_no": sl.item_no,
             "original_party_id": original_party_id,
+            "original_dimensions": original_dimensions,
             "settlement_rate": str(settle_rate),
             "cash_account_id": ba.gl_account_id,
         },
@@ -986,7 +1049,7 @@ def reclassify_bank_transaction(
         )
     entity, base_minor = _get_entity_and_minor(db, tx.entity_id)
     ledger_service.ensure_period_open(db, tx.entity_id, tx.tx_date)
-    ba = db.execute(select(BankAccount).where(BankAccount.id == tx.bank_account_id)).scalar_one()
+    db.execute(select(BankAccount.id).where(BankAccount.id == tx.bank_account_id)).scalar_one()
     suspense_acc = _resolve_suspense_account(db)
 
     currencies = _get_currency_map(db)
@@ -1146,7 +1209,7 @@ def _discard_bank_tx_draft(db: Session, tx: BankTransaction, req: ApprovalReques
     if not restore_je:
         tx.accounting_mode = None
     db.flush()
-    ledger_service.delete_draft_journal_entry(db, je_id, actor)
+    ledger_service.delete_draft_journal_entry(db, je_id, actor, commit=False)
     write_audit_log(
         db,
         actor_user_id=actor.id,
@@ -1196,9 +1259,13 @@ def _on_approve_bank_settlement(db: Session, req: ApprovalRequest, actor: Curren
             or tx.amount != Decimal(p["amount"]) or tx.tx_date.isoformat() != p["tx_date"]
             or (tx.party_id is not None and tx.party_id != sl.party_id)):
         raise AppError("BANK_SETTLEMENT_CHANGED", "核销申请与当前流水状态不一致", status_code=409)
+    if sl.source_type == "input_expense":
+        from app.modules.business_bridge.invoice_drafts import validate_payment
+        validate_payment(db, sl, tx)
     settlement = ledger_service.settle_subledger_item(
         db,
         item_id=sl_id,
+        approved_bank_tx=tx,
         payload=SubledgerSettleRequest(
             settlement_date=tx.tx_date,
             settled_orig_amount=tx.amount,
@@ -1223,6 +1290,10 @@ def _on_reject_bank_settlement(db: Session, req: ApprovalRequest, actor: Current
         tx.claimed_subledger_item_id = None
         tx.accounting_mode = None
         tx.party_id = req.payload_json.get("original_party_id", tx.party_id)
+        original = req.payload_json.get("original_dimensions", {})
+        tx.project_id = original.get("project_id", tx.project_id)
+        tx.business_line_id = original.get("business_line_id", tx.business_line_id)
+        tx.processing_memo = original.get("processing_memo", tx.processing_memo)
 
 
 # ---------------------------------------------------------------------------
@@ -1259,6 +1330,21 @@ def create_invoice(
     if curr == entity.base_currency and rate != Decimal("1.00000000"):
         raise AppError("BASE_CURRENCY_RATE_INVALID", f"本位币({curr})汇率必须为 1.00000000", status_code=400)
 
+    if import_context is None:
+        closed_period = db.execute(
+            select(AccountingPeriod.id).where(
+                AccountingPeriod.entity_id == entity.id,
+                AccountingPeriod.period_ym == payload.issue_date.strftime("%Y-%m"),
+                AccountingPeriod.status == "closed",
+            ).limit(1)
+        ).first()
+        if closed_period is not None:
+            raise AppError(
+                "PERIOD_CLOSED",
+                f"会计期间 {payload.issue_date.strftime('%Y-%m')} 已关账，禁止手工补录该期间发票",
+                status_code=409,
+            )
+
     inv_no = payload.invoice_no.strip()
     dup = db.execute(
         select(Invoice).where(
@@ -1292,6 +1378,7 @@ def create_invoice(
                 quantity=ln.quantity,
                 unit_price=ln.unit_price,
                 tax_rate=tr,
+                tax_treatment=ln.tax_treatment,
                 amount_excl_tax=excl,
                 tax_amount=tax,
                 total_amount=line_total,
@@ -1482,8 +1569,8 @@ def _on_approve_tax_cert_change(db: Session, req: ApprovalRequest, actor: Curren
     # Input VAT transfer-out when moving from verified_deductible -> non_deductible
     if inv.direction == "input" and from_status == "verified_deductible" and to_status == "non_deductible" and abs(inv.base_tax_amount) > Decimal("0"):
         entity, base_minor = _get_entity_and_minor(db, inv.entity_id)
-        exp_acc = ledger_service.get_account_by_code(db, "6602")
-        vat_out_acc = ledger_service.get_account_by_code(db, "222104")
+        exp_acc = ledger_service.get_account_by_code(db, "5602")
+        vat_out_acc = ledger_service.get_account_by_code(db, "222100107")
         tax_abs = quantize_money(abs(inv.base_tax_amount), minor_unit=base_minor)
         je = ledger_service.create_journal_entry(
             db,
@@ -1555,6 +1642,7 @@ def link_invoice_to_subledger(
     invoice_id: int,
     payload: InvoiceSubledgerLinkRequest,
     actor: CurrentUser,
+    *, commit: bool = True, reviewed_creditor: bool = False,
 ) -> InvoiceSubledgerLink:
     """Link invoice to AR/AP subledger item (M:N). Linking != payment != tax deduction."""
     inv = db.execute(select(Invoice).where(Invoice.id == invoice_id).with_for_update()).scalar_one_or_none()
@@ -1573,7 +1661,10 @@ def link_invoice_to_subledger(
         raise AppError("INACTIVE_LINK_SOURCE", "不能关联作废发票或已取消往来项", status_code=409)
     if inv.currency_code != "CNY" or sl.currency_code != "CNY":
         raise AppError("CNY_REQUIRED", "仅支持人民币关联", status_code=409)
-    if inv.party_id and sl.item_type != "employee_ap" and inv.party_id != sl.party_id:
+    if inv.party_id and sl.item_type != "employee_ap" and inv.party_id != sl.party_id and not (
+        reviewed_creditor and sl.source_type == "input_expense" and sl.source_id == str(inv.id)
+        and sl.journal_entry_id and sl.journal_entry_id == inv.journal_entry_id
+    ):
         raise AppError("INVOICE_PARTY_MISMATCH", "发票与往来项的单位不一致", status_code=409)
     currencies = _get_currency_map(db)
     minor = currencies.get(inv.currency_code, 2)
@@ -1632,8 +1723,9 @@ def link_invoice_to_subledger(
         after_snapshot={"invoice_id": inv.id, "subledger_item_id": sl.id, "linked_amount": str(amt)},
         ip_address=actor.ip_address,
     )
-    db.commit()
-    db.refresh(link)
+    if commit:
+        db.commit()
+        db.refresh(link)
     return link
 
 
@@ -1730,6 +1822,8 @@ def _reserve_invoice(db, invoice_id, entity_id, amount, *, advance_id=None, tran
         raise AppError("INVALID_INPUT_INVOICE", "须使用本主体有效的取得蓝票", status_code=409)
     if inv.currency_code != "CNY":
         raise AppError("CNY_REQUIRED", "仅支持人民币发票", status_code=409)
+    if inv.journal_entry_id is not None:
+        raise AppError("INVOICE_HAS_JOURNAL", "已有发票凭证，请勿重复登记费用或报销", status_code=409)
     net = _net_blue_amount(db, inv)
     if amount > net:
         raise AppError("INVOICE_NET_EXCEEDED", "金额超过扣除红冲后的发票余额", status_code=409)
@@ -2275,7 +2369,7 @@ def create_personal_advance(
         inv = _reserve_invoice(db, inv.id, entity.id, line_amt, transfer=it.claim_mode == "ap_transfer", split_id=split_id)
         if it.claim_mode == "expense":
             if exp_acc_id is None:
-                exp_acc_id = ledger_service.get_account_by_code(db, "6602").id
+                exp_acc_id = ledger_service.get_account_by_code(db, "5602").id
             else:
                 acc = db.execute(select(Account).where(Account.id == exp_acc_id)).scalar_one_or_none()
                 if not acc or acc.category != "expense":
@@ -2558,6 +2652,10 @@ def _sum_output_invoices_for_period(
     return blue, red
 
 
+def unbilled_tax_amount(sales: Decimal, rate: Decimal) -> Decimal:
+    return quantize_money(sales * rate, minor_unit=2)
+
+
 def create_tax_reconciliation(
     db: Session,
     payload: TaxReconCreateRequest,
@@ -2712,51 +2810,9 @@ def confirm_tax_reconciliation(
     else:
         closing_pool = total_available
 
-    # Post L2 JE for unbilled output VAT adjustment (222103 未开票销项税额 <-> 222102 销项税额)
-    vat_adj = quantize_money(abs(adj) * recon.tax_rate, minor_unit=base_minor)
-    je_id: int | None = None
-    if vat_adj > Decimal("0"):
-        unbilled_vat_acc = ledger_service.get_account_by_code(db, "222103")
-        output_vat_acc = ledger_service.get_account_by_code(db, "222102")
-        # adj > 0: unbilled sales increased -> Cr 222103 (unbilled output VAT), Dr 222102 (reclass/accrual)
-        # adj < 0: prior unbilled sales invoiced now -> Dr 222103 (release unbilled VAT), Cr 222102
-        dr_acc = output_vat_acc if adj > Decimal("0") else unbilled_vat_acc
-        cr_acc = unbilled_vat_acc if adj > Decimal("0") else output_vat_acc
-        je = ledger_service.create_journal_entry(
-            db,
-            JournalEntryCreateRequest(
-                entity_id=entity.id,
-                entry_date=period_date,
-                entry_type="auto",
-                description=f"电商税务未开票余额池滚动({recon.period_ym}, 税率{recon.tax_rate}, 调整{adj})",
-                source_type="tax_reconciliation",
-                source_id=str(recon.id),
-                idempotency_key=f"tax_recon:{recon.id}",
-                evidence_file_id=ev_id,
-                lines=[
-                    JournalLineIn(
-                        account_id=dr_acc.id,
-                        memo=f"未开票销项税调节 {recon.period_ym}",
-                        currency_code=entity.base_currency,
-                        orig_debit=vat_adj,
-                        orig_credit=Decimal("0"),
-                        exchange_rate=Decimal("1.00000000"),
-                    ),
-                    JournalLineIn(
-                        account_id=cr_acc.id,
-                        memo=f"未开票销项税调节 {recon.period_ym}",
-                        currency_code=entity.base_currency,
-                        orig_debit=Decimal("0"),
-                        orig_credit=vat_adj,
-                        exchange_rate=Decimal("1.00000000"),
-                    ),
-                ],
-            ),
-            actor,
-            auto_post=True,
-            commit=False,
-        )
-        je_id = je.id
+    # Declaration offsets are tax tracking only. Revenue and output VAT are
+    # recognized by the originating transaction, never by this reconciliation.
+    je_id = None
 
     recon.evidence_file_id = ev_id
     recon.closing_unbilled_pool = closing_pool
@@ -2819,7 +2875,6 @@ def sync_from_posted_imports(
         raise AppError("ENTITY_NOT_FOUND", "未找到可用经营主体", status_code=404)
 
     currencies = _get_currency_map(db)
-    base_minor = currencies.get(default_entity.base_currency, 2)
     bank_gl_acc = ledger_service.get_account_by_code(db, "1002")
 
     stmt = (
@@ -2902,7 +2957,9 @@ def sync_from_posted_imports(
                     db.flush()
                     bank_accounts_created += 1
 
-                source_key = (staged.source_key or norm.get("source_key") or f"batch{batch.id}:r{staged.row_number}").strip()[:128]
+                source_key = _resolve_bank_import_source_key(
+                    staged.source_key, norm, raw_d, batch.id, staged.row_number
+                )
                 if (eff_entity_id, source_key) in seen_bank_keys:
                     bank_tx_skipped += 1
                     continue
@@ -3078,7 +3135,11 @@ def bank_tx_conditions(
     if period_ym:
         conditions.append(BankTransaction.period_ym == period_ym)
     if claim_status:
-        conditions.append(BankTransaction.claim_status == claim_status)
+        conditions.append(BankTransaction.claim_status == ("unclaimed" if claim_status=="linked" else claim_status))
+        if claim_status == "linked":
+            conditions.append(BankTransaction.journal_entry_id.is_not(None))
+        elif claim_status == "unclaimed":
+            conditions.append(BankTransaction.journal_entry_id.is_(None))
     if direction:
         conditions.append(BankTransaction.direction == direction)
     if keyword and keyword.strip():
@@ -3133,10 +3194,14 @@ def summarize_bank_transactions(
         keyword=keyword,
     )
 
+    from sqlalchemy import case
+    status_key = case(((BankTransaction.claim_status == "unclaimed") &
+                       BankTransaction.journal_entry_id.is_not(None), "linked"),
+                      else_=BankTransaction.claim_status).label("display_status")
     status_rows = db.execute(
-        select(BankTransaction.claim_status, func.count(BankTransaction.id))
+        select(status_key, func.count(BankTransaction.id))
         .where(*status_conditions)
-        .group_by(BankTransaction.claim_status)
+        .group_by(status_key)
     ).all()
     period_rows = db.execute(
         select(BankTransaction.period_ym, func.count(BankTransaction.id))
@@ -3206,8 +3271,11 @@ def _bank_original_rows(
         .order_by(ImportStagedRow.row_number)
     ):
         norm = staged.normalized_data or {}
-        key = str(staged.source_key or norm.get("source_key") or f"batch{staged.batch_id}:r{staged.row_number}").strip()[:128]
-        by_key.setdefault((staged.batch_id, key), (raw, norm))
+        legacy_key = str(staged.source_key or norm.get("source_key") or f"batch{staged.batch_id}:r{staged.row_number}").strip()[:128]
+        by_key.setdefault((staged.batch_id, legacy_key), (raw, norm))
+        stable_key = _resolve_bank_import_source_key(staged.source_key, norm, {}, staged.batch_id, staged.row_number)
+        if stable_key != legacy_key:
+            by_key.setdefault((staged.batch_id, stable_key), (raw, norm))
     result = {}
     grids = {}
     reader = RawPayloadReader(storage)
@@ -3376,37 +3444,57 @@ def serialize_invoices(db: Session, rows: list[Invoice]) -> list[InvoiceOut]:
             )
         )
 
-    link_sums = dict(
-        db.execute(
-            select(InvoiceSubledgerLink.invoice_id, func.coalesce(func.sum(InvoiceSubledgerLink.linked_amount), 0))
-            .where(InvoiceSubledgerLink.invoice_id.in_(inv_ids))
-            .group_by(InvoiceSubledgerLink.invoice_id)
-        ).all()
-    )
-    bound_ids = set(
-        db.execute(
-            select(PersonalAdvanceItem.invoice_id).where(
-                PersonalAdvanceItem.invoice_id.in_(inv_ids),
-                PersonalAdvanceItem.is_active_binding.is_(True),
-            )
-        ).scalars().all()
-    )
+    # One round trip resolves linked-subledger totals, active advance binding
+    # flags and red-invoice offsets for the page.
+    combined = [
+        select(
+            literal("link").label("kind"),
+            InvoiceSubledgerLink.invoice_id.label("invoice_id"),
+            func.coalesce(func.sum(InvoiceSubledgerLink.linked_amount), 0).label("amount"),
+            cast(null(), String).label("ref"),
+        )
+        .where(InvoiceSubledgerLink.invoice_id.in_(inv_ids))
+        .group_by(InvoiceSubledgerLink.invoice_id),
+        select(
+            literal("bound").label("kind"),
+            PersonalAdvanceItem.invoice_id.label("invoice_id"),
+            cast(null(), Numeric).label("amount"),
+            cast(null(), String).label("ref"),
+        )
+        .where(
+            PersonalAdvanceItem.invoice_id.in_(inv_ids),
+            PersonalAdvanceItem.is_active_binding.is_(True),
+        ),
+    ]
     blue_ids = [r.id for r in rows if not r.is_red]
-    red_refs_map: dict[int, list[str]] = {}
-    red_sum_map: dict[int, Decimal] = {}
     if blue_ids:
-        red_rows = db.execute(
-            select(Invoice.original_invoice_id, Invoice.invoice_no, Invoice.total_amount).where(
+        combined.append(
+            select(
+                literal("red").label("kind"),
+                Invoice.original_invoice_id.label("invoice_id"),
+                func.abs(Invoice.total_amount).label("amount"),
+                Invoice.invoice_no.label("ref"),
+            ).where(
                 Invoice.original_invoice_id.in_(blue_ids),
                 Invoice.is_red.is_(True),
                 Invoice.tax_status != "void",
             )
-        ).all()
-        for orig_id, red_no, red_amt in red_rows:
-            if orig_id is None:
-                continue
-            red_refs_map.setdefault(orig_id, []).append(red_no)
-            red_sum_map[orig_id] = red_sum_map.get(orig_id, Decimal("0")) + abs(Decimal(red_amt))
+        )
+    link_sums: dict[int, Decimal] = {}
+    bound_ids: set[int] = set()
+    red_refs_map: dict[int, list[str]] = {}
+    red_sum_map: dict[int, Decimal] = {}
+    for kind, inv_id, amount, ref in db.execute(union_all(*combined)).all():
+        if inv_id is None:
+            continue
+        inv_id = int(inv_id)
+        if kind == "link":
+            link_sums[inv_id] = amount
+        elif kind == "bound":
+            bound_ids.add(inv_id)
+        else:
+            red_refs_map.setdefault(inv_id, []).append(ref)
+            red_sum_map[inv_id] = red_sum_map.get(inv_id, Decimal("0")) + abs(Decimal(amount))
 
     out: list[InvoiceOut] = []
     for r in rows:
@@ -3632,6 +3720,8 @@ def serialize_tax_reconciliations(db: Session, rows: list[TaxReconciliationPerio
             net_invoiced_excl_tax=str(quantize_money(r.net_invoiced_excl_tax, minor_unit=2)),
             unbilled_adjustment=str(quantize_money(r.unbilled_adjustment, minor_unit=2)),
             closing_unbilled_pool=str(quantize_money(r.closing_unbilled_pool, minor_unit=2)),
+            unbilled_tax_adjustment=str(unbilled_tax_amount(r.unbilled_adjustment, r.tax_rate)),
+            closing_unbilled_tax=str(unbilled_tax_amount(r.closing_unbilled_pool, r.tax_rate)),
             evidence_file_id=r.evidence_file_id,
             status=r.status,
             journal_entry_id=r.journal_entry_id,

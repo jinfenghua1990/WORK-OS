@@ -14,11 +14,14 @@ from app.modules.ledger.models import AccountingPeriod
 from app.modules.ledger.service import ensure_period_open
 from app.modules.evidence.invoice_projection import invoice_display_fields
 from app.modules.treasury.models import Invoice, InvoiceLine
+from . import invoice_drafts, invoice_batch
 from .models import scope, targets, alloc, classify, revisions
 from .rules import validate_splits, state
 from app.modules.coffee.invoice_pool import coffee_lines, coffee_requires_claim, coffee_cap_expression, coffee_used_expression, coffee_pool_view
 
 router = APIRouter(prefix="/api/v1/business-bridge", tags=["business-bridge"])
+from .coffee_invoice_receipt import router as coffee_invoice_receipt_router
+router.include_router(coffee_invoice_receipt_router)
 FINANCE = ("owner","finance_approver","finance_clerk")
 READ = (*FINANCE,"viewer")
 CODES = {"coffee","exhibition","alsvid","shared"}
@@ -115,6 +118,8 @@ def guard(db,inv,expected,*,allow_unopened=False):
         ensure_period_open(db,inv.entity_id,inv.issue_date)
     if inv.journal_entry_id is not None:
         fail("POSTED","已生成凭证的发票须走财务调整流程，不在这里改归属")
+    from app.modules.ledger.historical_subject_snapshot import guard_posted_invoice_refs
+    guard_posted_invoice_refs(db, [inv])
 
 def guard_reimbursement(db, inv):
     from app.modules.treasury.models import PersonalAdvanceItem
@@ -140,23 +145,145 @@ def classifications(db,id):
 def money_dict(r):
     return {k:(str(v) if isinstance(v,Decimal) else v) for k,v in r.items()}
 
-def allocation_view(db,a,blocked=False):
-    children=classifications(db,a["id"])
-    line=db.get(BusinessLine,a["business_line_id"])
+def register_cache(db, invoices):
+    """Request-scoped prefetch for the register. No cached data on write paths."""
+    from collections import defaultdict
+    from types import SimpleNamespace
+    from app.modules.projects.models import ExhibitionInvoiceLink
+    ids = [inv.id for inv in invoices]
+    groups, children = defaultdict(list), defaultdict(list)
+    alloc_columns = [column.name for column in alloc.columns]
+    claim_count = (
+        select(func.count())
+        .select_from(classify)
+        .where(classify.c.allocation_id == alloc.c.id, classify.c.active.is_(True))
+        .correlate(alloc)
+        .scalar_subquery()
+    )
+    # Resolve allocations, business lines, active-claim presence and coffee
+    # pool quantities in one round trip instead of four separate lookups.
+    page_rows = db.execute(
+        select(
+            alloc,
+            BusinessLine.id.label("line_id"),
+            BusinessLine.code.label("line_code"),
+            BusinessLine.name.label("line_name"),
+            claim_count.label("claim_count"),
+            coffee_requires_claim().label("coffee_required"),
+            coffee_cap_expression().label("coffee_cap"),
+            coffee_used_expression().label("coffee_used"),
+        )
+        .join(BusinessLine, BusinessLine.id == alloc.c.business_line_id)
+        .join(Invoice, Invoice.id == alloc.c.invoice_id)
+        .where(alloc.c.invoice_id.in_(ids), alloc.c.active.is_(True))
+        .order_by(alloc.c.id)
+    ).mappings().all()
+    allocations_page = []
+    lines = {}
+    coffee = {}
+    coffee_caps = {}
+    coffee_amounts = {}
+    has_claims = False
+    for row in page_rows:
+        allocation = {name: row[name] for name in alloc_columns}
+        allocations_page.append(allocation)
+        groups[allocation["invoice_id"]].append(allocation)
+        line_id = int(row["line_id"])
+        if line_id not in lines:
+            lines[line_id] = SimpleNamespace(id=line_id, code=row["line_code"], name=row["line_name"])
+        if row["claim_count"]:
+            has_claims = True
+        if row["line_code"] == "coffee":
+            coffee_caps[allocation["invoice_id"]] = Decimal(row["coffee_cap"] or 0)
+        if row["coffee_required"]:
+            coffee[allocation["invoice_id"]] = "claimed" if row["coffee_used"] >= row["coffee_cap"] else "unclaimed"
+            coffee_amounts[allocation["invoice_id"]] = {
+                "linked": str(row["coffee_used"]),
+                "available": str(max(Decimal("0"), row["coffee_cap"] - row["coffee_used"])),
+            }
+    claims = rows(db, select(classify).where(classify.c.active.is_(True),
+        classify.c.allocation_id.in_([a["id"] for a in allocations_page])).order_by(classify.c.id)) if has_claims else []
+    for c in claims:
+        children[c["allocation_id"]].append(c)
+    links = {l.claim_id:l for l in db.scalars(select(ExhibitionInvoiceLink).where(
+        ExhibitionInvoiceLink.claim_id.in_([c["id"] for c in claims])))} if claims else {}
+    from app.modules.coffee.models import CoffeePurchaseFinanceLink, PurchaseSource
+    coffee_orders = defaultdict(list)
+    input_ids = [inv.id for inv in invoices if inv.direction == "input"]
+    if input_ids:
+        order_links = db.execute(select(CoffeePurchaseFinanceLink, PurchaseSource).join(
+            PurchaseSource, PurchaseSource.id == CoffeePurchaseFinanceLink.purchase_source_id
+        ).join(Invoice, Invoice.id == CoffeePurchaseFinanceLink.target_id).where(
+            CoffeePurchaseFinanceLink.target_id.in_(input_ids),
+            CoffeePurchaseFinanceLink.link_kind == "invoice",
+            CoffeePurchaseFinanceLink.status.in_(("active", "pending_confirm")),
+            CoffeePurchaseFinanceLink.entity_id == Invoice.entity_id,
+            PurchaseSource.entity_id == Invoice.entity_id,
+        ).order_by(CoffeePurchaseFinanceLink.id)).all()
+        for link, source in order_links:
+            coffee_orders[link.target_id].append({
+                "link_id": link.id, "source_id": source.id,
+                "order_no": source.platform_order_no, "platform_code": source.platform_code,
+                "supplier_name": source.supplier_name, "status": link.status,
+                "amount": str(link.linked_amount) if link.linked_amount is not None else None,
+            })
+    users = {c["created_by"] for c in claims} | {l.payer_user_id for l in links.values()}
+    return dict(groups=groups,children=children,links=links,lines=lines,coffee=coffee,coffee_caps=coffee_caps,coffee_amounts=coffee_amounts,coffee_orders=coffee_orders,
+        invoices={inv.id:inv for inv in invoices},
+        users={u.id:u for u in db.scalars(select(User).where(User.id.in_(users)))} if users else {},
+        targets={t["id"]:t for t in rows(db,select(targets).where(
+            targets.c.id.in_([c["target_id"] for c in claims])))} if claims else {})
+
+
+def _finance_register(db, invoices):
+    """Batch prefetch for finance list/page/detail with identical per-row fields."""
+    cache = register_cache(db, invoices)
+    ids = [inv.id for inv in invoices]
+    versions = {}
+    item_names = {}
+    if ids:
+        # One round trip for revision versions and line item names.
+        for iid, ver, name in db.execute(
+            select(Invoice.id, revisions.c.version, InvoiceLine.item_name)
+            .outerjoin(revisions, revisions.c.invoice_id == Invoice.id)
+            .outerjoin(InvoiceLine, InvoiceLine.invoice_id == Invoice.id)
+            .where(Invoice.id.in_(ids))
+            .order_by(Invoice.id, InvoiceLine.line_no)
+        ):
+            iid = int(iid)
+            if ver is not None:
+                versions[iid] = int(ver)
+            if name:
+                item_names.setdefault(iid, []).append(str(name))
+    cache["versions"] = versions
+    cache["item_names"] = item_names
+    cache["coffee_pool_fields"] = True
+    return cache
+
+
+def allocation_view(db,a,blocked=False,cache=None):
+    children=cache["children"][a["id"]] if cache else classifications(db,a["id"])
+    line=cache["lines"][a["business_line_id"]] if cache else db.get(BusinessLine,a["business_line_id"])
     try:
         status="assigned" if line.code=="shared" else state(a["net"],a["tax"],children)
     except ValueError:
         status="invalid"
     claimed=[]
     for child in children:
-        t=db.execute(select(targets.c.id,targets.c.code,targets.c.name,targets.c.kind).where(targets.c.id==child["target_id"])).mappings().first()
-        owner=db.get(User,child["created_by"]) if child["created_by"] else None
-        invoice_link=None
-        if line.code=="exhibition":
-            from app.modules.projects.models import ExhibitionInvoiceLink
-            invoice_link=db.execute(select(ExhibitionInvoiceLink).where(
-                ExhibitionInvoiceLink.claim_id==child["id"])).scalar_one_or_none()
-        payer=db.get(User,invoice_link.payer_user_id) if invoice_link and invoice_link.payer_user_id else None
+        if cache:
+            t=cache["targets"].get(child["target_id"])
+            owner=cache["users"].get(child["created_by"])
+            invoice_link=cache["links"].get(child["id"]) if line.code=="exhibition" else None
+            payer=cache["users"].get(invoice_link.payer_user_id) if invoice_link else None
+        else:
+            t=db.execute(select(targets.c.id,targets.c.code,targets.c.name,targets.c.kind).where(targets.c.id==child["target_id"])).mappings().first()
+            owner=db.get(User,child["created_by"]) if child["created_by"] else None
+            invoice_link=None
+            if line.code=="exhibition":
+                from app.modules.projects.models import ExhibitionInvoiceLink
+                invoice_link=db.execute(select(ExhibitionInvoiceLink).where(
+                    ExhibitionInvoiceLink.claim_id==child["id"])).scalar_one_or_none()
+            payer=db.get(User,invoice_link.payer_user_id) if invoice_link and invoice_link.payer_user_id else None
         claimed.append({"claim_id":child["id"],"target_id":child["target_id"],"code":t["code"] if t else None,
             "name":t["name"] if t else None,"kind":t["kind"] if t else None,
             "net":str(child["net"]),"tax":str(child["tax"]),"reason":child["reason"],
@@ -172,26 +299,59 @@ def allocation_view(db,a,blocked=False):
         "classification_status":status,"classifications":[money_dict(x) for x in children],
         "claim_status":claim_status,"claim_targets":claimed}
     if line.code=="coffee":
-        inv=invoice(db,a["invoice_id"])
+        inv=cache["invoices"][a["invoice_id"]] if cache else invoice(db,a["invoice_id"])
         if inv.direction=="input":
-            view.update(coffee_pool_view(db,inv))
+            if cache:
+                view["claim_status"]="blocked_red" if blocked else cache["coffee"].get(inv.id,"not_required")
+                if cache.get("coffee_pool_fields"):
+                    eligible = not inv.is_red and inv.tax_status != "void" and inv.currency_code == "CNY"
+                    cap = cache["coffee_caps"].get(inv.id, Decimal("0")) if eligible else Decimal("0")
+                    active_orders = [o for o in cache["coffee_orders"].get(inv.id, []) if o["status"] == "active"]
+                    used = sum(((Decimal(o["amount"]) if o["amount"] is not None and Decimal(o["amount"]) else Decimal("0"))
+                                for o in active_orders), Decimal("0"))
+                    view.update({
+                        "coffee_allocated_amount": str(cap),
+                        "coffee_linked_amount": str(used),
+                        "coffee_available_amount": str(max(Decimal("0"), cap - used)),
+                        "coffee_purchase_links": [
+                            {"link_id": o["link_id"], "source_id": o["source_id"],
+                             "order_no": o["order_no"], "platform_code": o["platform_code"],
+                             "amount": str(Decimal(o["amount"]) if o["amount"] is not None and Decimal(o["amount"]) else Decimal("0"))}
+                            for o in active_orders
+                        ],
+                    })
+            else:
+                view.update(coffee_pool_view(db,inv))
     return view
 
 def red_blocked(inv):
     """A red invoice without its blue invoice cannot enter a project archive."""
     return bool(inv.is_red and inv.original_invoice_id is None)
 
-def finance_view(db,inv):
-    a=allocations(db,inv.id)
+def historical_categories_for(db, invoices):
+    from app.modules.ledger.historical_invoice_categories import HistoricalInvoiceCategory as Category
+    ids = [i.id for i in invoices]
+    if not ids:
+        return {}
+    return {r.invoice_id: {"category": r.category, "source_voucher": r.source_voucher,
+            "source_sha256": r.source_sha256}
+            for r in db.scalars(select(Category).where(Category.invoice_id.in_(ids)))}
+
+
+def finance_view(db,inv,historical_category=None,*,register=None):
+    a=register["groups"][inv.id] if register else allocations(db,inv.id)
     try:
         remaining=validate_splits(inv.amount_excl_tax,inv.tax_amount,a)
         status=state(inv.amount_excl_tax,inv.tax_amount,a)
     except ValueError:
         remaining=(inv.amount_excl_tax-sum((x["net"] for x in a),Decimal(0)),inv.tax_amount-sum((x["tax"] for x in a),Decimal(0)))
         status="invalid"
-    item_names=db.execute(select(InvoiceLine.item_name).where(InvoiceLine.invoice_id==inv.id).order_by(InvoiceLine.line_no)).scalars().all()
+    if register and "item_names" in register:
+        item_names=register["item_names"].get(inv.id, [])
+    else:
+        item_names=[] if register else db.execute(select(InvoiceLine.item_name).where(InvoiceLine.invoice_id==inv.id).order_by(InvoiceLine.line_no)).scalars().all()
     item_summary="；".join([x for x in item_names if x]) or inv.remark or "—"
-    views=[allocation_view(db,x,red_blocked(inv)) for x in a]
+    views=[allocation_view(db,x,red_blocked(inv),register) for x in a]
     claims=[t for v in views for t in v["claim_targets"]]
     shared_only=bool(views) and all(v["business_line_code"]=="shared" for v in views)
     if inv.direction=="output" and not any(v["business_line_code"]=="exhibition" for v in views): claim_status="not_required"
@@ -202,11 +362,17 @@ def finance_view(db,inv):
     else: claim_status="available"
     first=claims[0] if claims else None
     purchase_refs=[p for v in views for p in v.get("coffee_purchase_links",[])]
+    if register is None:
+        version_value=version(db,inv.id)
+    elif "versions" in register:
+        version_value=register["versions"].get(inv.id,0)
+    else:
+        version_value=None
     return {"id":inv.id,"entity_id":inv.entity_id,"invoice_no":inv.invoice_no,"invoice_type":inv.invoice_type,"direction":inv.direction,
         "issue_date":inv.issue_date,"counterparty_name":inv.counterparty_name,"currency":inv.currency_code,
-        "item_summary":item_summary,"is_red":inv.is_red,"original_invoice_no":inv.original_invoice_no,
+        "voucher_batch_enabled":True,"voucher_ap_enabled":True,"tax_status":inv.tax_status,"party_id":inv.party_id,"journal_entry_id":inv.journal_entry_id,"item_summary":item_summary,"is_red":inv.is_red,"original_invoice_no":inv.original_invoice_no,
         "net":str(inv.amount_excl_tax),"tax":str(inv.tax_amount),"total":str(inv.total_amount),
-        "remaining_net":str(remaining[0]),"remaining_tax":str(remaining[1]),"version":version(db,inv.id),
+        "remaining_net":str(remaining[0]),"remaining_tax":str(remaining[1]),"version":version_value,
         "assignment_status":status,"legacy_business_line_id":inv.business_line_id,
         "legacy_only":not a and inv.business_line_id is not None,
         "business_line_name":"/".join(dict.fromkeys([v["business_line_name"] for v in views])) or None,
@@ -216,7 +382,7 @@ def finance_view(db,inv):
         "claimed_project_name":first["name"] if first else ("咖啡采购" if purchase_refs else None),
         "claimed_at":first["claimed_at"] if first else None,
         "claimed_by_name":first["claimed_by_name"] if first else None,
-        "allocations":views}
+        "historical_category":historical_category,"allocations":views}
 
 
 def raw_invoice_fields_for(db, invoices, storage=None):
@@ -323,7 +489,10 @@ def finance_list(direction:str=Query(pattern="^(input|output)$"),entity_id:int|N
         after_id:int=0,limit:int=Query(100,ge=1,le=200),db:Session=Depends(get_db),u:CurrentUser=Depends(require_roles(*READ))):
     conds=finance_conditions(direction,entity_id,assignment,business_line_id,claim_status,target_id)
     q=select(Invoice).where(*conds,Invoice.id>after_id)
-    return [finance_view(db,i) for i in db.execute(q.order_by(Invoice.id).limit(limit)).scalars()]
+    invoices=list(db.execute(q.order_by(Invoice.id).limit(limit)).scalars())
+    categories=historical_categories_for(db,invoices)
+    register=_finance_register(db,invoices)
+    return [finance_view(db,i,categories.get(i.id),register=register) for i in invoices]
 
 @router.get("/finance/invoices/page")
 def finance_page(direction:str=Query(pattern="^(input|output)$"),entity_id:int|None=None,
@@ -343,9 +512,11 @@ def finance_page(direction:str=Query(pattern="^(input|output)$"),entity_id:int|N
         for origin_id,red_no,amount in db.execute(select(Invoice.original_invoice_id,Invoice.invoice_no,Invoice.total_amount).where(
                 Invoice.original_invoice_id.in_([inv.id for inv in invoices]),Invoice.is_red.is_(True),Invoice.tax_status!="void")).all():
             if origin_id is not None:red_refs.setdefault(origin_id,[]).append((red_no,abs(Decimal(amount))))
+    categories=historical_categories_for(db,invoices)
+    register=_finance_register(db,invoices)
     items=[]
     for inv in invoices:
-        view=finance_view(db,inv)
+        view=finance_view(db,inv,categories.get(inv.id),register=register)
         view["raw_invoice_fields"]=raw_fields.get((inv.import_batch_id,inv.invoice_no),{}) if inv.import_batch_id is not None else {}
         refs=red_refs.get(inv.id,[])
         offset=sum((amount for _,amount in refs),Decimal("0"))
@@ -357,7 +528,10 @@ def finance_page(direction:str=Query(pattern="^(input|output)$"),entity_id:int|N
 
 @router.get("/finance/invoices/{invoice_id}")
 def finance_detail(invoice_id:int,db:Session=Depends(get_db),u:CurrentUser=Depends(require_roles(*READ))):
-    return finance_view(db,invoice(db,invoice_id))
+    inv=invoice(db,invoice_id)
+    categories=historical_categories_for(db,[inv])
+    register=_finance_register(db,[inv])
+    return finance_view(db,inv,categories.get(inv.id),register=register)
 
 @router.put("/finance/invoices/{invoice_id}/allocations")
 def assign(invoice_id:int,p:Assign,db:Session=Depends(get_db),u:CurrentUser=Depends(require_roles(*FINANCE))):
@@ -419,6 +593,7 @@ def assign_whole_invoice(db, inv, line_id, u):
 
 @router.get("/project/inbox")
 def inbox(entity_id:int,business_line_id:int,claim:str=Query("all",pattern="^(all|claimed|unclaimed|blocked_red)$"),
+        counterparty:str=Query("",max_length=120),
         after_id:int=0,limit:int=Query(100,ge=1,le=200),direction:str=Query("input",pattern="^(input|output)$"),db:Session=Depends(get_db),u:CurrentUser=Depends(get_current_user)):
     check_scope(db,u,entity_id,business_line_id)
     # 公共分摊由财务直接归属，不进入任何项目的发票池。
@@ -429,7 +604,10 @@ def inbox(entity_id:int,business_line_id:int,claim:str=Query("all",pattern="^(al
     q=select(alloc).join(Invoice,Invoice.id==alloc.c.invoice_id).where(Invoice.entity_id==entity_id,
       Invoice.direction==direction,
       alloc.c.business_line_id==business_line_id,alloc.c.active.is_(True),alloc.c.id>after_id)
-    if active_line(db,business_line_id).code=="exhibition" and not set(u.roles)&set(FINANCE):
+    if counterparty.strip():
+        escaped=counterparty.strip().replace("\\","\\\\").replace("%","\\%").replace("_","\\_")
+        q=q.where(Invoice.counterparty_name.ilike(f"%{escaped}%",escape="\\"))
+    if line_code=="exhibition" and not set(u.roles)&set(FINANCE):
         from app.modules.projects.models import ExhibitionCostTarget
         private=select(classify.c.id).join(ExhibitionCostTarget,ExhibitionCostTarget.target_id==classify.c.target_id).where(
             classify.c.allocation_id==alloc.c.id,classify.c.active.is_(True),
@@ -454,38 +632,144 @@ def inbox(entity_id:int,business_line_id:int,claim:str=Query("all",pattern="^(al
                 Invoice.is_red.is_(True),Invoice.tax_status!="void")).all():
             if orig_id is None: continue
             red_refs.setdefault(orig_id,[]).append((red_no,abs(Decimal(red_amt))))
-    entity_names:dict[int,str]={}
-    result=[]
+    if not page:
+        return []
+    # All lookups below are scoped to this page. Merge Invoice + Entity + revisions + JournalEntry
+    # into a single round trip and reuse cached chart-of-accounts & register_cache coffee links.
+    from app.modules.ledger.models import JournalEntry
+    from app.modules.ledger.monthly_bookkeeper import has_invoice_account_column
+    from app.modules.ledger.historical_subject_snapshot import read_subject_snapshot, matching_invoice_rows
+    from app.modules.treasury import service as treasury_service
+
+    invoice_ids = {a["invoice_id"] for a in page}
+    invoices: dict[int, Invoice] = {}
+    entity_names: dict[int, str] = {}
+    revision_map: dict[int, int] = {}
+    je_map: dict[int, tuple[str, str, str]] = {}
+    for inv_obj, ent_name, rev_ver, j_id, j_no, j_st, j_py in db.execute(
+        select(
+            Invoice,
+            Entity.name,
+            revisions.c.version,
+            JournalEntry.id,
+            JournalEntry.entry_no,
+            JournalEntry.status,
+            JournalEntry.period_ym,
+        )
+        .join(Entity, Entity.id == Invoice.entity_id)
+        .outerjoin(revisions, revisions.c.invoice_id == Invoice.id)
+        .outerjoin(JournalEntry, JournalEntry.id == Invoice.journal_entry_id)
+        .where(Invoice.id.in_(invoice_ids))
+    ).all():
+        invoices[inv_obj.id] = inv_obj
+        entity_names[inv_obj.entity_id] = ent_name
+        if rev_ver is not None:
+            revision_map[inv_obj.id] = int(rev_ver)
+        if j_id is not None:
+            je_map[int(j_id)] = (str(j_no), str(j_st), str(j_py))
+
+    cache = register_cache(db, list(invoices.values()))
+    line_items = {}
+    for iid, name, rate in db.execute(select(InvoiceLine.invoice_id, InvoiceLine.item_name,
+            InvoiceLine.tax_rate).where(InvoiceLine.invoice_id.in_(invoice_ids))
+            .order_by(InvoiceLine.invoice_id, InvoiceLine.line_no)):
+        line_items.setdefault(iid, []).append((name, rate))
+    has_acc_col = has_invoice_account_column(db)
+    acc_map, _ = treasury_service._get_account_maps(db) if has_acc_col else ({}, {})
+    snap_by_inv = {}
+    for eid_val in {i.entity_id for i in invoices.values()}:
+        ename = entity_names.get(eid_val)
+        if not ename:
+            continue
+        try:
+            snap = read_subject_snapshot(eid_val, ename, db=db)
+        except (ValueError, OSError):
+            snap = None
+        if snap:
+            snap_by_inv.update(matching_invoice_rows(snap, [i for i in invoices.values() if i.entity_id == eid_val]))
+    import re as _re
+    _biz_re = _re.compile(r"^(140[35]|1601|5001|5051|5301|540[12]|560[123]|5711)")
+    def _snap_label(row):
+        if not row:
+            return None, None
+        vc = row.get("voucher_context") or []
+        vref = f"{vc[0].get('period','')} · {vc[0].get('number','')}" if vc else None
+        grp = row.get("group_match")
+        if grp:
+            tag = "推断 · " if "推断" in str(grp.get("status", "")) else "云端 · "
+            return f"{tag}{grp.get('subject_code','')} {grp.get('subject_name','')}".strip(), vref or f"{grp.get('period','')} · {grp.get('voucher_no','')}"
+        subs = row.get("subjects") or row.get("subject_candidates") or []
+        if subs:
+            biz = [l for l in subs if _biz_re.match(str(l.get("subject_code", "")))]
+            disp = biz or subs
+            names = list(dict.fromkeys(str(l.get("subject_name", "")).strip() for l in disp))
+            label = f"涉及 {len(names)} 个科目" if len(names) > 1 else names[0]
+            return f"云端 · {label}", vref
+        linked = row.get("linked_voucher_lines") or []
+        biz = {str(l.get("subject_code", "")) for l in linked if _biz_re.match(str(l.get("subject_code", "")))}
+        if len(biz) > 1:
+            return f"柠檬云多科目（{len(biz)}）", vref
+        if vref:
+            return "已关联 · 待核对", vref
+        return None, None
+    coffee_views = {}
+    if line_code == "coffee" and direction == "input":
+        for iid, inv in invoices.items():
+            active_orders = [o for o in cache["coffee_orders"].get(iid, []) if o["status"] == "active"]
+            cap = cache["coffee_caps"].get(iid, Decimal("0")) or Decimal("0")
+            if inv.is_red or inv.tax_status == "void" or inv.currency_code != "CNY":
+                cap = Decimal("0")
+            used = sum((Decimal(o["amount"] or "0") for o in active_orders), Decimal("0"))
+            available = max(Decimal("0"), cap - used)
+            status = ("blocked_red" if red_blocked(inv) else "not_required" if cap <= 0
+                      else "unclaimed" if available > 0 else "claimed")
+            coffee_views[iid] = {"claim_status": status, "coffee_allocated_amount": str(cap),
+                "coffee_linked_amount": str(used), "coffee_available_amount": str(available),
+                "coffee_purchase_links": [{"link_id": o["link_id"], "source_id": o["source_id"],
+                    "order_no": o["order_no"], "platform_code": o["platform_code"],
+                    "amount": str(Decimal(o["amount"] or "0"))} for o in active_orders]}
+    result = []
     for a in page:
-        i=invoice(db,a["invoice_id"])
-        lines=rows(db,select(InvoiceLine.item_name,InvoiceLine.tax_rate).where(InvoiceLine.invoice_id==i.id).order_by(InvoiceLine.line_no))
-        item_summary="；".join([x["item_name"] for x in lines if x["item_name"]]) or i.remark or "—"
-        tax_rates=sorted(set(str(x["tax_rate"]) for x in lines if x["tax_rate"] is not None))
-        view=allocation_view(db,a,red_blocked(i))
+        i = invoices[a["invoice_id"]]
+        lines = line_items.get(i.id, [])
+        item_summary = "；".join(name for name, _ in lines if name) or i.remark or "—"
+        tax_rates = sorted(set(str(rate) for _, rate in lines if rate is not None))
+        view = allocation_view(db, a, red_blocked(i), cache)
+        if i.id in coffee_views:
+            view.update(coffee_views[i.id])
         if coffee_sales_read_only:
             view["claim_status"] = "not_required"
-        refs=red_refs.get(i.id,[])
-        flushed=sum((x[1] for x in refs),Decimal("0"))
+        refs = red_refs.get(i.id, [])
+        flushed = sum((x[1] for x in refs), Decimal("0"))
         if i.is_red:
-            red_status,red_flushed="red",abs(Decimal(i.total_amount))
-        elif flushed<=Decimal("0"):
-            red_status,red_flushed="none",Decimal("0")
-        elif flushed>=Decimal(i.total_amount):
-            red_status,red_flushed="full",flushed
+            red_status, red_flushed = "red", abs(Decimal(i.total_amount))
+        elif flushed <= Decimal("0"):
+            red_status, red_flushed = "none", Decimal("0")
+        elif flushed >= Decimal(i.total_amount):
+            red_status, red_flushed = "full", flushed
         else:
-            red_status,red_flushed="partial",flushed
-        if i.entity_id not in entity_names:
-            ent=db.get(Entity,i.entity_id)
-            entity_names[i.entity_id]=ent.name if ent else f"主体 #{i.entity_id}"
-        # No whole invoice amount, other projects, or whole-file download link.
-        result.append({**view,"invoice_id":i.id,"invoice_no":i.invoice_no,"direction":i.direction,
-            "issue_date":i.issue_date,"counterparty_name":i.counterparty_name,"currency":i.currency_code,
-            "entity_id":i.entity_id,"entity_name":entity_names[i.entity_id],
-            "item_summary":item_summary,"tax_rates":tax_rates,
-            "assignment_status":view["classification_status"],
-            "tax_status":i.tax_status,"red_offset_status":red_status,
-            "red_flushed_amount":str(red_flushed),"red_offset_invoice_nos":[x[0] for x in refs],
-            "is_red":i.is_red,"original_invoice_no":i.original_invoice_no,"version":version(db,i.id)})
+            red_status, red_flushed = "partial", flushed
+        ov_aid = getattr(i, "accounting_account_id", None) if has_acc_col else None
+        ov_pair = acc_map.get(ov_aid) if ov_aid else None
+        je_info = je_map.get(i.journal_entry_id) if i.journal_entry_id else None
+        cloud_label, cloud_vref = _snap_label(snap_by_inv.get(i.id))
+        result.append({**view, "invoice_id": i.id, "invoice_no": i.invoice_no, "direction": i.direction,
+            "issue_date": i.issue_date, "counterparty_name": i.counterparty_name, "currency": i.currency_code,
+            "entity_id": i.entity_id, "entity_name": entity_names.get(i.entity_id, f"主体 #{i.entity_id}"),
+            "item_summary": item_summary, "tax_rates": tax_rates,
+            "assignment_status": view["classification_status"], "tax_status": i.tax_status,
+            "red_offset_status": red_status, "red_flushed_amount": str(red_flushed),
+            "red_offset_invoice_nos": [x[0] for x in refs], "is_red": i.is_red,
+            "original_invoice_no": i.original_invoice_no, "version": revision_map.get(i.id, 0),
+            "accounting_account_id": ov_aid,
+            "accounting_account_code": ov_pair[0] if ov_pair else None,
+            "accounting_account_name": ov_pair[1] if ov_pair else None,
+            "journal_entry_id": i.journal_entry_id,
+            "journal_entry_no": je_info[0] if je_info else None,
+            "journal_entry_status": je_info[1] if je_info else None,
+            "journal_entry_period_ym": je_info[2] if je_info else None,
+            "cloud_subject_label": cloud_label,
+            "cloud_voucher_ref": cloud_vref})
     return result
 
 
@@ -512,6 +796,7 @@ class CoffeePurchaseClaim(BaseModel):
     business_line_id:int
     allocation_id:int
     purchase_source_id:int
+    goods_receipt_id:int|None=None
     amount:str=Field(min_length=1,max_length=40)
     reason:str=Field(min_length=1,max_length=500)
 
@@ -531,20 +816,34 @@ def claim_coffee_purchase(p:CoffeePurchaseClaim,db:Session=Depends(get_db),u:Cur
     from app.modules.coffee.models import PurchaseSource, GoodsReceipt
     from app.modules.coffee.finance_recon_service import create_manual_finance_link
     from app.modules.coffee.schemas import FinanceLinkCreateRequest
-    source=db.get(PurchaseSource,p.purchase_source_id)
-    if not source or source.entity_id!=p.entity_id or not db.execute(select(GoodsReceipt.id).where(
-        GoodsReceipt.purchase_source_id==source.id,GoodsReceipt.entity_id==p.entity_id,GoodsReceipt.status=="posted")).first():
-        fail("PURCHASE_SOURCE_INVALID","请选择当前主体实际已入库的采购订单",422)
+    has_receipt = select(GoodsReceipt.id).where(
+        GoodsReceipt.purchase_source_id == PurchaseSource.id,
+        GoodsReceipt.entity_id == p.entity_id,
+        GoodsReceipt.po_id.is_(None),
+        GoodsReceipt.status.in_(("draft", "posted")),
+    ).exists()
+    source = db.scalar(
+        select(PurchaseSource).where(
+            PurchaseSource.id == p.purchase_source_id,
+            PurchaseSource.entity_id == p.entity_id,
+            has_receipt,
+        ).with_for_update()
+    )
+    if not source:
+        fail("PURCHASE_SOURCE_INVALID","请选择当前主体草稿或已入库的直接采购订单",422)
     # Amount is the absolute total for this order-invoice pair, not an additive request.
     # The same submission is therefore idempotent.
     try:
-        req=FinanceLinkCreateRequest(link_kind="invoice",target_id=inv.id,linked_amount=p.amount,
+        req=FinanceLinkCreateRequest(link_kind="invoice",target_id=inv.id,goods_receipt_id=p.goods_receipt_id,linked_amount=p.amount,
                                      match_basis=p.reason.strip())
     except (ValueError, AppError):
         fail("INVALID_AMOUNT","请输入有效的正数含税领取金额，精确到分",422)
-    rec=create_manual_finance_link(db,source,req,u,project_claim=True)
-    return {"ok":True,"link_id":rec.id,"allocation_id":p.allocation_id,"source_id":source.id,
-            "order_no":source.platform_order_no,"amount":rec.linked_amount}
+    source_id = source.id
+    order_no = source.platform_order_no
+    rec=create_manual_finance_link(db,source,req,u,project_claim=True,scope_verified=True,locked_invoice=inv,
+                                   source_locked=True)
+    return {"ok":True,"link_id":rec.id,"allocation_id":p.allocation_id,"source_id":source_id,
+            "order_no":order_no,"amount":rec.linked_amount}
 
 
 @router.get("/project/targets")
@@ -706,7 +1005,7 @@ def claim_batch_impl(p:Claim,db:Session,u:CurrentUser,*,cost_claim=False,commit=
     missing=[i for i in ids if i not in found]
     if missing: fail("ALLOC_NOT_FOUND","以下分配不存在或已撤回："+",".join(map(str,missing)),404)
 
-    claimed=[]; skipped=0; posted=[]
+    claimed=[]; skipped=0
     for a in locked:
         inv=invoice(db,a["invoice_id"],True)
         if inv.entity_id!=p.entity_id or a["business_line_id"]!=p.business_line_id:
@@ -787,6 +1086,101 @@ def target_expense_payers(target_id: int, entity_id: int, business_line_id: int,
     ensure_edit(db, u, project, "invoice")
     return [{"id": person.id, "name": person.display_name} for person in
             expense_payers(db, u, project.entity_id, project.business_line_id, project.id)]
+
+
+class DeskAssignment(BaseModel):
+    version: int = Field(ge=0)
+    business_line_id: int = Field(gt=0)
+    account_id: int = Field(gt=0)
+    target_id: int | None = Field(default=None, gt=0)
+
+
+@router.get("/finance/invoices/{invoice_id}/meetings")
+def desk_meetings(invoice_id: int, business_line_id: int, db: Session = Depends(get_db),
+                  u: CurrentUser = Depends(require_roles(*FINANCE))):
+    from app.modules.projects.models import ExhibitionProject, ExhibitionProjectSession, ExhibitionTargetLink
+    from app.modules.projects.router import ensure_edit
+    inv = invoice(db, invoice_id)
+    check_scope(db, u, inv.entity_id, business_line_id, True)
+    if active_line(db, business_line_id).code != "exhibition":
+        fail("TARGET_SCOPE", "请选择会务业务", 422)
+    query = (select(ExhibitionProject, targets.c.id)
+        .join_from(ExhibitionProject, ExhibitionTargetLink, ExhibitionTargetLink.project_id == ExhibitionProject.id)
+        .join(targets, targets.c.id == ExhibitionTargetLink.target_id)
+        .where(ExhibitionTargetLink.contract_id.is_(None), targets.c.active.is_(True),
+               targets.c.entity_id == inv.entity_id, targets.c.business_line_id == business_line_id,
+               ExhibitionProject.entity_id == inv.entity_id, ExhibitionProject.business_line_id == business_line_id,
+               ExhibitionProject.status.notin_(["archived","settled","cancelled"]))
+        .order_by(ExhibitionProject.id.desc()))
+    options = []
+    eligible = list(db.execute(query))
+    project_ids = [project.id for project, _ in eligible]
+    sessions = {}
+    if project_ids:
+        for session in db.scalars(select(ExhibitionProjectSession).where(
+                ExhibitionProjectSession.project_id.in_(project_ids)).order_by(ExhibitionProjectSession.id)):
+            sessions.setdefault(session.project_id, []).append(session)
+    def place(city, venue):
+        parts = list(dict.fromkeys(str(x or "").strip() for x in (city, venue) if str(x or "").strip()))
+        return " · ".join(parts)
+    for project, target_id in eligible:
+        try:
+            ensure_edit(db, u, project, "invoice")
+        except AppError as exc:
+            if exc.status_code != 403:
+                raise
+            continue
+        places = list(dict.fromkeys(x for x in [
+            place(project.city, project.venue),
+            *(place(row.city, row.venue) for row in sessions.get(project.id, []))
+        ] if x))
+        address = " / ".join(places)
+        options.append({"value":target_id, "label":f"{project.project_no} · {project.name} · {address or '地点未填写'}", "address":address})
+    return options
+
+
+@router.put("/finance/invoices/{invoice_id}/assignment")
+def save_desk_assignment(invoice_id: int, p: DeskAssignment, db: Session = Depends(get_db),
+                         u: CurrentUser = Depends(require_roles(*FINANCE))):
+    from app.modules.projects.router import InvoiceLinkIn, link_project_invoice_impl
+    from app.modules.projects.models import ExhibitionInvoiceLink
+    from app.modules.treasury.account_choices import save_choices
+    inv = invoice(db, invoice_id, True)
+    guard(db, inv, p.version)
+    guard_reimbursement(db, inv)
+    if inv.direction != "input" or inv.is_red:
+        fail("INVALID_INPUT", "仅支持正常取得发票", 422)
+    meeting = active_line(db, p.business_line_id).code == "exhibition"
+    if meeting != (p.target_id is not None):
+        fail("TARGET_SCOPE", "请核对业务和具体会议", 422)
+    assign_whole_invoice(db, inv, p.business_line_id, u)
+    if meeting:
+        project = meeting_for_target(db, u, p.target_id, inv.entity_id, p.business_line_id)
+        if project.status in {"archived","settled","cancelled"}:
+            fail("PROJECT_CLOSED", "会议已关闭")
+        part, = allocations(db, inv.id)
+        prior = classifications(db, part["id"])
+        if prior:
+            if len(prior) != 1 or prior[0]["target_id"] != p.target_id:
+                fail("CLAIM_CONFLICT", "原认领与所选项目不一致，请核对原认领")
+            claim_id = prior[0]["id"]
+            link = db.scalar(select(ExhibitionInvoiceLink).where(
+                ExhibitionInvoiceLink.claim_id == claim_id).with_for_update())
+            if link and (link.contract_id or link.expense_id):
+                fail("LINKED", "已有合同或支出明细，请从原单核对")
+        else:
+            result = claim_batch_impl(Claim(entity_id=inv.entity_id, business_line_id=p.business_line_id,
+                allocation_ids=[part["id"]], target_id=p.target_id, reason="发票处理认领会议"), db, u, commit=False)
+            if result["skipped"]:
+                fail("STALE_VERSION", "认领已变化，请刷新")
+            claim_id = result["invoices"][0]["claim_id"]
+            link = None
+        link_project_invoice_impl(project.id, claim_id, InvoiceLinkIn(account_id=p.account_id,
+            note=link.note if link else "发票处理认领会议"), db, u, commit=False)
+    if version(db, inv.id) == p.version:
+        bump(db, inv.id, p.version)
+    # save_choices performs the only commit, including the claim and both audit records.
+    return save_choices(db, "invoice", [inv.id], p.account_id, u)
 
 
 @router.post("/project/contract-claims")
@@ -897,7 +1291,7 @@ def release_claim(allocation_id:int,p:Release,db:Session=Depends(get_db),u:Curre
 @router.post("/project/claims/{claim_id}/target")
 def change_claim_target(claim_id:int,p:ChangeClaimTarget,db:Session=Depends(get_db),u:CurrentUser=Depends(get_current_user)):
     """Move one whole active meeting claim while retaining its audit history."""
-    from app.modules.projects.models import ExhibitionInvoiceLink, ExhibitionProject, ExhibitionTargetLink
+    from app.modules.projects.models import ExhibitionInvoiceLink, ExhibitionProject
     from app.modules.projects.router import ensure_edit, expense_payment_intent
     from app.modules.projects.cost_claims import check_target_access
     from app.modules.ledger.models import Account
@@ -1079,7 +1473,7 @@ def set_membership(p:Membership,db:Session=Depends(get_db),u:CurrentUser=Depends
     invalidate_cache("scopes:")
     return {"ok":True}
 
-SCOPES_CACHE_TTL_SECONDS = 30.0
+SCOPES_CACHE_TTL_SECONDS = 120.0
 
 @router.get("/project/scopes")
 def my_scopes(db:Session=Depends(get_db),u:CurrentUser=Depends(get_current_user)):
@@ -1098,3 +1492,91 @@ def capabilities(u:CurrentUser=Depends(get_current_user)):
     from dataclasses import asdict
     from .module_contracts import MODULES
     return [asdict(m) for m in MODULES]
+
+@router.post("/finance/invoices/{invoice_id}/draft")
+def invoice_expense_draft(invoice_id: int, options: invoice_drafts.DraftOptions,
+                          db: Session = Depends(get_db), u: CurrentUser = Depends(require_roles(*FINANCE))):
+    from app.modules.ledger.models import JournalEntry
+    from app.modules.ledger.service import create_journal_entry
+    inv = invoice(db, invoice_id, lock=True)
+    if inv.direction != "input":
+        fail("INPUT_ONLY", "只支持取得发票")
+    if inv.journal_entry_id:
+        journal = db.get(JournalEntry, inv.journal_entry_id)
+        if not journal or journal.entity_id != inv.entity_id:
+            fail("INVALID_LINK", "请核对原凭证关联")
+        result = {"entry": journal.entry_no, "status": journal.status}
+        if getattr(journal,"source_type",None) == invoice_drafts.SOURCE and (journal.source_id or "").startswith("batch-"):
+            result["sources"] = invoice_batch.trace(db, journal)["sources"]
+        if journal.status == "posted" and journal.source_type == invoice_drafts.SOURCE:
+            result["payable"] = invoice_drafts.payable_view(db, inv, journal)
+        return result
+    from app.modules.ledger.models import Account
+    selected_account = db.get(Account, options.account_id) if options.account_id else None
+    expense_selected = bool(selected_account and getattr(selected_account, "category", None) == "expense")
+    if not options.prepare_purchase and not expense_selected and any(active_line(db, a["business_line_id"]).code == "coffee" for a in allocations(db, inv.id)):
+        return {"coffee": invoice_drafts.coffee_entries(db, inv)}
+    guard(db, inv, options.version)
+    receipts = []
+    payload = invoice_drafts.build(db, inv, options, receipts)
+    preview = payload.model_dump(mode="json")
+    if not options.confirm:
+        return {"preview": preview}
+    if options.preview != preview:
+        fail("STALE_PREVIEW", "制单内容已变化，请重新预览")
+    if db.scalar(select(JournalEntry.id).where(JournalEntry.idempotency_key == payload.idempotency_key)):
+        fail("EXISTING_ENTRY", "已有同源凭证，请核对关联")
+    entry = create_journal_entry(db, payload, u, auto_post=False, commit=False)
+    inv.journal_entry_id = entry.id
+    for receipt in receipts:
+        receipt.journal_entry_id = entry.id
+    result = {"entry": entry.entry_no, "status": entry.status}
+    db.commit()
+    return result
+
+
+@router.post("/finance/invoices/{invoice_id}/settlement/{tx_id}")
+def request_invoice_settlement(invoice_id: int, tx_id: int, db: Session = Depends(get_db),
+                               u: CurrentUser = Depends(require_roles(*FINANCE))):
+    from app.modules.ledger.models import JournalEntry, SubledgerItem
+    from app.modules.treasury.models import BankTransaction
+    from app.modules.treasury.schemas import BankTxClaimRequest
+    from app.modules.treasury.service import claim_bank_transaction
+    inv = invoice(db, invoice_id, lock=True)
+    journal = db.get(JournalEntry, inv.journal_entry_id) if inv.journal_entry_id else None
+    invoice_drafts.check(journal and journal.entity_id == inv.entity_id and journal.status == "posted"
+                         and journal.source_type == invoice_drafts.SOURCE and (journal.source_id == str(inv.id) or journal.source_id.startswith("batch-"))
+                         and inv.tax_status != "void" and not inv.is_red, "发票或原凭证状态已变化")
+    invoice_drafts.check(not db.scalar(select(Invoice.id).where(Invoice.original_invoice_id == inv.id,
+                         Invoice.is_red, Invoice.tax_status != "void").limit(1)), "发票存在红冲，请核对未付余额")
+    tx = db.scalar(select(BankTransaction).where(BankTransaction.entity_id == inv.entity_id,
+                   BankTransaction.id == tx_id).with_for_update())
+    invoice_drafts.check(tx, "流水不存在或主体不符")
+    item = db.scalar(select(SubledgerItem).where(SubledgerItem.entity_id == inv.entity_id,
+                     SubledgerItem.journal_entry_id == journal.id, SubledgerItem.source_id == str(inv.id),
+                     SubledgerItem.source_type == invoice_drafts.SOURCE, SubledgerItem.item_type.in_(("ap","employee_ap"))).with_for_update())
+    invoice_drafts.check(item, "未找到应付子账")
+    view = invoice_drafts.payable_view(db, inv, journal)
+    invoice_drafts.check(view and view["id"] == item.id and any(x["id"] == tx.id for x in view["candidates"]),
+                         "流水已被处理或不再匹配，请刷新后重试")
+    return claim_bank_transaction(db, tx.id, BankTxClaimRequest(
+        accounting_mode="subledger", subledger_item_id=item.id, business_line_id=item.business_line_id,
+        note=f"发票 {inv.invoice_no} 核销应付 {item.item_no}"), u)
+
+
+@router.post("/finance/input-batch")
+def input_batch(options: invoice_batch.Batch, db: Session = Depends(get_db),
+                u: CurrentUser = Depends(require_roles(*FINANCE))):
+    return invoice_batch.draft(db, options, u)
+
+
+@router.get("/finance/input-details/{invoice_id}")
+def input_details(invoice_id: int, db: Session = Depends(get_db),
+                  u: CurrentUser = Depends(require_roles(*FINANCE))):
+    from app.modules.treasury.models import BankTransaction as Tx
+    inv = invoice(db, invoice_id)
+    txs = db.scalars(select(Tx).where(Tx.entity_id == inv.entity_id, Tx.direction == "out",
+        Tx.period_ym == inv.period_ym, Tx.tx_date >= inv.issue_date, Tx.claim_status == "unclaimed",
+        Tx.amount <= inv.total_amount, Tx.currency_code == "CNY").order_by(Tx.tx_date.desc()))
+    return {"items":invoice_batch.details(db,inv), "projects":invoice_batch.project_options(db,inv,u), "bank":[{"value":t.id,
+            "label":f"{t.tx_date} {t.counterparty_raw} ¥{t.amount:.2f} {t.source_key}"} for t in txs]}

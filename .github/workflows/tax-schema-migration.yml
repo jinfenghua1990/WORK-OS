@@ -1,7 +1,9 @@
-name: Apply tax schema migration
+name: Apply tax schema migration (legacy manual only)
 on:
-  push:
-    branches: [codex/tax-schema-migration]
+  workflow_dispatch:
+concurrency:
+  group: work-os-production
+  cancel-in-progress: false
 permissions:
   contents: read
 jobs:

@@ -67,39 +67,71 @@ export default function InvoiceTasks({finance}:{finance:boolean}){
  const failed=jobs.filter(j=>j.state==="error").length;
  useEffect(()=>{
    let active=true,timer=0;
+   const clearTimer=()=>{if(timer){window.clearTimeout(timer);timer=0}};
    async function check(){
+     clearTimer();
+     if(!active)return;
+     if(document.visibilityState==="hidden"){ schedule(); return; }
      try{
        const localOk=isLocalQueueAvailable();
-       const requests=["input","output"].map(async dir=>{
-         if(!finance)return [];
-         const response=await queueRequest(dir);
-         if(!response.ok)throw Error();
-         return (await response.json() as Job[]).map((j):Job=>({...j,kind:dir==="input"?"取得发票":"开具发票",_grp:"invoice",_key:dir}));
-       });
-       const extra=localOk?["bank_statement","sales_ledger"].map(async kind=>{
-         const response=await importQueueRequest(kind as "bank_statement"|"sales_ledger");
-         if(!response.ok)throw Error();
-         return (await response.json() as Job[]).map((j):Job=>({...j,kind:kind==="bank_statement"?"银行流水":"销售单",_grp:"import",_key:kind}));
-       }):[Promise.resolve([] as Job[]),Promise.resolve([] as Job[])];
-       const structured=localOk?(async()=>{
-         const response=await structuredRequest("all");
-         if(!response.ok)throw Error();
-         return (await response.json() as Array<Job&{kind:StructuredKind}>)
-           .map((j):Job=>({...j,kind:structuredNames[j.kind]??j.kind,_grp:"structured",_key:j.kind}));
-       })():Promise.resolve([] as Job[]);
-       const results=await Promise.allSettled([...requests,...extra,structured]);
+       const steps: Array<[() => Promise<Job[]>, string[]]> = [];
+       if(finance){
+         steps.push([async()=>{
+           const response=await queueRequest("input");
+           if(!response.ok)throw Error();
+           return (await response.json() as Job[]).map((j):Job=>({...j,kind:"取得发票",_grp:"invoice",_key:"input"}));
+         }, ["取得发票"]]);
+         steps.push([async()=>{
+           const response=await queueRequest("output");
+           if(!response.ok)throw Error();
+           return (await response.json() as Job[]).map((j):Job=>({...j,kind:"开具发票",_grp:"invoice",_key:"output"}));
+         }, ["开具发票"]]);
+       } else {
+         steps.push([async()=>[], ["取得发票"]], [async()=>[], ["开具发票"]]);
+       }
+       if(localOk){
+         for (const [kind, label] of [["bank_statement", "银行流水"], ["sales_ledger", "销售单"]] as const) {
+           steps.push([async()=>{
+             const response=await importQueueRequest(kind);
+             if(!response.ok)throw Error();
+             return (await response.json() as Job[]).map((j):Job=>({...j,kind:label,_grp:"import",_key:kind}));
+           }, [label]]);
+         }
+         steps.push([async()=>{
+           const response=await structuredRequest("all");
+           if(!response.ok)throw Error();
+           return (await response.json() as Array<Job&{kind:StructuredKind}>)
+             .map((j):Job=>({...j,kind:structuredNames[j.kind]??j.kind,_grp:"structured",_key:j.kind}));
+         }, Object.values(structuredNames)]);
+       } else {
+         steps.push([async()=>[], ["取得发票"]], [async()=>[], ["开具发票"]], [async()=>[], ["银行流水"]], [async()=>[], ["销售单"]], [async()=>[], Object.values(structuredNames)]);
+       }
+       const results: PromiseSettledResult<Job[]>[] = [];
+       for(const [run] of steps){
+         if(!active)return;
+         try{results.push({status:"fulfilled",value:await run()})}
+         catch(error){results.push({status:"rejected",reason:error})}
+       }
        if(!active)return;
        const groups=results.filter((r):r is PromiseFulfilledResult<Job[]>=>r.status==="fulfilled").map(r=>r.value);
-       const names=[["取得发票"],["开具发票"],["银行流水"],["销售单"],Object.values(structuredNames)];
+       const names=steps.map(([,labels])=>labels);
        const refreshed=new Set(results.flatMap((r,i)=>r.status==="fulfilled"?names[i]:[]));
        if(groups.length)setJobs(old=>[...old.filter(j=>!refreshed.has(j.kind)),...groups.flat()].sort((a,b)=>b.id-a.id));
        setOffline(results.some(r=>r.status==="rejected"));
        if(groups.length===results.length&&pending&&!groups.flat().some(j=>["running","queued"].includes(j.state)))window.dispatchEvent(new Event("invoice:finished"));
      }catch{if(active)setOffline(true)}
-     if(active)timer=window.setTimeout(check,pending||open?15000:45000);
+     schedule();
    }
+   function schedule(){
+     clearTimer();
+     if(active)timer=window.setTimeout(()=>{timer=0;void check()},pending||open?15000:45000);
+   }
+   const onVisibility=()=>{
+     if(document.visibilityState==="visible"){clearTimer();void check()}
+   };
+   document.addEventListener("visibilitychange",onVisibility);
    void check();
-   return ()=>{active=false;clearTimeout(timer)};
+   return ()=>{active=false;clearTimer();document.removeEventListener("visibilitychange",onVisibility)};
  },[tick,pending,open,finance]);
  const removeOne=async(j:Job)=>{
    try{

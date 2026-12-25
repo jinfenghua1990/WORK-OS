@@ -4,7 +4,8 @@ import os
 from sqlalchemy import select
 
 from app.core.config import get_settings
-from app.core.deployment_targets import APPROVED_SUPABASE_PROJECTS, supabase_url
+from app.core.deployment_targets import (APPROVED_SUPABASE_PROJECTS, WORKOS_SUPABASE_SINGLE_REF,
+                                         single_database_runtime, supabase_url)
 from app.core.errors import AppError
 from app.core.storage import get_storage_backend
 from app.modules.evidence.models import EvidenceFile, ImportBatch
@@ -37,10 +38,16 @@ def resume(db, storage, file_id):
 
 def main():
     cfg = get_settings()
-    if cfg.app_env != "production" or not cfg.raw_db_enabled or cfg.r2_bucket != "work-os-production":
+    if cfg.app_env != "production" or cfg.r2_bucket != "work-os-production":
         raise ValueError("Invalid target")
-    supabase_url(cfg.database_url, APPROVED_SUPABASE_PROJECTS[0])
-    supabase_url(cfg.raw_database_url, APPROVED_SUPABASE_PROJECTS[1])
+    if cfg.raw_db_enabled:
+        supabase_url(cfg.database_url, APPROVED_SUPABASE_PROJECTS[0])
+        supabase_url(cfg.raw_database_url, APPROVED_SUPABASE_PROJECTS[1])
+    elif single_database_runtime(cfg):
+        # Original rows live inline in the approved single business database.
+        supabase_url(cfg.database_url, WORKOS_SUPABASE_SINGLE_REF)
+    else:
+        raise ValueError("Invalid target")
     from app.core.database import SessionLocal
     with SessionLocal() as db:
         batch = resume(db, get_storage_backend(cfg), int(os.environ["FILE_ID"]))

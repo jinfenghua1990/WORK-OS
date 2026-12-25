@@ -7,6 +7,7 @@ from decimal import Decimal
 from sqlalchemy import case, func, or_, select
 from sqlalchemy.orm import Session
 
+from app.core.cache import get_or_set
 from app.core.errors import AppError
 from app.core.precision import parse_decimal, quantize_money, quantize_price, quantize_qty
 from app.modules.evidence.models import EvidenceFile
@@ -15,7 +16,11 @@ from app.modules.foundation.models import Party, Uom
 from app.modules.foundation.service import write_audit_log
 
 from . import service as inventory
-from .finance_recon_service import build_reconciliation_detail, run_conservative_auto_match
+from .finance_recon_service import (
+    build_reconciliation_detail,
+    build_reconciliation_summaries_batch,
+    run_conservative_auto_match,
+)
 from .models import (
     CoffeePurchaseFinanceLink,
     FifoConsumption,
@@ -25,6 +30,7 @@ from .models import (
     InventoryLot,
     InventoryMovement,
     Item,
+    PackagingBom,
     PurchaseSource,
     Warehouse,
 )
@@ -34,6 +40,9 @@ from .schemas import (
     DirectGoodsReceiptListOut,
     DirectGoodsReceiptOut,
     DirectGoodsReceiptUpdateRequest,
+    DirectGoodsReceiptSplitRequest,
+    DirectReceiptPackagingOut,
+    DirectReceiptPackagingRequirementOut,
     InventoryBalanceRowOut,
     InventoryIssueCreateRequest,
     InventoryIssueOut,
@@ -70,8 +79,22 @@ def _next_doc_no(db: Session, prefix: str, ref_date: date, model_cls: type, attr
     return f"{head}{seq:04d}"
 
 
+REFERENCE_CACHE_TTL_SECONDS = 300.0
+
+
 def _uom_map(db: Session) -> dict[str, int]:
-    return {u.code: u.decimal_places for u in db.execute(select(Uom)).scalars().all()}
+    # 远程库单次往返约 250ms，计量单位几乎不变，短 TTL 缓存避免每次请求都往返一次。
+    def load() -> dict[str, int]:
+        return {u.code: u.decimal_places for u in db.execute(select(Uom)).scalars().all()}
+
+    return dict(get_or_set("coffee:uom_decimals", REFERENCE_CACHE_TTL_SECONDS, load))
+
+
+def _warehouse_names(db: Session) -> dict[int, str]:
+    def load() -> dict[int, str]:
+        return {w.id: w.name for w in db.execute(select(Warehouse)).scalars().all()}
+
+    return dict(get_or_set("coffee:warehouse_names", REFERENCE_CACHE_TTL_SECONDS, load))
 
 
 def _check_evidence_ids(db: Session, ids: list[int], entity_id: int) -> list[int]:
@@ -216,6 +239,9 @@ def create_direct_goods_receipt(
     db: Session,
     payload: DirectGoodsReceiptCreateRequest,
     actor: CurrentUser,
+    *,
+    commit: bool = True,
+    auto_match: bool = True,
 ) -> DirectGoodsReceiptOut:
     wh = db.get(Warehouse, payload.warehouse_id)
     if not wh or wh.entity_id != payload.entity_id or not wh.is_active:
@@ -267,7 +293,8 @@ def create_direct_goods_receipt(
             )
         )
 
-    run_conservative_auto_match(db, src, actor.id)
+    if auto_match:
+        run_conservative_auto_match(db, src, actor.id)
     write_audit_log(
         db,
         actor_user_id=actor.id,
@@ -283,7 +310,10 @@ def create_direct_goods_receipt(
         },
         ip_address=actor.ip_address,
     )
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     return serialize_direct_goods_receipts(db, [gr], actor=actor)[0]
 
 
@@ -297,6 +327,7 @@ def update_direct_goods_receipt(
     receipt_id: int,
     payload: DirectGoodsReceiptUpdateRequest,
     actor: CurrentUser,
+    *, commit: bool = True,
 ) -> DirectGoodsReceiptOut:
     gr = db.execute(
         select(GoodsReceipt).where(GoodsReceipt.id == receipt_id).with_for_update()
@@ -304,16 +335,22 @@ def update_direct_goods_receipt(
     if not gr:
         raise AppError("RECEIPT_NOT_FOUND", "入库单不存在", status_code=404)
     require_direct_receipt(gr)
-    if gr.status in ("posted", "reversed") and payload.model_fields_set == {"note"}:
-        before = {"note": gr.note}
-        if payload.note is not None:
+    if gr.status in ("posted", "reversed") and payload.model_fields_set <= {"note", "order_date"}:
+        src = db.get(PurchaseSource, gr.purchase_source_id) if gr.purchase_source_id else None
+        if "order_date" in payload.model_fields_set and src is None:
+            raise AppError("SOURCE_NOT_FOUND", "采购来源不存在，无法修改下单日期", status_code=409)
+        before = {"note": gr.note, "order_date": src.order_date if src else None}
+        if "note" in payload.model_fields_set and payload.note is not None:
             gr.note = payload.note.strip()
+        if "order_date" in payload.model_fields_set:
+            src.order_date = payload.order_date
         write_audit_log(db, actor_user_id=actor.id, actor_username=actor.username,
                         action="coffee.goods_receipt.update_metadata", resource_type="goods_receipt",
                         resource_id=gr.id, before_snapshot=before,
-                        after_snapshot={"note": gr.note},
+                        after_snapshot={"note": gr.note, "order_date": src.order_date if src else None},
                         ip_address=actor.ip_address)
-        db.commit()
+        if commit: db.commit()
+        else: db.flush()
         return serialize_direct_goods_receipts(db, [gr], actor=actor)[0]
     if gr.status != "draft":
         raise AppError("RECEIPT_NOT_DRAFT", "仅草稿状态入库单允许编辑；已入库单据请使用冲销", status_code=409)
@@ -339,7 +376,16 @@ def update_direct_goods_receipt(
     if payload.note is not None:
         gr.note = payload.note.strip()
     if payload.source is not None:
+        original_source_id = gr.purchase_source_id
         src, _ = get_or_create_purchase_source(db, entity_id=gr.entity_id, src_in=payload.source, actor=actor)
+        if src.id == original_source_id and "order_date" in payload.source.model_fields_set:
+            previous_order_date = src.order_date
+            if previous_order_date != payload.source.order_date:
+                src.order_date = payload.source.order_date
+                write_audit_log(db, actor_user_id=actor.id, actor_username=actor.username,
+                                action="coffee.purchase_source.order_date.correct", resource_type="purchase_source",
+                                resource_id=src.id, before_snapshot={"order_date": previous_order_date},
+                                after_snapshot={"order_date": src.order_date}, ip_address=actor.ip_address)
         gr.purchase_source_id = src.id
     if payload.lines is not None:
         if not payload.lines:
@@ -378,8 +424,285 @@ def update_direct_goods_receipt(
         after_snapshot={"receipt_no": gr.receipt_no},
         ip_address=actor.ip_address,
     )
-    db.commit()
+    if commit: db.commit()
+    else: db.flush()
     return serialize_direct_goods_receipts(db, [gr], actor=actor)[0]
+
+
+def split_direct_goods_receipt(db: Session, receipt_id: int, payload: DirectGoodsReceiptSplitRequest, actor: CurrentUser) -> list[DirectGoodsReceiptOut]:
+    """Split a draft without posting stock or duplicating its purchase source."""
+    gr = db.execute(select(GoodsReceipt).where(GoodsReceipt.id == receipt_id).with_for_update()).scalar_one_or_none()
+    if not gr:
+        raise AppError("RECEIPT_NOT_FOUND", "入库单不存在", status_code=404)
+    require_direct_receipt(gr)
+    if gr.status != "draft":
+        raise AppError("RECEIPT_NOT_DRAFT", "仅草稿入库单可以拆分", status_code=409)
+    lines = db.scalars(select(GoodsReceiptLine).where(GoodsReceiptLine.receipt_id == gr.id).order_by(GoodsReceiptLine.line_no).with_for_update()).all()
+    requested = {part.line_id: part.qty for part in payload.lines}
+    if len(requested) != len(payload.lines):
+        raise AppError("INVALID_SPLIT_LINES", "拆分明细重复", status_code=400)
+    if set(requested) != {line.id for line in lines}:
+        raise AppError("RECEIPT_CHANGED", "单据明细已变化，请刷新后重新拆分", status_code=409)
+    expected = {part.line_id: part.expected_qty for part in payload.lines}
+    if any(line.id in expected and expected[line.id] != line.qty_received for line in lines):
+        raise AppError("RECEIPT_CHANGED", "单据数量已变化，请刷新后重新拆分", status_code=409)
+    units = _uom_map(db)
+    plan = []
+    for line in lines:
+        qty = requested.get(line.id, Decimal("0"))
+        precision = units.get(line.uom_code, 0)
+        if qty < 0 or qty > line.qty_received or quantize_qty(qty, decimal_places=precision) != qty:
+            raise AppError("INVALID_SPLIT_QTY", f"SKU {line.sku_snapshot} 的拆分数量无效或超出原数量", status_code=400)
+        if qty:
+            plan.append((line, qty))
+    if not plan or all(requested.get(line.id, Decimal("0")) == line.qty_received for line in lines):
+        raise AppError("INVALID_SPLIT_QTY", "拆分后原单和新单都必须至少保留一项商品", status_code=400)
+    new = GoodsReceipt(receipt_no=_next_doc_no(db, "GR", gr.receipt_date, GoodsReceipt, "receipt_no"),
+        erp_receipt_no=None, entity_id=gr.entity_id, po_id=None, purchase_source_id=gr.purchase_source_id,
+        warehouse_id=gr.warehouse_id, receipt_date=gr.receipt_date, period_ym=gr.period_ym, status="draft",
+        evidence_file_id=gr.evidence_file_id, evidence_file_ids=list(gr.evidence_file_ids or []),
+        note=gr.note, created_by=actor.id)
+    db.add(new); db.flush()
+    details = []
+    for index, (line, qty) in enumerate(plan, 1):
+        old_qty, old_amount = line.qty_received, line.line_cost_total
+        split_amount = old_amount if qty == old_qty else quantize_money(old_amount * qty / old_qty, minor_unit=4)
+        db.add(GoodsReceiptLine(receipt_id=new.id, line_no=index, po_line_id=None, item_id=line.item_id,
+            sku_snapshot=line.sku_snapshot, product_name_snapshot=line.product_name_snapshot,
+            inventory_type_snapshot=line.inventory_type_snapshot, uom_code=line.uom_code,
+            qty_received=qty, unit_cost=line.unit_cost, line_cost_total=split_amount, note=line.note))
+        details.append({"line_id": line.id, "sku": line.sku_snapshot, "original_qty": str(old_qty),
+                        "split_qty": str(qty), "original_amount": str(old_amount), "split_amount": str(split_amount)})
+        if qty == old_qty:
+            db.delete(line)
+        else:
+            line.qty_received = old_qty - qty
+            line.line_cost_total = old_amount - split_amount
+    write_audit_log(db, actor_user_id=actor.id, actor_username=actor.username,
+        action="coffee.goods_receipt.split_draft", resource_type="goods_receipt", resource_id=gr.id,
+        after_snapshot={"original_receipt_no": gr.receipt_no, "new_receipt_no": new.receipt_no,
+                        "new_receipt_id": new.id, "lines": details}, ip_address=actor.ip_address)
+    db.flush()
+    result = serialize_direct_goods_receipts(db, [gr, new], actor=actor)
+    db.commit()
+    return result
+
+
+def _build_packaging_requirements(
+    db: Session,
+    gr: GoodsReceipt,
+    lines: list[GoodsReceiptLine],
+    items: dict[int, Item],
+    uom_map: dict[str, int],
+    *,
+    packaging_warehouse_id: int | None = None,
+    include_same_receipt_consumables: bool = False,
+) -> list[DirectReceiptPackagingRequirementOut]:
+    finished_ids = [
+        ln.item_id for ln in lines
+        if ln.item_id in items and items[ln.item_id].item_type == "finished"
+    ]
+    if not finished_ids:
+        return []
+    bom_rows = db.execute(
+        select(PackagingBom, Item)
+        .outerjoin(Item, Item.id == PackagingBom.consumable_item_id)
+        .where(PackagingBom.finished_item_id.in_(set(finished_ids)), PackagingBom.is_active.is_(True))
+        .order_by(PackagingBom.finished_item_id, PackagingBom.consumable_item_id)
+    ).all()
+    boms_by_fin: dict[int, list[tuple[PackagingBom, Item | None]]] = {}
+    for bom, con in bom_rows:
+        boms_by_fin.setdefault(bom.finished_item_id, []).append((bom, con))
+    if not boms_by_fin:
+        return []
+
+    same_receipt_con_qty: dict[tuple[int, int], Decimal] = {}
+    if include_same_receipt_consumables:
+        for ln in lines:
+            it = items.get(ln.item_id)
+            if it and it.item_type == "consumable":
+                dp = uom_map.get(it.uom_code, 0)
+                q = quantize_qty(ln.qty_received, decimal_places=dp)
+                key = (gr.warehouse_id, it.id)
+                same_receipt_con_qty[key] = same_receipt_con_qty.get(key, Decimal("0")) + q
+
+    agg: dict[tuple[int | None, int], dict] = {}
+    for ln in lines:
+        fin = items.get(ln.item_id)
+        if not fin or fin.item_type != "finished":
+            continue
+        for bom, con in boms_by_fin.get(fin.id, []):
+            if not con:
+                continue
+            con_dec = uom_map.get(con.uom_code, 0)
+            need = quantize_qty(Decimal(ln.qty_received) * Decimal(bom.qty_per_unit), decimal_places=con_dec)
+            if need <= Decimal("0"):
+                continue
+            wh_id = con.logical_warehouse_id if packaging_warehouse_id is None else packaging_warehouse_id
+            key = (wh_id, con.id)
+            entry = agg.get(key)
+            if entry is None:
+                entry = {
+                    "con": con,
+                    "wh_id": wh_id,
+                    "need": Decimal("0"),
+                    "finished_skus": [],
+                }
+                agg[key] = entry
+            entry["need"] += need
+            if fin.sku_code not in entry["finished_skus"]:
+                entry["finished_skus"].append(fin.sku_code)
+
+    wh_ids = sorted({wh_id for wh_id, _ in agg if wh_id is not None})
+    con_ids_in_agg = sorted({con_id for wh_id, con_id in agg if wh_id is not None})
+    lot_stats: dict[tuple[int, int], tuple[Decimal, Decimal]] = {}
+    if wh_ids and con_ids_in_agg:
+        for wh_id, item_id, avail_date, total_avail in db.execute(
+            select(
+                InventoryLot.warehouse_id,
+                InventoryLot.item_id,
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (InventoryLot.receipt_date <= gr.receipt_date, InventoryLot.remaining_qty),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("avail_on_date"),
+                func.coalesce(func.sum(InventoryLot.remaining_qty), 0).label("total_avail"),
+            )
+            .where(
+                InventoryLot.entity_id == gr.entity_id,
+                InventoryLot.warehouse_id.in_(wh_ids),
+                InventoryLot.item_id.in_(con_ids_in_agg),
+                InventoryLot.remaining_qty > 0,
+            )
+            .group_by(InventoryLot.warehouse_id, InventoryLot.item_id)
+        ).all():
+            lot_stats[(int(wh_id), int(item_id))] = (
+                Decimal(avail_date or 0),
+                Decimal(total_avail or 0),
+            )
+    wh_names = _warehouse_names(db) if wh_ids else {}
+
+    out: list[DirectReceiptPackagingRequirementOut] = []
+    for (wh_id, con_id), entry in sorted(agg.items(), key=lambda kv: (kv[1]["con"].sku_code, kv[0][0] or 0)):
+        con: Item = entry["con"]
+        con_dec = uom_map.get(con.uom_code, 0)
+        req_qty = quantize_qty(entry["need"], decimal_places=con_dec)
+        if wh_id is None:
+            out.append(
+                DirectReceiptPackagingRequirementOut(
+                    consumable_item_id=con.id,
+                    sku_code=con.sku_code,
+                    item_name=con.name,
+                    warehouse_id=None,
+                    warehouse_name="",
+                    uom_code=con.uom_code,
+                    required_qty=str(req_qty),
+                    available_on_date=str(quantize_qty(Decimal("0"), decimal_places=con_dec)),
+                    total_on_hand=str(quantize_qty(Decimal("0"), decimal_places=con_dec)),
+                    shortage_qty=str(req_qty),
+                    date_mismatch=False,
+                    warehouse_unassigned=True,
+                    finished_skus=entry["finished_skus"],
+                )
+            )
+            continue
+
+        base_avail, base_total = lot_stats.get((wh_id, con.id), (Decimal("0"), Decimal("0")))
+        same_extra = same_receipt_con_qty.get((wh_id, con.id), Decimal("0"))
+        avail_on_date = base_avail + same_extra
+        total_avail = base_total + same_extra
+
+        avail_on_date = quantize_qty(avail_on_date, decimal_places=con_dec)
+        total_avail = quantize_qty(total_avail, decimal_places=con_dec)
+        shortage = quantize_qty(max(Decimal("0"), req_qty - avail_on_date), decimal_places=con_dec)
+        date_mismatch = shortage > Decimal("0") and total_avail >= req_qty
+        out.append(
+            DirectReceiptPackagingRequirementOut(
+                consumable_item_id=con.id,
+                sku_code=con.sku_code,
+                item_name=con.name,
+                warehouse_id=wh_id,
+                warehouse_name=wh_names.get(wh_id, f"仓库 #{wh_id}"),
+                uom_code=con.uom_code,
+                required_qty=str(req_qty),
+                available_on_date=str(avail_on_date),
+                total_on_hand=str(total_avail),
+                shortage_qty=str(shortage),
+                date_mismatch=date_mismatch,
+                warehouse_unassigned=False,
+                finished_skus=entry["finished_skus"],
+            )
+        )
+    return out
+
+
+def get_direct_receipt_packaging(
+    db: Session,
+    receipt_id: int,
+    *,
+    packaging_warehouse_id: int | None = None,
+) -> DirectReceiptPackagingOut:
+    gr = db.get(GoodsReceipt, receipt_id)
+    if not gr:
+        raise AppError("RECEIPT_NOT_FOUND", "入库单不存在", status_code=404)
+    require_direct_receipt(gr)
+    line_rows = db.execute(
+        select(GoodsReceiptLine, Item)
+        .outerjoin(Item, Item.id == GoodsReceiptLine.item_id)
+        .where(GoodsReceiptLine.receipt_id == gr.id)
+        .order_by(GoodsReceiptLine.line_no)
+    ).all()
+    lines = [ln for ln, _ in line_rows]
+    items: dict[int, Item] = {}
+    for _, item in line_rows:
+        if item is not None:
+            items[item.id] = item
+    uom_map = _uom_map(db)
+
+    reqs = _build_packaging_requirements(
+        db, gr, lines, items, uom_map,
+        packaging_warehouse_id=packaging_warehouse_id,
+        include_same_receipt_consumables=(gr.status == "draft"),
+    )
+    pkg_mv_ids = list(
+        db.scalars(
+            select(InventoryMovement.id).where(
+                InventoryMovement.entity_id == gr.entity_id,
+                InventoryMovement.source_type == "goods_receipt",
+                InventoryMovement.source_id == str(gr.id),
+                InventoryMovement.movement_type == "packaging_use",
+            )
+        ).all()
+    )
+    linked_issues_rows = (
+        list(
+            db.scalars(
+                select(InventoryIssue)
+                .where(InventoryIssue.movement_id.in_(pkg_mv_ids))
+                .order_by(InventoryIssue.id)
+            ).all()
+        )
+        if pkg_mv_ids
+        else []
+    )
+    ready = (
+        all(Decimal(r.shortage_qty) <= Decimal("0") and not r.warehouse_unassigned for r in reqs)
+        if gr.status == "draft"
+        else True
+    )
+    return DirectReceiptPackagingOut(
+        receipt_id=gr.id,
+        receipt_no=gr.receipt_no,
+        receipt_date=gr.receipt_date,
+        status=gr.status,
+        ready_to_confirm=ready,
+        requirements=reqs,
+        linked_issues=serialize_inventory_issues(db, linked_issues_rows),
+    )
 
 
 def confirm_direct_goods_receipt(db: Session, receipt_id: int, actor: CurrentUser, *, commit: bool = True, packaging_warehouse_id: int | None = None) -> DirectGoodsReceiptOut:
@@ -426,7 +749,47 @@ def confirm_direct_goods_receipt(db: Session, receipt_id: int, actor: CurrentUse
         if qty_rec <= Decimal("0"):
             raise AppError("INVALID_QTY", f"SKU {it.sku_code} 实收数量必须大于 0", status_code=400)
 
-        idem_key = f"gr_in:{gr.id}:{ln.id}"
+    # Pre-check all required consumables across the entire receipt before mutating inventory
+    pkg_reqs = _build_packaging_requirements(
+        db, gr, lines, items, uom_map,
+        packaging_warehouse_id=packaging_warehouse_id,
+        include_same_receipt_consumables=True,
+    )
+    shortages: list[str] = []
+    for req in pkg_reqs:
+        if req.warehouse_unassigned:
+            shortages.append(f"{req.sku_code} {req.item_name}：未设置所属耗材仓")
+        elif Decimal(req.shortage_qty) > Decimal("0"):
+            if req.date_mismatch:
+                shortages.append(
+                    f"{req.sku_code} {req.item_name}：需要 {req.required_qty}，截止 {gr.receipt_date} 可用 {req.available_on_date}（当前总库存 {req.total_on_hand}，部分耗材入库日期晚于成品入库日）"
+                )
+            else:
+                shortages.append(
+                    f"{req.sku_code} {req.item_name}：需要 {req.required_qty}，可用库存 {req.available_on_date}，缺 {req.shortage_qty}"
+                )
+    if shortages:
+        raise AppError(
+            "CONSUMABLE_STOCK_INSUFFICIENT",
+            f"耗材库存不足，无法确认成品入库（共 {len(shortages)} 项缺货，未扣减任何库存）：\n" + "\n".join(shortages[:20]),
+            status_code=409,
+        )
+
+    latest_reversal_id = db.scalar(select(func.max(InventoryMovement.id)).where(
+        InventoryMovement.entity_id == gr.entity_id,
+        InventoryMovement.source_type == "goods_receipt_reversal",
+        InventoryMovement.source_id == str(gr.id),
+        InventoryMovement.movement_type == "reversal",
+        InventoryMovement.qty_delta < 0,
+    ))
+    cycle_suffix = f":r{latest_reversal_id}" if latest_reversal_id else ""
+
+    for ln in lines:
+        it = items[ln.item_id]
+        dp = uom_map.get(it.uom_code, 0)
+        qty_rec = quantize_qty(ln.qty_received, decimal_places=dp)
+
+        idem_key = f"gr_in:{gr.id}:{ln.id}{cycle_suffix}"
         exists_mv = db.execute(
             select(InventoryMovement).where(InventoryMovement.idempotency_key == idem_key)
         ).scalar_one_or_none()
@@ -481,16 +844,47 @@ def confirm_direct_goods_receipt(db: Session, receipt_id: int, actor: CurrentUse
 
     # All receipt lines are available before BOM deductions, even for mixed receipts.
     packaging = []
+    now_utc = datetime.now(timezone.utc)
     for line in lines:
+        fin_item = items[line.item_id]
         _, snapshot = inventory.consume_packaging(
-            db, gr, line, items[line.item_id], uom_map, actor, 2,
-            packaging_warehouse_id=packaging_warehouse_id,
+            db, gr, line, fin_item, uom_map, actor, 2,
+            packaging_warehouse_id=packaging_warehouse_id, cycle_suffix=cycle_suffix,
         )
+        for snap in snapshot:
+            mv_id = snap["movement_id"]
+            exists_issue = db.execute(
+                select(InventoryIssue).where(InventoryIssue.movement_id == mv_id)
+            ).scalar_one_or_none()
+            if not exists_issue:
+                issue_no = _next_doc_no(db, "ISS", gr.receipt_date, InventoryIssue, "issue_no")
+                issue = InventoryIssue(
+                    issue_no=issue_no,
+                    entity_id=gr.entity_id,
+                    warehouse_id=snap["warehouse_id"],
+                    item_id=snap["consumable_item_id"],
+                    inventory_type="consumable",
+                    qty=Decimal(snap["qty_used"]),
+                    issue_date=gr.receipt_date,
+                    reason_type="internal_use",
+                    status="confirmed",
+                    evidence_file_ids=list(gr.evidence_file_ids or []),
+                    note=f"正品入库 {gr.receipt_no} 自动生成耗材出库（成品 {fin_item.sku_code} × {line.qty_received}）",
+                    movement_id=mv_id,
+                    created_by=actor.id,
+                    confirmed_by=actor.id,
+                    confirmed_at=now_utc,
+                )
+                db.add(issue)
+                db.flush()
+                snap["issue_no"] = issue_no
+            else:
+                snap["issue_no"] = exists_issue.issue_no
         packaging.extend(snapshot)
 
     gr.status = "posted"
     gr.confirmed_by = actor.id
-    gr.confirmed_at = datetime.now(timezone.utc)
+    gr.confirmed_at = now_utc
 
     if gr.purchase_source_id:
         src = db.get(PurchaseSource, gr.purchase_source_id)
@@ -519,7 +913,10 @@ def reverse_direct_goods_receipt(
     receipt_id: int,
     reason: str,
     actor: CurrentUser,
-) -> DirectGoodsReceiptOut:
+    *,
+    commit: bool = True,
+    return_to_draft: bool = False,
+) -> DirectGoodsReceiptOut | GoodsReceipt:
     gr = db.execute(
         select(GoodsReceipt)
         .where(GoodsReceipt.id == receipt_id)
@@ -539,11 +936,21 @@ def reverse_direct_goods_receipt(
     ).scalars().all()
     if gr.journal_entry_id or gr.subledger_item_id or gr.packaging_journal_entry_id:
         raise AppError("RECEIPT_POSTED_TO_LEDGER", "入库单已关联会计凭证或应付，请先核对财务冲销", status_code=409)
-    reverse_day = max(gr.receipt_date, date.today())
+    # A return removes an erroneous posting from its original stock period.
+    # Its audit entry retains the actual time of the operation.
+    reverse_day = gr.receipt_date if return_to_draft else max(gr.receipt_date, date.today())
     inventory._check_inventory_period(db, gr.entity_id, reverse_day)
+    previous_reversal_id = db.scalar(select(func.max(InventoryMovement.id)).where(
+        InventoryMovement.entity_id == gr.entity_id,
+        InventoryMovement.source_type == "goods_receipt_reversal",
+        InventoryMovement.source_id == str(gr.id),
+        InventoryMovement.movement_type == "reversal",
+        InventoryMovement.qty_delta < 0,
+    )) or 0
     used = db.scalars(select(InventoryMovement).where(
         InventoryMovement.entity_id == gr.entity_id, InventoryMovement.source_type == "goods_receipt",
-        InventoryMovement.source_id == str(gr.id), InventoryMovement.movement_type == "packaging_use")).all()
+        InventoryMovement.source_id == str(gr.id), InventoryMovement.movement_type == "packaging_use",
+        InventoryMovement.id > previous_reversal_id)).all()
     for wid in sorted({gr.warehouse_id, *(mv.warehouse_id for mv in used)}):
         inventory.lock_stock(db, gr.entity_id, wid)
     for mv in used:
@@ -563,11 +970,19 @@ def reverse_direct_goods_receipt(
             unit_cost=mv.unit_cost, total_cost=-mv.total_cost, source_type="goods_receipt_reversal",
             source_id=str(gr.id), source_line_id=mv.source_line_id, idempotency_key=f"pkg_rev:{mv.id}",
             note=f"恢复原入库单耗材 {gr.receipt_no}", created_by=actor.id))
+    reversed_issue_nos: list[str] = []
+    if used:
+        linked_issues = db.scalars(
+            select(InventoryIssue).where(InventoryIssue.movement_id.in_([mv.id for mv in used]))
+        ).all()
+        for iss in linked_issues:
+            reversed_issue_nos.append(iss.issue_no)
+            # Keep the original issue for receipt history. The reversal movement marks it reversed.
     db.flush()
     lots = db.scalars(select(InventoryLot).where(
         InventoryLot.entity_id == gr.entity_id, InventoryLot.warehouse_id == gr.warehouse_id,
         InventoryLot.source_type == "goods_receipt", InventoryLot.source_id == str(gr.id)
-    ).order_by(InventoryLot.id).with_for_update()).all()
+    ).order_by(InventoryLot.id.desc()).limit(len(lines)).with_for_update()).all()
     if not lines or sorted((x.item_id, x.qty_received, x.unit_cost) for x in lines) != sorted(
             (x.item_id, x.original_qty, x.unit_cost) for x in lots):
         raise AppError("RECEIPT_LOT_MISMATCH", "原入库批次与明细不一致，请核对", status_code=409)
@@ -575,7 +990,22 @@ def reverse_direct_goods_receipt(
         raise AppError("RECEIPT_LOT_USED", "原批次已有出库，不能用其他批次库存冲销", status_code=409)
     for lot in lots:
         lot.remaining_qty = Decimal("0")
+    in_movements = db.scalars(select(InventoryMovement).where(
+        InventoryMovement.entity_id == gr.entity_id,
+        InventoryMovement.source_type == "goods_receipt",
+        InventoryMovement.source_id == str(gr.id),
+        InventoryMovement.movement_type == "purchase_in",
+        InventoryMovement.id > previous_reversal_id,
+    ).with_for_update()).all()
+    current_by_line = {mv.source_line_id: mv for mv in in_movements}
+    if len(current_by_line) != len(lines) or len(in_movements) != len(lines):
+        raise AppError("RECEIPT_MOVEMENT_MISMATCH", "原入库流水与明细不一致，请核对", status_code=409)
     for ln in lines:
+        original = current_by_line.get(ln.id)
+        if (not original or original.item_id != ln.item_id or original.warehouse_id != gr.warehouse_id
+                or original.qty_delta != ln.qty_received or original.unit_cost != ln.unit_cost
+                or original.total_cost != ln.line_cost_total):
+            raise AppError("RECEIPT_MOVEMENT_MISMATCH", "原入库流水与明细不一致，请核对", status_code=409)
         on_hand = Decimal(
             db.execute(
                 select(func.coalesce(func.sum(InventoryMovement.qty_delta), 0)).where(
@@ -594,7 +1024,7 @@ def reverse_direct_goods_receipt(
                 status_code=409,
             )
 
-        idem_key = f"gr_rev:{gr.id}:{ln.id}"
+        idem_key = f"gr_rev:{gr.id}:{ln.id}:m{original.id}"
         exists_rev = db.execute(
             select(InventoryMovement).where(InventoryMovement.idempotency_key == idem_key)
         ).scalar_one_or_none()
@@ -637,11 +1067,142 @@ def reverse_direct_goods_receipt(
         action="coffee.goods_receipt.reverse",
         resource_type="goods_receipt",
         resource_id=gr.id,
-        after_snapshot={"receipt_no": gr.receipt_no, "reason": gr.reverse_reason},
+        after_snapshot={"receipt_no": gr.receipt_no, "reason": gr.reverse_reason, "reversed_issue_nos": reversed_issue_nos},
         ip_address=actor.ip_address,
     )
+    if not commit:
+        db.flush()
+        return gr
     db.commit()
     return serialize_direct_goods_receipts(db, [gr], actor=actor)[0]
+
+
+def return_direct_goods_receipt_to_draft(
+    db: Session, receipt_id: int, reason: str, actor: CurrentUser, *, commit: bool = True,
+) -> DirectGoodsReceiptOut | GoodsReceipt:
+    """Reverse the active stock cycle and retain the original receipt and finance links."""
+    gr = reverse_direct_goods_receipt(db, receipt_id, reason, actor, commit=False, return_to_draft=True)
+    if not isinstance(gr, GoodsReceipt) or gr.status != "reversed":
+        raise AppError("RECEIPT_NOT_POSTED", "仅已入库单据可退回草稿", status_code=409)
+    gr.status = "draft"
+    gr.confirmed_by = None
+    gr.confirmed_at = None
+    gr.reversed_by = None
+    gr.reversed_at = None
+    gr.reverse_reason = ""
+    write_audit_log(
+        db, actor_user_id=actor.id, actor_username=actor.username,
+        action="coffee.goods_receipt.return_to_draft", resource_type="goods_receipt",
+        resource_id=gr.id,
+        after_snapshot={"receipt_no": gr.receipt_no, "reason": reason.strip()},
+        ip_address=actor.ip_address,
+    )
+    db.flush()
+    if not commit:
+        return gr
+    db.commit()
+    return serialize_direct_goods_receipts(db, [gr], actor=actor)[0]
+
+
+def correct_posted_consumable_receipt(db: Session, receipt_id: int, payload: DirectGoodsReceiptUpdateRequest, actor: CurrentUser) -> DirectGoodsReceiptOut:
+    """Replace an unused consumable receipt stock cycle in one transaction."""
+    gr = db.execute(select(GoodsReceipt).where(GoodsReceipt.id == receipt_id).with_for_update()).scalar_one_or_none()
+    if not gr or gr.status != "posted":
+        raise AppError("RECEIPT_NOT_POSTED", "仅已入库耗材单可使用此更正", status_code=409)
+    lines = db.scalars(select(GoodsReceiptLine).where(GoodsReceiptLine.receipt_id == gr.id)).all()
+    if not lines or any(line.inventory_type_snapshot != "consumable" for line in lines):
+        raise AppError("NOT_CONSUMABLE_RECEIPT", "仅纯耗材入库单可使用此更正", status_code=409)
+    if payload.lines is None or any(line.inventory_type != "consumable" for line in payload.lines):
+        raise AppError("NOT_CONSUMABLE_RECEIPT", "更正明细必须全部为耗材", status_code=409)
+    src = db.get(PurchaseSource, gr.purchase_source_id) if gr.purchase_source_id else None
+    if not src or not payload.source or payload.source.platform_code.strip().lower() != src.platform_code or payload.source.platform_order_no.strip() != src.platform_order_no:
+        raise AppError("SOURCE_CHANGE_UNSUPPORTED", "已入库单不能更换采购平台或订单号", status_code=409)
+    if payload.receipt_date is None or payload.warehouse_id is None:
+        raise AppError("MISSING_RECEIPT_FIELDS", "请填写到货日期和收货仓库", status_code=400)
+    # Inventory dates are independent of GL periods. Keep the existing period
+    # guard for changes to warehouse, quantities, items or costs.
+    date_only = (
+        payload.receipt_date != gr.receipt_date
+        and payload.warehouse_id == gr.warehouse_id
+        and sorted((line.item_id, Decimal(str(line.qty_received)), Decimal(str(line.unit_cost or 0))) for line in payload.lines)
+        == sorted((line.item_id, line.qty_received, line.unit_cost) for line in lines)
+    )
+    if date_only:
+        if gr.journal_entry_id or gr.subledger_item_id or gr.packaging_journal_entry_id or db.scalar(
+            select(InventoryMovement.id).where(
+                InventoryMovement.source_type == "goods_receipt",
+                InventoryMovement.source_id == str(gr.id),
+                InventoryMovement.journal_entry_id.is_not(None),
+            ).limit(1)
+        ):
+            raise AppError("RECEIPT_POSTED_TO_LEDGER", "入库单或流水已关联凭证或应付，不能直接修改到货日期", status_code=409)
+    else:
+        from app.modules.ledger.models import AccountingPeriod
+        affected_periods = {gr.receipt_date.strftime("%Y-%m"), payload.receipt_date.strftime("%Y-%m")}
+        closed = db.scalar(select(AccountingPeriod.id).where(
+            AccountingPeriod.entity_id == gr.entity_id, AccountingPeriod.period_ym.in_(affected_periods),
+            AccountingPeriod.status != "open"))
+        if closed:
+            raise AppError("PERIOD_LOCKED", "原日期或更正日期所属会计期间已关闭或正在结账，不能直接更正", status_code=409)
+    item_ids = {line.item_id for line in lines} | {line.item_id for line in payload.lines}
+    later_outbound = db.scalar(select(InventoryMovement.id).where(
+        InventoryMovement.entity_id == gr.entity_id,
+        InventoryMovement.warehouse_id.in_({gr.warehouse_id, payload.warehouse_id}),
+        InventoryMovement.item_id.in_(item_ids), InventoryMovement.inventory_type == "consumable",
+        InventoryMovement.movement_date >= min(gr.receipt_date, payload.receipt_date),
+        InventoryMovement.qty_delta < 0,
+        or_(InventoryMovement.source_type.is_(None), InventoryMovement.source_type != "goods_receipt_reversal",
+            InventoryMovement.source_id.is_(None), InventoryMovement.source_id != str(gr.id)),
+    ).limit(1))
+    if later_outbound:
+        raise AppError("LATER_CONSUMPTION_EXISTS", "相关耗材在影响期间已有出库，请先核对历史批次和成本后再更正", status_code=409)
+    try:
+        return_direct_goods_receipt_to_draft(db, receipt_id, "更正已入库耗材采购单", actor, commit=False)
+        update_direct_goods_receipt(db, receipt_id, payload, actor, commit=False)
+        result = confirm_direct_goods_receipt(db, receipt_id, actor, commit=False)
+        db.commit()
+        return result
+    except Exception:
+        db.rollback()
+        raise
+
+
+def return_finished_receipts_to_draft_batch(
+    db: Session, receipt_ids: list[int], reason: str, actor: CurrentUser,
+) -> list[DirectGoodsReceiptOut]:
+    """Return the complete selected set atomically, retaining finance associations."""
+    ids = sorted(set(receipt_ids))
+    if len(ids) != len(receipt_ids) or not ids:
+        raise AppError("INVALID_RECEIPT_SELECTION", "入库单列表无效或包含重复项", status_code=400)
+    try:
+        receipts = db.scalars(select(GoodsReceipt).where(GoodsReceipt.id.in_(ids))
+            .order_by(GoodsReceipt.id).with_for_update().execution_options(populate_existing=True)).all()
+        if len(receipts) != len(ids) or len({r.entity_id for r in receipts}) != 1:
+            raise AppError("INVALID_RECEIPT_SELECTION", "入库单不存在或不属于同一经营主体", status_code=409)
+        kinds = db.execute(select(GoodsReceiptLine.receipt_id, GoodsReceiptLine.inventory_type_snapshot)
+            .where(GoodsReceiptLine.receipt_id.in_(ids))).all()
+        if set(rid for rid, _ in kinds) != set(ids) or any(kind != "finished" for _, kind in kinds):
+            raise AppError("INVALID_RECEIPT_SELECTION", "仅支持仅含正品明细的入库单", status_code=409)
+        if any(r.status != "posted" or r.po_id is not None or not r.purchase_source_id for r in receipts):
+            raise AppError("INVALID_RECEIPT_SELECTION", "单据状态已变化，请刷新后重试", status_code=409)
+        # Acquire receipt and packaging warehouse locks in one order.
+        packaging_warehouses = db.scalars(select(InventoryMovement.warehouse_id).where(
+            InventoryMovement.entity_id == receipts[0].entity_id,
+            InventoryMovement.source_type == "goods_receipt",
+            InventoryMovement.source_id.in_([str(rid) for rid in ids]),
+            InventoryMovement.movement_type == "packaging_use",
+        ).distinct()).all()
+        for warehouse_id in sorted({*(r.warehouse_id for r in receipts), *packaging_warehouses}):
+            inventory.lock_stock(db, receipts[0].entity_id, warehouse_id)
+        for rid in ids:
+            return_direct_goods_receipt_to_draft(db, rid, reason, actor, commit=False)
+        db.flush()
+        result = serialize_direct_goods_receipts(db, list(receipts), actor=actor)
+        db.commit()
+        return result
+    except Exception:
+        db.rollback()
+        raise
 
 
 def serialize_direct_goods_receipts(
@@ -650,37 +1211,38 @@ def serialize_direct_goods_receipts(
     *,
     actor: CurrentUser | None = None,
     finance_summaries: dict | None = None,
+    sources: dict[int, PurchaseSource] | None = None,
+    purchase_costs: dict[int, Decimal] | None = None,
+    warehouse_names: dict[int, str] | None = None,
+    uom_map: dict[str, int] | None = None,
 ) -> list[DirectGoodsReceiptOut]:
     if not rows:
         return []
     r_ids = [r.id for r in rows]
-    wh_ids = {r.warehouse_id for r in rows}
+    wh_map = warehouse_names if warehouse_names is not None else _warehouse_names(db)
     src_ids = {r.purchase_source_id for r in rows if r.purchase_source_id is not None}
 
-    wh_map = {w.id: w.name for w in db.execute(select(Warehouse).where(Warehouse.id.in_(wh_ids))).scalars().all()}
-    src_map = (
-        {s.id: s for s in db.execute(select(PurchaseSource).where(PurchaseSource.id.in_(src_ids))).scalars().all()}
-        if src_ids
-        else {}
-    )
-    lines = db.execute(
-        select(GoodsReceiptLine)
+    if sources is not None:
+        src_map = sources
+    else:
+        src_map = (
+            {s.id: s for s in db.execute(select(PurchaseSource).where(PurchaseSource.id.in_(src_ids))).scalars().all()}
+            if src_ids
+            else {}
+        )
+    # 行项目与货品档案一次联表取回，避免快照缺失时再单独查询一次货品表
+    line_rows = db.execute(
+        select(GoodsReceiptLine, Item)
+        .outerjoin(Item, Item.id == GoodsReceiptLine.item_id)
         .where(GoodsReceiptLine.receipt_id.in_(r_ids))
         .order_by(GoodsReceiptLine.receipt_id, GoodsReceiptLine.line_no)
-    ).scalars().all()
-    item_ids = {ln.item_id for ln in lines}
-    item_map = (
-        {it.id: it for it in db.execute(select(Item).where(Item.id.in_(item_ids))).scalars().all()}
-        if item_ids
-        else {}
-    )
-    uom_map = _uom_map(db)
+    ).all()
+    uom_map = uom_map if uom_map is not None else _uom_map(db)
 
     lines_by_r: dict[int, list[DirectGoodsReceiptLineOut]] = {}
     qty_sum_by_r: dict[int, Decimal] = {}
     types_by_r: dict[int, list[str]] = {}
-    for ln in lines:
-        it = item_map.get(ln.item_id)
+    for ln, it in line_rows:
         sku = ln.sku_snapshot or (it.sku_code if it else "")
         iname = ln.product_name_snapshot or (it.name if it else "")
         itype = ln.inventory_type_snapshot or (it.item_type if it else "finished")
@@ -708,10 +1270,44 @@ def serialize_direct_goods_receipts(
 
     fin_by_src = finance_summaries
     if fin_by_src is None:
-        fin_by_src = {
-            sid: build_reconciliation_detail(db, src, actor=actor, auto_refresh=False).summary
-            for sid, src in src_map.items()
-        }
+        if len(src_map) > 1:
+            src_ids_list = list(src_map.keys())
+            links_by_src: dict[int, list[CoffeePurchaseFinanceLink]] = {}
+            for link in db.scalars(
+                select(CoffeePurchaseFinanceLink)
+                .where(
+                    CoffeePurchaseFinanceLink.purchase_source_id.in_(src_ids_list),
+                    CoffeePurchaseFinanceLink.status != "released",
+                )
+                .order_by(CoffeePurchaseFinanceLink.id)
+            ).all():
+                links_by_src.setdefault(link.purchase_source_id, []).append(link)
+            costs_by_src = dict(
+                db.execute(
+                    select(GoodsReceipt.purchase_source_id, func.sum(GoodsReceiptLine.line_cost_total))
+                    .join(GoodsReceiptLine, GoodsReceiptLine.receipt_id == GoodsReceipt.id)
+                    .where(
+                        GoodsReceipt.purchase_source_id.in_(src_ids_list),
+                        GoodsReceipt.status != "reversed",
+                        GoodsReceipt.po_id.is_(None),
+                    )
+                    .group_by(GoodsReceipt.purchase_source_id)
+                ).all()
+            )
+            fin_by_src = build_reconciliation_summaries_batch(
+                db, list(src_map.values()), links_by_src, costs_by_src
+            )
+        else:
+            fin_by_src = {
+                sid: build_reconciliation_detail(
+                    db, src, actor=actor, auto_refresh=False, include_links=False,
+                    preloaded_purchase_cost=(
+                        purchase_costs.get(sid)
+                        if purchase_costs is not None else None
+                    ),
+                ).summary
+                for sid, src in src_map.items()
+            }
 
     out: list[DirectGoodsReceiptOut] = []
     for r in rows:
@@ -784,6 +1380,8 @@ def list_direct_goods_receipts(
         filters.append(GoodsReceipt.warehouse_id == warehouse_id)
     if status:
         filters.append(GoodsReceipt.status == status)
+    else:
+        filters.append(GoodsReceipt.status != "reversed")
     if date_from is not None:
         filters.append(GoodsReceipt.receipt_date >= date_from)
     if date_to is not None:
@@ -805,7 +1403,10 @@ def list_direct_goods_receipts(
         filters.append(GoodsReceipt.id.in_(sub))
     if search.strip():
         kw = search.strip()
-        src_sub = select(PurchaseSource.id).where(PurchaseSource.platform_order_no.contains(kw, autoescape=True))
+        src_sub = select(PurchaseSource.id).where(or_(
+            PurchaseSource.platform_order_no.icontains(kw, autoescape=True),
+            PurchaseSource.supplier_name.icontains(kw, autoescape=True),
+        ))
         line_sub = select(GoodsReceiptLine.receipt_id).where(
             or_(
                 GoodsReceiptLine.sku_snapshot.contains(kw, autoescape=True),
@@ -830,11 +1431,28 @@ def list_direct_goods_receipts(
         .group_by(GoodsReceipt.purchase_source_id, GoodsReceipt.status)
     ).all()
     source_ids = {source_id for source_id, _, _ in groups}
-    sources = (
-        db.scalars(select(PurchaseSource).where(PurchaseSource.id.in_(source_ids))).all()
-        if source_ids
-        else []
-    )
+    if source_ids:
+        cost_sq = (
+            select(func.coalesce(func.sum(GoodsReceiptLine.line_cost_total), 0))
+            .join(GoodsReceipt, GoodsReceipt.id == GoodsReceiptLine.receipt_id)
+            .where(
+                GoodsReceipt.purchase_source_id == PurchaseSource.id,
+                GoodsReceipt.status != "reversed",
+                GoodsReceipt.po_id.is_(None),
+            )
+            .correlate(PurchaseSource)
+            .scalar_subquery()
+        )
+        source_rows = db.execute(
+            select(PurchaseSource, Party, cost_sq)
+            .outerjoin(Party, Party.id == PurchaseSource.payer_party_id)
+            .where(PurchaseSource.id.in_(source_ids))
+        ).all()
+        sources = [src for src, _, _ in source_rows]
+        payers_map = {p.id: p for _, p, _ in source_rows if p is not None}
+        purchase_costs = {src.id: Decimal(cost or 0) for src, _, cost in source_rows}
+    else:
+        sources, payers_map, purchase_costs = [], {}, {}
     links_by_source: dict[int, list[CoffeePurchaseFinanceLink]] = {}
     if source_ids:
         links = db.scalars(
@@ -847,17 +1465,9 @@ def list_direct_goods_receipts(
         ).all()
         for link in links:
             links_by_source.setdefault(link.purchase_source_id, []).append(link)
-    purchase_costs = dict(db.execute(select(GoodsReceipt.purchase_source_id, func.sum(GoodsReceiptLine.line_cost_total))
-        .join(GoodsReceiptLine, GoodsReceiptLine.receipt_id == GoodsReceipt.id)
-        .where(GoodsReceipt.purchase_source_id.in_(source_ids), GoodsReceipt.status != "reversed", GoodsReceipt.po_id.is_(None))
-        .group_by(GoodsReceipt.purchase_source_id)).all()) if source_ids else {}
-    finance_summaries = {
-        src.id: build_reconciliation_detail(
-            db, src, actor=actor, auto_refresh=False, preloaded_links=links_by_source.get(src.id, []),
-            preloaded_purchase_cost=purchase_costs.get(src.id, Decimal("0"))
-        ).summary
-        for src in sources
-    }
+    finance_summaries = build_reconciliation_summaries_batch(
+        db, list(sources), links_by_source, purchase_costs, preloaded_payers=payers_map
+    )
     if finance_status:
         matching_source_ids = {
             sid for sid, summary in finance_summaries.items() if summary.overall_status == finance_status
@@ -891,7 +1501,10 @@ def list_direct_goods_receipts(
         .order_by(GoodsReceipt.receipt_date.desc(), GoodsReceipt.id.desc())
         .offset(start).limit(page_size)
     ).all()
-    serialized = serialize_direct_goods_receipts(db, list(rows), actor=actor, finance_summaries=finance_summaries)
+    serialized = serialize_direct_goods_receipts(
+        db, list(rows), actor=actor, finance_summaries=finance_summaries,
+        sources={src.id: src for src in sources},
+    )
     return DirectGoodsReceiptListOut(
         items=serialized,
         total=total,
@@ -906,14 +1519,23 @@ def list_direct_goods_receipts(
     )
 
 
-def serialize_purchase_source(db: Session, src: PurchaseSource) -> PurchaseSourceOut:
-    pname = None
-    if src.payer_party_id:
-        p = db.get(Party, src.payer_party_id)
-        pname = p.name if p else None
-    rcnt = db.execute(
-        select(func.count(GoodsReceipt.id)).where(GoodsReceipt.purchase_source_id == src.id)
-    ).scalar_one()
+def purchase_source_stats_columns():
+    payer_name_sq = (
+        select(Party.name)
+        .where(Party.id == PurchaseSource.payer_party_id)
+        .correlate(PurchaseSource)
+        .scalar_subquery()
+    )
+    receipt_count_sq = (
+        select(func.count(GoodsReceipt.id))
+        .where(GoodsReceipt.purchase_source_id == PurchaseSource.id)
+        .correlate(PurchaseSource)
+        .scalar_subquery()
+    )
+    return payer_name_sq, receipt_count_sq
+
+
+def purchase_source_out_from_stats(src: PurchaseSource, payer_name, receipt_count) -> PurchaseSourceOut:
     return PurchaseSourceOut(
         id=src.id,
         entity_id=src.entity_id,
@@ -923,15 +1545,37 @@ def serialize_purchase_source(db: Session, src: PurchaseSource) -> PurchaseSourc
         order_date=src.order_date,
         paid_at=src.paid_at,
         payer_party_id=src.payer_party_id,
-        payer_name=pname,
+        payer_name=payer_name,
         supplier_name=src.supplier_name,
         paid_amount=str(quantize_money(src.paid_amount)) if src.paid_amount is not None else None,
         currency_code=src.currency_code,
         evidence_file_ids=list(src.evidence_file_ids or []),
         note=src.note,
-        receipt_count=rcnt,
+        receipt_count=int(receipt_count or 0),
         created_at=src.created_at,
     )
+
+
+def serialize_purchase_source(db: Session, src: PurchaseSource) -> PurchaseSourceOut:
+    pname = None
+    if src.payer_party_id:
+        p = db.get(Party, src.payer_party_id)
+        pname = p.name if p else None
+    rcnt = db.execute(
+        select(func.count(GoodsReceipt.id)).where(GoodsReceipt.purchase_source_id == src.id)
+    ).scalar_one()
+    return purchase_source_out_from_stats(src, pname, rcnt)
+
+
+def get_purchase_source_out(db: Session, source_id: int) -> PurchaseSourceOut | None:
+    payer_name_sq, receipt_count_sq = purchase_source_stats_columns()
+    row = db.execute(
+        select(PurchaseSource, payer_name_sq, receipt_count_sq).where(PurchaseSource.id == source_id)
+    ).first()
+    if row is None:
+        return None
+    src, payer_name, receipt_count = row
+    return purchase_source_out_from_stats(src, payer_name, receipt_count)
 
 
 def get_inventory_balances(
@@ -1136,6 +1780,18 @@ def serialize_inventory_issues(db: Session, rows: list[InventoryIssue]) -> list[
         i.id: i
         for i in db.execute(select(Item).where(Item.id.in_({r.item_id for r in rows}))).scalars().all()
     }
+    mv_ids = {r.movement_id for r in rows if r.movement_id is not None}
+    mv_cost_map = (
+        {
+            mv.id: str(quantize_money(abs(Decimal(mv.total_cost))))
+            for mv in db.execute(select(InventoryMovement).where(InventoryMovement.id.in_(mv_ids))).scalars().all()
+        }
+        if mv_ids
+        else {}
+    )
+    reversed_keys = set(db.scalars(select(InventoryMovement.idempotency_key).where(
+        InventoryMovement.idempotency_key.in_([f"pkg_rev:{mid}" for mid in mv_ids])
+    )).all()) if mv_ids else set()
     uom_map = _uom_map(db)
     out: list[InventoryIssueOut] = []
     for r in rows:
@@ -1157,10 +1813,11 @@ def serialize_inventory_issues(db: Session, rows: list[InventoryIssue]) -> list[
                 qty=str(quantize_qty(r.qty, decimal_places=dp)),
                 issue_date=r.issue_date,
                 reason_type=r.reason_type,
-                status=r.status,
+                status="reversed" if f"pkg_rev:{r.movement_id}" in reversed_keys else r.status,
                 evidence_file_ids=list(r.evidence_file_ids or []),
                 note=r.note,
                 movement_id=r.movement_id,
+                total_cost=mv_cost_map.get(r.movement_id) if r.movement_id else None,
                 confirmed_at=r.confirmed_at,
                 created_at=r.created_at,
             )
@@ -1222,7 +1879,8 @@ def _parse_erp_rows(raw_bytes: bytes, filename: str) -> list[dict[str, str]]:
 
 def _normalize_procurement_rows(rows: list[dict[str, str]]) -> list[dict[str, str]]:
     """Accept the confirmed WORK-OS procurement detail workbook as well as ERP exports."""
-    if not rows or "采购订单号" not in rows[0]:
+    order_key = next((key for key in ("平台采购单号", "平台采购订单号", "采购订单号") if rows and key in rows[0]), None)
+    if not order_key:
         return rows
 
     def pick(row: dict[str, str], *keys: str) -> str:
@@ -1234,14 +1892,16 @@ def _normalize_procurement_rows(rows: list[dict[str, str]]) -> list[dict[str, st
 
     normalized: list[dict[str, str]] = []
     for row in rows:
-        order_no = pick(row, "采购订单号")
+        order_no = pick(row, order_key)
         sku = pick(row, "SKU", "货品编号", "耗材编码")
         # The confirmed workbook has no receipt number. Use a stable order-based key so
         # all SKU lines in one purchase order form one receipt and repeat imports dedupe.
-        receipt_no = pick(row, "入库单号") or (f"PUR-{order_no}" if order_no else "")
+        source_receipt_no = pick(row, "系统入库单号", "入库单号")
+        receipt_no = source_receipt_no or (f"PUR-{order_no}" if order_no else "")
         normalized.append(
             {
                 "申请单号": receipt_no,
+                "_系统生成入库单号": "true" if not source_receipt_no else "false",
                 "入库类型": "采购入库",
                 "审核状态": "已收货",
                 "往来单位": pick(row, "供应商／工厂", "供应商/工厂", "供应商", "工厂"),
@@ -1277,7 +1937,7 @@ def import_erp_goods_receipts(
     item_type: str = "finished",
     storage=None,
 ) -> dict[str, object]:
-    if item_type not in ("finished", "gift", "consumable"):
+    if item_type not in ("finished", "consumable"):
         raise AppError("ITEM_TYPE_INVALID", "商品类型无效", status_code=400)
     wh = db.get(Warehouse, warehouse_id)
     if not wh or wh.entity_id != entity_id or not wh.is_active:
@@ -1390,9 +2050,12 @@ def import_erp_goods_receipts(
             plat = "1688"
         total_qty = sum((Decimal(r.get("入库数量", "0") or "0") for r in rows), Decimal("0"))
         total_amt = sum((Decimal(r.get("采购总金额", "0") or "0") for r in rows), Decimal("0"))
+        source_no_taken = db.execute(select(GoodsReceipt.id).where(GoodsReceipt.receipt_no == erp_no)).first() is not None
+        system_number_required = first.get("_系统生成入库单号") == "true" or source_no_taken
         preview_items.append(
             {
-                "erp_receipt_no": erp_no,
+                "erp_receipt_no": erp_no if first.get("_系统生成入库单号") != "true" else "系统自动编号",
+                "system_receipt_no": "提交后生成" if system_number_required else erp_no,
                 "receipt_date": rec_date.isoformat(),
                 "platform_code": plat,
                 "platform_order_no": primary_order,
@@ -1515,8 +2178,9 @@ def import_erp_goods_receipts(
             actor=actor,
         )
 
+        needs_system_number = first.get("_系统生成入库单号") == "true"
         taken_no = db.execute(select(GoodsReceipt.id).where(GoodsReceipt.receipt_no == erp_no)).first()
-        receipt_no = _next_doc_no(db, "GR", rec_date, GoodsReceipt, "receipt_no") if taken_no else erp_no
+        receipt_no = _next_doc_no(db, "GR", rec_date, GoodsReceipt, "receipt_no") if needs_system_number or taken_no else erp_no
         gr = GoodsReceipt(
             receipt_no=receipt_no,
             erp_receipt_no=erp_no,

@@ -432,3 +432,47 @@ def test_exhibition_contract_cannot_be_independent_target(stage2_client):
     r=c.post(BASE+"/project/targets",json={"entity_id":eid,"business_line_id":lines["exhibition"],
         "code":"CT-"+token,"name":"独立合同","kind":"contract"})
     assert r.status_code==422,r.text
+def test_desk_assignment(stage2_client):
+    c, factory = stage2_client
+    _login(c, "jinfenghua")
+    token = secrets.token_hex(4)
+    eid, lines, _ = _setup(c, token)
+    line = lines["exhibition"]
+    meeting = c.post("/api/v1/projects/exhibitions/projects", json={"entity_id":eid, "name":"测试会议"+token, "city":"杭州", "venue":"西湖会场"}).json()
+    iid = _invoice(c, eid, "DESK"+token)
+    url = BASE + f"/finance/invoices/{iid}"
+    options = c.get(url+"/meetings", params={"business_line_id":line})
+    assert options.status_code == 200 and meeting["target_id"] in [x["value"] for x in options.json()], options.text
+    option = next(x for x in options.json() if x["value"] == meeting["target_id"])
+    assert "杭州" in option["label"] and "西湖会场" in option["label"]
+    accounts = {a["code"]:a["id"] for a in c.get("/api/v1/ledger/accounts").json()}
+    data = dict(version=0, target_id=meeting["target_id"], business_line_id=line, account_id=accounts["400201"])
+    assert c.put(url+"/assignment", json={**data,"account_id":accounts["6001"]}).status_code == 422
+    assert not c.get(url).json()["allocations"]
+    result = c.put(url+"/assignment", json=data)
+    assert result.status_code == 200, result.text
+    doc = c.get(url).json()
+    claim, = doc["allocations"][0]["claim_targets"]
+    assert claim["account_id"] == data["account_id"] and claim["target_id"] == data["target_id"]
+    assert c.put(url+"/assignment", json=data).status_code == 409
+    from app.modules.treasury.models import Invoice
+    with factory() as db:
+        db.get(Invoice, iid).tax_status = "non_deductible"
+        db.commit()
+    party = c.post("/api/v1/foundation/parties",json={"entity_id":eid,"name":"样例往来","code":"P"+token,
+        "party_roles":["supplier"],"default_currency":"CNY"}).json()
+    opts = dict(version=doc["version"], party_id=party["id"], account_id=data["account_id"], confirm=False)
+    response = c.post(url+"/draft", json=opts)
+    assert response.status_code == 200, response.text
+    preview = response.json()["preview"]
+    assert preview["lines"][0]["project_id"] == meeting["id"]
+    assert preview["lines"][0]["account_id"] == data["account_id"]
+    created = c.post(url+"/draft",json={**opts,"confirm":True,"preview":preview})
+    assert created.status_code == 200 and created.json()["status"] == "draft", created.text
+    assert c.put(url+"/assignment",json={**data,"version":doc["version"]}).status_code == 409
+
+    ref = f"/api/v1/projects/exhibitions/projects/{meeting['id']}/invoices/{claim['claim_id']}"
+    assert c.put(ref, json={"account_id": data["account_id"]}).status_code == 409
+    assert c.delete(ref).status_code == 409
+    assert c.patch("/api/v1/treasury/account-selection",
+                   json={"kind":"invoice","ids":[iid],"account_id":None}).status_code == 409

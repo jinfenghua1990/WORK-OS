@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Alert, Button, Modal, Select, Space, Table } from "antd";
+import { Alert, Button, Modal, Select, Space, Table, Tag } from "antd";
 import { apiFetch } from "../../shared/api/client";
 
 type Period = { id: number; year: string | number; month: string | number };
@@ -11,6 +11,18 @@ type BankMappings = {cloud:{id:string;name:string}[]; local:{id:number;name:stri
 type InvoicePreview = {snapshot:{invoice_no:string; invoice_type:string; issue_date:string;
   counterparty_name:string; total:string; lines:{item_name:string; tax_rate:string;
     amount_excl_tax:string; tax_amount:string}[]}; digest:string; existing_id:number|null};
+type SyncBucket = "new" | "duplicate" | "mismatch" | "review";
+type SyncItem = {invoice_no:string; issue_date:string; counterparty_name:string;
+  cloud_total:string; local_total:string|null; cloud_status:string;
+  classification:SyncBucket; reason:string; existing_id:number|null; digest:string|null};
+type SyncPreview = {summary:{total:number; new:number; duplicate:number; mismatch:number; review:number};
+  items:SyncItem[]; truncated:boolean};
+const syncMeta: Record<SyncBucket, {label:string; color:string}> = {
+  new: {label:"新增可入池", color:"green"},
+  duplicate: {label:"重复跳过", color:"default"},
+  mismatch: {label:"差异需核对", color:"red"},
+  review: {label:"红字/异常", color:"orange"},
+};
 const reports: {value:Report; label:string}[] = [
   {value:"balance",label:"科目余额表"},{value:"vouchers",label:"凭证列表"},
   {value:"purchase",label:"进项发票"},
@@ -41,8 +53,11 @@ export default function CloudFinanceRead({entity,canWrite,onNavigate}: {entity?:
   const [selectedInvoices,setSelectedInvoices] = useState<string[]>([]);
   const [batchProgress,setBatchProgress] = useState("");
   const [batchResults,setBatchResults] = useState<string[]>([]);
+  const [syncOpen,setSyncOpen] = useState(false);
+  const [syncData,setSyncData] = useState<SyncPreview>();
+  const [syncSelected,setSyncSelected] = useState<string[]>([]);
   const [error,setError] = useState("");
-  useEffect(()=>{setPeriods([]);setPeriod(undefined);setRows([]);setError("");setAccounts([]);setBank(undefined);setMappings(undefined);setLocalBank(undefined);setRecon(false);setSelectedInvoices([]);setBatchResults([]);setPage(1);setTotal(0);},[entity]);
+  useEffect(()=>{setPeriods([]);setPeriod(undefined);setRows([]);setError("");setAccounts([]);setBank(undefined);setMappings(undefined);setLocalBank(undefined);setRecon(false);setSelectedInvoices([]);setBatchResults([]);setSyncOpen(false);setSyncData(undefined);setSyncSelected([]);setPage(1);setTotal(0);},[entity]);
   async function voucherDetail(id:string) {
     if (!entity || period===undefined) return;
     setBusy(true);setError("");
@@ -105,6 +120,42 @@ export default function CloudFinanceRead({entity,canWrite,onNavigate}: {entity?:
     } finally {
       setBatchProgress("");setBusy(false);
     }
+  }
+  async function openSyncPreview() {
+    if (!entity || period===undefined || (report!=="purchase" && report!=="sales")) return;
+    const direction = report==="purchase" ? "input" : "output";
+    setBusy(true);setError("");setBatchResults([]);
+    try {
+      const q = new URLSearchParams({entity_id:String(entity), period_id:String(period), direction});
+      const data = await apiFetch<SyncPreview>(base+"/invoice-sync-preview?"+q);
+      setSyncData(data);
+      setSyncSelected(data.items.filter(x=>x.classification==="new" && x.digest).map(x=>x.invoice_no));
+      setSyncOpen(true);
+    } catch(e) {setError(e instanceof Error ? e.message : "整期同步预检失败");}
+    finally {setBusy(false);}
+  }
+  async function confirmSyncBatch() {
+    if (!entity || period===undefined || !syncData || (report!=="purchase" && report!=="sales")) return;
+    const direction = report==="purchase" ? "input" : "output";
+    const chosen = syncData.items
+      .filter(x=>syncSelected.includes(x.invoice_no) && x.classification==="new" && x.digest)
+      .map(x=>({number:x.invoice_no, digest:x.digest as string}));
+    if (!chosen.length) return;
+    setBusy(true);setError("");
+    try {
+      const res = await apiFetch<{imported_count:number; skipped_duplicate_count:number; failed_count:number; failed:{invoice_no:string; reason:string}[]}>(
+        base+"/invoice-sync-confirm",
+        {method:"POST", body:JSON.stringify({entity_id:entity, period_id:period, direction, items:chosen, confirmed:true})}
+      );
+      const lines = [`本次整期同步完成：新增入池 ${res.imported_count} 张，重复跳过 ${res.skipped_duplicate_count} 张，拦截/失败 ${res.failed_count} 张`];
+      for (const f of res.failed) lines.push(`${f.invoice_no}：${f.reason}`);
+      setBatchResults(lines);
+      setSyncOpen(false);
+      setSyncData(undefined);
+      setSyncSelected([]);
+      if (rows.length > 0) await loadReport(page, false);
+    } catch(e) {setError(e instanceof Error ? e.message : "批量同步失败");}
+    finally {setBusy(false);}
   }
   async function loadMappings() {
     if (!entity) return;
@@ -189,6 +240,9 @@ export default function CloudFinanceRead({entity,canWrite,onNavigate}: {entity?:
     {report==="bank" && recon && <Alert type="info" showIcon
       message="按账户、日期、方向和金额寻找候选，需人工核对，不会认领或记账。" style={{marginBottom:12}}/>}
     {(report==="purchase" || report==="sales") && canWrite && <Space wrap style={{marginBottom:12}}>
+      <Button type="primary" disabled={!entity || period===undefined || busy} onClick={()=>void openSyncPreview()}>
+        一键整期同步预检
+      </Button>
       <Button disabled={busy || selectedInvoices.length===0} onClick={()=>Modal.confirm({
         title:"确认登记选中的发票？",
         content:`共 ${selectedInvoices.length} 张。逐张校验并登记到 WORK-OS，云端账目保持只读，原始 PDF 仍需补充。`,
@@ -216,6 +270,51 @@ export default function CloudFinanceRead({entity,canWrite,onNavigate}: {entity?:
         ...((report==="purchase" || report==="sales")?[{title:"操作",key:"invoice-action",render:(_:unknown,r:Row)=>
           <Button type="link" disabled={busy || !r["发票号码"]} onClick={()=>void previewInvoice(r["发票号码"])}>入账预览</Button>}]:[])
       ]}/>
+    <Modal
+      title={`整期发票同步预检（${report==="purchase"?"进项发票":"销项发票"}）`}
+      open={syncOpen}
+      width={920}
+      onCancel={()=>!busy&&setSyncOpen(false)}
+      footer={<Space>
+        <Button onClick={()=>setSyncOpen(false)} disabled={busy}>取消</Button>
+        <Button type="primary" loading={busy} disabled={busy || syncSelected.length===0} onClick={()=>void confirmSyncBatch()}>
+          确认同步入统一发票池（{syncSelected.length} 张）
+        </Button>
+      </Space>}
+    >
+      {syncData && <Space direction="vertical" size="middle" style={{display:"flex"}}>
+        <Space wrap>
+          <Tag>云端总计 {syncData.summary.total}</Tag>
+          <Tag color="green">新增可入池 {syncData.summary.new}</Tag>
+          <Tag>重复跳过 {syncData.summary.duplicate}</Tag>
+          <Tag color="red">差异需核对 {syncData.summary.mismatch}</Tag>
+          <Tag color="orange">红字/异常 {syncData.summary.review}</Tag>
+        </Space>
+        {syncData.truncated && <Alert type="warning" showIcon message="云端本期发票数量超过单次读取上限（1000），请缩小范围核对。"/>}
+        <Alert type="info" showIcon message="仅允许勾选「新增可入池」的正常蓝字发票；重复票自动跳过，红字/作废/金额日期差异会被拦截转人工核对，不会覆盖已有记录。"/>
+        <Table<SyncItem>
+          size="small"
+          rowKey="invoice_no"
+          dataSource={syncData.items}
+          scroll={{x:800, y:360}}
+          pagination={false}
+          rowSelection={{
+            selectedRowKeys:syncSelected,
+            onChange:keys=>setSyncSelected(keys.map(String)),
+            getCheckboxProps:row=>({disabled:busy || row.classification!=="new" || !row.digest}),
+          }}
+          columns={[
+            {title:"状态", width:100, render:(_,r)=><Tag color={syncMeta[r.classification].color}>{syncMeta[r.classification].label}</Tag>},
+            {title:"发票号码", dataIndex:"invoice_no", width:190},
+            {title:"开票日期", dataIndex:"issue_date", width:105},
+            {title:report==="purchase"?"供应商":"客户", dataIndex:"counterparty_name", ellipsis:true},
+            {title:"云端价税合计", dataIndex:"cloud_total", width:110, align:"right"},
+            {title:"本地金额", width:100, align:"right", render:(_,r)=>r.local_total ?? "—"},
+            {title:"说明", dataIndex:"reason", width:200, ellipsis:true},
+          ]}
+        />
+      </Space>}
+    </Modal>
     <Modal title="本地发票入账预览" open={!!invoice} onCancel={()=>!busy&&setInvoice(undefined)}
       footer={<Space><Button onClick={()=>setInvoice(undefined)} disabled={busy}>关闭</Button>
         {canWrite && invoice && !invoice.existing_id && <Button type="primary" loading={busy} onClick={()=>

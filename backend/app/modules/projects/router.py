@@ -14,7 +14,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, File, Query, UploadFile
 from pydantic import BaseModel, Field
-from sqlalchemy import and_, func, insert, or_, select
+from sqlalchemy import and_, case, cast, func, insert, literal, null, Numeric, or_, select, union_all
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -37,6 +37,7 @@ from . import contract_attachments as attachments
 from . import expense_references as refs
 from . import detail_previews as previews
 from . import funding_settlement as funding_close
+from . import auto_match as exhibition_auto_match
 from app.modules.evidence.router import get_storage
 from app.core.storage import StorageBackend
 from .models import (
@@ -280,9 +281,10 @@ def ensure_member_admin(db: Session, user: CurrentUser, project: ExhibitionProje
 
 def permission_flags(db: Session, user: CurrentUser, project: ExhibitionProject) -> dict:
     """Mirror of ensure_edit for the frontend; the backend stays authoritative."""
-    manage = can_manage_line(db, user, project)
+    if can_manage_line(db, user, project):
+        return {key: True for key in ("manage", "members", "contract", "budget", "funding", "payment", "expense", "invoice", "task")}
     role = member_role(db, project.id, user.id)
-    if manage or role in ("lead", "manager"):
+    if role in ("lead", "manager"):
         return {key: True for key in ("manage", "members", "contract", "budget", "funding", "payment", "expense", "invoice", "task")}
     return {
         "manage": False,
@@ -616,7 +618,13 @@ class InvoiceExpenseFromIn(BaseModel):
 
 # ---------------------------------------------------------------- aggregates
 
-def aggregate(db: Session, project_ids: list[int], *, include_accounting: bool = False) -> dict[int, dict]:
+def aggregate(
+    db: Session,
+    project_ids: list[int],
+    *,
+    include_accounting: bool = False,
+    projects: list[ExhibitionProject] | None = None,
+) -> dict[int, dict]:
     result = {
         pid: {
             "contract_income": "0.0000",
@@ -646,125 +654,173 @@ def aggregate(db: Session, project_ids: list[int], *, include_accounting: bool =
     }
     if not project_ids:
         return result
-    for pid, direction, total in db.execute(
+
+    def total(expr):
+        return cast(func.coalesce(expr, 0), Numeric)
+
+    def empty():
+        return cast(null(), Numeric)
+
+    C = ExhibitionContract
+    B = ExhibitionBudgetLine
+    E = ExhibitionExpense
+    P = ExhibitionPayment
+    F = ExhibitionFunding
+    R = ExhibitionFundingReceipt
+    # One round trip for every per-project total. Each branch aggregates its
+    # own table before the UNION so joining related rows never multiplies sums.
+    summary = union_all(
         select(
-            ExhibitionContract.project_id,
-            ExhibitionContract.direction,
-            func.coalesce(func.sum(ExhibitionContract.gross_amount), 0),
-        )
-        .where(ExhibitionContract.project_id.in_(project_ids))
-        .group_by(ExhibitionContract.project_id, ExhibitionContract.direction)
-    ).all():
-        result[pid]["contract_income" if direction == "income" else "contract_expense"] = str(total)
-    for pid, amount in db.execute(
-        select(ExhibitionContract.project_id, ExhibitionContract.gross_amount).where(
-            ExhibitionContract.project_id.in_(project_ids),
-            ExhibitionContract.contract_role == "income_main",
-        )
-    ).all():
-        result[pid]["contract_amount"] = str(amount)
-    for pid, total, count in db.execute(
+            literal("contract").label("kind"),
+            C.project_id.label("pid"),
+            total(func.sum(case((C.direction == "income", C.gross_amount), else_=0))).label("v1"),
+            total(func.sum(case((C.direction == "expense", C.gross_amount), else_=0))).label("v2"),
+            cast(func.sum(case((C.contract_role == "income_main", C.gross_amount), else_=None)), Numeric).label("v3"),
+            cast(func.count(C.id), Numeric).label("v4"),
+        ).where(C.project_id.in_(project_ids)).group_by(C.project_id),
         select(
-            ExhibitionContract.project_id,
-            func.coalesce(func.sum(ExhibitionContract.gross_amount), 0),
-            func.count(ExhibitionContract.id),
-        )
-        .where(ExhibitionContract.project_id.in_(project_ids))
-        .group_by(ExhibitionContract.project_id)
-    ).all():
-        result[pid]["contract_count"] = int(count)
-    for pid, total, count in db.execute(
+            literal("budget"),
+            B.project_id,
+            total(func.sum(B.initial_amount + B.approved_adjustment)),
+            cast(func.count(B.id), Numeric),
+            empty(),
+            empty(),
+        ).where(B.project_id.in_(project_ids)).group_by(B.project_id),
         select(
-            ExhibitionBudgetLine.project_id,
-            func.coalesce(func.sum(ExhibitionBudgetLine.initial_amount + ExhibitionBudgetLine.approved_adjustment), 0),
-            func.count(ExhibitionBudgetLine.id),
-        )
-        .where(ExhibitionBudgetLine.project_id.in_(project_ids))
-        .group_by(ExhibitionBudgetLine.project_id)
-    ).all():
-        result[pid]["budget_total"] = str(total)
-        result[pid]["budget_line_count"] = int(count)
-    for pid, total in db.execute(
-        select(ExhibitionExpense.project_id, func.coalesce(func.sum(ExhibitionExpense.amount), 0))
-        .where(ExhibitionExpense.project_id.in_(project_ids))
-        .group_by(ExhibitionExpense.project_id)
-    ).all():
-        if pid in result:
-            result[pid]["actual_expense"] = str(total)
-    for pid, direction, total in db.execute(
+            literal("expense"),
+            E.project_id,
+            total(func.sum(E.amount)),
+            empty(), empty(), empty(),
+        ).where(E.project_id.in_(project_ids)).group_by(E.project_id),
         select(
-            ExhibitionPayment.project_id,
-            ExhibitionPayment.direction,
-            func.coalesce(func.sum(ExhibitionPayment.amount), 0),
-        )
-        .where(ExhibitionPayment.project_id.in_(project_ids))
-        .group_by(ExhibitionPayment.project_id, ExhibitionPayment.direction)
-    ).all():
-        result[pid]["payments_in" if direction == "in" else "payments_out"] = str(total)
-    for pid, total in db.execute(
-        select(ExhibitionFunding.project_id, func.coalesce(func.sum(ExhibitionFunding.committed_amount), 0))
-        .where(ExhibitionFunding.project_id.in_(project_ids))
-        .group_by(ExhibitionFunding.project_id)
-    ).all():
-        result[pid]["funding_committed"] = str(total)
-    for pid, total in db.execute(
-        select(ExhibitionFunding.project_id, func.coalesce(func.sum(ExhibitionFundingReceipt.amount), 0))
-        .join(ExhibitionFunding, ExhibitionFunding.id == ExhibitionFundingReceipt.funding_id)
-        .where(ExhibitionFunding.project_id.in_(project_ids))
-        .group_by(ExhibitionFunding.project_id)
-    ).all():
-        result[pid]["funding_received"] = str(total)
-    for pid, count, net, tax in db.execute(
+            literal("payment"),
+            P.project_id,
+            total(func.sum(case((P.direction == "in", P.amount), else_=0))),
+            total(func.sum(case((P.direction == "out", P.amount), else_=0))),
+            empty(), empty(),
+        ).where(P.project_id.in_(project_ids)).group_by(P.project_id),
         select(
+            literal("funding"),
+            F.project_id,
+            total(func.sum(F.committed_amount)),
+            empty(), empty(), empty(),
+        ).where(F.project_id.in_(project_ids)).group_by(F.project_id),
+        select(
+            literal("receipt"),
+            F.project_id,
+            total(func.sum(R.amount)),
+            empty(), empty(), empty(),
+        ).join(F, F.id == R.funding_id)
+         .where(F.project_id.in_(project_ids)).group_by(F.project_id),
+        select(
+            literal("invoice"),
             ExhibitionTargetLink.project_id,
-            func.count(biz_classify.c.id),
-            func.coalesce(func.sum(biz_classify.c.net), 0),
-            func.coalesce(func.sum(biz_classify.c.tax), 0),
-        )
-        .select_from(biz_classify)
-        .join(ExhibitionTargetLink, ExhibitionTargetLink.target_id == biz_classify.c.target_id)
-        .where(ExhibitionTargetLink.project_id.in_(project_ids), biz_classify.c.active.is_(True))
-        .group_by(ExhibitionTargetLink.project_id)
-    ).all():
-        result[pid]["invoice_count"] = int(count)
-        result[pid]["invoice_net"] = str(net)
-        result[pid]["invoice_tax"] = str(tax)
+            total(func.count(biz_classify.c.id)),
+            total(func.sum(biz_classify.c.net)),
+            total(func.sum(biz_classify.c.tax)),
+            empty(),
+        ).select_from(biz_classify)
+         .join(ExhibitionTargetLink, ExhibitionTargetLink.target_id == biz_classify.c.target_id)
+         .where(ExhibitionTargetLink.project_id.in_(project_ids), biz_classify.c.active.is_(True))
+         .group_by(ExhibitionTargetLink.project_id),
+    )
+    for kind, pid, v1, v2, v3, v4 in db.execute(summary).all():
+        row = result.get(pid)
+        if row is None:
+            continue
+        if kind == "contract":
+            row["contract_income"] = str(v1)
+            row["contract_expense"] = str(v2)
+            if v3 is not None:
+                row["contract_amount"] = str(v3)
+            row["contract_count"] = int(v4 or 0)
+        elif kind == "budget":
+            row["budget_total"] = str(v1)
+            row["budget_line_count"] = int(v2 or 0)
+        elif kind == "expense":
+            row["actual_expense"] = str(v1)
+        elif kind == "payment":
+            row["payments_in"] = str(v1)
+            row["payments_out"] = str(v2)
+        elif kind == "funding":
+            row["funding_committed"] = str(v1)
+        elif kind == "receipt":
+            row["funding_received"] = str(v1)
+        elif kind == "invoice":
+            row["invoice_count"] = int(v1 or 0)
+            row["invoice_net"] = str(v2)
+            row["invoice_tax"] = str(v3)
+
     # Derive cash confirmation from live effective links, never from manual receipt rows.
-    projects_by_id={p.id:p for p in db.execute(select(ExhibitionProject).where(ExhibitionProject.id.in_(project_ids))).scalars()}
-    for kind, model in (("funding", ExhibitionFunding), ("payment", ExhibitionPayment)):
-        linked=db.execute(select(model,fin.Link).join(fin.Link,fin.target_column(kind)==model.id)
-            .where(model.project_id.in_(project_ids),fin.Link.released_at.is_(None))).all()
-        for item,link in linked:
-            v=fin.link_view(db,link,kind,item,projects_by_id[item.project_id])
-            if v["state"]!="verified":continue
-            key="verified_funding_received" if kind=="funding" else "verified_payments_"+item.direction
-            result[item.project_id][key]=str(Decimal(result[item.project_id][key])+Decimal(v["amount"]))
-    direct_expenses=db.execute(select(ExhibitionExpense,fin.Link).join(fin.Link,fin.Link.expense_id==ExhibitionExpense.id)
-        .where(ExhibitionExpense.project_id.in_(project_ids),fin.Link.released_at.is_(None),
-               fin.Link.bank_tx_id.is_not(None))).all()
-    for item,link in direct_expenses:
-        v=fin.link_view(db,link,"expense",item,projects_by_id[item.project_id])
-        if v["state"]=="verified":
-            key="verified_payments_out"
-            result[item.project_id][key]=str(Decimal(result[item.project_id][key])+Decimal(v["amount"]))
+    active_links = db.execute(
+        select(fin.Link).where(
+            fin.Link.released_at.is_(None),
+            or_(
+                fin.Link.funding_id.in_(select(F.id).where(F.project_id.in_(project_ids))),
+                fin.Link.payment_id.in_(select(P.id).where(P.project_id.in_(project_ids))),
+                fin.Link.expense_id.in_(select(E.id).where(E.project_id.in_(project_ids))),
+            ),
+        )
+    ).scalars().all()
+    if active_links:
+        projects_by_id = {p.id: p for p in (projects or [])}
+        if not projects_by_id:
+            projects_by_id = {
+                p.id: p for p in db.execute(
+                    select(ExhibitionProject).where(ExhibitionProject.id.in_(project_ids))
+                ).scalars()
+            }
+        funding_ids = {link.funding_id for link in active_links if link.funding_id is not None}
+        payment_ids = {link.payment_id for link in active_links if link.payment_id is not None}
+        expense_ids = {
+            link.expense_id for link in active_links
+            if link.expense_id is not None and link.bank_tx_id is not None
+        }
+        targets: dict[tuple[str, int], object] = {}
+        if funding_ids:
+            targets.update({("funding", m.id): m for m in db.scalars(select(F).where(F.id.in_(funding_ids)))})
+        if payment_ids:
+            targets.update({("payment", m.id): m for m in db.scalars(select(P).where(P.id.in_(payment_ids)))})
+        if expense_ids:
+            targets.update({("expense", m.id): m for m in db.scalars(select(E).where(E.id.in_(expense_ids)))})
+        for link in active_links:
+            if link.funding_id is not None:
+                kind, tid = "funding", link.funding_id
+            elif link.payment_id is not None:
+                kind, tid = "payment", link.payment_id
+            elif link.expense_id is not None and link.bank_tx_id is not None:
+                kind, tid = "expense", link.expense_id
+            else:
+                continue
+            item = targets.get((kind, tid))
+            project = projects_by_id.get(item.project_id) if item is not None else None
+            if item is None or project is None or item.project_id not in result:
+                continue
+            view = fin.link_view(db, link, kind, item, project)
+            if view["state"] != "verified":
+                continue
+            key = ("verified_funding_received" if kind == "funding" else
+                   "verified_payments_in" if kind == "payment" and item.direction == "in" else
+                   "verified_payments_out")
+            row = result[item.project_id]
+            row[key] = str(Decimal(row[key]) + Decimal(view["amount"]))
+
     if include_accounting:
         # Use posted GL entries for project revenue/profit; contracts and expense
         # registrations are operational facts, not accounting profit.
-        for pid, currency in db.execute(
-            select(ExhibitionProject.id, Entity.base_currency)
+        project_currency = (
+            select(ExhibitionProject.id.label("pid"), Entity.base_currency.label("currency"))
             .join(Entity, Entity.id == ExhibitionProject.entity_id)
             .where(ExhibitionProject.id.in_(project_ids))
-        ).all():
-            result[pid]["accounting_currency"] = currency
-
-        posted_rows = db.execute(
+            .cte()
+        )
+        posted = (
             select(
-                JournalLine.project_id,
-                Entity.base_currency,
-                Account.category,
-                func.coalesce(func.sum(JournalLine.base_debit), 0),
-                func.coalesce(func.sum(JournalLine.base_credit), 0),
-                func.count(JournalLine.id),
+                JournalLine.project_id.label("pid"),
+                Account.category.label("category"),
+                func.coalesce(func.sum(JournalLine.base_debit), 0).label("debit"),
+                func.coalesce(func.sum(JournalLine.base_credit), 0).label("credit"),
+                func.count(JournalLine.id).label("line_count"),
             )
             .select_from(JournalLine)
             .join(JournalEntry, JournalEntry.id == JournalLine.entry_id)
@@ -779,18 +835,33 @@ def aggregate(db: Session, project_ids: list[int], *, include_accounting: bool =
                 JournalEntry.entry_type != "opening",
                 Account.category.in_(("revenue", "expense")),
             )
-            .group_by(JournalLine.project_id, Entity.base_currency, Account.category)
-        ).all()
-        for pid, currency, category, debit, credit, count in posted_rows:
-            row = result[pid]
+            .group_by(JournalLine.project_id, Account.category)
+            .cte()
+        )
+        for pid, currency, category, debit, credit, line_count in db.execute(
+            select(
+                project_currency.c.pid,
+                project_currency.c.currency,
+                posted.c.category,
+                posted.c.debit,
+                posted.c.credit,
+                posted.c.line_count,
+            ).select_from(project_currency.outerjoin(posted, posted.c.pid == project_currency.c.pid))
+        ).all():
+            row = result.get(pid)
+            if row is None:
+                continue
             row["accounting_currency"] = currency
+            if category is None:
+                continue
             if row["accounting_line_count"] == 0:
                 row["accounting_revenue"] = "0.0000"
                 row["accounting_expense"] = "0.0000"
             field = "accounting_revenue" if category == "revenue" else "accounting_expense"
-            amount = Decimal(credit or 0) - Decimal(debit or 0) if category == "revenue" else Decimal(debit or 0) - Decimal(credit or 0)
+            amount = (Decimal(credit or 0) - Decimal(debit or 0) if category == "revenue"
+                      else Decimal(debit or 0) - Decimal(credit or 0))
             row[field] = str(Decimal(row[field]) + amount)
-            row["accounting_line_count"] += int(count)
+            row["accounting_line_count"] += int(line_count or 0)
             row["accounting_profit"] = str(Decimal(row["accounting_revenue"]) - Decimal(row["accounting_expense"]))
     return result
 
@@ -874,16 +945,20 @@ def with_names(db: Session, rows: list[dict]) -> list[dict]:
     """Attach display names so the ledger never shows raw ids for entity or owner."""
     entity_ids = {int(row["entity_id"]) for row in rows if row.get("entity_id")}
     user_ids = {int(row["owner_user_id"]) for row in rows if row.get("owner_user_id")}
-    entities = (
-        {item.id: item.name for item in db.execute(select(Entity).where(Entity.id.in_(entity_ids))).scalars()}
-        if entity_ids
-        else {}
-    )
-    users = (
-        {item.id: item.display_name for item in db.execute(select(User).where(User.id.in_(user_ids))).scalars()}
-        if user_ids
-        else {}
-    )
+    entities: dict[int, str] = {}
+    users: dict[int, str] = {}
+    lookups = []
+    if entity_ids:
+        lookups.append(select(literal("entity").label("kind"), Entity.id, Entity.name).where(Entity.id.in_(entity_ids)))
+    if user_ids:
+        lookups.append(select(literal("user").label("kind"), User.id, User.display_name).where(User.id.in_(user_ids)))
+    if lookups:
+        combined = lookups[0] if len(lookups) == 1 else union_all(*lookups)
+        for kind, item_id, name in db.execute(combined).all():
+            if kind == "entity":
+                entities[item_id] = name
+            else:
+                users[item_id] = name
     for row in rows:
         row["entity_name"] = entities.get(int(row["entity_id"])) if row.get("entity_id") else None
         row["owner_name"] = users.get(int(row["owner_user_id"])) if row.get("owner_user_id") else None
@@ -910,7 +985,7 @@ def overview(db: Session = Depends(get_db), user: CurrentUser = Depends(get_curr
     if condition is not None:
         query = query.where(condition)
     projects = db.execute(query).scalars().all()
-    aggs = aggregate(db, [p.id for p in projects])
+    aggs = aggregate(db, [p.id for p in projects], projects=projects)
     rows = with_names(db, [project_payload(p, aggs[p.id]) for p in projects])
     totals = {
         "projects": len(rows),
@@ -962,7 +1037,7 @@ def calendar(
         query = query.where(ExhibitionProject.project_type == project_type.strip())
     projects = db.execute(query).scalars().all()
     ids = [project.id for project in projects]
-    aggs = aggregate(db, ids)
+    aggs = aggregate(db, ids, projects=projects)
 
     task_stats: dict[int, dict[str, int]] = {pid: {"total": 0, "open": 0} for pid in ids}
     member_counts: dict[int, int] = {pid: 0 for pid in ids}
@@ -975,18 +1050,13 @@ def calendar(
             bucket["total"] += 1
             if status != "done":
                 bucket["open"] += 1
-        for pid, count in db.execute(
-            select(ExhibitionProjectMember.project_id, func.count())
-            .where(ExhibitionProjectMember.project_id.in_(ids))
-            .group_by(ExhibitionProjectMember.project_id)
-        ).all():
-            member_counts[pid] = int(count)
         for pid, name in db.execute(
             select(ExhibitionProjectMember.project_id, User.display_name)
             .join(User, User.id == ExhibitionProjectMember.user_id)
             .where(ExhibitionProjectMember.project_id.in_(ids))
             .order_by(ExhibitionProjectMember.project_id, ExhibitionProjectMember.id)
         ).all():
+            member_counts[pid] = member_counts.get(pid, 0) + 1
             names = member_names.setdefault(pid, [])
             if name and len(names) < 20:
                 names.append(name)
@@ -1041,7 +1111,7 @@ def list_projects(
         query = query.where(ExhibitionProject.status == status.strip())
     query = query.order_by(ExhibitionProject.starts_on.desc().nullslast(), ExhibitionProject.id.desc())
     projects = db.execute(query).scalars().all()
-    aggs = aggregate(db, [p.id for p in projects], include_accounting=True)
+    aggs = aggregate(db, [p.id for p in projects], include_accounting=True, projects=projects)
     rows = with_names(db, [project_payload(p, aggs[p.id]) for p in projects])
     counts = session_counts(db, [int(row["id"]) for row in rows])
     for row in rows:
@@ -1053,7 +1123,7 @@ def list_projects(
 def project_detail(project_id: int, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
     project = get_project(db, project_id)
     ensure_view(db, user, project)
-    aggs = aggregate(db, [project.id], include_accounting=True)
+    aggs = aggregate(db, [project.id], include_accounting=True, projects=[project])
     data = project_payload(project, aggs[project.id])
     with_names(db, [data])
     data["members"] = member_rows(db, project.id)
@@ -2750,9 +2820,23 @@ def register_invoice_expense(project_id: int, claim_id: int, payload: InvoiceExp
     return expense_rows(db, project_id)
 
 
+def _guard_claim_invoice(db, claim_id):
+    from app.modules.business_bridge.router import invoice, guard, version
+    iid = db.scalar(select(biz_alloc.c.invoice_id).join_from(
+        biz_alloc, biz_classify, biz_classify.c.allocation_id == biz_alloc.c.id
+    ).where(biz_classify.c.id == claim_id, biz_classify.c.active.is_(True), biz_alloc.c.active.is_(True)))
+    if not iid:
+        fail("CLAIM_NOT_FOUND", "发票领取记录不存在或已撤回", 404)
+    inv = invoice(db, iid, True)
+    db.refresh(inv)
+    guard(db, inv, version(db, iid), allow_unopened=True)
+
+
 @router.put("/projects/{project_id}/invoices/{claim_id}")
 def link_project_invoice(project_id: int, claim_id: int, payload: InvoiceLinkIn,
     db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    ensure_edit(db, user, get_project(db, project_id), "invoice")
+    _guard_claim_invoice(db, claim_id)
     return link_project_invoice_impl(project_id, claim_id, payload, db, user)
 
 
@@ -2882,6 +2966,8 @@ def link_project_invoice_impl(project_id: int, claim_id: int, payload: InvoiceLi
 def unlink_project_invoice(
     project_id: int, claim_id: int, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)
 ):
+    ensure_edit(db, user, get_project(db, project_id), "invoice")
+    _guard_claim_invoice(db, claim_id)
     project = get_project_for_write(db, project_id)
     ensure_edit(db, user, project, "invoice")
     link = db.execute(
@@ -3040,8 +3126,8 @@ def settlement(project_id: int, db: Session = Depends(get_db), user: CurrentUser
         "project": as_dict(project),
         "figures": {
             **agg,
-            "receivables": str(max(income - paid_in, Decimal("0"))),
-            "payables": str(max(expense_commit - paid_out, Decimal("0"))),
+            "receivables": f"{max(income - paid_in, Decimal('0')):.4f}",
+            "payables": f"{max(expense_commit - paid_out, Decimal('0')):.4f}",
             "funding_balance": str(funding_received + paid_in - paid_out),
             "business_profit": str(income - actual),
             "budget_remaining": str(Decimal(agg["budget_total"]) - actual),
@@ -3243,3 +3329,42 @@ def cooperation_overview(db:Session=Depends(get_db),user:CurrentUser=Depends(get
         t["project_count"]+=1;t["funding_count"]+=s["funding_count"];t["issue_count"]+=len(s["issues"])
     return {"projects":projects,"totals":[{k:str(v) if isinstance(v,Decimal) else v for k,v in t.items()} for t in totals.values()],
             "creatable_projects":creatable}
+
+
+class AutoMatchSelectionItem(BaseModel):
+    id: int = Field(gt=0)
+    project_id: int = Field(gt=0)
+
+
+class AutoMatchApplyIn(BaseModel):
+    entity_id: int = Field(default=1, gt=0)
+    bank_items: list[AutoMatchSelectionItem] = Field(default_factory=list)
+    invoice_items: list[AutoMatchSelectionItem] = Field(default_factory=list)
+
+
+@router.get("/auto-match/preview")
+def auto_match_preview(
+    entity_id: int = Query(1, gt=0),
+    db: Session = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+):
+    if not (user.roles & (FINANCE_ROLES | {"owner", "auditor", "viewer"})):
+        fail("FORBIDDEN", "无权预览会务自动识别结果", 403)
+    return exhibition_auto_match.preview_exhibition_auto_match(db, entity_id=entity_id)
+
+
+@router.post("/auto-match/apply")
+def auto_match_apply(
+    payload: AutoMatchApplyIn,
+    db: Session = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+):
+    if not (user.roles & (FINANCE_ROLES | {"owner"})):
+        fail("FORBIDDEN", "仅财务或管理员可执行会务流水/发票自动归属", 403)
+    return exhibition_auto_match.apply_exhibition_auto_match(
+        db,
+        entity_id=payload.entity_id,
+        bank_items=[item.model_dump() for item in payload.bank_items],
+        invoice_items=[item.model_dump() for item in payload.invoice_items],
+        current_user=user,
+    )

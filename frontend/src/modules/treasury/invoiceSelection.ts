@@ -1,0 +1,29 @@
+type Row = {id:number; is_red:boolean; tax_status:string; journal_entry_id?:number|null};
+
+// Keep off-page decisions and recheck visible rows when their status changes.
+export function eligibleInvoiceIds(ids:number[], prior:number[], rows:Row[]) {
+  const eligible = new Set(prior);
+  for (const row of rows) {
+    if (row.is_red || row.tax_status === "void" || row.journal_entry_id) eligible.delete(row.id);
+    else eligible.add(row.id);
+  }
+  return ids.filter(id => eligible.has(id));
+}
+
+export function selectedRows<T extends {id:number}>(ids:number[], previous:T[], page:T[]) {
+  const rows=new Map([...previous,...page].map(row=>[row.id,row]));
+  return ids.flatMap(id=>rows.get(id) ?? []);
+}
+
+type AmountRow = {currency_code:string; amount_excl_tax:string; tax_amount:string; total_amount:string};
+export function invoiceTotals(rows:AmountRow[]) {
+  const sums=new Map<string,number[]>();
+  for(const r of rows){
+    const totals=sums.get(r.currency_code) ?? [0,0,0];
+    [r.amount_excl_tax,r.tax_amount,r.total_amount].forEach((v,i)=>{
+      totals[i]+=Math.round(Number(v)*10000);
+    });
+    sums.set(r.currency_code,totals);
+  }
+  return Array.from(sums,([currency,values])=>({currency,values:values.map(n=>n/10000)}));
+}

@@ -62,15 +62,11 @@ def _setup_entity_wh_items(client: TestClient, suffix: str) -> dict:
         "/api/v1/coffee/items",
         json={"entity_id": eid, "sku_code": f"FIN-{suffix}", "name": "咖啡胶囊", "item_type": "finished", "uom_code": "pcs", "packaging_mode": "none", "logical_warehouse_id": wh["id"]},
     ).json()
-    it_gift = client.post(
-        "/api/v1/coffee/items",
-        json={"entity_id": eid, "sku_code": f"GIFT-{suffix}", "name": "品鉴杯赠品", "item_type": "gift", "uom_code": "pcs", "packaging_mode": "none", "logical_warehouse_id": wh["id"]},
-    ).json()
     it_cons = client.post(
         "/api/v1/coffee/items",
         json={"entity_id": eid, "sku_code": f"CONS-{suffix}", "name": "咖啡包装箱", "item_type": "consumable", "uom_code": "pcs", "packaging_mode": "none", "logical_warehouse_id": wh["id"]},
     ).json()
-    return {"entity_id": eid, "wh": wh, "fin": it_fin, "gift": it_gift, "cons": it_cons}
+    return {"entity_id": eid, "wh": wh, "fin": it_fin, "cons": it_cons}
 
 
 def _import_erp_via_service(
@@ -131,7 +127,6 @@ def test_direct_receipt_sources_leading_zeros_mixed_types_and_idempotency(pg_cli
             "source": {"platform_code": "pdd", "platform_order_no": order_no, "paid_amount": "100.00"},
             "lines": [
                 {"item_id": ctx["fin"]["id"], "qty_received": "5", "unit_cost": "10.00"},
-                {"item_id": ctx["gift"]["id"], "qty_received": "2", "unit_cost": "0"},
                 {"item_id": ctx["cons"]["id"], "qty_received": "10", "unit_cost": "1.50"},
             ],
         },
@@ -141,7 +136,7 @@ def test_direct_receipt_sources_leading_zeros_mixed_types_and_idempotency(pg_cli
     assert d1["status"] == "draft"
     assert d1["platform_order_no"] == order_no
     assert d1["erp_receipt_no"] == f"ERP-{sfx}-01"
-    assert len(d1["lines"]) == 3
+    assert len(d1["lines"]) == 2
 
     # 5. Draft must NOT add inventory
     bals_before = c.get(f"/api/v1/coffee/inventory/balances?entity_id={eid}").json()
@@ -184,7 +179,6 @@ def test_direct_receipt_sources_leading_zeros_mixed_types_and_idempotency(pg_cli
     bals = c.get(f"/api/v1/coffee/inventory/balances?entity_id={eid}").json()
     by_type = {b["inventory_type"]: b["on_hand_qty"] for b in bals}
     assert by_type["finished"] == "5"
-    assert by_type["gift"] == "2"
     assert by_type["consumable"] == "10"
 
     # 9. Search by ERP receipt no
@@ -199,7 +193,7 @@ def test_direct_receipt_sources_leading_zeros_mixed_types_and_idempotency(pg_cli
 
     rev = c.post(f"/api/v1/coffee/direct-goods-receipts/{d1['id']}/reverse", json={"reason": "录错仓库冲销"})
     assert rev.status_code == 200, rev.text
-    assert rev.json()["status"] == "reversed"
+    assert rev.json()["status"] == "draft"
 
     bals_after_rev = c.get(f"/api/v1/coffee/inventory/balances?entity_id={eid}").json()
     assert all(b["on_hand_qty"] == "0" for b in bals_after_rev)
@@ -475,3 +469,65 @@ def test_erp_receipt_csv_import_and_dedup(pg_client: TestClient) -> None:
     assert by_sku[f"SKU-A-{sfx}"] == "31"
     assert by_sku[f"SKU-B-{sfx}"] == "100"
     assert by_sku[f"SKU-C-{sfx}"] == "100"
+
+def test_correct_posted_consumable_receipt_is_atomic(pg_client: TestClient) -> None:
+    c = pg_client
+    _login(c)
+    ctx = _setup_entity_wh_items(c, secrets.token_hex(3).upper())
+    eid, wid, item = ctx["entity_id"], ctx["wh"]["id"], ctx["cons"]["id"]
+    source = {"platform_code": "taobao", "platform_order_no": "CORRECT-" + secrets.token_hex(6), "order_date": "2026-12-01"}
+    payload = {"entity_id": eid, "warehouse_id": wid, "receipt_date": "2026-12-10", "source": source,
+               "lines": [{"item_id": item, "inventory_type": "consumable", "qty_received": "10", "unit_cost": "2"}]}
+    created = c.post("/api/v1/coffee/direct-goods-receipts", json=payload)
+    assert created.status_code == 200, created.text
+    rid = created.json()["id"]
+    response = c.post(f"/api/v1/coffee/direct-goods-receipts/{rid}/confirm")
+    assert response.status_code == 200, response.text
+    correction = {**payload, "receipt_date": "2026-12-05", "lines": [{"item_id": item, "inventory_type": "consumable", "qty_received": "12", "unit_cost": "2"}]}
+    response = c.post(f"/api/v1/coffee/direct-goods-receipts/{rid}/correct-consumable", json=correction)
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "posted"
+    assert response.json()["receipt_date"] == "2026-12-05"
+    balances = c.get(f"/api/v1/coffee/inventory/balances?entity_id={eid}").json()
+    assert float(next(b["on_hand_qty"] for b in balances if b["item_id"] == item)) == 12
+    invalid = {**correction, "lines": [{"item_id": item, "inventory_type": "consumable", "qty_received": "0", "unit_cost": "2"}]}
+    rejected = c.post(f"/api/v1/coffee/direct-goods-receipts/{rid}/correct-consumable", json=invalid)
+    assert rejected.status_code == 400, rejected.text
+    saved = c.get(f"/api/v1/coffee/direct-goods-receipts/{rid}").json()
+    assert saved["status"] == "posted" and saved["receipt_date"] == "2026-12-05"
+    balances = c.get(f"/api/v1/coffee/inventory/balances?entity_id={eid}").json()
+    assert float(next(b["on_hand_qty"] for b in balances if b["item_id"] == item)) == 12
+
+def test_split_draft_receipt_preserves_quantities_amount_and_source(pg_client: TestClient) -> None:
+    c = pg_client
+    _login(c)
+    ctx = _setup_entity_wh_items(c, secrets.token_hex(3).upper())
+    eid, wid, item = ctx["entity_id"], ctx["wh"]["id"], ctx["cons"]["id"]
+    payload = {"entity_id": eid, "warehouse_id": wid, "receipt_date": "2026-12-10",
+               "source": {"platform_code": "taobao", "platform_order_no": "SPLIT-" + secrets.token_hex(6)},
+               "lines": [{"item_id": item, "inventory_type": "consumable", "qty_received": "10", "unit_cost": "2"}]}
+    created = c.post("/api/v1/coffee/direct-goods-receipts", json=payload)
+    assert created.status_code == 200, created.text
+    original = created.json()
+    line_id = original["lines"][0]["id"]
+    for bad in ("0", "10", "11", "1.5"):
+        response = c.post(f"/api/v1/coffee/direct-goods-receipts/{original['id']}/split", json={"lines": [{"line_id": line_id, "qty": bad, "expected_qty": "10"}]})
+        assert response.status_code == 400, response.text
+    response = c.post(f"/api/v1/coffee/direct-goods-receipts/{original['id']}/split", json={"lines": [{"line_id": line_id, "qty": "3", "expected_qty": "10"}]})
+    assert response.status_code == 200, response.text
+    rows = response.json()
+    stale = c.post(f"/api/v1/coffee/direct-goods-receipts/{original['id']}/split", json={"lines": [{"line_id": line_id, "qty": "3", "expected_qty": "10"}]})
+    assert stale.status_code == 409
+    assert len(rows) == 2 and all(row["status"] == "draft" for row in rows)
+    assert all(row["purchase_source_id"] == original["purchase_source_id"] for row in rows)
+    assert sum(float(row["lines"][0]["qty_received"]) for row in rows) == 10
+    assert sum(float(row["lines"][0]["line_cost_total"]) for row in rows) == 20
+    assert c.get(f"/api/v1/coffee/inventory/balances?entity_id={eid}").json() == []
+    posted = c.post(f"/api/v1/coffee/direct-goods-receipts/{rows[0]['id']}/confirm")
+    assert posted.status_code == 200, posted.text
+    blocked = c.post(f"/api/v1/coffee/direct-goods-receipts/{rows[0]['id']}/split", json={"lines": [{"line_id": rows[0]["lines"][0]["id"], "qty": "1", "expected_qty": rows[0]["lines"][0]["qty_received"]}]})
+    assert blocked.status_code == 409
+    other = c.post(f"/api/v1/coffee/direct-goods-receipts/{rows[1]['id']}/confirm")
+    assert other.status_code == 200, other.text
+    balances = c.get(f"/api/v1/coffee/inventory/balances?entity_id={eid}").json()
+    assert float(next(b["on_hand_qty"] for b in balances if b["item_id"] == item)) == 10

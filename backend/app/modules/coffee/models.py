@@ -67,7 +67,7 @@ class Item(Base):
     __tablename__ = "items"
     __table_args__ = (
         UniqueConstraint("entity_id", "sku_code", name="uq_items_entity_sku"),
-        CheckConstraint("item_type IN ('finished', 'gift', 'consumable')", name="ck_items_type_valid"),
+        CheckConstraint("item_type IN ('finished', 'consumable')", name="ck_items_type_valid"),
         CheckConstraint("packaging_mode IN ('bom', 'none')", name="ck_items_pkg_mode_valid"),
         CheckConstraint("latest_purchase_unit_cost >= 0", name="ck_items_cost_nonneg"),
     )
@@ -263,7 +263,7 @@ class GoodsReceiptLine(Base):
     __table_args__ = (
         UniqueConstraint("receipt_id", "line_no", name="uq_gr_lines_no"),
         CheckConstraint("qty_received > 0", name="ck_gr_lines_qty_pos"),
-        CheckConstraint("inventory_type_snapshot IN ('finished', 'gift', 'consumable')", name="ck_gr_lines_inv_type_valid"),
+        CheckConstraint("inventory_type_snapshot IN ('finished', 'consumable')", name="ck_gr_lines_inv_type_valid"),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
@@ -289,7 +289,7 @@ class InventoryLot(Base):
         CheckConstraint("original_qty > 0", name="ck_inv_lots_orig_pos"),
         CheckConstraint("remaining_qty >= 0 AND remaining_qty <= original_qty", name="ck_inv_lots_rem_range"),
         CheckConstraint("unit_cost >= 0", name="ck_inv_lots_cost_nonneg"),
-        CheckConstraint("inventory_type IN ('finished', 'gift', 'consumable')", name="ck_inv_lots_type_valid"),
+        CheckConstraint("inventory_type IN ('finished', 'consumable')", name="ck_inv_lots_type_valid"),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
@@ -315,7 +315,7 @@ class InventoryMovement(Base):
             "movement_type IN ('purchase_in', 'outbound', 'packaging_use', 'stocktake_gain', 'stocktake_loss', 'transfer_in', 'transfer_out', 'adjustment', 'reversal')",
             name="ck_inv_movements_type_valid",
         ),
-        CheckConstraint("inventory_type IN ('finished', 'gift', 'consumable')", name="ck_inv_movements_inv_type_valid"),
+        CheckConstraint("inventory_type IN ('finished', 'consumable')", name="ck_inv_movements_inv_type_valid"),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
@@ -345,8 +345,8 @@ class InventoryIssue(Base):
     __tablename__ = "inventory_issues"
     __table_args__ = (
         CheckConstraint("qty > 0", name="ck_inv_issues_qty_pos"),
-        CheckConstraint("inventory_type IN ('finished', 'gift', 'consumable')", name="ck_inv_issues_type_valid"),
-        CheckConstraint("reason_type IN ('sale', 'gift', 'internal_use', 'damage', 'other')", name="ck_inv_issues_reason_valid"),
+        CheckConstraint("inventory_type IN ('finished', 'consumable')", name="ck_inv_issues_type_valid"),
+        CheckConstraint("reason_type IN ('sale', 'internal_use', 'damage', 'other')", name="ck_inv_issues_reason_valid"),
         CheckConstraint("status IN ('draft', 'confirmed')", name="ck_inv_issues_status_valid"),
     )
 

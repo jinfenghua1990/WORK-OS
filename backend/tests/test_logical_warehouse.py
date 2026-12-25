@@ -24,7 +24,6 @@ def test_invalid_assignment(entity, active):
 
 @pytest.mark.parametrize("item_type, rows, expected, warehouse_name", [
     ("finished", [22], 22, "B2C-常州仓"),
-    ("gift", [22], 22, "B2C-常州仓"),
     ("consumable", [33], 33, "B2C-河北工厂仓"),
     ("finished", [], None, "B2C-常州仓"),
     ("consumable", [33, 44], None, "B2C-河北工厂仓"),

@@ -281,7 +281,7 @@ def test_linked_sales_verified_fifo_journal_and_preserved_ids(ctx):
     warehouse = Warehouse(entity_id=entity.id, code="RB", name="重建测试仓", warehouse_type="owned")
     db.add(warehouse)
     db.add(AccountingPeriod(entity_id=entity.id, period_ym="2026-03", status="open"))
-    for code, name, category, side in (("6401", "主营业务成本", "cost", "debit"), ("1405", "库存商品", "asset", "debit")):
+    for code, name, category, side in (("5401", "主营业务成本", "cost", "debit"), ("1405", "库存商品", "asset", "debit")):
         if not db.scalar(select(Account.id).where(Account.code == code)):
             db.add(Account(code=code, name=name, category=category, normal_side=side))
     db.flush()

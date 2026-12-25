@@ -2,6 +2,7 @@
 import hashlib
 import json
 import re
+from collections import Counter, defaultdict
 from datetime import date
 from decimal import Decimal, InvalidOperation
 
@@ -11,9 +12,12 @@ from app.core.errors import AppError
 from app.modules.evidence import service as evidence
 from app.modules.evidence.models import EvidenceLink
 from app.modules.treasury import service as treasury
-from app.modules.treasury.models import Invoice
+from app.modules.treasury.models import Invoice, InvoiceLine
 from app.modules.treasury.schemas import InvoiceCreateRequest
-from .lemon_read import read_invoice_snapshot
+from .lemon_read import read_invoice_snapshot, read_period_invoices
+
+
+EXPLICIT_TAX_TREATMENTS = {"不征税": "non_taxable", "免税": "exempt", "零税率": "zero_rate"}
 
 
 def invalid(message):
@@ -32,7 +36,7 @@ def money(value):
 
 def normalize(entity_id, direction, period_id, number, header, entries):
     if header.get("发票状态") != "正常":
-        invalid("仅支持状态正常的蓝字发票，红冲或作废需人工处理")
+        invalid("仅支持状态正常的蓝字/红字发票，红冲或作废需人工处理")
     try:
         issued = date.fromisoformat(str(header["开票日期"])[:10]).isoformat()
     except (KeyError, ValueError):
@@ -46,26 +50,52 @@ def normalize(entity_id, direction, period_id, number, header, entries):
             invalid("发票明细与主表不一致")
         name = str(row.get("ename") or "").strip()
         rate = str(row.get("taxRateText") or "").strip()
-        if not name or not re.fullmatch(r"\d+(?:\.\d+)?%", rate):
+        if not name:
             invalid("明细名称或税率不明确，需人工处理")
-        tax_rate = Decimal(rate[:-1]) / 100
+        if re.fullmatch(r"\d+(?:\.\d+)?%", rate):
+            tax_rate = Decimal(rate[:-1]) / 100
+            treatment = None
+        elif rate in EXPLICIT_TAX_TREATMENTS:
+            tax_rate = Decimal("0")
+            treatment = EXPLICIT_TAX_TREATMENTS[rate]
+        else:
+            invalid("明细名称或税率不明确，需人工处理")
         net, tax = money(row.get("金额")), money(row.get("税额"))
-        if net <= 0 or tax < 0 or not 0 <= tax_rate <= 1:
+        if net == 0 or not 0 <= tax_rate <= 1:
             invalid("红字或异常金额需人工处理")
-        lines.append({"item_name": name, "tax_rate": str(tax_rate),
+        if treatment is not None:
+            if tax != 0:
+                invalid("不征税/免税/零税率明细税额必须为 0，请人工核对")
+        elif (net > 0 and tax < 0) or (net < 0 and tax > 0):
+            invalid("红字或异常金额需人工处理")
+        lines.append({"item_name": name, "tax_rate": str(tax_rate), "tax_treatment": treatment,
                       "amount_excl_tax": str(net), "tax_amount": str(tax)})
     net = sum((Decimal(x["amount_excl_tax"]) for x in lines), Decimal(0))
     tax = sum((Decimal(x["tax_amount"]) for x in lines), Decimal(0))
     if net != money(header.get("合计金额")) or tax != money(header.get("合计税额")) or net + tax != money(header.get("价税合计")):
         invalid("明细合计与云端发票主表不一致")
+    is_red = (net + tax) < Decimal("0")
+    if is_red:
+        if any(Decimal(x["amount_excl_tax"]) > 0 or Decimal(x["tax_amount"]) > 0 for x in lines):
+            invalid("红字发票明细金额与税额需同为负数，请人工核对")
+    elif any(Decimal(x["amount_excl_tax"]) < 0 or Decimal(x["tax_amount"]) < 0 for x in lines):
+        invalid("蓝字发票明细金额与税额不能为负数，请人工核对")
     return {"source": "ningmengyun_acc_snapshot", "entity_id": entity_id, "direction": direction,
             "period_id": period_id, "invoice_no": number, "invoice_code": str(header.get("发票代码") or ""),
             "invoice_type": str(header["发票种类"]), "issue_date": issued,
-            "counterparty_name": str(partner), "lines": lines, "total": str(net + tax)}
+            "counterparty_name": str(partner), "is_red": is_red, "lines": lines, "total": str(net + tax)}
 
 
 def encoded(snapshot):
     return json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def same_invoice_lines(snapshot_lines, local_lines):
+    """Compare all lines with multiplicity and exact decimal values."""
+    source = Counter((str(l['item_name']).strip(), Decimal(str(l['amount_excl_tax'])),
+                      Decimal(str(l['tax_amount'])), Decimal(str(l['tax_rate']))) for l in snapshot_lines)
+    local = Counter((l.item_name.strip(), l.amount_excl_tax, l.tax_amount, l.tax_rate) for l in local_lines)
+    return bool(source) and source == local
 
 
 def preview(db, entity, direction, period_id, number):
@@ -95,6 +125,7 @@ def confirm(db, storage, entity, direction, period_id, number, digest, actor):
         entity_id=entity.id, actor=actor, commit=False)
     payload = InvoiceCreateRequest(entity_id=entity.id, invoice_no=number,
         invoice_code=snapshot["invoice_code"], invoice_type=snapshot["invoice_type"],
+        is_red=snapshot["is_red"],
         issue_date=snapshot["issue_date"], counterparty_name=snapshot["counterparty_name"],
         currency_code="CNY", exchange_rate="1", lines=snapshot["lines"],
         remark="柠檬云财务数据导入，原始发票文件待补充")
@@ -104,3 +135,219 @@ def confirm(db, storage, entity, direction, period_id, number, digest, actor):
                         relation_role="cloud_snapshot", created_by=actor.id))
     db.commit()
     return {"invoice_id": invoice.id, "snapshot_id": ef.id, "original_pending": True}
+
+
+def preview_period(db, entity, direction, period_id):
+    """Classify every invoice in a LemonCloud period into new/duplicate/mismatch/review."""
+    headers, all_entries, truncated = read_period_invoices(entity, direction, period_id)
+    entries_by_no: dict[str, list[dict]] = {}
+    for row in all_entries:
+        if not isinstance(row, dict):
+            continue
+        no = str(row.get("发票号码") or "").strip()
+        if no:
+            entries_by_no.setdefault(no, []).append(row)
+
+    numbers = sorted({str(h.get("发票号码") or "").strip() for h in headers if isinstance(h, dict) and str(h.get("发票号码") or "").strip()})
+    local_map = {
+        inv.invoice_no: inv
+        for inv in db.scalars(
+            select(Invoice).where(
+                Invoice.entity_id == entity.id,
+                Invoice.direction == direction,
+                Invoice.invoice_no.in_(numbers),
+            )
+        )
+    } if numbers else {}
+    local_lines = defaultdict(list)
+    if local_map:
+        for line in db.scalars(select(InvoiceLine).where(InvoiceLine.invoice_id.in_([i.id for i in local_map.values()]))):
+            local_lines[line.invoice_id].append(line)
+
+    counts = {"total": 0, "new": 0, "duplicate": 0, "mismatch": 0, "review": 0}
+    items = []
+    for h in headers:
+        if not isinstance(h, dict):
+            continue
+        no = str(h.get("发票号码") or "").strip()
+        if not no:
+            continue
+        counts["total"] += 1
+        raw_total = str(h.get("价税合计") or "")
+        raw_date = str(h.get("开票日期") or "")[:10]
+        raw_partner = str(h.get("供应商名称" if direction == "input" else "客户名称") or "")
+        raw_status = str(h.get("发票状态") or "")
+        existing = local_map.get(no)
+
+        try:
+            snapshot = normalize(entity.id, direction, period_id, no, h, entries_by_no.get(no, []))
+            digest = hashlib.sha256(encoded(snapshot)).hexdigest()
+        except AppError as exc:
+            if existing is not None:
+                counts["mismatch"] += 1
+                items.append({
+                    "invoice_no": no,
+                    "issue_date": raw_date,
+                    "counterparty_name": raw_partner,
+                    "cloud_total": raw_total,
+                    "local_total": str(existing.total_amount),
+                    "cloud_status": raw_status,
+                    "classification": "mismatch",
+                    "reason": f"本地已存在，云端状态/明细需核对：{exc.message}",
+                    "existing_id": existing.id,
+                    "digest": None,
+                })
+            else:
+                counts["review"] += 1
+                items.append({
+                    "invoice_no": no,
+                    "issue_date": raw_date,
+                    "counterparty_name": raw_partner,
+                    "cloud_total": raw_total,
+                    "local_total": None,
+                    "cloud_status": raw_status,
+                    "classification": "review",
+                    "reason": exc.message,
+                    "existing_id": None,
+                    "digest": None,
+                })
+            continue
+
+        cloud_total_dec = Decimal(snapshot["total"])
+        if existing is not None:
+            same_total = Decimal(str(existing.total_amount)) == cloud_total_dec
+            same_date = existing.issue_date.isoformat() == snapshot["issue_date"]
+            same_lines = same_invoice_lines(snapshot['lines'], local_lines[existing.id])
+            same_partner = (existing.counterparty_name or '').strip() == snapshot['counterparty_name'].strip()
+            same_red = bool(existing.is_red) == bool(snapshot["is_red"])
+            if same_total and same_date and same_lines and same_partner and same_red:
+                counts["duplicate"] += 1
+                items.append({
+                    "invoice_no": no,
+                    "issue_date": snapshot["issue_date"],
+                    "counterparty_name": snapshot["counterparty_name"],
+                    "cloud_total": snapshot["total"],
+                    "local_total": str(existing.total_amount),
+                    "cloud_status": raw_status,
+                    "classification": "duplicate",
+                    "reason": "本地已存在且金额、日期、对方及明细一致，自动跳过",
+                    "existing_id": existing.id,
+                    "digest": digest,
+                })
+            else:
+                diffs = []
+                if not same_total:
+                    diffs.append(f"金额不一致（云端 {snapshot['total']} / 本地 {existing.total_amount}）")
+                if not same_date:
+                    diffs.append(f"日期不一致（云端 {snapshot['issue_date']} / 本地 {existing.issue_date.isoformat()}）")
+                if not same_lines:
+                    diffs.append("品名、税率或明细金额不一致")
+                if not same_partner:
+                    diffs.append("交易对方名称不一致")
+                if not same_red:
+                    diffs.append("红蓝字标识不一致")
+                counts["mismatch"] += 1
+                items.append({
+                    "invoice_no": no,
+                    "issue_date": snapshot["issue_date"],
+                    "counterparty_name": snapshot["counterparty_name"],
+                    "cloud_total": snapshot["total"],
+                    "local_total": str(existing.total_amount),
+                    "cloud_status": raw_status,
+                    "classification": "mismatch",
+                    "reason": "；".join(diffs),
+                    "existing_id": existing.id,
+                    "digest": digest,
+                })
+        else:
+            counts["new"] += 1
+            items.append({
+                "invoice_no": no,
+                "issue_date": snapshot["issue_date"],
+                "counterparty_name": snapshot["counterparty_name"],
+                "cloud_total": snapshot["total"],
+                "local_total": None,
+                "cloud_status": raw_status,
+                "classification": "new",
+                "reason": "可入统一发票池（PDF 原件待补充）",
+                "existing_id": None,
+                "digest": digest,
+                "_snapshot": snapshot,
+            })
+
+    return {"summary": counts, "items": items, "truncated": truncated}
+
+
+def confirm_batch(db, storage, entity, direction, period_id, requested_items, actor):
+    """Import explicitly confirmed 'new' invoices from one period into the unified pool."""
+    # Re-read the period once before taking the write lock.
+    data = preview_period(db, entity, direction, period_id)
+    by_no = {item["invoice_no"]: item for item in data["items"]}
+
+    from app.modules.foundation.models import Entity
+    db.execute(select(Entity.id).where(Entity.id == entity.id).with_for_update()).one()
+
+    imported: list[dict] = []
+    skipped_duplicate: list[str] = []
+    failed: list[dict] = []
+
+    for req in requested_items:
+        no = req["number"]
+        expected_digest = req["digest"]
+        item = by_no.get(no)
+        if not item:
+            failed.append({"invoice_no": no, "reason": "云端本期列表中未找到该发票"})
+            continue
+        if item["classification"] == "duplicate":
+            skipped_duplicate.append(no)
+            continue
+        if item["classification"] != "new" or not item.get("_snapshot"):
+            failed.append({"invoice_no": no, "reason": item["reason"]})
+            continue
+        if item["digest"] != expected_digest:
+            failed.append({"invoice_no": no, "reason": "云端发票数据已变化，请重新预检"})
+            continue
+        existing = db.scalar(
+            select(Invoice.id).where(
+                Invoice.entity_id == entity.id,
+                Invoice.direction == direction,
+                Invoice.invoice_no == no,
+            )
+        )
+        if existing:
+            skipped_duplicate.append(no)
+            continue
+
+        snapshot = item["_snapshot"]
+        content = encoded(snapshot)
+        ef, _ = evidence.archive_evidence_file(
+            db, storage, data=content, filename=f"cloud-finance-{direction}-{no}.json",
+            content_type="application/json", file_category="cloud_invoice_snapshot",
+            entity_id=entity.id, actor=actor, commit=False,
+        )
+        payload = InvoiceCreateRequest(
+            entity_id=entity.id, invoice_no=no,
+            invoice_code=snapshot["invoice_code"], invoice_type=snapshot["invoice_type"],
+            is_red=snapshot["is_red"],
+            issue_date=snapshot["issue_date"], counterparty_name=snapshot["counterparty_name"],
+            currency_code="CNY", exchange_rate="1", lines=snapshot["lines"],
+            remark="柠檬云财务批量同步导入，原始发票文件待补充",
+        )
+        inv = treasury.create_invoice(db, direction=direction, payload=payload, actor=actor, commit=False)
+        inv.source_system = "ningmengyun_acc"
+        db.add(EvidenceLink(
+            evidence_file_id=ef.id, target_type="invoice", target_id=str(inv.id),
+            relation_role="cloud_snapshot", created_by=actor.id,
+        ))
+        imported.append({"invoice_no": no, "invoice_id": inv.id, "snapshot_id": ef.id})
+
+    db.commit()
+    return {
+        "imported_count": len(imported),
+        "skipped_duplicate_count": len(skipped_duplicate),
+        "failed_count": len(failed),
+        "imported": imported,
+        "skipped_duplicate": skipped_duplicate,
+        "failed": failed,
+        "original_pending": True,
+    }

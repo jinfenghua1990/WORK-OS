@@ -12,8 +12,10 @@ concurrency:
 jobs:
   verify:
     uses: ./.github/workflows/verify.yml
+  full-regression:
+    uses: ./.github/workflows/full-regression.yml
   deploy:
-    needs: verify
+    needs: [verify, full-regression]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: production
@@ -34,21 +36,16 @@ jobs:
         working-directory: backend
         run: python -m pip install --disable-pip-version-check -r requirements.txt
 
-      - name: Check production targets and R2 access, then migrate approved schemas
+      - name: Initialize designated Supabase database and check R2
         working-directory: backend
         env:
           APP_ENV: production
-          DATABASE_URL: ${{ secrets.SUPABASE_BUSINESS_DATABASE_URL }}
-          AUTH_SECRET_KEY: ${{ secrets.AUTH_SECRET_KEY }}
           DB_PROVIDER: supabase
-          RAW_DB_ENABLED: "true"
-          DUAL_DB_CUTOVER_APPROVED: "true"
-          SUPABASE_BUSINESS_PROJECT_REF: moltgkfigzzpnpcbhmxt
-          SUPABASE_RAW_PROJECT_REF: zkklsljbsnxxdjaydbxt
-          RAW_DATABASE_URL: ${{ secrets.SUPABASE_ORIGINALS_DATABASE_URL }}
-          DATABASE_MIGRATION_URL: ${{ secrets.SUPABASE_BUSINESS_MIGRATION_URL }}
-          RAW_CLEANUP_DATABASE_URL: ${{ secrets.SUPABASE_ORIGINALS_CLEANUP_DATABASE_URL }}
-          RAW_MIGRATION_DATABASE_URL: ${{ secrets.SUPABASE_ORIGINALS_MIGRATION_URL }}
+          SUPABASE_SINGLE_DATABASE: "true"
+          DATABASE_URL: ${{ secrets.SUPABASE_DATABASE_URL }}
+          RAW_DB_ENABLED: "false"
+          AUTH_SECRET_KEY: ${{ secrets.AUTH_SECRET_KEY }}
+          SUPABASE_INITIAL_OWNER_PASSWORD: ${{ secrets.SUPABASE_INITIAL_OWNER_PASSWORD }}
           BUCKET: ${{ vars.R2_BUCKET }}
           PROJECT: ${{ vars.GCP_PROJECT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -57,62 +54,40 @@ jobs:
         run: |
           python - <<'PY'
           import os
-          import sys
-          from app.core.deployment_targets import production_targets, check_raw_runtime_permissions, check_business_runtime_permissions, check_raw_cleanup_permissions
-          from sqlalchemy import create_engine
           import boto3
-          from botocore.exceptions import ClientError
           from alembic import command
           from alembic.config import Config
+          from sqlalchemy import create_engine, text
+          from app.core.deployment_targets import production_targets
 
           if os.environ["PROJECT"] != "work-os-production" or os.environ["BUCKET"] != "work-os-production":
-              sys.exit("Unexpected production project or bucket")
+              raise SystemExit("Unexpected production project or bucket")
           if os.environ["ENDPOINT"].rstrip("/") != "https://6023c5c1a7870ab69144389d71bca0a8.r2.cloudflarestorage.com":
-              sys.exit("Unexpected R2 account")
-          try:
-              targets = production_targets(os.environ)
-          except ValueError as exc:
-              sys.exit(str(exc))
+              raise SystemExit("Unexpected R2 account")
+          targets = production_targets(os.environ)
           s3 = boto3.client("s3", region_name="auto", endpoint_url=os.environ["ENDPOINT"],
               aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"], aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"])
+          s3.list_objects_v2(Bucket=os.environ["BUCKET"], MaxKeys=1)
+          engine = create_engine(targets["business_migration"], hide_parameters=True)
           try:
-              result = s3.list_objects_v2(Bucket=os.environ["BUCKET"], MaxKeys=1)
-              print("R2 listing succeeded, empty:", result["KeyCount"] == 0)
-          except ClientError as exc:
-              raise SystemExit("R2 listing failed: " + exc.response["Error"]["Code"]) from None
-
-          # Gate both targets before any migration. DB02 first; an idempotent
-          # schema upgrade must succeed before the new application can publish references.
-          if targets["raw_enabled"]:
-              os.environ["RAW_ALEMBIC_DATABASE_URL"] = targets["raw_migration"].render_as_string(hide_password=False)
-              command.upgrade(Config("alembic-evidence.ini"), "head")
-          os.environ["ALEMBIC_DATABASE_URL"] = targets["business_migration"].render_as_string(hide_password=False)
-          runtime_engine = create_engine(targets["business"], hide_parameters=True)
-          try:
-              with runtime_engine.connect() as conn:
-                  os.environ["B2B_RUNTIME_ROLE"] = conn.exec_driver_sql("SELECT current_user").scalar_one()
+              with engine.connect() as conn:
+                  os.environ["B2B_RUNTIME_ROLE"] = conn.execute(text("SELECT current_user")).scalar_one()
+                  tables = conn.execute(text("SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE'")).scalar_one()
+                  has_version = conn.execute(text("SELECT to_regclass('public.alembic_version') IS NOT NULL")).scalar_one()
+                  if tables and not has_version:
+                      raise SystemExit("Refusing to initialize a nonempty database without WORK-OS migration history")
+                  has_users = conn.execute(text("SELECT to_regclass('public.users') IS NOT NULL")).scalar_one()
+                  needs_owner = not has_users or not conn.execute(text("SELECT EXISTS (SELECT 1 FROM public.users)")).scalar_one()
           finally:
-              runtime_engine.dispose()
+              engine.dispose()
+          if needs_owner and len(os.environ.get("SUPABASE_INITIAL_OWNER_PASSWORD", "")) < 16:
+              raise SystemExit("Set SUPABASE_INITIAL_OWNER_PASSWORD before initializing an empty database")
+          os.environ["ALEMBIC_DATABASE_URL"] = targets["business_migration"].render_as_string(hide_password=False)
           command.upgrade(Config("alembic.ini"), "head")
-          if targets["raw_enabled"]:
-              # Check the actual runtime role after migration using only read-only privilege queries.
-              for url, check in (
-                    (targets["business"], check_business_runtime_permissions),
-                    (targets["raw"], check_raw_runtime_permissions)):
-                  engine = create_engine(url, hide_parameters=True)
-                  try:
-                      with engine.connect() as conn:
-                          check(conn)
-                  finally:
-                      engine.dispose()
-              if targets["raw_cleanup"]:
-                  engine = create_engine(targets["raw_cleanup"], hide_parameters=True)
-                  try:
-                      with engine.connect() as conn:
-                          check_raw_cleanup_permissions(conn)
-                  finally:
-                      engine.dispose()
-              print("Dual application role checks passed")
+          if needs_owner:
+              from app.modules.foundation.bootstrap_owner import create_first_owner
+              create_first_owner("owner", "WORK-OS Owner", os.environ["SUPABASE_INITIAL_OWNER_PASSWORD"])
+              print("Initial owner created")
           PY
 
       - name: Authenticate to Google Cloud with Workload Identity Federation
@@ -140,7 +115,7 @@ jobs:
           source: .
           flags: >-
             --service-account=work-os-production@work-os-production.iam.gserviceaccount.com
-            --min=0 --max=3 --cpu-throttling --cpu-boost --allow-unauthenticated
+            --min=0 --max=3 --memory=1Gi --cpu-throttling --cpu-boost --allow-unauthenticated
           env_vars: |
             APP_ENV=production
             APP_RELEASE_SHA=${{ github.sha }}
@@ -150,16 +125,13 @@ jobs:
             STORAGE_BACKEND=r2
             R2_ENDPOINT_URL=${{ vars.R2_ENDPOINT_URL }}
             R2_BUCKET=${{ vars.R2_BUCKET }}
-            DATABASE_URL=${{ secrets.SUPABASE_BUSINESS_DATABASE_URL }}
-            RAW_DB_ENABLED=true
-            RAW_DATABASE_URL=${{ secrets.SUPABASE_ORIGINALS_DATABASE_URL }}
-            RAW_CLEANUP_DATABASE_URL=${{ secrets.SUPABASE_ORIGINALS_CLEANUP_DATABASE_URL }}
+            DATABASE_URL=${{ secrets.SUPABASE_DATABASE_URL }}
+            DB_PROVIDER=supabase
+            RAW_DB_ENABLED=false
             DB_POOL_SIZE=3
             DB_MAX_OVERFLOW=2
             DB_POOL_RECYCLE=300
             DB_POOL_USE_LIFO=true
-            RAW_DB_POOL_SIZE=1
-            RAW_DB_MAX_OVERFLOW=0
             AUTH_SECRET_KEY=${{ secrets.AUTH_SECRET_KEY }}
             R2_ACCESS_KEY_ID=${{ secrets.R2_ACCESS_KEY_ID }}
             R2_SECRET_ACCESS_KEY=${{ secrets.R2_SECRET_ACCESS_KEY }}
@@ -167,6 +139,7 @@ jobs:
             LEMONCLAW_READ_ENABLED=true
             LEMONCLAW_ALLOW_PRODUCTION_READ=true
             LEMONCLAW_CLOUD_BOOTSTRAP=true
+            LEMONCLAW_INVOICE_LIVE_ENABLED=true
             LEMONCLAW_LAUNCHER_PATH=/app/vendor/lemonclaw/launcher/lemonclaw_launcher.py
             LEMONCLAW_API_KEY=${{ secrets.LEMONCLAW_API_KEY }}
             LEMONCLAW_EXPECTED_ASID=${{ secrets.LEMONCLAW_EXPECTED_ASID }}

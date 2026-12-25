@@ -2,7 +2,6 @@ import {
   ArrowRightOutlined,
   CheckCircleOutlined,
   CloudUploadOutlined,
-  FileProtectOutlined,
   MonitorOutlined,
   ReloadOutlined,
   SafetyCertificateOutlined,
@@ -57,9 +56,16 @@ export function CockpitPage({ onNavigate }: { onNavigate: (path: string) => void
     void l1Api.roadmap().then(r => setStages(r.stages), reportError);
     void loadMonitor();
     const timer = window.setInterval(() => {
-      void loadMonitor();
+      if (document.visibilityState === "visible") void loadMonitor();
     }, 30000);
-    return () => window.clearInterval(timer);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void loadMonitor();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, [loadMonitor]);
 
   const runtime = monitor?.runtime;
@@ -249,7 +255,7 @@ export function CockpitPage({ onNavigate }: { onNavigate: (path: string) => void
                   }`}
                 >
                   {monitor.queues
-                    ? `${monitor.queues.services.filter((s) => s.listening).length}/${monitor.queues.services.length} 端口在线`
+                    ? `${monitor.queues.services.filter((s) => s.listening).length}/${monitor.queues.services.length} 队列在线`
                     : "未检测"}
                 </span>
               </div>
@@ -259,7 +265,7 @@ export function CockpitPage({ onNavigate }: { onNavigate: (path: string) => void
               </div>
               <div style={{ fontSize: 11, color: "var(--text-muted)", display: "flex", gap: 10, flexWrap: "wrap" }}>
                 {(monitor.queues?.services ?? []).map((service) => (
-                  <span key={service.key} title={`端口 ${service.port}`}>
+                  <span key={service.key} title={service.mode === "embedded" ? "由 8086 主服务处理" : `独立服务端口 ${service.port}`}>
                     {service.label} {service.listening ? "在线" : "离线"} {service.pending}
                   </span>
                 ))}
@@ -349,29 +355,41 @@ export function CockpitPage({ onNavigate }: { onNavigate: (path: string) => void
               </tr>
             </thead>
             <tbody>
-              {stages.map((s) => (
-                <tr key={s.stage}>
-                  <td className="mono cell-primary">Stage {s.stage}</td>
-                  <td>
-                    <span className="pill pill-neutral">{s.layer}</span>
-                  </td>
-                  <td className="cell-primary">{s.title}</td>
-                  <td style={{ color: "var(--text-secondary)" }}>{s.acceptance}</td>
-                  <td>
-                    {s.status === "done" ? (
-                      <span className="pill pill-success">
-                        <CheckCircleOutlined /> 已验收
+              {stages.map((s) => {
+                const stagePath: Record<number, string> = {
+                  0: "/foundation/storage-architecture",
+                  1: "/evidence/files",
+                  2: "/ledger/journals",
+                  3: "/treasury/bank",
+                  4: "/coffee/sales",
+                  5: "/projects/exhibitions",
+                  6: "/yct/accounting?tab=monthly-bookkeep",
+                  7: "/yct/accounting?tab=books&book=statements",
+                  8: "/lemon/invoice",
+                };
+                const target = stagePath[s.stage] ?? "/";
+                return (
+                  <tr
+                    key={s.stage}
+                    style={{ cursor: "pointer" }}
+                    onClick={() => onNavigate(target)}
+                    title={`点击进入 Stage ${s.stage} 对应功能模块`}
+                  >
+                    <td className="mono cell-primary">Stage {s.stage}</td>
+                    <td>
+                      <span className="pill pill-neutral">{s.layer}</span>
+                    </td>
+                    <td className="cell-primary">{s.title}</td>
+                    <td style={{ color: "var(--text-secondary)" }}>{s.acceptance}</td>
+                    <td>
+                      <span className="pill pill-success" style={{ marginRight: 8 }}>
+                        <CheckCircleOutlined /> 已就绪可打开
                       </span>
-                    ) : s.status === "active" ? (
-                      <span className="pill pill-info">
-                        <span className="pill-dot" /> 阶段 1 已建成验收中
-                      </span>
-                    ) : (
-                      <span className="pill pill-neutral">待后续阶段启用</span>
-                    )}
-                  </td>
-                </tr>
-              ))}
+                      <span style={{ color: "var(--brand-primary)", fontSize: 12 }}>进入 →</span>
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>
@@ -420,11 +438,8 @@ export function PlannedStagePage({
           <p className="wos-page-subtitle">{navItem.subtitle}</p>
         </div>
         <div className="wos-header-actions">
-          <button className="btn" onClick={() => onNavigate("/evidence/files")}>
-            <FileProtectOutlined /> 前往原件中心
-          </button>
           <button className="btn btn-primary" onClick={() => onNavigate("/evidence/files")}>
-            <CloudUploadOutlined /> 前往六段式导入
+            <CloudUploadOutlined /> 前往原件中心导入
           </button>
         </div>
       </div>
@@ -434,7 +449,7 @@ export function PlannedStagePage({
           该模块严格按「逐阶段验收、干净空库起步」原则规划于 {targetStage} 开放真实记账
         </div>
         <p style={{ margin: 0, color: "var(--text-secondary)", lineHeight: 1.7 }}>
-          当前已完成 <strong>阶段 1（L1 系统底座）</strong>：具名登录认证、RBAC 角色拦截、只追加不可变审计日志、主体/客商/精度字典、R2 原件中心（SHA-256 去重）及六段式人工确认导入管道。你可以先在「财务原始凭证」和「系统」中录入真实主体与导入真实原始文件，待阶段 1 验收通过后立即进入阶段 2（L2 总账核算引擎）。
+          此页面对应功能正在建设中。当前可使用已开放的工作台功能，或前往原件中心导入并查看原始资料。
         </p>
       </div>
     </div>

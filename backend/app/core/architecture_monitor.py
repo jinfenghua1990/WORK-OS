@@ -17,7 +17,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
-from app.core.deployment_targets import supabase_project
+from app.core.deployment_targets import WORKOS_NEON_HOST, WORKOS_SUPABASE_SINGLE_REF, supabase_project
 from app.modules.evidence.raw_db import get_raw_engine
 
 BUSINESS_REF = "moltgkfigzzpnpcbhmxt"
@@ -67,15 +67,23 @@ def matches_project(url, ref: str) -> bool:
     return supabase_project(url) == ref
 
 
-def probe_business(db: Session) -> dict:
+def probe_business(db: Session, settings: Settings | None = None) -> dict:
     start = perf_counter()
     result = row("business", "unverified", details={"目标项目": BUSINESS_NAME})
     try:
         bind = db.get_bind()
         url = make_url(bind.engine.url if hasattr(bind, "engine") else bind.url)
-        matched = matches_project(url, BUSINESS_REF)
         host = (url.host or "").lower().rstrip(".")
-        if matched:
+        neon = bool(settings and getattr(settings, "db_provider", None) == "neon" and host in (
+            WORKOS_NEON_HOST, WORKOS_NEON_HOST.replace("biic3rj8.", "biic3rj8-pooler.")))
+        single_supabase = bool(settings and settings.db_provider == "supabase" and not settings.raw_db_enabled
+                               and matches_project(url, WORKOS_SUPABASE_SINGLE_REF))
+        matched = neon or single_supabase or matches_project(url, BUSINESS_REF)
+        if neon:
+            provider = "Neon PostgreSQL"
+        elif single_supabase:
+            provider = "Supabase WORK-OS-Production"
+        elif matched:
             provider = "Supabase Business"
         elif host.endswith(".neon.tech"):
             provider = "Neon（历史数据库）"
@@ -92,12 +100,12 @@ def probe_business(db: Session) -> dict:
                 "SELECT current_setting('server_version'), pg_database_size(current_database())"
             )).one()
         result.update(status="ok" if matched else "mismatch",
-                      name=BUSINESS_NAME if matched else provider,
-                      region="ap-northeast-1" if matched else None,
+                      name=provider if neon or single_supabase else BUSINESS_NAME if matched else provider,
+                      region="ap-southeast-1" if neon else "ap-northeast-1" if matched else None,
                       version=f"PostgreSQL {version}", used_bytes=int(size),
                       quota_bytes=quota("BUSINESS_DB_QUOTA_BYTES") if matched else None,
-                      details={"当前连接": provider, "目标项目": BUSINESS_NAME, "目标区域": "东京 ap-northeast-1", "连接校验": "目标匹配" if matched else "当前连接未匹配冻结的 Business 项目",
-                               "目标项目 ref": BUSINESS_REF,
+                      details={"当前连接": provider, "目标项目": "WORK-OS-Production" if single_supabase else "WORK-OS Neon 单库" if neon else BUSINESS_NAME, "目标区域": "新加坡 ap-southeast-1" if neon else "东京 ap-northeast-1", "连接校验": "目标匹配" if matched else "当前连接未匹配冻结的 Business 项目",
+                               "目标项目 ref": WORKOS_SUPABASE_SINGLE_REF if single_supabase else None if neon else BUSINESS_REF,
                                "连接说明": "应用数据库 SQL 只读检测成功"})
     except Exception:
         # Never return exception text: driver errors can contain connection credentials.
@@ -108,6 +116,10 @@ def probe_business(db: Session) -> dict:
 
 
 def probe_originals(settings: Settings) -> dict:
+    if (getattr(settings, "db_provider", None) == "neon" or
+            (getattr(settings, "db_provider", None) == "supabase" and
+             supabase_project(make_url(settings.database_url)) == WORKOS_SUPABASE_SINGLE_REF)) and not settings.raw_db_enabled:
+        return row("originals", "ok", name="业务库内原始解析行", details={"连接说明": "原始解析行与业务数据存于同一数据库"})
     details = {"目标项目": ORIGINALS_NAME, "目标项目 ref": ORIGINALS_REF, "目标区域": "东京 ap-northeast-1"}
     if not settings.raw_db_enabled:
         return row("originals", "unconfigured", details={**details, "连接说明": "独立原始库未启用"})
@@ -185,7 +197,7 @@ class ArchitectureMonitor:
                       details={"运行说明": "当前请求由 Cloud Run revision 响应" if cloud_run else "当前进程不在已识别的 Cloud Run 环境",
                                "Revision": os.environ.get("K_REVISION") if cloud_run else None,
                                "提交": sha, "CPU / 内存": None})
-            business = probe_business(db)
+            business = probe_business(db, settings)
             originals = probe_originals(settings)
             r2 = probe_r2(settings)
             rows = [run, business, originals, r2]

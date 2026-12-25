@@ -275,7 +275,7 @@ def test_stage3_l3_end_to_end_rules_and_controls(stage3_client) -> None:
         json={
             "entity_id": entity_id,
             "expense_date": "2026-01-18",
-            "account_id": acc_by_code["6602"],
+            "account_id": acc_by_code["5602"],
             "currency_code": "CNY",
             "amount": "2000.00",
             "description": "公共仓库房租",

@@ -2,6 +2,8 @@
 import json
 import os
 import subprocess
+import sys
+import logging
 from pathlib import Path
 from threading import Lock
 
@@ -36,10 +38,11 @@ def _run(args, payload=None):
         raise AppError("LEMON_UNAVAILABLE", "本机 Skill 启动器不可用", status_code=503)
     try:
         result = subprocess.run(
-            ["python", cfg.lemonclaw_launcher_path, *args],
+            [str(Path(sys.executable).with_name("python.exe")) if os.name == "nt" else sys.executable, cfg.lemonclaw_launcher_path, *args],
             input=json.dumps(payload) if payload is not None else None,
             capture_output=True, text=True, encoding="utf-8", timeout=60,
             env={**os.environ, "PYTHONUTF8": "1"},
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
         data = json.loads(result.stdout)
         if data.get("status") == 403:
@@ -49,6 +52,7 @@ def _run(args, payload=None):
             raise ValueError("provider failure")
         return data
     except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+        logging.getLogger(__name__).warning("LemonClaw read failed: stage=%s error=%s", args[:2], type(exc).__name__)
         raise AppError("LEMON_UNAVAILABLE", "柠檬云只读查询失败，请检查本机 Skill 认证及网络", status_code=503) from exc
 
 
@@ -188,6 +192,63 @@ def read_invoice_snapshot(entity, direction, period_id, number):
         entries = [r for r in lines.get("数据列表") or [] if str(r.get("发票号码")) == number.strip()]
         _account(entity)
         return matches[0], entries
+
+
+def _query_all_pages(action, body, *, page_size: int = 1000, max_pages: int | None = None, page_delay: float = 0.35):
+    """Fetch all pages of a read-only paginated LemonClaw action with gentle pacing.
+
+    ``max_pages`` defaults to ``lemonclaw_max_pages`` so a busy month is read in
+    full instead of being cut off at an arbitrary 20-page ceiling and retried
+    forever. A provider that ignores ``pageIndex`` and keeps returning the same
+    page is detected and reported as truncated rather than being paged to the
+    ceiling.
+    """
+    import time
+
+    ceiling = max_pages if max_pages is not None else get_settings().lemonclaw_max_pages
+    rows: list[dict] = []
+    total = 0
+    seen: set[tuple[int, str]] = set()
+    for page in range(1, ceiling + 1):
+        if page > 1 and page_delay > 0:
+            time.sleep(page_delay)
+        data = _query(action, {"pageIndex": page, "pageSize": page_size}, body)
+        batch = data.get("数据列表") or []
+        if page == 1:
+            total = int(data.get("总数") or len(batch))
+        if not batch:
+            break
+        signature = (len(batch), repr(batch[0]))
+        if signature in seen:
+            # The provider is not advancing; stop instead of looping to the cap.
+            total = max(total, len(rows) + len(batch) + 1)
+            break
+        seen.add(signature)
+        rows.extend(batch)
+        if len(rows) >= total or len(batch) < page_size:
+            break
+    truncated = total > len(rows)
+    return rows, truncated
+
+
+def read_period_invoices(entity, direction, period_id):
+    """Fetch all invoice headers and detail lines for one period in paginated read-only calls."""
+    if direction not in ("input", "output"):
+        raise AppError("LEMON_INVOICE_INVALID", "发票方向无效", status_code=422)
+    kind = "purchase" if direction == "input" else "sales"
+    entry = "invoice-purchase-entry-list" if direction == "input" else "invoice-sales-entry-list"
+    with _lock:
+        _account(entity)
+        periods = _query("setting-period-list").get("数据列表") or []
+        period = next((p for p in periods if int(p["内部期间ID"]) == period_id), None)
+        if not period:
+            raise AppError("LEMON_PERIOD_INVALID", "账套中不存在该会计期间", status_code=422)
+        body = {"startDate": str(period["开始日期"])[:10], "endDate": str(period["结束日期"])[:10]}
+        header_rows, h_trunc = _query_all_pages(_reports[kind], body)
+        line_rows, l_trunc = _query_all_pages(entry, body)
+        truncated = h_trunc or l_trunc
+        _account(entity)
+        return header_rows, line_rows, truncated
 
 
 def read_bank_accounts(entity):

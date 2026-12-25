@@ -8,7 +8,7 @@ import urllib.request
 
 def is_healthy() -> bool:
     try:
-        with urllib.request.urlopen("http://127.0.0.1:8380/api/v1/health", timeout=3) as resp:
+        with urllib.request.urlopen("http://127.0.0.1:8086/api/v1/health", timeout=10) as resp:
             return resp.status == 200
     except Exception:
         return False

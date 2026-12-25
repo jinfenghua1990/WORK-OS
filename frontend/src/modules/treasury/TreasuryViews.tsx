@@ -1,3 +1,5 @@
+import { TaxSupplementPanel } from "./TaxSupplementPanel";
+import { buildQuickInvoiceUrl } from "../../shared/utils/quickInvoice";
 import {
   CheckCircleOutlined,
   CloudSyncOutlined,
@@ -913,7 +915,7 @@ export function PersonalAdvancesPage({ onNotify, onNavigate }: TreasuryPageProps
 // ============================================================================
 // 6. 未开票与税务对账 (/treasury/tax-recon) — 13% 未开票余额池 FIFO 滚存
 // ============================================================================
-export function TaxReconciliationPage({ onNotify }: TreasuryPageProps) {
+export function TaxReconciliationPage({ onNotify, onNavigate }: TreasuryPageProps) {
   const [entityId, setEntityId] = useState<number | undefined>(undefined);
   const [evidences, setEvidences] = useState<EvidenceFileItem[]>([]);
   const [recons, setRecons] = useState<TaxReconPeriodDTO[]>([]);
@@ -1009,12 +1011,18 @@ export function TaxReconciliationPage({ onNotify }: TreasuryPageProps) {
           </p>
         </div>
         <div className="wos-header-actions">
+          {onNavigate && (
+            <button className="btn" onClick={() => onNavigate(buildQuickInvoiceUrl({ source: "未开票与税务对账" }))}>
+              快速开票
+            </button>
+          )}
           <button className="btn btn-primary" onClick={() => setCreateOpen(true)}>
             <PlusOutlined /> 新建申报期对账
           </button>
         </div>
       </div>
 
+      <TaxSupplementPanel entityId={entityId} onNotify={onNotify} />
       <div className="kpi-grid-3">
         <div className="card kpi-card">
           <div className="kpi-top">
@@ -1076,6 +1084,8 @@ export function TaxReconciliationPage({ onNotify }: TreasuryPageProps) {
                 </span>
               ),
             },
+            { key: "tax_adjustment", label: "本期未开票税额变动", align: "right", render: (r) => <span className="mono-num">{r.unbilled_tax_adjustment}</span> },
+            { key: "tax_balance", label: "期末未开票税额", align: "right", render: (r) => <span className="mono-num">{r.closing_unbilled_tax}</span> },
             { key: "closing_pool", label: "期末余额池", align: "right", render: (r) => <span className="mono-num">{r.closing_unbilled_pool}</span> },
             {
               key: "status",

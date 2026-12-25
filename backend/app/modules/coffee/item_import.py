@@ -67,7 +67,7 @@ def parse_items(data, filename, *, allow_missing_barcode=False):
 def import_archive(db, actor, data, filename, entity_id, item_type, uom_code, confirm):
     service._get_entity_and_minor(db, entity_id)
     uom_map = service._get_uom_map(db)
-    if item_type not in ("finished","gift","consumable") or uom_code not in uom_map:
+    if item_type not in ("finished","consumable") or uom_code not in uom_map:
         raise AppError("ITEM_IMPORT_SETTINGS", "请选择有效的货品类型及单位", status_code=422)
     if confirm:
         db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended("coffee:item-import:" + str(entity_id), 0))))
@@ -84,7 +84,7 @@ def import_archive(db, actor, data, filename, entity_id, item_type, uom_code, co
     units = list(db.scalars(select(Uom).where(Uom.is_active == True)))
     unit_names = {u.name: u.code for u in units}
     unit_codes = {u.code for u in units}
-    type_labels = {"finished": "正品", "gift": "赠品", "consumable": "耗材"}
+    type_labels = {"finished": "正品", "consumable": "耗材"}
     for row in rows:
         b,n,s = row["barcode"],row["name"],row["sku"]
         raw_unit = row["unit"]
@@ -141,6 +141,7 @@ def import_archive(db, actor, data, filename, entity_id, item_type, uom_code, co
         if original.file_category != category or original.entity_id != entity_id:
             raise AppError("ITEM_IMPORT_SOURCE_CONFLICT", "相同文件已归档至其他主体或分类", status_code=409)
         warehouse_id = service.default_receiving_warehouse_id(db, entity_id, item_type)
+        created_items = []
         for row in rows:
             if row["status"] != "new":
                 continue
@@ -149,8 +150,12 @@ def import_archive(db, actor, data, filename, entity_id, item_type, uom_code, co
                 category=row["archive_fields"].get("品类", ""),
                 logical_warehouse_id=warehouse_id, packaging_mode="none"), actor, commit=False)
             item.archive_fields = row["archive_fields"]
+            created_items.append(item)
             db.add(EvidenceLink(evidence_file_id=original.id,target_type="coffee_item",
                                 target_id=str(item.id),relation_role="item_archive_source",created_by=actor.id))
+        db.flush()
+        for item in created_items:
+            service.sync_item_packaging_bom_from_archive(db, item, actor)
         db.commit()
     except Exception:
         db.rollback()

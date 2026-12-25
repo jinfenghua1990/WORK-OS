@@ -18,12 +18,17 @@ from fastapi import APIRouter, Depends, File, Form, UploadFile
 from app.core.config import get_settings
 from app.core.database import SessionLocal
 from app.core.errors import AppError
+from app.core.runtime import require_local_queue
 from app.modules.evidence.router import get_storage, upload_evidence_file
 from app.modules.foundation.deps import CurrentUser, require_roles
 from app.modules.foundation.models import User
 from app.modules.foundation.service import get_user_roles
 
 ROLES = ("owner", "finance_approver", "finance_clerk", "ops_clerk")
+MAX_FILES = 50
+# A single submission is bounded so one request cannot pin gigabytes of payload
+# in the worker database or in this process' memory.
+MAX_TOTAL_BYTES = 256 * 1024 * 1024
 signal = threading.Event()
 router = APIRouter(prefix="/api/v1/structured-import", tags=["structured-import"])
 
@@ -167,7 +172,8 @@ def drain(stop):
 @router.post("/{kind}", status_code=202)
 def submit(kind: Literal["item_archive", "warehouse_archive", "purchase_inbound", "original"],
            files: list[UploadFile] = File(...), settings: str = Form(...),
-           actor: CurrentUser = Depends(require_roles(*ROLES))):
+           actor: CurrentUser = Depends(require_roles(*ROLES)),
+           _: None = Depends(require_local_queue)):
     try:
         params = json.loads(settings)
         if not isinstance(params, dict):
@@ -187,11 +193,11 @@ def submit(kind: Literal["item_archive", "warehouse_archive", "purchase_inbound"
                 raise ValueError()
             if params.get("period_code") is not None and not isinstance(params["period_code"], str):
                 raise ValueError()
-        if kind in ("item_archive", "purchase_inbound") and params.get("item_type") not in ("finished", "gift", "consumable"):
+        if kind in ("item_archive", "purchase_inbound") and params.get("item_type") not in ("finished", "consumable"):
             raise ValueError()
         if kind == "item_archive" and (not isinstance(params.get("uom_code"), str) or not params["uom_code"] or len(params["uom_code"]) > 32):
             raise ValueError()
-        if kind == "purchase_inbound" and (params["item_type"] == "gift" or isinstance(params.get("warehouse_id"), bool)
+        if kind == "purchase_inbound" and (isinstance(params.get("warehouse_id"), bool)
                 or not isinstance(params.get("warehouse_id"), int) or params["warehouse_id"] <= 0
                 or not isinstance(params.get("auto_confirm"), bool)):
             raise ValueError()
@@ -200,15 +206,23 @@ def submit(kind: Literal["item_archive", "warehouse_archive", "purchase_inbound"
             raise ValueError()
     except (ValueError, TypeError, KeyError):
         raise AppError("IMPORT_SETTINGS", "请选择有效的主体、类型和仓库", status_code=422)
-    if not files or len(files) > 50:
-        raise AppError("IMPORT_SCOPE", "每次请选择 1 至 50 个文件", status_code=422)
+    if not files or len(files) > MAX_FILES:
+        raise AppError("IMPORT_SCOPE", f"每次请选择 1 至 {MAX_FILES} 个文件", status_code=422)
+    limit = get_settings().evidence_max_upload_bytes
+    total = 0
     ids = []
     with queue() as conn:
         for file in files:
-            data = file.file.read(get_settings().evidence_max_upload_bytes + 1)
-            if not data or len(data) > get_settings().evidence_max_upload_bytes or not file.filename or (
+            # Reject oversized uploads before reading them into memory.
+            if file.size is not None and file.size > limit:
+                raise AppError("INVALID_FILE", "文件为空、过大或格式不受支持", status_code=422)
+            data = file.file.read(limit + 1)
+            if not data or len(data) > limit or not file.filename or (
                     kind != "original" and not file.filename.lower().endswith((".xlsx", ".csv"))):
                 raise AppError("INVALID_FILE", "文件为空、过大或格式不受支持", status_code=422)
+            total += len(data)
+            if total > MAX_TOTAL_BYTES:
+                raise AppError("IMPORT_SCOPE", "单次提交的文件总大小超过上限，请分批上传", status_code=422)
             ids.append(conn.execute(
                 "INSERT INTO jobs(uid,kind,name,data,state,detail,settings) VALUES(?,?,?,?,'queued','',?)",
                 (actor.id, kind, file.filename, data, json.dumps(params))).lastrowid)
@@ -218,7 +232,8 @@ def submit(kind: Literal["item_archive", "warehouse_archive", "purchase_inbound"
 
 @router.get("/{kind}")
 def list_jobs(kind: Literal["item_archive", "warehouse_archive", "purchase_inbound", "original", "all"],
-              actor: CurrentUser = Depends(require_roles(*ROLES))):
+              actor: CurrentUser = Depends(require_roles(*ROLES)),
+              _: None = Depends(require_local_queue)):
     with queue() as conn:
         if kind == "all":
             return [dict(row) for row in conn.execute(
@@ -229,7 +244,8 @@ def list_jobs(kind: Literal["item_archive", "warehouse_archive", "purchase_inbou
 
 
 @router.delete("/jobs/{job_id}")
-def delete_job(job_id: int, actor: CurrentUser = Depends(require_roles(*ROLES))):
+def delete_job(job_id: int, actor: CurrentUser = Depends(require_roles(*ROLES)),
+               _: None = Depends(require_local_queue)):
     """清理单条已完成/异常任务（处理中的不允许删）。"""
     with queue() as conn:
         cur = conn.execute("DELETE FROM jobs WHERE id=? AND uid=? AND state IN ('done','error')", (job_id, actor.id))
@@ -240,7 +256,8 @@ def delete_job(job_id: int, actor: CurrentUser = Depends(require_roles(*ROLES)))
 
 @router.delete("/{kind}")
 def clear_jobs(kind: Literal["item_archive", "warehouse_archive", "purchase_inbound", "original", "all"],
-               actor: CurrentUser = Depends(require_roles(*ROLES))):
+               actor: CurrentUser = Depends(require_roles(*ROLES)),
+               _: None = Depends(require_local_queue)):
     """清理已完成/异常任务（保留排队中和处理中的）。"""
     with queue() as conn:
         if kind == "all":

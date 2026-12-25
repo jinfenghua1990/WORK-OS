@@ -25,7 +25,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends curl \
     && rm -rf /var/lib/apt/lists/*
 
-RUN addgroup --system appuser && adduser --system --ingroup appuser --no-create-home appuser
+RUN addgroup --system appuser && adduser --system --ingroup appuser --home /home/appuser appuser
 
 COPY backend/app/ ./backend/app/
 COPY vendor/lemonclaw/launcher/ ./vendor/lemonclaw/launcher/
@@ -37,10 +37,12 @@ RUN mkdir -p /opt/lemonclaw/runtimes/20261218.1/linux-x64 \
 # Pin LemonCloud finance API DNS (overseas GeoDNS node rejects cloud TLS handshakes).
 COPY vendor/lemonclaw/runtime-pin/sitecustomize.py /opt/lemonclaw/runtimes/20261218.1/linux-x64/app/sitecustomize.py
 RUN chown -R appuser:appuser /opt/lemonclaw
-ENV LEMONCLAW_CLI_HOME=/opt/lemonclaw
+ENV HOME=/home/appuser LEMONCLAW_CLI_HOME=/opt/lemonclaw LEMONCLAW_NO_AUTO_UPDATE=1 LEMONCLAW_NO_SKILL_UPDATE_CHECK=1
 COPY --from=frontend-builder /build/frontend/dist ./frontend/dist
 
 USER appuser
+# Validate the pinned runtime offline before accepting any account traffic.
+RUN test -w "$HOME" && python /app/vendor/lemonclaw/launcher/lemonclaw_launcher.py runtime install && test -s /opt/lemonclaw/current.json
 
 EXPOSE 8080
 
