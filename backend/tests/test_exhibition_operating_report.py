@@ -56,9 +56,12 @@ def test_operating_report_uses_only_scoped_posted_profit(stage2_client):
     assert period.status_code == 201, period.text
     acc = {a["code"]: a["id"] for a in client.get("/api/v1/ledger/accounts").json()}
 
+    other = client.post(BASE + "/projects", json={"entity_id": entity, "name": "其他项目-" + secrets.token_hex(3)})
+    assert other.status_code == 200, other.text
+
     def journal(code, debit, credit, scoped=True, post=True):
         _login(client, "jinfenghua")
-        dim = {"business_line_id": lines["exhibition"], "project_id": pid if scoped else None}
+        dim = {"business_line_id": lines["exhibition"], "project_id": pid if scoped else other.json()["id"]}
         response = client.post("/api/v1/ledger/journals", json={
             "entity_id": entity, "entry_date": "2026-12-10", "entry_type": "manual",
             "description": "项目损益核算测试", "lines": [

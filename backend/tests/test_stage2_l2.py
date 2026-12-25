@@ -202,6 +202,7 @@ def test_stage2_l2_journals_dual_approval_cny_settlement_and_hard_close(stage2_c
     # 4. Reversal (红冲) creates balanced mirror entry & marks original reversed
     # First create a manual adjustment in 2026-11, approve it, then reverse it
     _login(client, "chenhang")
+    business_line = client.get("/api/v1/foundation/business-lines").json()[0]["id"]
     adj_je = client.post(
         "/api/v1/ledger/journals",
         json={
@@ -210,7 +211,7 @@ def test_stage2_l2_journals_dual_approval_cny_settlement_and_hard_close(stage2_c
             "entry_type": "manual",
             "description": "误计管理费测试凭证",
             "lines": [
-                {"account_id": acc_by_code["5602"], "orig_debit": "200.00", "orig_credit": "0"},
+                {"account_id": acc_by_code["5602"], "business_line_id": business_line, "orig_debit": "200.00", "orig_credit": "0"},
                 {"account_id": acc_by_code["1002"], "orig_debit": "0", "orig_credit": "200.00"},
             ],
         },
