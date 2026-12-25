@@ -333,7 +333,10 @@ function AuthenticatedWorkbench({
         "/integration-guide/money": ["/treasury/bank","/treasury/advances","/finance-reconciliation/receivables"],
         "/integration-guide/ledger": ["/ledger/accounts","/ledger/journals","/finance/reports"],
         "/integration-guide/tax": ["/treasury/tax-recon","/treasury/accountant-pack","/finance-reconciliation/monthly"],
-        "/integration-guide/skills": ["/tax-integration"],
+        // /tax-integration is no longer a nav item, so findNavItem would fall
+        // back to ALL_NAV_ITEMS[0] and label the button 经营驾驶舱. Point at the
+        // page the legacy path already redirects to.
+        "/integration-guide/skills": ["/lemon/finance"],
       };
       return <GuideCard title={currentItem.label}>
         <p>{currentItem.subtitle}</p>
