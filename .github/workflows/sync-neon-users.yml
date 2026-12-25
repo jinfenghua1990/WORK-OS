@@ -27,13 +27,14 @@ jobs:
           from sqlalchemy import create_engine, text
 
           def normalize_url(url: str) -> str:
+              url = url.replace('/opt/work-os/certs/supabase-ca.crt', 'system').replace('sslmode=verify-full', 'sslmode=require')
               if url.startswith("postgres://"):
                   return "postgresql+psycopg://" + url[len("postgres://"):]
               if url.startswith("postgresql://") and "+psycopg" not in url:
                   return "postgresql+psycopg://" + url[len("postgresql://"):]
               return url.replace("/opt/work-os/certs/supabase-ca.crt", "system")
 
-          TARGET_USERS = ("jinfenghua", "panchao", "kouwei", "璋烽搧閿?)
+          TARGET_USERS = ("jinfenghua", "panchao", "kouwei", "鐠嬬兘鎼ч柨?)
           src = create_engine(normalize_url(os.environ["SRC_DATABASE_URL"]), hide_parameters=True)
           dst = create_engine(normalize_url(os.environ["DST_DATABASE_URL"]), hide_parameters=True)
 
