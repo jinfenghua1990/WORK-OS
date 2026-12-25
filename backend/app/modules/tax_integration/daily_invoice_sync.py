@@ -14,7 +14,7 @@ import logging
 import time
 from typing import Literal
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -98,6 +98,20 @@ def select_target_periods(
     return filtered, remaining
 
 
+def _truncated_attempts(db: Session | None, entity_id: int, ym: str, direction: str) -> int:
+    """Count earlier runs that could not read this period in full."""
+    if db is None:
+        return 0
+    return int(db.scalar(
+        select(func.count()).select_from(TaxSyncJob).where(
+            TaxSyncJob.entity_id == entity_id,
+            TaxSyncJob.period_ym == ym,
+            TaxSyncJob.direction == direction,
+            TaxSyncJob.status == "truncated",
+        )
+    ) or 0)
+
+
 def sync_recent_periods(
     db: Session,
     storage: StorageBackend,
@@ -161,13 +175,44 @@ def sync_recent_periods(
         "failed_count": 0,
         "failed_periods": 0,
         "truncated_periods": 0,
+        "manual_periods": 0,
         "details": [],
     }
 
+    retry_limit = get_settings().lemonclaw_truncated_retry_limit
     for idx, period in enumerate(targets):
         pid = int(period["id"])
         ym = f"{int(period['year']):04d}-{int(period['month']):02d}"
         for direction in directions:
+            prior_truncations = _truncated_attempts(db, entity.id, ym, direction)
+            if prior_truncations >= retry_limit:
+                # Retrying a period the provider cannot serve in full only keeps
+                # the scheduled job red forever. Escalate it to a human instead.
+                logger.error(
+                    "Lemon sync escalated for %s %s: %s truncated attempts; manual completion required",
+                    ym, direction, prior_truncations)
+                if not dry_run:
+                    db.add(
+                        TaxSyncJob(
+                            entity_id=entity.id,
+                            period_ym=ym,
+                            direction=direction,
+                            status="manual_required",
+                            triggered_by=actor.id,
+                        )
+                    )
+                    db.commit()
+                summary["manual_periods"] += 1
+                summary["details"].append(
+                    {
+                        "period_id": pid,
+                        "period_ym": ym,
+                        "direction": direction,
+                        "status": "manual_required",
+                        "prior_truncated_attempts": prior_truncations,
+                    }
+                )
+                continue
             if (idx > 0 or direction != directions[0]) and delay_seconds > 0:
                 time.sleep(delay_seconds)
             try:
@@ -201,7 +246,7 @@ def sync_recent_periods(
                     # The provider page cap was hit, so part of the period was
                     # never read. Never record it as completed: the next run
                     # must retry it instead of treating it as already synced.
-                    status = "dry_run" if dry_run else "partial"
+                    status = "dry_run" if dry_run else "truncated"
                     summary["truncated_periods"] += 1
                     logger.warning(
                         "Lemon sync truncated for %s %s: cloud rows exceed the page cap; "
@@ -282,6 +327,7 @@ def sync_recent_periods(
                 "failed_count": summary["failed_count"],
                 "failed_periods": summary["failed_periods"],
                 "truncated_periods": summary["truncated_periods"],
+                "manual_periods": summary["manual_periods"],
             },
             ip_address=actor.ip_address,
         )
@@ -354,8 +400,15 @@ def main() -> int:
         )
         print(json.dumps(result, ensure_ascii=False, indent=2))
         # Structural incompleteness must fail the job: a truncated period or a
-        # period that raised needs a human, not a silent green run.
+        # period that raised needs a human, not a silent green run. A period
+        # already escalated to `manual_required` has been handed over, so it no
+        # longer keeps every subsequent run red.
         incomplete = result["failed_periods"] > 0 or result["truncated_periods"] > 0
+        if result["manual_periods"] > 0:
+            logger.error(
+                "Lemon sync escalated %s period(s) for manual completion; "
+                "raise lemonclaw_max_pages or complete them by hand",
+                result["manual_periods"])
         return 1 if incomplete and not args.dry_run else 0
     finally:
         db.close()

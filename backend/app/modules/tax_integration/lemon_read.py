@@ -194,21 +194,38 @@ def read_invoice_snapshot(entity, direction, period_id, number):
         return matches[0], entries
 
 
-def _query_all_pages(action, body, *, page_size: int = 1000, max_pages: int = 20, page_delay: float = 0.35):
-    """Fetch all pages of a read-only paginated LemonClaw action with gentle pacing."""
+def _query_all_pages(action, body, *, page_size: int = 1000, max_pages: int | None = None, page_delay: float = 0.35):
+    """Fetch all pages of a read-only paginated LemonClaw action with gentle pacing.
+
+    ``max_pages`` defaults to ``lemonclaw_max_pages`` so a busy month is read in
+    full instead of being cut off at an arbitrary 20-page ceiling and retried
+    forever. A provider that ignores ``pageIndex`` and keeps returning the same
+    page is detected and reported as truncated rather than being paged to the
+    ceiling.
+    """
     import time
 
+    ceiling = max_pages if max_pages is not None else get_settings().lemonclaw_max_pages
     rows: list[dict] = []
     total = 0
-    for page in range(1, max_pages + 1):
+    seen: set[tuple[int, str]] = set()
+    for page in range(1, ceiling + 1):
         if page > 1 and page_delay > 0:
             time.sleep(page_delay)
         data = _query(action, {"pageIndex": page, "pageSize": page_size}, body)
         batch = data.get("数据列表") or []
         if page == 1:
             total = int(data.get("总数") or len(batch))
+        if not batch:
+            break
+        signature = (len(batch), repr(batch[0]))
+        if signature in seen:
+            # The provider is not advancing; stop instead of looping to the cap.
+            total = max(total, len(rows) + len(batch) + 1)
+            break
+        seen.add(signature)
         rows.extend(batch)
-        if not batch or len(rows) >= total or len(batch) < page_size:
+        if len(rows) >= total or len(batch) < page_size:
             break
     truncated = total > len(rows)
     return rows, truncated

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from html import escape
+import logging
 import os
 import platform
 from importlib.metadata import version
@@ -156,15 +157,38 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
 
     @app.middleware("http")
     async def security_headers(request: Request, call_next):
-        # Correlate logs and errors without trusting a client-supplied identifier.
-        request.state.request_id = (request.headers.get("x-request-id") or uuid4().hex)[:64]
-        response = await call_next(request)
+        # Correlate logs and errors with a server-issued identifier. Echoing a
+        # client-supplied one lets a caller pin unrelated requests to the same
+        # id, which makes an incident look like a single request.
+        request.state.request_id = uuid4().hex
+        try:
+            response = await call_next(request)
+        except Exception:
+            # Starlette renders its last-resort 500 outside this middleware, so
+            # an unhandled error would otherwise reach the client with none of
+            # the headers below. Answer it here instead.
+            logging.getLogger(__name__).exception(
+                "Unhandled error on %s %s", request.method, request.url.path)
+            response = JSONResponse(status_code=500, content={
+                "code": "INTERNAL_ERROR", "message": "服务内部错误，请稍后重试或联系管理员",
+                "detail": None, "request_id": request.state.request_id})
         response.headers.setdefault("X-Request-ID", request.state.request_id)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
         response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
         response.headers.setdefault("Permissions-Policy", "geolocation=(), camera=(), microphone=()")
-        if request.url.scheme == "https":
+        # The SPA is same-origin only: external scripts and plugins are refused,
+        # while the inline styles Ant Design injects and the blob: URLs used for
+        # file previews and downloads stay allowed.
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'; "
+            "script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+            "font-src 'self' data:; connect-src 'self'; frame-src 'self' blob:; object-src 'none'")
+        # Behind the Cloud Run load balancer the request scheme is http, so the
+        # edge's own forwarded proto is what decides whether HSTS applies.
+        forwarded_proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+        if forwarded_proto == "https" or (not forwarded_proto and request.url.scheme == "https"):
             response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
         return response
 

@@ -39,7 +39,7 @@ export class ApiError extends Error {
 }
 
 export interface ApiRequestInit extends RequestInit {
-  /** Abort after this many milliseconds. Uploads (FormData) default to no timeout. */
+  /** Abort after this many milliseconds. Pass 0 to disable. */
   timeoutMs?: number;
 }
 
@@ -51,6 +51,10 @@ export interface RequestJsonOptions {
 // Generous on purpose: remote report exports can take a while, while a truly
 // hung request still fails instead of leaving the UI spinning forever.
 const DEFAULT_TIMEOUT_MS = 180_000;
+// Uploads move far more bytes over a much slower path than a JSON call, so they
+// need a longer budget — but still a finite one. An unbounded upload leaves the
+// page spinning with no way back when the connection stalls mid-transfer.
+const UPLOAD_TIMEOUT_MS = 600_000;
 const RETRYABLE_STATUS = new Set([502, 503, 504]);
 
 export function notifyIfSessionExpired(status: number, url: string): void {
@@ -128,7 +132,7 @@ async function readResponse<T>(url: string, response: Response, emptyAsUndefined
  */
 export async function requestJson<T>(url: string, init?: ApiRequestInit, options?: RequestJsonOptions): Promise<T> {
   const isUpload = init?.body instanceof FormData;
-  const timeoutMs = init?.timeoutMs ?? (isUpload ? 0 : DEFAULT_TIMEOUT_MS);
+  const timeoutMs = init?.timeoutMs ?? (isUpload ? UPLOAD_TIMEOUT_MS : DEFAULT_TIMEOUT_MS);
   const method = (init?.method ?? "GET").toUpperCase();
   const maxAttempts = method === "GET" && !isUpload ? 2 : 1;
   const emptyAsUndefined = options?.emptyAsUndefined ?? false;

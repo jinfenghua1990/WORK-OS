@@ -417,6 +417,18 @@ export const NAV_DOMAINS: NavDomain[] = [
     ],
   },
   {
+    key: "integration_guide", label: "业财规则", tag: "", icon: ic(ClusterOutlined),
+    defaultPath: "/integration-guide/overview", group: "finance",
+    sections: [{ title: "业务规则与入口", items: [
+      { path: "/integration-guide/overview", label: "业务总览", subtitle: "各项目独立核算。采购付款只登记资金，实际到货才增加库存。销售单与出库单分开核对，发票不重复计入利润。", icon: ic(CompassOutlined), domainKey: "integration_guide", domainLabel: "业财规则" },
+      { path: "/integration-guide/invoice", label: "发票管理", subtitle: "取得和开具分开管理，原件统一归档。财务分配后由项目认领，公共费用可分摊。发票金额不能自动覆盖付款或成本。", icon: ic(CompassOutlined), domainKey: "integration_guide", domainLabel: "业财规则" },
+      { path: "/integration-guide/money", label: "资金核销", subtitle: "以导入的银行流水为准，按主体核对收付款、垫付和往来。分次付款或合并回款逐笔核销，保留未匹配差额。", icon: ic(CompassOutlined), domainKey: "integration_guide", domainLabel: "业财规则" },
+      { path: "/integration-guide/ledger", label: "会计凭证", subtitle: "业务单据生成凭证草稿后由财务审核。已过账记录保留更正痕迹。柠檬云账套仅用于查询核对。", icon: ic(CompassOutlined), domainKey: "integration_guide", domainLabel: "业财规则" },
+      { path: "/integration-guide/tax", label: "税务月结", subtitle: "按主体和所属期核对销售、已开票和未开票收入。跨期补开、退款和红冲分别核实，异常余额交财务复核。", icon: ic(CompassOutlined), domainKey: "integration_guide", domainLabel: "业财规则" },
+      { path: "/integration-guide/skills", label: "柠檬云 Skill", subtitle: "云财务只读。独立云发票须预览并由用户确认后才能提交。结果未知时先查状态，避免重复开票。", icon: ic(CompassOutlined), domainKey: "integration_guide", domainLabel: "业财规则" },
+    ] }],
+  },
+  {
     key: "yct",
     label: "业财税票",
     tag: "",
