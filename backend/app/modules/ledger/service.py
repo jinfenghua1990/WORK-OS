@@ -532,12 +532,31 @@ def create_journal_entry(
     def existing_entry() -> JournalEntry | None:
         if not payload.idempotency_key:
             return None
+        # The column is globally unique, so a key reused across entities must
+        # never resolve to another entity's voucher.
         return db.execute(
-            select(JournalEntry).where(JournalEntry.idempotency_key == payload.idempotency_key)
+            select(JournalEntry).where(
+                JournalEntry.idempotency_key == payload.idempotency_key,
+                JournalEntry.entity_id == entity.id,
+            )
         ).scalar_one_or_none()
+
+    def resolve_conflict() -> JournalEntry:
+        # Returning the winner is only safe when this call owns the whole
+        # transaction. A ``commit=False`` caller has already written stock,
+        # FIFO layers or draft records that depend on *its own* entry; handing
+        # back someone else's voucher would leave those rows pointing at a
+        # voucher that does not describe them.
+        if commit:
+            winner = existing_entry()
+            if winner is not None:
+                return winner
+        raise AppError("JOURNAL_DUPLICATE", "凭证编号或幂等键冲突，请刷新后重试", status_code=409)
 
     existing = existing_entry()
     if existing:
+        if not commit:
+            raise AppError("JOURNAL_DUPLICATE", "凭证编号或幂等键冲突，请刷新后重试", status_code=409)
         return existing
 
     if payload.entry_type == "opening":
@@ -584,17 +603,17 @@ def create_journal_entry(
         evidence_file_id=payload.evidence_file_id,
         created_by=actor.id,
     )
-    db.add(entry)
     try:
-        db.flush()
+        # A SAVEPOINT keeps the conflict local: rolling back the whole session
+        # here would silently discard stock, FIFO layer and draft rows that a
+        # ``commit=False`` caller has already written in this transaction.
+        with db.begin_nested():
+            db.add(entry)
+            db.flush()
     except IntegrityError:
         # A concurrent request already committed the same idempotency key (or
-        # the generated entry number). Return the winner instead of a 500.
-        db.rollback()
-        winner = existing_entry()
-        if winner is not None:
-            return winner
-        raise AppError("JOURNAL_DUPLICATE", "凭证编号或幂等键冲突，请刷新后重试", status_code=409) from None
+        # the generated entry number).
+        return resolve_conflict()
 
     for ln in built_lines:
         ln.entry_id = entry.id
@@ -640,12 +659,10 @@ def create_journal_entry(
             db.commit()
         except IntegrityError:
             # A concurrent request committed the same idempotency key or entry
-            # number first; return the winner instead of surfacing a 500.
+            # number first. This call owns the transaction, so a full rollback
+            # is safe and the winner can be returned.
             db.rollback()
-            winner = existing_entry()
-            if winner is not None:
-                return winner
-            raise AppError("JOURNAL_DUPLICATE", "凭证编号或幂等键冲突，请刷新后重试", status_code=409) from None
+            return resolve_conflict()
         db.refresh(entry)
     return entry
 

@@ -18,7 +18,7 @@ from fastapi import APIRouter, Depends, File, Form, UploadFile
 from app.core.config import get_settings
 from app.core.database import SessionLocal
 from app.core.errors import AppError
-from app.core.runtime import local_queue_runtime
+from app.core.runtime import require_local_queue
 from app.modules.evidence.router import get_storage, upload_evidence_file
 from app.modules.foundation.deps import CurrentUser, require_roles
 from app.modules.foundation.models import User
@@ -31,16 +31,6 @@ MAX_FILES = 50
 MAX_TOTAL_BYTES = 256 * 1024 * 1024
 signal = threading.Event()
 router = APIRouter(prefix="/api/v1/structured-import", tags=["structured-import"])
-
-
-def require_local_queue() -> None:
-    """Reject queue traffic where no worker can drain it (Cloud Run, tests)."""
-    if not local_queue_runtime():
-        raise AppError(
-            "QUEUE_UNAVAILABLE",
-            "导入队列仅在本机运行环境中可用；云端请使用原件中心的同步上传接口",
-            status_code=503,
-        )
 
 
 @contextmanager

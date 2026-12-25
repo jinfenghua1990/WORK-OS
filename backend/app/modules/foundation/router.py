@@ -62,18 +62,27 @@ def login(payload: LoginRequest, request: Request, response: Response, db: Sessi
     attempt_key = "identifier:" + payload.username.strip().lower()
     client_ip = get_client_ip(request)
     ip_attempts = getattr(request.app.state, "login_ip_attempts", None)
-    if ip_attempts is not None and client_ip and not ip_attempts.allow("ip:" + client_ip):
+    ip_key = "ip:" + client_ip if client_ip else None
+    # Gate the source without charging it: a shared NAT address must not be
+    # locked out by its own successful logins, and one valid credential must
+    # not become a way to keep the bucket empty.
+    if ip_attempts is not None and ip_key and not ip_attempts.check(ip_key):
         raise AppError("LOGIN_THROTTLED", "登录尝试过多，请稍后重试", status_code=429)
     if not attempts.allow(attempt_key):
         raise AppError("LOGIN_THROTTLED", "登录尝试过多，请稍后重试", status_code=429)
-    user, roles, raw_token = service.authenticate_user(
-        db,
-        username=payload.username,
-        password=payload.password,
-        ip_address=client_ip,
-        user_agent=request.headers.get("user-agent"),
-        attempts=attempts,
-    )
+    try:
+        user, roles, raw_token = service.authenticate_user(
+            db,
+            username=payload.username,
+            password=payload.password,
+            ip_address=client_ip,
+            user_agent=request.headers.get("user-agent"),
+            attempts=attempts,
+        )
+    except Exception:
+        if ip_attempts is not None and ip_key:
+            ip_attempts.allow(ip_key)
+        raise
     attempts.reset(attempt_key)
     settings = get_settings()
     response.set_cookie(
