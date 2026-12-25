@@ -1,4 +1,5 @@
 import { YctSidebar, yctWorkspaceTab, isYctShortcut } from "../modules/yct/YctSidebar";
+import { Button as GuideButton, Card as GuideCard, Space as GuideSpace } from "antd";
 import { lazy as taxFinanceLazy } from "react";
 const TrialBalancePage = taxFinanceLazy(() => import("../modules/finance/TrialBalancePage"));
 const FinancialReconciliationPage = taxFinanceLazy(() => import("../modules/reconciliation/FinancialReconciliationPage"));
@@ -79,10 +80,12 @@ export class PageBoundary extends Component<{ children: ReactNode }, { failed: b
 }
 
 function CommandPalette({
+  canViewGuide,
   open,
   onClose,
   onNavigate,
 }: {
+  canViewGuide: boolean;
   open: boolean;
   onClose: () => void;
   onNavigate: (path: string) => void;
@@ -94,14 +97,15 @@ function CommandPalette({
 
   const matches = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return ALL_NAV_ITEMS;
-    return ALL_NAV_ITEMS.filter(
+    const items = ALL_NAV_ITEMS.filter(i => canViewGuide || i.domainKey !== "integration_guide");
+    if (!q) return items;
+    return items.filter(
       (i) =>
         i.label.toLowerCase().includes(q) ||
         i.subtitle.toLowerCase().includes(q) ||
         i.domainLabel.toLowerCase().includes(q),
     );
-  }, [query]);
+  }, [query, canViewGuide]);
 
   if (!open) return null;
   return (
@@ -249,12 +253,23 @@ function AuthenticatedWorkbench({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
+  // Mirror backend treasury/router.py FINANCE_READ_ROLES so the guide is not
+  // hidden from roles that can already read every page it links to.
+  const canViewGuide = user.roles.some(role =>
+    ["owner", "finance_approver", "finance_clerk", "auditor", "viewer"].includes(role));
   const currentItem = useMemo(() => findNavItem(location.pathname), [location.pathname]);
-  const currentDomain = useMemo(() => findDomainByPath(
-    isYctShortcut(location.pathname, location.search)
-      ? "/yct/overview"
-      : location.pathname
-  ), [location.pathname, location.search]);
+  const currentDomain = useMemo(() => {
+    const domain = findDomainByPath(
+      isYctShortcut(location.pathname, location.search)
+        ? "/yct/overview"
+        : location.pathname
+    );
+    // The top bar hides the guide domain from roles that cannot view it; the
+    // sidebar must agree, otherwise a deep link still lists all of its items.
+    return domain.key === "integration_guide" && !canViewGuide
+      ? NAV_DOMAINS[0]
+      : domain;
+  }, [location.pathname, location.search, canViewGuide]);
 
   const activeTab = yctWorkspaceTab(location.pathname, location.search)?.path ?? currentItem.path;
   useEffect(() => {
@@ -319,6 +334,36 @@ function AuthenticatedWorkbench({
       rawPath === "/treasury/invoices-assignment" || rawPath === "/projects/exhibitions/invoices"
         ? rawPath
         : currentItem.path;
+    if (currentItem.domainKey === "integration_guide") {
+      if (!canViewGuide)
+        return <p role="alert">当前账号无财务访问权限。</p>;
+      const destinations: Record<string, string[]> = {
+        "/integration-guide/overview": ["/finance-reconciliation/business","/finance-reconciliation/monthly"],
+        "/integration-guide/invoice": ["/treasury/invoices-in","/treasury/invoices-out","/treasury/invoices-assignment"],
+        "/integration-guide/money": ["/treasury/bank","/treasury/advances","/finance-reconciliation/receivables"],
+        "/integration-guide/ledger": ["/ledger/accounts","/ledger/journals","/finance/reports"],
+        "/integration-guide/tax": ["/treasury/tax-recon","/treasury/accountant-pack","/finance-reconciliation/monthly"],
+        // /tax-integration is no longer a nav item, so findNavItem would fall
+        // back to ALL_NAV_ITEMS[0] and label the button 经营驾驶舱. Point at the
+        // page the legacy path already redirects to.
+        "/integration-guide/skills": ["/lemon/finance"],
+      };
+      return <GuideCard title={currentItem.label}>
+        <p>{currentItem.subtitle}</p>
+        {routePath === "/integration-guide/skills" && <>
+          <h3>计划接入的 9 项能力 · 本页未验证授权</h3>
+          <ul>
+            <li>发票管理 · 按月获取与风险分析、查验查重及台账、企业发票核验与征信分析、全场景开票</li>
+            <li>财务管理 · 报销整理与查验、银行流水获取与资金分析（仅辅助核对）</li>
+            <li>税务管理 · 企业税务风险分析、AI 财税专家咨询</li>
+            <li>会计管理 · 财务软件账套连接器（只读）</li>
+          </ul>
+        </>}
+        <GuideSpace wrap>{(destinations[routePath] ?? []).map(path => (
+          <GuideButton key={path} onClick={() => goPath(path)}>{findNavItem(path).label}</GuideButton>
+        ))}</GuideSpace>
+      </GuideCard>;
+    }
     switch (routePath) {
       case "/":
       case "/cockpit":
@@ -506,7 +551,7 @@ function AuthenticatedWorkbench({
           </div>
 
           <nav className="wos-l1-nav" aria-label="一级导航">
-            {NAV_DOMAINS.map((d, i, visibleDomains) => {
+            {NAV_DOMAINS.filter(d => d.key !== "integration_guide" || canViewGuide).map((d, i, visibleDomains) => {
               const active = d.key === currentDomain.key;
               const prev = visibleDomains[i - 1];
               const newGroup = prev && prev.group !== d.group;
@@ -664,7 +709,7 @@ function AuthenticatedWorkbench({
         </div>
       </div>
 
-      <CommandPalette open={cmdOpen} onClose={() => setCmdOpen(false)} onNavigate={goPath} />
+      <CommandPalette canViewGuide={canViewGuide} open={cmdOpen} onClose={() => setCmdOpen(false)} onNavigate={goPath} />
 
       {toast && (
         <div className="wos-toast">
