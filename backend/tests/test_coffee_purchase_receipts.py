@@ -193,7 +193,7 @@ def test_direct_receipt_sources_leading_zeros_mixed_types_and_idempotency(pg_cli
 
     rev = c.post(f"/api/v1/coffee/direct-goods-receipts/{d1['id']}/reverse", json={"reason": "录错仓库冲销"})
     assert rev.status_code == 200, rev.text
-    assert rev.json()["status"] == "reversed"
+    assert rev.json()["status"] == "draft"
 
     bals_after_rev = c.get(f"/api/v1/coffee/inventory/balances?entity_id={eid}").json()
     assert all(b["on_hand_qty"] == "0" for b in bals_after_rev)

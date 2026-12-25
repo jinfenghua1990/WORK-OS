@@ -53,10 +53,13 @@ def test_issue_and_sale_consume_same_fifo(stock):
 def test_reversal_removes_original_lot(stock):
     c, eid, _, _ = stock
     url = receive(stock, 4, 10)
-    for _ in range(2):
-        res = c.post(url + "/reverse", json={"reason": "重复登记"})
-        assert res.is_success, res.text
+    res = c.post(url + "/reverse", json={"reason": "重复登记"})
+    assert res.is_success, res.text
+    assert res.json()["status"] == "draft"
     assert c.get(API + f"/lots?entity_id={eid}&only_remaining=true").json() == []
+    # Already returned to draft; reversing a second time is rejected.
+    second = c.post(url + "/reverse", json={"reason": "重复登记"})
+    assert second.status_code == 409, second.text
 
 
 def test_no_future_stock_and_stale_count(stock):
