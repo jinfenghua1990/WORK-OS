@@ -319,6 +319,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                          "/api/v1/tax-integration/cloud-finance/voucher-detail",
                          "/api/v1/tax-integration/cloud-finance/invoice-preview",
                          "/api/v1/tax-integration/cloud-finance/invoice-sync-preview",
+                         "/api/v1/tax-integration/cloud-finance/invoice-sync-history",
                          "/api/v1/tax-integration/cloud-finance/voucher-push-preview",
                          "/api/v1/tax-integration/cloud-finance/parallel-test",
                          "/api/v1/tax-integration/historical-backfill/summary",
@@ -333,6 +334,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                                   if (route.path in allowed_tax_reads and route.methods == {"GET"})
                                   or (route.path in {"/api/v1/tax-integration/cloud-finance/invoice-confirm",
                                                       "/api/v1/tax-integration/cloud-finance/invoice-sync-confirm",
+                                                      "/api/v1/tax-integration/cloud-finance/invoice-sync-recent",
                                                       "/api/v1/tax-integration/cloud-finance/subject-mapping",
                                                       "/api/v1/tax-integration/historical-backfill/apply",
                                                       "/api/v1/tax-integration/cloud-invoice/tax-items/resolve",
