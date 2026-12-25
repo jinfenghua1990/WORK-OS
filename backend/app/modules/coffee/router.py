@@ -115,6 +115,7 @@ def list_warehouses(
     entity_id: int | None = None,
     db: Session = Depends(get_db),
     _: CurrentUser = Depends(get_current_user),
+    fresh: bool = False,
 ) -> list[WarehouseOut]:
     def load() -> list[WarehouseOut]:
         stmt = select(Warehouse).order_by(Warehouse.entity_id, Warehouse.code)
@@ -130,6 +131,9 @@ def list_warehouses(
             files.setdefault(link.target_id, []).append(link.evidence_file_id)
         return [WarehouseOut.model_validate(r).model_copy(update={"archive_file_ids": files.get(str(r.id), [])}) for r in rows]
 
+    if fresh:
+        invalidate_cache("coffee:warehouses")
+        return load()
     return get_or_set(
         f"coffee:warehouses:{entity_id if entity_id is not None else 'all'}",
         REFERENCE_CACHE_TTL_SECONDS, load,
@@ -211,6 +215,7 @@ def list_items(
     item_type: str | None = None,
     db: Session = Depends(get_db),
     _: CurrentUser = Depends(get_current_user),
+    fresh: bool = False,
 ) -> list[ItemOut]:
     def load() -> list[ItemOut]:
         stmt = select(Item).where(Item.is_active.is_(True)).order_by(Item.entity_id, Item.item_type, Item.sku_code)
@@ -220,6 +225,9 @@ def list_items(
             stmt = stmt.where(Item.item_type == item_type)
         return service.serialize_items(db, list(db.execute(stmt).scalars().all()))
 
+    if fresh:
+        invalidate_cache("coffee:items")
+        return load()
     return get_or_set(
         f"coffee:items:{entity_id if entity_id is not None else 'all'}:{item_type or 'all'}",
         REFERENCE_CACHE_TTL_SECONDS, load,

@@ -27,7 +27,7 @@ import { receivingId } from "./logicalWarehouse";
 import { emptyWarehouseProfile, readWarehouseProfile, writeWarehouseProfile } from "./warehouseProfile";
 import { ConfigurableTable } from "../../shared/components/ConfigurableTable";
 import { FileDropZone, FileUploadButton } from "../../shared/components/FileUpload";
-import { isLocalQueueAvailable, submitImportFiles, submitStructuredImport } from "../../app/InvoiceTasks";
+import { isSharedQueueAvailable, submitImportFiles, submitStructuredImport } from "../../app/InvoiceTasks";
 
 interface CoffeePageProps {
   currentUser: UserProfile;
@@ -178,7 +178,7 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport, cur
         setItems([]);
         return;
       }
-      const [its,whs] = await Promise.all([coffeeApi.items(resolvedEntityId),coffeeApi.warehouses(resolvedEntityId)]);
+      const [its,whs] = await Promise.all([coffeeApi.items(resolvedEntityId, undefined, true),coffeeApi.warehouses(resolvedEntityId, true)]);
       setLocations(whs);
       setItems(its);
     } catch (err) {
@@ -187,7 +187,10 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport, cur
   }, [entityId, onNotify]);
 
   useEffect(() => {
-    void loadAll();
+    const refresh = () => { void loadAll(); };
+    refresh();
+    window.addEventListener("archive:updated", refresh);
+    return () => window.removeEventListener("archive:updated", refresh);
   }, [loadAll]);
 
   useEffect(()=>{if(uoms.length&&!uoms.some(u=>u.code===importUom))setImportUom(uoms[0].code);},[uoms,importUom]);
@@ -201,7 +204,7 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport, cur
     setBusy(true);setImportError("");
     try {
       if (confirm) {
-        if (isLocalQueueAvailable()) {
+        if (isSharedQueueAvailable()) {
           await submitStructuredImport("item_archive", importFiles, { entity_id: entityId, item_type: importType, uom_code: importUom });
           onNotify("后台已接收货品档案，可在顶部查看结果");
           setImportOpen(false);
@@ -447,6 +450,11 @@ export function CoffeeWarehouseArchivePage({ onNotify, initialImport }: CoffeePa
   const [warehouses, setWarehouses] = useState<WarehouseDTO[]>([]);
   const [stockItems,setStockItems] = useState<CoffeeItemDTO[] | null>();
   const [revision,setRevision] = useState(0);
+  useEffect(() => {
+    const refresh = () => setRevision(v => v + 1);
+    window.addEventListener("archive:updated", refresh);
+    return () => window.removeEventListener("archive:updated", refresh);
+  }, []);
   const entityId = entities.find((x) => x.is_active)?.id ?? entities[0]?.id;
   const activeItems = stockItems?.filter(i=>i.entity_id===entityId && i.is_active);
   const stockType = (w:WarehouseDTO) => {
@@ -491,10 +499,10 @@ export function CoffeeWarehouseArchivePage({ onNotify, initialImport }: CoffeePa
     if (entityId === undefined) return;
     let alive = true;
     setStockItems(undefined);
-    void coffeeApi.items(entityId).then(rows=>{if(alive) setStockItems(rows);}).catch(()=>{
+    void coffeeApi.items(entityId, undefined, true).then(rows=>{if(alive) setStockItems(rows);}).catch(()=>{
       if(alive) setStockItems(null);
     });
-    void coffeeApi.warehouses(entityId).then((rows) => {
+    void coffeeApi.warehouses(entityId, true).then((rows) => {
       if (alive) setWarehouses(rows);
     }).catch((err: unknown) => {
       if (alive) onNotify(err instanceof Error ? err.message : "加载仓库失败");
@@ -543,7 +551,7 @@ export function CoffeeWarehouseArchivePage({ onNotify, initialImport }: CoffeePa
     setBusy(true); setImportError("");
     try {
       if (confirm) {
-        if (isLocalQueueAvailable()) {
+        if (isSharedQueueAvailable()) {
           await submitStructuredImport("warehouse_archive", importFiles, { entity_id: entityId });
           onNotify("后台已接收仓库档案，可在顶部查看结果");
           setImportOpen(false);
@@ -991,7 +999,7 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
         <div className="wos-header-actions">
           {currentUser.roles.some(r=>["owner","finance_approver","finance_clerk","ops_clerk"].includes(r))&&
             <FileUploadButton primary multiple accept=".xlsx,.csv" title="导入销售单明细账" onFiles={async files=>{
-              if (isLocalQueueAvailable()) {
+              if (isSharedQueueAvailable()) {
                 await submitImportFiles("sales_ledger",files);
                 onNotify("后台已接收销售单，可在顶部查看处理状态");
                 return;

@@ -91,9 +91,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         from app.modules.treasury import invoice_queue
         from app.modules.evidence import import_queue, structured_queue
         stop = threading.Event()
-        # Run durable SQLite queue workers inside the local 8086 process only;
-        # Cloud Run (K_SERVICE) and test runs stay stateless without background threads.
-        # The queue endpoints enforce the same predicate (see require_local_queue).
+        # Local workers poll PostgreSQL. Cloud Run handles jobs during upload requests.
         if local_queue_runtime(settings):
             for key, target in (
                 ("invoice", invoice_queue.worker),
@@ -273,6 +271,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         conn_idle = 0
         conn_total = 0
         import_batches_total = 0
+        queue_counts = []
         import_batches_attention = 0
         pending_approvals = 0
         audit_logs_total = 0
@@ -288,6 +287,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 "(SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()) AS conn_total, "
                 "(SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND state = 'active') AS conn_active, "
                 "(SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND state = 'idle') AS conn_idle, "
+                "(SELECT json_agg(q) FROM (SELECT family,state,count(*) AS total "
+                "FROM workos_import_jobs GROUP BY family,state) q) AS queue_counts, "
                 "(SELECT count(*) FROM import_batches) AS import_batches_total, "
                 "(SELECT count(*) FROM import_batches WHERE status NOT IN ('posted', 'dedup_archived')) AS import_batches_attention, "
                 "(SELECT count(*) FROM approval_requests WHERE status = 'pending') AS pending_approvals, "
@@ -304,6 +305,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             conn_total = int(snapshot["conn_total"] or 0)
             conn_active = int(snapshot["conn_active"] or 0)
             conn_idle = int(snapshot["conn_idle"] or 0)
+            queue_counts = snapshot.get("queue_counts") or []
             import_batches_total = int(snapshot["import_batches_total"] or 0)
             import_batches_attention = int(snapshot["import_batches_attention"] or 0)
             pending_approvals = int(snapshot["pending_approvals"] or 0)
@@ -350,7 +352,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 "audit_logs_total": audit_logs_total,
                 "latest_audit_at": latest_audit_at,
             },
-            "queues": queue_snapshot(),
+            "queues": queue_snapshot(queue_counts),
             "db_pool": pool_snapshot(db, settings),
             "latency": recent_latency(),
         }

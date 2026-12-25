@@ -1,4 +1,4 @@
-import { isLocalQueueAvailable, submitStructuredImport } from "../../app/InvoiceTasks";
+import { isSharedQueueAvailable, submitStructuredImport } from "../../app/InvoiceTasks";
 import { ConfigurableTable } from "../../shared/components/ConfigurableTable";
 import { useTabActive } from "../../shared/components/TabActivity";
 import type { ColumnsType } from "antd/es/table";
@@ -1576,7 +1576,7 @@ export function CoffeePurchaseReceiptsPage({
                 if(!validateImport(false)||!entityId||!impWh)return;
                 setImpBusy(true);setImpError("");
                 try{
-                  if (isLocalQueueAvailable()) {
+                  if (isSharedQueueAvailable()) {
                     await submitStructuredImport("purchase_inbound",impFiles,{entity_id:entityId,
                       warehouse_id:impWh,packaging_warehouse_id:impAutoConfirm&&impItemType==="finished"?importPackagingWh:undefined,
                       item_type:impItemType,auto_confirm:impAutoConfirm});

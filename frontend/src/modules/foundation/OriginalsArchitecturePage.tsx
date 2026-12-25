@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { isLocalQueueAvailable, submitImportFiles, submitStructuredImport } from "../../app/InvoiceTasks";
+import { isSharedQueueAvailable, submitImportFiles, submitStructuredImport } from "../../app/InvoiceTasks";
 import { Alert, Button, Drawer, Input, Modal, Select, Space, Table, Tag, Tooltip, Typography, Upload } from "antd";
 import { CloudUploadOutlined, DeleteOutlined, ReloadOutlined, CheckCircleFilled, DownOutlined, UpOutlined, SearchOutlined, EyeOutlined, DownloadOutlined, FileExcelFilled, FilePdfFilled, FileTextFilled } from "@ant-design/icons";
 import { l1Api, type ArchiveBatchItem, type EvidenceFileItem, type EvidenceRemovalBusinessImpact, type EvidenceRemovalPlan } from "../../shared/api/l1";
@@ -318,7 +318,7 @@ export default function OriginalsArchitecturePage({ onNavigate, isOwner, roles =
     }
   };
   const enqueueUpload = async (file: File, kind = "auto") => {
-    if (isLocalQueueAvailable()) {
+    if (isSharedQueueAvailable()) {
       if (kind === "bank_statement" || kind === "sales_ledger") {
         try {
           await submitImportFiles(kind, [file]);

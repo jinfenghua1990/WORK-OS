@@ -6,7 +6,7 @@ import { useTabActive } from "../../shared/components/TabActivity";
 import { FilterPresetsBar } from "../../shared/components/FilterPresetsBar";
 import { useRowArrowNav } from "../../shared/hooks/useRowArrowNav";
 import { PageLoading } from "../../shared/components/RequestActivity";
-import { isLocalQueueAvailable, submitImportFiles } from "../../app/InvoiceTasks";
+import { isSharedQueueAvailable, submitImportFiles } from "../../app/InvoiceTasks";
 import {
 
   CloudSyncOutlined,
@@ -215,7 +215,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
     setBankIssues([]);
     setBankProgress("正在传送文件");
     try {
-      if (isLocalQueueAvailable()) {
+      if (isSharedQueueAvailable()) {
         await submitImportFiles("bank_statement",files);
         onNotify("后台已接收银行流水，可关闭页面，点击顶部导入状态查看结果");
       } else {

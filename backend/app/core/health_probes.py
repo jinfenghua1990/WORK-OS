@@ -5,16 +5,14 @@ reports ``available: false`` instead of failing the monitor endpoint.
 
 Deliberate constraints:
 - Never execute SQLAlchemy statements here (the monitor endpoint's SQL count
-  is asserted by tests); SQLite queue files are read with the stdlib driver
+  is asserted by tests); queue counts come from the monitor query
   and connection-pool numbers come from the pool object itself.
 - Never expose credentials, SQL text or DSNs.
 """
 from __future__ import annotations
 
 import socket
-import sqlite3
 import threading
-from pathlib import Path
 from typing import Any
 
 # Queue services embedded inside the 8086 API process (ports kept as fallback probes
@@ -42,38 +40,16 @@ def _port_listening(port: int, host: str = "127.0.0.1", timeout: float = 0.25) -
         return False
 
 
-def _queue_counts(folder: Path) -> dict[str, int] | None:
-    """Sum job states across every scope database in one queue folder."""
-    if not folder.is_dir():
-        return None
-    counts = dict(_EMPTY_STATES)
-    try:
-        files = sorted(folder.glob("*.sqlite"))
-    except OSError:
-        return None
-    for path in files:
-        try:
-            conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=1)
-            try:
-                for state, total in conn.execute("SELECT state, count(*) FROM jobs GROUP BY state"):
-                    if state in counts:
-                        counts[state] += int(total or 0)
-            finally:
-                conn.close()
-        except sqlite3.Error:
-            # A busy/partially written database must not break the probe.
-            continue
-    return counts
-
-
-def queue_snapshot() -> dict[str, Any]:
-    """Local loopback queue service health plus job backlog."""
+def queue_snapshot(rows=()) -> dict[str, Any]:
+    """Shared job counts and local worker status."""
+    from app.core.runtime import cloud_run_runtime
+    cloud = cloud_run_runtime()
     services: list[dict[str, Any]] = []
     backlog = 0
     errors = 0
     for key, label, port, folder in QUEUE_SERVICES:
-        counts = _queue_counts(Path.home() / ".workos" / folder)
-        states = counts or dict(_EMPTY_STATES)
+        states = dict(_EMPTY_STATES)
+        states.update({r["state"]: r["total"] for r in rows if r["family"] == key})
         pending = states["queued"] + states["running"]
         backlog += pending
         errors += states["error"]
@@ -83,8 +59,8 @@ def queue_snapshot() -> dict[str, Any]:
             "key": key,
             "label": label,
             "port": port,
-            "mode": "embedded" if worker_thread is not None else "sidecar",
-            "listening": embedded_alive or _port_listening(port),
+            "mode": "request" if cloud else "embedded" if worker_thread is not None else "sidecar",
+            "listening": cloud or embedded_alive or _port_listening(port),
             "pending": pending,
             "states": states,
         })
