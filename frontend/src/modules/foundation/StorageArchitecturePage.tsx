@@ -107,7 +107,20 @@ export default function StorageArchitecturePage() {
     window.addEventListener("focus", tick);
     return () => { controller.abort(); window.clearInterval(timer); window.removeEventListener("focus", tick); };
   }, [refresh]);
-  const rows = definitions.map(def => ({ ...def, ...(snapshot?.services.find(item => item.key === def.key) || blank(def.key)) }));
+  const originals = snapshot?.services.find(item => item.key === "originals");
+  const singleDatabase = originals?.name === "业务库内原始解析行";
+  const rows = definitions
+    .filter(def => !(singleDatabase && def.key === "originals"))
+    .map(def => {
+      const item = snapshot?.services.find(service => service.key === def.key) || blank(def.key);
+      if (singleDatabase && def.key === "business") {
+        return { ...def, ...item, label: "Supabase 数据库", role: "业务数据和原始解析行", link: "https://supabase.com/dashboard/project/wmfdbjlugftvftketftp" };
+      }
+      if (def.key === "run" && item.status === "unconfigured" && item.details["运行说明"] === "当前进程不在已识别的 Cloud Run 环境") {
+        return { ...def, ...item, status: "unverified" as Status, details: { "运行说明": "当前页面由本机服务提供，云端运行状态未检测" } };
+      }
+      return { ...def, ...item };
+    });
   const top = [
     ["当前前端版本", __WORKOS_BUILD_VERSION__ || unknown],
     ["后端部署提交", snapshot?.backend_version || unknown],
@@ -130,7 +143,7 @@ export default function StorageArchitecturePage() {
         </Row>
       </Card>
       {error && <Alert showIcon type="warning" message="无法读取当前架构状态，请检查管理员权限或接口连通性。所有运行状态均已标为未检测。" />}
-      <Alert showIcon type="info" message="拓扑表示已确认的目标架构；运行状态来自当前应用只读检测。未知容量、区域和发布时间不填入推测值。" />
+      <Alert showIcon type="info" message={singleDatabase ? "业务数据和原始解析行存于同一个 Supabase 数据库，原始文件存于 Cloudflare R2。状态来自当前应用的只读检测。" : "运行状态来自当前应用的只读检测。未知容量、区域和发布时间不填入推测值。"} />
       <Card className="arch-panel arch-runtime" size="small" title="基础设施运行明细" extra={<Text type="secondary">最后检测：{chinaTime(snapshot?.checked_at)}（北京时间）</Text>}>
         <Table rowKey="key" size="small" pagination={false} dataSource={rows} scroll={{ x: 1080 }}
           rowClassName={record => `arch-row-${record.key}`}
