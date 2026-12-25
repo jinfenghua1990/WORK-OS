@@ -1,5 +1,6 @@
 """PostgreSQL job store shared by all Work-OS instances."""
 import asyncio
+from contextlib import nullcontext
 import inspect
 import logging
 from sqlalchemy import text
@@ -17,8 +18,9 @@ def enqueue(conn, family, uid, kind, name, data, settings=None, entity=None):
                settings=settings, entity=entity)).scalar_one()
 
 
-def feed(uid, finance, operations):
-    with engine.connect() as conn:
+def feed(uid, finance, operations, db=None):
+    # Reuse the session that authenticated the request, including its checkout.
+    with (nullcontext(db) if db is not None else engine.connect()) as conn:
         return [dict(row) for row in conn.execute(text("""
             SELECT id,family,kind,name,state,detail FROM workos_import_jobs
             WHERE uid=:uid AND (CASE WHEN family='invoice' OR kind='bank_statement'
@@ -96,12 +98,29 @@ def dispatch(family, handler, ids, wake):
         wake.set()
 
 
-def worker(stop, wake, family, handler):
+def poll_pending(stop, signals):
+    """One fallback scan for all devices. Local submissions signal immediately."""
     while not stop.is_set():
         try:
-            if run_one(family, handler):
-                continue
+            with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+                families = conn.execute(text("""
+                    SELECT DISTINCT family FROM workos_import_jobs
+                    WHERE state='queued' OR
+                        (state='running' AND started_at < now() - interval '2 hours')
+                """)).scalars().all()
+            for family in families:
+                signals[family].set()
+        except Exception:
+            logging.exception("Shared queue fallback scan failed")
+        stop.wait(60)
+
+
+def worker(stop, wake, family, handler):
+    while not stop.is_set():
+        wake.wait()
+        wake.clear()
+        try:
+            while not stop.is_set() and run_one(family, handler):
+                pass
         except Exception:
             logging.exception("Shared queue worker failed: %s", family)
-        wake.wait(15)
-        wake.clear()

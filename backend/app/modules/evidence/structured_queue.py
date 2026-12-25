@@ -80,6 +80,8 @@ async def handle(job):
                     db.commit()
             else:
                 result = import_archive(db, actor, job["data"], job["name"], entity_id, True)
+            from app.core.cache import invalidate
+            invalidate("coffee:items" if job["kind"] == "item_archive" else "coffee:warehouses")
             return f"新增 {result['imported']} 条，重复 {result['counts']['duplicate']} 条"
         from app.modules.coffee.router import process_receipt_original
         file = UploadFile(file=io.BytesIO(job["data"]), filename=job["name"])

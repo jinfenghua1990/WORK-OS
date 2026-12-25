@@ -32,3 +32,19 @@ def test_import_claim_and_privacy(monkeypatch):
     finally:
         with jobs.engine.begin() as conn:
             conn.execute(text("DELETE FROM workos_import_jobs WHERE id=:key"), {"key": key})
+
+
+def test_fallback_scan_wakes_only_pending_families(monkeypatch):
+    from unittest.mock import Mock, MagicMock
+    stop = Mock()
+    stop.is_set.side_effect = [False, True]
+    connection = MagicMock()
+    monkeypatch.setattr(jobs, "engine", connection)
+    conn = connection.connect.return_value.execution_options.return_value.__enter__.return_value
+    conn.execute.return_value.scalars.return_value.all.return_value = ["structured"]
+    signals = {"structured": Mock(), "invoice": Mock(), "import": Mock()}
+    jobs.poll_pending(stop, signals)
+    conn.execute.assert_called_once()
+    signals["structured"].set.assert_called_once()
+    signals["invoice"].set.assert_not_called()
+    signals["import"].set.assert_not_called()

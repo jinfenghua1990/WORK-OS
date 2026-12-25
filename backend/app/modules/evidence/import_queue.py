@@ -8,7 +8,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, File, UploadFile
 
 from app.core.config import get_settings
-from app.core.database import SessionLocal, engine
+from app.core.database import SessionLocal, engine, get_db
 from app.core import import_jobs
 from app.core.errors import AppError
 from app.modules.evidence.router import get_storage, upload_evidence_file
@@ -83,9 +83,9 @@ def submit(kind: Literal["bank_statement", "sales_ledger"],
 
 
 @router.get("/tasks/mine")
-def my_tasks(actor: CurrentUser = Depends(require_roles(*ROLES, "auditor", "viewer"))):
+def my_tasks(db=Depends(get_db), actor: CurrentUser = Depends(require_roles(*ROLES, "auditor", "viewer"))):
     return import_jobs.feed(actor.id, bool(actor.roles.intersection(FINANCE_ROLES + ("auditor", "viewer"))),
-                            bool(actor.roles.intersection(ROLES)))
+                            bool(actor.roles.intersection(ROLES)), db=db)
 
 
 @router.get("/{kind}")
