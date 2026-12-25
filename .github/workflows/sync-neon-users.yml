@@ -27,14 +27,14 @@ jobs:
           from sqlalchemy import create_engine, text
 
           def normalize_url(url: str) -> str:
-              url = url.replace('/opt/work-os/certs/supabase-ca.crt', 'system').replace('sslmode=verify-full', 'sslmode=require')
+              url = url.replace("/opt/work-os/certs/supabase-ca.crt", "system").replace("sslmode=verify-full", "sslmode=require")
               if url.startswith("postgres://"):
                   return "postgresql+psycopg://" + url[len("postgres://"):]
               if url.startswith("postgresql://") and "+psycopg" not in url:
                   return "postgresql+psycopg://" + url[len("postgresql://"):]
-              return url.replace("/opt/work-os/certs/supabase-ca.crt", "system")
+              return url
 
-          TARGET_USERS = ("jinfenghua", "panchao", "kouwei", "鐠嬬兘鎼ч柨?)
+          TARGET_USERS = ("jinfenghua", "panchao", "kouwei", "\u8c37\u94c1\u950b")
           src = create_engine(normalize_url(os.environ["SRC_DATABASE_URL"]), hide_parameters=True)
           dst = create_engine(normalize_url(os.environ["DST_DATABASE_URL"]), hide_parameters=True)
 
@@ -59,9 +59,6 @@ jobs:
                   if owner_role_id is None:
                       raise SystemExit("Role 'owner' does not exist in Neon database")
 
-                  # Check if bootstrap 'owner' user exists; if jinfenghua does not exist yet,
-                  # convert bootstrap 'owner' into 'jinfenghua' so Neon has ONLY the 4 real accounts
-                  # without violating any FK from audit_logs/entities.
                   existing_jfh = dc.execute(
                       text("SELECT id FROM users WHERE username = 'jinfenghua'")
                   ).scalar_one_or_none()
