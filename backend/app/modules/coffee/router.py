@@ -5,7 +5,7 @@ from decimal import Decimal
 
 from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
 from fastapi.responses import Response
-from sqlalchemy import func, select
+from sqlalchemy import String, cast, func, select
 from sqlalchemy.orm import Session
 
 from app.core.cache import get_or_set, invalidate as invalidate_cache
@@ -83,7 +83,7 @@ from app.modules.coffee.b2b import router as b2b_router
 router.include_router(b2b_router)
 
 OPS_WRITE_ROLES = ("owner", "finance_approver", "finance_clerk", "ops_clerk")
-REFERENCE_CACHE_TTL_SECONDS = 300.0
+REFERENCE_CACHE_TTL_SECONDS = 15.0
 
 
 @router.get("/status")
@@ -118,22 +118,19 @@ def list_warehouses(
     fresh: bool = False,
 ) -> list[WarehouseOut]:
     def load() -> list[WarehouseOut]:
-        stmt = select(Warehouse).order_by(Warehouse.entity_id, Warehouse.code)
+        file_ids = select(func.array_agg(EvidenceLink.evidence_file_id)).where(
+            EvidenceLink.target_type == "coffee_warehouse",
+            EvidenceLink.target_id == cast(Warehouse.id, String),
+            EvidenceLink.relation_role == "warehouse_archive_source",
+        ).correlate(Warehouse).scalar_subquery()
+        stmt = select(Warehouse, file_ids).order_by(Warehouse.entity_id, Warehouse.code)
         if entity_id is not None:
             stmt = stmt.where(Warehouse.entity_id == entity_id)
-        rows = db.execute(stmt).scalars().all()
-        ids = [str(r.id) for r in rows]
-        links = db.scalars(select(EvidenceLink).where(
-            EvidenceLink.target_type == "coffee_warehouse", EvidenceLink.target_id.in_(ids),
-            EvidenceLink.relation_role == "warehouse_archive_source")).all() if ids else []
-        files = {}
-        for link in links:
-            files.setdefault(link.target_id, []).append(link.evidence_file_id)
-        return [WarehouseOut.model_validate(r).model_copy(update={"archive_file_ids": files.get(str(r.id), [])}) for r in rows]
+        return [WarehouseOut.model_validate(row).model_copy(update={"archive_file_ids": ids or []})
+                for row, ids in db.execute(stmt)]
 
     if fresh:
         invalidate_cache("coffee:warehouses")
-        return load()
     return get_or_set(
         f"coffee:warehouses:{entity_id if entity_id is not None else 'all'}",
         REFERENCE_CACHE_TTL_SECONDS, load,
@@ -227,7 +224,6 @@ def list_items(
 
     if fresh:
         invalidate_cache("coffee:items")
-        return load()
     return get_or_set(
         f"coffee:items:{entity_id if entity_id is not None else 'all'}:{item_type or 'all'}",
         REFERENCE_CACHE_TTL_SECONDS, load,

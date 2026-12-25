@@ -101,6 +101,11 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 t = threading.Thread(target=target, args=(stop,), daemon=True, name=f"workos-queue-{key}")
                 register_worker(key, t)
                 t.start()
+            from app.core.import_jobs import poll_pending
+            signals = {"invoice": invoice_queue.wake, "import": import_queue.signal,
+                       "structured": structured_queue.signal}
+            threading.Thread(target=poll_pending, args=(stop, signals), daemon=True,
+                             name="workos-queue-recovery").start()
             from app.modules.ledger.subject_refresh_worker import local_runtime, refresh_worker
             if local_runtime(settings) and settings.lemonclaw_read_enabled and settings.lemonclaw_subject_auto_refresh:
                 t = threading.Thread(target=refresh_worker, args=(stop, settings), daemon=True,
