@@ -1914,10 +1914,14 @@ def resolve_sales_warehouse(order, warehouses):
 def sales_dispatch_date(order, requested_date=None, explicit=False):
     if order.ship_date:
         return order.ship_date
-    if order.source_system == "sales_ledger_31":
-        raw = order.raw_31_json or {}
-        sale_date = _parse_iso_date(str(raw.get("实际销售日期") or raw.get("销售日期") or ""))
-        return sale_date or order.pay_date or order.order_date
+    raw = order.raw_31_json or {}
+    sale_date = _parse_iso_date(str(raw.get("实际销售日期") or raw.get("销售日期") or ""))
+    if sale_date:
+        return sale_date
+    if order.pay_date:
+        return order.pay_date
+    if order.order_date:
+        return order.order_date
     return requested_date if explicit else None
 
 

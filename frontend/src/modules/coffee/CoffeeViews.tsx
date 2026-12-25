@@ -8,7 +8,7 @@
   ShopOutlined,
   UploadOutlined,
 } from "@ant-design/icons";
-import { Modal, Alert, Button, Input, Pagination, Select, Table, Tabs } from "antd";
+import { Modal, Alert, Button, Pagination, Select, Table, Tabs } from "antd";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { notifyIfSessionExpired } from "../../shared/api/client";
 import { apiFetch } from "../../shared/api/client";
@@ -891,11 +891,6 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
     setExpandedLine(null);
   }, [selectedOrder?.id]);
 
-  const todayIso = () => {
-    const now = new Date();
-    return [now.getFullYear(), String(now.getMonth() + 1).padStart(2, "0"), String(now.getDate()).padStart(2, "0")].join("-");
-  };
-
   const loadDispatchWarehouses = async (targetEntityId: number) => {
     setDispatchWarehouse(undefined);
     setDispatchWarehouses([]);
@@ -912,7 +907,7 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
     setDispatchModalMode("single");
     setDispatchTargetOrders([order]);
     setDispatchEntityId(order.entity_id);
-    setDispatchDate(order.actual_sales_date ?? todayIso());
+    setDispatchDate(order.actual_sales_date ?? order.order_date ?? "");
     await loadDispatchWarehouses(order.entity_id);
     setDispatchWarehouse(order.dispatch_warehouse_id ?? undefined);
   };
@@ -923,7 +918,7 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
     setDispatchModalMode("batch");
     setDispatchTargetOrders(pending);
     setDispatchEntityId(pending[0].entity_id);
-    setDispatchDate(todayIso());
+    setDispatchDate("");
     await loadDispatchWarehouses(pending[0].entity_id);
     const ids = new Set(pending.map(o => o.dispatch_warehouse_id));
     if (ids.size === 1 && pending[0].dispatch_warehouse_id) setDispatchWarehouse(pending[0].dispatch_warehouse_id);
@@ -933,12 +928,12 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
     setDispatchModalMode("auto_oldest");
     setDispatchTargetOrders([]);
     setDispatchEntityId(targetEntityId);
-    setDispatchDate(todayIso());
+    setDispatchDate("");
     await loadDispatchWarehouses(targetEntityId);
   };
 
   const confirmDispatch = async () => {
-    if (!dispatchModalMode || !dispatchEntityId || !dispatchWarehouse || !dispatchDate) return;
+    if (!dispatchModalMode || !dispatchEntityId || !dispatchWarehouse) return;
     setDispatchBusy(true);
     setDispatchError("");
     try {
@@ -947,7 +942,7 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
         body: JSON.stringify({
           entity_id: dispatchEntityId,
           warehouse_id: dispatchWarehouse,
-          dispatch_date: dispatchDate,
+          ...(dispatchDate ? { dispatch_date: dispatchDate } : {}),
           sales_order_ids: dispatchModalMode === "auto_oldest" ? [] : dispatchTargetOrders.map(o => o.id),
           allow_negative: false,
           use_order_quantity: true,
@@ -1228,7 +1223,7 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
         okText={dispatchModalMode === "batch" ? `确认批量出库 (${dispatchTargetOrders.length} 单)` : "确认出库并扣减库存"}
         cancelText="取消"
         confirmLoading={dispatchBusy}
-        okButtonProps={{ disabled: !dispatchWarehouse || !dispatchDate }}
+        okButtonProps={{ disabled: !dispatchWarehouse }}
       >
         {dispatchError && <Alert type="error" showIcon message={dispatchError} style={{ marginBottom: 12 }} />}
         <div style={{ display: "grid", gap: 12 }}>
@@ -1254,8 +1249,17 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
           <label>发货仓库<Select style={{ width: "100%", marginTop: 4 }} placeholder="选择发货仓库"
             value={dispatchWarehouse} onChange={setDispatchWarehouse}
             options={dispatchWarehouses.map(w => ({ value: w.id, label: w.name }))} /></label>
-          <label>出库日期<Input type="date" style={{ marginTop: 4 }} value={dispatchDate} onChange={e => setDispatchDate(e.target.value)} /></label>
-          <span>确认后扣减库存并按先进先出核算成本。已有实际发货日期时以原日期为准。</span>
+          <Alert
+            type="info"
+            showIcon
+            message="出库日期自动取自导入表原时间（优先发货时间 → 实际销售日期 → 付款/下单时间），不使用今天日期"
+            description={
+              dispatchModalMode === "single" && dispatchDate
+                ? `本单出库归属日期：${dispatchDate}（保障月度利润与无票收入报表期间准确）`
+                : "每笔订单均严格归属到各自原销售日期所在期间，不会因今天执行出库而影响月度利润与无票收入报表。"
+            }
+          />
+          <span>确认后扣减库存并按先进先出核算成本。</span>
         </div>
       </Modal>
     </div>
