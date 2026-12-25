@@ -17,7 +17,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
-from app.core.deployment_targets import WORKOS_NEON_HOST, supabase_project
+from app.core.deployment_targets import WORKOS_NEON_HOST, WORKOS_SUPABASE_SINGLE_REF, supabase_project
 from app.modules.evidence.raw_db import get_raw_engine
 
 BUSINESS_REF = "moltgkfigzzpnpcbhmxt"
@@ -76,9 +76,13 @@ def probe_business(db: Session, settings: Settings | None = None) -> dict:
         host = (url.host or "").lower().rstrip(".")
         neon = bool(settings and getattr(settings, "db_provider", None) == "neon" and host in (
             WORKOS_NEON_HOST, WORKOS_NEON_HOST.replace("biic3rj8.", "biic3rj8-pooler.")))
-        matched = neon or matches_project(url, BUSINESS_REF)
+        single_supabase = bool(settings and settings.db_provider == "supabase" and not settings.raw_db_enabled
+                               and matches_project(url, WORKOS_SUPABASE_SINGLE_REF))
+        matched = neon or single_supabase or matches_project(url, BUSINESS_REF)
         if neon:
             provider = "Neon PostgreSQL"
+        elif single_supabase:
+            provider = "Supabase WORK-OS-Production"
         elif matched:
             provider = "Supabase Business"
         elif host.endswith(".neon.tech"):
@@ -96,12 +100,12 @@ def probe_business(db: Session, settings: Settings | None = None) -> dict:
                 "SELECT current_setting('server_version'), pg_database_size(current_database())"
             )).one()
         result.update(status="ok" if matched else "mismatch",
-                      name=provider if neon else BUSINESS_NAME if matched else provider,
+                      name=provider if neon or single_supabase else BUSINESS_NAME if matched else provider,
                       region="ap-southeast-1" if neon else "ap-northeast-1" if matched else None,
                       version=f"PostgreSQL {version}", used_bytes=int(size),
                       quota_bytes=quota("BUSINESS_DB_QUOTA_BYTES") if matched else None,
-                      details={"当前连接": provider, "目标项目": "WORK-OS Neon 单库" if neon else BUSINESS_NAME, "目标区域": "新加坡 ap-southeast-1" if neon else "东京 ap-northeast-1", "连接校验": "目标匹配" if matched else "当前连接未匹配冻结的 Business 项目",
-                               "目标项目 ref": None if neon else BUSINESS_REF,
+                      details={"当前连接": provider, "目标项目": "WORK-OS-Production" if single_supabase else "WORK-OS Neon 单库" if neon else BUSINESS_NAME, "目标区域": "新加坡 ap-southeast-1" if neon else "东京 ap-northeast-1", "连接校验": "目标匹配" if matched else "当前连接未匹配冻结的 Business 项目",
+                               "目标项目 ref": WORKOS_SUPABASE_SINGLE_REF if single_supabase else None if neon else BUSINESS_REF,
                                "连接说明": "应用数据库 SQL 只读检测成功"})
     except Exception:
         # Never return exception text: driver errors can contain connection credentials.
@@ -112,7 +116,9 @@ def probe_business(db: Session, settings: Settings | None = None) -> dict:
 
 
 def probe_originals(settings: Settings) -> dict:
-    if getattr(settings, "db_provider", None) == "neon" and not settings.raw_db_enabled:
+    if (getattr(settings, "db_provider", None) == "neon" or
+            (getattr(settings, "db_provider", None) == "supabase" and
+             supabase_project(make_url(settings.database_url)) == WORKOS_SUPABASE_SINGLE_REF)) and not settings.raw_db_enabled:
         return row("originals", "ok", name="业务库内原始解析行", details={"连接说明": "原始解析行与业务数据存于同一数据库"})
     details = {"目标项目": ORIGINALS_NAME, "目标项目 ref": ORIGINALS_REF, "目标区域": "东京 ap-northeast-1"}
     if not settings.raw_db_enabled:

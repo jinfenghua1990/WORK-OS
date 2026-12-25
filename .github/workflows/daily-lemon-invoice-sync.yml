@@ -82,9 +82,9 @@ jobs:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_REGION: auto
-          DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
-          DB_PROVIDER: neon
-          NEON_SINGLE_DATABASE: "true"
+          DATABASE_URL: ${{ secrets.SUPABASE_DATABASE_URL }}
+          DB_PROVIDER: supabase
+          SUPABASE_SINGLE_DATABASE: "true"
           RAW_DB_ENABLED: "false"
           AUTH_SECRET_KEY: ${{ secrets.AUTH_SECRET_KEY }}
           LEMONCLAW_CLI_HOME: /tmp/lemonclaw

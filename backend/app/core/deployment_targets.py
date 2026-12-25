@@ -9,6 +9,7 @@ from sqlalchemy.engine import make_url
 
 NEON_HOST = "ep-calm-poetry-bib77h2p-pooler.c-5.ap-southeast-1.aws.neon.tech"
 WORKOS_NEON_HOST = "ep-red-resonance-biic3rj8.c-5.ap-southeast-1.aws.neon.tech"
+WORKOS_SUPABASE_SINGLE_REF = "wmfdbjlugftvftketftp"
 APPROVED_SUPABASE_PROJECTS = ("moltgkfigzzpnpcbhmxt", "zkklsljbsnxxdjaydbxt")
 ROUTING_PARAMS = {"host", "hostaddr", "port", "service", "servicefile", "dbname", "database", "user", "password", "options"}
 
@@ -69,6 +70,14 @@ def validate_live_runtime(settings):
                 "https://6023c5c1a7870ab69144389d71bca0a8.r2.cloudflarestorage.com"):
             raise ValueError("Live application requires the shared production R2 bucket")
         return
+    if (settings.db_provider == "supabase" and not settings.raw_db_enabled
+            and supabase_project(checked_url(settings.database_url)) == WORKOS_SUPABASE_SINGLE_REF):
+        supabase_url(settings.database_url, WORKOS_SUPABASE_SINGLE_REF)
+        if (settings.storage_backend != "r2" or settings.r2_bucket != "work-os-production"
+                or (settings.r2_endpoint_url or "").rstrip("/") !=
+                "https://6023c5c1a7870ab69144389d71bca0a8.r2.cloudflarestorage.com"):
+            raise ValueError("Live application requires the shared production R2 bucket")
+        return
     if not settings.raw_db_enabled:
         raise ValueError("Live application requires the approved dual databases")
     if getattr(settings, "db_provider", "supabase") == "self_hosted":
@@ -105,6 +114,16 @@ def production_targets(env):
     provider = (env.get("DB_PROVIDER") or "neon").strip().lower()
     if provider == "neon" and env.get("NEON_SINGLE_DATABASE") == "true":
         return neon_single_targets(env)
+    if provider == "supabase" and env.get("SUPABASE_SINGLE_DATABASE") == "true":
+        if (env.get("RAW_DB_ENABLED") or "false").lower() != "false":
+            raise ValueError("Supabase single database mode requires RAW_DB_ENABLED=false")
+        business = supabase_url(env.get("DATABASE_URL"), WORKOS_SUPABASE_SINGLE_REF)
+        migration = supabase_url(env.get("DATABASE_MIGRATION_URL") or env.get("DATABASE_URL"),
+                                 WORKOS_SUPABASE_SINGLE_REF, migration=True)
+        if not same_database(business, migration):
+            raise ValueError("Migration target does not match application database")
+        return {"provider": "supabase", "raw_enabled": False, "business": business,
+                "business_migration": migration.set(drivername="postgresql+psycopg")}
     flag = (env.get("RAW_DB_ENABLED") or "false").strip().lower()
     if flag not in ("true", "false"):
         raise ValueError("RAW_DB_ENABLED must be explicitly true or false")
