@@ -16,6 +16,7 @@ from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from app.core.config import get_settings
 from app.core.database import Base, get_db
+from app.core.deployment_targets import raw_archive_ready
 from app.core.errors import AppError
 from app.core.storage import StorageBackend
 from app.modules.evidence import service as evidence
@@ -121,8 +122,8 @@ def list_historical(entity_id: int, period: str | None = None, offset: int = Que
 async def import_historical(entity_id: int = Form(...), file: UploadFile = File(...),
         actor: CurrentUser = Depends(require_roles(*WRITE)), db: Session = Depends(get_db),
         storage: StorageBackend = Depends(get_storage)):
-    if storage.backend_name != "r2" or not get_settings().raw_db_enabled:
-        raise AppError("HISTORICAL_ARCHIVE_REQUIRED", "需启用 R2 和原始凭证库后才能导入", status_code=409)
+    if storage.backend_name != "r2" or not raw_archive_ready(get_settings()):
+        raise AppError("HISTORICAL_ARCHIVE_REQUIRED", "需启用 R2 和原始凭证归档后才能导入", status_code=409)
     entity = db.get(Entity, entity_id)
     if not entity or not entity.is_active:
         raise AppError("ENTITY_NOT_FOUND", "经营主体不存在或已停用", status_code=404)

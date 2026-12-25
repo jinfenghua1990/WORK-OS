@@ -533,6 +533,8 @@ class SalesDispatchBatchResultOut(StrictDecimalModel):
     skipped_count: int
     total_cogs_cost: str
     negative_stock_orders: int
+    # Orders dispatched without a cost entry because every outbound line cost 0.
+    cost_incomplete_orders: int = 0
     dispatches: list[SalesDispatchOut] = Field(default_factory=list)
 
 

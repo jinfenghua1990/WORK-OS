@@ -4,9 +4,15 @@ from time import monotonic
 
 
 class LoginAttemptLimiter:
-    """Bounded per-process account throttle; does not trust forwarded IP headers."""
+    """Bounded per-process throttle; does not trust forwarded IP headers.
 
-    def __init__(self, limit: int = 10, window: int = 300, capacity: int = 4096):
+    Used twice on the login path: once per account identifier and once per
+    client IP. The IP bucket bounds how fast a single source can create new
+    account buckets, which is what keeps the fixed capacity from turning into a
+    global lockout.
+    """
+
+    def __init__(self, limit: int = 10, window: int = 300, capacity: int = 8192):
         self.limit = limit
         self.window = window
         self.capacity = capacity

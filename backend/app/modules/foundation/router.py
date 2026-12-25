@@ -60,13 +60,17 @@ def foundation_status() -> dict[str, object]:
 def login(payload: LoginRequest, request: Request, response: Response, db: Session = Depends(get_db)) -> UserOut:
     attempts = request.app.state.login_attempts
     attempt_key = "identifier:" + payload.username.strip().lower()
+    client_ip = get_client_ip(request)
+    ip_attempts = getattr(request.app.state, "login_ip_attempts", None)
+    if ip_attempts is not None and client_ip and not ip_attempts.allow("ip:" + client_ip):
+        raise AppError("LOGIN_THROTTLED", "登录尝试过多，请稍后重试", status_code=429)
     if not attempts.allow(attempt_key):
         raise AppError("LOGIN_THROTTLED", "登录尝试过多，请稍后重试", status_code=429)
     user, roles, raw_token = service.authenticate_user(
         db,
         username=payload.username,
         password=payload.password,
-        ip_address=get_client_ip(request),
+        ip_address=client_ip,
         user_agent=request.headers.get("user-agent"),
         attempts=attempts,
     )

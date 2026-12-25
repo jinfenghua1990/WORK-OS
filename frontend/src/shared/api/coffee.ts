@@ -192,36 +192,15 @@ export interface StocktakeDTO {
   created_at: string;
 }
 
-import { notifyCoffeeInvoiceLinksChanged, notifyIfSessionExpired } from "./client";
+import { notifyCoffeeInvoiceLinksChanged, notifyIfSessionExpired, requestJson } from "./client";
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    credentials: "include",
-    ...init,
-    headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
-  });
-  notifyIfSessionExpired(res.status, url);
-  if (!res.ok) {
-    let msg = `HTTP ${res.status}`;
-    try {
-      const err = await res.json();
-      msg = err.message || err.detail || msg;
-    } catch {
-      // ignore non-json
-    }
-    throw new Error(msg);
+  const value = await requestJson<T>(url, init, { emptyAsUndefined: true });
+  if ((init?.method ?? "GET").toUpperCase() === "POST" &&
+      /\/coffee\/purchase-sources\/\d+\/(?:finance-links(?:\/\d+\/release)?|finance-reconciliation\/refresh)(?:\?|$)/.test(url)) {
+    notifyCoffeeInvoiceLinksChanged();
   }
-  const text = await res.text();
-  try {
-    const value = text ? JSON.parse(text) as T : undefined as T;
-    if ((init?.method ?? "GET").toUpperCase() === "POST" &&
-        /\/coffee\/purchase-sources\/\d+\/(?:finance-links(?:\/\d+\/release)?|finance-reconciliation\/refresh)(?:\?|$)/.test(url)) {
-      notifyCoffeeInvoiceLinksChanged();
-    }
-    return value;
-  } catch {
-    throw new Error("服务响应格式异常，请稍后重试");
-  }
+  return value;
 }
 
 const SALES_ORDERS_PAGE_LIMIT = 1000;

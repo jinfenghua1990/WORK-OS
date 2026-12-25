@@ -684,6 +684,10 @@ async def import_auxiliary_parties(entity_id: int = Form(...), file: UploadFile 
                                  party_roles=[p["role"]], tax_id=p["tax_id"] or None)
         created.append(create_party(db, req, actor, commit=False).id)
     db.commit()
+    # create_party(commit=False) skips its own invalidation; drop the cached
+    # party list so /parties reflects the new records immediately.
+    from app.core.cache import invalidate as invalidate_cache
+    invalidate_cache("foundation:parties")
     return {"created": len(created), "party_ids": created}
 
 
@@ -696,9 +700,10 @@ async def import_auxiliary(entity_id: int = Form(...), file: UploadFile = File(.
     from app.modules.evidence.router import get_storage, read_evidence_upload
     from app.modules.evidence import service as evidence
     from app.core.config import get_settings
+    from app.core.deployment_targets import raw_archive_ready
     from app.core.errors import AppError
     storage = get_storage()
-    if storage.backend_name != "r2" or not get_settings().raw_db_enabled:
+    if storage.backend_name != "r2" or not raw_archive_ready(get_settings()):
         raise AppError("ARCHIVE_REQUIRED", "请先启用原件归档", status_code=409)
     entity = db.get(Entity, entity_id)
     if not entity or not entity.is_active:

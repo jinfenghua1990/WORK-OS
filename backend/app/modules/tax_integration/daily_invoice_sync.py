@@ -22,8 +22,8 @@ from app.core.database import SessionLocal
 from app.core.errors import AppError
 from app.core.storage import StorageBackend, get_storage_backend
 from app.modules.foundation.deps import CurrentUser
-from app.modules.foundation.models import Entity, User
-from app.modules.foundation.service import write_audit_log
+from app.modules.foundation.models import Entity, Role, User, UserRole
+from app.modules.foundation.service import get_user_roles, write_audit_log
 
 from . import cloud_invoice_import, lemon_read
 from .models import TaxSyncJob
@@ -159,6 +159,8 @@ def sync_recent_periods(
         "mismatch_count": 0,
         "review_count": 0,
         "failed_count": 0,
+        "failed_periods": 0,
+        "truncated_periods": 0,
         "details": [],
     }
 
@@ -194,6 +196,16 @@ def sync_recent_periods(
                     imported_n = len(new_items)
 
                 status = "dry_run" if dry_run else ("completed" if failed_n == 0 else "partial")
+                truncated = bool(preview.get("truncated"))
+                if truncated:
+                    # The provider page cap was hit, so part of the period was
+                    # never read. Never record it as completed: the next run
+                    # must retry it instead of treating it as already synced.
+                    status = "dry_run" if dry_run else "partial"
+                    summary["truncated_periods"] += 1
+                    logger.warning(
+                        "Lemon sync truncated for %s %s: cloud rows exceed the page cap; "
+                        "period left incomplete for a later retry", ym, direction)
                 if not dry_run:
                     db.add(
                         TaxSyncJob(
@@ -224,7 +236,7 @@ def sync_recent_periods(
                         "mismatch": int(counts.get("mismatch", 0)),
                         "review": int(counts.get("review", 0)),
                         "failed": failed_n,
-                        "truncated": bool(preview.get("truncated")),
+                        "truncated": truncated,
                     }
                 )
             except Exception as exc:
@@ -241,7 +253,7 @@ def sync_recent_periods(
                         )
                     )
                     db.commit()
-                summary["failed_count"] += 1
+                summary["failed_periods"] += 1
                 summary["details"].append(
                     {
                         "period_id": pid,
@@ -268,6 +280,8 @@ def sync_recent_periods(
                 "mismatch_count": summary["mismatch_count"],
                 "review_count": summary["review_count"],
                 "failed_count": summary["failed_count"],
+                "failed_periods": summary["failed_periods"],
+                "truncated_periods": summary["truncated_periods"],
             },
             ip_address=actor.ip_address,
         )
@@ -277,18 +291,30 @@ def sync_recent_periods(
 
 
 def _resolve_actor(db: Session, username: str | None = None) -> CurrentUser:
-    stmt = select(User).where(User.is_active.is_(True))
+    """Attribute the scheduled import to a real, active owner account.
+
+    The job writes invoices and audit records, so it must never borrow the
+    identity of an arbitrary user or claim roles it does not hold.
+    """
+    stmt = (
+        select(User)
+        .join(UserRole, UserRole.user_id == User.id)
+        .join(Role, Role.id == UserRole.role_id)
+        .where(User.is_active.is_(True), Role.code == "owner")
+    )
     if username:
         stmt = stmt.where(User.username == username)
     user = db.execute(stmt.order_by(User.id.asc()).limit(1)).scalar_one_or_none()
     if not user:
-        raise RuntimeError("No active user found to attribute scheduled sync job")
+        raise RuntimeError(
+            "未找到可归属的活跃 owner 账号，请使用 --actor-username 指定系统所有者"
+        )
     return CurrentUser(
         id=user.id,
         username=user.username,
         display_name=user.display_name,
         email=user.email,
-        roles={"owner"},
+        roles=frozenset(get_user_roles(db, user.id)),
         ip_address="127.0.0.1",
     )
 
@@ -327,7 +353,10 @@ def main() -> int:
             trigger="scheduled_cli",
         )
         print(json.dumps(result, ensure_ascii=False, indent=2))
-        return 1 if result["failed_count"] > 0 and result["imported_count"] == 0 and not args.dry_run else 0
+        # Structural incompleteness must fail the job: a truncated period or a
+        # period that raised needs a human, not a silent green run.
+        incomplete = result["failed_periods"] > 0 or result["truncated_periods"] > 0
+        return 1 if incomplete and not args.dry_run else 0
     finally:
         db.close()
 

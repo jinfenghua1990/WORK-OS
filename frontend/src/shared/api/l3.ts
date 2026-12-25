@@ -371,32 +371,10 @@ export interface ImportSyncResultDTO {
   parties_created: number;
 }
 
-import { notifyIfSessionExpired } from "./client";
+import { notifyIfSessionExpired, requestJson } from "./client";
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    credentials: "include",
-    ...init,
-    headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
-  });
-  notifyIfSessionExpired(res.status, url);
-  if (!res.ok) {
-    let msg = `HTTP ${res.status}`;
-    try {
-      const err = await res.json();
-      msg = err.message || err.detail || msg;
-    } catch {
-      // ignore non-json
-    }
-    throw new Error(msg);
-  }
-  const text = await res.text();
-  if (!text) return undefined as T;
-  try {
-    return JSON.parse(text) as T;
-  } catch {
-    throw new Error("服务响应格式异常，请稍后重试");
-  }
+  return requestJson<T>(url, init, { emptyAsUndefined: true });
 }
 
 export interface InvoiceRegisterDTO {

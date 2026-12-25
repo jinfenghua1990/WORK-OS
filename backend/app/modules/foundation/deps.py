@@ -20,7 +20,9 @@ from app.modules.foundation.schemas import UserOut
 # the relevant keys immediately; other workers see the change within the TTL.
 # The cache is single-flight (see app.core.cache.get_or_set), so a burst of
 # requests after expiry performs one validation instead of one per request.
-SESSION_PROFILE_TTL_SECONDS = 60.0
+# Keep the TTL short: it is also the worst-case delay before a revoked session
+# or a removed role takes effect on another instance.
+SESSION_PROFILE_TTL_SECONDS = 15.0
 
 
 @dataclass(frozen=True)
@@ -34,9 +36,17 @@ class CurrentUser:
 
 
 def get_client_ip(request: Request) -> str | None:
+    """Return the address observed by the trusted edge.
+
+    Google Cloud Run appends the real client address to ``X-Forwarded-For``,
+    so any earlier hop was supplied by the caller and may be forged. Only the
+    last hop is used for audit records and throttling.
+    """
     forwarded = request.headers.get("x-forwarded-for")
     if forwarded:
-        return forwarded.split(",")[0].strip()[:64]
+        hops = [hop.strip() for hop in forwarded.split(",") if hop.strip()]
+        if hops:
+            return hops[-1][:64]
     return request.client.host if request.client else None
 
 
