@@ -470,9 +470,27 @@ def lock_stock(db: Session, entity_id: int, warehouse_id: int) -> Warehouse:
 
 
 def _check_inventory_period(db, entity_id, day):
-    # Supply-chain inventory ledger records do not write GL journal entries.
-    # GL-posting paths still enforce ledger_service.ensure_period_open separately.
-    return None
+    """Guard supply-chain inventory writes against a period that is being closed.
+
+    Inventory ledger rows never post to the general ledger, so a hard-closed
+    period still accepts historical stock corrections; the GL-posting paths
+    enforce ledger_service.ensure_period_open separately (see dispatch and
+    outbound). A period in closing_pending is being finalised, so no stock
+    movement may change it while the close request is under approval.
+    """
+    period = db.scalar(
+        select(AccountingPeriod).where(
+            AccountingPeriod.entity_id == entity_id,
+            AccountingPeriod.period_ym == day.strftime("%Y-%m"),
+        )
+    )
+    if period is not None and period.status == "closing_pending":
+        raise AppError(
+            "PERIOD_CLOSING_PENDING",
+            f"会计期间 {period.period_ym} 正在关账审批中，禁止库存变动；如需修改请先驳回关账申请",
+            status_code=409,
+        )
+    return period
 
 
 def _execute_outbound_fifo(
@@ -621,6 +639,15 @@ def outbound_inventory(db: Session, payload: InventoryOutboundRequest, actor: Cu
         base_minor=base_minor,
     )
 
+    if payload.post_gl_cogs and cost_total <= Decimal("0"):
+        # Negative stock without a recorded purchase cost would silently skip
+        # the COGS entry and leave inventory and the ledger out of balance.
+        raise AppError(
+            "COGS_COST_UNAVAILABLE",
+            f"出库成本为 0（{item.sku_code} 负库存且缺少最近采购单价），无法结转成本；"
+            "请先补录采购成本，或取消勾选「结转成本」后再出库",
+            status_code=409,
+        )
     if payload.post_gl_cogs and cost_total > Decimal("0"):
         cogs_acc = ledger_service.get_account_by_code(db, "5401")
         inv_acc = ledger_service.get_account_by_code(db, "1405" if item.item_type == "finished" else "1403")
@@ -2406,6 +2433,7 @@ def dispatch_sales_orders(
     dispatched: list[SalesDispatch] = []
     skipped_cnt = 0
     neg_orders = 0
+    cost_incomplete_orders = 0
     grand_cogs = quantize_money("0", minor_unit=base_minor)
 
     for so in orders:
@@ -2545,6 +2573,25 @@ def dispatch_sales_orders(
                 commit=False,
             )
             je_id = je.id
+        elif post_gl_for_order and order_qty > Decimal("0"):
+            # Never drop the cost entry silently: record the gap for review.
+            cost_incomplete_orders += 1
+            write_audit_log(
+                db,
+                actor_user_id=actor.id,
+                actor_username=actor.username,
+                action="coffee.sales.dispatch.cost_incomplete",
+                resource_type="sales_order",
+                resource_id=so.id,
+                after_snapshot={
+                    "order_no": so.order_no,
+                    "dispatch_date": str(disp_date),
+                    "shipped_qty": str(order_qty),
+                    "total_cogs_cost": str(order_cost),
+                    "reason": "出库成本为 0，未生成成本结转凭证",
+                },
+                ip_address=actor.ip_address,
+            )
 
         sd = SalesDispatch(
             dispatch_no=_gen_no("SD", disp_date),
@@ -2579,6 +2626,7 @@ def dispatch_sales_orders(
             "skipped_count": skipped_cnt,
             "total_cogs_cost": str(grand_cogs),
             "negative_stock_orders": neg_orders,
+            "cost_incomplete_orders": cost_incomplete_orders,
         },
         ip_address=actor.ip_address,
     )
@@ -2591,6 +2639,7 @@ def dispatch_sales_orders(
         skipped_count=skipped_cnt,
         total_cogs_cost=str(quantize_money(grand_cogs, minor_unit=base_minor)),
         negative_stock_orders=neg_orders,
+        cost_incomplete_orders=cost_incomplete_orders,
         dispatches=serialize_sales_dispatches(db, dispatched),
     )
 

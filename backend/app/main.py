@@ -8,6 +8,7 @@ from importlib.metadata import version
 from pathlib import Path
 import shutil
 import time
+from uuid import uuid4
 
 from fastapi import Depends, FastAPI, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
@@ -25,6 +26,7 @@ from app.core.capacity import capacity_report, read_business_size
 from app.core.database import engine, get_db, health_snapshot
 from app.core.errors import AppError, register_exception_handlers
 from app.core.health_probes import pool_snapshot, queue_snapshot, register_worker
+from app.core.runtime import cloud_run_runtime, local_queue_runtime
 from app.core.security import session_cookie_name
 from app.core.login_limits import LoginAttemptLimiter
 from app.core.performance import RequestPerformanceMiddleware, recent_latency
@@ -60,7 +62,7 @@ _FASTAPI_VERSION = version("fastapi")
 
 def runtime_details(settings: Settings) -> dict[str, str | None]:
     host = (make_url(settings.database_url).host or "").lower().rstrip(".")
-    cloud_run = bool(os.environ.get("K_SERVICE"))
+    cloud_run = cloud_run_runtime()
     return {
         "environment": settings.app_env,
         "service": os.environ.get("K_SERVICE") or settings.app_name,
@@ -90,7 +92,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         stop = threading.Event()
         # Run durable SQLite queue workers inside the local 8086 process only;
         # Cloud Run (K_SERVICE) and test runs stay stateless without background threads.
-        if settings.app_env != "test" and not os.environ.get("K_SERVICE"):
+        # The queue endpoints enforce the same predicate (see require_local_queue).
+        if local_queue_runtime(settings):
             for key, target in (
                 ("invoice", invoice_queue.worker),
                 ("import", import_queue.work),
@@ -150,7 +153,25 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     app.add_middleware(GZipMiddleware, minimum_size=1024)
     if settings.request_performance_logging:
         app.add_middleware(RequestPerformanceMiddleware)
+
+    @app.middleware("http")
+    async def security_headers(request: Request, call_next):
+        # Correlate logs and errors without trusting a client-supplied identifier.
+        request.state.request_id = (request.headers.get("x-request-id") or uuid4().hex)[:64]
+        response = await call_next(request)
+        response.headers.setdefault("X-Request-ID", request.state.request_id)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        response.headers.setdefault("Permissions-Policy", "geolocation=(), camera=(), microphone=()")
+        if request.url.scheme == "https":
+            response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+        return response
+
     app.state.login_attempts = LoginAttemptLimiter()
+    # Per-source throttle: bounds how fast one client can create new account
+    # buckets, so the account limiter's fixed capacity cannot be exhausted.
+    app.state.login_ip_attempts = LoginAttemptLimiter(limit=60, window=300, capacity=8192)
     architecture_monitor = ArchitectureMonitor()
 
     @app.get("/api/v1/system/architecture", tags=["system"])
@@ -293,7 +314,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             },
             "capacity": capacity_report(settings, db_size_bytes),
             "disk": {
-                "drive": repo_root.drive or str(repo_root),
+                "drive": repo_root.drive or repo_root.anchor or str(repo_root),
                 "free_gb": free_gb,
                 "total_gb": total_gb,
                 "used_pct": used_pct,
@@ -389,6 +410,15 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
 
     index_html = frontend_dist / "index.html"
     if index_html.is_file():
+        # The SPA shell is read on every navigation; re-read only when the build changed.
+        index_cache: dict[str, object] = {"mtime_ns": None, "html": ""}
+
+        def read_index_html() -> str:
+            mtime_ns = index_html.stat().st_mtime_ns
+            if index_cache["mtime_ns"] != mtime_ns:
+                index_cache["html"] = index_html.read_text(encoding="utf-8")
+                index_cache["mtime_ns"] = mtime_ns
+            return index_cache["html"]  # type: ignore[return-value]
 
         @app.get("/{full_path:path}", include_in_schema=False)
         def spa_fallback(full_path: str, request: Request, db: Session = Depends(get_db)) -> Response:
@@ -411,7 +441,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                         raise
                     invalid_session = True
 
-            html = index_html.read_text(encoding="utf-8").replace(
+            html = read_index_html().replace(
                 '<div id="root">',
                 f'<div id="root" data-session="{escape(profile, quote=True)}" data-environment="{settings.app_env}">', 1
             )

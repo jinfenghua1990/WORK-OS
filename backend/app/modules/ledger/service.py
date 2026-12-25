@@ -7,6 +7,7 @@ from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.modules.ledger.account_codes import is_forbidden, FX_DIFFERENCE
@@ -528,12 +529,16 @@ def create_journal_entry(
     entity, base_minor = _get_entity_and_base_minor(db, payload.entity_id)
     ensure_period_open(db, entity.id, payload.entry_date)
 
-    if payload.idempotency_key:
-        existing = db.execute(
+    def existing_entry() -> JournalEntry | None:
+        if not payload.idempotency_key:
+            return None
+        return db.execute(
             select(JournalEntry).where(JournalEntry.idempotency_key == payload.idempotency_key)
         ).scalar_one_or_none()
-        if existing:
-            return existing
+
+    existing = existing_entry()
+    if existing:
+        return existing
 
     if payload.entry_type == "opening":
         if not payload.evidence_file_id:
@@ -580,7 +585,16 @@ def create_journal_entry(
         created_by=actor.id,
     )
     db.add(entry)
-    db.flush()
+    try:
+        db.flush()
+    except IntegrityError:
+        # A concurrent request already committed the same idempotency key (or
+        # the generated entry number). Return the winner instead of a 500.
+        db.rollback()
+        winner = existing_entry()
+        if winner is not None:
+            return winner
+        raise AppError("JOURNAL_DUPLICATE", "凭证编号或幂等键冲突，请刷新后重试", status_code=409) from None
 
     for ln in built_lines:
         ln.entry_id = entry.id
@@ -622,7 +636,16 @@ def create_journal_entry(
         ip_address=actor.ip_address,
     )
     if commit:
-        db.commit()
+        try:
+            db.commit()
+        except IntegrityError:
+            # A concurrent request committed the same idempotency key or entry
+            # number first; return the winner instead of surfacing a 500.
+            db.rollback()
+            winner = existing_entry()
+            if winner is not None:
+                return winner
+            raise AppError("JOURNAL_DUPLICATE", "凭证编号或幂等键冲突，请刷新后重试", status_code=409) from None
         db.refresh(entry)
     return entry
 

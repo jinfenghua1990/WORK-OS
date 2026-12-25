@@ -12,6 +12,7 @@ from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from app.core.config import get_settings
 from app.core.database import Base, get_db
+from app.core.deployment_targets import raw_archive_ready
 from app.core.errors import AppError
 from app.core.storage import StorageBackend
 from app.modules.evidence import service as evidence
@@ -508,7 +509,7 @@ async def preview(entity_id: int = Form(...), file: UploadFile = File(...),
 async def import_categories(entity_id: int = Form(...), file: UploadFile = File(...),
         actor: CurrentUser = Depends(require_roles(*WRITE)), db: Session = Depends(get_db),
         storage: StorageBackend = Depends(get_storage)):
-    if storage.backend_name != "r2" or not get_settings().raw_db_enabled:
+    if storage.backend_name != "r2" or not raw_archive_ready(get_settings()):
         raise AppError("CATEGORY_ARCHIVE_REQUIRED", "请先启用原件归档", status_code=409)
     entity = db.get(Entity, entity_id)
     if not entity or not entity.is_active:

@@ -48,6 +48,33 @@ def same_database(a, b):
     return ((a.host or "").lower(), a.port or 5432, a.database) == ((b.host or "").lower(), b.port or 5432, b.database)
 
 
+def single_database_runtime(settings) -> bool:
+    """True when original rows are stored inline in the approved single database."""
+    if getattr(settings, "raw_db_enabled", False):
+        return False
+    if getattr(settings, "db_provider", "supabase") != "supabase":
+        return False
+    try:
+        url = checked_url(settings.database_url)
+    except ValueError:
+        return False
+    return supabase_project(url) == WORKOS_SUPABASE_SINGLE_REF
+
+
+def raw_archive_ready(settings) -> bool:
+    """Whether original parsed rows can be persisted for the current runtime.
+
+    Dual-database mode archives rows in the separate Originals store; the
+    approved single database keeps them inline in the business database. A
+    non-production runtime may also keep them inline.
+    """
+    if getattr(settings, "raw_db_enabled", False):
+        return True
+    if getattr(settings, "app_env", "development") != "production":
+        return True
+    return single_database_runtime(settings)
+
+
 def supabase_url(value, expected, *, migration=False):
     url = checked_url(value)
     if not expected or supabase_project(url) != expected or url.database != "postgres":
@@ -70,8 +97,7 @@ def validate_live_runtime(settings):
                 "https://6023c5c1a7870ab69144389d71bca0a8.r2.cloudflarestorage.com"):
             raise ValueError("Live application requires the shared production R2 bucket")
         return
-    if (settings.db_provider == "supabase" and not settings.raw_db_enabled
-            and supabase_project(checked_url(settings.database_url)) == WORKOS_SUPABASE_SINGLE_REF):
+    if single_database_runtime(settings):
         supabase_url(settings.database_url, WORKOS_SUPABASE_SINGLE_REF)
         if (settings.storage_backend != "r2" or settings.r2_bucket != "work-os-production"
                 or (settings.r2_endpoint_url or "").rstrip("/") !=

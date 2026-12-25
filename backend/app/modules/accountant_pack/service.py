@@ -390,9 +390,9 @@ def get_monthly_overview(db: Session, entity_id: int, year: int, month: int) -> 
         trend_6m.append(
             {
                 "period": ym,
-                "bank_in": float(b["in"]),
-                "bank_out": float(b["out"]),
-                "sales_amount": float(sales_trend_map.get(ym, Decimal("0"))),
+                "bank_in": _excel_number(b["in"]),
+                "bank_out": _excel_number(b["out"]),
+                "sales_amount": _excel_number(sales_trend_map.get(ym, Decimal("0"))),
             }
         )
 
@@ -498,6 +498,22 @@ def _autofit_columns(ws: Any) -> None:
         ws.column_dimensions[get_column_letter(col_idx)].width = max_len
 
 
+def _excel_number(value: Any) -> Any:
+    """Keep decimal precision in exported cells.
+
+    openpyxl writes Decimal as an exact numeric cell; converting through float
+    first can introduce binary rounding artefacts in money columns.
+    """
+    if isinstance(value, (Decimal, int, float)):
+        return value
+    if value is None or value == "":
+        return value
+    try:
+        return Decimal(str(value))
+    except (ArithmeticError, ValueError):
+        return value
+
+
 def build_monthly_workbook_bytes(overview: dict[str, Any]) -> tuple[bytes, str]:
     wb = Workbook()
     s = overview["summary"]
@@ -538,7 +554,7 @@ def build_monthly_workbook_bytes(overview: dict[str, Any]) -> tuple[bytes, str]:
                 item["tx_date"],
                 item["account_label"],
                 "收入" if item["direction"] == "in" else "支出",
-                float(item["amount"]),
+                _excel_number(item["amount"]),
                 item["currency"],
                 item["counterparty"],
                 item["summary"],
@@ -556,7 +572,7 @@ def build_monthly_workbook_bytes(overview: dict[str, Any]) -> tuple[bytes, str]:
                 item["platform"],
                 item["shop_name"],
                 item["order_count"],
-                float(item["sales_amount"]),
+                _excel_number(item["sales_amount"]),
 
             ]
         )
@@ -571,9 +587,9 @@ def build_monthly_workbook_bytes(overview: dict[str, Any]) -> tuple[bytes, str]:
                 item["sku_code"],
                 item["goods_name"],
                 item["order_count"],
-                float(item["total_qty"]),
-                float(item["avg_unit_price"]),
-                float(item["total_amount"]),
+                _excel_number(item["total_qty"]),
+                _excel_number(item["avg_unit_price"]),
+                _excel_number(item["total_amount"]),
                 "含暂估成本" if item.get("cost_provisional") else "已记录",
             ]
         )
@@ -591,9 +607,9 @@ def build_monthly_workbook_bytes(overview: dict[str, Any]) -> tuple[bytes, str]:
                     item["warehouse_name"],
                     item["sku_code"],
                     item["item_name"],
-                    float(item["qty"]),
-                    float(item["unit_cost"]),
-                    float(item["total_cost"]),
+                    _excel_number(item["qty"]),
+                    _excel_number(item["unit_cost"]),
+                    _excel_number(item["total_cost"]),
                     item["note"],
                 ]
             )
@@ -604,8 +620,8 @@ def build_monthly_workbook_bytes(overview: dict[str, Any]) -> tuple[bytes, str]:
         _style_sheet_header(ws_tax, ["税率", "状态", "应税销售（不含税）", "蓝票（不含税）", "红票（不含税）",
                                      "净开票（不含税）", "未开票调整", "期末已申报未开票余额"])
         for row in overview["tax_reconciliation"]:
-            ws_tax.append([float(row["tax_rate"]), "已确认" if row["status"] == "confirmed" else "待确认",
-                           *[float(row[k]) for k in ("taxable_sales_excl_tax", "blue_output_excl_tax", "red_output_excl_tax",
+            ws_tax.append([_excel_number(row["tax_rate"]), "已确认" if row["status"] == "confirmed" else "待确认",
+                           *[_excel_number(row[k]) for k in ("taxable_sales_excl_tax", "blue_output_excl_tax", "red_output_excl_tax",
                                                      "net_invoiced_excl_tax", "unbilled_adjustment", "closing_unbilled_pool")]])
         _autofit_columns(ws_tax)
 

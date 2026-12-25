@@ -370,35 +370,12 @@ export interface ImportBatchDetail {
   staged_rows: ImportStagedRowItem[];
 }
 
-import { notifyIfSessionExpired } from "./client";
+import { requestJson } from "./client";
 
+// Single request path for the L1 API: shared timeout, safe-GET retry and
+// structured ApiError (status + backend code) from ./client.
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    credentials: "include",
-    ...init,
-    headers:
-      init?.body instanceof FormData
-        ? init?.headers
-        : { "Content-Type": "application/json", ...(init?.headers || {}) },
-  });
-  notifyIfSessionExpired(res.status, url);
-  if (!res.ok) {
-    let msg = `HTTP ${res.status}`;
-    try {
-      const err = await res.json();
-      msg = err.message || err.detail || msg;
-    } catch {
-      // ignore non-json
-    }
-    throw new Error(msg);
-  }
-  const text = await res.text();
-  if (!text) return undefined as T;
-  try {
-    return JSON.parse(text) as T;
-  } catch {
-    throw new Error("服务响应格式异常，请稍后重试");
-  }
+  return requestJson<T>(url, init, { emptyAsUndefined: true });
 }
 
 // The shell and dashboard mount together. Share only the in-flight request.

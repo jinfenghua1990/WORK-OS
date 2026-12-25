@@ -25,6 +25,9 @@ from app.modules.foundation.service import write_audit_log
 logger = logging.getLogger(__name__)
 CONFIRMATION = "确认清理所选层"
 LAYERS = {"business", "originals", "r2"}
+# Inline original rows are re-verified against the archived file before any
+# destructive step; larger files are refused rather than verified partially.
+MAX_VERIFY_FILE_BYTES = 30_000_000
 
 
 def _scope(db, entity_id, category, file_ids):
@@ -49,7 +52,42 @@ def _lock_scope(db, entity_id, category, file_ids):
     db.expire_all()
 
 
-def _raw_plan(db, files):
+def _verify_inline_rows(db, storage, files, batches, bids):
+    """Re-verify inline original rows against the archived file.
+
+    Single-database mode keeps original rows in the business database, so there
+    is no cross-database reference to check before deleting them. Compare the
+    stored rows with a fresh parse of the R2 original instead; a mismatch or an
+    unverifiable file blocks the cleanup.
+    """
+    if get_settings().raw_db_enabled or storage is None:
+        return
+    from app.modules.evidence.archive_admin import parse_original_rows
+    from app.modules.evidence.raw_payloads import RawPayloadReader
+
+    by_batch: dict[int, list[ImportRawRow]] = {}
+    for row in db.scalars(select(ImportRawRow).where(ImportRawRow.batch_id.in_(bids))
+                          .order_by(ImportRawRow.batch_id, ImportRawRow.row_number)):
+        by_batch.setdefault(row.batch_id, []).append(row)
+    files_by_id = {f.id: f for f in files}
+    for batch in batches:
+        rows = by_batch.get(batch.id) or []
+        if not rows or any(row.raw_archive_ref is not None for row in rows):
+            continue
+        ef = files_by_id.get(batch.evidence_file_id)
+        if ef is None or ef.storage_backend != "r2" or ef.byte_size > MAX_VERIFY_FILE_BYTES:
+            cleanup.fail("原始行无法与已归档原件核对（原件缺失或过大），禁止清理")
+        try:
+            data = storage.get_bytes(ef.object_key, expected_sha256=ef.sha256)
+            parsed = parse_original_rows(db, batch, ef, data)
+            stored = list(RawPayloadReader(storage).iter_rows(rows))
+        except Exception as exc:
+            raise AppError("RAW_CLEANUP_UNVERIFIED", "原始行与已归档原件无法核对，未执行清理", status_code=503) from exc
+        if parsed != stored:
+            cleanup.fail("原始行与已归档原件不一致，禁止清理")
+
+
+def _raw_plan(db, files, storage=None):
     ids = [f.id for f in files]
     batches = list(db.scalars(select(ImportBatch).where(ImportBatch.evidence_file_id.in_(ids)).order_by(ImportBatch.id)))
     bids = [b.id for b in batches]
@@ -91,6 +129,7 @@ def _raw_plan(db, files):
     if keys and db.scalar(select(func.count()).select_from(ImportRawRow).where(
             ImportRawRow.batch_id.not_in(bids), ImportRawRow.raw_archive_ref["sha256"].astext.in_(keys))):
         cleanup.fail("其他原始批次仍引用所选分块")
+    _verify_inline_rows(db, storage, files, batches, bids)
     return bids, rows, engine, found
 
 
@@ -120,7 +159,7 @@ def preview(db, storage, entity_id, category, file_ids, layers):
         blockers.append("存在需保留的采购来源，不能彻底移除原件档案")
     raw_rows, batch_count, raw_keys = 0, 0, []
     if "originals" in layers:
-        bids, rows, _, found = _raw_plan(db, files)
+        bids, rows, _, found = _raw_plan(db, files, storage)
         raw_rows, batch_count = len(rows), len(bids)
         raw_keys = [r.sha256 for r in found]
         if found:
@@ -175,7 +214,7 @@ def execute(db, storage, *, entity_id, category, file_ids, layers, fingerprint,
         identity = [(f.id, f.sha256, f.object_key) for f in files]
         raw_identity = None
         if "originals" in selected:
-            bids, rows, _, found = _raw_plan(db, files)
+            bids, rows, _, found = _raw_plan(db, files, storage)
             raw_identity = (bids, [row.id for row in rows], [row.sha256 for row in found])
         if "business" in selected:
             p, _, _ = cleanup._plan(db, entity_id, category, file_ids, allow_empty=True)
@@ -205,7 +244,7 @@ def execute(db, storage, *, entity_id, category, file_ids, layers, fingerprint,
                     cleanup.fail("清理期间产生新业务或关联，停止后续清理，请重新预览")
             if "originals" in selected:
                 current = "originals"
-                bids, rows, _, found = _raw_plan(db, files)
+                bids, rows, _, found = _raw_plan(db, files, storage)
                 if raw_identity != (bids, [row.id for row in rows], [row.sha256 for row in found]):
                     cleanup.fail("原始批次或分块在清理期间变化，请重新预览")
                 if found:
