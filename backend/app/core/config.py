@@ -27,6 +27,14 @@ class Settings(BaseSettings):
     app_host: str = "127.0.0.1"
     app_port: int = 8086
 
+    # Client-address attribution. Google's edge appends <client-ip>,<its own
+    # forwarding-rule ip> to X-Forwarded-For, so the caller is one entry before
+    # the edge's own hops. Raise this if another managed proxy is put in front.
+    trusted_edge_hops: int = Field(default=1, ge=0, le=8)
+    # None = honour X-Forwarded-For only behind the managed Google edge; on a
+    # direct local install the header is caller-controlled and must be ignored.
+    trust_forwarded_for: bool | None = None
+
     # Optional, explicitly enabled local read-only LemonCloud connection.
     lemonclaw_read_enabled: bool = False
     lemonclaw_subject_auto_refresh: bool = True
@@ -40,6 +48,15 @@ class Settings(BaseSettings):
     lemonclaw_entity_id: int | None = None
     lemonclaw_invoice_live_enabled: bool = False
     lemonclaw_invoice_eiscid: str | None = None
+    # Ceiling on paginated read-only LemonClaw calls. The provider returns at
+    # most `page_size` rows per page, so this bounds a single report to
+    # `lemonclaw_max_pages * page_size` rows. It must stay high enough for a
+    # real month: a cap that a normal period exceeds turns every scheduled run
+    # into a permanent failure instead of a completed read.
+    lemonclaw_max_pages: int = Field(default=200, ge=1, le=2000)
+    # A period that stays truncated after this many attempts is escalated to a
+    # human instead of being retried by every scheduled run forever.
+    lemonclaw_truncated_retry_limit: int = Field(default=3, ge=1, le=50)
 
     database_url: str = Field(...)
     db_provider: Literal["supabase", "self_hosted", "neon"] = "supabase"

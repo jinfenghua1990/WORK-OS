@@ -4,7 +4,7 @@ import logging
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +40,18 @@ def register_exception_handlers(app: FastAPI) -> None:
         return JSONResponse(
             status_code=422,
             content={"code": "VALIDATION_ERROR", "message": str(exc), "detail": None,
+                     "request_id": _request_id(request)},
+        )
+
+    @app.exception_handler(IntegrityError)
+    async def handle_integrity_error(request: Request, exc: IntegrityError) -> JSONResponse:
+        # A constraint violation is the caller's problem, not an outage. Mapping
+        # it to 503 makes clients retry a request that can never succeed and
+        # hides the real cause from the operator.
+        logger.warning("Constraint violation on %s %s", request.method, request.url.path)
+        return JSONResponse(
+            status_code=409,
+            content={"code": "DATA_CONFLICT", "message": "数据已存在或与现有记录冲突，请刷新后重试", "detail": None,
                      "request_id": _request_id(request)},
         )
 

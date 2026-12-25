@@ -117,6 +117,9 @@ class LayerCleanupRequest(LayerCleanupScope):
     confirmation: str = Field(max_length=32)
     reason: str = Field(min_length=1, max_length=500)
     source_backup_confirmed: Literal[True]
+    # Set only after reviewing the preview's `warnings`: it acknowledges that
+    # some original rows could not be re-verified against the archived file.
+    acknowledge_unverified: bool = False
 
 
 @router.post("/cleanup/layers/preview")
