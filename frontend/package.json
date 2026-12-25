@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 5173 --strictPort",
     "build": "tsc --noEmit && vite build",
-    "test": "node --experimental-strip-types --test tests/book-tools.test.mjs tests/monthly-coverage.test.mjs tests/simple-ledger.test.mjs",
+    "test": "node --experimental-strip-types --test tests/book-tools.test.mjs tests/invoice-selection.test.mjs tests/monthly-coverage.test.mjs tests/purchase-invoice-claim.test.mjs tests/simple-ledger.test.mjs tests/yct-menu.test.mjs",
     "preview": "vite preview --host 127.0.0.1 --port 4173",
     "predev": "node scripts/prepare-fonts.mjs",
     "prebuild": "node scripts/prepare-fonts.mjs"
