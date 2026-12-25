@@ -428,62 +428,66 @@ export function CoffeePurchaseReceiptsPage({
 
   useEffect(() => {
     if (!entityId) return;
-    Promise.all([coffeeApi.warehouses(entityId), coffeeApi.items(entityId), l1Api.parties()])
-      .then(([whs, its, pts]) => {
-        setWarehouses(whs);
-        setItems(its);
-        setParties(pts.filter((p) => p.entity_id === null || p.entity_id === entityId));
-      })
-      .catch((e) => onNotify(e instanceof Error ? e.message : "档案加载失败"));
+    let active = true;
+    let version = 0;
+    const fail = (e:unknown) => { if (active) onNotify(e instanceof Error ? e.message : "档案加载失败"); };
+    const refresh = (event?:Event) => {
+      const id = ++version;
+      void coffeeApi.warehouses(entityId, !!event).then(rows=>{if(active && id===version)setWarehouses(rows)}).catch(fail);
+      void coffeeApi.items(entityId, undefined, !!event).then(rows=>{if(active && id===version)setItems(rows)}).catch(fail);
+    };
+    refresh();
+    void l1Api.parties().then(pts=>{if(active)setParties(pts.filter(p=>p.entity_id===null || p.entity_id===entityId))}).catch(fail);
+    window.addEventListener("archive:updated", refresh);
+    return () => { active=false; window.removeEventListener("archive:updated", refresh); };
   }, [entityId, onNotify]);
 
+  const [detailTab, setDetailTab] = useState("lines");
   const openDetail = useCallback(async (row: DirectGoodsReceiptDTO) => {
-    const reqId = ++detailReqRef.current;
+    ++detailReqRef.current;
+    if (row.id !== detailIdRef.current) setDetailTab("lines");
     detailIdRef.current = row.id;
-    setDetailRow(row);
-    setDetailLoading(true);
+    setDetailRow({...row});
     setDetailSource(null);
     setDetailRecon(null);
     setDetailPackaging(null);
     setDetailMovements([]);
-    try {
-      // 列表行已带采购来源，明细与来源、财务核对、库存流水、关联耗材并行读取，少等一轮往返
-      const sourceId = row.purchase_source_id;
-      const [fresh, src, recon, mvs, pkg] = await Promise.all([
-        coffeeReceiptApi.getDirectReceipt(row.id),
-        sourceId ? coffeeReceiptApi.purchaseSource(sourceId) : Promise.resolve(null),
-        sourceId ? coffeeReceiptApi.getFinanceReconciliation(sourceId) : Promise.resolve(null),
-        coffeeReceiptApi.inventoryMovements({ entity_id: row.entity_id, receipt_id: row.id }),
-        coffeeReceiptApi.getDirectReceiptPackaging(row.id).catch(() => null),
-      ]);
-      if (reqId !== detailReqRef.current) return;
-      setDetailRow(fresh);
-      setDetailPackaging(pkg);
-      if (!sourceId && fresh.purchase_source_id) {
-        const [lateSrc, lateRecon] = await Promise.all([
-          coffeeReceiptApi.purchaseSource(fresh.purchase_source_id),
-          coffeeReceiptApi.getFinanceReconciliation(fresh.purchase_source_id),
-        ]);
-        if (reqId !== detailReqRef.current) return;
-        setDetailSource(lateSrc);
-        setDetailRecon(lateRecon);
-      } else {
-        setDetailSource(src);
-        setDetailRecon(recon);
-      }
-      setDetailMovements(mvs.filter((m) => m.source_id === String(fresh.id)));
-    } catch (e) {
-      if (reqId === detailReqRef.current) {
-        onNotify(e instanceof Error ? e.message : "读取入库详情失败");
-      }
-    } finally {
-      if (reqId === detailReqRef.current) {
-        setDetailLoading(false);
+    setDetailLoading(false);
+  }, []);
+
+  useEffect(() => {
+    if (!detailRow || detailTab === "lines") return;
+    const row = detailRow;
+    const id = ++detailReqRef.current;
+    const source = row.purchase_source_id;
+    async function loadTab() {
+      setDetailLoading(true);
+      try {
+        if (detailTab === "movements") {
+          const rows = await coffeeReceiptApi.inventoryMovements({entity_id:row.entity_id,receipt_id:row.id});
+          if (id===detailReqRef.current) setDetailMovements(rows.filter(m=>m.source_id===String(row.id)));
+        } else if (detailTab === "packaging") {
+          const pkg = await coffeeReceiptApi.getDirectReceiptPackaging(row.id);
+          if (id===detailReqRef.current) setDetailPackaging(pkg);
+        } else if (detailTab==="evidence" && source) {
+          const src = await coffeeReceiptApi.purchaseSource(source);
+          if (id===detailReqRef.current) setDetailSource(src);
+        } else if ((detailTab==="finance" || detailTab==="receipt-info") && source) {
+          const recon = await coffeeReceiptApi.getFinanceReconciliation(source);
+          if (id===detailReqRef.current) setDetailRecon(recon);
+        }
+      } catch(e) {
+        if (id===detailReqRef.current) onNotify(e instanceof Error ? e.message : "读取入库详情失败");
+      } finally {
+        if (id===detailReqRef.current) setDetailLoading(false);
       }
     }
-  }, [onNotify]);
+    void loadTab();
+    return () => { ++detailReqRef.current; };
+  }, [detailRow, detailTab, onNotify]);
 
   const loadList = useCallback(async () => {
+    if (!entityId) return;
     const reqId = ++listReqRef.current;
     setLoading(true);
     setSelectedReceiptIds([]);
@@ -504,9 +508,7 @@ export function CoffeePurchaseReceiptsPage({
       if (reqId !== listReqRef.current) return;
       setListData(res);
       if (res.items.length > 0) {
-        if (!detailIdRef.current || !res.items.some((x) => x.id === detailIdRef.current)) {
-          void openDetail(res.items[0]);
-        }
+        void openDetail(res.items.find(x => x.id === detailIdRef.current) ?? res.items[0]);
       } else {
         ++detailReqRef.current;
         detailIdRef.current = null;
@@ -671,10 +673,8 @@ export function CoffeePurchaseReceiptsPage({
 
   const handleConfirmRow = async (id: number) => {
     if (actionBusyRef.current) return;
-    const receipt = listData.items.find(r=>r.id===id);
-    if (!receipt?.lines.length || receipt.lines.some(l=>!items.some(i=>i.id===l.item_id && i.is_active && receivingId(i,warehouses)===receipt.warehouse_id))) {
-      onNotify("请先编辑草稿，核对商品与所属逻辑仓"); return;
-    }
+    // The confirmation transaction checks the live item, warehouse and receipt lines.
+    // Lookup data may still be loading or stale after another device edits an item.
     actionBusyRef.current = true;
     setActionBusy(true);
     try {
@@ -700,10 +700,6 @@ export function CoffeePurchaseReceiptsPage({
     const failures: string[] = [];
     for (const receipt of drafts) {
       const label = receipt.receipt_no;
-      if (!receipt.lines.length || receipt.lines.some(l => !items.some(i => i.id === l.item_id && i.is_active && receivingId(i, warehouses) === receipt.warehouse_id))) {
-        failures.push(`${label}：请先编辑草稿，核对商品与所属逻辑仓`);
-        continue;
-      }
       try {
         await coffeeReceiptApi.confirmDirectReceipt(receipt.id);
         ok += 1;
@@ -1693,7 +1689,7 @@ export function CoffeePurchaseReceiptsPage({
           <>
 
 
-            <Tabs key={detailRow.id} defaultActiveKey="lines"
+            <Tabs key={detailRow.id} activeKey={detailTab} onChange={setDetailTab}
               size="small"
               tabBarExtraContent={{
                 left: <strong className="receipt-detail-title">入库单明细 · <span className="mono">{detailRow.receipt_no}</span></strong>,
@@ -1745,7 +1741,7 @@ export function CoffeePurchaseReceiptsPage({
                     }
                     return `关联耗材出库 (${detailPackaging.linked_issues.length})`;
                   })(),
-                  children: detailRow.status === "draft" ? (
+                  children: detailLoading ? "正在核对耗材…" : detailRow.status === "draft" ? (
                     detailPackaging && detailPackaging.requirements.length > 0 ? (
                       <div>
                         <Alert
