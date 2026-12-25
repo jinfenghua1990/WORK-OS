@@ -1886,9 +1886,16 @@ CANCELLED_ORDER_STATUSES = {"已取消", "取消", "已关闭", "交易关闭", 
 OUTBOUND_COLUMNS = ("实际出库数量", "实际发货数量", "出库数量", "发货数量")
 
 
+def _can_use_order_qty(order, requested):
+    if getattr(order, "source_system", None) != "sales_ledger_31":
+        return requested
+    # An ERP quantity column takes precedence, including explicit zero.
+    return not any(key in (order.raw_31_json or {}) for key in OUTBOUND_COLUMNS)
+
+
 def sales_dispatch_qty(order, line):
     actual = line.actual_outbound_qty or Decimal("0")
-    if not actual and getattr(order, "source_system", None) == "sales_ledger_31":
+    if not actual and _can_use_order_qty(order, False):
         actual = line.qty
     if actual < 0 or actual > line.qty:
         raise AppError("INVALID_OUTBOUND_QTY", f"{order.order_no} 第 {line.line_no} 行实发数量超出范围", status_code=409)
@@ -2397,7 +2404,7 @@ def dispatch_sales_orders(
             if not disp_date:
                 continue
             for ln in so_lines:
-                raw_q = sales_dispatch_qty(so, ln) or (ln.qty if payload.use_order_quantity else None)
+                raw_q = sales_dispatch_qty(so, ln) or (ln.qty if _can_use_order_qty(so, payload.use_order_quantity) else None)
                 if not raw_q:
                     continue
                 if so.order_status and "取消" in so.order_status:
@@ -2499,7 +2506,7 @@ def dispatch_sales_orders(
         lines = db.execute(
             select(SalesOrderLedgerLine).where(SalesOrderLedgerLine.sales_order_id == so.id).order_by(SalesOrderLedgerLine.line_no)
         ).scalars().all()
-        if payload.use_order_quantity or so.source_system == "sales_ledger_31":
+        if _can_use_order_qty(so, payload.use_order_quantity):
             for line in lines:
                 if not line.actual_outbound_qty:
                     line.actual_outbound_qty = line.qty

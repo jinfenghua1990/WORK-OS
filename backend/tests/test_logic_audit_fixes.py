@@ -246,3 +246,14 @@ def test_contract_mark_invoiced_guards_cancelled_and_amount_cap():
     with pytest.raises(AppError) as exc2:
         cloud_invoice_mark_contract_invoiced(11, ContractMarkInvoicedIn(invoice_no="INV-2", amount="500.00"), db, actor)
     assert exc2.value.code == "CONTRACT_INVOICE_AMOUNT_EXCEEDED"
+
+
+def test_explicit_zero_is_not_overridden_by_dispatch_ui():
+    from types import SimpleNamespace
+    from app.modules.coffee.service import _can_use_order_qty, sales_dispatch_qty
+    order = SimpleNamespace(source_system="sales_ledger_31", raw_31_json={"实际出库数量": 0})
+    line = SimpleNamespace(actual_outbound_qty=0, qty=5)
+    assert not _can_use_order_qty(order, True)
+    assert sales_dispatch_qty(order, line) == 0
+    order.raw_31_json = {}
+    assert sales_dispatch_qty(order, line) == 5
