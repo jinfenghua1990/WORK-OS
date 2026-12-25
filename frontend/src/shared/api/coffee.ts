@@ -236,8 +236,8 @@ export const coffeeApi = {
     "/api/v1/coffee/b2b/quotations/" + id + "/dispatch", { method: "POST", body: JSON.stringify({ warehouse_id, dispatch_date }) }),
   readB2BDispatch: (id: number) => req<{ dispatch_no: string; dispatch_date: string }>("/api/v1/coffee/b2b/quotations/" + id + "/dispatch"),
   salesOrdersPage,
-  warehouses: (entityId?: number) =>
-    req<WarehouseDTO[]>(entityId ? `/api/v1/coffee/warehouses?entity_id=${entityId}` : "/api/v1/coffee/warehouses"),
+  warehouses: (entityId?: number, fresh = false) =>
+    req<WarehouseDTO[]>(entityId ? `/api/v1/coffee/warehouses?entity_id=${entityId}${fresh ? "&fresh=true" : ""}` : "/api/v1/coffee/warehouses"),
   createWarehouse: (payload: {
     entity_id: number;
     code: string;
@@ -250,10 +250,11 @@ export const coffeeApi = {
     name: string; warehouse_type: WarehouseDTO["warehouse_type"]; is_sellable: boolean; is_active: boolean; note: string;
   }) => req<WarehouseDTO>(`/api/v1/coffee/warehouses/${id}`, { method: "PATCH", body: JSON.stringify(payload) }),
 
-  items: (entityId?: number, itemType?: string) => {
+  items: (entityId?: number, itemType?: string, fresh = false) => {
     const qs = new URLSearchParams();
     if (entityId) qs.set("entity_id", String(entityId));
     if (itemType) qs.set("item_type", itemType);
+    if (fresh) qs.set("fresh", "true");
     const q = qs.toString();
     return req<CoffeeItemDTO[]>(q ? `/api/v1/coffee/items?${q}` : "/api/v1/coffee/items");
   },

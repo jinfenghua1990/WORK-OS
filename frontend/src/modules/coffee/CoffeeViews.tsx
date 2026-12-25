@@ -178,7 +178,7 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport, cur
         setItems([]);
         return;
       }
-      const [its,whs] = await Promise.all([coffeeApi.items(resolvedEntityId),coffeeApi.warehouses(resolvedEntityId)]);
+      const [its,whs] = await Promise.all([coffeeApi.items(resolvedEntityId, undefined, true),coffeeApi.warehouses(resolvedEntityId, true)]);
       setLocations(whs);
       setItems(its);
     } catch (err) {
@@ -187,7 +187,10 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport, cur
   }, [entityId, onNotify]);
 
   useEffect(() => {
-    void loadAll();
+    const refresh = () => { void loadAll(); };
+    refresh();
+    window.addEventListener("archive:updated", refresh);
+    return () => window.removeEventListener("archive:updated", refresh);
   }, [loadAll]);
 
   useEffect(()=>{if(uoms.length&&!uoms.some(u=>u.code===importUom))setImportUom(uoms[0].code);},[uoms,importUom]);
@@ -447,6 +450,11 @@ export function CoffeeWarehouseArchivePage({ onNotify, initialImport }: CoffeePa
   const [warehouses, setWarehouses] = useState<WarehouseDTO[]>([]);
   const [stockItems,setStockItems] = useState<CoffeeItemDTO[] | null>();
   const [revision,setRevision] = useState(0);
+  useEffect(() => {
+    const refresh = () => setRevision(v => v + 1);
+    window.addEventListener("archive:updated", refresh);
+    return () => window.removeEventListener("archive:updated", refresh);
+  }, []);
   const entityId = entities.find((x) => x.is_active)?.id ?? entities[0]?.id;
   const activeItems = stockItems?.filter(i=>i.entity_id===entityId && i.is_active);
   const stockType = (w:WarehouseDTO) => {
@@ -491,10 +499,10 @@ export function CoffeeWarehouseArchivePage({ onNotify, initialImport }: CoffeePa
     if (entityId === undefined) return;
     let alive = true;
     setStockItems(undefined);
-    void coffeeApi.items(entityId).then(rows=>{if(alive) setStockItems(rows);}).catch(()=>{
+    void coffeeApi.items(entityId, undefined, true).then(rows=>{if(alive) setStockItems(rows);}).catch(()=>{
       if(alive) setStockItems(null);
     });
-    void coffeeApi.warehouses(entityId).then((rows) => {
+    void coffeeApi.warehouses(entityId, true).then((rows) => {
       if (alive) setWarehouses(rows);
     }).catch((err: unknown) => {
       if (alive) onNotify(err instanceof Error ? err.message : "加载仓库失败");

@@ -1,4 +1,4 @@
-import {useEffect,useState} from "react";
+import {useEffect,useRef,useState} from "react";
 import {Alert,Button,Modal,Table,Tag,message} from "antd";
 export async function queueRequest(direction:string,options:RequestInit={}){
   return fetch("/api/v1/treasury/invoice-queue/"+direction,{...options,credentials:"include"});
@@ -45,6 +45,7 @@ export async function submitStructuredImport(kind:StructuredKind,files:File[],se
 const labels={queued:"排队中",running:"处理中",done:"已完成",error:"异常"};
 type Job={id:number;name:string;state:keyof typeof labels;detail:string;kind:string;_grp?:"invoice"|"import"|"structured";_key?:string};
 export default function InvoiceTasks({finance}:{finance:boolean}){
+ const completedArchives=useRef<Set<number>|null>(null);
  const [jobs,setJobs]=useState<Job[]>([]);
  const [open,setOpen]=useState(false);
  const [sending,setSending]=useState(0);
@@ -78,6 +79,10 @@ export default function InvoiceTasks({finance}:{finance:boolean}){
        const rows=await response.json() as Array<Job & {family:Job["_grp"]}>;
        if(!active)return;
        const names:Record<string,string>={...structuredNames,input:"取得发票",output:"开具发票",bank_statement:"银行流水",sales_ledger:"销售单"};
+       const done=rows.filter(j=>j.state==="done" && ["item_archive","warehouse_archive"].includes(j.kind));
+       const previous=completedArchives.current;
+       completedArchives.current=new Set(done.map(j=>j.id));
+       if(done.some(j=>previous ? !previous.has(j.id) : tick>0))window.dispatchEvent(new Event("archive:updated"));
        setJobs(rows.map(j=>({...j,_grp:j.family,_key:j.kind,kind:names[j.kind]??j.kind})));
        setOffline(false);
        if(pending&&!rows.some(j=>["running","queued"].includes(j.state)))window.dispatchEvent(new Event("invoice:finished"));
