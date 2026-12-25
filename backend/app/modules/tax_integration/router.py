@@ -21,7 +21,7 @@ from .models import TaxIssueRequest, TaxSyncJob, TaxVerification, TaxBankAccount
 from app.modules.treasury.models import BankAccount
 from . import lemon_read, lemon_invoice, bank_reconciliation as bank_reconciliation_service, historical_backfill
 from .lemon_read import read_finance, read_report, read_voucher_detail
-from . import cloud_invoice_import
+from . import cloud_invoice_import, daily_invoice_sync
 from app.modules.evidence.router import get_storage
 from app.core.storage import StorageBackend
 
@@ -294,6 +294,65 @@ def cloud_invoice_sync_confirm(payload: CloudInvoiceSyncConfirm, db: Session = D
         payload.period_id,
         [{"number": x.number, "digest": x.digest} for x in payload.items],
         actor,
+    )
+
+
+class CloudInvoiceRecentSyncRequest(BaseModel):
+    entity_id: int
+    months: int = Field(default=2, ge=1, le=12)
+    direction: Literal["both", "input", "output"] = "both"
+    confirmed: bool = False
+
+
+@router.get("/cloud-finance/invoice-sync-history")
+def cloud_invoice_sync_history(
+    entity_id: int,
+    limit: int = Query(default=10, ge=1, le=50),
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(require_roles(*READ)),
+):
+    entity_check(db, entity_id)
+    rows = db.scalars(
+        select(TaxSyncJob)
+        .where(TaxSyncJob.entity_id == entity_id, TaxSyncJob.status != "mock_completed")
+        .order_by(TaxSyncJob.created_at.desc(), TaxSyncJob.id.desc())
+        .limit(limit)
+    ).all()
+    return [
+        {
+            "id": r.id,
+            "period_ym": r.period_ym,
+            "direction": r.direction,
+            "status": r.status,
+            "created_at": r.created_at.isoformat() if r.created_at else None,
+        }
+        for r in rows
+    ]
+
+
+@router.post("/cloud-finance/invoice-sync-recent")
+def cloud_invoice_sync_recent(
+    payload: CloudInvoiceRecentSyncRequest,
+    db: Session = Depends(get_db),
+    storage: StorageBackend = Depends(get_storage),
+    actor: CurrentUser = Depends(require_roles(*WRITE)),
+):
+    if not payload.confirmed:
+        raise AppError("CONFIRM_REQUIRED", "请先确认同步操作", status_code=422)
+    entity = entity_check(db, payload.entity_id)
+    directions: tuple[Literal["input", "output"], ...] = (
+        ("input", "output") if payload.direction == "both" else (payload.direction,)
+    )
+    return daily_invoice_sync.sync_recent_periods(
+        db,
+        storage,
+        entity,
+        actor,
+        months=payload.months,
+        directions=directions,
+        delay_seconds=0.5,
+        dry_run=False,
+        trigger="manual_recent",
     )
 
 
@@ -797,6 +856,8 @@ def cloud_invoice_mark_contract_invoiced(
     ).scalar_one_or_none()
     if not contract:
         raise AppError("CONTRACT_NOT_FOUND", f"未找到合同 #{contract_id}", status_code=404)
+    if contract.status in {"terminated", "cancelled"}:
+        raise AppError("CONTRACT_CANCELLED", f"合同 {contract.contract_no} 已终止或取消，禁止标记已开票", status_code=409)
     req_buyer = payload.buyer_name.strip()
     if req_buyer and contract.party_id:
         party = db.get(_Party, contract.party_id)
@@ -808,9 +869,36 @@ def cloud_invoice_mark_contract_invoiced(
                 status_code=409,
             )
     ref = (payload.invoice_no or payload.invoice_id or "").strip() or "云发票"
-    tag = f"[已开票 {ref} | {_date.today().isoformat()}]"
+    import re as _re
+    amt_str = (payload.amount or "").strip()
+    marked_amt: Decimal | None = None
+    if amt_str:
+        try:
+            marked_amt = Decimal(amt_str.replace(",", "")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        except Exception:
+            raise AppError("INVALID_INVOICE_AMOUNT", f"开票金额格式无效: {amt_str}", status_code=422)
+        if marked_amt <= Decimal("0"):
+            raise AppError("INVALID_INVOICE_AMOUNT", "开票金额必须大于 0", status_code=422)
+
     note = contract.note or ""
-    if ref not in note:
+    exact_prefix = f"[已开票 {ref} |"
+    if exact_prefix not in note:
+        if marked_amt is not None and contract.gross_amount is not None and Decimal(contract.gross_amount) > Decimal("0"):
+            prev_total = sum(
+                (Decimal(m) for m in _re.findall(r"\[已开票\s+[^\]]*?\|\s*¥([0-9]+(?:\.[0-9]{1,2})?)", note)),
+                Decimal("0"),
+            )
+            if prev_total + marked_amt > Decimal(contract.gross_amount):
+                raise AppError(
+                    "CONTRACT_INVOICE_AMOUNT_EXCEEDED",
+                    f"合同累计标记开票金额 ¥{prev_total + marked_amt:.2f} 超过合同总额 ¥{Decimal(contract.gross_amount):.2f}",
+                    status_code=409,
+                )
+        tag = (
+            f"[已开票 {ref} | ¥{marked_amt:.2f} | {_date.today().isoformat()}]"
+            if marked_amt is not None
+            else f"[已开票 {ref} | {_date.today().isoformat()}]"
+        )
         contract.note = f"{note}\n{tag}".strip() if note else tag
         write_audit_log(
             db,

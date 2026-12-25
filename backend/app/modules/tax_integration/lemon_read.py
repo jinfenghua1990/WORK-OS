@@ -42,6 +42,7 @@ def _run(args, payload=None):
             input=json.dumps(payload) if payload is not None else None,
             capture_output=True, text=True, encoding="utf-8", timeout=60,
             env={**os.environ, "PYTHONUTF8": "1"},
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
         data = json.loads(result.stdout)
         if data.get("status") == 403:
@@ -193,8 +194,28 @@ def read_invoice_snapshot(entity, direction, period_id, number):
         return matches[0], entries
 
 
+def _query_all_pages(action, body, *, page_size: int = 1000, max_pages: int = 20, page_delay: float = 0.35):
+    """Fetch all pages of a read-only paginated LemonClaw action with gentle pacing."""
+    import time
+
+    rows: list[dict] = []
+    total = 0
+    for page in range(1, max_pages + 1):
+        if page > 1 and page_delay > 0:
+            time.sleep(page_delay)
+        data = _query(action, {"pageIndex": page, "pageSize": page_size}, body)
+        batch = data.get("数据列表") or []
+        if page == 1:
+            total = int(data.get("总数") or len(batch))
+        rows.extend(batch)
+        if not batch or len(rows) >= total or len(batch) < page_size:
+            break
+    truncated = total > len(rows)
+    return rows, truncated
+
+
 def read_period_invoices(entity, direction, period_id):
-    """Fetch all invoice headers and detail lines for one period in two read-only calls."""
+    """Fetch all invoice headers and detail lines for one period in paginated read-only calls."""
     if direction not in ("input", "output"):
         raise AppError("LEMON_INVOICE_INVALID", "发票方向无效", status_code=422)
     kind = "purchase" if direction == "input" else "sales"
@@ -206,14 +227,9 @@ def read_period_invoices(entity, direction, period_id):
         if not period:
             raise AppError("LEMON_PERIOD_INVALID", "账套中不存在该会计期间", status_code=422)
         body = {"startDate": str(period["开始日期"])[:10], "endDate": str(period["结束日期"])[:10]}
-        query = {"pageIndex": 1, "pageSize": 1000}
-        headers_data = _query(_reports[kind], query, body)
-        lines_data = _query(entry, query, body)
-        header_rows = headers_data.get("数据列表") or []
-        line_rows = lines_data.get("数据列表") or []
-        total_headers = int(headers_data.get("总数") or len(header_rows))
-        total_lines = int(lines_data.get("总数") or len(line_rows))
-        truncated = total_headers > len(header_rows) or total_lines > len(line_rows)
+        header_rows, h_trunc = _query_all_pages(_reports[kind], body)
+        line_rows, l_trunc = _query_all_pages(entry, body)
+        truncated = h_trunc or l_trunc
         _account(entity)
         return header_rows, line_rows, truncated
 

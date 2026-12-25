@@ -1,0 +1,263 @@
+"""Scheduled & on-demand read-only Lemon Cloud batch invoice sync.
+
+Strictly complies with docs/business-rules/lemon-finance-integration.md:
+- Read-only against Lemon Cloud (never writes to Lemon Cloud).
+- Only imports verified 'new' invoices; duplicates are skipped, mismatch/review
+  items are left untouched for manual verification.
+- Gentle serial pacing with backoff to avoid rate-limit bursts.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import time
+from typing import Literal
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core.config import get_settings
+from app.core.database import SessionLocal
+from app.core.errors import AppError
+from app.core.storage import StorageBackend, get_storage_backend
+from app.modules.foundation.deps import CurrentUser
+from app.modules.foundation.models import Entity, User
+from app.modules.foundation.service import write_audit_log
+
+from . import cloud_invoice_import, lemon_read
+from .models import TaxSyncJob
+
+logger = logging.getLogger(__name__)
+
+
+def _call_with_backoff(fn, *, retries: int = 2, base_delay: float = 2.0):
+    last_exc: Exception | None = None
+    for attempt in range(retries + 1):
+        try:
+            return fn()
+        except AppError as exc:
+            last_exc = exc
+            # Only retry transient provider/network failures (503/502/429).
+            if exc.status_code not in (429, 502, 503, 504) or attempt >= retries:
+                raise
+            wait = base_delay * (2**attempt)
+            logger.warning("Lemon sync transient error (%s), retrying in %.1fs...", exc.code, wait)
+            time.sleep(wait)
+    assert last_exc is not None
+    raise last_exc
+
+
+def select_target_periods(periods: list[dict], *, months: int) -> list[dict]:
+    """Return periods sorted newest-first; months<=0 returns all periods (oldest-first for backfill)."""
+    ordered = sorted(
+        periods,
+        key=lambda p: (int(p.get("year") or 0), int(p.get("month") or 0), int(p.get("id") or 0)),
+    )
+    if months <= 0:
+        return ordered
+    return ordered[-months:]
+
+
+def sync_recent_periods(
+    db: Session,
+    storage: StorageBackend,
+    entity: Entity,
+    actor: CurrentUser,
+    *,
+    months: int = 2,
+    directions: tuple[Literal["input", "output"], ...] = ("input", "output"),
+    delay_seconds: float = 0.6,
+    dry_run: bool = False,
+    trigger: str = "scheduled",
+) -> dict:
+    """Sync verified new invoices across the latest `months` periods (or all if months<=0)."""
+    all_periods = _call_with_backoff(lambda: lemon_read.read_finance(entity))
+    targets = select_target_periods(all_periods, months=months)
+
+    summary = {
+        "entity_id": entity.id,
+        "entity_name": entity.name,
+        "trigger": trigger,
+        "dry_run": dry_run,
+        "periods_checked": len(targets),
+        "imported_count": 0,
+        "duplicate_count": 0,
+        "mismatch_count": 0,
+        "review_count": 0,
+        "failed_count": 0,
+        "details": [],
+    }
+
+    for idx, period in enumerate(targets):
+        pid = int(period["id"])
+        ym = f"{int(period['year']):04d}-{int(period['month']):02d}"
+        for direction in directions:
+            if (idx > 0 or direction != directions[0]) and delay_seconds > 0:
+                time.sleep(delay_seconds)
+            try:
+                preview = _call_with_backoff(
+                    lambda d=direction, p=pid: cloud_invoice_import.preview_period(db, entity, d, p)
+                )
+                counts = preview["summary"]
+                new_items = [
+                    {"number": it["invoice_no"], "digest": it["digest"]}
+                    for it in preview["items"]
+                    if it.get("classification") == "new" and it.get("digest")
+                ]
+                imported_n = 0
+                skipped_n = int(counts.get("duplicate", 0))
+                failed_n = 0
+                if not dry_run and new_items:
+                    for offset in range(0, len(new_items), 200):
+                        chunk = new_items[offset : offset + 200]
+                        res = cloud_invoice_import.confirm_batch(
+                            db, storage, entity, direction, pid, chunk, actor
+                        )
+                        imported_n += int(res["imported_count"])
+                        skipped_n += int(res["skipped_duplicate_count"])
+                        failed_n += int(res["failed_count"])
+                elif dry_run:
+                    imported_n = len(new_items)
+
+                status = "dry_run" if dry_run else ("completed" if failed_n == 0 else "partial")
+                if not dry_run:
+                    db.add(
+                        TaxSyncJob(
+                            entity_id=entity.id,
+                            period_ym=ym,
+                            direction=direction,
+                            status=status,
+                            triggered_by=actor.id,
+                        )
+                    )
+                    db.commit()
+
+                summary["imported_count"] += imported_n
+                summary["duplicate_count"] += skipped_n
+                summary["mismatch_count"] += int(counts.get("mismatch", 0))
+                summary["review_count"] += int(counts.get("review", 0))
+                summary["failed_count"] += failed_n
+                summary["details"].append(
+                    {
+                        "period_id": pid,
+                        "period_ym": ym,
+                        "direction": direction,
+                        "status": status,
+                        "cloud_total": int(counts.get("total", 0)),
+                        "new_candidates": len(new_items),
+                        "imported": imported_n,
+                        "duplicate": skipped_n,
+                        "mismatch": int(counts.get("mismatch", 0)),
+                        "review": int(counts.get("review", 0)),
+                        "failed": failed_n,
+                        "truncated": bool(preview.get("truncated")),
+                    }
+                )
+            except Exception as exc:
+                db.rollback()
+                logger.warning("Daily sync failed for %s %s: %s", ym, direction, exc)
+                if not dry_run:
+                    db.add(
+                        TaxSyncJob(
+                            entity_id=entity.id,
+                            period_ym=ym,
+                            direction=direction,
+                            status="failed",
+                            triggered_by=actor.id,
+                        )
+                    )
+                    db.commit()
+                summary["failed_count"] += 1
+                summary["details"].append(
+                    {
+                        "period_id": pid,
+                        "period_ym": ym,
+                        "direction": direction,
+                        "status": "failed",
+                        "error": str(exc)[:300],
+                    }
+                )
+
+    if not dry_run:
+        write_audit_log(
+            db,
+            actor_user_id=actor.id,
+            actor_username=actor.username,
+            action="tax.lemon_invoice.daily_sync",
+            resource_type="entity",
+            resource_id=entity.id,
+            after_snapshot={
+                "trigger": trigger,
+                "months": months,
+                "imported_count": summary["imported_count"],
+                "duplicate_count": summary["duplicate_count"],
+                "mismatch_count": summary["mismatch_count"],
+                "review_count": summary["review_count"],
+                "failed_count": summary["failed_count"],
+            },
+            ip_address=actor.ip_address,
+        )
+        db.commit()
+
+    return summary
+
+
+def _resolve_actor(db: Session, username: str | None = None) -> CurrentUser:
+    stmt = select(User).where(User.is_active.is_(True))
+    if username:
+        stmt = stmt.where(User.username == username)
+    user = db.execute(stmt.order_by(User.id.asc()).limit(1)).scalar_one_or_none()
+    if not user:
+        raise RuntimeError("No active user found to attribute scheduled sync job")
+    return CurrentUser(
+        id=user.id,
+        username=user.username,
+        display_name=user.display_name,
+        email=user.email,
+        roles={"owner"},
+        ip_address="127.0.0.1",
+    )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Daily read-only Lemon Cloud invoice sync")
+    parser.add_argument("--entity-id", type=int, default=1)
+    parser.add_argument("--months", type=int, default=2, help="Number of latest periods (0 = all periods)")
+    parser.add_argument("--direction", choices=("both", "input", "output"), default="both")
+    parser.add_argument("--delay-seconds", type=float, default=0.6)
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--actor-username", type=str, default=None)
+    args = parser.parse_args()
+
+    settings = get_settings()
+    storage = get_storage_backend(settings)
+    directions: tuple[Literal["input", "output"], ...] = (
+        ("input", "output") if args.direction == "both" else (args.direction,)
+    )
+
+    db = SessionLocal()
+    try:
+        entity = db.get(Entity, args.entity_id)
+        if not entity:
+            raise RuntimeError(f"Entity {args.entity_id} not found")
+        actor = _resolve_actor(db, args.actor_username)
+        result = sync_recent_periods(
+            db,
+            storage,
+            entity,
+            actor,
+            months=args.months,
+            directions=directions,
+            delay_seconds=args.delay_seconds,
+            dry_run=args.dry_run,
+            trigger="scheduled_cli",
+        )
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 1 if result["failed_count"] > 0 and result["imported_count"] == 0 and not args.dry_run else 0
+    finally:
+        db.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
