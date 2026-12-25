@@ -22,6 +22,14 @@ def test_select_target_periods_orders_and_slices():
     # Explicit start_ym..end_ym range
     range_p, rem = mod.select_target_periods(raw, start_ym="2026-09", end_ym="2026-10")
     assert [p["id"] for p in range_p] == [1, 2] and rem == 0
+    # Cursor pagination for pull-all (batches of 2, oldest-first)
+    b1, rem1 = mod.select_target_periods(raw, months=0, max_periods=2, oldest_first_cap=True)
+    assert [p["id"] for p in b1] == [1, 2] and rem1 == 2
+    b2, rem2 = mod.select_target_periods(raw, months=0, after_ym="2026-10", max_periods=2, oldest_first_cap=True)
+    assert [p["id"] for p in b2] == [3, 4] and rem2 == 0
+    # Smart skip already-synced in pull-all mode still checks latest 2 on first batch
+    smart, rem3 = mod.select_target_periods(raw, months=0, synced_yms={"2026-09", "2026-10", "2026-11", "2026-12"})
+    assert [p["id"] for p in smart] == [3, 4] and rem3 == 0
 
 
 def test_query_all_pages_paginates_without_truncation(monkeypatch):

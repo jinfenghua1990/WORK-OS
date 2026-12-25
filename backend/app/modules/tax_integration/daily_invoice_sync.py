@@ -58,15 +58,20 @@ def select_target_periods(
     months: int = 2,
     start_ym: str | None = None,
     end_ym: str | None = None,
+    after_ym: str | None = None,
     synced_yms: set[str] | None = None,
     max_periods: int | None = None,
+    oldest_first_cap: bool = False,
 ) -> tuple[list[dict], int]:
     """Select target periods sorted oldest-first.
 
     - When `end_ym` or `start_ym` is provided: filters by [start_ym, end_ym].
       If `start_ym` is omitted and `synced_yms` is provided, skips already-synced
       historical periods while always re-checking the latest 2 periods <= end_ym.
-    - Otherwise: `months <= 0` returns all periods; `months > 0` returns latest `months`.
+    - When `months <= 0`: selects all periods (optionally skipping `synced_yms`
+      except the latest 2 periods on the first batch).
+    - When `after_ym` is provided: filters strictly to periods with `ym > after_ym`
+      for cursor-based batched pagination.
     Returns `(selected_periods, remaining_skipped_by_cap)`.
     """
     ordered = sorted(
@@ -86,15 +91,23 @@ def select_target_periods(
                 if _period_ym(p) in always_recheck or _period_ym(p) not in synced_yms
             ]
     elif months <= 0:
-        filtered = ordered
+        filtered = list(ordered)
+        if synced_yms:
+            always_recheck = {_period_ym(p) for p in filtered[-2:]} if not after_ym else set()
+            filtered = [
+                p for p in filtered
+                if _period_ym(p) in always_recheck or _period_ym(p) not in synced_yms
+            ]
     else:
         filtered = ordered[-months:]
+
+    if after_ym:
+        filtered = [p for p in filtered if _period_ym(p) > after_ym]
 
     remaining = 0
     if max_periods and max_periods > 0 and len(filtered) > max_periods:
         remaining = len(filtered) - max_periods
-        # Prioritize newest periods up to the cap so the user gets latest data first.
-        filtered = filtered[-max_periods:]
+        filtered = filtered[:max_periods] if oldest_first_cap else filtered[-max_periods:]
     return filtered, remaining
 
 
@@ -121,7 +134,10 @@ def sync_recent_periods(
     months: int = 2,
     start_ym: str | None = None,
     end_ym: str | None = None,
+    after_ym: str | None = None,
+    skip_synced: bool = False,
     max_periods: int | None = None,
+    oldest_first_cap: bool = False,
     directions: tuple[Literal["input", "output"], ...] = ("input", "output"),
     delay_seconds: float = 0.6,
     dry_run: bool = False,
@@ -136,7 +152,7 @@ def sync_recent_periods(
     latest_cloud_ym = _period_ym(ordered_all[-1]) if ordered_all else None
 
     synced_yms: set[str] | None = None
-    if end_ym and not start_ym and db is not None:
+    if ((end_ym and not start_ym) or (months <= 0 and skip_synced)) and db is not None:
         # Consider a period already synced only when every requested direction completed.
         done_rows = db.execute(
             select(TaxSyncJob.period_ym, TaxSyncJob.direction).where(
@@ -156,9 +172,12 @@ def sync_recent_periods(
         months=months,
         start_ym=start_ym,
         end_ym=end_ym,
+        after_ym=after_ym,
         synced_yms=synced_yms,
         max_periods=max_periods,
+        oldest_first_cap=oldest_first_cap,
     )
+    next_after_ym = _period_ym(targets[-1]) if targets else after_ym
 
     summary = {
         "entity_id": entity.id,
@@ -166,6 +185,8 @@ def sync_recent_periods(
         "trigger": trigger,
         "dry_run": dry_run,
         "latest_cloud_period_ym": latest_cloud_ym,
+        "total_cloud_periods": len(ordered_all),
+        "next_after_ym": next_after_ym,
         "periods_checked": len(targets),
         "remaining_periods": remaining_periods,
         "imported_count": 0,

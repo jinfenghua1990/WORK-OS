@@ -308,10 +308,13 @@ def cloud_invoice_sync_confirm(payload: CloudInvoiceSyncConfirm, db: Session = D
 
 class CloudInvoiceRecentSyncRequest(BaseModel):
     entity_id: int
-    mode: Literal["latest", "until"] = "latest"
+    mode: Literal["latest", "until", "all"] = "latest"
     months: int = Field(default=2, ge=1, le=12)
     start_ym: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}$")
     end_ym: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}$")
+    after_ym: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}$")
+    batch_size: int = Field(default=4, ge=1, le=12)
+    force_all: bool = False
     direction: Literal["both", "input", "output"] = "both"
     confirmed: bool = False
 
@@ -359,6 +362,22 @@ def cloud_invoice_sync_recent(
     directions: tuple[Literal["input", "output"], ...] = (
         ("input", "output") if payload.direction == "both" else (payload.direction,)
     )
+    if payload.mode == "all":
+        return daily_invoice_sync.sync_recent_periods(
+            db,
+            storage,
+            entity,
+            actor,
+            months=0,
+            after_ym=payload.after_ym,
+            skip_synced=not payload.force_all,
+            max_periods=payload.batch_size,
+            oldest_first_cap=True,
+            directions=directions,
+            delay_seconds=0.35,
+            dry_run=False,
+            trigger="manual_all",
+        )
     return daily_invoice_sync.sync_recent_periods(
         db,
         storage,
@@ -367,7 +386,9 @@ def cloud_invoice_sync_recent(
         months=payload.months,
         start_ym=payload.start_ym if payload.mode == "until" else None,
         end_ym=payload.end_ym if payload.mode == "until" else None,
-        max_periods=12 if payload.mode == "until" else None,
+        after_ym=payload.after_ym if payload.mode == "until" else None,
+        max_periods=payload.batch_size if payload.mode == "until" else None,
+        oldest_first_cap=(payload.mode == "until"),
         directions=directions,
         delay_seconds=0.4,
         dry_run=False,
