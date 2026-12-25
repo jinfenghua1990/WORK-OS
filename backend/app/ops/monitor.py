@@ -101,7 +101,9 @@ def collect(env, now):
     business_monitor = None
     business_app = None
     for name, app_url, monitor_url, budget in urls:
-        if name == "raw" and not app_url and env.get("RAW_DB_ENABLED") != "true":
+        if name == "raw" and env.get("RAW_DB_ENABLED") != "true":
+            # A disabled raw database is retired, not broken. Measuring it would
+            # raise a permanent false alarm from a store that is no longer used.
             continue
         if not 1 <= budget <= 1_000_000:
             raise ValueError("Invalid capacity budget")

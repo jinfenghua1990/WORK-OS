@@ -51,11 +51,13 @@ def read_business_size(db) -> int | None:
 
 
 def raw_capacity(settings) -> dict:
-    configured = bool(settings.raw_test_database_url if settings.app_env == "test" else settings.raw_database_url)
-    if not configured:
+    target = settings.raw_test_database_url if settings.app_env == "test" else settings.raw_database_url
+    if not settings.raw_db_enabled or not target:
+        # A disabled raw database is not a monitoring target. A leftover URL must
+        # never be dialled: the retired store would fail to connect and surface as
+        # an "unknown" measurement, i.e. a false capacity alarm on a healthy system.
         return capacity_status(None, settings.raw_db_capacity_mb, configured=False,
                                enabled=settings.raw_db_enabled)
-    target = settings.raw_test_database_url if settings.app_env == "test" else settings.raw_database_url
     key = "capacity:raw:" + sha256(str(target).encode()).hexdigest()[:24]
     return dict(get_or_set(key, 60.0, lambda: _read_raw_capacity(settings)))
 

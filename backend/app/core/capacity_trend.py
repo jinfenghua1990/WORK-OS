@@ -22,7 +22,10 @@ def target_key(value):
 
 def capacity_targets(settings):
     business = (settings.test_database_url or settings.database_url) if settings.app_env == "test" else settings.database_url
-    raw = settings.raw_test_database_url if settings.app_env == "test" else settings.raw_database_url
+    # A disabled raw database is not measured, so it must not produce a forecast
+    # from historical samples of a store that is no longer in use.
+    raw = (settings.raw_test_database_url if settings.app_env == "test" else settings.raw_database_url) \
+        if settings.raw_db_enabled else None
     return {"business": target_key(business), "raw": target_key(raw) if raw else None}
 
 
