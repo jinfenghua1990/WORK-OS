@@ -97,7 +97,7 @@ def test_health_and_roadmap_against_postgres_test_db(caplog) -> None:
                 assert capacity_res.status_code == 200
                 cap = capacity_res.json()
                 assert cap["business"]["used_bytes"] > 0
-                if settings.raw_test_database_url:
+                if settings.raw_db_enabled and settings.raw_test_database_url:
                     assert cap["raw"]["used_bytes"] > 0
                 else:
                     assert cap["raw"]["level"] == "not_configured"
@@ -128,7 +128,7 @@ def test_health_and_roadmap_against_postgres_test_db(caplog) -> None:
             assert mon["status"] == "ok"
             assert mon["db"]["ok"] is True
             assert mon["capacity"]["business"]["used_bytes"] > 0
-            if settings.raw_test_database_url:
+            if settings.raw_db_enabled and settings.raw_test_database_url:
                 assert mon["capacity"]["raw"]["used_bytes"] > 0
             else:
                 assert mon["capacity"]["raw"]["level"] == "not_configured"

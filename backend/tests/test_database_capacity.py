@@ -36,6 +36,31 @@ def test_raw_unconfigured_and_unavailable(monkeypatch):
     assert "secret" not in str(result)
 
 
+def test_raw_disabled_never_dials_a_leftover_url(monkeypatch):
+    """A retired raw database must not be measured just because its URL remains."""
+    settings = SimpleNamespace(app_env="production", raw_database_url="postgresql://retired/db",
+                               raw_db_capacity_mb=500, raw_db_enabled=False)
+    def must_not_connect(_):
+        raise AssertionError("disabled raw database must not be dialled")
+    monkeypatch.setattr(capacity, "get_raw_engine", must_not_connect)
+    result = capacity.raw_capacity(settings)
+    assert result["level"] == "not_configured"
+    assert result["configured"] is False
+    assert result["enabled"] is False
+    assert result["used_bytes"] is None
+
+
+def test_capacity_targets_skip_disabled_raw():
+    from app.core.capacity_trend import capacity_targets
+    url = "postgresql://u:secret@db.project1.supabase.co/postgres?sslmode=require"
+    settings = SimpleNamespace(app_env="production", database_url=url, test_database_url=None,
+                               raw_database_url=url.replace("project1", "project2"),
+                               raw_test_database_url=None, raw_db_enabled=False)
+    assert capacity_targets(settings)["raw"] is None
+    settings.raw_db_enabled = True
+    assert capacity_targets(settings)["raw"] is not None
+
+
 def test_capacity_trend_conservative():
     from datetime import datetime, timedelta, timezone
     from app.core.capacity_trend import forecast
