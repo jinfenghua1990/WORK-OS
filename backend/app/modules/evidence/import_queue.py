@@ -1,23 +1,16 @@
-"""Durable local queue for bank statement and sales ledger imports."""
+"""Shared import queue."""
 from __future__ import annotations
 
-import asyncio
 import io
-import logging
-import os
-import sqlite3
 import threading
-from contextlib import contextmanager
-from hashlib import sha256
-from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, Depends, File, UploadFile
 
 from app.core.config import get_settings
-from app.core.database import SessionLocal
+from app.core.database import SessionLocal, engine
+from app.core import import_jobs
 from app.core.errors import AppError
-from app.core.runtime import require_local_queue
 from app.modules.evidence.router import get_storage, upload_evidence_file
 from app.modules.foundation.deps import CurrentUser, require_roles
 from app.modules.foundation.models import User
@@ -33,23 +26,6 @@ signal = threading.Event()
 router = APIRouter(prefix="/api/v1/import-queue", tags=["import-queue"])
 
 
-@contextmanager
-def queue():
-    folder = Path.home() / ".workos" / "import-queue"
-    folder.mkdir(parents=True, exist_ok=True)
-    scope = sha256(str(get_settings().database_url).encode()).hexdigest()[:16]
-    conn = sqlite3.connect(folder / (scope + ".sqlite"), timeout=30)
-    conn.row_factory = sqlite3.Row
-    try:
-        with conn:
-            conn.execute("PRAGMA secure_delete=ON")
-            conn.execute("""CREATE TABLE IF NOT EXISTS jobs(
-                id INTEGER PRIMARY KEY, uid INTEGER NOT NULL, kind TEXT NOT NULL,
-                name TEXT NOT NULL, data BLOB, state TEXT NOT NULL, detail TEXT NOT NULL)""")
-            yield conn
-    finally:
-        conn.close()
-
 
 async def handle(job):
     with SessionLocal() as db:
@@ -57,6 +33,8 @@ async def handle(job):
         roles = frozenset(get_user_roles(db, job["uid"]))
         if not user or not user.is_active or not roles.intersection(ROLES):
             raise AppError("FORBIDDEN", "账户已无导入权限", status_code=403)
+        if job["kind"] == "bank_statement" and not roles.intersection(FINANCE_ROLES):
+            raise AppError("FORBIDDEN", "账户已无财务导入权限", status_code=403)
         actor = CurrentUser(id=user.id, username=user.username, display_name=user.display_name,
                             email=user.email, roles=roles, ip_address=None)
         storage = get_storage()
@@ -75,60 +53,12 @@ async def handle(job):
 
 
 def work(stop):
-    folder = Path.home() / ".workos" / "import-queue"
-    folder.mkdir(parents=True, exist_ok=True)
-    with (folder / "worker.lock").open("a+b") as lock:
-        while not stop.is_set():
-            try:
-                if os.name == "nt":
-                    import msvcrt
-                    lock.seek(0)
-                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                stop.wait(3)
-                continue
-            return drain(stop)
-
-
-def drain(stop):
-    try:
-        with queue() as conn:
-            conn.execute("UPDATE jobs SET state='queued' WHERE state='running'")
-    except Exception:
-        logging.exception("Import queue startup recovery failed")
-    while not stop.is_set():
-        try:
-            with queue() as conn:
-                job = conn.execute(
-                    "UPDATE jobs SET state='running' WHERE id = (SELECT id FROM jobs WHERE state='queued' ORDER BY id LIMIT 1) AND state='queued' RETURNING *"
-                ).fetchone()
-            if not job:
-                signal.wait(5)
-                signal.clear()
-                continue
-            try:
-                detail = asyncio.run(handle(job))
-                state = "done"
-            except AppError as exc:
-                state, detail = "error", exc.message
-            except Exception:
-                logging.exception("Background import failed")
-                state, detail = "error", "处理未完成，请核对原始凭证中心后重试"
-            with queue() as conn:
-                conn.execute("UPDATE jobs SET state=?,detail=?,data=NULL WHERE id=?",
-                             (state, detail, job["id"]))
-        except Exception:
-            logging.exception("Import queue unavailable")
-            stop.wait(5)
+    import_jobs.worker(stop, signal, "import", handle)
 
 
 @router.post("/{kind}", status_code=202)
 def submit(kind: Literal["bank_statement", "sales_ledger"],
-           files: list[UploadFile] = File(...), actor: CurrentUser = Depends(require_roles(*ROLES)),
-           _: None = Depends(require_local_queue)):
+           files: list[UploadFile] = File(...), actor: CurrentUser = Depends(require_roles(*ROLES))):
     if kind == "bank_statement" and not actor.roles.intersection(FINANCE_ROLES):
         raise AppError("FORBIDDEN", "当前角色无权导入银行流水，请联系财务人员处理", status_code=403)
     if not files or len(files) > MAX_FILES:
@@ -136,7 +66,7 @@ def submit(kind: Literal["bank_statement", "sales_ledger"],
     limit = get_settings().evidence_max_upload_bytes
     total = 0
     ids = []
-    with queue() as conn:
+    with engine.begin() as conn:
         for file in files:
             # Reject oversized uploads before reading them into memory.
             if file.size is not None and file.size > limit:
@@ -147,42 +77,31 @@ def submit(kind: Literal["bank_statement", "sales_ledger"],
             total += len(data)
             if total > MAX_TOTAL_BYTES:
                 raise AppError("IMPORT_SCOPE", "单次提交的文件总大小超过上限，请分批上传", status_code=422)
-            ids.append(conn.execute(
-                "INSERT INTO jobs(uid,kind,name,data,state,detail) VALUES(?,?,?,?,'queued','')",
-                (actor.id, kind, file.filename, data)).lastrowid)
-    signal.set()
+            ids.append(import_jobs.enqueue(conn, "import", actor.id, kind, file.filename, data))
+    import_jobs.dispatch("import", handle, ids, signal)
     return {"ids": ids}
+
+
+@router.get("/tasks/mine")
+def my_tasks(actor: CurrentUser = Depends(require_roles(*ROLES, "auditor", "viewer"))):
+    return import_jobs.feed(actor.id, bool(actor.roles.intersection(FINANCE_ROLES + ("auditor", "viewer"))),
+                            bool(actor.roles.intersection(ROLES)))
 
 
 @router.get("/{kind}")
 def list_jobs(kind: Literal["bank_statement", "sales_ledger"],
-              actor: CurrentUser = Depends(require_roles(*ROLES)),
-              _: None = Depends(require_local_queue)):
-    with queue() as conn:
-        return [dict(row) for row in conn.execute(
-            "SELECT id,name,state,detail FROM jobs WHERE uid=? AND kind=? ORDER BY id DESC LIMIT 100",
-            (actor.id, kind))]
+              actor: CurrentUser = Depends(require_roles(*ROLES))):
+    return import_jobs.recent("import", actor.id, kind)
 
 
 @router.delete("/jobs/{job_id}")
-def delete_job(job_id: int, actor: CurrentUser = Depends(require_roles(*ROLES)),
-               _: None = Depends(require_local_queue)):
+def delete_job(job_id: int, actor: CurrentUser = Depends(require_roles(*ROLES))):
     """清理单条已完成/异常任务（处理中的不允许删）。"""
-    with queue() as conn:
-        cur = conn.execute("DELETE FROM jobs WHERE id=? AND uid=? AND state IN ('done','error')", (job_id, actor.id))
-        if cur.rowcount == 0:
-            raise AppError("JOB_NOT_FOUND", "任务不存在、无权清理或仍在处理中", status_code=404)
-    return {"deleted": 1}
+    return import_jobs.clear("import", actor.id, job_id=job_id)
 
 
 @router.delete("/{kind}")
 def clear_jobs(kind: Literal["bank_statement", "sales_ledger", "all"],
-               actor: CurrentUser = Depends(require_roles(*ROLES)),
-               _: None = Depends(require_local_queue)):
+               actor: CurrentUser = Depends(require_roles(*ROLES))):
     """清理已完成/异常任务（保留排队中和处理中的）。"""
-    with queue() as conn:
-        if kind == "all":
-            cur = conn.execute("DELETE FROM jobs WHERE uid=? AND state IN ('done','error')", (actor.id,))
-        else:
-            cur = conn.execute("DELETE FROM jobs WHERE uid=? AND kind=? AND state IN ('done','error')", (actor.id, kind))
-    return {"deleted": cur.rowcount}
+    return import_jobs.clear("import", actor.id, kind)

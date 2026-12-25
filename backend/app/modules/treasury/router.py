@@ -1029,58 +1029,29 @@ def list_tax_unbilled_cohorts(
 
 @router.post("/invoice-queue/{direction}",status_code=202)
 def submit_invoice_files(direction: Literal["input","output"], files:list[UploadFile]=File(...),
-                         entity_id:int=Form(...), db: Session = Depends(get_db),
+                         entity_id:int=Form(...),
                          storage: StorageBackend = Depends(get_storage),
                          actor:CurrentUser=Depends(require_roles(*FINANCE_WRITE_ROLES))):
-    from app.core.config import get_settings
-    if get_settings().app_env == "production":
-        if not files or len(files) > 50:
-            raise AppError("INVALID_FILE_COUNT", "单次请上传 1 至 50 份 XLSX 文件", status_code=422)
-        if storage.backend_name != "r2":
-            raise AppError("STORAGE", "未连接 R2", status_code=409)
-        results = []
-        for idx, f in enumerate(files, start=1):
-            data = f.file.read(invoice_import_service.MAX_BYTES + 1)
-            if not data or len(data) > invoice_import_service.MAX_BYTES or not (f.filename or "").lower().endswith(".xlsx"):
-                raise AppError("INVALID_FILE", "请选择非空、单份不超过30MB的 XLSX 文件", status_code=422)
-            p = invoice_import_service.preview_upload(
-                db, storage, data, f.filename or "invoice.xlsx",
-                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                entity_id, direction, actor,
-            )
-            if p["errors"]:
-                raise AppError("INVALID", "；".join(p["errors"][:3]), status_code=422)
-            if p["status"] not in ("posted", "dedup_archived"):
-                invoice_import_service.confirm(db, storage, p["batch_id"], actor)
-            results.append(idx)
-        return results
     from .invoice_queue import enqueue
+    if storage.backend_name != "r2":
+        raise AppError("STORAGE", "未连接 R2", status_code=409)
     return enqueue(files,actor.id,direction,entity_id)
 
 
 @router.get("/invoice-queue/{direction}")
 def invoice_jobs(direction: Literal["input","output"], actor:CurrentUser=Depends(require_roles(*FINANCE_READ_ROLES))):
-    from app.core.config import get_settings
-    if get_settings().app_env == "production":
-        return []
     from .invoice_queue import recent
     return recent(actor.id,direction)
 
 
 @router.delete("/invoice-queue/jobs/{job_id}")
 def delete_invoice_job(job_id: int, actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES))):
-    from app.core.config import get_settings
-    if get_settings().app_env == "production":
-        return {"deleted": 0}
     from .invoice_queue import delete_job
     return delete_job(actor.id, job_id)
 
 
 @router.delete("/invoice-queue/{direction}")
 def clear_invoice_jobs(direction: Literal["input","output"], actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES))):
-    from app.core.config import get_settings
-    if get_settings().app_env == "production":
-        return {"deleted": 0}
     from .invoice_queue import clear
     return clear(actor.id, direction)
 

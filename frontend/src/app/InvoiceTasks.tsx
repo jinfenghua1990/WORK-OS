@@ -4,12 +4,12 @@ export async function queueRequest(direction:string,options:RequestInit={}){
   return fetch("/api/v1/treasury/invoice-queue/"+direction,{...options,credentials:"include"});
 }
 
-export function isLocalQueueAvailable() {
-  return ["127.0.0.1", "localhost"].includes(location.hostname) && location.port === "8086";
+export function isSharedQueueAvailable() {
+  return location.protocol === "https:" || location.protocol === "http:";
 }
 
 export async function importQueueRequest(kind:"bank_statement"|"sales_ledger"|`jobs/${number}`,options:RequestInit={}){
-  if(!isLocalQueueAvailable())
+  if(!isSharedQueueAvailable())
     throw new Error("当前环境尚未配置后台导入");
   return fetch("/api/v1/import-queue/"+kind,{...options,credentials:"include"});
 }
@@ -26,7 +26,7 @@ export async function submitImportFiles(kind:"bank_statement"|"sales_ledger",fil
 type StructuredKind="item_archive"|"warehouse_archive"|"purchase_inbound"|"original";
 const structuredNames:Record<StructuredKind,string>={item_archive:"货品档案",warehouse_archive:"仓库档案",purchase_inbound:"采购入库",original:"原始凭证"};
 async function structuredRequest(kind:StructuredKind|"all"|`jobs/${number}`,options:RequestInit={}){
-  if(!isLocalQueueAvailable())
+  if(!isSharedQueueAvailable())
     throw new Error("当前环境尚未配置后台导入");
   return fetch("/api/v1/structured-import/"+kind,{...options,credentials:"include"});
 }
@@ -73,58 +73,20 @@ export default function InvoiceTasks({finance}:{finance:boolean}){
      if(!active)return;
      if(document.visibilityState==="hidden"){ schedule(); return; }
      try{
-       const localOk=isLocalQueueAvailable();
-       const steps: Array<[() => Promise<Job[]>, string[]]> = [];
-       if(finance){
-         steps.push([async()=>{
-           const response=await queueRequest("input");
-           if(!response.ok)throw Error();
-           return (await response.json() as Job[]).map((j):Job=>({...j,kind:"取得发票",_grp:"invoice",_key:"input"}));
-         }, ["取得发票"]]);
-         steps.push([async()=>{
-           const response=await queueRequest("output");
-           if(!response.ok)throw Error();
-           return (await response.json() as Job[]).map((j):Job=>({...j,kind:"开具发票",_grp:"invoice",_key:"output"}));
-         }, ["开具发票"]]);
-       } else {
-         steps.push([async()=>[], ["取得发票"]], [async()=>[], ["开具发票"]]);
-       }
-       if(localOk){
-         for (const [kind, label] of [["bank_statement", "银行流水"], ["sales_ledger", "销售单"]] as const) {
-           steps.push([async()=>{
-             const response=await importQueueRequest(kind);
-             if(!response.ok)throw Error();
-             return (await response.json() as Job[]).map((j):Job=>({...j,kind:label,_grp:"import",_key:kind}));
-           }, [label]]);
-         }
-         steps.push([async()=>{
-           const response=await structuredRequest("all");
-           if(!response.ok)throw Error();
-           return (await response.json() as Array<Job&{kind:StructuredKind}>)
-             .map((j):Job=>({...j,kind:structuredNames[j.kind]??j.kind,_grp:"structured",_key:j.kind}));
-         }, Object.values(structuredNames)]);
-       } else {
-         steps.push([async()=>[], ["取得发票"]], [async()=>[], ["开具发票"]], [async()=>[], ["银行流水"]], [async()=>[], ["销售单"]], [async()=>[], Object.values(structuredNames)]);
-       }
-       const results: PromiseSettledResult<Job[]>[] = [];
-       for(const [run] of steps){
-         if(!active)return;
-         try{results.push({status:"fulfilled",value:await run()})}
-         catch(error){results.push({status:"rejected",reason:error})}
-       }
+       const response=await fetch("/api/v1/import-queue/tasks/mine",{credentials:"include",cache:"no-store"});
+       if(!response.ok)throw Error();
+       const rows=await response.json() as Array<Job & {family:Job["_grp"]}>;
        if(!active)return;
-       const groups=results.filter((r):r is PromiseFulfilledResult<Job[]>=>r.status==="fulfilled").map(r=>r.value);
-       const names=steps.map(([,labels])=>labels);
-       const refreshed=new Set(results.flatMap((r,i)=>r.status==="fulfilled"?names[i]:[]));
-       if(groups.length)setJobs(old=>[...old.filter(j=>!refreshed.has(j.kind)),...groups.flat()].sort((a,b)=>b.id-a.id));
-       setOffline(results.some(r=>r.status==="rejected"));
-       if(groups.length===results.length&&pending&&!groups.flat().some(j=>["running","queued"].includes(j.state)))window.dispatchEvent(new Event("invoice:finished"));
+       const names:Record<string,string>={...structuredNames,input:"取得发票",output:"开具发票",bank_statement:"银行流水",sales_ledger:"销售单"};
+       setJobs(rows.map(j=>({...j,_grp:j.family,_key:j.kind,kind:names[j.kind]??j.kind})));
+       setOffline(false);
+       if(pending&&!rows.some(j=>["running","queued"].includes(j.state)))window.dispatchEvent(new Event("invoice:finished"));
      }catch{if(active)setOffline(true)}
      schedule();
    }
    function schedule(){
      clearTimer();
-     if(active)timer=window.setTimeout(()=>{timer=0;void check()},pending||open?15000:45000);
+     if(active)timer=window.setTimeout(()=>{timer=0;void check()},pending||open?4000:30000);
    }
    const onVisibility=()=>{
      if(document.visibilityState==="visible"){clearTimer();void check()}
@@ -148,7 +110,7 @@ export default function InvoiceTasks({finance}:{finance:boolean}){
    if(finance){
      calls.push(queueRequest("input",{method:"DELETE"}),queueRequest("output",{method:"DELETE"}));
    }
-   if(isLocalQueueAvailable()){
+   if(isSharedQueueAvailable()){
      calls.push(
        importQueueRequest("bank_statement",{method:"DELETE"}),
        importQueueRequest("sales_ledger",{method:"DELETE"}),

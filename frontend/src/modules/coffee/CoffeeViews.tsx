@@ -27,7 +27,7 @@ import { receivingId } from "./logicalWarehouse";
 import { emptyWarehouseProfile, readWarehouseProfile, writeWarehouseProfile } from "./warehouseProfile";
 import { ConfigurableTable } from "../../shared/components/ConfigurableTable";
 import { FileDropZone, FileUploadButton } from "../../shared/components/FileUpload";
-import { isLocalQueueAvailable, submitImportFiles, submitStructuredImport } from "../../app/InvoiceTasks";
+import { isSharedQueueAvailable, submitImportFiles, submitStructuredImport } from "../../app/InvoiceTasks";
 
 interface CoffeePageProps {
   currentUser: UserProfile;
@@ -201,7 +201,7 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport, cur
     setBusy(true);setImportError("");
     try {
       if (confirm) {
-        if (isLocalQueueAvailable()) {
+        if (isSharedQueueAvailable()) {
           await submitStructuredImport("item_archive", importFiles, { entity_id: entityId, item_type: importType, uom_code: importUom });
           onNotify("后台已接收货品档案，可在顶部查看结果");
           setImportOpen(false);
@@ -543,7 +543,7 @@ export function CoffeeWarehouseArchivePage({ onNotify, initialImport }: CoffeePa
     setBusy(true); setImportError("");
     try {
       if (confirm) {
-        if (isLocalQueueAvailable()) {
+        if (isSharedQueueAvailable()) {
           await submitStructuredImport("warehouse_archive", importFiles, { entity_id: entityId });
           onNotify("后台已接收仓库档案，可在顶部查看结果");
           setImportOpen(false);
@@ -991,7 +991,7 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
         <div className="wos-header-actions">
           {currentUser.roles.some(r=>["owner","finance_approver","finance_clerk","ops_clerk"].includes(r))&&
             <FileUploadButton primary multiple accept=".xlsx,.csv" title="导入销售单明细账" onFiles={async files=>{
-              if (isLocalQueueAvailable()) {
+              if (isSharedQueueAvailable()) {
                 await submitImportFiles("sales_ledger",files);
                 onNotify("后台已接收销售单，可在顶部查看处理状态");
                 return;
