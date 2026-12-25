@@ -48,15 +48,54 @@ def _call_with_backoff(fn, *, retries: int = 2, base_delay: float = 2.0):
     raise last_exc
 
 
-def select_target_periods(periods: list[dict], *, months: int) -> list[dict]:
-    """Return periods sorted newest-first; months<=0 returns all periods (oldest-first for backfill)."""
+def _period_ym(period: dict) -> str:
+    return f"{int(period.get('year') or 0):04d}-{int(period.get('month') or 0):02d}"
+
+
+def select_target_periods(
+    periods: list[dict],
+    *,
+    months: int = 2,
+    start_ym: str | None = None,
+    end_ym: str | None = None,
+    synced_yms: set[str] | None = None,
+    max_periods: int | None = None,
+) -> tuple[list[dict], int]:
+    """Select target periods sorted oldest-first.
+
+    - When `end_ym` or `start_ym` is provided: filters by [start_ym, end_ym].
+      If `start_ym` is omitted and `synced_yms` is provided, skips already-synced
+      historical periods while always re-checking the latest 2 periods <= end_ym.
+    - Otherwise: `months <= 0` returns all periods; `months > 0` returns latest `months`.
+    Returns `(selected_periods, remaining_skipped_by_cap)`.
+    """
     ordered = sorted(
         periods,
         key=lambda p: (int(p.get("year") or 0), int(p.get("month") or 0), int(p.get("id") or 0)),
     )
-    if months <= 0:
-        return ordered
-    return ordered[-months:]
+    if start_ym or end_ym:
+        filtered = [
+            p for p in ordered
+            if (not start_ym or _period_ym(p) >= start_ym)
+            and (not end_ym or _period_ym(p) <= end_ym)
+        ]
+        if not start_ym and synced_yms:
+            always_recheck = {_period_ym(p) for p in filtered[-2:]}
+            filtered = [
+                p for p in filtered
+                if _period_ym(p) in always_recheck or _period_ym(p) not in synced_yms
+            ]
+    elif months <= 0:
+        filtered = ordered
+    else:
+        filtered = ordered[-months:]
+
+    remaining = 0
+    if max_periods and max_periods > 0 and len(filtered) > max_periods:
+        remaining = len(filtered) - max_periods
+        # Prioritize newest periods up to the cap so the user gets latest data first.
+        filtered = filtered[-max_periods:]
+    return filtered, remaining
 
 
 def sync_recent_periods(
@@ -66,21 +105,55 @@ def sync_recent_periods(
     actor: CurrentUser,
     *,
     months: int = 2,
+    start_ym: str | None = None,
+    end_ym: str | None = None,
+    max_periods: int | None = None,
     directions: tuple[Literal["input", "output"], ...] = ("input", "output"),
     delay_seconds: float = 0.6,
     dry_run: bool = False,
     trigger: str = "scheduled",
 ) -> dict:
-    """Sync verified new invoices across the latest `months` periods (or all if months<=0)."""
+    """Sync verified new invoices across latest `months` or up to `end_ym` (all if months<=0)."""
     all_periods = _call_with_backoff(lambda: lemon_read.read_finance(entity))
-    targets = select_target_periods(all_periods, months=months)
+    ordered_all = sorted(
+        all_periods,
+        key=lambda p: (int(p.get("year") or 0), int(p.get("month") or 0), int(p.get("id") or 0)),
+    )
+    latest_cloud_ym = _period_ym(ordered_all[-1]) if ordered_all else None
+
+    synced_yms: set[str] | None = None
+    if end_ym and not start_ym and db is not None:
+        # Consider a period already synced only when every requested direction completed.
+        done_rows = db.execute(
+            select(TaxSyncJob.period_ym, TaxSyncJob.direction).where(
+                TaxSyncJob.entity_id == entity.id,
+                TaxSyncJob.status == "completed",
+                TaxSyncJob.direction.in_(directions),
+            )
+        ).all()
+        by_ym: dict[str, set[str]] = {}
+        for ym_val, dir_val in done_rows:
+            by_ym.setdefault(ym_val, set()).add(dir_val)
+        needed = set(directions)
+        synced_yms = {ym_val for ym_val, dirs in by_ym.items() if needed.issubset(dirs)}
+
+    targets, remaining_periods = select_target_periods(
+        ordered_all,
+        months=months,
+        start_ym=start_ym,
+        end_ym=end_ym,
+        synced_yms=synced_yms,
+        max_periods=max_periods,
+    )
 
     summary = {
         "entity_id": entity.id,
         "entity_name": entity.name,
         "trigger": trigger,
         "dry_run": dry_run,
+        "latest_cloud_period_ym": latest_cloud_ym,
         "periods_checked": len(targets),
+        "remaining_periods": remaining_periods,
         "imported_count": 0,
         "duplicate_count": 0,
         "mismatch_count": 0,

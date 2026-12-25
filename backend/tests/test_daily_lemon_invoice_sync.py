@@ -7,12 +7,21 @@ from app.modules.tax_integration import lemon_read
 
 def test_select_target_periods_orders_and_slices():
     raw = [
-        {"id": 3, "year": 2026, "month": 12},
-        {"id": 1, "year": 2026, "month": 10},
-        {"id": 2, "year": 2026, "month": 11},
+        {"id": 4, "year": 2026, "month": 12},
+        {"id": 1, "year": 2026, "month": 9},
+        {"id": 3, "year": 2026, "month": 11},
+        {"id": 2, "year": 2026, "month": 10},
     ]
-    assert [p["id"] for p in mod.select_target_periods(raw, months=2)] == [2, 3]
-    assert [p["id"] for p in mod.select_target_periods(raw, months=0)] == [1, 2, 3]
+    latest, rem = mod.select_target_periods(raw, months=2)
+    assert [p["id"] for p in latest] == [3, 4] and rem == 0
+    all_p, rem = mod.select_target_periods(raw, months=0)
+    assert [p["id"] for p in all_p] == [1, 2, 3, 4] and rem == 0
+    # Until mode skips already-synced older periods while always re-checking latest 2 <= end_ym
+    until_p, rem = mod.select_target_periods(raw, end_ym="2026-11", synced_yms={"2026-09", "2026-10"})
+    assert [p["id"] for p in until_p] == [2, 3] and rem == 0
+    # Explicit start_ym..end_ym range
+    range_p, rem = mod.select_target_periods(raw, start_ym="2026-09", end_ym="2026-10")
+    assert [p["id"] for p in range_p] == [1, 2] and rem == 0
 
 
 def test_query_all_pages_paginates_without_truncation(monkeypatch):

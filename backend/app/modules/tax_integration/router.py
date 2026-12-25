@@ -78,6 +78,15 @@ def entity_check(db, entity_id):
     return entity
 
 
+@router.get("/cloud-finance/default-entity")
+def cloud_default_entity(db: Session = Depends(get_db), _: CurrentUser = Depends(require_roles(*READ))):
+    configured_id = get_settings().lemonclaw_entity_id
+    if not configured_id:
+        raise AppError("LEMON_ENTITY_NOT_CONFIGURED", "尚未配置柠檬云绑定主体", status_code=503)
+    entity = entity_check(db, configured_id)
+    return {"id": entity.id, "name": entity.name}
+
+
 @router.get("/cloud-finance/periods")
 def cloud_periods(entity_id: int, db: Session = Depends(get_db), _: CurrentUser = Depends(require_roles(*READ))):
     return read_finance(entity_check(db, entity_id))
@@ -299,7 +308,10 @@ def cloud_invoice_sync_confirm(payload: CloudInvoiceSyncConfirm, db: Session = D
 
 class CloudInvoiceRecentSyncRequest(BaseModel):
     entity_id: int
+    mode: Literal["latest", "until"] = "latest"
     months: int = Field(default=2, ge=1, le=12)
+    start_ym: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}$")
+    end_ym: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}$")
     direction: Literal["both", "input", "output"] = "both"
     confirmed: bool = False
 
@@ -339,6 +351,10 @@ def cloud_invoice_sync_recent(
 ):
     if not payload.confirmed:
         raise AppError("CONFIRM_REQUIRED", "请先确认同步操作", status_code=422)
+    if payload.mode == "until" and not payload.end_ym:
+        raise AppError("END_MONTH_REQUIRED", "请选择截止月份", status_code=422)
+    if payload.start_ym and payload.end_ym and payload.start_ym > payload.end_ym:
+        raise AppError("INVALID_MONTH_RANGE", "起始月份不能晚于截止月份", status_code=422)
     entity = entity_check(db, payload.entity_id)
     directions: tuple[Literal["input", "output"], ...] = (
         ("input", "output") if payload.direction == "both" else (payload.direction,)
@@ -349,10 +365,13 @@ def cloud_invoice_sync_recent(
         entity,
         actor,
         months=payload.months,
+        start_ym=payload.start_ym if payload.mode == "until" else None,
+        end_ym=payload.end_ym if payload.mode == "until" else None,
+        max_periods=12 if payload.mode == "until" else None,
         directions=directions,
-        delay_seconds=0.5,
+        delay_seconds=0.4,
         dry_run=False,
-        trigger="manual_recent",
+        trigger=f"manual_{payload.mode}",
     )
 
 
