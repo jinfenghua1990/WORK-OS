@@ -333,7 +333,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
 
     # Expose only provider read endpoints until the local workflow migrations are deployed.
     tax_read_router = APIRouter()
-    allowed_tax_reads = {"/api/v1/tax-integration/cloud-finance/subject-mapping-preview",
+    allowed_tax_reads = {"/api/v1/tax-integration/cloud-finance/default-entity",
+                         "/api/v1/tax-integration/cloud-finance/subject-mapping-preview",
                          "/api/v1/tax-integration/cloud-finance/periods",
                          "/api/v1/tax-integration/cloud-finance/trial-balance",
                          "/api/v1/tax-integration/cloud-finance/reports/{kind}",

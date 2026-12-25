@@ -39,15 +39,21 @@ const round2 = (n: number) => Math.round(n * 100) / 100;
 const money = (n: number) => n.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
 function buildOrders(receipts: DirectGoodsReceiptDTO[]): PurchaseOrder[] {
-  const map = new Map<number, PurchaseOrder>();
+  const map = new Map<number, PurchaseOrder & { hasSummaryCost: boolean }>();
   for (const r of receipts) {
     if (!r.purchase_source_id) continue;
     const lineTotal = r.lines.reduce((total, line) => total + Number(line.line_cost_total || 0), 0);
-    const cost = round2(Number(r.finance_summary?.purchase_cost_amount ?? lineTotal));
+    const hasSummaryCost = r.finance_summary?.purchase_cost_amount != null;
+    const cost = round2(Number(hasSummaryCost ? r.finance_summary!.purchase_cost_amount : lineTotal));
     const linked = round2(Number(r.finance_summary?.invoice_amount ?? 0));
     const existing = map.get(r.purchase_source_id);
     if (existing) {
-      existing.purchaseCost = Math.max(existing.purchaseCost, cost);
+      if (hasSummaryCost) {
+        existing.purchaseCost = Math.max(existing.hasSummaryCost ? existing.purchaseCost : 0, cost);
+        existing.hasSummaryCost = true;
+      } else if (!existing.hasSummaryCost) {
+        existing.purchaseCost = round2(existing.purchaseCost + lineTotal);
+      }
       existing.linkedInvoice = Math.max(existing.linkedInvoice, linked);
       existing.remaining = Math.max(0, round2(existing.purchaseCost - existing.linkedInvoice));
       if (!existing.supplier) existing.supplier = (r.supplier_name || "").trim();
@@ -61,13 +67,16 @@ function buildOrders(receipts: DirectGoodsReceiptDTO[]): PurchaseOrder[] {
         purchaseCost: cost,
         linkedInvoice: linked,
         remaining: Math.max(0, round2(cost - linked)),
+        hasSummaryCost,
       });
     }
   }
   // 自动分配时优先满足最早的采购订单
-  return [...map.values()].sort(
-    (a, b) => (a.orderDate || "9999-12-31").localeCompare(b.orderDate || "9999-12-31") || a.orderNo.localeCompare(b.orderNo),
-  );
+  return [...map.values()]
+    .map(({ hasSummaryCost: _, ...order }) => order)
+    .sort(
+      (a, b) => (a.orderDate || "9999-12-31").localeCompare(b.orderDate || "9999-12-31") || a.orderNo.localeCompare(b.orderNo),
+    );
 }
 
 export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved }: {
@@ -290,9 +299,25 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved }
       });
       setOrders(nextOrders);
       setResults(outcomes);
-      setSelectedIds([]);
-      setAmounts({});
       const anyOk = outcomes.some((o) => o.ok);
+      const failedPairs = pairs.filter((_, idx) => !outcomes[idx]?.ok);
+      if (failedPairs.length === 0) {
+        setSelectedIds([]);
+        setAmounts({});
+      } else {
+        const retryAmounts: Record<number, string> = {};
+        const retryInvoiceIds = new Set<number>();
+        const failedCentsByOrder = new Map<number, number>();
+        for (const p of failedPairs) {
+          failedCentsByOrder.set(p.order.sourceId, (failedCentsByOrder.get(p.order.sourceId) ?? 0) + p.cents);
+          retryInvoiceIds.add(p.invoice.id);
+        }
+        for (const [sid, cents] of failedCentsByOrder.entries()) {
+          retryAmounts[sid] = (cents / 100).toFixed(2);
+        }
+        setSelectedIds(selectedIds.filter((id) => retryInvoiceIds.has(id)));
+        setAmounts(retryAmounts);
+      }
       if (anyOk) {
         notifyCoffeeInvoiceLinksChanged();
         onSaved();

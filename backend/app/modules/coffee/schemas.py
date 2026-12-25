@@ -69,6 +69,17 @@ class ItemCreateRequest(StrictDecimalModel):
         return parse_decimal(v, field_name="item_decimal")
 
 
+class ItemWarehouseSelection(StrictDecimalModel):
+    id: int
+    updated_at: datetime
+
+
+class BulkItemWarehouseRequest(StrictDecimalModel):
+    entity_id: int
+    warehouse_id: int
+    items: list[ItemWarehouseSelection] = Field(min_length=1, max_length=1000)
+
+
 class ItemEditRequest(StrictDecimalModel):
     logical_warehouse_id: int | None = None
     entity_id: int
@@ -444,6 +455,16 @@ class SalesOrderCreateRequest(StrictDecimalModel):
         return parse_decimal(v, field_name="total_paid_amount")
 
 
+class SalesWarehouseStockOut(StrictDecimalModel):
+    warehouse_id: int
+    warehouse_name: str
+    sellable: bool
+    purchase_in_qty: str
+    outbound_qty: str
+    on_hand_qty: str
+    available_qty: str
+
+
 class SalesOrderLineOut(StrictDecimalModel):
     id: int
     line_no: int
@@ -460,6 +481,11 @@ class SalesOrderLineOut(StrictDecimalModel):
     gross_profit: str | None = None
     gross_margin: str | None = None
     outbound_details: list[dict] = Field(default_factory=list)
+    stock_warehouse_id: int | None = None
+    stock_warehouse_name: str | None = None
+    available_qty: str | None = None
+    sellable_total_qty: str | None = None
+    warehouse_stock: list[SalesWarehouseStockOut] = Field(default_factory=list)
 
 
 class SalesDispatchOut(StrictDecimalModel):
@@ -481,6 +507,7 @@ class SalesDispatchOut(StrictDecimalModel):
 
 class SalesOrderLedgerOut(StrictDecimalModel):
     source_fields: dict = Field(default_factory=dict)
+    dispatch_warehouse_id: int | None = None
     id: int
     entity_id: int
     order_no: str

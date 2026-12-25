@@ -289,7 +289,7 @@ export function CoffeePurchaseReceiptsPage({
   const [platformCode, setPlatformCode] = useState<string>();
   const [warehouseId, setWarehouseId] = useState<number>();
   const [invType, setInvType] = useState<string | undefined>(inventoryType ?? "finished");
-  const [statusFilter, setStatusFilter] = useState<string | undefined>(mode === "records" ? "posted" : undefined);
+  const [statusFilter, setStatusFilter] = useState<string | undefined>(undefined);
   const [finFilter, setFinFilter] = useState<string>();
   const [search, setSearch] = useState("");
   const [kw, setKw] = useState("");
@@ -398,6 +398,21 @@ export function CoffeePurchaseReceiptsPage({
   const [impPreview, setImpPreview] = useState<ErpReceiptImportResultDTO | null>(null);
   const [impBusy, setImpBusy] = useState(false);
   const [impError, setImpError] = useState("");
+
+  // Warehouse selection must remain available even before items have warehouse mappings.
+  const importWarehouses = warehouses.filter(w => w.is_active && w.entity_id === entityId);
+  const [impAttempted, setImpAttempted] = useState(false);
+  const validateImport = (preview: boolean) => {
+    setImpAttempted(true);
+    if (!entityId) { setImpError("请先选择经营主体"); return false; }
+    if (!impWh || !importWarehouses.some(w => w.id === impWh)) {
+      setImpError("请选择已启用的收货仓库"); return false;
+    }
+    if (!impFiles.length) { setImpError("请先选择导入文件"); return false; }
+    if (preview && impFiles.length !== 1) { setImpError("预览请选择一份文件"); return false; }
+    setImpError("");
+    return true;
+  };
 
   useEffect(() => {
     Promise.all([l1Api.entities(), coffeeReceiptApi.platforms()])
@@ -711,7 +726,15 @@ export function CoffeePurchaseReceiptsPage({
       onNotify(`入库单 ${res.receipt_no} 已冲销并退回草稿`);
       setRevTarget(null);
       setRevReason("");
-      await loadList();
+      // The returned receipt is a draft. Clear unrelated filters and locate it directly.
+      setStatusFilter("draft");
+      setPlatformCode(undefined);
+      setWarehouseId(undefined);
+      setFinFilter(undefined);
+      setDateRange(null);
+      setKw(res.receipt_no);
+      setSearch(res.receipt_no);
+      setPage(1);
       if (detailRow?.id === res.id) void openDetail(res);
     } catch (e) {
       onNotify(e instanceof Error ? e.message : "冲销失败");
@@ -1099,6 +1122,7 @@ export function CoffeePurchaseReceiptsPage({
                   setImpItemType(invType==="consumable"?"consumable":"finished");
                   setImpAutoConfirm(false);
                   setImpError("");
+                  setImpAttempted(false);
                   setImpOpen(true);
                 }}
               >
@@ -1537,8 +1561,8 @@ export function CoffeePurchaseReceiptsPage({
         footer={
           <Space>
             <Button disabled={impBusy} onClick={() => setImpOpen(false)}>关闭</Button>
-            <Button disabled={impFiles.length!==1||!entityId||!impWh||impBusy} onClick={async()=>{
-              if(!entityId||!impWh||impFiles.length!==1)return;
+            <Button disabled={impBusy} onClick={async()=>{
+              if(!validateImport(true)||!entityId||!impWh)return;
               setImpBusy(true);setImpError("");
               try{
                 setImpPreview(await importErpGoodsReceipts({entity_id:entityId,warehouse_id:impWh,
@@ -1547,9 +1571,9 @@ export function CoffeePurchaseReceiptsPage({
               }catch(e){setImpError(e instanceof Error?e.message:"解析失败")}
               finally{setImpBusy(false)}
             }}>预览单份文件</Button>
-            <Button type="primary" loading={impBusy} disabled={!entityId||!impWh||!impFiles.length}
+            <Button type="primary" loading={impBusy} disabled={impBusy}
               onClick={async()=>{
-                if(!entityId||!impWh||!impFiles.length)return;
+                if(!validateImport(false)||!entityId||!impWh)return;
                 setImpBusy(true);setImpError("");
                 try{
                   if (isLocalQueueAvailable()) {
@@ -1584,8 +1608,9 @@ export function CoffeePurchaseReceiptsPage({
           type="info"
           showIcon
           style={{ marginBottom: 12 }}
-          message="可批量选择文件并提交后台处理。提交后自动归档和校验；勾选自动确认才会增加库存。单份文件可先预览。"
+          message="可批量选择文件并提交后台处理。未设置逻辑仓的货品将在导入时关联至所选仓库；已关联其他仓库的货品会提示冲突。勾选自动确认才会增加库存。单份文件可先预览。"
         />
+        {impError && <Alert type="error" showIcon message={impError} style={{marginBottom:12}} />}
         <Space wrap style={{ marginBottom: 12 }}>
           <Select disabled={impBusy} value={impItemType} style={{width:150}} onChange={v=>{setImpItemType(v);setImpWh(uniqueWarehouse(v));setImpPreview(null);}} options={[{value:"finished",label:"正品采购"},{value:"consumable",label:"耗材采购"}]}/>
           <Select
@@ -1593,8 +1618,10 @@ export function CoffeePurchaseReceiptsPage({
             disabled={impBusy}
             placeholder="选择收货仓库（必填）"
             value={impWh}
-            options={eligibleWarehouses(impItemType).map(w=>({value:w.id,label:w.name}))}
-            onChange={v=>{setImpWh(v);setImpPreview(null);}}
+            status={impAttempted && !impWh ? "error" : undefined}
+            notFoundContent="当前主体没有已启用的仓库，请先维护仓库档案"
+            options={importWarehouses.map(w=>({value:w.id,label:w.name}))}
+            onChange={v=>{setImpWh(v);setImpPreview(null);setImpError("");setImpAttempted(false);}}
           />
           {impItemType === "finished" && impAutoConfirm && <Select aria-label="耗材扣减仓" allowClear disabled={impBusy}
             style={{ width: 220 }} value={importPackagingWh} options={packagingWarehouseOptions}
@@ -1603,14 +1630,15 @@ export function CoffeePurchaseReceiptsPage({
             导入后自动确认入库（按实收数量增加库存）
           </Checkbox>
         </Space>
+        {entityId && importWarehouses.length===0 && <Alert type="warning" showIcon
+          message="当前主体没有已启用的仓库，请先维护仓库档案。" style={{marginBottom:12}} />}
         <FileDropZone multiple accept=".csv,.xlsx" disabled={impBusy} files={impFiles} onFiles={files => {
-          setImpFiles(files);setImpPreview(null);setImpError("");
-          if(files.length===1&&/耗材/.test(files[0].name)){setImpItemType("consumable");setImpWh(uniqueWarehouse("consumable"));}
-          else if(files.length===1&&/正品|货品/.test(files[0].name)){setImpItemType("finished");setImpWh(uniqueWarehouse("finished"));}
+          setImpFiles(files);setImpPreview(null);setImpError("");setImpAttempted(false);
+          if(files.length===1&&/耗材/.test(files[0].name)){setImpItemType("consumable");if(impItemType!=="consumable"||!impWh)setImpWh(uniqueWarehouse("consumable"));}
+          else if(files.length===1&&/正品|货品/.test(files[0].name)){setImpItemType("finished");if(impItemType!=="finished"||!impWh)setImpWh(uniqueWarehouse("finished"));}
         }}/>
 
         {impBusy && <Alert type="info" showIcon message="正在归档原件或解析处理，请稍候。" style={{marginTop:12}} />}
-        {impError && <Alert type="error" showIcon message={impError} style={{marginTop:12}} />}
         {impPreview && (
           <>
             <Space style={{ marginBottom: 8 }}>

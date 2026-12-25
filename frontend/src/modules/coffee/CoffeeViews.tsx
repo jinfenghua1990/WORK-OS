@@ -21,6 +21,7 @@ import {
   type SalesOrderLedgerDTO,
   type WarehouseDTO,
   type InventoryBalanceRowDTO,
+  type SalesOrderLineDTO,
 } from "../../shared/api/coffee";
 import { receivingId } from "./logicalWarehouse";
 import { emptyWarehouseProfile, readWarehouseProfile, writeWarehouseProfile } from "./warehouseProfile";
@@ -75,6 +76,29 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport, cur
   const [editing,setEditing] = useState<CoffeeItemDTO|null>(null);
   const [draft,setDraft] = useState<Record<string,string>>({});
   const [editError,setEditError] = useState("");
+  const [selectedItemIds,setSelectedItemIds] = useState<Array<string|number>>([]);
+  const [bulkWarehouseOpen,setBulkWarehouseOpen] = useState(false);
+  const [bulkWarehouse,setBulkWarehouse] = useState<number>();
+  const [bulkError,setBulkError] = useState("");
+  async function saveBulkWarehouse() {
+    if (busy) return;
+    const selected = items.filter(i=>selectedItemIds.includes(i.id));
+    if (!selected.length) { setBulkError("请先勾选货品"); return; }
+    if (!locationOptions.some(w=>w.value===bulkWarehouse)) { setBulkError("请选择当前主体已启用的逻辑仓"); return; }
+    setBusy(true); setBulkError("");
+    try {
+      if (selected.some(i=>!i.updated_at)) throw new Error("档案版本缺失，请刷新后重试");
+      const result=await coffeeApi.bulkItemWarehouse({
+        entity_id:entityId, warehouse_id:bulkWarehouse,
+        items:selected.map(i=>({id:i.id,updated_at:i.updated_at})),
+      });
+      const byId=new Map(result.items.map(i=>[i.id,i]));
+      setItems(prev=>prev.map(i=>byId.has(i.id)?{...i,...byId.get(i.id)!}:i));
+      setSelectedItemIds([]); setBulkWarehouseOpen(false); setBulkWarehouse(undefined);
+      onNotify("已批量设置 "+result.items.length+" 条档案的逻辑仓");
+    } catch(e) { setBulkError(e instanceof Error?e.message:"批量设置失败，请刷新后重试"); }
+    finally { setBusy(false); }
+  }
   const canEdit = currentUser.roles.some(r=>["owner","finance_approver","finance_clerk","ops_clerk"].includes(r));
   const draftKey = (i:CoffeeItemDTO)=>`coffee-draft:${currentUser.id}:${i.entity_id}:${i.id}`;
   const archiveValues = (i:CoffeeItemDTO):Record<string,string>=>{
@@ -275,11 +299,18 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport, cur
       )}
 
       <div className="card">
-            <Tabs className="item-archive-tabs" size="small" tabBarExtraContent={<div ref={setArchiveSettings} />} activeKey={archiveTab} onChange={v=>setArchiveTab(v==="consumable"?"consumable":"goods")} items={[
+            <Tabs className="item-archive-tabs" size="small" tabBarExtraContent={<div ref={setArchiveSettings} />} activeKey={archiveTab} onChange={v=>{setArchiveTab(v==="consumable"?"consumable":"goods");setSelectedItemIds([]);}} items={[
               {key:"goods",label:"货品 ("+items.filter(i=>i.item_type!=="consumable").length+")"},
               {key:"consumable",label:"耗材 ("+items.filter(i=>i.item_type==="consumable").length+")"}
             ]}/>
+            {canEdit && <div style={{display:"flex",gap:12,alignItems:"center",padding:"8px 12px"}}>
+              <Button disabled={!selectedItemIds.length||busy} onClick={()=>{setBulkError("");setBulkWarehouse(undefined);setBulkWarehouseOpen(true);}}>批量设置逻辑仓</Button>
+              <span>已选 {selectedItemIds.length} 条</span>
+              {!!selectedItemIds.length && <Button type="link" disabled={busy} onClick={()=>setSelectedItemIds([])}>清空选择</Button>}
+            </div>}
             <ConfigurableTable
+              rowSelection={canEdit ? {selectedKeys:selectedItemIds,onChange:setSelectedItemIds,
+                getCheckboxProps:i=>({disabled:busy||!i.is_active})} : undefined}
               onRowDoubleClick={openEditor}
               settingsHost={archiveSettings}
               key={archiveTab} tableKey={"coffee_items_"+archiveTab}
@@ -301,6 +332,17 @@ export function CoffeeItemArchivePage({ onNotify, onNavigate, initialImport, cur
               ]}
             />
       </div>
+
+      <Modal centered open={bulkWarehouseOpen} title={"批量设置逻辑仓 · "+selectedItemIds.length+" 条"}
+        confirmLoading={busy} okText="确认设置" cancelText="取消" onCancel={()=>{if(!busy)setBulkWarehouseOpen(false);}}
+        onOk={()=>void saveBulkWarehouse()}>
+        <Alert type="warning" showIcon style={{marginBottom:12}}
+          message="所选档案将使用此逻辑仓。已有其他逻辑仓的档案也会被修改，请核对后确认。" />
+        <Select style={{width:"100%"}} placeholder="请选择目标逻辑仓" value={bulkWarehouse}
+          disabled={busy} options={locationOptions} onChange={v=>{setBulkWarehouse(v);setBulkError("");}}
+          notFoundContent="当前主体没有已启用的仓库" />
+        {bulkError && <Alert type="error" showIcon message={bulkError} style={{marginTop:12}} />}
+      </Modal>
 
       <Modal centered width={720} open={!!editing} title={"编辑"+(draft.类型??"")+"档案 · "+(editing?.sku_code??"")}
         maskClosable={false} confirmLoading={busy} onCancel={()=>{if(!busy)setEditing(null);}}
@@ -640,6 +682,39 @@ export function CoffeeWarehouseArchivePage({ onNotify, initialImport }: CoffeePa
 // ============================================================================
 const SALES_FIRST_PAGE_SIZE = 50;
 
+function salesStockAtWarehouse(line: SalesOrderLineDTO) {
+  return line.warehouse_stock?.find(row => row.warehouse_id === line.stock_warehouse_id);
+}
+
+function SalesStockBreakdown({line}: {line: SalesOrderLineDTO}) {
+  return <div style={{padding:"12px 16px"}}>
+    <strong>{line.sku_code} · 出库与库存</strong>
+    <div className="cell-sub">库存按已入账库存流水实时汇总，含调拨、盘点和冲销。可售库存仅计启用的可售仓。</div>
+    {line.warehouse_stock === undefined ? <div>库存数据尚未加载</div> : line.warehouse_stock.length ?
+      <Table size="small" rowKey="warehouse_id" pagination={false} dataSource={line.warehouse_stock} columns={[
+        {title:"仓库", dataIndex:"warehouse_name", render:(v:string, row) => v + (row.sellable ? "" : "（不可售）")},
+        {title:"采购入库", dataIndex:"purchase_in_qty", align:"right"},
+        {title:"出库合计", dataIndex:"outbound_qty", align:"right"},
+        {title:"当前结存", dataIndex:"on_hand_qty", align:"right"},
+        {title:"可售库存", dataIndex:"available_qty", align:"right"},
+      ]}/> : <div>暂无库存流水或仓库档案</div>}
+    <strong>本单出库记录</strong>
+    {line.outbound_details?.length ? line.outbound_details.map(detail=><div key={detail.movement_no} style={{marginTop:8}}>
+      {detail.date} · {detail.movement_no} · 出库 {detail.quantity}{detail.cost_error&&" · 成本异常"}
+      {detail.batches.map(batch=><div key={batch.lot_id} style={{paddingLeft:16}}>批次 #{batch.lot_id} · 入库 {batch.receipt_date ?? "—"} · 数量 {batch.quantity} · 单位成本 {batch.unit_cost} · 成本 {batch.cost}</div>)}
+    </div>) : <div className="cell-sub">暂无可追溯出库批次</div>}
+  </div>;
+}
+
+const salesStockColumns = [
+  {key:"stock_warehouse", label:"出库仓 / 档案仓", render:(line:SalesOrderLineDTO)=>line.stock_warehouse_name ?? "未指定仓库"},
+  {key:"purchase_in_qty", label:"仓库采购入库", align:"right" as const, render:(line:SalesOrderLineDTO)=>salesStockAtWarehouse(line)?.purchase_in_qty ?? "—"},
+  {key:"warehouse_outbound_qty", label:"仓库出库合计", align:"right" as const, render:(line:SalesOrderLineDTO)=>salesStockAtWarehouse(line)?.outbound_qty ?? "—"},
+  {key:"on_hand_qty", label:"仓库结存", align:"right" as const, render:(line:SalesOrderLineDTO)=>salesStockAtWarehouse(line)?.on_hand_qty ?? "—"},
+  {key:"available_qty", label:"本仓可售库存", align:"right" as const, render:(line:SalesOrderLineDTO)=>line.available_qty ?? "—"},
+  {key:"sellable_total_qty", label:"全仓可售库存", align:"right" as const, render:(line:SalesOrderLineDTO)=>line.sellable_total_qty ?? "—"},
+];
+
 export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode = false }: CoffeePageProps & { detailMode?: boolean }) {
   const canDispatch = currentUser.roles.some(r => ["owner", "finance_approver", "finance_clerk", "ops_clerk"].includes(r));
   const [entityId, setEntityId] = useState<number | undefined>(undefined);
@@ -831,6 +906,7 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
     setDispatchEntityId(order.entity_id);
     setDispatchDate(order.actual_sales_date ?? todayIso());
     await loadDispatchWarehouses(order.entity_id);
+    setDispatchWarehouse(order.dispatch_warehouse_id ?? undefined);
   };
 
   const openDispatchBatch = async (targetOrders: SalesOrderLedgerDTO[]) => {
@@ -841,6 +917,8 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
     setDispatchEntityId(pending[0].entity_id);
     setDispatchDate(todayIso());
     await loadDispatchWarehouses(pending[0].entity_id);
+    const ids = new Set(pending.map(o => o.dispatch_warehouse_id));
+    if (ids.size === 1 && pending[0].dispatch_warehouse_id) setDispatchWarehouse(pending[0].dispatch_warehouse_id);
   };
 
   const openDispatchAutoOldest = async (targetEntityId: number) => {
@@ -1007,6 +1085,7 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
             defaultPageSize={0}
             rows={pageLines}
             rowKey={({line}) => line.id}
+            onRowClick={({line}) => setExpandedLine(expandedLine===line.id ? null : line.id)}
             emptyText={loading ? "正在读取销售单明细…" : scopeReady ? "没有符合条件的销售单明细" : "读取失败，请刷新重试"}
             columns={[
               { key: "order_no", label: "ERP订单编号", render: ({order}) => <span className="mono cell-primary">{order.order_no}</span> },
@@ -1025,6 +1104,7 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
               ...lineSourceColumns.map(field => ({ key: `source_${field}`, label: field, render: ({order,line}: {order: SalesOrderLedgerDTO; line: {line_no: number}}) => sourceValue(order.id, field, line.line_no) })),
               { key: "amount_difference", label: "订单与明细差额（仅首行）", align: "right", render: ({order,first}) => first ? order.amount_difference ?? "—" : "—" },
               { key: "actual_outbound_qty", label: "实际出库数量", align: "right", render: ({line}) => line.actual_outbound_qty },
+              ...salesStockColumns.map(c=>({...c, render:({line}:{line:SalesOrderLineDTO})=>c.render(line)})),
               { key: "fifo_unit_cost", label: "出库单位成本", align: "right", render: ({line}) => line.fifo_unit_cost ?? "待核对" },
               { key: "fifo_cost_total", label: "出库成本", align: "right", render: ({line}) => line.fifo_cost_total ?? "待核对" },
               { key: "gross_profit", label: "商品毛利", align: "right", render: ({line}) => line.gross_profit ?? "待核对" },
@@ -1114,6 +1194,7 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
               { key: "line_amount", label: "实际成交金额", align: "right", render: (line) => <span className="mono-num wos-value-income">{line.line_amount}</span> },
               ...lineSourceColumns.map(field => ({ key: `source_${field}`, label: field, render: (line: {line_no: number}) => sourceValue(selectedOrder.id, field, line.line_no) })),
               { key: "actual_outbound_qty", label: "实际出库数量", align: "right", render: (line) => <span className="mono-num">{Number(line.actual_outbound_qty) > 0 ? line.actual_outbound_qty : "—"}</span> },
+              ...salesStockColumns,
               { key: "fifo_unit_cost", label: "出库单位成本", align: "right", render: (line) => line.fifo_unit_cost ?? "待出库" },
               { key: "fifo_cost_total", label: "出库成本", align: "right", render: (line) => line.fifo_cost_total ?? "待出库" },
               { key: "gross_profit", label: "商品毛利", align: "right", render: (line) => line.gross_profit ?? (Number(line.actual_outbound_qty) > 0 && Number(line.actual_outbound_qty) < Number(line.qty) ? "待全部出库" : "待核对") },
@@ -1121,9 +1202,10 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
             ]}
           />
         ) : <div style={{ padding: 24, color: "var(--text-muted)" }}>{loading ? "正在加载订单…" : "当前没有可显示的订单明细"}</div>}
-        {selectedOrder?.lines.filter(line=>line.id===expandedLine).map(line=><div key={line.id} style={{padding:"12px 16px"}}><strong>{line.sku_code} 出库及库存批次</strong>{line.outbound_details?.length ? line.outbound_details.map(detail=><div key={detail.movement_no} style={{marginTop:8}}>{detail.date} · {detail.movement_no} · 出库 {detail.quantity}{detail.cost_error&&" · 成本异常"}{detail.batches.map(batch=><div key={batch.lot_id} style={{paddingLeft:16}}>批次 #{batch.lot_id} · 入库 {batch.receipt_date ?? "—"} · 数量 {batch.quantity} · 单位成本 {batch.unit_cost} · 成本 {batch.cost}</div>)}</div>) : <div>暂无可追溯出库批次</div>}</div>)}
+        {selectedOrder?.lines.filter(line=>line.id===expandedLine).map(line=><SalesStockBreakdown key={line.id} line={line}/>)}
         </div>
       </section>}
+      {detailMode && pageLines.filter(({line})=>line.id===expandedLine).map(({line})=><section className="card" key={line.id}><SalesStockBreakdown line={line}/></section>)}
       <Modal
         title={
           dispatchModalMode === "auto_oldest"

@@ -1047,6 +1047,19 @@ def reclassify_bank_transaction(
             f"仅暂挂待分类（claimed_suspense）的流水可重新分类，当前状态 {tx.claim_status}",
             status_code=409,
         )
+    from app.modules.ledger.models import JournalEntry as _JournalEntry
+
+    orig_je_status = (
+        db.scalar(select(_JournalEntry.status).where(_JournalEntry.id == tx.journal_entry_id))
+        if tx.journal_entry_id is not None
+        else None
+    )
+    if orig_je_status != "posted":
+        raise AppError(
+            "SUSPENSE_JOURNAL_NOT_POSTED",
+            f"原暂挂凭证未处于已过账状态（当前：{orig_je_status or '缺失'}），无法执行暂挂重分类",
+            status_code=409,
+        )
     entity, base_minor = _get_entity_and_minor(db, tx.entity_id)
     ledger_service.ensure_period_open(db, tx.entity_id, tx.tx_date)
     db.execute(select(BankAccount.id).where(BankAccount.id == tx.bank_account_id)).scalar_one()
@@ -1514,6 +1527,14 @@ def create_invoice(
     return inv
 
 
+ALLOWED_TAX_CERT_TRANSITIONS: dict[str, set[str]] = {
+    "pending": {"verified_deductible", "non_deductible", "void"},
+    "verified_deductible": {"non_deductible"},
+    "non_deductible": {"verified_deductible"},
+    "void": set(),
+}
+
+
 def submit_invoice_tax_cert_change(
     db: Session,
     invoice_id: int,
@@ -1525,6 +1546,13 @@ def submit_invoice_tax_cert_change(
         raise AppError("INVOICE_NOT_FOUND", f"发票 ID {invoice_id} 不存在", status_code=404)
     if inv.tax_status == payload.to_status:
         raise AppError("TAX_STATUS_UNCHANGED", f"发票当前税务状态已为 {inv.tax_status}", status_code=409)
+    allowed_targets = ALLOWED_TAX_CERT_TRANSITIONS.get(inv.tax_status, set())
+    if payload.to_status not in allowed_targets:
+        raise AppError(
+            "INVALID_TAX_STATUS_TRANSITION",
+            f"发票税务状态不允许从 {inv.tax_status} 变更为 {payload.to_status}",
+            status_code=409,
+        )
     ledger_service.ensure_period_open(db, inv.entity_id, payload.event_date)
 
     req = ledger_service.create_approval_request(
@@ -1558,7 +1586,20 @@ def _on_approve_tax_cert_change(db: Session, req: ApprovalRequest, actor: Curren
     p = req.payload_json or {}
     event_date = date.fromisoformat(p["event_date"])
     to_status = str(p["to_status"])
+    expected_from = str(p.get("from_status") or "")
     from_status = inv.tax_status
+    if expected_from and from_status != expected_from:
+        raise AppError(
+            "TAX_STATUS_CONFLICT",
+            f"发票税务状态已变更为 {from_status}（审批申请时为 {expected_from}），请刷新后重新发起",
+            status_code=409,
+        )
+    if to_status not in ALLOWED_TAX_CERT_TRANSITIONS.get(from_status, set()):
+        raise AppError(
+            "INVALID_TAX_STATUS_TRANSITION",
+            f"发票税务状态不允许从 {from_status} 变更为 {to_status}",
+            status_code=409,
+        )
     tax_period_ym = str(p["tax_period_ym"])
     ev_id = p.get("evidence_file_id")
     note = str(p.get("note") or "")

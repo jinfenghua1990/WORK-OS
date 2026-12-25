@@ -257,6 +257,7 @@ export const coffeeApi = {
     const q = qs.toString();
     return req<CoffeeItemDTO[]>(q ? `/api/v1/coffee/items?${q}` : "/api/v1/coffee/items");
   },
+  bulkItemWarehouse: (data:object) => req<{items:Array<{id:number;logical_warehouse_id:number;updated_at:string}>}>("/api/v1/coffee/items/warehouse/bulk", {method:"POST",body:JSON.stringify(data)}),
   editItem: (id:number, data:object) => req<CoffeeItemDTO>(`/api/v1/coffee/items/${id}`, {method:"PATCH",body:JSON.stringify(data)}),
   deleteItem: (id: number, entityId: number) => req<{ok:boolean}>(`/api/v1/coffee/items/${id}?entity_id=${entityId}`, {method:"DELETE"}),
   createItem: (payload: {
@@ -409,6 +410,12 @@ export interface SalesOrderLineDTO {
   gross_profit: string | null;
   gross_margin: string | null;
   outbound_details: Array<{date: string; movement_no: string; quantity: string; cost_error: boolean; batches: Array<{lot_id: number; receipt_date: string | null; quantity: string; unit_cost: string; cost: string}>}>;
+  stock_warehouse_id?: number | null;
+  stock_warehouse_name?: string | null;
+  available_qty?: string | null;
+  sellable_total_qty?: string | null;
+  warehouse_stock?: Array<{warehouse_id:number; warehouse_name:string; sellable:boolean;
+    purchase_in_qty:string; outbound_qty:string; on_hand_qty:string; available_qty:string}>;
 }
 
 export interface SalesDispatchDTO {
@@ -430,6 +437,7 @@ export interface SalesDispatchDTO {
 
 export interface SalesOrderLedgerDTO {
   source_fields?: Record<string, string | number | null>;
+  dispatch_warehouse_id?: number | null;
   id: number;
   entity_id: number;
   order_no: string;
