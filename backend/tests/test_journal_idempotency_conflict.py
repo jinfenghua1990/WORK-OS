@@ -43,7 +43,7 @@ def ledger(monkeypatch):
     monkeypatch.setattr(ledger_service, "ensure_period_open", lambda *a, **k: None)
     monkeypatch.setattr(ledger_service, "write_audit_log", lambda *a, **k: None)
     monkeypatch.setattr(ledger_service, "_build_journal_lines_models",
-                        lambda db, *, entity, base_minor, lines_in: ([], Decimal("10"), Decimal("10")))
+                        lambda db, *, entity, base_minor, lines_in, enforce_postable: ([], Decimal("10"), Decimal("10")))
     db = MagicMock()
     db.begin_nested.return_value = _Nested()
     return db

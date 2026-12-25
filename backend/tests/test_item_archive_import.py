@@ -66,3 +66,17 @@ def test_consumable_without_barcode_uses_explicit_code():
     assert parse_items("耗材编码,耗材名称\nBOX001,包装盒\n".encode(), "items.csv", allow_missing_barcode=True) == [
         {"row": 2, "barcode": "", "name": "包装盒", "sku": "BOX001",
          "unit": "", "type_label": "", "archive_fields": {}}]
+
+
+def test_consumable_piece_alias(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from app.modules.coffee import item_import as imp
+    db = Mock()
+    monkeypatch.setattr(imp.service, "_get_entity_and_minor", lambda *_: None)
+    monkeypatch.setattr(imp.service, "_get_uom_map", lambda *_: {"pcs": 0, "box": 0})
+    db.scalars.side_effect = [[], [SimpleNamespace(name="只", code="pcs")]]
+    data = "编码,名称,单位\nHC-001,包装盒,个\nHC-002,包装袋,未知\n".encode()
+    rows = imp.import_archive(db, None, data, "items.csv", 1, "consumable", "box", False)["rows"]
+    assert (rows[0]["status"], rows[0]["uom_code"]) == ("new", "pcs")
+    assert rows[1]["status"] == "invalid"
