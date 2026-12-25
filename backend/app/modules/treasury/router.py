@@ -1039,21 +1039,33 @@ def submit_invoice_files(direction: Literal["input","output"], files:list[Upload
 
 
 @router.get("/invoice-queue/{direction}")
-def invoice_jobs(direction: Literal["input","output"], actor:CurrentUser=Depends(require_roles(*FINANCE_READ_ROLES))):
+def invoice_jobs(
+    direction: Literal["input", "output"],
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*FINANCE_READ_ROLES)),
+):
     from .invoice_queue import recent
-    return recent(actor.id,direction)
+    return recent(actor.id, direction, db=db)
 
 
 @router.delete("/invoice-queue/jobs/{job_id}")
-def delete_invoice_job(job_id: int, actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES))):
+def delete_invoice_job(
+    job_id: int,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES)),
+):
     from .invoice_queue import delete_job
-    return delete_job(actor.id, job_id)
+    return delete_job(actor.id, job_id, db=db)
 
 
 @router.delete("/invoice-queue/{direction}")
-def clear_invoice_jobs(direction: Literal["input","output"], actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES))):
+def clear_invoice_jobs(
+    direction: Literal["input", "output"],
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES)),
+):
     from .invoice_queue import clear
-    return clear(actor.id, direction)
+    return clear(actor.id, direction, db=db)
 
 class SupplementLinkRequest(BaseModel):
     invoice_id: int

@@ -9,6 +9,7 @@ Strictly complies with docs/business-rules/lemon-finance-integration.md:
 from __future__ import annotations
 
 import argparse
+import calendar
 import json
 import logging
 import time
@@ -52,6 +53,40 @@ def _period_ym(period: dict) -> str:
     return f"{int(period.get('year') or 0):04d}-{int(period.get('month') or 0):02d}"
 
 
+def _is_period_clipped_by_dates(ym: str, start_date: str | None, end_date: str | None) -> bool:
+    if not start_date and not end_date:
+        return False
+    year_s, month_s = ym.split("-")
+    last_day_num = calendar.monthrange(int(year_s), int(month_s))[1]
+    first_day = f"{ym}-01"
+    last_day = f"{ym}-{last_day_num:02d}"
+    return bool((start_date and start_date > first_day) or (end_date and end_date < last_day))
+
+
+def _filter_preview_by_dates(preview: dict, start_date: str | None, end_date: str | None) -> dict:
+    if not start_date and not end_date:
+        return preview
+    filtered_items: list[dict] = []
+    counts = {"total": 0, "new": 0, "duplicate": 0, "mismatch": 0, "review": 0}
+    for it in preview.get("items", []):
+        d = str(it.get("issue_date") or "")[:10]
+        cls = str(it.get("classification") or "")
+        if d:
+            if (start_date and d < start_date) or (end_date and d > end_date):
+                continue
+        elif cls != "review":
+            continue
+        filtered_items.append(it)
+        counts["total"] += 1
+        if cls in counts:
+            counts[cls] += 1
+    return {
+        **preview,
+        "summary": counts,
+        "items": filtered_items,
+    }
+
+
 def select_target_periods(
     periods: list[dict],
     *,
@@ -60,6 +95,7 @@ def select_target_periods(
     end_ym: str | None = None,
     after_ym: str | None = None,
     synced_yms: set[str] | None = None,
+    recheck_recent: int = 2,
     max_periods: int | None = None,
     oldest_first_cap: bool = False,
 ) -> tuple[list[dict], int]:
@@ -67,9 +103,9 @@ def select_target_periods(
 
     - When `end_ym` or `start_ym` is provided: filters by [start_ym, end_ym].
       If `start_ym` is omitted and `synced_yms` is provided, skips already-synced
-      historical periods while always re-checking the latest 2 periods <= end_ym.
+      historical periods while always re-checking the latest `recheck_recent` periods <= end_ym.
     - When `months <= 0`: selects all periods (optionally skipping `synced_yms`
-      except the latest 2 periods on the first batch).
+      except the latest `recheck_recent` periods).
     - When `after_ym` is provided: filters strictly to periods with `ym > after_ym`
       for cursor-based batched pagination.
     Returns `(selected_periods, remaining_skipped_by_cap)`.
@@ -85,7 +121,7 @@ def select_target_periods(
             and (not end_ym or _period_ym(p) <= end_ym)
         ]
         if not start_ym and synced_yms:
-            always_recheck = {_period_ym(p) for p in filtered[-2:]}
+            always_recheck = {_period_ym(p) for p in filtered[-recheck_recent:]} if recheck_recent > 0 else set()
             filtered = [
                 p for p in filtered
                 if _period_ym(p) in always_recheck or _period_ym(p) not in synced_yms
@@ -93,7 +129,7 @@ def select_target_periods(
     elif months <= 0:
         filtered = list(ordered)
         if synced_yms:
-            always_recheck = {_period_ym(p) for p in filtered[-2:]} if not after_ym else set()
+            always_recheck = {_period_ym(p) for p in filtered[-recheck_recent:]} if recheck_recent > 0 else set()
             filtered = [
                 p for p in filtered
                 if _period_ym(p) in always_recheck or _period_ym(p) not in synced_yms
@@ -134,8 +170,11 @@ def sync_recent_periods(
     months: int = 2,
     start_ym: str | None = None,
     end_ym: str | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
     after_ym: str | None = None,
     skip_synced: bool = False,
+    recheck_recent: int = 2,
     max_periods: int | None = None,
     oldest_first_cap: bool = False,
     directions: tuple[Literal["input", "output"], ...] = ("input", "output"),
@@ -143,7 +182,7 @@ def sync_recent_periods(
     dry_run: bool = False,
     trigger: str = "scheduled",
 ) -> dict:
-    """Sync verified new invoices across latest `months` or up to `end_ym` (all if months<=0)."""
+    """Sync verified new invoices across latest `months`, date/month range, or all periods."""
     all_periods = _call_with_backoff(lambda: lemon_read.read_finance(entity))
     ordered_all = sorted(
         all_periods,
@@ -151,9 +190,13 @@ def sync_recent_periods(
     )
     latest_cloud_ym = _period_ym(ordered_all[-1]) if ordered_all else None
 
+    eff_start_ym = start_ym or (start_date[:7] if start_date else None)
+    eff_end_ym = end_ym or (end_date[:7] if end_date else None)
+    has_exact_dates = bool(start_date or end_date)
+
     synced_yms: set[str] | None = None
-    if ((end_ym and not start_ym) or (months <= 0 and skip_synced)) and db is not None:
-        # Consider a period already synced only when every requested direction completed.
+    if (((eff_end_ym and not eff_start_ym and not has_exact_dates) or (months <= 0 and skip_synced)) and db is not None):
+        # Consider a period already synced only when every requested direction completed in full.
         done_rows = db.execute(
             select(TaxSyncJob.period_ym, TaxSyncJob.direction).where(
                 TaxSyncJob.entity_id == entity.id,
@@ -170,10 +213,11 @@ def sync_recent_periods(
     targets, remaining_periods = select_target_periods(
         ordered_all,
         months=months,
-        start_ym=start_ym,
-        end_ym=end_ym,
+        start_ym=eff_start_ym,
+        end_ym=eff_end_ym,
         after_ym=after_ym,
         synced_yms=synced_yms,
+        recheck_recent=recheck_recent,
         max_periods=max_periods,
         oldest_first_cap=oldest_first_cap,
     )
@@ -237,9 +281,10 @@ def sync_recent_periods(
             if (idx > 0 or direction != directions[0]) and delay_seconds > 0:
                 time.sleep(delay_seconds)
             try:
-                preview = _call_with_backoff(
+                raw_preview = _call_with_backoff(
                     lambda d=direction, p=pid: cloud_invoice_import.preview_period(db, entity, d, p)
                 )
+                preview = _filter_preview_by_dates(raw_preview, start_date, end_date)
                 counts = preview["summary"]
                 new_items = [
                     {"number": it["invoice_no"], "digest": it["digest"]}
@@ -253,7 +298,14 @@ def sync_recent_periods(
                     for offset in range(0, len(new_items), 200):
                         chunk = new_items[offset : offset + 200]
                         res = cloud_invoice_import.confirm_batch(
-                            db, storage, entity, direction, pid, chunk, actor
+                            db,
+                            storage,
+                            entity,
+                            direction,
+                            pid,
+                            chunk,
+                            actor,
+                            preloaded_preview=preview,
                         )
                         imported_n += int(res["imported_count"])
                         skipped_n += int(res["skipped_duplicate_count"])
@@ -261,7 +313,17 @@ def sync_recent_periods(
                 elif dry_run:
                     imported_n = len(new_items)
 
-                status = "dry_run" if dry_run else ("completed" if failed_n == 0 else "partial")
+                clipped = _is_period_clipped_by_dates(ym, start_date, end_date)
+                if dry_run:
+                    status = "dry_run"
+                elif failed_n > 0:
+                    status = "partial"
+                elif clipped:
+                    # Do not mark a date-clipped month as full "completed", so future
+                    # incremental runs still sweep the remaining days of this month.
+                    status = "range_completed"
+                else:
+                    status = "completed"
                 truncated = bool(preview.get("truncated"))
                 if truncated:
                     # The provider page cap was hit, so part of the period was

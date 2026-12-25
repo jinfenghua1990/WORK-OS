@@ -6,7 +6,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import case, func, or_, select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.cache import get_or_set
@@ -512,29 +512,39 @@ def _execute_outbound_fifo(
     receipt_cutoff: bool = True,
     source_line_id: int | None = None,
     idempotency_key: str | None = None,
+    preloaded_lots: list[InventoryLot] | None = None,
+    skip_stock_lock: bool = False,
 ) -> tuple[InventoryMovement, Decimal]:
     """Consume FIFO lots; if allow_negative=True and stock is short, record negative stock outbound using PO latest cost."""
-    lock_stock(db, entity_id, warehouse_id)
+    if not skip_stock_lock:
+        lock_stock(db, entity_id, warehouse_id)
     if item.entity_id != entity_id or not item.is_active or qty <= 0:
         raise AppError("INVALID_OUTBOUND", "货品主体、启用状态或出库数量有误", status_code=409)
-    stmt = (
-        select(InventoryLot)
-        .where(
-            InventoryLot.entity_id == entity_id,
-            InventoryLot.warehouse_id == warehouse_id,
-            InventoryLot.item_id == item.id,
-            InventoryLot.remaining_qty > 0,
-            ~select(GoodsReceipt.id).where(
-                InventoryLot.source_type == "goods_receipt",
-                GoodsReceipt.id.cast(InventoryLot.source_id.type) == InventoryLot.source_id,
-                GoodsReceipt.entity_id == entity_id, GoodsReceipt.status == "reversed").exists(),
+    if preloaded_lots is not None:
+        lots = [
+            lt
+            for lt in preloaded_lots
+            if lt.remaining_qty > 0 and (not receipt_cutoff or lt.receipt_date <= movement_date)
+        ]
+    else:
+        stmt = (
+            select(InventoryLot)
+            .where(
+                InventoryLot.entity_id == entity_id,
+                InventoryLot.warehouse_id == warehouse_id,
+                InventoryLot.item_id == item.id,
+                InventoryLot.remaining_qty > 0,
+                ~select(GoodsReceipt.id).where(
+                    InventoryLot.source_type == "goods_receipt",
+                    GoodsReceipt.id.cast(InventoryLot.source_id.type) == InventoryLot.source_id,
+                    GoodsReceipt.entity_id == entity_id, GoodsReceipt.status == "reversed").exists(),
+            )
+            .order_by(InventoryLot.receipt_date.asc(), InventoryLot.id.asc())
+            .with_for_update()
         )
-        .order_by(InventoryLot.receipt_date.asc(), InventoryLot.id.asc())
-        .with_for_update()
-    )
-    if receipt_cutoff:
-        stmt = stmt.where(InventoryLot.receipt_date <= movement_date)
-    lots = db.execute(stmt).scalars().all()
+        if receipt_cutoff:
+            stmt = stmt.where(InventoryLot.receipt_date <= movement_date)
+        lots = db.execute(stmt).scalars().all()
 
     total_avail = sum((lt.remaining_qty for lt in lots), Decimal("0"))
     if (not allow_negative) and qty > total_avail:
@@ -2363,46 +2373,112 @@ def dispatch_sales_orders(
     wh = db.execute(select(Warehouse).where(Warehouse.id == payload.warehouse_id)).scalar_one_or_none()
     if not wh or wh.entity_id != entity.id or not wh.is_active:
         raise AppError("WAREHOUSE_NOT_FOUND", "出库仓库不存在、已停用或不属于当前主体", status_code=404)
+    lock_stock(db, entity.id, wh.id)
 
-    stmt = select(SalesOrderLedger).where(SalesOrderLedger.entity_id == entity.id).order_by(SalesOrderLedger.order_date.asc(), SalesOrderLedger.id.asc())
+    stmt = select(SalesOrderLedger).where(SalesOrderLedger.entity_id == entity.id)
     if payload.sales_order_ids:
         stmt = stmt.where(SalesOrderLedger.id.in_(payload.sales_order_ids))
     else:
         stmt = stmt.where(SalesOrderLedger.dispatch_status == "pending")
+    if payload.after_order_date is not None and payload.after_order_id is not None:
+        stmt = stmt.where(
+            or_(
+                SalesOrderLedger.order_date > payload.after_order_date,
+                and_(
+                    SalesOrderLedger.order_date == payload.after_order_date,
+                    SalesOrderLedger.id > payload.after_order_id,
+                ),
+            )
+        )
+    ordered_stmt = stmt.order_by(SalesOrderLedger.order_date.asc(), SalesOrderLedger.id.asc())
 
-    orders = db.execute(stmt.with_for_update().execution_options(populate_existing=True)).scalars().all()
-    existing = set(db.scalars(select(InventoryMovement.source_id).where(
-        InventoryMovement.entity_id == entity.id, InventoryMovement.source_type == "sales_order",
-        InventoryMovement.source_id.in_([str(order.id) for order in orders]))))
+    remaining_pending_count = 0
+    if payload.max_orders:
+        if payload.after_order_id is None:
+            precheck_orders = list(db.execute(ordered_stmt).scalars().all())
+            remaining_pending_count = max(0, len(precheck_orders) - payload.max_orders)
+            target_ids = [o.id for o in precheck_orders[: payload.max_orders]]
+            orders = (
+                list(
+                    db.execute(
+                        select(SalesOrderLedger)
+                        .where(SalesOrderLedger.id.in_(target_ids))
+                        .order_by(SalesOrderLedger.order_date.asc(), SalesOrderLedger.id.asc())
+                        .with_for_update()
+                        .execution_options(populate_existing=True)
+                    )
+                    .scalars()
+                    .all()
+                )
+                if target_ids
+                else []
+            )
+        else:
+            total_after = int(db.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
+            orders = list(
+                db.execute(
+                    ordered_stmt.limit(payload.max_orders)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+                .scalars()
+                .all()
+            )
+            precheck_orders = orders
+            remaining_pending_count = max(0, total_after - len(orders))
+    else:
+        orders = list(db.execute(ordered_stmt.with_for_update().execution_options(populate_existing=True)).scalars().all())
+        precheck_orders = orders
+
+    next_cursor_date = orders[-1].order_date if orders else None
+    next_cursor_id = orders[-1].id if orders else None
+
+    inspect_ids = [str(order.id) for order in precheck_orders]
+    existing: set[str] = set()
+    for start in range(0, len(inspect_ids), 1000):
+        existing.update(
+            db.scalars(
+                select(InventoryMovement.source_id).where(
+                    InventoryMovement.entity_id == entity.id,
+                    InventoryMovement.source_type == "sales_order",
+                    InventoryMovement.source_id.in_(inspect_ids[start : start + 1000]),
+                )
+            )
+        )
     cogs_acc = ledger_service.get_account_by_code(db, "5401")
     inv_finished_acc = ledger_service.get_account_by_code(db, "1405")
     inv_non_finished_acc = None
 
+    pending_for_preload = [so for so in precheck_orders if so.dispatch_status == "pending" and str(so.id) not in existing]
+    pending_ids = [so.id for so in pending_for_preload]
+    lines_by_order: dict[int, list[SalesOrderLedgerLine]] = {}
+    for start in range(0, len(pending_ids), 1000):
+        for ln in (
+            db.execute(
+                select(SalesOrderLedgerLine)
+                .where(SalesOrderLedgerLine.sales_order_id.in_(pending_ids[start : start + 1000]))
+                .order_by(SalesOrderLedgerLine.sales_order_id, SalesOrderLedgerLine.line_no)
+            )
+            .scalars()
+            .all()
+        ):
+            lines_by_order.setdefault(ln.sales_order_id, []).append(ln)
+
+    item_ids_needed = {ln.item_id for lns in lines_by_order.values() for ln in lns if ln.item_id}
+    item_cache: dict[int, Item] = (
+        {it.id: it for it in db.execute(select(Item).where(Item.id.in_(item_ids_needed))).scalars().all()}
+        if item_ids_needed
+        else {}
+    )
+    sku_cache: dict[str, Item | None] = {}
+
     # Pre-check: simulate date-aware FIFO across the entire batch before mutating inventory,
     # so every shortage (including receipt_date > dispatch_date mismatches) is reported at once.
-    if not payload.allow_negative and orders:
-        pending_orders = [so for so in orders if so.dispatch_status == "pending" and str(so.id) not in existing]
-        pending_ids = [so.id for so in pending_orders]
-        lines_by_order: dict[int, list[SalesOrderLedgerLine]] = {}
-        if pending_ids:
-            for ln in db.execute(
-                select(SalesOrderLedgerLine)
-                .where(SalesOrderLedgerLine.sales_order_id.in_(pending_ids))
-                .order_by(SalesOrderLedgerLine.sales_order_id, SalesOrderLedgerLine.line_no)
-            ).scalars().all():
-                lines_by_order.setdefault(ln.sales_order_id, []).append(ln)
-
-        item_ids_needed = {ln.item_id for lns in lines_by_order.values() for ln in lns if ln.item_id}
-        item_cache: dict[int, Item] = (
-            {it.id: it for it in db.execute(select(Item).where(Item.id.in_(item_ids_needed))).scalars().all()}
-            if item_ids_needed
-            else {}
-        )
-        sku_cache: dict[str, Item | None] = {}
+    if not payload.allow_negative and pending_for_preload:
         demands: list[tuple[int, date, Decimal]] = []
         total_need: dict[int, Decimal] = {}
 
-        for so in pending_orders:
+        for so in pending_for_preload:
             so_lines = lines_by_order.get(so.id, [])
             disp_date = sales_dispatch_date(so, payload.dispatch_date, bool(payload.sales_order_ids or payload.use_order_quantity))
             if not disp_date:
@@ -2496,6 +2572,68 @@ def dispatch_sales_orders(
                     status_code=409,
                 )
 
+    # Batch-preload periods and locked FIFO lots for the target slice so the mutation loop avoids N+1 queries.
+    batch_period_dates: dict[str, date] = {}
+    batch_item_ids: set[int] = set()
+    for so in orders:
+        if so.dispatch_status != "pending" or str(so.id) in existing:
+            continue
+        disp_date = sales_dispatch_date(so, payload.dispatch_date, bool(payload.sales_order_ids or payload.use_order_quantity))
+        if disp_date:
+            batch_period_dates.setdefault(disp_date.strftime("%Y-%m"), disp_date)
+        for ln in lines_by_order.get(so.id, []):
+            it = item_cache.get(ln.item_id) if ln.item_id else None
+            if it is None:
+                if ln.sku_code not in sku_cache:
+                    sku_cache[ln.sku_code] = _resolve_item_by_sku(db, entity.id, ln.sku_code)
+                it = sku_cache[ln.sku_code]
+                if it:
+                    item_cache[it.id] = it
+            if it:
+                batch_item_ids.add(it.id)
+
+    periods_by_ym: dict[str, AccountingPeriod] = (
+        {
+            p.period_ym: p
+            for p in db.execute(
+                select(AccountingPeriod).where(
+                    AccountingPeriod.entity_id == entity.id,
+                    AccountingPeriod.period_ym.in_(set(batch_period_dates.keys())),
+                )
+            )
+            .scalars()
+            .all()
+        }
+        if batch_period_dates
+        else {}
+    )
+    checked_open_periods: set[str] = set()
+
+    locked_lots_by_item: dict[int, list[InventoryLot]] = {iid: [] for iid in batch_item_ids}
+    if batch_item_ids:
+        for lt in (
+            db.execute(
+                select(InventoryLot)
+                .where(
+                    InventoryLot.entity_id == entity.id,
+                    InventoryLot.warehouse_id == wh.id,
+                    InventoryLot.item_id.in_(batch_item_ids),
+                    InventoryLot.remaining_qty > 0,
+                    ~select(GoodsReceipt.id).where(
+                        InventoryLot.source_type == "goods_receipt",
+                        GoodsReceipt.id.cast(InventoryLot.source_id.type) == InventoryLot.source_id,
+                        GoodsReceipt.entity_id == entity.id,
+                        GoodsReceipt.status == "reversed",
+                    ).exists(),
+                )
+                .order_by(InventoryLot.receipt_date.asc(), InventoryLot.id.asc())
+                .with_for_update()
+            )
+            .scalars()
+            .all()
+        ):
+            locked_lots_by_item.setdefault(lt.item_id, []).append(lt)
+
     dispatched: list[SalesDispatch] = []
     skipped_cnt = 0
     neg_orders = 0
@@ -2507,9 +2645,7 @@ def dispatch_sales_orders(
             skipped_cnt += 1
             continue
 
-        lines = db.execute(
-            select(SalesOrderLedgerLine).where(SalesOrderLedgerLine.sales_order_id == so.id).order_by(SalesOrderLedgerLine.line_no)
-        ).scalars().all()
+        lines = lines_by_order.get(so.id, [])
         if _can_use_order_qty(so, payload.use_order_quantity):
             for line in lines:
                 if not line.actual_outbound_qty:
@@ -2530,18 +2666,29 @@ def dispatch_sales_orders(
             skipped_cnt += 1
             continue
         period_ym = disp_date.strftime("%Y-%m")
-        period = db.scalar(
-            select(AccountingPeriod).where(
-                AccountingPeriod.entity_id == entity.id,
-                AccountingPeriod.period_ym == period_ym,
+        period = periods_by_ym.get(period_ym)
+        if period is not None and period.status == "closing_pending":
+            raise AppError(
+                "PERIOD_CLOSING_PENDING",
+                f"会计期间 {period.period_ym} 正在关账审批中，禁止库存变动；如需修改请先驳回关账申请",
+                status_code=409,
             )
-        )
         # Allow supply-chain FIFO inventory deduction for historical closed periods without writing GL into closed periods.
         post_gl_for_order = True
         if inventory_only or (period and period.status == "closed"):
             post_gl_for_order = False
-        else:
+        elif period_ym not in checked_open_periods:
             ledger_service.ensure_period_open(db, entity.id, disp_date)
+            checked_open_periods.add(period_ym)
+            if period_ym not in periods_by_ym:
+                created_p = db.scalar(
+                    select(AccountingPeriod).where(
+                        AccountingPeriod.entity_id == entity.id,
+                        AccountingPeriod.period_ym == period_ym,
+                    )
+                )
+                if created_p is not None:
+                    periods_by_ym[period_ym] = created_p
 
         order_qty = Decimal("0")
         order_cost = quantize_money("0", minor_unit=base_minor)
@@ -2552,7 +2699,10 @@ def dispatch_sales_orders(
         for ln, shipped_qty in quantities:
             if not shipped_qty:
                 continue
-            it = db.execute(select(Item).where(Item.id == ln.item_id)).scalar_one_or_none() if ln.item_id else _resolve_item_by_sku(db, entity.id, ln.sku_code)
+            it = item_cache.get(ln.item_id) if ln.item_id else sku_cache.get(ln.sku_code)
+            if it is None and not ln.item_id and ln.sku_code not in sku_cache:
+                sku_cache[ln.sku_code] = _resolve_item_by_sku(db, entity.id, ln.sku_code)
+                it = sku_cache[ln.sku_code]
             if not it:
                 raise AppError(
                     "UNMATCHED_SALES_SKU",
@@ -2576,6 +2726,8 @@ def dispatch_sales_orders(
                 note=f"销售出库 {so.order_no}",
                 actor=actor,
                 base_minor=base_minor,
+                preloaded_lots=locked_lots_by_item.get(it.id),
+                skip_stock_lock=True,
             )
             order_qty += shipped_qty
             order_cost += line_cost
@@ -2680,6 +2832,9 @@ def dispatch_sales_orders(
             neg_orders += 1
 
     db.flush()
+    dispatched_ids = [d.id for d in dispatched]
+    preloaded_orders = {so.id: so for so in orders}
+    preloaded_warehouses = {wh.id: wh}
     write_audit_log(
         db,
         actor_user_id=actor.id,
@@ -2690,6 +2845,7 @@ def dispatch_sales_orders(
         after_snapshot={
             "dispatched_count": len(dispatched),
             "skipped_count": skipped_cnt,
+            "remaining_pending_count": remaining_pending_count,
             "total_cogs_cost": str(grand_cogs),
             "negative_stock_orders": neg_orders,
             "cost_incomplete_orders": cost_incomplete_orders,
@@ -2697,26 +2853,56 @@ def dispatch_sales_orders(
         ip_address=actor.ip_address,
     )
     db.commit()
-    for d in dispatched:
-        db.refresh(d)
+
+    refreshed_map: dict[int, SalesDispatch] = {}
+    for start in range(0, len(dispatched_ids), 1000):
+        for row in (
+            db.execute(select(SalesDispatch).where(SalesDispatch.id.in_(dispatched_ids[start : start + 1000])))
+            .scalars()
+            .all()
+        ):
+            refreshed_map[row.id] = row
+    refreshed_dispatches = [refreshed_map[did] for did in dispatched_ids if did in refreshed_map]
 
     return SalesDispatchBatchResultOut(
-        dispatched_count=len(dispatched),
+        dispatched_count=len(refreshed_dispatches),
         skipped_count=skipped_cnt,
         total_cogs_cost=str(quantize_money(grand_cogs, minor_unit=base_minor)),
         negative_stock_orders=neg_orders,
         cost_incomplete_orders=cost_incomplete_orders,
-        dispatches=serialize_sales_dispatches(db, dispatched),
+        remaining_pending_count=remaining_pending_count,
+        next_cursor_date=next_cursor_date,
+        next_cursor_id=next_cursor_id,
+        dispatches=serialize_sales_dispatches(
+            db,
+            refreshed_dispatches,
+            preloaded_orders=preloaded_orders,
+            preloaded_warehouses=preloaded_warehouses,
+        ),
     )
 
 
-def serialize_sales_dispatches(db: Session, rows: list[SalesDispatch]) -> list[SalesDispatchOut]:
+def serialize_sales_dispatches(
+    db: Session,
+    rows: list[SalesDispatch],
+    *,
+    preloaded_orders: dict[int, SalesOrderLedger] | None = None,
+    preloaded_warehouses: dict[int, Warehouse] | None = None,
+) -> list[SalesDispatchOut]:
     if not rows:
         return []
     so_ids = {r.sales_order_id for r in rows}
     wh_ids = {r.warehouse_id for r in rows}
-    sos = {s.id: s for s in db.execute(select(SalesOrderLedger).where(SalesOrderLedger.id.in_(so_ids))).scalars().all()}
-    whs = {w.id: w for w in db.execute(select(Warehouse).where(Warehouse.id.in_(wh_ids))).scalars().all()}
+    sos = (
+        preloaded_orders
+        if preloaded_orders is not None and so_ids.issubset(preloaded_orders.keys())
+        else {s.id: s for s in db.execute(select(SalesOrderLedger).where(SalesOrderLedger.id.in_(so_ids))).scalars().all()}
+    )
+    whs = (
+        preloaded_warehouses
+        if preloaded_warehouses is not None and wh_ids.issubset(preloaded_warehouses.keys())
+        else {w.id: w for w in db.execute(select(Warehouse).where(Warehouse.id.in_(wh_ids))).scalars().all()}
+    )
     return [
         SalesDispatchOut(
             id=r.id,

@@ -26,16 +26,16 @@ def enqueue(files, uid, direction, entity):
     return ids
 
 
-def recent(uid, direction):
-    return import_jobs.recent("invoice", uid, direction)
+def recent(uid, direction, db=None):
+    return import_jobs.recent("invoice", uid, direction, db=db)
 
 
-def delete_job(uid, job_id):
-    return import_jobs.clear("invoice", uid, job_id=job_id)
+def delete_job(uid, job_id, db=None):
+    return import_jobs.clear("invoice", uid, job_id=job_id, db=db)
 
 
-def clear(uid, direction):
-    return import_jobs.clear("invoice", uid, direction)
+def clear(uid, direction, db=None):
+    return import_jobs.clear("invoice", uid, direction, db=db)
 
 
 def process(job):

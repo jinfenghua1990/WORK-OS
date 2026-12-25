@@ -8,7 +8,7 @@
   ShopOutlined,
   UploadOutlined,
 } from "@ant-design/icons";
-import { Modal, Alert, Button, Pagination, Select, Table, Tabs } from "antd";
+import { Modal, Alert, Button, Pagination, Progress, Select, Table, Tabs } from "antd";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { notifyIfSessionExpired } from "../../shared/api/client";
 import { apiFetch } from "../../shared/api/client";
@@ -734,6 +734,9 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
   const [dispatchDate,setDispatchDate]=useState("");
   const [dispatchBusy,setDispatchBusy]=useState(false);
   const [dispatchError,setDispatchError]=useState("");
+  const [dispatchProgressPct, setDispatchProgressPct] = useState(0);
+  const [dispatchProgressText, setDispatchProgressText] = useState("");
+  const dispatchStopRef = useRef(false);
   const [orders, setOrders] = useState<SalesOrderLedgerDTO[]>([]);
   const [selectedOrderId, setSelectedOrderId] = useState<number | null>(null);
   const [selectedDispatchIds, setSelectedDispatchIds] = useState<number[]>([]);
@@ -904,6 +907,9 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
   };
 
   const openDispatchSingle = async (order: SalesOrderLedgerDTO) => {
+    dispatchStopRef.current = false;
+    setDispatchProgressPct(0);
+    setDispatchProgressText("");
     setDispatchModalMode("single");
     setDispatchTargetOrders([order]);
     setDispatchEntityId(order.entity_id);
@@ -915,6 +921,9 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
   const openDispatchBatch = async (targetOrders: SalesOrderLedgerDTO[]) => {
     const pending = targetOrders.filter(o => o.dispatch_status === "pending");
     if (!pending.length) return;
+    dispatchStopRef.current = false;
+    setDispatchProgressPct(0);
+    setDispatchProgressText("");
     setDispatchModalMode("batch");
     setDispatchTargetOrders(pending);
     setDispatchEntityId(pending[0].entity_id);
@@ -925,6 +934,9 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
   };
 
   const openDispatchAutoOldest = async (targetEntityId: number) => {
+    dispatchStopRef.current = false;
+    setDispatchProgressPct(0);
+    setDispatchProgressText("");
     setDispatchModalMode("auto_oldest");
     setDispatchTargetOrders([]);
     setDispatchEntityId(targetEntityId);
@@ -934,31 +946,109 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
 
   const confirmDispatch = async () => {
     if (!dispatchModalMode || !dispatchEntityId || !dispatchWarehouse) return;
+    dispatchStopRef.current = false;
     setDispatchBusy(true);
     setDispatchError("");
+    setDispatchProgressPct(dispatchModalMode === "auto_oldest" ? 5 : 0);
+    setDispatchProgressText(dispatchModalMode === "auto_oldest" ? "正在做全量先进先出库存预检并出库首批订单..." : "");
+    let totalDispatched = 0;
+    let totalSkipped = 0;
     try {
-      const result = await apiFetch<{ dispatched_count: number; skipped_count: number }>("/api/v1/coffee/sales-orders/dispatch", {
-        method: "POST",
-        body: JSON.stringify({
-          entity_id: dispatchEntityId,
-          warehouse_id: dispatchWarehouse,
-          ...(dispatchDate ? { dispatch_date: dispatchDate } : {}),
-          sales_order_ids: dispatchModalMode === "auto_oldest" ? [] : dispatchTargetOrders.map(o => o.id),
-          allow_negative: false,
-          use_order_quantity: true,
-        }),
-      });
-      if (!result.dispatched_count) {
-        setDispatchError("未扣减库存。请核对订单出库状态、实际出库数量及已有出库记录。");
-        return;
+      if (dispatchModalMode === "auto_oldest") {
+        let cursorDate: string | null = null;
+        let cursorId: number | null = null;
+        let totalPlanned = 0;
+        let batchNo = 0;
+        const maxBatches = 50; // 50 × 200 = 10,000 单防死循环上限
+
+        while (!dispatchStopRef.current && batchNo < maxBatches) {
+          batchNo += 1;
+          const result: {
+            dispatched_count: number;
+            skipped_count: number;
+            remaining_pending_count?: number;
+            next_cursor_date?: string | null;
+            next_cursor_id?: number | null;
+          } = await apiFetch("/api/v1/coffee/sales-orders/dispatch", {
+            method: "POST",
+            body: JSON.stringify({
+              entity_id: dispatchEntityId,
+              warehouse_id: dispatchWarehouse,
+              sales_order_ids: [],
+              allow_negative: false,
+              use_order_quantity: true,
+              max_orders: 200,
+              ...(cursorDate && cursorId !== null
+                ? { after_order_date: cursorDate, after_order_id: cursorId }
+                : {}),
+            }),
+          });
+          totalDispatched += result.dispatched_count;
+          totalSkipped += result.skipped_count;
+          const processedThisBatch = result.dispatched_count + result.skipped_count;
+          const rem = result.remaining_pending_count ?? 0;
+          if (batchNo === 1) {
+            totalPlanned = processedThisBatch + rem;
+          }
+          const doneSoFar = totalDispatched + totalSkipped;
+          const pct = totalPlanned > 0 ? Math.min(100, Math.round((doneSoFar / totalPlanned) * 100)) : 100;
+          setDispatchProgressPct(pct);
+
+          if (
+            rem <= 0 ||
+            !result.next_cursor_date ||
+            result.next_cursor_id === undefined ||
+            result.next_cursor_id === null ||
+            result.next_cursor_id === cursorId
+          ) {
+            break;
+          }
+          cursorDate = result.next_cursor_date;
+          cursorId = result.next_cursor_id;
+          setDispatchProgressText(
+            `已出库 ${totalDispatched} 单（进度 ${doneSoFar}/${totalPlanned}，至 ${cursorDate}），正在继续处理剩余 ${rem} 单...`,
+          );
+        }
+
+        if (!totalDispatched) {
+          setDispatchError("未扣减库存。请核对订单出库状态、实际出库数量及已有出库记录。");
+          return;
+        }
+        const stoppedEarly = dispatchStopRef.current;
+        onNotify(
+          stoppedEarly
+            ? `已停止后续批次：本次已完成出库 ${totalDispatched} 单，跳过 ${totalSkipped} 单`
+            : `已出库 ${totalDispatched} 单，跳过 ${totalSkipped} 单`,
+        );
+      } else {
+        const result = await apiFetch<{ dispatched_count: number; skipped_count: number }>("/api/v1/coffee/sales-orders/dispatch", {
+          method: "POST",
+          body: JSON.stringify({
+            entity_id: dispatchEntityId,
+            warehouse_id: dispatchWarehouse,
+            ...(dispatchDate ? { dispatch_date: dispatchDate } : {}),
+            sales_order_ids: dispatchTargetOrders.map(o => o.id),
+            allow_negative: false,
+            use_order_quantity: true,
+          }),
+        });
+        if (!result.dispatched_count) {
+          setDispatchError("未扣减库存。请核对订单出库状态、实际出库数量及已有出库记录。");
+          return;
+        }
+        onNotify(`已出库 ${result.dispatched_count} 单，跳过 ${result.skipped_count} 单`);
       }
-      onNotify(result.dispatched_count ? `已出库 ${result.dispatched_count} 单，跳过 ${result.skipped_count} 单` : "订单已处理或不满足出库条件");
       setDispatchModalMode(null);
       setDispatchTargetOrders([]);
       setSelectedDispatchIds([]);
+      setDispatchProgressText("");
       await loadAll();
     } catch (e) {
-      setDispatchError(e instanceof Error ? e.message : "出库失败");
+      const msg = e instanceof Error ? e.message : "出库失败";
+      setDispatchError(totalDispatched > 0 ? `${msg}（中断前已成功出库 ${totalDispatched} 单）` : msg);
+      if (totalDispatched > 0) {
+        await loadAll();
+      }
     } finally {
       setDispatchBusy(false);
     }
@@ -1226,6 +1316,17 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
         okButtonProps={{ disabled: !dispatchWarehouse }}
       >
         {dispatchError && <Alert type="error" showIcon message={dispatchError} style={{ marginBottom: 12 }} />}
+        {dispatchBusy && dispatchModalMode === "auto_oldest" && (
+          <div style={{ marginBottom: 12 }}>
+            <Progress percent={dispatchProgressPct} status="active" size="small" />
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginTop: 4 }}>
+              <span className="muted" style={{ fontSize: 12 }}>{dispatchProgressText}</span>
+              <Button size="small" danger onClick={() => { dispatchStopRef.current = true; }}>
+                停止后续批次
+              </Button>
+            </div>
+          </div>
+        )}
         <div style={{ display: "grid", gap: 12 }}>
           {dispatchModalMode === "auto_oldest" && (
             <Alert type="warning" showIcon message="将按订单日期从早到晚处理该主体全部待出库订单。未填写实际出库数量的明细按销售数量扣减，库存不足时停止。请确认这些订单已实际发货。" />

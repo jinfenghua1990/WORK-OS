@@ -1,4 +1,5 @@
 """Local tax workflow. No network write or live mode is implemented."""
+from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Literal
 
@@ -308,11 +309,13 @@ def cloud_invoice_sync_confirm(payload: CloudInvoiceSyncConfirm, db: Session = D
 
 class CloudInvoiceRecentSyncRequest(BaseModel):
     entity_id: int
-    mode: Literal["latest", "until", "all"] = "latest"
+    mode: Literal["incremental", "all", "range", "latest", "until"] = "incremental"
     months: int = Field(default=2, ge=1, le=12)
-    start_ym: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}$")
-    end_ym: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}$")
-    after_ym: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}$")
+    start_ym: str | None = Field(default=None, pattern=r"^\d{4}-(0[1-9]|1[0-2])$")
+    end_ym: str | None = Field(default=None, pattern=r"^\d{4}-(0[1-9]|1[0-2])$")
+    start_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    end_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    after_ym: str | None = Field(default=None, pattern=r"^\d{4}-(0[1-9]|1[0-2])$")
     batch_size: int = Field(default=4, ge=1, le=12)
     force_all: bool = False
     direction: Literal["both", "input", "output"] = "both"
@@ -356,12 +359,39 @@ def cloud_invoice_sync_recent(
         raise AppError("CONFIRM_REQUIRED", "请先确认同步操作", status_code=422)
     if payload.mode == "until" and not payload.end_ym:
         raise AppError("END_MONTH_REQUIRED", "请选择截止月份", status_code=422)
+    if payload.mode == "range" and not any((payload.start_date, payload.end_date, payload.start_ym, payload.end_ym)):
+        raise AppError("RANGE_REQUIRED", "请选择需要拉取的日期范围或会计月份范围", status_code=422)
+    if payload.start_date or payload.end_date:
+        try:
+            sd = date.fromisoformat(payload.start_date) if payload.start_date else None
+            ed = date.fromisoformat(payload.end_date) if payload.end_date else None
+        except ValueError:
+            raise AppError("INVALID_DATE_RANGE", "开票日期格式无效，请选择有效日历日期", status_code=422)
+        if sd and ed and sd > ed:
+            raise AppError("INVALID_DATE_RANGE", "起始日期不能晚于结束日期", status_code=422)
     if payload.start_ym and payload.end_ym and payload.start_ym > payload.end_ym:
         raise AppError("INVALID_MONTH_RANGE", "起始月份不能晚于截止月份", status_code=422)
     entity = entity_check(db, payload.entity_id)
     directions: tuple[Literal["input", "output"], ...] = (
         ("input", "output") if payload.direction == "both" else (payload.direction,)
     )
+    if payload.mode == "incremental":
+        return daily_invoice_sync.sync_recent_periods(
+            db,
+            storage,
+            entity,
+            actor,
+            months=0,
+            after_ym=payload.after_ym,
+            skip_synced=True,
+            recheck_recent=payload.months,
+            max_periods=payload.batch_size,
+            oldest_first_cap=True,
+            directions=directions,
+            delay_seconds=0.35,
+            dry_run=False,
+            trigger="manual_incremental",
+        )
     if payload.mode == "all":
         return daily_invoice_sync.sync_recent_periods(
             db,
@@ -371,12 +401,33 @@ def cloud_invoice_sync_recent(
             months=0,
             after_ym=payload.after_ym,
             skip_synced=not payload.force_all,
+            recheck_recent=2,
             max_periods=payload.batch_size,
             oldest_first_cap=True,
             directions=directions,
             delay_seconds=0.35,
             dry_run=False,
             trigger="manual_all",
+        )
+    if payload.mode == "range":
+        return daily_invoice_sync.sync_recent_periods(
+            db,
+            storage,
+            entity,
+            actor,
+            months=0,
+            start_ym=payload.start_ym,
+            end_ym=payload.end_ym,
+            start_date=payload.start_date,
+            end_date=payload.end_date,
+            after_ym=payload.after_ym,
+            skip_synced=False,
+            max_periods=payload.batch_size,
+            oldest_first_cap=True,
+            directions=directions,
+            delay_seconds=0.35,
+            dry_run=False,
+            trigger="manual_range",
         )
     return daily_invoice_sync.sync_recent_periods(
         db,

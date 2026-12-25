@@ -9,7 +9,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, File, Form, UploadFile
 
 from app.core.config import get_settings
-from app.core.database import SessionLocal, engine
+from app.core.database import SessionLocal, engine, get_db
 from app.core import import_jobs
 from app.core.errors import AppError
 from app.modules.evidence.router import get_storage, upload_evidence_file
@@ -161,18 +161,20 @@ def submit(kind: Literal["item_archive", "warehouse_archive", "purchase_inbound"
 
 @router.get("/{kind}")
 def list_jobs(kind: Literal["item_archive", "warehouse_archive", "purchase_inbound", "original", "all"],
+              db=Depends(get_db),
               actor: CurrentUser = Depends(require_roles(*ROLES))):
-    return import_jobs.recent("structured", actor.id, kind)
+    return import_jobs.recent("structured", actor.id, kind, db=db)
 
 
 @router.delete("/jobs/{job_id}")
-def delete_job(job_id: int, actor: CurrentUser = Depends(require_roles(*ROLES))):
+def delete_job(job_id: int, db=Depends(get_db), actor: CurrentUser = Depends(require_roles(*ROLES))):
     """清理单条已完成/异常任务（处理中的不允许删）。"""
-    return import_jobs.clear("structured", actor.id, job_id=job_id)
+    return import_jobs.clear("structured", actor.id, job_id=job_id, db=db)
 
 
 @router.delete("/{kind}")
 def clear_jobs(kind: Literal["item_archive", "warehouse_archive", "purchase_inbound", "original", "all"],
+               db=Depends(get_db),
                actor: CurrentUser = Depends(require_roles(*ROLES))):
     """清理已完成/异常任务（保留排队中和处理中的）。"""
-    return import_jobs.clear("structured", actor.id, kind)
+    return import_jobs.clear("structured", actor.id, kind, db=db)

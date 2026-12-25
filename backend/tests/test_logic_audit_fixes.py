@@ -13,14 +13,25 @@ from sqlalchemy.orm import sessionmaker
 from app.core.errors import AppError
 from app.modules.coffee.models import (
     CoffeePurchaseFinanceLink,
+    FifoConsumption,
     GoodsReceipt,
     GoodsReceiptLine,
+    InventoryLot,
+    InventoryMovement,
     Item,
     PurchaseSource,
+    SalesDispatch,
+    SalesOrderLedger,
+    SalesOrderLedgerLine,
     Warehouse,
 )
 from app.modules.coffee.receipt_service import update_direct_goods_receipt
-from app.modules.coffee.schemas import DirectGoodsReceiptLineIn, DirectGoodsReceiptUpdateRequest
+from app.modules.coffee.schemas import (
+    DirectGoodsReceiptLineIn,
+    DirectGoodsReceiptUpdateRequest,
+    SalesDispatchBatchRequest,
+)
+from app.modules.coffee.service import dispatch_sales_orders
 from app.modules.foundation.deps import CurrentUser
 from app.modules.foundation.models import AuditLog, BusinessLine, Currency, Entity, Party, Uom, User
 from app.modules.ledger.models import Account, AccountingPeriod, ApprovalRequest, JournalEntry, JournalLine
@@ -68,6 +79,12 @@ def _make_session():
         InvoiceTaxEvent.__table__,
         Warehouse.__table__,
         Item.__table__,
+        InventoryLot.__table__,
+        InventoryMovement.__table__,
+        FifoConsumption.__table__,
+        SalesOrderLedger.__table__,
+        SalesOrderLedgerLine.__table__,
+        SalesDispatch.__table__,
         PurchaseSource.__table__,
         GoodsReceipt.__table__,
         GoodsReceiptLine.__table__,
@@ -257,3 +274,187 @@ def test_explicit_zero_is_not_overridden_by_dispatch_ui():
     assert sales_dispatch_qty(order, line) == 0
     order.raw_31_json = {}
     assert sales_dispatch_qty(order, line) == 5
+
+
+def test_chunked_sales_dispatch_prechecks_all_orders_and_respects_table_dates():
+    db, actor = _make_session()
+    db.add_all(
+        [
+            Account(id=5401, code="5401", name="主营业务成本", category="expense", normal_side="debit", is_active=True),
+            Account(id=1405, code="1405", name="库存商品", category="asset", normal_side="debit", is_active=True),
+            Warehouse(id=1, entity_id=1, code="WH1", name="正品仓", is_active=True, is_sellable=True),
+            Item(
+                id=1,
+                entity_id=1,
+                sku_code="SKU-COFFEE-1",
+                name="测试咖啡1号",
+                item_type="finished",
+                uom_code="PCS",
+                latest_purchase_unit_cost=Decimal("10.00"),
+                safety_stock_qty=Decimal("0"),
+                is_active=True,
+            ),
+        ]
+    )
+    db.add(
+        InventoryLot(
+            id=1,
+            lot_no="LOT-20260801",
+            entity_id=1,
+            warehouse_id=1,
+            item_id=1,
+            receipt_date=date(2026, 8, 1),
+            source_type="opening",
+            source_id="1",
+            unit_cost=Decimal("12.50"),
+            original_qty=Decimal("10"),
+            remaining_qty=Decimal("10"),
+            created_by=1,
+        )
+    )
+    # Seed 5 pending orders totaling 12 qty (> 10 lot qty) to verify Batch 1 pre-check aborts before mutating batch 1!
+    for idx in range(1, 6):
+        d = date(2026, 8, idx + 1)
+        db.add(
+            SalesOrderLedger(
+                id=idx,
+                entity_id=1,
+                order_no=f"SO-202608-{idx:02d}",
+                platform="天猫",
+                shop_name="旗舰店",
+                order_status="已完成",
+                order_date=d,
+                ship_date=d,
+                currency_code="CNY",
+                total_sales_amount=Decimal("50.00"),
+                total_paid_amount=Decimal("50.00"),
+                dispatch_status="pending",
+                source_system="sales_ledger_31",
+                source_key=f"SO-202608-{idx:02d}",
+                raw_31_json={"实际销售日期": d.isoformat()},
+                created_by=1,
+            )
+        )
+        db.add(
+            SalesOrderLedgerLine(
+                id=idx,
+                sales_order_id=idx,
+                line_no=1,
+                sku_code="SKU-COFFEE-1",
+                goods_name="测试咖啡1号",
+                item_id=1,
+                qty=Decimal("3") if idx == 5 else Decimal("2"),
+                actual_outbound_qty=Decimal("0"),
+                unit_price=Decimal("25.00"),
+                line_amount=Decimal("50.00"),
+            )
+        )
+    db.commit()
+
+    with pytest.raises(AppError) as exc_info:
+        dispatch_sales_orders(
+            db,
+            SalesDispatchBatchRequest(
+                entity_id=1,
+                warehouse_id=1,
+                allow_negative=False,
+                use_order_quantity=True,
+                max_orders=2,
+            ),
+            actor,
+        )
+    assert exc_info.value.code == "SALES_STOCK_INSUFFICIENT"
+    # Verify nothing was dispatched when full pre-check failed
+    assert db.get(SalesOrderLedger, 1).dispatch_status == "pending"
+
+    # Top up lot to 11 so all 5 orders (2+2+2+2+3 = 11) pass pre-check, then dispatch in chunks of 2
+    lot = db.get(InventoryLot, 1)
+    lot.remaining_qty = Decimal("11")
+    lot.original_qty = Decimal("11")
+    db.commit()
+
+    b1 = dispatch_sales_orders(
+        db,
+        SalesDispatchBatchRequest(
+            entity_id=1,
+            warehouse_id=1,
+            allow_negative=False,
+            use_order_quantity=True,
+            max_orders=2,
+        ),
+        actor,
+    )
+    assert b1.dispatched_count == 2
+    assert b1.remaining_pending_count == 3
+    assert [d.dispatch_date for d in b1.dispatches] == [date(2026, 8, 2), date(2026, 8, 3)]
+
+    b2 = dispatch_sales_orders(
+        db,
+        SalesDispatchBatchRequest(
+            entity_id=1,
+            warehouse_id=1,
+            allow_negative=False,
+            use_order_quantity=True,
+            max_orders=2,
+            after_order_date=b1.next_cursor_date,
+            after_order_id=b1.next_cursor_id,
+        ),
+        actor,
+    )
+    assert b2.dispatched_count == 2
+    assert b2.remaining_pending_count == 1
+    assert [d.dispatch_date for d in b2.dispatches] == [date(2026, 8, 4), date(2026, 8, 5)]
+
+    b3 = dispatch_sales_orders(
+        db,
+        SalesDispatchBatchRequest(
+            entity_id=1,
+            warehouse_id=1,
+            allow_negative=False,
+            use_order_quantity=True,
+            max_orders=2,
+            after_order_date=b2.next_cursor_date,
+            after_order_id=b2.next_cursor_id,
+        ),
+        actor,
+    )
+    assert b3.dispatched_count == 1
+    assert b3.remaining_pending_count == 0
+    assert [d.dispatch_date for d in b3.dispatches] == [date(2026, 8, 6)]
+    assert db.get(InventoryLot, 1).remaining_qty == Decimal("0")
+
+
+def test_import_jobs_recent_and_clear_reuse_passed_db_session(monkeypatch):
+    from app.core import import_jobs
+
+    def forbid_pool_checkout(*_a, **_kw):
+        raise AssertionError("Should reuse provided db session instead of opening a second pool connection")
+
+    monkeypatch.setattr(import_jobs.engine, "connect", forbid_pool_checkout)
+    monkeypatch.setattr(import_jobs.engine, "begin", forbid_pool_checkout)
+
+    executed = []
+
+    class FakeResult:
+        rowcount = 2
+
+        def mappings(self):
+            return [{"id": 10, "kind": "input", "name": "a.xlsx", "state": "done", "detail": "ok"}]
+
+    class FakeSession:
+        committed = False
+
+        def execute(self, stmt, params):
+            executed.append(params)
+            return FakeResult()
+
+        def commit(self):
+            self.committed = True
+
+    fake_db = FakeSession()
+    rows = import_jobs.recent("invoice", 1, "input", db=fake_db)
+    assert len(rows) == 1 and rows[0]["id"] == 10
+    cleared = import_jobs.clear("invoice", 1, "input", db=fake_db)
+    assert cleared == {"deleted": 2}
+    assert fake_db.committed is True
+

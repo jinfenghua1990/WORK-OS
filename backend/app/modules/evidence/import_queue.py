@@ -90,18 +90,20 @@ def my_tasks(db=Depends(get_db), actor: CurrentUser = Depends(require_roles(*ROL
 
 @router.get("/{kind}")
 def list_jobs(kind: Literal["bank_statement", "sales_ledger"],
+              db=Depends(get_db),
               actor: CurrentUser = Depends(require_roles(*ROLES))):
-    return import_jobs.recent("import", actor.id, kind)
+    return import_jobs.recent("import", actor.id, kind, db=db)
 
 
 @router.delete("/jobs/{job_id}")
-def delete_job(job_id: int, actor: CurrentUser = Depends(require_roles(*ROLES))):
+def delete_job(job_id: int, db=Depends(get_db), actor: CurrentUser = Depends(require_roles(*ROLES))):
     """清理单条已完成/异常任务（处理中的不允许删）。"""
-    return import_jobs.clear("import", actor.id, job_id=job_id)
+    return import_jobs.clear("import", actor.id, job_id=job_id, db=db)
 
 
 @router.delete("/{kind}")
 def clear_jobs(kind: Literal["bank_statement", "sales_ledger", "all"],
+               db=Depends(get_db),
                actor: CurrentUser = Depends(require_roles(*ROLES))):
     """清理已完成/异常任务（保留排队中和处理中的）。"""
-    return import_jobs.clear("import", actor.id, kind)
+    return import_jobs.clear("import", actor.id, kind, db=db)

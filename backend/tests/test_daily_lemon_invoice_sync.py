@@ -166,3 +166,160 @@ def test_repeatedly_truncated_period_is_escalated_instead_of_retried(monkeypatch
     assert out["truncated_periods"] == 0
     assert out["details"][0]["status"] == "manual_required"
     assert [row.status for row in db.added] == ["manual_required"]
+
+
+def test_incremental_pagination_preserves_recheck_recent_across_batches():
+    raw = [
+        {"id": 1, "year": 2026, "month": 6},
+        {"id": 2, "year": 2026, "month": 7},
+        {"id": 3, "year": 2026, "month": 8},
+        {"id": 4, "year": 2026, "month": 9},
+        {"id": 5, "year": 2026, "month": 10},
+        {"id": 6, "year": 2026, "month": 11},
+        {"id": 7, "year": 2026, "month": 12},
+    ]
+    # Suppose 2026-06..2026-08 are unsynced, and 2026-09..2026-12 were synced previously.
+    # With batch_size=2 and recheck_recent=2, total targets must be [06, 07, 08, 11, 12] across 3 batches.
+    synced = {"2026-09", "2026-10", "2026-11", "2026-12"}
+    b1, rem1 = mod.select_target_periods(
+        raw, months=0, synced_yms=synced, recheck_recent=2, max_periods=2, oldest_first_cap=True
+    )
+    assert [p["month"] for p in b1] == [6, 7] and rem1 == 3
+
+    b2, rem2 = mod.select_target_periods(
+        raw,
+        months=0,
+        after_ym="2026-07",
+        synced_yms=synced,
+        recheck_recent=2,
+        max_periods=2,
+        oldest_first_cap=True,
+    )
+    assert [p["month"] for p in b2] == [8, 11] and rem2 == 1
+
+    b3, rem3 = mod.select_target_periods(
+        raw,
+        months=0,
+        after_ym="2026-11",
+        synced_yms=synced,
+        recheck_recent=2,
+        max_periods=2,
+        oldest_first_cap=True,
+    )
+    assert [p["month"] for p in b3] == [12] and rem3 == 0
+
+
+def test_date_range_sync_filters_items_marks_partial_month_and_reuses_preview(monkeypatch):
+    monkeypatch.setattr(
+        mod.lemon_read,
+        "read_finance",
+        lambda ent: [
+            {"id": 57, "year": 2026, "month": 11},
+            {"id": 58, "year": 2026, "month": 12},
+        ],
+    )
+    monkeypatch.setattr(mod, "_truncated_attempts", lambda db, entity_id, ym, direction: 0)
+    monkeypatch.setattr(mod, "write_audit_log", lambda *a, **k: None)
+
+    preview_calls = []
+    confirm_calls = []
+
+    def fake_preview(db, entity, direction, pid):
+        preview_calls.append((direction, pid))
+        if pid == 57:
+            return {
+                "summary": {"total": 2, "new": 2, "duplicate": 0, "mismatch": 0, "review": 0},
+                "items": [
+                    {
+                        "invoice_no": "NOV-01",
+                        "issue_date": "2026-11-01",
+                        "classification": "new",
+                        "digest": "a" * 64,
+                        "_snapshot": {"no": "NOV-01"},
+                    },
+                    {
+                        "invoice_no": "NOV-20",
+                        "issue_date": "2026-11-20",
+                        "classification": "new",
+                        "digest": "b" * 64,
+                        "_snapshot": {"no": "NOV-20"},
+                    },
+                ],
+                "truncated": False,
+            }
+        return {
+            "summary": {"total": 2, "new": 1, "duplicate": 1, "mismatch": 0, "review": 0},
+            "items": [
+                {
+                    "invoice_no": "DEC-10",
+                    "issue_date": "2026-12-10",
+                    "classification": "duplicate",
+                    "digest": "c" * 64,
+                },
+                {
+                    "invoice_no": "DEC-25",
+                    "issue_date": "2026-12-25",
+                    "classification": "new",
+                    "digest": "d" * 64,
+                    "_snapshot": {"no": "DEC-25"},
+                },
+            ],
+            "truncated": False,
+        }
+
+    def fake_confirm(db, storage, entity, direction, pid, chunk, actor, *, preloaded_preview=None):
+        assert preloaded_preview is not None
+        confirm_calls.append((pid, [x["number"] for x in chunk]))
+        return {
+            "imported_count": len(chunk),
+            "skipped_duplicate_count": 0,
+            "failed_count": 0,
+        }
+
+    monkeypatch.setattr(mod.cloud_invoice_import, "preview_period", fake_preview)
+    monkeypatch.setattr(mod.cloud_invoice_import, "confirm_batch", fake_confirm)
+
+    class FakeDB:
+        def __init__(self):
+            self.added = []
+
+        def add(self, row):
+            self.added.append(row)
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+    db = FakeDB()
+    # Full Nov (2026-11-01..30) + partial Dec (..2026-12-15):
+    # - Nov imports both NOV-01 & NOV-20 and marks full "completed"
+    # - Dec keeps DEC-10 (duplicate) and excludes DEC-25 (out of range), marking "range_completed"
+    out = mod.sync_recent_periods(
+        db=db,
+        storage=None,
+        entity=SimpleNamespace(id=1, name="测试主体"),
+        actor=SimpleNamespace(id=2, username="tester", ip_address="127.0.0.1"),
+        months=0,
+        start_date="2026-11-01",
+        end_date="2026-12-15",
+        directions=("input",),
+        delay_seconds=0,
+        dry_run=False,
+        trigger="manual_range",
+    )
+    assert preview_calls == [("input", 57), ("input", 58)]
+    assert confirm_calls == [(57, ["NOV-01", "NOV-20"])]
+    assert out["periods_checked"] == 2
+    assert out["imported_count"] == 2
+    assert out["duplicate_count"] == 1
+    assert [(d["period_ym"], d["status"]) for d in out["details"]] == [
+        ("2026-11", "completed"),
+        ("2026-12", "range_completed"),
+    ]
+    assert [(row.period_ym, row.status) for row in db.added] == [
+        ("2026-11", "completed"),
+        ("2026-12", "range_completed"),
+    ]
+

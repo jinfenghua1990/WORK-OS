@@ -278,10 +278,20 @@ def preview_period(db, entity, direction, period_id):
     return {"summary": counts, "items": items, "truncated": truncated}
 
 
-def confirm_batch(db, storage, entity, direction, period_id, requested_items, actor):
+def confirm_batch(
+    db,
+    storage,
+    entity,
+    direction,
+    period_id,
+    requested_items,
+    actor,
+    *,
+    preloaded_preview: dict | None = None,
+):
     """Import explicitly confirmed 'new' invoices from one period into the unified pool."""
-    # Re-read the period once before taking the write lock.
-    data = preview_period(db, entity, direction, period_id)
+    # Re-read the period once before taking the write lock unless caller just previewed it in-process.
+    data = preloaded_preview if preloaded_preview is not None else preview_period(db, entity, direction, period_id)
     by_no = {item["invoice_no"]: item for item in data["items"]}
 
     from app.modules.foundation.models import Entity

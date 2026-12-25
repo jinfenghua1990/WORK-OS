@@ -29,8 +29,8 @@ def feed(uid, finance, operations, db=None):
         """), dict(uid=uid, finance=finance, operations=operations)).mappings()]
 
 
-def recent(family, uid, kind):
-    with engine.connect() as conn:
+def recent(family, uid, kind, db=None):
+    with (nullcontext(db) if db is not None else engine.connect()) as conn:
         return [dict(row) for row in conn.execute(text("""
             SELECT id,kind,name,state,detail FROM workos_import_jobs
             WHERE family=:family AND uid=:uid AND (:kind='all' OR kind=:kind)
@@ -38,8 +38,8 @@ def recent(family, uid, kind):
         """), dict(family=family, uid=uid, kind=kind)).mappings()]
 
 
-def clear(family, uid, kind="all", job_id=None):
-    with engine.begin() as conn:
+def clear(family, uid, kind="all", job_id=None, db=None):
+    with (nullcontext(db) if db is not None else engine.begin()) as conn:
         count = conn.execute(text("""
             DELETE FROM workos_import_jobs WHERE family=:family AND uid=:uid
             AND state IN ('done','error') AND (:kind='all' OR kind=:kind)
@@ -47,6 +47,8 @@ def clear(family, uid, kind="all", job_id=None):
         """), dict(family=family, uid=uid, kind=kind, job_id=0 if job_id is None else job_id)).rowcount
         if job_id is not None and (job_id <= 0 or not count):
             raise AppError("JOB_NOT_FOUND", "任务不存在、无权清理或仍在处理中", status_code=404)
+        if db is not None:
+            db.commit()
         return {"deleted": count}
 
 

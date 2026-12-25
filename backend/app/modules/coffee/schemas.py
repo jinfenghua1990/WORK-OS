@@ -543,6 +543,9 @@ class SalesDispatchBatchRequest(StrictDecimalModel):
     sales_order_ids: list[int] = Field(default_factory=list)
     allow_negative: bool = True
     use_order_quantity: bool = False
+    max_orders: int | None = Field(default=None, ge=1, le=5000)
+    after_order_date: date | None = None
+    after_order_id: int | None = None
     note: str = Field(default="", max_length=500)
 
 
@@ -562,6 +565,9 @@ class SalesDispatchBatchResultOut(StrictDecimalModel):
     negative_stock_orders: int
     # Orders dispatched without a cost entry because every outbound line cost 0.
     cost_incomplete_orders: int = 0
+    remaining_pending_count: int = 0
+    next_cursor_date: date | None = None
+    next_cursor_id: int | None = None
     dispatches: list[SalesDispatchOut] = Field(default_factory=list)
 
 
