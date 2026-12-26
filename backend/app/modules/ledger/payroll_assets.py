@@ -189,6 +189,39 @@ def get_payroll_overview(db: Session, entity_id: int = 1) -> dict[str, Any]:
     }
 
 
+def _asset_history(db: Session, entity_id: int):
+    balance = db.execute(text("""
+        SELECT period_ym, rows FROM historical_trial_balances
+        WHERE entity_id=:eid ORDER BY period_ym DESC LIMIT 1
+    """), {"eid": entity_id}).mappings().first()
+    if not balance:
+        return None
+    accounts = {str(r["科目编码"]): r for r in balance["rows"]}
+    if not {"1601", "1602"} <= accounts.keys():
+        return None
+
+    def closing(code):
+        row = accounts[code]
+        return _dec(str(row["期末余额-借方"]).replace(",", "")) - _dec(
+            str(row["期末余额-贷方"]).replace(",", ""))
+
+    cost, depreciation = closing("1601"), -closing("1602")
+    lines = db.execute(text("""
+        SELECT h.id, h.period_ym, h.voucher_no, l.n,
+               l.item->>'subject_code' AS code, l.item->>'memo' AS memo,
+               l.item->>'debit' AS debit, l.item->>'credit' AS credit
+        FROM historical_vouchers h
+        CROSS JOIN LATERAL jsonb_array_elements(h.lines) WITH ORDINALITY AS l(item,n)
+        WHERE h.entity_id=:eid AND h.period_ym<=:period
+          AND h.source_key LIKE 'lemon_acc:%'
+          AND l.item->>'subject_code' ~ '^160[12]'
+        ORDER BY h.voucher_date DESC, h.id DESC, l.n
+    """), {"eid": entity_id, "period": balance["period_ym"]}).mappings()
+    return {"period": balance["period_ym"], "cost": _fmt(cost),
+            "depreciation": _fmt(depreciation), "net": _fmt(cost - depreciation),
+            "lines": [dict(row) for row in lines]}
+
+
 def get_fixed_assets_overview(db: Session, entity_id: int = 1) -> dict[str, Any]:
     """Ledger-based asset movements. Drafts never enter balances or depreciation totals."""
     from datetime import date
@@ -240,6 +273,7 @@ def get_fixed_assets_overview(db: Session, entity_id: int = 1) -> dict[str, Any]
               if p <= current and p not in depr_periods and original_cost > ZERO]
     return {
         "entity_id": entity_id,
+        "history": _asset_history(db, entity_id),
         "summary": {"original_cost_1601": _fmt(original_cost),
             "accum_depreciation_1602": _fmt(accum_depr),
             "net_book_value": _fmt(original_cost - accum_depr),
