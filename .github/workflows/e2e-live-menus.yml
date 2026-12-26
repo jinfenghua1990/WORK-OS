@@ -19,7 +19,7 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-24.04
     environment: production
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -39,3 +39,10 @@ jobs:
           WORKOS_E2E_USERNAME: ${{ secrets.WORKOS_E2E_USERNAME }}
           WORKOS_E2E_PASSWORD: ${{ secrets.WORKOS_E2E_PASSWORD }}
         run: node e2e/live-menus-smoke.mjs
+      - name: Run full button-by-button live UI audit
+        working-directory: frontend
+        env:
+          WORKOS_BASE_URL: ${{ inputs.base_url || 'https://work-os.alsvidbike.com' }}
+          WORKOS_E2E_USERNAME: ${{ secrets.WORKOS_E2E_USERNAME }}
+          WORKOS_E2E_PASSWORD: ${{ secrets.WORKOS_E2E_PASSWORD }}
+        run: node e2e/live-buttons-audit.mjs
