@@ -286,6 +286,32 @@ def sync_recent_periods(
         needed = set(directions)
         synced_yms = {ym_val for ym_val, dirs in by_ym.items() if needed.issubset(dirs)}
 
+        # Self-healing baseline guard: if local invoices were cleared/reset (0 cloud-synced
+        # invoices for a requested direction) while stale TaxSyncJob 'completed' marks remained,
+        # automatically drop those stale marks so this run performs a full first-time backfill.
+        if synced_yms and hasattr(db, "scalar"):
+            from app.modules.treasury.models import Invoice
+
+            for d in directions:
+                local_cnt = int(
+                    db.scalar(
+                        select(func.count()).select_from(Invoice).where(
+                            Invoice.entity_id == entity.id,
+                            Invoice.direction == d,
+                            Invoice.source_system == "ningmengyun_acc",
+                        )
+                    )
+                    or 0
+                )
+                if local_cnt == 0 and any(dir_val == d for _, dir_val in done_rows):
+                    logger.info(
+                        "Entity %s has 0 local ningmengyun_acc %s invoices despite prior sync marks; forcing full baseline backfill",
+                        entity.id,
+                        d,
+                    )
+                    synced_yms = set()
+                    break
+
     targets, remaining_periods = select_target_periods(
         ordered_all,
         months=months,

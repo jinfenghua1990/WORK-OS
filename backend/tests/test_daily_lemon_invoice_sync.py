@@ -441,3 +441,74 @@ def test_extend_unopened_calendar_months_and_bulk_range_read(monkeypatch):
     assert len(progress_msgs) >= 2
 
 
+def test_empty_local_invoices_forces_full_baseline_even_with_stale_sync_marks(monkeypatch):
+    monkeypatch.setattr(
+        mod.lemon_read,
+        "read_finance",
+        lambda ent: [
+            {"id": 55, "year": 2026, "month": 7},
+            {"id": 56, "year": 2026, "month": 8},
+            {"id": 57, "year": 2026, "month": 9},
+            {"id": 58, "year": 2026, "month": 10},
+        ],
+    )
+    monkeypatch.setattr(mod, "_truncated_attempts", lambda db, entity_id, ym, direction: 0)
+    monkeypatch.setattr(mod, "write_audit_log", lambda *a, **k: None)
+
+    bulk_calls = []
+
+    def fake_bulk(db, entity, direction, span):
+        bulk_calls.append((direction, [mod._period_ym(p) for p in span]))
+        return {
+            mod._period_ym(p): {
+                "summary": {"total": 0, "new": 0, "duplicate": 0, "mismatch": 0, "review": 0},
+                "items": [],
+                "truncated": False,
+            }
+            for p in span
+        }
+
+    monkeypatch.setattr(mod.cloud_invoice_import, "preview_periods_bulk", fake_bulk)
+
+    class FakeResetDB:
+        def execute(self, stmt):
+            class _Res:
+                def all(self):
+                    # Stale completed marks exist for 2026-07..2026-10
+                    return [("2026-07", "input"), ("2026-08", "input"), ("2026-09", "input"), ("2026-10", "input")]
+
+            return _Res()
+
+        def scalar(self, stmt):
+            # 0 local ningmengyun_acc invoices exist (e.g. after data reset or incomplete first run)
+            return 0
+
+        def add(self, row):
+            pass
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+    mod.sync_recent_periods(
+        db=FakeResetDB(),
+        storage=None,
+        entity=SimpleNamespace(id=1, name="测试主体"),
+        actor=SimpleNamespace(id=2, username="tester", ip_address="127.0.0.1"),
+        months=0,
+        skip_synced=True,
+        recheck_recent=2,
+        directions=("input",),
+        delay_seconds=0,
+        dry_run=False,
+        trigger="scheduled_cli",
+        include_unopened_months=False,
+        use_bulk_range_read=True,
+    )
+    # Despite stale 'completed' marks, all 4 periods are re-scanned because local invoice count is 0!
+    assert bulk_calls == [("input", ["2026-07", "2026-08", "2026-09", "2026-10"])]
+
+
+

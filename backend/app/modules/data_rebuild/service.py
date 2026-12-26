@@ -451,6 +451,7 @@ def reset_business_data(db: Session, *, confirmation: str, actor: CurrentUser) -
             "invoice_tax_events",
             "invoice_lines",
             "invoices",
+            "tax_invoice_sync_jobs",
             "tax_unbilled_offsets",
             "tax_unbilled_cohorts",
             "tax_reconciliation_periods",
