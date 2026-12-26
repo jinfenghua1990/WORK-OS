@@ -1,3 +1,4 @@
+import { InvoiceOrders } from "../coffee/SalesBilling";
 import { LemonInvoiceSync } from "./LemonInvoiceSync";
 import { useLocation } from "react-router-dom";
 import {eligibleInvoiceIds,selectedRows,invoiceTotals} from "./invoiceSelection";
@@ -576,6 +577,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
         title={splitRow&&<span title={splitRow.counterparty_name??""}>发票与财务处理　{splitRow.invoice_no}　{splitRow.counterparty_name}</span>}
         extra={face&&<>
           <Tag color={face.row.is_red?"red":"blue"}>{face.row.is_red?"红字发票":"财务加工"}</Tag>
+          {direction==="output"&&<InvoiceOrders key={face.row.id} entity={face.row.entity_id} code={face.row.invoice_no}/>}
           {face.row.evidence_file_id&&<a href={`/api/v1/evidence/files/${face.row.evidence_file_id}/download`} target="_blank" rel="noreferrer">下载归档原件</a>}
             {face.row.import_batch_id&&<Button size="small" onClick={()=>{if(leaveDesk())onNavigate(`/evidence/imports?batch=${face.row.import_batch_id}`)}}>导入批次</Button>}
           {([-1,1] as const).map(step=>{
