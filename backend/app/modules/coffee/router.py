@@ -5,6 +5,7 @@ from decimal import Decimal
 
 from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
 from fastapi.responses import Response
+from pydantic import BaseModel, Field
 from sqlalchemy import String, cast, func, select
 from sqlalchemy.orm import Session
 
@@ -523,6 +524,40 @@ def sales_order_source_fields(
     if len(order_ids) > 200:
         raise AppError("TOO_MANY_ORDERS", "每次最多读取 200 个订单的原始字段", status_code=422)
     return service.sales_order_source_fields(db, order_ids)
+
+class BillingSelection(BaseModel):
+    entity_id: int = Field(gt=0)
+    ids: list[int] = Field(default_factory=list, max_length=1000)
+    numbers: list[str] = Field(default_factory=list, max_length=1000)
+    extra: str = Field(default="", max_length=200)
+    separate: bool = False
+
+
+@router.post("/sales-orders/invoice-plan")
+def sales_invoice_plan(payload: BillingSelection, db: Session = Depends(get_db),
+                       _: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES))):
+    from . import billing
+    rows = billing.resolve(db, payload.entity_id, payload.ids, payload.numbers)
+    return billing.preview(db, payload.entity_id, rows, payload.extra, payload.separate)
+
+
+@router.post("/sales-orders/invoice-links")
+def sales_invoice_links(payload: BillingSelection, db: Session = Depends(get_db),
+                        _: CurrentUser = Depends(get_current_user)):
+    from . import billing
+    return billing.links(db, payload.entity_id, payload.ids)
+
+
+@router.get("/sales-orders/by-invoice")
+def orders_by_invoice(entity_id: int, code: str = Query(min_length=1), db: Session = Depends(get_db),
+                      _: CurrentUser = Depends(get_current_user)):
+    from app.modules.foundation.models import AuditLog
+    return list(db.scalars(select(AuditLog.after_snapshot).where(
+        AuditLog.action == "sales_invoice_link",
+        AuditLog.resource_id.like(f"{entity_id}:%"),
+        AuditLog.after_snapshot["code"].astext == code,
+        AuditLog.after_snapshot["state"].astext == "issued")))
+
 
 @router.get("/sales-orders/page")
 def sales_orders_page(

@@ -1,3 +1,4 @@
+import { batchItem } from "../coffee/SalesBilling";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   DownOutlined,
@@ -393,6 +394,8 @@ export default function LemonInvoicePage({
   initialSection?: LemonInvoiceSection;
   standalone?: boolean;
 }) {
+  const [batch]=useState(()=>batchItem(currentUser.username));
+  const missingBatch=new URLSearchParams(window.location.search).has("salesBatch")&&!batch;
   const defaultIssuer = currentUser.display_name || currentUser.username || "管理员";
   const canFormalIssue = currentUser.roles.some((r) => ["owner", "finance_approver"].includes(r));
 
@@ -518,14 +521,14 @@ export default function LemonInvoicePage({
   useEffect(() => {
     const qs = new URLSearchParams(window.location.search);
     const qContract = qs.get("contract")?.trim() || "";
-    const qBuyer = qs.get("buyer")?.trim() || "";
-    const qTaxId = qs.get("taxId")?.trim() || "";
-    const qTotal = qs.get("total")?.trim() || "";
-    const qSource = qs.get("source")?.trim() || "";
+    const qBuyer = batch?.buyer || qs.get("buyer")?.trim() || "";
+    const qTaxId = batch?.taxId || qs.get("taxId")?.trim() || "";
+    const qTotal = batch?.part.amount || qs.get("total")?.trim() || "";
+    const qSource = batch ? "咖啡销售单批量开票" : qs.get("source")?.trim() || "";
     const qInvoiceType = qs.get("invoiceType")?.trim();
     const qItemName = qs.get("itemName")?.trim() || "";
     const qRate = qs.get("rate")?.trim() || "";
-    const qRemark = qs.get("remark")?.trim() || "";
+    const qRemark = batch?.part.remark || qs.get("remark")?.trim() || "";
     const qReceiverName = qs.get("receiverName")?.trim() || "";
     const qEmail = qs.get("email")?.trim() || "";
     const qPhone = qs.get("phone")?.trim() || "";
@@ -559,12 +562,17 @@ export default function LemonInvoicePage({
     const rateType = rateMatch?.value ?? preset.taxRateType;
     const parsedTotal = Number(qTotal);
     const amount = Number.isFinite(parsedTotal) && parsedTotal > 0 ? round2(parsedTotal) : null;
-    if (qItemName || amount || qSource) {
+    const goods=batch?.part.items||[];
+    if (batch && goods.length && goods.length<=100 && goods.every(g=>g.name && Number(g.amount)>0 && Number(g.amount)===round2(Number(g.amount))) &&
+        round2(goods.reduce((sum,g)=>sum+Number(g.amount),0))===amount) {
+      setTaxIncluded(true);
+      setLines(goods.map(g=>({...emptyLine(g.name,Number(g.amount),rateType),qty:null,unitPrice:null})));
+    } else if (qItemName || amount || qSource) {
       setTaxIncluded(true);
       setLines([
         {
           id: makeLineId(),
-          itemName: qItemName || preset.itemName,
+          itemName: batch ? "" : qItemName || preset.itemName,
           taxClassificationCode: "",
           taxClassificationShortName: "",
           spec: "",
@@ -685,6 +693,9 @@ export default function LemonInvoicePage({
   };
 
   const buildPayloadBody = () => ({
+    sales_order_ids:batch?.part.ids||[],
+    sales_note:batch?.note||"",
+    sales_channel:batch?.part.channel||"",
     entity_id: ENTITY_ID,
     invoice_type: invoiceType,
     buyer_type: buyerType,
@@ -872,7 +883,12 @@ export default function LemonInvoicePage({
     }
   };
 
+  const batchError = missingBatch ? "开票方案已失效，请返回销售单重新选择" :
+    batch && (remark.trim()!==batch.part.remark || buyer.trim()!==batch.buyer ||
+    (batch.taxId && taxId.trim()!==batch.taxId) || totals.totalGross.toFixed(2)!==batch.part.amount)
+      ? "购方、备注或价税合计与批量开票方案不符，请核对或返回销售单调整" : "";
   const handleGeneratePreview = async (openModal = true): Promise<RemotePreviewState | null> => {
+    if(batchError){setFormError(batchError);return null;}
     const snap = buildLocalSnapshot(true);
     if (!snap) return null;
     saveBuyerContact(snap.buyer, {
@@ -916,6 +932,7 @@ export default function LemonInvoicePage({
   };
 
   const handleClickIssueButton = async () => {
+    if(batchError){setFormError(batchError);return;}
     if (!status?.ready) {
       setFormError("正式开票通道尚未开启：请先配置 LEMONCLAW_INVOICE_LIVE_ENABLED=true 与 LEMONCLAW_API_KEY。");
       return;
@@ -931,6 +948,7 @@ export default function LemonInvoicePage({
   };
 
   const handleSaveRemoteDraft = async () => {
+    if(batch||missingBatch){setFormError("请通过销售单批量开票方案继续处理，普通草稿不会保留订单关联");return;}
     if (!remotePreview) {
       setFormError("请先点击「发票预览」生成柠檬云预览批次，再推送草稿。");
       return;
@@ -1012,6 +1030,7 @@ export default function LemonInvoicePage({
 
   const submitFormalIssue = async (confirmationText: string, reuseIdempotencyKey = "") => {
     if (!remotePreview) return;
+    if(batchError){setFormError(batchError);return;}
     setIssueBusy(true);
     setFormError("");
     setIssueResult(null);
@@ -1040,6 +1059,7 @@ export default function LemonInvoicePage({
   };
 
   const handleSaveLocalDraft = () => {
+    if(batch||missingBatch){setFormError("批量开票方案已保存在本标签页，请从销售单继续处理");return;}
     const snap = buildLocalSnapshot(false);
     if (!snap) return;
     saveBuyerContact(snap.buyer, {
@@ -1174,6 +1194,12 @@ export default function LemonInvoicePage({
                   padding: "12px 16px 18px",
                 }}
               >
+                {(batch||missingBatch)&&<Alert style={{marginBottom:10}} type="info" showIcon
+                  message={batch ? `第 ${batch.index+1}/${batch.parts.length} 张 · ${batch.part.channel||batch.part.platform} · ${batch.part.ids.length} 单 · ¥${batch.part.amount} · 请核对货品、税率和购方` : batchError}
+                  description={batch&&<div>{batch.part.remark}
+                    <details><summary>核对商品及订单金额（按实际情况选择税收分类和税率）</summary>
+                    {batch.part.items.map(g=><div key={g.sku+g.name}>{g.sku}　{g.name}　¥{g.amount}</div>)}</details></div>}
+                  action={<Button onClick={()=>onNavigate("/coffee/sales?billing=1")}>返回拆票清单</Button>}/>}
                 {prefillSource && (
                   <Alert
                     style={{ marginBottom: 10 }}
@@ -1914,6 +1940,7 @@ export default function LemonInvoicePage({
                         <Input.TextArea
                           rows={3}
                           maxLength={300}
+                          readOnly={!!batch}
                           value={remark}
                           placeholder="shift+enter可换行"
                           onChange={(e) => {

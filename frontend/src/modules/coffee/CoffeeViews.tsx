@@ -1,3 +1,4 @@
+import { SalesBilling, linkText, useBillingLinks } from "./SalesBilling";
 /// <reference types="vite/client" />
 ﻿import {
   CloudSyncOutlined,
@@ -847,6 +848,10 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
   };
 
   const pageOrders=orders;
+  const [billingMode,setBillingMode]=useState(false);
+  const [billingIds,setBillingIds]=useState<number[]>([]);
+  const billingLinks=useBillingLinks(!detailMode && entityId===1 ? orders.map(o=>o.id).join(",") : "");
+
   const totalOrders=report?.total??0;
   const ready=scopeReady && query===search.trim() && pageUrl===lastScope.current;
   const toLines = (rows: SalesOrderLedgerDTO[]) => rows.flatMap(order =>
@@ -1124,7 +1129,16 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
             <CloudSyncOutlined /> 同步ERP销售数据
           </button>}
           <button className="btn" onClick={() => void loadAll()}><ReloadOutlined /> 刷新</button>
-          {!detailMode && canDispatch && (
+          {!detailMode && canDispatch && entityId===1 && onNavigate &&
+            <SalesBilling user={currentUser.username} ids={billingIds} setIds={setBillingIds}
+              selecting={billingMode} setSelecting={setBillingMode} navigate={onNavigate}
+              all={async()=>{
+                if(!ready || !totalOrders || totalOrders>1000)throw Error("请先筛选 1 至 1000 张销售单");
+                const result=await apiFetch<SalesPage>(pageUrl+"&limit="+totalOrders+"&offset=0");
+                if(result.total!==totalOrders || result.items.length!==totalOrders)throw Error("订单已变化，请刷新");
+                return result.items.map(o=>o.id);
+              }}/> }
+          {!detailMode && canDispatch && !billingMode && (
             <Button
               type="primary"
               disabled={activeSelectedOrders.length === 0 || busy}
@@ -1164,7 +1178,7 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
         </div>
           <div ref={setSettingsHost} />
         </div>
-        {!detailMode && canDispatch && activeSelectedOrders.length > 0 && (
+        {!detailMode && !billingMode && canDispatch && activeSelectedOrders.length > 0 && (
           <div
             style={{
               display: "flex",
@@ -1239,7 +1253,17 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
           emptyText={loading ? "正在读取销售单…" : scopeReady ? "没有符合条件的销售单" : "读取失败，请刷新重试"}
           onRowClick={(order) => {setSelectedOrderId(order.id);setExpandedLine(null)}}
           rowClassName={(order) => order.id === selectedOrder?.id ? "selected-row" : ""}
-          rowSelection={canDispatch ? {
+          rowSelection={billingMode ? {
+            selectedKeys:billingIds,
+            onChange: keys=>{
+              const visible=new Set(pageOrders.map(o=>o.id));
+              setBillingIds([...billingIds.filter(id=>!visible.has(id)),...keys.map(Number).filter(id=>visible.has(id))]);
+            },
+            getCheckboxProps: order=>({
+              disabled:["issued","pending"].includes(billingLinks[order.id]?.state),
+              title:linkText(billingLinks[order.id])==="—"?"加入批量开票":linkText(billingLinks[order.id])
+            })
+          } : canDispatch ? {
             selectedKeys: activeSelectedIds,
             onChange: (keys) => {
               const checked=new Set(keys.map(Number));
@@ -1253,6 +1277,7 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
             }),
           } : undefined}
           columns={[
+            { key: "batch_invoice", label: "批量开票", render: (order) => <span title={billingLinks[order.id]?.buyer}>{linkText(billingLinks[order.id])}</span> },
             { key: "order_no", label: "ERP订单编号", render: (order) => <span className="mono cell-primary">{order.order_no}</span> },
             { key: "order_date", label: "销售日期", render: (order) => <span className="mono">{order.order_date}</span> },
             { key: "actual_sales_date", label: "实际销售日期", render: (order) => <span className="mono">{order.actual_sales_date ?? "—"}</span> },
@@ -1271,7 +1296,7 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
               key: "quick_invoice",
               label: "开票",
               render: (order: SalesOrderLedgerDTO) => (
-                <Button size="small" type="link" onClick={(e) => {
+                <Button disabled={["issued","pending"].includes(billingLinks[order.id]?.state)} size="small" type="link" onClick={(e) => {
                   e.stopPropagation();
                   onNavigate(buildQuickInvoiceUrl({
                     contract: order.order_no,
@@ -1298,7 +1323,7 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
           {selectedOrder?.dispatch_status==="pending"&&canDispatch&&
             <Button type="primary" size="small" onClick={()=>void openDispatchSingle(selectedOrder)}>销售出库</Button>}
           {selectedOrder&&onNavigate&&
-            <Button size="small" onClick={()=>onNavigate(buildQuickInvoiceUrl({contract:selectedOrder.order_no,buyer:selectedOrder.shop_name||selectedOrder.platform||"",total:selectedOrder.total_sales_amount,source:"咖啡销售单"}))}>快速开票</Button>}
+            <Button disabled={["issued","pending"].includes(billingLinks[selectedOrder.id]?.state)} size="small" onClick={()=>onNavigate(buildQuickInvoiceUrl({contract:selectedOrder.order_no,buyer:selectedOrder.shop_name||selectedOrder.platform||"",total:selectedOrder.total_sales_amount,source:"咖啡销售单"}))}>快速开票</Button>}
           <div ref={setLineSettings} />
         </div>
         <div className="coffee-sales-scroll" ref={lineScroll}>

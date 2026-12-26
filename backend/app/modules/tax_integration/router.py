@@ -846,6 +846,9 @@ class CloudInvoiceLineIn(BaseModel):
 
 
 class CloudInvoicePayloadIn(BaseModel):
+    sales_order_ids: list[int] = Field(default_factory=list, max_length=200)
+    sales_note: str = Field(default="", max_length=200)
+    sales_channel: str = Field(default="", max_length=255)
     entity_id: int = Field(default=1, gt=0)
     invoice_type: Literal[0, 1] = 0
     buyer_type: Literal[1, 2] = 2
@@ -968,7 +971,10 @@ def cloud_invoice_issue_result(
     _: CurrentUser = Depends(require_roles(*READ)),
 ):
     entity = entity_check(db, entity_id)
-    return lemon_invoice.poll_issue_result(entity, eiscid, invoice_id)
+    from app.modules.coffee import billing
+    result = lemon_invoice.poll_issue_result(entity, eiscid, invoice_id)
+    billing.finish(db, _, entity.id, result)
+    return result
 
 
 class ContractMarkInvoicedIn(BaseModel):

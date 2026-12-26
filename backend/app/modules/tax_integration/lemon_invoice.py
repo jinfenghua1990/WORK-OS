@@ -956,6 +956,7 @@ def create_remote_preview(
                     after_snapshot={
                         "entity_id": int(entity.id),
                         "batch_id": batch_id,
+                        "sales_order_ids": req.get("sales_order_ids", []),
                         "seller_uscic": seller["uscic"],
                         "payload_hash": payload_hash,
                         "buyer": invoice_obj["buyer"]["name"],
@@ -1070,6 +1071,10 @@ def issue_formal_invoice(entity, req: dict[str, Any], user, db: Session) -> dict
                 )
 
             # H-2: Persist idempotency attempt BEFORE invoking provider so timeout/retry reuses the exact same key
+            from app.modules.coffee import billing
+            ids = req.get("sales_order_ids", [])
+            if ids != preview_snap.get("sales_order_ids", []):
+                billing.reject("销售单与预览不一致，请重新预览")
             attempt_resource_id = f"{int(entity.id)}:{batch_id}:{payload_hash[:16]}"
             existing_attempt = db.execute(
                 select(AuditLog)
@@ -1102,6 +1107,7 @@ def issue_formal_invoice(entity, req: dict[str, Any], user, db: Session) -> dict
                     idem_key = str((key_resp.get("data") or {}).get("idempotencyKey") or "").strip()
                     if not idem_key:
                         raise AppError("LEMON_IDEM_KEY_FAILED", "未能生成单票幂等 ID", status_code=502)
+                billing.reserve(db, entity.id, user, req, invoice_obj, attempt_resource_id)
                 write_audit_log(
                     db,
                     actor_user_id=user.id,
@@ -1121,6 +1127,9 @@ def issue_formal_invoice(entity, req: dict[str, Any], user, db: Session) -> dict
                 )
                 db.commit()
 
+            if ids and persisted_idem:
+                billing.reserve(db, entity.id, user, req, invoice_obj, attempt_resource_id)
+                db.commit()
             issue_body: dict[str, Any] = {
                 "invoice": invoice_obj,
                 "validationContext": validation_ctx,
@@ -1161,6 +1170,8 @@ def issue_formal_invoice(entity, req: dict[str, Any], user, db: Session) -> dict
                 message = _extract_msg(resp, "开票请求提交失败")
                 auth_link = None
 
+            billing.update(db, user, entity.id, ids, attempt_resource_id,
+                           "pending" if outcome == "submitted" else "failed", invoice_id or "")
             write_audit_log(
                 db,
                 actor_user_id=user.id,
@@ -1172,6 +1183,8 @@ def issue_formal_invoice(entity, req: dict[str, Any], user, db: Session) -> dict
                     "entity_id": int(entity.id),
                     "batch_id": batch_id,
                     "invoice_id": invoice_id,
+                    "sales_order_ids": ids,
+                    "sales_attempt": attempt_resource_id,
                     "outcome": outcome,
                     "failure_type": failure_type or None,
                     "buyer": invoice_obj["buyer"]["name"],
