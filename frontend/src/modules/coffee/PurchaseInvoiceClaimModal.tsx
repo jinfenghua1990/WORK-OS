@@ -377,6 +377,8 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved }
       {results.length > 0 && <Alert showIcon type={results.every((x) => x.ok) ? "success" : "warning"}
         message={`已完成 ${results.filter((x) => x.ok).length} 笔关联，失败 ${results.filter((x) => !x.ok).length} 笔`}
         description={<div>{results.map((r, index) => <div key={index}>{r.orderNo} ← {r.invoiceNo}：{r.message}</div>)}</div>} />}
+      {fallbackNotice && <Alert type="warning" showIcon message={fallbackNotice} />}
+      {error && <Alert type="error" showIcon message={error} />}
       {hasRemaining && <>
         <Space wrap style={{ width: "100%", justifyContent: "space-between" }}>
           <Space wrap size={12}>
@@ -413,8 +415,6 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved }
           />
         )}
 
-        {fallbackNotice && <Alert type="warning" showIcon message={fallbackNotice} />}
-        {error && <Alert type="error" showIcon message={error} />}
         {selectedInvoices.length > 0 && entries.map(({ order, cents }) => {
         const difference = round2(order.linkedInvoice + cents / 100 - order.purchaseCost);
         return difference !== 0 ? <Alert key={order.sourceId} type="warning" showIcon
