@@ -174,6 +174,7 @@ export interface InvoiceDTO {
   accounting_account_id?: number | null;
   accounting_account_code?: string | null;
   historical_subject_hints?:{voucher_no:string;period:string;status:string;subjects:Record<string,string>}[];
+  invoice_review?:{label:string;reference:string;note:string;offset:boolean}|null;
   cloud_subject_snapshot?:{status:string;total:string|number;date:string;generated_at:string;
     linked_voucher_lines?:{subject_code:string;subject_name:string;debit:string;credit:string;memo?:string}[];
     group_match?:{voucher_no:string;period:string;status:string;count:number;subject_code:string;

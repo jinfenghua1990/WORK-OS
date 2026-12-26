@@ -690,6 +690,14 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
               {refs.map(v=><Button key={v.period+v.number} size="small" type="link" onClick={()=>selectInvoice(r,true)}>柠檬云 {v.period} · {v.number}</Button>)}
               {!refs.length&&cloud?.group_match&&<Button size="small" type="link" onClick={()=>selectInvoice(r,true)}>柠檬云 {cloud.group_match.voucher_no} · 汇总参考</Button>}
             </Space>;
+            const review=r.invoice_review;
+            if(review)return <Tooltip trigger={["hover","click"]} title={<>
+              <div>历史核对 · {review.label}</div>
+              {review.reference!=="—"&&<div>相关凭证（仅供核对） {review.reference}</div>}
+              <div>{review.note}</div>
+            </>}>
+              <Tag style={{cursor:"help"}} color={review.offset?"cyan":"orange"}>{review.label}</Tag>
+            </Tooltip>;
             if(cloud?.memo_vouchers?.length)return <Button size="small" type="link" onClick={()=>selectInvoice(r,true)}>柠檬云候选 · 待核实</Button>;
             return <span style={{color:"#8c8c8c"}}>未制证</span>;
           }},
