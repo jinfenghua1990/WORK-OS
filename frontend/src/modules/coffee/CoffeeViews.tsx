@@ -689,6 +689,12 @@ export function CoffeeWarehouseArchivePage({ onNotify, initialImport }: CoffeePa
 
 // ============================================================================
 const SALES_FIRST_PAGE_SIZE = 50;
+type DispatchTarget = Pick<SalesOrderLedgerDTO, "id"|"entity_id"|"order_no"|"total_qty"|"dispatch_status"|"dispatch_warehouse_id">;
+type SalesPage = {
+  items:SalesOrderLedgerDTO[]; total:number; lineCount:number; pendingCount:number;
+  platforms:string[]; shops:string[];
+  summary:{qty:string;outbound:string;lineAmount:string;orderAmount:string;difference:string;cost:string|null;profit:string|null};
+};
 
 function salesStockAtWarehouse(line: SalesOrderLineDTO) {
   return line.warehouse_stock?.find(row => row.warehouse_id === line.stock_warehouse_id);
@@ -727,7 +733,7 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
   const canDispatch = currentUser.roles.some(r => ["owner", "finance_approver", "finance_clerk", "ops_clerk"].includes(r));
   const [entityId, setEntityId] = useState<number | undefined>(undefined);
   const [dispatchModalMode, setDispatchModalMode] = useState<"single" | "batch" | "auto_oldest" | null>(null);
-  const [dispatchTargetOrders, setDispatchTargetOrders] = useState<SalesOrderLedgerDTO[]>([]);
+  const [dispatchTargetOrders, setDispatchTargetOrders] = useState<DispatchTarget[]>([]);
   const [dispatchEntityId, setDispatchEntityId] = useState<number | undefined>(undefined);
   const [dispatchWarehouses,setDispatchWarehouses]=useState<WarehouseDTO[]>([]);
   const [dispatchWarehouse,setDispatchWarehouse]=useState<number>();
@@ -739,7 +745,7 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
   const dispatchStopRef = useRef(false);
   const [orders, setOrders] = useState<SalesOrderLedgerDTO[]>([]);
   const [selectedOrderId, setSelectedOrderId] = useState<number | null>(null);
-  const [selectedDispatchIds, setSelectedDispatchIds] = useState<number[]>([]);
+  const [selectedOrders, setSelectedOrders] = useState<DispatchTarget[]>([]);
   const [statusFilter, setStatusFilter] = useState<string>("");
   const [busy, setBusy] = useState(false);
   const [search, setSearch] = useState("");
@@ -756,53 +762,76 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
   const [loading, setLoading] = useState(true);
   const activeRequest = useRef<AbortController | null>(null);
 
+  const [report,setReport]=useState<SalesPage>();
+  const [query,setQuery]=useState("");
+  const [exporting,setExporting]=useState(false);
+  const params = new URLSearchParams({
+    entity_id:String(entityId), dispatch_status:statusFilter, search:query, platform, shop, sort_by:sortBy,
+    ...(dateFrom ? {date_from:dateFrom} : {}), ...(dateTo ? {date_to:dateTo} : {}),
+  }).toString();
+  const pageUrl = "/api/v1/coffee/sales-orders/page?"+params;
+  const lastScope=useRef("");
+  useEffect(()=>{
+    const timer=window.setTimeout(()=>setQuery(search.trim()),280);
+    return ()=>window.clearTimeout(timer);
+  },[search]);
+
   const loadAll = useCallback(async () => {
     activeRequest.current?.abort();
     const controller = new AbortController();
     activeRequest.current = controller;
-    const { signal } = controller;
+    const {signal} = controller;
     setLoading(true);
     setScopeReady(false);
-    setPage(1);
-    setOrders([]);
     setSelectedOrderId(null);
-    setSelectedDispatchIds([]);
     setExpandedLine(null);
+    setOrders([]);
+    if (lastScope.current!==pageUrl) {
+      setSelectedOrders([]);
+      lastScope.current=pageUrl;
+      if (page!==1) { setPage(1); return; }
+    }
     try {
-      if (entityId === undefined) {
-        const entities = await l1Api.entities();
-        if (signal.aborted) return;
-        if (entities[0]?.id !== undefined) {
-          setEntityId(entities[0].id);
-          return;
-        }
-        setScopeReady(true);
+      if (!entityId) {
+        const entities=await l1Api.entities();
+        if (!signal.aborted && entities[0]) setEntityId(entities[0].id);
         return;
       }
-      const firstPage = await coffeeApi.salesOrdersPage(entityId, statusFilter || undefined, 0, SALES_FIRST_PAGE_SIZE, signal);
+      const data=await apiFetch<SalesPage>(pageUrl+"&limit="+SALES_FIRST_PAGE_SIZE+"&offset="+((page-1)*SALES_FIRST_PAGE_SIZE),{signal});
       if (signal.aborted) return;
-      setOrders(firstPage);
-      if (firstPage.length === SALES_FIRST_PAGE_SIZE) {
-        const all = await coffeeApi.salesOrders(entityId, statusFilter || undefined, { firstPage, signal });
-        if (signal.aborted) return;
-        setOrders(all);
+      setReport(data);
+      if (!data.items.length && page>1) {
+        setPage(Math.max(1,Math.ceil(data.total/SALES_FIRST_PAGE_SIZE)));
+        return;
       }
+      setOrders(data.items);
+      setSelectedOrders(prev=>prev.flatMap(row=>{
+        const current=data.items.find(o=>o.id===row.id);
+        return !current ? [row] : current.dispatch_status==="pending" ? [current] : [];
+      }));
       setScopeReady(true);
-    } catch (err) {
-      if (!signal.aborted) onNotify(err instanceof Error ? err.message : "加载销售订单失败");
+    } catch(err) {
+      if (!signal.aborted) onNotify(err instanceof Error ? err.message : "读取销售单失败");
     } finally {
       if (!signal.aborted) setLoading(false);
     }
-  }, [entityId, statusFilter, onNotify]);
+  },[entityId,pageUrl,page,onNotify]);
 
-  useEffect(() => {
+  useEffect(()=>{
     void loadAll();
-    return () => activeRequest.current?.abort();
-  }, [loadAll]);
+    return ()=>activeRequest.current?.abort();
+  },[loadAll]);
 
-  useEffect(() => {
-    setPage(1);
-  }, [search, dateFrom, dateTo, platform, shop, sortBy, detailMode]);
+  const selectPending = async () => {
+    const signal=activeRequest.current?.signal;
+    setBusy(true);
+    try {
+      const data=await apiFetch<{pending:DispatchTarget[]}>(pageUrl+"&selection=true",{signal});
+      if(!signal?.aborted)setSelectedOrders(data.pending);
+    } catch(err) {
+      if(!signal?.aborted)onNotify(err instanceof Error?err.message:"读取待出库订单失败");
+    } finally {setBusy(false)}
+  };
 
   const handleSync = async () => {
     setBusy(true);
@@ -817,36 +846,30 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
     }
   };
 
-  const filteredOrders = orders.filter(order => {
-    const date = order.actual_sales_date || order.order_date;
-    const query = search.trim().toLowerCase();
-    return (!query || order.order_no.toLowerCase().includes(query) || order.lines.some(line => `${line.sku_code} ${line.goods_name}`.toLowerCase().includes(query)))
-      && (!dateFrom || date >= dateFrom) && (!dateTo || date <= dateTo)
-      && (!platform || order.platform === platform) && (!shop || order.shop_name === shop)
-      && (!statusFilter || order.dispatch_status === statusFilter);
-  }).sort((a,b) => sortBy === "amount_desc" ? Number(b.total_sales_amount)-Number(a.total_sales_amount) : sortBy === "date_asc" ? a.order_date.localeCompare(b.order_date) : b.order_date.localeCompare(a.order_date));
-  // Both views use the exact same filtered order set. SKU search matches orders,
-  // then keeps all their lines so the detail and order totals can be reconciled.
-  const hasScopeFilters = !!(search.trim() || dateFrom || dateTo || platform || shop || sortBy !== "date_desc");
-  const displayOrders = scopeReady || !hasScopeFilters ? filteredOrders : [];
-  const pageOrders = displayOrders.slice((page - 1) * SALES_FIRST_PAGE_SIZE, page * SALES_FIRST_PAGE_SIZE);
+  const pageOrders=orders;
+  const totalOrders=report?.total??0;
+  const ready=scopeReady && query===search.trim() && pageUrl===lastScope.current;
   const toLines = (rows: SalesOrderLedgerDTO[]) => rows.flatMap(order =>
     order.lines.map((line, index) => ({ order, line, first: index === 0 })),
   );
   const pageLines = detailMode ? toLines(pageOrders) : [];
-  const lineCount = filteredOrders.reduce((n, o) => n + o.lines.length, 0);
   const sum = (values: string[], precision = 2) => values.reduce((n, v) => n + Number(v), 0).toFixed(precision);
-  const summary = {
-    qty: sum(filteredOrders.map(o => o.total_qty), 4),
-    outbound: sum(filteredOrders.map(o => o.actual_outbound_qty), 4),
-    lineAmount: sum(filteredOrders.flatMap(o => o.lines.map(l => l.line_amount))),
-    orderAmount: sum(filteredOrders.map(o => o.total_sales_amount)),
-    difference: sum(filteredOrders.map(o => o.amount_difference ?? "0")),
-    cost: filteredOrders.every(o => o.fifo_cost_total !== null) ? sum(filteredOrders.map(o => o.fifo_cost_total ?? "0")) : null,
-    profit: filteredOrders.every(o => o.gross_profit !== null) ? sum(filteredOrders.map(o => o.gross_profit ?? "0")) : null,
-  };
-  const exportOrders = () => {
-    if (!scopeReady) return;
+  const exportOrders = async () => {
+    if (!ready || exporting) return;
+    setExporting(true);
+    try {
+    const filteredOrders:SalesOrderLedgerDTO[]=[];
+    const seen=new Set<number>();
+    for(let offset=0;offset<totalOrders;offset+=500){
+      const data=await apiFetch<SalesPage>(pageUrl+"&limit=500&offset="+offset);
+      if(data.total!==totalOrders || data.items.length!==Math.min(500,totalOrders-offset))
+        throw Error("导出期间数据已变化，请刷新后重试");
+      for(const row of data.items){
+        if(seen.has(row.id))throw Error("导出期间订单顺序已变化，请刷新后重试");
+        seen.add(row.id);
+        filteredOrders.push(row);
+      }
+    }
     const flatLines = detailMode ? toLines(filteredOrders) : [];
     const rows = detailMode
       ? [["订单编号","明细行号","统计销售日期","平台","店铺","订单状态","SKU","商品名称","销售数量","成交单价","明细成交金额","订单与明细差额（仅首行）","实际出库数量","出库单位成本","出库成本","商品毛利","毛利率","出库状态","来源批次"],
@@ -860,11 +883,13 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
     const csv = rows.map(row=>row.map(safeCell).join(",")).join("\r\n");
     const url = URL.createObjectURL(new Blob(["\ufeff",csv],{type:"text/csv;charset=utf-8"}));
     const link = document.createElement("a"); link.href=url; link.download=detailMode?"销售单明细.csv":"销售单.csv"; link.click(); window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch(err){onNotify(err instanceof Error?err.message:"导出失败")}
+    finally{setExporting(false)}
   };
   const selectedOrder = pageOrders.find(order => order.id === selectedOrderId) ?? pageOrders[0];
-  const filteredPendingOrders = displayOrders.filter(order => order.dispatch_status === "pending");
-  const selectedDispatchIdSet = new Set(selectedDispatchIds);
-  const activeSelectedOrders = filteredPendingOrders.filter(order => selectedDispatchIdSet.has(order.id));
+  const activeSelectedOrders = ready ? selectedOrders : [];
+  const pendingCount=report?.pendingCount??0;
+  const summary=report?.summary;
   const activeSelectedIds = activeSelectedOrders.map(order => order.id);
   const [sourceFields, setSourceFields] = useState<Record<number, import("../../shared/api/coffee").SalesSourceFields>>({});
   const sourceIds = (detailMode ? pageOrders.map(order => order.id) : selectedOrder ? [selectedOrder.id] : []).join(",");
@@ -918,7 +943,7 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
     setDispatchWarehouse(order.dispatch_warehouse_id ?? undefined);
   };
 
-  const openDispatchBatch = async (targetOrders: SalesOrderLedgerDTO[]) => {
+  const openDispatchBatch = async (targetOrders: DispatchTarget[]) => {
     const pending = targetOrders.filter(o => o.dispatch_status === "pending");
     if (!pending.length) return;
     dispatchStopRef.current = false;
@@ -1040,7 +1065,7 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
       }
       setDispatchModalMode(null);
       setDispatchTargetOrders([]);
-      setSelectedDispatchIds([]);
+      setSelectedOrders([]);
       setDispatchProgressText("");
       await loadAll();
     } catch (e) {
@@ -1070,10 +1095,10 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
             <h1 className="wos-page-title">{detailMode ? "销售单明细" : "销售单"}</h1>
           </div>
           <div className="wos-page-subtitle sales-summary" title={detailMode ? "同一份ERP销售单明细账的商品行，成本由系统FIFO计算；金额差异保留，不重复分摊。" : "按订单汇总；销量与实际出库量分别统计，缺少实际出库或成本时提示待核对。"}>
-        {!scopeReady ? <div role="status" style={{ padding: "0" }}>
-          {loading ? (hasScopeFilters ? "正在读取完整数据以应用筛选…" : "首批订单先显示，正在读取完整汇总…") : "全量数据读取失败，请刷新后再查看汇总或导出。"}
+        {!ready || !summary ? <div role="status" style={{ padding: "0" }}>
+          {loading || !scopeReady && !entityId || query!==search.trim() ? "正在读取销售单及筛选汇总…" : "读取失败，请刷新后重试。"}
         </div> : <div style={{ padding: "0", display: "flex", gap: 16, whiteSpace: "nowrap" }}>
-          <span>销售单 {filteredOrders.length} 单 · 明细 {lineCount} 行</span>
+          <span>销售单 {totalOrders} 单 · 明细 {report?.lineCount} 行</span>
           <span>销量 {summary.qty} · 实际出库 {summary.outbound}</span>
           <span>订单金额 <b className="wos-value-income">¥{summary.orderAmount}</b> · 明细金额 <b className="wos-value-income">¥{summary.lineAmount}</b> · 差额 <span className={Number(summary.difference) === 0 ? "" : "wos-value-review"}>¥{summary.difference}</span></span>
           <span>出库成本 <b className={summary.cost === null ? "wos-value-review" : "wos-value-cost"}>{summary.cost === null ? "待核对" : "¥" + summary.cost}</b> · 订单毛利 <b className={summary.profit === null ? "wos-value-review" : Number(summary.profit) < 0 ? "wos-value-negative" : "wos-value-positive"}>{summary.profit === null ? "待核对" : "¥" + summary.profit}</b></span>
@@ -1112,7 +1137,7 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
             const targetEntityId = selectedOrder?.entity_id ?? entityId;
             if (targetEntityId !== undefined) void openDispatchAutoOldest(targetEntityId);
           }}>按最早订单自动出库</Button>
-          <button className="btn btn-export" disabled={!scopeReady} onClick={exportOrders}>导出</button>
+          <button className="btn btn-export" disabled={!ready||exporting} onClick={exportOrders}>{exporting?"导出中…":"导出"}</button>
         </div>
       </div>
 
@@ -1124,8 +1149,8 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
             <input className="wos-input" placeholder="订单号 / SKU / 商品" value={search} onChange={e=>setSearch(e.target.value)}/>
             <input className="wos-input" type="date" aria-label="开始日期" value={dateFrom} onChange={e=>setDateFrom(e.target.value)}/>
             <input className="wos-input" type="date" aria-label="结束日期" value={dateTo} onChange={e=>setDateTo(e.target.value)}/>
-            <select className="wos-input" value={platform} onChange={e=>setPlatform(e.target.value)}><option value="">全部平台</option>{[...new Set(orders.map(o=>o.platform).filter(Boolean))].map(v=><option key={v}>{v}</option>)}</select>
-            <select className="wos-input" value={shop} onChange={e=>setShop(e.target.value)}><option value="">全部店铺</option>{[...new Set(orders.map(o=>o.shop_name).filter(Boolean))].map(v=><option key={v}>{v}</option>)}</select>
+            <select className="wos-input" value={platform} onChange={e=>setPlatform(e.target.value)}><option value="">全部平台</option>{(report?.platforms??[]).map(v=><option key={v}>{v}</option>)}</select>
+            <select className="wos-input" value={shop} onChange={e=>setShop(e.target.value)}><option value="">全部店铺</option>{(report?.shops??[]).map(v=><option key={v}>{v}</option>)}</select>
             <select className="wos-input" value={sortBy} onChange={e=>setSortBy(e.target.value)} aria-label="排序"><option value="date_desc">日期从近到远</option><option value="date_asc">日期从远到近</option><option value="amount_desc">金额从高到低</option></select>
             <select className="wos-input" style={{ minWidth: 140 }} value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)}>
               <option value="">全部出库状态</option>
@@ -1157,12 +1182,12 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
               <span>
                 已勾选 <b>{activeSelectedOrders.length}</b> 单待出库（合计销量 <b className="mono-num">{sum(activeSelectedOrders.map(o => o.total_qty), 4)}</b>）
               </span>
-              {scopeReady && filteredPendingOrders.length > activeSelectedOrders.length && (
-                <Button size="small" type="link" style={{ padding: 0 }} onClick={() => setSelectedDispatchIds(filteredPendingOrders.map(o => o.id))}>
-                  全选当前筛选全部待出库 ({filteredPendingOrders.length} 单)
+              {scopeReady && pendingCount > activeSelectedOrders.length && (
+                <Button size="small" type="link" style={{ padding: 0 }} disabled={busy} onClick={()=>void selectPending()}>
+                  全选当前筛选全部待出库 ({pendingCount} 单)
                 </Button>
               )}
-              <Button size="small" type="link" style={{ padding: 0 }} onClick={() => setSelectedDispatchIds([])}>
+              <Button size="small" type="link" style={{ padding: 0 }} onClick={() => setSelectedOrders([])}>
                 清空勾选
               </Button>
             </div>
@@ -1216,7 +1241,12 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
           rowClassName={(order) => order.id === selectedOrder?.id ? "selected-row" : ""}
           rowSelection={canDispatch ? {
             selectedKeys: activeSelectedIds,
-            onChange: (keys) => setSelectedDispatchIds(keys.map(Number)),
+            onChange: (keys) => {
+              const checked=new Set(keys.map(Number));
+              const visible=new Set(pageOrders.map(o=>o.id));
+              setSelectedOrders(prev=>[...prev.filter(o=>!visible.has(o.id)),
+                ...pageOrders.filter(o=>checked.has(o.id)&&o.dispatch_status==="pending")]);
+            },
             getCheckboxProps: (order) => ({
               disabled: order.dispatch_status !== "pending",
               title: order.dispatch_status !== "pending" ? "仅待出库订单支持批量出库" : "勾选加入批量出库",
@@ -1255,9 +1285,9 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
           ]}
         />}
         </div>
-        {displayOrders.length > SALES_FIRST_PAGE_SIZE &&
+        {totalOrders > SALES_FIRST_PAGE_SIZE &&
           <div style={{ display: "flex", justifyContent: "flex-end", padding: "8px 16px" }}>
-            <Pagination current={page} pageSize={SALES_FIRST_PAGE_SIZE} total={displayOrders.length}
+            <Pagination current={page} pageSize={SALES_FIRST_PAGE_SIZE} total={totalOrders}
               showSizeChanger={false} showTotal={(total) => `共 ${total} 单`} size="small"
               onChange={(next) => { setPage(next); setSelectedOrderId(null); setExpandedLine(null); }} />
           </div>}

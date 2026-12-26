@@ -670,7 +670,11 @@ export interface FinanceCandidateDTO {
   memo: string;
 }
 
+export type PackagingReceipt = Pick<DirectGoodsReceiptDTO, "id"|"receipt_no"|"erp_receipt_no"|"receipt_date"|"warehouse_name"|"total_qty">;
+
 export const coffeeReceiptApi = {
+  packagingReceipts: (entityId:number, page:number, signal:AbortSignal) =>
+    req<{total:number;items:PackagingReceipt[]}>(`/api/v1/coffee/packaging-receipts?entity_id=${entityId}&page=${page}`, {signal}),
   platforms: () => req<PlatformOptionDTO[]>("/api/v1/coffee/platforms"),
   purchaseSource: (id: number) => req<PurchaseSourceDTO>(`/api/v1/coffee/purchase-sources/${id}`),
   listDirectReceipts: (params: Record<string, string | number | undefined>) => {

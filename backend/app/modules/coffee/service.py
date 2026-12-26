@@ -2998,7 +2998,10 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
         .order_by(SalesOrderLedgerLine.sales_order_id, SalesOrderLedgerLine.line_no)
     ).scalars().all()
     dispatches = db.execute(select(SalesDispatch).where(SalesDispatch.sales_order_id.in_(so_ids))).scalars().all()
-    disp_map = {d.sales_order_id: sd for d, sd in zip(dispatches, serialize_sales_dispatches(db, list(dispatches)))}
+    warehouses = {w.id: w for w in sales_warehouses}
+    disp_map = {d.sales_order_id: d for d in serialize_sales_dispatches(
+        db, list(dispatches), preloaded_orders={r.id: r for r in rows}, preloaded_warehouses=warehouses
+    )}
     dispatch_facts = {d.sales_order_id: d for d in dispatches}
     movements = db.execute(
         select(InventoryMovement).where(
@@ -3054,7 +3057,6 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
     # transfers. Draft purchases and pending sales do not change on-hand stock.
     entity_ids = {r.entity_id for r in rows}
     order_entities = {r.id: r.entity_id for r in rows}
-    warehouses = {w.id: w for w in db.execute(select(Warehouse).where(Warehouse.entity_id.in_(entity_ids))).scalars()} if item_ids else {}
     stock_rows = db.execute(
         select(InventoryMovement.entity_id, InventoryMovement.item_id, InventoryMovement.warehouse_id,
                func.sum(case((InventoryMovement.movement_type == "purchase_in", InventoryMovement.qty_delta), else_=0)),

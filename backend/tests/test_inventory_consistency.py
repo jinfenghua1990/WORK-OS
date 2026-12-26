@@ -103,6 +103,21 @@ def test_imported_shipped_qty_and_repeat_dispatch(stock):
     assert [r["order_no"] for r in filtered] == [key + "-0"]
     assert c.get(API + f"/lots?entity_id={eid}").json()[0]["remaining_qty"] == "8"
 
+    def page(**params):
+        response = c.get(API + "/sales-orders/page", params=dict(entity_id=eid, limit=1, **params))
+        assert response.is_success, response.text
+        return response.json()
+
+    first = page()
+    assert first["total"] == 2 and first["pendingCount"] == 1
+    assert Decimal(first["summary"]["qty"]) == 10
+    assert Decimal(first["summary"]["outbound"]) == 2
+    assert first["items"] + page(offset=1)["items"] == rows
+    assert page(search=it["sku_code"])["total"] == 2
+    assert page(date_to="2020-01-01")["total"] == 0
+    assert page(dispatch_status="partial")["items"] == filtered
+    assert [r["order_no"] for r in page(selection=True)["pending"]] == [key + "-1"]
+
 
 def test_direct_packaging_confirm_and_reversal(stock):
     c, eid, wh, _ = stock
@@ -127,6 +142,10 @@ def test_direct_packaging_confirm_and_reversal(stock):
     for _ in range(2):
         result = c.post(url + "/confirm", json={"packaging_warehouse_id": factory})
         assert result.is_success, result.text
+
+    page = c.get(API + f"/packaging-receipts?entity_id={eid}&page_size=1").json()
+    assert page["total"] == 1 and page["items"][0]["id"] == receipt["id"]
+    assert c.get(API + f"/packaging-receipts?entity_id={eid}&page=2").json() == {"total": 1, "items": []}
 
     def balances():
         return {row["inventory_type"]: row["on_hand_qty"]
