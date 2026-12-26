@@ -103,7 +103,7 @@ jobs:
         run: |
           npm ci
           npm run build
-          npm install --no-save playwright@latest
+          npm install --no-save playwright@latest || npm install --no-save playwright@latest
           npx playwright install --with-deps chromium
       - uses: actions/setup-python@v5
         with:

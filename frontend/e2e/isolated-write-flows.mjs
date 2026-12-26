@@ -399,7 +399,7 @@ try {
             {
               sku_code: finItem.sku_code,
               qty: "2",
-              actual_outbound_qty: "2",
+              actual_outbound_qty: "0",
               unit_price: "80",
               line_amount: "160",
             },
