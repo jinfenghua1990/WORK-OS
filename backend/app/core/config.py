@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     app_env: Literal["development", "test", "production"] = "development"
     app_host: str = "127.0.0.1"
     app_port: int = 8086
+    session_cookie_secure: bool | None = None
 
     # Optional, explicitly enabled local read-only LemonCloud connection.
     lemonclaw_read_enabled: bool = False

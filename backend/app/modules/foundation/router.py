@@ -77,7 +77,7 @@ def login(payload: LoginRequest, request: Request, response: Response, db: Sessi
         value=raw_token,
         httponly=True,
         samesite="lax",
-        secure=settings.app_env == "production",
+        secure=(settings.session_cookie_secure if settings.session_cookie_secure is not None else settings.app_env == "production"),
         path="/",
     )
     return UserOut(
