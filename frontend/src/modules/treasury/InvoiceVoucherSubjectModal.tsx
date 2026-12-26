@@ -222,7 +222,7 @@ export function InvoiceVoucherSubjectModal({
           {invoice.suggested_account_code && (
             <Alert type="info" showIcon
               message={`AI推荐科目（仅供参考） · ${invoice.suggested_account_code} ${invoice.suggested_account_name ?? ""}`}
-              description="当前推荐来自发票内容规则，未核实合同及实际用途。请核对后手动选择并确认保存，系统不会自动写入科目。" />
+              description={`${invoice.suggested_account_reason || "发票品名规则"}；历史确认样本 ${invoice.suggested_account_samples || 0} 条。请核对实际用途后确认保存。`} />
           )}
 
           {snapshot && !sameTotal && (

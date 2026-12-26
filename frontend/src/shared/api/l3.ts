@@ -187,6 +187,8 @@ export interface InvoiceDTO {
   booked_subjects?:Record<string,string>;
   booked_account_code?: string | null;
   booked_account_name?: string | null;
+  suggested_account_reason?: string;
+  suggested_account_samples?: number;
   suggested_account_code?: string | null;
   suggested_account_name?: string | null;
   suggested_matched_rule?: boolean;
