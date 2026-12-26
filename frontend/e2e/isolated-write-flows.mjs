@@ -410,6 +410,11 @@ try {
 
     await page.goto(`${BASE_URL}/coffee/sales`, { waitUntil: "domcontentloaded" });
     await waitPageSettled();
+    const salesEntitySelect = page.locator('select[aria-label="经营主体"]');
+    if (await salesEntitySelect.count()) {
+      await salesEntitySelect.selectOption(String(entityId));
+      await waitPageSettled();
+    }
     await page.locator("tr", { hasText: "SO-E2E-001" }).first().waitFor({ state: "visible", timeout: 15000 });
 
     // Select both sales order checkboxes

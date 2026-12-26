@@ -732,6 +732,7 @@ const salesStockColumns = [
 
 export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode = false }: CoffeePageProps & { detailMode?: boolean }) {
   const canDispatch = currentUser.roles.some(r => ["owner", "finance_approver", "finance_clerk", "ops_clerk"].includes(r));
+  const [entities, setEntities] = useState<EntityItem[]>([]);
   const [entityId, setEntityId] = useState<number | undefined>(undefined);
   const [dispatchModalMode, setDispatchModalMode] = useState<"single" | "batch" | "auto_oldest" | null>(null);
   const [dispatchTargetOrders, setDispatchTargetOrders] = useState<DispatchTarget[]>([]);
@@ -794,9 +795,15 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
     }
     try {
       if (!entityId) {
-        const entities=await l1Api.entities();
-        if (!signal.aborted && entities[0]) setEntityId(entities[0].id);
+        const list=await l1Api.entities();
+        if (!signal.aborted) {
+          setEntities(list);
+          if (list[0]) setEntityId(list[0].id);
+        }
         return;
+      }
+      if (!entities.length) {
+        void l1Api.entities().then(list=>{ if(!signal.aborted) setEntities(list); }).catch(()=>{});
       }
       const data=await apiFetch<SalesPage>(pageUrl+"&limit="+SALES_FIRST_PAGE_SIZE+"&offset="+((page-1)*SALES_FIRST_PAGE_SIZE),{signal});
       if (signal.aborted) return;
@@ -1162,6 +1169,16 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
         <div className="wos-toolbar">
           <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
             <strong>{detailMode ? "全部销售单明细" : "销售单总表"}</strong>
+            {entities.length > 1 && (
+              <select
+                className="wos-input"
+                aria-label="经营主体"
+                value={entityId ?? ""}
+                onChange={e => setEntityId(Number(e.target.value))}
+              >
+                {entities.map(ent => <option key={ent.id} value={ent.id}>{ent.name}</option>)}
+              </select>
+            )}
             <input className="wos-input" placeholder="订单号 / SKU / 商品" value={search} onChange={e=>setSearch(e.target.value)}/>
             <input className="wos-input" type="date" aria-label="开始日期" value={dateFrom} onChange={e=>setDateFrom(e.target.value)}/>
             <input className="wos-input" type="date" aria-label="结束日期" value={dateTo} onChange={e=>setDateTo(e.target.value)}/>

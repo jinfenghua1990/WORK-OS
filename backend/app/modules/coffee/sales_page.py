@@ -52,8 +52,9 @@ WITH orders AS (
     FROM actuals
 ), totals AS (
     SELECT sales_order_id, count(*) AS nlines, sum(qty) AS qty, sum(round(line_amount,2)) AS amount,
+           round(sum(moved),4) AS moved_total,
            round(sum(actual),4) AS outbound, coalesce(sum(cost) FILTER (WHERE valid_cost),0) AS cost,
-           bool_or(unverified OR ((actual>0 OR moved>0) AND NOT valid_cost)) AS missing_cost,
+           bool_or(unverified OR (moved>0 AND NOT valid_cost)) AS missing_cost,
            bool_and(valid_cost AND actual=qty AND NOT cancelled) AS complete,
            bool_or(ambiguous OR item_id IS NULL OR sku_code='UNKNOWN' OR actual>qty) AS bad_item,
            bool_or(strpos(lower(sku_code || ' ' || goods_name), :search)>0) AS line_match
@@ -62,10 +63,11 @@ WITH orders AS (
 SELECT o.*, coalesce(t.nlines,0) AS nlines, coalesce(t.qty,0) AS qty,
        coalesce(t.outbound,0) AS outbound, coalesce(t.amount,0) AS amount,
        round(o.total_sales_amount,2) AS price, round(o.total_sales_amount-coalesce(t.amount,0),2) AS difference,
-       CASE WHEN NOT t.missing_cost AND t.outbound>0 THEN round(t.cost,2) END AS cost,
+       CASE WHEN NOT t.missing_cost AND t.moved_total>0 THEN round(t.cost,2) END AS cost,
        CASE WHEN t.complete THEN round(o.total_sales_amount-t.cost,2) END AS profit,
        CASE WHEN o.cancelled THEN 'skipped_cancelled'
             WHEN t.bad_item OR t.missing_cost THEN 'error'
+            WHEN coalesce(t.moved_total,0)=0 THEN 'pending'
             WHEN t.outbound=t.qty AND t.qty>0 THEN 'dispatched'
             WHEN t.outbound>0 THEN 'partial' ELSE 'pending' END AS status,
        (strpos(lower(o.order_no), :search)>0 OR t.line_match) AS matched

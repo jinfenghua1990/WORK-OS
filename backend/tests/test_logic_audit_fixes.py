@@ -458,3 +458,61 @@ def test_import_jobs_recent_and_clear_reuse_passed_db_session(monkeypatch):
     assert cleared == {"deleted": 2}
     assert fake_db.committed is True
 
+
+def test_predispatch_order_with_prefilled_actual_outbound_qty_remains_pending_not_error():
+    from app.modules.coffee.service import serialize_sales_orders
+
+    db, _actor = _make_session()
+    db.add(
+        Item(
+            id=1,
+            entity_id=1,
+            sku_code="SKU-PREFILL-1",
+            name="预填实发量咖啡",
+            item_type="finished",
+            uom_code="PCS",
+            latest_purchase_unit_cost=Decimal("10.00"),
+            safety_stock_qty=Decimal("0"),
+            is_active=True,
+        )
+    )
+    so = SalesOrderLedger(
+        id=99,
+        entity_id=1,
+        order_no="SO-PREFILL-99",
+        platform="天猫",
+        shop_name="旗舰店",
+        order_status="已完成",
+        order_date=date(2026, 8, 5),
+        ship_date=date(2026, 8, 5),
+        currency_code="CNY",
+        total_sales_amount=Decimal("160.00"),
+        total_paid_amount=Decimal("160.00"),
+        dispatch_status="pending",
+        source_system="manual",
+        source_key="SO-PREFILL-99",
+        raw_31_json={},
+        created_by=1,
+    )
+    db.add(so)
+    db.add(
+        SalesOrderLedgerLine(
+            id=99,
+            sales_order_id=99,
+            line_no=1,
+            sku_code="SKU-PREFILL-1",
+            goods_name="预填实发量咖啡",
+            item_id=1,
+            qty=Decimal("2"),
+            actual_outbound_qty=Decimal("2"),
+            unit_price=Decimal("80.00"),
+            line_amount=Decimal("160.00"),
+        )
+    )
+    db.commit()
+
+    serialized = serialize_sales_orders(db, [so])
+    assert len(serialized) == 1
+    assert serialized[0].dispatch_status == "pending"
+
+

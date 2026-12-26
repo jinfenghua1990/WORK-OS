@@ -3205,17 +3205,17 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
                 **line_stock(ln.sales_order_id, ln.item_id),
             )
         )
-        totals = totals_map.setdefault(ln.sales_order_id, {"qty": Decimal("0"), "outbound": Decimal("0"), "sku": set(), "cost": Decimal("0"), "profit": Decimal("0"), "complete": True, "cost_complete": True, "error": False})
+        totals = totals_map.setdefault(ln.sales_order_id, {"qty": Decimal("0"), "outbound": Decimal("0"), "moved": Decimal("0"), "sku": set(), "cost": Decimal("0"), "profit": Decimal("0"), "complete": True, "cost_complete": True, "error": False})
         totals["qty"] = Decimal(totals["qty"]) + ln.qty
         totals["outbound"] = Decimal(totals["outbound"]) + actual_qty
+        totals["moved"] = Decimal(totals["moved"]) + movement_qty
         totals["sku"].add(ln.sku_code)
         if cost_valid:
             totals["cost"] = Decimal(totals["cost"]) + fifo_cost
-        elif actual_qty > 0 or movement_qty > 0 or ln.sales_order_id in unverified_orders:
+        elif movement_qty > 0 or ln.sales_order_id in unverified_orders:
             totals["cost_complete"] = False
         if (ambiguous or not ln.item_id or ln.sku_code == "UNKNOWN" or actual_qty > ln.qty
-                or ln.sales_order_id in unverified_orders or (actual_qty > 0 and not cost_valid)
-                or (movement_qty > 0 and not cost_valid)):
+                or ln.sales_order_id in unverified_orders or (movement_qty > 0 and not cost_valid)):
             totals["error"] = True
         if gross_profit is None:
             totals["complete"] = False
@@ -3243,13 +3243,14 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
             actual_outbound_qty=str(quantize_qty(Decimal(totals_map.get(r.id, {}).get("outbound", 0)), decimal_places=4)),
             actual_sales_date=_parse_iso_date(str(r.raw_31_json.get("实际销售日期") or r.raw_31_json.get("销售日期") or "")) or r.pay_date,
             sales_source=str(r.raw_31_json.get("销售来源") or r.raw_31_json.get("来源") or _infer_platform(r.platform, r.shop_name or str(r.raw_31_json.get("销售渠道") or "").strip()) or ""),
-            fifo_cost_total=str(quantize_money(Decimal(totals_map[r.id]['cost']), minor_unit=2)) if totals_map.get(r.id, {}).get('cost_complete') and totals_map[r.id]['outbound'] > 0 else None,
+            fifo_cost_total=str(quantize_money(Decimal(totals_map[r.id]['cost']), minor_unit=2)) if totals_map.get(r.id, {}).get('cost_complete') and Decimal(totals_map.get(r.id, {}).get('moved', 0)) > 0 else None,
             amount_difference=str(quantize_money(r.total_sales_amount - sum((Decimal(line.line_amount) for line in lines_map.get(r.id, [])), Decimal("0")), minor_unit=2)),
             gross_profit=(str(quantize_money(r.total_sales_amount - Decimal(totals_map[r.id]["cost"]), minor_unit=2)) if totals_map.get(r.id, {}).get("complete") else None),
             gross_margin=(str(quantize_price((r.total_sales_amount - Decimal(totals_map[r.id]["cost"])) / r.total_sales_amount)) if totals_map.get(r.id, {}).get("complete") and r.total_sales_amount > 0 else None),
             dispatch_status=(
                 "skipped_cancelled" if r.dispatch_status == "skipped_cancelled"
                 else "error" if totals_map.get(r.id, {}).get("error")
+                else "pending" if Decimal(totals_map.get(r.id, {}).get("moved", 0)) == 0
                 else "dispatched" if Decimal(totals_map.get(r.id, {}).get("outbound", 0)) == Decimal(totals_map.get(r.id, {}).get("qty", 0)) and Decimal(totals_map.get(r.id, {}).get("qty", 0)) > 0
                 else "partial" if Decimal(totals_map.get(r.id, {}).get("outbound", 0)) > 0
                 else "pending"
