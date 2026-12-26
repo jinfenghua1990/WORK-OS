@@ -16,7 +16,7 @@ const DESTRUCTIVE_RE =
 
 // Safe direct click buttons (read-only refresh/query/preview/drawer/modal openers).
 const SAFE_CLICK_RE =
-  /刷新|查询|搜索|列设置|自动调整|详情|查看|预览|票面|展开|收起|加载云端期间|加载账户映射|核对本地流水|核对历史科目|柠檬云取票|关联发票|新建|新增|添加|导入|按销售订单自动出库|批量出库|快速开票|批量开票|编辑|预检|核对|筛选|模板|说明|规则|明细|历史|配置|设置/i;
+  /刷新|查询|搜索|列设置|自动调整|详情|查看|预览|票面|展开|收起|加载云端期间|加载账户映射|核对本地流水|核对历史科目|柠檬云取票|关联发票|新建|新增|添加|导入|按最早订单自动出库|按销售订单自动出库|批量出库|快速开票|批量开票|编辑|预检|核对|筛选|模板|说明|规则|明细|历史|配置|设置/i;
 
 // Inside an open modal or drawer, NEVER click action buttons; only switch safe tabs/radios then close.
 const MODAL_SAFE_TAB_RE =
@@ -109,6 +109,15 @@ async function closeOverlays() {
   }
 }
 
+async function trimOpenTabs() {
+  // Close older inactive workspace tabs so cached TabActivity DOM stays fast across all 78 pages.
+  const inactiveCloses = page.locator(".wos-tabbar .wos-tab-chip:not(.active) .wos-tab-close");
+  const count = await inactiveCloses.count();
+  for (let k = 0; k < Math.max(0, count - 2); k++) {
+    await inactiveCloses.first().click({ force: true, timeout: 1000 }).catch(() => {});
+  }
+}
+
 async function exerciseOpenOverlay(pageName, triggerLabel, failures) {
   const modal = page.locator(".ant-modal-wrap:visible .ant-modal-content").last();
   const drawer = page.locator(".ant-drawer-open .ant-drawer-content").last();
@@ -141,10 +150,12 @@ async function auditCurrentPageButtons(l1Label, l2Label, failures) {
   const startUrl = page.url();
   let testedControls = 0;
 
-  // 1. Click safe tabs / segmented / radio-buttons inside main.wos-main
+  // 1. Click safe VISIBLE tabs / segmented / radio-buttons inside main.wos-main (skipping hidden cached TabActivity panels)
   const seenTabs = new Set();
-  const tabLoc = page.locator("main.wos-main .ant-tabs-tab, main.wos-main .ant-segmented-item, main.wos-main .ant-radio-button-wrapper");
-  const tabCount = Math.min(await tabLoc.count(), 8);
+  const tabLoc = page.locator(
+    "main.wos-main .ant-tabs-tab:visible, main.wos-main .ant-segmented-item:visible, main.wos-main .ant-radio-button-wrapper:visible",
+  );
+  const tabCount = Math.min(await tabLoc.count(), 12);
   for (let t = 0; t < tabCount; t++) {
     const el = tabLoc.nth(t);
     if (!(await el.isVisible().catch(() => false))) continue;
@@ -166,10 +177,10 @@ async function auditCurrentPageButtons(l1Label, l2Label, failures) {
     await closeOverlays();
   }
 
-  // 2. Discover distinct safe buttons inside main.wos-main
+  // 2. Discover distinct safe VISIBLE buttons inside main.wos-main (only active tab, never hidden TabActivity)
   const seenBtnLabels = new Set();
-  const btns = page.locator("main.wos-main button:not([disabled])");
-  const btnCount = Math.min(await btns.count(), 40);
+  const btns = page.locator("main.wos-main button:not([disabled]):visible");
+  const btnCount = Math.min(await btns.count(), 60);
   const candidateLabels = [];
 
   for (let b = 0; b < btnCount; b++) {
@@ -184,13 +195,13 @@ async function auditCurrentPageButtons(l1Label, l2Label, failures) {
     if (!SAFE_CLICK_RE.test(label)) continue;
     seenBtnLabels.add(label);
     candidateLabels.push(label);
-    if (candidateLabels.length >= 10) break;
+    if (candidateLabels.length >= 12) break;
   }
 
   for (const label of candidateLabels) {
-    // Re-locate button by visible text to avoid stale handles
+    // Re-locate VISIBLE button by text to avoid stale handles or hidden cached tabs
     const target = page
-      .locator("main.wos-main button:not([disabled])")
+      .locator("main.wos-main button:not([disabled]):visible")
       .filter({ hasText: label })
       .first();
     if (!(await target.isVisible().catch(() => false))) continue;
@@ -292,6 +303,7 @@ try {
         pageStats.push({ l1: l1Label, l2: l2Label, url: urlNow, clicked });
         console.log(`[AUDITED] ${l1Label} -> ${l2Label} (${urlNow}) :: ${clicked} controls tested`);
         await closeOverlays();
+        await trimOpenTabs();
       }
     } else {
       const collapsedToggles = page.locator('aside.wos-sidebar button.wos-side-section-toggle[aria-expanded="false"]');
@@ -320,6 +332,7 @@ try {
         pageStats.push({ l1: l1Label, l2: l2Label, url: urlNow, clicked });
         console.log(`[AUDITED] ${l1Label} -> ${l2Label} (${urlNow}) :: ${clicked} controls tested`);
         await closeOverlays();
+        await trimOpenTabs();
       }
     }
   }

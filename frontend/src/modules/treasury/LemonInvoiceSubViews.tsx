@@ -74,10 +74,26 @@ export function RedInvoicePanel({ onNavigate }: { onNavigate: (path: string) => 
     setLoading(true);
     setError("");
     try {
-      const res = await apiFetch<{ items?: RedInvoiceRow[] }>(
-        `/api/v1/treasury/invoice-register/output?assignment=all&page=1&page_size=200`,
+      const pageSize = 100;
+      const first = await apiFetch<{ items?: RedInvoiceRow[]; total?: number }>(
+        `/api/v1/treasury/invoice-register/output?assignment=all&page=1&page_size=${pageSize}`,
       );
-      setRows((res.items || []).filter((r) => r.is_red || Number(r.total_amount) < 0));
+      let allItems = first.items || [];
+      const total = first.total ?? allItems.length;
+      if (total > allItems.length) {
+        const totalPages = Math.min(10, Math.ceil(total / pageSize));
+        const extra = await Promise.all(
+          Array.from({ length: totalPages - 1 }, (_, i) =>
+            apiFetch<{ items?: RedInvoiceRow[] }>(
+              `/api/v1/treasury/invoice-register/output?assignment=all&page=${i + 2}&page_size=${pageSize}`,
+            ),
+          ),
+        );
+        for (const res of extra) {
+          allItems = allItems.concat(res.items || []);
+        }
+      }
+      setRows(allItems.filter((r) => r.is_red || Number(r.total_amount) < 0));
     } catch (e) {
       setError(e instanceof Error ? e.message : "读取红字发票记录失败");
     } finally {

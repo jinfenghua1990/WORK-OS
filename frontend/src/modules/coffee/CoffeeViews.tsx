@@ -1147,10 +1147,12 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
               批量出库{activeSelectedOrders.length > 0 ? ` (${activeSelectedOrders.length})` : ""}
             </Button>
           )}
-          <Button disabled={(!selectedOrder && entityId === undefined) || busy} onClick={() => {
-            const targetEntityId = selectedOrder?.entity_id ?? entityId;
-            if (targetEntityId !== undefined) void openDispatchAutoOldest(targetEntityId);
-          }}>按最早订单自动出库</Button>
+          {!detailMode && canDispatch && !billingMode && (
+            <Button disabled={(!selectedOrder && entityId === undefined) || busy} onClick={() => {
+              const targetEntityId = selectedOrder?.entity_id ?? entityId;
+              if (targetEntityId !== undefined) void openDispatchAutoOldest(targetEntityId);
+            }}>按最早订单自动出库</Button>
+          )}
           <button className="btn btn-export" disabled={!ready||exporting} onClick={exportOrders}>{exporting?"导出中…":"导出"}</button>
         </div>
       </div>

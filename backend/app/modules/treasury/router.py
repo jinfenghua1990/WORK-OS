@@ -329,7 +329,7 @@ def invoice_register(
     subject_state: Literal["指定","待确认","自动","关联凭证"] | None = None,
     search: str = Query(default="", max_length=120),
     page: int = Query(default=1, ge=1),
-    page_size: int = Query(default=50, ge=1, le=100),
+    page_size: int = Query(default=50, ge=1, le=200),
     db: Session = Depends(get_db),
     storage: StorageBackend = Depends(get_storage),
     _: CurrentUser = Depends(require_roles(*FINANCE_READ_ROLES)),

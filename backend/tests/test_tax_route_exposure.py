@@ -34,3 +34,11 @@ def test_tax_integration_production_routes_exposed():
                 missing.append(f"{m.upper()} {path}")
 
     assert not missing, f"Frontend tax_integration routes missing from app.main: {missing}"
+
+
+def test_invoice_register_allows_page_size_up_to_200():
+    spec = app.openapi()["paths"]["/api/v1/treasury/invoice-register/{direction}"]["get"]
+    params = {p["name"]: p["schema"] for p in spec.get("parameters", [])}
+    assert "page_size" in params
+    assert params["page_size"].get("maximum", 0) >= 200
+
