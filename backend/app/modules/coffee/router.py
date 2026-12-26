@@ -524,6 +524,20 @@ def sales_order_source_fields(
         raise AppError("TOO_MANY_ORDERS", "每次最多读取 200 个订单的原始字段", status_code=422)
     return service.sales_order_source_fields(db, order_ids)
 
+@router.get("/sales-orders/page")
+def sales_orders_page(
+    entity_id: int, dispatch_status: str = "", search: str = "",
+    date_from: date | None = None, date_to: date | None = None,
+    platform: str = "", shop: str = "", sort_by: str = "date_desc",
+    offset: int = Query(default=0, ge=0), limit: int = Query(default=50, ge=1, le=1000),
+    selection: bool = False, db: Session = Depends(get_db),
+    _: CurrentUser = Depends(get_current_user),
+) -> dict:
+    from app.modules.coffee.sales_page import sales_page
+    return sales_page(db, entity_id, dispatch_status, search, date_from, date_to,
+                      platform, shop, sort_by, offset, limit, selection)
+
+
 @router.get("/sales-orders", response_model=list[SalesOrderLedgerOut])
 def list_sales_orders(
     entity_id: int | None = None,
