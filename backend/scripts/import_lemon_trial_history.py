@@ -26,7 +26,7 @@ def parse(data, account):
     fields=('期初余额-借方','期初余额-贷方','本期发生-借方','本期发生-贷方','期末余额-借方','期末余额-贷方')
     for item in doc['periods']:
         period=item['period']
-        if not re.fullmatch(r'\d{4}-(0[1-9]|1[0-2])',period) or not '2022-01'<=period<'2026-06' or period in periods:
+        if not re.fullmatch(r'\d{4}-(0[1-9]|1[0-2])',period) or not '2022-01'<=period<'2026-10' or period in periods:
             raise ValueError('期间重复或超出范围')
         codes=set()
         for row in item['rows']:
@@ -37,7 +37,7 @@ def parse(data, account):
                 value=Decimal(str(row[field]).replace(',',''))
                 if not value.is_finite(): raise ValueError('金额无效')
         periods[period]=item['rows']
-    if len(periods)!=53: raise ValueError('期间数量不完整')
+    if len(periods) not in (53,57) or sorted(periods)!=[f'{2022+i//12}-{1+i%12:02}' for i in range(len(periods))]: raise ValueError('期间数量不完整')
     return periods
 
 

@@ -1,7 +1,7 @@
 import {SplitDetailLayout} from "../../shared/components/SplitDetailLayout";
 import {JournalVoucherPreviewModal} from "../treasury/JournalVoucherPreviewModal";
 import { useCallback, useEffect, useState } from "react";
-import { Alert, Button, Card, Col, Row, Select, Space, Statistic, Table, Tabs, Tag, Typography } from "antd";
+import { Alert, Button, Card, Col, Drawer, Row, Select, Space, Statistic, Table, Tabs, Tag, Typography } from "antd";
 import { apiFetch } from "../../shared/api/client";
 import { l1Api, type EntityItem } from "../../shared/api/l1";
 
@@ -73,6 +73,8 @@ type AssetMonthlyRow = {
 };
 
 type FixedAssetsOverviewPayload = {
+  history?: {period:string;cost:string;depreciation:string;net:string;
+    lines:{id:number;n:number;period_ym:string;voucher_no:string;code:string;memo:string;debit:string;credit:string}[]} | null;
   entity_id: number;
   summary: {
     original_cost_1601: string;
@@ -273,6 +275,7 @@ export function PayrollOverviewPage({ onNavigate }: { onNavigate?: (path: string
 export function FixedAssetsOverviewPage({onNavigate}: {onNavigate?: (path:string)=>void}) {
   const {entities,entityId,setEntityId}=useActiveEntities();
   const [data,setData]=useState<FixedAssetsOverviewPayload>();
+  const [showHistory,setShowHistory]=useState(false);
   const [loading,setLoading]=useState(false);
   const [error,setError]=useState("");
   const [entry,setEntry]=useState<{id:number;period:string;no:string}>();
@@ -292,7 +295,21 @@ export function FixedAssetsOverviewPage({onNavigate}: {onNavigate?: (path:string
   return <Space direction="vertical" size="middle" style={{display:"flex"}}>
     <Card size="small"><Space wrap style={{width:"100%",justifyContent:"space-between"}}>
       <Space wrap><Typography.Title level={4} style={{margin:0}}>固定资产与折旧</Typography.Title>
-        <Tag color="blue">总账核对</Tag>
+        <Tag color="blue">WORK-OS 总账</Tag>
+        {data?.history && <>
+          <Button onClick={()=>setShowHistory(true)}>柠檬云历史 · {data.history.period} 净值 ¥{data.history.net}</Button>
+          <Drawer title="柠檬云 · 固定资产与折旧" width="min(900px, 95vw)" open={showHistory} onClose={()=>setShowHistory(false)}>
+            <Typography.Paragraph>{data.history.period} 期末余额，仅供核对，不计入 WORK-OS 总账。以下为凭证分录，未包含逐项资产卡片。</Typography.Paragraph>
+            <Row gutter={16}>{[["原值",data.history.cost],["累计折旧",data.history.depreciation],["净值",data.history.net]].map(([title,value])=>
+              <Col span={8} key={title}><Statistic title={title} value={value} precision={2} prefix="¥"/></Col>)}</Row>
+            <Table style={{marginTop:20}} size="small" dataSource={data.history.lines} rowKey={r=>r.id+"-"+r.n}
+              pagination={{pageSize:15,showSizeChanger:false}} scroll={{x:720}} columns={[
+                {title:"期间",dataIndex:"period_ym",width:90},{title:"凭证号",dataIndex:"voucher_no"},
+                {title:"科目",dataIndex:"code"},{title:"摘要",dataIndex:"memo"},
+                {title:"借方",dataIndex:"debit",align:"right"},{title:"贷方",dataIndex:"credit",align:"right"}
+              ]}/>
+          </Drawer>
+        </>}
         <Select value={entityId} style={{minWidth:220}} options={entities.map(e=>({value:e.id,label:e.name}))} onChange={setEntityId}/>
         <Button loading={loading} onClick={()=>setRevision(n=>n+1)}>刷新</Button>
       </Space>
