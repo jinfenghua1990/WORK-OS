@@ -2,9 +2,11 @@
 
 Does NOT execute any LemonCloud write action (no voucher-draft-create / submit / post).
 """
+from datetime import date
 from decimal import Decimal
 
-from sqlalchemy import select
+from sqlalchemy import func, select
+from app.modules.treasury.models import Invoice
 from sqlalchemy.orm import Session
 
 from app.core.errors import AppError
@@ -22,6 +24,18 @@ def preview_voucher_push(db: Session, entity_id: int, period_ym: str) -> dict:
     if len(period) != 7 or period[4] != "-":
         raise AppError("PERIOD_INVALID", "会计期间格式应为 YYYY-MM", status_code=422)
 
+    try:
+        start = date.fromisoformat(period + "-01")
+        end = date(start.year + int(start.month == 12), start.month % 12 + 1, 1)
+    except ValueError:
+        raise AppError("PERIOD_INVALID", "无效会计月份", status_code=422) from None
+    invoice_counts = {direction: {"total": 0, "unlinked": 0} for direction in ("input", "output")}
+    for direction, total, linked in db.execute(
+        select(Invoice.direction, func.count(), func.count(Invoice.journal_entry_id))
+        .where(Invoice.entity_id == entity_id, Invoice.issue_date >= start, Invoice.issue_date < end,
+               Invoice.tax_status != "void").group_by(Invoice.direction)
+    ):
+        invoice_counts[direction] = {"total": total, "unlinked": total - linked}
     entries = list(
         db.scalars(
             select(JournalEntry)
@@ -34,6 +48,9 @@ def preview_voucher_push(db: Session, entity_id: int, period_ym: str) -> dict:
         )
     )
 
+    summary = dict(invoice_counts=invoice_counts,
+                   dispatch_count=sum(e.source_type == "sales_dispatch" for e in entries),
+                   draft_count=sum(e.status == "draft" for e in entries))
     if not entries:
         return {
             "entity_id": entity_id,
@@ -46,7 +63,7 @@ def preview_voucher_push(db: Session, entity_id: int, period_ym: str) -> dict:
             "total_credit": "0.00",
             "unmapped_accounts": [],
             "rows": [],
-            "push_enabled": False,
+            "push_enabled": False, **summary,
         }
 
     entry_ids = [e.id for e in entries]
@@ -95,6 +112,8 @@ def preview_voucher_push(db: Session, entity_id: int, period_ym: str) -> dict:
         sum_credit += c_total
 
         blockers: list[str] = []
+        if entry.status == "draft":
+            blockers.append("凭证仍为草稿，尚未过账")
         if not entry_lines:
             blockers.append("无分录明细")
         if d_total != c_total:
@@ -168,5 +187,5 @@ def preview_voucher_push(db: Session, entity_id: int, period_ym: str) -> dict:
         "total_credit": _money(sum_credit),
         "unmapped_accounts": sorted(unmapped_global.values(), key=lambda x: x["code"]),
         "rows": rows,
-        "push_enabled": False,
+        "push_enabled": False, **summary,
     }

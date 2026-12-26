@@ -48,6 +48,9 @@ type PushPreviewResult = {
   unmapped_accounts: UnmappedAccount[];
   rows: PushVoucherRow[];
   push_enabled: boolean;
+  dispatch_count: number;
+  draft_count: number;
+  invoice_counts?: Record<"input"|"output",{total:number;unlinked:number}>;
 };
 
 function currentYm() {
@@ -187,6 +190,15 @@ export default function VoucherPushPreviewPanel() {
 
       {data && (
         <>
+          {data.invoice_counts && <Alert style={{marginBottom:12}} showIcon
+            type={data.invoice_counts.input.unlinked || data.invoice_counts.output.unlinked ? "warning":"info"}
+            message={`${data.period_ym} 本地凭证 ${data.total} 张，其中销售出库 ${data.dispatch_count} 张，草稿 ${data.draft_count} 张`}
+            description={<>
+              {(["input","output"] as const).map(k=><span key={k} style={{marginRight:18}}>
+                {k==="input"?"进项":"销项"} {data.invoice_counts![k].total} 张，未直接关联凭证 {data.invoice_counts![k].unlinked} 张
+              </span>)}
+              <div>按开票日期统计，排除作废票。未关联请核对已有凭证，避免重复制证。预检仅检查本地数据，不代表柠檬云已收到凭证。</div>
+            </>}/>}
           <Row gutter={12}>
             <Col xs={12} sm={6}>
               <Card size="small">

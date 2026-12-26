@@ -161,7 +161,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             import_queue.signal.set()
             structured_queue.signal.set()
 
-    local_docs = settings.app_host in ("127.0.0.1", "localhost", "::1")
+    local_docs = not cloud_run_runtime() and settings.app_host in ("127.0.0.1", "localhost", "::1")
     app = FastAPI(
         lifespan=queue_lifespan,
         title=settings.app_name,
