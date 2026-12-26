@@ -89,8 +89,16 @@ def cloud_default_entity(db: Session = Depends(get_db), _: CurrentUser = Depends
 
 
 @router.get("/cloud-finance/periods")
-def cloud_periods(entity_id: int, db: Session = Depends(get_db), _: CurrentUser = Depends(require_roles(*READ))):
-    return read_finance(entity_check(db, entity_id))
+def cloud_periods(
+    entity_id: int,
+    include_unopened_invoice_months: bool = False,
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(require_roles(*READ)),
+):
+    rows = read_finance(entity_check(db, entity_id))
+    if include_unopened_invoice_months:
+        return daily_invoice_sync.extend_with_calendar_months_through_today(rows)
+    return rows
 
 
 @router.get("/cloud-finance/subject-mapping-preview")
@@ -348,13 +356,7 @@ def cloud_invoice_sync_history(
     ]
 
 
-@router.post("/cloud-finance/invoice-sync-recent")
-def cloud_invoice_sync_recent(
-    payload: CloudInvoiceRecentSyncRequest,
-    db: Session = Depends(get_db),
-    storage: StorageBackend = Depends(get_storage),
-    actor: CurrentUser = Depends(require_roles(*WRITE)),
-):
+def _validate_recent_sync_request(db: Session, payload: CloudInvoiceRecentSyncRequest) -> Entity:
     if not payload.confirmed:
         raise AppError("CONFIRM_REQUIRED", "请先确认同步操作", status_code=422)
     if payload.mode == "until" and not payload.end_ym:
@@ -371,10 +373,42 @@ def cloud_invoice_sync_recent(
             raise AppError("INVALID_DATE_RANGE", "起始日期不能晚于结束日期", status_code=422)
     if payload.start_ym and payload.end_ym and payload.start_ym > payload.end_ym:
         raise AppError("INVALID_MONTH_RANGE", "起始月份不能晚于截止月份", status_code=422)
-    entity = entity_check(db, payload.entity_id)
+    return entity_check(db, payload.entity_id)
+
+
+def _describe_sync_job(payload: CloudInvoiceRecentSyncRequest) -> str:
+    dir_cn = "进销项" if payload.direction == "both" else ("进项" if payload.direction == "input" else "销项")
+    if payload.mode == "incremental":
+        scope = f"增量补齐+复查近{payload.months}期"
+    elif payload.mode == "all":
+        scope = "一键全部拉取" if payload.force_all else "全部期间智能补漏"
+    elif payload.mode == "range":
+        if payload.start_date or payload.end_date:
+            scope = f"日期 {payload.start_date or '最早'}~{payload.end_date or '最新'}"
+        else:
+            scope = f"期间 {payload.start_ym or '最早'}~{payload.end_ym or '最新'}"
+    elif payload.mode == "until":
+        scope = f"截止 {payload.end_ym}"
+    else:
+        scope = f"最新 {payload.months} 期"
+    return f"柠檬云{dir_cn} · {scope}"
+
+
+def run_recent_sync_from_payload(
+    db: Session,
+    storage: StorageBackend,
+    entity: Entity,
+    actor: CurrentUser,
+    payload: CloudInvoiceRecentSyncRequest,
+    *,
+    batch_paginated: bool = True,
+    progress_callback=None,
+) -> dict:
     directions: tuple[Literal["input", "output"], ...] = (
         ("input", "output") if payload.direction == "both" else (payload.direction,)
     )
+    cap = payload.batch_size if batch_paginated else None
+    after = payload.after_ym if batch_paginated else None
     if payload.mode == "incremental":
         return daily_invoice_sync.sync_recent_periods(
             db,
@@ -382,15 +416,18 @@ def cloud_invoice_sync_recent(
             entity,
             actor,
             months=0,
-            after_ym=payload.after_ym,
+            after_ym=after,
             skip_synced=True,
             recheck_recent=payload.months,
-            max_periods=payload.batch_size,
-            oldest_first_cap=True,
+            max_periods=cap,
+            oldest_first_cap=bool(cap),
             directions=directions,
-            delay_seconds=0.35,
+            delay_seconds=0.2,
             dry_run=False,
             trigger="manual_incremental",
+            include_unopened_months=True,
+            use_bulk_range_read=True,
+            progress_callback=progress_callback,
         )
     if payload.mode == "all":
         return daily_invoice_sync.sync_recent_periods(
@@ -399,15 +436,18 @@ def cloud_invoice_sync_recent(
             entity,
             actor,
             months=0,
-            after_ym=payload.after_ym,
+            after_ym=after,
             skip_synced=not payload.force_all,
             recheck_recent=2,
-            max_periods=payload.batch_size,
-            oldest_first_cap=True,
+            max_periods=cap,
+            oldest_first_cap=bool(cap),
             directions=directions,
-            delay_seconds=0.35,
+            delay_seconds=0.2,
             dry_run=False,
             trigger="manual_all",
+            include_unopened_months=True,
+            use_bulk_range_read=True,
+            progress_callback=progress_callback,
         )
     if payload.mode == "range":
         return daily_invoice_sync.sync_recent_periods(
@@ -420,14 +460,17 @@ def cloud_invoice_sync_recent(
             end_ym=payload.end_ym,
             start_date=payload.start_date,
             end_date=payload.end_date,
-            after_ym=payload.after_ym,
+            after_ym=after,
             skip_synced=False,
-            max_periods=payload.batch_size,
-            oldest_first_cap=True,
+            max_periods=cap,
+            oldest_first_cap=bool(cap),
             directions=directions,
-            delay_seconds=0.35,
+            delay_seconds=0.2,
             dry_run=False,
             trigger="manual_range",
+            include_unopened_months=True,
+            use_bulk_range_read=True,
+            progress_callback=progress_callback,
         )
     return daily_invoice_sync.sync_recent_periods(
         db,
@@ -437,14 +480,52 @@ def cloud_invoice_sync_recent(
         months=payload.months,
         start_ym=payload.start_ym if payload.mode == "until" else None,
         end_ym=payload.end_ym if payload.mode == "until" else None,
-        after_ym=payload.after_ym if payload.mode == "until" else None,
-        max_periods=payload.batch_size if payload.mode == "until" else None,
-        oldest_first_cap=(payload.mode == "until"),
+        after_ym=after if payload.mode == "until" else None,
+        max_periods=cap if payload.mode == "until" else None,
+        oldest_first_cap=bool(cap and payload.mode == "until"),
         directions=directions,
-        delay_seconds=0.4,
+        delay_seconds=0.2,
         dry_run=False,
         trigger=f"manual_{payload.mode}",
+        include_unopened_months=True,
+        use_bulk_range_read=True,
+        progress_callback=progress_callback,
     )
+
+
+@router.post("/cloud-finance/invoice-sync-recent")
+def cloud_invoice_sync_recent(
+    payload: CloudInvoiceRecentSyncRequest,
+    db: Session = Depends(get_db),
+    storage: StorageBackend = Depends(get_storage),
+    actor: CurrentUser = Depends(require_roles(*WRITE)),
+):
+    entity = _validate_recent_sync_request(db, payload)
+    return run_recent_sync_from_payload(db, storage, entity, actor, payload, batch_paginated=True)
+
+
+@router.post("/cloud-finance/invoice-sync-queue", status_code=202)
+def cloud_invoice_sync_queue(
+    payload: CloudInvoiceRecentSyncRequest,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*WRITE)),
+):
+    from app.modules.treasury.invoice_queue import enqueue_lemon_sync
+
+    entity = _validate_recent_sync_request(db, payload)
+    label = _describe_sync_job(payload)
+    job_id, deduplicated = enqueue_lemon_sync(payload.model_dump(), actor.id, entity.id, label)
+    return {"job_id": job_id, "deduplicated": deduplicated, "name": label}
+
+
+@router.post("/cloud-finance/invoice-sync-drain/{job_id}")
+def cloud_invoice_sync_drain(
+    job_id: int,
+    _: CurrentUser = Depends(require_roles(*WRITE)),
+):
+    from app.modules.treasury.invoice_queue import drain_lemon_sync
+
+    return {"handled": drain_lemon_sync(job_id)}
 
 
 def source_info(db, entity_id, kind, source_id, lock=False):

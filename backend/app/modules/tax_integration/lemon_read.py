@@ -1,4 +1,5 @@
 """Local, explicitly enabled, read-only LemonClaw bridge."""
+import calendar
 import json
 import os
 import subprocess
@@ -231,21 +232,55 @@ def _query_all_pages(action, body, *, page_size: int = 1000, max_pages: int | No
     return rows, truncated
 
 
-def read_period_invoices(entity, direction, period_id):
-    """Fetch all invoice headers and detail lines for one period in paginated read-only calls."""
+def read_invoices_by_date_range(entity, direction, start_date: str, end_date: str):
+    """Fetch all invoice headers and detail lines across [start_date, end_date] in paginated read-only calls."""
     if direction not in ("input", "output"):
         raise AppError("LEMON_INVOICE_INVALID", "发票方向无效", status_code=422)
     kind = "purchase" if direction == "input" else "sales"
     entry = "invoice-purchase-entry-list" if direction == "input" else "invoice-sales-entry-list"
     with _lock:
         _account(entity)
+        body = {"startDate": str(start_date)[:10], "endDate": str(end_date)[:10]}
+        header_rows, h_trunc = _query_all_pages(_reports[kind], body)
+        if header_rows or h_trunc:
+            line_rows, l_trunc = _query_all_pages(entry, body)
+        else:
+            line_rows, l_trunc = [], False
+        truncated = h_trunc or l_trunc
+        _account(entity)
+        return header_rows, line_rows, truncated
+
+
+def read_period_invoices(entity, direction, period_id):
+    """Fetch all invoice headers and detail lines for one period in paginated read-only calls."""
+    if direction not in ("input", "output"):
+        raise AppError("LEMON_INVOICE_INVALID", "发票方向无效", status_code=422)
+    pid = int(period_id)
+    if pid >= 100000:
+        year, month = divmod(pid, 100)
+        if not (2000 <= year <= 2100 and 1 <= month <= 12):
+            raise AppError("LEMON_PERIOD_INVALID", "虚拟会计期间无效", status_code=422)
+        last_day = calendar.monthrange(year, month)[1]
+        return read_invoices_by_date_range(
+            entity,
+            direction,
+            f"{year:04d}-{month:02d}-01",
+            f"{year:04d}-{month:02d}-{last_day:02d}",
+        )
+    kind = "purchase" if direction == "input" else "sales"
+    entry = "invoice-purchase-entry-list" if direction == "input" else "invoice-sales-entry-list"
+    with _lock:
+        _account(entity)
         periods = _query("setting-period-list").get("数据列表") or []
-        period = next((p for p in periods if int(p["内部期间ID"]) == period_id), None)
+        period = next((p for p in periods if int(p["内部期间ID"]) == pid), None)
         if not period:
             raise AppError("LEMON_PERIOD_INVALID", "账套中不存在该会计期间", status_code=422)
         body = {"startDate": str(period["开始日期"])[:10], "endDate": str(period["结束日期"])[:10]}
         header_rows, h_trunc = _query_all_pages(_reports[kind], body)
-        line_rows, l_trunc = _query_all_pages(entry, body)
+        if header_rows or h_trunc:
+            line_rows, l_trunc = _query_all_pages(entry, body)
+        else:
+            line_rows, l_trunc = [], False
         truncated = h_trunc or l_trunc
         _account(entity)
         return header_rows, line_rows, truncated

@@ -323,3 +323,121 @@ def test_date_range_sync_filters_items_marks_partial_month_and_reuses_preview(mo
         ("2026-12", "range_completed"),
     ]
 
+
+def test_extend_unopened_calendar_months_and_bulk_range_read(monkeypatch):
+    from datetime import date
+
+    # Cloud ledger periods stop at 2026-10, while today is 2026-12-26:
+    # 2026-11 (202611) and 2026-12 (202612) must be appended automatically.
+    extended = mod.extend_with_calendar_months_through_today(
+        [{"id": 57, "year": 2026, "month": 9}, {"id": 58, "year": 2026, "month": 10}],
+        today=date(2026, 12, 26),
+    )
+    assert [(p["id"], p["year"], p["month"], bool(p.get("virtual"))) for p in extended] == [
+        (57, 2026, 9, False),
+        (58, 2026, 10, False),
+        (202611, 2026, 11, True),
+        (202612, 2026, 12, True),
+    ]
+
+    # Virtual period ID >= 100000 in lemon_read.read_period_invoices dispatches to date-range query
+    range_queries = []
+    monkeypatch.setattr(
+        lemon_read,
+        "read_invoices_by_date_range",
+        lambda ent, direction, sd, ed: (range_queries.append((direction, sd, ed)) or ([], [], False)),
+    )
+    lemon_read.read_period_invoices(SimpleNamespace(id=1, name="测试主体"), "input", 202611)
+    assert range_queries == [("input", "2026-11-01", "2026-11-30")]
+
+    # Bulk range read fetches contiguous months in one call without falling back to per-period preview_period
+    monkeypatch.setattr(
+        mod.lemon_read,
+        "read_finance",
+        lambda ent: [{"id": 58, "year": 2026, "month": 10}],
+    )
+    monkeypatch.setattr(mod, "_truncated_attempts", lambda db, entity_id, ym, direction: 0)
+    monkeypatch.setattr(mod, "write_audit_log", lambda *a, **k: None)
+
+    bulk_calls = []
+    per_period_calls = []
+    progress_msgs = []
+
+    def fake_bulk(db, entity, direction, span):
+        bulk_calls.append((direction, [mod._period_ym(p) for p in span]))
+        return {
+            mod._period_ym(p): {
+                "summary": {"total": 1, "new": 1, "duplicate": 0, "mismatch": 0, "review": 0},
+                "items": [
+                    {
+                        "invoice_no": f"INV-{mod._period_ym(p)}",
+                        "issue_date": f"{mod._period_ym(p)}-05",
+                        "classification": "new",
+                        "digest": "e" * 64,
+                        "_snapshot": {"no": f"INV-{mod._period_ym(p)}"},
+                    }
+                ],
+                "truncated": False,
+            }
+            for p in span
+        }
+
+    monkeypatch.setattr(mod.cloud_invoice_import, "preview_periods_bulk", fake_bulk)
+    monkeypatch.setattr(
+        mod.cloud_invoice_import,
+        "preview_period",
+        lambda *a, **k: per_period_calls.append(a) or {"summary": {}, "items": [], "truncated": False},
+    )
+    monkeypatch.setattr(
+        mod.cloud_invoice_import,
+        "confirm_batch",
+        lambda db, storage, entity, direction, pid, chunk, actor, *, preloaded_preview=None: {
+            "imported_count": len(chunk),
+            "skipped_duplicate_count": 0,
+            "failed_count": 0,
+        },
+    )
+
+    class FakeDB:
+        def __init__(self):
+            self.added = []
+
+        def execute(self, stmt):
+            class _Res:
+                def all(self):
+                    return [("2026-10", "input")]
+
+            return _Res()
+
+        def add(self, row):
+            self.added.append(row)
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+    out = mod.sync_recent_periods(
+        db=FakeDB(),
+        storage=None,
+        entity=SimpleNamespace(id=1, name="测试主体"),
+        actor=SimpleNamespace(id=2, username="tester", ip_address="127.0.0.1"),
+        months=0,
+        skip_synced=True,
+        recheck_recent=2,
+        directions=("input",),
+        delay_seconds=0,
+        dry_run=False,
+        trigger="scheduled_cli",
+        include_unopened_months=True,
+        use_bulk_range_read=True,
+        progress_callback=progress_msgs.append,
+    )
+    # 2026-10 was already completed, while 2026-11 and 2026-12 are unopened/unsynced + latest 2 months!
+    assert bulk_calls == [("input", ["2026-11", "2026-12"])]
+    assert per_period_calls == []
+    assert out["imported_count"] == 2
+    assert len(progress_msgs) >= 2
+
+

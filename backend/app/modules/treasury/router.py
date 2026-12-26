@@ -1040,7 +1040,7 @@ def submit_invoice_files(direction: Literal["input","output"], files:list[Upload
 
 @router.get("/invoice-queue/{direction}")
 def invoice_jobs(
-    direction: Literal["input", "output"],
+    direction: Literal["input", "output", "lemon_sync", "all"],
     db: Session = Depends(get_db),
     actor: CurrentUser = Depends(require_roles(*FINANCE_READ_ROLES)),
 ):
@@ -1060,7 +1060,7 @@ def delete_invoice_job(
 
 @router.delete("/invoice-queue/{direction}")
 def clear_invoice_jobs(
-    direction: Literal["input", "output"],
+    direction: Literal["input", "output", "lemon_sync", "all"],
     db: Session = Depends(get_db),
     actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES)),
 ):

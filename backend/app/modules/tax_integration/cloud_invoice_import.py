@@ -1,4 +1,5 @@
 """Explicitly confirmed local import of a single cloud finance invoice."""
+import calendar
 import hashlib
 import json
 import re
@@ -14,7 +15,7 @@ from app.modules.evidence.models import EvidenceLink
 from app.modules.treasury import service as treasury
 from app.modules.treasury.models import Invoice, InvoiceLine
 from app.modules.treasury.schemas import InvoiceCreateRequest
-from .lemon_read import read_invoice_snapshot, read_period_invoices
+from .lemon_read import read_invoice_snapshot, read_invoices_by_date_range, read_period_invoices
 
 
 EXPLICIT_TAX_TREATMENTS = {"不征税": "non_taxable", "免税": "exempt", "零税率": "zero_rate"}
@@ -137,9 +138,8 @@ def confirm(db, storage, entity, direction, period_id, number, digest, actor):
     return {"invoice_id": invoice.id, "snapshot_id": ef.id, "original_pending": True}
 
 
-def preview_period(db, entity, direction, period_id):
-    """Classify every invoice in a LemonCloud period into new/duplicate/mismatch/review."""
-    headers, all_entries, truncated = read_period_invoices(entity, direction, period_id)
+def classify_raw_invoices(db, entity, direction, period_id, headers, all_entries, truncated: bool = False):
+    """Classify raw LemonCloud invoice headers & entry lines into new/duplicate/mismatch/review."""
     entries_by_no: dict[str, list[dict]] = {}
     for row in all_entries:
         if not isinstance(row, dict):
@@ -276,6 +276,64 @@ def preview_period(db, entity, direction, period_id):
             })
 
     return {"summary": counts, "items": items, "truncated": truncated}
+
+
+def preview_period(db, entity, direction, period_id):
+    """Classify every invoice in a LemonCloud period into new/duplicate/mismatch/review."""
+    headers, all_entries, truncated = read_period_invoices(entity, direction, period_id)
+    return classify_raw_invoices(db, entity, direction, period_id, headers, all_entries, truncated)
+
+
+def preview_periods_bulk(db, entity, direction, periods_slice: list[dict]) -> dict[str, dict] | None:
+    """Read a contiguous span of calendar months in one paginated LemonCloud query and classify per month.
+
+    Returns `None` if the combined span hits provider pagination truncation so the caller
+    can safely fall back to per-period queries.
+    """
+    if not periods_slice:
+        return {}
+    first_y, first_m = int(periods_slice[0]["year"]), int(periods_slice[0]["month"])
+    last_y, last_m = int(periods_slice[-1]["year"]), int(periods_slice[-1]["month"])
+    start_d = f"{first_y:04d}-{first_m:02d}-01"
+    end_d = f"{last_y:04d}-{last_m:02d}-{calendar.monthrange(last_y, last_m)[1]:02d}"
+
+    headers, all_entries, truncated = read_invoices_by_date_range(entity, direction, start_d, end_d)
+    if truncated:
+        return None
+
+    target_yms = [f"{int(p['year']):04d}-{int(p['month']):02d}" for p in periods_slice]
+    fallback_ym = target_yms[-1]
+    target_ym_set = set(target_yms)
+
+    headers_by_ym: dict[str, list[dict]] = {ym: [] for ym in target_yms}
+    entries_by_no: dict[str, list[dict]] = {}
+    for row in all_entries:
+        if not isinstance(row, dict):
+            continue
+        no = str(row.get("发票号码") or "").strip()
+        if no:
+            entries_by_no.setdefault(no, []).append(row)
+
+    for h in headers:
+        if not isinstance(h, dict):
+            continue
+        ym = str(h.get("开票日期") or "")[:7]
+        bucket_ym = ym if ym in target_ym_set else fallback_ym
+        headers_by_ym[bucket_ym].append(h)
+
+    out: dict[str, dict] = {}
+    for p in periods_slice:
+        ym = f"{int(p['year']):04d}-{int(p['month']):02d}"
+        pid = int(p["id"])
+        ym_headers = headers_by_ym.get(ym, [])
+        ym_nos = {
+            str(h.get("发票号码") or "").strip()
+            for h in ym_headers
+            if str(h.get("发票号码") or "").strip()
+        }
+        ym_entries = [row for no in ym_nos for row in entries_by_no.get(no, [])]
+        out[ym] = classify_raw_invoices(db, entity, direction, pid, ym_headers, ym_entries, False)
+    return out
 
 
 def confirm_batch(

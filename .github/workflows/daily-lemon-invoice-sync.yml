@@ -2,15 +2,20 @@ name: Daily Lemon Cloud Invoice Sync
 
 on:
   schedule:
-    # 每天 UTC 22:00 = 北京时间 06:00 自动拉取最近 2 个会计期间的进项与销项发票
+    # 每天 UTC 22:00 = 北京时间 06:00 自动增量补齐全部未同步历史期间 + 复查近 2 个自然月（含未开账当前月）
     - cron: "0 22 * * *"
   workflow_dispatch:
     inputs:
       months:
-        description: "同步最近几个月（填 0 表示全量历史回填）"
+        description: "0 表示增量补齐全部未同步月份并复查近2月（默认）；填正整数表示仅查最近N月"
         required: false
-        default: "2"
+        default: "0"
         type: string
+      force_all:
+        description: "强制重扫全部历史月份（即使之前已标记同步完成）"
+        required: false
+        default: false
+        type: boolean
       direction:
         description: "发票方向"
         required: false
@@ -99,18 +104,22 @@ jobs:
           LEMONCLAW_EXPECTED_ASID: ${{ secrets.LEMONCLAW_EXPECTED_ASID }}
           LEMONCLAW_EXPECTED_SERVICEID: ${{ secrets.LEMONCLAW_EXPECTED_SERVICEID }}
           LEMONCLAW_ENTITY_ID: "1"
-          SYNC_MONTHS: ${{ inputs.months || '2' }}
+          SYNC_MONTHS: ${{ inputs.months || '0' }}
+          SYNC_FORCE_ALL: ${{ inputs.force_all || false }}
           SYNC_DIRECTION: ${{ inputs.direction || 'both' }}
           SYNC_DRY_RUN: ${{ inputs.dry_run || false }}
         run: |
           set -euo pipefail
           EXTRA_ARGS=""
           if [ "$SYNC_DRY_RUN" = "true" ]; then
-            EXTRA_ARGS="--dry-run"
+            EXTRA_ARGS="$EXTRA_ARGS --dry-run"
+          fi
+          if [ "$SYNC_FORCE_ALL" = "true" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS --force-all"
           fi
           python -m app.modules.tax_integration.daily_invoice_sync \
             --entity-id 1 \
             --months "$SYNC_MONTHS" \
             --direction "$SYNC_DIRECTION" \
-            --delay-seconds 0.8 \
+            --delay-seconds 0.4 \
             $EXTRA_ARGS

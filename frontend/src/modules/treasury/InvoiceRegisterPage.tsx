@@ -316,6 +316,11 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
     document.body.style.overflow="hidden";
     return ()=>{document.body.style.overflow=old};
   },[expanded]);
+  useEffect(()=>{
+    const onQueueFinished=()=>setReload(n=>n+1);
+    window.addEventListener("invoice:finished",onQueueFinished);
+    return ()=>window.removeEventListener("invoice:finished",onQueueFinished);
+  },[]);
 
   useEffect(()=>{
     if (!canRead) return;

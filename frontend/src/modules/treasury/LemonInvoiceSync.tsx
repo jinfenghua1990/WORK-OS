@@ -1,9 +1,9 @@
-import { useRef, useState } from "react";
-import { Alert, Button, Checkbox, DatePicker, Modal, Progress, Radio, Select, Space, Table, Tag } from "antd";
+import { useState } from "react";
+import { Alert, Button, Checkbox, DatePicker, Modal, Radio, Select, Space, Table, Tag } from "antd";
 import dayjs, { type Dayjs } from "dayjs";
 import { apiFetch } from "../../shared/api/client";
 
-type Period = { id: number; year: string | number; month: string | number };
+type Period = { id: number; year: string | number; month: string | number; virtual?: boolean };
 type Item = {
   invoice_no: string;
   issue_date: string;
@@ -15,32 +15,7 @@ type Item = {
 };
 type Preview = { items: Item[]; truncated: boolean; summary: Record<string, number> };
 type SyncHistoryRow = { id: number; period_ym: string; direction: string; status: string; created_at: string | null };
-type SyncDetailRow = {
-  period_id: number;
-  period_ym: string;
-  direction: string;
-  status: string;
-  cloud_total?: number;
-  imported?: number;
-  duplicate?: number;
-  mismatch?: number;
-  review?: number;
-  failed?: number;
-  error?: string;
-};
-type RecentSyncOut = {
-  latest_cloud_period_ym?: string | null;
-  total_cloud_periods?: number;
-  next_after_ym?: string | null;
-  periods_checked: number;
-  remaining_periods?: number;
-  imported_count: number;
-  duplicate_count: number;
-  mismatch_count: number;
-  review_count: number;
-  failed_count: number;
-  details?: SyncDetailRow[];
-};
+type QueueSyncOut = { job_id: number; deduplicated: boolean; name: string };
 
 type SyncMode = "incremental" | "all" | "range" | "single";
 type RangeGranularity = "date" | "month";
@@ -79,14 +54,10 @@ export function LemonInvoiceSync({
     dayjs().subtract(2, "month").startOf("month"),
     dayjs().startOf("month"),
   ]);
-  const [syncBoth, setSyncBoth] = useState(false);
+  const [syncBoth, setSyncBoth] = useState(true);
   const [forceAll, setForceAll] = useState(true);
 
   const [history, setHistory] = useState<SyncHistoryRow[]>([]);
-  const [syncResult, setSyncResult] = useState<RecentSyncOut | null>(null);
-  const [progressText, setProgressText] = useState("");
-  const [progressPct, setProgressPct] = useState(0);
-  const stopRef = useRef(false);
 
   const [periods, setPeriods] = useState<Period[]>([]);
   const [periodsLoading, setPeriodsLoading] = useState(false);
@@ -104,7 +75,9 @@ export function LemonInvoiceSync({
     setPeriodsLoading(true);
     setError("");
     try {
-      const ps = await apiFetch<Period[]>(base + "/periods?entity_id=" + targetEntity);
+      const ps = await apiFetch<Period[]>(
+        base + "/periods?entity_id=" + targetEntity + "&include_unopened_invoice_months=true",
+      );
       setPeriods(ps);
       if (ps.length > 0) {
         setPeriod(ps[ps.length - 1].id);
@@ -121,19 +94,15 @@ export function LemonInvoiceSync({
       onNotify("请先选择需要取票的主体");
       return;
     }
-    stopRef.current = false;
     setOpen(true);
     setMode("incremental");
-    setSyncResult(null);
-    setProgressText("");
-    setProgressPct(0);
     setPreview(undefined);
     setSelected([]);
     setError("");
     setRangeGranularity("date");
     setDateRange([dayjs().startOf("month"), dayjs()]);
     setMonthRange([dayjs().subtract(2, "month").startOf("month"), dayjs().startOf("month")]);
-    setSyncBoth(false);
+    setSyncBoth(true);
     setForceAll(true);
     void apiFetch<SyncHistoryRow[]>(base + "/invoice-sync-history?entity_id=" + entity + "&limit=5")
       .then((hist) => setHistory(hist))
@@ -143,9 +112,6 @@ export function LemonInvoiceSync({
   function handleModeChange(next: SyncMode) {
     setMode(next);
     setError("");
-    setSyncResult(null);
-    setProgressText("");
-    setProgressPct(0);
     if (next === "single" && entity) {
       void loadPeriodsIfNeeded(entity);
     }
@@ -157,18 +123,7 @@ export function LemonInvoiceSync({
       ? Boolean(dateRange[0] || dateRange[1])
       : Boolean(monthRange[0] || monthRange[1]));
 
-  function buildRangeScopeLabel(): string {
-    if (rangeGranularity === "date") {
-      const s = dateRange[0]?.format("YYYY-MM-DD") ?? "最早";
-      const e = dateRange[1]?.format("YYYY-MM-DD") ?? "最新";
-      return `${s} ~ ${e}`;
-    }
-    const s = monthRange[0]?.format("YYYY-MM") ?? "最早";
-    const e = monthRange[1]?.format("YYYY-MM") ?? "最新";
-    return `${s} ~ ${e}`;
-  }
-
-  async function runBatchSync() {
+  async function submitBackgroundSync() {
     if (!entity) return;
     if (mode === "range") {
       if (rangeGranularity === "date") {
@@ -192,149 +147,68 @@ export function LemonInvoiceSync({
       }
     }
 
-    stopRef.current = false;
     setBusy(true);
     setError("");
-    setSyncResult(null);
-    setProgressPct(5);
-    setProgressText("正在连接柠檬云并拉取首批期间...");
-
     const reqDir = syncBoth ? "both" : direction;
-    const accumulated: RecentSyncOut = {
-      latest_cloud_period_ym: null,
-      total_cloud_periods: 0,
-      next_after_ym: null,
-      periods_checked: 0,
-      remaining_periods: 0,
-      imported_count: 0,
-      duplicate_count: 0,
-      mismatch_count: 0,
-      review_count: 0,
-      failed_count: 0,
-      details: [],
-    };
+    let body: Record<string, unknown>;
+    if (mode === "incremental") {
+      body = {
+        entity_id: entity,
+        mode: "incremental",
+        months: recheckMonths,
+        direction: reqDir,
+        confirmed: true,
+      };
+    } else if (mode === "all") {
+      body = {
+        entity_id: entity,
+        mode: "all",
+        force_all: forceAll,
+        direction: reqDir,
+        confirmed: true,
+      };
+    } else {
+      body =
+        rangeGranularity === "date"
+          ? {
+              entity_id: entity,
+              mode: "range",
+              start_date: dateRange[0] ? dateRange[0].format("YYYY-MM-DD") : undefined,
+              end_date: dateRange[1] ? dateRange[1].format("YYYY-MM-DD") : undefined,
+              direction: reqDir,
+              confirmed: true,
+            }
+          : {
+              entity_id: entity,
+              mode: "range",
+              start_ym: monthRange[0] ? monthRange[0].format("YYYY-MM") : undefined,
+              end_ym: monthRange[1] ? monthRange[1].format("YYYY-MM") : undefined,
+              direction: reqDir,
+              confirmed: true,
+            };
+    }
 
     try {
-      let afterYm: string | undefined = undefined;
-      let batchNo = 0;
-      const maxBatches = 40; // 最多 40 批 × 4 期 = 160 期（13+ 年），防止死循环且不超时
-      let totalPlanned = 0;
-
-      while (!stopRef.current && batchNo < maxBatches) {
-        batchNo += 1;
-        let body: Record<string, unknown>;
-        if (mode === "incremental") {
-          body = {
-            entity_id: entity,
-            mode: "incremental",
-            months: recheckMonths,
-            after_ym: afterYm,
-            batch_size: 4,
-            direction: reqDir,
-            confirmed: true,
-          };
-        } else if (mode === "all") {
-          body = {
-            entity_id: entity,
-            mode: "all",
-            after_ym: afterYm,
-            batch_size: 4,
-            force_all: forceAll,
-            direction: reqDir,
-            confirmed: true,
-          };
-        } else {
-          body =
-            rangeGranularity === "date"
-              ? {
-                  entity_id: entity,
-                  mode: "range",
-                  start_date: dateRange[0] ? dateRange[0].format("YYYY-MM-DD") : undefined,
-                  end_date: dateRange[1] ? dateRange[1].format("YYYY-MM-DD") : undefined,
-                  after_ym: afterYm,
-                  batch_size: 4,
-                  direction: reqDir,
-                  confirmed: true,
-                }
-              : {
-                  entity_id: entity,
-                  mode: "range",
-                  start_ym: monthRange[0] ? monthRange[0].format("YYYY-MM") : undefined,
-                  end_ym: monthRange[1] ? monthRange[1].format("YYYY-MM") : undefined,
-                  after_ym: afterYm,
-                  batch_size: 4,
-                  direction: reqDir,
-                  confirmed: true,
-                };
-        }
-
-        const r: RecentSyncOut = await apiFetch<RecentSyncOut>(base + "/invoice-sync-recent", {
-          method: "POST",
-          body: JSON.stringify(body),
-        });
-
-        accumulated.latest_cloud_period_ym = r.latest_cloud_period_ym ?? accumulated.latest_cloud_period_ym;
-        accumulated.total_cloud_periods = r.total_cloud_periods ?? accumulated.total_cloud_periods;
-        accumulated.periods_checked += r.periods_checked;
-        accumulated.remaining_periods = r.remaining_periods ?? 0;
-        accumulated.imported_count += r.imported_count;
-        accumulated.duplicate_count += r.duplicate_count;
-        accumulated.mismatch_count += r.mismatch_count;
-        accumulated.review_count += r.review_count;
-        accumulated.failed_count += r.failed_count;
-        accumulated.details = [...(accumulated.details ?? []), ...(r.details ?? [])];
-
-        if (batchNo === 1) {
-          totalPlanned = r.periods_checked + (r.remaining_periods ?? 0);
-        }
-        const pct =
-          totalPlanned > 0
-            ? Math.min(100, Math.round((accumulated.periods_checked / totalPlanned) * 100))
-            : 100;
-        setProgressPct(pct);
-        setSyncResult({ ...accumulated });
-
-        const rem = r.remaining_periods ?? 0;
-        if (rem <= 0 || !r.next_after_ym || r.next_after_ym === afterYm) {
-          break;
-        }
-        afterYm = r.next_after_ym;
-        setProgressText(
-          `已完成 ${accumulated.periods_checked}/${totalPlanned} 个期间（进度至 ${afterYm}），继续拉取剩余 ${rem} 个期间...`,
-        );
-      }
-
-      const stoppedEarly = stopRef.current && (accumulated.remaining_periods ?? 0) > 0;
-      setProgressText(
-        stoppedEarly
-          ? `已手动停止：已拉取 ${accumulated.periods_checked} 个期间，剩余 ${accumulated.remaining_periods} 个期间可稍后继续`
-          : "",
-      );
-      if (!stoppedEarly) {
-        setProgressPct(100);
-      }
-      const scopeText =
-        mode === "incremental"
-          ? `增量补齐 + 近 ${recheckMonths} 期复查`
-          : mode === "all"
-            ? forceAll
-              ? "全部历史期间全量拉取"
-              : "全部期间智能补齐"
-            : `范围 ${buildRangeScopeLabel()}`;
-      const dirText = syncBoth ? "进销项" : dirLabel;
+      const queued = await apiFetch<QueueSyncOut>(base + "/invoice-sync-queue", {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+      setOpen(false);
+      window.dispatchEvent(new Event("invoice:refresh"));
       onNotify(
-        `柠檬云${dirText}取票${stoppedEarly ? "已停止" : "完成"}（${scopeText}）：新增 ${accumulated.imported_count} 张，重复跳过 ${accumulated.duplicate_count} 张，待核对 ${accumulated.mismatch_count + accumulated.review_count} 张`,
+        queued.deduplicated
+          ? "当前主体已有柠檬云取票任务正在后台处理中，可点击页面右上角「导入」查看实时进度"
+          : `已转入后台执行（${queued.name}），可点击右上角「导入」查看实时进度，完成后发票列表自动刷新`,
       );
-      onDone();
-      void apiFetch<SyncHistoryRow[]>(base + "/invoice-sync-history?entity_id=" + entity + "&limit=5")
-        .then((hist) => setHistory(hist))
-        .catch(() => {});
+      // Fire-and-forget worker trigger so serverless runtimes keep CPU active without blocking UI.
+      void apiFetch(base + "/invoice-sync-drain/" + queued.job_id, { method: "POST" })
+        .catch(() => {})
+        .finally(() => {
+          window.dispatchEvent(new Event("invoice:refresh"));
+          onDone();
+        });
     } catch (e) {
-      setError(e instanceof Error ? e.message : "同步失败，请稍后重试");
-      if (accumulated.periods_checked > 0) {
-        setSyncResult({ ...accumulated });
-        onDone();
-      }
+      setError(e instanceof Error ? e.message : "提交后台拉取任务失败，请稍后重试");
     } finally {
       setBusy(false);
     }
@@ -398,6 +272,7 @@ export function LemonInvoiceSync({
   const labels: Record<string, string> = { new: "可新增", duplicate: "重复", mismatch: "金额差异", review: "需核对" };
   const lastSync = history[0];
   const lastSyncLabel = lastSync ? (SYNC_STATUS_META[lastSync.status]?.label ?? lastSync.status) : "";
+  const lastSyncTime = lastSync?.created_at ? dayjs(lastSync.created_at).format("YYYY-MM-DD HH:mm") : "—";
 
   const primaryButton =
     mode === "single" ? (
@@ -405,12 +280,12 @@ export function LemonInvoiceSync({
         确认同步 {selected.length} 张
       </Button>
     ) : (
-      <Button type="primary" loading={busy} disabled={!rangeValid} onClick={() => void runBatchSync()}>
+      <Button type="primary" loading={busy} disabled={!rangeValid} onClick={() => void submitBackgroundSync()}>
         {mode === "incremental"
-          ? `增量拉取${syncBoth ? "进销项" : dirLabel}`
+          ? `后台增量拉取${syncBoth ? "进销项" : dirLabel}`
           : mode === "all"
-            ? `一键全部拉取${syncBoth ? "进销项" : dirLabel}`
-            : `按所选范围拉取${syncBoth ? "进销项" : dirLabel}`}
+            ? `后台一键全部拉取${syncBoth ? "进销项" : dirLabel}`
+            : `后台按范围拉取${syncBoth ? "进销项" : dirLabel}`}
       </Button>
     );
 
@@ -420,17 +295,12 @@ export function LemonInvoiceSync({
       <Modal
         open={open}
         title={direction === "input" ? "柠檬云进项取票" : "柠檬云销项取票"}
-        width={920}
+        width={900}
         onCancel={() => !busy && setOpen(false)}
         footer={
           <Space>
-            {busy && mode !== "single" && (
-              <Button danger onClick={() => { stopRef.current = true; }}>
-                停止后续批次
-              </Button>
-            )}
             <Button disabled={busy} onClick={() => setOpen(false)}>
-              {syncResult ? "完成关闭" : "取消"}
+              取消
             </Button>
             {primaryButton}
           </Space>
@@ -442,8 +312,8 @@ export function LemonInvoiceSync({
           style={{ marginBottom: 12 }}
           message={
             lastSync
-              ? `系统每日 06:00 自动增量拉取最新进销项发票（严格只读柠檬云，自动去重）。上次同步：${lastSync.created_at?.slice(0, 16).replace("T", " ") ?? "—"} · ${lastSync.period_ym}（${lastSyncLabel}）`
-              : "支持增量拉取、一键全部拉取、按日期/月份范围拉取及单月逐张核对（严格只读柠檬云，所有已入库发票自动去重）。"
+              ? `系统每日 06:00 自动增量补齐全部未同步历史月份并复查近 2 个自然月（含未开账当前月，严格只读柠檬云、自动去重）。上次同步：${lastSyncTime} · ${lastSync.period_ym}（${lastSyncLabel}）`
+              : "支持后台增量拉取、后台一键全部拉取、按日期/月份范围拉取及单月逐张核对（点击即转入右上角「导入」后台执行，不占用当前操作界面）。"
           }
         />
 
@@ -466,17 +336,17 @@ export function LemonInvoiceSync({
         {mode === "incremental" && (
           <Space direction="vertical" size={8} style={{ width: "100%", marginBottom: 12 }}>
             <Space wrap>
-              <span>自动补齐未同步历史期间，并复查最新</span>
+              <span>自动补齐全部未同步历史月份（含未开账自然月），并复查最新</span>
               <Select
                 style={{ width: 135 }}
                 disabled={busy}
                 value={recheckMonths}
                 onChange={setRecheckMonths}
                 options={[
-                  { value: 1, label: "最新 1 个期间" },
-                  { value: 2, label: "最新 2 个期间" },
-                  { value: 3, label: "最新 3 个期间" },
-                  { value: 6, label: "最新 6 个期间" },
+                  { value: 1, label: "最新 1 个月" },
+                  { value: 2, label: "最新 2 个月" },
+                  { value: 3, label: "最新 3 个月" },
+                  { value: 6, label: "最新 6 个月" },
                 ]}
               />
               <Checkbox disabled={busy} checked={syncBoth} onChange={(e) => setSyncBoth(e.target.checked)}>
@@ -484,7 +354,7 @@ export function LemonInvoiceSync({
               </Checkbox>
             </Space>
             <div className="muted" style={{ fontSize: 12 }}>
-              说明：自动跳过已完成整月同步的历史期间，补齐所有未同步/仅部分日期同步的期间，并重新核查最新 {recheckMonths} 期新票；每批 4 个期间分段执行，不超时、自动去重。
+              说明：点击后立即关闭窗口并在后台快速批量拉取（进度显示在页面右上角「导入」任务栏），自动补齐漏拉月份与尚未开账的当月新票，完成后自动刷新列表。
             </div>
           </Space>
         )}
@@ -504,7 +374,7 @@ export function LemonInvoiceSync({
               </Checkbox>
             </Space>
             <div className="muted" style={{ fontSize: 12 }}>
-              说明：从云端最早会计期间到最新期间，按每批 4 个期间自动连续拉取全部发票，不会超时，随时可点「停止后续批次」。默认全量逐月核对并入库新票，已存在发票严格自动去重。
+              说明：点击后转入后台一次性批量扫描柠檬云最早年份至今（含未开账的当前自然月）全部发票，约半分钟即可完成全量核对入库，所有已入库发票严格自动去重。
             </div>
           </Space>
         )}
@@ -562,8 +432,8 @@ export function LemonInvoiceSync({
             </Space>
             <div className="muted" style={{ fontSize: 12 }}>
               {rangeGranularity === "date"
-                ? "说明：精确筛选所选开票日期区间内的发票入库（可单边留空表示不限起止）。若所选日期未覆盖整月，该月记为「范围已同步」，不影响后续增量拉取补齐该月其余日期。"
-                : "说明：按所选起止会计月份分段拉取整月发票（每批 4 个期间，可跨多年连续拉取不超时），自动跳过重复发票。"}
+                ? "说明：后台精确筛选所选开票日期区间内的发票入库（可单边留空）。若所选日期未覆盖整月，该月记为「范围已同步」，不影响后续增量拉取补齐该月其余日期。"
+                : "说明：后台按所选起止月份区间一次性批量拉取整月发票，自动跳过重复发票，完成后列表自动刷新。"}
             </div>
           </Space>
         )}
@@ -571,10 +441,10 @@ export function LemonInvoiceSync({
         {mode === "single" && (
           <Space wrap style={{ marginBottom: 12 }}>
             <Select
-              style={{ width: 200 }}
+              style={{ width: 220 }}
               loading={periodsLoading}
               disabled={busy || periodsLoading}
-              placeholder={periodsLoading ? "正在读取云端期间..." : "选择云端会计期间"}
+              placeholder={periodsLoading ? "正在读取云端期间..." : "选择云端月份"}
               value={period}
               onChange={(v) => {
                 setPeriod(v);
@@ -583,7 +453,10 @@ export function LemonInvoiceSync({
               }}
               options={[...periods]
                 .reverse()
-                .map((p) => ({ value: p.id, label: p.year + "-" + String(p.month).padStart(2, "0") }))}
+                .map((p) => {
+                  const ym = p.year + "-" + String(p.month).padStart(2, "0");
+                  return { value: p.id, label: p.virtual ? `${ym}（未开账自然月）` : ym };
+                })}
             />
             <Button loading={busy} disabled={period === undefined || periodsLoading} onClick={() => void readSingle()}>
               读取并查重
@@ -591,56 +464,7 @@ export function LemonInvoiceSync({
           </Space>
         )}
 
-        {busy && mode !== "single" && (
-          <div style={{ marginBottom: 10 }}>
-            <Progress percent={progressPct} status="active" size="small" />
-            {progressText && <div className="muted" style={{ fontSize: 12 }}>{progressText}</div>}
-          </div>
-        )}
-
         {error && <Alert type="error" message={error} showIcon style={{ marginBottom: 10 }} />}
-
-        {syncResult && mode !== "single" && (
-          <div style={{ marginTop: 8 }}>
-            <Alert
-              type={syncResult.failed_count > 0 ? "warning" : "success"}
-              showIcon
-              style={{ marginBottom: 8 }}
-              message={`同步进度（云端共 ${syncResult.total_cloud_periods ?? "—"} 期，最新期间：${syncResult.latest_cloud_period_ym ?? "—"}）：已检查 ${syncResult.periods_checked} 个期间，新增 ${syncResult.imported_count} 张，重复跳过 ${syncResult.duplicate_count} 张，待人工核对 ${syncResult.mismatch_count + syncResult.review_count} 张，失败 ${syncResult.failed_count} 张${syncResult.remaining_periods ? `（尚余 ${syncResult.remaining_periods} 期）` : ""}`}
-            />
-            {syncResult.details && syncResult.details.length > 0 && (
-              <Table<SyncDetailRow>
-                size="small"
-                rowKey={(r, i) => `${r.period_id}-${r.direction}-${i}`}
-                pagination={{ pageSize: 8, hideOnSinglePage: true }}
-                dataSource={[...syncResult.details].reverse()}
-                columns={[
-                  { title: "期间", dataIndex: "period_ym", width: 95 },
-                  { title: "方向", width: 70, render: (_, r) => (r.direction === "input" ? "进项" : "销项") },
-                  { title: "范围内票数", dataIndex: "cloud_total", align: "right", width: 95 },
-                  { title: "新增", dataIndex: "imported", align: "right", width: 75 },
-                  { title: "重复跳过", dataIndex: "duplicate", align: "right", width: 85 },
-                  {
-                    title: "待核对",
-                    align: "right",
-                    width: 80,
-                    render: (_, r) => (r.mismatch ?? 0) + (r.review ?? 0),
-                  },
-                  {
-                    title: "状态",
-                    render: (_, r) => {
-                      if (r.error) {
-                        return <Tag color="red">{r.error}</Tag>;
-                      }
-                      const meta = SYNC_STATUS_META[r.status];
-                      return <Tag color={meta?.color ?? "orange"}>{meta?.label ?? r.status}</Tag>;
-                    },
-                  },
-                ]}
-              />
-            )}
-          </div>
-        )}
 
         {mode === "single" && preview && (
           <>

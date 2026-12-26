@@ -78,7 +78,7 @@ export default function InvoiceTasks({finance}:{finance:boolean}){
        if(!response.ok)throw Error();
        const rows=await response.json() as Array<Job & {family:Job["_grp"]}>;
        if(!active)return;
-       const names:Record<string,string>={...structuredNames,input:"取得发票",output:"开具发票",bank_statement:"银行流水",sales_ledger:"销售单"};
+       const names:Record<string,string>={...structuredNames,input:"取得发票",output:"开具发票",lemon_sync:"柠檬云取票",bank_statement:"银行流水",sales_ledger:"销售单"};
        const done=rows.filter(j=>j.state==="done" && ["item_archive","warehouse_archive"].includes(j.kind));
        const previous=completedArchives.current;
        completedArchives.current=new Set(done.map(j=>j.id));
@@ -113,7 +113,7 @@ export default function InvoiceTasks({finance}:{finance:boolean}){
  const clearFinished=async()=>{
    const calls: Promise<Response>[] = [];
    if(finance){
-     calls.push(queueRequest("input",{method:"DELETE"}),queueRequest("output",{method:"DELETE"}));
+     calls.push(queueRequest("all",{method:"DELETE"}));
    }
    if(isSharedQueueAvailable()){
      calls.push(
@@ -138,7 +138,7 @@ export default function InvoiceTasks({finance}:{finance:boolean}){
       <Button size="small" disabled={!jobs.some(j=>j.state==="done"||j.state==="error")} onClick={()=>void clearFinished()}>清理已完成/异常</Button>
     </div>
     <Table<Job> rowKey={j=>j.kind+"-"+j.id} dataSource={jobs} size="small" scroll={{x:900}} columns={[
-      {title:"类型",dataIndex:"kind",width:120,render:(v:string)=><span style={{whiteSpace:"nowrap"}}>{v}</span>},{title:"文件",dataIndex:"name",width:320,ellipsis:true},
+      {title:"类型",dataIndex:"kind",width:120,render:(v:string)=><span style={{whiteSpace:"nowrap"}}>{v}</span>},{title:"任务 / 文件",dataIndex:"name",width:320,ellipsis:true},
       {title:"状态",width:115,render:(_,j)=><Tag color={j.state==="error"?"red":j.state==="done"?"green":"blue"}>{labels[j.state]}</Tag>},
       {title:"结果",dataIndex:"detail"},
       {title:"操作",width:70,render:(_,j)=>(j.state==="done"||j.state==="error")

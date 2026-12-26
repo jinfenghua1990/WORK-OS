@@ -10,10 +10,11 @@ from __future__ import annotations
 
 import argparse
 import calendar
+from datetime import date, datetime, timedelta, timezone
 import json
 import logging
 import time
-from typing import Literal
+from typing import Callable, Literal
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -49,8 +50,75 @@ def _call_with_backoff(fn, *, retries: int = 2, base_delay: float = 2.0):
     raise last_exc
 
 
+_CN_TZ = timezone(timedelta(hours=8))
+
+
 def _period_ym(period: dict) -> str:
     return f"{int(period.get('year') or 0):04d}-{int(period.get('month') or 0):02d}"
+
+
+def _next_ym(year: int, month: int) -> tuple[int, int]:
+    return (year + 1, 1) if month >= 12 else (year, month + 1)
+
+
+def extend_with_calendar_months_through_today(
+    periods: list[dict],
+    *,
+    today: date | None = None,
+    through_ym: str | None = None,
+) -> list[dict]:
+    """Append virtual calendar months up to Beijing today so invoices issued in
+    not-yet-opened LemonCloud accounting periods (e.g. Nov/Dec when ledger is at Oct)
+    are never invisible to invoice sync.
+    """
+    now_d = today or datetime.now(_CN_TZ).date()
+    today_ym = f"{now_d.year:04d}-{now_d.month:02d}"
+    ny, nm = _next_ym(now_d.year, now_d.month)
+    max_allowed_ym = f"{ny:04d}-{nm:02d}"
+    ceiling_ym = today_ym
+    if through_ym and through_ym > ceiling_ym:
+        ceiling_ym = min(through_ym, max_allowed_ym)
+
+    ordered = sorted(
+        periods,
+        key=lambda p: (int(p.get("year") or 0), int(p.get("month") or 0), int(p.get("id") or 0)),
+    )
+    existing_yms = {_period_ym(p) for p in ordered}
+    if ordered:
+        cur_y, cur_m = int(ordered[-1]["year"]), int(ordered[-1]["month"])
+        cur_y, cur_m = _next_ym(cur_y, cur_m)
+    else:
+        cur_y, cur_m = now_d.year, 1
+
+    result = list(ordered)
+    while f"{cur_y:04d}-{cur_m:02d}" <= ceiling_ym:
+        ym = f"{cur_y:04d}-{cur_m:02d}"
+        if ym not in existing_yms:
+            result.append({"id": cur_y * 100 + cur_m, "year": cur_y, "month": cur_m, "virtual": True})
+            existing_yms.add(ym)
+        cur_y, cur_m = _next_ym(cur_y, cur_m)
+    return result
+
+
+def _group_contiguous_periods(periods: list[dict], *, max_span: int = 24) -> list[list[dict]]:
+    """Group sorted periods into contiguous calendar-month spans of at most `max_span` months."""
+    spans: list[list[dict]] = []
+    current: list[dict] = []
+    for p in periods:
+        y, m = int(p["year"]), int(p["month"])
+        if not current:
+            current = [p]
+            continue
+        py, pm = int(current[-1]["year"]), int(current[-1]["month"])
+        ey, em = _next_ym(py, pm)
+        if (y, m) == (ey, em) and len(current) < max_span:
+            current.append(p)
+        else:
+            spans.append(current)
+            current = [p]
+    if current:
+        spans.append(current)
+    return spans
 
 
 def _is_period_clipped_by_dates(ym: str, start_date: str | None, end_date: str | None) -> bool:
@@ -181,18 +249,26 @@ def sync_recent_periods(
     delay_seconds: float = 0.6,
     dry_run: bool = False,
     trigger: str = "scheduled",
+    include_unopened_months: bool = True,
+    use_bulk_range_read: bool = False,
+    progress_callback: Callable[[str], None] | None = None,
 ) -> dict:
     """Sync verified new invoices across latest `months`, date/month range, or all periods."""
+    if progress_callback:
+        progress_callback("正在读取柠檬云会计期间列表...")
     all_periods = _call_with_backoff(lambda: lemon_read.read_finance(entity))
-    ordered_all = sorted(
-        all_periods,
-        key=lambda p: (int(p.get("year") or 0), int(p.get("month") or 0), int(p.get("id") or 0)),
-    )
-    latest_cloud_ym = _period_ym(ordered_all[-1]) if ordered_all else None
-
     eff_start_ym = start_ym or (start_date[:7] if start_date else None)
     eff_end_ym = end_ym or (end_date[:7] if end_date else None)
     has_exact_dates = bool(start_date or end_date)
+
+    if include_unopened_months and all_periods:
+        ordered_all = extend_with_calendar_months_through_today(all_periods, through_ym=eff_end_ym)
+    else:
+        ordered_all = sorted(
+            all_periods,
+            key=lambda p: (int(p.get("year") or 0), int(p.get("month") or 0), int(p.get("id") or 0)),
+        )
+    latest_cloud_ym = _period_ym(ordered_all[-1]) if ordered_all else None
 
     synced_yms: set[str] | None = None
     if (((eff_end_ym and not eff_start_ym and not has_exact_dates) or (months <= 0 and skip_synced)) and db is not None):
@@ -245,6 +321,29 @@ def sync_recent_periods(
     }
 
     retry_limit = get_settings().lemonclaw_truncated_retry_limit
+
+    bulk_previews: dict[tuple[str, str], dict] = {}
+    if use_bulk_range_read and targets and hasattr(cloud_invoice_import, "preview_periods_bulk"):
+        for direction in directions:
+            dir_cn = "进项" if direction == "input" else "销项"
+            eligible = [
+                p for p in targets if _truncated_attempts(db, entity.id, _period_ym(p), direction) < retry_limit
+            ]
+            for span in _group_contiguous_periods(eligible, max_span=24):
+                s_ym, e_ym = _period_ym(span[0]), _period_ym(span[-1])
+                if progress_callback:
+                    progress_callback(f"正在从柠檬云批量读取{dir_cn}发票池（{s_ym} ~ {e_ym}）...")
+                try:
+                    span_map = _call_with_backoff(
+                        lambda d=direction, sp=span: cloud_invoice_import.preview_periods_bulk(db, entity, d, sp)
+                    )
+                except Exception as exc:
+                    logger.warning("Bulk range invoice read failed for %s %s..%s (%s); falling back to per-period", direction, s_ym, e_ym, exc)
+                    span_map = None
+                if span_map is not None:
+                    for ym_k, prev_v in span_map.items():
+                        bulk_previews[(direction, ym_k)] = prev_v
+
     for idx, period in enumerate(targets):
         pid = int(period["id"])
         ym = f"{int(period['year']):04d}-{int(period['month']):02d}"
@@ -278,11 +377,21 @@ def sync_recent_periods(
                     }
                 )
                 continue
-            if (idx > 0 or direction != directions[0]) and delay_seconds > 0:
+            cached_preview = bulk_previews.get((direction, ym))
+            if cached_preview is None and (idx > 0 or direction != directions[0]) and delay_seconds > 0:
                 time.sleep(delay_seconds)
             try:
-                raw_preview = _call_with_backoff(
-                    lambda d=direction, p=pid: cloud_invoice_import.preview_period(db, entity, d, p)
+                if progress_callback:
+                    dir_cn = "进项" if direction == "input" else "销项"
+                    progress_callback(
+                        f"正在核对 {ym} {dir_cn}（{idx + 1}/{len(targets)} 期）· 已新增 {summary['imported_count']} 张，跳过重复 {summary['duplicate_count']} 张"
+                    )
+                raw_preview = (
+                    cached_preview
+                    if cached_preview is not None
+                    else _call_with_backoff(
+                        lambda d=direction, p=pid: cloud_invoice_import.preview_period(db, entity, d, p)
+                    )
                 )
                 preview = _filter_preview_by_dates(raw_preview, start_date, end_date)
                 counts = preview["summary"]
@@ -451,9 +560,25 @@ def _resolve_actor(db: Session, username: str | None = None) -> CurrentUser:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Daily read-only Lemon Cloud invoice sync")
     parser.add_argument("--entity-id", type=int, default=1)
-    parser.add_argument("--months", type=int, default=2, help="Number of latest periods (0 = all periods)")
+    parser.add_argument(
+        "--months",
+        type=int,
+        default=0,
+        help="0 = incremental across all historical + current calendar months (default); >0 = latest N months only",
+    )
+    parser.add_argument(
+        "--recheck-recent",
+        type=int,
+        default=2,
+        help="Always re-verify latest N calendar months during incremental sync (default 2)",
+    )
+    parser.add_argument(
+        "--force-all",
+        action="store_true",
+        help="Re-scan all historical months even if previously marked completed",
+    )
     parser.add_argument("--direction", choices=("both", "input", "output"), default="both")
-    parser.add_argument("--delay-seconds", type=float, default=0.6)
+    parser.add_argument("--delay-seconds", type=float, default=0.4)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--actor-username", type=str, default=None)
     args = parser.parse_args()
@@ -476,10 +601,14 @@ def main() -> int:
             entity,
             actor,
             months=args.months,
+            skip_synced=(args.months <= 0 and not args.force_all),
+            recheck_recent=args.recheck_recent,
             directions=directions,
             delay_seconds=args.delay_seconds,
             dry_run=args.dry_run,
             trigger="scheduled_cli",
+            include_unopened_months=True,
+            use_bulk_range_read=True,
         )
         print(json.dumps(result, ensure_ascii=False, indent=2))
         # Structural incompleteness must fail the job: a truncated period or a
