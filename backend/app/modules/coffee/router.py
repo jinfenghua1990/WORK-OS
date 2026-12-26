@@ -645,6 +645,54 @@ def get_purchase_source(
     return src
 
 
+@router.get("/packaging-receipts")
+def packaging_receipts(
+    entity_id: int,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=30, ge=1, le=100),
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(get_current_user),
+) -> dict:
+    """Match finished lines before pagination. No finance or invoice lookups."""
+    from sqlalchemy import or_, true
+    from app.modules.foundation.models import Uom
+
+    has_bom = select(PackagingBom.id).where(
+        PackagingBom.entity_id == entity_id, PackagingBom.is_active.is_(True),
+        PackagingBom.finished_item_id == GoodsReceiptLine.item_id,
+    ).exists()
+    matched = (
+        select(GoodsReceipt.id, GoodsReceipt.receipt_date)
+        .where(GoodsReceipt.entity_id == entity_id, GoodsReceipt.status == "posted",
+               GoodsReceipt.po_id.is_(None), GoodsReceipt.purchase_source_id.is_not(None),
+               select(GoodsReceiptLine.id).join(Item, Item.id == GoodsReceiptLine.item_id).where(
+                   GoodsReceiptLine.receipt_id == GoodsReceipt.id,
+                   GoodsReceiptLine.inventory_type_snapshot == "finished",
+                   Item.entity_id == entity_id,
+                   or_(has_bom, Item.is_active.is_(True) & (Item.item_type == "finished")
+                       & (Item.packaging_mode == "bom")),
+               ).exists())
+        .cte("matched_receipts")
+    )
+    visible = (select(matched.c.id).order_by(matched.c.receipt_date.desc(), matched.c.id.desc())
+               .limit(page_size).offset((page - 1) * page_size).subquery())
+    qty = (select(func.sum(func.round(GoodsReceiptLine.qty_received, func.coalesce(Uom.decimal_places, 0))))
+           .outerjoin(Uom, Uom.code == GoodsReceiptLine.uom_code)
+           .where(GoodsReceiptLine.receipt_id == GoodsReceipt.id).scalar_subquery())
+    totals = select(func.count().label("total")).select_from(matched).subquery()
+    stmt = (select(totals.c.total, GoodsReceipt.id, GoodsReceipt.receipt_no, GoodsReceipt.erp_receipt_no,
+                   GoodsReceipt.receipt_date, Warehouse.name.label("warehouse_name"), qty.label("total_qty"))
+            .select_from(totals).outerjoin(visible, true())
+            .outerjoin(GoodsReceipt, GoodsReceipt.id == visible.c.id)
+            .outerjoin(Warehouse, Warehouse.id == GoodsReceipt.warehouse_id)
+            .order_by(GoodsReceipt.receipt_date.desc(), GoodsReceipt.id.desc()))
+    rows = db.execute(stmt).mappings().all()
+    return {"total": rows[0]["total"], "items": [
+        {**{k: v for k, v in row.items() if k != "total"}, "total_qty": str(row["total_qty"])}
+        for row in rows if row["id"] is not None
+    ]}
+
+
 @router.get("/direct-goods-receipts", response_model=DirectGoodsReceiptListOut)
 def list_direct_goods_receipts(
     entity_id: int | None = None,

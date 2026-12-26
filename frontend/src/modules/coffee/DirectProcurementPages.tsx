@@ -2509,7 +2509,10 @@ export function CoffeeConsumableOutboundPage({
 }) {
   const [entities, setEntities] = useState<EntityItem[]>([]);
   const [entityId, setEntityId] = useState<number>();
-  const [receipts, setReceipts] = useState<DirectGoodsReceiptDTO[]>([]);
+  const [receipts, setReceipts] = useState<import("../../shared/api/coffee").PackagingReceipt[]>([]);
+  const [page,setPage] = useState(1);
+  const [total,setTotal] = useState(0);
+  const request = useRef<AbortController|null>(null);
   const [packagingByReceipt, setPackagingByReceipt] = useState<Record<number, DirectReceiptPackagingDTO>>({});
   const [packagingLoading, setPackagingLoading] = useState<Record<number, boolean>>({});
   const [packagingErrors, setPackagingErrors] = useState<Record<number, string>>({});
@@ -2524,32 +2527,31 @@ export function CoffeeConsumableOutboundPage({
 
   const loadData = useCallback(async () => {
     if (!entityId) return;
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
     setLoading(true);
+    setReceipts([]);
+    setPackagingByReceipt({});
+    setPackagingLoading({});
+    setPackagingErrors({});
     try {
-      const [first, items, boms] = await Promise.all([
-        coffeeReceiptApi.listDirectReceipts({ entity_id: entityId, inventory_type: "finished", status: "posted", page: 1, page_size: 200 }),
-        coffeeApi.items(entityId),
-        coffeeApi.boms(entityId),
-      ]);
-      const pages = await Promise.all(Array.from({ length: Math.max(0, Math.ceil(first.total / 200) - 1) }, (_, i) =>
-        coffeeReceiptApi.listDirectReceipts({ entity_id: entityId, inventory_type: "finished", status: "posted", page: i + 2, page_size: 200 }),
-      ));
-      const activeBomItems = new Set(boms.filter((b) => b.is_active).map((b) => b.finished_item_id));
-      const bomModeItems = new Set(items.filter((item) => item.item_type === "finished" && item.packaging_mode === "bom").map((item) => item.id));
-      setReceipts([...first.items, ...pages.flatMap((p) => p.items)].filter((receipt) =>
-        receipt.lines.some((line) => line.inventory_type === "finished" && (activeBomItems.has(line.item_id) || bomModeItems.has(line.item_id))),
-      ));
-      setPackagingByReceipt({});
-      setPackagingLoading({});
-      setPackagingErrors({});
+      const result = await coffeeReceiptApi.packagingReceipts(entityId, page, controller.signal);
+      if (controller.signal.aborted) return;
+      setTotal(result.total);
+      setReceipts(result.items);
+      if (!result.items.length && page>1) setPage(Math.max(1, Math.ceil(result.total/30)));
     } catch (e) {
-      onNotify(e instanceof Error ? e.message : "加载耗材出库单失败");
+      if (!controller.signal.aborted) onNotify(e instanceof Error ? e.message : "加载耗材出库单失败");
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) setLoading(false);
     }
-  }, [entityId, onNotify]);
+  }, [entityId, page, onNotify]);
 
-  useEffect(() => { void loadData(); }, [loadData]);
+  useEffect(() => {
+    void loadData();
+    return () => request.current?.abort();
+  }, [loadData]);
 
   const loadPackaging = useCallback(async (receiptId: number) => {
     setPackagingLoading((old) => ({ ...old, [receiptId]: true }));
@@ -2572,17 +2574,17 @@ export function CoffeeConsumableOutboundPage({
       </div>
       <div className="card" style={{ padding: "8px 12px", marginTop: 10 }}>
         <Space wrap>
-          <Select style={{ width: 240 }} value={entityId} options={entities.map((e) => ({ value: e.id, label: e.name }))} onChange={setEntityId} placeholder="选择经营主体" />
+          <Select style={{ width: 240 }} value={entityId} options={entities.map((e) => ({ value: e.id, label: e.name }))} onChange={v=>{setEntityId(v);setPage(1);}} placeholder="选择经营主体" />
           <span style={{ color: "#667085" }}>显示配置了有效 BOM 的已入库正品采购单，展开查看对应耗材流水</span>
         </Space>
       </div>
       <div className="card" style={{ marginTop: 10, padding: "6px 12px 8px" }}>
-        <Table<DirectGoodsReceiptDTO>
+        <Table<import("../../shared/api/coffee").PackagingReceipt>
           rowKey="id"
           size="small"
           loading={loading}
           dataSource={receipts}
-          pagination={{ pageSize: 30, showTotal: (total) => `共 ${total} 张采购入库单` }}
+          pagination={{ current:page, total, onChange:setPage, showSizeChanger:false, pageSize: 30, showTotal: (total) => `共 ${total} 张采购入库单` }}
           expandable={{
             onExpand: (expanded, receipt) => {
               if (expanded && !packagingByReceipt[receipt.id] && !packagingLoading[receipt.id]) void loadPackaging(receipt.id);

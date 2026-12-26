@@ -128,6 +128,10 @@ def test_direct_packaging_confirm_and_reversal(stock):
         result = c.post(url + "/confirm", json={"packaging_warehouse_id": factory})
         assert result.is_success, result.text
 
+    page = c.get(API + f"/packaging-receipts?entity_id={eid}&page_size=1").json()
+    assert page["total"] == 1 and page["items"][0]["id"] == receipt["id"]
+    assert c.get(API + f"/packaging-receipts?entity_id={eid}&page=2").json() == {"total": 1, "items": []}
+
     def balances():
         return {row["inventory_type"]: row["on_hand_qty"]
                 for row in c.get(API + f"/inventory/balances?entity_id={eid}").json()}
