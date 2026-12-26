@@ -40,7 +40,7 @@ async function waitPageSettled() {
   try {
     await page.waitForFunction(
       () => !document.body.innerText.includes("正在加载页面…"),
-      { timeout: 15000 }
+      undefined, { timeout: 15000 }
     );
   } catch {
     // proceed to inspect content
@@ -73,6 +73,16 @@ try {
     const l1Domain = (await l1Btn.getAttribute("data-domain")) || "";
 
     await l1Btn.click();
+    // A lazy route can keep the previous sidebar visible during a transition.
+    // Never enumerate that sidebar under the next domain.
+    await page.waitForFunction(
+      (domain) => document.querySelector(".wos-shell")?.dataset.domain === domain
+        && document.querySelector("nav.wos-l1-nav [aria-current=page]")?.dataset.domain === domain,
+      l1Domain, { timeout: 15000 }
+    ).catch(async (error) => {
+      const actual = await page.locator(".wos-shell").getAttribute("data-domain");
+      throw new Error(`Expected ${l1Domain}, got ${actual} at ${page.url()}`, { cause: error });
+    });
     await waitPageSettled();
 
     if (l1Domain === "yct") {
