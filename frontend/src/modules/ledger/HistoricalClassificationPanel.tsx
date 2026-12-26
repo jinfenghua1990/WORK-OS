@@ -1,4 +1,4 @@
-import { Alert, Button, Space, Input, Modal, Select, Table, Tag, Tooltip, Upload } from "antd";
+import { Alert, Button, Space, Input, Modal, Select, Table, Tag, Tooltip, Upload, message } from "antd";
 import { useEffect, useState } from "react";
 import { apiFetch } from "../../shared/api/client";
 
@@ -392,7 +392,7 @@ export default function HistoricalClassificationPanel({entity}:{entity?:number})
       if (!response.ok) throw new Error(result.message||"供应商余额核对失败");
       setPayableResult(result);
     } catch(error) {
-      window.alert(error instanceof Error?error.message:"供应商余额核对失败");
+      void message.error(error instanceof Error?error.message:"供应商余额核对失败");
     } finally {setPayableLoading(false)}
     return false;
   }

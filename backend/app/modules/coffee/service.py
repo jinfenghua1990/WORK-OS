@@ -514,6 +514,7 @@ def _execute_outbound_fifo(
     idempotency_key: str | None = None,
     preloaded_lots: list[InventoryLot] | None = None,
     skip_stock_lock: bool = False,
+    pending_consumptions: list[tuple[InventoryMovement, list[tuple[InventoryLot, Decimal, Decimal]]]] | None = None,
 ) -> tuple[InventoryMovement, Decimal]:
     """Consume FIFO lots; if allow_negative=True and stock is short, record negative stock outbound using PO latest cost."""
     if not skip_stock_lock:
@@ -600,18 +601,21 @@ def _execute_outbound_fifo(
         created_by=actor.id,
     )
     db.add(mv)
-    db.flush()
+    if pending_consumptions is not None:
+        pending_consumptions.append((mv, consumed_pairs))
+    else:
+        db.flush()
 
-    for lot, take, lot_cost in consumed_pairs:
-        db.add(
-            FifoConsumption(
-                movement_id=mv.id,
-                lot_id=lot.id,
-                qty_consumed=take,
-                unit_cost=lot.unit_cost,
-                cost_total=lot_cost,
+        for lot, take, lot_cost in consumed_pairs:
+            db.add(
+                FifoConsumption(
+                    movement_id=mv.id,
+                    lot_id=lot.id,
+                    qty_consumed=take,
+                    unit_cost=lot.unit_cost,
+                    cost_total=lot_cost,
+                )
             )
-        )
 
     return mv, quantize_money(total_cost, minor_unit=base_minor)
 
@@ -2635,6 +2639,8 @@ def dispatch_sales_orders(
             locked_lots_by_item.setdefault(lt.item_id, []).append(lt)
 
     dispatched: list[SalesDispatch] = []
+    pending_consumptions: list[tuple[InventoryMovement, list[tuple[InventoryLot, Decimal, Decimal]]]] = []
+    pending_dispatches: list[tuple[SalesOrderLedger, date, Decimal, Decimal, bool, JournalEntryCreateRequest | None]] = []
     skipped_cnt = 0
     neg_orders = 0
     cost_incomplete_orders = 0
@@ -2728,6 +2734,7 @@ def dispatch_sales_orders(
                 base_minor=base_minor,
                 preloaded_lots=locked_lots_by_item.get(it.id),
                 skip_stock_lock=True,
+                pending_consumptions=pending_consumptions,
             )
             order_qty += shipped_qty
             order_cost += line_cost
@@ -2738,7 +2745,7 @@ def dispatch_sales_orders(
             if mv.is_negative_stock:
                 has_neg = True
 
-        je_id: int | None = None
+        je_payload: JournalEntryCreateRequest | None = None
         if post_gl_for_order and order_cost > Decimal("0"):
             je_lines = [
                 JournalLineIn(
@@ -2774,23 +2781,16 @@ def dispatch_sales_orders(
                         exchange_rate=Decimal("1.00000000"),
                     )
                 )
-            je = ledger_service.create_journal_entry(
-                db,
-                JournalEntryCreateRequest(
-                    entity_id=entity.id,
-                    entry_date=disp_date,
-                    entry_type="auto",
-                    description=f"咖啡销售出库结转成本 {so.order_no}",
-                    source_type="sales_dispatch",
-                    source_id=str(so.id),
-                    idempotency_key=f"sd_cogs:{so.id}",
-                    lines=je_lines,
-                ),
-                actor,
-                auto_post=True,
-                commit=False,
+            je_payload = JournalEntryCreateRequest(
+                entity_id=entity.id,
+                entry_date=disp_date,
+                entry_type="auto",
+                description=f"咖啡销售出库结转成本 {so.order_no}",
+                source_type="sales_dispatch",
+                source_id=str(so.id),
+                idempotency_key=f"sd_cogs:{so.id}",
+                lines=je_lines,
             )
-            je_id = je.id
         elif post_gl_for_order and order_qty > Decimal("0"):
             # Never drop the cost entry silently: record the gap for review.
             cost_incomplete_orders += 1
@@ -2811,8 +2811,56 @@ def dispatch_sales_orders(
                 ip_address=actor.ip_address,
             )
 
+        pending_dispatches.append((so, disp_date, order_qty, order_cost, has_neg, je_payload))
+        grand_cogs += order_cost
+        if has_neg:
+            neg_orders += 1
+
+    # Flush all InventoryMovement rows in one batch, then attach FifoConsumption rows.
+    if pending_consumptions:
+        db.flush()
+        consumptions_to_add = [
+            FifoConsumption(
+                movement_id=mv.id,
+                lot_id=lot.id,
+                qty_consumed=take,
+                unit_cost=lot.unit_cost,
+                cost_total=lot_cost,
+            )
+            for mv, consumed_pairs in pending_consumptions
+            for lot, take, lot_cost in consumed_pairs
+        ]
+        if consumptions_to_add:
+            db.add_all(consumptions_to_add)
+
+    # Batch-create and auto-post all COGS journal entries in O(1) DB round-trips.
+    je_payloads = [item[5] for item in pending_dispatches if item[5] is not None]
+    je_by_source_id: dict[str, int] = {}
+    if je_payloads:
+        preloaded_accounts = {cogs_acc.id: cogs_acc, inv_finished_acc.id: inv_finished_acc}
+        if inv_non_finished_acc is not None:
+            preloaded_accounts[inv_non_finished_acc.id] = inv_non_finished_acc
+        created_jes = ledger_service.create_auto_journal_entries_batch(
+            db,
+            entity=entity,
+            base_minor=base_minor,
+            payloads=je_payloads,
+            actor=actor,
+            checked_open_periods=checked_open_periods,
+            preloaded_accounts=preloaded_accounts,
+        )
+        for je in created_jes:
+            if je.source_id is not None:
+                je_by_source_id[je.source_id] = je.id
+
+    used_sd_nos: set[str] = set()
+    for so, disp_date, order_qty, order_cost, has_neg, je_payload in pending_dispatches:
+        sd_no = _gen_no("SD", disp_date)
+        while sd_no in used_sd_nos:
+            sd_no = _gen_no("SD", disp_date)
+        used_sd_nos.add(sd_no)
         sd = SalesDispatch(
-            dispatch_no=_gen_no("SD", disp_date),
+            dispatch_no=sd_no,
             entity_id=entity.id,
             sales_order_id=so.id,
             warehouse_id=wh.id,
@@ -2820,21 +2868,19 @@ def dispatch_sales_orders(
             total_qty=order_qty,
             total_cogs_cost=quantize_money(order_cost, minor_unit=base_minor),
             has_negative_stock=has_neg,
-            journal_entry_id=je_id,
+            journal_entry_id=je_by_source_id.get(str(so.id)) if je_payload is not None else None,
             note=payload.note.strip() or f"销售出库 {so.order_no}",
             created_by=actor.id,
         )
-        db.add(sd)
-        so.dispatch_status = "dispatched"
         dispatched.append(sd)
-        grand_cogs += order_cost
-        if has_neg:
-            neg_orders += 1
+        so.dispatch_status = "dispatched"
+    if dispatched:
+        db.add_all(dispatched)
 
     db.flush()
     dispatched_ids = [d.id for d in dispatched]
-    preloaded_orders = {so.id: so for so in orders}
-    preloaded_warehouses = {wh.id: wh}
+    order_no_map = {so.id: so.order_no for so in orders}
+    warehouse_name_map = {wh.id: wh.name}
     write_audit_log(
         db,
         actor_user_id=actor.id,
@@ -2876,8 +2922,8 @@ def dispatch_sales_orders(
         dispatches=serialize_sales_dispatches(
             db,
             refreshed_dispatches,
-            preloaded_orders=preloaded_orders,
-            preloaded_warehouses=preloaded_warehouses,
+            preloaded_order_nos=order_no_map,
+            preloaded_warehouse_names=warehouse_name_map,
         ),
     )
 
@@ -2888,30 +2934,40 @@ def serialize_sales_dispatches(
     *,
     preloaded_orders: dict[int, SalesOrderLedger] | None = None,
     preloaded_warehouses: dict[int, Warehouse] | None = None,
+    preloaded_order_nos: dict[int, str] | None = None,
+    preloaded_warehouse_names: dict[int, str] | None = None,
 ) -> list[SalesDispatchOut]:
     if not rows:
         return []
     so_ids = {r.sales_order_id for r in rows}
     wh_ids = {r.warehouse_id for r in rows}
-    sos = (
-        preloaded_orders
-        if preloaded_orders is not None and so_ids.issubset(preloaded_orders.keys())
-        else {s.id: s for s in db.execute(select(SalesOrderLedger).where(SalesOrderLedger.id.in_(so_ids))).scalars().all()}
-    )
-    whs = (
-        preloaded_warehouses
-        if preloaded_warehouses is not None and wh_ids.issubset(preloaded_warehouses.keys())
-        else {w.id: w for w in db.execute(select(Warehouse).where(Warehouse.id.in_(wh_ids))).scalars().all()}
-    )
+    if preloaded_order_nos is not None and so_ids.issubset(preloaded_order_nos.keys()):
+        so_no_map = preloaded_order_nos
+    elif preloaded_orders is not None and so_ids.issubset(preloaded_orders.keys()):
+        so_no_map = {sid: preloaded_orders[sid].order_no for sid in so_ids}
+    else:
+        so_no_map = {
+            s.id: s.order_no
+            for s in db.execute(select(SalesOrderLedger).where(SalesOrderLedger.id.in_(so_ids))).scalars().all()
+        }
+    if preloaded_warehouse_names is not None and wh_ids.issubset(preloaded_warehouse_names.keys()):
+        wh_name_map = preloaded_warehouse_names
+    elif preloaded_warehouses is not None and wh_ids.issubset(preloaded_warehouses.keys()):
+        wh_name_map = {wid: preloaded_warehouses[wid].name for wid in wh_ids}
+    else:
+        wh_name_map = {
+            w.id: w.name
+            for w in db.execute(select(Warehouse).where(Warehouse.id.in_(wh_ids))).scalars().all()
+        }
     return [
         SalesDispatchOut(
             id=r.id,
             dispatch_no=r.dispatch_no,
             entity_id=r.entity_id,
             sales_order_id=r.sales_order_id,
-            order_no=sos[r.sales_order_id].order_no if r.sales_order_id in sos else None,
+            order_no=so_no_map.get(r.sales_order_id),
             warehouse_id=r.warehouse_id,
-            warehouse_name=whs[r.warehouse_id].name if r.warehouse_id in whs else None,
+            warehouse_name=wh_name_map.get(r.warehouse_id),
             dispatch_date=r.dispatch_date,
             total_qty=str(quantize_qty(r.total_qty, decimal_places=0)),
             total_cogs_cost=str(quantize_money(r.total_cogs_cost, minor_unit=2)),

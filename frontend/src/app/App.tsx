@@ -1,5 +1,5 @@
 import { YctSidebar, yctWorkspaceTab, isYctShortcut } from "../modules/yct/YctSidebar";
-import { Button as GuideButton, Card as GuideCard, Space as GuideSpace } from "antd";
+import { Button as GuideButton, Card as GuideCard, Space as GuideSpace, message as antMessage } from "antd";
 import { lazy as taxFinanceLazy } from "react";
 const TrialBalancePage = taxFinanceLazy(() => import("../modules/finance/TrialBalancePage"));
 const FinancialReconciliationPage = taxFinanceLazy(() => import("../modules/reconciliation/FinancialReconciliationPage"));
@@ -533,7 +533,7 @@ function AuthenticatedWorkbench({
       navigate("/", { replace: true });
       onLogout();
     } catch {
-      window.alert("退出未完成，请检查网络后重试。");
+      void antMessage.error("退出未完成，请检查网络后重试。");
     }
   };
 

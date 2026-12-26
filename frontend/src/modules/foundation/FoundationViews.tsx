@@ -1,6 +1,6 @@
 import { useSearchParams } from "react-router-dom";
 import { PlusOutlined, ReloadOutlined, SafetyCertificateOutlined } from "@ant-design/icons";
-import { Modal } from "antd";
+import { Input, Modal } from "antd";
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import {
   l1Api,
@@ -49,6 +49,9 @@ export function MasterDataPage({ onNotify }: NotifyProps) {
   const [partyTaxId, setPartyTaxId] = useState("");
   const [entityModalOpen, setEntityModalOpen] = useState(false);
   const [partyModalOpen, setPartyModalOpen] = useState(false);
+  const [bindTarget, setBindTarget] = useState<PartyItem | null>(null);
+  const [bindUsername, setBindUsername] = useState("");
+  const [bindBusy, setBindBusy] = useState(false);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -261,11 +264,9 @@ export function MasterDataPage({ onNotify }: NotifyProps) {
                         <td className="cell-primary">{p.name}</td>
                         <td>{p.party_roles.join(", ")}
                           {p.party_roles.includes("employee") && (p.employee_user_id ? ` · 账号 #${p.employee_user_id}` :
-                            <button type="button" className="btn" onClick={async () => {
-                              const username = window.prompt("请输入员工的系统登录名")?.trim();
-                              if (!username || !window.confirm(`确认将员工 ${p.name} 绑定至 ${username}？`)) return;
-                              try { await l1Api.bindEmployee(p.id, username); await loadAll(); }
-                              catch (e) { onNotify(e instanceof Error ? e.message : "绑定失败"); }
+                            <button type="button" className="btn" onClick={() => {
+                              setBindTarget(p);
+                              setBindUsername("");
                             }}>绑定账号</button>)}</td>
                         <td className="mono">{p.normalized_tax_id || "—"}</td>
                         <td className="mono">{p.default_currency}</td>
@@ -338,6 +339,39 @@ export function MasterDataPage({ onNotify }: NotifyProps) {
             <button className="btn btn-primary" type="submit"><PlusOutlined /> 确认新增</button>
           </div>
         </form>
+      </Modal>
+      <Modal
+        open={bindTarget !== null}
+        title={bindTarget ? `绑定员工账号 · ${bindTarget.name}` : "绑定员工账号"}
+        okText="确认绑定"
+        cancelText="取消"
+        confirmLoading={bindBusy}
+        okButtonProps={{ disabled: !bindUsername.trim() }}
+        onCancel={() => { if (!bindBusy) setBindTarget(null); }}
+        onOk={async () => {
+          if (!bindTarget || !bindUsername.trim()) return;
+          setBindBusy(true);
+          try {
+            await l1Api.bindEmployee(bindTarget.id, bindUsername.trim());
+            onNotify(`已将员工 ${bindTarget.name} 绑定至 ${bindUsername.trim()}`);
+            setBindTarget(null);
+            setBindUsername("");
+            await loadAll();
+          } catch (e) {
+            onNotify(e instanceof Error ? e.message : "绑定失败");
+          } finally {
+            setBindBusy(false);
+          }
+        }}
+      >
+        <p style={{ marginBottom: 8 }}>请输入该员工对应的系统登录名，绑定后将用于个人垫付报销与权限归属核对：</p>
+        <Input
+          placeholder="例如：linyue"
+          value={bindUsername}
+          onChange={(e) => setBindUsername(e.target.value)}
+          disabled={bindBusy}
+          autoFocus
+        />
       </Modal>
     </div>
   );

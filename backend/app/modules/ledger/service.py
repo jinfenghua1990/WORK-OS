@@ -446,12 +446,17 @@ def _build_journal_lines_models(
     base_minor: int,
     lines_in: list[JournalLineIn],
     enforce_postable: bool = False,
+    preloaded_currencies: dict[str, int] | None = None,
+    preloaded_accounts: dict[int, Account] | None = None,
 ) -> tuple[list[JournalLine], Decimal, Decimal]:
-    currencies = _get_currency_map(db)
+    currencies = preloaded_currencies if preloaded_currencies is not None else _get_currency_map(db)
     acc_ids = {ln.account_id for ln in lines_in}
-    accounts = {
-        a.id: a for a in db.execute(select(Account).where(Account.id.in_(acc_ids))).scalars().all()
-    }
+    if preloaded_accounts is not None and acc_ids.issubset(preloaded_accounts.keys()):
+        accounts = {aid: preloaded_accounts[aid] for aid in acc_ids}
+    else:
+        accounts = {
+            a.id: a for a in db.execute(select(Account).where(Account.id.in_(acc_ids))).scalars().all()
+        }
     if len(accounts) != len(acc_ids):
         missing = sorted(acc_ids - set(accounts.keys()))
         raise AppError("ACCOUNT_NOT_FOUND", f"存在无效的会计科目 ID: {missing}", status_code=400)
@@ -727,6 +732,148 @@ def create_journal_entry(
             return resolve_conflict()
         db.refresh(entry)
     return entry
+
+
+def create_auto_journal_entries_batch(
+    db: Session,
+    *,
+    entity: Entity,
+    base_minor: int,
+    payloads: list[JournalEntryCreateRequest],
+    actor: CurrentUser,
+    checked_open_periods: set[str] | None = None,
+    preloaded_accounts: dict[int, Account] | None = None,
+) -> list[JournalEntry]:
+    """Create and auto-post a batch of balanced auto journal entries in O(1) DB round-trips (commit=False)."""
+    if not payloads:
+        return []
+
+    currencies = _get_currency_map(db)
+    all_acc_ids = {ln.account_id for p in payloads for ln in p.lines}
+    accounts_map: dict[int, Account] = dict(preloaded_accounts or {})
+    missing_acc_ids = all_acc_ids - set(accounts_map.keys())
+    if missing_acc_ids:
+        for a in db.execute(select(Account).where(Account.id.in_(missing_acc_ids))).scalars().all():
+            accounts_map[a.id] = a
+
+    open_periods = set(checked_open_periods or ())
+    idem_keys: list[str] = []
+    seen_idem: set[str] = set()
+    for p in payloads:
+        if p.entity_id != entity.id:
+            raise AppError("ENTITY_MISMATCH", "批量制证主体不一致", status_code=409)
+        if p.entry_type in {"manual", "opening"}:
+            raise AppError("DUAL_APPROVAL_REQUIRED", "手工凭证与期初凭证禁止跳过双人审批直接过账", status_code=409)
+        if p.evidence_file_id:
+            raise AppError("BATCH_UNSUPPORTED", "批量自动过账不支持原件挂接", status_code=400)
+        ym = p.entry_date.strftime("%Y-%m")
+        if ym not in open_periods:
+            ensure_period_open(db, entity.id, p.entry_date)
+            open_periods.add(ym)
+        if p.idempotency_key:
+            if p.idempotency_key in seen_idem:
+                raise AppError("JOURNAL_DUPLICATE", "凭证编号或幂等键冲突，请刷新后重试", status_code=409)
+            seen_idem.add(p.idempotency_key)
+            idem_keys.append(p.idempotency_key)
+
+    for start in range(0, len(idem_keys), 1000):
+        conflict = db.scalar(
+            select(JournalEntry.id)
+            .where(
+                JournalEntry.entity_id == entity.id,
+                JournalEntry.idempotency_key.in_(idem_keys[start : start + 1000]),
+            )
+            .limit(1)
+        )
+        if conflict is not None:
+            raise AppError("JOURNAL_DUPLICATE", "凭证编号或幂等键冲突，请刷新后重试", status_code=409)
+
+    now = datetime.now(timezone.utc)
+    entries: list[JournalEntry] = []
+    lines_per_entry: list[list[JournalLine]] = []
+    used_nos: set[str] = set()
+
+    for p in payloads:
+        built_lines, total_debit, total_credit = _build_journal_lines_models(
+            db,
+            entity=entity,
+            base_minor=base_minor,
+            lines_in=p.lines,
+            enforce_postable=False,
+            preloaded_currencies=currencies,
+            preloaded_accounts=accounts_map,
+        )
+        try:
+            assert_balanced(
+                [ln.base_debit for ln in built_lines],
+                [ln.base_credit for ln in built_lines],
+                minor_unit=base_minor,
+            )
+        except ValueError as exc:
+            raise AppError("JOURNAL_UNBALANCED", f"借贷不平拒过账：{exc}", status_code=409) from exc
+
+        entry_no = _gen_no("JE", p.entry_date)
+        while entry_no in used_nos:
+            entry_no = _gen_no("JE", p.entry_date)
+        used_nos.add(entry_no)
+
+        entry = JournalEntry(
+            entry_no=entry_no,
+            entity_id=entity.id,
+            entry_date=p.entry_date,
+            period_ym=p.entry_date.strftime("%Y-%m"),
+            entry_type=p.entry_type,
+            description=p.description.strip(),
+            source_type=p.source_type,
+            source_id=p.source_id,
+            idempotency_key=p.idempotency_key,
+            status="draft",
+            total_base_debit=total_debit,
+            total_base_credit=total_credit,
+            evidence_file_id=None,
+            created_by=actor.id,
+        )
+        entries.append(entry)
+        lines_per_entry.append(built_lines)
+
+    try:
+        with db.begin_nested():
+            db.add_all(entries)
+            db.flush()
+    except IntegrityError as exc:
+        raise AppError("JOURNAL_DUPLICATE", "凭证编号或幂等键冲突，请刷新后重试", status_code=409) from exc
+
+    all_lines: list[JournalLine] = []
+    for entry, built_lines in zip(entries, lines_per_entry):
+        for ln in built_lines:
+            ln.entry_id = entry.id
+            all_lines.append(ln)
+    db.add_all(all_lines)
+    db.flush()
+
+    for entry in entries:
+        entry.status = "posted"
+        entry.posted_by = actor.id
+        entry.posted_at = now
+        write_audit_log(
+            db,
+            actor_user_id=actor.id,
+            actor_username=actor.username,
+            action="journal.post_auto",
+            resource_type="journal_entry",
+            resource_id=entry.id,
+            after_snapshot={
+                "entry_no": entry.entry_no,
+                "entry_type": entry.entry_type,
+                "period_ym": entry.period_ym,
+                "status": entry.status,
+                "total_base_debit": str(entry.total_base_debit),
+                "total_base_credit": str(entry.total_base_credit),
+            },
+            ip_address=actor.ip_address,
+        )
+    db.flush()
+    return entries
 
 
 def _post_journal_entry_internal(db: Session, entry: JournalEntry, actor: CurrentUser) -> JournalEntry:

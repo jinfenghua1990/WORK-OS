@@ -67,3 +67,68 @@ jobs:
           python -m alembic -c alembic-evidence.ini upgrade head
           PYTHONPATH=. python tests/seed_full_regression.py
           python -m pytest -q
+
+  e2e-write-flows:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: workos
+          POSTGRES_PASSWORD: test-only
+          POSTGRES_DB: workos_v2_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U workos -d workos_v2_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      APP_ENV: test
+      DATABASE_URL: postgresql+psycopg://workos:test-only@127.0.0.1:5432/workos_v2_test
+      AUTH_SECRET_KEY: test-only-not-a-production-secret
+      STORAGE_BACKEND: local
+      RAW_DB_ENABLED: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Build frontend and install Playwright Chromium
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+          npm install --no-save playwright@latest
+          npx playwright install --with-deps chromium
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r backend/requirements.txt
+      - name: Migrate isolated DB, start app server, and run write-flow browser E2E
+        run: |
+          set -euo pipefail
+          (cd backend && python -m alembic upgrade head && PYTHONPATH=. python tests/seed_full_regression.py)
+          (cd backend && python -m uvicorn app.main:app --host 127.0.0.1 --port 18086) > /tmp/workos-e2e-server.log 2>&1 &
+          SERVER_PID=$!
+          trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18086/api/v1/health >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          if ! curl -fsS http://127.0.0.1:18086/api/v1/health >/dev/null 2>&1; then
+            cat /tmp/workos-e2e-server.log
+            exit 1
+          fi
+          cd frontend
+          WORKOS_BASE_URL=http://127.0.0.1:18086 node e2e/isolated-write-flows.mjs || {
+            echo "=== SERVER LOG TAIL ==="
+            tail -n 100 /tmp/workos-e2e-server.log
+            exit 1
+          }

@@ -236,3 +236,195 @@ def test_reconciliation_summaries_batch_matches_single_and_direct_link_return():
     assert batch_summaries[402] == single_s2
     assert batch_summaries[401].overall_status == "completed"
     assert batch_summaries[402].invoice_status == "linked"
+
+
+def test_dispatch_sales_orders_batch_uses_constant_select_queries_and_posts_balanced_jes():
+    import pytest
+    from app.core.errors import AppError
+    from app.modules.coffee.models import (
+        FifoConsumption,
+        InventoryLot,
+        InventoryMovement,
+        SalesDispatch,
+        SalesOrderLedger,
+        SalesOrderLedgerLine,
+    )
+    from app.modules.coffee.schemas import SalesDispatchBatchRequest
+    from app.modules.coffee.service import dispatch_sales_orders
+    from app.modules.ledger.models import Account, AccountingPeriod, JournalLine
+    from app.modules.ledger.schemas import JournalEntryCreateRequest, JournalLineIn
+    from app.modules.ledger.service import create_auto_journal_entries_batch
+
+    engine = create_engine("sqlite:///:memory:")
+    tables = [
+        Currency.__table__,
+        Uom.__table__,
+        Entity.__table__,
+        User.__table__,
+        Party.__table__,
+        AuditLog.__table__,
+        Account.__table__,
+        AccountingPeriod.__table__,
+        JournalEntry.__table__,
+        JournalLine.__table__,
+        Warehouse.__table__,
+        Item.__table__,
+        GoodsReceipt.__table__,
+        InventoryLot.__table__,
+        InventoryMovement.__table__,
+        FifoConsumption.__table__,
+        SalesOrderLedger.__table__,
+        SalesOrderLedgerLine.__table__,
+        SalesDispatch.__table__,
+    ]
+    for tbl in tables:
+        tbl.create(engine, checkfirst=True)
+    db = sessionmaker(bind=engine)()
+
+    db.add(Currency(code="CNY", name="人民币", symbol="¥", minor_unit=2))
+    db.add(Uom(code="BOX", name="盒", decimal_places=0))
+    ent = Entity(id=1, code="E1", name="主体一", base_currency="CNY")
+    db.add(ent)
+    db.add(User(id=1, username="tester", password_hash="x", display_name="Tester"))
+    db.add(AccountingPeriod(entity_id=1, period_ym="2026-08", status="open"))
+    acc_cogs = Account(id=10, code="5401", name="主营业务成本", category="expense", normal_side="debit", is_active=True)
+    acc_inv = Account(id=11, code="1405", name="库存商品", category="asset", normal_side="debit", is_active=True)
+    db.add_all([acc_cogs, acc_inv])
+    db.add(Warehouse(id=1, entity_id=1, code="WH1", name="常州仓", is_sellable=True, is_active=True))
+    db.add(
+        Item(
+            id=100,
+            entity_id=1,
+            sku_code="SKU-1",
+            name="咖啡豆1号",
+            item_type="finished",
+            uom_code="BOX",
+            latest_purchase_unit_cost=Decimal("10.000000"),
+            is_active=True,
+        )
+    )
+    db.add(
+        InventoryLot(
+            id=1,
+            entity_id=1,
+            warehouse_id=1,
+            item_id=100,
+            lot_no="LOT-1",
+            receipt_date=date(2026, 8, 1),
+            original_qty=Decimal("100.0000"),
+            remaining_qty=Decimal("100.0000"),
+            unit_cost=Decimal("12.500000"),
+            source_type="manual",
+            source_id="seed",
+            created_by=1,
+        )
+    )
+
+    n_orders = 20
+    for i in range(1, n_orders + 1):
+        so = SalesOrderLedger(
+            id=i,
+            entity_id=1,
+            order_no=f"SO-{i:04d}",
+            order_date=date(2026, 8, 5),
+            ship_date=date(2026, 8, 5),
+            platform="PDD",
+            shop_name="旗舰店",
+            order_status="已发货",
+            dispatch_status="pending",
+            total_sales_amount=Decimal("60.0000"),
+            source_key=f"test-so-{i}",
+            created_by=1,
+        )
+        db.add(so)
+        db.add(
+            SalesOrderLedgerLine(
+                id=i,
+                sales_order_id=i,
+                line_no=1,
+                sku_code="SKU-1",
+                item_id=100,
+                goods_name="咖啡豆1号",
+                qty=Decimal("2.0000"),
+                actual_outbound_qty=Decimal("2.0000"),
+                unit_price=Decimal("30.000000"),
+                line_amount=Decimal("60.0000"),
+            )
+        )
+    db.commit()
+
+    actor = CurrentUser(id=1, username="tester", display_name="Tester", email="tester@example.com", roles={"owner"}, ip_address="127.0.0.1")
+    selects: list[str] = []
+
+    def _on_sql(_conn, _cursor, stmt, _params, _ctx, _execmany):
+        if stmt.lstrip().upper().startswith("SELECT"):
+            selects.append(stmt)
+
+    event.listen(engine, "before_cursor_execute", _on_sql)
+    try:
+        res = dispatch_sales_orders(
+            db,
+            SalesDispatchBatchRequest(entity_id=1, warehouse_id=1, allow_negative=False, use_order_quantity=True),
+            actor,
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", _on_sql)
+
+    assert res.dispatched_count == n_orders
+    assert res.skipped_count == 0
+    assert Decimal(res.total_cogs_cost) == Decimal("500.00")
+    # Constant number of SELECT queries regardless of n_orders=20 (well below 20!)
+    assert len(selects) <= 18, f"Expected O(1) SELECTs, got {len(selects)}"
+
+    lot = db.get(InventoryLot, 1)
+    assert lot.remaining_qty == Decimal("60.0000")
+    jes = db.query(JournalEntry).all()
+    assert len(jes) == n_orders
+    assert all(j.status == "posted" and j.total_base_debit == Decimal("25.00") and j.total_base_credit == Decimal("25.00") for j in jes)
+    assert db.query(JournalLine).count() == n_orders * 2
+    assert db.query(FifoConsumption).count() == n_orders
+
+    # Guard tests on create_auto_journal_entries_batch
+    with pytest.raises(AppError) as exc_manual:
+        create_auto_journal_entries_batch(
+            db,
+            entity=ent,
+            base_minor=2,
+            payloads=[
+                JournalEntryCreateRequest(
+                    entity_id=1,
+                    entry_date=date(2026, 8, 5),
+                    entry_type="manual",
+                    description="bad manual",
+                    lines=[
+                        JournalLineIn(account_id=10, memo="d", currency_code="CNY", orig_debit=Decimal("10"), orig_credit=Decimal("0"), exchange_rate=Decimal("1")),
+                        JournalLineIn(account_id=11, memo="c", currency_code="CNY", orig_debit=Decimal("0"), orig_credit=Decimal("10"), exchange_rate=Decimal("1")),
+                    ],
+                )
+            ],
+            actor=actor,
+        )
+    assert exc_manual.value.code == "DUAL_APPROVAL_REQUIRED"
+
+    with pytest.raises(AppError) as exc_dup:
+        create_auto_journal_entries_batch(
+            db,
+            entity=ent,
+            base_minor=2,
+            payloads=[
+                JournalEntryCreateRequest(
+                    entity_id=1,
+                    entry_date=date(2026, 8, 5),
+                    entry_type="auto",
+                    description="dup",
+                    idempotency_key="sd_cogs:1",
+                    lines=[
+                        JournalLineIn(account_id=10, memo="d", currency_code="CNY", orig_debit=Decimal("10"), orig_credit=Decimal("0"), exchange_rate=Decimal("1")),
+                        JournalLineIn(account_id=11, memo="c", currency_code="CNY", orig_debit=Decimal("0"), orig_credit=Decimal("10"), exchange_rate=Decimal("1")),
+                    ],
+                )
+            ],
+            actor=actor,
+        )
+    assert exc_dup.value.code == "JOURNAL_DUPLICATE"
+
