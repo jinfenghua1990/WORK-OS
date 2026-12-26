@@ -178,6 +178,14 @@ def correct_purchase_cost(db: Session, source_id, payload, actor):
     changed_lot_ids = [lot.id for ln, lot, mv, unit, amount in plan if unit != lot.unit_cost]
     parts = db.scalars(select(FifoConsumption).where(FifoConsumption.lot_id.in_(changed_lot_ids))
         .order_by(FifoConsumption.id).with_for_update()).all() if changed_lot_ids else []
+    # A receipt returned to draft restores its consumed packaging lots and writes a
+    # `pkg_rev:<movement_id>` reversal. Those consumptions are history only: the lot
+    # quantity was already given back, so they must not take part in repricing.
+    if parts:
+        part_mv_ids = {p.movement_id for p in parts}
+        reversed_mv_ids = {int(k.split(":", 1)[1]) for k in db.scalars(select(InventoryMovement.idempotency_key).where(
+            InventoryMovement.idempotency_key.in_([f"pkg_rev:{i}" for i in part_mv_ids]))).all()}
+        parts = [p for p in parts if p.movement_id not in reversed_mv_ids]
     parts_by_lot = defaultdict(list)
     for part in parts:
         parts_by_lot[part.lot_id].append(part)
