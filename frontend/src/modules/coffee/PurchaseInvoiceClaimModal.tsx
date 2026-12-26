@@ -374,6 +374,9 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved }
 
 
       {!hasRemaining && orders.length > 0 && <Alert type="success" showIcon message="所选采购单金额已全部匹配，无需继续关联。" />}
+      {results.length > 0 && <Alert showIcon type={results.every((x) => x.ok) ? "success" : "warning"}
+        message={`已完成 ${results.filter((x) => x.ok).length} 笔关联，失败 ${results.filter((x) => !x.ok).length} 笔`}
+        description={<div>{results.map((r, index) => <div key={index}>{r.orderNo} ← {r.invoiceNo}：{r.message}</div>)}</div>} />}
       {hasRemaining && <>
         <Space wrap style={{ width: "100%", justifyContent: "space-between" }}>
           <Space wrap size={12}>
@@ -418,9 +421,6 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved }
           message={`${order.orderNo} 关联后发票金额与采购金额相差 ¥${money(difference)}，请核对是否全部到票。`} /> : null;
       })}
       {validationError && <Alert type="warning" showIcon message={validationError} />}
-        {results.length > 0 && <Alert showIcon type={results.every((x) => x.ok) ? "success" : "warning"}
-          message={`已完成 ${results.filter((x) => x.ok).length} 笔关联，失败 ${results.filter((x) => !x.ok).length} 笔`}
-          description={<div>{results.map((r, index) => <div key={index}>{r.orderNo} ← {r.invoiceNo}：{r.message}</div>)}</div>} />}
 
         <Space style={{ width: "100%", justifyContent: "space-between" }} wrap>
           <Input.Search style={{ minWidth: 320, flex: 1 }} placeholder="筛选已加载发票的号码、供应商、商品" value={search} onChange={(e) => setSearch(e.target.value)} disabled={saving} allowClear />
