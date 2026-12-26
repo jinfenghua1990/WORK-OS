@@ -1,6 +1,6 @@
 # Work-OS 2.0 系统架构冻结规范
 
-> 状态：**阶段 0 冻结基线**（Clean-room Rebuild，不继承旧 Work-OS 的 `server.py`、SQLite 兼容层及 Schema 1～68 迁移历史）。
+> 当前正式架构为 Cloud Run + Supabase 单库 + R2。业务数据和原始解析行共用 wmfdbjlugftvftketftp，原件存入 R2。RAW_DB_ENABLED=false，SUPABASE_SINGLE_DATABASE=true。
 
 ## 1. 定位与边界
 
@@ -24,7 +24,7 @@ Work-OS 2.0 是集团级多业务财务与经营管理模块化单体平台：
 | 后端框架 | Python 3.12 + FastAPI | 本机运行 Python 3.11.9（`>=3.11` 兼容），Docker 生产镜像使用 Python 3.12 |
 | 数据验证 | Pydantic v2 + pydantic-settings | 严格拒绝 `float`，十进制字符串传输 |
 | ORM / 迁移 | SQLAlchemy 2 + Alembic（全新 `0001` 基线）+ psycopg3 | 不继承任何旧 Alembic 或裸 SQL 迁移 |
-| 数据库 | PostgreSQL（正式 Supabase 双库为 17.12，详见 §5） | 本机程序与 Cloud Run 使用同一对正式 Supabase；仅 CI 使用临时测试库 |
+| 数据库 | Supabase PostgreSQL 单库（wmfdbjlugftvftketftp） | 本机与 Cloud Run 共用正式库，CI 使用隔离测试库 |
 | 对象存储 | Cloudflare R2 | 本机及 Cloud Run 使用同一正式 R2；本地文件适配器仅用于隔离测试 |
 | 自动化测试 | Pytest + Playwright | 隔离测试库 `workos_v2_test` |
 | 容器部署 | Docker（单端口统一对外 `8086`） | 本机开发与 Docker 本机部署统一使用 `8086`（彻底隔离旧系统 `8082`） |
@@ -63,13 +63,13 @@ L1 系统基础层 (foundation + evidence) ──▶ 认证 / RBAC / 审计 / �
 
 ## 4. 本机与云端统一运行（2026-12-16 确认）
 
-Windows 本机只运行程序，使用与 Cloud Run 完全相同的正式 Supabase Business / Originals 及 R2。不得建立本机业务数据库或备用账套，不允许断网降级。普通启动不执行数据库迁移；正式迁移仅通过受控发布流程。自动化数据库测试使用 CI 临时隔离库，绝不使用正式数据。
+Windows 本机只运行程序，使用与 Cloud Run 完全相同的正式 Supabase 单库 及 R2。不得建立本机业务数据库或备用账套，不允许断网降级。普通启动不执行数据库迁移；正式迁移仅通过受控发布流程。自动化数据库测试使用 CI 临时隔离库，绝不使用正式数据。
 
 ---
 
-## 5. 双 Supabase 数据库架构（2026-12-13 冻结，后续开发强制遵守）
+## 5. 历史双库方案（已废止）
 
-> 本节是用户确认的目标架构，优先于前述旧版单库/Neon 上线规划。目前生产仍保持现有配置；双库功能未完成，不得误称已迁移或已上线。
+> 第 5、6 节仅保留历史记录，其中的配置及项目绑定均已失效。正式运行以本文开头和 AGENTS.md 为准。
 
 | 存储 | 职责 |
 | --- | --- |
@@ -110,9 +110,9 @@ Windows 本机只运行程序，使用与 Cloud Run 完全相同的正式 Supaba
 
 ---
 
-## 6. 正式基础设施组合（2026-12-14 确认）
+## 6. 历史基础设施组合（已废止）
 
-**目标架构：Google Cloud Run + Supabase 东京双库 + Cloudflare R2。** 本节优先于旧 Neon / CX23 部署规划。该组合是后续建设目标，并非已完成切换的证明。
+**旧架构：Google Cloud Run + Supabase 东京双库 + Cloudflare R2。** 本节优先于旧 Neon / CX23 部署规划。该组合是后续建设目标，并非已完成切换的证明。
 
 | 服务 | 定位与职责 |
 | --- | --- |
@@ -151,6 +151,6 @@ Windows 本机（代码开发）── GitHub（版本 / 规范、隔离测试�
 - 当月业务核算按业务日期取数，库存 FIFO、资金、未开票余额连续滚存，不按月清零。后续补齐各来源预期清单、完整性核验、正式双库跨库撤销与重算。旧业务导入接口继续保留专用校验流程，本次不切换数据库。
 
 - 原始凭证架构 R2 节点直接点击或拖入单份原文件即提交；服务端通过内容识别银行流水、税务双表发票（匹配唯一经营主体与方向）、规定的销售明细 XLSX，以及业务期间；不能可靠识别或跨期则阻断，不以文件名猜测。不再要求正常文件手选分类、期间或二次确认。其他附件沿用分类归档入口，R2 成功不代表业务入账。
-# 当前目标架构：Neon 单库
+## 历史 Neon 单库方案（已废止）
 
-WORK-OS 使用 Neon PostgreSQL 保存业务数据和原始解析行，Cloudflare R2 保存原始文件，Google Cloud Run 运行应用。原始解析行写入 import_raw_rows.raw_data。本次切换不迁移 Supabase 历史数据，旧项目和 R2 原件保留。正式连接目标由部署代码校验。本文双库方案为历史设计。
+WORK-OS 曾使用 Neon PostgreSQL 保存业务数据和原始解析行，Cloudflare R2 保存原始文件，Google Cloud Run 运行应用。原始解析行写入 import_raw_rows.raw_data。本次切换不迁移 Supabase 历史数据，旧项目和 R2 原件保留。正式连接目标由部署代码校验。本文双库方案为历史设计。
