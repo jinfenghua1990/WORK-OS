@@ -492,6 +492,8 @@ def invoice_register(
     from app.modules.ledger.historical_classification import invoice_history_hints
     from app.modules.ledger.historical_subject_snapshot import read_subject_snapshot
     from itertools import groupby
+    from .invoice_review import reviews_for_page
+    reviews = reviews_for_page(db, rows)
     history_hints = {}
     snapshot_hints = {}
     for owner_id, group in groupby(sorted(rows, key=lambda r:r.entity_id), key=lambda r:r.entity_id):
@@ -676,6 +678,7 @@ def invoice_register(
             "booked_subjects": je_info.get("subjects", {}) if je_info else {},
             "historical_subject_hints": history_hints.get(inv.id, []),
             "cloud_subject_snapshot": snapshot_hints.get(inv.id),
+            "invoice_review": None if resolved_je_id else reviews.get(inv.id),
             "accounting_account_editable": not resolved_je_id and inv.tax_status != "void"})
     return {"items": items, "total": total,
             "scope_total": scope_total, "unassigned": unassigned, "page": page, "page_size": page_size}
