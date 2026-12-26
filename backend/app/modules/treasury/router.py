@@ -614,6 +614,8 @@ def invoice_register(
             if len(info.get("subjects", {})) > 1:
                 info["primary_code"] = info["primary_name"] = None
 
+    from .account_recommendations import recommendations
+    recommendations_by_id = recommendations(db, rows, inv_items_map)
     items=[]
     for inv, dto in zip(rows, serialized_invoices):
         if inv.id in cache["groups"]:
@@ -632,6 +634,9 @@ def invoice_register(
         sug = suggest_invoice_account(inv.direction, inv_items_map.get(int(inv.id), []), inv.invoice_type or "")
         sug_code = str(sug["account"])
         sug_name = acc_by_code.get(sug_code, str(sug["label"]))
+        recommendation = recommendations_by_id.get(inv.id)
+        if recommendation:
+            sug_code, sug_name = recommendation["code"], recommendation["name"]
         ov_aid = override_acc_map.get(int(inv.id))
         ov_pair = acc_by_id.get(ov_aid) if ov_aid is not None else None
         resolved_je_id = int(inv.journal_entry_id) if inv.journal_entry_id is not None else None
@@ -659,6 +664,8 @@ def invoice_register(
             "accounting_account_name": ov_pair[1] if ov_pair else None,
             "booked_account_code": je_info["primary_code"] if je_info else None,
             "booked_account_name": je_info["primary_name"] if je_info else None,
+            "suggested_account_reason": recommendation["reason"] if recommendation else "发票品名规则",
+            "suggested_account_samples": recommendation["samples"] if recommendation else 0,
             "suggested_account_code": sug_code,
             "suggested_account_name": sug_name,
             "suggested_matched_rule": bool(sug.get("matched_rule", True)),
