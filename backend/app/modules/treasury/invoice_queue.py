@@ -83,7 +83,7 @@ def process(job):
             raise AppError("DENIED","当前账号已无登记权限")
         actor = CurrentUser(id=u.id,username=u.username,display_name=u.display_name,email=u.email,roles=roles,ip_address=None)
         storage = get_storage()
-        if job["kind"] == "lemon_sync":
+        if (job.get("kind") or job.get("direction")) == "lemon_sync":
             from app.modules.tax_integration.router import CloudInvoiceRecentSyncRequest, run_recent_sync_from_payload
 
             raw_cfg = json.loads(job["settings"] or (job["data"].decode("utf-8") if job.get("data") else "{}"))
