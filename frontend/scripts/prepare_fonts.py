@@ -4,12 +4,13 @@ third-party TTF copies with exact Git blob verification and retain legal notice.
 """
 from pathlib import Path, PurePosixPath
 from urllib.request import Request, urlopen
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 import hashlib
 import json
 import os
 import shutil
 import tempfile
+import time
 import zipfile
 
 SOURCE = "https://puhuiti.oss-cn-hangzhou.aliyuncs.com/AlibabaPuHuiTi-3.zip"
@@ -38,9 +39,25 @@ def git_blob(path):
     return hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
 
 
-def download(url, path):
-    with urlopen(Request(url, headers={"User-Agent": "Mozilla/5.0 WORK-OS font build"}), timeout=120) as response, path.open("wb") as dst:
-        shutil.copyfileobj(response, dst)
+def download(url, path, retries=3):
+    req = Request(url, headers={"User-Agent": "Mozilla/5.0 WORK-OS font build"})
+    for attempt in range(retries + 1):
+        try:
+            with urlopen(req, timeout=120) as response, path.open("wb") as dst:
+                shutil.copyfileobj(response, dst)
+            return
+        except HTTPError as exc:
+            if exc.code not in (429, 500, 502, 503, 504) or attempt >= retries:
+                raise
+            wait = 1.5 * (2**attempt)
+            print(f"WORK-OS: transient HTTP {exc.code} downloading {path.name}, retrying in {wait:.1f}s...", flush=True)
+            time.sleep(wait)
+        except (URLError, TimeoutError) as exc:
+            if attempt >= retries:
+                raise
+            wait = 1.5 * (2**attempt)
+            print(f"WORK-OS: transient network error downloading {path.name} ({exc}), retrying in {wait:.1f}s...", flush=True)
+            time.sleep(wait)
 
 
 def verify_cache():

@@ -248,7 +248,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             "alembic_revision": revision,
             "storage_backend": settings.storage_backend,
             "base_currency": meta["base_currency"] if meta else settings.base_currency,
-            "app_port": settings.app_port,
+            "app_port": _reported_port(settings),
             "stage": 5,
         })
 
