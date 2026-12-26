@@ -16,7 +16,7 @@ WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     APP_HOST=0.0.0.0 \
-    APP_PORT=8080
+    APP_PORT=8086
 
 COPY backend/requirements.txt ./backend/requirements.txt
 RUN pip install --no-cache-dir -r ./backend/requirements.txt
@@ -44,7 +44,7 @@ USER appuser
 # Validate the pinned runtime offline before accepting any account traffic.
 RUN test -w "$HOME" && python /app/vendor/lemonclaw/launcher/lemonclaw_launcher.py runtime install && test -s /opt/lemonclaw/current.json
 
-EXPOSE 8080
+EXPOSE 8086
 
 WORKDIR /app/backend
 CMD ["sh", "-c", "exec uvicorn app.main:app --host ${APP_HOST:-0.0.0.0} --port ${PORT:-${APP_PORT:-8080}}"]

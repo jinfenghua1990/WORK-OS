@@ -70,7 +70,7 @@ jobs:
           python -m compileall -q app
           python -m ruff check app
           if grep -R -n -E --include='*.py' '\.raw_data([^[:alnum:]_]|$)' app/ | grep -vE 'app/modules/evidence/(raw_payloads|archive_admin)\.py:'; then exit 1; fi
-          python -m pytest -q tests/test_item_archive_import.py tests/test_runtime_regressions.py tests/test_precision.py tests/test_invoice_workbook.py tests/test_business_bridge_rules.py tests/test_request_performance.py tests/test_raw_payload_archive.py tests/test_storage.py tests/test_database_capacity.py tests/test_ops_monitor.py tests/test_sales_and_order_reference_guards.py tests/test_health_security_guards.py tests/test_logical_warehouse.py tests/test_ops_file_lock.py tests/test_sales_original_template.py tests/test_query_batch_optimizations.py tests/test_logic_audit_fixes.py
+          python -m pytest -q tests/test_item_archive_import.py tests/test_runtime_regressions.py tests/test_local_launcher_guards.py tests/test_precision.py tests/test_invoice_workbook.py tests/test_business_bridge_rules.py tests/test_request_performance.py tests/test_raw_payload_archive.py tests/test_storage.py tests/test_database_capacity.py tests/test_ops_monitor.py tests/test_sales_and_order_reference_guards.py tests/test_health_security_guards.py tests/test_logical_warehouse.py tests/test_ops_file_lock.py tests/test_sales_original_template.py tests/test_query_batch_optimizations.py tests/test_logic_audit_fixes.py
       - name: Migrate isolated PostgreSQL
         working-directory: backend
         run: |

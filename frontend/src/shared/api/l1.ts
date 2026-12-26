@@ -95,7 +95,7 @@ export interface SystemMonitorResponse {
       key: string;
       label: string;
       port: number;
-      mode?: "embedded" | "sidecar";
+      mode?: "embedded" | "sidecar" | "request";
       listening: boolean;
       pending: number;
       states: { queued: number; running: number; done: number; error: number };

@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
 from fastapi.testclient import TestClient
@@ -712,3 +713,24 @@ def test_security_headers_survive_an_unhandled_error():
     assert response.headers["X-Content-Type-Options"] == "nosniff"
     assert "Content-Security-Policy" in response.headers
     assert response.headers["X-Request-ID"] != "client-supplied"
+
+
+@pytest.mark.parametrize(
+    ("port_env", "expected"),
+    [
+        (None, 8086),
+        ("8086", 8086),
+        ("8087", 8087),
+        ("not-a-port", 8086),
+        ("0", 8086),
+        ("70000", 8086),
+    ],
+)
+def test_monitor_reported_port_uses_config_or_valid_port_env(monkeypatch, port_env, expected):
+    from app.main import _reported_port
+
+    if port_env is None:
+        monkeypatch.delenv("PORT", raising=False)
+    else:
+        monkeypatch.setenv("PORT", port_env)
+    assert _reported_port(SimpleNamespace(app_port=8086)) == expected

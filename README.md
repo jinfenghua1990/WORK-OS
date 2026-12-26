@@ -22,3 +22,4 @@ Windows 本机运行与 Cloud Run 使用同一套正式云端数据：Supabase �
 
 ## 常用脚本
 - 启动本机程序：`powershell -ExecutionPolicy Bypass -File scripts/dev-start.ps1`
+- 本机唯一服务入口为 `scripts/run_8086_service.pyw`（登录计划任务 `WorkOS-8086-Backend` 每 5 分钟调用，内置单实例守卫与日志轮转）；其余启动/守护脚本均委托它，不直接绑定端口。依赖未变化时 `build-frontend.ps1` 会跳过 `npm ci`，需要强制重装可加 `-ForceInstall` 或设 `WORK_OS_FORCE_NPM_CI=1`。

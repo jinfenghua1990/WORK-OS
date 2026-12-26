@@ -61,6 +61,19 @@ _UVICORN_VERSION = version("uvicorn")
 _FASTAPI_VERSION = version("fastapi")
 
 
+def _reported_port(settings: Settings) -> int:
+    """Report the actual listening port without letting a bad PORT break monitor."""
+    raw = os.environ.get("PORT")
+    if raw:
+        try:
+            port = int(raw)
+            if 1 <= port <= 65535:
+                return port
+        except ValueError:
+            pass
+    return settings.app_port
+
+
 def runtime_details(settings: Settings) -> dict[str, str | None]:
     host = (make_url(settings.database_url).host or "").lower().rstrip(".")
     cloud_run = cloud_run_runtime()
@@ -104,8 +117,10 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             from app.core.import_jobs import poll_pending
             signals = {"invoice": invoice_queue.wake, "import": import_queue.signal,
                        "structured": structured_queue.signal}
-            threading.Thread(target=poll_pending, args=(stop, signals), daemon=True,
-                             name="workos-queue-recovery").start()
+            recovery = threading.Thread(target=poll_pending, args=(stop, signals), daemon=True,
+                                        name="workos-queue-recovery")
+            register_worker("queue-recovery", recovery)
+            recovery.start()
             from app.modules.ledger.subject_refresh_worker import local_runtime, refresh_worker
             if local_runtime(settings) and settings.lemonclaw_read_enabled and settings.lemonclaw_subject_auto_refresh:
                 t = threading.Thread(target=refresh_worker, args=(stop, settings), daemon=True,
@@ -146,12 +161,13 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             import_queue.signal.set()
             structured_queue.signal.set()
 
+    local_docs = settings.app_host in ("127.0.0.1", "localhost", "::1")
     app = FastAPI(
         lifespan=queue_lifespan,
         title=settings.app_name,
         version=settings.app_version,
-        docs_url=None if settings.app_env == "production" else "/api/docs",
-        openapi_url=None if settings.app_env == "production" else "/api/openapi.json",
+        docs_url=("/api/docs" if (settings.app_env != "production" or local_docs) else None),
+        openapi_url=("/api/openapi.json" if (settings.app_env != "production" or local_docs) else None),
     )
     register_exception_handlers(app)
     app.add_middleware(GZipMiddleware, minimum_size=1024)
@@ -170,7 +186,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             # Starlette renders its last-resort 500 outside this middleware, so
             # an unhandled error would otherwise reach the client with none of
             # the headers below. Answer it here instead.
-            logging.getLogger(__name__).exception(
+            logging.getLogger("uvicorn.error").exception(
                 "Unhandled error on %s %s", request.method, request.url.path)
             response = JSONResponse(status_code=500, content={
                 "code": "INTERNAL_ERROR", "message": "服务内部错误，请稍后重试或联系管理员",
@@ -330,7 +346,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             "status": "ok" if db_ok else "degraded",
             "checked_at": datetime.now(timezone.utc).astimezone().isoformat(),
             "pid": os.getpid(),
-            "app_port": int(os.environ.get("PORT") or settings.app_port),
+            "app_port": _reported_port(settings),
             "runtime": runtime_details(settings),
             "uptime_seconds": int(max(0, time.time() - _STARTED_AT)),
             "alembic_revision": revision,
@@ -443,13 +459,14 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     index_html = frontend_dist / "index.html"
     if index_html.is_file():
         # The SPA shell is read on every navigation; re-read only when the build changed.
-        index_cache: dict[str, object] = {"mtime_ns": None, "html": ""}
+        index_cache: dict[str, object] = {"mtime_ns": None, "size": None, "html": ""}
 
         def read_index_html() -> str:
-            mtime_ns = index_html.stat().st_mtime_ns
-            if index_cache["mtime_ns"] != mtime_ns:
+            st = index_html.stat()
+            key = (st.st_mtime_ns, st.st_size)
+            if (index_cache["mtime_ns"], index_cache["size"]) != key:
                 index_cache["html"] = index_html.read_text(encoding="utf-8")
-                index_cache["mtime_ns"] = mtime_ns
+                index_cache["mtime_ns"], index_cache["size"] = key
             return index_cache["html"]  # type: ignore[return-value]
 
         @app.get("/{full_path:path}", include_in_schema=False)
@@ -472,6 +489,9 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                     if exc.status_code != 401:
                         raise
                     invalid_session = True
+                except SQLAlchemyError:
+                    # A transient DB outage must not block the SPA shell itself.
+                    profile = "null"
 
             html = read_index_html().replace(
                 '<div id="root">',

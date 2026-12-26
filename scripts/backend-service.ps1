@@ -1,5 +1,6 @@
 # Run the local Work-OS backend outside the terminal that launched it.
-# Manual/alternative launcher; the logon task "WorkOS-8086-Backend" uses scripts\run-backend.cmd.
+# Manual/alternative launcher; the logon task "WorkOS-8086-Backend" runs
+# pythonw.exe scripts\run_8086_service.pyw directly via the single guarded launcher.
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot

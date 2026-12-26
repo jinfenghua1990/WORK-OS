@@ -18,7 +18,12 @@ def refresh_worker(stop: threading.Event, settings):
     interval = settings.lemonclaw_subject_refresh_seconds
     register = ROOT / '.local' / 'lemon-subject-register.json'
     # Avoid querying the provider again when a recent snapshot already exists.
-    delay = max(0, interval - (time.time() - register.stat().st_mtime)) if register.exists() else 0
+    delay = 0
+    if register.exists():
+        try:
+            delay = max(0, interval - (time.time() - register.stat().st_mtime))
+        except OSError:
+            delay = 0
     while not stop.wait(delay):
         try:
             subprocess.run([sys.executable, str(ROOT/'backend/scripts/refresh_lemon_subjects.py'),
@@ -33,4 +38,4 @@ def refresh_worker(stop: threading.Event, settings):
 
 def local_runtime(settings):
     return (settings.app_env != 'test' and not os.environ.get('K_SERVICE')
-            and settings.app_host in ('127.0.0.1', 'localhost', '::1') and settings.app_port == 8086)
+            and settings.app_host in ('127.0.0.1', 'localhost', '::1'))

@@ -11,12 +11,12 @@ Deliberate constraints:
 """
 from __future__ import annotations
 
-import socket
 import threading
 from typing import Any
 
-# Queue services embedded inside the 8086 API process (ports kept as fallback probes
-# when standalone sidecar processes are used instead of embedded worker threads).
+# Queue families embedded inside the local API process. The legacy 18086-18088
+# ports are kept for display compatibility only; they are not probed because no
+# sidecar services are deployed and an unrelated listener would be a false positive.
 QUEUE_SERVICES: tuple[tuple[str, str, int, str], ...] = (
     ("invoice", "发票队列", 18086, "invoice-queue"),
     ("import", "导入队列", 18087, "import-queue"),
@@ -32,14 +32,6 @@ def register_worker(key: str, thread: threading.Thread) -> None:
 _EMPTY_STATES = {"queued": 0, "running": 0, "done": 0, "error": 0}
 
 
-def _port_listening(port: int, host: str = "127.0.0.1", timeout: float = 0.25) -> bool:
-    try:
-        with socket.create_connection((host, port), timeout=timeout):
-            return True
-    except OSError:
-        return False
-
-
 def queue_snapshot(rows=()) -> dict[str, Any]:
     """Shared job counts and local worker status."""
     from app.core.runtime import cloud_run_runtime
@@ -49,7 +41,8 @@ def queue_snapshot(rows=()) -> dict[str, Any]:
     errors = 0
     for key, label, port, folder in QUEUE_SERVICES:
         states = dict(_EMPTY_STATES)
-        states.update({r["state"]: r["total"] for r in rows if r["family"] == key})
+        states.update({r["state"]: r["total"] for r in rows
+                       if r["family"] == key and r["state"] in _EMPTY_STATES})
         pending = states["queued"] + states["running"]
         backlog += pending
         errors += states["error"]
@@ -60,7 +53,7 @@ def queue_snapshot(rows=()) -> dict[str, Any]:
             "label": label,
             "port": port,
             "mode": "request" if cloud else "embedded" if worker_thread is not None else "sidecar",
-            "listening": cloud or embedded_alive or _port_listening(port),
+            "listening": cloud or embedded_alive,
             "pending": pending,
             "states": states,
         })
