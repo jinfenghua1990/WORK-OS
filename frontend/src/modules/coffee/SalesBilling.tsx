@@ -21,7 +21,7 @@ export function batchItem(user:string) {
   if(!batch || batch.token!==qs.get("salesBatch") || !batch.parts[index])return;
   return {...batch,part:batch.parts[index],index};
 }
-export function useBillingLinks(ids:string) {
+export function useBillingLinks(ids:string,refresh=0) {
   const [links,setLinks]=useState<Record<number,Link>>({});
   useEffect(()=>{
     const controller=new AbortController();
@@ -29,7 +29,7 @@ export function useBillingLinks(ids:string) {
       method:"POST",signal:controller.signal,body:JSON.stringify({entity_id:1,ids:ids.split(",").map(Number)})
     }).then(res=>{if(!controller.signal.aborted)setLinks(res)}).catch(()=>{});
     return ()=>controller.abort();
-  },[ids]);
+  },[ids,refresh]);
   return links;
 }
 export function linkText(link?:Link){
@@ -51,7 +51,8 @@ export function SalesBilling({user,ids,setIds,navigate,all,selecting,setSelectin
   const [separate,setSeparate]=useState(false);
   const [error,setError]=useState("");
   const [busy,setBusy]=useState(false);
-  const links=useBillingLinks(open && saved?saved.parts.flatMap(p=>p.ids).join(","):"");
+  const [refresh,setRefresh]=useState(0);
+  const links=useBillingLinks(open && saved?saved.parts.flatMap(p=>p.ids).join(","):"",refresh);
   async function run(fn:()=>Promise<void>){
     setBusy(true);setError("");
     try{await fn()}catch(e){setError(e instanceof Error?e.message:String(e))}finally{setBusy(false)}
@@ -85,6 +86,11 @@ export function SalesBilling({user,ids,setIds,navigate,all,selecting,setSelectin
                 <Space wrap><Tag color="blue">第 {i+1} 张 · {p.platform}</Tag>{p.channel}　{p.ids.length} 单　<b>¥{p.amount}</b>
                 <span>备注 {p.used}/200，剩余 {200-p.used}</span>
                 <Button disabled={!!linked} onClick={()=>navigate("/lemon/invoice/issue?salesBatch="+saved.token+"&part="+i)}>{linked?linkText(linked):"核对并开票"}</Button></Space>
+                {linked?.state==="pending" && linked.invoice_id && <Button loading={busy} size="small" onClick={()=>run(async()=>{
+                  const r=await apiFetch<{ok:boolean;message?:string}>("/api/v1/tax-integration/cloud-invoice/issue-result?entity_id=1&invoice_id="+encodeURIComponent(linked.invoice_id||""));
+                  if(!r.ok)throw Error(r.message||"暂时无法获取开票结果");
+                  setRefresh(n=>n+1)
+                })}>查询开票结果</Button>}
                 <div style={{whiteSpace:"pre-wrap",overflowWrap:"anywhere",margin:"6px 0"}}>{p.remark}</div>
                 <details><summary>查看 ERP 单号、网店订单号和金额</summary>
                   {p.orders.map(o=><div key={o.id}>{o.erp}　{o.no}　¥{o.amount}</div>)}

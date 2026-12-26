@@ -948,6 +948,7 @@ export default function LemonInvoicePage({
   };
 
   const handleSaveRemoteDraft = async () => {
+    if(batch||missingBatch){setFormError("请通过销售单批量开票方案继续处理，普通草稿不会保留订单关联");return;}
     if (!remotePreview) {
       setFormError("请先点击「发票预览」生成柠檬云预览批次，再推送草稿。");
       return;
@@ -1058,6 +1059,7 @@ export default function LemonInvoicePage({
   };
 
   const handleSaveLocalDraft = () => {
+    if(batch||missingBatch){setFormError("批量开票方案已保存在本标签页，请从销售单继续处理");return;}
     const snap = buildLocalSnapshot(false);
     if (!snap) return;
     saveBuyerContact(snap.buyer, {

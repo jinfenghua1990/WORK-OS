@@ -57,3 +57,26 @@ def test_billing_selection(pg_client):
     assert res.is_success, res.text
     assert [part["ids"] for part in res.json()] == [[ids[0]], [ids[1]]]
     assert c.post(path + "/invoice-plan", json=dict(entity_id=eid, numbers=["missing"])).status_code == 422
+
+    from contextlib import contextmanager
+
+    from app.core.database import get_db
+    from app.modules.coffee import billing
+
+    with contextmanager(c.app.dependency_overrides[get_db])() as db:
+        order = db.get(billing.Order, ids[0])
+        actor = SimpleNamespace(id=order.created_by, username="billing-test", ip_address=None)
+        invoice = dict(buyer={"name": "测试"}, totalAmountWithTax=12)
+        part = res.json()[0]
+        req = dict(sales_order_ids=ids, remark=part["remark"], sales_channel=part["channel"])
+        with pytest.raises(AppError):
+            billing.reserve(db, eid, actor, req, invoice, "test")
+        req["sales_order_ids"] = ids[:1]
+        billing.reserve(db, eid, actor, req, invoice, "test")
+        db.commit()
+        with pytest.raises(AppError):
+            billing.reserve(db, eid, actor, req, invoice, "second")
+        billing.update(db, actor, eid, ids[:1], "test", "issued", "remote", "20261234")
+        db.commit()
+    linked = c.get(path + "/by-invoice", params=dict(entity_id=eid, code="20261234"))
+    assert [r["order_id"] for r in linked.json()] == ids[:1]

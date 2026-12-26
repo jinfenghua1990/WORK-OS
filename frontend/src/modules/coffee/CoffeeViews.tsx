@@ -1296,7 +1296,7 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
               key: "quick_invoice",
               label: "开票",
               render: (order: SalesOrderLedgerDTO) => (
-                <Button size="small" type="link" onClick={(e) => {
+                <Button disabled={["issued","pending"].includes(billingLinks[order.id]?.state)} size="small" type="link" onClick={(e) => {
                   e.stopPropagation();
                   onNavigate(buildQuickInvoiceUrl({
                     contract: order.order_no,
@@ -1323,7 +1323,7 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
           {selectedOrder?.dispatch_status==="pending"&&canDispatch&&
             <Button type="primary" size="small" onClick={()=>void openDispatchSingle(selectedOrder)}>销售出库</Button>}
           {selectedOrder&&onNavigate&&
-            <Button size="small" onClick={()=>onNavigate(buildQuickInvoiceUrl({contract:selectedOrder.order_no,buyer:selectedOrder.shop_name||selectedOrder.platform||"",total:selectedOrder.total_sales_amount,source:"咖啡销售单"}))}>快速开票</Button>}
+            <Button disabled={["issued","pending"].includes(billingLinks[selectedOrder.id]?.state)} size="small" onClick={()=>onNavigate(buildQuickInvoiceUrl({contract:selectedOrder.order_no,buyer:selectedOrder.shop_name||selectedOrder.platform||"",total:selectedOrder.total_sales_amount,source:"咖啡销售单"}))}>快速开票</Button>}
           <div ref={setLineSettings} />
         </div>
         <div className="coffee-sales-scroll" ref={lineScroll}>
