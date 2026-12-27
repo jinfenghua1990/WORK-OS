@@ -178,13 +178,14 @@ def correct_purchase_cost(db: Session, source_id, payload, actor):
     changed_lot_ids = [lot.id for ln, lot, mv, unit, amount in plan if unit != lot.unit_cost]
     parts = db.scalars(select(FifoConsumption).where(FifoConsumption.lot_id.in_(changed_lot_ids))
         .order_by(FifoConsumption.id).with_for_update()).all() if changed_lot_ids else []
-    # A receipt returned to draft restores its consumed packaging lots and writes a
-    # `pkg_rev:<movement_id>` reversal. Those consumptions are history only: the lot
-    # quantity was already given back, so they must not take part in repricing.
+    # A receipt returned to draft (or a reversed sales dispatch) restores its consumed lots
+    # and writes a `pkg_rev:<movement_id>` or `sd_rev:<movement_id>` reversal. Those consumptions
+    # are history only: the lot quantity was already given back, so they must not take part in repricing.
     if parts:
         part_mv_ids = {p.movement_id for p in parts}
+        rev_keys = [f"pkg_rev:{i}" for i in part_mv_ids] + [f"sd_rev:{i}" for i in part_mv_ids]
         reversed_mv_ids = {int(k.split(":", 1)[1]) for k in db.scalars(select(InventoryMovement.idempotency_key).where(
-            InventoryMovement.idempotency_key.in_([f"pkg_rev:{i}" for i in part_mv_ids]))).all()}
+            InventoryMovement.idempotency_key.in_(rev_keys))).all() if k}
         parts = [p for p in parts if p.movement_id not in reversed_mv_ids]
     parts_by_lot = defaultdict(list)
     for part in parts:
@@ -247,10 +248,18 @@ def correct_purchase_cost(db: Session, source_id, payload, actor):
         reject("出库流水与 FIFO 明细不平衡")
     sales_by_id = defaultdict(list)
     if dispatch_deltas:
-        for mv in db.scalars(select(InventoryMovement).where(
+        raw_sales_mvs = db.scalars(select(InventoryMovement).where(
             InventoryMovement.source_type == "sales_order",
-            InventoryMovement.source_id.in_([str(oid) for oid in dispatch_deltas]))):
-            sales_by_id[mv.source_id].append(mv)
+            InventoryMovement.source_id.in_([str(oid) for oid in dispatch_deltas]))).all()
+        sales_rev_ids = {
+            int(k.split(":", 1)[1])
+            for k in db.scalars(select(InventoryMovement.idempotency_key).where(
+                InventoryMovement.idempotency_key.in_([f"sd_rev:{mv.id}" for mv in raw_sales_mvs])
+            )).all() if k
+        } if raw_sales_mvs else set()
+        for mv in raw_sales_mvs:
+            if mv.id not in sales_rev_ids:
+                sales_by_id[mv.source_id].append(mv)
     orders = {o.id: o for o in db.scalars(select(SalesOrderLedger).where(
         SalesOrderLedger.id.in_(dispatch_deltas)))} if dispatch_deltas else {}
     ledger_months = set()

@@ -9,7 +9,7 @@ import { SalesBilling, linkText, useBillingLinks } from "./SalesBilling";
   ShopOutlined,
   UploadOutlined,
 } from "@ant-design/icons";
-import { Modal, Alert, Button, Pagination, Progress, Select, Table, Tabs } from "antd";
+import { Modal, Alert, Button, Input, Pagination, Progress, Select, Table, Tabs } from "antd";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { notifyIfSessionExpired } from "../../shared/api/client";
 import { apiFetch } from "../../shared/api/client";
@@ -745,6 +745,10 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
   const [dispatchProgressPct, setDispatchProgressPct] = useState(0);
   const [dispatchProgressText, setDispatchProgressText] = useState("");
   const dispatchStopRef = useRef(false);
+  const [reverseTargetOrder, setReverseTargetOrder] = useState<SalesOrderLedgerDTO | null>(null);
+  const [reverseReason, setReverseReason] = useState("");
+  const [reverseBusy, setReverseBusy] = useState(false);
+  const [reverseError, setReverseError] = useState("");
   const [orders, setOrders] = useState<SalesOrderLedgerDTO[]>([]);
   const [selectedOrderId, setSelectedOrderId] = useState<number | null>(null);
   const [selectedOrders, setSelectedOrders] = useState<DispatchTarget[]>([]);
@@ -990,6 +994,7 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
     setDispatchProgressText(dispatchModalMode === "auto_oldest" ? "正在做全量先进先出库存预检并出库首批订单..." : "");
     let totalDispatched = 0;
     let totalSkipped = 0;
+    let totalGlSkippedClosed = 0;
     try {
       if (dispatchModalMode === "auto_oldest") {
         let cursorDate: string | null = null;
@@ -1003,6 +1008,7 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
           const result: {
             dispatched_count: number;
             skipped_count: number;
+            gl_skipped_closed_orders?: number;
             remaining_pending_count?: number;
             next_cursor_date?: string | null;
             next_cursor_id?: number | null;
@@ -1022,6 +1028,7 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
           });
           totalDispatched += result.dispatched_count;
           totalSkipped += result.skipped_count;
+          totalGlSkippedClosed += result.gl_skipped_closed_orders ?? 0;
           const processedThisBatch = result.dispatched_count + result.skipped_count;
           const rem = result.remaining_pending_count ?? 0;
           if (batchNo === 1) {
@@ -1052,13 +1059,21 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
           return;
         }
         const stoppedEarly = dispatchStopRef.current;
+        const closedHint =
+          totalGlSkippedClosed > 0
+            ? `（其中 ${totalGlSkippedClosed} 单归属已关账期间，仅扣减库存未自动制证，请在财务模块复核差额）`
+            : "";
         onNotify(
           stoppedEarly
-            ? `已停止后续批次：本次已完成出库 ${totalDispatched} 单，跳过 ${totalSkipped} 单`
-            : `已出库 ${totalDispatched} 单，跳过 ${totalSkipped} 单`,
+            ? `已停止后续批次：本次已完成出库 ${totalDispatched} 单，跳过 ${totalSkipped} 单${closedHint}`
+            : `已出库 ${totalDispatched} 单，跳过 ${totalSkipped} 单${closedHint}`,
         );
       } else {
-        const result = await apiFetch<{ dispatched_count: number; skipped_count: number }>("/api/v1/coffee/sales-orders/dispatch", {
+        const result = await apiFetch<{
+          dispatched_count: number;
+          skipped_count: number;
+          gl_skipped_closed_orders?: number;
+        }>("/api/v1/coffee/sales-orders/dispatch", {
           method: "POST",
           body: JSON.stringify({
             entity_id: dispatchEntityId,
@@ -1073,7 +1088,11 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
           setDispatchError("未扣减库存。请核对订单出库状态、实际出库数量及已有出库记录。");
           return;
         }
-        onNotify(`已出库 ${result.dispatched_count} 单，跳过 ${result.skipped_count} 单`);
+        const closedHint =
+          (result.gl_skipped_closed_orders ?? 0) > 0
+            ? `（其中 ${result.gl_skipped_closed_orders} 单归属已关账期间，仅扣减库存未自动制证，请在财务模块复核差额）`
+            : "";
+        onNotify(`已出库 ${result.dispatched_count} 单，跳过 ${result.skipped_count} 单${closedHint}`);
       }
       setDispatchModalMode(null);
       setDispatchTargetOrders([]);
@@ -1090,6 +1109,35 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
       setDispatchBusy(false);
     }
   };
+  const openReverseDispatch = (order: SalesOrderLedgerDTO) => {
+    setReverseTargetOrder(order);
+    setReverseReason("");
+    setReverseError("");
+  };
+
+  const confirmReverseDispatch = async () => {
+    if (!reverseTargetOrder) return;
+    const reason = reverseReason.trim();
+    if (!reason) {
+      setReverseError("请填写冲销原因");
+      return;
+    }
+    setReverseBusy(true);
+    setReverseError("");
+    try {
+      const res = await coffeeApi.reverseSalesDispatch(reverseTargetOrder.id, reason);
+      const jeText = res.reversed_journal_entry_id ? `并同步红冲关联成本凭证` : `（无已过账成本凭证需红冲）`;
+      onNotify(`已冲销出库单 ${res.reversed_dispatch_no}（恢复库存 ${res.restored_qty}，冲销成本 ¥${res.reversed_cogs_cost}）${jeText}`);
+      setReverseTargetOrder(null);
+      setReverseReason("");
+      await loadAll();
+    } catch (e) {
+      setReverseError(e instanceof Error ? e.message : "冲销出库失败");
+    } finally {
+      setReverseBusy(false);
+    }
+  };
+
   const renderStatus = (order: SalesOrderLedgerDTO) => {
     if (order.dispatch_status === "skipped_cancelled") return <span className="pill pill-neutral">已取消</span>;
     if (order.dispatch_status === "dispatched") return <span className="pill pill-success">出库完成</span>;
@@ -1341,6 +1389,8 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
           <strong>销售单明细{selectedOrder && ` · ${selectedOrder.order_no}（${selectedOrder.lines.length} 行）`}</strong>
           {selectedOrder?.dispatch_status==="pending"&&canDispatch&&
             <Button type="primary" size="small" onClick={()=>void openDispatchSingle(selectedOrder)}>销售出库</Button>}
+          {selectedOrder?.dispatch_status==="dispatched"&&canDispatch&&
+            <Button danger size="small" onClick={()=>openReverseDispatch(selectedOrder)}>冲销出库</Button>}
           {selectedOrder&&onNavigate&&
             <Button disabled={["issued","pending"].includes(billingLinks[selectedOrder.id]?.state)} size="small" onClick={()=>onNavigate(buildQuickInvoiceUrl({contract:selectedOrder.order_no,buyer:selectedOrder.shop_name||selectedOrder.platform||"",total:selectedOrder.total_sales_amount,source:"咖啡销售单"}))}>快速开票</Button>}
           <div ref={setLineSettings} />
@@ -1435,6 +1485,41 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
             }
           />
           <span>确认后扣减库存并按先进先出核算成本。</span>
+        </div>
+      </Modal>
+      <Modal
+        title={`冲销销售出库 · ${reverseTargetOrder?.order_no ?? ""}`}
+        open={reverseTargetOrder !== null}
+        onCancel={() => { if (!reverseBusy) setReverseTargetOrder(null); }}
+        onOk={() => void confirmReverseDispatch()}
+        okText="确认冲销出库"
+        okButtonProps={{ danger: true, disabled: !reverseReason.trim() }}
+        cancelText="取消"
+        confirmLoading={reverseBusy}
+      >
+        {reverseError && <Alert type="error" showIcon message={reverseError} style={{ marginBottom: 12 }} />}
+        <div style={{ display: "grid", gap: 12 }}>
+          <Alert
+            type="warning"
+            showIcon
+            message="冲销出库将按原 FIFO 批次精准退回库存、写入红字冲销流水，并自动红冲关联的 5401/1405 销售成本结转凭证，订单恢复为「待出库」状态。"
+            description={
+              reverseTargetOrder?.dispatch
+                ? `原出库单：${reverseTargetOrder.dispatch.dispatch_no}｜出库日期：${reverseTargetOrder.dispatch.dispatch_date}｜数量：${reverseTargetOrder.dispatch.total_qty}｜成本：¥${reverseTargetOrder.dispatch.total_cogs_cost}`
+                : undefined
+            }
+          />
+          <label>
+            冲销原因（必填）
+            <Input.TextArea
+              rows={3}
+              maxLength={300}
+              style={{ marginTop: 4 }}
+              placeholder="例如：错选发货仓库 / 客户退货取消发货 / 需重新调整出库顺序"
+              value={reverseReason}
+              onChange={(e) => setReverseReason(e.target.value)}
+            />
+          </label>
         </div>
       </Modal>
     </div>

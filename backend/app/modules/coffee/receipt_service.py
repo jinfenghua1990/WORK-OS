@@ -730,15 +730,33 @@ def get_direct_receipt_packaging(
         packaging_warehouse_id=packaging_warehouse_id,
         include_same_receipt_consumables=(gr.status == "draft"),
     )
-    pkg_mv_ids = list(
+    pkg_mvs = list(
         db.scalars(
-            select(InventoryMovement.id).where(
+            select(InventoryMovement).where(
                 InventoryMovement.entity_id == gr.entity_id,
                 InventoryMovement.source_type == "goods_receipt",
                 InventoryMovement.source_id == str(gr.id),
                 InventoryMovement.movement_type == "packaging_use",
             )
         ).all()
+    )
+    pkg_mv_ids = [mv.id for mv in pkg_mvs]
+    reversed_pkg_ids = (
+        {
+            int(k.split(":", 1)[1])
+            for k in db.scalars(
+                select(InventoryMovement.idempotency_key).where(
+                    InventoryMovement.idempotency_key.in_([f"pkg_rev:{mid}" for mid in pkg_mv_ids])
+                )
+            ).all()
+            if k
+        }
+        if pkg_mv_ids
+        else set()
+    )
+    active_pkg_cost = sum(
+        (Decimal(mv.total_cost or 0) for mv in pkg_mvs if mv.id not in reversed_pkg_ids),
+        Decimal("0"),
     )
     linked_issues_rows = (
         list(
@@ -762,6 +780,7 @@ def get_direct_receipt_packaging(
         receipt_date=gr.receipt_date,
         status=gr.status,
         ready_to_confirm=ready,
+        total_packaging_cost=str(quantize_money(active_pkg_cost)),
         requirements=reqs,
         linked_issues=serialize_inventory_issues(db, linked_issues_rows),
     )
@@ -906,13 +925,15 @@ def confirm_direct_goods_receipt(db: Session, receipt_id: int, actor: CurrentUse
 
     # All receipt lines are available before BOM deductions, even for mixed receipts.
     packaging = []
+    pkg_cost_total = Decimal("0")
     now_utc = datetime.now(timezone.utc)
     for line in lines:
         fin_item = items[line.item_id]
-        _, snapshot = inventory.consume_packaging(
+        line_pkg_cost, snapshot = inventory.consume_packaging(
             db, gr, line, fin_item, uom_map, actor, 2,
             packaging_warehouse_id=packaging_warehouse_id, cycle_suffix=cycle_suffix,
         )
+        pkg_cost_total += line_pkg_cost
         for snap in snapshot:
             mv_id = snap["movement_id"]
             exists_issue = db.execute(
@@ -960,7 +981,12 @@ def confirm_direct_goods_receipt(db: Session, receipt_id: int, actor: CurrentUse
         action="coffee.goods_receipt.confirm",
         resource_type="goods_receipt",
         resource_id=gr.id,
-        after_snapshot={"receipt_no": gr.receipt_no, "status": "posted", "packaging": packaging},
+        after_snapshot={
+            "receipt_no": gr.receipt_no,
+            "status": "posted",
+            "packaging_cost_total": str(quantize_money(pkg_cost_total)),
+            "packaging": packaging,
+        },
         ip_address=actor.ip_address,
     )
     if commit:
@@ -1216,7 +1242,7 @@ def correct_posted_consumable_receipt(db: Session, receipt_id: int, payload: Dir
         if closed:
             raise AppError("PERIOD_LOCKED", "原日期或更正日期所属会计期间已关闭或正在结账，不能直接更正", status_code=409)
     item_ids = {line.item_id for line in lines} | {line.item_id for line in payload.lines}
-    later_outbound = db.scalar(select(InventoryMovement.id).where(
+    later_outbound_ids = list(db.scalars(select(InventoryMovement.id).where(
         InventoryMovement.entity_id == gr.entity_id,
         InventoryMovement.warehouse_id.in_({gr.warehouse_id, payload.warehouse_id}),
         InventoryMovement.item_id.in_(item_ids), InventoryMovement.inventory_type == "consumable",
@@ -1224,8 +1250,20 @@ def correct_posted_consumable_receipt(db: Session, receipt_id: int, payload: Dir
         InventoryMovement.qty_delta < 0,
         or_(InventoryMovement.source_type.is_(None), InventoryMovement.source_type != "goods_receipt_reversal",
             InventoryMovement.source_id.is_(None), InventoryMovement.source_id != str(gr.id)),
-    ).limit(1))
-    if later_outbound:
+    )).all())
+    if later_outbound_ids:
+        rev_keys = [f"pkg_rev:{mid}" for mid in later_outbound_ids] + [f"sd_rev:{mid}" for mid in later_outbound_ids]
+        reversed_ids = {
+            int(k.split(":", 1)[1])
+            for k in db.scalars(
+                select(InventoryMovement.idempotency_key).where(
+                    InventoryMovement.idempotency_key.in_(rev_keys)
+                )
+            ).all()
+            if k
+        }
+        later_outbound_ids = [mid for mid in later_outbound_ids if mid not in reversed_ids]
+    if later_outbound_ids:
         raise AppError("LATER_CONSUMPTION_EXISTS", "相关耗材在影响期间已有出库，请先核对历史批次和成本后再更正", status_code=409)
     try:
         return_direct_goods_receipt_to_draft(db, receipt_id, "更正已入库耗材采购单", actor, commit=False)

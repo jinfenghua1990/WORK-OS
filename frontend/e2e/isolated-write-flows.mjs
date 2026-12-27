@@ -460,6 +460,47 @@ try {
     );
   });
 
+  // 6. Sales Dispatch Reversal via UI Modal (冲销出库 -> 恢复库存 + 红冲凭证 -> 恢复待出库)
+  await runStep("销售出库冲销（恢复 FIFO 库存并红冲 5401/1405 成本凭证）", async () => {
+    await page.goto(`${BASE_URL}/coffee/sales`, { waitUntil: "domcontentloaded" });
+    await waitPageSettled();
+    const salesEntitySelect = page.locator('select[aria-label="经营主体"]');
+    if (await salesEntitySelect.count()) {
+      await salesEntitySelect.selectOption(String(entityId));
+      await waitPageSettled();
+    }
+    const orderRow = page.locator("tr", { hasText: "SO-E2E-001" }).first();
+    await orderRow.waitFor({ state: "visible", timeout: 15000 });
+    await orderRow.click();
+
+    const reverseBtn = page.getByRole("button", { name: "冲销出库" });
+    await reverseBtn.waitFor({ state: "visible", timeout: 10000 });
+    await reverseBtn.click();
+
+    const rModal = page.locator(".ant-modal-wrap:visible .ant-modal-content", { hasText: "冲销销售出库" }).last();
+    await rModal.waitFor({ state: "visible", timeout: 10000 });
+    await rModal.locator("textarea").fill("E2E 冲销出库回归验证");
+    await rModal.getByRole("button", { name: "确认冲销出库" }).click();
+
+    await page.waitForFunction(
+      () => {
+        const rows = Array.from(document.querySelectorAll("tr"));
+        const r1 = rows.find((tr) => tr.innerText.includes("SO-E2E-001"));
+        return Boolean(r1 && r1.innerText.includes("待出库"));
+      },
+      undefined,
+      { timeout: 15000 },
+    );
+
+    // Verify 1 sales_dispatch journal is reversed and 1 remains posted
+    const journalsAfter = await apiJson(`/api/v1/ledger/journals?entity_id=${entityId}`);
+    const postedSd = journalsAfter.filter((j) => j.source_type === "sales_dispatch" && j.status === "posted");
+    const reversedSd = journalsAfter.filter((j) => j.source_type === "sales_dispatch" && j.status === "reversed");
+    if (postedSd.length !== 1 || reversedSd.length !== 1) {
+      throw new Error(`Expected 1 posted and 1 reversed sales_dispatch JE after reversal, got posted=${postedSd.length}, reversed=${reversedSd.length}`);
+    }
+  });
+
   // Assert zero errors / zero native browser dialogs across the entire write-flow run
   if (nativeDialogs.length > 0) {
     throw new Error(`Unexpected native browser alert/prompt/confirm detected: ${nativeDialogs.join(" | ")}`);

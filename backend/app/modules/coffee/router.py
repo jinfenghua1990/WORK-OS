@@ -66,6 +66,8 @@ from app.modules.coffee.schemas import (
     SalesDispatchBatchRequest,
     SalesDispatchBatchResultOut,
     SalesDispatchOut,
+    SalesDispatchReverseRequest,
+    SalesDispatchReverseResultOut,
     SalesOrderCreateRequest,
     SalesOrderLedgerOut,
     SalesSyncResultOut,
@@ -623,6 +625,16 @@ def dispatch_sales(
     actor: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES)),
 ) -> SalesDispatchBatchResultOut:
     return service.dispatch_sales_orders(db, payload, actor)
+
+
+@router.post("/sales-orders/{order_id}/reverse-dispatch", response_model=SalesDispatchReverseResultOut)
+def reverse_sales_dispatch(
+    order_id: int,
+    payload: SalesDispatchReverseRequest,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES)),
+) -> SalesDispatchReverseResultOut:
+    return service.reverse_sales_dispatch(db, order_id, payload.reason, actor)
 
 
 @router.post("/sales-orders/sync-from-imports", response_model=SalesSyncResultOut)

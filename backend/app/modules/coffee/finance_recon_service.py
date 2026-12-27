@@ -581,6 +581,8 @@ def build_reconciliation_detail(
     exp_statuses: list[str] = []
     inv_active_total = Decimal("0")
     inv_pending = False
+    red_offset_exceeded = False
+    red_offset_over_total = Decimal("0")
     pay_active_total = Decimal("0")
     pay_pending = False
     personal_paid_total = Decimal("0")
@@ -738,6 +740,10 @@ def build_reconciliation_detail(
                         eligible = Decimal("0") if inv.currency_code != "CNY" else max(Decimal("0"), cap_val - inv_used_other.get(inv.id, Decimal("0")))
                     if eligible <= 0 and cap_val <= 0 and inv.tax_status != "void":
                         inv_pending = True
+                    # Detect when a linked blue invoice was later partially or fully red-offset so active links exceed its net cap.
+                    if inv.currency_code == "CNY" and cap_val < Decimal(inv.total_amount) and eff_amt > eligible:
+                        red_offset_exceeded = True
+                        red_offset_over_total += eff_amt - eligible
                     inv_active_total += min(eff_amt, eligible)
             if can_read:
                 out_links.append(
@@ -876,6 +882,10 @@ def build_reconciliation_detail(
             overall_status=overall,
             pending_confirm_count=pending_cnt,
             matched_count=active_cnt,
+            red_offset_exceeded=red_offset_exceeded,
+            red_offset_over_amount=(
+                str(quantize_money(red_offset_over_total)) if red_offset_over_total > Decimal("0") else None
+            ),
         ),
         links=out_links,
     )

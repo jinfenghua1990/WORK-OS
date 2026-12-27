@@ -206,12 +206,17 @@ export default function ReconciliationHubPage({ currentUser, onNotify, onNavigat
     [kw],
   );
 
-  // 1. 缺发票
+  // 1. 缺发票（含蓝票关联后被红冲导致超额关联的异常单据）
+  const redOffsetExceededRows = useMemo(
+    () => receipts.filter((r) => Boolean(r.finance_summary?.red_offset_exceeded) && matchReceipt(r)),
+    [receipts, matchReceipt],
+  );
+
   const missingInvoiceRows = useMemo(
     () =>
       receipts.filter((r) => {
         const inv = r.finance_summary?.invoice_status;
-        return inv !== "linked" && matchReceipt(r);
+        return (inv !== "linked" || Boolean(r.finance_summary?.red_offset_exceeded)) && matchReceipt(r);
       }),
     [receipts, matchReceipt],
   );
@@ -578,14 +583,23 @@ export default function ReconciliationHubPage({ currentUser, onNotify, onNavigat
     },
     {
       title: "发票状态",
-      width: 120,
+      width: 140,
       render: (_: unknown, r: DirectGoodsReceiptDTO) => {
         const st = r.finance_summary?.invoice_status;
+        const redExceeded = Boolean(r.finance_summary?.red_offset_exceeded);
+        const overAmt = r.finance_summary?.red_offset_over_amount;
         return (
-          <Space direction="vertical" size={0}>
-            <Tag color={st === "linked" ? "green" : st === "unobtained" ? "red" : "orange"}>
+          <Space direction="vertical" size={2}>
+            <Tag color={redExceeded ? "red" : st === "linked" ? "green" : st === "unobtained" ? "red" : "orange"}>
               {st ? invStatusText[st] ?? st : "未到票"}
             </Tag>
+            {redExceeded && (
+              <Tooltip title="已关联的蓝票在关联后发生了红冲，导致当前关联金额超过该蓝票红冲后的净剩余额度，请点击「核对详情」解除或重配关联。">
+                <Tag color="red" style={{ margin: 0 }}>
+                  蓝票红冲超额{overAmt ? ` ¥${overAmt}` : ""}
+                </Tag>
+              </Tooltip>
+            )}
             {r.finance_summary?.invoice_amount && <small>¥{r.finance_summary.invoice_amount}</small>}
           </Space>
         );
@@ -626,6 +640,21 @@ export default function ReconciliationHubPage({ currentUser, onNotify, onNavigat
           </Button>
         </div>
       </div>
+
+      {redOffsetExceededRows.length > 0 && (
+        <Alert
+          type="error"
+          showIcon
+          style={{ marginBottom: 14 }}
+          message={`发现 ${redOffsetExceededRows.length} 笔采购入库单存在「蓝票事后红冲超额关联」`}
+          description="已关联的蓝字发票在关联后被部分或全额红冲，导致当前已关联金额超过发票净剩余额度。请点击下方「核对详情」解除超额关联并重新匹配新蓝票。"
+          action={
+            <Button size="small" danger onClick={() => setActiveQueue("missing_invoice")}>
+              查看异常单据 ({redOffsetExceededRows.length})
+            </Button>
+          }
+        />
+      )}
 
       {/* 5 个核心闭环待办队列卡片 */}
       <div

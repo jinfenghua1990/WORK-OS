@@ -29,6 +29,10 @@ WITH orders AS (
     LEFT JOIN (SELECT movement_id,sum(qty_consumed) consumed FROM fifo_consumptions GROUP BY movement_id) fc
       ON fc.movement_id=m.id
     WHERE m.source_type='sales_order' AND m.movement_type='outbound'
+      AND NOT EXISTS (
+          SELECT 1 FROM inventory_movements r
+          WHERE r.idempotency_key = 'sd_rev:' || cast(m.id AS text)
+      )
 ), grouped AS (
     SELECT oid,item_id,source_line_id,sum(qty) qty,sum(total_cost) cost,bool_or(incomplete) incomplete
     FROM moves WHERE verified GROUP BY oid,item_id,source_line_id

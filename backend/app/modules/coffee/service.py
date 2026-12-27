@@ -51,6 +51,7 @@ from app.modules.coffee.schemas import (
     SalesDispatchBatchRequest,
     SalesDispatchBatchResultOut,
     SalesDispatchOut,
+    SalesDispatchReverseResultOut,
     SalesOrderCreateRequest,
     SalesOrderLedgerOut,
     SalesOrderLineOut,
@@ -2439,16 +2440,41 @@ def dispatch_sales_orders(
 
     inspect_ids = [str(order.id) for order in precheck_orders]
     existing: set[str] = set()
+    latest_sd_rev_by_order: dict[str, int] = {}
     for start in range(0, len(inspect_ids), 1000):
-        existing.update(
-            db.scalars(
-                select(InventoryMovement.source_id).where(
-                    InventoryMovement.entity_id == entity.id,
-                    InventoryMovement.source_type == "sales_order",
-                    InventoryMovement.source_id.in_(inspect_ids[start : start + 1000]),
-                )
+        chunk = inspect_ids[start : start + 1000]
+        mv_rows = db.execute(
+            select(
+                InventoryMovement.id,
+                InventoryMovement.source_id,
+                InventoryMovement.source_type,
+                InventoryMovement.movement_type,
+                InventoryMovement.idempotency_key,
+            ).where(
+                InventoryMovement.entity_id == entity.id,
+                InventoryMovement.source_type.in_(["sales_order", "sales_dispatch_reversal"]),
+                InventoryMovement.source_id.in_(chunk),
             )
-        )
+        ).all()
+        rev_target_ids: set[int] = set()
+        out_rows: list[tuple[int, str]] = []
+        for mid, sid, stype, mtype, idem in mv_rows:
+            if not sid:
+                continue
+            if stype == "sales_dispatch_reversal" and mtype == "reversal":
+                prev_max = latest_sd_rev_by_order.get(sid, 0)
+                if int(mid) > prev_max:
+                    latest_sd_rev_by_order[sid] = int(mid)
+                if idem and idem.startswith("sd_rev:"):
+                    try:
+                        rev_target_ids.add(int(idem.split(":", 1)[1]))
+                    except ValueError:
+                        pass
+            elif stype == "sales_order" and mtype == "outbound":
+                out_rows.append((int(mid), sid))
+        for mid, sid in out_rows:
+            if mid not in rev_target_ids:
+                existing.add(sid)
     cogs_acc = ledger_service.get_account_by_code(db, "5401")
     inv_finished_acc = ledger_service.get_account_by_code(db, "1405")
     inv_non_finished_acc = None
@@ -2644,6 +2670,7 @@ def dispatch_sales_orders(
     skipped_cnt = 0
     neg_orders = 0
     cost_incomplete_orders = 0
+    gl_skipped_closed_orders = 0
     grand_cogs = quantize_money("0", minor_unit=base_minor)
 
     for so in orders:
@@ -2681,8 +2708,11 @@ def dispatch_sales_orders(
             )
         # Allow supply-chain FIFO inventory deduction for historical closed periods without writing GL into closed periods.
         post_gl_for_order = True
-        if inventory_only or (period and period.status == "closed"):
+        if inventory_only:
             post_gl_for_order = False
+        elif period and period.status == "closed":
+            post_gl_for_order = False
+            gl_skipped_closed_orders += 1
         elif period_ym not in checked_open_periods:
             ledger_service.ensure_period_open(db, entity.id, disp_date)
             checked_open_periods.add(period_ym)
@@ -2701,6 +2731,8 @@ def dispatch_sales_orders(
         finished_cost = quantize_money("0", minor_unit=base_minor)
         non_finished_cost = quantize_money("0", minor_unit=base_minor)
         has_neg = False
+        rev_seq = latest_sd_rev_by_order.get(str(so.id))
+        cycle_suffix = f":r{rev_seq}" if rev_seq else ""
 
         for ln, shipped_qty in quantities:
             if not shipped_qty:
@@ -2724,7 +2756,7 @@ def dispatch_sales_orders(
                 movement_date=disp_date,
                 qty=shipped_qty,
                 source_line_id=ln.id,
-                idempotency_key=f"sales_out:{ln.id}",
+                idempotency_key=f"sales_out:{ln.id}{cycle_suffix}",
                 movement_type="outbound",
                 allow_negative=payload.allow_negative,
                 source_type="sales_order",
@@ -2788,7 +2820,7 @@ def dispatch_sales_orders(
                 description=f"咖啡销售出库结转成本 {so.order_no}",
                 source_type="sales_dispatch",
                 source_id=str(so.id),
-                idempotency_key=f"sd_cogs:{so.id}",
+                idempotency_key=f"sd_cogs:{so.id}{cycle_suffix}",
                 lines=je_lines,
             )
         elif post_gl_for_order and order_qty > Decimal("0"):
@@ -2895,6 +2927,7 @@ def dispatch_sales_orders(
             "total_cogs_cost": str(grand_cogs),
             "negative_stock_orders": neg_orders,
             "cost_incomplete_orders": cost_incomplete_orders,
+            "gl_skipped_closed_orders": gl_skipped_closed_orders,
         },
         ip_address=actor.ip_address,
     )
@@ -2916,6 +2949,7 @@ def dispatch_sales_orders(
         total_cogs_cost=str(quantize_money(grand_cogs, minor_unit=base_minor)),
         negative_stock_orders=neg_orders,
         cost_incomplete_orders=cost_incomplete_orders,
+        gl_skipped_closed_orders=gl_skipped_closed_orders,
         remaining_pending_count=remaining_pending_count,
         next_cursor_date=next_cursor_date,
         next_cursor_id=next_cursor_id,
@@ -2925,6 +2959,219 @@ def dispatch_sales_orders(
             preloaded_order_nos=order_no_map,
             preloaded_warehouse_names=warehouse_name_map,
         ),
+    )
+
+
+def reverse_sales_dispatch(
+    db: Session,
+    sales_order_id: int,
+    reason: str,
+    actor: CurrentUser,
+) -> SalesDispatchReverseResultOut:
+    """Atomically reverse a dispatched sales order: restore FIFO lots, write reversal movements, and reverse linked COGS journal."""
+    reason_clean = (reason or "").strip()
+    if not reason_clean:
+        raise AppError("REASON_REQUIRED", "请填写销售出库冲销原因", status_code=400)
+
+    try:
+        so = db.execute(
+            select(SalesOrderLedger)
+            .where(SalesOrderLedger.id == sales_order_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).scalar_one_or_none()
+        if not so:
+            raise AppError("SALES_ORDER_NOT_FOUND", f"销售单 ID {sales_order_id} 不存在", status_code=404)
+
+        sd = db.execute(
+            select(SalesDispatch)
+            .where(SalesDispatch.sales_order_id == so.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).scalar_one_or_none()
+        if not sd or so.dispatch_status != "dispatched":
+            raise AppError("SALES_ORDER_NOT_DISPATCHED", f"销售单 {so.order_no} 当前未处于已出库状态，无法冲销出库", status_code=409)
+
+        _, base_minor = _get_entity_and_minor(db, so.entity_id)
+        lock_stock(db, so.entity_id, sd.warehouse_id)
+
+        from app.modules.ledger.models import JournalEntry
+
+        has_cost_corr = db.scalar(
+            select(JournalEntry.id)
+            .where(
+                JournalEntry.entity_id == so.entity_id,
+                JournalEntry.source_type == "sales_cost_correction",
+                JournalEntry.source_id == str(so.id),
+            )
+            .limit(1)
+        )
+        if has_cost_corr:
+            raise AppError(
+                "SALES_COST_CORRECTED",
+                f"销售单 {so.order_no} 已关联采购发票成本修正凭证，禁止直接冲销出库，请按采购成本核对流程处理",
+                status_code=409,
+            )
+
+        _check_inventory_period(db, so.entity_id, sd.dispatch_date)
+        orig_je = db.get(JournalEntry, sd.journal_entry_id) if sd.journal_entry_id else None
+        if orig_je is not None and orig_je.status == "posted":
+            ledger_service.ensure_period_open(db, so.entity_id, sd.dispatch_date)
+
+        all_out_mvs = list(
+            db.execute(
+                select(InventoryMovement)
+                .where(
+                    InventoryMovement.entity_id == so.entity_id,
+                    InventoryMovement.source_type == "sales_order",
+                    InventoryMovement.source_id == str(so.id),
+                    InventoryMovement.movement_type == "outbound",
+                )
+                .order_by(InventoryMovement.id)
+                .with_for_update()
+            )
+            .scalars()
+            .all()
+        )
+        existing_rev_ids = (
+            {
+                int(k.split(":", 1)[1])
+                for k in db.scalars(
+                    select(InventoryMovement.idempotency_key).where(
+                        InventoryMovement.idempotency_key.in_([f"sd_rev:{mv.id}" for mv in all_out_mvs])
+                    )
+                ).all()
+                if k
+            }
+            if all_out_mvs
+            else set()
+        )
+        active_mvs = [mv for mv in all_out_mvs if mv.id not in existing_rev_ids]
+        if not active_mvs:
+            raise AppError("DISPATCH_MOVEMENT_MISSING", f"销售单 {so.order_no} 缺少可冲销的出库流水，请先核对数据", status_code=409)
+
+        parts_by_mv: dict[int, list[FifoConsumption]] = {}
+        lot_ids: set[int] = set()
+        for part in db.execute(
+            select(FifoConsumption)
+            .where(FifoConsumption.movement_id.in_([mv.id for mv in active_mvs]))
+            .order_by(FifoConsumption.id)
+        ).scalars().all():
+            parts_by_mv.setdefault(part.movement_id, []).append(part)
+            lot_ids.add(part.lot_id)
+
+        lots_by_id = (
+            {
+                lt.id: lt
+                for lt in db.execute(
+                    select(InventoryLot)
+                    .where(InventoryLot.id.in_(lot_ids))
+                    .order_by(InventoryLot.id)
+                    .with_for_update()
+                )
+                .scalars()
+                .all()
+            }
+            if lot_ids
+            else {}
+        )
+
+        restored_qty = Decimal("0")
+        reversed_cost = Decimal("0")
+        for mv in active_mvs:
+            if mv.entity_id != so.entity_id or mv.warehouse_id != sd.warehouse_id or mv.qty_delta >= 0:
+                raise AppError("DISPATCH_MOVEMENT_MISMATCH", f"出库流水 {mv.movement_no} 主体或仓库不一致，无法冲销", status_code=409)
+            parts = parts_by_mv.get(mv.id, [])
+            expected_lot_qty = abs(mv.qty_delta) - Decimal(mv.shortage_qty or 0)
+            if sum((p.qty_consumed for p in parts), Decimal("0")) != expected_lot_qty:
+                raise AppError("DISPATCH_LOT_MISMATCH", f"出库流水 {mv.movement_no} FIFO 批次记录不完整，无法冲销", status_code=409)
+            for part in parts:
+                lot = lots_by_id.get(part.lot_id)
+                if (
+                    not lot
+                    or lot.entity_id != so.entity_id
+                    or lot.warehouse_id != mv.warehouse_id
+                    or lot.item_id != mv.item_id
+                    or lot.remaining_qty + part.qty_consumed > lot.original_qty
+                ):
+                    raise AppError("DISPATCH_LOT_MISMATCH", f"出库流水 {mv.movement_no} 关联库存批次不一致，无法冲销", status_code=409)
+                lot.remaining_qty += part.qty_consumed
+            db.add(
+                InventoryMovement(
+                    movement_no=_gen_no("MV", sd.dispatch_date),
+                    entity_id=so.entity_id,
+                    warehouse_id=mv.warehouse_id,
+                    item_id=mv.item_id,
+                    inventory_type=mv.inventory_type,
+                    movement_date=sd.dispatch_date,
+                    movement_type="reversal",
+                    qty_delta=-mv.qty_delta,
+                    unit_cost=mv.unit_cost,
+                    total_cost=-mv.total_cost,
+                    shortage_qty=Decimal("0"),
+                    is_negative_stock=False,
+                    source_type="sales_dispatch_reversal",
+                    source_id=str(so.id),
+                    source_line_id=mv.source_line_id,
+                    idempotency_key=f"sd_rev:{mv.id}",
+                    note=f"销售出库冲销 {so.order_no}（{sd.dispatch_no}）：{reason_clean}",
+                    created_by=actor.id,
+                )
+            )
+            restored_qty += abs(mv.qty_delta)
+            reversed_cost += mv.total_cost
+
+        reversed_dispatch_no = sd.dispatch_no
+        sd_dispatch_date = sd.dispatch_date
+        orig_je_id = sd.journal_entry_id
+        db.delete(sd)
+        db.flush()
+
+        rev_je_id: int | None = None
+        if orig_je_id and orig_je is not None and orig_je.status == "posted":
+            rev_je = ledger_service.reverse_journal_entry(
+                db,
+                entry_id=orig_je_id,
+                reversal_date=sd_dispatch_date,
+                reason=f"销售出库冲销 {so.order_no}（{reversed_dispatch_no}）：{reason_clean}",
+                actor=actor,
+                commit=False,
+            )
+            rev_je_id = rev_je.id
+
+        so.dispatch_status = "pending"
+        write_audit_log(
+            db,
+            actor_user_id=actor.id,
+            actor_username=actor.username,
+            action="coffee.sales.dispatch.reverse",
+            resource_type="sales_order",
+            resource_id=so.id,
+            after_snapshot={
+                "order_no": so.order_no,
+                "reversed_dispatch_no": reversed_dispatch_no,
+                "dispatch_date": str(sd_dispatch_date),
+                "restored_qty": str(quantize_qty(restored_qty, decimal_places=4)),
+                "reversed_cogs_cost": str(quantize_money(reversed_cost, minor_unit=base_minor)),
+                "original_journal_entry_id": orig_je_id,
+                "reversed_journal_entry_id": rev_je_id,
+                "reason": reason_clean,
+            },
+            ip_address=actor.ip_address,
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+    return SalesDispatchReverseResultOut(
+        sales_order_id=so.id,
+        order_no=so.order_no,
+        reversed_dispatch_no=reversed_dispatch_no,
+        restored_qty=str(quantize_qty(restored_qty, decimal_places=4)),
+        reversed_cogs_cost=str(quantize_money(reversed_cost, minor_unit=base_minor)),
+        reversed_journal_entry_id=rev_je_id,
+        dispatch_status="pending",
     )
 
 
@@ -3059,13 +3306,27 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
         db, list(dispatches), preloaded_orders={r.id: r for r in rows}, preloaded_warehouses=warehouses
     )}
     dispatch_facts = {d.sales_order_id: d for d in dispatches}
-    movements = db.execute(
+    raw_movements = db.execute(
         select(InventoryMovement).where(
             InventoryMovement.source_type == "sales_order",
             InventoryMovement.source_id.in_([str(order_id) for order_id in so_ids]),
             InventoryMovement.movement_type == "outbound",
         )
     ).scalars().all()
+    reversed_out_ids = (
+        {
+            int(k.split(":", 1)[1])
+            for k in db.scalars(
+                select(InventoryMovement.idempotency_key).where(
+                    InventoryMovement.idempotency_key.in_([f"sd_rev:{mv.id}" for mv in raw_movements])
+                )
+            ).all()
+            if k
+        }
+        if raw_movements
+        else set()
+    )
+    movements = [mv for mv in raw_movements if mv.id not in reversed_out_ids]
     # Historical movements lack a source line. Preserve the original order and item grouping.
     movement_map: dict[tuple[int, int, int | None], tuple[Decimal, Decimal]] = {}
     movement_details: dict[tuple[int, int, int | None], list[dict]] = {}
@@ -3116,7 +3377,11 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
     stock_rows = db.execute(
         select(InventoryMovement.entity_id, InventoryMovement.item_id, InventoryMovement.warehouse_id,
                func.sum(case((InventoryMovement.movement_type == "purchase_in", InventoryMovement.qty_delta), else_=0)),
-               func.sum(case((InventoryMovement.movement_type == "outbound", -InventoryMovement.qty_delta), else_=0)),
+               func.sum(case(
+                   (InventoryMovement.movement_type == "outbound", -InventoryMovement.qty_delta),
+                   (and_(InventoryMovement.movement_type == "reversal", InventoryMovement.source_type == "sales_dispatch_reversal"), -InventoryMovement.qty_delta),
+                   else_=0,
+               )),
                func.sum(InventoryMovement.qty_delta))
         .where(InventoryMovement.entity_id.in_(entity_ids), InventoryMovement.item_id.in_(item_ids))
         .group_by(InventoryMovement.entity_id, InventoryMovement.item_id, InventoryMovement.warehouse_id)

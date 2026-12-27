@@ -145,6 +145,7 @@ export interface InventoryLotDTO {
 }
 
 export interface InventoryMovementDTO {
+  inventory_type?: string | null;
   id: number;
   movement_no: string;
   entity_id: number;
@@ -388,6 +389,19 @@ export const coffeeApi = {
       entityId ? `/api/v1/coffee/sales-orders/sync-from-imports?entity_id=${entityId}` : "/api/v1/coffee/sales-orders/sync-from-imports",
       { method: "POST" },
     ),
+  reverseSalesDispatch: (orderId: number, reason: string) =>
+    req<{
+      sales_order_id: number;
+      order_no: string;
+      reversed_dispatch_no: string;
+      restored_qty: string;
+      reversed_cogs_cost: string;
+      reversed_journal_entry_id: number | null;
+      dispatch_status: string;
+    }>(`/api/v1/coffee/sales-orders/${orderId}/reverse-dispatch`, {
+      method: "POST",
+      body: JSON.stringify({ reason }),
+    }),
 };
 
 export interface SalesSourceFields {
@@ -524,6 +538,8 @@ export interface FinanceCheckSummaryDTO {
   overall_status: "completed" | "partial" | "incomplete";
   pending_confirm_count: number;
   matched_count: number;
+  red_offset_exceeded?: boolean;
+  red_offset_over_amount?: string | null;
 }
 
 export interface DirectGoodsReceiptDTO {
@@ -630,6 +646,7 @@ export interface DirectReceiptPackagingDTO {
   receipt_date: string;
   status: string;
   ready_to_confirm: boolean;
+  total_packaging_cost?: string;
   requirements: DirectReceiptPackagingRequirementDTO[];
   linked_issues: InventoryIssueDTO[];
 }

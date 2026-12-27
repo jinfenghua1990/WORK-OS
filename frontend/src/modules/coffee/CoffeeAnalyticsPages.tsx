@@ -391,6 +391,7 @@ export function CoffeeCostProfitAnalyticsPage({ onNotify }: AnalyticsPageProps) 
   const [receipts, setReceipts] = useState<DirectGoodsReceiptDTO[]>([]);
   const [items, setItems] = useState<CoffeeItemDTO[]>([]);
   const [orders, setOrders] = useState<SalesOrderLedgerDTO[]>([]);
+  const [movements, setMovements] = useState<InventoryMovementDTO[]>([]);
 
   const loadData = useCallback(async () => {
     if (!entityLoaded) return;
@@ -423,13 +424,15 @@ export function CoffeeCostProfitAnalyticsPage({ onNotify }: AnalyticsPageProps) 
           allReceipts = allReceipts.concat(pageRes.items);
         }
       }
-      const [itemRows, orderRows] = await Promise.all([
+      const [itemRows, orderRows, movementRows] = await Promise.all([
         coffeeApi.items(entityId),
         coffeeApi.salesOrders(entityId),
+        coffeeReceiptApi.inventoryMovements({ entity_id: entityId }),
       ]);
       setReceipts(allReceipts);
       setItems(itemRows);
       setOrders(orderRows);
+      setMovements(movementRows);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "加载成本与利润数据失败");
     } finally {
@@ -607,15 +610,41 @@ export function CoffeeCostProfitAnalyticsPage({ onNotify }: AnalyticsPageProps) 
     const grossProfit = hasCostOrders > 0 ? totalSales - totalCost : null;
     const grossMargin = grossProfit !== null && totalSales > 0 ? (grossProfit / totalSales) * 100 : null;
 
+    const itemById = new Map(items.map((item) => [item.id, item]));
+    let packagingCost = 0;
+    let packagingUseCount = 0;
+    for (const mv of movements) {
+      if (mv.movement_type === "packaging_use") {
+        packagingCost += num(mv.total_cost);
+        packagingUseCount += 1;
+      } else if (
+        mv.movement_type === "reversal" &&
+        mv.source_type === "goods_receipt_reversal" &&
+        itemById.get(mv.item_id)?.item_type === "consumable" &&
+        num(mv.qty_delta) > 0
+      ) {
+        packagingCost += num(mv.total_cost);
+      }
+    }
+    if (packagingCost < 0) packagingCost = 0;
+    const allInCost = hasCostOrders > 0 ? totalCost + packagingCost : null;
+    const allInProfit = hasCostOrders > 0 ? totalSales - totalCost - packagingCost : null;
+    const allInMargin = allInProfit !== null && totalSales > 0 ? (allInProfit / totalSales) * 100 : null;
+
     return {
       orderCount: validOrders.length,
       totalSales,
       totalCost: hasCostOrders > 0 ? totalCost : null,
       grossProfit,
       grossMargin,
+      packagingCost,
+      packagingUseCount,
+      allInCost,
+      allInProfit,
+      allInMargin,
       rows,
     };
-  }, [orders, search]);
+  }, [items, movements, orders, search]);
 
   return (
     <div>
@@ -750,34 +779,55 @@ export function CoffeeCostProfitAnalyticsPage({ onNotify }: AnalyticsPageProps) 
         {tab === "profit" && (
           <>
             <Row gutter={[12, 12]} style={{ marginBottom: 14 }}>
-              <Col xs={12} md={6}>
+              <Col xs={12} md={4}>
                 <div className="card kpi-card">
                   <div className="kpi-top"><span>有效销售单数</span></div>
                   <div className="kpi-value">{salesStats.orderCount}</div>
                 </div>
               </Col>
-              <Col xs={12} md={6}>
+              <Col xs={12} md={4}>
                 <div className="card kpi-card">
                   <div className="kpi-top"><span>销售总额</span></div>
                   <div className="kpi-value">{fmtMoney(salesStats.totalSales)}</div>
                 </div>
               </Col>
-              <Col xs={12} md={6}>
+              <Col xs={12} md={4}>
                 <div className="card kpi-card">
-                  <div className="kpi-top"><span>FIFO 销售成本</span></div>
+                  <div className="kpi-top"><span>正品 FIFO 成本</span></div>
                   <div className="kpi-value">{fmtMoney(salesStats.totalCost)}</div>
                 </div>
               </Col>
-              <Col xs={12} md={6}>
+              <Col xs={12} md={4}>
                 <div className="card kpi-card">
-                  <div className="kpi-top"><span>毛利额 / 毛利率</span></div>
+                  <div className="kpi-top"><span>包材/耗材领用成本</span></div>
+                  <div className="kpi-value">{fmtMoney(salesStats.packagingCost)}</div>
+                </div>
+              </Col>
+              <Col xs={12} md={4}>
+                <div className="card kpi-card">
+                  <div className="kpi-top"><span>正品毛利 / 毛利率</span></div>
                   <div className="kpi-value">
                     {fmtMoney(salesStats.grossProfit)}
                     {salesStats.grossMargin !== null ? ` (${salesStats.grossMargin.toFixed(1)}%)` : ""}
                   </div>
                 </div>
               </Col>
+              <Col xs={12} md={4}>
+                <div className="card kpi-card">
+                  <div className="kpi-top"><span>含包材综合毛利</span></div>
+                  <div className="kpi-value" style={{ color: salesStats.allInProfit !== null && salesStats.allInProfit < 0 ? "#cf1322" : undefined }}>
+                    {fmtMoney(salesStats.allInProfit)}
+                    {salesStats.allInMargin !== null ? ` (${salesStats.allInMargin.toFixed(1)}%)` : ""}
+                  </div>
+                </div>
+              </Col>
             </Row>
+            <Alert
+              type="info"
+              showIcon
+              style={{ marginBottom: 12 }}
+              message="口径说明：按采购成本修正规则，正品入库触发的 BOM 包材/耗材（独立领用口径）不直接资本化进成品批次单价；上方已单独汇总净领用包材成本并同步测算「含包材综合毛利」，避免高估经营利润。"
+            />
             <Table<SalesProfitRow>
               size="small"
               rowKey="key"

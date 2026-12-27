@@ -565,10 +565,26 @@ class SalesDispatchBatchResultOut(StrictDecimalModel):
     negative_stock_orders: int
     # Orders dispatched without a cost entry because every outbound line cost 0.
     cost_incomplete_orders: int = 0
+    # Orders dispatched in already-closed accounting periods where stock was deducted but GL posting was skipped.
+    gl_skipped_closed_orders: int = 0
     remaining_pending_count: int = 0
     next_cursor_date: date | None = None
     next_cursor_id: int | None = None
     dispatches: list[SalesDispatchOut] = Field(default_factory=list)
+
+
+class SalesDispatchReverseRequest(StrictDecimalModel):
+    reason: str = Field(min_length=1, max_length=500)
+
+
+class SalesDispatchReverseResultOut(StrictDecimalModel):
+    sales_order_id: int
+    order_no: str
+    reversed_dispatch_no: str
+    restored_qty: str
+    reversed_cogs_cost: str
+    reversed_journal_entry_id: int | None = None
+    dispatch_status: str = "pending"
 
 
 # ---------------------------------------------------------------------------
@@ -702,6 +718,8 @@ class FinanceCheckSummaryOut(StrictDecimalModel):
     overall_status: str
     pending_confirm_count: int = 0
     matched_count: int = 0
+    red_offset_exceeded: bool = False
+    red_offset_over_amount: str | None = None
 
 
 class DirectGoodsReceiptOut(StrictDecimalModel):
@@ -825,6 +843,7 @@ class DirectReceiptPackagingOut(StrictDecimalModel):
     receipt_date: date
     status: str
     ready_to_confirm: bool
+    total_packaging_cost: str = "0.00"
     requirements: list[DirectReceiptPackagingRequirementOut] = Field(default_factory=list)
     linked_issues: list[InventoryIssueOut] = Field(default_factory=list)
 
