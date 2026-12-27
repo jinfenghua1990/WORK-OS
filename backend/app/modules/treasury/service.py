@@ -3180,7 +3180,8 @@ def bank_tx_conditions(
         if claim_status == "linked":
             conditions.append(BankTransaction.journal_entry_id.is_not(None))
         elif claim_status == "unclaimed":
-            conditions.append(BankTransaction.journal_entry_id.is_(None))
+            from app.modules.ledger.archive_cutover import archived_condition
+            conditions.extend([BankTransaction.journal_entry_id.is_(None), ~archived_condition(BankTransaction)])
     if direction:
         conditions.append(BankTransaction.direction == direction)
     if keyword and keyword.strip():
@@ -3236,7 +3237,8 @@ def summarize_bank_transactions(
     )
 
     from sqlalchemy import case
-    status_key = case(((BankTransaction.claim_status == "unclaimed") &
+    from app.modules.ledger.archive_cutover import archived_condition
+    status_key = case((archived_condition(BankTransaction), "archived"), ((BankTransaction.claim_status == "unclaimed") &
                        BankTransaction.journal_entry_id.is_not(None), "linked"),
                       else_=BankTransaction.claim_status).label("display_status")
     status_rows = db.execute(
@@ -3364,6 +3366,8 @@ def serialize_bank_transactions(
 ) -> list[BankTransactionOut]:
     if not rows:
         return []
+    from app.modules.ledger.archive_cutover import enabled, START
+    archived = enabled(db, 1) if any(r.entity_id == 1 and r.period_ym < START for r in rows) else False
     original_rows = _bank_original_rows(db, rows, storage)
     currencies = _get_currency_map(db)
     ba_ids = {r.bank_account_id for r in rows}
@@ -3435,6 +3439,7 @@ def serialize_bank_transactions(
             raw_account_ref=r.raw_account_ref,
             source_system=r.source_system,
             source_key=r.source_key,
+            archived=archived and r.entity_id == 1 and r.period_ym < START,
             claim_status=r.claim_status,
             accounting_mode=r.accounting_mode,
             counter_bank_account_id=r.counter_bank_account_id,

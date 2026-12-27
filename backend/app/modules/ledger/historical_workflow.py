@@ -62,7 +62,7 @@ def annotation_plan(rows, stored):
 
 def load_plan(db, entity_id):
     vouchers = db.scalars(select(HistoricalVoucher).where(HistoricalVoucher.entity_id == entity_id,
-        HistoricalVoucher.period_ym < "2026-06")).all()
+        HistoricalVoucher.period_ym < "2026-10")).all()
     rows = workflow_annotations(vouchers)
     installed = bool(db.scalar(text("SELECT to_regclass('public.historical_workflow_lines')")))
     stored = db.scalars(select(HistoricalWorkflowLine).where(

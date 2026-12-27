@@ -193,6 +193,7 @@ class BankTransactionOut(StrictDecimalModel):
     source_system: str
     source_key: str
     claim_status: str
+    archived: bool = False
     accounting_mode: str | None = None
     counter_bank_account_id: int | None = None
     counter_bank_account_code: str | None = None

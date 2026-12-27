@@ -23,7 +23,7 @@ def test_continuity_checks_adjacent_months_and_rollforward():
 
 def test_cutover_does_not_double_count_parent_or_force_balance():
     from app.modules.ledger.historical_trial import cutover_opening_preview
-    period = N(period_ym="2026-05", rows=[
+    period = N(period_ym="2026-09", rows=[
         {"科目编码":"1002","科目名称":"银行存款","期末余额-借方":"100","期末余额-贷方":"0"},
         {"科目编码":"100201","科目名称":"账户","期末余额-借方":"100","期末余额-贷方":"0"},
         {"科目编码":"2202","科目名称":"应付账款","期末余额-借方":"0","期末余额-贷方":"100"}])
@@ -44,7 +44,7 @@ def test_cutover_does_not_double_count_parent_or_force_balance():
 def test_payable_opening_split_requires_exact_source_total():
     from app.modules.ledger.historical_trial import payable_opening_split
     from app.core.errors import AppError
-    data = {"period":"2026-05","subject_code":"2202","source":"lemon_acc_auxiliary_trial",
+    data = {"period":"2026-09","subject_code":"2202","source":"lemon_acc_auxiliary_trial",
         "source_totals":["-90"],"lines":[
             {"source_code":"01","source_id":1,"name":"甲","tax_id":"","debit":"10","credit":"0","master_match":True},
             {"source_code":"02","source_id":2,"name":"乙","tax_id":"","debit":"0","credit":"100","master_match":True}]}

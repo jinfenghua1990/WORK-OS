@@ -657,6 +657,9 @@ def apply_historical_backfill(
     ip_address: str | None = None,
 ) -> dict[str, Any]:
     """Backfill draft journals only. Expense claims require independent source documents."""
+    from app.modules.ledger.archive_cutover import enabled
+    if enabled(db, entity_id):
+        raise AppError("ARCHIVED_PERIOD", "历史账已归档，禁止再次迁移或清除草稿", status_code=409)
     bp = _validate_before_period(before_period)
 
     db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
@@ -925,6 +928,9 @@ def remove_rule_bookkeep_drafts(
     actor: Any,
 ) -> dict[str, Any]:
     """Delete superseded rule_bookkeep draft journals <= through_period and unlink invoices/bank_transactions."""
+    from app.modules.ledger.archive_cutover import enabled
+    if enabled(db, entity_id):
+        raise AppError("ARCHIVED_PERIOD", "历史账已归档，禁止再次迁移或清除草稿", status_code=409)
     tp = (through_period or "").strip()
     if not PERIOD_RE.match(tp):
         raise AppError("INVALID_PERIOD", "截止期间格式须为 YYYY-MM", status_code=422)
@@ -1052,6 +1058,9 @@ def post_lemon_migration(
     from app.modules.ledger import service as ledger_service
     from app.modules.ledger.models import AccountingPeriod, JournalEntry
 
+    from app.modules.ledger.archive_cutover import enabled
+    if enabled(db, entity_id):
+        raise AppError("ARCHIVED_PERIOD", "历史账已归档，禁止再次迁移或清除草稿", status_code=409)
     tp = (through_period or "").strip()
     if not PERIOD_RE.match(tp):
         raise AppError("INVALID_PERIOD", "截止期间格式须为 YYYY-MM", status_code=422)

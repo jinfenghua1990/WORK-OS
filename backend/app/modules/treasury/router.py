@@ -67,6 +67,7 @@ FINANCE_READ_ROLES = (*FINANCE_WRITE_ROLES, "auditor", "viewer")
 
 @router.get("/status")
 def treasury_status(_: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)) -> dict[str, object]:
+    from app.modules.ledger.archive_cutover import archived_condition
     return {
         "module": "treasury",
         "layer": "L3",
@@ -77,7 +78,7 @@ def treasury_status(_: CurrentUser = Depends(get_current_user), db: Session = De
             "bank_accounts": db.execute(select(func.count(BankAccount.id))).scalar_one(),
             "bank_transactions": db.execute(select(func.count(BankTransaction.id))).scalar_one(),
             "unclaimed_bank_transactions": db.execute(
-                select(func.count(BankTransaction.id)).where(BankTransaction.claim_status == "unclaimed", BankTransaction.journal_entry_id.is_(None))
+                select(func.count(BankTransaction.id)).where(~archived_condition(BankTransaction), BankTransaction.claim_status == "unclaimed", BankTransaction.journal_entry_id.is_(None))
             ).scalar_one(),
             "input_invoices": db.execute(select(func.count(Invoice.id)).where(Invoice.direction == "input")).scalar_one(),
             "output_invoices": db.execute(select(func.count(Invoice.id)).where(Invoice.direction == "output")).scalar_one(),

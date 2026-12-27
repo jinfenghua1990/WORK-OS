@@ -85,6 +85,7 @@ export interface BankTransactionDTO {
   raw_account_ref: string;
   source_system: string;
   source_key: string;
+  archived?: boolean;
   claim_status: BankTxClaimStatus;
   accounting_mode: BankTxAccountingMode | null;
   counter_bank_account_id: number | null;

@@ -108,7 +108,7 @@ def handoff_proposal(draft, voucher, accounts):
 
 def load(db, entity_id):
     vouchers = db.scalars(select(HistoricalVoucher).where(HistoricalVoucher.entity_id == entity_id,
-        HistoricalVoucher.period_ym < "2026-06").order_by(HistoricalVoucher.id)).all()
+        HistoricalVoucher.period_ym < "2026-10").order_by(HistoricalVoucher.id)).all()
     aux_installed = db.scalar(text("SELECT to_regclass('public.historical_auxiliary_snapshots')"))
     aux = db.scalar(select(HistoricalAuxiliary).where(HistoricalAuxiliary.entity_id == entity_id)) if aux_installed else None
     drafts = reconstruction_drafts(vouchers, aux.subjects if aux else {}, aux.masters if aux else {})
@@ -139,6 +139,9 @@ class ApplyRequest(BaseModel):
 
 @router.post("/apply")
 def apply(payload: ApplyRequest, actor: CurrentUser = Depends(require_roles(*WRITE)), db: Session = Depends(get_db)):
+    from .archive_cutover import enabled
+    if enabled(db, payload.entity_id):
+        raise AppError("ARCHIVED_PERIOD", "柠檬云历史业务只读，不能创建或修改历史草稿", status_code=409)
     if not payload.confirm:
         raise AppError("CONFIRM_REQUIRED","请先确认业务反推草稿",status_code=422)
     db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
@@ -199,6 +202,9 @@ def validate_review(decision, note, evidence_ids):
 @router.post("/{draft_id}/review")
 def review(draft_id: int, payload: ReviewRequest, actor: CurrentUser = Depends(require_roles(*WRITE)),
            db: Session = Depends(get_db)):
+    from .archive_cutover import enabled
+    if enabled(db, payload.entity_id):
+        raise AppError("ARCHIVED_PERIOD", "柠檬云历史业务只读，不能创建或修改历史草稿", status_code=409)
     from app.modules.evidence.models import EvidenceFile
     validate_review(payload.decision,payload.note,payload.evidence_ids)
     if not db.scalar(text("SELECT to_regclass('public.historical_draft_reviews')")):

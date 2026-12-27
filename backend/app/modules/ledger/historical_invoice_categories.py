@@ -355,12 +355,12 @@ def coverage_rows(db: Session, entity_id: int):
         FROM historical_vouchers h CROSS JOIN LATERAL jsonb_array_elements(h.lines) l
         CROSS JOIN LATERAL regexp_matches(coalesce(l->>'memo',''), '[0-9]{8,32}', 'g') AS m(parts)
         JOIN invoices i ON i.entity_id=h.entity_id AND i.invoice_no=m.parts[1]
-        WHERE h.entity_id=:eid AND h.period_ym<'2026-06'
+        WHERE h.entity_id=:eid AND h.period_ym<'2026-10'
     """), {"eid": entity_id}).mappings():
         references[row["invoice_id"]].add((row["code"] or "", row["name"] or ""))
     vouchers_by_period = defaultdict(list)
     for voucher in db.scalars(select(HistoricalVoucher).where(HistoricalVoucher.entity_id == entity_id,
-            HistoricalVoucher.period_ym < "2026-06")):
+            HistoricalVoucher.period_ym < "2026-10")):
         vouchers_by_period[voucher.period_ym].append(voucher)
     result = []
     for inv, category in invoices:

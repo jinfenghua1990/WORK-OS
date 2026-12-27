@@ -229,7 +229,9 @@ def _load_todo_overview(
     WITH open_periods AS (
         SELECT period_ym
         FROM accounting_periods
-        WHERE entity_id = :entity_id AND status = 'open'
+        WHERE entity_id = :entity_id AND status = 'open' AND (period_ym >= '2026-10' OR NOT EXISTS (
+                    SELECT 1 FROM accounting_periods ap WHERE ap.entity_id = :entity_id
+                    AND ap.entity_id = 1 AND ap.period_ym = '2026-10' AND ap.is_opening))
         ORDER BY period_ym ASC
     ),
     open_agg AS (
@@ -852,6 +854,41 @@ PLATFORM_INFLOW_KEYWORDS = (
 )
 
 
+def _posted_pnl(db, entity_id, period, prefix):
+    # Current rule batch is reconstructed from its source documents below.
+    # Reversed entries and their reversing entries must net against each other.
+    return db.execute(text("""
+        SELECT a.code, l.business_line_id, l.project_id,
+               SUM(l.base_debit - l.base_credit) AS net,
+               SUM(CASE WHEN j.source_type='sales_dispatch' AND a.code='5401'
+                        THEN l.base_debit-l.base_credit ELSE 0 END) AS dispatched
+        FROM journal_entries j JOIN journal_lines l ON l.entry_id=j.id
+        JOIN accounts a ON a.id=l.account_id
+        WHERE j.entity_id=:entity AND j.period_ym=:period
+          AND j.status IN ('posted','reversed')
+          AND NOT (j.status='posted' AND starts_with(COALESCE(j.idempotency_key,''),:prefix))
+          AND a.category IN ('revenue','expense')
+        GROUP BY a.code,l.business_line_id,l.project_id
+        ORDER BY a.code,l.business_line_id,l.project_id
+    """), {"entity":entity_id,"period":period,"prefix":prefix}).all()
+
+
+def _pnl_totals(posted, vouchers):
+    revenue, expense = defaultdict(Decimal), defaultdict(Decimal)
+    def add(code, business, project, net):
+        if code.startswith(("5001", "5051", "5301", "6001", "6051")):
+            revenue[code, business, project] -= net
+        elif code.startswith(("5401", "5403", "5601", "5602", "5603", "5711", "6401", "6601", "6602", "6603")):
+            expense[code, business, project] += net
+    for code, business, project, net, _ in posted:
+        add(code, business, project, _dec(net))
+    for voucher in vouchers:
+        for line in voucher["lines"]:
+            add(line["code"], line.get("business_line_id"), line.get("project_id"),
+                _dec(line["debit"]) - _dec(line["credit"]))
+    return revenue, expense
+
+
 def _closing_lines(period, balances, *, revenue):
     """Reverse each signed balance, including refunds, then offset by dimension."""
     def line(code, business, project, debit):
@@ -888,6 +925,8 @@ def preview_monthly_bookkeep(
     """
     from collections import Counter
 
+    from .archive_cutover import check_period
+    check_period(db, entity_id, period_ym)
     if _preloaded_overview is not None and _preloaded_overview.get("period_ym") == period_ym:
         overview = _preloaded_overview
         start, end = overview["start"], overview["end"]
@@ -1822,7 +1861,13 @@ def preview_monthly_bookkeep(
 
     # --- Rule 4: Output Invoices (preserving per-project and manual account dimensions) ---
     output_vouchers: list[dict[str, Any]] = []
-    invoiced_output_total = ZERO
+    invoiced_output_total = _dec(db.execute(text("""
+        SELECT COALESCE(SUM(base_total_amount),0) FROM invoices
+        WHERE entity_id=:entity AND direction='output' AND period_ym=:period
+          AND tax_status IS DISTINCT FROM 'void'
+    """), {"entity":entity_id,"period":period_ym}).scalar_one())
+    posted_pnl = _posted_pnl(db, entity_id, period_ym, prefix)
+    dispatch_cost = sum((_dec(r[4]) for r in posted_pnl), ZERO)
     if ready_outputs:
         out_by_dim: dict[tuple[str, int | None, int | None], dict[str, Decimal]] = defaultdict(
             lambda: {"net": ZERO, "tax": ZERO, "tot": ZERO}
@@ -1841,7 +1886,6 @@ def preview_monthly_bookkeep(
             tot = _dec(o["total_amount"])
             if net + tax != tot:
                 tax = tot - net
-            invoiced_output_total += tot
             out_by_dim[(rev_code, o_bl, o_proj)]["net"] += net
             out_by_dim[(rev_code, o_bl, o_proj)]["tax"] += tax
             out_by_dim[(rev_code, o_bl, o_proj)]["tot"] += tot
@@ -1877,16 +1921,19 @@ def preview_monthly_bookkeep(
         detail_parts = []
         if sales_cnt > 0:
             detail_parts.append(
-                f"咖啡销售台账 {sales_cnt} 单（¥{_fmt(sales_amt)}，其中 {unchecked_sales_cnt} 单待核对），已开票销项 ¥{_fmt(invoiced_output_total)}"
+                f"咖啡销售台账 {sales_cnt} 单（¥{_fmt(sales_amt)}，其中 {unchecked_sales_cnt} 单待核对）"
             )
         else:
             detail_parts.append("本月尚未导入咖啡销售台账")
         if draft_gr_cnt > 0:
             detail_parts.append(f"采购入库单有 {draft_gr_cnt} 张（¥{_fmt(draft_gr_cost)}）仍为草稿未确认")
+        detail_parts.append(f"本主体销项含税净额 ¥{_fmt(invoiced_output_total)}（含红字，不含作废）")
+        if dispatch_cost:
+            detail_parts.append(f"本月出库已结转成本 ¥{_fmt(dispatch_cost)}，请勿重复入账")
         if is_quarter_end:
-            detail_parts.append("本月为季末，按历史惯例需核对并补录【无票收入(5001)】与【结转销售成本(5401/1405)】。")
+            detail_parts.append("请核对本季度无票收入和逐月已结转的销售成本，只处理核实后的差额。")
         else:
-            detail_parts.append("非季末月如按季结转无票收入与销售成本，可核对台账后直接结账。")
+            detail_parts.append("请核对销售、开票和已入账成本的差额。")
         _add_issue(
             "sales_unbilled_cogs",
             "confirm",
@@ -2014,19 +2061,7 @@ def preview_monthly_bookkeep(
         )
 
     # --- Rule 6: Month-End P&L Closing to 3103 (generated whenever blocker_count == 0) ---
-    rev_balances: dict[tuple[str, int | None, int | None], Decimal] = defaultdict(Decimal)
-    exp_balances: dict[tuple[str, int | None, int | None], Decimal] = defaultdict(Decimal)
-    for v in all_pre_close:
-        for ln in v["lines"]:
-            code = ln["code"]
-            bl_id = ln["business_line_id"]
-            proj_id = ln["project_id"]
-            d = _dec(ln["debit"])
-            c = _dec(ln["credit"])
-            if code.startswith(("5001", "5051", "5301")):
-                rev_balances[(code, bl_id, proj_id)] += c - d
-            elif code.startswith(("5401", "5403", "5601", "5602", "5603", "5711")):
-                exp_balances[(code, bl_id, proj_id)] += d - c
+    rev_balances, exp_balances = _pnl_totals(posted_pnl, all_pre_close)
 
     closing_vouchers = []
     for key, label, balances in (("close_revenue", "收入", rev_balances),
@@ -2063,6 +2098,8 @@ def preview_monthly_bookkeep(
             "input_total": len(input_all),
             "input_ready": len(ready_inputs),
             "output_total": len(output_all),
+            "output_invoiced_net": _fmt(invoiced_output_total),
+            "posted_dispatch_cost": _fmt(dispatch_cost),
             "output_ready": len(ready_outputs),
             "bank_total": len(bank_rows),
             "bank_auto": len(bank_vouchers) + len(bank_matched_map) + len(verify_skip_ids),
@@ -2085,7 +2122,9 @@ def get_todo_summary(db: Session, entity_id: int = 1) -> dict[str, Any]:
                 """
                 SELECT period_ym
                 FROM accounting_periods
-                WHERE entity_id = :eid AND status = 'open'
+                WHERE entity_id = :eid AND status = 'open' AND (period_ym >= '2026-10' OR NOT EXISTS (
+                    SELECT 1 FROM accounting_periods ap WHERE ap.entity_id = :eid
+                    AND ap.entity_id = 1 AND ap.period_ym = '2026-10' AND ap.is_opening))
                 ORDER BY period_ym ASC
                 """
             ),

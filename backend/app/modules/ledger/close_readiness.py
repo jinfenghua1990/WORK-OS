@@ -52,6 +52,16 @@ def get_close_readiness(db: Session, entity_id: int, period_ym: str) -> dict:
     start, end = _period_bounds(period)
     today = date.today()
 
+    from .archive_cutover import START, enabled
+    if period < START and enabled(db, entity_id):
+        return {
+            "entity_id": entity_id, "period_ym": period,
+            "ready_to_close": False, "score": 100,
+            "archived": True,
+            "summary": {"total": 0, "ok": 0, "warning": 0, "error": 0},
+            "checks": [],
+        }
+
     checks: list[dict] = []
 
     def add_check(
@@ -284,28 +294,21 @@ def get_close_readiness(db: Session, entity_id: int, period_ym: str) -> dict:
         "/yct/accounting",
     )
 
-    # 8. P&L closing check
-    has_closing_pnl = db.scalar(_closing_entry(entity_id, period)) is not None
-    posted_count = int(
-        db.scalar(
-            select(func.count(JournalEntry.id)).where(
-                JournalEntry.entity_id == entity_id,
-                JournalEntry.period_ym == period,
-                JournalEntry.status == "posted",
-            )
-        )
-        or 0
-    )
-    missing_closing = 1 if (posted_count > 0 and not has_closing_pnl) else 0
-    add_check(
-        "closing_pnl",
-        "期末处理",
-        "期末损益结转凭证",
-        missing_closing,
-        "warning",
-        f"当期已有 {posted_count} 张已记账凭证，尚未执行损益结转。" if missing_closing else "损益结转已完成或当期无已记账凭证。",
-        "/yct/accounting",
-    )
+    # Surface the same hard blockers used by the actual close operation.
+    from .models import AccountingPeriod
+    from .service import evaluate_period_close_checks
+    period_id = db.scalar(select(AccountingPeriod.id).where(
+        AccountingPeriod.entity_id == entity_id, AccountingPeriod.period_ym == period))
+    if period_id is not None:
+        close_check = evaluate_period_close_checks(db, period_id)
+        for check in close_check.checks:
+            if check.blocking:
+                add_check(check.code, "关账校验", check.title,
+                          int(not check.passed), "error", check.detail, "/yct/accounting")
+
+    else:
+        add_check("missing_period", "关账校验", "缺少会计期间", 1, "error",
+                  "请先建立当期会计期间。", "/yct/accounting")
 
     error_count = sum(1 for c in checks if c["status"] == "error")
     warning_count = sum(1 for c in checks if c["status"] == "warning")

@@ -472,11 +472,11 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
     return (h.posted_journal_id || legacy) && h.period===t.period_ym && Object.keys(h.subjects).length ? h : undefined;
   };
   const subjectLabel=([code,name]:[string,string])=>name.trim().startsWith(code+" ") ? name.trim() : code+" "+name;
-  const txs=loaded.filter(t=>(!subjectState||subjectState===(t.journal_entry_id||lemonMatch(t)?.posted_journal_id?"关联凭证":lemonMatch(t)?"历史匹配":t.accounting_account_id?"指定":"待确认"))&&(!year||t.period_ym.startsWith(year))&&(!month||t.period_ym.endsWith("-"+month))&&
+  const txs=loaded.filter(t=>(!subjectState||subjectState===(t.archived?"历史归档":t.journal_entry_id||lemonMatch(t)?.posted_journal_id?"关联凭证":lemonMatch(t)?"历史匹配":t.accounting_account_id?"指定":"待确认"))&&(!year||t.period_ym.startsWith(year))&&(!month||t.period_ym.endsWith("-"+month))&&
     (!owner||ownership(t)===owner)&&(!receipt||received(t)===receipt)&&(!business||linesOf(t).includes(business)));
   const current=Math.min(page,Math.max(1,Math.ceil(txs.length/size)));
   const visible=txs.slice((current-1)*size,current*size);
-  const canSelectTx=(t:typeof visible[number])=>!lemonMatch(t)&&!t.journal_entry_id&&t.claim_status==="unclaimed"&&!projectIds(t).length;
+  const canSelectTx=(t:typeof visible[number])=>!t.archived&&!lemonMatch(t)&&!t.journal_entry_id&&t.claim_status==="unclaimed"&&!projectIds(t).length;
   const selectableTxs=visible.filter(canSelectTx);
   useEffect(()=>{
     setSelectedIds(ids=>ids.filter(id=>visible.some(t=>t.id===id&&canSelectTx(t))));
@@ -1010,7 +1010,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
   });
   const unassigned=txs.filter(t=>ownership(t)==="未归属").length;
   const detailStatus = detailTx
-    ? detailTx.journal_entry_id && detailTx.claim_status==="unclaimed" ? {label:"已关联凭证",cls:"pill-neutral"} : CLAIM_STATUS_LABELS[detailTx.claim_status] ?? {
+    ? detailTx.archived ? {label:"历史归档",cls:"pill-neutral"} : detailTx.journal_entry_id && detailTx.claim_status==="unclaimed" ? {label:"已关联凭证",cls:"pill-neutral"} : CLAIM_STATUS_LABELS[detailTx.claim_status] ?? {
         label: detailTx.claim_status,
         cls: "pill-neutral",
       }
@@ -1018,10 +1018,17 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
 
   const previewTx = activeTx === null ? null : visible.find(t=>t.id===activeTx?.id) ?? visible[0] ?? null;
   const renderBusiness = (t: BankTransactionDTO, i: number) =>
-    projectIds(t).length || t.allocations?.length
+    t.archived || projectIds(t).length || t.allocations?.length
       ? linesOf(t).map(id=>blMap[id]??"#"+id).join("、") || "—"
       : bankColumns.find(c=>c.key==="business_line")!.render(t,i);
   const renderSubject = (t: BankTransactionDTO, detail=false) => {
+    if(t.archived){
+      const refs=bankHints[String(t.id)]??[];
+      const names=[...new Set(refs.flatMap(h=>Object.entries(h.subjects).map(subjectLabel)))];
+      return <Tooltip title={names.join("、") || "柠檬云原账只读，未匹配具体分录"}>
+        <Tag>{names.length===1?"历史参考 · "+names[0]:names.length?"历史参考 · 多科目":"历史归档"}</Tag>
+      </Tooltip>;
+    }
     const posted=lemonMatch(t);
     if(posted){
       const names=Object.entries(posted.subjects).map(subjectLabel);
@@ -1423,7 +1430,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
                     </div>
                   </Descriptions.Item>
                   <Descriptions.Item label="核算状态">
-                    {previewMatch ? (previewMatch.posted_journal_id ? "已过账" : "历史匹配")+" · 柠檬云 "+previewMatch.period+" "+previewMatch.voucher_no+(previewMatch.posted_journal_id ? " · #"+previewMatch.posted_journal_id : "") : previewTx.journal_entry_id ? "关联凭证 #"+previewTx.journal_entry_id : CLAIM_STATUS_LABELS[previewTx.claim_status]?.label ?? previewTx.claim_status}
+                    {previewTx.archived ? "历史归档 · 只读" : previewMatch ? (previewMatch.posted_journal_id ? "已过账" : "历史匹配")+" · 柠檬云 "+previewMatch.period+" "+previewMatch.voucher_no+(previewMatch.posted_journal_id ? " · #"+previewMatch.posted_journal_id : "") : previewTx.journal_entry_id ? "关联凭证 #"+previewTx.journal_entry_id : CLAIM_STATUS_LABELS[previewTx.claim_status]?.label ?? previewTx.claim_status}
                   </Descriptions.Item>
                   <Descriptions.Item label="本方账户">{previewTx.raw_account_ref || "—"}</Descriptions.Item>
                   <Descriptions.Item label="对方账号">{previewTx.original_cells?.[counterIndex] || "—"}</Descriptions.Item>
@@ -1460,9 +1467,9 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
                 {title:"金额",width:130,align:"right",render:(_,t)=>formatAmount(t.amount)+" "+t.currency_code},
                 {title:"对方",dataIndex:"counterparty_raw",ellipsis:true},
                 {title:"用途 / 银行摘要",dataIndex:"raw_summary",ellipsis:true},
-                {title:"记账状态",width:115,render:(_,t)=><Tag color={t.journal_entry_id||lemonMatch(t)?.posted_journal_id?"green":t.claim_status==="unclaimed"?"orange":"blue"}>{ledgerStatus(t.journal_entry_id,lemonMatch(t)?.posted_journal_id,t.claim_status)}</Tag>},
+                {title:"记账状态",width:115,render:(_,t)=><Tag color={t.journal_entry_id||lemonMatch(t)?.posted_journal_id?"green":t.claim_status==="unclaimed"?"orange":"blue"}>{t.archived?"历史归档":ledgerStatus(t.journal_entry_id,lemonMatch(t)?.posted_journal_id,t.claim_status)}</Tag>},
                 {title:"操作",width:140,render:(_,t)=><Space size={2}>
-                  {canWrite&&!t.journal_entry_id&&!lemonMatch(t)&&t.claim_status==="unclaimed"&&<Button type="link" size="small" onClick={()=>openClaimDialog(t,false)}>智能记账</Button>}
+                  {canWrite&&!t.archived&&!t.journal_entry_id&&!lemonMatch(t)&&t.claim_status==="unclaimed"&&<Button type="link" size="small" onClick={()=>openClaimDialog(t,false)}>智能记账</Button>}
                   <Button type="link" size="small" onClick={()=>setDetailTx(t)}>详情</Button>
                 </Space>}
               ]:[
@@ -1861,12 +1868,12 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
           detailTx && (
             <Space style={{ width: "100%", justifyContent: "flex-end" }}>
               <BankHistoricalReference id={detailTx.id}/>
-              {canWrite && !detailTx.journal_entry_id && detailTx.claim_status === "unclaimed" && (
+              {canWrite && !detailTx.archived && !detailTx.journal_entry_id && detailTx.claim_status === "unclaimed" && (
                 <Button type="primary" onClick={() => openClaimDialog(detailTx, false)}>
                   选择核算方式
                 </Button>
               )}
-              {canWrite && detailTx.claim_status === "claimed_suspense" && (
+              {canWrite && !detailTx.archived && detailTx.claim_status === "claimed_suspense" && (
                 <Button onClick={() => openClaimDialog(detailTx, true)}>重分类</Button>
               )}
               <Button onClick={() => setDetailTx(null)}>关闭</Button>

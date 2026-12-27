@@ -916,7 +916,7 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
               <span>凭证详情</span>
               <span className="mono">{splitJournal.entry_no}</span>
               <Tag color={splitJournal.status === "posted" ? "success" : splitJournal.status === "reversed" ? "default" : "warning"}>
-                {splitJournal.status === "posted" ? "已过账" : splitJournal.status === "reversed" ? "已红冲" : "待审核"}
+                {splitJournal.id < 0 ? "柠檬云归档" : splitJournal.status === "posted" ? "已过账" : splitJournal.status === "reversed" ? "已红冲" : "待审核"}
               </Tag>
               <span style={{ fontWeight: 400, color: "#64748b" }}>
                 {splitJournal.entry_date} · ¥{splitJournal.total_base_debit}
@@ -1032,7 +1032,7 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
                           je.status === "posted" ? "pill-success" : je.status === "reversed" ? "pill-neutral" : "pill-warning"
                         }`}
                       >
-                        {je.status === "posted" ? "已过账" : je.status === "reversed" ? "已红冲" : "待审核"}
+                        {je.id < 0 ? "柠檬云归档" : je.status === "posted" ? "已过账" : je.status === "reversed" ? "已红冲" : "待审核"}
                       </span>
                     </td>
                     <td className="align-right">
@@ -1077,7 +1077,7 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
                             </button>
                           </>
                         )}
-                        {showAccountingDetail && je.status === "posted" && (
+                        {showAccountingDetail && je.id > 0 && je.status === "posted" && (
                           <button
                             className="btn btn-sm"
                             disabled={busy}

@@ -159,6 +159,8 @@ def _get_currency_map(db: Session) -> dict[str, int]:
 
 def ensure_period_open(db: Session, entity_id: int, target_date: date) -> AccountingPeriod:
     period_ym = target_date.strftime("%Y-%m")
+    from .archive_cutover import check_period
+    check_period(db, entity_id, period_ym)
     period = db.execute(
         select(AccountingPeriod)
         .where(
@@ -325,10 +327,13 @@ def evaluate_period_close_checks(
         )
     ).scalar_one()
 
+    from .archive_cutover import START, enabled
+    uses_archive = enabled(db, period.entity_id)
     prior_open_periods = db.execute(
         select(func.count(AccountingPeriod.id)).where(
             AccountingPeriod.entity_id == period.entity_id,
             AccountingPeriod.period_ym < period.period_ym,
+            AccountingPeriod.period_ym >= START if uses_archive else True,
             AccountingPeriod.status != "closed",
         )
     ).scalar_one()
@@ -375,6 +380,26 @@ def evaluate_period_close_checks(
         ),
     ]
 
+    # Recheck at both submission and final approval, including late postings.
+    archived = period.period_ym < START and uses_archive
+    if archived:
+        checks.append(CloseCheckItem(code="archive", title="历史归档", passed=False,
+                                     detail="柠檬云归档期间只读，无需重新关账。"))
+    else:
+        residual = db.scalar(
+            select(Account.id).select_from(JournalLine)
+            .join(JournalEntry, JournalEntry.id == JournalLine.entry_id)
+            .join(Account, Account.id == JournalLine.account_id)
+            .where(JournalEntry.entity_id == period.entity_id,
+                   JournalEntry.period_ym == period.period_ym,
+                   JournalEntry.status.in_(REPORTABLE_JOURNAL_STATUSES),
+                   Account.category.in_(("revenue", "income", "expense", "expenses", "cost", "costs")))
+            .group_by(Account.id)
+            .having(func.sum(JournalLine.base_debit - JournalLine.base_credit) != 0)
+            .limit(1))
+        checks.append(CloseCheckItem(code="closing_pnl", title="期末损益结转",
+                                     passed=residual is None,
+                                     detail="损益科目已结平" if residual is None else "损益科目仍有当期发生额未结转，请核对。"))
     can_close = period.status != "closed" and all(c.passed for c in checks if c.blocking)
     return PeriodCloseCheckOut(
         period_id=period.id,
@@ -1106,6 +1131,8 @@ def reverse_journal_entry(
     if orig.status != "posted":
         raise AppError("CANNOT_REVERSE_JOURNAL", f"仅已过账(posted)凭证允许红字冲销（当前：{orig.status}）", status_code=409)
 
+    from .archive_cutover import check_period
+    check_period(db, orig.entity_id, orig.period_ym)
     ensure_period_open(db, orig.entity_id, reversal_date)
     if reversal_date < orig.entry_date:
         raise AppError("INVALID_REVERSAL_DATE", "红字冲销日期不能早于原凭证日期", status_code=409)
@@ -2012,7 +2039,22 @@ def compute_trial_balance(db: Session, entity_id: int, period_ym: str | None = N
     if period_ym:
         stmt = stmt.where(JournalEntry.period_ym == period_ym)
 
+    from .archive_cutover import START, archive_rows
+    history = archive_rows(db, entity_id, period_ym or "9999-12") if not period_ym or period_ym < START else None
+    if history is not None:
+        stmt = stmt.where(JournalEntry.period_ym >= START)
     rows_raw = db.execute(stmt).all()
+    if history is not None:
+        totals = {row[0]: list(row) for row in rows_raw}
+        accounts = {a.id: a for a in db.scalars(select(Account))}
+        for _, _, _, ym, _, _, aid, dr, cr in history:
+            if period_ym and ym != period_ym:
+                continue
+            a = accounts[aid]
+            row = totals.setdefault(aid, [aid, a.code, a.name, a.category, a.normal_side, Decimal(0), Decimal(0)])
+            row[5] += dr
+            row[6] += cr
+        rows_raw = sorted(totals.values(), key=lambda r: r[1])
     zero = quantize_money("0", minor_unit=base_minor)
     tot_d = zero
     tot_c = zero

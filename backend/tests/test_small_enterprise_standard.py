@@ -13,13 +13,13 @@ def test_book_join_uses_real_foreign_key():
     assert not hasattr(JournalLine, "journal_id")
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
-from app.modules.ledger.models import Account, JournalEntry, JournalLine
+from app.modules.ledger.models import AccountingPeriod, Account, JournalEntry, JournalLine
 from app.modules.ledger.books import full_account_balance_sheet, financial_statements, closing_pnl_preview
 from datetime import date
 
 def test_books_with_posted_entries():
     engine = create_engine("sqlite://")
-    for model in (Account, JournalEntry, JournalLine):
+    for model in (AccountingPeriod, Account, JournalEntry, JournalLine):
         model.__table__.create(engine)
     with Session(engine) as db:
         db.add_all([
@@ -35,3 +35,16 @@ def test_books_with_posted_entries():
         assert sheet["totals"]["period_balanced"]
         assert financial_statements(db,1,"2026-01")
         assert closing_pnl_preview(db,1,"2026-01")
+
+        db.add_all([
+            JournalEntry(id=2,entity_id=1,entry_no="CLOSE",entry_date=date(2026,1,31),
+                         period_ym="2026-01",description="Close",status="posted",
+                         source_type="rule_bookkeep:close_pnl",created_by=1),
+            JournalLine(id=3,entry_id=2,line_no=1,account_id=2,currency_code="CNY",base_debit=100,base_credit=0),
+            JournalLine(id=4,entry_id=2,line_no=2,account_id=3,currency_code="CNY",base_debit=0,base_credit=100),
+        ])
+        db.flush()
+        report = financial_statements(db,1,"2026-01")
+        assert report["income_statement"]["revenue_period_total"] == "100.00"
+        assert report["balance_sheet"]["balanced"]
+        assert financial_statements(db,1,"2026-02")["income_statement"]["net_profit_ytd"] == "100.00"

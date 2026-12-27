@@ -130,6 +130,7 @@ def create_close_pnl_voucher(
     db: Session = Depends(get_db),
 ) -> dict:
     from datetime import date
+    from sqlalchemy import func
     from app.core.errors import AppError
     from app.modules.ledger.books import closing_pnl_preview
     from app.modules.ledger.schemas import JournalEntryCreateRequest, JournalLineIn
@@ -137,6 +138,19 @@ def create_close_pnl_voucher(
     plan = closing_pnl_preview(db, entity_id, period_ym)
     if not plan["can_close"]:
         raise AppError("CLOSE_PNL_BLOCKED", plan["blocker"] or "当前无法生成结转损益凭证", status_code=409)
+    reversed_count = int(
+        db.scalar(
+            select(func.count(JournalEntry.id)).where(
+                JournalEntry.entity_id == entity_id,
+                JournalEntry.period_ym == period_ym,
+                JournalEntry.source_type == "closing_pnl",
+                JournalEntry.status == "reversed",
+            )
+        )
+        or 0
+    )
+    base_idem = f"closing_pnl:{entity_id}:{period_ym}"
+    idem_key = f"{base_idem}:v{reversed_count + 1}" if reversed_count > 0 else base_idem
     je = service.create_journal_entry(
         db,
         JournalEntryCreateRequest(
@@ -146,7 +160,7 @@ def create_close_pnl_voucher(
             description=f"{period_ym} 期末结转损益",
             source_type="closing_pnl",
             source_id=f"{entity_id}:{period_ym}",
-            idempotency_key=f"closing_pnl:{entity_id}:{period_ym}",
+            idempotency_key=idem_key,
             lines=[
                 JournalLineIn(
                     account_id=ln["account_id"],
@@ -298,8 +312,16 @@ def list_journals(
         stmt = stmt.where(JournalEntry.period_ym == period_ym)
     if status:
         stmt = stmt.where(JournalEntry.status == status)
+    from .archive_cutover import START, enabled, archived_journals
+    use_archive = entity_id in (None, 1) and (not period_ym or period_ym < START) and enabled(db, 1)
+    if use_archive:
+        stmt = stmt.where((JournalEntry.entity_id != 1) | (JournalEntry.period_ym >= START))
     entries = db.execute(stmt).scalars().all()
-    return service.serialize_journal_entries(db, entries)
+    result = service.serialize_journal_entries(db, entries)
+    if use_archive and status in (None, "", "posted"):
+        result.extend(archived_journals(db, period_ym, limit))
+        result.sort(key=lambda r: (r.entry_date, abs(r.id)), reverse=True)
+    return result[:limit]
 
 @router.get("/journals/{entry_id}", response_model=JournalEntryOut)
 def get_journal_entry(
@@ -308,6 +330,13 @@ def get_journal_entry(
     _: CurrentUser = Depends(require_roles(*LEDGER_READ_ROLES)),
     db: Session = Depends(get_db),
 ) -> JournalEntryOut:
+    if entry_id < 0:
+        from .archive_cutover import enabled, archived_journals
+        if entity_id in (None, 1) and enabled(db, 1):
+            rows = archived_journals(db, voucher_id=-entry_id)
+            if rows:
+                return rows[0]
+        raise HTTPException(status_code=404, detail="归档凭证不存在")
     entry = db.get(JournalEntry, entry_id)
     if entry is None or (entity_id is not None and entry.entity_id != entity_id):
         raise HTTPException(status_code=404, detail="凭证不存在")

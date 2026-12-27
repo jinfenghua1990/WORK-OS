@@ -118,7 +118,7 @@ def auxiliary_rows(db: Session, entity_id: int, subjects=None, masters=None):
         .where(SubledgerItem.entity_id == entity_id, SubledgerItem.doc_date < date(2026, 6, 1))).all()
     rows = []
     vouchers = db.scalars(select(HistoricalVoucher).where(HistoricalVoucher.entity_id == entity_id,
-        HistoricalVoucher.period_ym < "2026-06"))
+        HistoricalVoucher.period_ym < "2026-10"))
     for voucher in vouchers:
         for index, line in enumerate(voucher.lines, 1):
             raw_id, code, kind, master = resolve_auxiliary(line, subjects, masters)

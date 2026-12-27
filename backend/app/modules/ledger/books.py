@@ -12,6 +12,8 @@ from app.core.errors import AppError
 from app.modules.ledger.models import Account, JournalEntry, JournalLine
 from app.modules.ledger.service import REPORTABLE_JOURNAL_STATUSES
 
+from .archive_cutover import START, archive_rows
+
 ZERO = Decimal("0.00")
 
 
@@ -45,7 +47,7 @@ def _direction(net_debit: Decimal) -> str:
     return "平"
 
 
-def full_account_balance_sheet(db: Session, entity_id: int, period_ym: str) -> dict:
+def full_account_balance_sheet(db: Session, entity_id: int, period_ym: str, *, closing_lines=None) -> dict:
     year_start, period_start, period_end = _period_bounds(period_ym)
     accounts = {
         a.id: a
@@ -68,6 +70,18 @@ def full_account_balance_sheet(db: Session, entity_id: int, period_ym: str) -> d
         )
     ).all()
 
+    history = archive_rows(db, entity_id, period_ym)
+    if history is not None:
+        rows_raw = [(r[6], r[2], r[3], r[4], r[7], r[8]) for r in history] + [
+            r for r in rows_raw if r[2] >= START]
+    if closing_lines is not None:
+        if history:
+            profit_ids = {a.id for a in accounts.values() if a.code == "3103"}
+            closing_ids = {r[0] for r in history if r[6] in profit_ids and (r[7] or r[8])}
+            closing_lines.extend((r[6], r[3], r[7], r[8]) for r in history
+                                 if r[0] in closing_ids and "结转损益" in r[5])
+        closing_lines.extend((aid, ym, dr, cr) for aid, _, ym, src, dr, cr in rows_raw
+                             if src in ("closing_pnl", "rule_bookkeep:close_pnl", "lemon_backfill:closing_equity"))
     buckets: dict[int, dict[str, Decimal]] = {}
     for acc_id, entry_date, p_ym, src_type, dr, cr in rows_raw:
         b = buckets.setdefault(
@@ -186,6 +200,10 @@ def account_subsidiary_ledger(db: Session, entity_id: int, account_id: int, peri
         .order_by(JournalEntry.entry_date.asc(), JournalEntry.id.asc(), JournalLine.id.asc())
     ).all()
 
+    history = archive_rows(db, entity_id, period_ym)
+    if history is not None:
+        rows_raw = [(*r[:6], r[5], r[7], r[8]) for r in history if r[6] == account_id] + [
+            r for r in rows_raw if r[3] >= START]
     open_net = ZERO
     period_dr = period_cr = ZERO
     ytd_dr = ytd_cr = ZERO
@@ -196,12 +214,12 @@ def account_subsidiary_ledger(db: Session, entity_id: int, account_id: int, peri
         dr_d = Decimal(str(dr or 0))
         cr_d = Decimal(str(cr or 0))
         is_opening = src_type == "opening_balance"
-        if entry_date < period_start or (is_opening and p_ym == period_ym):
-            open_net += dr_d - cr_d
-            continue
         if year_start <= entry_date <= period_end and not is_opening:
             ytd_dr += dr_d
             ytd_cr += cr_d
+        if entry_date < period_start or (is_opening and p_ym == period_ym):
+            open_net += dr_d - cr_d
+            continue
         if p_ym == period_ym and not is_opening:
             period_dr += dr_d
             period_cr += cr_d
@@ -244,7 +262,8 @@ def account_subsidiary_ledger(db: Session, entity_id: int, account_id: int, peri
 
 def financial_statements(db: Session, entity_id: int, period_ym: str) -> dict:
     """Compute standard Balance Sheet & Income Statement directly from full_account_balance_sheet."""
-    sheet = full_account_balance_sheet(db, entity_id, period_ym)
+    closing_lines = []
+    sheet = full_account_balance_sheet(db, entity_id, period_ym, closing_lines=closing_lines)
     rows = sheet["rows"]
 
     assets = []
@@ -330,6 +349,42 @@ def financial_statements(db: Session, entity_id: int, period_ym: str) -> dict:
     le_open = tot_liab_open + tot_eq_open
     le_end = tot_liab_end + tot_eq_end
 
+    # Only the income statement excludes closing turnover. Equity uses actual balances.
+    if closing_lines:
+        accounts_by_id = {r["account_id"]: r for r in rows}
+        corrections = {}
+        for account_id, ym, debit, credit in closing_lines:
+            row = accounts_by_id.get(account_id)
+            if not row:
+                continue
+            cat = (row.get("category") or "").lower()
+            if cat in ("revenue", "income"):
+                delta = debit - credit
+                kind = "revenue"
+            elif cat in ("expense", "expenses", "cost", "costs"):
+                delta = credit - debit
+                kind = "expense"
+            else:
+                continue
+            year = ym[:4] == period_ym[:4]
+            current = ym == period_ym
+            key = (kind, row["account_code"])
+            cp, cy = corrections.get(key, (ZERO, ZERO))
+            corrections[key] = (cp + (delta if current else ZERO), cy + (delta if year else ZERO))
+        for (kind, code), (dp, dy) in corrections.items():
+            target = revenues if kind == "revenue" else expenses
+            for item in target:
+                if item["account_code"] == code:
+                    item["period"] = f'{Decimal(item["period"]) + dp:.2f}'
+                    item["ytd"] = f'{Decimal(item["ytd"]) + dy:.2f}'
+                    break
+            if kind == "revenue":
+                rev_per += dp
+                rev_ytd += dy
+            else:
+                exp_per += dp
+                exp_ytd += dy
+
     return {
         "entity_id": entity_id,
         "period_ym": period_ym,
@@ -398,6 +453,10 @@ def cash_flow_statement(db: Session, entity_id: int, period_ym: str) -> dict:
         .order_by(JournalEntry.entry_date.asc(), JournalEntry.id.asc())
     ).all()
 
+    history = archive_rows(db, entity_id, period_ym)
+    if history is not None:
+        raw = [(r[0], *r[2:]) for r in history] + [
+            r for r in raw if r[2] >= START]
     by_entry: dict[int, list] = {}
     for row in raw:
         by_entry.setdefault(row[0], []).append(row)
@@ -478,6 +537,11 @@ def export_vouchers_csv(db: Session, entity_id: int, period_ym: str) -> str:
         .order_by(JournalEntry.entry_date.asc(), JournalEntry.id.asc(), JournalLine.id.asc())
     ).all()
 
+    if period_ym < START:
+        history = archive_rows(db, entity_id, period_ym)
+        if history is not None:
+            rows = [(no, dt, memo, src, aid, memo, dr, cr)
+                    for _, no, dt, ym, src, memo, aid, dr, cr in history if ym == period_ym]
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow(["日期", "凭证号", "摘要", "科目编码", "科目名称", "借方金额", "贷方金额", "来源类型"])
@@ -501,14 +565,8 @@ def closing_pnl_preview(db: Session, entity_id: int, period_ym: str) -> dict:
     _, _, period_end = _period_bounds(period_ym)
     accounts = {a.id: a for a in db.scalars(select(Account)).all()}
     profit_acc = next((a for a in accounts.values() if a.code == "3103"), None)
-    already_id = db.scalar(
-        select(JournalEntry.id).where(
-            JournalEntry.entity_id == entity_id,
-            JournalEntry.period_ym == period_ym,
-            JournalEntry.source_type == "closing_pnl",
-            JournalEntry.status != "reversed",
-        ).limit(1)
-    )
+    from .close_readiness import _closing_entry
+    already_id = db.scalar(_closing_entry(entity_id, period_ym))
     sheet = full_account_balance_sheet(db, entity_id, period_ym)
     lines = []
     rev_total = ZERO

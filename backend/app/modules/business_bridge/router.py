@@ -104,6 +104,9 @@ def invoice(db,id,lock=False):
         q=q.with_for_update()
     inv=db.execute(q).scalar_one_or_none()
     if not inv:fail("NOT_FOUND","发票不存在",404)
+    if lock:
+        from app.modules.ledger.archive_cutover import check_period
+        check_period(db, inv.entity_id, inv.period_ym)
     return inv
 
 def version(db,id):
@@ -584,6 +587,8 @@ def replace_allocations(db, inv, p, u):
 
 
 def assign_whole_invoice(db, inv, line_id, u):
+    from app.modules.ledger.archive_cutover import check_period
+    check_period(db, inv.entity_id, inv.period_ym)
     old=allocations(db,inv.id)
     # A shortcut must never flatten an existing split/partial allocation.
     if len(old)>1 or (old and state(inv.amount_excl_tax,inv.tax_amount,old)!="assigned"):

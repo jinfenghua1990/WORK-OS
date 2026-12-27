@@ -231,11 +231,16 @@ export default function AccountingBooksPage({ defaultBook = "balance" }: { defau
   const [revision, setRevision] = useState(0);
   const refresh = () => entityId ? setRevision(n => n + 1) : setAttempt(n => n + 1);
   const request = useRef(0);
+  type SourceTable = {title:string; rows:Record<string,string>[]};
+  const [originals,setOriginals] = useState<SourceTable[]>([]);
+  const historical = entityId === 1 && periodYm >= "2022-01" && periodYm <= "2026-09";
+  const sourceView = historical && (activeTab === "statements" || activeTab === "cashflow");
   const scope = [entityId, periodYm, activeTab, accountId, revision].join("/");
   const [loadedScope, setLoadedScope] = useState("");
   useEffect(() => {
     if (!entityId) return;
     const id = ++request.current;
+    setOriginals([]);
     setBalanceData(null);
     setLedgerData(null);
     setFsData(null);
@@ -261,6 +266,20 @@ export default function AccountingBooksPage({ defaultBook = "balance" }: { defau
         if (id === request.current) setLoading(false);
       }
     }
+    if (sourceView) {
+      const tables = activeTab === "cashflow" ? [["现金流量表","cash-flow-statement"]]
+        : [["资产负债表","balance-sheet"],["利润表","income-sheet"]];
+      void Promise.all(tables.map(async ([title,kind]) => {
+        const rows = await apiFetch<SourceTable["rows"]>(`/api/v1/ledger/historical/trial-balances/statements/${periodYm}/${kind}?entity_id=${entityId}`);
+        if (!rows.length) throw new Error(title+"原表为空");
+        return { title, rows };
+      })).then(result => {
+        if (id === request.current) { setOriginals(result); setLoadedScope(scope); }
+      }).catch(() => {
+        if (id === request.current) setError("柠檬云原表读取失败，请重试。已停止显示复算数据。");
+      }).finally(() => { if (id === request.current) setLoading(false); });
+      return () => { request.current++; };
+    }
     switch (activeTab) {
       case "ledger": void read<AccountLedgerResult>("account-ledger", setLedgerData); break;
       case "statements": void read<FinancialStatementsResult>("financial-statements", setFsData); break;
@@ -271,9 +290,22 @@ export default function AccountingBooksPage({ defaultBook = "balance" }: { defau
   }, [scope, activeTab, entityId, accountId, periodYm]);
 
   const entityName = entities.find(e => e.id === entityId)?.name ?? "";
+  const originalView = loadedScope === scope && originals.map(({title,rows}) =>
+    <Card key={title} size="small" title={title+" · "+periodYm} extra={<Tag color="blue">柠檬云原表 · 只读</Tag>}>
+      <Table size="small" pagination={false} scroll={{x:"max-content"}} dataSource={rows}
+        rowKey={(_,i)=>String(i)} columns={Object.keys(rows[0]).map(key=>({
+          title:key,dataIndex:key,render:(v:string)=>String(v??"").replaceAll("&nbsp;"," ")
+        }))}/>
+    </Card>);
   function exportBook() {
     const save = (label: string, rows: string[][]) => downloadBook(entityName, periodYm, label, rows);
-    if (balanceData) {
+    if (sourceView) {
+      if (loadedScope !== scope || !originals.length) return;
+      save("柠檬云原表-"+originals.map(t=>t.title).join("与"), originals.flatMap(({title,rows})=>{
+        const keys=Object.keys(rows[0]);
+        return [[title],keys,...rows.map(row=>keys.map(k=>String(row[k]??"").replaceAll("&nbsp;"," "))),[]];
+      }));
+    } else if (balanceData) {
       const keys = ["opening_debit","opening_credit","period_debit","period_credit","ytd_debit","ytd_credit","ending_debit","ending_credit"] as const;
       save("科目余额表", [
         ["编码","科目","期初借","期初贷","本期借","本期贷","累计借","累计贷","期末借","期末贷"],
@@ -566,7 +598,7 @@ export default function AccountingBooksPage({ defaultBook = "balance" }: { defau
           {
             key: "statements",
             label: "资产负债表与利润表",
-            children: fsData ? (
+            children: sourceView ? originalView : fsData ? (
               <Space direction="vertical" size="middle" style={{ display: "flex" }}>
                 <Card
                   size="small"
@@ -664,7 +696,7 @@ export default function AccountingBooksPage({ defaultBook = "balance" }: { defau
           {
             key: "cashflow",
             label: "现金流量表",
-            children: cfData ? (
+            children: sourceView ? originalView : cfData ? (
               <Card
                 size="small"
                 title={`现金流量表（直接法）· ${periodYm}`}

@@ -404,7 +404,7 @@ export default function MonthlyBookkeepPanel({ onNavigate }: { onNavigate?: (tar
             <Tag color="processing">2. 给发票和银行流水做项目/业务线分类</Tag>
             <Tag color="processing">3. 补齐资料后重新体检，核对红灯项</Tag>
             <Tag color="processing">4. 核对黄灯项（社保变动/专票认证/工资）并生成草稿</Tag>
-            <Tag color="processing">5. 审核过账并月结（季末补录成本/未开票）</Tag>
+            <Tag color="processing">5. 审核过账并月结（季末核对成本及无票收入差额）</Tag>
           </Space>
         </Space>
       </Card>

@@ -46,6 +46,9 @@ def save_choices(db, kind, ids, aid, actor):
     rows = db.scalars(select(model).where(model.id.in_(ids)).order_by(model.id).with_for_update()).all()
     if not 1 <= len(ids) <= 500 or len(rows) != len(ids) or len({r.entity_id for r in rows}) != 1:
         raise AppError("INVALID_SELECTION", "请选择同一主体的有效单据，最多500条", status_code=422)
+    from app.modules.ledger.archive_cutover import check_period
+    for entity, period in {(r.entity_id,r.period_ym) for r in rows}:
+        check_period(db, entity, period)
     if any(r.journal_entry_id or (r.tax_status == "void" if kind == "invoice" else
             r.claim_status != "unclaimed") for r in rows):
         raise AppError("SOURCE_LOCKED", "包含已关联凭证、已处理或作废单据，本次未修改", status_code=409)

@@ -352,6 +352,18 @@ export default function HistoricalClassificationPanel({entity}:{entity?:number})
       .finally(()=>{if(active)setMappingLoading(false)});
     return ()=>{active=false};
   },[mappingOpen,entity]);
+  const [archiveOpen,showArchive]=useState(false);
+  const [archiveMonth,chooseMonth]=useState("2026-09");
+  const [archiveKind,chooseKind]=useState("balance-sheet");
+  const [original,setOriginal]=useState<Record<string,string>[]|null>(null);
+  useEffect(()=>{
+    let active=true;
+    setOriginal(null);
+    if(archiveOpen && entity) apiFetch<Record<string,string>[]>("/api/v1/ledger/historical/trial-balances/statements/"+archiveMonth+"/"+archiveKind+"?entity_id="+entity)
+      .then(rows=>{if(active)setOriginal(rows)})
+      .catch(()=>{if(active)setOriginal([])});
+    return ()=>{active=false};
+  },[archiveOpen,archiveMonth,archiveKind,entity]);
   const [trialOpen,setTrialOpen]=useState(false);
   const [openingOpen,setOpeningOpen]=useState(false);
   const [attributionOpen,setAttributionOpen]=useState(false);
@@ -508,7 +520,7 @@ export default function HistoricalClassificationPanel({entity}:{entity?:number})
   useEffect(()=>{
     if(!open||!entity)return;
     let active=true;setLoading(true);setData(undefined);setError("");setSelected(undefined);
-    apiFetch<Result>("/api/v1/ledger/historical/classification?"+new URLSearchParams({entity_id:String(entity),end:"2026-05"}))
+    apiFetch<Result>("/api/v1/ledger/historical/classification?"+new URLSearchParams({entity_id:String(entity),end:"2026-09"}))
       .then(r=>{if(active)setData(r)}).catch(e=>{if(active)setError(String(e.message||e))})
       .finally(()=>{if(active)setLoading(false)});
     return ()=>{active=false};
@@ -516,7 +528,7 @@ export default function HistoricalClassificationPanel({entity}:{entity?:number})
   useEffect(()=>{
     if(!selected||!entity||!open)return;
     let active=true;setDetail({total:0,rows:[]});setError("");
-    const q=new URLSearchParams({entity_id:String(entity),end:"2026-05",group:selected.group,
+    const q=new URLSearchParams({entity_id:String(entity),end:"2026-09",group:selected.group,
       category:selected.category,offset:String((page-1)*50),limit:"50"});
     apiFetch<{total:number;rows:Detail[]}>("/api/v1/ledger/historical/classification/details?"+q)
       .then(r=>{if(active)setDetail(r)}).catch(e=>{if(active)setError(String(e.message||e))});
@@ -530,6 +542,17 @@ export default function HistoricalClassificationPanel({entity}:{entity?:number})
       onCancel={()=>{setOpen(false);setSelected(undefined)}} footer={null} destroyOnClose>
       <Alert type="info" showIcon message="按柠檬云历史凭证科目归类。点击类别查看分录。业务项目、发票和银行流水关联仍需原始单据核实。" style={{marginBottom:12}}/>
       {error&&<Alert type="error" message={error}/>}
+      {entity===1 && <Button onClick={()=>showArchive(true)}>柠檬云原表</Button>}
+      <Modal open={archiveOpen} onCancel={()=>showArchive(false)} footer={null} width="min(1280px,95vw)" title="柠檬云原表 · 只读归档">
+        <Space style={{marginBottom:10}}>
+          <Select value={archiveMonth} onChange={chooseMonth} style={{width:135}} options={Array.from({length:57},(_,i)=>({value:new Date(Date.UTC(2026,8-i,1)).toISOString().slice(0,7)}))}/>
+          <Select value={archiveKind} onChange={chooseKind} style={{width:175}} options={[{value:"balance-sheet",label:"资产负债表"},{value:"income-sheet",label:"利润表"},{value:"cash-flow-statement",label:"现金流量表"}]}/>
+          <Tag>原表金额 · 未经系统调整</Tag>
+        </Space>
+        <Table<Record<string,string>> size="small" pagination={false} scroll={{x:"max-content",y:"65vh"}} loading={original===null}
+          locale={{emptyText:"原表读取失败，请检查归档或权限"}} rowKey={(_,i)=>String(i)} dataSource={original??[]}
+          columns={Object.keys(original?.[0]??{}).map(key=>({title:key,dataIndex:key,render:(v:string)=>String(v??"").replaceAll("&nbsp;"," ")}))}/>
+      </Modal>
       <Button onClick={()=>setTrialOpen(true)}>历史科目余额表</Button>
       <h3>柠檬云发票业务类型</h3>
       <Button onClick={()=>setMappingOpen(true)}>查看业财税票分类映射</Button>
@@ -599,7 +622,7 @@ export default function HistoricalClassificationPanel({entity}:{entity?:number})
     <Modal open={trialOpen} title="柠檬云历史科目余额表" width="min(1200px, 95vw)" footer={null} onCancel={()=>setTrialOpen(false)}>
       <p>来源余额参考，保留期初、发生额和期末数据。尚未生成正式期初凭证。</p>
       <Button onClick={()=>{setContinuityPage(1);setContinuityOpen(true)}}>核对跨期余额</Button>
-      <Button onClick={()=>setOpeningOpen(true)}>查看6月期初试算</Button>
+      <Button onClick={()=>setOpeningOpen(true)}>查看10月期初试算</Button>
       <select value={trialPeriod||""} onChange={e=>setTrialPeriod(e.target.value)} style={{padding:6,marginBottom:12}}>
         {trialPeriods.map(p=><option key={p.period} value={p.period}>{p.period}</option>)}
       </select>
@@ -622,8 +645,8 @@ export default function HistoricalClassificationPanel({entity}:{entity?:number})
           {title:"科目",dataIndex:"subject_code"},{title:"摘要",dataIndex:"memo"},{title:"环节",dataIndex:"category"},
           {title:"业务候选",render:(_,r)=>r.business_candidates.join("、")||"—"},{title:"状态",dataIndex:"status"}]}/>
     </Modal>
-    <Modal open={openingOpen} title="2026年6月期初试算" width="min(1100px, 95vw)" footer={null} onCancel={()=>setOpeningOpen(false)}>
-      <Alert type="info" showIcon message="依据5月末余额拆除上级汇总，核对科目名称与辅助核算要求。试算不会生成正式凭证。"/>
+    <Modal open={openingOpen} title="2026年10月期初试算" width="min(1100px, 95vw)" footer={null} onCancel={()=>setOpeningOpen(false)}>
+      <Alert type="info" showIcon message="依据9月末余额拆除上级汇总，核对科目名称与辅助核算要求。试算不会生成正式凭证。"/>
       {openingPreview&&<>
         <p>可映射借方 {openingPreview.debit} · 贷方 {openingPreview.credit} · {openingPreview.balanced?"金额平衡":"金额未平衡"} · 待核 {openingPreview.issues.length} 项</p>
         <h3>待核科目</h3>

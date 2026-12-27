@@ -105,9 +105,9 @@ def tax_period_coverage(vouchers, reconciliations):
 def historical_tax_coverage(entity_id: int, _: CurrentUser = Depends(require_roles(*READ)),
                             db: Session = Depends(get_db)):
     vouchers = db.scalars(select(HistoricalVoucher).where(HistoricalVoucher.entity_id == entity_id,
-        HistoricalVoucher.period_ym < "2026-06")).all()
+        HistoricalVoucher.period_ym < "2026-10")).all()
     reconciliations = db.scalars(select(TaxReconciliationPeriod).where(
-        TaxReconciliationPeriod.entity_id == entity_id, TaxReconciliationPeriod.period_ym < "2026-06")).all()
+        TaxReconciliationPeriod.entity_id == entity_id, TaxReconciliationPeriod.period_ym < "2026-10")).all()
     return tax_period_coverage(vouchers, reconciliations)
 
 
@@ -155,9 +155,9 @@ def tax_invoice_comparison(vouchers, invoices):
 def historical_tax_invoice_comparison(entity_id: int, _: CurrentUser = Depends(require_roles(*READ)),
                                       db: Session = Depends(get_db)):
     vouchers = db.scalars(select(HistoricalVoucher).where(HistoricalVoucher.entity_id == entity_id,
-        HistoricalVoucher.period_ym < "2026-06")).all()
+        HistoricalVoucher.period_ym < "2026-10")).all()
     invoices = db.scalars(select(Invoice).where(Invoice.entity_id == entity_id,
-        Invoice.period_ym < "2026-06", Invoice.currency_code == "CNY")).all()
+        Invoice.period_ym < "2026-10", Invoice.currency_code == "CNY")).all()
     rows = tax_invoice_comparison(vouchers, invoices)
     return {"total": len(rows), "rows": rows, "posting_allowed": False}
 
@@ -176,14 +176,14 @@ def historical_monthly_coverage(entity_id: int, _: CurrentUser = Depends(require
     periods = {}
     for label, model in sources.items():
         stmt = select(model.period_ym, func.count()).where(model.entity_id == entity_id,
-            model.period_ym < "2026-06")
+            model.period_ym < "2026-10")
         if model is Invoice:
             stmt = stmt.where(Invoice.direction == "input")
         for period, count in db.execute(stmt.group_by(model.period_ym)):
             periods.setdefault(period, {})[label] = count
     for period, count in db.execute(select(Invoice.period_ym, func.count()).where(
             Invoice.entity_id == entity_id, Invoice.direction == "output",
-            Invoice.period_ym < "2026-06").group_by(Invoice.period_ym)):
+            Invoice.period_ym < "2026-10").group_by(Invoice.period_ym)):
         periods.setdefault(period, {})["销项发票"] = count
     order_period = func.to_char(SalesOrderLedger.order_date, "YYYY-MM")
     for period, count in db.execute(select(order_period, func.count()).where(
@@ -250,9 +250,9 @@ def historical_asset_payroll(entity_id: int, category: str | None = None, offset
                              limit: int = Query(50, ge=1, le=200),
                              _: CurrentUser = Depends(require_roles(*READ)), db: Session = Depends(get_db)):
     periods = db.scalars(select(HistoricalTrialBalance).where(HistoricalTrialBalance.entity_id == entity_id,
-        HistoricalTrialBalance.period_ym < "2026-06")).all()
+        HistoricalTrialBalance.period_ym < "2026-10")).all()
     vouchers = db.scalars(select(HistoricalVoucher).where(HistoricalVoucher.entity_id == entity_id,
-        HistoricalVoucher.period_ym < "2026-06")).all()
+        HistoricalVoucher.period_ym < "2026-10")).all()
     rows = asset_payroll_reconciliation(periods, vouchers)
     if category:
         rows = [r for r in rows if r["category"] == category]
@@ -290,14 +290,14 @@ def gap_matrix(vouchers, operational_counts):
 def historical_gap_matrix(entity_id: int, _: CurrentUser = Depends(require_roles(*READ)),
                           db: Session = Depends(get_db)):
     vouchers = db.scalars(select(HistoricalVoucher).where(HistoricalVoucher.entity_id == entity_id,
-        HistoricalVoucher.period_ym < "2026-06")).all()
+        HistoricalVoucher.period_ym < "2026-10")).all()
     monthly = historical_monthly_coverage(entity_id, _, db)
     counts = {}
     for row in monthly:
         for key, value in row.items():
             if key != "period":
                 counts[key] = counts.get(key, 0) + value
-    return {"scope": "2026-05", "record_counts": counts, "rows": gap_matrix(vouchers, counts)}
+    return {"scope": "2026-09", "record_counts": counts, "rows": gap_matrix(vouchers, counts)}
 
 
 def invoice_numbers_in_memo(memo):
@@ -344,7 +344,7 @@ def historical_business_attribution(entity_id: int, status: str | None = None,
     from collections import Counter
     from .historical_invoice_categories import coverage_rows
     vouchers = db.scalars(select(HistoricalVoucher).where(HistoricalVoucher.entity_id == entity_id,
-        HistoricalVoucher.period_ym < "2026-06").order_by(
+        HistoricalVoucher.period_ym < "2026-10").order_by(
             HistoricalVoucher.period_ym.desc(), HistoricalVoucher.id.desc())).all()
     rows = business_attribution_review(vouchers, coverage_rows(db, entity_id))
     summary = dict(Counter(r["status"] for r in rows))
@@ -403,7 +403,7 @@ def bank_movement_review(vouchers, transactions):
     return rows
 
 
-def load_bank_movement_review(db, entity_id, through="2026-05", only_period=None):
+def load_bank_movement_review(db, entity_id, through="2026-09", only_period=None):
     from collections import defaultdict
     from app.modules.treasury.models import BankAccount
     voucher_period = (HistoricalVoucher.period_ym == only_period if only_period else HistoricalVoucher.period_ym <= through)
@@ -461,7 +461,7 @@ def load_operational_reference_review(db, entity_id):
     for number, records in documents.items():
         lookup[number.casefold()].extend(records)
     vouchers = db.scalars(select(HistoricalVoucher).where(HistoricalVoucher.entity_id == entity_id,
-        HistoricalVoucher.period_ym < "2026-06").order_by(
+        HistoricalVoucher.period_ym < "2026-10").order_by(
             HistoricalVoucher.period_ym.desc(), HistoricalVoucher.id.desc()))
     rows = []
     for voucher in vouchers:
@@ -537,7 +537,7 @@ def audit_reconstruction_drafts(vouchers, drafts):
 
 def load_reconstruction_drafts(db, entity_id, category=None):
     vouchers = db.scalars(select(HistoricalVoucher).where(HistoricalVoucher.entity_id == entity_id,
-        HistoricalVoucher.period_ym < "2026-06").order_by(HistoricalVoucher.period_ym.desc(),
+        HistoricalVoucher.period_ym < "2026-10").order_by(HistoricalVoucher.period_ym.desc(),
         HistoricalVoucher.id.desc())).all()
     exists = db.scalar(text("SELECT to_regclass('public.historical_auxiliary_snapshots')"))
     snapshot = db.scalar(select(HistoricalAuxiliary).where(HistoricalAuxiliary.entity_id == entity_id)) if exists else None
@@ -560,7 +560,7 @@ def export_reconstruction_drafts(entity_id: int, category: str | None = None,
         _: CurrentUser = Depends(require_roles(*READ)), db: Session = Depends(get_db)):
     from fastapi.responses import JSONResponse
     drafts = load_reconstruction_drafts(db, entity_id, category)
-    return JSONResponse(content={"entity_id": entity_id, "through": "2026-05",
+    return JSONResponse(content={"entity_id": entity_id, "through": "2026-09",
         "posting_allowed": False, "drafts": drafts},
         headers={"Content-Disposition": 'attachment; filename="historical-reconstruction-drafts.json"'})
 
@@ -569,7 +569,7 @@ def export_reconstruction_drafts(entity_id: int, category: str | None = None,
 def historical_reconstruction_audit(entity_id: int,
         _: CurrentUser = Depends(require_roles(*READ)), db: Session = Depends(get_db)):
     vouchers = db.scalars(select(HistoricalVoucher).where(HistoricalVoucher.entity_id == entity_id,
-        HistoricalVoucher.period_ym < "2026-06")).all()
+        HistoricalVoucher.period_ym < "2026-10")).all()
     return audit_reconstruction_drafts(vouchers, reconstruction_drafts(vouchers))
 
 
@@ -580,7 +580,7 @@ def reconstruction_review(entity_id: int, only_unresolved: bool = False,
     """Voucher-level evidence review. References do not create operational documents."""
     from .historical_invoice_categories import HistoricalInvoiceCategory, INVOICE_DESTINATIONS
     vouchers = db.scalars(select(HistoricalVoucher).where(HistoricalVoucher.entity_id == entity_id,
-        HistoricalVoucher.period_ym < "2026-06").order_by(HistoricalVoucher.period_ym.desc(),
+        HistoricalVoucher.period_ym < "2026-10").order_by(HistoricalVoucher.period_ym.desc(),
         HistoricalVoucher.id.desc())).all()
     numbers = {number for voucher in vouchers for line in voucher.lines
                for number in invoice_numbers_in_memo(line.get("memo"))}
@@ -596,7 +596,7 @@ def reconstruction_review(entity_id: int, only_unresolved: bool = False,
     for transaction, account_code in db.execute(select(BankTransaction, Account.code)
             .join(BankAccount, BankAccount.id == BankTransaction.bank_account_id)
             .join(Account, Account.id == BankAccount.gl_account_id)
-            .where(BankTransaction.entity_id == entity_id, BankTransaction.period_ym < "2026-06",
+            .where(BankTransaction.entity_id == entity_id, BankTransaction.period_ym < "2026-10",
                    BankTransaction.currency_code == "CNY")):
         transactions[(transaction.period_ym, transaction.direction, transaction.amount)].append((transaction, account_code))
     rows = []
@@ -821,7 +821,7 @@ def summarize(vouchers, accounts=None):
 
 @router.get("/classification")
 def historical_classification(entity_id: int, start: str = Query("1900-01", pattern=r"^\d{4}-(0[1-9]|1[0-2])$"),
-                              end: str = Query("2026-05", pattern=r"^\d{4}-(0[1-9]|1[0-2])$"),
+                              end: str = Query("2026-09", pattern=r"^\d{4}-(0[1-9]|1[0-2])$"),
                               _: CurrentUser = Depends(require_roles(*READ)), db: Session = Depends(get_db)):
     from app.core.errors import AppError
     if start > end:
@@ -837,7 +837,7 @@ def workflow_details(entity_id: int, category: str, offset: int = Query(0, ge=0)
                      limit: int = Query(50, ge=1, le=200),
                      _: CurrentUser = Depends(require_roles(*READ)), db: Session = Depends(get_db)):
     vouchers = db.scalars(select(HistoricalVoucher).where(HistoricalVoucher.entity_id == entity_id,
-        HistoricalVoucher.period_ym < "2026-06").order_by(HistoricalVoucher.period_ym.desc(), HistoricalVoucher.id.desc())).all()
+        HistoricalVoucher.period_ym < "2026-10").order_by(HistoricalVoucher.period_ym.desc(), HistoricalVoucher.id.desc())).all()
     rows = []
     for voucher in vouchers:
         for n, line in enumerate(voucher.lines, 1):
@@ -851,7 +851,7 @@ def workflow_details(entity_id: int, category: str, offset: int = Query(0, ge=0)
 
 @router.get("/classification/details")
 def classification_details(entity_id: int, group: str, category: str,
-                           start: str = "1900-01", end: str = "2026-05",
+                           start: str = "1900-01", end: str = "2026-09",
                            offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=200),
                            _: CurrentUser = Depends(require_roles(*READ)), db: Session = Depends(get_db)):
     from app.core.errors import AppError

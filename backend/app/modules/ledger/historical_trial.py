@@ -80,7 +80,7 @@ def historical_trial_continuity(entity_id: int, issues_only: bool = True, offset
     if offset < 0 or not 1 <= limit <= 200:
         raise AppError("PAGE_INVALID", "分页参数无效", status_code=422)
     periods = db.scalars(select(HistoricalTrialBalance).where(
-        HistoricalTrialBalance.entity_id == entity_id, HistoricalTrialBalance.period_ym < "2026-06")).all()
+        HistoricalTrialBalance.entity_id == entity_id, HistoricalTrialBalance.period_ym < "2026-10")).all()
     rows = trial_continuity(periods)
     summary = dict(Counter(r["status"] for r in rows))
     rollforward_issues = sum(Decimal(r["rollforward_difference"]) != 0 for r in rows)
@@ -146,16 +146,16 @@ def historical_opening_preview(entity_id: int, _: CurrentUser = Depends(require_
                                db: Session = Depends(get_db)):
     from .models import Account
     period = db.scalar(select(HistoricalTrialBalance).where(HistoricalTrialBalance.entity_id == entity_id,
-        HistoricalTrialBalance.period_ym == "2026-05"))
+        HistoricalTrialBalance.period_ym == "2026-09"))
     if not period:
-        raise AppError("SOURCE_PERIOD_MISSING", "缺少2026年5月余额表", status_code=404)
+        raise AppError("SOURCE_PERIOD_MISSING", "缺少2026年9月余额表", status_code=404)
     return cutover_opening_preview(period, db.scalars(select(Account)).all())
 
 
 def payable_opening_split(data, expected_net, parties):
     """Validate the supplier split against the source closing balance."""
     from .historical_auxiliary import party_candidates
-    if data.get("period") != "2026-05" or data.get("subject_code") != "2202" or data.get("source") != "lemon_acc_auxiliary_trial":
+    if data.get("period") != "2026-09" or data.get("subject_code") != "2202" or data.get("source") != "lemon_acc_auxiliary_trial":
         raise AppError("INVALID_AUXILIARY", "辅助余额来源或期间无效", status_code=422)
     def money(v):
         value = Decimal(str(v))
@@ -204,3 +204,19 @@ async def opening_payable_preview(entity_id: int = Form(...), file: UploadFile =
     parties = db.scalars(select(Party).where(Party.is_active.is_(True),
         (Party.entity_id == entity_id) | Party.entity_id.is_(None))).all()
     return payable_opening_split(data, expected, parties)
+
+@router.get("/statements/{period_ym}/{kind}")
+def archived_statement(period_ym: str, kind: str, entity_id: int,
+                       _: CurrentUser = Depends(require_roles(*READ)), db: Session = Depends(get_db)):
+    import hashlib
+    import json
+    from sqlalchemy import text
+    row = db.execute(text("""SELECT payload, sha256 FROM public.historical_lemon_statements
+        WHERE entity_id=:entity AND period_ym=:month AND kind=:kind"""),
+        dict(entity=entity_id, month=period_ym, kind=kind)).first()
+    if not row:
+        raise AppError("NO_ARCHIVED_STATEMENT", "该期间没有柠檬云原表", status_code=404)
+    raw = bytes(row.payload)
+    if hashlib.sha256(raw).hexdigest() != row.sha256:
+        raise AppError("ARCHIVE_CHANGED", "原表完整性校验失败", status_code=409)
+    return json.loads(raw)["displayRows"]
