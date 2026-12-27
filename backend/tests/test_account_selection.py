@@ -9,7 +9,7 @@ from app.modules.treasury.account_choices import save_choices
 def test_account_choice_batch(monkeypatch,kind):
     monkeypatch.setattr("app.modules.ledger.monthly_bookkeeper.has_invoice_account_column",lambda db:False)
     db = MagicMock()
-    rows = [N(id=i,entity_id=1,direction="input",journal_entry_id=None,tax_status="pending",claim_status="unclaimed") for i in (1,2)]
+    rows = [N(id=i,entity_id=1,period_ym="2026-10",direction="input",journal_entry_id=None,tax_status="pending",claim_status="unclaimed") for i in (1,2)]
     db.scalars.return_value.all.return_value = rows
     db.scalar.return_value = None
     db.get.return_value = N(category="expense",code="5602016",name="福利费",is_active=True)

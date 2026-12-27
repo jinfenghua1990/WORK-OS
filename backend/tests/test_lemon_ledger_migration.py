@@ -66,6 +66,7 @@ def test_post_lemon_migration_posts_only_lemon_drafts_and_preserves_direct_dual_
     )
 
     db = MagicMock()
+    db.scalar.return_value = None  # no archive cutover
     db.scalars.return_value.all.return_value = [e1, e2]
     db.execute.side_effect = [
         MagicMock(),  # advisory lock
@@ -115,6 +116,7 @@ def test_remove_rule_bookkeep_drafts_unlinks_invoices_and_rejects_posted_or_unex
 
     # Case 1: rejects posted rule_bookkeep journal
     db_posted = MagicMock()
+    db_posted.scalar.return_value = None  # no archive cutover
     monkeypatch.setattr(
         historical_backfill,
         "inspect_rule_bookkeep_drafts",
@@ -133,6 +135,7 @@ def test_remove_rule_bookkeep_drafts_unlinks_invoices_and_rejects_posted_or_unex
 
     # Case 2: rejects unexpected non-invoice/bank FK reference
     db_fk = MagicMock()
+    db_fk.scalar.return_value = None  # no archive cutover
     monkeypatch.setattr(
         historical_backfill,
         "inspect_rule_bookkeep_drafts",
@@ -151,6 +154,7 @@ def test_remove_rule_bookkeep_drafts_unlinks_invoices_and_rejects_posted_or_unex
 
     # Case 3: succeeds when invoices.journal_entry_id and bank_transactions.journal_entry_id reference drafts
     db_ok = MagicMock()
+    db_ok.scalar.return_value = None  # no archive cutover
     monkeypatch.setattr(
         historical_backfill,
         "inspect_rule_bookkeep_drafts",
