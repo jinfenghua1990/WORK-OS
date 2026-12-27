@@ -1379,6 +1379,8 @@ def create_invoice(
             raise AppError("INVALID_TAX_RATE", f"第 {idx} 行税率超出 [0, 1] 范围", status_code=400)
         excl = quantize_money(ln.amount_excl_tax, minor_unit=orig_minor, field_name="amount_excl_tax")
         tax = quantize_money(ln.tax_amount, minor_unit=orig_minor, field_name="tax_amount")
+        if import_context is None and ln.tax_treatment in ("zero_rate", "exempt", "non_taxable") and tax != zero:
+            raise AppError("ZERO_TAX_MUST_BE_ZERO", f"第 {idx} 行免税/不征税/零税率明细税额必须为 0.00", status_code=422)
         line_total = quantize_money(excl + tax, minor_unit=orig_minor)
         tot_excl += excl
         tot_tax += tax

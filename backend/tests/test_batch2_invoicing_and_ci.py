@@ -254,14 +254,25 @@ def test_m8_mark_contract_invoiced_works_and_guards_buyer():
 
 def test_h11_and_m33_ci_workflow_gates():
     root = Path(__file__).resolve().parents[2]
-    deploy_yml = (root / ".github" / "workflows" / "deploy-cloud-run.yml").read_text(encoding="utf-8")
-    full_reg_yml = (root / ".github" / "workflows" / "full-regression.yml").read_text(encoding="utf-8")
-    tax_mig_yml = (root / ".github" / "workflows" / "tax-schema-migration.yml").read_text(encoding="utf-8")
+    workflows = root / ".github" / "workflows"
+    deploy_yml = (workflows / "deploy-cloud-run.yml").read_text(encoding="utf-8")
+    full_reg_yml = (workflows / "full-regression.yml").read_text(encoding="utf-8")
+    daily_sync_yml = (workflows / "daily-lemon-invoice-sync.yml").read_text(encoding="utf-8")
+    e2e_live_yml = (workflows / "e2e-live-menus.yml").read_text(encoding="utf-8")
+    mig_yml = (workflows / "lemon-ledger-migration.yml").read_text(encoding="utf-8")
 
     assert "workflow_call:" in full_reg_yml
     assert "uses: ./.github/workflows/full-regression.yml" in deploy_yml
     assert "needs: [verify, full-regression]" in deploy_yml
 
-    assert "push:" not in tax_mig_yml
-    assert "workflow_dispatch:" in tax_mig_yml
-    assert "group: work-os-production" in tax_mig_yml
+    # Obsolete / ungated workflows must stay removed
+    assert not (workflows / "tax-schema-migration.yml").exists()
+    assert not (workflows / "sync-neon-users.yml").exists()
+    assert not (workflows / "deploy-cx23.yml").exists()
+
+    # Production concurrency & branch guards
+    assert "group: work-os-production" in daily_sync_yml
+    assert "github.ref == 'refs/heads/main'" in daily_sync_yml
+    assert "inputs.base_url" not in e2e_live_yml
+    assert "github.ref == 'refs/heads/main'" in e2e_live_yml
+    assert "upload-artifact" not in mig_yml

@@ -6,7 +6,12 @@ import { l1Api } from "../../shared/api/l1";
 import { copyAndOpenLemonRedRush } from "../../shared/utils/quickInvoice";
 
 const ENTITY_ID = 1;
-const EXTRAS_STORAGE_KEY = "workos_lemon_invoice_extras_v1";
+const EXTRAS_STORAGE_KEY_PREFIX = "workos_lemon_invoice_extras_v2:";
+const LEGACY_EXTRAS_STORAGE_KEY = "workos_lemon_invoice_extras_v1";
+
+function extrasStorageKey(userId: number | string): string {
+  return `${EXTRAS_STORAGE_KEY_PREFIX}${userId}`;
+}
 
 type RedInvoiceRow = {
   id: number;
@@ -457,9 +462,9 @@ export function ItemCatalogPanel({
   );
 }
 
-function loadExtras(): ExtraTemplate[] {
+function loadExtras(userId: number | string): ExtraTemplate[] {
   try {
-    const raw = window.localStorage.getItem(EXTRAS_STORAGE_KEY);
+    const raw = window.localStorage.getItem(extrasStorageKey(userId));
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed : [];
@@ -468,15 +473,16 @@ function loadExtras(): ExtraTemplate[] {
   }
 }
 
-export function ExtraTemplatesPanel({ onApplyRemark }: { onApplyRemark: (text: string) => void }) {
-  const [list, setList] = useState<ExtraTemplate[]>(loadExtras);
+export function ExtraTemplatesPanel({ userId, onApplyRemark }: { userId: number | string; onApplyRemark: (text: string) => void }) {
+  const [list, setList] = useState<ExtraTemplate[]>(() => loadExtras(userId));
   const [title, setTitle] = useState("");
   const [content, setContent] = useState("");
 
   const persist = (next: ExtraTemplate[]) => {
     setList(next);
     try {
-      window.localStorage.setItem(EXTRAS_STORAGE_KEY, JSON.stringify(next));
+      window.localStorage.setItem(extrasStorageKey(userId), JSON.stringify(next));
+      window.localStorage.removeItem(LEGACY_EXTRAS_STORAGE_KEY);
     } catch {
       // ignore storage quota errors
     }

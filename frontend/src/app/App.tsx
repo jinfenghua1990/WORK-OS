@@ -755,6 +755,26 @@ export default function App({ initialUser }: { initialUser: UserProfile | null }
   }, [user]);
 
   function changeUser(next: UserProfile | null) {
+    if (!next) {
+      try {
+        const prevId = user?.id;
+        const keysToRemove: string[] = [
+          "workos_lemon_invoice_contacts_v1",
+          "workos_lemon_invoice_drafts_v1",
+          "workos_lemon_invoice_extras_v1",
+        ];
+        if (prevId !== undefined) {
+          keysToRemove.push(
+            `workos_lemon_invoice_contacts_v2:${prevId}`,
+            `workos_lemon_invoice_drafts_v2:${prevId}`,
+            `workos_lemon_invoice_extras_v2:${prevId}`,
+          );
+        }
+        for (const k of keysToRemove) window.localStorage.removeItem(k);
+      } catch {
+        // ignore storage errors on logout
+      }
+    }
     setUser(next);
     if (typeof BroadcastChannel !== "undefined") {
       const channel = new BroadcastChannel("workos.auth");

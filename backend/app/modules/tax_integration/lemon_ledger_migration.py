@@ -411,7 +411,7 @@ def reconcile_all_periods(
             JOIN journal_lines jl ON jl.entry_id = je.id
             JOIN accounts a ON a.id = jl.account_id
             WHERE je.entity_id = :eid
-              AND je.status = 'posted'
+              AND je.status IN ('posted', 'reversed')
               AND je.period_ym <= :through_p
             GROUP BY je.period_ym, a.code
             ORDER BY je.period_ym, a.code

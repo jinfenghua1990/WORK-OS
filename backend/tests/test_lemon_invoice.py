@@ -25,7 +25,7 @@ def _fake_cfg(**overrides):
 
 
 def _fake_entity():
-    return types.SimpleNamespace(id=1, name="浙江柴本网络科技有限公司")
+    return types.SimpleNamespace(id=1, name="浙江柴本网络科技有限公司", tax_id="91331021MA2HJK362B")
 
 
 def _fake_user():
@@ -172,6 +172,7 @@ class LemonInvoiceTests(unittest.TestCase):
                 attempt_holder["log"] = SimpleNamespace(after_snapshot=kw.get("after_snapshot"))
 
         db.execute.side_effect = [
+            MagicMock(scalar_one_or_none=MagicMock(side_effect=lambda: preview_snap_holder["log"])),
             MagicMock(scalar_one_or_none=MagicMock(side_effect=lambda: preview_snap_holder["log"])),
             MagicMock(scalar_one_or_none=MagicMock(side_effect=lambda: attempt_holder["log"])),
         ]

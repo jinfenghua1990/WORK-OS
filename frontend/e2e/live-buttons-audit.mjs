@@ -2,6 +2,24 @@ import fs from "node:fs";
 import { chromium } from "playwright";
 
 const BASE_URL = (process.env.WORKOS_BASE_URL || "https://work-os.alsvidbike.com").replace(/\/+$/, "");
+const ALLOWED_ORIGINS = new Set([
+  "https://work-os.alsvidbike.com",
+  "http://127.0.0.1:8086",
+  "http://127.0.0.1:18086",
+  "http://localhost:8086",
+  "http://localhost:18086",
+]);
+let parsedOrigin = "";
+try {
+  parsedOrigin = new URL(BASE_URL).origin;
+} catch {
+  console.error(`Invalid WORKOS_BASE_URL: ${BASE_URL}`);
+  process.exit(1);
+}
+if (!ALLOWED_ORIGINS.has(parsedOrigin)) {
+  console.error(`Refusing to send E2E credentials to untrusted origin: ${parsedOrigin}`);
+  process.exit(1);
+}
 const USERNAME = process.env.WORKOS_E2E_USERNAME || "";
 const PASSWORD = process.env.WORKOS_E2E_PASSWORD || "";
 

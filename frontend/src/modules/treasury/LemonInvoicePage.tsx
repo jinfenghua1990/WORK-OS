@@ -89,11 +89,16 @@ type SavedBuyerContact = {
   phone?: string;
 };
 
-const CONTACTS_STORAGE_KEY = "workos_lemon_invoice_contacts_v1";
+const CONTACTS_STORAGE_KEY_PREFIX = "workos_lemon_invoice_contacts_v2:";
+const LEGACY_CONTACTS_STORAGE_KEY = "workos_lemon_invoice_contacts_v1";
 
-function loadBuyerContacts(): Record<string, SavedBuyerContact> {
+function contactsStorageKey(userId: number | string): string {
+  return `${CONTACTS_STORAGE_KEY_PREFIX}${userId}`;
+}
+
+function loadBuyerContacts(userId: number | string): Record<string, SavedBuyerContact> {
   try {
-    const raw = window.localStorage.getItem(CONTACTS_STORAGE_KEY);
+    const raw = window.localStorage.getItem(contactsStorageKey(userId));
     if (!raw) return {};
     const parsed = JSON.parse(raw);
     return parsed && typeof parsed === "object" ? parsed : {};
@@ -102,12 +107,12 @@ function loadBuyerContacts(): Record<string, SavedBuyerContact> {
   }
 }
 
-function saveBuyerContact(buyerName: string, contact: SavedBuyerContact): void {
+function saveBuyerContact(userId: number | string, buyerName: string, contact: SavedBuyerContact): void {
   const key = buyerName.trim();
   if (!key) return;
   if (!contact.taxId && !contact.receiverName && !contact.email && !contact.phone) return;
   try {
-    const map = loadBuyerContacts();
+    const map = loadBuyerContacts(userId);
     const prev = map[key] || {};
     map[key] = {
       taxId: contact.taxId?.trim() || prev.taxId || "",
@@ -116,7 +121,8 @@ function saveBuyerContact(buyerName: string, contact: SavedBuyerContact): void {
       email: contact.email?.trim() || prev.email || "",
       phone: contact.phone?.trim() || prev.phone || "",
     };
-    window.localStorage.setItem(CONTACTS_STORAGE_KEY, JSON.stringify(map));
+    window.localStorage.setItem(contactsStorageKey(userId), JSON.stringify(map));
+    window.localStorage.removeItem(LEGACY_CONTACTS_STORAGE_KEY);
   } catch {
     // ignore storage quota errors
   }
@@ -222,7 +228,12 @@ type IssueResultState = {
 };
 
 const ENTITY_ID = 1;
-const DRAFTS_STORAGE_KEY = "workos_lemon_invoice_drafts_v1";
+const DRAFTS_STORAGE_KEY_PREFIX = "workos_lemon_invoice_drafts_v2:";
+const LEGACY_DRAFTS_STORAGE_KEY = "workos_lemon_invoice_drafts_v1";
+
+function draftsStorageKey(userId: number | string): string {
+  return `${DRAFTS_STORAGE_KEY_PREFIX}${userId}`;
+}
 
 const TAX_RATE_OPTIONS: { value: number; label: string; rate: number; text: string }[] = [
   { value: 1, label: "13%", rate: 0.13, text: "13%" },
@@ -345,9 +356,9 @@ function defaultItemBySource(source: string): { itemName: string; taxRateType: n
   return { itemName: "*现代服务*服务费", taxRateType: 3 };
 }
 
-function loadSavedDrafts(): InvoiceDraftRecord[] {
+function loadSavedDrafts(userId: number | string): InvoiceDraftRecord[] {
   try {
-    const raw = window.localStorage.getItem(DRAFTS_STORAGE_KEY);
+    const raw = window.localStorage.getItem(draftsStorageKey(userId));
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed : [];
@@ -356,9 +367,10 @@ function loadSavedDrafts(): InvoiceDraftRecord[] {
   }
 }
 
-function persistDrafts(list: InvoiceDraftRecord[]): void {
+function persistDrafts(userId: number | string, list: InvoiceDraftRecord[]): void {
   try {
-    window.localStorage.setItem(DRAFTS_STORAGE_KEY, JSON.stringify(list));
+    window.localStorage.setItem(draftsStorageKey(userId), JSON.stringify(list));
+    window.localStorage.removeItem(LEGACY_DRAFTS_STORAGE_KEY);
   } catch {
     // ignore storage quota errors
   }
@@ -444,6 +456,8 @@ export default function LemonInvoicePage({
   const [selectedContractId, setSelectedContractId] = useState<number | undefined>(undefined);
   const selectedContractRef = useRef<ContractOption | null>(null);
   const syncedContractInvoiceRef = useRef<string>("");
+  const buyerRef = useRef<string>("");
+  buyerRef.current = buyer;
 
   const loadContracts = useCallback(async () => {
     try {
@@ -475,7 +489,7 @@ export default function LemonInvoicePage({
   const [localPreview, setLocalPreview] = useState<InvoiceDraftRecord | null>(null);
   const [remotePreview, setRemotePreview] = useState<RemotePreviewState | null>(null);
   const [flowId, setFlowId] = useState<string>("");
-  const [savedDrafts, setSavedDrafts] = useState<InvoiceDraftRecord[]>(() => loadSavedDrafts());
+  const [savedDrafts, setSavedDrafts] = useState<InvoiceDraftRecord[]>(() => loadSavedDrafts(currentUser.id));
 
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [confirmInput, setConfirmInput] = useState("");
@@ -534,7 +548,7 @@ export default function LemonInvoicePage({
     const qPhone = qs.get("phone")?.trim() || "";
     if (!qContract && !qBuyer && !qTaxId && !qTotal && !qSource && !qItemName && !qRemark && !qInvoiceType && !qReceiverName && !qEmail && !qPhone) return;
 
-    const savedContact = qBuyer ? loadBuyerContacts()[qBuyer] : undefined;
+    const savedContact = qBuyer ? loadBuyerContacts(currentUser.id)[qBuyer] : undefined;
     if (qInvoiceType === "0" || qInvoiceType === "1") {
       const t = Number(qInvoiceType) as InvoiceType;
       setInvoiceType(t);
@@ -702,9 +716,13 @@ export default function LemonInvoicePage({
     buyer_name: buyer.trim(),
     buyer_tax_id: taxId.trim(),
     customer_id: customerId,
+    contract_no: contract.trim(),
+    receiver_name: receiverName.trim(),
     delivery_email: deliveryEmail.trim(),
     delivery_phone: deliveryPhone.trim(),
     remark: remark.trim(),
+    payee: payee.trim(),
+    reviewer: reviewer.trim(),
     issuer: issuer.trim() || defaultIssuer,
     giving_up_reason: needsSmallScaleReason ? givingUpReason ?? null : null,
     flow_id: flowId,
@@ -795,7 +813,7 @@ export default function LemonInvoicePage({
         const bName = c.customerName || c.name || kw;
         const bTax = c.taxNo || c.uscic || "";
         const contact = extractContactFromCandidate(c);
-        const cached = loadBuyerContacts()[bName];
+        const cached = loadBuyerContacts(currentUser.id)[bName];
         setBuyer(bName);
         setTaxId(bTax || cached?.taxId || "");
         setCustomerId(String(c.customerId || c.id || ""));
@@ -806,7 +824,7 @@ export default function LemonInvoicePage({
         if (nextRecv) setReceiverName(nextRecv);
         if (nextEmail) setDeliveryEmail(nextEmail);
         if (nextPhone) setDeliveryPhone(nextPhone);
-        saveBuyerContact(bName, { taxId: bTax, buyerType: c.type === 1 ? 1 : 2, receiverName: nextRecv, email: nextEmail, phone: nextPhone });
+        saveBuyerContact(currentUser.id, bName, { taxId: bTax, buyerType: c.type === 1 ? 1 : 2, receiverName: nextRecv, email: nextEmail, phone: nextPhone });
         setNotice(
           nextEmail || nextPhone
             ? `已匹配购方「${bName}」，并自动填入接收信息（${[nextRecv, nextEmail, nextPhone].filter(Boolean).join(" / ")}）。`
@@ -891,7 +909,7 @@ export default function LemonInvoicePage({
     if(batchError){setFormError(batchError);return null;}
     const snap = buildLocalSnapshot(true);
     if (!snap) return null;
-    saveBuyerContact(snap.buyer, {
+    saveBuyerContact(currentUser.id, snap.buyer, {
       taxId: snap.taxId,
       buyerType: snap.buyerType,
       receiverName: snap.receiverName,
@@ -991,10 +1009,10 @@ export default function LemonInvoicePage({
         const picked = selectedContractRef.current;
         const syncKey = `${picked?.id || ""}:${res.digitalInvoiceCode || res.invoiceId}`;
         if (picked && syncedContractInvoiceRef.current !== syncKey) {
-          const currentBuyer = buyer.trim();
-          if (picked.party_name && currentBuyer && picked.party_name.trim() !== currentBuyer) {
+          const currentBuyer = buyerRef.current.trim();
+          if (picked.party_name && (!currentBuyer || picked.party_name.trim() !== currentBuyer)) {
             setNotice(
-              `发票已开具成功，但当前购方「${currentBuyer}」与所选合同甲方「${picked.party_name}」不一致，已跳过自动标记合同，请人工核对。`
+              `发票已开具成功，但当前购方「${currentBuyer || "未填"}」与所选合同甲方「${picked.party_name}」不一致，已跳过自动标记合同，请人工核对。`
             );
           } else {
             try {
@@ -1062,7 +1080,7 @@ export default function LemonInvoicePage({
     if(batch||missingBatch){setFormError("批量开票方案已保存在本标签页，请从销售单继续处理");return;}
     const snap = buildLocalSnapshot(false);
     if (!snap) return;
-    saveBuyerContact(snap.buyer, {
+    saveBuyerContact(currentUser.id, snap.buyer, {
       taxId: snap.taxId,
       buyerType: snap.buyerType,
       receiverName: snap.receiverName,
@@ -1071,7 +1089,7 @@ export default function LemonInvoicePage({
     });
     const next = [snap, ...savedDrafts].slice(0, 50);
     setSavedDrafts(next);
-    persistDrafts(next);
+    persistDrafts(currentUser.id, next);
     setNotice("已保存至本地「开票草稿」。");
   };
 
@@ -1107,7 +1125,7 @@ export default function LemonInvoicePage({
   const handleDeleteDraft = (id: string) => {
     const next = savedDrafts.filter((d) => d.id !== id);
     setSavedDrafts(next);
-    persistDrafts(next);
+    persistDrafts(currentUser.id, next);
   };
 
   const moreMenuItems: MenuProps["items"] = [
@@ -1458,7 +1476,7 @@ export default function LemonInvoicePage({
                           const nextVal = e.target.value;
                           setBuyer(nextVal);
                           setCustomerId("");
-                          const hit = loadBuyerContacts()[nextVal.trim()];
+                          const hit = loadBuyerContacts(currentUser.id)[nextVal.trim()];
                           if (hit) {
                             if (!taxId && hit.taxId) setTaxId(hit.taxId);
                             if (!receiverName && hit.receiverName) setReceiverName(hit.receiverName);
@@ -1513,7 +1531,7 @@ export default function LemonInvoicePage({
                                 const bName = c.customerName || c.name || buyer;
                                 const bTax = c.taxNo || c.uscic || "";
                                 const contact = extractContactFromCandidate(c);
-                                const cached = loadBuyerContacts()[bName];
+                                const cached = loadBuyerContacts(currentUser.id)[bName];
                                 setBuyer(bName);
                                 setTaxId(bTax || cached?.taxId || "");
                                 setCustomerId(String(c.customerId || c.id || ""));
@@ -1524,7 +1542,7 @@ export default function LemonInvoicePage({
                                 if (nextRecv) setReceiverName(nextRecv);
                                 if (nextEmail) setDeliveryEmail(nextEmail);
                                 if (nextPhone) setDeliveryPhone(nextPhone);
-                                saveBuyerContact(bName, { taxId: bTax, buyerType: c.type === 1 ? 1 : 2, receiverName: nextRecv, email: nextEmail, phone: nextPhone });
+                                saveBuyerContact(currentUser.id, bName, { taxId: bTax, buyerType: c.type === 1 ? 1 : 2, receiverName: nextRecv, email: nextEmail, phone: nextPhone });
                                 invalidatePreview();
                               }}
                             />
@@ -1952,11 +1970,11 @@ export default function LemonInvoicePage({
                       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 12 }}>
                         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                           <label style={{ fontSize: 12, color: "#374151", whiteSpace: "nowrap" }}>收款人：</label>
-                          <Input size="small" placeholder="请输入" value={payee} onChange={(e) => setPayee(e.target.value)} />
+                          <Input size="small" placeholder="请输入" value={payee} onChange={(e) => { setPayee(e.target.value); invalidatePreview(); }} />
                         </div>
                         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                           <label style={{ fontSize: 12, color: "#374151", whiteSpace: "nowrap" }}>复核人：</label>
-                          <Input size="small" placeholder="请输入" value={reviewer} onChange={(e) => setReviewer(e.target.value)} />
+                          <Input size="small" placeholder="请输入" value={reviewer} onChange={(e) => { setReviewer(e.target.value); invalidatePreview(); }} />
                         </div>
                         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                           <label style={{ fontSize: 12, color: "#374151", whiteSpace: "nowrap" }}>开票人：</label>
@@ -1981,7 +1999,10 @@ export default function LemonInvoicePage({
                           maxLength={60}
                           placeholder="请输入"
                           value={receiverName}
-                          onChange={(e) => setReceiverName(e.target.value)}
+                          onChange={(e) => {
+                            setReceiverName(e.target.value);
+                            invalidatePreview();
+                          }}
                         />
                       </div>
                       <div style={{ display: "grid", gridTemplateColumns: "88px 1fr", gap: 8, alignItems: "center" }}>
@@ -2087,6 +2108,7 @@ export default function LemonInvoicePage({
             label: "附加信息",
             children: (
               <ExtraTemplatesPanel
+                userId={currentUser.id}
                 onApplyRemark={(text) => {
                   if (standalone) {
                     const qs = new URLSearchParams({ remark: text });

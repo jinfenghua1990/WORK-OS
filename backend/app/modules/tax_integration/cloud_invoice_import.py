@@ -184,6 +184,37 @@ def classify_raw_invoices(db, entity, direction, period_id, headers, all_entries
             digest = hashlib.sha256(encoded(snapshot)).hexdigest()
         except AppError as exc:
             if existing is not None:
+                is_cloud_void = raw_status.strip() in ("作废", "已作废")
+                if is_cloud_void and existing.tax_status == "void":
+                    counts["duplicate"] += 1
+                    items.append({
+                        "invoice_no": no,
+                        "issue_date": raw_date,
+                        "counterparty_name": raw_partner,
+                        "cloud_total": raw_total,
+                        "local_total": str(existing.total_amount),
+                        "cloud_status": raw_status,
+                        "classification": "duplicate",
+                        "reason": "本地与云端均已标记作废，自动跳过",
+                        "existing_id": existing.id,
+                        "digest": None,
+                    })
+                    continue
+                if is_cloud_void and existing.tax_status != "void":
+                    counts["mismatch"] += 1
+                    items.append({
+                        "invoice_no": no,
+                        "issue_date": raw_date,
+                        "counterparty_name": raw_partner,
+                        "cloud_total": raw_total,
+                        "local_total": str(existing.total_amount),
+                        "cloud_status": raw_status,
+                        "classification": "mismatch",
+                        "reason": f"云端发票已作废，本地台账状态为 {existing.tax_status}，禁止静默覆盖，请人工核对后在台账确认作废",
+                        "existing_id": existing.id,
+                        "digest": None,
+                    })
+                    continue
                 counts["mismatch"] += 1
                 items.append({
                     "invoice_no": no,
@@ -401,7 +432,8 @@ def confirm_batch(
             currency_code="CNY", exchange_rate="1", lines=snapshot["lines"],
             remark="柠檬云财务批量同步导入，原始发票文件待补充",
         )
-        inv = treasury.create_invoice(db, direction=direction, payload=payload, actor=actor, commit=False)
+        import_ctx = (entity, 2, {"CNY": 2})
+        inv = treasury.create_invoice(db, direction=direction, payload=payload, actor=actor, commit=False, import_context=import_ctx)
         inv.source_system = "ningmengyun_acc"
         db.add(EvidenceLink(
             evidence_file_id=ef.id, target_type="invoice", target_id=str(inv.id),

@@ -32,7 +32,7 @@ on:
         type: boolean
 
 concurrency:
-  group: daily-lemon-invoice-sync
+  group: work-os-production
   cancel-in-progress: false
 
 permissions:
@@ -41,6 +41,7 @@ permissions:
 
 jobs:
   sync-invoices:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     environment: production
     timeout-minutes: 60

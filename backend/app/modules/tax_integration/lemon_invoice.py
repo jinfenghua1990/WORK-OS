@@ -20,7 +20,7 @@ import os
 import re
 import subprocess
 import sys
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any
@@ -31,7 +31,7 @@ from sqlalchemy.orm import Session
 from app.core.cache import get_or_set
 from app.core.config import get_settings
 from app.core.errors import AppError
-from app.modules.foundation.models import AuditLog
+from app.modules.foundation.models import AuditLog, Entity
 from app.modules.foundation.service import write_audit_log
 from app.modules.treasury.models import Invoice
 from . import lemon_cloud_bootstrap, lemon_read
@@ -476,7 +476,13 @@ def _ensure_invoice_context(cfg, entity) -> dict[str, Any]:
             status_code=409,
         )
     expected_tax_id = str(getattr(entity, "tax_id", "") or "").strip()
-    if expected_tax_id and seller_uscic.upper() != expected_tax_id.upper():
+    if not expected_tax_id:
+        raise AppError(
+            "ENTITY_TAX_ID_REQUIRED",
+            "当前经营主体主数据尚未配置统一社会信用代码/纳税人识别号，已拒绝云端开票操作",
+            status_code=422,
+        )
+    if seller_uscic.upper() != expected_tax_id.upper():
         raise AppError(
             "LEMON_INVOICE_SELLER_TAXID_MISMATCH",
             f"柠檬云销方税号「{seller_uscic}」与主体主数据税号不一致，已拒绝开票",
@@ -740,9 +746,12 @@ def build_lemon_invoice_payload(
             "showAddressAndPhoneInRemark": False,
         },
         "remark": {
-            "info": str(req.get("remark") or ""),
-            "receiver": "",
-            "auditor": "",
+            "info": (
+                str(req.get("remark") or "").strip()
+                or (f"业务单号：{str(req.get('contract_no') or '').strip()}" if str(req.get("contract_no") or "").strip() else "")
+            ),
+            "receiver": str(req.get("payee") or "").strip(),
+            "auditor": str(req.get("reviewer") or "").strip(),
         },
         "operator": {
             "name": str(req.get("issuer") or ""),
@@ -752,7 +761,7 @@ def build_lemon_invoice_payload(
             "uscic": "",
         },
         "recipient": {
-            "name": None,
+            "name": str(req.get("receiver_name") or "").strip() or None,
             "email": str(req.get("delivery_email") or "").strip() or None,
             "phoneNumber": str(req.get("delivery_phone") or "").strip() or None,
         },
@@ -899,6 +908,8 @@ def _canonical_invoice_hash(entity_id: int, seller_uscic: str, invoice_obj: dict
         "totalTaxAmount": invoice_obj.get("totalTaxAmount"),
         "totalAmountWithTax": invoice_obj.get("totalAmountWithTax"),
         "remark": invoice_obj.get("remark") or "",
+        "operator": invoice_obj.get("operator") or {},
+        "recipient": invoice_obj.get("recipient") or {},
     }
     raw = json.dumps(canonical, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
@@ -980,6 +991,60 @@ def create_remote_preview(
             _restore_acc_context_if_configured(cfg)
 
 
+PREVIEW_TTL = timedelta(hours=2)
+VALID_ISSUE_CONFIRMATIONS = ("确认开票", "已完成认证，重新开票")
+
+
+def _verify_preview_snapshot(
+    db: Session,
+    entity,
+    seller: dict[str, Any],
+    batch_id: str,
+    payload_hash: str,
+    user,
+) -> dict[str, Any]:
+    preview_log = db.execute(
+        select(AuditLog)
+        .where(
+            AuditLog.action == "lemon_invoice_preview",
+            AuditLog.resource_type == "lemon_invoice_preview",
+            AuditLog.resource_id == batch_id,
+        )
+        .order_by(AuditLog.id.desc())
+        .limit(1)
+    ).scalar_one_or_none()
+    preview_snap = (preview_log.after_snapshot or {}) if preview_log else {}
+    if (
+        not preview_log
+        or int(preview_snap.get("entity_id") or 0) != int(entity.id)
+        or str(preview_snap.get("seller_uscic") or "").strip().upper() != seller["uscic"].strip().upper()
+        or str(preview_snap.get("payload_hash") or "") != payload_hash
+    ):
+        raise AppError(
+            "PREVIEW_SNAPSHOT_MISMATCH",
+            "开票内容与最新预览快照不一致或预览已失效，请重新生成预览并确认后再提交",
+            status_code=409,
+        )
+    preview_actor_id = getattr(preview_log, "actor_user_id", None)
+    user_id = getattr(user, "id", None)
+    if preview_actor_id is not None and user_id is not None and int(preview_actor_id) != int(user_id):
+        raise AppError(
+            "PREVIEW_ACTOR_MISMATCH",
+            "当前操作人与生成预览的操作人不一致，请由本人重新生成预览后再提交",
+            status_code=409,
+        )
+    created_at = getattr(preview_log, "created_at", None)
+    if isinstance(created_at, datetime):
+        ts = created_at if created_at.tzinfo is not None else created_at.replace(tzinfo=timezone.utc)
+        if datetime.now(timezone.utc) - ts > PREVIEW_TTL:
+            raise AppError(
+                "PREVIEW_EXPIRED",
+                "发票预览已超过 2 小时有效期，请重新点击「发票预览」核对后再提交",
+                status_code=409,
+            )
+    return preview_snap
+
+
 def save_remote_draft(entity, req: dict[str, Any], user, db: Session) -> dict[str, Any]:
     cfg = get_settings()
     batch_id = str(req.get("batch_id") or "").strip()
@@ -989,6 +1054,8 @@ def save_remote_draft(entity, req: dict[str, Any], user, db: Session) -> dict[st
         try:
             seller = _ensure_invoice_context(cfg, entity)
             invoice_obj, validation_ctx = build_lemon_invoice_payload(seller, req)
+            payload_hash = _canonical_invoice_hash(int(entity.id), seller["uscic"], invoice_obj)
+            _verify_preview_snapshot(db, entity, seller, batch_id, payload_hash, user)
             body: dict[str, Any] = {
                 "batchId": batch_id,
                 "invoice": invoice_obj,
@@ -1014,6 +1081,7 @@ def save_remote_draft(entity, req: dict[str, Any], user, db: Session) -> dict[st
                 resource_id=batch_id,
                 after_snapshot={
                     "entity_id": int(entity.id),
+                    "payload_hash": payload_hash,
                     "buyer": invoice_obj["buyer"]["name"],
                     "total_gross": invoice_obj["totalAmountWithTax"],
                     "ok": ok,
@@ -1034,8 +1102,8 @@ def issue_formal_invoice(entity, req: dict[str, Any], user, db: Session) -> dict
     confirmation_text = str(req.get("confirmation_text") or "").strip()
     if not batch_id:
         raise AppError("BATCH_ID_REQUIRED", "缺少最新预览返回的 batchId，请先生成预览", status_code=422)
-    if not confirmation_text:
-        raise AppError("CONFIRMATION_REQUIRED", "必须提供用户确认原文后才可提交正式开票", status_code=422)
+    if not confirmation_text or not any(tok in confirmation_text for tok in VALID_ISSUE_CONFIRMATIONS):
+        raise AppError("CONFIRMATION_REQUIRED", "必须输入「确认开票」确认指令后才可提交正式开票", status_code=422)
 
     api_key_last_four = _resolve_api_key_last_four(cfg, req.get("api_key_last_four"))
     provided_idem = str(req.get("idempotency_key") or "").strip()
@@ -1046,31 +1114,13 @@ def issue_formal_invoice(entity, req: dict[str, Any], user, db: Session) -> dict
             invoice_obj, validation_ctx = build_lemon_invoice_payload(seller, req)
             payload_hash = _canonical_invoice_hash(int(entity.id), seller["uscic"], invoice_obj)
 
-            # H-3: Require server-persisted preview snapshot matching this exact batchId & payload hash
-            preview_log = db.execute(
-                select(AuditLog)
-                .where(
-                    AuditLog.action == "lemon_invoice_preview",
-                    AuditLog.resource_type == "lemon_invoice_preview",
-                    AuditLog.resource_id == batch_id,
-                )
-                .order_by(AuditLog.id.desc())
-                .limit(1)
-            ).scalar_one_or_none()
-            preview_snap = (preview_log.after_snapshot or {}) if preview_log else {}
-            if (
-                not preview_log
-                or int(preview_snap.get("entity_id") or 0) != int(entity.id)
-                or str(preview_snap.get("seller_uscic") or "").strip().upper() != seller["uscic"].strip().upper()
-                or str(preview_snap.get("payload_hash") or "") != payload_hash
-            ):
-                raise AppError(
-                    "PREVIEW_SNAPSHOT_MISMATCH",
-                    "开票内容与最新预览快照不一致或预览已失效，请重新生成预览并确认后再提交",
-                    status_code=409,
-                )
+            # H-3: Require server-persisted preview snapshot matching this exact batchId, payload hash, actor & TTL
+            preview_snap = _verify_preview_snapshot(db, entity, seller, batch_id, payload_hash, user)
 
-            # H-2: Persist idempotency attempt BEFORE invoking provider so timeout/retry reuses the exact same key
+            # H-2: Acquire cross-instance DB row lock on Entity (when real ORM Session) BEFORE checking/writing attempt
+            if isinstance(db, Session):
+                db.execute(select(Entity.id).where(Entity.id == int(entity.id)).with_for_update()).scalar_one_or_none()
+
             from app.modules.coffee import billing
             ids = req.get("sales_order_ids", [])
             if ids != preview_snap.get("sales_order_ids", []):
@@ -1095,6 +1145,28 @@ def issue_formal_invoice(entity, req: dict[str, Any], user, db: Session) -> dict
                         "该预览批次已记录提交尝试，请复用原幂等键重试或重新生成预览",
                         status_code=409,
                     )
+                if isinstance(db, Session):
+                    prior_issue = db.execute(
+                        select(AuditLog)
+                        .where(
+                            AuditLog.action == "lemon_invoice_issue",
+                            AuditLog.resource_type == "lemon_invoice",
+                        )
+                        .order_by(AuditLog.id.desc())
+                        .limit(20)
+                    ).scalars().all()
+                    for plog in prior_issue:
+                        psnap = plog.after_snapshot or {}
+                        if psnap.get("sales_attempt") == attempt_resource_id and psnap.get("outcome") == "submitted" and psnap.get("invoice_id"):
+                            return {
+                                "outcome": "submitted",
+                                "eiscid": seller["eiscid"],
+                                "invoiceId": str(psnap["invoice_id"]),
+                                "idempotencyKey": persisted_idem,
+                                "authLink": None,
+                                "validationFailureType": None,
+                                "message": "该批次开票请求已受理，已复用既有开票记录查询结果",
+                            }
                 idem_key = persisted_idem
             else:
                 if provided_idem:

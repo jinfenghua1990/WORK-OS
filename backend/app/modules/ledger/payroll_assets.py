@@ -47,6 +47,8 @@ def get_payroll_overview(db: Session, entity_id: int = 1) -> dict[str, Any]:
                    je.entry_date,
                    je.entry_no,
                    je.status,
+                   je.entry_type,
+                   je.reverses_entry_id,
                    je.description,
                    a.code,
                    a.name AS account_name,
@@ -99,25 +101,31 @@ def get_payroll_overview(db: Session, entity_id: int = 1) -> dict[str, Any]:
             seen_voucher_in_month.add((p, eid))
             monthly[p]["voucher_count"] = int(monthly[p]["voucher_count"]) + 1
 
+        desc = str(r["description"] or "")
+        is_reversal = str(r.get("entry_type") or "") == "reversal" or r.get("reverses_entry_id") is not None
+
         if code == "5602001":
-            if d > ZERO and "结转损益" not in str(r["description"] or ""):
-                monthly[p]["salary_accrued"] = _dec(monthly[p]["salary_accrued"]) + d
+            if "结转损益" not in desc:
+                monthly[p]["salary_accrued"] = _dec(monthly[p]["salary_accrued"]) + (d - c)
         elif code == "5602020":
-            if d > ZERO and "结转损益" not in str(r["description"] or ""):
-                monthly[p]["social_unit_accrued"] = _dec(monthly[p]["social_unit_accrued"]) + d
+            if "结转损益" not in desc:
+                monthly[p]["social_unit_accrued"] = _dec(monthly[p]["social_unit_accrued"]) + (d - c)
         elif code == "2211001":
-            monthly[p]["salary_paid"] = _dec(monthly[p]["salary_paid"]) + d
+            if status != "reversed" and not is_reversal:
+                monthly[p]["salary_paid"] = _dec(monthly[p]["salary_paid"]) + d
             if status in REPORTABLE_JOURNAL_STATUSES:
                 bal_2211001 += c - d
         elif code == "2211002":
-            monthly[p]["social_paid_total"] = _dec(monthly[p]["social_paid_total"]) + d
+            if status != "reversed" and not is_reversal:
+                monthly[p]["social_paid_total"] = _dec(monthly[p]["social_paid_total"]) + d
             if status in REPORTABLE_JOURNAL_STATUSES:
                 bal_2211002 += c - d
         elif code == "2211003":
             monthly[p]["union_fee_accrued"] = _dec(monthly[p]["union_fee_accrued"]) + c - d
         elif code == "1221005":
-            monthly[p]["social_personal_deducted"] = _dec(monthly[p]["social_personal_deducted"]) + c
-            monthly[p]["social_paid_total"] = _dec(monthly[p]["social_paid_total"]) + d
+            if status != "reversed" and not is_reversal:
+                monthly[p]["social_personal_deducted"] = _dec(monthly[p]["social_personal_deducted"]) + c
+                monthly[p]["social_paid_total"] = _dec(monthly[p]["social_paid_total"]) + d
             if status in REPORTABLE_JOURNAL_STATUSES:
                 bal_1221005 += d - c
 

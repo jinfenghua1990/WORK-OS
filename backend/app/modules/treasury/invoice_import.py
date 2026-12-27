@@ -67,7 +67,16 @@ def classify(db,entity_id,direction,parsed):
                 and old.tax_amount==Decimal(item["tax"]) and old.total_amount==Decimal(item["gross"])
                 and old.is_red==item["is_red"] and old.original_invoice_no==item["original_invoice_no"]
                 and comparable==incoming):
-                state="duplicate"
+                incoming_void = bool(item.get("is_void"))
+                local_void = old.tax_status == "void"
+                if incoming_void and not local_void:
+                    state = "conflict"
+                    errors.append(f"发票 {item['invoice_no']} 在最新导出中已作废，与现有台账状态({old.tax_status})不一致，禁止静默覆盖，请人工核验后处理")
+                elif not incoming_void and local_void:
+                    state = "conflict"
+                    errors.append(f"发票 {item['invoice_no']} 本地已标记作废，与导出正常状态不一致，禁止自动恢复")
+                else:
+                    state="duplicate"
             else:
                 state="conflict"; errors.append(f"发票 {item['invoice_no']} 与现有台账不同，禁止覆盖")
         records.append({**item,"status":state})

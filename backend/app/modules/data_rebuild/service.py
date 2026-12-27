@@ -398,10 +398,14 @@ def execute(db: Session, storage, entity_id: int, batch_id: int, fingerprint: st
 
 
 def reset_business_data(db: Session, *, confirmation: str, actor: CurrentUser) -> dict[str, Any]:
-    """Owner-only reset of processed business and import tables while preserving master setup."""
+    """Owner-only reset of derived business tables while preserving master setup and immutable provenance."""
     import os
+    from app.core.config import get_settings
+
+    if get_settings().app_env == "production":
+        raise AppError("RESET_DISABLED", "生产环境永久禁止一键清空数据接口", status_code=403)
     if os.environ.get("ALLOW_TEST_DATA_RESET", "").strip().lower() != "true":
-        raise AppError("RESET_DISABLED", "生产环境已关闭一键清空测试数据接口", status_code=403)
+        raise AppError("RESET_DISABLED", "当前环境未开启一键清空测试数据开关", status_code=403)
     if (confirmation or "").strip() != RESET_CONFIRMATION:
         raise AppError("INVALID_CONFIRMATION", f"请输入确认词：{RESET_CONFIRMATION}", status_code=422)
 
@@ -411,19 +415,13 @@ def reset_business_data(db: Session, *, confirmation: str, actor: CurrentUser) -
         db.execute(text("UPDATE public.journal_entries SET reversed_by_entry_id = NULL, reverses_entry_id = NULL WHERE reversed_by_entry_id IS NOT NULL OR reverses_entry_id IS NOT NULL"))
         db.execute(text("UPDATE public.exhibition_finance_links SET bank_tx_id = NULL WHERE bank_tx_id IS NOT NULL"))
 
-        protected_rows = db.execute(text("""
-            SELECT evidence_file_id AS fid FROM public.exhibition_contracts WHERE evidence_file_id IS NOT NULL
-            UNION
-            SELECT agreement_file_id AS fid FROM public.exhibition_fundings WHERE agreement_file_id IS NOT NULL
-            UNION
-            SELECT evidence_file_id AS fid FROM public.exhibition_funding_receipts WHERE evidence_file_id IS NOT NULL
-            UNION
-            SELECT evidence_file_id AS fid FROM public.exhibition_expenses WHERE evidence_file_id IS NOT NULL
-        """)).all()
-        protected_ids = [int(r[0]) for r in protected_rows if r[0] is not None]
-
+        # H-10: Never delete immutable provenance tables (import_raw_rows, import_batches, evidence_files)
+        # or evidence_links belonging to preserved master/exhibition/import_batch records.
         delete_order = (
             "exhibition_invoice_links",
+            "biz_invoice_classifications",
+            "biz_invoice_allocations",
+            "biz_invoice_revisions",
             "fifo_consumptions",
             "sales_dispatches",
             "sales_order_ledger_lines",
@@ -447,6 +445,11 @@ def reset_business_data(db: Session, *, confirmation: str, actor: CurrentUser) -
             "bank_transactions",
             "bank_statements",
             "bank_accounts",
+            "personal_advance_items",
+            "personal_advances",
+            "expense_allocations",
+            "operating_expenses",
+            "tax_supplement_links",
             "invoice_subledger_links",
             "invoice_tax_events",
             "invoice_lines",
@@ -460,27 +463,30 @@ def reset_business_data(db: Session, *, confirmation: str, actor: CurrentUser) -
             "journal_lines",
             "journal_entries",
             "import_staged_rows",
-            "import_raw_rows",
-            "import_batches",
         )
         for tbl in delete_order:
             res = db.execute(text(f"DELETE FROM public.{tbl}"))
             deleted[tbl] = int(res.rowcount or 0)
 
-        if protected_ids:
-            res_links = db.execute(
-                text("DELETE FROM public.evidence_links WHERE evidence_file_id <> ALL(CAST(:pids AS bigint[]))"),
-                {"pids": protected_ids},
+        res_batches = db.execute(
+            text(
+                "UPDATE public.import_batches "
+                "SET status = 'uploaded', confirmed_by = NULL, confirmed_at = NULL, posted_by = NULL, posted_at = NULL "
+                "WHERE status IN ('mapped', 'validated', 'confirmed', 'posted', 'dedup_archived')"
             )
-            res_files = db.execute(
-                text("DELETE FROM public.evidence_files WHERE file_category <> 'conference_contract' AND id <> ALL(CAST(:pids AS bigint[]))"),
-                {"pids": protected_ids},
+        )
+        deleted["import_batches_reset"] = int(res_batches.rowcount or 0)
+
+        res_links = db.execute(
+            text(
+                "DELETE FROM public.evidence_links "
+                "WHERE target_type IN ('invoice', 'journal_entry', 'bank_transaction', 'bank_statement', "
+                "'goods_receipt', 'purchase_order', 'sales_order', 'tax_reconciliation_period')"
             )
-        else:
-            res_links = db.execute(text("DELETE FROM public.evidence_links"))
-            res_files = db.execute(text("DELETE FROM public.evidence_files WHERE file_category <> 'conference_contract'"))
+        )
         deleted["evidence_links"] = int(res_links.rowcount or 0)
-        deleted["evidence_files"] = int(res_files.rowcount or 0)
+        deleted["import_raw_rows"] = 0
+        deleted["evidence_files"] = 0
 
         write_audit_log(
             db,
@@ -489,11 +495,11 @@ def reset_business_data(db: Session, *, confirmation: str, actor: CurrentUser) -
             action="system.reset_business_data",
             resource_type="system",
             resource_id="business_data",
-            after_snapshot={"deleted": deleted},
+            after_snapshot={"deleted": deleted, "provenance_preserved": True},
             ip_address=actor.ip_address,
         )
         db.commit()
-        return {"ok": True, "total_deleted": sum(deleted.values()), "deleted": deleted}
+        return {"ok": True, "total_deleted": sum(deleted.values()), "deleted": deleted, "provenance_preserved": True}
     except SQLAlchemyError as exc:
         db.rollback()
         raise AppError("RESET_BLOCKED", f"清空业务数据失败（事务已回滚）：{exc}", status_code=409) from exc

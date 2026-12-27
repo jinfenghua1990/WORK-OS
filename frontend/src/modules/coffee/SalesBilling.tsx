@@ -21,16 +21,39 @@ export function batchItem(user:string) {
   if(!batch || batch.token!==qs.get("salesBatch") || !batch.parts[index])return;
   return {...batch,part:batch.parts[index],index};
 }
-export function useBillingLinks(ids:string,refresh=0) {
+export function useBillingLinksState(ids:string,refresh=0) {
   const [links,setLinks]=useState<Record<number,Link>>({});
+  const [loading,setLoading]=useState(false);
+  const [error,setError]=useState("");
   useEffect(()=>{
     const controller=new AbortController();
-    if(ids)void apiFetch<Record<number,Link>>("/api/v1/coffee/sales-orders/invoice-links",{
+    if(!ids){
+      setLinks({});
+      setLoading(false);
+      setError("");
+      return ()=>controller.abort();
+    }
+    setLoading(true);
+    setError("");
+    void apiFetch<Record<number,Link>>("/api/v1/coffee/sales-orders/invoice-links",{
       method:"POST",signal:controller.signal,body:JSON.stringify({entity_id:1,ids:ids.split(",").map(Number)})
-    }).then(res=>{if(!controller.signal.aborted)setLinks(res)}).catch(()=>{});
+    }).then(res=>{
+      if(!controller.signal.aborted){
+        setLinks(res);
+        setLoading(false);
+      }
+    }).catch(e=>{
+      if(!controller.signal.aborted){
+        setError(e instanceof Error?e.message:"无法核验订单已开票状态，已暂停开票入口");
+        setLoading(false);
+      }
+    });
     return ()=>controller.abort();
   },[ids,refresh]);
-  return links;
+  return {links,loading,error};
+}
+export function useBillingLinks(ids:string,refresh=0) {
+  return useBillingLinksState(ids,refresh).links;
 }
 export function linkText(link?:Link){
   if(!link)return "—";
@@ -52,7 +75,7 @@ export function SalesBilling({user,ids,setIds,navigate,all,selecting,setSelectin
   const [error,setError]=useState("");
   const [busy,setBusy]=useState(false);
   const [refresh,setRefresh]=useState(0);
-  const links=useBillingLinks(open && saved?saved.parts.flatMap(p=>p.ids).join(","):"",refresh);
+  const {links,loading:linksLoading,error:linksError}=useBillingLinksState(open && saved?saved.parts.flatMap(p=>p.ids).join(","):"",refresh);
   async function run(fn:()=>Promise<void>){
     setBusy(true);setError("");
     try{await fn()}catch(e){setError(e instanceof Error?e.message:String(e))}finally{setBusy(false)}
@@ -77,6 +100,7 @@ export function SalesBilling({user,ids,setIds,navigate,all,selecting,setSelectin
       <Space direction="vertical" style={{width:"100%"}} size="middle">
         <Alert type="info" showIcon message="按平台和销售渠道分别开票，每张备注最多 200 字节。请确认所选订单属于同一购方。" />
         {error&&<Alert type="error" message={error}/>}
+        {linksError&&<Alert type="error" showIcon message={`开票状态核验失败：${linksError}`} action={<Button size="small" onClick={()=>setRefresh(n=>n+1)}>重试核验</Button>}/>}
         {saved?<>
           <strong>{saved.buyer}　{saved.taxId}　{count} 单 · {saved.parts.length} 张 · ¥{(total/100).toFixed(2)}</strong>
           <div style={{maxHeight:"50vh",overflow:"auto"}}>
@@ -85,7 +109,7 @@ export function SalesBilling({user,ids,setIds,navigate,all,selecting,setSelectin
               return <div key={i} style={{padding:"12px 0",borderTop:"1px solid #ddd"}}>
                 <Space wrap><Tag color="blue">第 {i+1} 张 · {p.platform}</Tag>{p.channel}　{p.ids.length} 单　<b>¥{p.amount}</b>
                 <span>备注 {p.used}/200，剩余 {200-p.used}</span>
-                <Button disabled={!!linked} onClick={()=>navigate("/lemon/invoice/issue?salesBatch="+saved.token+"&part="+i)}>{linked?linkText(linked):"核对并开票"}</Button></Space>
+                <Button loading={linksLoading} disabled={!!linked || linksLoading || !!linksError} onClick={()=>navigate("/lemon/invoice/issue?salesBatch="+saved.token+"&part="+i)}>{linked?linkText(linked):linksError?"待重新核验":"核对并开票"}</Button></Space>
                 {linked?.state==="pending" && linked.invoice_id && <Button loading={busy} size="small" onClick={()=>run(async()=>{
                   const r=await apiFetch<{ok:boolean;message?:string}>("/api/v1/tax-integration/cloud-invoice/issue-result?entity_id=1&invoice_id="+encodeURIComponent(linked.invoice_id||""));
                   if(!r.ok)throw Error(r.message||"暂时无法获取开票结果");

@@ -63,6 +63,7 @@ def build_engine(database_url: str) -> Engine:
         # Keep idle TCP sessions alive so the pool does not have to pay the
         # multi-second TLS/authentication handshake on every request burst.
         connect_args = {
+            "connect_timeout": 10,
             "keepalives": 1,
             "keepalives_idle": 30,
             "keepalives_interval": 10,
