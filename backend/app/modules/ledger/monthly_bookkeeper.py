@@ -21,6 +21,14 @@ from sqlalchemy.orm import Session
 
 from app.core.errors import AppError
 from app.modules.foundation.service import write_audit_log
+from app.modules.ledger.account_codes import (
+    COST_MAIN,
+    EXPENSE_ADMIN,
+    EXPENSE_FINANCE,
+    EXPENSE_SALES,
+    REVENUE_MAIN,
+    REVENUE_OTHER,
+)
 
 CENT = Decimal("0.01")
 ZERO = Decimal("0.00")
@@ -876,9 +884,9 @@ def _posted_pnl(db, entity_id, period, prefix):
 def _pnl_totals(posted, vouchers):
     revenue, expense = defaultdict(Decimal), defaultdict(Decimal)
     def add(code, business, project, net):
-        if code.startswith(("5001", "5051", "5301", "6001", "6051")):
+        if code.startswith((REVENUE_MAIN, REVENUE_OTHER, "5301")):
             revenue[code, business, project] -= net
-        elif code.startswith(("5401", "5403", "5601", "5602", "5603", "5711", "6401", "6601", "6602", "6603")):
+        elif code.startswith((COST_MAIN, "5403", EXPENSE_SALES, EXPENSE_ADMIN, EXPENSE_FINANCE, "5711")):
             expense[code, business, project] += net
     for code, business, project, net, _ in posted:
         add(code, business, project, _dec(net))

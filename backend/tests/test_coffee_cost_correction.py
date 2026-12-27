@@ -29,15 +29,15 @@ def test_no_positive_cost_is_rejected():
 
 
 # Reuse the isolated PostgreSQL fixture, never a live business database.
-from test_coffee_purchase_receipts import pg_client
-from test_data_rebuild import ctx
+from test_coffee_purchase_receipts import pg_client  # noqa: F401
+from test_data_rebuild import ctx  # noqa: F401
 from app.modules.foundation.deps import get_current_user
 from app.modules.ledger.models import Account, AccountingPeriod
 from sqlalchemy import select, update
 import secrets
 
 
-def test_invoice_correction_updates_dispatched_sales_and_preserves_payment(ctx, pg_client):
+def test_invoice_correction_updates_dispatched_sales_and_preserves_payment(ctx, pg_client):  # noqa: F811
     db, _, entity, actor = ctx
     c = pg_client
     c.app.dependency_overrides[get_current_user] = lambda: actor
@@ -114,7 +114,7 @@ def test_invoice_correction_updates_dispatched_sales_and_preserves_payment(ctx, 
     assert c.post(f"/api/v1/ledger/journals/{correction[0]['id']}/reverse", json={"reversal_date": "2026-12-12", "reason": "测试保护"}).status_code == 409
 
 
-def test_consumable_invoice_correction_preserves_packaging_quantity(ctx, pg_client):
+def test_consumable_invoice_correction_preserves_packaging_quantity(ctx, pg_client):  # noqa: F811
     db, _, entity, actor = ctx
     c = pg_client
     c.app.dependency_overrides[get_current_user] = lambda: actor
@@ -142,7 +142,7 @@ def test_consumable_invoice_correction_preserves_packaging_quantity(ctx, pg_clie
         post(f"/api/v1/coffee/direct-goods-receipts/{r['id']}/confirm")
         return r
     source = receipt(con, "100", "10", "2026-12-10")
-    receipt(fin, "60", "20", "2026-12-11")
+    finished_receipt = receipt(fin, "60", "20", "2026-12-11")
     sid = source["purchase_source_id"]
     inv = post("/api/v1/treasury/invoices/input", {"entity_id": eid, "invoice_no": "PACKINV-" + suffix,
         "invoice_type": "数电普通发票", "issue_date": "2026-12-12", "counterparty_name": "测试供应商",
@@ -169,7 +169,22 @@ def test_consumable_invoice_correction_preserves_packaging_quantity(ctx, pg_clie
     assert Decimal(moves[0]["qty_delta"]) == Decimal("-60")
     assert Decimal(moves[0]["total_cost"]) == Decimal("588")
 
-def test_draft_invoice_claim_and_reprice_before_receipt(ctx, pg_client):
+    path = f"/api/v1/coffee/purchase-sources/{finished_receipt['purchase_source_id']}/correct-quantity"
+    payload = {"receipt_id": finished_receipt["id"], "line_id": finished_receipt["lines"][0]["id"],
+               "expected_qty": "60", "expected_amount": "1200", "qty": "120"}
+    assert c.post(path, json=payload).status_code == 409
+    payload["qty"] = "80"
+    updated = post(path, payload)
+    assert Decimal(updated["lines"][0]["unit_cost"]) == Decimal("15")
+    assert c.post(path, json=payload).status_code == 409
+    lots = c.get(f"/api/v1/coffee/lots?entity_id={eid}").json()
+    assert {l["item_id"]: Decimal(l["remaining_qty"]) for l in lots if l["item_id"] in (fin["id"], con["id"])} == {
+        fin["id"]: Decimal("80"), con["id"]: Decimal("20")}
+    moves = c.get(f"/api/v1/coffee/inventory/movements?entity_id={eid}&item_id={con['id']}&movement_type=packaging_use").json()
+    assert len(moves) == 1 and Decimal(moves[0]["total_cost"]) == 784
+
+
+def test_draft_invoice_claim_and_reprice_before_receipt(ctx, pg_client):  # noqa: F811
     db, _, entity, actor = ctx
     c = pg_client
     c.app.dependency_overrides[get_current_user] = lambda: actor

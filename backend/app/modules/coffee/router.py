@@ -30,7 +30,7 @@ from app.modules.coffee.models import (
     Warehouse,
 )
 from app.modules.coffee.schemas import (
-    PurchaseCostCorrectionRequest,
+    PurchaseCostCorrectionRequest, ReceiptQuantityCorrection,
     DirectGoodsReceiptCreateRequest,
     DirectGoodsReceiptListOut,
     DirectGoodsReceiptOut,
@@ -1120,3 +1120,9 @@ def inventory_summary(
 ) -> dict:
     from app.modules.coffee.inventory_summary import get_inventory_summary
     return get_inventory_summary(db, entity_id=entity_id, period_ym=period_ym)
+
+
+@router.post("/purchase-sources/{source_id}/correct-quantity", response_model=DirectGoodsReceiptOut)
+def correct_purchase_quantity(source_id: int, payload: ReceiptQuantityCorrection,
+        db: Session = Depends(get_db), actor: CurrentUser = Depends(require_roles("owner"))):
+    return cost_correction.correct_purchase_cost(db, source_id, payload, actor)

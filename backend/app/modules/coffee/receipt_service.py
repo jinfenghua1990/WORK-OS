@@ -1986,6 +1986,19 @@ def _parse_erp_rows(raw_bytes: bytes, filename: str) -> list[dict[str, str]]:
     return [{(k or "").strip(): (v or "").strip() for k, v in r.items()} for r in reader if any((v or "").strip() for v in r.values())]
 
 
+def _import_line_cost(row, qty):
+    """Only the received line amount determines inventory price."""
+    raw = next((row[k] for k in ("采购总金额", "入库金额", "总金额", "订单金额")
+                if str(row.get(k) or "").strip()), None)
+    if raw is None:
+        raise ValueError("缺少采购总金额")
+    amount = parse_decimal(raw)
+    if amount < 0 or qty <= 0:
+        raise ValueError("数量或金额无效")
+    total = quantize_money(amount)
+    return total, quantize_price(total / qty)
+
+
 def _normalize_procurement_rows(rows: list[dict[str, str]]) -> list[dict[str, str]]:
     """Accept the confirmed WORK-OS procurement detail workbook as well as ERP exports."""
     order_key = next((key for key in ("平台采购单号", "平台采购订单号", "采购订单号") if rows and key in rows[0]), None)
@@ -2022,7 +2035,7 @@ def _normalize_procurement_rows(rows: list[dict[str, str]]) -> list[dict[str, st
                 "货品名称": pick(row, "货品名称", "商品名称", "耗材名称"),
                 "入库数量": pick(row, "到货数量", "入库数量", "实收数量"),
                 "1688采购订单": order_no,
-                "采购总金额": pick(row, "入库金额", "采购总金额", "订单金额"),
+                "采购总金额": pick(row, "入库金额", "采购总金额", "总金额", "订单金额"),
                 "采购渠道": pick(row, "采购渠道", "平台"),
                 "下单时间": pick(row, "下单时间（北京时间）", "下单时间", "订单日期"),
                 "入库仓库": pick(row, "入库仓库", "收货仓库"),
@@ -2085,12 +2098,13 @@ def import_erp_goods_receipts(
             raise AppError("INVALID_ROW", f"第 {idx} 行单号或货品编号超过 64 位", status_code=400)
         try:
             qty = parse_decimal(qty_str)
-            cost = parse_decimal(r.get("采购总金额") or "0")
+            cost, _ = _import_line_cost(r, qty)
+            r = {**r, "采购总金额": str(cost)}
             dp = uoms.get(item_uoms.get(sku, "pcs"), 0)
             if qty <= 0 or qty != quantize_qty(qty, decimal_places=dp) or cost < 0:
                 raise ValueError
         except (ValueError, ArithmeticError):
-            raise AppError("INVALID_ROW", f"第 {idx} 行数量或金额无效，请检查计量精度和正负号", status_code=400)
+            raise AppError("INVALID_ROW", f"第 {idx} 行数量或总金额缺失或无效，请填写每行总金额，单价由系统反算", status_code=400)
         day = inventory._parse_iso_date(r.get("入库日期") or r.get("入库时间") or r.get("创建时间"))
         if not day or dates.setdefault(erp_no, day) != day:
             raise AppError("INVALID_RECEIPT_DATE", f"第 {idx} 行入库日期缺失、无效或同单冲突", status_code=400)
@@ -2317,7 +2331,7 @@ def import_erp_goods_receipts(
         for idx, r in enumerate(rows, 1):
             sku = r.get("货品编号", "").strip()
             qty_raw = Decimal(r.get("入库数量", "0") or "0")
-            amt_raw = Decimal(r.get("采购总金额", "0") or "0")
+            line_total, unit_cost = _import_line_cost(r, qty_raw)
 
             it = items_by_sku.get(sku)
             if it and it.item_type != item_type:
@@ -2336,7 +2350,7 @@ def import_erp_goods_receipts(
                     item_type=item_type,
                     uom_code="pcs",
                     packaging_mode="none",
-                    latest_purchase_unit_cost=quantize_price(amt_raw / qty_raw) if qty_raw > 0 and amt_raw > 0 else Decimal("0"),
+                    latest_purchase_unit_cost=unit_cost,
                     safety_stock_qty=Decimal("0"),
                     is_active=True,
                     note="ERP采购入库导入自动建档（品名待货品档案维护）",
@@ -2353,8 +2367,7 @@ def import_erp_goods_receipts(
             qty = quantize_qty(qty_raw, decimal_places=dp)
             if qty <= Decimal("0"):
                 raise AppError("INVALID_QTY", f"{erp_no} SKU {sku} 入库数量必须大于 0", status_code=400)
-            unit_cost = quantize_price(amt_raw / qty) if amt_raw > Decimal("0") else Decimal("0")
-            line_total = quantize_money(amt_raw)
+
             db.add(
                 GoodsReceiptLine(
                     receipt_id=gr.id,

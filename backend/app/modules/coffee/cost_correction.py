@@ -64,56 +64,76 @@ def correct_purchase_cost(db: Session, source_id, payload, actor):
     if not lines:
         reject("无采购明细")
     old = money(sum((ln.line_cost_total for ln in lines), ZERO))
-    links = db.scalars(select(CoffeePurchaseFinanceLink).where(
-        CoffeePurchaseFinanceLink.purchase_source_id == src.id,
-        CoffeePurchaseFinanceLink.link_kind == "invoice",
-        CoffeePurchaseFinanceLink.status != "released")).all()
-    if not links or any(l.status != "active" for l in links):
-        reject("发票尚未全部确认关联")
-    locked_targets = {l.target_id for l in links}
-    from app.modules.business_bridge.router import lock_invoice_families
-    lock_invoice_families(db, sorted(locked_targets))
-    links = db.scalars(select(CoffeePurchaseFinanceLink).where(
-        CoffeePurchaseFinanceLink.purchase_source_id == src.id,
-        CoffeePurchaseFinanceLink.link_kind == "invoice",
-        CoffeePurchaseFinanceLink.status != "released").with_for_update().execution_options(populate_existing=True)).all()
-    if not links or any(l.status != "active" for l in links) or {l.target_id for l in links} != locked_targets:
-        reject("发票关联已变化，请刷新")
-    target = ZERO
-    for link in links:
-        inv = db.get(Invoice, link.target_id, populate_existing=True)
-        if (not inv or inv.entity_id != src.entity_id or inv.is_red or inv.tax_status == "void"
-            or inv.direction != "input" or inv.currency_code != "CNY" or link.linked_amount is None
-            or link.linked_amount <= 0):
-            reject("存在无效或红冲发票关联，请先核对")
-        available = _invoice_available_amount(db, inv, src.id)
-        if available < link.linked_amount:
-            reject("发票可用金额因红冲或重新分配发生变化，请先核对")
-        target += link.linked_amount
-    target = money(target)
-    if old != payload.expected_purchase_amount or target != payload.expected_invoice_amount:
-        reject("采购或发票金额已变化，请刷新后确认")
-    if old == target:
-        return build_reconciliation_detail(db, src, actor=actor)
+    from .schemas import ReceiptQuantityCorrection
+    correction = isinstance(payload, ReceiptQuantityCorrection)
+    links = []
+    packaging_changes = []
+    selected = None
+    if correction:
+        selected = next((l for l in lines if l.id == payload.line_id and l.receipt_id == payload.receipt_id), None)
+        if not selected or receipts[0].status != "posted" or selected.qty_received != payload.expected_qty or selected.line_cost_total != payload.expected_amount:
+            reject("原数量、金额或单据状态已变化，请刷新")
+        item = db.get(Item, selected.item_id)
+        from app.core.precision import quantize_qty
+        if not item or item.item_type != "finished" or payload.qty == selected.qty_received or payload.qty != quantize_qty(payload.qty, decimal_places=inventory._get_uom_decimals(db, item.uom_code)):
+            reject("请填写符合正品单位精度的新实收数量")
+        target = old
+    else:
+        links = db.scalars(select(CoffeePurchaseFinanceLink).where(
+            CoffeePurchaseFinanceLink.purchase_source_id == src.id,
+            CoffeePurchaseFinanceLink.link_kind == "invoice",
+            CoffeePurchaseFinanceLink.status != "released")).all()
+        if not links or any(l.status != "active" for l in links):
+            reject("发票尚未全部确认关联")
+        locked_targets = {l.target_id for l in links}
+        from app.modules.business_bridge.router import lock_invoice_families
+        lock_invoice_families(db, sorted(locked_targets))
+        links = db.scalars(select(CoffeePurchaseFinanceLink).where(
+            CoffeePurchaseFinanceLink.purchase_source_id == src.id,
+            CoffeePurchaseFinanceLink.link_kind == "invoice",
+            CoffeePurchaseFinanceLink.status != "released").with_for_update().execution_options(populate_existing=True)).all()
+        if not links or any(l.status != "active" for l in links) or {l.target_id for l in links} != locked_targets:
+            reject("发票关联已变化，请刷新")
+        target = ZERO
+        for link in links:
+            inv = db.get(Invoice, link.target_id, populate_existing=True)
+            if (not inv or inv.entity_id != src.entity_id or inv.is_red or inv.tax_status == "void"
+                or inv.direction != "input" or inv.currency_code != "CNY" or link.linked_amount is None
+                or link.linked_amount <= 0):
+                reject("存在无效或红冲发票关联，请先核对")
+            available = _invoice_available_amount(db, inv, src.id)
+            if available < link.linked_amount:
+                reject("发票可用金额因红冲或重新分配发生变化，请先核对")
+            target += link.linked_amount
+        target = money(target)
+        if old != payload.expected_purchase_amount or target != payload.expected_invoice_amount:
+            reject("采购或发票金额已变化，请刷新后确认")
+        if old == target:
+            return build_reconciliation_detail(db, src, actor=actor)
 
-    if receipts[0].status == "draft":
-        plan = allocate_line_costs(lines, target)
-        before = {"purchase_amount": str(old), "lines": [
-            {"id": ln.id, "unit_cost": str(ln.unit_cost), "amount": str(ln.line_cost_total)} for ln in lines]}
-        for ln, unit, amount in plan:
-            ln.unit_cost, ln.line_cost_total = unit, amount
-        write_audit_log(db, actor_user_id=actor.id, actor_username=actor.username,
-            action="coffee.purchase_cost.correct_draft_from_invoice", resource_type="purchase_source",
-            resource_id=src.id, before_snapshot=before,
-            after_snapshot={"purchase_amount": str(target), "invoice_ids": [l.target_id for l in links],
-                "lines": [{"id": ln.id, "unit_cost": str(unit), "amount": str(amount)}
-                          for ln, unit, amount in plan]}, ip_address=actor.ip_address)
-        db.commit()
-        return build_reconciliation_detail(db, src, actor=actor)
+        if receipts[0].status == "draft":
+            plan = allocate_line_costs(lines, target)
+            before = {"purchase_amount": str(old), "lines": [
+                {"id": ln.id, "unit_cost": str(ln.unit_cost), "amount": str(ln.line_cost_total)} for ln in lines]}
+            for ln, unit, amount in plan:
+                ln.unit_cost, ln.line_cost_total = unit, amount
+            write_audit_log(db, actor_user_id=actor.id, actor_username=actor.username,
+                action="coffee.purchase_cost.correct_draft_from_invoice", resource_type="purchase_source",
+                resource_id=src.id, before_snapshot=before,
+                after_snapshot={"qty": str(selected.qty_received) if correction else None, "packaging": packaging_changes, "purchase_amount": str(target), "invoice_ids": [l.target_id for l in links],
+                    "lines": [{"id": ln.id, "unit_cost": str(unit), "amount": str(amount)}
+                              for ln, unit, amount in plan]}, ip_address=actor.ip_address)
+            db.commit()
+            return build_reconciliation_detail(db, src, actor=actor)
 
     # Lock all relevant warehouses before inspecting FIFO facts. The normal outbound path
     # takes the same warehouse locks. A direct receipt's packaging consumption stays in its own warehouse.
-    for wid in sorted({r.warehouse_id for r in receipts}):
+    warehouses = {r.warehouse_id for r in receipts}
+    if correction:
+        warehouses.update(db.scalars(select(InventoryMovement.warehouse_id).where(
+            InventoryMovement.source_line_id == selected.id, InventoryMovement.movement_type == "packaging_use",
+            InventoryMovement.entity_id == src.entity_id)))
+    for wid in sorted(warehouses):
         inventory.lock_stock(db, src.entity_id, wid)
     checked_months = set()
     def check_period(day):
@@ -163,7 +183,14 @@ def correct_purchase_cost(db: Session, source_id, payload, actor):
     if len(lots) != len(lines) or len(in_mvs) != len(lines) or len(in_by_line) != len(lines):
         reject("采购批次与明细数量不一致")
     plan = []
-    for ln, unit, amount in allocate_line_costs(lines, target):
+    if correction:
+        new_price = price(selected.line_cost_total / payload.qty)
+        if money(new_price * payload.qty) != selected.line_cost_total:
+            reject("单价精度不足以保持采购总额")
+        allocations = [(selected, new_price, selected.line_cost_total)]
+    else:
+        allocations = allocate_line_costs(lines, target)
+    for ln, unit, amount in allocations:
         r = receipt_map[ln.receipt_id]
         matches = by_key[(r.id, ln.item_id, ln.qty_received, ln.unit_cost)]
         mv = in_by_line.get(ln.id)
@@ -175,7 +202,7 @@ def correct_purchase_cost(db: Session, source_id, payload, actor):
         if lot.warehouse_id != r.warehouse_id or mv.warehouse_id != r.warehouse_id:
             reject("采购批次仓库不一致")
         plan.append((ln, lot, mv, unit, amount))
-    changed_lot_ids = [lot.id for ln, lot, mv, unit, amount in plan if unit != lot.unit_cost]
+    changed_lot_ids = [lot.id for ln, lot, mv, unit, amount in plan if correction or unit != lot.unit_cost]
     parts = db.scalars(select(FifoConsumption).where(FifoConsumption.lot_id.in_(changed_lot_ids))
         .order_by(FifoConsumption.id).with_for_update()).all() if changed_lot_ids else []
     # A receipt returned to draft (or a reversed sales dispatch) restores its consumed lots
@@ -198,9 +225,16 @@ def correct_purchase_cost(db: Session, source_id, payload, actor):
     # Validate exact existing quantity and cost conservation, then reproduce the
     # original rounded-balance method. No FIFO allocation or quantities change.
     for ln, lot, mv, unit, amount in plan:
-        if unit == lot.unit_cost:
+        if not correction and unit == lot.unit_cost:
             continue
         remaining = lot.original_qty
+        shift = payload.qty - remaining if correction else ZERO
+        if lot.remaining_qty + shift < 0:
+            reject("更正数量小于已出库数量")
+        if correction and db.scalar(select(FifoConsumption.id).join(InventoryLot, InventoryLot.id == FifoConsumption.lot_id).where(
+            InventoryLot.item_id == lot.item_id, InventoryLot.warehouse_id == lot.warehouse_id,
+            InventoryLot.entity_id == src.entity_id, InventoryLot.id > lot.id).limit(1)):
+            reject("后续批次已出库，需先复核先进先出顺序")
         for part in parts_by_lot[lot.id]:
             out = movements.get(part.movement_id)
             if (not out or out.entity_id != src.entity_id or out.item_id != lot.item_id
@@ -218,7 +252,7 @@ def correct_purchase_cost(db: Session, source_id, payload, actor):
             original_cost = money(remaining * lot.unit_cost) - money(new_remaining * lot.unit_cost)
             if original_cost != part.cost_total:
                 reject("历史先进先出金额不一致，请先核对")
-            new_cost = money(remaining * unit) - money(new_remaining * unit)
+            new_cost = money((remaining + shift) * unit) - money((new_remaining + shift) * unit)
             deltas[out.id] += new_cost - part.cost_total
             part_plan.append((part, unit, new_cost))
             remaining = new_remaining
@@ -283,11 +317,17 @@ def correct_purchase_cost(db: Session, source_id, payload, actor):
             ledger_months.add(month)
         if d.total_cogs_cost + dispatch_deltas[d.sales_order_id] < 0:
             reject("修正后销售成本不可为负数")
+    if correction:
+        packaging_changes = adjust_packaging(db, src, selected, payload.qty, check_period)
     # No mutation is performed until all affected records pass checks.
     before = {"purchase_amount": str(old), "lines": [{"id": ln.id, "unit_cost": str(ln.unit_cost),
         "amount": str(ln.line_cost_total), "lot_id": lot.id} for ln, lot, mv, unit, amount in plan],
         "outbound": [{"id": mid, "cost": str(movements[mid].total_cost)} for mid in deltas]}
     for ln, lot, mv, unit, amount in plan:
+        if correction:
+            before["qty"] = str(ln.qty_received)
+            lot.remaining_qty += payload.qty - ln.qty_received
+            lot.original_qty = ln.qty_received = mv.qty_delta = payload.qty
         ln.unit_cost = lot.unit_cost = mv.unit_cost = unit
         ln.line_cost_total = mv.total_cost = amount
     for part, unit, amount in part_plan:
@@ -331,12 +371,85 @@ def correct_purchase_cost(db: Session, source_id, payload, actor):
                 item.latest_purchase_unit_cost = unit
                 break
     write_audit_log(db, actor_user_id=actor.id, actor_username=actor.username,
-        action="coffee.purchase_cost.correct_from_invoice", resource_type="purchase_source",
+        action="coffee.purchase.correct_qty" if correction else "coffee.purchase_cost.correct_from_invoice", resource_type="purchase_source",
         resource_id=src.id, before_snapshot=before,
-        after_snapshot={"purchase_amount": str(target), "invoice_ids": [l.target_id for l in links],
+        after_snapshot={"qty": str(selected.qty_received) if correction else None, "packaging": packaging_changes, "purchase_amount": str(target), "invoice_ids": [l.target_id for l in links],
             "lines": [{"id": ln.id, "unit_cost": str(unit), "amount": str(amount)}
                 for ln, lot, mv, unit, amount in plan],
             "outbound": [{"id": mid, "cost": str(movements[mid].total_cost)} for mid in deltas],
             "affected_sales_orders": list(dispatch_deltas), "adjustment_journal_ids": adjustment_ids}, ip_address=actor.ip_address)
+    if correction:
+        from .receipt_service import serialize_direct_goods_receipts
+        result = serialize_direct_goods_receipts(db, [receipt_map[selected.receipt_id]], actor=actor)[0]
+        db.commit()
+        return result
     db.commit()
     return build_reconciliation_detail(db, src, actor=actor)
+
+def adjust_packaging(db, src, line, qty, check_period):
+    """Replay active allocations within one lot. Never move usage across batches silently."""
+    from .models import InventoryIssue, PackagingBom
+    from app.core.precision import quantize_qty
+    M, F = InventoryMovement, FifoConsumption
+    boms = db.scalars(select(PackagingBom).where(PackagingBom.finished_item_id == line.item_id,
+        PackagingBom.entity_id == src.entity_id, PackagingBom.is_active).with_for_update()).all()
+    moves = db.scalars(select(M).where(M.entity_id == src.entity_id, M.source_type == "goods_receipt",
+        M.source_id == str(line.receipt_id), M.source_line_id == line.id,
+        M.movement_type == "packaging_use").with_for_update()).all()
+    def active(m):
+        return not db.scalar(select(M.id).where(M.idempotency_key == f"pkg_rev:{m.id}"))
+    moves = [m for m in moves if active(m)]
+    if sorted(m.item_id for m in moves) != sorted(b.consumable_item_id for b in boms):
+        reject("关联耗材与原领用记录不一致")
+    changes = []
+    for bom in boms:
+        m = next(x for x in moves if x.item_id == bom.consumable_item_id)
+        dp = inventory._get_uom_decimals(db, db.get(Item, m.item_id).uom_code)
+        need = quantize_qty(qty * bom.qty_per_unit, decimal_places=dp)
+        if need <= 0 or -m.qty_delta != quantize_qty(line.qty_received * bom.qty_per_unit, decimal_places=dp):
+            reject("原耗材数量与配比不符")
+        parts = db.scalars(select(F).where(F.movement_id == m.id).with_for_update()).all()
+        if len(parts) != 1:
+            reject("耗材涉及多个批次或缺少扣减记录，请先核对")
+        lot = db.get(InventoryLot, parts[0].lot_id, with_for_update=True)
+        shift = need + m.qty_delta
+        if (lot.entity_id != src.entity_id or lot.item_id != m.item_id or lot.warehouse_id != m.warehouse_id
+                or lot.remaining_qty < shift):
+            reject("当前耗材批次库存不足或仓库不一致")
+        if shift and db.scalar(select(F.id).join(InventoryLot, F.lot_id == InventoryLot.id).where(
+                InventoryLot.warehouse_id == lot.warehouse_id, InventoryLot.item_id == lot.item_id,
+                InventoryLot.id > lot.id).limit(1)):
+            reject("耗材已使用后续批次，需复核先进先出顺序")
+        balance = lot.original_qty
+        for part, out in db.execute(select(F, M).join(M, M.id == F.movement_id).where(
+                F.lot_id == lot.id).order_by(F.id).with_for_update()).all():
+            if not active(out):
+                continue
+            if (out.movement_type != "packaging_use" or out.source_type != "goods_receipt"
+                    or out.entity_id != src.entity_id or out.item_id != lot.item_id or out.warehouse_id != lot.warehouse_id
+                    or out.journal_entry_id or out.is_negative_stock or out.shortage_qty
+                    or part.qty_consumed != -out.qty_delta or part.cost_total != out.total_cost or part.unit_cost != lot.unit_cost):
+                reject("耗材存在混合出库、凭证或批次异常")
+            used = need if out.id == m.id else part.qty_consumed
+            amount = money(balance * lot.unit_cost) - money((balance - used) * lot.unit_cost)
+            balance -= used
+            if amount == part.cost_total and used == part.qty_consumed:
+                continue
+            check_period(out.movement_date)
+            parent = db.get(GoodsReceipt, int(out.source_id))
+            issues = db.scalars(select(InventoryIssue).where(InventoryIssue.movement_id == out.id).with_for_update()).all()
+            if (not parent or parent.status != "posted" or parent.po_id or parent.packaging_journal_entry_id
+                    or len(issues) != 1 or issues[0].status != "confirmed" or issues[0].qty != part.qty_consumed):
+                reject("耗材已记账或领用单不一致")
+            changes.append(dict(movement=out.id, lot=lot.id, old_qty=str(part.qty_consumed),
+                qty=str(used), old_cost=str(part.cost_total), cost=str(amount)))
+            if out.id == m.id and shift:
+                issues[0].note = f"正品入库 {parent.receipt_no} 更正耗材出库（成品 {db.get(Item, line.item_id).sku_code} × {qty}）"
+            issues[0].qty = part.qty_consumed = used
+            out.qty_delta = -used
+            out.total_cost = part.cost_total = amount
+            out.unit_cost = price(amount / used)
+        if balance != lot.remaining_qty - shift:
+            reject("耗材批次结余不一致")
+        lot.remaining_qty = balance
+    return changes

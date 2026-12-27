@@ -12,10 +12,9 @@ from app.modules.coffee.models import SalesOrderLedger, Warehouse
 # share its quantity proportionally but cannot establish a verified line cost.
 _SCOPE = """
 WITH orders AS (
-    SELECT id, order_no, order_date, pay_date, platform, shop_name, total_sales_amount,
+    SELECT id, order_no, order_date, platform, shop_name, total_sales_amount,
            dispatch_status = 'skipped_cancelled' AS cancelled,
            raw_31_json ->> '销售渠道' AS channel, raw_31_json ->> '发货仓库' AS warehouse,
-           coalesce(nullif(raw_31_json ->> '实际销售日期',''), raw_31_json ->> '销售日期') AS sold,
            raw_31_json ?| ARRAY['实际出库数量','实际发货数量','出库数量','发货数量'] AS explicit_qty
     FROM sales_order_ledger WHERE entity_id=:entity_id
 ), pkg_by_line AS (
@@ -148,7 +147,7 @@ def sales_page(db, entity_id, dispatch_status, search, date_from, date_to, platf
         return dict(total=agg.total, pendingCount=agg.pending, lineCount=int(agg.lines), summary=summary,
                     platforms=sorted(platforms), shops=sorted(shops), items=_details(db, entity_id, agg.ids))
 
-    # Preserve ERP date and channel fallbacks used by serialize_sales_orders.
+    # Sales and associated margins follow the order date, independent of fulfilment.
     rows = db.execute(text(_SCOPE + " ORDER BY o.order_date DESC, o.id DESC"), params)
     platforms, shops, matches = set(), set(), []
     for row in rows:
@@ -162,7 +161,7 @@ def sales_page(db, entity_id, dispatch_status, search, date_from, date_to, platf
             shops.add(store)
         if not row.matched or (platform and market != platform) or (shop and shop != store):
             continue
-        sold = service._parse_iso_date(row.sold) or row.pay_date or row.order_date
+        sold = row.order_date
         if (date_from and sold < date_from) or (date_to and sold > date_to):
             continue
         matches.append(row)

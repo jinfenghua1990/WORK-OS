@@ -2030,6 +2030,30 @@ def _parse_iso_date(val: str | None) -> date | None:
         return None
 
 
+def _erp_shipping(items_list, order_no, order_date, raw_status):
+    ship_dates = set()
+    complete = True
+    for norm, raw in items_list:
+        status = str(raw.get("订单状态") or raw.get("状态") or norm.get("status") or "").strip()
+        if status and status not in ("待核对", "已发货"):
+            complete = False
+        raw_date = next((raw[k] for k in ("实际出库日期", "实际出库时间", "出库日期", "出库时间", "发货时间", "发货日期", "货品级发货时间")
+                         if raw.get(k) not in (None, "")), None)
+        if raw_date is None:
+            complete = False
+        else:
+            shipped = _parse_iso_date(raw_date)
+            if shipped is None or shipped < order_date:
+                raise AppError("INVALID_SHIP_DATE", f"{order_no} 出库日期无效", status_code=400)
+            ship_dates.add(shipped)
+    if len(ship_dates) > 1:
+        raise AppError("MULTIPLE_SHIP_DATES", f"{order_no} 对应多个出库日期，请按出库单分开登记", status_code=409)
+    day = next(iter(ship_dates), None)
+    if complete and day and raw_status in ("", "待核对"):
+        raw_status = "已发货"
+    return day, raw_status
+
+
 def create_sales_order_ledger(
     db: Session,
     payload: SalesOrderCreateRequest,
@@ -2194,17 +2218,7 @@ def build_imported_sales_order(
         quantize_money(parse_decimal(order_total), minor_unit=base_minor)
         if order_total is not None else (Decimal("0") if strict_sales else tot_sales)
     )
-    ship_dates = set()
-    for _, raw in items_list:
-        raw_date = next((raw[k] for k in ("实际出库日期", "实际出库时间", "出库日期", "出库时间", "发货时间", "发货日期")
-                         if raw.get(k) not in (None, "")), None)
-        if raw_date is not None:
-            shipped = _parse_iso_date(raw_date)
-            if shipped is None:
-                raise AppError("INVALID_SHIP_DATE", f"{order_no} 出库日期无效", status_code=400)
-            ship_dates.add(shipped)
-    if len(ship_dates) > 1:
-        raise AppError("MULTIPLE_SHIP_DATES", f"{order_no} 对应多个出库日期，请按出库单分开登记", status_code=409)
+    ship_date, raw_status = _erp_shipping(items_list, order_no, order_date, raw_status)
     if strict_sales and first_raw.get("订单编号") == "JY202508080005" and tot_sales != Decimal("2000"):
         raise AppError(
             "SALES_HISTORICAL_AMOUNT_REVIEW",
@@ -2212,7 +2226,7 @@ def build_imported_sales_order(
             status_code=409,
         )
     so = SalesOrderLedger(
-        ship_date=next(iter(ship_dates), None),
+        ship_date=ship_date,
         entity_id=eff_entity_id,
         order_no=order_no[:64],
         platform=platform[:48],

@@ -1,7 +1,7 @@
 import { useSearchParams } from "react-router-dom";
 import { BarChartOutlined, PieChartOutlined, ReloadOutlined } from "@ant-design/icons";
-import { Alert, Button, Card, Col, Input, Row, Select, Table, Tabs, Tag, Typography } from "antd";
-import dayjs from "dayjs";
+import { Alert, Button, Card, Col, DatePicker, Input, Row, Select, Table, Tabs, Tag, Typography } from "antd";
+import dayjs, { type Dayjs } from "dayjs";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   coffeeApi,
@@ -388,7 +388,11 @@ export function CoffeeCostProfitAnalyticsPage({ onNotify }: AnalyticsPageProps) 
     setParams(next);
   }
   const [search, setSearch] = useState("");
+  const [selectedMonth, setSelectedMonth] = useState<Dayjs | null>(null);
+  const [dateRange, setDateRange] = useState<[Dayjs | null, Dayjs | null] | null>(null);
   const [loading, setLoading] = useState(true);
+  const dateFrom = dateRange?.[0]?.format("YYYY-MM-DD") ?? "";
+  const dateTo = dateRange?.[1]?.format("YYYY-MM-DD") ?? "";
   const [receipts, setReceipts] = useState<DirectGoodsReceiptDTO[]>([]);
   const [items, setItems] = useState<CoffeeItemDTO[]>([]);
   const [orders, setOrders] = useState<SalesOrderLedgerDTO[]>([]);
@@ -455,6 +459,8 @@ export function CoffeeCostProfitAnalyticsPage({ onNotify }: AnalyticsPageProps) 
     >();
 
     for (const r of receipts) {
+      if (dateFrom && r.receipt_date < dateFrom) continue;
+      if (dateTo && r.receipt_date > dateTo) continue;
       for (const line of r.lines) {
         const qty = num(line.qty_received);
         const amount = num(line.line_cost_total);
@@ -499,17 +505,19 @@ export function CoffeeCostProfitAnalyticsPage({ onNotify }: AnalyticsPageProps) 
       .sort((a, b) => b.total_amount - a.total_amount);
 
     return {
-      receiptCount: receipts.length,
+      receiptCount: receipts.filter((r) => (!dateFrom || r.receipt_date >= dateFrom) && (!dateTo || r.receipt_date <= dateTo)).length,
       totalAmount,
       finishedAmount,
       nonFinishedAmount,
       rows,
     };
-  }, [receipts, search]);
+  }, [dateFrom, dateTo, receipts, search]);
 
   const costRows = useMemo<SkuCostRow[]>(() => {
     const byItemId = new Map<number, { qty: number; amount: number; latestDate: string; latestCost: number | null }>();
     for (const r of receipts) {
+      if (dateFrom && r.receipt_date < dateFrom) continue;
+      if (dateTo && r.receipt_date > dateTo) continue;
       for (const line of r.lines) {
         const qty = num(line.qty_received);
         const amount = num(line.line_cost_total);
@@ -552,7 +560,12 @@ export function CoffeeCostProfitAnalyticsPage({ onNotify }: AnalyticsPageProps) 
   }, [items, receipts, search]);
 
   const salesStats = useMemo(() => {
-    const validOrders = orders.filter((o) => o.dispatch_status !== "skipped_cancelled");
+    const validOrders = orders.filter((o) => {
+      if (o.dispatch_status === "skipped_cancelled") return false;
+      if (dateFrom && o.order_date < dateFrom) return false;
+      if (dateTo && o.order_date > dateTo) return false;
+      return true;
+    });
     let totalSales = 0;
     let totalCost = 0;
     let soldPackagingCost = 0;
@@ -616,6 +629,8 @@ export function CoffeeCostProfitAnalyticsPage({ onNotify }: AnalyticsPageProps) 
     const itemById = new Map(items.map((item) => [item.id, item]));
     let receiptPackagingCost = 0;
     for (const mv of movements) {
+      if (dateFrom && mv.movement_date < dateFrom) continue;
+      if (dateTo && mv.movement_date > dateTo) continue;
       if (mv.movement_type === "packaging_use") {
         receiptPackagingCost += num(mv.total_cost);
       } else if (
@@ -643,7 +658,7 @@ export function CoffeeCostProfitAnalyticsPage({ onNotify }: AnalyticsPageProps) 
       allInMargin,
       rows,
     };
-  }, [items, movements, orders, search]);
+  }, [dateFrom, dateTo, items, movements, orders, search]);
 
   return (
     <div>
@@ -656,6 +671,27 @@ export function CoffeeCostProfitAnalyticsPage({ onNotify }: AnalyticsPageProps) 
           <p className="wos-page-subtitle">基于实际已入库采购单与销售出库 FIFO 数据自动核算</p>
         </div>
         <div className="wos-header-actions">
+          <DatePicker
+            picker="month"
+            allowClear
+            placeholder="按月份筛选"
+            style={{ width: 135 }}
+            value={selectedMonth}
+            onChange={(m) => {
+              setSelectedMonth(m);
+              setDateRange(m ? [m.startOf("month"), m.endOf("month")] : null);
+            }}
+          />
+          <DatePicker.RangePicker
+            allowClear
+            placeholder={["开始日期", "结束日期"]}
+            style={{ width: 230 }}
+            value={dateRange}
+            onChange={(range) => {
+              setSelectedMonth(null);
+              setDateRange(range);
+            }}
+          />
           <Input.Search
             allowClear
             placeholder="搜索 SKU / 名称"

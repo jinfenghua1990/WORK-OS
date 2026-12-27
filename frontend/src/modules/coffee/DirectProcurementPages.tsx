@@ -1721,6 +1721,29 @@ export function CoffeePurchaseReceiptsPage({
                         { title: "单位", dataIndex: "uom_code", width: 64, render: (code: string) => displayInventoryUnit(code) },
                         { title: "入库单价", dataIndex: "unit_cost", align: "right", width: 108 },
                         { title: "入库金额", dataIndex: "line_cost_total", align: "right", width: 112 },
+                        { title: "操作", width: 105, render: (_, line) =>
+                          currentUser.roles.includes("owner") && detailRow.status === "posted" && line.inventory_type === "finished" && detailRow.purchase_source_id ?
+                          <Button type="link" size="small" onClick={() => {
+                            let next = "";
+                            Modal.confirm({
+                              title: "更正实收数量 · " + line.sku_code,
+                              content: <Space direction="vertical">
+                                <span>原数量 {line.qty_received}，入库金额 ¥{line.line_cost_total} 保持不变。</span>
+                                <Input placeholder="填写实际数量" onChange={e => { next = e.target.value.trim(); }} />
+                                <span>确认后重算单价、库存及关联耗材。已记账销售将自动过账差额凭证。历史包装费用请单独核对。</span>
+                              </Space>,
+                              okText: "确认更正并调整成本", cancelText: "取消",
+                              onOk: async () => {
+                                try {
+                                  if (!Number.isFinite(Number(next)) || Number(next) <= 0) throw new Error("请填写有效数量");
+                                  const saved = await coffeeReceiptApi.correctQuantity(detailRow.purchase_source_id!, detailRow.id, line, next);
+                                  if (detailIdRef.current === saved.id) await openDetail(saved);
+                                  void loadList();
+                                  onNotify("已更正数量并重算关联成本");
+                                } catch (e) { onNotify(e instanceof Error ? e.message : "更正失败"); throw e; }
+                              },
+                            });
+                          }}>更正数量</Button> : null },
                       ]}
                     />
                   ),

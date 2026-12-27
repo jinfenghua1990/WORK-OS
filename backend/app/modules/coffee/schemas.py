@@ -294,7 +294,7 @@ class GoodsReceiptOut(StrictDecimalModel):
 
 
 # ---------------------------------------------------------------------------
-# FIFO Lots, Outbound (Negative Stock Allowed) & Stocktakes
+# FIFO Lots, Outbound (No Negative Stock by Default) & Stocktakes
 # ---------------------------------------------------------------------------
 
 class InventoryOutboundRequest(StrictDecimalModel):
@@ -303,7 +303,7 @@ class InventoryOutboundRequest(StrictDecimalModel):
     item_id: int
     movement_date: date
     qty: Decimal | str
-    allow_negative: bool = True
+    allow_negative: bool = False
     post_gl_cogs: bool = True
     note: str = Field(default="", max_length=500)
 
@@ -543,7 +543,7 @@ class SalesDispatchBatchRequest(StrictDecimalModel):
     warehouse_id: int
     dispatch_date: date | None = None
     sales_order_ids: list[int] = Field(default_factory=list)
-    allow_negative: bool = True
+    allow_negative: bool = False
     use_order_quantity: bool = False
     max_orders: int | None = Field(default=None, ge=1, le=5000)
     after_order_date: date | None = None
@@ -903,3 +903,11 @@ class FinanceLinkCreateRequest(StrictDecimalModel):
 
 class FinanceLinkReleaseRequest(StrictDecimalModel):
     reason: str = Field(min_length=1, max_length=500)
+
+
+class ReceiptQuantityCorrection(StrictDecimalModel):
+    receipt_id: int = Field(gt=0)
+    line_id: int = Field(gt=0)
+    expected_qty: Decimal = Field(gt=0, max_digits=18, decimal_places=4)
+    expected_amount: Decimal = Field(ge=0, max_digits=20, decimal_places=2)
+    qty: Decimal = Field(gt=0, max_digits=18, decimal_places=4)

@@ -467,6 +467,7 @@ export interface SalesOrderLedgerDTO {
   total_qty: string;
   sku_count: number;
   actual_outbound_qty: string;
+  ship_date?: string | null;
   actual_sales_date: string | null;
   fifo_cost_total: string | null;
   packaging_cost_total?: string | null;
@@ -757,6 +758,10 @@ export const coffeeReceiptApi = {
     req<InventoryIssueDTO>("/api/v1/coffee/inventory/issues", { method: "POST", body: JSON.stringify(payload) }),
   confirmInventoryIssue: (id: number) =>
     req<InventoryIssueDTO>(`/api/v1/coffee/inventory/issues/${id}/confirm`, { method: "POST" }),
+  correctQuantity: (sourceId: number, receiptId: number, line: DirectGoodsReceiptLineDTO, qty: string) =>
+    req<DirectGoodsReceiptDTO>(`/api/v1/coffee/purchase-sources/${sourceId}/correct-quantity`, {
+      method: "POST", body: JSON.stringify({ receipt_id: receiptId, line_id: line.id, expected_qty: line.qty_received, expected_amount: line.line_cost_total, qty }),
+    }),
   correctPurchaseCost: (sourceId: number, expectedPurchaseAmount: string, expectedInvoiceAmount: string) =>
     req<FinanceReconciliationDetailDTO>(`/api/v1/coffee/purchase-sources/${sourceId}/correct-cost`, {
       method: "POST", body: JSON.stringify({ expected_purchase_amount: expectedPurchaseAmount, expected_invoice_amount: expectedInvoiceAmount }),
