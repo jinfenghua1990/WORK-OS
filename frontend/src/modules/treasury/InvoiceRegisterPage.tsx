@@ -21,6 +21,7 @@ import { useRowArrowNav } from "../../shared/hooks/useRowArrowNav";
 import { InvoicePreview } from "./InvoicePreview";
 import { InvoiceProcessingPanel } from "./InvoiceProcessingPanel";
 import { CoffeeInvoiceOrderLinks } from "./CoffeeInvoiceOrderLinks";
+import { BulkInvoiceOrderRelease } from "./BulkInvoiceOrderRelease";
 import { buildQuickInvoiceUrl, copyAndOpenLemonRedRush } from "../../shared/utils/quickInvoice";
 
 type Props = {
@@ -144,6 +145,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
   const [selectedIds,storeSelectedIds]=useState<number[]>([]);
   const [priorRows,setPriorRows]=useState<InvoiceDTO[]>([]);
   const selectedInvoices=selectedRows(selectedIds,priorRows,data.items);
+  const [releaseInvoices,setReleaseInvoices]=useState<InvoiceDTO[]|null>(null);
   const editableIds=eligibleInvoiceIds(selectedIds,[],selectedInvoices);
   function setSelectedIds(ids:number[]){
     if(ids.length>500){onNotify("每次最多选择 500 张发票，请先减少勾选");return;}
@@ -501,6 +503,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
           <AccountChoice batch kind="invoice" ids={editableIds} excluded={selectedIds.length-editableIds.length} options={accountOptions} notify={onNotify} refresh={()=>{setSelectedIds([]);setReload(n=>n+1)}}/>
           <Button type="primary" disabled={editableIds.length===0||batchClear||!batchLineId} onClick={()=>{setBatchError("");setBatchOpen(true)}}>批量归属{editableIds.length>0?"（"+editableIds.length+"）":""}</Button>
           <Button danger disabled={selectedIds.length===0} onClick={()=>{setBatchClear(true);setBatchLineId(undefined);setBatchError("");setBatchOpen(true)}}>清除</Button>
+          {direction==="input" && currentUser.roles.some(role=>["owner","finance_approver","finance_clerk"].includes(role)) && <Button danger disabled={!selectedInvoices.some(row=>row.coffee_order_links?.length)} onClick={()=>setReleaseInvoices(selectedInvoices.filter(row=>row.coffee_order_links?.length))}>批量取消订单关联</Button>}
           <Button onClick={selectPageRows} disabled={!data.items.some(r=>!r.journal_entry_id&&r.tax_status!=="void")}>全选本页</Button>
           {selectedIds.length>0&&<Button onClick={()=>setSelectedIds([])}>取消</Button>}
           <Tooltip title="可先按关键词筛选（支持发票号码、往来单位、开票内容/备注），再点「全选本页」批量归属；勾选跨页保留，单次最多 500 张。">
@@ -725,6 +728,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
       )}
       </SplitDetailLayout>
     </div>
+    {releaseInvoices && <BulkInvoiceOrderRelease invoices={releaseInvoices} onClose={()=>setReleaseInvoices(null)} onDone={()=>{setReload(v=>v+1);setSelectedIds([])}} />}
     {traceInvoice && <CoffeeInvoiceOrderLinks invoice={data.items.find(item=>item.id===traceInvoice.id) ?? traceInvoice} canRelease={currentUser.roles.some(role=>["owner", "finance_approver", "finance_clerk"].includes(role))} onReleased={()=>{setReload(v=>v+1); onNotify("已取消发票与订单关联");}} onClose={()=>setTraceInvoice(null)} />}
     <Modal centered open={uploadOpen} title={`导入${title}`} width={1100}
       onCancel={()=>{if(!uploading)setUploadOpen(false)}} closable={!uploading} maskClosable={!uploading}
