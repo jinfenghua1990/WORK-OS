@@ -651,11 +651,10 @@ def test_erp_cross_month_sale_retains_shipping_date():
     from types import SimpleNamespace
     from app.modules.coffee.service import sales_dispatch_date
     order = SimpleNamespace(source_system="sales_ledger_31", order_date=date(2026, 11, 30),
-                            ship_date=date(2026, 12, 1))
-    assert sales_dispatch_date(order) == order.order_date
-    assert order.ship_date == date(2026, 12, 1)
-    order.source_system = "manual"
-    assert sales_dispatch_date(order) == order.ship_date
+                            ship_date=date(2026, 12, 1), raw_31_json={}, pay_date=None)
+    assert sales_dispatch_date(order) == date(2026, 12, 1)
+    order.ship_date = None
+    assert sales_dispatch_date(order) == date(2026, 11, 30)
 
 
 def test_profit_uses_displayed_packaging_cents():

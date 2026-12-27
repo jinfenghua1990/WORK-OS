@@ -1927,9 +1927,6 @@ def resolve_sales_warehouse(order, warehouses):
 
 
 def sales_dispatch_date(order, requested_date=None, explicit=False):
-    # ERP sales are costed in sales order chronology. Preserve actual shipping separately.
-    if getattr(order, "source_system", None) == "sales_ledger_31" and order.order_date:
-        return order.order_date
     if order.ship_date:
         return order.ship_date
     raw = order.raw_31_json or {}

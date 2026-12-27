@@ -285,7 +285,7 @@ def run_conservative_auto_match(db: Session, source: PurchaseSource, actor_id: i
             linked_amount=pa.total_amount,
             match_mode="exact",
             match_basis=f"一级强匹配：个人垫付备注含订单号 {order_no}",
-            status="active" if reference_amount is not None and pa.total_amount == reference_amount else "pending_confirm",
+            status="active" if (reference_amount is None or pa.total_amount <= reference_amount) else "pending_confirm",
             actor_id=actor_id,
         )
         # Cascade invoices attached to this personal advance
