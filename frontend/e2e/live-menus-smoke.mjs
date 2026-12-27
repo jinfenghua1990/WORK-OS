@@ -47,10 +47,21 @@ page.on("response", (resp) => {
 });
 
 async function dismissAnyOpenModal() {
-  const closeBtn = page.locator(".ant-modal-wrap:visible .ant-modal-close");
-  if (await closeBtn.count()) {
-    await closeBtn.first().click().catch(() => {});
-    await page.waitForTimeout(200);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const visibleWrap = page.locator(".ant-modal-wrap:visible");
+    if (!(await visibleWrap.count())) break;
+    const closeBtn = page.locator(".ant-modal-wrap:visible .ant-modal-close");
+    if (await closeBtn.count()) {
+      await closeBtn.first().click({ force: true }).catch(() => {});
+    } else {
+      const cancelBtn = page.locator(".ant-modal-wrap:visible button", { hasText: /取消|关闭|返回/ });
+      if (await cancelBtn.count()) {
+        await cancelBtn.first().click({ force: true }).catch(() => {});
+      } else {
+        await page.keyboard.press("Escape").catch(() => {});
+      }
+    }
+    await page.waitForTimeout(250);
   }
 }
 
@@ -124,6 +135,7 @@ try {
           ok = false;
           note = "Button is disabled";
         } else {
+          await dismissAnyOpenModal();
           await btn.click();
           await waitPageSettled();
           const shellDomain = await page.locator(".wos-shell").getAttribute("data-domain");
@@ -193,6 +205,7 @@ try {
           ok = false;
           note = "Button is disabled";
         } else {
+          await dismissAnyOpenModal();
           await btn.click();
           await waitPageSettled();
           const shellDomain = await page.locator(".wos-shell").getAttribute("data-domain");
