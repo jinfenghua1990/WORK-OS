@@ -478,6 +478,7 @@ class SalesOrderLineOut(StrictDecimalModel):
     line_amount: str
     fifo_unit_cost: str | None = None
     fifo_cost_total: str | None = None
+    packaging_cost_total: str | None = None
     gross_profit: str | None = None
     gross_margin: str | None = None
     outbound_details: list[dict] = Field(default_factory=list)
@@ -525,6 +526,7 @@ class SalesOrderLedgerOut(StrictDecimalModel):
     actual_outbound_qty: str = "0"
     actual_sales_date: date | None = None
     fifo_cost_total: str | None = None
+    packaging_cost_total: str | None = None
     amount_difference: str | None = None
     sales_source: str = ""
     gross_profit: str | None = None

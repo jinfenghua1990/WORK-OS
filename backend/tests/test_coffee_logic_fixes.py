@@ -472,3 +472,143 @@ def test_post_link_red_offset_exceeded_flag():
     assert detail_red.summary.invoice_amount == "60.00"
     assert detail_red.summary.red_offset_exceeded is True
     assert detail_red.summary.red_offset_over_amount == "40.00"
+
+
+def test_sales_order_gross_profit_includes_batch_matched_packaging_cost(monkeypatch):
+    from app.modules.coffee import receipt_service as rs
+
+    seq = {"n": 0}
+
+    def _fake_next_doc_no(_db, prefix, ref_date, _model, _field):
+        seq["n"] += 10
+        return f"{prefix}-{ref_date.strftime('%Y%m%d')}-{seq['n']:04d}"
+
+    monkeypatch.setattr(rs, "_next_doc_no", _fake_next_doc_no)
+
+    db, actor = _make_db()
+    box = Item(
+        id=301, entity_id=1, sku_code="HC-BOX-301", name="彩盒", item_type="consumable",
+        uom_code="PCS", logical_warehouse_id=2, latest_purchase_unit_cost=Decimal("1.50"), is_active=True,
+    )
+    bag = Item(
+        id=302, entity_id=1, sku_code="HC-BAG-302", name="内袋", item_type="consumable",
+        uom_code="PCS", logical_warehouse_id=2, latest_purchase_unit_cost=Decimal("0.50"), is_active=True,
+    )
+    fin_bom = Item(
+        id=303, entity_id=1, sku_code="FG-BOM-303", name="带包材咖啡", item_type="finished",
+        uom_code="PCS", packaging_mode="bom", logical_warehouse_id=1, latest_purchase_unit_cost=Decimal("10.00"), is_active=True,
+    )
+    fin_none = Item(
+        id=304, entity_id=1, sku_code="FG-NONE-304", name="无包材咖啡", item_type="finished",
+        uom_code="PCS", packaging_mode="none", logical_warehouse_id=1, latest_purchase_unit_cost=Decimal("8.00"), is_active=True,
+    )
+    db.add_all([box, bag, fin_bom, fin_none])
+    db.flush()
+    db.add_all([
+        PackagingBom(entity_id=1, finished_item_id=303, consumable_item_id=301, qty_per_unit=Decimal("1"), is_active=True),
+        PackagingBom(entity_id=1, finished_item_id=303, consumable_item_id=302, qty_per_unit=Decimal("1"), is_active=True),
+    ])
+    db.commit()
+
+    # Receive consumables: 100 boxes @ 1.50, 100 bags @ 0.50
+    gr_con = create_direct_goods_receipt(
+        db,
+        DirectGoodsReceiptCreateRequest(
+            entity_id=1,
+            warehouse_id=2,
+            receipt_date=date(2026, 8, 1),
+            source=PurchaseSourceIn(platform_code="1688", platform_order_no="PO-PKG-1", supplier_name="包装厂", paid_amount="200.00"),
+            lines=[
+                DirectGoodsReceiptLineIn(item_id=301, qty_received="100", unit_cost="1.50"),
+                DirectGoodsReceiptLineIn(item_id=302, qty_received="100", unit_cost="0.50"),
+            ],
+        ),
+        actor,
+    )
+    confirm_direct_goods_receipt(db, gr_con.id, actor)
+
+    # Receive 100 BOM finished units @ 10.00 (triggers 100*1.50 + 100*0.50 = 200.00 packaging -> 2.00/unit)
+    # and 50 non-BOM finished units @ 8.00 (0.00 packaging)
+    gr_fin = create_direct_goods_receipt(
+        db,
+        DirectGoodsReceiptCreateRequest(
+            entity_id=1,
+            warehouse_id=1,
+            receipt_date=date(2026, 8, 2),
+            source=PurchaseSourceIn(platform_code="1688", platform_order_no="PO-FIN-303", supplier_name="咖啡厂", paid_amount="1400.00"),
+            lines=[
+                DirectGoodsReceiptLineIn(item_id=303, qty_received="100", unit_cost="10.00"),
+                DirectGoodsReceiptLineIn(item_id=304, qty_received="50", unit_cost="8.00"),
+            ],
+        ),
+        actor,
+    )
+    confirm_direct_goods_receipt(db, gr_fin.id, actor)
+
+    # Reverse to draft and re-confirm to verify pkg_rev:<id> reversed rows are NOT double-counted
+    return_direct_goods_receipt_to_draft(db, gr_fin.id, "模拟重确认", actor)
+    confirm_direct_goods_receipt(db, gr_fin.id, actor)
+
+    # Sell 10 BOM units @ 20.00 (= 200.00) and 5 non-BOM units @ 12.00 (= 60.00) -> order total 260.00
+    so = SalesOrderLedger(
+        entity_id=1,
+        order_no="SO-PKG-001",
+        platform="PDD",
+        shop_name="测试店",
+        order_status="已完成",
+        order_date=date(2026, 8, 5),
+        ship_date=date(2026, 8, 5),
+        currency_code="CNY",
+        total_sales_amount=Decimal("260.00"),
+        total_paid_amount=Decimal("260.00"),
+        dispatch_status="pending",
+        source_system="sales_ledger_31",
+        source_key="so:pkg:1",
+        raw_31_json={},
+        created_by=1,
+    )
+    db.add(so)
+    db.flush()
+    db.add_all([
+        SalesOrderLedgerLine(
+            sales_order_id=so.id, line_no=1, sku_code="FG-BOM-303", goods_name="带包材咖啡",
+            item_id=303, qty=Decimal("10"), actual_outbound_qty=Decimal("0"),
+            unit_price=Decimal("20.00"), line_amount=Decimal("200.00"),
+        ),
+        SalesOrderLedgerLine(
+            sales_order_id=so.id, line_no=2, sku_code="FG-NONE-304", goods_name="无包材咖啡",
+            item_id=304, qty=Decimal("5"), actual_outbound_qty=Decimal("0"),
+            unit_price=Decimal("12.00"), line_amount=Decimal("60.00"),
+        ),
+    ])
+    db.commit()
+
+    res = dispatch_sales_orders(
+        db,
+        SalesDispatchBatchRequest(entity_id=1, warehouse_id=1, sales_order_ids=[so.id], allow_negative=False),
+        actor,
+    )
+    assert res.dispatched_count == 1
+    # Finished COGS stays 10*10 + 5*8 = 140.00 (5401 accounting invariant preserved)
+    assert res.total_cogs_cost == "140.00"
+
+    serialized = serialize_sales_orders(db, [so])[0]
+    assert serialized.fifo_cost_total == "140.00"
+    # Packaging cost is ONLY for the 10 sold BOM units * 2.00 = 20.00 (NOT the full 200.00 receipt cost)
+    assert serialized.packaging_cost_total == "20.00"
+    # Gross profit = 260.00 - 140.00 - 20.00 = 100.00
+    assert serialized.gross_profit == "100.00"
+    assert serialized.gross_margin == "0.384615"
+
+    line_bom = serialized.lines[0]
+    assert line_bom.fifo_cost_total == "100.00"
+    assert line_bom.packaging_cost_total == "20.00"
+    assert line_bom.gross_profit == "80.00"
+    assert line_bom.gross_margin == "0.400000"
+    assert line_bom.outbound_details[0]["batches"][0]["packaging_unit_cost"] == "2.000000"
+    assert line_bom.outbound_details[0]["batches"][0]["packaging_cost"] == "20.00"
+
+    line_none = serialized.lines[1]
+    assert line_none.fifo_cost_total == "40.00"
+    assert line_none.packaging_cost_total == "0.00"
+    assert line_none.gross_profit == "20.00"

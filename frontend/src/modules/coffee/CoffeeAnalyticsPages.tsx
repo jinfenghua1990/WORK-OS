@@ -368,6 +368,7 @@ interface SalesProfitRow {
   outbound_qty: number;
   sales_amount: number;
   fifo_cost: number;
+  packaging_cost: number;
   has_cost: boolean;
   gross_profit: number | null;
   gross_margin: number | null;
@@ -554,6 +555,7 @@ export function CoffeeCostProfitAnalyticsPage({ onNotify }: AnalyticsPageProps) 
     const validOrders = orders.filter((o) => o.dispatch_status !== "skipped_cancelled");
     let totalSales = 0;
     let totalCost = 0;
+    let soldPackagingCost = 0;
     let hasCostOrders = 0;
     const lineMap = new Map<string, SalesProfitRow>();
 
@@ -561,6 +563,7 @@ export function CoffeeCostProfitAnalyticsPage({ onNotify }: AnalyticsPageProps) 
       totalSales += num(o.total_sales_amount);
       if (o.fifo_cost_total !== null) {
         totalCost += num(o.fifo_cost_total);
+        soldPackagingCost += num(o.packaging_cost_total);
         hasCostOrders += 1;
       }
       for (const line of o.lines) {
@@ -570,6 +573,7 @@ export function CoffeeCostProfitAnalyticsPage({ onNotify }: AnalyticsPageProps) 
         const amount = num(line.line_amount);
         const lineHasCost = line.fifo_cost_total !== null;
         const lineCost = line.fifo_cost_total !== null ? num(line.fifo_cost_total) : 0;
+        const linePkgCost = line.packaging_cost_total != null ? num(line.packaging_cost_total) : 0;
 
         const existing = lineMap.get(key);
         if (existing) {
@@ -578,6 +582,7 @@ export function CoffeeCostProfitAnalyticsPage({ onNotify }: AnalyticsPageProps) 
           existing.sales_amount += amount;
           if (lineHasCost) {
             existing.fifo_cost += lineCost;
+            existing.packaging_cost += linePkgCost;
             existing.has_cost = true;
           }
         } else {
@@ -589,6 +594,7 @@ export function CoffeeCostProfitAnalyticsPage({ onNotify }: AnalyticsPageProps) 
             outbound_qty: outQty,
             sales_amount: amount,
             fifo_cost: lineCost,
+            packaging_cost: linePkgCost,
             has_cost: lineHasCost,
             gross_profit: null,
             gross_margin: null,
@@ -600,45 +606,38 @@ export function CoffeeCostProfitAnalyticsPage({ onNotify }: AnalyticsPageProps) 
     const kw = search.trim().toLowerCase();
     const rows = Array.from(lineMap.values())
       .map((row) => {
-        const profit = row.has_cost ? row.sales_amount - row.fifo_cost : null;
+        const profit = row.has_cost ? row.sales_amount - row.fifo_cost - row.packaging_cost : null;
         const margin = profit !== null && row.sales_amount > 0 ? (profit / row.sales_amount) * 100 : null;
         return { ...row, gross_profit: profit, gross_margin: margin };
       })
       .filter((row) => (!kw ? true : `${row.sku_code} ${row.goods_name}`.toLowerCase().includes(kw)))
       .sort((a, b) => b.sales_amount - a.sales_amount);
 
-    const grossProfit = hasCostOrders > 0 ? totalSales - totalCost : null;
-    const grossMargin = grossProfit !== null && totalSales > 0 ? (grossProfit / totalSales) * 100 : null;
-
     const itemById = new Map(items.map((item) => [item.id, item]));
-    let packagingCost = 0;
-    let packagingUseCount = 0;
+    let receiptPackagingCost = 0;
     for (const mv of movements) {
       if (mv.movement_type === "packaging_use") {
-        packagingCost += num(mv.total_cost);
-        packagingUseCount += 1;
+        receiptPackagingCost += num(mv.total_cost);
       } else if (
         mv.movement_type === "reversal" &&
         mv.source_type === "goods_receipt_reversal" &&
         itemById.get(mv.item_id)?.item_type === "consumable" &&
         num(mv.qty_delta) > 0
       ) {
-        packagingCost += num(mv.total_cost);
+        receiptPackagingCost += num(mv.total_cost);
       }
     }
-    if (packagingCost < 0) packagingCost = 0;
-    const allInCost = hasCostOrders > 0 ? totalCost + packagingCost : null;
-    const allInProfit = hasCostOrders > 0 ? totalSales - totalCost - packagingCost : null;
+    if (receiptPackagingCost < 0) receiptPackagingCost = 0;
+    const allInCost = hasCostOrders > 0 ? totalCost + soldPackagingCost : null;
+    const allInProfit = hasCostOrders > 0 ? totalSales - totalCost - soldPackagingCost : null;
     const allInMargin = allInProfit !== null && totalSales > 0 ? (allInProfit / totalSales) * 100 : null;
 
     return {
       orderCount: validOrders.length,
       totalSales,
       totalCost: hasCostOrders > 0 ? totalCost : null,
-      grossProfit,
-      grossMargin,
-      packagingCost,
-      packagingUseCount,
+      soldPackagingCost: hasCostOrders > 0 ? soldPackagingCost : null,
+      receiptPackagingCost,
       allInCost,
       allInProfit,
       allInMargin,
@@ -799,22 +798,19 @@ export function CoffeeCostProfitAnalyticsPage({ onNotify }: AnalyticsPageProps) 
               </Col>
               <Col xs={12} md={4}>
                 <div className="card kpi-card">
-                  <div className="kpi-top"><span>包材/耗材领用成本</span></div>
-                  <div className="kpi-value">{fmtMoney(salesStats.packagingCost)}</div>
+                  <div className="kpi-top"><span>售出耗材成本</span></div>
+                  <div className="kpi-value">{fmtMoney(salesStats.soldPackagingCost)}</div>
                 </div>
               </Col>
               <Col xs={12} md={4}>
                 <div className="card kpi-card">
-                  <div className="kpi-top"><span>正品毛利 / 毛利率</span></div>
-                  <div className="kpi-value">
-                    {fmtMoney(salesStats.grossProfit)}
-                    {salesStats.grossMargin !== null ? ` (${salesStats.grossMargin.toFixed(1)}%)` : ""}
-                  </div>
+                  <div className="kpi-top"><span>含耗材总成本</span></div>
+                  <div className="kpi-value">{fmtMoney(salesStats.allInCost)}</div>
                 </div>
               </Col>
               <Col xs={12} md={4}>
                 <div className="card kpi-card">
-                  <div className="kpi-top"><span>含包材综合毛利</span></div>
+                  <div className="kpi-top"><span>含耗材毛利 / 毛利率</span></div>
                   <div className="kpi-value" style={{ color: salesStats.allInProfit !== null && salesStats.allInProfit < 0 ? "#cf1322" : undefined }}>
                     {fmtMoney(salesStats.allInProfit)}
                     {salesStats.allInMargin !== null ? ` (${salesStats.allInMargin.toFixed(1)}%)` : ""}
@@ -826,7 +822,7 @@ export function CoffeeCostProfitAnalyticsPage({ onNotify }: AnalyticsPageProps) 
               type="info"
               showIcon
               style={{ marginBottom: 12 }}
-              message="口径说明：按采购成本修正规则，正品入库触发的 BOM 包材/耗材（独立领用口径）不直接资本化进成品批次单价；上方已单独汇总净领用包材成本并同步测算「含包材综合毛利」，避免高估经营利润。"
+              message={`口径说明：毛利已按售出成品 FIFO 批次对应的入库净领用耗材成本自动扣除（与「销售单」毛利完全一致）；成品批次单价及总账 1405/5401/5601013 保持独立口径不变。累计入库领用耗材总额：${fmtMoney(salesStats.receiptPackagingCost)}。`}
             />
             <Table<SalesProfitRow>
               size="small"
@@ -834,16 +830,17 @@ export function CoffeeCostProfitAnalyticsPage({ onNotify }: AnalyticsPageProps) 
               loading={loading}
               dataSource={salesStats.rows}
               pagination={{ pageSize: 20, showSizeChanger: true }}
-              scroll={{ x: 960 }}
+              scroll={{ x: 1080 }}
               columns={[
                 { title: "SKU 编码", dataIndex: "sku_code", width: 150, render: (v: string) => <span className="mono">{v}</span> },
                 { title: "商品名称", dataIndex: "goods_name", ellipsis: true },
                 { title: "销售数量", dataIndex: "qty", width: 95, align: "right", render: (v: number) => fmtQty(v) },
                 { title: "实际出库", dataIndex: "outbound_qty", width: 95, align: "right", render: (v: number) => fmtQty(v) },
                 { title: "销售额", dataIndex: "sales_amount", width: 120, align: "right", render: (v: number) => <Text strong>{fmtMoney(v)}</Text> },
-                { title: "FIFO 成本", dataIndex: "fifo_cost", width: 120, align: "right", render: (_, row) => (row.has_cost ? fmtMoney(row.fifo_cost) : "—") },
+                { title: "正品 FIFO 成本", dataIndex: "fifo_cost", width: 120, align: "right", render: (_, row) => (row.has_cost ? fmtMoney(row.fifo_cost) : "—") },
+                { title: "耗材成本", dataIndex: "packaging_cost", width: 110, align: "right", render: (_, row) => (row.has_cost ? fmtMoney(row.packaging_cost) : "—") },
                 {
-                  title: "毛利额",
+                  title: "含耗材毛利",
                   dataIndex: "gross_profit",
                   width: 120,
                   align: "right",

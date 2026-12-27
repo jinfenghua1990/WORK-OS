@@ -694,7 +694,7 @@ type DispatchTarget = Pick<SalesOrderLedgerDTO, "id"|"entity_id"|"order_no"|"tot
 type SalesPage = {
   items:SalesOrderLedgerDTO[]; total:number; lineCount:number; pendingCount:number;
   platforms:string[]; shops:string[];
-  summary:{qty:string;outbound:string;lineAmount:string;orderAmount:string;difference:string;cost:string|null;profit:string|null};
+  summary:{qty:string;outbound:string;lineAmount:string;orderAmount:string;difference:string;cost:string|null;packagingCost?:string|null;profit:string|null};
 };
 
 function salesStockAtWarehouse(line: SalesOrderLineDTO) {
@@ -716,7 +716,7 @@ function SalesStockBreakdown({line}: {line: SalesOrderLineDTO}) {
     <strong>本单出库记录</strong>
     {line.outbound_details?.length ? line.outbound_details.map(detail=><div key={detail.movement_no} style={{marginTop:8}}>
       {detail.date} · {detail.movement_no} · 出库 {detail.quantity}{detail.cost_error&&" · 成本异常"}
-      {detail.batches.map(batch=><div key={batch.lot_id} style={{paddingLeft:16}}>批次 #{batch.lot_id} · 入库 {batch.receipt_date ?? "—"} · 数量 {batch.quantity} · 单位成本 {batch.unit_cost} · 成本 {batch.cost}</div>)}
+      {detail.batches.map(batch=><div key={batch.lot_id} style={{paddingLeft:16}}>批次 #{batch.lot_id} · 入库 {batch.receipt_date ?? "—"} · 数量 {batch.quantity} · 单位成本 {batch.unit_cost} · 成本 {batch.cost}{Number(batch.packaging_cost ?? 0) > 0 ? ` · 耗材单价 ${batch.packaging_unit_cost} · 耗材成本 ${batch.packaging_cost}` : ""}</div>)}
     </div>) : <div className="cell-sub">暂无可追溯出库批次</div>}
   </div>;
 }
@@ -888,9 +888,9 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
     }
     const flatLines = detailMode ? toLines(filteredOrders) : [];
     const rows = detailMode
-      ? [["订单编号","明细行号","统计销售日期","平台","店铺","订单状态","SKU","商品名称","销售数量","成交单价","明细成交金额","订单与明细差额（仅首行）","实际出库数量","出库单位成本","出库成本","商品毛利","毛利率","出库状态","来源批次"],
-        ...flatLines.map(({order:o,line:l,first}) => [o.order_no,String(l.line_no),o.actual_sales_date||o.order_date,o.platform,o.shop_name,o.order_status,l.sku_code,l.goods_name,l.qty,l.unit_price,l.line_amount,first ? o.amount_difference??"" : "",l.actual_outbound_qty,l.fifo_unit_cost??"",l.fifo_cost_total??"",l.gross_profit??"",l.gross_margin===null?"":(Number(l.gross_margin)*100).toFixed(2)+"%",o.dispatch_status,String(o.import_batch_id??"")])]
-      : [["订单编号","统计销售日期","平台","店铺","商品种类","销售数量","订单金额","订单与明细差额","出库数量","出库成本","订单毛利","出库状态"], ...filteredOrders.map(o=>[o.order_no,o.actual_sales_date||o.order_date,o.platform,o.shop_name,String(o.sku_count),o.total_qty,o.total_sales_amount,o.amount_difference??"",o.actual_outbound_qty,o.fifo_cost_total??"",o.gross_profit??"",o.dispatch_status])];
+      ? [["订单编号","明细行号","统计销售日期","平台","店铺","订单状态","SKU","商品名称","销售数量","成交单价","明细成交金额","订单与明细差额（仅首行）","实际出库数量","出库单位成本","出库成本","耗材成本","商品毛利","毛利率","出库状态","来源批次"],
+        ...flatLines.map(({order:o,line:l,first}) => [o.order_no,String(l.line_no),o.actual_sales_date||o.order_date,o.platform,o.shop_name,o.order_status,l.sku_code,l.goods_name,l.qty,l.unit_price,l.line_amount,first ? o.amount_difference??"" : "",l.actual_outbound_qty,l.fifo_unit_cost??"",l.fifo_cost_total??"",l.packaging_cost_total??"",l.gross_profit??"",l.gross_margin===null?"":(Number(l.gross_margin)*100).toFixed(2)+"%",o.dispatch_status,String(o.import_batch_id??"")])]
+      : [["订单编号","统计销售日期","平台","店铺","商品种类","销售数量","订单金额","订单与明细差额","出库数量","出库成本","耗材成本","订单毛利","出库状态"], ...filteredOrders.map(o=>[o.order_no,o.actual_sales_date||o.order_date,o.platform,o.shop_name,String(o.sku_count),o.total_qty,o.total_sales_amount,o.amount_difference??"",o.actual_outbound_qty,o.fifo_cost_total??"",o.packaging_cost_total??"",o.gross_profit??"",o.dispatch_status])];
     const safeCell = (value: unknown) => {
       const text = String(value ?? "");
       const guarded = /^[\s]*[=+\-@]/.test(text) ? "'" + text : text;
@@ -1161,7 +1161,7 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
           <span>销售单 {totalOrders} 单 · 明细 {report?.lineCount} 行</span>
           <span>销量 {summary.qty} · 实际出库 {summary.outbound}</span>
           <span>订单金额 <b className="wos-value-income">¥{summary.orderAmount}</b> · 明细金额 <b className="wos-value-income">¥{summary.lineAmount}</b> · 差额 <span className={Number(summary.difference) === 0 ? "" : "wos-value-review"}>¥{summary.difference}</span></span>
-          <span>出库成本 <b className={summary.cost === null ? "wos-value-review" : "wos-value-cost"}>{summary.cost === null ? "待核对" : "¥" + summary.cost}</b> · 订单毛利 <b className={summary.profit === null ? "wos-value-review" : Number(summary.profit) < 0 ? "wos-value-negative" : "wos-value-positive"}>{summary.profit === null ? "待核对" : "¥" + summary.profit}</b></span>
+          <span>出库成本 <b className={summary.cost === null ? "wos-value-review" : "wos-value-cost"}>{summary.cost === null ? "待核对" : "¥" + summary.cost}</b> · 耗材成本 <b className={summary.packagingCost == null ? "wos-value-review" : "wos-value-cost"}>{summary.packagingCost == null ? "待核对" : "¥" + summary.packagingCost}</b> · 订单毛利 <b className={summary.profit === null ? "wos-value-review" : Number(summary.profit) < 0 ? "wos-value-negative" : "wos-value-positive"}>{summary.profit === null ? "待核对" : "¥" + summary.profit}</b></span>
         </div>}
         {search.trim() && <div style={{padding:"0",color:"var(--text-muted)"}}>SKU / 商品搜索按匹配订单保留全部明细，两页统计口径一致。</div>}
           </div>
@@ -1306,6 +1306,7 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
               ...salesStockColumns.map(c=>({...c, render:({line}:{line:SalesOrderLineDTO})=>c.render(line)})),
               { key: "fifo_unit_cost", label: "出库单位成本", align: "right", render: ({line}) => line.fifo_unit_cost ?? "待核对" },
               { key: "fifo_cost_total", label: "出库成本", align: "right", render: ({line}) => line.fifo_cost_total ?? "待核对" },
+              { key: "packaging_cost_total", label: "耗材成本", align: "right", render: ({line}) => line.packaging_cost_total ?? "待核对" },
               { key: "gross_profit", label: "商品毛利", align: "right", render: ({line}) => line.gross_profit ?? "待核对" },
               { key: "gross_margin", label: "毛利率", align: "right", render: ({line}) => line.gross_margin === null ? "—" : (Number(line.gross_margin)*100).toFixed(2)+"%" },
               { key: "dispatch_status", label: "订单出库状态", render: ({order}) => renderStatus(order) },
@@ -1355,6 +1356,7 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
             { key: "total_sales_amount", label: "订单金额", align: "right", render: (order) => <span className="mono-num wos-value-income">{order.total_sales_amount}</span> },
             { key: "actual_outbound_qty", label: "实际出库数量", align: "right", render: (order) => <span className="mono-num">{Number(order.actual_outbound_qty) > 0 ? order.actual_outbound_qty : "—"}</span> },
             { key: "fifo_cost_total", label: "出库成本", align: "right", render: (order) => order.fifo_cost_total ?? "待核对" },
+            { key: "packaging_cost_total", label: "耗材成本", align: "right", render: (order) => order.packaging_cost_total ?? "待核对" },
             { key: "amount_difference", label: "金额差异", align: "right", render: (order) => Number(order.amount_difference ?? 0) === 0 ? "—" : <span title="订单金额与商品明细合计的差额">{order.amount_difference}</span> },
             { key: "dispatch_status", label: "出库状态", render: renderStatus },
             { key: "gross_profit", label: "销售毛利", align: "right", render: (order) => order.gross_profit === null ? (order.dispatch_status === "partial" ? "待全部出库" : "待核对") : <span className={`mono-num ${Number(order.gross_profit) < 0 ? "wos-value-negative" : "wos-value-positive"}`}>{order.gross_profit}</span> },
@@ -1414,6 +1416,7 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
               ...salesStockColumns,
               { key: "fifo_unit_cost", label: "出库单位成本", align: "right", render: (line) => line.fifo_unit_cost ?? "待出库" },
               { key: "fifo_cost_total", label: "出库成本", align: "right", render: (line) => line.fifo_cost_total ?? "待出库" },
+              { key: "packaging_cost_total", label: "耗材成本", align: "right", render: (line) => line.packaging_cost_total ?? "待出库" },
               { key: "gross_profit", label: "商品毛利", align: "right", render: (line) => line.gross_profit ?? (Number(line.actual_outbound_qty) > 0 && Number(line.actual_outbound_qty) < Number(line.qty) ? "待全部出库" : "待核对") },
               { key: "gross_margin", label: "毛利率", align: "right", render: (line) => line.gross_margin === null ? "—" : `${(Number(line.gross_margin) * 100).toFixed(2)}%` },
             ]}

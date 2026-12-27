@@ -3289,6 +3289,68 @@ def sales_order_source_fields(db: Session, order_ids: list[int]) -> dict:
     return result
 
 
+def _lot_packaging_unit_costs(db: Session, lots: dict[int, InventoryLot]) -> dict[int, Decimal]:
+    """Compute actual net packaging cost per finished unit for each posted goods-receipt lot."""
+    gr_lots = [
+        lot for lot in lots.values()
+        if lot.source_type == "goods_receipt" and lot.source_id and str(lot.source_id).isdigit()
+    ]
+    if not gr_lots:
+        return {}
+    receipt_ids = {int(lot.source_id) for lot in gr_lots if lot.source_id}
+    item_ids = {lot.item_id for lot in gr_lots}
+    gr_lines = db.execute(
+        select(GoodsReceiptLine.id, GoodsReceiptLine.receipt_id, GoodsReceiptLine.item_id, GoodsReceiptLine.qty_received)
+        .join(GoodsReceipt, GoodsReceipt.id == GoodsReceiptLine.receipt_id)
+        .where(
+            GoodsReceipt.id.in_(receipt_ids),
+            GoodsReceipt.status == "posted",
+            GoodsReceiptLine.item_id.in_(item_ids),
+        )
+    ).all()
+    if not gr_lines:
+        return {}
+    line_to_key: dict[int, tuple[int, int]] = {}
+    qty_by_key: dict[tuple[int, int], Decimal] = {}
+    for grl_id, receipt_id, item_id, qty_received in gr_lines:
+        key = (int(receipt_id), int(item_id))
+        line_to_key[int(grl_id)] = key
+        qty_by_key[key] = qty_by_key.get(key, Decimal("0")) + qty_received
+    pkg_mvs = db.execute(
+        select(InventoryMovement.id, InventoryMovement.source_line_id, InventoryMovement.total_cost).where(
+            InventoryMovement.source_type == "goods_receipt",
+            InventoryMovement.movement_type == "packaging_use",
+            InventoryMovement.source_id.in_([str(rid) for rid in receipt_ids]),
+            InventoryMovement.source_line_id.in_(list(line_to_key.keys())),
+        )
+    ).all()
+    if not pkg_mvs:
+        return {}
+    rev_keys = [f"pkg_rev:{mid}" for mid, _, _ in pkg_mvs]
+    rev_ids = {
+        int(k.split(":", 1)[1])
+        for k in db.scalars(
+            select(InventoryMovement.idempotency_key).where(InventoryMovement.idempotency_key.in_(rev_keys))
+        ).all()
+        if k
+    }
+    pkg_cost_by_key: dict[tuple[int, int], Decimal] = {}
+    for mid, source_line_id, total_cost in pkg_mvs:
+        if mid in rev_ids or source_line_id is None:
+            continue
+        key = line_to_key.get(int(source_line_id))
+        if key is not None:
+            pkg_cost_by_key[key] = pkg_cost_by_key.get(key, Decimal("0")) + total_cost
+    result: dict[int, Decimal] = {}
+    for lot in gr_lots:
+        key = (int(lot.source_id), int(lot.item_id))
+        qty_in = qty_by_key.get(key, Decimal("0"))
+        pkg_total = pkg_cost_by_key.get(key, Decimal("0"))
+        if qty_in > Decimal("0") and pkg_total > Decimal("0"):
+            result[lot.id] = pkg_total / qty_in
+    return result
+
+
 def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[SalesOrderLedgerOut]:
     sales_warehouses = db.scalars(select(Warehouse).where(Warehouse.entity_id.in_({r.entity_id for r in rows}))).all() if rows else []
 
@@ -3328,12 +3390,13 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
     )
     movements = [mv for mv in raw_movements if mv.id not in reversed_out_ids]
     # Historical movements lack a source line. Preserve the original order and item grouping.
-    movement_map: dict[tuple[int, int, int | None], tuple[Decimal, Decimal]] = {}
+    movement_map: dict[tuple[int, int, int | None], tuple[Decimal, Decimal, Decimal]] = {}
     movement_details: dict[tuple[int, int, int | None], list[dict]] = {}
     movement_ids = [movement.id for movement in movements]
     consumptions = db.execute(select(FifoConsumption).where(FifoConsumption.movement_id.in_(movement_ids))).scalars().all() if movement_ids else []
     lot_ids = {consumption.lot_id for consumption in consumptions}
     lots = {lot.id: lot for lot in db.execute(select(InventoryLot).where(InventoryLot.id.in_(lot_ids))).scalars().all()} if lot_ids else {}
+    lot_pkg_unit = _lot_packaging_unit_costs(db, lots)
     consumption_map: dict[int, list[FifoConsumption]] = {}
     for consumption in consumptions:
         consumption_map.setdefault(consumption.movement_id, []).append(consumption)
@@ -3354,17 +3417,29 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
         incomplete_batches = sum((batch.qty_consumed for batch in batches), Decimal('0')) != abs(movement.qty_delta)
         if incomplete_batches:
             invalid_movements.add(key)
+        movement_pkg_cost = sum(
+            (batch.qty_consumed * lot_pkg_unit.get(batch.lot_id, Decimal("0")) for batch in batches),
+            Decimal("0"),
+        )
         movement_details.setdefault(key, []).append({
             'date': movement.movement_date.isoformat(), 'movement_no': movement.movement_no,
             'quantity': str(abs(movement.qty_delta)),
-            'batches': [{'lot_id': batch.lot_id, 'receipt_date': lots[batch.lot_id].receipt_date.isoformat() if batch.lot_id in lots else None,
-                         'quantity': str(batch.qty_consumed), 'unit_cost': str(batch.unit_cost), 'cost': str(batch.cost_total)} for batch in batches],
+            'batches': [{
+                'lot_id': batch.lot_id,
+                'receipt_date': lots[batch.lot_id].receipt_date.isoformat() if batch.lot_id in lots else None,
+                'quantity': str(batch.qty_consumed),
+                'unit_cost': str(batch.unit_cost),
+                'cost': str(batch.cost_total),
+                'packaging_unit_cost': str(quantize_price(lot_pkg_unit.get(batch.lot_id, Decimal("0")))),
+                'packaging_cost': str(quantize_money(batch.qty_consumed * lot_pkg_unit.get(batch.lot_id, Decimal("0")), minor_unit=2)),
+            } for batch in batches],
             'cost_error': movement.is_negative_stock or movement.shortage_qty > 0 or incomplete_batches,
         })
-        old_qty, old_cost = movement_map.get(key, (Decimal("0"), Decimal("0")))
+        old_qty, old_cost, old_pkg = movement_map.get(key, (Decimal("0"), Decimal("0"), Decimal("0")))
         movement_map[key] = (
             old_qty + abs(movement.qty_delta),
             old_cost + movement.total_cost,
+            old_pkg + movement_pkg_cost,
         )
 
     item_ids = {ln.item_id for ln in lines if ln.item_id}
@@ -3438,7 +3513,7 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
         legacy_key = (ln.sales_order_id, ln.item_id, None)
         key = line_key if line_key in movement_map else legacy_key
         ambiguous = key == legacy_key and key in movement_map and occurrences[legacy_key] > 1
-        movement_qty, fifo_cost = movement_map.get(key, (Decimal("0"), Decimal("0")))
+        movement_qty, fifo_cost, pkg_cost = movement_map.get(key, (Decimal("0"), Decimal("0"), Decimal("0")))
         if ambiguous:
             # Keep historical quantities proportional, without inventing batch costs or profit.
             movement_qty = movement_qty * ln.qty / legacy_totals[legacy_key]
@@ -3448,7 +3523,7 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
                       and key not in invalid_movements and not ambiguous and ln.sales_order_id not in unverified_orders)
         # Full-order revenue cannot be attributed to a partial shipment without real settlement detail.
         full_line = actual_qty == ln.qty and ln.sales_order_id not in cancelled_order_ids
-        gross_profit = ln.line_amount - fifo_cost if cost_valid and full_line else None
+        gross_profit = ln.line_amount - fifo_cost - pkg_cost if cost_valid and full_line else None
         gross_margin = gross_profit / ln.line_amount if gross_profit is not None and ln.line_amount > 0 else None
         lines_map.setdefault(ln.sales_order_id, []).append(
             SalesOrderLineOut(
@@ -3464,19 +3539,21 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
                 actual_outbound_qty=str(quantize_qty(actual_qty, decimal_places=dp)),
                 fifo_unit_cost=str(quantize_price(fifo_cost / movement_qty)) if cost_valid else None,
                 fifo_cost_total=str(quantize_money(fifo_cost, minor_unit=2)) if cost_valid else None,
+                packaging_cost_total=str(quantize_money(pkg_cost, minor_unit=2)) if cost_valid else None,
                 gross_profit=str(quantize_money(gross_profit, minor_unit=2)) if gross_profit is not None else None,
                 gross_margin=str(quantize_price(gross_margin)) if gross_margin is not None else None,
                 outbound_details=movement_details.get(key, []) if not ambiguous else [],
                 **line_stock(ln.sales_order_id, ln.item_id),
             )
         )
-        totals = totals_map.setdefault(ln.sales_order_id, {"qty": Decimal("0"), "outbound": Decimal("0"), "moved": Decimal("0"), "sku": set(), "cost": Decimal("0"), "profit": Decimal("0"), "complete": True, "cost_complete": True, "error": False})
+        totals = totals_map.setdefault(ln.sales_order_id, {"qty": Decimal("0"), "outbound": Decimal("0"), "moved": Decimal("0"), "sku": set(), "cost": Decimal("0"), "pkg_cost": Decimal("0"), "profit": Decimal("0"), "complete": True, "cost_complete": True, "error": False})
         totals["qty"] = Decimal(totals["qty"]) + ln.qty
         totals["outbound"] = Decimal(totals["outbound"]) + actual_qty
         totals["moved"] = Decimal(totals["moved"]) + movement_qty
         totals["sku"].add(ln.sku_code)
         if cost_valid:
             totals["cost"] = Decimal(totals["cost"]) + fifo_cost
+            totals["pkg_cost"] = Decimal(totals["pkg_cost"]) + pkg_cost
         elif movement_qty > 0 or ln.sales_order_id in unverified_orders:
             totals["cost_complete"] = False
         if (ambiguous or not ln.item_id or ln.sku_code == "UNKNOWN" or actual_qty > ln.qty
@@ -3509,9 +3586,10 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
             actual_sales_date=_parse_iso_date(str(r.raw_31_json.get("实际销售日期") or r.raw_31_json.get("销售日期") or "")) or r.pay_date,
             sales_source=str(r.raw_31_json.get("销售来源") or r.raw_31_json.get("来源") or _infer_platform(r.platform, r.shop_name or str(r.raw_31_json.get("销售渠道") or "").strip()) or ""),
             fifo_cost_total=str(quantize_money(Decimal(totals_map[r.id]['cost']), minor_unit=2)) if totals_map.get(r.id, {}).get('cost_complete') and Decimal(totals_map.get(r.id, {}).get('moved', 0)) > 0 else None,
+            packaging_cost_total=str(quantize_money(Decimal(totals_map[r.id]['pkg_cost']), minor_unit=2)) if totals_map.get(r.id, {}).get('cost_complete') and Decimal(totals_map.get(r.id, {}).get('moved', 0)) > 0 else None,
             amount_difference=str(quantize_money(r.total_sales_amount - sum((Decimal(line.line_amount) for line in lines_map.get(r.id, [])), Decimal("0")), minor_unit=2)),
-            gross_profit=(str(quantize_money(r.total_sales_amount - Decimal(totals_map[r.id]["cost"]), minor_unit=2)) if totals_map.get(r.id, {}).get("complete") else None),
-            gross_margin=(str(quantize_price((r.total_sales_amount - Decimal(totals_map[r.id]["cost"])) / r.total_sales_amount)) if totals_map.get(r.id, {}).get("complete") and r.total_sales_amount > 0 else None),
+            gross_profit=(str(quantize_money(r.total_sales_amount - Decimal(totals_map[r.id]["cost"]) - Decimal(totals_map[r.id]["pkg_cost"]), minor_unit=2)) if totals_map.get(r.id, {}).get("complete") else None),
+            gross_margin=(str(quantize_price((r.total_sales_amount - Decimal(totals_map[r.id]["cost"]) - Decimal(totals_map[r.id]["pkg_cost"])) / r.total_sales_amount)) if totals_map.get(r.id, {}).get("complete") and r.total_sales_amount > 0 else None),
             dispatch_status=(
                 "skipped_cancelled" if r.dispatch_status == "skipped_cancelled"
                 else "error" if totals_map.get(r.id, {}).get("error")

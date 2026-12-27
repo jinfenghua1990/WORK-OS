@@ -422,9 +422,10 @@ export interface SalesOrderLineDTO {
   actual_outbound_qty: string;
   fifo_unit_cost: string | null;
   fifo_cost_total: string | null;
+  packaging_cost_total?: string | null;
   gross_profit: string | null;
   gross_margin: string | null;
-  outbound_details: Array<{date: string; movement_no: string; quantity: string; cost_error: boolean; batches: Array<{lot_id: number; receipt_date: string | null; quantity: string; unit_cost: string; cost: string}>}>;
+  outbound_details: Array<{date: string; movement_no: string; quantity: string; cost_error: boolean; batches: Array<{lot_id: number; receipt_date: string | null; quantity: string; unit_cost: string; cost: string; packaging_unit_cost?: string; packaging_cost?: string}>}>;
   stock_warehouse_id?: number | null;
   stock_warehouse_name?: string | null;
   available_qty?: string | null;
@@ -468,6 +469,7 @@ export interface SalesOrderLedgerDTO {
   actual_outbound_qty: string;
   actual_sales_date: string | null;
   fifo_cost_total: string | null;
+  packaging_cost_total?: string | null;
   amount_difference: string | null;
   sales_source: string;
   gross_profit: string | null;
