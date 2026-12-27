@@ -543,6 +543,15 @@ export interface FinanceCheckSummaryDTO {
   matched_count: number;
   red_offset_exceeded?: boolean;
   red_offset_over_amount?: string | null;
+  payment_diagnosis?:
+    | "bank_paid"
+    | "personal_reimbursed"
+    | "pending_confirm"
+    | "missing_bank_statement"
+    | "possible_combined_payment"
+    | "suspected_personal_advance"
+    | "unpaid_or_pending";
+  payment_diagnosis_note?: string | null;
 }
 
 export interface DirectGoodsReceiptDTO {

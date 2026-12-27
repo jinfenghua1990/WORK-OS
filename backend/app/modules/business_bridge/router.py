@@ -584,6 +584,15 @@ def replace_allocations(db, inv, p, u):
     bump(db,inv.id,p.version)
     audit(db,u,"invoice.allocate",inv.id,{"allocations":old},
         {"allocations":data,"reason":p.reason,"red_inherited_claims":inherited})
+    if new_coffee and inv.direction == "input" and not inv.is_red and inv.tax_status != "void":
+        from app.core.finance_hooks import emit_finance_evidence
+        emit_finance_evidence(
+            db,
+            entity_id=inv.entity_id,
+            kind="invoice_allocation",
+            records=[{"text": inv.remark or "", "amount": inv.total_amount, "date": inv.issue_date, "invoice_id": inv.id}],
+            actor_id=u.id,
+        )
 
 
 def assign_whole_invoice(db, inv, line_id, u):

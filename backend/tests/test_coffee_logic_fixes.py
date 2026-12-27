@@ -84,6 +84,13 @@ def _make_db():
         dbapi_conn.create_function("hashtextextended", 2, lambda s, seed: hash((s, seed)) & 0x7FFFFFFF)
         dbapi_conn.create_function("pg_advisory_xact_lock", 1, lambda _k: None)
 
+    @event.listens_for(engine, "before_cursor_execute", retval=True)
+    def _sqlite_identity(conn, cursor, statement, parameters, context, executemany):
+        # Only INTEGER PRIMARY KEY aliases rowid in SQLite.
+        if statement.lstrip().startswith("CREATE TABLE"):
+            statement = statement.replace("\tid BIGINT NOT NULL", "\tid INTEGER NOT NULL")
+        return statement, parameters
+
     tables = [
         Currency.__table__,
         Uom.__table__,
@@ -289,7 +296,7 @@ def test_sales_dispatch_reverse_and_redispatch_and_closed_period_notice():
         reverse_sales_dispatch(db, 1, "已关账尝试冲销", actor)
 
 
-def test_packaging_cost_tracking_and_consumable_correction_ignores_reversed_packaging_use(monkeypatch):
+def _packaged_receipts(monkeypatch):
     from app.modules.coffee import receipt_service as rs
 
     seq = {"n": 0}
@@ -342,6 +349,32 @@ def test_packaging_cost_tracking_and_consumable_correction_ignores_reversed_pack
     )
     confirm_direct_goods_receipt(db, gr_fin.id, actor)
 
+    return db, actor, gr_con, gr_fin
+
+
+def test_correct_finished_quantity_and_packaging(monkeypatch):
+    from app.modules.coffee.cost_correction import correct_purchase_cost
+    from app.modules.coffee.schemas import ReceiptQuantityCorrection
+    db, actor, _, gr = _packaged_receipts(monkeypatch)
+    def correct(qty):
+        payload = ReceiptQuantityCorrection(receipt_id=gr.id, line_id=gr.lines[0].id,
+            expected_qty="10", expected_amount="200", qty=qty)
+        return correct_purchase_cost(db, gr.purchase_source_id, payload, actor)
+
+    with pytest.raises(AppError, match="耗材"):
+        correct("100")
+    db.rollback()
+    updated = correct("20")
+    assert Decimal(updated.lines[0].unit_cost) == 10
+    assert get_direct_receipt_packaging(db, gr.id).total_packaging_cost == "50.00"
+    assert db.scalar(select(InventoryLot.remaining_qty).where(InventoryLot.item_id == 201)) == 30
+    assert db.scalar(select(InventoryIssue.qty)) == 20
+    with pytest.raises(AppError):
+        correct("20")
+
+
+def test_packaging_cost_tracking_and_consumable_correction_ignores_reversed_packaging_use(monkeypatch):
+    db, actor, gr_con, gr_fin = _packaged_receipts(monkeypatch)
     # Fix #1: get_direct_receipt_packaging reports active packaging cost 25.00, and audit log captures it
     pkg_info = get_direct_receipt_packaging(db, gr_fin.id)
     assert pkg_info.total_packaging_cost == "25.00"
@@ -612,3 +645,141 @@ def test_sales_order_gross_profit_includes_batch_matched_packaging_cost(monkeypa
     assert line_none.fifo_cost_total == "40.00"
     assert line_none.packaging_cost_total == "0.00"
     assert line_none.gross_profit == "20.00"
+
+
+def test_erp_cross_month_sale_retains_shipping_date():
+    from types import SimpleNamespace
+    from app.modules.coffee.service import sales_dispatch_date
+    order = SimpleNamespace(source_system="sales_ledger_31", order_date=date(2026, 11, 30),
+                            ship_date=date(2026, 12, 1))
+    assert sales_dispatch_date(order) == order.order_date
+    assert order.ship_date == date(2026, 12, 1)
+    order.source_system = "manual"
+    assert sales_dispatch_date(order) == order.ship_date
+
+
+def test_profit_uses_displayed_packaging_cents():
+    from app.modules.coffee.service import _sales_profit
+    assert _sales_profit(Decimal("10"), Decimal("4"), Decimal("0.235")) == Decimal("5.76")
+    assert _sales_profit(Decimal("0"), Decimal("4"), Decimal("0.235")) == Decimal("-4.24")
+
+
+def test_payment_diagnosis_and_decoupled_finance_evidence_hooks():
+    from app.core.finance_hooks import emit_finance_evidence
+    from app.modules.coffee.finance_recon_service import build_reconciliation_summaries_batch
+
+    db, actor = _make_db()
+    fin = Item(
+        id=401, entity_id=1, sku_code="FG-DIAG", name="诊断咖啡", item_type="finished",
+        uom_code="PCS", packaging_mode="none", logical_warehouse_id=1, is_active=True,
+    )
+    src1 = PurchaseSource(
+        id=41, entity_id=1, platform_code="1688", platform_order_no="ORD-DIAG-001",
+        order_date=date(2026, 8, 5), supplier_name="咖啡供应商A", currency_code="CNY", created_by=1,
+    )
+    src2 = PurchaseSource(
+        id=42, entity_id=1, platform_code="1688", platform_order_no="ORD-DIAG-002",
+        order_date=date(2026, 8, 6), supplier_name="咖啡供应商A", currency_code="CNY", created_by=1,
+    )
+    gr1 = GoodsReceipt(
+        id=41, receipt_no="GR-DIAG-001", entity_id=1, purchase_source_id=41, warehouse_id=1,
+        receipt_date=date(2026, 8, 5), period_ym="2026-08", status="posted", created_by=1,
+    )
+    gr2 = GoodsReceipt(
+        id=42, receipt_no="GR-DIAG-002", entity_id=1, purchase_source_id=42, warehouse_id=1,
+        receipt_date=date(2026, 8, 6), period_ym="2026-08", status="posted", created_by=1,
+    )
+    ln1 = GoodsReceiptLine(
+        receipt_id=41, line_no=1, item_id=401, sku_snapshot="FG-DIAG", product_name_snapshot="诊断咖啡",
+        inventory_type_snapshot="finished", uom_code="PCS", qty_received=Decimal("60"),
+        unit_cost=Decimal("10.00"), line_cost_total=Decimal("600.00"),
+    )
+    ln2 = GoodsReceiptLine(
+        receipt_id=42, line_no=1, item_id=401, sku_snapshot="FG-DIAG", product_name_snapshot="诊断咖啡",
+        inventory_type_snapshot="finished", uom_code="PCS", qty_received=Decimal("40"),
+        unit_cost=Decimal("10.00"), line_cost_total=Decimal("400.00"),
+    )
+    db.add_all([fin, src1, src2, gr1, gr2, ln1, ln2])
+    db.commit()
+
+    # 1. No outgoing bank statement in 2026-08 -> missing_bank_statement
+    d1 = build_reconciliation_detail(db, src1, actor)
+    assert d1.summary.payment_diagnosis == "missing_bank_statement"
+
+    # 2. Add an unrelated bank tx in 2026-08 -> suspected_personal_advance
+    bt_other = BankTransaction(
+        entity_id=1, bank_account_id=1, tx_date=date(2026, 8, 2), period_ym="2026-08",
+        direction="out", amount=Decimal("99.00"), currency_code="CNY",
+        counterparty_raw="其他供应商", raw_summary="其他支出", claim_status="unclaimed",
+        source_key="bt:diag:other", created_by=1,
+    )
+    db.add(bt_other)
+    db.commit()
+    d2 = build_reconciliation_detail(db, src1, actor)
+    assert d2.summary.payment_diagnosis == "suspected_personal_advance"
+
+    # 3. Add an unlinked bank tx of 1000.00 (= 600 + 400) -> possible_combined_payment for both sources
+    bt_comb = BankTransaction(
+        entity_id=1, bank_account_id=1, tx_date=date(2026, 8, 7), period_ym="2026-08",
+        direction="out", amount=Decimal("1000.00"), currency_code="CNY",
+        counterparty_raw="咖啡供应商A", raw_summary="货款合并转账", claim_status="unclaimed",
+        source_key="bt:diag:comb", created_by=1,
+    )
+    db.add(bt_comb)
+    db.commit()
+    batch_sums = build_reconciliation_summaries_batch(
+        db, [src1, src2], {41: [], 42: []}, {41: Decimal("600.00"), 42: Decimal("400.00")}
+    )
+    assert batch_sums[41].payment_diagnosis == "possible_combined_payment"
+    assert batch_sums[42].payment_diagnosis == "possible_combined_payment"
+    assert "1000.00" in (batch_sums[41].payment_diagnosis_note or "")
+
+    # 4. New bank tx matching amount+date WITHOUT order_no triggers secondary candidate via decoupled hook
+    bt_amt = BankTransaction(
+        entity_id=1, bank_account_id=1, tx_date=date(2026, 8, 6), period_ym="2026-08",
+        direction="out", amount=Decimal("600.00"), currency_code="CNY",
+        counterparty_raw="咖啡供应商A", raw_summary="微信转账货款", claim_status="unclaimed",
+        source_key="bt:diag:600", created_by=1,
+    )
+    db.add(bt_amt)
+    db.flush()
+    emit_finance_evidence(
+        db,
+        entity_id=1,
+        kind="bank_tx",
+        records=[{"text": bt_amt.raw_summary, "amount": bt_amt.amount, "date": bt_amt.tx_date}],
+        actor_id=1,
+    )
+    db.commit()
+    d3 = build_reconciliation_detail(db, src1, actor)
+    assert d3.summary.payment_diagnosis == "pending_confirm"
+    assert d3.summary.pending_confirm_count == 1
+
+    # 5. Invoice allocated to coffee triggers invoice_allocation hook and links active invoice
+    inv = Invoice(
+        id=410, entity_id=1, direction="input", invoice_no="INV-DIAG-410", invoice_type="数电普通发票",
+        issue_date=date(2026, 8, 8), period_ym="2026-08", counterparty_name="咖啡供应商A",
+        currency_code="CNY", amount_excl_tax=Decimal("530.97"), tax_amount=Decimal("69.03"),
+        total_amount=Decimal("600.00"), base_amount_excl_tax=Decimal("530.97"),
+        base_tax_amount=Decimal("69.03"), base_total_amount=Decimal("600.00"),
+        tax_status="pending", is_red=False, remark="采购单 ORD-DIAG-001", source_key="inv:diag:410", created_by=1,
+    )
+    db.add(inv)
+    db.flush()
+    db.execute(
+        biz_invoice_allocations.insert().values(
+            invoice_id=410, business_line_id=1, net=Decimal("530.97"), tax=Decimal("69.03"),
+            active=True, reason="分配咖啡业务", created_by=1,
+        )
+    )
+    emit_finance_evidence(
+        db,
+        entity_id=1,
+        kind="invoice_allocation",
+        records=[{"text": inv.remark, "amount": inv.total_amount, "date": inv.issue_date, "invoice_id": inv.id}],
+        actor_id=1,
+    )
+    db.commit()
+    d4 = build_reconciliation_detail(db, src1, actor)
+    assert d4.summary.invoice_status == "linked"
+    assert d4.summary.invoice_amount == "600.00"

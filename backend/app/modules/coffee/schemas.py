@@ -722,6 +722,8 @@ class FinanceCheckSummaryOut(StrictDecimalModel):
     matched_count: int = 0
     red_offset_exceeded: bool = False
     red_offset_over_amount: str | None = None
+    payment_diagnosis: str = "unpaid_or_pending"
+    payment_diagnosis_note: str | None = None
 
 
 class DirectGoodsReceiptOut(StrictDecimalModel):

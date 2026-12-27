@@ -71,6 +71,16 @@ const finOverallLabel: Record<string, { text: string; color: string }> = {
   incomplete: { text: "未完成", color: "red" },
 };
 
+const paymentDiagnosisMeta: Record<string, { text: string; color: string }> = {
+  bank_paid: { text: "公户已付", color: "green" },
+  personal_reimbursed: { text: "个人已报销", color: "green" },
+  pending_confirm: { text: "付款待确认", color: "gold" },
+  missing_bank_statement: { text: "缺当月流水", color: "red" },
+  possible_combined_payment: { text: "疑似合并付款", color: "purple" },
+  suspected_personal_advance: { text: "疑似个人垫付", color: "orange" },
+  unpaid_or_pending: { text: "待核对付款", color: "default" },
+};
+
 function describeFinanceMissing(fs: FinanceCheckSummaryDTO): string[] {
   const missing: string[] = [];
   if (fs.invoice_status === "unobtained") missing.push("缺发票");
@@ -79,13 +89,17 @@ function describeFinanceMissing(fs: FinanceCheckSummaryDTO): string[] {
   else if (fs.invoice_status === "pending_confirm") missing.push("发票待确认");
 
   if (fs.payment_status === "partial") {
-    missing.push("部分报销");
+    missing.push("部分付款/报销");
   } else if (fs.payment_status === "unpaid" || fs.payment_status === "unlinked") {
-    if (fs.personal_payment_status === "not_required") missing.push("待关联公户付款");
+    if (fs.payment_diagnosis === "missing_bank_statement") missing.push("缺当月流水");
+    else if (fs.payment_diagnosis === "possible_combined_payment") missing.push("疑似合并付款");
+    else if (fs.payment_diagnosis === "suspected_personal_advance") missing.push("疑似个人垫付");
+    else if (fs.payment_diagnosis === "pending_confirm") missing.push("付款待确认");
+    else if (fs.personal_payment_status === "not_required") missing.push("待关联公户付款");
     else if (fs.expense_status === "approved") missing.push("报销待打款");
     else if (fs.expense_status === "in_review") missing.push("报销审核中");
     else if (fs.expense_status === "unsubmitted") missing.push("报销未提交");
-    else missing.push("待报销");
+    else missing.push("待核对付款");
   }
 
   if (fs.pending_confirm_count > 0) missing.push(`待确认 ${fs.pending_confirm_count} 项`);
@@ -93,12 +107,13 @@ function describeFinanceMissing(fs: FinanceCheckSummaryDTO): string[] {
 }
 
 function renderFinanceStatusTag(fs?: FinanceCheckSummaryDTO | null) {
-  if (!fs) return <Tag color="red">缺发票 · 待报销</Tag>;
+  if (!fs) return <Tag color="red">缺发票 · 待核对付款</Tag>;
   const detailTip = [
     `发票：${invStatusText[fs.invoice_status] ?? fs.invoice_status}`,
     `付款：${payStatusText[fs.payment_status] ?? fs.payment_status}`,
     `垫付：${paStatusText[fs.personal_advance_status] ?? fs.personal_advance_status}`,
     `报销：${expStatusText[fs.expense_status] ?? fs.expense_status}`,
+    ...(fs.payment_diagnosis_note ? [`诊断：${fs.payment_diagnosis_note}`] : []),
   ].join(" ｜ ");
   if (fs.overall_status === "completed") {
     return <Tooltip title={detailTip}><Tag color="green">已完成</Tag></Tooltip>;
@@ -991,12 +1006,17 @@ export function CoffeePurchaseReceiptsPage({
               },
             },
             {
-              title: "支付到个人",
-              width: 135,
+              title: "支付 / 垫付诊断",
+              width: 145,
               render: (_, r) => {
                 if (r.status !== "posted") return "—";
-                const status = personalPayStatusLabel[r.finance_summary?.personal_payment_status ?? "unknown"];
-                return <Tag color={status.color}>{status.text}</Tag>;
+                const fs = r.finance_summary;
+                const diag = fs?.payment_diagnosis ? paymentDiagnosisMeta[fs.payment_diagnosis] : null;
+                if (diag && (fs?.personal_payment_status === "unknown" || fs?.payment_diagnosis === "missing_bank_statement" || fs?.payment_diagnosis === "possible_combined_payment" || fs?.payment_diagnosis === "suspected_personal_advance")) {
+                  return <Tooltip title={fs?.payment_diagnosis_note || diag.text}><Tag color={diag.color}>{diag.text}</Tag></Tooltip>;
+                }
+                const status = personalPayStatusLabel[fs?.personal_payment_status ?? "unknown"];
+                return <Tooltip title={fs?.payment_diagnosis_note || status.text}><Tag color={status.color}>{status.text}</Tag></Tooltip>;
               },
             },
             {

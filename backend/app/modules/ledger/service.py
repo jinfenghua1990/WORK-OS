@@ -896,6 +896,7 @@ def create_auto_journal_entries_batch(
                 "total_base_credit": str(entry.total_base_credit),
             },
             ip_address=actor.ip_address,
+            flush=False,  # flush all journal audit rows together below
         )
     db.flush()
     return entries

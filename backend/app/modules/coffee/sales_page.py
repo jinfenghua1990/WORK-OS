@@ -97,7 +97,7 @@ SELECT o.*, coalesce(t.nlines,0) AS nlines, coalesce(t.qty,0) AS qty,
        round(o.total_sales_amount,2) AS price, round(o.total_sales_amount-coalesce(t.amount,0),2) AS difference,
        CASE WHEN NOT t.missing_cost AND t.moved_total>0 THEN round(t.cost,2) END AS cost,
        CASE WHEN NOT t.missing_cost AND t.moved_total>0 THEN round(t.pkg_cost,2) END AS pkg_cost,
-       CASE WHEN t.complete THEN round(o.total_sales_amount-t.cost-t.pkg_cost,2) END AS profit,
+       CASE WHEN t.complete THEN round(o.total_sales_amount,2)-round(t.cost,2)-round(t.pkg_cost,2) END AS profit,
        CASE WHEN o.cancelled THEN 'skipped_cancelled'
             WHEN t.bad_item OR t.missing_cost THEN 'error'
             WHEN coalesce(t.moved_total,0)=0 THEN 'pending'

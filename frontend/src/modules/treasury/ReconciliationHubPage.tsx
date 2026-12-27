@@ -605,6 +605,28 @@ export default function ReconciliationHubPage({ currentUser, onNotify, onNavigat
         );
       },
     },
+    {
+      title: "付款诊断",
+      width: 135,
+      render: (_: unknown, r: DirectGoodsReceiptDTO) => {
+        const diag = r.finance_summary?.payment_diagnosis;
+        const meta: Record<string, { text: string; color: string }> = {
+          bank_paid: { text: "公户已付", color: "green" },
+          personal_reimbursed: { text: "个人已报销", color: "green" },
+          pending_confirm: { text: "付款待确认", color: "gold" },
+          missing_bank_statement: { text: "缺当月流水", color: "red" },
+          possible_combined_payment: { text: "疑似合并付款", color: "purple" },
+          suspected_personal_advance: { text: "疑似个人垫付", color: "orange" },
+          unpaid_or_pending: { text: "待核对付款", color: "default" },
+        };
+        const item = (diag && meta[diag]) || meta.unpaid_or_pending;
+        return (
+          <Tooltip title={r.finance_summary?.payment_diagnosis_note || item.text}>
+            <Tag color={item.color}>{item.text}</Tag>
+          </Tooltip>
+        );
+      },
+    },
     { title: "商品摘要", dataIndex: "item_summary", ellipsis: true },
   ];
 

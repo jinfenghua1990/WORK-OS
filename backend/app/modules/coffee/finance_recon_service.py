@@ -1,13 +1,15 @@
 """Conservative read-only reconciliation between Coffee PurchaseSources and public Treasury records."""
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from typing import Any
 
-from sqlalchemy import and_, func, select
+from sqlalchemy import and_, func, inspect as sa_inspect, select
 from sqlalchemy.orm import Session, aliased
 
 from app.core.errors import AppError
+from app.core.finance_hooks import register_finance_evidence_listener
 from app.core.precision import quantize_money
 from app.modules.foundation.deps import CurrentUser
 from app.modules.foundation.models import Party
@@ -125,6 +127,8 @@ def _upsert_auto_link(
         return
     if status == "active" and (not linked_amount or linked_amount > _available(db, link_kind, target, source.id)):
         status, match_mode = "pending_confirm", "candidate"
+    if status == "pending_confirm":
+        match_mode = "candidate"
     existing = db.execute(
         select(CoffeePurchaseFinanceLink).where(
             CoffeePurchaseFinanceLink.purchase_source_id == source.id,
@@ -134,7 +138,18 @@ def _upsert_auto_link(
         )
     ).scalar_one_or_none()
     if existing:
-        # Preserve manual confirmation or released decisions
+        # Only upgrade an automatically generated candidate when stronger evidence arrives.
+        if existing.status == "pending_confirm" and existing.match_mode == "candidate" and status == "active":
+            before = {"status": existing.status, "match_mode": existing.match_mode, "amount": str(existing.linked_amount)}
+            existing.status = status
+            existing.match_mode = match_mode
+            existing.match_basis = match_basis[:500]
+            existing.linked_amount = linked_amount
+            write_audit_log(db, actor_user_id=actor_id, actor_username="system",
+                            action="coffee.purchase_finance.auto_upgrade", resource_type="purchase_finance_link",
+                            resource_id=existing.id, before_snapshot=before,
+                            after_snapshot={"status": status, "match_mode": match_mode, "amount": str(linked_amount), "basis": match_basis})
+            db.flush()
         return
     # Also do not re-create if user explicitly released this exact candidate before
     released_before = db.execute(
@@ -226,11 +241,26 @@ def _invoice_available_amounts_batch(
     return avail, caps
 
 
+def purchase_reference_amount(db: Session, source: PurchaseSource) -> Decimal | None:
+    """采购金额仅用于核对，不代表付款。"""
+    amount = db.scalar(
+        select(func.sum(GoodsReceiptLine.line_cost_total))
+        .join(GoodsReceipt, GoodsReceipt.id == GoodsReceiptLine.receipt_id)
+        .where(GoodsReceipt.purchase_source_id == source.id,
+               GoodsReceipt.entity_id == source.entity_id,
+               GoodsReceipt.status != "reversed", GoodsReceipt.po_id.is_(None))
+    )
+    if amount is not None and amount > 0:
+        return quantize_money(amount)
+    return source.paid_amount if source.paid_amount is not None and source.paid_amount > 0 else None
+
+
 def run_conservative_auto_match(db: Session, source: PurchaseSource, actor_id: int) -> None:
     """Level 1 exact match on platform_order_no; Level 2 candidate match -> pending_confirm."""
     order_no = (source.platform_order_no or "").strip()
     eid = source.entity_id
-    ref_date = source.paid_at or source.order_date
+    ref_date = source.order_date or source.paid_at
+    reference_amount = purchase_reference_amount(db, source)
 
     # --- 1. Personal Advances ---
     pa_exact: list[PersonalAdvance] = []
@@ -255,7 +285,7 @@ def run_conservative_auto_match(db: Session, source: PurchaseSource, actor_id: i
             linked_amount=pa.total_amount,
             match_mode="exact",
             match_basis=f"一级强匹配：个人垫付备注含订单号 {order_no}",
-            status="active",
+            status="active" if reference_amount is not None and pa.total_amount == reference_amount else "pending_confirm",
             actor_id=actor_id,
         )
         # Cascade invoices attached to this personal advance
@@ -294,11 +324,11 @@ def run_conservative_auto_match(db: Session, source: PurchaseSource, actor_id: i
                 status="pending_confirm",
                 actor_id=actor_id,
             )
-    elif source.paid_amount is not None and source.paid_amount > Decimal("0") and ref_date is not None:
+    elif reference_amount is not None and ref_date is not None:
         q_cand = select(PersonalAdvance).where(
             PersonalAdvance.entity_id == eid,
             PersonalAdvance.status != "rejected",
-            PersonalAdvance.total_amount == source.paid_amount,
+            PersonalAdvance.total_amount == reference_amount,
             PersonalAdvance.claim_date >= ref_date - timedelta(days=14),
             PersonalAdvance.claim_date <= ref_date + timedelta(days=30),
         )
@@ -365,7 +395,7 @@ def run_conservative_auto_match(db: Session, source: PurchaseSource, actor_id: i
             avail = _invoice_available_amount(db, inv, exclude_source_id=source.id)
             if avail <= Decimal("0"):
                 continue
-            amt_ok = source.paid_amount is None or Decimal(inv.total_amount) == source.paid_amount
+            amt_ok = reference_amount is not None and Decimal(inv.total_amount) == reference_amount
             if len(inv_exact) == 1 and amt_ok:
                 _upsert_auto_link(
                     db,
@@ -414,8 +444,8 @@ def run_conservative_auto_match(db: Session, source: PurchaseSource, actor_id: i
             target_id=bt.id,
             linked_amount=bt.amount,
             match_mode="exact",
-            match_basis=f"一级强匹配：银行流水摘要含订单号 {order_no}",
-            status="active",
+            match_basis=f"银行流水摘要含订单号 {order_no}，金额一致时自动关联",
+            status="active" if reference_amount is not None and bt.amount == reference_amount else "pending_confirm",
             actor_id=actor_id,
         )
     elif len(bt_exact) > 1:
@@ -431,12 +461,12 @@ def run_conservative_auto_match(db: Session, source: PurchaseSource, actor_id: i
                 status="pending_confirm",
                 actor_id=actor_id,
             )
-    elif source.paid_amount is not None and source.paid_amount > Decimal("0") and ref_date is not None:
+    elif reference_amount is not None and ref_date is not None:
         q_bt = select(BankTransaction).where(
             BankTransaction.entity_id == eid,
             BankTransaction.direction == "out",
             BankTransaction.claim_status != "ignored",
-            BankTransaction.amount == source.paid_amount,
+            BankTransaction.amount == reference_amount,
             BankTransaction.tx_date >= ref_date - timedelta(days=7),
             BankTransaction.tx_date <= ref_date + timedelta(days=14),
         )
@@ -448,12 +478,262 @@ def run_conservative_auto_match(db: Session, source: PurchaseSource, actor_id: i
                 target_id=bt.id,
                 linked_amount=bt.amount,
                 match_mode="candidate",
-                match_basis="二级候选：同主体、付款金额与日期相近，需人工确认",
+                match_basis="二级候选：同主体、采购金额与日期相近，需人工确认",
                 status="pending_confirm",
                 actor_id=actor_id,
             )
     db.flush()
 
+
+
+def _coffee_tables_ready(db: Session, *, need_bank: bool = False) -> bool:
+    """Guard against minimal SQLite unit-test schemas that omit coffee/bank tables."""
+    bind = db.get_bind()
+    if bind is None or bind.dialect.name != "sqlite":
+        return True
+    insp = sa_inspect(db.connection())
+    required = ["purchase_sources", "goods_receipts", "goods_receipt_lines", "coffee_purchase_finance_links"]
+    if need_bank:
+        required.append("bank_transactions")
+    return all(insp.has_table(tbl) for tbl in required)
+
+
+def _purchase_reference_amounts_batch(db: Session, sources: list[PurchaseSource]) -> dict[int, Decimal | None]:
+    if not sources:
+        return {}
+    sids = [s.id for s in sources]
+    gr_sums = {
+        int(sid): quantize_money(Decimal(amt))
+        for sid, amt in db.execute(
+            select(GoodsReceipt.purchase_source_id, func.sum(GoodsReceiptLine.line_cost_total))
+            .join(GoodsReceiptLine, GoodsReceiptLine.receipt_id == GoodsReceipt.id)
+            .where(
+                GoodsReceipt.purchase_source_id.in_(sids),
+                GoodsReceipt.status != "reversed",
+                GoodsReceipt.po_id.is_(None),
+            )
+            .group_by(GoodsReceipt.purchase_source_id)
+        ).all()
+        if sid is not None and amt is not None and Decimal(amt) > 0
+    }
+    out: dict[int, Decimal | None] = {}
+    for src in sources:
+        if src.id in gr_sums:
+            out[src.id] = gr_sums[src.id]
+        elif src.paid_amount is not None and src.paid_amount > 0:
+            out[src.id] = quantize_money(src.paid_amount)
+        else:
+            out[src.id] = None
+    return out
+
+
+def handle_finance_evidence(
+    db: Session,
+    entity_id: int,
+    kind: str,
+    records: list[dict[str, Any]],
+    actor_id: int,
+) -> None:
+    """Re-run conservative matching when new bank/invoice/advance/expense evidence arrives."""
+    if not records or not _coffee_tables_ready(db):
+        return
+    sources = db.scalars(select(PurchaseSource).where(PurchaseSource.entity_id == entity_id)).all()
+    if not sources:
+        return
+    texts = [str(r.get("text") or "") for r in records if r.get("text")]
+    need_amt_check = kind in ("bank_tx", "personal_advance", "invoice_allocation")
+    ref_amounts = _purchase_reference_amounts_batch(db, sources) if need_amt_check else {}
+    amt_records: list[tuple[Decimal, date | None]] = []
+    if need_amt_check:
+        for r in records:
+            raw_amt = r.get("amount")
+            if raw_amt is None:
+                continue
+            amt = quantize_money(Decimal(str(raw_amt)))
+            if amt > Decimal("0"):
+                dt = r.get("date")
+                amt_records.append((amt, dt if isinstance(dt, date) else None))
+
+    for source in sources:
+        order_no = (source.platform_order_no or "").strip()
+        matched = len(order_no) >= 4 and any(contains_order_reference(t, order_no) for t in texts)
+        if not matched and need_amt_check and amt_records:
+            ref_amt = ref_amounts.get(source.id)
+            ref_date = source.order_date or source.paid_at
+            if ref_amt is not None and ref_amt > Decimal("0"):
+                for rec_amt, rec_date in amt_records:
+                    if rec_amt != ref_amt:
+                        continue
+                    if kind == "invoice_allocation":
+                        matched = True
+                        break
+                    if ref_date is not None and rec_date is not None:
+                        if kind == "bank_tx" and (ref_date - timedelta(days=7) <= rec_date <= ref_date + timedelta(days=14)):
+                            matched = True
+                            break
+                        if kind == "personal_advance" and (ref_date - timedelta(days=14) <= rec_date <= ref_date + timedelta(days=30)):
+                            matched = True
+                            break
+        if matched:
+            run_conservative_auto_match(db, source, actor_id)
+
+
+def refresh_for_finance_evidence(db: Session, entity_id: int, text: str | list[str], actor_id: int) -> None:
+    """新资金或发票证据含订单号时重新核对对应采购。"""
+    if not text:
+        return
+    texts = [text] if isinstance(text, str) else text
+    handle_finance_evidence(db, entity_id, "text", [{"text": t} for t in texts if t], actor_id)
+
+
+def _load_payment_diagnosis_ctx(
+    db: Session,
+    sources: list[PurchaseSource],
+    purchase_costs: dict[int, Decimal],
+    links_by_source: dict[int, list[CoffeePurchaseFinanceLink]],
+) -> tuple[set[tuple[int, str]], dict[int, str]]:
+    """Preload outgoing bank months & combined-payment candidate hints in O(1) SQL queries."""
+    if not sources or not _coffee_tables_ready(db, need_bank=True):
+        return set(), {}
+    entity_ids = sorted({s.entity_id for s in sources})
+    bank_dates = db.execute(
+        select(BankTransaction.entity_id, BankTransaction.tx_date)
+        .where(
+            BankTransaction.entity_id.in_(entity_ids),
+            BankTransaction.direction == "out",
+            BankTransaction.claim_status != "ignored",
+        )
+        .distinct()
+    ).all()
+    bank_months = {(int(eid), dt.strftime("%Y-%m")) for eid, dt in bank_dates if dt is not None}
+
+    # Identify unpaid sources with known reference amount & date for combined-payment check.
+    unpaid_sources: list[tuple[PurchaseSource, Decimal, date]] = []
+    for src in sources:
+        src_links = links_by_source.get(src.id, [])
+        has_pay = any(
+            lk.link_kind in ("bank_tx", "personal_advance") and lk.status in ("active", "pending_confirm")
+            for lk in src_links
+        )
+        if has_pay:
+            continue
+        ref_amt = purchase_costs.get(src.id, Decimal("0"))
+        if ref_amt <= 0 and src.paid_amount is not None and src.paid_amount > 0:
+            ref_amt = quantize_money(src.paid_amount)
+        ref_date = src.order_date or src.paid_at
+        if ref_amt > 0 and ref_date is not None and (src.entity_id, ref_date.strftime("%Y-%m")) in bank_months:
+            unpaid_sources.append((src, ref_amt, ref_date))
+
+    combined_hints: dict[int, str] = {}
+    if len(unpaid_sources) < 2:
+        return bank_months, combined_hints
+
+    active_bank_ids = set(
+        db.scalars(
+            select(CoffeePurchaseFinanceLink.target_id).where(
+                CoffeePurchaseFinanceLink.entity_id.in_(entity_ids),
+                CoffeePurchaseFinanceLink.link_kind == "bank_tx",
+                CoffeePurchaseFinanceLink.status == "active",
+            )
+        ).all()
+    )
+    out_txs = db.scalars(
+        select(BankTransaction).where(
+            BankTransaction.entity_id.in_(entity_ids),
+            BankTransaction.direction == "out",
+            BankTransaction.claim_status != "ignored",
+        )
+    ).all()
+    unlinked_by_entity: dict[int, list[BankTransaction]] = {}
+    for bt in out_txs:
+        if bt.id not in active_bank_ids and bt.amount > 0:
+            unlinked_by_entity.setdefault(bt.entity_id, []).append(bt)
+
+    by_entity: dict[int, list[tuple[PurchaseSource, Decimal, date]]] = {}
+    for item in unpaid_sources:
+        by_entity.setdefault(item[0].entity_id, []).append(item)
+
+    for eid, items in by_entity.items():
+        txs = unlinked_by_entity.get(eid)
+        if not txs or len(items) < 2:
+            continue
+        tx_by_amt: dict[Decimal, list[BankTransaction]] = {}
+        for bt in txs:
+            tx_by_amt.setdefault(quantize_money(bt.amount), []).append(bt)
+
+        # 1) Same-supplier (or same-day) cluster total check
+        clusters: dict[tuple[str, str], list[tuple[PurchaseSource, Decimal, date]]] = {}
+        for src, amt, dt in items:
+            sup = (src.supplier_name or "").strip().lower()
+            if sup:
+                clusters.setdefault(("sup", sup), []).append((src, amt, dt))
+            clusters.setdefault(("day", dt.isoformat()), []).append((src, amt, dt))
+
+        for cluster in clusters.values():
+            if len(cluster) < 2:
+                continue
+            total_amt = quantize_money(sum((x[1] for x in cluster), Decimal("0")))
+            min_dt = min(x[2] for x in cluster)
+            max_dt = max(x[2] for x in cluster)
+            for bt in tx_by_amt.get(total_amt, []):
+                if min_dt - timedelta(days=3) <= bt.tx_date <= max_dt + timedelta(days=14):
+                    hint = f"疑似合并付款：公户出账 {bt.tx_date.isoformat()} ¥{total_amt} 与 {len(cluster)} 笔采购合计吻合"
+                    for src, _, _ in cluster:
+                        combined_hints.setdefault(src.id, hint)
+                    break
+
+        # 2) Bounded pairwise check for nearby unpaid sources (within ±7 days)
+        sorted_items = sorted(items, key=lambda x: (x[2], x[0].id))
+        n = len(sorted_items)
+        for i in range(n):
+            s1, a1, d1 = sorted_items[i]
+            if s1.id in combined_hints:
+                continue
+            for j in range(i + 1, min(n, i + 16)):
+                s2, a2, d2 = sorted_items[j]
+                if (d2 - d1).days > 7:
+                    break
+                pair_amt = quantize_money(a1 + a2)
+                for bt in tx_by_amt.get(pair_amt, []):
+                    if d1 - timedelta(days=3) <= bt.tx_date <= d2 + timedelta(days=14):
+                        hint = f"疑似合并付款：公户出账 {bt.tx_date.isoformat()} ¥{pair_amt} 与 2 笔相近采购合计吻合"
+                        combined_hints.setdefault(s1.id, hint)
+                        combined_hints.setdefault(s2.id, hint)
+                        break
+    return bank_months, combined_hints
+
+
+def _diagnose_payment(
+    *,
+    entity_id: int,
+    ref_date: date | None,
+    expected_amount: Decimal | None,
+    pay_status: str,
+    personal_pay_status: str,
+    pay_pending: bool,
+    pa_pending: bool,
+    bank_months: set[tuple[int, str]],
+    combined_hint: str | None,
+) -> tuple[str, str]:
+    if pay_status == "paid":
+        if personal_pay_status == "paid":
+            return "personal_reimbursed", "已匹配已结算个人垫付/个人报销打款"
+        return "bank_paid", "已匹配并确认公司银行出账流水"
+    if pay_status == "partial":
+        return "unpaid_or_pending", "已匹配部分付款，仍有未付差额待核对"
+    if pay_pending or pa_pending:
+        return "pending_confirm", "已匹配到待确认的资金或个人垫付候选，请人工核对确认"
+    if ref_date is None or expected_amount is None or expected_amount <= Decimal("0"):
+        return "unpaid_or_pending", "缺少下单日期或采购金额，待人工核对付款"
+    ref_ym = ref_date.strftime("%Y-%m")
+    if (entity_id, ref_ym) not in bank_months:
+        return "missing_bank_statement", f"{ref_ym} 尚未导入公司银行出账流水，请先导流水后再核对"
+    if combined_hint:
+        return "possible_combined_payment", combined_hint
+    return (
+        "suspected_personal_advance",
+        f"{ref_ym} 已有公司银行流水但未匹配到公户出账，优先识别为疑似个人垫付（待确认垫付人/见票报销或核查是否未付款）",
+    )
 
 def personal_payment_status(*, is_personal: bool, payer_known: bool,
                             expected_amount: Decimal | None, settled_amount: Decimal) -> str:
@@ -520,6 +800,8 @@ def build_reconciliation_summaries_batch(
             key = (int(lk.target_id), int(lk.purchase_source_id))
             inv_source_active[key] = inv_source_active.get(key, Decimal("0")) + (lk.linked_amount or Decimal("0"))
 
+    bank_months, combined_hints = _load_payment_diagnosis_ctx(db, sources, purchase_costs, links_by_source)
+
     batch_ctx = {
         "payers_map": payers_map,
         "pa_map": pa_map,
@@ -530,6 +812,8 @@ def build_reconciliation_summaries_batch(
         "inv_caps": inv_caps,
         "inv_total_active": inv_total_active,
         "inv_source_active": inv_source_active,
+        "bank_months": bank_months,
+        "combined_hints": combined_hints,
     }
     return {
         src.id: build_reconciliation_detail(
@@ -828,6 +1112,8 @@ def build_reconciliation_detail(
             .where(GoodsReceipt.purchase_source_id == source.id, GoodsReceipt.status != "reversed",
                    GoodsReceipt.entity_id == source.entity_id, GoodsReceipt.po_id.is_(None)))
     purchase_cost = quantize_money(purchase_cost or Decimal("0"))
+    if purchase_cost > 0:
+        paid_ref = purchase_cost
     invoice_ref = purchase_cost if purchase_cost > 0 else paid_ref
     if inv_active_total > Decimal("0"):
         if invoice_ref is not None and invoice_ref > Decimal("0") and inv_active_total < invoice_ref:
@@ -860,6 +1146,52 @@ def build_reconciliation_detail(
         settled_amount=personal_paid_total,
     )
 
+    ref_date = source.order_date or source.paid_at
+    if _batch_ctx is not None:
+        diag_bank_months = _batch_ctx.get("bank_months", set())
+        diag_combined_hint = _batch_ctx.get("combined_hints", {}).get(source.id)
+    else:
+        single_sources = [source]
+        single_costs = {source.id: purchase_cost}
+        single_links = {source.id: links}
+        # For single-source detail view, also check sibling unpaid sources of the same entity for combined payment hints.
+        if pay_status not in ("paid", "partial") and not (pay_pending or pa_pending) and ref_date is not None and _coffee_tables_ready(db, need_bank=True):
+            siblings = db.scalars(
+                select(PurchaseSource).where(
+                    PurchaseSource.entity_id == source.entity_id,
+                    PurchaseSource.id != source.id,
+                    PurchaseSource.order_date >= ref_date - timedelta(days=7),
+                    PurchaseSource.order_date <= ref_date + timedelta(days=7),
+                ).limit(30)
+            ).all()
+            if siblings:
+                single_sources = [source, *siblings]
+                sib_costs = _purchase_reference_amounts_batch(db, siblings)
+                for s in siblings:
+                    single_costs[s.id] = sib_costs.get(s.id) or Decimal("0")
+                sib_links = db.scalars(
+                    select(CoffeePurchaseFinanceLink).where(
+                        CoffeePurchaseFinanceLink.purchase_source_id.in_([s.id for s in siblings]),
+                        CoffeePurchaseFinanceLink.status != "released",
+                    )
+                ).all()
+                for lk in sib_links:
+                    single_links.setdefault(lk.purchase_source_id, []).append(lk)
+        diag_bank_months, diag_hints = _load_payment_diagnosis_ctx(db, single_sources, single_costs, single_links)
+        diag_combined_hint = diag_hints.get(source.id)
+
+    payment_diagnosis, payment_diagnosis_note = _diagnose_payment(
+        entity_id=source.entity_id,
+        ref_date=ref_date,
+        expected_amount=paid_ref,
+        pay_status=pay_status,
+        personal_pay_status=personal_pay_status,
+        pay_pending=pay_pending,
+        pa_pending=pa_pending,
+        bank_months=diag_bank_months,
+        combined_hint=diag_combined_hint,
+    )
+
     pending_cnt = sum(1 for lk in links if lk.status == "pending_confirm")
     active_cnt = sum(1 for lk in links if lk.status == "active")
     if pay_status == "paid" and inv_status == "linked" and pending_cnt == 0:
@@ -886,6 +1218,8 @@ def build_reconciliation_detail(
             red_offset_over_amount=(
                 str(quantize_money(red_offset_over_total)) if red_offset_over_total > Decimal("0") else None
             ),
+            payment_diagnosis=payment_diagnosis,
+            payment_diagnosis_note=payment_diagnosis_note,
         ),
         links=out_links,
     )
@@ -1374,3 +1708,6 @@ def release_finance_link(
         ip_address=actor.ip_address,
     )
     db.commit()
+
+
+register_finance_evidence_listener(handle_finance_evidence)

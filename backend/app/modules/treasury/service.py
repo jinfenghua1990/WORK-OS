@@ -1505,6 +1505,15 @@ def create_invoice(
         ln.invoice_id = inv.id
         db.add(ln)
     db.flush()
+    if direction == "input" and not inv.is_red:
+        from app.core.finance_hooks import emit_finance_evidence
+        emit_finance_evidence(
+            db,
+            entity_id=inv.entity_id,
+            kind="invoice",
+            records=[{"text": inv.remark or "", "amount": inv.total_amount, "date": inv.issue_date, "invoice_id": inv.id}],
+            actor_id=actor.id,
+        )
 
     write_audit_log(
         db,
@@ -2085,6 +2094,14 @@ def create_operating_expense(
     )
     db.add(exp)
     db.flush()
+    from app.core.finance_hooks import emit_finance_evidence
+    emit_finance_evidence(
+        db,
+        entity_id=entity.id,
+        kind="operating_expense",
+        records=[{"text": exp.description or "", "amount": exp.amount, "date": exp.expense_date}],
+        actor_id=actor.id,
+    )
     write_audit_log(
         db,
         actor_user_id=actor.id,
@@ -2481,6 +2498,14 @@ def create_personal_advance(
         bi.advance_id = adv.id
         db.add(bi)
     db.flush()
+    from app.core.finance_hooks import emit_finance_evidence
+    emit_finance_evidence(
+        db,
+        entity_id=entity.id,
+        kind="personal_advance",
+        records=[{"text": adv.memo or "", "amount": adv.total_amount, "date": adv.claim_date}],
+        actor_id=actor.id,
+    )
 
     req = ledger_service.create_approval_request(
         db,
@@ -3072,6 +3097,20 @@ def sync_from_posted_imports(
 
 
     db.flush()
+
+    # 银行流水导入后通过解耦事件钩子复核采购关联（支持订单号强匹配与金额/日期二级候选）。
+    if bank_tx_created:
+        from app.core.finance_hooks import emit_finance_evidence
+        records_by_entity: dict[int, list[dict]] = {}
+        for tx in db.scalars(select(BankTransaction).where(BankTransaction.import_batch_id.in_([b.id for b in batches]),
+                                                           BankTransaction.direction == "out")).all():
+            records_by_entity.setdefault(tx.entity_id, []).append({
+                "text": tx.raw_summary or "",
+                "amount": tx.amount,
+                "date": tx.tx_date,
+            })
+        for eid, recs in records_by_entity.items():
+            emit_finance_evidence(db, entity_id=eid, kind="bank_tx", records=recs, actor_id=actor.id)
 
     # Invoices are materialized only by the dedicated two-sheet preview/confirm flow.
     # Do not infer tax, counterparty, subject or red invoice links from generic rows.

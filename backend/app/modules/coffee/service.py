@@ -1927,6 +1927,9 @@ def resolve_sales_warehouse(order, warehouses):
 
 
 def sales_dispatch_date(order, requested_date=None, explicit=False):
+    # ERP sales are costed in sales order chronology. Preserve actual shipping separately.
+    if getattr(order, "source_system", None) == "sales_ledger_31" and order.order_date:
+        return order.order_date
     if order.ship_date:
         return order.ship_date
     raw = order.raw_31_json or {}
@@ -2386,6 +2389,7 @@ def dispatch_sales_orders(
     actor: CurrentUser,
     *,
     inventory_only: bool = False,
+    commit: bool = True,
 ) -> SalesDispatchBatchResultOut:
     """Execute FIFO/PO-cost outbound for valid sales orders (supports negative stock outbound; skips cancelled)."""
     entity, base_minor = _get_entity_and_minor(db, payload.entity_id)
@@ -2705,7 +2709,7 @@ def dispatch_sales_orders(
                                status_code=409)
             skipped_cnt += 1
             continue
-        # ERP sales ledger uses its sales date when shipment date is absent.
+        # Keep ERP FIFO and sales reporting in the same order period.
         disp_date = sales_dispatch_date(so, payload.dispatch_date, bool(payload.sales_order_ids or payload.use_order_quantity))
         if not disp_date:
             if payload.sales_order_ids:
@@ -2945,7 +2949,8 @@ def dispatch_sales_orders(
         },
         ip_address=actor.ip_address,
     )
-    db.commit()
+    if commit:
+        db.commit()
 
     refreshed_map: dict[int, SalesDispatch] = {}
     for start in range(0, len(dispatched_ids), 1000):
@@ -3365,6 +3370,11 @@ def _lot_packaging_unit_costs(db: Session, lots: dict[int, InventoryLot]) -> dic
     return result
 
 
+def _sales_profit(amount, cost, packaging):
+    # Subtract the same cent amounts shown on the sales order.
+    return quantize_money(amount) - quantize_money(cost) - quantize_money(packaging)
+
+
 def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[SalesOrderLedgerOut]:
     sales_warehouses = db.scalars(select(Warehouse).where(Warehouse.entity_id.in_({r.entity_id for r in rows}))).all() if rows else []
 
@@ -3537,7 +3547,7 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
                       and key not in invalid_movements and not ambiguous and ln.sales_order_id not in unverified_orders)
         # Full-order revenue cannot be attributed to a partial shipment without real settlement detail.
         full_line = actual_qty == ln.qty and ln.sales_order_id not in cancelled_order_ids
-        gross_profit = ln.line_amount - fifo_cost - pkg_cost if cost_valid and full_line else None
+        gross_profit = _sales_profit(ln.line_amount, fifo_cost, pkg_cost) if cost_valid and full_line else None
         gross_margin = gross_profit / ln.line_amount if gross_profit is not None and ln.line_amount > 0 else None
         lines_map.setdefault(ln.sales_order_id, []).append(
             SalesOrderLineOut(
@@ -3602,8 +3612,8 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
             fifo_cost_total=str(quantize_money(Decimal(totals_map[r.id]['cost']), minor_unit=2)) if totals_map.get(r.id, {}).get('cost_complete') and Decimal(totals_map.get(r.id, {}).get('moved', 0)) > 0 else None,
             packaging_cost_total=str(quantize_money(Decimal(totals_map[r.id]['pkg_cost']), minor_unit=2)) if totals_map.get(r.id, {}).get('cost_complete') and Decimal(totals_map.get(r.id, {}).get('moved', 0)) > 0 else None,
             amount_difference=str(quantize_money(r.total_sales_amount - sum((Decimal(line.line_amount) for line in lines_map.get(r.id, [])), Decimal("0")), minor_unit=2)),
-            gross_profit=(str(quantize_money(r.total_sales_amount - Decimal(totals_map[r.id]["cost"]) - Decimal(totals_map[r.id]["pkg_cost"]), minor_unit=2)) if totals_map.get(r.id, {}).get("complete") else None),
-            gross_margin=(str(quantize_price((r.total_sales_amount - Decimal(totals_map[r.id]["cost"]) - Decimal(totals_map[r.id]["pkg_cost"])) / r.total_sales_amount)) if totals_map.get(r.id, {}).get("complete") and r.total_sales_amount > 0 else None),
+            gross_profit=(str(quantize_money(_sales_profit(r.total_sales_amount, Decimal(totals_map[r.id]["cost"]), Decimal(totals_map[r.id]["pkg_cost"])), minor_unit=2)) if totals_map.get(r.id, {}).get("complete") else None),
+            gross_margin=(str(quantize_price((_sales_profit(r.total_sales_amount, Decimal(totals_map[r.id]["cost"]), Decimal(totals_map[r.id]["pkg_cost"]))) / r.total_sales_amount)) if totals_map.get(r.id, {}).get("complete") and r.total_sales_amount > 0 else None),
             dispatch_status=(
                 "skipped_cancelled" if r.dispatch_status == "skipped_cancelled"
                 else "error" if totals_map.get(r.id, {}).get("error")

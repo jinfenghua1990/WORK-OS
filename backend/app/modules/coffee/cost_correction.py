@@ -337,26 +337,33 @@ def correct_purchase_cost(db: Session, source_id, payload, actor):
         mv.total_cost = money(mv.total_cost + delta)
         mv.unit_cost = price(mv.total_cost / abs(mv.qty_delta))
     adjustment_ids = []
+    adjustments = []
+    if any(dispatch_deltas.values()):
+        cogs = ledger.get_account_by_code(db, "5401")
+        inv = ledger.get_account_by_code(db, "1405")
+    label = "采购数量更正" if correction else "采购到票成本修正"
     correction_id = uuid4().hex
     for d in dispatches:
         delta = money(dispatch_deltas[d.sales_order_id])
         if delta:
             # Keep original posted entry untouched. A separate, balanced auto
             # adjustment in the original (still open) period reconciles FIFO COGS.
-            cogs = ledger.get_account_by_code(db, "5401")
-            inv = ledger.get_account_by_code(db, "1405")
             amount = abs(delta)
             debit, credit = (cogs, inv) if delta > 0 else (inv, cogs)
-            entry = ledger.create_journal_entry(db, JournalEntryCreateRequest(
+            adjustments.append(JournalEntryCreateRequest(
                 entity_id=src.entity_id, entry_date=d.dispatch_date, entry_type="auto",
-                description=f"采购到票成本修正 · 采购 {src.id} · 销售 {d.sales_order_id}",
+                description=f"{label} · 采购 {src.id} · 销售 {d.sales_order_id}",
                 source_type="sales_cost_correction", source_id=str(d.sales_order_id),
                 idempotency_key=f"coffee_cost:{correction_id}:{d.sales_order_id}",
                 lines=[JournalLineIn(account_id=debit.id, currency_code="CNY", orig_debit=amount),
                        JournalLineIn(account_id=credit.id, currency_code="CNY", orig_credit=amount)]
-            ), actor, auto_post=True, commit=False)
-            adjustment_ids.append(entry.id)
+            ))
         d.total_cogs_cost = money(d.total_cogs_cost + delta)
+    if adjustments:
+        entity, minor = ledger._get_entity_and_base_minor(db, src.entity_id)
+        entries = ledger.create_auto_journal_entries_batch(db, entity=entity, base_minor=minor,
+            payloads=adjustments, actor=actor, checked_open_periods=ledger_months)
+        adjustment_ids = [entry.id for entry in entries]
     db.flush()
     # Refresh only a corrected lot that was the current latest confirmed purchase
     # and whose reference value still matched the old batch. Never overwrite a later price.

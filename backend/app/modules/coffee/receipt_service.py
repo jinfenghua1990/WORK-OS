@@ -322,6 +322,11 @@ def require_direct_receipt(gr):
         raise AppError("RECEIPT_PATH_MISMATCH", "采购订单入库请通过原采购单办理", status_code=409)
 
 
+def _correct_order_day(src, day):
+    # 下单日期与实际付款日期独立维护。
+    src.order_date = day
+
+
 def update_direct_goods_receipt(
     db: Session,
     receipt_id: int,
@@ -339,15 +344,15 @@ def update_direct_goods_receipt(
         src = db.get(PurchaseSource, gr.purchase_source_id) if gr.purchase_source_id else None
         if "order_date" in payload.model_fields_set and src is None:
             raise AppError("SOURCE_NOT_FOUND", "采购来源不存在，无法修改下单日期", status_code=409)
-        before = {"note": gr.note, "order_date": src.order_date if src else None}
+        before = {"note": gr.note, "order_date": src.order_date if src else None, "paid_at": src.paid_at if src else None}
         if "note" in payload.model_fields_set and payload.note is not None:
             gr.note = payload.note.strip()
         if "order_date" in payload.model_fields_set:
-            src.order_date = payload.order_date
+            _correct_order_day(src, payload.order_date)
         write_audit_log(db, actor_user_id=actor.id, actor_username=actor.username,
                         action="coffee.goods_receipt.update_metadata", resource_type="goods_receipt",
                         resource_id=gr.id, before_snapshot=before,
-                        after_snapshot={"note": gr.note, "order_date": src.order_date if src else None},
+                        after_snapshot={"note": gr.note, "order_date": src.order_date if src else None, "paid_at": src.paid_at if src else None},
                         ip_address=actor.ip_address)
         if commit: db.commit()
         else: db.flush()
@@ -411,7 +416,7 @@ def update_direct_goods_receipt(
         if src.id == original_source_id and "order_date" in payload.source.model_fields_set:
             previous_order_date = src.order_date
             if previous_order_date != payload.source.order_date:
-                src.order_date = payload.source.order_date
+                _correct_order_day(src, payload.source.order_date)
                 write_audit_log(db, actor_user_id=actor.id, actor_username=actor.username,
                                 action="coffee.purchase_source.order_date.correct", resource_type="purchase_source",
                                 resource_id=src.id, before_snapshot={"order_date": previous_order_date},
@@ -1986,6 +1991,15 @@ def _parse_erp_rows(raw_bytes: bytes, filename: str) -> list[dict[str, str]]:
     return [{(k or "").strip(): (v or "").strip() for k, v in r.items()} for r in reader if any((v or "").strip() for v in r.values())]
 
 
+def _receipt_order_numbers(erp_no, rows, *, existing=False):
+    numbers = list(dict.fromkeys((row.get("1688采购订单") or "").strip() for row in rows))
+    if len(numbers) > 1 and not existing:
+        raise AppError("AMBIGUOUS_PURCHASE_SOURCE",
+                       f"入库单 {erp_no} 含多个采购订单号或部分缺失，请按采购订单拆分入库单号后导入",
+                       status_code=400)
+    return [number for number in numbers if number]
+
+
 def _import_line_cost(row, qty):
     """Only the received line amount determines inventory price."""
     raw = next((row[k] for k in ("采购总金额", "入库金额", "总金额", "订单金额")
@@ -2037,7 +2051,7 @@ def _normalize_procurement_rows(rows: list[dict[str, str]]) -> list[dict[str, st
                 "1688采购订单": order_no,
                 "采购总金额": pick(row, "入库金额", "采购总金额", "总金额", "订单金额"),
                 "采购渠道": pick(row, "采购渠道", "平台"),
-                "下单时间": pick(row, "下单时间（北京时间）", "下单时间", "订单日期"),
+                "下单时间": pick(row, "订单日期", "下单时间（北京时间）", "下单时间", "下单日期"),
                 "入库仓库": pick(row, "入库仓库", "收货仓库"),
                 "币种": pick(row, "币种") or "CNY",
             }
@@ -2108,7 +2122,7 @@ def import_erp_goods_receipts(
         day = inventory._parse_iso_date(r.get("入库日期") or r.get("入库时间") or r.get("创建时间"))
         if not day or dates.setdefault(erp_no, day) != day:
             raise AppError("INVALID_RECEIPT_DATE", f"第 {idx} 行入库日期缺失、无效或同单冲突", status_code=400)
-        order_day_text = r.get("下单时间", "").strip()
+        order_day_text = next(((r.get(k) or "").strip() for k in ("订单日期", "下单时间（北京时间）", "下单时间", "下单日期") if (r.get(k) or "").strip()), "")
         if order_day_text:
             order_day = inventory._parse_iso_date(order_day_text)
             if not order_day or order_dates.setdefault(erp_no, order_day) != order_day:
@@ -2166,7 +2180,7 @@ def import_erp_goods_receipts(
         else:
             new_count += 1
         rec_date = dates[erp_no]
-        order_nos = list(dict.fromkeys([r.get("1688采购订单", "").strip() for r in rows if r.get("1688采购订单", "").strip()]))
+        order_nos = _receipt_order_numbers(erp_no, rows, existing=is_dup)
         primary_order = order_nos[0] if order_nos else f"ERP-{erp_no}"
         party_name = first.get("往来单位", "").strip()
         plat = _detect_platform(party_name, order_nos[0] if order_nos else "")
@@ -2278,7 +2292,7 @@ def import_erp_goods_receipts(
             continue
         first = rows[0]
         rec_date = dates[erp_no]
-        order_nos = list(dict.fromkeys([r.get("1688采购订单", "").strip() for r in rows if r.get("1688采购订单", "").strip()]))
+        order_nos = _receipt_order_numbers(erp_no, rows)
         primary_order = order_nos[0] if order_nos else f"ERP-{erp_no}"
         party_name = first.get("往来单位", "").strip()
         plat = _detect_platform(party_name, order_nos[0] if order_nos else "")
@@ -2287,18 +2301,14 @@ def import_erp_goods_receipts(
             plat = "taobao"
         elif source_channel in ("1688", "alibaba"):
             plat = "1688"
-        total_amt = sum((Decimal(r.get("采购总金额", "0") or "0") for r in rows), Decimal("0"))
-
         src, _ = get_or_create_purchase_source(
             db,
             entity_id=entity_id,
             src_in=PurchaseSourceIn(
                 platform_code=plat,
                 platform_order_no=primary_order,
-                order_date=order_dates.get(erp_no, rec_date),
-                paid_at=None,
+                order_date=order_dates.get(erp_no),
                 supplier_name=party_name,
-                paid_amount=quantize_money(total_amt) if total_amt > Decimal("0") else None,
                 evidence_file_ids=[ev_id] if ev_id else [],
                 note=f"ERP导入 {erp_no}; 订单号: {', '.join(order_nos)}" if len(order_nos) > 1 else f"ERP导入 {erp_no}",
             ),
