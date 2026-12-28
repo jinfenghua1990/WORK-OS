@@ -185,7 +185,9 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
     }
     setBatchBusy(true);setBatchError("");
     try{
-      const result=await l3Api.batchUpdateInvoiceBusinessLine(selectedIds,batchClear?null:(batchLineId??null));
+      const targetIds=batchClear?selectedIds:editableIds;
+      if(targetIds.length===0)return;
+      const result=await l3Api.batchUpdateInvoiceBusinessLine(targetIds,batchClear?null:(batchLineId??null));
       setBatchResult({updated:result.updated_count,skipped:result.skipped});
       onNotify(`批量归属完成：成功 ${result.updated_count} 张${result.skipped.length?`，跳过 ${result.skipped.length} 张（作废票）`:""}`);
       setBatchOpen(false);setSelectedIds([]);setBatchLineId(undefined);setBatchClear(false);
@@ -483,7 +485,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
         <Input.Search
           allowClear
           value={keyword}
-          placeholder="关键词：号码/单位/开票内容"
+          placeholder="关键词：号码/单位/内容/科目"
           style={{width:220}}
           onChange={e=>{const v=e.target.value;if(!v&&search&&!clearInvoice())return;setKeyword(v);if(!v){setSearch("");setPage(1)}}}
           onSearch={v=>{if(!clearInvoice())return;setSearch(v.trim());setPage(1)}}
@@ -506,7 +508,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
           {direction==="input" && currentUser.roles.some(role=>["owner","finance_approver","finance_clerk"].includes(role)) && <Button danger disabled={!selectedInvoices.some(row=>row.coffee_order_links?.length)} onClick={()=>setReleaseInvoices(selectedInvoices.filter(row=>row.coffee_order_links?.length))}>批量取消订单关联</Button>}
           <Button onClick={selectPageRows} disabled={!data.items.some(r=>!r.journal_entry_id&&r.tax_status!=="void")}>全选本页</Button>
           {selectedIds.length>0&&<Button onClick={()=>setSelectedIds([])}>取消</Button>}
-          <Tooltip title="可先按关键词筛选（支持发票号码、往来单位、开票内容/备注），再点「全选本页」批量归属；勾选跨页保留，单次最多 500 张。">
+          <Tooltip title="可按发票号码、往来单位、开票内容或已指定及历史科目编码、名称筛选，再点「全选本页」批量归属；勾选跨页保留，单次最多 500 张。">
             <InfoCircleOutlined style={{color:"#8c8c8c"}}/>
           </Tooltip>
         </>}

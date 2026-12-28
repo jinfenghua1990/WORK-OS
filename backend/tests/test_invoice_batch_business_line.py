@@ -224,3 +224,51 @@ def test_batch_requires_write_role(stage2_client) -> None:  # noqa: F811
         json={"invoice_ids": [1], "business_line_id": None},
     )
     assert denied.status_code == 403, denied.text
+
+
+def test_batch_archived_unassigned_allows_attribution_and_preserves_readonly(stage2_client, monkeypatch) -> None:  # noqa: F811
+    client, session_factory = stage2_client
+    suffix = secrets.token_hex(3).upper()
+    entity_id = _setup(client, suffix)
+    lines = _business_lines(client)
+    rows = _import(client, entity_id, "output", suffix, [f"2026{suffix}061", f"2026{suffix}062"])
+    id1, id2 = rows[0]["id"], rows[1]["id"]
+
+    from app.modules.ledger import archive_cutover
+    monkeypatch.setattr(archive_cutover, "START", "2027-01")
+    monkeypatch.setattr(archive_cutover, "enabled", lambda db, eid: eid == entity_id)
+
+    assigned = client.post(
+        "/api/v1/treasury/invoices/business-line/batch",
+        json={"invoice_ids": [id1, id2], "business_line_id": lines["shared"]},
+    )
+    assert assigned.status_code == 200, assigned.text
+    body = assigned.json()
+    assert body["updated_count"] == 2
+    assert all(item["business_line_id"] == lines["shared"] for item in body["updated"])
+
+    # Archived invoice rows keep their original business_line_id column untouched.
+    with session_factory() as db:
+        from app.modules.treasury.models import Invoice
+        assert db.get(Invoice, id1).business_line_id is None
+        assert db.get(Invoice, id2).business_line_id is None
+
+    # Register reflects the supplementary attribution, while overwrite and clear remain blocked.
+    listing = client.get(
+        "/api/v1/treasury/invoice-register/output", params={"entity_id": entity_id, "page_size": 100}
+    ).json()
+    assert listing["unassigned"] == 0
+    assert all(item["business_line_id"] == lines["shared"] for item in listing["items"])
+
+    overwrite = client.post(
+        "/api/v1/treasury/invoices/business-line/batch",
+        json={"invoice_ids": [id1], "business_line_id": lines["coffee"]},
+    )
+    assert overwrite.status_code == 409 and overwrite.json()["code"] == "ARCHIVED_PERIOD"
+
+    cleared = client.post(
+        "/api/v1/treasury/invoices/business-line/batch",
+        json={"invoice_ids": [id1], "business_line_id": None},
+    )
+    assert cleared.status_code == 409 and cleared.json()["code"] == "ARCHIVED_PERIOD"
+

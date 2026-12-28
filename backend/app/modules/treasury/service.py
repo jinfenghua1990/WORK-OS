@@ -1791,7 +1791,7 @@ def update_invoice_business_line(
     actor: CurrentUser,
 ) -> Invoice:
     from app.modules.business_bridge.router import assign_whole_invoice, invoice
-    inv = invoice(db,invoice_id,True)
+    inv = invoice(db, invoice_id, True, check_archive=False)
     assign_whole_invoice(db,inv,business_line_id,actor)
     db.commit()
     db.refresh(inv)
@@ -3586,6 +3586,23 @@ def serialize_invoices(db: Session, rows: list[Invoice]) -> list[InvoiceOut]:
             red_refs_map.setdefault(inv_id, []).append(ref)
             red_sum_map[inv_id] = red_sum_map.get(inv_id, Decimal("0")) + abs(Decimal(amount))
 
+    from app.modules.business_bridge.models import alloc
+    unmirrored_ids = [r.id for r in rows if r.business_line_id is None]
+    alloc_line_map: dict[int, int] = {}
+    if unmirrored_ids:
+        by_inv: dict[int, list[tuple[int, Decimal, Decimal]]] = {}
+        for iid, bl_id, net, tax in db.execute(
+            select(alloc.c.invoice_id, alloc.c.business_line_id, alloc.c.net, alloc.c.tax)
+            .where(alloc.c.invoice_id.in_(unmirrored_ids), alloc.c.active.is_(True))
+            .order_by(alloc.c.id)
+        ).all():
+            by_inv.setdefault(int(iid), []).append((int(bl_id), Decimal(net), Decimal(tax)))
+        inv_by_id = {r.id: r for r in rows}
+        for iid, parts in by_inv.items():
+            inv = inv_by_id[iid]
+            if len(parts) == 1 and parts[0][1] == inv.amount_excl_tax and parts[0][2] == inv.tax_amount:
+                alloc_line_map[iid] = parts[0][0]
+
     out: list[InvoiceOut] = []
     for r in rows:
         m = inv_curr.get(r.id, 2)
@@ -3628,7 +3645,7 @@ def serialize_invoices(db: Session, rows: list[Invoice]) -> list[InvoiceOut]:
                 tax_status=r.tax_status,
                 tax_cert_period_ym=r.tax_cert_period_ym,
                 tax_cert_note=r.tax_cert_note,
-                business_line_id=r.business_line_id,
+                business_line_id=r.business_line_id if r.business_line_id is not None else alloc_line_map.get(r.id),
                 project_id=r.project_id,
                 source_order_refs=r.source_order_refs or [],
                 remark=r.remark,

@@ -21,15 +21,22 @@ def test_normalize_snapshot():
     assert encoded(result) == encoded(result)
 
 
-def test_reject_mismatch_and_red():
+def test_reject_mismatch_and_void_and_allow_red_flushed_blue():
     h, lines = sample()
     lines[0]["税额"] = "12.00"
     with pytest.raises(AppError):
         normalize(1, "input", 58, "12345678", h, lines)
-    h, lines = sample()
-    h["发票状态"] = "已红冲"
-    with pytest.raises(AppError):
-        normalize(1, "input", 58, "12345678", h, lines)
+    for void_status in ("已作废", "作废", "异常"):
+        h, lines = sample()
+        h["发票状态"] = void_status
+        with pytest.raises(AppError):
+            normalize(1, "input", 58, "12345678", h, lines)
+    for flushed_status in ("已红冲", "全额红冲", "部分红冲"):
+        h, lines = sample()
+        h["发票状态"] = flushed_status
+        res = normalize(1, "input", 58, "12345678", h, lines)
+        assert res["is_red"] is False
+        assert res["total"] == "113.00"
 
 
 def test_reject_ambiguous_rate():
@@ -173,7 +180,7 @@ def test_classify_raw_invoices_tracks_latest_issue_and_entry_dates():
         },
         {
             "发票号码": "26310011",
-            "发票状态": "已红冲",
+            "发票状态": "已作废",
             "开票日期": "2026-12-18",
             "录入日期": "2026-12-18",
             "供应商名称": "乙公司",

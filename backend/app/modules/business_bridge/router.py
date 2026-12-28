@@ -97,14 +97,19 @@ def lock_invoice_families(db, ids):
         db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended("workos:invoice-ownership:"+str(family),0))))
 
 
-def invoice(db,id,lock=False):
+def _is_archived_invoice(db, inv) -> bool:
+    from app.modules.ledger.archive_cutover import START, enabled
+    return inv.period_ym < START and enabled(db, inv.entity_id)
+
+
+def invoice(db, id, lock=False, *, check_archive=True):
     q=select(Invoice).where(Invoice.id==id)
     if lock:
         lock_invoice_families(db,[id])
         q=q.with_for_update()
     inv=db.execute(q).scalar_one_or_none()
     if not inv:fail("NOT_FOUND","发票不存在",404)
-    if lock:
+    if lock and check_archive:
         from app.modules.ledger.archive_cutover import check_period
         check_period(db, inv.entity_id, inv.period_ym)
     return inv
@@ -112,13 +117,14 @@ def invoice(db,id,lock=False):
 def version(db,id):
     return db.execute(select(revisions.c.version).where(revisions.c.invoice_id==id)).scalar_one_or_none() or 0
 
-def guard(db,inv,expected,*,allow_unopened=False):
+def guard(db,inv,expected,*,allow_unopened=False,check_period_open=True):
     if version(db,inv.id)!=expected:fail("STALE_VERSION","数据已经更新，请刷新后重试")
     if inv.tax_status=="void":fail("VOID","作废发票不能归属")
-    # Lock the period row before changing classification, and respect the original ledger guard.
-    period=db.execute(select(AccountingPeriod).where(AccountingPeriod.entity_id==inv.entity_id,AccountingPeriod.period_ym==inv.period_ym).with_for_update()).scalar_one_or_none()
-    if period is not None or not allow_unopened:
-        ensure_period_open(db,inv.entity_id,inv.issue_date)
+    if check_period_open:
+        # Lock the period row before changing classification, and respect the original ledger guard.
+        period=db.execute(select(AccountingPeriod).where(AccountingPeriod.entity_id==inv.entity_id,AccountingPeriod.period_ym==inv.period_ym).with_for_update()).scalar_one_or_none()
+        if period is not None or not allow_unopened:
+            ensure_period_open(db,inv.entity_id,inv.issue_date)
     if inv.journal_entry_id is not None:
         fail("POSTED","已生成凭证的发票须走财务调整流程，不在这里改归属")
     from app.modules.ledger.historical_subject_snapshot import guard_posted_invoice_refs
@@ -538,7 +544,7 @@ def finance_detail(invoice_id:int,db:Session=Depends(get_db),u:CurrentUser=Depen
 
 @router.put("/finance/invoices/{invoice_id}/allocations")
 def assign(invoice_id:int,p:Assign,db:Session=Depends(get_db),u:CurrentUser=Depends(require_roles(*FINANCE))):
-    inv=invoice(db,invoice_id,True)
+    inv=invoice(db,invoice_id,True,check_archive=False)
     replace_allocations(db, inv, p, u)
     result=finance_view(db,inv)
     db.commit()
@@ -547,7 +553,8 @@ def assign(invoice_id:int,p:Assign,db:Session=Depends(get_db),u:CurrentUser=Depe
 
 def replace_allocations(db, inv, p, u, *, match_purchase=True):
     """All finance ownership entrypoints call this in their ONE transaction."""
-    guard(db,inv,p.version)
+    archived = _is_archived_invoice(db, inv)
+    guard(db,inv,p.version,check_period_open=not archived)
     if not p.reason.strip():fail("REASON","请填写变更原因",422)
     data=[x.model_dump() for x in p.splits]
     if len({x.business_line_id for x in p.splits})!=len(p.splits):fail("DUPLICATE","每个业务线只能有一条分配",422)
@@ -558,6 +565,12 @@ def replace_allocations(db, inv, p, u, *, match_purchase=True):
         if origin and any(x["business_line_id"] not in origin for x in data):
             fail("RED_LINE_INHERIT","红票必须跟随原蓝票的业务线，不能单独改到其他业务线",409)
     old=allocations(db,inv.id)
+    if archived:
+        # Historical ownership is supplementary metadata only. Never clear, overwrite, or mutate the archived invoice.
+        if not data:
+            fail("ARCHIVED_PERIOD", "柠檬云历史期间只读，不可清除历史发票归属")
+        if old or inv.business_line_id is not None:
+            fail("ARCHIVED_PERIOD", "历史发票已有归属，保留原记录")
     before = sorted((x["business_line_id"], x["net"], x["tax"]) for x in old)
     after = sorted((x["business_line_id"], x["net"], x["tax"]) for x in data)
     remaining = validate_splits(inv.amount_excl_tax, inv.tax_amount, data)
@@ -578,13 +591,16 @@ def replace_allocations(db, inv, p, u, *, match_purchase=True):
     if any(classifications(db,a["id"]) for a in old):fail("CLASSIFIED","已有项目分类，请先由项目撤回内部分类")
     db.execute(update(alloc).where(alloc.c.invoice_id==inv.id,alloc.c.active.is_(True)).values(active=False))
     for x in data:db.execute(insert(alloc).values(invoice_id=inv.id,**x,reason=p.reason,created_by=u.id))
-    inv.business_line_id=mirror
+    if not archived:
+        inv.business_line_id=mirror
     db.flush()
     inherited=inherit_red_claims(db,inv,u)
     bump(db,inv.id,p.version)
-    audit(db,u,"invoice.allocate",inv.id,{"allocations":old},
-        {"allocations":data,"reason":p.reason,"red_inherited_claims":inherited})
-    if match_purchase and new_coffee and inv.direction == "input" and not inv.is_red and inv.tax_status != "void":
+    after_snapshot={"allocations":data,"reason":p.reason,"red_inherited_claims":inherited}
+    if archived:
+        after_snapshot["archived_supplementary"]=True
+    audit(db,u,"invoice.allocate",inv.id,{"allocations":old},after_snapshot)
+    if match_purchase and not archived and new_coffee and inv.direction == "input" and not inv.is_red and inv.tax_status != "void":
         from app.core.finance_hooks import emit_finance_evidence
         emit_finance_evidence(
             db,
@@ -596,8 +612,6 @@ def replace_allocations(db, inv, p, u, *, match_purchase=True):
 
 
 def assign_whole_invoice(db, inv, line_id, u):
-    from app.modules.ledger.archive_cutover import check_period
-    check_period(db, inv.entity_id, inv.period_ym)
     old=allocations(db,inv.id)
     # A shortcut must never flatten an existing split/partial allocation.
     if len(old)>1 or (old and state(inv.amount_excl_tax,inv.tax_amount,old)!="assigned"):

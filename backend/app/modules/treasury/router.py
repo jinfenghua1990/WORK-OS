@@ -347,6 +347,28 @@ def invoice_register(
         filters.append(Invoice.period_ym.like(f"%-{month:02d}"))
     if search.strip():
         term = search.strip()
+        from app.modules.ledger.historical_subject_snapshot import read_subject_snapshot, matching_invoice_rows
+        from app.modules.ledger.monthly_bookkeeper import has_invoice_account_column
+        candidates = db.scalars(select(Invoice).where(*filters)).all()
+        account_ids, snapshot_ids = [], []
+        account_map, _ = service._get_account_maps(db)
+        chosen = choices(db, "invoice", [i.id for i in candidates])
+        if has_invoice_account_column(db) and candidates:
+            explicit = dict(db.execute(text("SELECT id, accounting_account_id FROM invoices WHERE id=ANY(:ids) AND accounting_account_id IS NOT NULL"), {"ids": [i.id for i in candidates]}).all())
+            explicit.update(chosen)
+            chosen = explicit
+        for iid, aid in chosen.items():
+            pair = account_map.get(aid)
+            if pair and any(term.casefold() in str(value).casefold() for value in pair):
+                account_ids.append(iid)
+        for owner_id in {i.entity_id for i in candidates}:
+            owner = db.get(Entity, owner_id)
+            try:
+                snapshot = read_subject_snapshot(owner_id, owner.name, db=db) if owner else None
+                matched = matching_invoice_rows(snapshot, (i for i in candidates if i.entity_id == owner_id)) if snapshot else {}
+                snapshot_ids.extend(iid for iid, row in matched.items() if term.casefold() in str(row.get('subjects') or '').casefold())
+            except (ValueError, OSError):
+                pass
         escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         pat = f"%{escaped}%"
         line_match = select(InvoiceLine.invoice_id).where(
@@ -366,6 +388,7 @@ def invoice_register(
                 cast(Invoice.total_amount, String).ilike(pat, escape="\\"),
                 cast(Invoice.tax_amount, String).ilike(pat, escape="\\"),
                 Invoice.id.in_(line_match),
+                Invoice.id.in_(account_ids + snapshot_ids),
             )
         )
     from app.modules.business_bridge.models import alloc

@@ -98,7 +98,7 @@ export function LemonInvoiceSync({
   const [entitiesLoading, setEntitiesLoading] = useState(false);
   const [entitiesError, setEntitiesError] = useState("");
   const [targetEntityId, setTargetEntityId] = useState<number>();
-  const [mode, setMode] = useState<SyncMode>("incremental");
+  const [mode, setMode] = useState<SyncMode>("all");
   const [recheckMonths, setRecheckMonths] = useState<number>(2);
   const [rangeGranularity, setRangeGranularity] = useState<RangeGranularity>("date");
   const [dateRange, setDateRange] = useState<[Dayjs | null, Dayjs | null]>([
@@ -221,7 +221,7 @@ export function LemonInvoiceSync({
     setEntitiesError(loadErr);
     setTargetEntityId(resolved.entityId);
     setOpen(true);
-    setMode("incremental");
+    setMode("all");
     setPeriods([]);
     setPeriodsEntityId(undefined);
     setPeriodsLoading(false);
@@ -496,16 +496,9 @@ export function LemonInvoiceSync({
             style={{ marginBottom: 12 }}
             message="当前没有可用的启用经营主体，请先在基础档案中启用主体。"
           />
-        ) : availableEntities.length === 1 ? (
-          <Space wrap align="center" style={{ marginBottom: 12 }}>
-            <span>取票主体：</span>
-            <Tag color="blue" style={{ marginInlineEnd: 0 }}>
-              {availableEntities[0].name}
-            </Tag>
-          </Space>
         ) : (
           <>
-            {targetEntityId === undefined && (
+            {availableEntities.length > 1 && targetEntityId === undefined && (
               <Alert
                 type="warning"
                 showIcon
@@ -518,7 +511,7 @@ export function LemonInvoiceSync({
               <Select
                 style={{ minWidth: 260 }}
                 disabled={busy}
-                status={targetEntityId === undefined ? "warning" : undefined}
+                status={availableEntities.length > 1 && targetEntityId === undefined ? "warning" : undefined}
                 placeholder="请选择需要取票的主体"
                 value={targetEntityId}
                 options={availableEntities.map((item) => ({ value: item.id, label: item.name }))}

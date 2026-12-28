@@ -230,7 +230,7 @@ def _query_all_pages(action, body, *, page_size: int = 1000, max_pages: int | No
             break
         seen.add(signature)
         rows.extend(batch)
-        if len(rows) >= total or len(batch) < page_size:
+        if len(rows) >= total:
             break
     truncated = total > len(rows)
     return rows, truncated

@@ -19,6 +19,8 @@ from .lemon_read import read_invoice_snapshot, read_invoices_by_date_range, read
 
 
 EXPLICIT_TAX_TREATMENTS = {"不征税": "non_taxable", "免税": "exempt", "零税率": "zero_rate"}
+NORMAL_CLOUD_STATUSES = {"正常", "正常发票", "有效"}
+RED_FLUSHED_BLUE_STATUSES = {"已红冲", "全额红冲", "部分红冲", "已红冲-全额", "已红冲-部分"}
 
 
 def invalid(message):
@@ -36,8 +38,9 @@ def money(value):
 
 
 def normalize(entity_id, direction, period_id, number, header, entries):
-    if header.get("发票状态") != "正常":
-        invalid("仅支持状态正常的蓝字/红字发票，红冲或作废需人工处理")
+    raw_status = str(header.get("发票状态") or "").strip()
+    if raw_status not in NORMAL_CLOUD_STATUSES and raw_status not in RED_FLUSHED_BLUE_STATUSES:
+        invalid("仅支持正常或已红冲的蓝字发票及正常红字发票，作废或异常状态需人工处理")
     try:
         issued = date.fromisoformat(str(header["开票日期"])[:10]).isoformat()
     except (KeyError, ValueError):
@@ -77,6 +80,8 @@ def normalize(entity_id, direction, period_id, number, header, entries):
         invalid("明细合计与云端发票主表不一致")
     is_red = (net + tax) < Decimal("0")
     if is_red:
+        if raw_status in RED_FLUSHED_BLUE_STATUSES:
+            invalid("仅支持状态正常的红字发票，异常状态需人工处理")
         if any(Decimal(x["amount_excl_tax"]) > 0 or Decimal(x["tax_amount"]) > 0 for x in lines):
             invalid("红字发票明细金额与税额需同为负数，请人工核对")
     else:

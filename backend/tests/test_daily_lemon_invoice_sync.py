@@ -50,6 +50,19 @@ def test_query_all_pages_paginates_without_truncation(monkeypatch):
     assert calls == [("invoice-purchase-paging-list", 1), ("invoice-purchase-paging-list", 2)]
 
 
+def test_query_all_pages_continues_when_provider_caps_page_size(monkeypatch):
+    def fake_query(action, query=None, body=None):
+        page = query["pageIndex"]
+        return {"总数": 3, "数据列表": [{"id": page}] if page <= 3 else []}
+
+    monkeypatch.setattr(lemon_read, "_query", fake_query)
+    rows, truncated = lemon_read._query_all_pages(
+        "invoice-purchase-paging-list", {}, page_size=1000, max_pages=5, page_delay=0
+    )
+    assert [row["id"] for row in rows] == [1, 2, 3]
+    assert truncated is False
+
+
 def test_sync_recent_periods_dry_run_and_backoff(monkeypatch):
     monkeypatch.setattr(
         mod.lemon_read,
