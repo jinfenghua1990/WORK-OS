@@ -565,3 +565,27 @@ def test_supplier_rule_is_opt_in_exact_and_prospective(pool_client):
     pool = _pool(client, q)
     assert [row["invoice_id"] for row in pool] == [iid]
     assert not pool[0]["coffee_purchase_links"]
+
+
+def test_archived_red_owner_visible_without_changing_invoice(pool_client, monkeypatch):
+    from app.modules.ledger import archive_cutover
+    from app.modules.treasury.models import Invoice
+    c, sessions = pool_client
+    _login(c, "test_owner")
+    token = secrets.token_hex(5)
+    eid, lines, _ = _setup(c, token)
+    _invoice(c, eid, token + "B")
+    red = _invoice(c, eid, token + "R", "-100", "-13", red=True)
+    monkeypatch.setattr(archive_cutover, "START", "2027-01")
+    monkeypatch.setattr(archive_cutover, "enabled", lambda db, entity: entity == eid)
+    detail = c.get(BASE + f"/finance/invoices/{red}").json()
+    assert detail["archive_readonly"] and detail["can_add_owner"]
+    assert detail["blue_candidates"][0].endswith(token + "B")
+    _allocate(c, red, [{"business_line_id": lines["shared"], "net": "-100", "tax": "-13"}])
+    result = c.get("/api/v1/treasury/invoice-register/input", params={"entity_id": eid, "search": token + "R"})
+    assert result.status_code == 200, result.text
+    item = next(r for r in result.json()["items"] if r["id"] == red)
+    assert item["allocation_status"] == "assigned" and item["business_line_id"] == lines["shared"]
+    with sessions() as db:
+        row = db.get(Invoice, red)
+        assert row.business_line_id is None and row.original_invoice_id is None

@@ -331,6 +331,7 @@ class InvoiceOut(StrictDecimalModel):
     bound_to_advance: bool = False
     red_offset_status: str = "none"
     red_flushed_amount: str = "0.00"
+    pair_candidates: list[str] = Field(default_factory=list)
     red_offset_invoice_nos: list[str] = Field(default_factory=list)
     lines: list[InvoiceLineOut] = Field(default_factory=list)
     created_at: datetime

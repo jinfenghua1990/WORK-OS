@@ -540,7 +540,18 @@ def finance_detail(invoice_id:int,db:Session=Depends(get_db),u:CurrentUser=Depen
     inv=invoice(db,invoice_id)
     categories=historical_categories_for(db,[inv])
     register=_finance_register(db,[inv])
-    return finance_view(db,inv,categories.get(inv.id),register=register)
+    result = finance_view(db,inv,categories.get(inv.id),register=register)
+    result["archive_readonly"] = _is_archived_invoice(db, inv)
+    result["can_add_owner"] = not result["allocations"] and inv.business_line_id is None
+    if inv.is_red:
+        if inv.original_invoice_id:
+            result["original_invoice_no"] = db.scalar(select(Invoice.invoice_no).where(
+                Invoice.id == inv.original_invoice_id, Invoice.entity_id == inv.entity_id,
+                Invoice.direction == inv.direction))
+        elif not inv.original_invoice_no:
+            from app.modules.treasury.service import invoice_pair_hints
+            result["blue_candidates"] = invoice_pair_hints(db, [inv.id]).get(inv.id, [])[:5]
+    return result
 
 @router.put("/finance/invoices/{invoice_id}/allocations")
 def assign(invoice_id:int,p:Assign,db:Session=Depends(get_db),u:CurrentUser=Depends(require_roles(*FINANCE))):

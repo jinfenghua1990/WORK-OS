@@ -692,6 +692,8 @@ def invoice_register(
                     resolved_je_id = snap_je_lookup.get((int(inv.entity_id), str(inv.period_ym), str(snap["group_match"].get("voucher_no") or "")))
         je_info = je_info_map.get(resolved_je_id) if resolved_je_id is not None else None
         items.append({**dto.model_dump(),"raw_invoice_fields":raw_fields_by_invoice.get(raw_key, {}) if raw_key else {},
+            # Archived ownership lives only in allocations. Project it without changing the original.
+            "business_line_id":allocs[0]["business_line_id"] if len(allocs)==1 and bridge_view["assignment_status"]=="assigned" else dto.business_line_id,
             "allocation_status":bridge_view["assignment_status"],
             "project_claim_status":bridge_view["claim_status"],
             "coffee_linked_amount":cache["coffee_amounts"].get(inv.id, {}).get("linked"),

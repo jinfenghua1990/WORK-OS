@@ -662,7 +662,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
             }}]:[]),
           {title:heading("business","所属业务"),width:columnWidths.business,ellipsis:true,render:(_,r)=>(r.allocation_count??0)>1?`已拆分 ${r.allocation_count} 项`:businessName(r.business_line_id)},
           {title:"操作",width:direction==="output"&&showRedRushAction?155:92,render:(_,r)=><Space size={0}>
-            <Button size="small" type="link" onClick={()=>selectInvoice(r,true)}>{r.journal_entry_id||!canWrite||r.is_red||r.tax_status==="void"?"查看":"处理"}</Button>
+            <Button size="small" type="link" onClick={()=>selectInvoice(r,true)}>{r.journal_entry_id||!canWrite||r.tax_status==="void"?"查看":r.is_red?((r.allocation_status==="unassigned"||r.business_line_id===null)?"补归属":"查看"):"处理"}</Button>
             {direction==="output"&&showRedRushAction&&!r.is_red&&r.tax_status!=="void"&&(
               <Tooltip title="复制原发票号码并打开柠檬云去红冲（Skill 暂未开放红冲接口）">
                 <Button size="small" type="link" danger onClick={()=>void copyAndOpenLemonRedRush(r.invoice_no,onNotify)}>去红冲</Button>
@@ -672,6 +672,10 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
           {title:"红蓝字 / 对冲",width:150,ellipsis:{showTitle:false},render:(_,r)=>{
             if(r.tax_status==="void"){
               return <Tooltip title="发票已作废"><Tag color="default">已作废</Tag></Tooltip>;
+            }
+            if(r.pair_candidates?.length){
+              const other=r.is_red?"蓝票":"红票";
+              return <Tooltip title={"候选"+other+"（未确认） "+r.pair_candidates.join("、")}><Tag color={r.is_red?"red":"blue"}>{r.is_red?"红":"蓝"} · 候选{other} {r.pair_candidates.length>1?r.pair_candidates.length+"张":"尾"+r.pair_candidates[0].slice(-4)}</Tag></Tooltip>;
             }
             if(r.is_red){
               return <Tooltip title={r.original_invoice_no?`对冲蓝票：${r.original_invoice_no}`:"红字冲销"}><Tag color="red">红字冲销</Tag></Tooltip>;

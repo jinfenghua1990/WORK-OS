@@ -3510,11 +3510,35 @@ def serialize_bank_transactions(
     ]
 
 
+def invoice_pair_hints(db, ids):
+    """Reference only. Never count a candidate as a confirmed offset."""
+    from sqlalchemy.orm import aliased
+    red, blue = aliased(Invoice), aliased(Invoice)
+    hints = {}
+    query = select(red.id, red.invoice_no, blue.id, blue.invoice_no, blue.issue_date).select_from(red).join(
+        blue, (blue.entity_id == red.entity_id) & (blue.direction == red.direction)
+        & (blue.counterparty_name == red.counterparty_name) & (blue.currency_code == red.currency_code)
+        & (blue.issue_date <= red.issue_date) & (blue.total_amount == -red.total_amount)
+        & (blue.tax_amount == -red.tax_amount) & (blue.amount_excl_tax == -red.amount_excl_tax)
+    ).where(
+        red.is_red.is_(True), blue.is_red.is_(False), red.tax_status != "void", blue.tax_status != "void",
+        red.original_invoice_id.is_(None), (red.original_invoice_no.is_(None) | (red.original_invoice_no == "")),
+        func.trim(red.counterparty_name) != "", (red.id.in_(ids) | blue.id.in_(ids)),
+        ~select(Invoice.id).where(Invoice.original_invoice_id == blue.id, Invoice.is_red.is_(True),
+                                  Invoice.tax_status != "void").exists()
+    ).order_by(blue.issue_date.desc(), blue.id.desc(), red.id.desc())
+    for rid, rno, bid, bno, day in db.execute(query):
+        hints.setdefault(rid, []).append(f"{day} · {bno}")
+        hints.setdefault(bid, []).append(rno)
+    return hints
+
+
 def serialize_invoices(db: Session, rows: list[Invoice]) -> list[InvoiceOut]:
     if not rows:
         return []
     currencies = _get_currency_map(db)
     inv_ids = [r.id for r in rows]
+    hints = invoice_pair_hints(db, inv_ids)
     lines = db.execute(
         select(InvoiceLine).where(InvoiceLine.invoice_id.in_(inv_ids)).order_by(InvoiceLine.invoice_id, InvoiceLine.line_no)
     ).scalars().all()
@@ -3656,6 +3680,7 @@ def serialize_invoices(db: Session, rows: list[Invoice]) -> list[InvoiceOut]:
                 red_offset_status=red_offset_status,
                 red_flushed_amount=str(quantize_money(red_flushed_amt, minor_unit=m)),
                 red_offset_invoice_nos=red_offset_nos,
+                pair_candidates=hints.get(r.id, [])[:5],
                 lines=lines_map.get(r.id, []),
                 created_at=r.created_at,
             )
