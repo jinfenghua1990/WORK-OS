@@ -889,6 +889,8 @@ class FinanceCandidateOut(StrictDecimalModel):
 
 
 class FinanceLinkCreateRequest(StrictDecimalModel):
+    restore_ignored: bool = False
+    reference_reason: str | None = Field(default=None, max_length=350)
     link_kind: Literal["personal_advance", "operating_expense", "invoice", "bank_tx"]
     target_id: int = Field(gt=0)
     goods_receipt_id: int | None = None

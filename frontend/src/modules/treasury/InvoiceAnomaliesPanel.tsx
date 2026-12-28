@@ -128,12 +128,18 @@ export default function InvoiceAnomaliesPanel({ canWrite }: { canWrite: boolean 
     load();
   }, [load]);
 
-  async function handleLink(redId: number, origId: number) {
+  async function handleLink(row: RedInvoiceRow, candidate?: RedCandidate) {
+    const redId = row.id;
+    const number = candidate?.invoice_no ?? window.prompt("请输入原蓝票号码", row.original_invoice_no ?? "")?.trim();
+    if (!number) return;
+    const preview = `红票 ${row.invoice_no}，将冲减蓝票 ${number} 金额 ¥${Math.abs(Number(row.total_amount)).toFixed(2)}`;
+    const reason = candidate ? "" : window.prompt(`${preview}。原关联 ${row.original_invoice_no || "无"}。请填写核对原因`)?.trim();
+    if (candidate ? !window.confirm(preview) : !reason) return;
     setLinkingId(redId);
     try {
       await apiFetch(`/api/v1/treasury/invoices/${redId}/link-original`, {
         method: "POST",
-        body: JSON.stringify({ original_invoice_id: origId }),
+        body: JSON.stringify({ original_invoice_id: candidate?.id, original_invoice_no: candidate ? undefined : number, reason }),
       });
       message.success("已关联原蓝字发票");
       await load();
@@ -243,10 +249,11 @@ export default function InvoiceAnomaliesPanel({ canWrite }: { canWrite: boolean 
                         title: "候选匹配 / 操作",
                         width: 280,
                         render: (_, r) => {
-                          if (r.original_invoice_id) return <span>已核销关联</span>;
-                          if (!r.candidates.length) return <Tag>无同额候选</Tag>;
+                          if (r.tax_status === "void") return <Tag>已作废 · 仅留档</Tag>;
                           return (
                             <Space direction="vertical" size={4}>
+                              {canWrite && <Button size="small" type="link" loading={linkingId === r.id}
+                                onClick={() => void handleLink(r)}>{r.original_invoice_id ? "更正蓝票" : "按票号关联"}</Button>}
                               {r.candidates.map((c) => (
                                 <Space key={c.id} size={4}>
                                   <Tag color={c.exact_match ? "blue" : "default"}>
@@ -257,7 +264,7 @@ export default function InvoiceAnomaliesPanel({ canWrite }: { canWrite: boolean 
                                       size="small"
                                       type="link"
                                       loading={linkingId === r.id}
-                                      onClick={() => handleLink(r.id, c.id)}
+                                      onClick={() => handleLink(r, c)}
                                     >
                                       关联
                                     </Button>

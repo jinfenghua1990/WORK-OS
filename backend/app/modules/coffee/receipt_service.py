@@ -1183,9 +1183,19 @@ def return_direct_goods_receipt_to_draft(
     db: Session, receipt_id: int, reason: str, actor: CurrentUser, *, commit: bool = True,
 ) -> DirectGoodsReceiptOut | GoodsReceipt:
     """Reverse the active stock cycle and retain the original receipt and finance links."""
-    gr = _reverse_direct_goods_receipt_stock(db, receipt_id, reason, actor)
+    if not reason.strip():
+        raise AppError("REASON_REQUIRED", "请填写退回原因", status_code=400)
+    gr = db.get(GoodsReceipt, receipt_id, with_for_update=True, populate_existing=True)
+    if gr and gr.status == "reversed":
+        require_direct_receipt(gr)
+        inventory._check_inventory_period(db, gr.entity_id, gr.receipt_date)
+        if gr.journal_entry_id or gr.subledger_item_id or gr.packaging_journal_entry_id:
+            raise AppError("RECEIPT_POSTED_TO_LEDGER", "请先核对关联凭证及应付", status_code=409)
+    else:
+        gr = _reverse_direct_goods_receipt_stock(db, receipt_id, reason, actor)
     if not isinstance(gr, GoodsReceipt) or gr.status != "reversed":
         raise AppError("RECEIPT_NOT_POSTED", "仅已入库单据可退回草稿", status_code=409)
+    prior = {"status": gr.status, "reason": gr.reverse_reason, "reversed_by": gr.reversed_by, "reversed_at": str(gr.reversed_at)}
     gr.status = "draft"
     gr.confirmed_by = None
     gr.confirmed_at = None
@@ -1194,7 +1204,7 @@ def return_direct_goods_receipt_to_draft(
     gr.reverse_reason = ""
     write_audit_log(
         db, actor_user_id=actor.id, actor_username=actor.username,
-        action="coffee.goods_receipt.return_to_draft", resource_type="goods_receipt",
+        action="coffee.goods_receipt.return_to_draft", resource_type="goods_receipt", before_snapshot=prior,
         resource_id=gr.id,
         after_snapshot={"receipt_no": gr.receipt_no, "reason": reason.strip()},
         ip_address=actor.ip_address,

@@ -398,11 +398,21 @@ def test_finance_reconciliation_conservative_matching_manual_and_release(pg_clie
         },
     ).json()
     allocate_coffee(inv2["id"], "70.80", "9.20")
+    url = f"/api/v1/coffee/purchase-sources/{src_id}/finance-links"
+    ref = {"link_kind": "invoice", "target_id": inv2["id"], "reference_reason": "待核对原件"}
+    saved = c.post(url, json=ref)
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["status"] == "pending_confirm" and float(saved.json()["linked_amount"]) == 0
+    after = c.get(f"/api/v1/coffee/purchase-sources/{src_id}/finance-reconciliation").json()
+    assert after["summary"]["invoice_amount"] == recon1["summary"]["invoice_amount"]
+    assert after["summary"]["pending_confirm_count"] == recon1["summary"]["pending_confirm_count"]
     lk2 = c.post(
         f"/api/v1/coffee/purchase-sources/{src_id}/finance-links",
         json={"link_kind": "invoice", "target_id": inv2["id"], "linked_amount": "80.00", "match_basis": "分批补开发票"},
     )
     assert lk2.status_code == 200, lk2.text
+    assert lk2.json()["id"] == saved.json()["id"]
+    assert c.post(url, json=ref).status_code == 409
 
     recon2 = c.get(f"/api/v1/coffee/purchase-sources/{src_id}/finance-reconciliation").json()
     assert recon2["summary"]["invoice_status"] == "linked"

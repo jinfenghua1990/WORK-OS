@@ -1084,7 +1084,9 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
                             onClick={async () => {
                               setBusy(true);
                               try {
-                                const rev = await l2Api.reverseJournal(je.id, je.entry_date, "手工红字冲销");
+                                const reason = window.prompt(`确认冲销凭证 ${je.entry_no}？关联核销将同步撤回。请输入冲销原因`)?.trim();
+                                if (!reason) return;
+                                const rev = await l2Api.reverseJournal(je.id, je.entry_date, reason);
                                 onNotify(`已生成红冲凭证 ${rev.entry_no}，原凭证已标记为已红冲`);
                                 if (entityId) await loadLedger(entityId, periodFilter);
                               } catch (err) {
@@ -1122,6 +1124,9 @@ export function SubledgerPage({ onNotify }: LedgerPageProps) {
   const [queryParams] = useSearchParams();
   const requestedEntity = Number(queryParams.get("entity_id"));
   const [items, setItems] = useState<SubledgerItemDTO[]>([]);
+  const [undo, setUndo] = useState<SubledgerSettlementDTO | null>(null);
+  const [undoReason, setUndoReason] = useState("");
+  const [undoDate, setUndoDate] = useState("");
   const [settlements, setSettlements] = useState<SubledgerSettlementDTO[]>([]);
   const [typeFilter, setTypeFilter] = useState<string>("all");
   const [showCreate, setShowCreate] = useState(false);
@@ -1277,6 +1282,23 @@ export function SubledgerPage({ onNotify }: LedgerPageProps) {
         </div>
       </div>
 
+      <Modal open={!!undo} title="冲销核销记录" okText="确认冲销" confirmLoading={busy}
+        okButtonProps={{ disabled: !undoReason.trim() || !undoDate }}
+        onCancel={() => setUndo(null)} onOk={async () => {
+          if (!undo?.journal_entry_id || busy) return;
+          setBusy(true);
+          try {
+            const rev = await l2Api.reverseJournal(undo.journal_entry_id, undoDate, undoReason.trim());
+            setUndo(null);
+            onNotify(`已冲销，凭证 ${rev.entry_no}。请核对恢复的余额后重新核销。`);
+            await loadSubledger(undo.entity_id);
+          } catch (err) { onNotify(err instanceof Error ? err.message : "冲销失败"); }
+          finally { setBusy(false); }
+        }}>
+        <p>{undo?.settlement_no} · 恢复未核销余额 {undo?.currency_code} {undo?.settled_orig_amount}。关联银行流水将退回待认领，原凭证保留。</p>
+        <label>冲销日期 <input type="date" min={undo?.settlement_date} value={undoDate} onChange={e => setUndoDate(e.target.value)} /></label>
+        <textarea aria-label="冲销原因" placeholder="请填写冲销原因" style={{width:"100%",marginTop:12}} value={undoReason} onChange={e => setUndoReason(e.target.value)} />
+      </Modal>
       <Modal open={showCreate} title="登记往来子账" footer={null} onCancel={() => setShowCreate(false)} width={760}>
           <form onSubmit={(e) => void handleCreateItem(e)} style={{ display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: 10, marginTop: 8 }}>
             <select className="wos-input" value={itemType} onChange={(e) => setItemType(e.target.value as SubledgerItemDTO["item_type"])}>
@@ -1490,6 +1512,8 @@ export function SubledgerPage({ onNotify }: LedgerPageProps) {
                     <td className="align-right mono-num">¥{s.bank_base_amount}</td>
                     <td className="align-right">
                       {s.journal_status === "reversed" ? "已冲销" : s.journal_status === "posted" ? "已过账" : "待核对"}
+                      {s.journal_status === "posted" && !!s.journal_entry_id && <Button type="link" size="small" disabled={busy}
+                        onClick={() => { setUndo(s); setUndoDate(s.settlement_date); setUndoReason(""); }}>冲销核销</Button>}
                     </td>
                   </tr>
                 ))

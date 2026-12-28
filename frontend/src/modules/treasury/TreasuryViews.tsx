@@ -843,7 +843,21 @@ export function PersonalAdvancesPage({ onNotify, onNavigate }: TreasuryPageProps
               label: "状态",
               render: (adv) => {
                 const st = ADVANCE_STATUS_LABELS[adv.status] ?? { label: adv.status, cls: "pill-neutral" };
-                return <StatusPill cls={st.cls} label={st.label} />;
+                return <><StatusPill cls={st.cls} label={st.label} />
+                  {adv.status === "rejected" && <button className="btn btn-sm" onClick={() => {
+                    const line = adv.items.length === 1 ? adv.items[0] : undefined;
+                    setEntityId(adv.entity_id);
+                    setEmployeeId(String(adv.employee_party_id));
+                    setClaimDate(localTodayISO());
+                    setSelectedInvId(line ? String(line.invoice_id) : "");
+                    setClaimMode(line?.claim_mode ?? "expense");
+                    setExpAccId(String(line?.expense_account_id ?? ""));
+                    setTargetApId(String(line?.target_ap_subledger_id ?? ""));
+                    setMemo(`重提 ${adv.advance_no} ${adv.memo}`);
+                    setInvoiceReloadTick(v => v + 1);
+                    setCreateOpen(true);
+                    onNotify("原驳回记录保留。请重新核对发票、金额及科目后提交审批。");
+                  }}>修改后重提</button>}</>;
               },
             },
             {

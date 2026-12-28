@@ -174,6 +174,20 @@ def test_purchase_payment_does_not_count_same_bank_settlement_twice(reimbursemen
     def link(kind, target, amount):
         return c.post(url + "/finance-links", json=dict(link_kind=kind, target_id=target, linked_amount=amount))
 
+    from app.modules.treasury.models import BankTransaction
+    with factory() as db:
+        db.get(BankTransaction, tx["id"]).claim_status = "ignored"
+        db.commit()
+    assert link("bank_tx", tx["id"], "100").status_code == 404
+    request = dict(link_kind="bank_tx", target_id=tx["id"], reference_reason="误点忽略，先留档")
+    ref = c.post(url + "/finance-links", json=request)
+    assert ref.is_success, ref.text
+    assert float(ref.json()["linked_amount"]) == 0 and payment() == "unlinked"
+    assert _tx(c, eid, tx["id"])["claim_status"] == "ignored"
+    restore = c.post(url + "/finance-links", json={**request, "restore_ignored": True})
+    assert restore.is_success, restore.text
+    assert _tx(c, eid, tx["id"])["claim_status"] == "unclaimed"
+    assert payment() == "unlinked"
     assert link("bank_tx", tx["id"], "101").status_code == 409
     assert link("bank_tx", tx["id"], "100").is_success
     assert payment() == "unpaid"

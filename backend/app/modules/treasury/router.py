@@ -849,7 +849,9 @@ def link_invoice_subledger(
 
 
 class LinkOriginalInvoiceIn(BaseModel):
-    original_invoice_id: int
+    original_invoice_id: int | None = None
+    original_invoice_no: str = ""
+    reason: str = ""
 
 
 @router.get("/invoice-anomalies")
@@ -871,7 +873,7 @@ def link_original_invoice(
     actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES)),
 ):
     from .invoice_anomalies import link_red_invoice
-    return link_red_invoice(db, invoice_id, payload.original_invoice_id, actor)
+    return link_red_invoice(db, invoice_id, payload.original_invoice_id, actor, original_no=payload.original_invoice_no.strip(), reason=payload.reason.strip())
 
 
 @router.get("/vat-summary")

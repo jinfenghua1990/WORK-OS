@@ -2,7 +2,7 @@
 import re
 from decimal import Decimal
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.errors import AppError
@@ -188,8 +188,9 @@ def get_invoice_anomalies(
 def link_red_invoice(
     db: Session,
     red_invoice_id: int,
-    original_invoice_id: int,
+    original_invoice_id: int | None,
     actor,
+    *, original_no: str = "", reason: str = "",
 ) -> dict:
     red = db.scalar(select(Invoice).where(Invoice.id == red_invoice_id).with_for_update())
     if not red:
@@ -197,6 +198,14 @@ def link_red_invoice(
     if not red.is_red:
         raise AppError("NOT_RED_INVOICE", "仅红字发票可关联原蓝字发票", status_code=422)
 
+    if original_no:
+        ids = db.scalars(select(Invoice.id).where(
+            Invoice.entity_id == red.entity_id, Invoice.direction == red.direction,
+            Invoice.is_red.is_(False), Invoice.invoice_no == original_no,
+        ).limit(2)).all()
+        if len(ids) != 1:
+            raise AppError("ORIGINAL_AMBIGUOUS", "请核对同一主体及方向下的唯一蓝票号码", status_code=409)
+        original_invoice_id = ids[0]
     orig = db.scalar(select(Invoice).where(Invoice.id == original_invoice_id).with_for_update())
     if not orig:
         raise AppError("ORIGINAL_NOT_FOUND", "未找到对应的蓝字原发票", status_code=404)
@@ -204,8 +213,16 @@ def link_red_invoice(
         raise AppError("ORIGINAL_IS_RED", "被关联的原发票不能是红字发票", status_code=422)
     if red.entity_id != orig.entity_id or red.direction != orig.direction:
         raise AppError("INVOICE_SCOPE_MISMATCH", "红字与原发票的主体或进销项方向不一致", status_code=422)
-    if abs(red.total_amount) > orig.total_amount:
-        raise AppError("RED_AMOUNT_EXCEEDS_ORIGINAL", "红字金额绝对值不能大于原蓝字发票金额", status_code=422)
+    if red.tax_status == "void" or orig.tax_status == "void":
+        raise AppError("VOID_INVOICE", "作废发票可在采购核对中留档，不参与冲减", status_code=409)
+    if red.original_invoice_id and red.original_invoice_id != orig.id and not reason:
+        raise AppError("REASON_REQUIRED", "请填写改关联原因", status_code=409)
+    used = db.scalar(select(func.sum(func.abs(Invoice.total_amount))).where(
+        Invoice.original_invoice_id == orig.id, Invoice.id != red.id,
+        Invoice.is_red.is_(True), Invoice.tax_status != "void",
+    )) or Decimal("0")
+    if abs(red.total_amount) + used > orig.total_amount:
+        raise AppError("RED_AMOUNT_EXCEEDS_ORIGINAL", "累计冲减超过蓝票金额，请核对其他红票或改选蓝票", status_code=422)
 
     before = {
         "original_invoice_id": red.original_invoice_id,
@@ -223,6 +240,7 @@ def link_red_invoice(
         resource_id=red.id,
         before_snapshot=before,
         after_snapshot={
+            "reason": reason,
             "original_invoice_id": orig.id,
             "original_invoice_no": orig.invoice_no,
         },

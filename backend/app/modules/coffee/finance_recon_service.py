@@ -63,6 +63,10 @@ def _party_name_map(db: Session, party_ids: set[int]) -> dict[int, str]:
     return {pid: name for pid, name in rows}
 
 
+def _reference_only(link: CoffeePurchaseFinanceLink) -> bool:
+    return link.status == "pending_confirm" and link.match_mode == "manual" and link.linked_amount == 0
+
+
 def _adv_status_label(st: str) -> str:
     return {
         "draft": "草稿(未提交)",
@@ -621,7 +625,7 @@ def _load_payment_diagnosis_ctx(
     for src in sources:
         src_links = links_by_source.get(src.id, [])
         has_pay = any(
-            lk.link_kind in ("bank_tx", "personal_advance") and lk.status in ("active", "pending_confirm")
+            lk.link_kind in ("bank_tx", "personal_advance") and lk.status in ("active", "pending_confirm") and not _reference_only(lk)
             for lk in src_links
         )
         if has_pay:
@@ -957,7 +961,7 @@ def build_reconciliation_detail(
             if not pa:
                 continue
             if lk.status == "pending_confirm":
-                pa_pending = True
+                pa_pending = pa_pending or not _reference_only(lk)
             else:
                 pa_statuses.append(pa.status)
                 exp_statuses.append(pa.status)
@@ -1017,7 +1021,7 @@ def build_reconciliation_detail(
             if not inv:
                 continue
             if lk.status == "pending_confirm":
-                inv_pending = True
+                inv_pending = inv_pending or not _reference_only(lk)
             elif inv.tax_status != "void":
                 eff_amt = lk.linked_amount if lk.linked_amount is not None else Decimal(inv.total_amount)
                 if inv.is_red:
@@ -1063,7 +1067,7 @@ def build_reconciliation_detail(
             if not bt:
                 continue
             if lk.status == "pending_confirm":
-                pay_pending = True
+                pay_pending = pay_pending or not _reference_only(lk)
             elif (bt.claim_status in {"claimed_direct", "claimed_subledger"}
                   and bt.journal_entry_id in posted and bt.direction == "out"
                   and bt.claimed_subledger_item_id not in settled_items):
@@ -1201,7 +1205,7 @@ def build_reconciliation_detail(
         combined_hint=diag_combined_hint,
     )
 
-    pending_cnt = sum(1 for lk in links if lk.status == "pending_confirm")
+    pending_cnt = sum(1 for lk in links if lk.status == "pending_confirm" and not _reference_only(lk))
     active_cnt = sum(1 for lk in links if lk.status == "active")
     if pay_status == "paid" and inv_status == "linked" and pending_cnt == 0:
         overall = "completed"
@@ -1299,7 +1303,7 @@ def search_finance_candidates(
         q = select(Invoice).where(
             Invoice.entity_id == eid,
             Invoice.direction == "input",
-            Invoice.tax_status != "void", Invoice.is_red.is_(False),
+
             select(alloc.c.id).where(alloc.c.invoice_id == Invoice.id, alloc.c.active.is_(True),
                 alloc.c.business_line_id.in_(coffee_lines())).exists(),
         ).order_by(Invoice.id.desc())
@@ -1313,7 +1317,7 @@ def search_finance_candidates(
         avail_by_id, _ = _invoice_available_amounts_batch(db, rows, exclude_source_id=source.id)
         for r in rows:
             available = avail_by_id.get(r.id, Decimal("0"))
-            if available <= 0:
+            if available <= 0 and not (r.is_red or r.tax_status == "void"):
                 continue
             out.append(
                 FinanceCandidateOut(
@@ -1322,8 +1326,8 @@ def search_finance_candidates(
                     doc_no=r.invoice_no,
                     doc_date=r.issue_date.isoformat(),
                     party_name=r.counterparty_name,
-                    amount=str(quantize_money(available)),
-                    live_status=r.tax_status,
+                    amount=str(quantize_money(r.total_amount if r.is_red or r.tax_status == "void" else available)),
+                    live_status="red" if r.is_red else r.tax_status,
                     live_status_label=_inv_status_label(r),
                     memo=r.remark,
                 )
@@ -1332,7 +1336,7 @@ def search_finance_candidates(
         q = select(BankTransaction).where(
             BankTransaction.entity_id == eid,
             BankTransaction.direction == "out",
-            BankTransaction.claim_status.notin_(("ignored", "claimed_transfer")),
+
         ).order_by(BankTransaction.id.desc())
         if kw:
             q = q.where(
@@ -1472,9 +1476,14 @@ def create_manual_finance_link(
     existing: CoffeePurchaseFinanceLink | None = None
     purchase_total = Decimal("0")
     source_used = Decimal("0")
+    reference = payload.reference_reason is not None
+    if payload.restore_ignored and (kind != "bank_tx" or not reference):
+        raise AppError("RESTORE_REASON", "取消忽略需填写原因", status_code=400)
+    if reference and (project_claim or not payload.reference_reason.strip()):
+        raise AppError("REFERENCE_REASON", "请通过财务核对填写留档原因", status_code=400)
     if payload.goods_receipt_id is not None:
         receipt = db.get(GoodsReceipt, payload.goods_receipt_id, with_for_update=True, populate_existing=True)
-        if not receipt or receipt.status == "reversed" or receipt.purchase_source_id != source.id or receipt.entity_id != eid:
+        if not receipt or (receipt.status == "reversed" and not reference) or receipt.purchase_source_id != source.id or receipt.entity_id != eid:
             raise AppError("RECEIPT_MISMATCH", "入库单已冲销或与本次采购来源不一致", status_code=409)
 
     if kind == "personal_advance":
@@ -1498,13 +1507,13 @@ def create_manual_finance_link(
             target = db.get(Invoice, tid, with_for_update=True, populate_existing=True)
         if not target or target.entity_id != eid or target.direction != "input":
             raise AppError("TARGET_NOT_FOUND", "取得发票不存在或不属于当前经营主体", status_code=404)
-        if _is_non_historical_posted_je(db, target.journal_entry_id):
+        if not reference and _is_non_historical_posted_je(db, target.journal_entry_id):
             raise AppError("INVOICE_POSTED", "请先处理关联凭证，再修改采购领取", status_code=409)
-        if target.tax_status == "void":
+        if not reference and target.tax_status == "void":
             raise AppError("VOID_INVOICE", "作废发票不可关联", status_code=409)
         if source.currency_code != "CNY" or target.currency_code != "CNY":
             raise AppError("CURRENCY_UNSUPPORTED", "咖啡采购发票核对仅支持人民币", status_code=409)
-        if target.is_red:
+        if not reference and target.is_red:
             raise AppError("RED_INVOICE_LINK", "红票随原蓝票冲减，不单独领取到采购订单", status_code=409)
         if project_claim and not source_locked:
             # Keep the global lock order (invoice family first, then purchase
@@ -1515,7 +1524,7 @@ def create_manual_finance_link(
         precomputed_total, precomputed_available, existing, purchase_total, source_used = (
             _invoice_claim_context(db, target, source)
         )
-        if precomputed_total <= 0:
+        if not reference and precomputed_total <= 0:
             raise AppError("COFFEE_INVOICE_NOT_ALLOCATED", "发票未分配到咖啡业务或已无可用金额，请先在会计发票池核对", status_code=409)
         if linked_amt is None:
             if existing is not None and existing.linked_amount is not None:
@@ -1524,7 +1533,7 @@ def create_manual_finance_link(
                 linked_amt = precomputed_available
     elif kind == "bank_tx":
         target = db.get(BankTransaction, tid, with_for_update=True, populate_existing=True)
-        if not target or target.entity_id != eid or target.direction != "out" or target.claim_status in {"ignored", "claimed_transfer"}:
+        if not target or target.entity_id != eid or target.direction != "out" or (not reference and target.claim_status in {"ignored", "claimed_transfer"}):
             raise AppError("TARGET_NOT_FOUND", "银行付款流水不存在或不属于当前经营主体", status_code=404)
         if linked_amt is None:
             linked_amt = Decimal(target.amount)
@@ -1536,7 +1545,9 @@ def create_manual_finance_link(
         if precomputed_available is not None
         else _available(db, kind, target, source.id, precomputed_total=precomputed_total)
     )
-    if linked_amt <= 0 or linked_amt > available or linked_amt != quantize_money(linked_amt):
+    if reference:
+        linked_amt = Decimal("0")
+    elif linked_amt <= 0 or linked_amt > available or linked_amt != quantize_money(linked_amt):
         code = "INVOICE_AMOUNT_EXCEEDED" if kind == "invoice" else "LINK_AMOUNT_EXCEEDED"
         raise AppError(code, f"关联金额须为正数且精确到分，可用余额为 {available} 元", status_code=409)
 
@@ -1554,10 +1565,25 @@ def create_manual_finance_link(
         if linked_amt > remaining:
             raise AppError("PURCHASE_INVOICE_LIMIT",
                 f"采购金额可继续关联余额为 {max(Decimal('0'), remaining)} 元，请核对金额", status_code=409)
+    if reference and existing and existing.status == "active":
+        raise AppError("LINK_ALREADY_ACTIVE", "已有有效关联，请先解除后再留档", status_code=409)
+    if payload.restore_ignored:
+        if target.claim_status != "ignored" or target.journal_entry_id or target.subledger_settlement_id:
+            raise AppError("BANK_STATUS_CHANGED", "流水状态已变化，请刷新核对", status_code=409)
+        target.claim_status = "unclaimed"
+        write_audit_log(db, actor_user_id=actor.id, actor_username=actor.username,
+                        action="coffee.purchase_finance.restore_bank", resource_type="bank_transaction",
+                        resource_id=target.id, before_snapshot={"claim_status": "ignored"},
+                        after_snapshot={"claim_status": "unclaimed", "reason": payload.reference_reason.strip()},
+                        ip_address=actor.ip_address)
+    before = ({"status": existing.status, "amount": str(existing.linked_amount),
+               "basis": existing.match_basis, "receipt": existing.goods_receipt_id} if existing else None)
+    status = "pending_confirm" if reference else "active"
+    basis = "人工留档（不核销）：" + payload.reference_reason.strip() if reference else payload.match_basis.strip()
     if existing:
-        existing.status = "active"
+        existing.status = status
         existing.match_mode = "manual"
-        existing.match_basis = payload.match_basis.strip()
+        existing.match_basis = basis
         existing.linked_amount = linked_amt
         existing.goods_receipt_id = payload.goods_receipt_id or existing.goods_receipt_id
         lk = existing
@@ -1570,8 +1596,8 @@ def create_manual_finance_link(
             target_id=tid,
             linked_amount=linked_amt,
             match_mode="manual",
-            match_basis=payload.match_basis.strip(),
-            status="active",
+            match_basis=basis,
+            status=status,
             created_by=actor.id,
         )
         db.add(lk)
@@ -1581,9 +1607,11 @@ def create_manual_finance_link(
         actor_user_id=actor.id,
         actor_username=actor.username,
         action="coffee.purchase_finance.link",
+        before_snapshot=before,
         resource_type="coffee_purchase_finance_link",
         resource_id=lk.id,
         after_snapshot={
+            "status": status, "receipt": lk.goods_receipt_id,
             "purchase_source_id": source.id,
             "link_kind": kind,
             "target_id": tid,

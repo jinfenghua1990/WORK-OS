@@ -734,7 +734,7 @@ export function CoffeePurchaseReceiptsPage({
     setActionBusy(true);
     try {
       const res = await coffeeReceiptApi.reverseDirectReceipt(revTarget.id, revReason.trim());
-      onNotify(`入库单 ${res.receipt_no} 已冲销并退回草稿`);
+      onNotify(`入库单 ${res.receipt_no} 已退回草稿`);
       setRevTarget(null);
       setRevReason("");
       // The returned receipt is a draft. Clear unrelated filters and locate it directly.
@@ -785,7 +785,23 @@ export function CoffeePurchaseReceiptsPage({
     }
   };
 
-  const linkCandidate = async (cand: FinanceCandidateDTO) => {
+  const [reviewLink, setReviewLink] = useState<FinanceCandidateDTO | null>(null);
+  const [reviewReason, setReviewReason] = useState("");
+  const warningFor = (cand: FinanceCandidateDTO) => {
+    if (detailRow?.status === "reversed") return "入库已冲销。可先留档，恢复入库或改选正确单据后再核销。";
+    if (cand.link_kind === "bank_tx" && cand.live_status === "ignored") return "流水已忽略。确认付款前请先取消忽略并重新认领。";
+    if (cand.link_kind === "bank_tx" && cand.live_status === "claimed_transfer") return "流水已记为内部划转。如记错，请冲销原凭证再重新认领。";
+    if (cand.link_kind === "personal_advance" && cand.live_status === "rejected") return "垫付已驳回，请修改后重新提交。";
+    if (cand.link_kind === "invoice" && cand.live_status === "void") return "发票已作废，仅保留查阅记录。";
+    if (cand.link_kind === "invoice" && cand.live_status === "red") return "红票跟随原蓝票冲减。请核对原蓝票，避免重复扣减。";
+    return "";
+  };
+  const linkCandidate = async (cand: FinanceCandidateDTO, reason?: string, restoreIgnored = false) => {
+    if (!reason && warningFor(cand)) {
+      setReviewReason("");
+      setReviewLink(cand);
+      return;
+    }
     if (actionBusyRef.current || !detailRow?.purchase_source_id) return;
     actionBusyRef.current = true;
     setActionBusy(true);
@@ -794,12 +810,15 @@ export function CoffeePurchaseReceiptsPage({
         link_kind: cand.link_kind,
         target_id: cand.target_id,
         goods_receipt_id: detailRow.id,
+        restore_ignored: restoreIgnored,
+        reference_reason: reason,
         match_basis: `人工核对关联 ${cand.doc_no}`,
       });
+      setReviewLink(null);
       setLinkModalOpen(false);
       await openDetail(detailRow);
       await loadList();
-      onNotify(`已关联 ${cand.doc_no}`);
+      onNotify(reason ? "已留档，未核销" : `已关联 ${cand.doc_no}`);
     } catch (e) {
       onNotify(e instanceof Error ? e.message : "关联失败");
     } finally {
@@ -1040,6 +1059,7 @@ export function CoffeePurchaseReceiptsPage({
                       </Popconfirm>
                     </>
                   )}
+                  {canWrite && r.status === "reversed" && <Button size="small" type="link" onClick={() => { setRevTarget(r); setRevReason(""); }}>恢复草稿</Button>}
                   {canWrite && r.status === "posted" && (
                     <>
                       <Button size="small" type="link" onClick={()=>editReceipt(r)}>编辑</Button>
@@ -2007,7 +2027,7 @@ export function CoffeePurchaseReceiptsPage({
                             render: (_, r) =>
                               canFinance ? (
                                 <Space size={0}>
-                                  {r.status === "pending_confirm" && (
+                                  {r.status === "pending_confirm" && r.match_mode === "manual" && Number(r.linked_amount) === 0 ? <Tag>仅留档</Tag> : r.status === "pending_confirm" && (
                                     <Button size="small" type="link" disabled={actionBusy} onClick={() => void confirmPendingLink(r.link_kind, r.target_id)}>
                                       确认关联
                                     </Button>
@@ -2066,14 +2086,14 @@ export function CoffeePurchaseReceiptsPage({
       {/* 冲销弹窗 */}
       <Modal
         open={!!revTarget}
-        title={`冲销入库单 · ${revTarget?.receipt_no}`}
+        title={`${revTarget?.status === "reversed" ? "恢复草稿" : "冲销入库单"} · ${revTarget?.receipt_no}`}
         onCancel={() => !actionBusy && setRevTarget(null)}
         onOk={() => void handleReverse()}
         confirmLoading={actionBusy}
         okButtonProps={{ danger: true, disabled: !revReason.trim() }}
       >
-        <Alert type="warning" showIcon message="冲销后采购入库单退回草稿，保留单据和关联耗材出库历史，并生成反向库存流水。原批次已被领用时会阻止冲销。" style={{ marginBottom: 10 }} />
-        <Input.TextArea rows={3} placeholder="请输入冲销原因（必填）" value={revReason} onChange={(e) => setRevReason(e.target.value)} />
+        <Alert type="warning" showIcon message={revTarget?.status === "reversed" ? "仅恢复草稿，不重复冲销或增加库存。核对后可重新确认入库。" : "冲销后采购入库单退回草稿，保留单据和关联耗材出库历史，并生成反向库存流水。原批次已被领用时会阻止冲销。"} style={{ marginBottom: 10 }} />
+        <Input.TextArea rows={3} placeholder="请输入操作原因（必填）" value={revReason} onChange={(e) => setRevReason(e.target.value)} />
       </Modal>
 
       {/* 关联现有财务记录 Modal */}
@@ -2123,12 +2143,25 @@ export function CoffeePurchaseReceiptsPage({
             {
               title: "操作",
               width: 80,
-              render: (_, r) => <Button size="small" type="link" disabled={actionBusy} onClick={() => void linkCandidate(r)}>关联</Button>,
+              render: (_, r) => <Button size="small" type="link" disabled={actionBusy} onClick={() => void linkCandidate(r)}>{warningFor(r) ? "核对留档" : "关联"}</Button>,
             },
           ]}
         />
       </Modal>
 
+      <Modal open={!!reviewLink} title="核对异常单据" okText="确认关联留档"
+        okButtonProps={{ disabled: !reviewReason.trim() }} confirmLoading={actionBusy}
+        onCancel={() => setReviewLink(null)}
+        onOk={() => reviewLink && void linkCandidate(reviewLink, reviewReason.trim())}>
+        {reviewLink && <Alert type="warning" showIcon message={warningFor(reviewLink)}
+          description={`${reviewLink.doc_no} · 单据金额 ¥${reviewLink.amount} · 本次核销 ¥0.00。保留关联记录，不改变付款、库存和凭证。`} />}
+        {reviewLink?.link_kind === "bank_tx" && reviewLink.live_status === "ignored" &&
+          <Button disabled={!reviewReason.trim() || actionBusy} onClick={() => void linkCandidate(reviewLink, reviewReason.trim(), true)}>
+            取消忽略并留档，流水退回待认领
+          </Button>}
+        <Input.TextArea maxLength={350} value={reviewReason} onChange={e => setReviewReason(e.target.value)}
+          placeholder="请填写保留关联的原因" style={{ marginTop: 12 }} />
+      </Modal>
       {/* 解除关联原因 Modal */}
       <Modal
         open={!!relLinkId}

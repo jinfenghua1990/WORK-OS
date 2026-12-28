@@ -499,6 +499,12 @@ def test_post_link_red_offset_exceeded_flag():
     db.add(red_inv)
     db.commit()
 
+    from app.modules.treasury.invoice_anomalies import link_red_invoice
+    red_inv.original_invoice_id = None
+    red_inv.original_invoice_no = None
+    db.commit()
+    assert link_red_invoice(db, 11, None, actor, original_no="BLUE-001", reason="补关联")["original_invoice_id"] == 10
+    assert link_red_invoice(db, 11, 10, actor)["original_invoice_id"] == 10
     # Fix #6: reconciliation detail flags red_offset_exceeded=True and over amount = 40.00!
     detail_red = build_reconciliation_detail(db, src, actor)
     assert detail_red.summary.invoice_status == "partial"
