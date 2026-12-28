@@ -343,17 +343,20 @@ export function ItemCatalogPanel({
   const [error, setError] = useState("");
   const [result, setResult] = useState<TaxItemResult[]>([]);
 
-  const localFallbackCode = (name: string, rate: string): TaxItemResult => {
-    if (name.includes("会议") || name.includes("展览") || name.includes("会务")) {
-      return { index: 0, item_name: name, tax_classification_code: "3040303000000000000", tax_classification_short_name: "会议展览服务", tax_rate_text: rate, messages: ["本地标准税码预设匹配"], ok: true };
+  const [catalog, setCatalog] = useState<string[][]>([]);
+  const [keyword, setKeyword] = useState("");
+  const fields = ["项目名称", "税率/征收率", "含税标志", "商品和服务分类简称", "商品和服务税收分类编码"];
+  const readCatalog = (text: string) => {
+    const [header, ...rows] = text.trimEnd().split(/\r?\n/).map(line => line.split("\t").map(cell => cell.trim()));
+    const indices = fields.map(field => header.indexOf(field));
+    const items = rows.filter(row => row.some(Boolean)).map(row => indices.map(index => row[index] || ""));
+    if (indices.includes(-1) || !items.length || items.some(([name, rate, included, , code]) =>
+      !name || !rate || !["是", "否"].includes(included) || (code && !/^\d{19}$/.test(code)))) {
+      message.error("请复制含表头的项目表，19 位税收分类编码请保留原始文本。");
+      return;
     }
-    if (name.includes("咖啡") || name.includes("饮料")) {
-      return { index: 0, item_name: name, tax_classification_code: "1030203030000000000", tax_classification_short_name: "软饮料", tax_rate_text: rate, messages: ["本地标准税码预设匹配"], ok: true };
-    }
-    if (name.includes("咨询") || name.includes("管理")) {
-      return { index: 0, item_name: name, tax_classification_code: "3040801000000000000", tax_classification_short_name: "企业管理服务", tax_rate_text: rate, messages: ["本地标准税码预设匹配"], ok: true };
-    }
-    return { index: 0, item_name: name, tax_classification_code: "3049900000000000000", tax_classification_short_name: "现代服务", tax_rate_text: rate, messages: ["本地通用现代服务税码预设"], ok: true };
+    setCatalog(items);
+    setKeyword("");
   };
 
   const handleResolve = async () => {
@@ -374,10 +377,12 @@ export function ItemCatalogPanel({
         );
         setResult(res.items || []);
       } else {
-        setResult([localFallbackCode(testName.trim(), testRate)]);
+        setResult([]);
+        setError("未连接云发票，无法验证税码。");
       }
     } catch {
-      setResult([localFallbackCode(testName.trim(), testRate)]);
+      setResult([]);
+      setError("云端赋码失败，请检查连接后重试。");
     } finally {
       setLoading(false);
     }
@@ -385,7 +390,20 @@ export function ItemCatalogPanel({
 
   return (
     <Space direction="vertical" size="middle" style={{ display: "flex" }}>
-      <Card size="small" title="常用开票项目预设">
+      <Card size="small" title={`云发票项目核对（${catalog.length} 条）`}>
+        <Space direction="vertical" style={{ display: "flex" }}>
+          <Alert type="info" showIcon message="尚未直连项目目录。从云发票导出后，复制含表头的 Excel 区域并粘贴到下方，仅供本页核对，刷新后清空。" />
+          <Input readOnly placeholder="在这里粘贴项目表" onPaste={event => {
+            event.preventDefault();
+            readCatalog(event.clipboardData.getData("text/plain"));
+          }} />
+          <Input allowClear placeholder="搜索项目、税率或编码" value={keyword} onChange={e => setKeyword(e.target.value)} />
+          <Table size="small" rowKey="id" pagination={{ pageSize: 20 }}
+            dataSource={catalog.map((cells, id) => ({ id, cells })).filter(row => row.cells.some(value => value.includes(keyword.trim())))}
+            columns={fields.map((title, index) => ({ title, dataIndex: ["cells", index] }))} />
+        </Space>
+      </Card>
+      <Card size="small" title="本地开票示例（非云端项目）">
         <Table
           rowKey="key"
           size="small"

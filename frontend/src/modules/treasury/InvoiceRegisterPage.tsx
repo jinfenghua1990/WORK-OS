@@ -1,3 +1,4 @@
+import type { ColumnType } from "antd/es/table";
 import { InvoiceOrders } from "../coffee/SalesBilling";
 import { LemonInvoiceSync } from "./LemonInvoiceSync";
 import { useLocation } from "react-router-dom";
@@ -36,17 +37,21 @@ type ImportEntry = { key:string; name:string; preview?:InvoiceImportPreview; err
 const readRoles = ["owner","finance_approver","finance_clerk","viewer"];
 type AdjustableColumn = "ownership" | "claim" | "business" | "account";
 const defaultInvoiceWidths: Record<AdjustableColumn,number> = {ownership:165,claim:220,business:180,account:236};
-function ResizeInvoiceHeading({label,width,onWidth}:{label:string;width:number;onWidth:(width:number)=>void}) {
+function ResizeInvoiceHeading({label,width,onWidth,onMove}:{label:string;width:number;onWidth:(width:number)=>void;onMove:(from:string)=>void}) {
   const drag=useRef<{x:number;width:number}|null>(null);
   function start(e:ReactPointerEvent<HTMLSpanElement>){
     e.preventDefault();e.stopPropagation();
     drag.current={x:e.clientX,width};
     e.currentTarget.setPointerCapture(e.pointerId);
   }
-  return <span style={{display:"block",position:"relative"}}>
-    {label}
+  return <span style={{display:"block",position:"relative"}}
+    onDragOver={e=>{if(e.dataTransfer.types.includes("application/x-workos-column")){e.preventDefault();e.currentTarget.style.boxShadow="inset 3px 0 #4169ef"}}}
+    onDragLeave={e=>{e.currentTarget.style.boxShadow=""}}
+    onDrop={e=>{e.preventDefault();e.currentTarget.style.boxShadow="";onMove(e.dataTransfer.getData("application/x-workos-column"))}}>
+    <span draggable title="拖动表头调整位置，拖动右侧边线调整列宽" style={{display:"block",cursor:"grab",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}
+      onDragStart={e=>{e.dataTransfer.effectAllowed="move";e.dataTransfer.setData("application/x-workos-column",label)}}>{label}</span>
     <span role="separator" aria-label={label+"列宽"} aria-orientation="vertical" tabIndex={0}
-      style={{position:"absolute",right:-9,top:-6,bottom:-6,width:10,cursor:"col-resize",touchAction:"none",borderRight:"2px solid var(--border-hairline)"}}
+      style={{position:"absolute",right:0,top:-6,bottom:-6,width:10,cursor:"col-resize",touchAction:"none",borderRight:"2px solid var(--border-hairline)"}}
       onPointerDown={start} onClick={e=>e.stopPropagation()}
       onPointerMove={e=>{if(drag.current)onWidth(Math.max(85,Math.min(700,drag.current.width+e.clientX-drag.current.x)))}}
       onPointerUp={()=>{drag.current=null}} onPointerCancel={()=>{drag.current=null}}
@@ -86,14 +91,34 @@ const rateText=(value:string)=>{
 export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,showRedRushAction=false}: Props) {
   const tabActive = useTabActive();
   const widthKey="wos.invoice.column-widths."+direction;
-  const [columnWidths,setColumnWidths]=useState<Record<AdjustableColumn,number>>(()=>{
+  const [columnWidths,setColumnWidths]=useState<Record<string,number>>(()=>{
     try{
       const saved=JSON.parse(localStorage.getItem(widthKey)??"{}");
-      return Object.fromEntries(Object.entries(defaultInvoiceWidths).map(([k,v])=>[k,typeof saved[k]==="number"?Math.max(85,Math.min(700,saved[k])):v])) as Record<AdjustableColumn,number>;
+      return {...defaultInvoiceWidths,...Object.fromEntries(Object.entries(saved).filter(([,v])=>typeof v==="number"&&v>=85&&v<=700))} as Record<string,number>;
     }catch{return defaultInvoiceWidths}
   });
   useEffect(()=>{try{localStorage.setItem(widthKey,JSON.stringify(columnWidths))}catch{/* storage unavailable */}},[widthKey,columnWidths]);
-  const heading=(key:AdjustableColumn,label:string)=><ResizeInvoiceHeading label={label} width={columnWidths[key]} onWidth={width=>setColumnWidths(prev=>({...prev,[key]:width}))}/>;
+  const orderKey=widthKey+".order";
+  const [columnOrder,setColumnOrder]=useState<string[]>(()=>{
+    try{const v=JSON.parse(localStorage.getItem(orderKey)??"[]");return Array.isArray(v)?v.filter(x=>typeof x==="string"):[]}catch{return []}
+  });
+  useEffect(()=>{try{localStorage.setItem(orderKey,JSON.stringify(columnOrder))}catch{}},[orderKey,columnOrder]);
+  function arrange(columns:ColumnType<InvoiceDTO>[]):ColumnType<InvoiceDTO>[]{
+    const rank=(c:ColumnType<InvoiceDTO>)=>{const i=columnOrder.indexOf(String(c.title));return i<0?columnOrder.length:i};
+    const ordered=columns.sort((a,b)=>rank(a)-rank(b));
+    const labels=ordered.map(c=>String(c.title));
+    return ordered.map(c=>{
+      const label=String(c.title), key=String(c.key??label), width=columnWidths[key]??Number(c.width??155);
+      return {...c,key,width,title:<ResizeInvoiceHeading label={label} width={width}
+        onWidth={v=>setColumnWidths(prev=>({...prev,[key]:v}))}
+        onMove={from=>{
+          if(!labels.includes(from)||from===label)return;
+          const next=labels.filter(x=>x!==from);
+          next.splice(labels.indexOf(label),0,from);
+          setColumnOrder(next);
+        }}/>};
+    });
+  }
   const title = direction === "input" ? "取得发票" : "开具发票";
   const canRead = currentUser.roles.some(r=>readRoles.includes(r));
   const canWrite = currentUser.roles.some(r=>writeRoles.includes(r));
@@ -385,7 +410,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
 
   const entityName=(id:number)=>entities.find(e=>e.id===id)?.name??`主体 #${id}`;
   const businessName=(id:number|null)=>id===null?"—":lines.find(b=>b.id===id)?.name??`业务 #${id}`;
-  const isOffsetRow=(r:InvoiceDTO)=>r.red_offset_status==="full"||r.red_offset_status==="red";
+  const isOffsetRow=(r:InvoiceDTO)=>r.red_offset_status==="full"||(r.red_offset_status==="red"&&!!r.original_invoice_id);
   const ownership=(r:InvoiceDTO)=>{
     if(r.allocation_status==="invalid")return <Tag color="red">归属异常待核对</Tag>;
     if(r.legacy_only)return <Tag color="orange">旧归属待确认</Tag>;
@@ -468,8 +493,8 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
       </div>
       <div className="wos-header-actions">
         <Button onClick={()=>{localStorage.setItem(widthKey+".subject",showSubject?"hide":"show");setShowSubject(!showSubject)}}>{showSubject?"隐藏":"显示"}科目</Button>
-        <RegisterColumnSettings columns={rawColumns} onChange={setRawColumns}
-          options={RAW_INVOICE_COLUMNS.map(([value,label])=>({value,label}))} onReset={()=>setRawColumns(defaults)}/>
+        <RegisterColumnSettings columns={rawColumns} onChange={v=>{setRawColumns(v);setColumnOrder(old=>{const raw=new Set(RAW_INVOICE_COLUMNS.map(([,name])=>String(name)));const next=v.map(rawColLabel);let i=0;return old.flatMap(x=>raw.has(x)?(i<next.length?[next[i++]]:[]):[x])})}}
+          options={RAW_INVOICE_COLUMNS.map(([value,label])=>({value,label}))} onReset={()=>{setRawColumns(defaults);setColumnOrder([]);setColumnWidths(defaultInvoiceWidths)}}/>
         <Button onClick={()=>{if(clearInvoice())setReload(n=>n+1)}}>刷新</Button>
         <Button onClick={()=>void history()}>导入批次</Button><Button onClick={()=>onNavigate(`/evidence/files?category=${direction}`)}>原件中心</Button>
         {direction==="output"&&<Button onClick={()=>onNavigate(buildQuickInvoiceUrl({source:"销项发票台账"}))}>快速开票</Button>}
@@ -629,9 +654,9 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
           style:splitRow?.id===r.id?{background:"#e8f2ff",cursor:"pointer"}:{cursor:"pointer"},
         })}
         rowClassName={r=>isOffsetRow(r)?"wos-row-red-offset":r.red_offset_status==="partial"?"wos-row-red-partial":""}
-        columns={[
-          {title:heading("ownership","归属状态"),width:columnWidths.ownership,render:(_,r)=>ownership(r)},
-          ...(showSubject?[{title:heading("account","会计科目"),width:columnWidths.account,
+        columns={arrange([
+          {key:"ownership",title:"归属状态",width:columnWidths.ownership,render:(_,r)=>ownership(r)},
+          ...(showSubject?[{key:"account",title:"会计科目",width:columnWidths.account,
             render:(_:unknown,r:InvoiceDTO)=>{
               const booked=r.journal_entry_id
                 ? (r.journal_entry_status==="posted"?"":r.journal_entry_status==="reversed"?"已冲销 · ":"草稿 · ")+(r.booked_account_code?`${r.booked_account_code} ${r.booked_account_name??""}`:"多科目")
@@ -660,7 +685,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
               const tip=booked||(cloudSubjects.length?`${cloud?.voucher_context?.length?"云端凭证科目":"云端参考科目（待核实）"}：${cloudSubjects.join(" / ")}`:reference)||"未指定";
               return <button type="button" className="desk-cell-link" title={tip} onClick={()=>selectInvoice(r,true)}>{display==="未指定" ? (canWrite&&!r.journal_entry_id&&!r.is_red&&r.tax_status!=="void" ? "选择科目" : "查看详情") : display}</button>;
             }}]:[]),
-          {title:heading("business","所属业务"),width:columnWidths.business,ellipsis:true,render:(_,r)=>(r.allocation_count??0)>1?`已拆分 ${r.allocation_count} 项`:businessName(r.business_line_id)},
+          {key:"business",title:"所属业务",width:columnWidths.business,ellipsis:true,render:(_,r)=>(r.allocation_count??0)>1?`已拆分 ${r.allocation_count} 项`:businessName(r.business_line_id)},
           {title:"操作",width:direction==="output"&&showRedRushAction?155:92,render:(_,r)=><Space size={0}>
             <Button size="small" type="link" onClick={()=>selectInvoice(r,true)}>{(r.journal_entry_id&&!r.archive_readonly)||!canWrite||r.tax_status==="void"?"查看":r.is_red?((r.allocation_status==="unassigned"||r.business_line_id===null)?"补归属":r.archive_readonly?"调整":"查看"):"处理"}</Button>
             {direction==="output"&&showRedRushAction&&!r.is_red&&r.tax_status!=="void"&&(
@@ -673,12 +698,13 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
             if(r.tax_status==="void"){
               return <Tooltip title="发票已作废"><Tag color="default">已作废</Tag></Tooltip>;
             }
+            if(r.is_red&&!r.original_invoice_id&&r.original_invoice_no)return <Tooltip title={"原蓝票未关联 "+r.original_invoice_no}><Tag color="orange">待核原蓝票</Tag></Tooltip>;
             if(r.pair_candidates?.length){
               const other=r.is_red?"蓝票":"红票";
               return <Tooltip title={"候选"+other+"（未确认） "+r.pair_candidates.join("、")}><Tag color={r.is_red?"red":"blue"}>{r.is_red?"红":"蓝"} · 候选{other} {r.pair_candidates.length>1?r.pair_candidates.length+"张":"尾"+r.pair_candidates[0].slice(-4)}</Tag></Tooltip>;
             }
             if(r.is_red){
-              return <Tooltip title={r.original_invoice_no?`对冲蓝票：${r.original_invoice_no}`:"红字冲销"}><Tag color="red">红字冲销</Tag></Tooltip>;
+              return <Tooltip title={r.original_invoice_no?`对冲蓝票：${r.original_invoice_no}`:"红字冲销"}><Tag color="red">{r.original_invoice_id?"红字·已对冲":"红字·待核对"}</Tag></Tooltip>;
             }
             if(r.red_offset_status==="full"){
               return <Tooltip title={r.red_offset_invoice_nos?.length?`红票：${r.red_offset_invoice_nos.join(", ")}`:"已全额红冲"}><Tag color="default">蓝字·已全额红冲</Tag></Tooltip>;
@@ -711,7 +737,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
             if(cloud?.memo_vouchers?.length)return <Button size="small" type="link" onClick={()=>selectInvoice(r,true)}>柠檬云候选 · 待核实</Button>;
             return <span style={{color:"#8c8c8c"}}>未制证</span>;
           }},
-          {title:heading("claim","订单 / 业务关联"),width:columnWidths.claim,render:(_,r)=>{
+          {key:"claim",title:"订单 / 业务关联",width:columnWidths.claim,render:(_,r)=>{
             const claims=r.project_claims??[];
             const label:Record<string,string>={unassigned_business:"待分配业务",available:"待认领",claimed:"已认领",blocked_red:"待关联原蓝票",not_required:"无需认领"};
             const status=r.project_claim_status??"unassigned_business";
@@ -730,7 +756,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
               {claims.map((c,i)=><Tooltip key={`${c.target_id}-${i}`} title={[c.name,c.claimed_at?.slice(0,10)].filter(Boolean).join(" · ")}><Tag color="blue">{c.code||c.name||"项目"}</Tag></Tooltip>)}</Space>;
           }},
           ...extraInvoiceColumns,
-        ]}/>
+        ])}/>
       </div>
       )}
       </SplitDetailLayout>

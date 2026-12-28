@@ -90,6 +90,9 @@ def test_confirm_links_snapshot_and_creates_local_invoice(monkeypatch):
         def execute(self, *_): return self
         def one(self): return self
         def scalar(self, *_): return None
+        def scalars(self, *_): return self
+        def all(self): return []
+        def flush(self): pass
         def add(self, value): self.added = value
         def commit(self): self.committed = True
     db = Db()

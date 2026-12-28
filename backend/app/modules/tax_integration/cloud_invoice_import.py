@@ -128,7 +128,45 @@ def encoded(snapshot):
 def invoice_remark(snapshot, fallback):
     """Use the full note only if the invoice field accepts it; the snapshot keeps the full source."""
     note = snapshot.get("source_remark") or ""
-    return note if len(note) <= 1000 and note else fallback
+    return note if len(note) <= 1000 else fallback
+
+
+def restore_cloud_offsets(db, entity_id, direction, actor):
+    """Only explicit original numbers, never a match based on amount alone."""
+    from app.modules.treasury.invoice_anomalies import extract_original_ref
+    from app.modules.foundation.service import write_audit_log
+    from sqlalchemy import func
+    db.flush()
+    reds = db.scalars(select(Invoice).where(
+        Invoice.entity_id == entity_id, Invoice.direction == direction, Invoice.is_red.is_(True),
+        Invoice.source_system == "ningmengyun_acc", Invoice.original_invoice_id.is_(None),
+        Invoice.tax_status != "void").order_by(Invoice.id).with_for_update()).all()
+    count = 0
+    for red in reds:
+        code, number = extract_original_ref(red.remark)
+        if not number or (red.original_invoice_no and red.original_invoice_no != number):
+            continue
+        blue = db.scalar(select(Invoice).where(
+            Invoice.entity_id == entity_id, Invoice.direction == direction, Invoice.invoice_no == number,
+            Invoice.is_red.is_(False), Invoice.tax_status != "void").with_for_update())
+        if not blue or (code and code != blue.invoice_code) or blue.issue_date > red.issue_date:
+            continue
+        if not red.counterparty_name.strip() or red.counterparty_name.strip() != blue.counterparty_name.strip() or red.currency_code != blue.currency_code:
+            continue
+        used = db.scalar(select(func.sum(Invoice.total_amount)).where(
+            Invoice.original_invoice_id == blue.id, Invoice.is_red.is_(True), Invoice.tax_status != "void")) or 0
+        if blue.total_amount + used + red.total_amount < 0:
+            continue
+        old = red.original_invoice_no
+        red.original_invoice_no, red.original_invoice_id = number, blue.id
+        db.flush()
+        write_audit_log(db, actor_user_id=actor.id, actor_username=actor.username,
+            action="invoice.link_original", resource_type="invoice", resource_id=red.id,
+            before_snapshot={"original_invoice_no":old,"original_invoice_id":None},
+            after_snapshot={"original_invoice_no":number,"original_invoice_id":blue.id,
+                            "reason":"柠檬云原备注明确指定原蓝票"}, ip_address=actor.ip_address, flush=False)
+        count += 1
+    return count
 
 
 def same_invoice_lines(snapshot_lines, local_lines):
@@ -169,11 +207,12 @@ def confirm(db, storage, entity, direction, period_id, number, digest, actor):
         is_red=snapshot["is_red"],
         issue_date=snapshot["issue_date"], counterparty_name=snapshot["counterparty_name"],
         currency_code="CNY", exchange_rate="1", lines=snapshot["lines"],
-        remark=invoice_remark(snapshot, "柠檬云财务数据导入，原始发票文件待补充"))
+        remark=invoice_remark(snapshot, ""))
     invoice = treasury.create_invoice(db, direction=direction, payload=payload, actor=actor, commit=False)
     invoice.source_system = "ningmengyun_acc"
     db.add(EvidenceLink(evidence_file_id=ef.id, target_type="invoice", target_id=str(invoice.id),
                         relation_role="cloud_snapshot", created_by=actor.id))
+    restore_cloud_offsets(db, entity.id, direction, actor)
     db.commit()
     return {"invoice_id": invoice.id, "snapshot_id": ef.id, "original_pending": True}
 
@@ -483,7 +522,7 @@ def confirm_batch(
             is_red=snapshot["is_red"],
             issue_date=snapshot["issue_date"], counterparty_name=snapshot["counterparty_name"],
             currency_code="CNY", exchange_rate="1", lines=snapshot["lines"],
-            remark=invoice_remark(snapshot, "柠檬云财务批量同步导入，原始发票文件待补充"),
+            remark=invoice_remark(snapshot, ""),
         )
         import_ctx = (entity, 2, {"CNY": 2})
         inv = treasury.create_invoice(db, direction=direction, payload=payload, actor=actor, commit=False, import_context=import_ctx)
@@ -494,6 +533,8 @@ def confirm_batch(
         ))
         imported.append({"invoice_no": no, "invoice_id": inv.id, "snapshot_id": ef.id})
 
+    if imported:
+        restore_cloud_offsets(db, entity.id, direction, actor)
     db.commit()
     return {
         "imported_count": len(imported),

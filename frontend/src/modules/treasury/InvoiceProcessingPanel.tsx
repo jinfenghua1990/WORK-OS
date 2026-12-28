@@ -9,7 +9,7 @@ import {l2Api,type AccountItem} from "../../shared/api/l2";
 import {l3Api,type InvoiceDTO} from "../../shared/api/l3";
 
 type Detail={id:number;entity_id:number;invoice_no:string;direction:string;version:number;tax_status:string;
-  archive_readonly?:boolean;can_add_owner?:boolean;original_invoice_no?:string;blue_candidates?:string[];is_red:boolean;journal_entry_id?:number;party_id?:number;counterparty_name:string;net:string;tax:string;
+  archive_readonly?:boolean;can_add_owner?:boolean;original_invoice_id?:number;original_invoice_no?:string;blue_candidates?:string[];is_red:boolean;journal_entry_id?:number;party_id?:number;counterparty_name:string;net:string;tax:string;
   voucher_ap_enabled?:boolean;voucher_batch_enabled?:boolean;business_line_name?:string;total:string;item_summary:string;issue_date:string;assignment_status:string;
   claimed_project_code?:string;claimed_project_name?:string;
   allocations:{id:number;claim_targets?:{target_id:number;account_id?:number|null;name?:string;code?:string}[];coffee_available_amount?:string;business_line_id:number;net:string;tax:string;business_line_code:string}[]};
@@ -236,9 +236,9 @@ export function InvoiceProcessingPanel({direction="input",unified=false,initialR
     {error&&<Alert type="error" message={error} showIcon/>}{notice&&<Alert type="success" message={notice}/>}
     {detail.archive_readonly&&<Alert type="info" message={archiveEdit?"柠檬云历史票 · 可调整业务归属和本系统科目标记，原账不变":"柠檬云历史票 · 只读"}/>}
     {input&&locked&&<div className="desk-field">票面供应商　{detail.counterparty_name||"未提供"}</div>}
-    {detail.is_red&&<Alert type="info" message={detail.original_invoice_no?"原蓝票 "+detail.original_invoice_no:
+    {detail.is_red&&<Alert type="info" message={detail.original_invoice_no?(detail.original_invoice_id?"已关联原蓝票 ":"原备注指定蓝票，尚未关联 ")+detail.original_invoice_no:
       "待关联原蓝票"+(detail.blue_candidates?.length?" · 同销购方同额候选（待核实） "+detail.blue_candidates.join("、"):" · 暂无同额候选")}
-      description={ownerOnly?"可单独补录业务归属。保存不会关联候选蓝票或修改历史凭证。":undefined}/>}
+      description={ownerOnly&&!detail.original_invoice_id?"可单独补录业务归属，保存不会改变红冲关系。":undefined}/>}
     <div className="desk-actions desk-section desk-section-business"><strong>业务归属与核算</strong>
       {unified&&(!locked||archiveEdit)&&!shares&&!claims.length&&<Button size="small" disabled={busy||pendingChild} onClick={()=>{
         setReason("");reset();setShares(detail.allocations.length?detail.allocations.map(a=>({business_line_id:a.business_line_id,net:a.net,tax:a.tax})):[{business_line_id:line,net:detail.net,tax:detail.tax}]);

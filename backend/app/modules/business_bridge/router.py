@@ -546,13 +546,17 @@ def finance_detail(invoice_id:int,db:Session=Depends(get_db),u:CurrentUser=Depen
     result["archive_readonly"] = _is_archived_invoice(db, inv)
     result["can_add_owner"] = not result["allocations"] and inv.business_line_id is None
     if inv.is_red:
+        result["original_invoice_id"] = inv.original_invoice_id
         if inv.original_invoice_id:
             result["original_invoice_no"] = db.scalar(select(Invoice.invoice_no).where(
                 Invoice.id == inv.original_invoice_id, Invoice.entity_id == inv.entity_id,
                 Invoice.direction == inv.direction))
         elif not inv.original_invoice_no:
             from app.modules.treasury.service import invoice_pair_hints
-            result["blue_candidates"] = invoice_pair_hints(db, [inv.id]).get(inv.id, [])[:5]
+            from app.modules.treasury.invoice_anomalies import extract_original_ref
+            result["original_invoice_no"] = extract_original_ref(inv.remark)[1]
+            if not result["original_invoice_no"]:
+                result["blue_candidates"] = invoice_pair_hints(db, [inv.id]).get(inv.id, [])[:5]
     return result
 
 @router.put("/finance/invoices/{invoice_id}/allocations")

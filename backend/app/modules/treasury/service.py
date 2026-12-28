@@ -3515,7 +3515,8 @@ def invoice_pair_hints(db, ids):
     from sqlalchemy.orm import aliased
     red, blue = aliased(Invoice), aliased(Invoice)
     hints = {}
-    query = select(red.id, red.invoice_no, blue.id, blue.invoice_no, blue.issue_date).select_from(red).join(
+    from .invoice_anomalies import extract_original_ref
+    query = select(red.id, red.invoice_no, blue.id, blue.invoice_no, blue.issue_date, red.remark).select_from(red).join(
         blue, (blue.entity_id == red.entity_id) & (blue.direction == red.direction)
         & (blue.counterparty_name == red.counterparty_name) & (blue.currency_code == red.currency_code)
         & (blue.issue_date <= red.issue_date) & (blue.total_amount == -red.total_amount)
@@ -3527,13 +3528,16 @@ def invoice_pair_hints(db, ids):
         ~select(Invoice.id).where(Invoice.original_invoice_id == blue.id, Invoice.is_red.is_(True),
                                   Invoice.tax_status != "void").exists()
     ).order_by(blue.issue_date.desc(), blue.id.desc(), red.id.desc())
-    for rid, rno, bid, bno, day in db.execute(query):
+    for rid, rno, bid, bno, day, note in db.execute(query):
+        if extract_original_ref(note)[1]:
+            continue
         hints.setdefault(rid, []).append(f"{day} · {bno}")
         hints.setdefault(bid, []).append(rno)
     return hints
 
 
 def serialize_invoices(db: Session, rows: list[Invoice]) -> list[InvoiceOut]:
+    from .invoice_anomalies import extract_original_ref
     if not rows:
         return []
     currencies = _get_currency_map(db)
@@ -3652,7 +3656,7 @@ def serialize_invoices(db: Session, rows: list[Invoice]) -> list[InvoiceOut]:
                 invoice_type=r.invoice_type,
                 is_red=r.is_red,
                 original_invoice_id=r.original_invoice_id,
-                original_invoice_no=r.original_invoice_no,
+                original_invoice_no=r.original_invoice_no or (extract_original_ref(r.remark)[1] if r.is_red else None),
                 issue_date=r.issue_date,
                 period_ym=r.period_ym,
                 party_id=r.party_id,
