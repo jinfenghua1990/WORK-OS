@@ -806,6 +806,8 @@ def list_coffee_claim_sources(entity_id:int,business_line_id:int,search:str=Quer
 
 
 class CoffeePurchaseClaim(BaseModel):
+    assign_invoice_id: int | None = Field(default=None, gt=0)
+    assignment_version: int | None = Field(default=None, ge=0)
     entity_id:int
     business_line_id:int
     allocation_id:int
@@ -821,10 +823,45 @@ def claim_coffee_purchase(p:CoffeePurchaseClaim,db:Session=Depends(get_db),u:Cur
     if active_line(db,p.business_line_id).code!="coffee":
         fail("LINE_INVALID","仅咖啡业务可领取到采购订单",422)
     if not p.reason.strip():fail("REASON","请填写领取原因",422)
-    a=db.execute(select(alloc).where(alloc.c.id==p.allocation_id)).mappings().first()
-    if not a:fail("ALLOC_NOT_FOUND","分配不存在",404)
-    inv=invoice(db,a["invoice_id"],True)
-    a=db.execute(select(alloc).where(alloc.c.id==p.allocation_id,alloc.c.active.is_(True)).with_for_update()).mappings().first()
+    from app.modules.ledger.archive_cutover import START, enabled
+    if p.assign_invoice_id:
+        if not u.roles.intersection(FINANCE) or p.assignment_version is None or p.allocation_id != 0:
+            fail("FORBIDDEN", "请由财务确认整票归属", 403)
+        iid = p.assign_invoice_id
+    else:
+        iid = db.scalar(select(alloc.c.invoice_id).where(alloc.c.id == p.allocation_id))
+        if not iid:
+            fail("ALLOC_NOT_FOUND", "分配不存在", 404)
+    lock_invoice_families(db, [iid])
+    inv = db.scalar(select(Invoice).where(Invoice.id == iid).with_for_update().execution_options(populate_existing=True))
+    if not inv or inv.entity_id != p.entity_id or inv.direction != "input":
+        fail("SCOPE_MISMATCH", "请核对采购主体和发票方向", 409)
+    if p.assign_invoice_id:
+        if inv.is_red or inv.tax_status == "void" or inv.currency_code != "CNY":
+            fail("INVALID_INVOICE", "仅有效人民币蓝票可分配到采购单")
+        if version(db, iid) != p.assignment_version:
+            fail("STALE_VERSION", "归属已变化，请刷新核对")
+        old = allocations(db, iid)
+        if len(old) > 1 or any(x["business_line_id"] == p.business_line_id for x in old):
+            fail("ALREADY_ALLOCATED", "已归属咖啡或存在多项目分摊，请刷新核对")
+        if inv.period_ym < START and enabled(db, inv.entity_id):
+            # Historical ownership is supplementary metadata only. Never update the archived invoice.
+            if old or inv.business_line_id is not None:
+                fail("ARCHIVED_PERIOD", "历史发票已有归属，保留原记录")
+            guard_reimbursement(db, inv)
+            db.execute(insert(alloc).values(invoice_id=iid, business_line_id=p.business_line_id,
+                net=inv.amount_excl_tax, tax=inv.tax_amount, reason=p.reason, created_by=u.id))
+            bump(db, iid, p.assignment_version)
+            audit(db, u, "invoice.archive_purchase_link", iid, {"allocations":[]},
+                  {"business_line_id":p.business_line_id, "reason":p.reason})
+        else:
+            replace_allocations(db, inv, Assign(version=p.assignment_version, reason=p.reason,
+                splits=[Split(business_line_id=p.business_line_id, net=inv.amount_excl_tax, tax=inv.tax_amount)]), u)
+        allocation_id = db.scalar(select(alloc.c.id).where(alloc.c.invoice_id == iid,
+            alloc.c.business_line_id == p.business_line_id, alloc.c.active.is_(True)))
+    else:
+        allocation_id = p.allocation_id
+    a=db.execute(select(alloc).where(alloc.c.id==allocation_id,alloc.c.active.is_(True)).with_for_update()).mappings().first()
     if not a or a["business_line_id"]!=p.business_line_id or inv.entity_id!=p.entity_id or inv.direction!="input":
         fail("SCOPE_MISMATCH","取得发票未分配到该咖啡经营主体",409)
     from app.modules.coffee.models import PurchaseSource, GoodsReceipt
@@ -856,7 +893,7 @@ def claim_coffee_purchase(p:CoffeePurchaseClaim,db:Session=Depends(get_db),u:Cur
     order_no = source.platform_order_no
     rec=create_manual_finance_link(db,source,req,u,project_claim=True,scope_verified=True,locked_invoice=inv,
                                    source_locked=True)
-    return {"ok":True,"link_id":rec.id,"allocation_id":p.allocation_id,"source_id":source_id,
+    return {"ok":True,"link_id":rec.id,"allocation_id":allocation_id,"source_id":source_id,
             "order_no":order_no,"amount":rec.linked_amount}
 
 

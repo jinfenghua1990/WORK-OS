@@ -7,7 +7,17 @@ import { l3Api, type InvoicePreviewDTO } from "../../shared/api/l3";
 import { InvoicePreview } from "../treasury/InvoicePreview";
 import { buildInvoiceClaimPairs, centsOf, distributeInvoiceBudget } from "./purchaseInvoiceAllocation";
 
+type SupplierInvoice = {
+  id: number; invoice_no: string; issue_date: string; counterparty_name: string; item_summary: string;
+  total: string; version: number; tax_status: string; is_red: boolean; original_invoice_no?: string;
+  allocations: { business_line_id: number }[]; business_line_name?: string; legacy_only: boolean;
+  red_offset_status: string; claim_status: string; assignment_status: string;
+};
+
 type PoolRow = {
+  assignment?: SupplierInvoice;
+  disabledReason?: string;
+  origin?: string;
   id: number;
   invoice_id: number;
   invoice_no: string;
@@ -79,7 +89,8 @@ function buildOrders(receipts: DirectGoodsReceiptDTO[]): PurchaseOrder[] {
     );
 }
 
-export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved }: {
+export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved, canAssign }: {
+  canAssign: boolean;
   receipts: DirectGoodsReceiptDTO[];
   onClose: () => void;
   onSaved: () => void;
@@ -126,6 +137,31 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved }
     return apiFetch<PoolRow[]>(root + "/inbox?" + q.toString());
   }, [entityId]);
 
+  const loadPool = useCallback(async (lineId: number, filter: string) => {
+    const available = await fetchRows(lineId, 0, filter);
+    const cursor = available.length === pageSize ? available[available.length - 1].id : null;
+    if (!canAssign || !filter) return { data: available, cursor };
+    const extra: PoolRow[] = [];
+    for (let page = 1; ; page++) {
+      const q = new URLSearchParams({ entity_id: String(entityId), direction: "input", search: filter, page: String(page), page_size: "100" });
+      const res = await apiFetch<{items: SupplierInvoice[];total: number}>("/api/v1/business-bridge/finance/invoices/page?" + q);
+      for (const i of res.items) {
+        if (!i.counterparty_name?.toLowerCase().includes(filter.toLowerCase()) || available.some(x => x.invoice_id === i.id)) continue;
+        const coffee = i.allocations.some(a => a.business_line_id === lineId);
+        if (coffee && i.claim_status === "available" && cursor) continue;
+        const disabledReason = i.tax_status === "void" ? "已作废" : i.is_red ? "红票 · 原票 " + (i.original_invoice_no || "待核对")
+          : i.red_offset_status === "full" ? "已全额红冲" : coffee ? "已归属，暂无余额"
+          : i.allocations.length > 1 || i.assignment_status === "partial" ? "已分摊，请核对"
+          : i.claim_status === "claimed" ? "已领取" : i.red_offset_status === "partial" ? "部分红冲，请核对" : "";
+        extra.push({ id: -i.id, invoice_id: i.id, invoice_no: i.invoice_no, issue_date: i.issue_date,
+          counterparty_name: i.counterparty_name, item_summary: i.item_summary || "", assignment: i, disabledReason,
+          origin: i.business_line_name || (i.legacy_only ? "已有历史归属" : "未分配"), coffee_available_amount: disabledReason ? "0" : i.total });
+      }
+      if (!res.items.length || page * 100 >= res.total) break;
+    }
+    return { data: [...available, ...extra], cursor };
+  }, [fetchRows, entityId, canAssign]);
+
   useEffect(() => {
     if (!entityId) return;
     let active = true;
@@ -135,24 +171,19 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved }
     l1Api.projectScopes().then(async (scopes) => {
       const scope = scopes.find((x) => x.entity_id === entityId && x.business_line_code === "coffee" && x.can_classify);
       if (!scope) throw new Error("当前账号没有该主体咖啡项目的发票领取权限");
-      let data = await fetchRows(scope.business_line_id, 0, supplier);
-      let matchedOnly = Boolean(supplier);
-      let notice = "";
-      if (supplier && data.length === 0) {
-        data = await fetchRows(scope.business_line_id, 0, "");
-        matchedOnly = false;
-        notice = `未按供应商「${supplier}」匹配到待关联发票（常见于平台店铺名与开票抬头不一致），已自动展开全部待关联发票。`;
-      }
+      const {data, cursor} = await loadPool(scope.business_line_id, supplier);
+      const matchedOnly = Boolean(supplier);
+      const notice = supplier && !data.length ? "当前供应商暂无可见发票，可取消供应商筛选查询其他待关联发票。" : "";
       if (active) {
         setLine(scope.business_line_id);
         setOnlySupplier(matchedOnly);
         setFallbackNotice(notice);
         setRows(data);
-        setNext(data.length === pageSize ? data[data.length - 1].id : null);
+        setNext(cursor);
       }
     }).catch((e) => { if (active) setError(msg(e)); }).finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [entityId, supplier, fetchRows]);
+  }, [entityId, supplier, loadPool]);
 
   async function toggleOnlySupplier(checked: boolean) {
     if (!line) return;
@@ -164,9 +195,9 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved }
     setLoading(true);
     setError("");
     try {
-      const data = await fetchRows(line, 0, checked ? supplier : "");
+      const {data, cursor} = await loadPool(line, checked ? supplier : "");
       setRows(data);
-      setNext(data.length === pageSize ? data[data.length - 1].id : null);
+      setNext(cursor);
     } catch (e) {
       setError(msg(e));
     } finally {
@@ -200,7 +231,7 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved }
   }
 
   function toggleInvoice(invoice: PoolRow) {
-    if (saving) return;
+    if (saving || invoice.disabledReason) return;
     const exists = selectedIds.includes(invoice.id);
     const nextIds = exists ? selectedIds.filter((id) => id !== invoice.id) : [...selectedIds, invoice.id];
     applySelectedInvoices(nextIds);
@@ -245,6 +276,10 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved }
 
   async function submit() {
     if (!line || !selectedInvoices.length || !pairs.length || validationError || savingRef.current) return;
+    const changes = selectedInvoices.filter(i => i.assignment && pairs.some(p => p.invoice.id === i.id));
+    if (changes.length && !window.confirm("以下发票将整票归属咖啡项目，本次仅按所填金额关联采购单。历史票只补业务关联，原凭证不变。\n" +
+      changes.map(i => i.invoice_no + " · " + i.origin + " → 咖啡项目 ¥" + i.assignment?.total).join("\n"))) return;
+    const assigned = new Map<number, number>();
     savingRef.current = true;
     setSaving(true);
     setError("");
@@ -260,17 +295,21 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved }
           nextIndex += 1;
           const pair = pairs[index];
           try {
-            await apiFetch(root + "/coffee-purchase-claims", {
+            const pending = pair.invoice.assignment && !assigned.has(pair.invoice.id);
+            const result = await apiFetch<{allocation_id:number}>(root + "/coffee-purchase-claims", {
               method: "POST",
               body: JSON.stringify({
                 entity_id: entityId,
                 business_line_id: line,
-                allocation_id: pair.invoice.id,
+                allocation_id: pending ? 0 : assigned.get(pair.invoice.id) ?? pair.invoice.id,
+                assign_invoice_id: pending ? pair.invoice.invoice_id : undefined,
+                assignment_version: pending ? pair.invoice.assignment?.version : undefined,
                 purchase_source_id: pair.order.sourceId,
                 amount: pair.amount,
                 reason: "采购入库关联发票：" + pair.order.orderNo,
               }),
             });
+            if (pending) assigned.set(pair.invoice.id, result.allocation_id);
             linkedCents.set(pair.order.sourceId, (linkedCents.get(pair.order.sourceId) ?? 0) + pair.cents);
             outcomes[index] = {
               sourceId: pair.order.sourceId,
@@ -290,7 +329,7 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved }
           }
         }
       };
-      await Promise.all(Array.from({ length: Math.min(4, pairs.length) }, () => worker()));
+      await Promise.all(Array.from({ length: changes.length ? 1 : Math.min(4, pairs.length) }, () => worker()));
       const nextOrders = orders.map((order) => {
         const cents = linkedCents.get(order.sourceId);
         if (!cents) return order;
@@ -323,9 +362,9 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved }
         onSaved();
         // 刷新发票池：已关联的发票可关联余额减少，领满后自动移出列表
         try {
-          const data = await fetchRows(line, 0, onlySupplier ? supplier : "");
+          const {data, cursor} = await loadPool(line, onlySupplier ? supplier : "");
           setRows(data);
-          setNext(data.length === pageSize ? data[data.length - 1].id : null);
+          setNext(cursor);
         } catch (e) {
           setError(msg(e));
         }
@@ -377,6 +416,8 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved }
       {results.length > 0 && <Alert showIcon type={results.every((x) => x.ok) ? "success" : "warning"}
         message={`已完成 ${results.filter((x) => x.ok).length} 笔关联，失败 ${results.filter((x) => !x.ok).length} 笔`}
         description={<div>{results.map((r, index) => <div key={index}>{r.orderNo} ← {r.invoiceNo}：{r.message}</div>)}</div>} />}
+      {rows.some(r => r.assignment) && <Alert type="info" showIcon
+        message="勾选蓝票后核对分摊金额，点击确认关联时再保存归属。红票可查看原票号码，不单独计入采购金额。" />}
       {fallbackNotice && <Alert type="warning" showIcon message={fallbackNotice} />}
       {error && <Alert type="error" showIcon message={error} />}
       {hasRemaining && <>
@@ -435,13 +476,13 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved }
         <Table<PoolRow>
           size="small" rowKey="id" loading={loading} dataSource={visible} pagination={{ pageSize: 6, showSizeChanger: false }}
           tableLayout="fixed"
-          scroll={{ x: 1060 }}
+          scroll={{ x: 1280 }}
           rowSelection={{
             type: "checkbox",
             preserveSelectedRowKeys: true,
             selectedRowKeys: selectedIds,
             onChange: (keys) => applySelectedInvoices(keys.map(Number)),
-            getCheckboxProps: () => ({ disabled: saving }),
+            getCheckboxProps: r => ({ disabled: saving || !!r.disabledReason }),
           }}
           onRow={(row) => ({ onClick: () => toggleInvoice(row), onDoubleClick: () => void previewInvoice(row), style: { cursor: "pointer" } })}
           columns={[
@@ -450,6 +491,9 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved }
             { title: "供应商", dataIndex: "counterparty_name", width: 185, ellipsis: true },
             { title: "商品", dataIndex: "item_summary", width: 230, ellipsis: { showTitle: false },
               render: (v: string) => <Tooltip title={v}><span style={{ whiteSpace: "nowrap" }}>{v}</span></Tooltip> },
+            { title: "归属 / 状态", width: 168, render: (_, r) => r.disabledReason ?
+              <Tooltip title={r.disabledReason}><Tag color="orange">{r.disabledReason.split(" · ")[0]} ¥{money(Number(r.assignment?.total))}</Tag></Tooltip>
+              : r.assignment ? <Tag color="blue">{r.origin} → 咖啡</Tag> : "咖啡项目" },
             { title: "可关联含税", dataIndex: "coffee_available_amount", width: 112, align: "right", render: (v: string) => v ? money(Number(v)) : "—" },
             { title: "预览", width: 82, render: (_, r) => <Button size="small" type="link" style={{ paddingInline: 0, whiteSpace: "nowrap" }} onClick={e => { e.stopPropagation(); void previewInvoice(r); }}>查看发票</Button> },
             {

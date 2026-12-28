@@ -1040,7 +1040,7 @@ export default function ReconciliationHubPage({ currentUser, onNotify, onNavigat
 
       {/* 关联进项发票弹窗（复用咖啡进项关联组件） */}
       {claimReceipts.length > 0 && (
-        <PurchaseInvoiceClaimModal
+        <PurchaseInvoiceClaimModal canAssign={canFinance}
           receipts={claimReceipts}
           onClose={() => setClaimReceipts([])}
           onSaved={() => {

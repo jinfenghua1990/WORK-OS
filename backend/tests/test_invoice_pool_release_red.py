@@ -497,3 +497,50 @@ def test_coffee_allocation_claims_real_purchase_and_updates_receipt(pool_client)
     assert Decimal(adjusted["coffee_available_amount"]) == Decimal("28.70")
     red = next(x for x in _pool(client,q,claim="all") if x["invoice_id"]==rid)
     assert red["claim_status"]=="not_required"
+
+
+@pytest.mark.parametrize("archived", [False, True])
+def test_assign_and_claim_from_receipt(pool_client, monkeypatch, archived):
+    from test_coffee_purchase_receipts import _setup_entity_wh_items
+    client, _ = pool_client
+    _login(client, "test_owner")
+    token = secrets.token_hex(4)
+    ctx = _setup_entity_wh_items(client, token)
+    eid = ctx["entity_id"]
+    lines = {x["code"]: x["id"] for x in client.get("/api/v1/foundation/business-lines").json()}
+    q = {"entity_id": eid, "business_line_id": lines["coffee"]}
+
+    def purchase(suffix, amount):
+        result = client.post("/api/v1/coffee/direct-goods-receipts", json={
+            "entity_id": eid, "warehouse_id": ctx["wh"]["id"], "receipt_date": "2026-12-10",
+            "source": {"platform_code": "pdd", "platform_order_no": "PDD-" + token + suffix,
+                       "paid_amount": amount},
+            "lines": [{"item_id": ctx["fin"]["id"], "qty_received": "1", "unit_cost": amount}]})
+        assert result.status_code == 200, result.text
+        receipt = result.json()
+        posted = client.post(f"/api/v1/coffee/direct-goods-receipts/{receipt['id']}/confirm")
+        assert posted.status_code == 200, posted.text
+        return receipt["purchase_source_id"]
+
+    source = purchase("-direct", "40.00")
+    iid = _invoice(client, eid, token + "DIRECT")
+    if archived:
+        from app.modules.ledger import archive_cutover
+        monkeypatch.setattr(archive_cutover, "START", "2027-01")
+        monkeypatch.setattr(archive_cutover, "enabled", lambda db, entity: entity == eid)
+    endpoint = BASE + "/project/coffee-purchase-claims"
+    data = {**q, "allocation_id": 0, "assign_invoice_id": iid, "assignment_version": 0,
+            "purchase_source_id": source, "amount": "40.00", "reason": "入库时确认归属"}
+    failed = client.post(endpoint, json={**data, "amount": "41.00"})
+    assert failed.status_code == 409, failed.text
+    assert _pool(client, q) == []
+    saved = client.post(endpoint, json=data)
+    assert saved.status_code == 200, saved.text
+    assert client.post(endpoint, json=data).status_code == 409
+    row = _pool(client, q)[0]
+    assert Decimal(row["coffee_available_amount"]) == Decimal("73")
+    assert len(row["coffee_purchase_links"]) == 1
+    if archived:
+        with pool_client[1]() as db:
+            from app.modules.treasury.models import Invoice
+            assert db.get(Invoice, iid).business_line_id is None

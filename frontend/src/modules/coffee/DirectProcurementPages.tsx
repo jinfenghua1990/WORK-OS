@@ -2081,7 +2081,7 @@ export function CoffeePurchaseReceiptsPage({
         </div>
       </div>
 
-      {claimReceipts && <PurchaseInvoiceClaimModal key={claimReceipts.map(r=>r.id).join("-")} receipts={claimReceipts} onClose={()=>setClaimReceipts(null)} onSaved={()=>{const ids=claimReceipts.map(r=>r.id);void loadList();if(detailRow&&ids.includes(detailRow.id))void openDetail(detailRow);}}/>}
+      {claimReceipts && <PurchaseInvoiceClaimModal canAssign={canFinance} key={claimReceipts.map(r=>r.id).join("-")} receipts={claimReceipts} onClose={()=>setClaimReceipts(null)} onSaved={()=>{const ids=claimReceipts.map(r=>r.id);void loadList();if(detailRow&&ids.includes(detailRow.id))void openDetail(detailRow);}}/>}
 
       {/* 冲销弹窗 */}
       <Modal
