@@ -19,3 +19,7 @@ test("跨页金额按币种汇总，红字抵减，取消后移除，重读后�
  assert.deepEqual(invoiceTotals(selectedRows([1],rows,[make(1,"2","0.1","2.1")])),[{currency:"CNY",values:[2,0.1,2.1]}]);
  assert.deepEqual(selectedRows([],rows,[]),[]);
 });
+test("历史票可批量设置本地科目标记，保留原账和作废限制",()=>{
+ const rows=[{...row(1),is_red:true,archive_readonly:true},{...row(2),journal_entry_id:1,archive_readonly:true},{...row(3),tax_status:"void",archive_readonly:true}];
+ assert.deepEqual(eligibleInvoiceIds([1,2,3],[],rows),[1,2]);
+});

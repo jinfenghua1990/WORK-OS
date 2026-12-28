@@ -548,6 +548,8 @@ def finance_detail(invoice_id:int,db:Session=Depends(get_db),u:CurrentUser=Depen
     if inv.is_red:
         result["original_invoice_id"] = inv.original_invoice_id
         if inv.original_invoice_id:
+            result["original_lines"] = [a["business_line_id"] for a in allocations(db, inv.original_invoice_id)]
+        if inv.original_invoice_id:
             result["original_invoice_no"] = db.scalar(select(Invoice.invoice_no).where(
                 Invoice.id == inv.original_invoice_id, Invoice.entity_id == inv.entity_id,
                 Invoice.direction == inv.direction))
@@ -577,10 +579,13 @@ def replace_allocations(db, inv, p, u, *, match_purchase=True, manual=False):
     if len({x.business_line_id for x in p.splits})!=len(p.splits):fail("DUPLICATE","每个业务线只能有一条分配",422)
     validate_splits(inv.amount_excl_tax,inv.tax_amount,data)
     for x in p.splits:active_line(db,x.business_line_id)
+    different_origin = False
     if inv.is_red and inv.original_invoice_id is not None:
         origin={o["business_line_id"] for o in allocations(db,inv.original_invoice_id)}
         if origin and any(x["business_line_id"] not in origin for x in data):
-            fail("RED_LINE_INHERIT","红票必须跟随原蓝票的业务线，不能单独改到其他业务线",409)
+            different_origin = True
+            if not manual:
+                fail("RED_LINE_INHERIT","自动分配须跟随原蓝票业务线",409)
     old=allocations(db,inv.id)
     if archived and not manual:
         if not data:
@@ -613,6 +618,8 @@ def replace_allocations(db, inv, p, u, *, match_purchase=True, manual=False):
     inherited=inherit_red_claims(db,inv,u)
     bump(db,inv.id,p.version)
     after_snapshot={"allocations":data,"reason":p.reason,"red_inherited_claims":inherited}
+    if different_origin:
+        after_snapshot["manual_red_override"] = True
     if archived:
         after_snapshot["archived_supplementary"]=True
     audit(db,u,"invoice.allocate",inv.id,{"allocations":old},after_snapshot)
@@ -641,7 +648,7 @@ def replace_allocations(db, inv, p, u, *, match_purchase=True, manual=False):
         ).all()
         for red in linked_reds:
             red_allocs = allocations(db, red.id)
-            if len(red_allocs) > 1 or any(classifications(db, a["id"]) for a in red_allocs):
+            if red_allocs and (len(red_allocs) > 1 or red_allocs[0].get("reason") != "红票自动跟随原蓝票归属" or classifications(db, red_allocs[0]["id"])):
                 continue
             try:
                 with db.begin_nested():

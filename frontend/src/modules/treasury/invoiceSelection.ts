@@ -1,10 +1,10 @@
-type Row = {id:number; is_red:boolean; tax_status:string; journal_entry_id?:number|null};
+type Row = {id:number; archive_readonly?:boolean; is_red:boolean; tax_status:string; journal_entry_id?:number|null};
 
 // Keep off-page decisions and recheck visible rows when their status changes.
 export function eligibleInvoiceIds(ids:number[], prior:number[], rows:Row[]) {
   const eligible = new Set(prior);
   for (const row of rows) {
-    if (row.is_red || row.tax_status === "void" || row.journal_entry_id) eligible.delete(row.id);
+    if (row.tax_status === "void" || (!row.archive_readonly && (row.is_red || row.journal_entry_id))) eligible.delete(row.id);
     else eligible.add(row.id);
   }
   return ids.filter(id => eligible.has(id));

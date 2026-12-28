@@ -209,6 +209,7 @@ export interface InvoiceDTO {
   red_offset_status?: "none" | "partial" | "full" | "red";
   red_flushed_amount?: string;
   archive_readonly?: boolean;
+  original_lines?: number[];
   pair_candidates?: string[];
   red_offset_invoice_nos?: string[];
   lines: InvoiceLineDTO[];

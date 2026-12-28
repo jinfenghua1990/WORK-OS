@@ -9,7 +9,7 @@ import {l2Api,type AccountItem} from "../../shared/api/l2";
 import {l3Api,type InvoiceDTO} from "../../shared/api/l3";
 
 type Detail={id:number;entity_id:number;invoice_no:string;direction:string;version:number;tax_status:string;
-  archive_readonly?:boolean;can_add_owner?:boolean;original_invoice_id?:number;original_invoice_no?:string;blue_candidates?:string[];is_red:boolean;journal_entry_id?:number;party_id?:number;counterparty_name:string;net:string;tax:string;
+  archive_readonly?:boolean;can_add_owner?:boolean;original_lines?:number[];original_invoice_id?:number;original_invoice_no?:string;blue_candidates?:string[];is_red:boolean;journal_entry_id?:number;party_id?:number;counterparty_name:string;net:string;tax:string;
   voucher_ap_enabled?:boolean;voucher_batch_enabled?:boolean;business_line_name?:string;total:string;item_summary:string;issue_date:string;assignment_status:string;
   claimed_project_code?:string;claimed_project_name?:string;
   allocations:{id:number;claim_targets?:{target_id:number;account_id?:number|null;name?:string;code?:string}[];coffee_available_amount?:string;business_line_id:number;net:string;tax:string;business_line_code:string}[]};
@@ -149,7 +149,7 @@ export function InvoiceProcessingPanel({direction="input",unified=false,initialR
     setBusy(true);reset();
     let savedLine=false;
     try{
-      if(!locked&&unified&&input&&!shares&&!split&&line&&(meeting||account)){
+      if(!locked&&unified&&input&&!shares&&!split&&line&&(meeting?target:account)){
         if(meeting&&(!target||claims.length>1||!account||!selectable.some(a=>a.id===account)))
           throw Error("请选择具体会议和有效的成本或费用明细科目");
         await apiFetch(base+id+"/assignment",{method:"PUT",body:JSON.stringify({
@@ -236,6 +236,7 @@ export function InvoiceProcessingPanel({direction="input",unified=false,initialR
     {error&&<Alert type="error" message={error} showIcon/>}{notice&&<Alert type="success" message={notice}/>}
     {detail.archive_readonly&&<Alert type="info" message={archiveEdit?"柠檬云历史票 · 可调整业务归属和本系统科目标记，原账不变":"柠檬云历史票 · 只读"}/>}
     {input&&locked&&<div className="desk-field">票面供应商　{detail.counterparty_name||"未提供"}</div>}
+    {!!detail.original_lines?.length&&line&&!detail.original_lines.includes(line)&&<Alert type="warning" message={"原蓝票归属"+detail.original_lines.map(id=>lines.find(l=>l.id===id)?.name??id).join("、")+"，红票将按你的选择保存"}/>}
     {detail.is_red&&<Alert type="info" message={detail.original_invoice_no?(detail.original_invoice_id?"已关联原蓝票 ":"原备注指定蓝票，尚未关联 ")+detail.original_invoice_no:
       "待关联原蓝票"+(detail.blue_candidates?.length?" · 同销购方同额候选（待核实） "+detail.blue_candidates.join("、"):" · 暂无同额候选")}
       description={ownerOnly&&!detail.original_invoice_id?"可单独补录业务归属，保存不会改变红冲关系。":undefined}/>}
@@ -278,7 +279,7 @@ export function InvoiceProcessingPanel({direction="input",unified=false,initialR
       </div>
       {meeting&&!shares&&<div className="desk-field desk-wide">具体会议
         {claims.length?<strong>{claims.map(c=>[c.code,c.name].filter(Boolean).join(" ")||"已认领").join("、")}</strong>:locked?<span>未认领</span>:
-          <Select showSearch optionFilterProp="label" placeholder="搜索会议编号、名称或地点" loading={loadingMeetings}
+          <Select showSearch optionFilterProp="label" allowClear placeholder="可稍后关联会议，支持编号、名称或地点" loading={loadingMeetings}
             disabled={busy||pendingChild} options={meetings} value={target} onChange={v=>{setTarget(v);reset()}}/>}
         {needsMeeting&&!locked&&!loadingMeetings&&!meetings.length&&<span role="alert">{meetingError||"没有可认领的会议，请核对主体、项目状态和权限"}</span>}
         {current?.account_id&&current.account_id!==register?.accounting_account_id&&!locked&&<span>已带出会议认领科目，保存后同步到发票台账。</span>}
@@ -309,8 +310,8 @@ export function InvoiceProcessingPanel({direction="input",unified=false,initialR
     {(dirty||busy||(edited.current&&!preview))&&<div className="desk-actions desk-section desk-save">
       {edited.current&&!preview&&<small className="muted">供应商和摘要随应付草稿保存</small>}
       {busy&&<span>正在处理…</span>}
-      {dirty&&<Button type="primary" disabled={!locked&&meeting&&!shares&&(!target||!account)} loading={busy} onClick={()=>void save()}>{archiveEdit?"保存归属 / 科目标记":ownerOnly?"保存业务归属":meeting&&!shares?"保存业务、会议和科目":"保存归属 / 科目"}</Button>}
-      {dirty&&onNext&&<Button disabled={busy||!!draftMode||receipt||!!edited.current||(!locked&&meeting&&!shares&&(!target||!account))} onClick={()=>void save(true)}>保存并下一张</Button>}
+      {dirty&&<Button type="primary" disabled={!locked&&meeting&&!shares&&!!target&&!account} loading={busy} onClick={()=>void save()}>{archiveEdit?"保存归属 / 科目标记":ownerOnly?"保存业务归属":meeting&&target&&!shares?"保存业务、会议和科目":!account?"保存归属":"保存归属 / 科目"}</Button>}
+      {dirty&&onNext&&<Button disabled={busy||!!draftMode||receipt||!!edited.current||(!locked&&meeting&&!shares&&!!target&&!account)} onClick={()=>void save(true)}>保存并下一张</Button>}
     </div>}
     <div className="desk-actions desk-section desk-section-funds"><strong>资金与往来</strong>
       <span>账务关联 {register?.currency_code} {money(register?.linked_subledger_total||"0")}（非实付金额）</span>
@@ -330,7 +331,7 @@ export function InvoiceProcessingPanel({direction="input",unified=false,initialR
       {cloud?.group_match&&<span>汇总凭证 {cloud.group_match.voucher_no} · {cloud.group_match.count} 张合计 ¥{cloud.group_match.gross}</span>}
       {input&&!locked&&!hasHistory&&!pendingChild&&!preview&&
         (dirty||!detail.allocations.length||taxPending)&&<span className="muted">{dirty?"保存归属和科目后可继续制单":!detail.allocations.length?"请先分配业务归属":"税务状态确认后可制单"}</span>}
-      {meeting&&!locked&&!hasHistory&&!dirty&&(!current?.account_id||!target)&&<span>请先确认具体会议和认领科目</span>}
+      {meeting&&!locked&&!hasHistory&&!dirty&&(!current?.account_id||!target)&&<span>已归属会务，制单前再关联具体会议和科目</span>}
       {input&&!locked&&!hasHistory&&!dirty&&!taxPending&&(!meeting||!!current?.account_id)&&detail.allocations.length>0&&!busy&&!preview&&!pendingChild&&<>
         {detail.voucher_batch_enabled&&<Button onClick={()=>setDraftMode("settle")}>付款 / 垫付 / 按明细制单</Button>}
         {!split&&((!party&&(!seller||conflict))||!summary.trim()||!account)&&<span className="muted">请补全{[!account&&"科目",!party&&(!seller||conflict)&&"供应商",!summary.trim()&&"摘要"].filter(Boolean).join("、")}</span>}

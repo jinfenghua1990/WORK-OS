@@ -215,7 +215,7 @@ def test_unlinked_red_invoice_is_blocked_not_claimable(pool_client):
     assert r.status_code == 422 and r.json()["code"] == "RED_NOT_LINKED"
 
 
-def test_red_invoice_cannot_switch_business_line(pool_client):
+def test_manual_red_invoice_can_switch_business_line(pool_client):
     c, _ = pool_client
     _login(c, "test_owner")
     token = secrets.token_hex(4)
@@ -229,8 +229,15 @@ def test_red_invoice_cannot_switch_business_line(pool_client):
 
     r = c.put(BASE + f"/finance/invoices/{red}/allocations",
               json={"version": 0, "reason": "改到展会", "splits": [{"business_line_id": ex, "net": "-80", "tax": "-10.4"}]})
-    assert r.status_code == 409 and r.json()["code"] == "RED_LINE_INHERIT"
-    assert _allocate(c, red, [{"business_line_id": cof, "net": "-80", "tax": "-10.4"}])["allocations"]
+    assert r.status_code == 200, r.text
+    assert r.json()["allocations"][0]["business_line_id"] == ex
+    url = BASE + f"/finance/invoices/{blue}"
+    result = c.put(url + "/allocations", json={"version": c.get(url).json()["version"], "reason": "修改蓝票",
+        "splits": [{"business_line_id": lines["shared"], "net":"80", "tax":"10.4"}]})
+    assert result.status_code == 200, result.text
+    detail = c.get(BASE + f"/finance/invoices/{red}").json()
+    assert detail["allocations"][0]["business_line_id"] == ex
+    assert detail["original_lines"] == [lines["shared"]]
 
 
 def test_finance_list_filters_by_line_and_claim_status(pool_client):

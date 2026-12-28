@@ -1854,8 +1854,11 @@ def batch_update_invoice_business_line(
         updated.append(inv)
 
     db.commit()
-    for inv in updated:
-        db.refresh(inv)
+    if updated:
+        # A single reload retains the requested ordering without one query per invoice.
+        refreshed = {r.id: r for r in db.scalars(select(Invoice).where(Invoice.id.in_(ids))
+                     .execution_options(populate_existing=True))}
+        updated = [refreshed[r.id] for r in updated]
     return {"updated": updated, "skipped": skipped}
 
 
