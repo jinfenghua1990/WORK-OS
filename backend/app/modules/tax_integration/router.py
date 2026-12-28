@@ -12,7 +12,7 @@ from app.core.database import get_db
 from app.core.config import get_settings
 from app.core.errors import AppError
 from app.modules.foundation.deps import CurrentUser, require_roles
-from app.modules.foundation.models import Entity, Party
+from app.modules.foundation.models import AuditLog, Entity, Party
 from app.modules.foundation.service import write_audit_log
 from app.modules.projects.models import ExhibitionContract, ExhibitionProject, ExhibitionInvoiceLink
 from app.modules.coffee.models import SalesOrderLedger
@@ -356,6 +356,50 @@ def cloud_invoice_sync_history(
     ]
 
 
+@router.get("/cloud-finance/invoice-sync-latest-report")
+def cloud_invoice_sync_latest_report(
+    entity_id: int,
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(require_roles(*READ)),
+):
+    entity_check(db, entity_id)
+    row = db.scalar(
+        select(AuditLog)
+        .where(
+            AuditLog.action == "tax.lemon_invoice.daily_sync",
+            AuditLog.resource_type == "entity",
+            AuditLog.resource_id == str(entity_id),
+        )
+        .order_by(AuditLog.created_at.desc(), AuditLog.id.desc())
+        .limit(1)
+    )
+    if not row:
+        return None
+    snap = row.after_snapshot if isinstance(row.after_snapshot, dict) else {}
+    raw_items = snap.get("attention_items")
+    attention_items = raw_items if isinstance(raw_items, list) else []
+    attention_total = int(snap.get("attention_total") or (int(snap.get("review_count") or 0) + int(snap.get("mismatch_count") or 0)))
+    return {
+        "audit_id": row.id,
+        "synced_at": row.created_at.isoformat() if row.created_at else None,
+        "trigger": str(snap.get("trigger") or ""),
+        "imported_count": int(snap.get("imported_count") or 0),
+        "duplicate_count": int(snap.get("duplicate_count") or 0),
+        "mismatch_count": int(snap.get("mismatch_count") or 0),
+        "review_count": int(snap.get("review_count") or 0),
+        "failed_count": int(snap.get("failed_count") or 0),
+        "failed_periods": int(snap.get("failed_periods") or 0),
+        "latest_cloud_period_ym": snap.get("latest_cloud_period_ym"),
+        "latest_cloud_issue_date": snap.get("latest_cloud_issue_date"),
+        "latest_cloud_entry_date": snap.get("latest_cloud_entry_date"),
+        "late_entry_backfill_yms": snap.get("late_entry_backfill_yms") if isinstance(snap.get("late_entry_backfill_yms"), list) else [],
+        "uncredited_input_count": snap.get("uncredited_input_count"),
+        "attention_total": attention_total,
+        "attention_truncated": bool(snap.get("attention_truncated")),
+        "attention_items": attention_items,
+    }
+
+
 def _validate_recent_sync_request(db: Session, payload: CloudInvoiceRecentSyncRequest) -> Entity:
     if not payload.confirmed:
         raise AppError("CONFIRM_REQUIRED", "请先确认同步操作", status_code=422)
@@ -427,6 +471,8 @@ def run_recent_sync_from_payload(
             trigger="manual_incremental",
             include_unopened_months=True,
             use_bulk_range_read=True,
+            entry_lookback_days=30,
+            check_uncredited=("input" in directions),
             progress_callback=progress_callback,
         )
     if payload.mode == "all":
@@ -447,6 +493,8 @@ def run_recent_sync_from_payload(
             trigger="manual_all",
             include_unopened_months=True,
             use_bulk_range_read=True,
+            entry_lookback_days=30 if not payload.force_all else 0,
+            check_uncredited=("input" in directions),
             progress_callback=progress_callback,
         )
     if payload.mode == "range":
@@ -470,6 +518,7 @@ def run_recent_sync_from_payload(
             trigger="manual_range",
             include_unopened_months=True,
             use_bulk_range_read=True,
+            check_uncredited=("input" in directions),
             progress_callback=progress_callback,
         )
     return daily_invoice_sync.sync_recent_periods(
@@ -489,6 +538,7 @@ def run_recent_sync_from_payload(
         trigger=f"manual_{payload.mode}",
         include_unopened_months=True,
         use_bulk_range_read=True,
+        check_uncredited=("input" in directions),
         progress_callback=progress_callback,
     )
 

@@ -64,3 +64,14 @@ def test_unauthenticated_status_can_start_login(monkeypatch,tmp_path):
     assert bootstrap._invoke(path,["auth","status"])["status"]=="not_logged_in"
     with pytest.raises(AppError):
         bootstrap._invoke(path,["account","current"])
+
+
+def test_bootstrap_prefers_python_exe_over_pythonw_on_windows(monkeypatch, tmp_path):
+    py = tmp_path / "python.exe"
+    pyw = tmp_path / "pythonw.exe"
+    py.touch()
+    pyw.touch()
+    from types import SimpleNamespace
+    monkeypatch.setattr(bootstrap, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(bootstrap.sys, "executable", str(pyw))
+    assert bootstrap._cli_python_executable() == str(py)

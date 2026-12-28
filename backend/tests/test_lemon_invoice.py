@@ -412,6 +412,19 @@ class LemonInvoiceTests(unittest.TestCase):
             inv_empty, _ = lemon_invoice.build_lemon_invoice_payload({**seller, "companyId": ""}, _base_req())
             self.assertNotIn("companyId", inv_empty)
 
+    def test_cli_python_executable_prefers_python_exe_over_pythonw_on_windows(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            py = Path(tmp) / "python.exe"
+            pyw = Path(tmp) / "pythonw.exe"
+            py.write_text("", encoding="utf-8")
+            pyw.write_text("", encoding="utf-8")
+            from types import SimpleNamespace
+            with patch.object(lemon_invoice, "os", SimpleNamespace(name="nt")), patch.object(lemon_invoice.sys, "executable", str(pyw)):
+                self.assertEqual(lemon_invoice._cli_python_executable(), str(py))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -14,10 +14,18 @@ from app.core.errors import AppError
 _initialized = False
 
 
+def _cli_python_executable() -> str:
+    if os.name == "nt":
+        candidate = Path(sys.executable).with_name("python.exe")
+        if candidate.is_file():
+            return str(candidate)
+    return sys.executable
+
+
 def _invoke(path, args, stdin=None):
     try:
         result = subprocess.run(
-            [sys.executable, str(path), *args], input=stdin, capture_output=True,
+            [_cli_python_executable(), str(path), *args], input=stdin, capture_output=True,
             text=True, encoding="utf-8", timeout=180,
             env={**os.environ, "PYTHONUTF8": "1"},
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,

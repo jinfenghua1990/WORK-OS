@@ -347,6 +347,42 @@ def invoice_register(
         filters.append(Invoice.period_ym.like(f"%-{month:02d}"))
     if search.strip():
         term = search.strip()
+        from app.modules.ledger.historical_subject_snapshot import read_subject_snapshot, matching_invoice_rows
+        from app.modules.ledger.monthly_bookkeeper import has_invoice_account_column
+        from .invoice_subject_search import account_matches, snapshot_account_matches
+        candidates = db.scalars(select(Invoice).where(*filters)).all()
+        account_ids, snapshot_ids = [], []
+        account_map, _ = service._get_account_maps(db)
+        chosen = choices(db, "invoice", [i.id for i in candidates])
+        if has_invoice_account_column(db) and candidates:
+            explicit = dict(db.execute(text("SELECT id, accounting_account_id FROM invoices WHERE id=ANY(:ids) AND accounting_account_id IS NOT NULL"), {"ids": [i.id for i in candidates]}).all())
+            explicit.update(chosen)
+            chosen = explicit
+        by_id = {i.id: i for i in candidates}
+        for iid, aid in chosen.items():
+            pair = account_map.get(aid)
+            if pair and not by_id[iid].journal_entry_id and account_matches(term, *pair):
+                account_ids.append(iid)
+        from app.modules.ledger.models import JournalLine
+        journal_ids = {i.journal_entry_id for i in candidates if i.journal_entry_id}
+        if journal_ids:
+            booked_accounts = {}
+            for entry_id, account_id in db.execute(select(JournalLine.entry_id, JournalLine.account_id).where(
+                    JournalLine.entry_id.in_(journal_ids))):
+                pair = account_map.get(account_id)
+                if pair and account_matches(term, *pair, exclude_auxiliary=True):
+                    booked_accounts[entry_id] = True
+            account_ids.extend(i.id for i in candidates if i.journal_entry_id in booked_accounts)
+        for owner_id in {i.entity_id for i in candidates}:
+            owner = db.get(Entity, owner_id)
+            try:
+                snapshot = read_subject_snapshot(owner_id, owner.name, db=db) if owner else None
+                matched = matching_invoice_rows(snapshot, (i for i in candidates if i.entity_id == owner_id)) if snapshot else {}
+                snapshot_ids.extend(iid for iid, row in matched.items()
+                                    if not by_id[iid].journal_entry_id and not account_map.get(chosen.get(iid))
+                                    and snapshot_account_matches(term, row))
+            except (ValueError, OSError):
+                pass
         escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         pat = f"%{escaped}%"
         line_match = select(InvoiceLine.invoice_id).where(
@@ -366,6 +402,7 @@ def invoice_register(
                 cast(Invoice.total_amount, String).ilike(pat, escape="\\"),
                 cast(Invoice.tax_amount, String).ilike(pat, escape="\\"),
                 Invoice.id.in_(line_match),
+                Invoice.id.in_(account_ids + snapshot_ids),
             )
         )
     from app.modules.business_bridge.models import alloc

@@ -15,6 +15,7 @@ def test_tax_integration_production_routes_exposed():
         "/api/v1/tax-integration/cloud-finance/invoice-sync-preview": {"get"},
         "/api/v1/tax-integration/cloud-finance/invoice-sync-confirm": {"post"},
         "/api/v1/tax-integration/cloud-finance/invoice-sync-history": {"get"},
+        "/api/v1/tax-integration/cloud-finance/invoice-sync-latest-report": {"get"},
         "/api/v1/tax-integration/cloud-finance/invoice-sync-recent": {"post"},
         "/api/v1/tax-integration/cloud-finance/invoice-sync-queue": {"post"},
         "/api/v1/tax-integration/cloud-finance/invoice-sync-drain/{job_id}": {"post"},

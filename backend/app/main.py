@@ -389,6 +389,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                          "/api/v1/tax-integration/cloud-finance/invoice-preview",
                          "/api/v1/tax-integration/cloud-finance/invoice-sync-preview",
                          "/api/v1/tax-integration/cloud-finance/invoice-sync-history",
+                         "/api/v1/tax-integration/cloud-finance/invoice-sync-latest-report",
                          "/api/v1/tax-integration/cloud-finance/bank-mappings",
                          "/api/v1/tax-integration/cloud-finance/bank-reconciliation",
                          "/api/v1/tax-integration/cloud-finance/voucher-push-preview",

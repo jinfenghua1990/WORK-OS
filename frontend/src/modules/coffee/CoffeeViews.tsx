@@ -36,6 +36,12 @@ interface CoffeePageProps {
   onNavigate?: (path: string) => void;
 }
 
+function shortShopName(name: string | null | undefined): string {
+  const value = name?.trim() || "";
+  const separator = value.indexOf("-");
+  return separator >= 0 && value.slice(separator + 1).trim() ? value.slice(separator + 1).trim() : value;
+}
+
 // ============================================================================
 // 1. 货品档案 (/coffee/items)
 // ============================================================================
@@ -1231,7 +1237,7 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
             <input className="wos-input" type="date" aria-label="开始日期" value={dateFrom} onChange={e=>setDateFrom(e.target.value)}/>
             <input className="wos-input" type="date" aria-label="结束日期" value={dateTo} onChange={e=>setDateTo(e.target.value)}/>
             <select className="wos-input" value={platform} onChange={e=>setPlatform(e.target.value)}><option value="">全部平台</option>{(report?.platforms??[]).map(v=><option key={v}>{v}</option>)}</select>
-            <select className="wos-input" value={shop} onChange={e=>setShop(e.target.value)}><option value="">全部店铺</option>{(report?.shops??[]).map(v=><option key={v}>{v}</option>)}</select>
+            <select className="wos-input" value={shop} onChange={e=>setShop(e.target.value)}><option value="">全部店铺</option>{(report?.shops??[]).map(v=>{const short=shortShopName(v); const duplicate=(report?.shops??[]).filter(s=>shortShopName(s)===short).length>1; return <option key={v} value={v}>{duplicate?`${short}（${v}）`:short}</option>})}</select>
             <select className="wos-input" value={sortBy} onChange={e=>setSortBy(e.target.value)} aria-label="排序"><option value="date_desc">日期从近到远</option><option value="date_asc">日期从远到近</option><option value="amount_desc">金额从高到低</option></select>
             <select className="wos-input" style={{ minWidth: 140 }} value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)}>
               <option value="">全部出库状态</option>
@@ -1292,7 +1298,7 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
               { key: "sales_date", label: "销售日期（下单）", render: ({order}) => order.order_date },
               { key: "order_date", label: "订单日期", defaultVisible: false, render: ({order}) => order.order_date },
               { key: "platform", label: "平台", render: ({order}) => order.platform || "—" },
-              { key: "shop_name", label: "店铺", render: ({order}) => order.shop_name || "—" },
+              { key: "shop_name", label: "店铺", render: ({order}) => <span title={order.shop_name || undefined}>{shortShopName(order.shop_name) || "—"}</span> },
               { key: "ship_date", label: "发货日期", render: ({order}) => order.ship_date || "—" },
               { key: "order_status", label: "订单状态", render: ({order}) => order.order_status || "—" },
               ...orderSourceColumns.map(field => ({ key: `source_${field}`, label: field, render: ({order}: {order: SalesOrderLedgerDTO}) => sourceValue(order.id, field) })),
@@ -1348,10 +1354,15 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
           columns={[
             { key: "batch_invoice", label: "批量开票", render: (order) => <span title={billingLinks[order.id]?.buyer}>{linkText(billingLinks[order.id])}</span> },
             { key: "order_no", label: "ERP订单编号", render: (order) => <span className="mono cell-primary">{order.order_no}</span> },
-            { key: "order_date", label: "销售日期（下单）", render: (order) => <span className="mono">{order.order_date}</span> },
+            { key: "order_date", label: "下单时间", render: (order) => {
+              const original = sourceValue(order.id, "下单时间");
+              const display = original === "—" ? order.order_date : original.startsWith(order.order_date) ? original : `${order.order_date}（原始下单时间：${original}）`;
+              return <span className="mono">{display}</span>;
+            } },
             { key: "ship_date", label: "发货日期", render: (order) => order.ship_date || "—" },
-            { key: "platform", label: "平台 / 店铺", render: (order) => [order.platform, order.shop_name].filter(Boolean).join(" / ") || "—" },
-            ...orderSourceColumns.map(field => ({ key: `source_${field}`, label: field, render: (order: SalesOrderLedgerDTO) => sourceValue(order.id, field) })),
+            { key: "platform", label: "平台", render: (order) => order.platform || "—" },
+            { key: "shop_name", label: "店铺", render: (order) => <span title={order.shop_name || undefined}>{shortShopName(order.shop_name) || "—"}</span> },
+            ...orderSourceColumns.filter(field => field !== "下单时间").map(field => ({ key: `source_${field}`, label: field, render: (order: SalesOrderLedgerDTO) => sourceValue(order.id, field) })),
             { key: "total_qty", label: "销售总数量", align: "right", render: (order) => <span className="mono-num">{order.total_qty}</span> },
             { key: "sku_count", label: "SKU种类", align: "right", render: (order) => <span className="mono-num">{order.sku_count}</span> },
             { key: "total_sales_amount", label: "订单金额", align: "right", render: (order) => <span className="mono-num wos-value-income">{order.total_sales_amount}</span> },

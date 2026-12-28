@@ -51,6 +51,29 @@ def _call_with_backoff(fn, *, retries: int = 2, base_delay: float = 2.0):
 
 
 _CN_TZ = timezone(timedelta(hours=8))
+MAX_ATTENTION_ITEMS = 200
+
+
+def _merge_max_date(current: str | None, candidate: str | None) -> str | None:
+    cand = (candidate or "").strip()[:10]
+    if len(cand) != 10:
+        return current
+    if current is None or cand > current:
+        return cand
+    return current
+
+
+def _valid_ym(value: str | None) -> tuple[int, int] | None:
+    text = (value or "").strip()[:7]
+    if len(text) != 7 or text[4] != "-":
+        return None
+    try:
+        y, m = int(text[:4]), int(text[5:7])
+    except ValueError:
+        return None
+    if 2000 <= y <= 2100 and 1 <= m <= 12:
+        return y, m
+    return None
 
 
 def _period_ym(period: dict) -> str:
@@ -251,6 +274,8 @@ def sync_recent_periods(
     trigger: str = "scheduled",
     include_unopened_months: bool = True,
     use_bulk_range_read: bool = False,
+    entry_lookback_days: int = 0,
+    check_uncredited: bool = False,
     progress_callback: Callable[[str], None] | None = None,
 ) -> dict:
     """Sync verified new invoices across latest `months`, date/month range, or all periods."""
@@ -260,15 +285,20 @@ def sync_recent_periods(
     eff_start_ym = start_ym or (start_date[:7] if start_date else None)
     eff_end_ym = end_ym or (end_date[:7] if end_date else None)
     has_exact_dates = bool(start_date or end_date)
+    now_d = datetime.now(_CN_TZ).date()
 
     if include_unopened_months and all_periods:
-        ordered_all = extend_with_calendar_months_through_today(all_periods, through_ym=eff_end_ym)
+        ordered_all = extend_with_calendar_months_through_today(all_periods, today=now_d, through_ym=eff_end_ym)
     else:
         ordered_all = sorted(
             all_periods,
             key=lambda p: (int(p.get("year") or 0), int(p.get("month") or 0), int(p.get("id") or 0)),
         )
     latest_cloud_ym = _period_ym(ordered_all[-1]) if ordered_all else None
+    latest_cloud_issue_date: str | None = None
+    latest_cloud_entry_date: str | None = None
+    late_entry_backfill_yms: list[str] = []
+    uncredited_input_count: int | None = None
 
     synced_yms: set[str] | None = None
     if (((eff_end_ym and not eff_start_ym and not has_exact_dates) or (months <= 0 and skip_synced)) and db is not None):
@@ -312,6 +342,88 @@ def sync_recent_periods(
                     synced_yms = set()
                     break
 
+    # Late-entry backfill discovery: find invoices recently entered/collected into LemonCloud
+    # whose issue date falls in an older, already-completed accounting month so incremental
+    # sync never silently misses cross-month late collections.
+    if (
+        entry_lookback_days > 0
+        and skip_synced
+        and not has_exact_dates
+        and not eff_start_ym
+        and not eff_end_ym
+        and hasattr(lemon_read, "read_recently_entered_invoice_headers")
+    ):
+        entry_start = (now_d - timedelta(days=entry_lookback_days)).isoformat()
+        entry_end = now_d.isoformat()
+        issue_end = (now_d + timedelta(days=31)).isoformat()
+        if progress_callback:
+            progress_callback(f"正在按录入日期补扫近 {entry_lookback_days} 天新增入池发票...")
+        discovered_yms: set[str] = set()
+        for d in directions:
+            try:
+                recent_headers, _ = _call_with_backoff(
+                    lambda d=d: lemon_read.read_recently_entered_invoice_headers(
+                        entity,
+                        d,
+                        entry_start,
+                        entry_end,
+                        issue_end_date=issue_end,
+                    )
+                )
+            except Exception as exc:
+                logger.warning("Late-entry lookback scan failed for %s (%s); continuing with standard periods", d, exc)
+                continue
+            for h in recent_headers:
+                if not isinstance(h, dict):
+                    continue
+                issue_d = str(h.get("开票日期") or "")[:10]
+                entry_d = str(h.get("录入日期") or h.get("entryDate") or "")[:10]
+                latest_cloud_issue_date = _merge_max_date(latest_cloud_issue_date, issue_d)
+                latest_cloud_entry_date = _merge_max_date(latest_cloud_entry_date, entry_d)
+                parsed_ym = _valid_ym(issue_d)
+                if parsed_ym:
+                    discovered_yms.add(f"{parsed_ym[0]:04d}-{parsed_ym[1]:02d}")
+        if discovered_yms:
+            existing_yms = {_period_ym(p) for p in ordered_all}
+            added_virtual = False
+            for ym_s in sorted(discovered_yms):
+                if ym_s not in existing_yms:
+                    parsed_ym = _valid_ym(ym_s)
+                    if parsed_ym:
+                        ordered_all.append(
+                            {"id": parsed_ym[0] * 100 + parsed_ym[1], "year": parsed_ym[0], "month": parsed_ym[1], "virtual": True}
+                        )
+                        existing_yms.add(ym_s)
+                        added_virtual = True
+            if added_virtual:
+                ordered_all.sort(key=lambda p: (int(p.get("year") or 0), int(p.get("month") or 0), int(p.get("id") or 0)))
+                latest_cloud_ym = _period_ym(ordered_all[-1]) if ordered_all else latest_cloud_ym
+            if synced_yms:
+                recheck_set = {_period_ym(p) for p in ordered_all[-recheck_recent:]} if recheck_recent > 0 else set()
+                pulled_back = sorted(ym_s for ym_s in discovered_yms if ym_s in synced_yms and ym_s not in recheck_set)
+                if pulled_back:
+                    late_entry_backfill_yms = pulled_back
+                    synced_yms = synced_yms - set(pulled_back)
+                    logger.info(
+                        "Late-entry lookback pulled %s back into incremental sync for entity %s",
+                        pulled_back,
+                        entity.id,
+                    )
+
+    if check_uncredited and "input" in directions and hasattr(lemon_read, "count_uncredited_purchase_invoices"):
+        try:
+            uncredited_input_count = _call_with_backoff(
+                lambda: lemon_read.count_uncredited_purchase_invoices(entity, "2020-01-01", now_d.isoformat())
+            )
+            if uncredited_input_count:
+                logger.warning(
+                    "Entity %s has %s purchase invoice(s) parked in LemonCloud uncredited (暂不入账) pool",
+                    entity.id,
+                    uncredited_input_count,
+                )
+        except Exception as exc:
+            logger.warning("Failed to count LemonCloud uncredited purchase invoices (%s); continuing", exc)
+
     targets, remaining_periods = select_target_periods(
         ordered_all,
         months=months,
@@ -325,12 +437,18 @@ def sync_recent_periods(
     )
     next_after_ym = _period_ym(targets[-1]) if targets else after_ym
 
+    attention_items: list[dict] = []
+    attention_total = 0
     summary = {
         "entity_id": entity.id,
         "entity_name": entity.name,
         "trigger": trigger,
         "dry_run": dry_run,
         "latest_cloud_period_ym": latest_cloud_ym,
+        "latest_cloud_issue_date": latest_cloud_issue_date,
+        "latest_cloud_entry_date": latest_cloud_entry_date,
+        "late_entry_backfill_yms": late_entry_backfill_yms,
+        "uncredited_input_count": uncredited_input_count,
         "total_cloud_periods": len(ordered_all),
         "next_after_ym": next_after_ym,
         "periods_checked": len(targets),
@@ -343,6 +461,9 @@ def sync_recent_periods(
         "failed_periods": 0,
         "truncated_periods": 0,
         "manual_periods": 0,
+        "attention_total": 0,
+        "attention_truncated": False,
+        "attention_items": attention_items,
         "details": [],
     }
 
@@ -420,6 +541,27 @@ def sync_recent_periods(
                     )
                 )
                 preview = _filter_preview_by_dates(raw_preview, start_date, end_date)
+                latest_cloud_issue_date = _merge_max_date(latest_cloud_issue_date, preview.get("latest_issue_date"))
+                latest_cloud_entry_date = _merge_max_date(latest_cloud_entry_date, preview.get("latest_entry_date"))
+                for it in preview.get("items", []):
+                    latest_cloud_issue_date = _merge_max_date(latest_cloud_issue_date, it.get("issue_date"))
+                    if it.get("classification") in ("review", "mismatch"):
+                        attention_total += 1
+                        if len(attention_items) < MAX_ATTENTION_ITEMS:
+                            attention_items.append(
+                                {
+                                    "direction": direction,
+                                    "period_ym": ym,
+                                    "invoice_no": str(it.get("invoice_no") or ""),
+                                    "issue_date": str(it.get("issue_date") or ""),
+                                    "counterparty_name": str(it.get("counterparty_name") or ""),
+                                    "cloud_total": str(it.get("cloud_total") or ""),
+                                    "cloud_status": str(it.get("cloud_status") or ""),
+                                    "classification": str(it.get("classification") or ""),
+                                    "reason": str(it.get("reason") or ""),
+                                    "existing_id": it.get("existing_id"),
+                                }
+                            )
                 counts = preview["summary"]
                 new_items = [
                     {"number": it["invoice_no"], "digest": it["digest"]}
@@ -527,6 +669,11 @@ def sync_recent_periods(
                     }
                 )
 
+    summary["latest_cloud_issue_date"] = latest_cloud_issue_date
+    summary["latest_cloud_entry_date"] = latest_cloud_entry_date
+    summary["attention_total"] = attention_total
+    summary["attention_truncated"] = attention_total > len(attention_items)
+
     if not dry_run:
         write_audit_log(
             db,
@@ -546,6 +693,14 @@ def sync_recent_periods(
                 "failed_periods": summary["failed_periods"],
                 "truncated_periods": summary["truncated_periods"],
                 "manual_periods": summary["manual_periods"],
+                "latest_cloud_period_ym": summary["latest_cloud_period_ym"],
+                "latest_cloud_issue_date": summary["latest_cloud_issue_date"],
+                "latest_cloud_entry_date": summary["latest_cloud_entry_date"],
+                "late_entry_backfill_yms": summary["late_entry_backfill_yms"],
+                "uncredited_input_count": summary["uncredited_input_count"],
+                "attention_total": summary["attention_total"],
+                "attention_truncated": summary["attention_truncated"],
+                "attention_items": attention_items,
             },
             ip_address=actor.ip_address,
         )
@@ -606,6 +761,12 @@ def main() -> int:
     parser.add_argument("--direction", choices=("both", "input", "output"), default="both")
     parser.add_argument("--delay-seconds", type=float, default=0.4)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--entry-lookback-days",
+        type=int,
+        default=30,
+        help="Discover late-collected invoices entered into LemonCloud within the last N days across older months (default 30, 0 to disable)",
+    )
     parser.add_argument("--actor-username", type=str, default=None)
     args = parser.parse_args()
 
@@ -635,6 +796,8 @@ def main() -> int:
             trigger="scheduled_cli",
             include_unopened_months=True,
             use_bulk_range_read=True,
+            entry_lookback_days=max(0, args.entry_lookback_days),
+            check_uncredited=("input" in directions),
         )
         print(json.dumps(result, ensure_ascii=False, indent=2))
         # Structural incompleteness must fail the job: a truncated period or a
