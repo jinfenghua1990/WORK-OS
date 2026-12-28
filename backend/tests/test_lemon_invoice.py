@@ -421,7 +421,8 @@ class LemonInvoiceTests(unittest.TestCase):
             pyw = Path(tmp) / "pythonw.exe"
             py.write_text("", encoding="utf-8")
             pyw.write_text("", encoding="utf-8")
-            with patch.object(lemon_invoice.os, "name", "nt"), patch.object(lemon_invoice.sys, "executable", str(pyw)):
+            from types import SimpleNamespace
+            with patch.object(lemon_invoice, "os", SimpleNamespace(name="nt")), patch.object(lemon_invoice.sys, "executable", str(pyw)):
                 self.assertEqual(lemon_invoice._cli_python_executable(), str(py))
 
 

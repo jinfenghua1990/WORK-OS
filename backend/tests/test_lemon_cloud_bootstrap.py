@@ -71,6 +71,7 @@ def test_bootstrap_prefers_python_exe_over_pythonw_on_windows(monkeypatch, tmp_p
     pyw = tmp_path / "pythonw.exe"
     py.touch()
     pyw.touch()
-    monkeypatch.setattr(bootstrap.os, "name", "nt")
+    from types import SimpleNamespace
+    monkeypatch.setattr(bootstrap, "os", SimpleNamespace(name="nt"))
     monkeypatch.setattr(bootstrap.sys, "executable", str(pyw))
     assert bootstrap._cli_python_executable() == str(py)

@@ -35,8 +35,13 @@ def mock_result(*, count=None, rows=None, one=None):
     return result
 
 @pytest.mark.parametrize("direction", ["input", "output"])
-def test_register_direction_scope_and_page(direction):
+def test_register_direction_scope_and_page(direction, monkeypatch):
     db = Mock()
+    db.scalars.return_value.all.return_value = []
+    from app.modules.treasury import service
+    from app.modules.ledger import monthly_bookkeeper
+    monkeypatch.setattr(service, "_get_account_maps", lambda db: ({}, {}))
+    monkeypatch.setattr(monthly_bookkeeper, "has_invoice_account_column", lambda db: False)
     db.execute.side_effect = [
         mock_result(one=(20, 11)),
         mock_result(rows=[]),
