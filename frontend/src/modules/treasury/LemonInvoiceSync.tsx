@@ -10,6 +10,12 @@ import {
   saveRememberedSyncEntity,
   type SyncEntityOption,
 } from "./lemonSyncEntity";
+import {
+  buildLemonSyncQueuePayload,
+  DEFAULT_LEMON_SYNC_OPTIONS,
+  type LemonRangeGranularity,
+  type LemonSyncMode,
+} from "./lemonSyncOptions";
 
 type Period = { id: number; year: string | number; month: string | number; virtual?: boolean };
 type Item = {
@@ -56,8 +62,8 @@ type SyncLatestReport = {
 };
 type QueueSyncOut = { job_id: number; deduplicated: boolean; name: string };
 
-type SyncMode = "incremental" | "all" | "range" | "single";
-type RangeGranularity = "date" | "month";
+type SyncMode = LemonSyncMode;
+type RangeGranularity = LemonRangeGranularity;
 
 const base = "/api/v1/tax-integration/cloud-finance";
 
@@ -98,9 +104,11 @@ export function LemonInvoiceSync({
   const [entitiesLoading, setEntitiesLoading] = useState(false);
   const [entitiesError, setEntitiesError] = useState("");
   const [targetEntityId, setTargetEntityId] = useState<number>();
-  const [mode, setMode] = useState<SyncMode>("all");
-  const [recheckMonths, setRecheckMonths] = useState<number>(2);
-  const [rangeGranularity, setRangeGranularity] = useState<RangeGranularity>("date");
+  const [mode, setMode] = useState<SyncMode>(DEFAULT_LEMON_SYNC_OPTIONS.mode);
+  const [recheckMonths, setRecheckMonths] = useState<number>(DEFAULT_LEMON_SYNC_OPTIONS.recheckMonths);
+  const [rangeGranularity, setRangeGranularity] = useState<RangeGranularity>(
+    DEFAULT_LEMON_SYNC_OPTIONS.rangeGranularity,
+  );
   const [dateRange, setDateRange] = useState<[Dayjs | null, Dayjs | null]>([
     dayjs().startOf("month"),
     dayjs(),
@@ -109,8 +117,8 @@ export function LemonInvoiceSync({
     dayjs().subtract(2, "month").startOf("month"),
     dayjs().startOf("month"),
   ]);
-  const [syncBoth, setSyncBoth] = useState(true);
-  const [forceAll, setForceAll] = useState(true);
+  const [syncBoth, setSyncBoth] = useState(DEFAULT_LEMON_SYNC_OPTIONS.syncBoth);
+  const [forceAll, setForceAll] = useState(DEFAULT_LEMON_SYNC_OPTIONS.forceAll);
 
   const [history, setHistory] = useState<SyncHistoryRow[]>([]);
   const [latestReport, setLatestReport] = useState<SyncLatestReport | null>(null);
@@ -221,7 +229,8 @@ export function LemonInvoiceSync({
     setEntitiesError(loadErr);
     setTargetEntityId(resolved.entityId);
     setOpen(true);
-    setMode("all");
+    setMode(DEFAULT_LEMON_SYNC_OPTIONS.mode);
+    setRecheckMonths(DEFAULT_LEMON_SYNC_OPTIONS.recheckMonths);
     setPeriods([]);
     setPeriodsEntityId(undefined);
     setPeriodsLoading(false);
@@ -229,11 +238,11 @@ export function LemonInvoiceSync({
     setPreview(undefined);
     setSelected([]);
     setError("");
-    setRangeGranularity("date");
+    setRangeGranularity(DEFAULT_LEMON_SYNC_OPTIONS.rangeGranularity);
     setDateRange([dayjs().startOf("month"), dayjs()]);
     setMonthRange([dayjs().subtract(2, "month").startOf("month"), dayjs().startOf("month")]);
-    setSyncBoth(true);
-    setForceAll(true);
+    setSyncBoth(DEFAULT_LEMON_SYNC_OPTIONS.syncBoth);
+    setForceAll(DEFAULT_LEMON_SYNC_OPTIONS.forceAll);
 
     if (resolved.entityId !== undefined) {
       loadHistory(resolved.entityId);
@@ -263,6 +272,9 @@ export function LemonInvoiceSync({
 
   function handleModeChange(next: SyncMode) {
     setMode(next);
+    if (next !== "all") {
+      setForceAll(false);
+    }
     setError("");
     if (next === "single" && targetEntityId !== undefined) {
       void loadPeriodsIfNeeded(targetEntityId);
@@ -304,44 +316,23 @@ export function LemonInvoiceSync({
 
     setBusy(true);
     setError("");
-    const reqDir = syncBoth ? "both" : direction;
-    let body: Record<string, unknown>;
-    if (mode === "incremental") {
-      body = {
-        entity_id: targetEntityId,
-        mode: "incremental",
-        months: recheckMonths,
-        direction: reqDir,
-        confirmed: true,
-      };
-    } else if (mode === "all") {
-      body = {
-        entity_id: targetEntityId,
-        mode: "all",
-        force_all: forceAll,
-        direction: reqDir,
-        confirmed: true,
-      };
-    } else {
-      body =
-        rangeGranularity === "date"
-          ? {
-              entity_id: targetEntityId,
-              mode: "range",
-              start_date: dateRange[0] ? dateRange[0].format("YYYY-MM-DD") : undefined,
-              end_date: dateRange[1] ? dateRange[1].format("YYYY-MM-DD") : undefined,
-              direction: reqDir,
-              confirmed: true,
-            }
-          : {
-              entity_id: targetEntityId,
-              mode: "range",
-              start_ym: monthRange[0] ? monthRange[0].format("YYYY-MM") : undefined,
-              end_ym: monthRange[1] ? monthRange[1].format("YYYY-MM") : undefined,
-              direction: reqDir,
-              confirmed: true,
-            };
+    if (mode === "single") {
+      setBusy(false);
+      return;
     }
+    const body = buildLemonSyncQueuePayload({
+      entityId: targetEntityId,
+      mode,
+      direction,
+      syncBoth,
+      recheckMonths,
+      forceAll,
+      rangeGranularity,
+      startDate: dateRange[0] ? dateRange[0].format("YYYY-MM-DD") : undefined,
+      endDate: dateRange[1] ? dateRange[1].format("YYYY-MM-DD") : undefined,
+      startYm: monthRange[0] ? monthRange[0].format("YYYY-MM") : undefined,
+      endYm: monthRange[1] ? monthRange[1].format("YYYY-MM") : undefined,
+    });
 
     try {
       const queued = await apiFetch<QueueSyncOut>(base + "/invoice-sync-queue", {
@@ -463,7 +454,9 @@ export function LemonInvoiceSync({
         {mode === "incremental"
           ? `后台增量拉取${syncBoth ? "进销项" : dirLabel}`
           : mode === "all"
-            ? `后台一键全部拉取${syncBoth ? "进销项" : dirLabel}`
+            ? forceAll
+              ? `后台强制全量拉取${syncBoth ? "进销项" : dirLabel}`
+              : `后台全部期间补漏${syncBoth ? "进销项" : dirLabel}`
             : `后台按范围拉取${syncBoth ? "进销项" : dirLabel}`}
       </Button>
     );
@@ -650,14 +643,16 @@ export function LemonInvoiceSync({
               </Checkbox>
               <Checkbox
                 disabled={busy}
-                checked={!forceAll}
-                onChange={(e) => setForceAll(!e.target.checked)}
+                checked={forceAll}
+                onChange={(e) => setForceAll(e.target.checked)}
               >
-                跳过已完整同步过的历史月份（加速补漏）
+                强制重扫全部历史月份（不跳过已同步月份，耗时较长）
               </Checkbox>
             </Space>
             <div className="muted" style={{ fontSize: 12 }}>
-              说明：点击后转入后台一次性批量扫描柠檬云最早年份至今（含未开账的当前自然月）全部发票，约半分钟即可完成全量核对入库，所有已入库发票严格自动去重。
+              {forceAll
+                ? "说明：已开启全量强制重扫，将在后台从柠檬云最早年份至今（含未开账的当前自然月）逐期重扫全部历史月份，历史月份较多时耗时可能数分钟，所有已入库发票严格自动去重。"
+                : "说明：默认跳过已完整同步过的历史月份，快速补齐未同步月份、近 2 个月及近 30 天跨期补录发票；如需强制重扫全部历史月份，请勾选上方选项，所有已入库发票严格自动去重。"}
             </div>
           </Space>
         )}

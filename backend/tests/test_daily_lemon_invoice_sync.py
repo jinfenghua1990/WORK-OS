@@ -652,4 +652,51 @@ def test_late_entry_lookback_uncredited_count_and_attention_snapshot(monkeypatch
     assert len(audit_snapshots[0]["attention_items"]) == 1
 
 
+def test_router_recent_sync_payload_defaults_and_explicit_force_all(monkeypatch):
+    from app.modules.tax_integration import router as tax_router
 
+    captured = []
+
+    def fake_sync(db, storage, entity, actor, **kwargs):
+        captured.append(kwargs)
+        return {"ok": True}
+
+    monkeypatch.setattr(tax_router.daily_invoice_sync, "sync_recent_periods", fake_sync)
+    entity = SimpleNamespace(id=1, name="测试主体")
+    actor = SimpleNamespace(id=2, username="tester", ip_address="127.0.0.1")
+
+    default_req = tax_router.CloudInvoiceRecentSyncRequest(entity_id=1, confirmed=True)
+    assert default_req.mode == "incremental"
+    assert default_req.force_all is False
+    assert tax_router._describe_sync_job(default_req) == "柠檬云进销项 · 增量补齐+复查近2期"
+    tax_router.run_recent_sync_from_payload(None, None, entity, actor, default_req, batch_paginated=False)
+
+    smart_all_req = tax_router.CloudInvoiceRecentSyncRequest(entity_id=1, mode="all", confirmed=True)
+    assert smart_all_req.force_all is False
+    assert tax_router._describe_sync_job(smart_all_req) == "柠檬云进销项 · 全部期间智能补漏"
+    tax_router.run_recent_sync_from_payload(None, None, entity, actor, smart_all_req, batch_paginated=False)
+
+    explicit_force_req = tax_router.CloudInvoiceRecentSyncRequest(
+        entity_id=1, mode="all", force_all=True, direction="input", confirmed=True
+    )
+    assert tax_router._describe_sync_job(explicit_force_req) == "柠檬云进项 · 一键全部拉取"
+    tax_router.run_recent_sync_from_payload(None, None, entity, actor, explicit_force_req, batch_paginated=False)
+
+    assert len(captured) == 3
+    # 1. Default incremental: skips completed history, rechecks recent 2 months, scans 30-day late entries.
+    assert captured[0]["skip_synced"] is True
+    assert captured[0]["recheck_recent"] == 2
+    assert captured[0]["entry_lookback_days"] == 30
+    assert captured[0]["trigger"] == "manual_incremental"
+    assert captured[0]["directions"] == ("input", "output")
+    # 2. All mode without force_all: smart backfill skipping completed history.
+    assert captured[1]["skip_synced"] is True
+    assert captured[1]["recheck_recent"] == 2
+    assert captured[1]["entry_lookback_days"] == 30
+    assert captured[1]["trigger"] == "manual_all"
+    # 3. All mode with explicit force_all=True: full rescan of every historical period.
+    assert captured[2]["skip_synced"] is False
+    assert captured[2]["recheck_recent"] == 2
+    assert captured[2]["entry_lookback_days"] == 0
+    assert captured[2]["trigger"] == "manual_all"
+    assert captured[2]["directions"] == ("input",)
