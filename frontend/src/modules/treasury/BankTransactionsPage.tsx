@@ -1025,6 +1025,9 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
     if(t.archived){
       const refs=bankHints[String(t.id)]??[];
       const names=[...new Set(refs.flatMap(h=>Object.entries(h.subjects).map(subjectLabel)))];
+      if(detail&&canWrite)return <Space wrap><Tag>{names.length?"原账 · "+names.join("、"):"历史归档"}</Tag>
+        <AccountChoice kind="bank" ids={[t.id]} notify={onNotify} options={subjectOptions} value={t.accounting_account_id}
+          locked={false} hint="本系统科目标记" refresh={()=>void loadTxData()}/></Space>;
       return <Tooltip title={names.join("、") || "柠檬云原账只读，未匹配具体分录"}>
         <Tag>{names.length===1?"历史参考 · "+names[0]:names.length?"历史参考 · 多科目":"历史归档"}</Tag>
       </Tooltip>;

@@ -1792,7 +1792,7 @@ def update_invoice_business_line(
 ) -> Invoice:
     from app.modules.business_bridge.router import assign_whole_invoice, invoice
     inv = invoice(db, invoice_id, True, check_archive=False)
-    assign_whole_invoice(db,inv,business_line_id,actor)
+    assign_whole_invoice(db,inv,business_line_id,actor,manual=True)
     db.commit()
     db.refresh(inv)
     return inv
@@ -1850,7 +1850,7 @@ def batch_update_invoice_business_line(
         if inv.tax_status == "void":
             skipped.append({"id": inv.id, "invoice_no": inv.invoice_no, "reason": "VOID_INVOICE"})
             continue
-        assign_whole_invoice(db,inv,business_line_id,actor)
+        assign_whole_invoice(db,inv,business_line_id,actor,manual=True)
         updated.append(inv)
 
     db.commit()
@@ -3610,7 +3610,7 @@ def serialize_invoices(db: Session, rows: list[Invoice]) -> list[InvoiceOut]:
             red_sum_map[inv_id] = red_sum_map.get(inv_id, Decimal("0")) + abs(Decimal(amount))
 
     from app.modules.business_bridge.models import alloc
-    unmirrored_ids = [r.id for r in rows if r.business_line_id is None]
+    unmirrored_ids = [r.id for r in rows]
     alloc_line_map: dict[int, int] = {}
     if unmirrored_ids:
         by_inv: dict[int, list[tuple[int, Decimal, Decimal]]] = {}
@@ -3668,7 +3668,7 @@ def serialize_invoices(db: Session, rows: list[Invoice]) -> list[InvoiceOut]:
                 tax_status=r.tax_status,
                 tax_cert_period_ym=r.tax_cert_period_ym,
                 tax_cert_note=r.tax_cert_note,
-                business_line_id=r.business_line_id if r.business_line_id is not None else alloc_line_map.get(r.id),
+                business_line_id=alloc_line_map.get(r.id, r.business_line_id),
                 project_id=r.project_id,
                 source_order_refs=r.source_order_refs or [],
                 remark=r.remark,

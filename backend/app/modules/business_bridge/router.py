@@ -117,7 +117,7 @@ def invoice(db, id, lock=False, *, check_archive=True):
 def version(db,id):
     return db.execute(select(revisions.c.version).where(revisions.c.invoice_id==id)).scalar_one_or_none() or 0
 
-def guard(db,inv,expected,*,allow_unopened=False,check_period_open=True):
+def guard(db,inv,expected,*,allow_unopened=False,check_period_open=True,manual_metadata=False):
     if version(db,inv.id)!=expected:fail("STALE_VERSION","数据已经更新，请刷新后重试")
     if inv.tax_status=="void":fail("VOID","作废发票不能归属")
     if check_period_open:
@@ -125,6 +125,8 @@ def guard(db,inv,expected,*,allow_unopened=False,check_period_open=True):
         period=db.execute(select(AccountingPeriod).where(AccountingPeriod.entity_id==inv.entity_id,AccountingPeriod.period_ym==inv.period_ym).with_for_update()).scalar_one_or_none()
         if period is not None or not allow_unopened:
             ensure_period_open(db,inv.entity_id,inv.issue_date)
+    if manual_metadata and not check_period_open:
+        return  # Metadata only. No ledger or invoice header writes.
     if inv.journal_entry_id is not None:
         fail("POSTED","已生成凭证的发票须走财务调整流程，不在这里改归属")
     from app.modules.ledger.historical_subject_snapshot import guard_posted_invoice_refs
@@ -556,16 +558,16 @@ def finance_detail(invoice_id:int,db:Session=Depends(get_db),u:CurrentUser=Depen
 @router.put("/finance/invoices/{invoice_id}/allocations")
 def assign(invoice_id:int,p:Assign,db:Session=Depends(get_db),u:CurrentUser=Depends(require_roles(*FINANCE))):
     inv=invoice(db,invoice_id,True,check_archive=False)
-    replace_allocations(db, inv, p, u)
+    replace_allocations(db, inv, p, u, manual=True)
     result=finance_view(db,inv)
     db.commit()
     return result
 
 
-def replace_allocations(db, inv, p, u, *, match_purchase=True):
+def replace_allocations(db, inv, p, u, *, match_purchase=True, manual=False):
     """All finance ownership entrypoints call this in their ONE transaction."""
     archived = _is_archived_invoice(db, inv)
-    guard(db,inv,p.version,check_period_open=not archived)
+    guard(db,inv,p.version,check_period_open=not archived,manual_metadata=manual)
     if not p.reason.strip():fail("REASON","请填写变更原因",422)
     data=[x.model_dump() for x in p.splits]
     if len({x.business_line_id for x in p.splits})!=len(p.splits):fail("DUPLICATE","每个业务线只能有一条分配",422)
@@ -576,8 +578,7 @@ def replace_allocations(db, inv, p, u, *, match_purchase=True):
         if origin and any(x["business_line_id"] not in origin for x in data):
             fail("RED_LINE_INHERIT","红票必须跟随原蓝票的业务线，不能单独改到其他业务线",409)
     old=allocations(db,inv.id)
-    if archived:
-        # Historical ownership is supplementary metadata only. Never clear, overwrite, or mutate the archived invoice.
+    if archived and not manual:
         if not data:
             fail("ARCHIVED_PERIOD", "柠檬云历史期间只读，不可清除历史发票归属")
         if old or inv.business_line_id is not None:
@@ -586,7 +587,7 @@ def replace_allocations(db, inv, p, u, *, match_purchase=True):
     after = sorted((x["business_line_id"], x["net"], x["tax"]) for x in data)
     remaining = validate_splits(inv.amount_excl_tax, inv.tax_amount, data)
     mirror = data[0]["business_line_id"] if len(data)==1 and remaining==(Decimal(0),Decimal(0)) else None
-    if before==after and inv.business_line_id==mirror:
+    if before==after and (archived or inv.business_line_id==mirror):
         return
     guard_reimbursement(db,inv)
     # A live coffee purchase association is protected exactly like a project claim.
@@ -622,13 +623,13 @@ def replace_allocations(db, inv, p, u, *, match_purchase=True):
         )
 
 
-def assign_whole_invoice(db, inv, line_id, u):
+def assign_whole_invoice(db, inv, line_id, u, *, manual=False):
     old=allocations(db,inv.id)
     # A shortcut must never flatten an existing split/partial allocation.
     if len(old)>1 or (old and state(inv.amount_excl_tax,inv.tax_amount,old)!="assigned"):
         fail("USE_SPLIT_EDITOR","已有拆分或部分归属，请使用分配/撤回明细")
     splits=[] if line_id is None else [Split(business_line_id=line_id,net=inv.amount_excl_tax,tax=inv.tax_amount)]
-    replace_allocations(db,inv,Assign(version=version(db,inv.id),reason="财务台账归属调整",splits=splits),u)
+    replace_allocations(db,inv,Assign(version=version(db,inv.id),reason="财务台账归属调整",splits=splits),u,manual=manual)
 
 @router.get("/project/inbox")
 def inbox(entity_id:int,business_line_id:int,claim:str=Query("all",pattern="^(all|claimed|unclaimed|blocked_red)$"),
@@ -924,7 +925,6 @@ def claim_coffee_purchase(p:CoffeePurchaseClaim,db:Session=Depends(get_db),u:Cur
     if active_line(db,p.business_line_id).code!="coffee":
         fail("LINE_INVALID","仅咖啡业务可领取到采购订单",422)
     if not p.reason.strip():fail("REASON","请填写领取原因",422)
-    from app.modules.ledger.archive_cutover import START, enabled
     if p.assign_invoice_id:
         if not u.roles.intersection(FINANCE) or p.assignment_version is None or p.allocation_id != 0:
             fail("FORBIDDEN", "请由财务确认整票归属", 403)
@@ -945,19 +945,9 @@ def claim_coffee_purchase(p:CoffeePurchaseClaim,db:Session=Depends(get_db),u:Cur
         old = allocations(db, iid)
         if len(old) > 1 or any(x["business_line_id"] == p.business_line_id for x in old):
             fail("ALREADY_ALLOCATED", "已归属咖啡或存在多项目分摊，请刷新核对")
-        if inv.period_ym < START and enabled(db, inv.entity_id):
-            # Historical ownership is supplementary metadata only. Never update the archived invoice.
-            if old or inv.business_line_id is not None:
-                fail("ARCHIVED_PERIOD", "历史发票已有归属，保留原记录")
-            guard_reimbursement(db, inv)
-            db.execute(insert(alloc).values(invoice_id=iid, business_line_id=p.business_line_id,
-                net=inv.amount_excl_tax, tax=inv.tax_amount, reason=p.reason, created_by=u.id))
-            bump(db, iid, p.assignment_version)
-            audit(db, u, "invoice.archive_purchase_link", iid, {"allocations":[]},
-                  {"business_line_id":p.business_line_id, "reason":p.reason})
-        else:
-            replace_allocations(db, inv, Assign(version=p.assignment_version, reason=p.reason,
-                splits=[Split(business_line_id=p.business_line_id, net=inv.amount_excl_tax, tax=inv.tax_amount)]), u)
+        replace_allocations(db, inv, Assign(version=p.assignment_version, reason=p.reason,
+            splits=[Split(business_line_id=p.business_line_id, net=inv.amount_excl_tax, tax=inv.tax_amount)]),
+            u, match_purchase=False, manual=True)
         allocation_id = db.scalar(select(alloc.c.id).where(alloc.c.invoice_id == iid,
             alloc.c.business_line_id == p.business_line_id, alloc.c.active.is_(True)))
     else:
@@ -1083,9 +1073,9 @@ def create_target(p:Target,db:Session=Depends(get_db),u:CurrentUser=Depends(get_
 def classify_invoice(allocation_id:int,p:Classify,db:Session=Depends(get_db),u:CurrentUser=Depends(get_current_user)):
     a=db.execute(select(alloc).where(alloc.c.id==allocation_id)).mappings().first()
     if not a:fail("NOT_FOUND","分配不存在",404)
-    inv=invoice(db,a["invoice_id"],True)
+    inv=invoice(db,a["invoice_id"],True,check_archive=False)
     check_scope(db,u,inv.entity_id,a["business_line_id"],True)
-    guard(db,inv,p.version)
+    guard(db,inv,p.version,check_period_open=not _is_archived_invoice(db,inv),manual_metadata=True)
     a=db.execute(select(alloc).where(alloc.c.id==allocation_id,alloc.c.active.is_(True))).mappings().first()
     if not a:fail("REVOKED","分配已撤回")
     if inv.direction!="input" and active_line(db,a["business_line_id"]).code!="exhibition": fail("NOT_INPUT_INVOICE","开具发票不进入该业务领取池",422)
@@ -1159,7 +1149,7 @@ def claim_batch_impl(p:Claim,db:Session,u:CurrentUser,*,cost_claim=False,commit=
 
     claimed=[]; skipped=0
     for a in locked:
-        inv=invoice(db,a["invoice_id"],True)
+        inv=invoice(db,a["invoice_id"],True,check_archive=False)
         if inv.entity_id!=p.entity_id or a["business_line_id"]!=p.business_line_id:
             fail("SCOPE_MISMATCH","发票 "+inv.invoice_no+" 不属于该主体和业务线",409)
         if inv.direction!="input" and not meeting_target:
@@ -1176,7 +1166,7 @@ def claim_batch_impl(p:Claim,db:Session,u:CurrentUser,*,cost_claim=False,commit=
             if all(x["target_id"]==p.target_id for x in existing):
                 skipped+=1; continue
             fail("ALREADY_CLAIMED","发票 "+inv.invoice_no+" 已被其他归属领取，不能重复领取",409)
-        guard(db,inv,version(db,inv.id),allow_unopened=meeting_target)
+        guard(db,inv,version(db,inv.id),allow_unopened=meeting_target,check_period_open=not _is_archived_invoice(db,inv),manual_metadata=True)
         guard_reimbursement(db,inv)
         if not (a["net"] or 0) and not (a["tax"] or 0):
             fail("ZERO","发票 "+inv.invoice_no+" 分配金额为零，无法领取",422)
@@ -1387,10 +1377,10 @@ def release_claim(allocation_id:int,p:Release,db:Session=Depends(get_db),u:Curre
     """
     a=db.execute(select(alloc).where(alloc.c.id==allocation_id)).mappings().first()
     if not a:fail("NOT_FOUND","分配不存在",404)
-    inv=invoice(db,a["invoice_id"],True)
+    inv=invoice(db,a["invoice_id"],True,check_archive=False)
     a=db.execute(select(alloc).where(alloc.c.id==allocation_id,alloc.c.active.is_(True)).with_for_update()).mappings().first()
     if not a:fail("NOT_FOUND","分配已撤回",404)
-    guard(db,inv,version(db,inv.id))
+    guard(db,inv,version(db,inv.id),check_period_open=not _is_archived_invoice(db,inv),manual_metadata=True)
     guard_reimbursement(db,inv)
     if inv.entity_id!=p.entity_id or a["business_line_id"]!=p.business_line_id:
         fail("SCOPE_MISMATCH","该发票不属于当前主体和业务线",409)
@@ -1453,9 +1443,9 @@ def change_claim_target(claim_id:int,p:ChangeClaimTarget,db:Session=Depends(get_
     if source is None:fail("CLAIM_NOT_FOUND","领取记录不存在或已撤回",404)
     initial=db.execute(select(alloc).where(alloc.c.id==source)).mappings().first()
     if not initial:fail("ALLOC_NOT_FOUND","发票分配不存在",404)
-    inv=invoice(db,initial["invoice_id"],True)
+    inv=invoice(db,initial["invoice_id"],True,check_archive=False)
     lock_invoice_families(db,[inv.id])
-    inv=invoice(db,inv.id,True)
+    inv=invoice(db,inv.id,True,check_archive=False)
     allocation=db.execute(select(alloc).where(alloc.c.id==source,alloc.c.active.is_(True))
         .with_for_update()).mappings().first()
     claim=db.execute(select(classify).where(classify.c.id==claim_id,classify.c.active.is_(True))
@@ -1465,7 +1455,7 @@ def change_claim_target(claim_id:int,p:ChangeClaimTarget,db:Session=Depends(get_
         fail("CLAIM_TARGET_EDIT_UNSUPPORTED","仅会务项目发票支持直接修改领取项目",422)
     if not p.reason.strip():fail("REASON","修改说明不能为空",422)
     check_scope(db,u,inv.entity_id,allocation["business_line_id"],True)
-    guard(db,inv,version(db,inv.id))
+    guard(db,inv,version(db,inv.id),check_period_open=not _is_archived_invoice(db,inv),manual_metadata=True)
     guard_reimbursement(db,inv)
     active_claims=classifications(db,allocation["id"])
     if len(active_claims)!=1 or active_claims[0]["id"]!=claim_id:

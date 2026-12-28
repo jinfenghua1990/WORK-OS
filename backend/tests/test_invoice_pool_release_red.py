@@ -586,6 +586,12 @@ def test_archived_red_owner_visible_without_changing_invoice(pool_client, monkey
     assert result.status_code == 200, result.text
     item = next(r for r in result.json()["items"] if r["id"] == red)
     assert item["allocation_status"] == "assigned" and item["business_line_id"] == lines["shared"]
+    url = BASE + f"/finance/invoices/{red}"
+    version = c.get(url).json()["version"]
+    changed = c.put(url + "/allocations", json={"version": version, "reason": "修正历史归属",
+        "splits": [{"business_line_id": lines["exhibition"], "net": "-100", "tax": "-13"}]})
+    assert changed.status_code == 200, changed.text
+    assert changed.json()["allocations"][0]["business_line_id"] == lines["exhibition"]
     with sessions() as db:
         row = db.get(Invoice, red)
         assert row.business_line_id is None and row.original_invoice_id is None

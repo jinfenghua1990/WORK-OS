@@ -77,7 +77,7 @@ export function InvoiceProcessingPanel({direction="input",unified=false,initialR
       const part=d.allocations.length===1?d.allocations[0]:undefined;
       const existing=unified&&input&&part?.business_line_code==="exhibition"&&part.claim_targets?.length===1?part.claim_targets[0]:undefined;
       setTarget(existing?.target_id);
-      setAccount(existing?.account_id??reg.accounting_account_id??undefined);
+      setAccount((d.archive_readonly?undefined:existing?.account_id)??reg.accounting_account_id??undefined);
       if(!edited.current)setSummary(d.item_summary==="—"?"":[...new Set((d.item_summary||"").split(/[;；]/).map(x=>x.trim()).filter(Boolean))].join("；").slice(0,255));
     }).catch(e=>{if(active)setError(errorText(e))});
     },unified?130:0);
@@ -86,8 +86,9 @@ export function InvoiceProcessingPanel({direction="input",unified=false,initialR
   const parents=new Set(accounts.map(a=>a.parent_code));
   const selectedLine=lines.find(l=>l.id===line);
   const locked=!canWrite||!detail||!!register?.journal_entry_id||!!detail.journal_entry_id||detail.tax_status==="void"||detail.is_red||!!detail.archive_readonly;
-  const ownerOnly=!!(canWrite&&detail&&(detail.is_red||detail.archive_readonly)&&detail.can_add_owner&&detail.tax_status!=="void"&&!register?.journal_entry_id&&!detail.journal_entry_id);
-  const subjectLocked=locked;
+  const archiveEdit=!!(canWrite&&detail?.archive_readonly&&detail.tax_status!=="void");
+  const ownerOnly=archiveEdit||!!(canWrite&&detail?.is_red&&detail.can_add_owner&&detail.tax_status!=="void"&&!register?.journal_entry_id&&!detail.journal_entry_id);
+  const subjectLocked=locked&&!archiveEdit;
   const split=(detail?.allocations.length??0)>1;
   const suggestions=[detail?.item_summary, input?"采购包装材料":"商品销售",...(input?["ERP 软件服务费","平台服务费","会务项目差旅费","采购商品"]:["会务服务收入","平台合作收入"])].filter((s):s is string=>!!s);
   const meeting=unified&&input&&selectedLine?.code==="exhibition"&&!split;
@@ -165,7 +166,7 @@ export function InvoiceProcessingPanel({direction="input",unified=false,initialR
           kind:"invoice",ids:[id],account_id:account??null})});
       }
       }
-      setNotice(ownerOnly?"已补录业务归属，原凭证未变动":shares?.length===0?"已撤回业务归属":"已保存本次调整，尚未生成凭证");
+      setNotice(ownerOnly?"已保存本系统标记，原凭证未变动":shares?.length===0?"已撤回业务归属":"已保存本次调整，尚未生成凭证");
       setDetail(undefined);setRevision(x=>x+1);onChanged();
       if(next)onNext?.();
     }catch(e){
@@ -191,13 +192,13 @@ export function InvoiceProcessingPanel({direction="input",unified=false,initialR
       if(result.entry){edited.current=false;setDetail(undefined);setNotice("已生成凭证草稿 "+result.entry);setPreview(undefined);setRevision(x=>x+1);onChanged()}
     }catch(e){setError(errorText(e));setPreview(undefined)}finally{setBusy(false)}
   }
-  const unsaved=!!detail&&(!!draftMode||(ownerOnly&&line!==undefined)||(!locked&&(targetChanged||!!shares||(line!==undefined&&line!==detail.allocations[0]?.business_line_id)||(account??null)!==(register?.accounting_account_id??null)||!!preview||receipt||edited.current)));
+  const unsaved=!!detail&&(!!draftMode||(ownerOnly&&(!!shares||(line!==undefined&&line!==detail.allocations[0]?.business_line_id)||(archiveEdit&&(account??null)!==(register?.accounting_account_id??null))))||(!locked&&(targetChanged||!!shares||(line!==undefined&&line!==detail.allocations[0]?.business_line_id)||(account??null)!==(register?.accounting_account_id??null)||!!preview||receipt||edited.current)));
   useEffect(()=>{onGuard?.(busy||childBusy||creatingParty,unsaved)},[busy,childBusy,creatingParty,unsaved,onGuard]);
   if(!detail)return <div>{error?<Alert type="error" message={error} action={<Button onClick={()=>{setError("");setRetry(v=>v+1)}}>重试</Button>}/>:"正在读取财务处理信息…"}</div>;
   const cloud=register?.cloud_subject_snapshot;
   const cloudRefs=cloud?.voucher_context??[];
   const changed=line!==undefined&&line!==(detail.allocations.length===1?detail.allocations[0].business_line_id:undefined);
-  const accountChanged=!locked&&(account??null)!==(register?.accounting_account_id??null);
+  const accountChanged=!subjectLocked&&(account??null)!==(register?.accounting_account_id??null);
   const hasHistory=!!cloudRefs.length||!!cloud?.group_match;
   const selectedAccount=accounts.find(a=>a.id===account);
   const purchase=input&&selectedLine?.code==="coffee"&&!!selectedAccount&&/^140[1356]/.test(selectedAccount.code);
@@ -233,13 +234,13 @@ export function InvoiceProcessingPanel({direction="input",unified=false,initialR
       <Tag color={taxPending?"orange":"green"}>{taxPending?(posted?"抵扣认证待核实":"税务待确认"):detail.tax_status==="void"?"已作废":detail.tax_status==="verified_deductible"?"已确认可抵扣":detail.tax_status==="non_deductible"?"不可抵扣":"无需确认税额"}</Tag>
       {!linked&&<Tag>{hasHistory?"历史凭证待核对":"未关联凭证"}</Tag>}</div>}
     {error&&<Alert type="error" message={error} showIcon/>}{notice&&<Alert type="success" message={notice}/>}
-    {detail.archive_readonly&&<Alert type="info" message={ownerOnly?"柠檬云历史票 · 仅补录业务归属，保留原科目和凭证":"柠檬云历史票 · 已归档，只读"}/>}
+    {detail.archive_readonly&&<Alert type="info" message={archiveEdit?"柠檬云历史票 · 可调整业务归属和本系统科目标记，原账不变":"柠檬云历史票 · 只读"}/>}
     {input&&locked&&<div className="desk-field">票面供应商　{detail.counterparty_name||"未提供"}</div>}
     {detail.is_red&&<Alert type="info" message={detail.original_invoice_no?"原蓝票 "+detail.original_invoice_no:
       "待关联原蓝票"+(detail.blue_candidates?.length?" · 同销购方同额候选（待核实） "+detail.blue_candidates.join("、"):" · 暂无同额候选")}
       description={ownerOnly?"可单独补录业务归属。保存不会关联候选蓝票或修改历史凭证。":undefined}/>}
     <div className="desk-actions desk-section desk-section-business"><strong>业务归属与核算</strong>
-      {unified&&!locked&&!shares&&!claims.length&&<Button size="small" disabled={busy||pendingChild} onClick={()=>{
+      {unified&&(!locked||archiveEdit)&&!shares&&!claims.length&&<Button size="small" disabled={busy||pendingChild} onClick={()=>{
         setReason("");reset();setShares(detail.allocations.length?detail.allocations.map(a=>({business_line_id:a.business_line_id,net:a.net,tax:a.tax})):[{business_line_id:line,net:detail.net,tax:detail.tax}]);
       }}>拆分 / 撤回归属</Button>}
       {allowPurchase&&!pendingChild&&<Button disabled={busy} size="small" onClick={onPurchase??(()=>setReceipt(true))}>匹配 / 新建入库单</Button>}
@@ -284,7 +285,8 @@ export function InvoiceProcessingPanel({direction="input",unified=false,initialR
       </div>}
       {draftMode==="tax"&&<div className="desk-wide"><InvoiceDraft row={detail} reload={refresh} inline onBusy={setChildBusy} onDismiss={()=>setDraftMode(undefined)}/></div>}
       {!meeting&&register?.project_claims?.length?<div className="desk-wide">已认领项目　{register.project_claims.map(c=>c.name||c.code).join("、")}</div>:null}
-      {subjectLocked?<div className="desk-field desk-wide">凭证科目<strong>{actual||Object.entries(register?.booked_subjects??{}).map(([c,n])=>c+" "+n).join("、")||register?.accounting_account_name||(linked?"请核对下方凭证分录":"未关联凭证")}</strong></div>:<div className="desk-field desk-wide">会计科目
+      {archiveEdit&&<div className="desk-field">原凭证科目<strong>{actual||Object.entries(register?.booked_subjects??{}).map(([c,n])=>c+" "+n).join("、")||"未关联凭证"}</strong></div>}
+      {subjectLocked?<div className="desk-field desk-wide">凭证科目<strong>{actual||Object.entries(register?.booked_subjects??{}).map(([c,n])=>c+" "+n).join("、")||register?.accounting_account_name||(linked?"请核对下方凭证分录":"未关联凭证")}</strong></div>:<div className="desk-field desk-wide">{archiveEdit?"本系统科目标记":"会计科目"}
         {suggested&&!account&&<div>推荐 {suggested.code} {suggested.name} <Button type="link" size="small" disabled={busy||pendingChild} onClick={()=>{setAccount(suggested.id);reset()}}>采纳</Button></div>}
         <Select disabled={busy||pendingChild||claims.length>1} allowClear={!meeting} showSearch optionFilterProp="label" value={account} placeholder="搜索科目编码或名称"
           onChange={v=>{setAccount(v);reset()}} options={selectable.map(a=>({value:a.id,label:a.code+" "+a.name}))}/>
@@ -307,7 +309,7 @@ export function InvoiceProcessingPanel({direction="input",unified=false,initialR
     {(dirty||busy||(edited.current&&!preview))&&<div className="desk-actions desk-section desk-save">
       {edited.current&&!preview&&<small className="muted">供应商和摘要随应付草稿保存</small>}
       {busy&&<span>正在处理…</span>}
-      {dirty&&<Button type="primary" disabled={!locked&&meeting&&!shares&&(!target||!account)} loading={busy} onClick={()=>void save()}>{ownerOnly?"保存业务归属":meeting&&!shares?"保存业务、会议和科目":"保存归属 / 科目"}</Button>}
+      {dirty&&<Button type="primary" disabled={!locked&&meeting&&!shares&&(!target||!account)} loading={busy} onClick={()=>void save()}>{archiveEdit?"保存归属 / 科目标记":ownerOnly?"保存业务归属":meeting&&!shares?"保存业务、会议和科目":"保存归属 / 科目"}</Button>}
       {dirty&&onNext&&<Button disabled={busy||!!draftMode||receipt||!!edited.current||(!locked&&meeting&&!shares&&(!target||!account))} onClick={()=>void save(true)}>保存并下一张</Button>}
     </div>}
     <div className="desk-actions desk-section desk-section-funds"><strong>资金与往来</strong>

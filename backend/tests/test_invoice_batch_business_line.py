@@ -253,7 +253,7 @@ def test_batch_archived_unassigned_allows_attribution_and_preserves_readonly(sta
         assert db.get(Invoice, id1).business_line_id is None
         assert db.get(Invoice, id2).business_line_id is None
 
-    # Register reflects the supplementary attribution, while overwrite and clear remain blocked.
+    # Register reflects the supplementary attribution, including later manual changes.
     listing = client.get(
         "/api/v1/treasury/invoice-register/output", params={"entity_id": entity_id, "page_size": 100}
     ).json()
@@ -264,11 +264,15 @@ def test_batch_archived_unassigned_allows_attribution_and_preserves_readonly(sta
         "/api/v1/treasury/invoices/business-line/batch",
         json={"invoice_ids": [id1], "business_line_id": lines["coffee"]},
     )
-    assert overwrite.status_code == 409 and overwrite.json()["code"] == "ARCHIVED_PERIOD"
+    assert overwrite.status_code == 200, overwrite.text
+    assert overwrite.json()["updated"][0]["business_line_id"] == lines["coffee"]
 
     cleared = client.post(
         "/api/v1/treasury/invoices/business-line/batch",
         json={"invoice_ids": [id1], "business_line_id": None},
     )
-    assert cleared.status_code == 409 and cleared.json()["code"] == "ARCHIVED_PERIOD"
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["updated"][0]["business_line_id"] is None
+    with session_factory() as db:
+        assert db.get(Invoice, id1).business_line_id is None
 

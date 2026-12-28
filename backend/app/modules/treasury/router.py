@@ -490,6 +490,8 @@ def invoice_register(
     raw_fields_by_invoice = invoice_display_fields(db, rows, storage, prefetched=prefetched_displays)
     # Batch enrichment (zero N+1 queries): reuse serialized invoice_lines, accounts, linked vouchers, optional accounting_account_id
     serialized_invoices = service.serialize_invoices(db, list(rows))
+    from app.modules.ledger.archive_cutover import START, enabled
+    archive_entities = {eid for eid in {r.entity_id for r in rows if r.period_ym < START} if enabled(db, eid)}
     pair_hints = service.invoice_pair_hints(db, [r.id for r in rows]) if rows else {}
     page_inv_ids = [row.id for row in rows]
     inv_items_map: dict[int, list[str]] = {
@@ -693,6 +695,7 @@ def invoice_register(
                     resolved_je_id = snap_je_lookup.get((int(inv.entity_id), str(inv.period_ym), str(snap["group_match"].get("voucher_no") or "")))
         je_info = je_info_map.get(resolved_je_id) if resolved_je_id is not None else None
         items.append({**dto.model_dump(),"raw_invoice_fields":raw_fields_by_invoice.get(raw_key, {}) if raw_key else {},
+            "archive_readonly":inv.period_ym < START and inv.entity_id in archive_entities,
             "pair_candidates":pair_hints.get(inv.id, [])[:5],
             "allocation_status":bridge_view["assignment_status"],
             "project_claim_status":bridge_view["claim_status"],

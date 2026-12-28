@@ -46,15 +46,15 @@ def save_choices(db, kind, ids, aid, actor):
     rows = db.scalars(select(model).where(model.id.in_(ids)).order_by(model.id).with_for_update()).all()
     if not 1 <= len(ids) <= 500 or len(rows) != len(ids) or len({r.entity_id for r in rows}) != 1:
         raise AppError("INVALID_SELECTION", "请选择同一主体的有效单据，最多500条", status_code=422)
-    from app.modules.ledger.archive_cutover import check_period
-    for entity, period in {(r.entity_id,r.period_ym) for r in rows}:
-        check_period(db, entity, period)
-    if any(r.journal_entry_id or (r.tax_status == "void" if kind == "invoice" else
-            r.claim_status != "unclaimed") for r in rows):
+    from app.modules.ledger.archive_cutover import START, enabled
+    archived = enabled(db, rows[0].entity_id) if any(r.period_ym < START for r in rows) else False
+    live = [r for r in rows if not (archived and r.period_ym < START)]
+    if (kind == "invoice" and any(r.tax_status == "void" for r in rows)) or any(
+            r.journal_entry_id or (kind == "bank" and r.claim_status != "unclaimed") for r in live):
         raise AppError("SOURCE_LOCKED", "包含已关联凭证、已处理或作废单据，本次未修改", status_code=409)
-    if kind == "invoice":
+    if kind == "invoice" and live:
         from app.modules.ledger.historical_subject_snapshot import guard_posted_invoice_refs
-        guard_posted_invoice_refs(db, rows)
+        guard_posted_invoice_refs(db, live)
     acc = db.get(Account, aid) if aid is not None else None
     if aid is not None and (not acc or not acc.is_active or db.scalar(select(Account.id).where(
             Account.parent_code == acc.code).limit(1)) or kind == "bank" and acc.code.startswith("1002")):
@@ -62,9 +62,9 @@ def save_choices(db, kind, ids, aid, actor):
     if acc and kind == "invoice":
         for row in rows:
             validate_invoice_account(row.direction, acc.code, acc.category)
-    if kind == "invoice" and has_invoice_account_column(db):
+    if kind == "invoice" and live and has_invoice_account_column(db):
         db.execute(text("UPDATE invoices SET accounting_account_id=:aid,updated_at=now() WHERE id=ANY(:ids)"),
-                   {"aid":aid,"ids":ids})
+                   {"aid":aid,"ids":[r.id for r in live]})
     for row in rows:
         write_audit_log(db, actor_user_id=actor.id, actor_username=actor.username, action=ACTION,
             resource_type=kind, resource_id=row.id, after_snapshot={"account_id":aid,"entity_id":row.entity_id},
