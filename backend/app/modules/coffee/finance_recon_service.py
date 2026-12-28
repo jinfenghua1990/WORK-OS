@@ -123,6 +123,15 @@ def _upsert_auto_link(
     target = db.get(model, target_id, with_for_update=True, populate_existing=True)
     if not target or target.currency_code != "CNY" or source.currency_code != "CNY":
         return
+    # A claim or reversal may have changed the target while waiting for its lock.
+    if target.entity_id != source.entity_id:
+        return
+    if link_kind == "bank_tx" and (target.direction != "out" or target.claim_status in {"ignored", "claimed_transfer"}):
+        return
+    if link_kind == "personal_advance" and target.status == "rejected":
+        return
+    if link_kind == "invoice" and (target.direction != "input" or target.is_red or target.tax_status == "void"):
+        return
     if link_kind == "invoice" and (_is_non_historical_posted_je(db, target.journal_entry_id) or coffee_invoice_cap(db, target) <= 0):
         return
     if status == "active" and (not linked_amount or linked_amount > _available(db, link_kind, target, source.id)):
@@ -429,7 +438,7 @@ def run_conservative_auto_match(db: Session, source: PurchaseSource, actor_id: i
                 select(BankTransaction).where(
                     BankTransaction.entity_id == eid,
                     BankTransaction.direction == "out",
-                    BankTransaction.claim_status != "ignored",
+                    BankTransaction.claim_status.notin_(("ignored", "claimed_transfer")),
                     BankTransaction.raw_summary.contains(order_no, autoescape=True),
                 )
             ).scalars().all()
@@ -465,7 +474,7 @@ def run_conservative_auto_match(db: Session, source: PurchaseSource, actor_id: i
         q_bt = select(BankTransaction).where(
             BankTransaction.entity_id == eid,
             BankTransaction.direction == "out",
-            BankTransaction.claim_status != "ignored",
+            BankTransaction.claim_status.notin_(("ignored", "claimed_transfer")),
             BankTransaction.amount == reference_amount,
             BankTransaction.tx_date >= ref_date - timedelta(days=7),
             BankTransaction.tx_date <= ref_date + timedelta(days=14),
@@ -601,7 +610,7 @@ def _load_payment_diagnosis_ctx(
         .where(
             BankTransaction.entity_id.in_(entity_ids),
             BankTransaction.direction == "out",
-            BankTransaction.claim_status != "ignored",
+            BankTransaction.claim_status.notin_(("ignored", "claimed_transfer")),
         )
         .distinct()
     ).all()
@@ -641,7 +650,7 @@ def _load_payment_diagnosis_ctx(
         select(BankTransaction).where(
             BankTransaction.entity_id.in_(entity_ids),
             BankTransaction.direction == "out",
-            BankTransaction.claim_status != "ignored",
+            BankTransaction.claim_status.notin_(("ignored", "claimed_transfer")),
         )
     ).all()
     unlinked_by_entity: dict[int, list[BankTransaction]] = {}
@@ -1323,7 +1332,7 @@ def search_finance_candidates(
         q = select(BankTransaction).where(
             BankTransaction.entity_id == eid,
             BankTransaction.direction == "out",
-            BankTransaction.claim_status != "ignored",
+            BankTransaction.claim_status.notin_(("ignored", "claimed_transfer")),
         ).order_by(BankTransaction.id.desc())
         if kw:
             q = q.where(
@@ -1464,9 +1473,9 @@ def create_manual_finance_link(
     purchase_total = Decimal("0")
     source_used = Decimal("0")
     if payload.goods_receipt_id is not None:
-        receipt = db.get(GoodsReceipt, payload.goods_receipt_id)
-        if not receipt or receipt.purchase_source_id != source.id or receipt.entity_id != eid:
-            raise AppError("RECEIPT_MISMATCH", "入库单与本次采购来源不一致", status_code=409)
+        receipt = db.get(GoodsReceipt, payload.goods_receipt_id, with_for_update=True, populate_existing=True)
+        if not receipt or receipt.status == "reversed" or receipt.purchase_source_id != source.id or receipt.entity_id != eid:
+            raise AppError("RECEIPT_MISMATCH", "入库单已冲销或与本次采购来源不一致", status_code=409)
 
     if kind == "personal_advance":
         target = db.get(PersonalAdvance, tid, with_for_update=True, populate_existing=True)
@@ -1515,7 +1524,7 @@ def create_manual_finance_link(
                 linked_amt = precomputed_available
     elif kind == "bank_tx":
         target = db.get(BankTransaction, tid, with_for_update=True, populate_existing=True)
-        if not target or target.entity_id != eid or target.direction != "out":
+        if not target or target.entity_id != eid or target.direction != "out" or target.claim_status in {"ignored", "claimed_transfer"}:
             raise AppError("TARGET_NOT_FOUND", "银行付款流水不存在或不属于当前经营主体", status_code=404)
         if linked_amt is None:
             linked_amt = Decimal(target.amount)
@@ -1673,6 +1682,8 @@ def release_finance_link(
     actor: CurrentUser,
 ) -> None:
     _require_finance_write(actor)
+    if not reason.strip():
+        raise AppError("RELEASE_REASON_REQUIRED", "请填写解除关联原因", status_code=400)
     candidate = db.get(CoffeePurchaseFinanceLink, link_id)
     if candidate and candidate.purchase_source_id == source.id and candidate.link_kind == "invoice":
         from app.modules.business_bridge.router import lock_invoice_families
@@ -1684,6 +1695,7 @@ def release_finance_link(
             CoffeePurchaseFinanceLink.purchase_source_id == source.id,
         )
         .with_for_update()
+        .execution_options(populate_existing=True)
     ).scalar_one_or_none()
     if not lk:
         raise AppError("LINK_NOT_FOUND", "财务关联记录不存在", status_code=404)

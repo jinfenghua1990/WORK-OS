@@ -1150,7 +1150,7 @@ def reverse_journal_entry(
         from app.modules.treasury.models import BankTransaction
         if reversal_date < settlement.settlement_date:
             raise AppError("INVALID_REVERSAL_DATE", "冲销日期不能早于核销日", status_code=409)
-        tx = db.scalar(select(BankTransaction).where(BankTransaction.subledger_settlement_id == settlement.id).with_for_update())
+        tx = db.scalar(select(BankTransaction).where(BankTransaction.subledger_settlement_id == settlement.id).with_for_update().execution_options(populate_existing=True))
         if tx:
             ensure_period_open(db, tx.entity_id, tx.tx_date)
             approval = db.scalar(select(ApprovalRequest).where(
@@ -1162,7 +1162,7 @@ def reverse_journal_entry(
             tx.claim_status = "unclaimed"
             tx.accounting_mode = tx.subledger_settlement_id = tx.claimed_subledger_item_id = None
             tx.journal_entry_id = tx.claimed_by = tx.claimed_at = None
-        item = db.scalar(select(SubledgerItem).where(SubledgerItem.id == settlement.subledger_item_id).with_for_update())
+        item = db.scalar(select(SubledgerItem).where(SubledgerItem.id == settlement.subledger_item_id).with_for_update().execution_options(populate_existing=True))
         if not item or item.status == "cancelled" or item.settled_orig_amount < settlement.settled_orig_amount or item.settled_base_amount < settlement.book_base_amount:
             raise AppError("SETTLEMENT_MISMATCH", "已核销金额不符，请先核对往来余额", status_code=409)
         item.settled_orig_amount -= settlement.settled_orig_amount
@@ -1170,7 +1170,7 @@ def reverse_journal_entry(
         item.status = "partial" if item.settled_orig_amount else "open"
         _sync_employee_payment(db, item)
     origin_subledgers = db.execute(
-        select(SubledgerItem).where(SubledgerItem.journal_entry_id == orig.id).with_for_update()
+        select(SubledgerItem).where(SubledgerItem.journal_entry_id == orig.id).with_for_update().execution_options(populate_existing=True)
     ).scalars().all()
     for sl_item in origin_subledgers:
         if sl_item.status == "cancelled":
