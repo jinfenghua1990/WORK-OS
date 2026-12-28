@@ -214,6 +214,7 @@ def confirm(db,storage,batch_id,actor,*,commit=True):
     if errors: fail("；".join(errors[:10]))
     currencies=service._get_currency_map(db)
     import_context=(entity,currencies.get(entity.base_currency,2),currencies)
+    new_inputs = []
     created=0; duplicates=0
     # Blue first; a red invoice with explicit reference must resolve without over-reversal.
     for r in sorted(records,key=lambda r:r["is_red"]):
@@ -233,7 +234,12 @@ def confirm(db,storage,batch_id,actor,*,commit=True):
         if r.get("is_void"):
             inv.tax_status="void"
         inv.import_batch_id=batch.id;inv.source_system="invoice_register"
+        if direction == "input":
+            new_inputs.append(inv)
         created+=1
+    if new_inputs:
+        from app.modules.business_bridge.router import apply_supplier_rules
+        apply_supplier_rules(db, new_inputs, actor)
     # Confirmation can encounter invoices posted after this batch was previewed.
     outcomes = {r["invoice_no"]: r["status"] for r in records}
     for staged in db.scalars(select(ImportStagedRow).where(ImportStagedRow.batch_id == batch.id)):

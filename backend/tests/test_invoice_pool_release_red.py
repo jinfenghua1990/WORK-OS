@@ -544,3 +544,24 @@ def test_assign_and_claim_from_receipt(pool_client, monkeypatch, archived):
         with pool_client[1]() as db:
             from app.modules.treasury.models import Invoice
             assert db.get(Invoice, iid).business_line_id is None
+
+
+def test_supplier_rule_is_opt_in_exact_and_prospective(pool_client):
+    client, _ = pool_client
+    _login(client, "test_owner")
+    eid, lines, _ = _setup(client, secrets.token_hex(4))
+    q = {"entity_id": eid, "business_line_id": lines["coffee"]}
+    url = BASE + "/project/coffee-supplier-rule"
+    rule = {**q, "supplier": "样例往来"}
+    token = secrets.token_hex(5)
+    _invoice(client, eid, token + "old")
+    assert not client.get(url, params=rule).json()["enabled"]
+    assert client.put(url, json={**rule, "enabled": True}).is_success
+    assert client.get(url, params=rule).json()["enabled"]
+    assert not client.get(url, params={**rule, "supplier":"样例往来分公司"}).json()["enabled"]
+    iid = _invoice(client, eid, token + "new")
+    assert client.put(url, json={**rule, "enabled": False}).is_success
+    _invoice(client, eid, token + "later")
+    pool = _pool(client, q)
+    assert [row["invoice_id"] for row in pool] == [iid]
+    assert not pool[0]["coffee_purchase_links"]

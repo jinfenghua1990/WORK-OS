@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Alert, Button, Checkbox, Input, Modal, Space, Table, Tag, Tooltip, Typography } from "antd";
+import { Alert, Button, Checkbox, Popconfirm, Input, Modal, Space, Table, Tag, Tooltip, Typography } from "antd";
 import { apiFetch, notifyCoffeeInvoiceLinksChanged } from "../../shared/api/client";
 import { l1Api } from "../../shared/api/l1";
 import type { DirectGoodsReceiptDTO } from "../../shared/api/coffee";
@@ -105,6 +105,33 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved, 
   const [search, setSearch] = useState("");
   const suppliers = useMemo(() => Array.from(new Set(orders.map((o) => o.supplier).filter(Boolean))), [orders]);
   const supplier = suppliers.length === 1 ? suppliers[0] : "";
+  const [ruleEnabled, setRuleEnabled] = useState<boolean>();
+  const [ruleBusy, setRuleBusy] = useState(false);
+  const [ruleError, setRuleError] = useState("");
+  useEffect(() => {
+    let current = true;
+    setRuleEnabled(undefined);
+    setRuleError("");
+    if (!canAssign || !supplier || !line || !entityId) return;
+    const params = new URLSearchParams({entity_id: String(entityId), business_line_id: String(line), supplier});
+    apiFetch<{enabled:boolean}>(root + "/coffee-supplier-rule?" + params)
+      .then(r => { if (current) setRuleEnabled(r.enabled); })
+      .catch(e => { if (current) setRuleError(msg(e)); });
+    return () => { current = false; };
+  }, [canAssign, supplier, line, entityId]);
+
+  async function toggleRule() {
+    if (ruleBusy || ruleEnabled === undefined || !line) return;
+    setRuleBusy(true);
+    setRuleError("");
+    try {
+      const result = await apiFetch<{enabled:boolean}>(root + "/coffee-supplier-rule", {
+        method: "PUT", body: JSON.stringify({entity_id: entityId, business_line_id: line, supplier, enabled: !ruleEnabled}),
+      });
+      setRuleEnabled(result.enabled);
+    } catch (e) { setRuleError(msg(e)); }
+    finally { setRuleBusy(false); }
+  }
   const [onlySupplier, setOnlySupplier] = useState<boolean>(Boolean(supplier));
   const [fallbackNotice, setFallbackNotice] = useState("");
   const [loading, setLoading] = useState(true);
@@ -418,6 +445,16 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved, 
         description={<div>{results.map((r, index) => <div key={index}>{r.orderNo} ← {r.invoiceNo}：{r.message}</div>)}</div>} />}
       {rows.some(r => r.assignment) && <Alert type="info" showIcon
         message="勾选蓝票后核对分摊金额，点击确认关联时再保存归属。红票可查看原票号码，不单独计入采购金额。" />}
+      {canAssign && supplier && ruleEnabled !== undefined && <Space wrap>
+        <Tag color={ruleEnabled ? "green" : "default"}>{ruleEnabled ? "自动归属已开启" : "自动归属未开启"}</Tag>
+        <span>{supplier} → 咖啡项目</span>
+        <Popconfirm title={ruleEnabled ? "停用该供应商的自动归属？" : "后续同名供应商的进项蓝票自动归属咖啡项目？"}
+          description="仅对本公司后续新票生效，已有发票不变。采购订单仍需手动选择。"
+          onConfirm={toggleRule} okText="确认" cancelText="取消">
+          <Button size="small" loading={ruleBusy} disabled={saving}>{ruleEnabled ? "停用自动归属" : "开启自动归属"}</Button>
+        </Popconfirm>
+      </Space>}
+      {ruleError && <Alert type="warning" message={"供应商规则：" + ruleError} />}
       {fallbackNotice && <Alert type="warning" showIcon message={fallbackNotice} />}
       {error && <Alert type="error" showIcon message={error} />}
       {hasRemaining && <>

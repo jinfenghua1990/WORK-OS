@@ -1,9 +1,11 @@
 """PostgreSQL integration (run only with isolated workos_v2_test database)."""
 import secrets
+import pytest
 from test_stage2_l2 import stage2_client, _login
 from test_invoice_workbook import workbook
 
-def test_invoice_two_sheet_import_and_idempotency(stage2_client):
+@pytest.mark.parametrize("auto", [False, True])
+def test_invoice_two_sheet_import_and_idempotency(stage2_client, auto):
     client, _ = stage2_client
     _login(client,"jinfenghua")
     suffix=secrets.token_hex(3).upper()
@@ -12,6 +14,11 @@ def test_invoice_two_sheet_import_and_idempotency(stage2_client):
     ent=client.post("/api/v1/foundation/entities",json={"code":f"INV{suffix}","name":company,"tax_id":tax_id,"taxpayer_type":"general","base_currency":"CNY"})
     assert ent.status_code==201,ent.text
     entity=ent.json()["id"]
+    if auto:
+        coffee = next(x["id"] for x in client.get("/api/v1/foundation/business-lines").json() if x["code"] == "coffee")
+        rule = client.put("/api/v1/business-bridge/project/coffee-supplier-rule", json={
+            "entity_id": entity, "business_line_id": coffee, "supplier": "供应商", "enabled": True})
+        assert rule.is_success, rule.text
     for direction in ("input","output"):
         content=workbook(direction,number=f"2026{suffix}123",entity_name=company,entity_tax_id=tax_id)
         def upload():
@@ -30,7 +37,7 @@ def test_invoice_two_sheet_import_and_idempotency(stage2_client):
         assert confirm.status_code==200,confirm.text
         assert confirm.json()["created"]==1
         listing=client.get(f"/api/v1/treasury/invoice-register/{direction}",params={"entity_id":entity}).json()
-        assert listing["total"]==1 and listing["unassigned"]==1
+        assert listing["total"]==1 and listing["unassigned"] == (0 if auto and direction == "input" else 1)
         assert len(listing["items"][0]["lines"])==2
         assert listing["items"][0]["total_amount"]=="219.00"
         replay=client.post(f"/api/v1/treasury/invoice-import/{draft['batch_id']}/confirm")

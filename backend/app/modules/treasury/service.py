@@ -1532,6 +1532,9 @@ def create_invoice(
         ip_address=actor.ip_address,
         flush=import_context is None,
     )
+    if import_context is None and direction == "input":
+        from app.modules.business_bridge.router import apply_supplier_rules
+        apply_supplier_rules(db, [inv], actor)
     if commit:
         db.commit()
         db.refresh(inv)

@@ -545,7 +545,7 @@ def assign(invoice_id:int,p:Assign,db:Session=Depends(get_db),u:CurrentUser=Depe
     return result
 
 
-def replace_allocations(db, inv, p, u):
+def replace_allocations(db, inv, p, u, *, match_purchase=True):
     """All finance ownership entrypoints call this in their ONE transaction."""
     guard(db,inv,p.version)
     if not p.reason.strip():fail("REASON","请填写变更原因",422)
@@ -584,7 +584,7 @@ def replace_allocations(db, inv, p, u):
     bump(db,inv.id,p.version)
     audit(db,u,"invoice.allocate",inv.id,{"allocations":old},
         {"allocations":data,"reason":p.reason,"red_inherited_claims":inherited})
-    if new_coffee and inv.direction == "input" and not inv.is_red and inv.tax_status != "void":
+    if match_purchase and new_coffee and inv.direction == "input" and not inv.is_red and inv.tax_status != "void":
         from app.core.finance_hooks import emit_finance_evidence
         emit_finance_evidence(
             db,
@@ -803,6 +803,82 @@ def list_coffee_claim_sources(entity_id:int,business_line_id:int,search:str=Quer
     return [{"id":p.id,"order_no":p.platform_order_no,"platform_code":p.platform_code,
         "supplier_name":p.supplier_name,"paid_amount":str(p.paid_amount) if p.paid_amount is not None else None}
         for p in db.scalars(q.order_by(PurchaseSource.id.desc()).limit(80)).all()]
+
+
+class CoffeeSupplierRule(BaseModel):
+    entity_id: int
+    business_line_id: int
+    supplier: str = Field(min_length=1, max_length=255)
+    enabled: bool
+
+
+def _supplier_key(entity_id, supplier):
+    from hashlib import sha256
+    return sha256(f"{entity_id}:{supplier.strip()}".encode()).hexdigest()
+
+
+def _supplier_rules(db, keys):
+    # The latest explicit enable/disable event is authoritative across workers.
+    from app.modules.foundation.models import AuditLog
+    events = db.execute(select(AuditLog.resource_id, AuditLog.after_snapshot).where(
+        AuditLog.resource_type == "coffee_supplier_rule", AuditLog.resource_id.in_(keys),
+        AuditLog.action == "coffee.supplier_rule.set").order_by(AuditLog.id))
+    return {key: event for key, event in events}
+
+
+@router.get("/project/coffee-supplier-rule")
+def supplier_rule(entity_id: int, business_line_id: int, supplier: str,
+                  db: Session = Depends(get_db), u: CurrentUser = Depends(require_roles(*FINANCE))):
+    check_scope(db, u, entity_id, business_line_id, True)
+    key = _supplier_key(entity_id, supplier)
+    rule = _supplier_rules(db, [key]).get(key, {})
+    return {"enabled": bool(rule.get("enabled") and rule.get("business_line_id") == business_line_id)}
+
+
+@router.put("/project/coffee-supplier-rule")
+def set_supplier_rule(p: CoffeeSupplierRule, db: Session = Depends(get_db),
+                      u: CurrentUser = Depends(require_roles(*FINANCE))):
+    check_scope(db, u, p.entity_id, p.business_line_id, True)
+    p.supplier = p.supplier.strip()
+    if not p.supplier or active_line(db, p.business_line_id).code != "coffee":
+        fail("INVALID_RULE", "请选择咖啡项目和完整供应商名称", 422)
+    key = _supplier_key(p.entity_id, p.supplier)
+    db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended("coffee-rule:" + key, 0))))
+    previous = _supplier_rules(db, [key]).get(key)
+    if previous != p.model_dump():
+        write_audit_log(db, actor_user_id=u.id, actor_username=u.username,
+            action="coffee.supplier_rule.set", resource_type="coffee_supplier_rule", resource_id=key,
+            before_snapshot=previous, after_snapshot=p.model_dump(), ip_address=u.ip_address)
+    db.commit()
+    return {"enabled": p.enabled}
+
+
+def apply_supplier_rules(db, invoices, actor):
+    from app.modules.ledger.archive_cutover import START, enabled
+    eligible = [i for i in invoices if i.direction == "input" and not i.is_red and i.tax_status != "void"
+                and i.currency_code == "CNY" and i.total_amount > 0 and i.counterparty_name
+                and not i.business_line_id and not i.project_id and not i.journal_entry_id]
+    if not eligible:
+        return
+    rules = _supplier_rules(db, {_supplier_key(i.entity_id, i.counterparty_name) for i in eligible})
+    for inv in eligible:
+        rule = rules.get(_supplier_key(inv.entity_id, inv.counterparty_name))
+        if not rule or not rule["enabled"] or rule["supplier"] != inv.counterparty_name.strip():
+            continue
+        line = db.get(BusinessLine, rule["business_line_id"])
+        if not line or not line.is_active or line.code != "coffee":
+            continue
+        if inv.period_ym < START and enabled(db, inv.entity_id):
+            continue
+        if allocations(db, inv.id) or version(db, inv.id):
+            continue
+        try:
+            with db.begin_nested():
+                replace_allocations(db, inv, Assign(version=0, reason="供应商自动归属：" + rule["supplier"],
+                    splits=[Split(business_line_id=line.id, net=inv.amount_excl_tax, tax=inv.tax_amount)]),
+                    actor, match_purchase=False)
+        except AppError as err:
+            audit(db, actor, "invoice.supplier_rule_skip", inv.id, {}, {"reason": err.code})
 
 
 class CoffeePurchaseClaim(BaseModel):
