@@ -146,3 +146,50 @@ def test_serialize_invoices_resolves_archived_single_allocation_business_line():
     assert len(result) == 1
     assert result[0].business_line_id == 4
     assert inv.business_line_id is None
+
+
+def test_blue_invoice_attribution_propagates_to_linked_unassigned_red(monkeypatch):
+    blue = _invoice(id=155, is_red=False, business_line_id=None)
+    red = _invoice(
+        id=154,
+        is_red=True,
+        original_invoice_id=155,
+        original_invoice_no="24442000000074405338",
+        amount_excl_tax=Decimal("-100.00"),
+        tax_amount=Decimal("-13.00"),
+        total_amount=Decimal("-113.00"),
+        business_line_id=None,
+    )
+    db = MagicMock()
+    db.scalars.side_effect = [
+        MagicMock(all=MagicMock(return_value=[])),     # coffee_lines for blue
+        MagicMock(all=MagicMock(return_value=[red])),  # linked_reds for blue
+        MagicMock(all=MagicMock(return_value=[])),     # coffee_lines for red
+    ]
+    monkeypatch.setattr("app.modules.ledger.archive_cutover.START", "2026-10")
+    monkeypatch.setattr("app.modules.ledger.archive_cutover.enabled", lambda _db, eid: eid == 1)
+
+    alloc_state = {155: [], 154: []}
+    def fake_allocs(_db, iid):
+        return list(alloc_state[iid])
+
+    audited = []
+    def fake_audit(_db, _u, action, iid, _before, after):
+        audited.append((iid, action, after))
+        alloc_state[iid] = [{"business_line_id": after["allocations"][0]["business_line_id"]}]
+
+    with (
+        patch.object(bridge, "version", return_value=0),
+        patch("app.modules.ledger.historical_subject_snapshot.guard_posted_invoice_refs"),
+        patch.object(bridge, "active_line", return_value=SimpleNamespace(id=4, code="shared", is_active=True)),
+        patch.object(bridge, "allocations", side_effect=fake_allocs),
+        patch.object(bridge, "guard_reimbursement"),
+        patch.object(bridge, "classifications", return_value=[]),
+        patch.object(bridge, "inherit_red_claims", return_value=[]),
+        patch.object(bridge, "bump"),
+        patch.object(bridge, "audit", side_effect=fake_audit),
+    ):
+        bridge.assign_whole_invoice(db, blue, 4, _actor(), manual=True)
+
+    assert [row[0] for row in audited] == [155, 154]
+    assert audited[1][2]["reason"] == "红票自动跟随原蓝票归属"

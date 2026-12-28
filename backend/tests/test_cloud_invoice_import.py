@@ -217,3 +217,66 @@ def test_classify_raw_invoices_tracks_latest_issue_and_entry_dates():
     assert res["latest_entry_date"] == "2026-12-18"
     assert res["summary"]["new"] == 1
     assert res["summary"]["review"] == 1
+
+
+def test_restore_cloud_offsets_links_unique_six_month_match_and_skips_ambiguous(monkeypatch):
+    from datetime import date
+    from decimal import Decimal
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    red = SimpleNamespace(
+        id=132,
+        entity_id=1,
+        direction="input",
+        invoice_no="09867375",
+        issue_date=date(2023, 12, 18),
+        counterparty_name="北京京东金禾贸易有限公司",
+        currency_code="CNY",
+        amount_excl_tax=Decimal("-5157.96"),
+        tax_amount=Decimal("-670.54"),
+        total_amount=Decimal("-5828.50"),
+        original_invoice_id=None,
+        original_invoice_no=None,
+        remark="开具红字增值税专用发票信息表编号1102242312077169",
+    )
+    blue = SimpleNamespace(
+        id=608,
+        entity_id=1,
+        direction="input",
+        invoice_no="09866134",
+        invoice_code="1100232130",
+        issue_date=date(2023, 11, 12),
+        counterparty_name="北京京东金禾贸易有限公司",
+        currency_code="CNY",
+        amount_excl_tax=Decimal("5157.96"),
+        tax_amount=Decimal("670.54"),
+        total_amount=Decimal("5828.50"),
+    )
+    audits = []
+    monkeypatch.setattr(
+        "app.modules.foundation.service.write_audit_log",
+        lambda db, **kw: audits.append(kw),
+    )
+
+    # 1. Ambiguous (2 same-amount blues within 6 months) -> must NOT auto-link
+    db_amb = MagicMock()
+    db_amb.scalars.side_effect = [
+        MagicMock(all=MagicMock(return_value=[red])),
+        MagicMock(all=MagicMock(return_value=[blue, SimpleNamespace(**{**blue.__dict__, "id": 609, "invoice_no": "09866135"})])),
+    ]
+    db_amb.scalar.return_value = None
+    assert importer.restore_cloud_offsets(db_amb, 1, "input", SimpleNamespace(id=1, username="owner", ip_address="127.0.0.1")) == 0
+    assert red.original_invoice_id is None
+
+    # 2. Unique 6-month match -> auto-links and writes audit log
+    db_uniq = MagicMock()
+    db_uniq.scalars.side_effect = [
+        MagicMock(all=MagicMock(return_value=[red])),
+        MagicMock(all=MagicMock(return_value=[blue])),
+    ]
+    db_uniq.scalar.return_value = None
+    assert importer.restore_cloud_offsets(db_uniq, 1, "input", SimpleNamespace(id=1, username="owner", ip_address="127.0.0.1")) == 1
+    assert red.original_invoice_id == 608
+    assert red.original_invoice_no == "09866134"
+    assert len(audits) == 1 and audits[0]["after_snapshot"]["reason"] == "同抬头同额6个月内唯一蓝票自动关联"

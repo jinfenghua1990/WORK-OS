@@ -132,7 +132,8 @@ def invoice_remark(snapshot, fallback):
 
 
 def restore_cloud_offsets(db, entity_id, direction, actor):
-    """Only explicit original numbers, never a match based on amount alone."""
+    """Link red invoices by explicit remark number first, then unique 6-month same-party same-amount match."""
+    from datetime import timedelta
     from app.modules.treasury.invoice_anomalies import extract_original_ref
     from app.modules.foundation.service import write_audit_log
     from sqlalchemy import func
@@ -144,14 +145,56 @@ def restore_cloud_offsets(db, entity_id, direction, actor):
     count = 0
     for red in reds:
         code, number = extract_original_ref(red.remark)
-        if not number or (red.original_invoice_no and red.original_invoice_no != number):
+        party = (red.counterparty_name or "").strip()
+        if not party:
             continue
-        blue = db.scalar(select(Invoice).where(
-            Invoice.entity_id == entity_id, Invoice.direction == direction, Invoice.invoice_no == number,
-            Invoice.is_red.is_(False), Invoice.tax_status != "void").with_for_update())
-        if not blue or (code and code != blue.invoice_code) or blue.issue_date > red.issue_date:
-            continue
-        if not red.counterparty_name.strip() or red.counterparty_name.strip() != blue.counterparty_name.strip() or red.currency_code != blue.currency_code:
+        blue = None
+        reason = ""
+        if number:
+            if red.original_invoice_no and red.original_invoice_no != number:
+                continue
+            cand = db.scalar(select(Invoice).where(
+                Invoice.entity_id == entity_id, Invoice.direction == direction, Invoice.invoice_no == number,
+                Invoice.is_red.is_(False), Invoice.tax_status != "void").with_for_update())
+            if cand and (not code or code == cand.invoice_code) and cand.issue_date <= red.issue_date:
+                if (cand.counterparty_name or "").strip() == party and red.currency_code == cand.currency_code:
+                    blue = cand
+                    reason = "柠檬云原备注明确指定原蓝票"
+        elif not red.original_invoice_no:
+            earliest = red.issue_date - timedelta(days=183)
+            candidates = db.scalars(
+                select(Invoice)
+                .where(
+                    Invoice.entity_id == entity_id,
+                    Invoice.direction == direction,
+                    Invoice.is_red.is_(False),
+                    Invoice.tax_status != "void",
+                    Invoice.currency_code == red.currency_code,
+                    func.trim(Invoice.counterparty_name) == party,
+                    Invoice.issue_date >= earliest,
+                    Invoice.issue_date <= red.issue_date,
+                    Invoice.total_amount == -red.total_amount,
+                    Invoice.tax_amount == -red.tax_amount,
+                    Invoice.amount_excl_tax == -red.amount_excl_tax,
+                )
+                .order_by(Invoice.id)
+                .with_for_update()
+            ).all()
+            unclaimed_blues = [
+                cand for cand in candidates
+                if not db.scalar(
+                    select(Invoice.id).where(
+                        Invoice.original_invoice_id == cand.id,
+                        Invoice.is_red.is_(True),
+                        Invoice.tax_status != "void",
+                    ).limit(1)
+                )
+            ]
+            if len(unclaimed_blues) == 1:
+                blue = unclaimed_blues[0]
+                number = blue.invoice_no
+                reason = "同抬头同额6个月内唯一蓝票自动关联"
+        if not blue:
             continue
         used = db.scalar(select(func.sum(Invoice.total_amount)).where(
             Invoice.original_invoice_id == blue.id, Invoice.is_red.is_(True), Invoice.tax_status != "void")) or 0
@@ -164,7 +207,7 @@ def restore_cloud_offsets(db, entity_id, direction, actor):
             action="invoice.link_original", resource_type="invoice", resource_id=red.id,
             before_snapshot={"original_invoice_no":old,"original_invoice_id":None},
             after_snapshot={"original_invoice_no":number,"original_invoice_id":blue.id,
-                            "reason":"柠檬云原备注明确指定原蓝票"}, ip_address=actor.ip_address, flush=False)
+                            "reason":reason}, ip_address=actor.ip_address, flush=False)
         count += 1
     return count
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Alert, Button, Card, Col, Input, Row, Select, Space, Statistic, Table } from "antd";
 import { apiFetch } from "../../shared/api/client";
 import { l1Api, type EntityItem } from "../../shared/api/l1";
@@ -38,6 +38,7 @@ export default function YctInventorySummaryPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string>();
   const [data, setData] = useState<SummaryResponse>();
+  const reqSeq = useRef(0);
 
   useEffect(() => {
     let active = true;
@@ -58,8 +59,10 @@ export default function YctInventorySummaryPage() {
   }, []);
 
   const load = useCallback(async () => {
+    const seq = ++reqSeq.current;
     setLoading(true);
     setError(undefined);
+    setData(undefined);
     try {
       const qs = new URLSearchParams();
       if (entityId) qs.set("entity_id", String(entityId));
@@ -67,11 +70,18 @@ export default function YctInventorySummaryPage() {
       const res = await apiFetch<SummaryResponse>(
         `/api/v1/coffee/inventory-summary${qs.toString() ? `?${qs.toString()}` : ""}`
       );
-      setData(res);
+      if (reqSeq.current === seq) {
+        setData(res);
+      }
     } catch (e) {
-      setError(e instanceof Error ? e.message : "加载进销存汇总失败");
+      if (reqSeq.current === seq) {
+        setData(undefined);
+        setError(e instanceof Error ? e.message : "加载进销存汇总失败");
+      }
     } finally {
-      setLoading(false);
+      if (reqSeq.current === seq) {
+        setLoading(false);
+      }
     }
   }, [entityId, periodYm]);
 

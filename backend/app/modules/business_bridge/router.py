@@ -625,6 +625,39 @@ def replace_allocations(db, inv, p, u, *, match_purchase=True, manual=False):
             records=[{"text": inv.remark or "", "amount": inv.total_amount, "date": inv.issue_date, "invoice_id": inv.id}],
             actor_id=u.id,
         )
+    if not inv.is_red and mirror is not None:
+        linked_reds = db.scalars(
+            select(Invoice)
+            .where(
+                Invoice.entity_id == inv.entity_id,
+                Invoice.direction == inv.direction,
+                Invoice.original_invoice_id == inv.id,
+                Invoice.is_red.is_(True),
+                Invoice.tax_status != "void",
+                Invoice.journal_entry_id.is_(None),
+            )
+            .order_by(Invoice.id)
+            .with_for_update()
+        ).all()
+        for red in linked_reds:
+            if red.business_line_id is not None or allocations(db, red.id):
+                continue
+            try:
+                with db.begin_nested():
+                    replace_allocations(
+                        db,
+                        red,
+                        Assign(
+                            version=version(db, red.id),
+                            reason="红票自动跟随原蓝票归属",
+                            splits=[Split(business_line_id=mirror, net=red.amount_excl_tax, tax=red.tax_amount)],
+                        ),
+                        u,
+                        match_purchase=False,
+                        manual=manual,
+                    )
+            except AppError:
+                continue
 
 
 def assign_whole_invoice(db, inv, line_id, u, *, manual=False):
