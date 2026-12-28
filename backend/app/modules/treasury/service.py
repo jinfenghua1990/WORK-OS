@@ -1846,7 +1846,7 @@ def batch_update_invoice_business_line(
 
     updated: list[Invoice] = []
     skipped: list[dict[str, Any]] = []
-    for inv in rows:
+    for inv in sorted(rows, key=lambda r: (bool(r.is_red), r.id)):
         if inv.tax_status == "void":
             skipped.append({"id": inv.id, "invoice_no": inv.invoice_no, "reason": "VOID_INVOICE"})
             continue

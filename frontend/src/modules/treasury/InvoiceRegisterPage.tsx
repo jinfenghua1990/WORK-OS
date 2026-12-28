@@ -173,6 +173,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
   const historicalSelectedCount=selectedInvoices.filter(row=>row.entity_id===1&&row.period_ym<"2026-10").length;
   const [releaseInvoices,setReleaseInvoices]=useState<InvoiceDTO[]|null>(null);
   const editableIds=eligibleInvoiceIds(selectedIds,[],selectedInvoices);
+  const assignableIds=selectedInvoices.filter(r=>r.tax_status!=="void"&&(!r.journal_entry_id||r.archive_readonly)).map(r=>r.id);
   function setSelectedIds(ids:number[]){
     if(ids.length>500){onNotify("每次最多选择 500 张发票，请先减少勾选");return;}
     setPriorRows(selectedRows(ids,priorRows,data.items));
@@ -211,7 +212,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
     }
     setBatchBusy(true);setBatchError("");
     try{
-      const targetIds=batchClear?selectedIds:editableIds;
+      const targetIds=batchClear?selectedIds:assignableIds;
       if(targetIds.length===0)return;
       const result=await l3Api.batchUpdateInvoiceBusinessLine(targetIds,batchClear?null:(batchLineId??null));
       setBatchResult({updated:result.updated_count,skipped:result.skipped});
@@ -488,7 +489,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
           <Tag color="blue" style={{marginInlineEnd:0}}>共 {data.scope_total}</Tag>
           <Tag color={data.unassigned?"red":"green"} style={{marginInlineEnd:0}}>未 {data.unassigned}</Tag>
           <Tag color="green" style={{marginInlineEnd:0}}>已 {data.scope_total-data.unassigned}</Tag>
-          {canWrite&&<Tag color={selectedIds.length?"blue":"default"} style={{marginInlineEnd:0}}>选 {selectedIds.length}{editableIds.length!==selectedIds.length?"（可归属 "+editableIds.length+"）":""}</Tag>}
+          {canWrite&&<Tag color={selectedIds.length?"blue":"default"} style={{marginInlineEnd:0}}>选 {selectedIds.length}{assignableIds.length!==selectedIds.length?"（可归属 "+assignableIds.length+"）":""}</Tag>}
         </Space>}
       </div>
       <div className="wos-header-actions">
@@ -529,7 +530,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
             onChange={v=>{setBatchLineId(v);setBatchClear(false)}}
           />
           <AccountChoice batch kind="invoice" ids={editableIds} excluded={selectedIds.length-editableIds.length} options={accountOptions} notify={onNotify} refresh={()=>{setSelectedIds([]);setReload(n=>n+1)}}/>
-          <Button type="primary" disabled={editableIds.length===0||batchClear||!batchLineId} onClick={()=>{setBatchError("");setBatchOpen(true)}}>批量归属{editableIds.length>0?"（"+editableIds.length+"）":""}</Button>
+          <Button type="primary" disabled={assignableIds.length===0||batchClear||!batchLineId} onClick={()=>{setBatchError("");setBatchOpen(true)}}>批量归属{assignableIds.length>0?"（"+assignableIds.length+"）":""}</Button>
           <Button danger disabled={selectedIds.length===0} onClick={()=>{setBatchClear(true);setBatchLineId(undefined);setBatchError("");setBatchOpen(true)}}>清除</Button>
           {direction==="input" && currentUser.roles.some(role=>["owner","finance_approver","finance_clerk"].includes(role)) && <Button danger disabled={!selectedInvoices.some(row=>row.coffee_order_links?.length)} onClick={()=>setReleaseInvoices(selectedInvoices.filter(row=>row.coffee_order_links?.length))}>批量取消订单关联</Button>}
           <Button onClick={selectPageRows} disabled={!data.items.some(r=>(!r.journal_entry_id||r.archive_readonly)&&r.tax_status!=="void")}>全选本页</Button>
@@ -687,7 +688,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
             }}]:[]),
           {key:"business",title:"所属业务",width:columnWidths.business,ellipsis:true,render:(_,r)=>(r.allocation_count??0)>1?`已拆分 ${r.allocation_count} 项`:businessName(r.business_line_id)},
           {title:"操作",width:direction==="output"&&showRedRushAction?155:92,render:(_,r)=><Space size={0}>
-            <Button size="small" type="link" onClick={()=>selectInvoice(r,true)}>{(r.journal_entry_id&&!r.archive_readonly)||!canWrite||r.tax_status==="void"?"查看":r.is_red?((r.allocation_status==="unassigned"||r.business_line_id===null)?"补归属":r.archive_readonly?"调整":"查看"):"处理"}</Button>
+            <Button size="small" type="link" onClick={()=>selectInvoice(r,true)}>{(r.journal_entry_id&&!r.archive_readonly)||!canWrite||r.tax_status==="void"?"查看":r.is_red?((r.allocation_status==="unassigned"||r.business_line_id===null)?"补归属":"调整"):"处理"}</Button>
             {direction==="output"&&showRedRushAction&&!r.is_red&&r.tax_status!=="void"&&(
               <Tooltip title="复制原发票号码并打开柠檬云去红冲（Skill 暂未开放红冲接口）">
                 <Button size="small" type="link" danger onClick={()=>void copyAndOpenLemonRedRush(r.invoice_no,onNotify)}>去红冲</Button>
@@ -806,10 +807,10 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
       ]}/>
     </Modal>
     <Modal open={batchOpen} title={batchClear?"批量清除归属":"批量设置归属"} onCancel={()=>{if(!batchBusy){setBatchOpen(false);setBatchClear(false)}}} onOk={()=>void submitBatch()} okText="确认执行" cancelText="取消" confirmLoading={batchBusy} okButtonProps={{danger:batchClear}} maskClosable={!batchBusy} closable={!batchBusy}>
-      <Alert type={batchClear?"warning":"info"} showIcon message={batchClear?`将把已选 ${selectedIds.length} 张发票的归属清空为「未归属」。`:`将把 ${editableIds.length} 张可处理发票的归属设置为「${businessName(batchLineId??null)}」${selectedIds.length>editableIds.length?"，另有 "+(selectedIds.length-editableIds.length)+" 张因状态不符而跳过":""}。`}/>
+      <Alert type={batchClear?"warning":"info"} showIcon message={batchClear?`将把已选 ${selectedIds.length} 张发票的归属清空为「未归属」。`:`将把 ${assignableIds.length} 张可处理发票的归属设置为「${businessName(batchLineId??null)}」${selectedIds.length>assignableIds.length?"，另有 "+(selectedIds.length-assignableIds.length)+" 张因状态不符而跳过":""}。`}/>
       <div style={{marginTop:12,fontSize:13,color:"#595959"}}>
         <div>· 每张发票写入一条审计日志，整批在同一个事务内提交，失败则全部不生效。</div>
-        <div>· 红冲、作废及已关联凭证的发票不会批量设置归属。</div>
+        <div>· 作废及已关联正式凭证的发票不会批量设置归属（红冲发票支持一并设置归属）。</div>
         <div>· 此操作同步业务发票池，不产生过账或核销。</div>
       </div>
       {historicalSelectedCount>0&&<Alert style={{marginTop:12}} type="warning" showIcon

@@ -87,7 +87,7 @@ export function InvoiceProcessingPanel({direction="input",unified=false,initialR
   const selectedLine=lines.find(l=>l.id===line);
   const locked=!canWrite||!detail||!!register?.journal_entry_id||!!detail.journal_entry_id||detail.tax_status==="void"||detail.is_red||!!detail.archive_readonly;
   const archiveEdit=!!(canWrite&&detail?.archive_readonly&&detail.tax_status!=="void");
-  const ownerOnly=archiveEdit||!!(canWrite&&detail?.is_red&&detail.can_add_owner&&detail.tax_status!=="void"&&!register?.journal_entry_id&&!detail.journal_entry_id);
+  const ownerOnly=archiveEdit||!!(canWrite&&detail?.is_red&&detail.tax_status!=="void"&&!register?.journal_entry_id&&!detail.journal_entry_id);
   const subjectLocked=locked&&!archiveEdit;
   const split=(detail?.allocations.length??0)>1;
   const suggestions=[detail?.item_summary, input?"采购包装材料":"商品销售",...(input?["ERP 软件服务费","平台服务费","会务项目差旅费","采购商品"]:["会务服务收入","平台合作收入"])].filter((s):s is string=>!!s);

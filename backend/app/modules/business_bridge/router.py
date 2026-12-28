@@ -640,7 +640,8 @@ def replace_allocations(db, inv, p, u, *, match_purchase=True, manual=False):
             .with_for_update()
         ).all()
         for red in linked_reds:
-            if red.business_line_id is not None or allocations(db, red.id):
+            red_allocs = allocations(db, red.id)
+            if len(red_allocs) > 1 or any(classifications(db, a["id"]) for a in red_allocs):
                 continue
             try:
                 with db.begin_nested():
