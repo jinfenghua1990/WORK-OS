@@ -21,6 +21,22 @@ def test_normalize_snapshot():
     assert encoded(result) == encoded(result)
 
 
+def test_cloud_note_preserves_explicit_original_reference_without_linking():
+    from app.modules.treasury.invoice_anomalies import extract_original_ref
+    header, lines = sample()
+    note = "被红冲蓝字数电发票号码: 25319166100001778795"
+    header["备注"] = note
+    result = normalize(1, "input", 58, "12345678", header, lines)
+    assert result["source_remark"] == note
+    assert extract_original_ref(importer.invoice_remark(result, "fallback")) == (None, "25319166100001778795")
+    assert "original_invoice_id" not in result
+    long_note = note + "x" * 1000
+    header["备注"] = long_note
+    result = normalize(1, "input", 58, "12345678", header, lines)
+    assert result["source_remark"] == long_note
+    assert importer.invoice_remark(result, "fallback") == "fallback"
+
+
 def test_reject_mismatch_and_void_and_allow_red_flushed_blue():
     h, lines = sample()
     lines[0]["税额"] = "12.00"

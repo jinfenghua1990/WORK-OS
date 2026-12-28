@@ -145,6 +145,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
   const [selectedIds,storeSelectedIds]=useState<number[]>([]);
   const [priorRows,setPriorRows]=useState<InvoiceDTO[]>([]);
   const selectedInvoices=selectedRows(selectedIds,priorRows,data.items);
+  const historicalSelectedCount=selectedInvoices.filter(row=>row.entity_id===1&&row.period_ym<"2026-10").length;
   const [releaseInvoices,setReleaseInvoices]=useState<InvoiceDTO[]|null>(null);
   const editableIds=eligibleInvoiceIds(selectedIds,[],selectedInvoices);
   function setSelectedIds(ids:number[]){
@@ -781,6 +782,9 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
         <div>· 红冲、作废及已关联凭证的发票不会批量设置归属。</div>
         <div>· 此操作同步业务发票池，不产生过账或核销。</div>
       </div>
+      {historicalSelectedCount>0&&<Alert style={{marginTop:12}} type="warning" showIcon
+        message={`所选包含 ${historicalSelectedCount} 张 2026年10月前的历史发票`}
+        description="此操作只在 WORK-OS 维护补充归属，不会写入柠檬云或生成凭证。历史发票仅允许首次补充归属；已有归属的历史发票不能覆盖或清除。"/>}
       {batchError&&<Alert style={{marginTop:12}} type="error" showIcon message={batchError}/>}
     </Modal>
   </div>;

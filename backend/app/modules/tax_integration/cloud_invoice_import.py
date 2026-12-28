@@ -110,14 +110,25 @@ def normalize(entity_id, direction, period_id, number, header, entries):
             for key, has_neg in bucket_has_neg.items():
                 if has_neg and (not bucket_has_pos[key] or bucket_net[key] < 0 or bucket_tax[key] < 0):
                     invalid("蓝字发票负数折扣行无法与同税率正数明细对应，请人工核对")
-    return {"source": "ningmengyun_acc_snapshot", "entity_id": entity_id, "direction": direction,
+    snapshot = {"source": "ningmengyun_acc_snapshot", "entity_id": entity_id, "direction": direction,
             "period_id": period_id, "invoice_no": number, "invoice_code": str(header.get("发票代码") or ""),
             "invoice_type": str(header["发票种类"]), "issue_date": issued,
             "counterparty_name": str(partner), "is_red": is_red, "lines": lines, "total": str(net + tax)}
+    # Keep the provider's unmodified note as source evidence, including any
+    # explicitly stated blue-invoice reference. Never infer a link from amount.
+    if header.get("备注"):
+        snapshot["source_remark"] = str(header["备注"])
+    return snapshot
 
 
 def encoded(snapshot):
     return json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def invoice_remark(snapshot, fallback):
+    """Use the full note only if the invoice field accepts it; the snapshot keeps the full source."""
+    note = snapshot.get("source_remark") or ""
+    return note if len(note) <= 1000 and note else fallback
 
 
 def same_invoice_lines(snapshot_lines, local_lines):
@@ -158,7 +169,7 @@ def confirm(db, storage, entity, direction, period_id, number, digest, actor):
         is_red=snapshot["is_red"],
         issue_date=snapshot["issue_date"], counterparty_name=snapshot["counterparty_name"],
         currency_code="CNY", exchange_rate="1", lines=snapshot["lines"],
-        remark="柠檬云财务数据导入，原始发票文件待补充")
+        remark=invoice_remark(snapshot, "柠檬云财务数据导入，原始发票文件待补充"))
     invoice = treasury.create_invoice(db, direction=direction, payload=payload, actor=actor, commit=False)
     invoice.source_system = "ningmengyun_acc"
     db.add(EvidenceLink(evidence_file_id=ef.id, target_type="invoice", target_id=str(invoice.id),
@@ -472,7 +483,7 @@ def confirm_batch(
             is_red=snapshot["is_red"],
             issue_date=snapshot["issue_date"], counterparty_name=snapshot["counterparty_name"],
             currency_code="CNY", exchange_rate="1", lines=snapshot["lines"],
-            remark="柠檬云财务批量同步导入，原始发票文件待补充",
+            remark=invoice_remark(snapshot, "柠檬云财务批量同步导入，原始发票文件待补充"),
         )
         import_ctx = (entity, 2, {"CNY": 2})
         inv = treasury.create_invoice(db, direction=direction, payload=payload, actor=actor, commit=False, import_context=import_ctx)
