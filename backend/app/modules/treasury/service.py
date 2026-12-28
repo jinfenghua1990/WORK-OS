@@ -3538,7 +3538,6 @@ def serialize_invoices(db: Session, rows: list[Invoice]) -> list[InvoiceOut]:
         return []
     currencies = _get_currency_map(db)
     inv_ids = [r.id for r in rows]
-    hints = invoice_pair_hints(db, inv_ids)
     lines = db.execute(
         select(InvoiceLine).where(InvoiceLine.invoice_id.in_(inv_ids)).order_by(InvoiceLine.invoice_id, InvoiceLine.line_no)
     ).scalars().all()
@@ -3680,7 +3679,6 @@ def serialize_invoices(db: Session, rows: list[Invoice]) -> list[InvoiceOut]:
                 red_offset_status=red_offset_status,
                 red_flushed_amount=str(quantize_money(red_flushed_amt, minor_unit=m)),
                 red_offset_invoice_nos=red_offset_nos,
-                pair_candidates=hints.get(r.id, [])[:5],
                 lines=lines_map.get(r.id, []),
                 created_at=r.created_at,
             )
