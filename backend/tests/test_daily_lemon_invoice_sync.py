@@ -511,4 +511,132 @@ def test_empty_local_invoices_forces_full_baseline_even_with_stale_sync_marks(mo
     assert bulk_calls == [("input", ["2026-07", "2026-08", "2026-09", "2026-10"])]
 
 
+def test_late_entry_lookback_uncredited_count_and_attention_snapshot(monkeypatch):
+    monkeypatch.setattr(
+        mod.lemon_read,
+        "read_finance",
+        lambda ent: [
+            {"id": 57, "year": 2026, "month": 9},
+            {"id": 58, "year": 2026, "month": 10},
+            {"id": 59, "year": 2026, "month": 11},
+            {"id": 60, "year": 2026, "month": 12},
+        ],
+    )
+    # Recently entered headers reveal a late-collected 2026-10 invoice!
+    monkeypatch.setattr(
+        mod.lemon_read,
+        "read_recently_entered_invoice_headers",
+        lambda ent, d, es, ee, **kw: (
+            [
+                {"发票号码": "LATE-OCT-1", "开票日期": "2026-10-17", "录入日期": "2026-12-20"},
+                {"发票号码": "DEC-1", "开票日期": "2026-12-18", "录入日期": "2026-12-20"},
+            ],
+            False,
+        ),
+    )
+    monkeypatch.setattr(
+        mod.lemon_read,
+        "count_uncredited_purchase_invoices",
+        lambda ent, sd, ed: 3,
+    )
+    monkeypatch.setattr(mod, "_truncated_attempts", lambda db, entity_id, ym, direction: 0)
+
+    audit_snapshots = []
+    monkeypatch.setattr(
+        mod,
+        "write_audit_log",
+        lambda db, **kwargs: audit_snapshots.append(kwargs.get("after_snapshot")),
+    )
+
+    scanned_yms = []
+
+    def fake_bulk(db, entity, direction, span):
+        yms = [mod._period_ym(p) for p in span]
+        scanned_yms.extend(yms)
+        return {
+            ym: {
+                "summary": {"total": 1, "new": 0, "duplicate": 0, "mismatch": 0, "review": 1 if ym == "2026-10" else 0},
+                "items": (
+                    [
+                        {
+                            "invoice_no": "REV-OCT-1",
+                            "issue_date": "2026-10-17",
+                            "counterparty_name": "测试供应商",
+                            "cloud_total": "100.00",
+                            "cloud_status": "已红冲",
+                            "classification": "review",
+                            "reason": "仅支持状态正常的蓝字/红字发票，红冲或作废需人工处理",
+                            "existing_id": None,
+                            "digest": None,
+                        }
+                    ]
+                    if ym == "2026-10"
+                    else []
+                ),
+                "truncated": False,
+                "latest_issue_date": f"{ym}-18",
+                "latest_entry_date": "2026-12-20",
+            }
+            for ym in yms
+        }
+
+    monkeypatch.setattr(mod.cloud_invoice_import, "preview_periods_bulk", fake_bulk)
+
+    class FakeDB:
+        def execute(self, stmt):
+            class _Res:
+                def all(self):
+                    return [
+                        ("2026-09", "input"),
+                        ("2026-10", "input"),
+                        ("2026-11", "input"),
+                        ("2026-12", "input"),
+                    ]
+
+            return _Res()
+
+        def scalar(self, stmt):
+            return 100  # non-zero local count so baseline reset does NOT trigger
+
+        def add(self, row):
+            pass
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+    out = mod.sync_recent_periods(
+        db=FakeDB(),
+        storage=None,
+        entity=SimpleNamespace(id=1, name="测试主体"),
+        actor=SimpleNamespace(id=2, username="tester", ip_address="127.0.0.1"),
+        months=0,
+        skip_synced=True,
+        recheck_recent=2,
+        directions=("input",),
+        delay_seconds=0,
+        dry_run=False,
+        trigger="scheduled_cli",
+        include_unopened_months=False,
+        use_bulk_range_read=True,
+        entry_lookback_days=30,
+        check_uncredited=True,
+    )
+    # 2026-10 was previously completed & outside recheck_recent=2, yet got pulled back by entry lookback!
+    assert out["late_entry_backfill_yms"] == ["2026-10"]
+    assert scanned_yms == ["2026-10", "2026-11", "2026-12"]
+    assert out["uncredited_input_count"] == 3
+    assert out["latest_cloud_entry_date"] == "2026-12-20"
+    assert out["latest_cloud_issue_date"] == "2026-12-18"
+    assert out["attention_total"] == 1
+    assert out["attention_truncated"] is False
+    assert out["attention_items"][0]["invoice_no"] == "REV-OCT-1"
+    assert len(audit_snapshots) == 1
+    assert audit_snapshots[0]["uncredited_input_count"] == 3
+    assert audit_snapshots[0]["late_entry_backfill_yms"] == ["2026-10"]
+    assert len(audit_snapshots[0]["attention_items"]) == 1
+
+
 

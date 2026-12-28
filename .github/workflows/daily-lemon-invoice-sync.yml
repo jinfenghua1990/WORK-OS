@@ -2,8 +2,9 @@ name: Daily Lemon Cloud Invoice Sync
 
 on:
   schedule:
-    # 每天 UTC 22:00 = 北京时间 06:00 自动增量补齐全部未同步历史期间 + 复查近 2 个自然月（含未开账当前月）
-    - cron: "0 22 * * *"
+    # 每天 UTC 21:17 = 北京时间 05:17（避开 UTC 22:00 整点拥堵；原 0 22 * * * 实测常延迟 3-4 小时至 09:07-09:57）
+    # 注意：GitHub Actions schedule 平台无精确到点 SLA，通常在北京时间 05:30-09:30 间完成，且额外按近 30 天录入日期补扫跨期发票
+    - cron: "17 21 * * *"
   workflow_dispatch:
     inputs:
       months:

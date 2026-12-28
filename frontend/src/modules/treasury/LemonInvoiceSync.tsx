@@ -23,6 +23,37 @@ type Item = {
 };
 type Preview = { items: Item[]; truncated: boolean; summary: Record<string, number> };
 type SyncHistoryRow = { id: number; period_ym: string; direction: string; status: string; created_at: string | null };
+type AttentionItem = {
+  direction: string;
+  period_ym: string;
+  invoice_no: string;
+  issue_date: string;
+  counterparty_name: string;
+  cloud_total: string;
+  cloud_status: string;
+  classification: string;
+  reason: string;
+  existing_id?: number | null;
+};
+type SyncLatestReport = {
+  audit_id: number;
+  synced_at: string | null;
+  trigger: string;
+  imported_count: number;
+  duplicate_count: number;
+  mismatch_count: number;
+  review_count: number;
+  failed_count: number;
+  failed_periods: number;
+  latest_cloud_period_ym: string | null;
+  latest_cloud_issue_date: string | null;
+  latest_cloud_entry_date: string | null;
+  late_entry_backfill_yms: string[];
+  uncredited_input_count: number | null;
+  attention_total: number;
+  attention_truncated: boolean;
+  attention_items: AttentionItem[];
+};
 type QueueSyncOut = { job_id: number; deduplicated: boolean; name: string };
 
 type SyncMode = "incremental" | "all" | "range" | "single";
@@ -82,6 +113,8 @@ export function LemonInvoiceSync({
   const [forceAll, setForceAll] = useState(true);
 
   const [history, setHistory] = useState<SyncHistoryRow[]>([]);
+  const [latestReport, setLatestReport] = useState<SyncLatestReport | null>(null);
+  const [showAttention, setShowAttention] = useState(false);
 
   const [periods, setPeriods] = useState<Period[]>([]);
   const [periodsEntityId, setPeriodsEntityId] = useState<number>();
@@ -107,12 +140,21 @@ export function LemonInvoiceSync({
   function loadHistory(targetEntity: number) {
     const seq = ++historySeqRef.current;
     setHistory([]);
+    setLatestReport(null);
+    setShowAttention(false);
     void apiFetch<SyncHistoryRow[]>(base + "/invoice-sync-history?entity_id=" + targetEntity + "&limit=5")
       .then((hist) => {
         if (historySeqRef.current === seq) setHistory(hist);
       })
       .catch(() => {
         if (historySeqRef.current === seq) setHistory([]);
+      });
+    void apiFetch<SyncLatestReport | null>(base + "/invoice-sync-latest-report?entity_id=" + targetEntity)
+      .then((rep) => {
+        if (historySeqRef.current === seq) setLatestReport(rep ?? null);
+      })
+      .catch(() => {
+        if (historySeqRef.current === seq) setLatestReport(null);
       });
   }
 
@@ -197,6 +239,8 @@ export function LemonInvoiceSync({
       loadHistory(resolved.entityId);
     } else {
       setHistory([]);
+      setLatestReport(null);
+      setShowAttention(false);
     }
   }
 
@@ -383,7 +427,21 @@ export function LemonInvoiceSync({
   const labels: Record<string, string> = { new: "可新增", duplicate: "重复", mismatch: "金额差异", review: "需核对" };
   const lastSync = history[0];
   const lastSyncLabel = lastSync ? (SYNC_STATUS_META[lastSync.status]?.label ?? lastSync.status) : "";
-  const lastSyncTime = lastSync?.created_at ? dayjs(lastSync.created_at).format("YYYY-MM-DD HH:mm") : "—";
+  const lastSyncTime = latestReport?.synced_at
+    ? dayjs(latestReport.synced_at).format("YYYY-MM-DD HH:mm")
+    : lastSync?.created_at
+      ? dayjs(lastSync.created_at).format("YYYY-MM-DD HH:mm")
+      : "—";
+  const cloudDateHints = [
+    latestReport?.latest_cloud_issue_date ? `云财务最新开票 ${latestReport.latest_cloud_issue_date}` : "",
+    latestReport?.latest_cloud_entry_date ? `最新录入 ${latestReport.latest_cloud_entry_date}` : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  const uncreditedCount =
+    typeof latestReport?.uncredited_input_count === "number" ? latestReport.uncredited_input_count : 0;
+  const attentionTotal = latestReport?.attention_total ?? 0;
+  const attentionItems = latestReport?.attention_items ?? [];
 
   const primaryButton =
     mode === "single" ? (
@@ -475,11 +533,79 @@ export function LemonInvoiceSync({
           showIcon
           style={{ marginBottom: 12 }}
           message={
-            lastSync
-              ? `系统每日 06:00 自动增量补齐全部未同步历史月份并复查近 2 个自然月（含未开账当前月，严格只读柠檬云、自动去重）。上次同步：${lastSyncTime} · ${lastSync.period_ym}（${lastSyncLabel}）`
-              : "支持后台增量拉取、后台一键全部拉取、按日期/月份范围拉取及单月逐张核对（点击即转入右上角「导入」后台执行，不占用当前操作界面）。"
+            lastSync || latestReport
+              ? `系统每日例行自动增量同步（GitHub Actions 调度，通常在清晨至上午完成，受平台队列影响不保证精确到点），同步时自动复查近 2 个自然月并按近 30 天录入日期补扫跨期发票。上次同步：${lastSyncTime}${lastSync ? ` · ${lastSync.period_ym}（${lastSyncLabel}）` : ""}${cloudDateHints ? ` · ${cloudDateHints}` : ""}`
+              : "支持后台增量拉取（含近 30 天录入日期跨期补扫）、后台一键全部拉取、按日期/月份范围拉取及单月逐张核对（点击即转入右上角「导入」后台执行）。"
           }
+          description="数据源边界：一键取票仅只读同步柠檬云「云财务」已采集入池的发票，不直接读取电子税务局或独立云发票；若在电子税务局或独立云发票看到更新票据，请先在柠檬云云财务完成采票。"
         />
+
+        {uncreditedCount > 0 && (
+          <Alert
+            type="warning"
+            showIcon
+            style={{ marginBottom: 12 }}
+            message={`柠檬云云财务「进项暂不入账」池当前有 ${uncreditedCount} 张发票未纳入常规进项同步，请前往柠檬云核查是否需要转入正常进项。`}
+          />
+        )}
+
+        {attentionTotal > 0 && (
+          <Alert
+            type="warning"
+            showIcon
+            style={{ marginBottom: 12 }}
+            message={
+              <Space wrap size={8}>
+                <span>
+                  上次同步检出 {attentionTotal} 张待核对/差异发票（未自动入库）
+                  {latestReport?.attention_truncated ? "，以下仅展示前 200 条" : ""}
+                </span>
+                {attentionItems.length > 0 ? (
+                  <Button size="small" type="link" style={{ paddingInline: 0 }} onClick={() => setShowAttention((v) => !v)}>
+                    {showAttention ? "收起明细" : `查看明细（${attentionItems.length} 张）`}
+                  </Button>
+                ) : (
+                  <span className="muted">（旧记录无明细，重新同步一次后可在此直接展开明细）</span>
+                )}
+              </Space>
+            }
+            description={
+              showAttention && attentionItems.length > 0 ? (
+                <Table<AttentionItem>
+                  size="small"
+                  style={{ marginTop: 8 }}
+                  rowKey={(r) => `${r.direction}-${r.period_ym}-${r.invoice_no}`}
+                  dataSource={attentionItems}
+                  pagination={{ pageSize: 6 }}
+                  scroll={{ x: 760 }}
+                  columns={[
+                    {
+                      title: "方向",
+                      dataIndex: "direction",
+                      width: 64,
+                      render: (v: string) => (v === "input" ? "进项" : "销项"),
+                    },
+                    { title: "期间", dataIndex: "period_ym", width: 82 },
+                    { title: "发票号码", dataIndex: "invoice_no", width: 170 },
+                    { title: "开票日期", dataIndex: "issue_date", width: 98 },
+                    { title: "往来单位", dataIndex: "counterparty_name", ellipsis: true },
+                    { title: "价税合计", dataIndex: "cloud_total", width: 92 },
+                    {
+                      title: "类型",
+                      width: 82,
+                      render: (_, r) => (
+                        <Tag color={r.classification === "mismatch" ? "red" : "orange"}>
+                          {labels[r.classification] || r.classification}
+                        </Tag>
+                      ),
+                    },
+                    { title: "原因", dataIndex: "reason", ellipsis: true },
+                  ]}
+                />
+              ) : undefined
+            }
+          />
+        )}
 
         <div style={{ marginBottom: 12 }}>
           <Radio.Group

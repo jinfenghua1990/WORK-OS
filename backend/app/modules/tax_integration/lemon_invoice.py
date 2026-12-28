@@ -253,6 +253,15 @@ def get_dashboard_summary(
 # 2. CLI runner & context management (reuses lemon_read._lock)
 # ---------------------------------------------------------------------------
 
+def _cli_python_executable() -> str:
+    """Resolve console python.exe on Windows so subprocess stdout works under pythonw.exe."""
+    if os.name == "nt":
+        candidate = Path(sys.executable).with_name("python.exe")
+        if candidate.is_file():
+            return str(candidate)
+    return sys.executable
+
+
 def _run_cli(args: list[str], payload: dict[str, Any] | None = None, stdin_text: str | None = None, *, _bypass_cache: bool = False) -> dict[str, Any]:
     cfg = get_settings()
     if not cfg.lemonclaw_launcher_path or not Path(cfg.lemonclaw_launcher_path).is_file():
@@ -270,7 +279,7 @@ def _run_cli(args: list[str], payload: dict[str, Any] | None = None, stdin_text:
     input_data = stdin_text if stdin_text is not None else (json.dumps(payload, ensure_ascii=False) if payload is not None else None)
     try:
         result = subprocess.run(
-            [sys.executable, cfg.lemonclaw_launcher_path, *args],
+            [_cli_python_executable(), cfg.lemonclaw_launcher_path, *args],
             input=input_data,
             capture_output=True,
             text=True,

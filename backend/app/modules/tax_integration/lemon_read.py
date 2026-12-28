@@ -78,7 +78,11 @@ def _account(entity):
 
 def _query(action, query=None, body=None):
     if action not in _actions and action not in _reports.values() and action not in (
-        "cashier-cd-account-list", "voucher-detail", "invoice-purchase-entry-list", "invoice-sales-entry-list"
+        "cashier-cd-account-list",
+        "voucher-detail",
+        "invoice-purchase-entry-list",
+        "invoice-sales-entry-list",
+        "invoice-purchase-uncredited-paging-list",
     ):
         raise ValueError("Unsupported read action")
     payload = {"_outputMode": "full"}
@@ -249,6 +253,51 @@ def read_invoices_by_date_range(entity, direction, start_date: str, end_date: st
         truncated = h_trunc or l_trunc
         _account(entity)
         return header_rows, line_rows, truncated
+
+
+def read_recently_entered_invoice_headers(
+    entity,
+    direction,
+    entry_start_date: str,
+    entry_end_date: str,
+    *,
+    issue_start_date: str = "2020-01-01",
+    issue_end_date: str | None = None,
+):
+    """Fetch invoice headers entered into LemonCloud ACC during [entry_start_date, entry_end_date].
+
+    Used by incremental sync to discover late-collected invoices whose issue date
+    belongs to an older, already-completed accounting month.
+    """
+    if direction not in ("input", "output"):
+        raise AppError("LEMON_INVOICE_INVALID", "发票方向无效", status_code=422)
+    kind = "purchase" if direction == "input" else "sales"
+    with _lock:
+        _account(entity)
+        body = {
+            "startDate": str(issue_start_date)[:10],
+            "endDate": str(issue_end_date or entry_end_date)[:10],
+            "startEntryDate": str(entry_start_date)[:10],
+            "endEntryDate": str(entry_end_date)[:10],
+        }
+        header_rows, truncated = _query_all_pages(_reports[kind], body)
+        _account(entity)
+        return header_rows, truncated
+
+
+def count_uncredited_purchase_invoices(entity, start_date: str, end_date: str) -> int:
+    """Count purchase invoices parked in LemonCloud ACC's uncredited (暂不入账) pool."""
+    with _lock:
+        _account(entity)
+        data = _query(
+            "invoice-purchase-uncredited-paging-list",
+            {"pageIndex": 1, "pageSize": 20},
+            {"startDate": str(start_date)[:10], "endDate": str(end_date)[:10]},
+        )
+        rows = data.get("数据列表") or []
+        total = int(data.get("总数") or len(rows))
+        _account(entity)
+        return total
 
 
 def read_period_invoices(entity, direction, period_id):

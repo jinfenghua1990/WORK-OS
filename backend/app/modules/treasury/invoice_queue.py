@@ -117,11 +117,22 @@ def process(job):
             if res["failed_periods"] > 0 and res["imported_count"] == 0 and res["periods_checked"] == res["failed_periods"]:
                 first_err = next((d.get("error") for d in res.get("details", []) if d.get("error")), "柠檬云读取异常")
                 raise AppError("LEMON_SYNC_FAILED", f"同步失败：{first_err}")
-            tail = f"，异常 {res['failed_periods']} 期" if res["failed_periods"] else ""
+            extras: list[str] = []
+            if res.get("late_entry_backfill_yms"):
+                extras.append("跨期补扫 " + ",".join(res["late_entry_backfill_yms"]))
+            if res.get("uncredited_input_count"):
+                extras.append(f"云端暂不入账 {res['uncredited_input_count']} 张")
+            if res.get("latest_cloud_issue_date"):
+                extras.append(f"云财务最新开票 {res['latest_cloud_issue_date']}")
+            if res.get("latest_cloud_entry_date"):
+                extras.append(f"最新录入 {res['latest_cloud_entry_date']}")
+            if res["failed_periods"]:
+                extras.append(f"异常 {res['failed_periods']} 期")
+            extra_text = ("；" + "，".join(extras)) if extras else ""
             return (
                 f"完成（共查 {res['periods_checked']} 期，最新期间 {res.get('latest_cloud_period_ym') or '—'}）："
                 f"新增 {res['imported_count']} 张，重复跳过 {res['duplicate_count']} 张，"
-                f"待核对 {res['mismatch_count'] + res['review_count']} 张{tail}"
+                f"待核对 {res['mismatch_count'] + res['review_count']} 张{extra_text}"
             )
         if storage.backend_name!="r2":
             raise AppError("STORAGE","未连接 R2")

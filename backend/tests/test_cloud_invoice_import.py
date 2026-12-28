@@ -86,3 +86,108 @@ def test_same_invoice_lines_checks_multiplicity_and_rate():
     assert not same_invoice_lines([source, source], [local])
     local.tax_rate = Decimal('0.06')
     assert not same_invoice_lines([source], [local])
+
+
+def test_normalize_allows_valid_blue_invoice_with_discount_line():
+    header = {
+        "发票状态": "正常",
+        "开票日期": "2026-12-12",
+        "供应商名称": "餐饮公司",
+        "发票种类": "数电普通发票",
+        "发票代码": "",
+        "合计金额": "292.04",
+        "合计税额": "17.52",
+        "价税合计": "309.56",
+    }
+    lines = [
+        {"发票号码": "26310001", "开票日期": "2026-12-12", "ename": "*生产生活服务*餐费", "taxRateText": "6%", "金额": "376.42", "税额": "22.58"},
+        {"发票号码": "26310001", "开票日期": "2026-12-12", "ename": "*生产生活服务*餐费", "taxRateText": "6%", "金额": "-84.38", "税额": "-5.06"},
+    ]
+    result = normalize(1, "input", 202612, "26310001", header, lines)
+    assert result["is_red"] is False
+    assert result["total"] == "309.56"
+    assert len(result["lines"]) == 2
+    assert result["lines"][1]["amount_excl_tax"] == "-84.38"
+    assert result["lines"][1]["tax_amount"] == "-5.06"
+
+
+def test_normalize_rejects_unmatched_or_excessive_blue_negative_line():
+    # Negative discount line at 13% when only 6% positive line exists -> must be rejected to review
+    header_cross_rate = {
+        "发票状态": "正常",
+        "开票日期": "2026-12-12",
+        "供应商名称": "供应商",
+        "发票种类": "数电普通发票",
+        "发票代码": "",
+        "合计金额": "90.00",
+        "合计税额": "4.70",
+        "价税合计": "94.70",
+    }
+    lines_cross_rate = [
+        {"发票号码": "26310002", "开票日期": "2026-12-12", "ename": "服务A", "taxRateText": "6%", "金额": "100.00", "税额": "6.00"},
+        {"发票号码": "26310002", "开票日期": "2026-12-12", "ename": "折扣B", "taxRateText": "13%", "金额": "-10.00", "税额": "-1.30"},
+    ]
+    with pytest.raises(AppError) as err1:
+        normalize(1, "input", 202612, "26310002", header_cross_rate, lines_cross_rate)
+    assert err1.value.code == "CLOUD_INVOICE_REVIEW"
+
+    # Negative discount line exceeds positive line in the same 6% bucket -> must be rejected
+    header_excess = {
+        "发票状态": "正常",
+        "开票日期": "2026-12-12",
+        "供应商名称": "供应商",
+        "发票种类": "数电普通发票",
+        "发票代码": "",
+        "合计金额": "80.00",
+        "合计税额": "11.80",
+        "价税合计": "91.80",
+    }
+    lines_excess = [
+        {"发票号码": "26310003", "开票日期": "2026-12-12", "ename": "商品A", "taxRateText": "13%", "金额": "100.00", "税额": "13.00"},
+        {"发票号码": "26310003", "开票日期": "2026-12-12", "ename": "服务B", "taxRateText": "6%", "金额": "10.00", "税额": "0.60"},
+        {"发票号码": "26310003", "开票日期": "2026-12-12", "ename": "服务B折扣", "taxRateText": "6%", "金额": "-30.00", "税额": "-1.80"},
+    ]
+    with pytest.raises(AppError) as err2:
+        normalize(1, "input", 202612, "26310003", header_excess, lines_excess)
+    assert err2.value.code == "CLOUD_INVOICE_REVIEW"
+
+
+def test_classify_raw_invoices_tracks_latest_issue_and_entry_dates():
+    from types import SimpleNamespace
+
+    class FakeDb:
+        def scalars(self, *_):
+            return []
+
+    headers = [
+        {
+            "发票号码": "26310010",
+            "发票状态": "正常",
+            "开票日期": "2026-12-10",
+            "录入日期": "2026-12-18",
+            "供应商名称": "甲公司",
+            "发票种类": "数电普通发票",
+            "合计金额": "100.00",
+            "合计税额": "6.00",
+            "价税合计": "106.00",
+        },
+        {
+            "发票号码": "26310011",
+            "发票状态": "已红冲",
+            "开票日期": "2026-12-18",
+            "录入日期": "2026-12-18",
+            "供应商名称": "乙公司",
+            "发票种类": "数电普通发票",
+            "合计金额": "50.00",
+            "合计税额": "3.00",
+            "价税合计": "53.00",
+        },
+    ]
+    entries = [
+        {"发票号码": "26310010", "开票日期": "2026-12-10", "ename": "服务", "taxRateText": "6%", "金额": "100.00", "税额": "6.00"},
+    ]
+    res = importer.classify_raw_invoices(FakeDb(), SimpleNamespace(id=1), "input", 202612, headers, entries)
+    assert res["latest_issue_date"] == "2026-12-18"
+    assert res["latest_entry_date"] == "2026-12-18"
+    assert res["summary"]["new"] == 1
+    assert res["summary"]["review"] == 1

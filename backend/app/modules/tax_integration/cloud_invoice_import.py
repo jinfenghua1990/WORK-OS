@@ -79,8 +79,32 @@ def normalize(entity_id, direction, period_id, number, header, entries):
     if is_red:
         if any(Decimal(x["amount_excl_tax"]) > 0 or Decimal(x["tax_amount"]) > 0 for x in lines):
             invalid("红字发票明细金额与税额需同为负数，请人工核对")
-    elif any(Decimal(x["amount_excl_tax"]) < 0 or Decimal(x["tax_amount"]) < 0 for x in lines):
-        invalid("蓝字发票明细金额与税额不能为负数，请人工核对")
+    else:
+        if net <= Decimal("0") or tax < Decimal("0"):
+            invalid("蓝字发票合计金额异常，请人工核对")
+        has_negative_line = any(
+            Decimal(x["amount_excl_tax"]) < 0 or Decimal(x["tax_amount"]) < 0 for x in lines
+        )
+        if has_negative_line:
+            # Commercial discount lines on a normal blue VAT invoice are negative lines
+            # paired with positive goods/service lines of the same tax rate & treatment.
+            bucket_net: dict[tuple[str, str | None], Decimal] = defaultdict(Decimal)
+            bucket_tax: dict[tuple[str, str | None], Decimal] = defaultdict(Decimal)
+            bucket_has_pos: dict[tuple[str, str | None], bool] = defaultdict(bool)
+            bucket_has_neg: dict[tuple[str, str | None], bool] = defaultdict(bool)
+            for x in lines:
+                key = (x["tax_rate"], x["tax_treatment"])
+                ln_net = Decimal(x["amount_excl_tax"])
+                ln_tax = Decimal(x["tax_amount"])
+                bucket_net[key] += ln_net
+                bucket_tax[key] += ln_tax
+                if ln_net > 0:
+                    bucket_has_pos[key] = True
+                elif ln_net < 0:
+                    bucket_has_neg[key] = True
+            for key, has_neg in bucket_has_neg.items():
+                if has_neg and (not bucket_has_pos[key] or bucket_net[key] < 0 or bucket_tax[key] < 0):
+                    invalid("蓝字发票负数折扣行无法与同税率正数明细对应，请人工核对")
     return {"source": "ningmengyun_acc_snapshot", "entity_id": entity_id, "direction": direction,
             "period_id": period_id, "invoice_no": number, "invoice_code": str(header.get("发票代码") or ""),
             "invoice_type": str(header["发票种类"]), "issue_date": issued,
@@ -166,6 +190,8 @@ def classify_raw_invoices(db, entity, direction, period_id, headers, all_entries
 
     counts = {"total": 0, "new": 0, "duplicate": 0, "mismatch": 0, "review": 0}
     items = []
+    latest_issue_date: str | None = None
+    latest_entry_date: str | None = None
     for h in headers:
         if not isinstance(h, dict):
             continue
@@ -175,6 +201,11 @@ def classify_raw_invoices(db, entity, direction, period_id, headers, all_entries
         counts["total"] += 1
         raw_total = str(h.get("价税合计") or "")
         raw_date = str(h.get("开票日期") or "")[:10]
+        raw_entry_date = str(h.get("录入日期") or h.get("entryDate") or "")[:10]
+        if len(raw_date) == 10 and (latest_issue_date is None or raw_date > latest_issue_date):
+            latest_issue_date = raw_date
+        if len(raw_entry_date) == 10 and (latest_entry_date is None or raw_entry_date > latest_entry_date):
+            latest_entry_date = raw_entry_date
         raw_partner = str(h.get("供应商名称" if direction == "input" else "客户名称") or "")
         raw_status = str(h.get("发票状态") or "")
         existing = local_map.get(no)
@@ -306,7 +337,13 @@ def classify_raw_invoices(db, entity, direction, period_id, headers, all_entries
                 "_snapshot": snapshot,
             })
 
-    return {"summary": counts, "items": items, "truncated": truncated}
+    return {
+        "summary": counts,
+        "items": items,
+        "truncated": truncated,
+        "latest_issue_date": latest_issue_date,
+        "latest_entry_date": latest_entry_date,
+    }
 
 
 def preview_period(db, entity, direction, period_id):

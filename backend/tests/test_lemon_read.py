@@ -67,3 +67,27 @@ def test_full_response_is_paginated_locally(monkeypatch):
     assert len(first["rows"]) == len(second["rows"]) == 20
     assert second["rows"][0]["凭证ID"] == "20"
     assert len(last["rows"]) == 5 and last["total"] == 45
+
+
+def test_read_recently_entered_headers_and_uncredited_count(monkeypatch):
+    monkeypatch.setattr(lr, "_account", lambda entity: None)
+    seen = []
+
+    def fake_query(action, query=None, body=None):
+        seen.append((action, query, body))
+        if action == "invoice-purchase-uncredited-paging-list":
+            return {"总数": 4, "数据列表": [{"发票号码": "U1"}]}
+        return {"总数": 1, "数据列表": [{"发票号码": "P1", "开票日期": "2026-10-17", "录入日期": "2026-12-18"}]}
+
+    monkeypatch.setattr(lr, "_query", fake_query)
+    rows, trunc = lr.read_recently_entered_invoice_headers(
+        SimpleNamespace(id=1), "input", "2026-12-01", "2026-12-28", issue_start_date="2020-01-01"
+    )
+    assert not trunc and len(rows) == 1
+    assert seen[0][0] == "invoice-purchase-paging-list"
+    assert seen[0][2]["startEntryDate"] == "2026-12-01"
+    assert seen[0][2]["endEntryDate"] == "2026-12-28"
+
+    cnt = lr.count_uncredited_purchase_invoices(SimpleNamespace(id=1), "2020-01-01", "2026-12-28")
+    assert cnt == 4
+    assert seen[1][0] == "invoice-purchase-uncredited-paging-list"
