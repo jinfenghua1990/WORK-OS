@@ -470,7 +470,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
         <Button onClick={()=>{if(clearInvoice())setReload(n=>n+1)}}>刷新</Button>
         <Button onClick={()=>void history()}>导入批次</Button><Button onClick={()=>onNavigate(`/evidence/files?category=${direction}`)}>原件中心</Button>
         {direction==="output"&&<Button onClick={()=>onNavigate(buildQuickInvoiceUrl({source:"销项发票台账"}))}>快速开票</Button>}
-        {canWrite&&<LemonInvoiceSync entity={entityId} direction={direction} onNotify={onNotify} onDone={()=>setReload(n=>n+1)}/>}
+        {canWrite&&<LemonInvoiceSync entity={entityId} entities={entities} userId={currentUser.id} direction={direction} onNotify={onNotify} onDone={()=>setReload(n=>n+1)}/>}
 
       </div>
     </div>

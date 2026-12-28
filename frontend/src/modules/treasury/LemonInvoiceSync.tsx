@@ -1,7 +1,15 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Alert, Button, Checkbox, DatePicker, Modal, Radio, Select, Space, Table, Tag } from "antd";
 import dayjs, { type Dayjs } from "dayjs";
 import { apiFetch } from "../../shared/api/client";
+import { l1Api, type EntityItem } from "../../shared/api/l1";
+import {
+  clearRememberedSyncEntity,
+  loadRememberedSyncEntity,
+  resolveLemonSyncEntity,
+  saveRememberedSyncEntity,
+  type SyncEntityOption,
+} from "./lemonSyncEntity";
 
 type Period = { id: number; year: string | number; month: string | number; virtual?: boolean };
 type Item = {
@@ -31,18 +39,34 @@ const SYNC_STATUS_META: Record<string, { color: string; label: string }> = {
   failed: { color: "red", label: "失败" },
 };
 
+function getBrowserStorage() {
+  try {
+    return typeof window !== "undefined" ? window.localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
 export function LemonInvoiceSync({
   entity,
+  entities: propEntities,
+  userId,
   direction,
   onDone,
   onNotify,
 }: {
   entity?: number;
+  entities?: EntityItem[];
+  userId?: number;
   direction: "input" | "output";
   onDone: () => void;
   onNotify: (s: string) => void;
 }) {
   const [open, setOpen] = useState(false);
+  const [availableEntities, setAvailableEntities] = useState<SyncEntityOption[]>([]);
+  const [entitiesLoading, setEntitiesLoading] = useState(false);
+  const [entitiesError, setEntitiesError] = useState("");
+  const [targetEntityId, setTargetEntityId] = useState<number>();
   const [mode, setMode] = useState<SyncMode>("incremental");
   const [recheckMonths, setRecheckMonths] = useState<number>(2);
   const [rangeGranularity, setRangeGranularity] = useState<RangeGranularity>("date");
@@ -60,6 +84,7 @@ export function LemonInvoiceSync({
   const [history, setHistory] = useState<SyncHistoryRow[]>([]);
 
   const [periods, setPeriods] = useState<Period[]>([]);
+  const [periodsEntityId, setPeriodsEntityId] = useState<number>();
   const [periodsLoading, setPeriodsLoading] = useState(false);
   const [period, setPeriod] = useState<number>();
   const [preview, setPreview] = useState<Preview>();
@@ -67,35 +92,98 @@ export function LemonInvoiceSync({
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const historySeqRef = useRef(0);
+  const periodsSeqRef = useRef(0);
 
   const dirLabel = direction === "input" ? "进项" : "销项";
 
+  useEffect(() => {
+    if (!entity || !propEntities?.length) return;
+    if (propEntities.some((item) => item.is_active && item.id === entity)) {
+      saveRememberedSyncEntity(getBrowserStorage(), userId, entity);
+    }
+  }, [entity, propEntities, userId]);
+
+  function loadHistory(targetEntity: number) {
+    const seq = ++historySeqRef.current;
+    setHistory([]);
+    void apiFetch<SyncHistoryRow[]>(base + "/invoice-sync-history?entity_id=" + targetEntity + "&limit=5")
+      .then((hist) => {
+        if (historySeqRef.current === seq) setHistory(hist);
+      })
+      .catch(() => {
+        if (historySeqRef.current === seq) setHistory([]);
+      });
+  }
+
   async function loadPeriodsIfNeeded(targetEntity: number) {
-    if (periods.length > 0 || periodsLoading) return;
+    if (
+      (periodsEntityId === targetEntity && periods.length > 0) ||
+      (periodsLoading && periodsEntityId === targetEntity)
+    ) {
+      return;
+    }
+    const seq = ++periodsSeqRef.current;
+    setPeriodsEntityId(targetEntity);
     setPeriodsLoading(true);
     setError("");
     try {
       const ps = await apiFetch<Period[]>(
         base + "/periods?entity_id=" + targetEntity + "&include_unopened_invoice_months=true",
       );
+      if (periodsSeqRef.current !== seq) return;
       setPeriods(ps);
-      if (ps.length > 0) {
-        setPeriod(ps[ps.length - 1].id);
-      }
+      setPeriod(ps.length > 0 ? ps[ps.length - 1].id : undefined);
     } catch (e) {
+      if (periodsSeqRef.current !== seq) return;
+      setPeriods([]);
+      setPeriod(undefined);
       setError(e instanceof Error ? e.message : "读取云端期间失败");
     } finally {
-      setPeriodsLoading(false);
+      if (periodsSeqRef.current === seq) setPeriodsLoading(false);
     }
   }
 
-  function start() {
-    if (!entity) {
-      onNotify("请先选择需要取票的主体");
-      return;
+  async function start() {
+    if (entitiesLoading) return;
+    let rawEntities: SyncEntityOption[] = propEntities && propEntities.length > 0 ? propEntities : [];
+    let loadErr = "";
+    if (rawEntities.length === 0) {
+      setEntitiesLoading(true);
+      try {
+        rawEntities = await l1Api.entities();
+      } catch (e) {
+        loadErr = e instanceof Error ? e.message : "读取经营主体列表失败，请稍后重试";
+      } finally {
+        setEntitiesLoading(false);
+      }
     }
+
+    const storage = getBrowserStorage();
+    const remembered = loadRememberedSyncEntity(storage, userId);
+    const resolved = resolveLemonSyncEntity({
+      entities: rawEntities,
+      currentEntityId: entity,
+      rememberedEntityId: remembered,
+    });
+
+    if (resolved.entityId !== undefined) {
+      saveRememberedSyncEntity(storage, userId, resolved.entityId);
+    } else if (resolved.staleRemembered) {
+      clearRememberedSyncEntity(storage, userId);
+    }
+
+    historySeqRef.current += 1;
+    periodsSeqRef.current += 1;
+    setAvailableEntities(resolved.activeEntities);
+    setEntitiesError(loadErr);
+    setTargetEntityId(resolved.entityId);
     setOpen(true);
     setMode("incremental");
+    setPeriods([]);
+    setPeriodsEntityId(undefined);
+    setPeriodsLoading(false);
+    setPeriod(undefined);
     setPreview(undefined);
     setSelected([]);
     setError("");
@@ -104,16 +192,36 @@ export function LemonInvoiceSync({
     setMonthRange([dayjs().subtract(2, "month").startOf("month"), dayjs().startOf("month")]);
     setSyncBoth(true);
     setForceAll(true);
-    void apiFetch<SyncHistoryRow[]>(base + "/invoice-sync-history?entity_id=" + entity + "&limit=5")
-      .then((hist) => setHistory(hist))
-      .catch(() => setHistory([]));
+
+    if (resolved.entityId !== undefined) {
+      loadHistory(resolved.entityId);
+    } else {
+      setHistory([]);
+    }
+  }
+
+  function handleTargetEntityChange(nextEntityId: number) {
+    saveRememberedSyncEntity(getBrowserStorage(), userId, nextEntityId);
+    periodsSeqRef.current += 1;
+    setTargetEntityId(nextEntityId);
+    setPeriods([]);
+    setPeriodsEntityId(undefined);
+    setPeriodsLoading(false);
+    setPeriod(undefined);
+    setPreview(undefined);
+    setSelected([]);
+    setError("");
+    loadHistory(nextEntityId);
+    if (mode === "single") {
+      void loadPeriodsIfNeeded(nextEntityId);
+    }
   }
 
   function handleModeChange(next: SyncMode) {
     setMode(next);
     setError("");
-    if (next === "single" && entity) {
-      void loadPeriodsIfNeeded(entity);
+    if (next === "single" && targetEntityId !== undefined) {
+      void loadPeriodsIfNeeded(targetEntityId);
     }
   }
 
@@ -124,7 +232,10 @@ export function LemonInvoiceSync({
       : Boolean(monthRange[0] || monthRange[1]));
 
   async function submitBackgroundSync() {
-    if (!entity) return;
+    if (!targetEntityId) {
+      setError("请先选择需要取票的主体");
+      return;
+    }
     if (mode === "range") {
       if (rangeGranularity === "date") {
         if (!dateRange[0] && !dateRange[1]) {
@@ -153,7 +264,7 @@ export function LemonInvoiceSync({
     let body: Record<string, unknown>;
     if (mode === "incremental") {
       body = {
-        entity_id: entity,
+        entity_id: targetEntityId,
         mode: "incremental",
         months: recheckMonths,
         direction: reqDir,
@@ -161,7 +272,7 @@ export function LemonInvoiceSync({
       };
     } else if (mode === "all") {
       body = {
-        entity_id: entity,
+        entity_id: targetEntityId,
         mode: "all",
         force_all: forceAll,
         direction: reqDir,
@@ -171,7 +282,7 @@ export function LemonInvoiceSync({
       body =
         rangeGranularity === "date"
           ? {
-              entity_id: entity,
+              entity_id: targetEntityId,
               mode: "range",
               start_date: dateRange[0] ? dateRange[0].format("YYYY-MM-DD") : undefined,
               end_date: dateRange[1] ? dateRange[1].format("YYYY-MM-DD") : undefined,
@@ -179,7 +290,7 @@ export function LemonInvoiceSync({
               confirmed: true,
             }
           : {
-              entity_id: entity,
+              entity_id: targetEntityId,
               mode: "range",
               start_ym: monthRange[0] ? monthRange[0].format("YYYY-MM") : undefined,
               end_ym: monthRange[1] ? monthRange[1].format("YYYY-MM") : undefined,
@@ -215,12 +326,12 @@ export function LemonInvoiceSync({
   }
 
   async function readSingle() {
-    if (!entity || period === undefined) return;
+    if (!targetEntityId || period === undefined) return;
     setBusy(true);
     setError("");
     setPreview(undefined);
     try {
-      const q = new URLSearchParams({ entity_id: String(entity), period_id: String(period), direction });
+      const q = new URLSearchParams({ entity_id: String(targetEntityId), period_id: String(period), direction });
       const data = await apiFetch<Preview>(base + "/invoice-sync-preview?" + q);
       setPreview(data);
       setSelected(data.items.filter((x) => x.classification === "new" && x.digest).map((x) => x.invoice_no));
@@ -232,7 +343,7 @@ export function LemonInvoiceSync({
   }
 
   async function confirmSingle() {
-    if (!entity || period === undefined || !preview) return;
+    if (!targetEntityId || period === undefined || !preview) return;
     const items = preview.items.filter((x) => selected.includes(x.invoice_no) && x.classification === "new" && x.digest);
     if (!items.length) return;
     setBusy(true);
@@ -247,7 +358,7 @@ export function LemonInvoiceSync({
           {
             method: "POST",
             body: JSON.stringify({
-              entity_id: entity,
+              entity_id: targetEntityId,
               period_id: period,
               direction,
               confirmed: true,
@@ -276,11 +387,21 @@ export function LemonInvoiceSync({
 
   const primaryButton =
     mode === "single" ? (
-      <Button type="primary" loading={busy} disabled={!selected.length || !preview} onClick={() => void confirmSingle()}>
+      <Button
+        type="primary"
+        loading={busy}
+        disabled={!targetEntityId || !selected.length || !preview}
+        onClick={() => void confirmSingle()}
+      >
         确认同步 {selected.length} 张
       </Button>
     ) : (
-      <Button type="primary" loading={busy} disabled={!rangeValid} onClick={() => void submitBackgroundSync()}>
+      <Button
+        type="primary"
+        loading={busy}
+        disabled={!targetEntityId || !rangeValid}
+        onClick={() => void submitBackgroundSync()}
+      >
         {mode === "incremental"
           ? `后台增量拉取${syncBoth ? "进销项" : dirLabel}`
           : mode === "all"
@@ -291,7 +412,9 @@ export function LemonInvoiceSync({
 
   return (
     <>
-      <Button onClick={start}>柠檬云一键取票</Button>
+      <Button loading={entitiesLoading} onClick={() => void start()}>
+        柠檬云一键取票
+      </Button>
       <Modal
         open={open}
         title={direction === "input" ? "柠檬云进项取票" : "柠檬云销项取票"}
@@ -306,6 +429,47 @@ export function LemonInvoiceSync({
           </Space>
         }
       >
+        {entitiesError ? (
+          <Alert type="error" showIcon style={{ marginBottom: 12 }} message={entitiesError} />
+        ) : availableEntities.length === 0 ? (
+          <Alert
+            type="warning"
+            showIcon
+            style={{ marginBottom: 12 }}
+            message="当前没有可用的启用经营主体，请先在基础档案中启用主体。"
+          />
+        ) : availableEntities.length === 1 ? (
+          <Space wrap align="center" style={{ marginBottom: 12 }}>
+            <span>取票主体：</span>
+            <Tag color="blue" style={{ marginInlineEnd: 0 }}>
+              {availableEntities[0].name}
+            </Tag>
+          </Space>
+        ) : (
+          <>
+            {targetEntityId === undefined && (
+              <Alert
+                type="warning"
+                showIcon
+                style={{ marginBottom: 12 }}
+                message="当前存在多个启用主体，请先选择需要取票的主体；选择后系统将自动记住。"
+              />
+            )}
+            <Space wrap align="center" style={{ marginBottom: 12 }}>
+              <span>取票主体：</span>
+              <Select
+                style={{ minWidth: 260 }}
+                disabled={busy}
+                status={targetEntityId === undefined ? "warning" : undefined}
+                placeholder="请选择需要取票的主体"
+                value={targetEntityId}
+                options={availableEntities.map((item) => ({ value: item.id, label: item.name }))}
+                onChange={handleTargetEntityChange}
+              />
+            </Space>
+          </>
+        )}
+
         <Alert
           type="info"
           showIcon
@@ -458,7 +622,11 @@ export function LemonInvoiceSync({
                   return { value: p.id, label: p.virtual ? `${ym}（未开账自然月）` : ym };
                 })}
             />
-            <Button loading={busy} disabled={period === undefined || periodsLoading} onClick={() => void readSingle()}>
+            <Button
+              loading={busy}
+              disabled={!targetEntityId || period === undefined || periodsLoading}
+              onClick={() => void readSingle()}
+            >
               读取并查重
             </Button>
           </Space>
