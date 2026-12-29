@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import secrets
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,7 @@ from app.core.config import get_settings
 from app.core.database import build_engine, build_session_factory, get_db
 from app.core.storage import LocalStorageBackend
 from app.main import create_app
+from app.modules.ledger.monthly_bookkeeper import _posted_pnl
 from app.modules.evidence.router import get_storage
 
 
@@ -188,6 +190,30 @@ def test_stage5_31col_sales_ledger_dedup_status_filter_and_po_cost_dispatch(stag
     row = next(s for s in summary if s["item_id"] == item["id"])
     assert row["on_hand_qty"] == "-2"
     assert row["is_negative"] is True
+
+    def posted_dispatch_cost():
+        with contextmanager(client.app.dependency_overrides[get_db])() as db:
+            return sum(row[4] for row in _posted_pnl(db, entity_id, "2026-02", "monthly:"))
+
+    assert posted_dispatch_cost() == 360
+    # The accounting export must follow the active dispatch cycle only.
+    pack = f"/api/v1/accountant-pack/overview?entity_id={entity_id}&year=2026&month=2"
+    oid = next(o["id"] for o in all_orders if o["order_no"] == f"SO-{suffix}-01")
+    undo = client.post(f"/api/v1/coffee/sales-orders/{oid}/reverse-dispatch", json={"reason": "重新核算"})
+    assert undo.status_code == 200, undo.text
+    assert posted_dispatch_cost() == 180
+    after = client.get(pack).json()
+    assert after["summary"]["outbound_qty_total"] == "6.00"
+    assert not any(w["code"] == "OUTBOUND_DOCUMENT_MISSING" for w in after["warnings"])
+    redo = client.post("/api/v1/coffee/sales-orders/dispatch", json={
+        "entity_id": entity_id, "warehouse_id": wh["id"], "sales_order_ids": [oid],
+    })
+    assert redo.status_code == 200, redo.text
+    assert posted_dispatch_cost() == 360
+    final = client.get(pack).json()
+    assert final["summary"]["outbound_qty_total"] == "12.00"
+    assert final["summary"]["outbound_amount_total"] == "360.00"
+    assert len(final["warehouse_outbounds"]) == 2
 
     # Trial balance strictly balanced
     tb = client.get(f"/api/v1/ledger/trial-balance?entity_id={entity_id}").json()

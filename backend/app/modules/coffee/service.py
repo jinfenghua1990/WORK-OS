@@ -3472,7 +3472,13 @@ def serialize_sales_orders(db: Session, rows: list[SalesOrderLedger]) -> list[Sa
     order_entities = {r.id: r.entity_id for r in rows}
     stock_rows = db.execute(
         select(InventoryMovement.entity_id, InventoryMovement.item_id, InventoryMovement.warehouse_id,
-               func.sum(case((InventoryMovement.movement_type == "purchase_in", InventoryMovement.qty_delta), else_=0)),
+               func.sum(case(
+                   (InventoryMovement.movement_type == "purchase_in", InventoryMovement.qty_delta),
+                   (and_(InventoryMovement.movement_type == "reversal",
+                         InventoryMovement.source_type == "goods_receipt_reversal",
+                         InventoryMovement.qty_delta < 0), InventoryMovement.qty_delta),
+                   else_=0,
+               )),
                func.sum(case(
                    (InventoryMovement.movement_type == "outbound", -InventoryMovement.qty_delta),
                    (and_(InventoryMovement.movement_type == "reversal", InventoryMovement.source_type == "sales_dispatch_reversal"), -InventoryMovement.qty_delta),

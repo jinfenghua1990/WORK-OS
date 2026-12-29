@@ -197,6 +197,22 @@ def test_direct_receipt_sources_leading_zeros_mixed_types_and_idempotency(pg_cli
 
     bals_after_rev = c.get(f"/api/v1/coffee/inventory/balances?entity_id={eid}").json()
     assert all(b["on_hand_qty"] == "0" for b in bals_after_rev)
+    summary_url = f"/api/v1/coffee/inventory-summary?entity_id={eid}&period_ym=2026-12"
+    totals = c.get(summary_url).json()["kpi"]
+    assert totals["purchase_in_amt"] == totals["outbound_cost_amt"] == "0.00"
+    assert all(b["in_qty"] == b["out_qty"] == "0" for b in bals_after_rev)
+    pack = c.get(f"/api/v1/accountant-pack/overview?entity_id={eid}&year=2026&month=12").json()
+    assert pack["warehouse_outbounds"] == []
+
+    repost = c.post(f"/api/v1/coffee/direct-goods-receipts/{d1['id']}/confirm")
+    assert repost.status_code == 200, repost.text
+    totals = c.get(summary_url).json()["kpi"]
+    assert totals["purchase_in_amt"] == totals["ending_inventory_amt"] == "65.00"
+    assert totals["outbound_cost_amt"] == "0.00"
+    activity = c.get(f"/api/v1/coffee/inventory/activity?entity_id={eid}").json()
+    assert {r["item_id"]: float(r["in_qty"]) for r in activity} == {ctx["fin"]["id"]: 5, ctx["cons"]["id"]: 10}
+    assert all(float(r["out_qty"]) == 0 for r in activity)
+
 
 
 def test_validation_negative_stock_block_and_entity_isolation(pg_client: TestClient) -> None:

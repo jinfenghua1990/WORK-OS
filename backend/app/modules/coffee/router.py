@@ -934,6 +934,16 @@ def list_inventory_balances(
     )
 
 
+@router.get("/inventory/activity")
+def list_inventory_activity(
+    entity_id: int,
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(get_current_user),
+) -> list[dict]:
+    from .inventory_summary import inventory_activity
+    return inventory_activity(db, entity_id)
+
+
 @router.get("/inventory/movements", response_model=list[InventoryMovementOut])
 def list_inventory_movements_v2(
     entity_id: int | None = None,

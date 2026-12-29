@@ -1,3 +1,4 @@
+import { summarizeSales, type SalesProfitRow } from "./salesProfit";
 import { useSearchParams } from "react-router-dom";
 import { BarChartOutlined, PieChartOutlined, ReloadOutlined } from "@ant-design/icons";
 import { Alert, Button, Card, Col, DatePicker, Input, Row, Select, Table, Tabs, Tag, Typography } from "antd";
@@ -9,7 +10,7 @@ import {
   type CoffeeItemDTO,
   type DirectGoodsReceiptDTO,
   type InventoryBalanceRowDTO,
-  type InventoryMovementDTO,
+  type InventoryActivityDTO,
   type SalesOrderLedgerDTO,
 } from "../../shared/api/coffee";
 import { l1Api, type UserProfile } from "../../shared/api/l1";
@@ -88,7 +89,7 @@ export function CoffeeTurnoverAnalyticsPage({ onNotify }: AnalyticsPageProps) {
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(true);
   const [balances, setBalances] = useState<InventoryBalanceRowDTO[]>([]);
-  const [movements, setMovements] = useState<InventoryMovementDTO[]>([]);
+  const [movements, setMovements] = useState<InventoryActivityDTO[]>([]);
   const [items, setItems] = useState<CoffeeItemDTO[]>([]);
 
   const loadData = useCallback(async () => {
@@ -101,7 +102,7 @@ export function CoffeeTurnoverAnalyticsPage({ onNotify }: AnalyticsPageProps) {
     try {
       const [balRows, movRows, itemRows] = await Promise.all([
         coffeeReceiptApi.inventoryBalances({ entity_id: entityId }),
-        coffeeReceiptApi.inventoryMovements({ entity_id: entityId }),
+        coffeeReceiptApi.inventoryActivity(entityId),
         coffeeApi.items(entityId),
       ]);
       setBalances(balRows);
@@ -119,7 +120,9 @@ export function CoffeeTurnoverAnalyticsPage({ onNotify }: AnalyticsPageProps) {
   }, [loadData]);
 
   const rows = useMemo<TurnoverRow[]>(() => {
-    const cutoff = dayjs().subtract(windowDays - 1, "day").format("YYYY-MM-DD");
+    const today = dayjs();
+    const end = today.format("YYYY-MM-DD");
+    const cutoff = today.subtract(windowDays - 1, "day").format("YYYY-MM-DD");
     const itemById = new Map(items.map((item) => [item.id, item]));
     const map = new Map<number, TurnoverRow>();
 
@@ -168,14 +171,13 @@ export function CoffeeTurnoverAnalyticsPage({ onNotify }: AnalyticsPageProps) {
     }
 
     for (const mv of movements) {
-      if (mv.movement_date < cutoff) continue;
+      if (mv.movement_date < cutoff || mv.movement_date > end) continue;
       const item = itemById.get(mv.item_id);
       if (item && item.item_type !== tab) continue;
       const row = map.get(mv.item_id);
       if (!row) continue;
-      const delta = num(mv.qty_delta);
-      if (delta > 0) row.in_qty += delta;
-      else if (delta < 0) row.consumed_qty += Math.abs(delta);
+      row.in_qty += num(mv.in_qty);
+      row.consumed_qty += num(mv.out_qty);
     }
 
     const kw = search.trim().toLowerCase();
@@ -360,20 +362,6 @@ interface SkuCostRow {
   safety_stock: number;
 }
 
-interface SalesProfitRow {
-  key: string;
-  sku_code: string;
-  goods_name: string;
-  qty: number;
-  outbound_qty: number;
-  sales_amount: number;
-  fifo_cost: number;
-  packaging_cost: number;
-  has_cost: boolean;
-  gross_profit: number | null;
-  gross_margin: number | null;
-}
-
 export function CoffeeCostProfitAnalyticsPage({ onNotify }: AnalyticsPageProps) {
   const { entityId, loaded: entityLoaded } = useDefaultEntityId(onNotify);
   const [params, setParams] = useSearchParams();
@@ -396,7 +384,7 @@ export function CoffeeCostProfitAnalyticsPage({ onNotify }: AnalyticsPageProps) 
   const [receipts, setReceipts] = useState<DirectGoodsReceiptDTO[]>([]);
   const [items, setItems] = useState<CoffeeItemDTO[]>([]);
   const [orders, setOrders] = useState<SalesOrderLedgerDTO[]>([]);
-  const [movements, setMovements] = useState<InventoryMovementDTO[]>([]);
+  const [movements, setMovements] = useState<InventoryActivityDTO[]>([]);
 
   const loadData = useCallback(async () => {
     if (!entityLoaded) return;
@@ -432,7 +420,7 @@ export function CoffeeCostProfitAnalyticsPage({ onNotify }: AnalyticsPageProps) 
       const [itemRows, orderRows, movementRows] = await Promise.all([
         coffeeApi.items(entityId),
         coffeeApi.salesOrders(entityId),
-        coffeeReceiptApi.inventoryMovements({ entity_id: entityId }),
+        coffeeReceiptApi.inventoryActivity(entityId),
       ]);
       setReceipts(allReceipts);
       setItems(itemRows);
@@ -566,99 +554,14 @@ export function CoffeeCostProfitAnalyticsPage({ onNotify }: AnalyticsPageProps) 
       if (dateTo && o.order_date > dateTo) return false;
       return true;
     });
-    let totalSales = 0;
-    let totalCost = 0;
-    let soldPackagingCost = 0;
-    let hasCostOrders = 0;
-    const lineMap = new Map<string, SalesProfitRow>();
-
-    for (const o of validOrders) {
-      totalSales += num(o.total_sales_amount);
-      if (o.fifo_cost_total !== null) {
-        totalCost += num(o.fifo_cost_total);
-        soldPackagingCost += num(o.packaging_cost_total);
-        hasCostOrders += 1;
-      }
-      for (const line of o.lines) {
-        const key = `${line.sku_code}:${line.goods_name}`;
-        const qty = num(line.qty);
-        const outQty = num(line.actual_outbound_qty);
-        const amount = num(line.line_amount);
-        const lineHasCost = line.fifo_cost_total !== null;
-        const lineCost = line.fifo_cost_total !== null ? num(line.fifo_cost_total) : 0;
-        const linePkgCost = line.packaging_cost_total != null ? num(line.packaging_cost_total) : 0;
-
-        const existing = lineMap.get(key);
-        if (existing) {
-          existing.qty += qty;
-          existing.outbound_qty += outQty;
-          existing.sales_amount += amount;
-          if (lineHasCost) {
-            existing.fifo_cost += lineCost;
-            existing.packaging_cost += linePkgCost;
-            existing.has_cost = true;
-          }
-        } else {
-          lineMap.set(key, {
-            key,
-            sku_code: line.sku_code,
-            goods_name: line.goods_name,
-            qty,
-            outbound_qty: outQty,
-            sales_amount: amount,
-            fifo_cost: lineCost,
-            packaging_cost: linePkgCost,
-            has_cost: lineHasCost,
-            gross_profit: null,
-            gross_margin: null,
-          });
-        }
-      }
-    }
-
-    const kw = search.trim().toLowerCase();
-    const rows = Array.from(lineMap.values())
-      .map((row) => {
-        const profit = row.has_cost ? row.sales_amount - row.fifo_cost - row.packaging_cost : null;
-        const margin = profit !== null && row.sales_amount > 0 ? (profit / row.sales_amount) * 100 : null;
-        return { ...row, gross_profit: profit, gross_margin: margin };
-      })
-      .filter((row) => (!kw ? true : `${row.sku_code} ${row.goods_name}`.toLowerCase().includes(kw)))
-      .sort((a, b) => b.sales_amount - a.sales_amount);
-
-    const itemById = new Map(items.map((item) => [item.id, item]));
     let receiptPackagingCost = 0;
     for (const mv of movements) {
       if (dateFrom && mv.movement_date < dateFrom) continue;
       if (dateTo && mv.movement_date > dateTo) continue;
-      if (mv.movement_type === "packaging_use") {
-        receiptPackagingCost += num(mv.total_cost);
-      } else if (
-        mv.movement_type === "reversal" &&
-        mv.source_type === "goods_receipt_reversal" &&
-        itemById.get(mv.item_id)?.item_type === "consumable" &&
-        num(mv.qty_delta) > 0
-      ) {
-        receiptPackagingCost += num(mv.total_cost);
-      }
+      receiptPackagingCost += num(mv.packaging_cost);
     }
-    if (receiptPackagingCost < 0) receiptPackagingCost = 0;
-    const allInCost = hasCostOrders > 0 ? totalCost + soldPackagingCost : null;
-    const allInProfit = hasCostOrders > 0 ? totalSales - totalCost - soldPackagingCost : null;
-    const allInMargin = allInProfit !== null && totalSales > 0 ? (allInProfit / totalSales) * 100 : null;
-
-    return {
-      orderCount: validOrders.length,
-      totalSales,
-      totalCost: hasCostOrders > 0 ? totalCost : null,
-      soldPackagingCost: hasCostOrders > 0 ? soldPackagingCost : null,
-      receiptPackagingCost,
-      allInCost,
-      allInProfit,
-      allInMargin,
-      rows,
-    };
-  }, [dateFrom, dateTo, items, movements, orders, search]);
+    return { ...summarizeSales(validOrders, search), receiptPackagingCost };
+  }, [dateFrom, dateTo, movements, orders, search]);
 
   return (
     <div>
@@ -855,10 +758,13 @@ export function CoffeeCostProfitAnalyticsPage({ onNotify }: AnalyticsPageProps) 
               </Col>
             </Row>
             <Alert
-              type="info"
+              type={salesStats.incomplete ? "warning" : "info"}
               showIcon
               style={{ marginBottom: 12 }}
-              message={`口径说明：毛利已按售出成品 FIFO 批次对应的入库净领用耗材成本自动扣除（与「销售单」毛利完全一致）；成品批次单价及总账 1405/5401/5601013 保持独立口径不变。累计入库领用耗材总额：${fmtMoney(salesStats.receiptPackagingCost)}。`}
+              message={salesStats.incomplete
+                ? `有 ${salesStats.incomplete} 单尚未完整出库或成本待核对，暂不显示整体成本和毛利。已核齐的商品仍可查看毛利。`
+                : "毛利已扣除售出商品的 FIFO 成本和对应的耗材成本。"}
+              description={`本期入库净领用耗材 ${fmtMoney(salesStats.receiptPackagingCost)}，按入库日期汇总。`}
             />
             <Table<SalesProfitRow>
               size="small"

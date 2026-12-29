@@ -144,6 +144,14 @@ export interface InventoryLotDTO {
   created_at: string;
 }
 
+export interface InventoryActivityDTO {
+  movement_date: string;
+  item_id: number;
+  in_qty: string;
+  out_qty: string;
+  packaging_cost: string;
+}
+
 export interface InventoryMovementDTO {
   inventory_type?: string | null;
   id: number;
@@ -748,6 +756,8 @@ export const coffeeReceiptApi = {
     const q = qs.toString();
     return req<InventoryBalanceRowDTO[]>(q ? `/api/v1/coffee/inventory/balances?${q}` : "/api/v1/coffee/inventory/balances");
   },
+  inventoryActivity: (entityId: number) =>
+    req<InventoryActivityDTO[]>(`/api/v1/coffee/inventory/activity?entity_id=${entityId}`),
   inventoryMovements: (params: Record<string, string | number | undefined>) => {
     const qs = new URLSearchParams();
     Object.entries(params).forEach(([k, v]) => {
