@@ -366,11 +366,10 @@ try {
     // Verify multi-invoice auto-allocation preview appeared
     await claimModal.locator(".ant-alert", { hasText: "多票自动分摊预览" }).waitFor({ state: "visible", timeout: 5000 });
 
-    // Submit one-click claim: verify both explicit result receipt AND full-match banner remain visible
+    // Submit one-click claim: verify explicit atomic batch result AND prominent green zero-balance badge
     await claimModal.getByRole("button", { name: /确认关联/ }).click();
-    await claimModal.locator(".ant-alert", { hasText: /已完成 2 笔关联|所选采购单金额已全部匹配/ }).first().waitFor({ state: "visible", timeout: 15000 });
-    await claimModal.locator(".ant-alert", { hasText: "已完成 2 笔关联" }).waitFor({ state: "visible", timeout: 5000 });
-    await claimModal.locator(".ant-alert", { hasText: "所选采购单金额已全部匹配" }).waitFor({ state: "visible", timeout: 5000 });
+    await claimModal.locator(".ant-alert", { hasText: /已完成 2 笔(发票)?关联/ }).first().waitFor({ state: "visible", timeout: 15000 });
+    await claimModal.locator(".wos-balance-badge.is-zero", { hasText: "关联成功 · 发票余额 ¥0.00" }).waitFor({ state: "visible", timeout: 5000 });
 
     // Close modal and verify row shows 已到票
     await claimModal.locator(".ant-modal-close").click();
