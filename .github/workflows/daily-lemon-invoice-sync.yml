@@ -2,9 +2,13 @@ name: Daily Lemon Cloud Invoice Sync
 
 on:
   schedule:
-    # 每天 UTC 21:17 = 北京时间 05:17（避开 UTC 22:00 整点拥堵；原 0 22 * * * 实测常延迟 3-4 小时至 09:07-09:57）
-    # 注意：GitHub Actions schedule 平台无精确到点 SLA，通常在北京时间 05:30-09:30 间完成，且额外按近 30 天录入日期补扫跨期发票
+    # 错峰双 cron 防漏机制（避开 UTC 整点拥堵，且避免单次 schedule 遭遇 GitHub Actions 平台静默丢弃或长延迟）：
+    # 1) 主调度：UTC 21:17 = 北京时间 05:17（清晨常规增量同步）
+    # 2) 补偿调度：UTC 00:43 = 北京时间 08:43（工作日开班前防漏补偿；增量脚本严格只读且幂等，无新票时约 80-90 秒完成，
+    #    与上方 concurrency.group=work-os-production (cancel-in-progress: false) 串行保护，避免重叠冲突；
+    #    代偿成本：每日多消耗约 1.5 分钟 Actions 时长，仍依赖 GitHub Actions 调度平台，极端故障时需手动 workflow_dispatch 兜底）
     - cron: "17 21 * * *"
+    - cron: "43 0 * * *"
   workflow_dispatch:
     inputs:
       months:

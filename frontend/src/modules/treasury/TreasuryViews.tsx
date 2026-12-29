@@ -96,7 +96,7 @@ export function InvoicePoolBase({
     try {
       const [ents, rows] = await Promise.all([
         l1Api.entities(),
-        isInput ? l3Api.inputInvoices({ entity_id: entityId, limit: 300 }) : l3Api.outputInvoices({ entity_id: entityId, limit: 300 }),
+        l3Api.allInvoices(direction, { entity_id: entityId }),
       ]);
       if (entityId === undefined && ents.length > 0) setEntityId(ents[0].id);
       setInvoices(rows);

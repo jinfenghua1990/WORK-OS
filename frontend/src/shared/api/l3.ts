@@ -419,7 +419,7 @@ export const l3Api = {
   invoiceImportBatch: (id:number)=>req<InvoiceImportPreview>(`/api/v1/treasury/invoice-import/batch/${id}`),
   confirmInvoiceImport: (id:number)=>req<{created:number;duplicates:number;already_confirmed:boolean}>(`/api/v1/treasury/invoice-import/${id}/confirm`,{method:"POST"}),
 
-  invoiceRegister: (direction: "input" | "output", params: {entity_id?:number; year?:number; month?:number; subject_state?:string; assignment:string; search:string; page:number; page_size:number}) => {
+  invoiceRegister: (direction: "input" | "output", params: {entity_id?:number; year?:number; month?:number; is_red?:boolean; subject_state?:string; assignment:string; search:string; page:number; page_size:number}) => {
     const query = new URLSearchParams();
     for (const [key,value] of Object.entries(params)) if (value !== undefined && value !== "") query.set(key, String(value));
     return req<InvoiceRegisterDTO>(`/api/v1/treasury/invoice-register/${direction}?${query}`);
@@ -519,26 +519,60 @@ export const l3Api = {
       body: JSON.stringify(payload),
     }),
 
-  inputInvoices: (params?: { entity_id?: number; tax_status?: string; only_available_for_advance?: boolean; employee_party_id?: number; limit?: number }) => {
+  inputInvoices: (params?: { entity_id?: number; period_ym?: string; tax_status?: string; only_available_for_advance?: boolean; employee_party_id?: number; limit?: number; offset?: number }) => {
     const qs = new URLSearchParams();
     if (params?.entity_id) qs.set("entity_id", String(params.entity_id));
+    if (params?.period_ym) qs.set("period_ym", params.period_ym);
     if (params?.tax_status) qs.set("tax_status", params.tax_status);
     if (params?.employee_party_id) qs.set("employee_party_id", String(params.employee_party_id));
     if (params?.only_available_for_advance) qs.set("only_available_for_advance", "true");
     if (params?.limit) qs.set("limit", String(params.limit));
+    if (params?.offset) qs.set("offset", String(params.offset));
     const q = qs.toString();
     return req<InvoiceDTO[]>(q ? `/api/v1/treasury/invoices/input?${q}` : "/api/v1/treasury/invoices/input");
   },
   createInputInvoice: (payload: Record<string, unknown>) =>
     req<InvoiceDTO>("/api/v1/treasury/invoices/input", { method: "POST", body: JSON.stringify(payload) }),
 
-  outputInvoices: (params?: { entity_id?: number; tax_status?: string; limit?: number }) => {
+  outputInvoices: (params?: { entity_id?: number; period_ym?: string; tax_status?: string; limit?: number; offset?: number }) => {
     const qs = new URLSearchParams();
     if (params?.entity_id) qs.set("entity_id", String(params.entity_id));
+    if (params?.period_ym) qs.set("period_ym", params.period_ym);
     if (params?.tax_status) qs.set("tax_status", params.tax_status);
     if (params?.limit) qs.set("limit", String(params.limit));
+    if (params?.offset) qs.set("offset", String(params.offset));
     const q = qs.toString();
     return req<InvoiceDTO[]>(q ? `/api/v1/treasury/invoices/output?${q}` : "/api/v1/treasury/invoices/output");
+  },
+  allInvoices: async (
+    direction: "input" | "output",
+    params?: { entity_id?: number; period_ym?: string; tax_status?: string; pageSize?: number },
+  ): Promise<InvoiceDTO[]> => {
+    const pageSize = Math.max(1, Math.min(1000, params?.pageSize ?? 500));
+    const all: InvoiceDTO[] = [];
+    let offset = 0;
+    for (;;) {
+      const batch =
+        direction === "input"
+          ? await l3Api.inputInvoices({
+              entity_id: params?.entity_id,
+              period_ym: params?.period_ym,
+              tax_status: params?.tax_status,
+              limit: pageSize,
+              offset,
+            })
+          : await l3Api.outputInvoices({
+              entity_id: params?.entity_id,
+              period_ym: params?.period_ym,
+              tax_status: params?.tax_status,
+              limit: pageSize,
+              offset,
+            });
+      all.push(...batch);
+      if (batch.length < pageSize) break;
+      offset += batch.length;
+    }
+    return all;
   },
   createOutputInvoice: (payload: Record<string, unknown>) =>
     req<InvoiceDTO>("/api/v1/treasury/invoices/output", { method: "POST", body: JSON.stringify(payload) }),

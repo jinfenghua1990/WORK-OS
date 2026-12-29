@@ -320,12 +320,83 @@ def invoice_import_confirm(
     return invoice_import_service.confirm(db,storage,batch_id,actor)
 
 
+def _snapshot_linked_journal_ids(db: Session, candidates: list[Invoice]) -> set[int]:
+    """Resolve invoices without direct journal_entry_id that map to a posted lemon_backfill journal entry."""
+    if not candidates:
+        return set()
+    import re as _re
+    from app.modules.ledger.historical_subject_snapshot import matching_invoice_rows, read_subject_snapshot
+    from app.modules.ledger.models import JournalEntry
+
+    matched_by_inv: dict[int, tuple[Invoice, dict]] = {}
+    ref_entities: set[int] = set()
+    ref_periods: set[str] = set()
+    for owner_id in {int(i.entity_id) for i in candidates}:
+        owner = db.get(Entity, owner_id)
+        if not owner:
+            continue
+        try:
+            snapshot = read_subject_snapshot(owner_id, owner.name, db=db)
+        except (ValueError, OSError):
+            continue
+        if not snapshot:
+            continue
+        group = [i for i in candidates if int(i.entity_id) == owner_id]
+        by_id = {i.id: i for i in group}
+        for iid, row in matching_invoice_rows(snapshot, group).items():
+            inv = by_id.get(iid)
+            if not inv:
+                continue
+            has_ref = False
+            for ref in row.get("voucher_context") or []:
+                if ref.get("period") and ref.get("number"):
+                    ref_entities.add(owner_id)
+                    ref_periods.add(str(ref["period"]))
+                    has_ref = True
+            gm = row.get("group_match")
+            if gm and gm.get("voucher_no") and inv.period_ym:
+                ref_entities.add(owner_id)
+                ref_periods.add(str(inv.period_ym))
+                has_ref = True
+            if has_ref:
+                matched_by_inv[iid] = (inv, row)
+    if not matched_by_inv or not ref_entities or not ref_periods:
+        return set()
+    lookup: set[tuple[int, str, str]] = set()
+    for jeid, jpy, jdesc in db.execute(
+        select(JournalEntry.entity_id, JournalEntry.period_ym, JournalEntry.description).where(
+            JournalEntry.entity_id.in_(list(ref_entities)),
+            JournalEntry.period_ym.in_(list(ref_periods)),
+            JournalEntry.status == "posted",
+            JournalEntry.source_type.like("lemon_backfill:%"),
+        )
+    ).all():
+        m = _re.search(r"\]\s*([^\s]+)", str(jdesc or ""))
+        if m:
+            lookup.add((int(jeid), str(jpy), m.group(1).strip()))
+    if not lookup:
+        return set()
+    linked: set[int] = set()
+    for iid, (inv, row) in matched_by_inv.items():
+        if any(
+            (int(inv.entity_id), str(ref.get("period") or ""), str(ref.get("number") or "")) in lookup
+            for ref in (row.get("voucher_context") or [])
+        ):
+            linked.add(iid)
+            continue
+        gm = row.get("group_match")
+        if gm and inv.period_ym and (int(inv.entity_id), str(inv.period_ym), str(gm.get("voucher_no") or "")) in lookup:
+            linked.add(iid)
+    return linked
+
+
 @router.get("/invoice-register/{direction}")
 def invoice_register(
     direction: Literal["input", "output"],
     entity_id: int | None = None,
     year: int | None = Query(default=None, ge=1900, le=9999),
     month: int | None = Query(default=None, ge=1, le=12),
+    is_red: bool | None = None,
     assignment: Literal["all", "unassigned", "recorded"] = "all",
     subject_state: Literal["指定","待确认","自动","关联凭证"] | None = None,
     search: str = Query(default="", max_length=120),
@@ -339,6 +410,8 @@ def invoice_register(
     filters = [Invoice.direction == direction]
     if entity_id is not None:
         filters.append(Invoice.entity_id == entity_id)
+    if is_red is not None:
+        filters.append(Invoice.is_red.is_(is_red))
     if year is not None and month is not None:
         filters.append(Invoice.period_ym == f"{year}-{month:02d}")
     elif year is not None:
@@ -411,10 +484,18 @@ def invoice_register(
     from app.modules.ledger.models import JournalEntry, JournalLine
     from app.modules.ledger.monthly_bookkeeper import has_invoice_account_column, suggest_invoice_account
     if subject_state == "关联凭证":
-        filters.append(Invoice.journal_entry_id.is_not(None))
+        unlinked_candidates = db.scalars(select(Invoice).where(
+            *filters, Invoice.journal_entry_id.is_(None))).all()
+        snap_linked_ids = _snapshot_linked_journal_ids(db, list(unlinked_candidates))
+        if snap_linked_ids:
+            filters.append(or_(Invoice.journal_entry_id.is_not(None), Invoice.id.in_(snap_linked_ids)))
+        else:
+            filters.append(Invoice.journal_entry_id.is_not(None))
     elif subject_state:
-        candidates = db.scalars(select(Invoice).where(
-            *filters, Invoice.journal_entry_id.is_(None), Invoice.tax_status != "void")).all()
+        raw_candidates = list(db.scalars(select(Invoice).where(
+            *filters, Invoice.journal_entry_id.is_(None), Invoice.tax_status != "void")).all())
+        snap_linked_ids = _snapshot_linked_journal_ids(db, raw_candidates)
+        candidates = [i for i in raw_candidates if i.id not in snap_linked_ids]
         ids = [i.id for i in candidates]
         from app.modules.ledger.historical_subject_snapshot import read_subject_snapshot, matching_invoice_rows
         historical_auto = set()
@@ -793,6 +874,7 @@ def list_input_invoices(
     only_available_for_advance: bool = False,
     employee_party_id: int | None = None,
     limit: int = Query(default=200, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
     _: CurrentUser = Depends(require_roles(*FINANCE_READ_ROLES)),
 ) -> list[InvoiceOut]:
@@ -800,6 +882,7 @@ def list_input_invoices(
         select(Invoice)
         .where(Invoice.direction == "input")
         .order_by(Invoice.issue_date.desc(), Invoice.id.desc())
+        .offset(offset)
         .limit(limit)
     )
     if entity_id is not None:
@@ -809,18 +892,19 @@ def list_input_invoices(
     if tax_status:
         stmt = stmt.where(Invoice.tax_status == tax_status)
     if only_available_for_advance:
-        stmt = stmt.limit(None).where(Invoice.is_red.is_(False), Invoice.tax_status != "void", Invoice.currency_code == "CNY")
+        stmt = stmt.offset(None).limit(None).where(Invoice.is_red.is_(False), Invoice.tax_status != "void", Invoice.currency_code == "CNY")
         result = []
-        offset = 0
-        while len(result) < limit:
-            batch = list(db.scalars(stmt.limit(200).offset(offset)))
+        target = offset + limit
+        scan_offset = 0
+        while len(result) < target:
+            batch = list(db.scalars(stmt.limit(200).offset(scan_offset)))
             if not batch:
                 break
-            result.extend(service.advance_options(db, service.serialize_invoices(db, batch), employee_party_id, limit - len(result)))
+            result.extend(service.advance_options(db, service.serialize_invoices(db, batch), employee_party_id, target - len(result)))
             if len(batch) < 200:
                 break
-            offset += len(batch)
-        return result
+            scan_offset += len(batch)
+        return result[offset:target]
     rows = service.serialize_invoices(db, list(db.execute(stmt).scalars().all()))
     return rows
 
@@ -841,6 +925,7 @@ def list_output_invoices(
     period_ym: str | None = None,
     tax_status: str | None = None,
     limit: int = Query(default=200, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
     _: CurrentUser = Depends(require_roles(*FINANCE_READ_ROLES)),
 ) -> list[InvoiceOut]:
@@ -848,6 +933,7 @@ def list_output_invoices(
         select(Invoice)
         .where(Invoice.direction == "output")
         .order_by(Invoice.issue_date.desc(), Invoice.id.desc())
+        .offset(offset)
         .limit(limit)
     )
     if entity_id is not None:

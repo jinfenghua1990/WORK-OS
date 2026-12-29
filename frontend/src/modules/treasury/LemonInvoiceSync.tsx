@@ -55,6 +55,9 @@ type SyncLatestReport = {
   latest_cloud_issue_date: string | null;
   latest_cloud_entry_date: string | null;
   late_entry_backfill_yms: string[];
+  late_entry_truncated?: boolean;
+  late_entry_truncated_directions?: string[];
+  needs_review_periods?: number;
   uncredited_input_count: number | null;
   attention_total: number;
   attention_truncated: boolean;
@@ -69,6 +72,7 @@ const base = "/api/v1/tax-integration/cloud-finance";
 
 const SYNC_STATUS_META: Record<string, { color: string; label: string }> = {
   completed: { color: "green", label: "已完成" },
+  needs_review: { color: "orange", label: "待核对（持续复查）" },
   range_completed: { color: "blue", label: "范围已同步" },
   partial: { color: "orange", label: "部分完成" },
   truncated: { color: "gold", label: "超页待续" },
@@ -532,6 +536,15 @@ export function LemonInvoiceSync({
             showIcon
             style={{ marginBottom: 12 }}
             message={`柠檬云云财务「进项暂不入账」池当前有 ${uncreditedCount} 张发票未纳入常规进项同步，请前往柠檬云核查是否需要转入正常进项。`}
+          />
+        )}
+
+        {latestReport?.late_entry_truncated && (
+          <Alert
+            type="warning"
+            showIcon
+            style={{ marginBottom: 12 }}
+            message="上次近 30 天录入日期跨期补扫超出分页上限，可能存在未扫描到的跨期补录发票，建议使用「范围日期拉取」或勾选「强制重扫全部历史月份」补查。"
           />
         )}
 
