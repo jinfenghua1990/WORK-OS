@@ -1011,7 +1011,7 @@ export function CoffeePurchaseReceiptsPage({
             },
             {
               title: "取得发票",
-              width: 145,
+              width: 260,
               render: (_, r) => {
                 if (r.status === "reversed") return "—";
                 const fs = r.finance_summary;
@@ -1022,7 +1022,7 @@ export function CoffeePurchaseReceiptsPage({
                 const diffCents = invCents - costCents;
                 const isBalanced = status === "linked" && diffCents === 0 && !fs?.red_offset_exceeded;
                 return (
-                  <Space direction="vertical" size={2}>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "nowrap", whiteSpace: "nowrap" }}>
                     <BalanceStatusBadge
                       size="compact"
                       isZero={isBalanced}
@@ -1034,8 +1034,8 @@ export function CoffeePurchaseReceiptsPage({
                             : `${invStatusText[status] ?? status} ${diffCents > 0 ? "+" : ""}¥${(diffCents / 100).toFixed(2)}`
                       }
                     />
-                    {fs?.invoice_amount && <small className="mono-num">已关联 ¥{fs.invoice_amount}</small>}
-                  </Space>
+                    {fs?.invoice_amount && <small className="mono-num" style={{ whiteSpace: "nowrap", flexShrink: 0 }}>已关联 ¥{fs.invoice_amount}</small>}
+                  </div>
                 );
               },
             },
