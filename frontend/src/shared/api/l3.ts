@@ -159,6 +159,7 @@ export interface InvoiceDTO {
   period_ym: string;
   party_id: number | null;
   counterparty_name: string;
+  counterparty_tax_id?: string | null;
   currency_code: string;
   exchange_rate: string;
   amount_excl_tax: string;

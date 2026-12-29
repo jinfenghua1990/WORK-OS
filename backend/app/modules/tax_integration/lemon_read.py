@@ -24,8 +24,8 @@ _reports = {
 _report_fields = {
     "vouchers": ("期间ID", "凭证ID", "日期", "凭证字", "凭证号数字", "附件数", "制单人", "审核人", "审核状态", "凭证状态", "备注"),
     "bank": ("cd_date", "fc_name", "description", "ie_type_name", "opposite_party", "income", "expenditure", "amount", "ac_name", "v_num", "line_sn_name", "tran_no"),
-    "purchase": ("发票种类", "开票日期", "发票代码", "发票号码", "供应商名称", "发票状态", "商品名称", "合计金额", "税率", "合计税额", "价税合计", "关联凭证"),
-    "sales": ("发票种类", "开票日期", "发票代码", "发票号码", "客户名称", "发票状态", "商品名称", "合计金额", "税率", "合计税额", "价税合计", "关联凭证"),
+    "purchase": ("发票种类", "开票日期", "发票代码", "发票号码", "供应商名称", "纳税人识别号", "发票状态", "认证日期", "税款所属期", "商品名称", "合计金额", "税率", "合计税额", "有效抵扣税额", "价税合计", "关联凭证"),
+    "sales": ("发票种类", "开票日期", "发票代码", "发票号码", "客户名称", "纳税人识别号", "发票状态", "商品名称", "合计金额", "税率", "合计税额", "价税合计", "关联凭证"),
     "general": ("科目编码", "科目名称", "期间", "摘要", "借方金额", "贷方金额", "方向", "余额"),
     "detail": ("科目编码", "科目名称", "期间", "日期", "凭证号", "摘要", "借方金额", "贷方金额", "方向", "余额"),
 }
@@ -253,6 +253,38 @@ def read_invoices_by_date_range(entity, direction, start_date: str, end_date: st
         truncated = h_trunc or l_trunc
         _account(entity)
         return header_rows, line_rows, truncated
+
+
+def read_invoice_headers_by_date_range(entity, direction, start_date: str, end_date: str):
+    """Fetch invoice headers only across [start_date, end_date] in paginated read-only calls."""
+    if direction not in ("input", "output"):
+        raise AppError("LEMON_INVOICE_INVALID", "发票方向无效", status_code=422)
+    kind = "purchase" if direction == "input" else "sales"
+    with _lock:
+        _account(entity)
+        body = {"startDate": str(start_date)[:10], "endDate": str(end_date)[:10]}
+        header_rows, truncated = _query_all_pages(_reports[kind], body)
+        _account(entity)
+        return header_rows, truncated
+
+
+def read_purchase_headers_by_tax_period(entity, tax_start_ym: str, tax_end_ym: str):
+    """Fetch input invoice headers certified for tax periods in [tax_start_ym, tax_end_ym].
+
+    Uses LemonCloud's taxStartDate/taxEndDate filter so cross-period certifications
+    (e.g. issued in an older month, certified in a later tax period) are discovered
+    without re-scanning all historical issue dates.
+    """
+    start_ym = str(tax_start_ym or "").strip()[:7]
+    end_ym = str(tax_end_ym or "").strip()[:7]
+    if len(start_ym) != 7 or len(end_ym) != 7 or start_ym[4] != "-" or end_ym[4] != "-":
+        raise AppError("LEMON_PERIOD_INVALID", "税款所属期格式须为 YYYY-MM", status_code=422)
+    with _lock:
+        _account(entity)
+        body = {"taxStartDate": start_ym, "taxEndDate": end_ym}
+        header_rows, truncated = _query_all_pages(_reports["purchase"], body)
+        _account(entity)
+        return header_rows, truncated
 
 
 def read_recently_entered_invoice_headers(

@@ -391,7 +391,7 @@ def finance_view(db,inv,historical_category=None,*,register=None):
         version_value=None
     return {"id":inv.id,"entity_id":inv.entity_id,"invoice_no":inv.invoice_no,"invoice_type":inv.invoice_type,"direction":inv.direction,
         "issue_date":inv.issue_date,"counterparty_name":inv.counterparty_name,"currency":inv.currency_code,
-        "voucher_batch_enabled":True,"voucher_ap_enabled":True,"tax_status":inv.tax_status,"party_id":inv.party_id,"journal_entry_id":inv.journal_entry_id,"item_summary":item_summary,"is_red":inv.is_red,"original_invoice_no":inv.original_invoice_no,
+        "voucher_batch_enabled":True,"voucher_ap_enabled":True,"tax_status":inv.tax_status,"tax_cert_period_ym":inv.tax_cert_period_ym,"tax_cert_note":inv.tax_cert_note,"party_id":inv.party_id,"journal_entry_id":inv.journal_entry_id,"item_summary":item_summary,"is_red":inv.is_red,"original_invoice_no":inv.original_invoice_no,
         "net":str(inv.amount_excl_tax),"tax":str(inv.tax_amount),"total":str(inv.total_amount),
         "remaining_net":str(remaining[0]),"remaining_tax":str(remaining[1]),"version":version_value,
         "assignment_status":status,"legacy_business_line_id":inv.business_line_id,

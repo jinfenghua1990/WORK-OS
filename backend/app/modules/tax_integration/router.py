@@ -280,8 +280,8 @@ def cloud_invoice_confirm(payload: CloudInvoiceConfirm, db: Session = Depends(ge
 def cloud_invoice_sync_preview(entity_id: int, period_id: int, direction: Literal["input", "output"],
                                db: Session = Depends(get_db), _: CurrentUser = Depends(require_roles(*READ))):
     data = cloud_invoice_import.preview_period(db, entity_check(db, entity_id), direction, period_id)
-    # Strip internal snapshot payload before returning over HTTP.
-    clean_items = [{k: v for k, v in item.items() if k != "_snapshot"} for item in data["items"]]
+    # Strip internal snapshot/patch payloads before returning over HTTP.
+    clean_items = [{k: v for k, v in item.items() if not k.startswith("_")} for item in data["items"]]
     return {"summary": data["summary"], "items": clean_items, "truncated": data["truncated"]}
 
 
@@ -583,6 +583,48 @@ def cloud_invoice_sync_drain(
     from app.modules.treasury.invoice_queue import drain_lemon_sync
 
     return {"handled": drain_lemon_sync(job_id)}
+
+
+class CloudInvoiceMetadataBackfillRequest(BaseModel):
+    entity_id: int
+    start_date: str = Field(default="2020-01-01", pattern=r"^\d{4}-\d{2}-\d{2}$")
+    end_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    direction: Literal["both", "input", "output"] = "both"
+    dry_run: bool = True
+    confirmed: bool = False
+
+
+@router.post("/cloud-finance/invoice-metadata-backfill")
+def cloud_invoice_metadata_backfill(
+    payload: CloudInvoiceMetadataBackfillRequest,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles("owner", "finance_approver")),
+):
+    """Read-only preview (dry_run=True) or confirmed idempotent backfill of counterparty tax IDs and input VAT certifications."""
+    from .cloud_invoice_metadata_backfill import backfill_cloud_invoice_metadata
+
+    if not payload.dry_run and not payload.confirmed:
+        raise AppError("CONFIRM_REQUIRED", "正式回填存量发票元数据前必须先完成预检并显式确认", status_code=422)
+    try:
+        sd = date.fromisoformat(payload.start_date)
+        ed = date.fromisoformat(payload.end_date) if payload.end_date else None
+    except ValueError:
+        raise AppError("INVALID_DATE_RANGE", "日期格式无效，请使用 YYYY-MM-DD", status_code=422)
+    if ed and sd > ed:
+        raise AppError("INVALID_DATE_RANGE", "起始日期不能晚于结束日期", status_code=422)
+    entity = entity_check(db, payload.entity_id)
+    directions: tuple[Literal["input", "output"], ...] = (
+        ("input", "output") if payload.direction == "both" else (payload.direction,)
+    )
+    return backfill_cloud_invoice_metadata(
+        db,
+        entity,
+        actor,
+        start_date=payload.start_date,
+        end_date=payload.end_date,
+        directions=directions,
+        dry_run=payload.dry_run,
+    )
 
 
 def source_info(db, entity_id, kind, source_id, lock=False):

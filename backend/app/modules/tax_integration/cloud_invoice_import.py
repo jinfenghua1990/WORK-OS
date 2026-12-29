@@ -6,12 +6,16 @@ import re
 from collections import Counter, defaultdict
 from datetime import date
 from decimal import Decimal, InvalidOperation
+from types import SimpleNamespace
 
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 
+from app.core.cache import invalidate as invalidate_cache
 from app.core.errors import AppError
 from app.modules.evidence import service as evidence
 from app.modules.evidence.models import EvidenceLink
+from app.modules.foundation.models import Party
+from app.modules.foundation.service import normalize_tax_id, write_audit_log
 from app.modules.treasury import service as treasury
 from app.modules.treasury.models import Invoice, InvoiceLine
 from app.modules.treasury.schemas import InvoiceCreateRequest
@@ -21,6 +25,474 @@ from .lemon_read import read_invoice_snapshot, read_invoices_by_date_range, read
 EXPLICIT_TAX_TREATMENTS = {"不征税": "non_taxable", "免税": "exempt", "零税率": "zero_rate"}
 NORMAL_CLOUD_STATUSES = {"正常", "正常发票", "有效"}
 RED_FLUSHED_BLUE_STATUSES = {"已红冲", "全额红冲", "部分红冲", "已红冲-全额", "已红冲-部分"}
+CLOUD_VOID_STATUSES = {"作废", "已作废"}
+METADATA_PLACEHOLDERS = {"", "-", "--", "—", "——", "/", "无", "none", "null", "n/a"}
+TAX_ID_HEADER_KEYS = (
+    "纳税人识别号",
+    "taxpayerNumber",
+    "对方纳税人识别号",
+    "oppositeTaxpayerNumber",
+    "销方识别号",
+    "购方识别号",
+)
+
+
+def _clean_text(value: object) -> str:
+    if value is None:
+        return ""
+    return str(value).strip()
+
+
+def _is_placeholder(value: object) -> bool:
+    return _clean_text(value).lower() in METADATA_PLACEHOLDERS
+
+
+def _optional_money(value: object) -> Decimal | None:
+    text = _clean_text(value).replace(",", "")
+    if not text or text.lower() in METADATA_PLACEHOLDERS:
+        return None
+    try:
+        dec = Decimal(text)
+    except (InvalidOperation, ValueError):
+        return None
+    if not dec.is_finite():
+        return None
+    return dec.quantize(Decimal("0.01"))
+
+
+def extract_counterparty_tax_id(header: dict) -> str | None:
+    """Extract and normalize counterparty taxpayer ID; returns None for individuals/blank values."""
+    if not isinstance(header, dict):
+        return None
+    for key in TAX_ID_HEADER_KEYS:
+        raw = header.get(key)
+        if _is_placeholder(raw):
+            continue
+        cleaned = normalize_tax_id(str(raw))
+        if not cleaned or len(cleaned) < 6 or len(cleaned) > 64 or set(cleaned) == {"0"}:
+            continue
+        return cleaned
+    return None
+
+
+def parse_tax_cert_period(raw_period: object, raw_cert_date: object = None) -> tuple[str | None, str | None]:
+    """Parse LemonCloud input tax certification period (YYYY-MM) and certification date (YYYY-MM-DD).
+
+    Always prefers explicit 税款所属期 (taxPeriodText) over 认证日期 (issueDateText) because
+    an invoice certified during the filing window may belong to the prior or current tax period.
+    """
+    cert_date_iso: str | None = None
+    raw_date_str = _clean_text(raw_cert_date)
+    if raw_date_str and raw_date_str.lower() not in METADATA_PLACEHOLDERS:
+        token = raw_date_str.split("T", 1)[0].split(" ", 1)[0].replace("/", "-")
+        m_date = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", token)
+        if m_date:
+            y, mo, d = int(m_date.group(1)), int(m_date.group(2)), int(m_date.group(3))
+            if 2000 <= y <= 2100:
+                try:
+                    cert_date_iso = date(y, mo, d).isoformat()
+                except ValueError:
+                    cert_date_iso = None
+
+    period_ym: str | None = None
+    raw_period_str = _clean_text(raw_period)
+    if raw_period_str and raw_period_str.lower() not in METADATA_PLACEHOLDERS:
+        token = raw_period_str.split("T", 1)[0].split(" ", 1)[0]
+        if not token.startswith("0001"):
+            m_ym = (
+                re.fullmatch(r"(\d{4})[-/年](\d{1,2})月?(?:[-/日]\d{1,2}日?)?", token)
+                or re.fullmatch(r"(\d{4})(\d{2})", token)
+            )
+            if m_ym:
+                y, mo = int(m_ym.group(1)), int(m_ym.group(2))
+                if 2000 <= y <= 2100 and 1 <= mo <= 12:
+                    period_ym = f"{y:04d}-{mo:02d}"
+
+    if period_ym is None and cert_date_iso is not None:
+        period_ym = cert_date_iso[:7]
+    return period_ym, cert_date_iso
+
+
+def extract_input_tax_cert(header: dict, direction: str, *, tax_amount: Decimal | None = None) -> dict:
+    """Derive input invoice VAT certification status and tax period from a LemonCloud header."""
+    empty = {
+        "tax_status": None,
+        "tax_cert_period_ym": None,
+        "tax_cert_date": None,
+        "deduction_tax_amount": None,
+        "tax_cert_note": "",
+    }
+    if direction != "input" or not isinstance(header, dict):
+        return empty
+    raw_status = _clean_text(header.get("发票状态"))
+    if raw_status in CLOUD_VOID_STATUSES:
+        return empty
+
+    raw_period = (
+        header.get("税款所属期")
+        or header.get("taxPeriodText")
+        or header.get("taxPeriod")
+    )
+    raw_cert_date = header.get("认证日期") or header.get("issueDateText")
+    period_ym, cert_date_iso = parse_tax_cert_period(raw_period, raw_cert_date)
+
+    deduction_tax = _optional_money(
+        header.get("有效抵扣税额")
+        if header.get("有效抵扣税额") not in (None, "")
+        else (
+            header.get("deductionTaxText")
+            if header.get("deductionTaxText") not in (None, "")
+            else header.get("deductionTax")
+        )
+    )
+    inv_tax = tax_amount if tax_amount is not None else _optional_money(header.get("合计税额"))
+
+    cert_status: str | None = None
+    if period_ym is not None:
+        if deduction_tax is not None:
+            if deduction_tax != Decimal("0"):
+                cert_status = "verified_deductible"
+            elif inv_tax is not None and inv_tax != Decimal("0"):
+                cert_status = "non_deductible"
+        elif inv_tax is None or inv_tax != Decimal("0"):
+            cert_status = "verified_deductible"
+
+    note = ""
+    if cert_status is not None or period_ym is not None:
+        parts: list[str] = []
+        if cert_date_iso:
+            parts.append(f"认证日期 {cert_date_iso}")
+        if period_ym:
+            parts.append(f"税款所属期 {period_ym}")
+        if deduction_tax is not None and inv_tax is not None and deduction_tax != inv_tax:
+            parts.append(f"有效抵扣税额 {deduction_tax}")
+        if parts:
+            note = f"柠檬云同步认证（{'，'.join(parts)}）"
+
+    return {
+        "tax_status": cert_status,
+        "tax_cert_period_ym": period_ym,
+        "tax_cert_date": cert_date_iso,
+        "deduction_tax_amount": str(deduction_tax) if deduction_tax is not None else None,
+        "tax_cert_note": note,
+    }
+
+
+def _party_code_for_tax_id(db, entity_id: int, norm_tax_id: str) -> str:
+    base = f"LM-{entity_id}-{norm_tax_id}"[:40]
+    existing = db.scalar(select(Party.id).where(Party.code == base))
+    if not existing:
+        return base
+    digest = hashlib.sha256(f"{entity_id}:{norm_tax_id}".encode("utf-8")).hexdigest()[:16].upper()
+    return f"LM-{entity_id}-{digest}"[:40]
+
+
+def _ensure_party_role(party: Party, role: str, *, dry_run: bool) -> bool:
+    roles = list(party.party_roles or [])
+    if role in roles:
+        return False
+    if not dry_run:
+        party.party_roles = list(dict.fromkeys([*roles, role]))
+    return True
+
+
+def resolve_or_create_party_for_tax_id(
+    db,
+    *,
+    entity_id: int,
+    direction: str,
+    counterparty_name: str,
+    tax_id: str | None,
+    actor,
+    dry_run: bool = False,
+    party_cache: dict | None = None,
+) -> tuple[Party | SimpleNamespace | None, str]:
+    """Resolve or safely create a Party record for a normalized counterparty tax ID.
+
+    Natural-person/individual invoices without a tax ID return (None, 'no_tax_id') and
+    never create junk Party records.
+    """
+    norm_tax_id = normalize_tax_id(tax_id)
+    if not norm_tax_id:
+        return None, "no_tax_id"
+    role = "supplier" if direction == "input" else "customer"
+    cache = party_cache if party_cache is not None else {}
+    cache_key = ("tax", entity_id, norm_tax_id)
+    if cache_key in cache:
+        cached = cache[cache_key]
+        if isinstance(cached, Party):
+            _ensure_party_role(cached, role, dry_run=dry_run)
+        return cached, "matched_tax_id"
+
+    tax_matches = list(
+        db.scalars(
+            select(Party)
+            .where(
+                Party.normalized_tax_id == norm_tax_id,
+                or_(Party.entity_id == entity_id, Party.entity_id.is_(None)),
+            )
+            .order_by(Party.entity_id.is_(None), Party.id.asc())
+        )
+    )
+    if tax_matches:
+        party = tax_matches[0]
+        _ensure_party_role(party, role, dry_run=dry_run)
+        cache[cache_key] = party
+        return party, "matched_tax_id"
+
+    clean_name = (counterparty_name or "").strip()
+    if clean_name:
+        name_matches = list(
+            db.scalars(
+                select(Party)
+                .where(
+                    or_(Party.entity_id == entity_id, Party.entity_id.is_(None)),
+                    func.lower(func.btrim(Party.name)) == clean_name.lower(),
+                )
+                .order_by(Party.entity_id.is_(None), Party.id.asc())
+            )
+        )
+        if len(name_matches) == 1 and not name_matches[0].normalized_tax_id:
+            party = name_matches[0]
+            if not dry_run:
+                party.tax_id = norm_tax_id
+                party.normalized_tax_id = norm_tax_id
+                _ensure_party_role(party, role, dry_run=False)
+                write_audit_log(
+                    db,
+                    actor_user_id=getattr(actor, "id", None),
+                    actor_username=getattr(actor, "username", "system"),
+                    action="party.cloud_tax_id_backfill",
+                    resource_type="party",
+                    resource_id=party.id,
+                    before_snapshot={"tax_id": None, "normalized_tax_id": None},
+                    after_snapshot={"tax_id": norm_tax_id, "normalized_tax_id": norm_tax_id, "name": party.name},
+                    ip_address=getattr(actor, "ip_address", None),
+                    flush=False,
+                )
+            cache[cache_key] = party
+            return party, "backfilled_party_tax_id"
+
+    party_name = (clean_name or norm_tax_id)[:128]
+    if dry_run:
+        virtual = SimpleNamespace(
+            id=None,
+            entity_id=entity_id,
+            name=party_name,
+            tax_id=norm_tax_id,
+            normalized_tax_id=norm_tax_id,
+            party_roles=[role],
+        )
+        cache[cache_key] = virtual
+        return virtual, "created_party"
+
+    code = _party_code_for_tax_id(db, entity_id, norm_tax_id)
+    party = Party(
+        entity_id=entity_id,
+        code=code,
+        name=party_name,
+        party_roles=[role],
+        tax_id=norm_tax_id,
+        normalized_tax_id=norm_tax_id,
+        default_currency="CNY",
+        is_active=True,
+        created_by=getattr(actor, "id", None),
+    )
+    db.add(party)
+    db.flush()
+    write_audit_log(
+        db,
+        actor_user_id=getattr(actor, "id", None),
+        actor_username=getattr(actor, "username", "system"),
+        action="party.cloud_sync_create",
+        resource_type="party",
+        resource_id=party.id,
+        after_snapshot={"code": party.code, "name": party.name, "roles": party.party_roles, "tax_id": norm_tax_id},
+        ip_address=getattr(actor, "ip_address", None),
+        flush=False,
+    )
+    cache[cache_key] = party
+    return party, "created_party"
+
+
+def apply_cloud_invoice_metadata(
+    db,
+    inv: Invoice,
+    *,
+    entity_id: int,
+    direction: str,
+    counterparty_name: str,
+    counterparty_tax_id: str | None,
+    tax_cert: dict | None,
+    actor,
+    dry_run: bool = False,
+    write_audit: bool = True,
+    party_cache: dict | None = None,
+) -> dict:
+    """Safely enrich an invoice with counterparty tax ID (via Party) and input certification metadata.
+
+    Never overwrites void invoices or conflicting existing tax_id / tax_status / tax_cert_period_ym.
+    """
+    cert = tax_cert or {}
+    conflicts: list[str] = []
+    before: dict[str, object] = {
+        "party_id": inv.party_id,
+        "tax_status": inv.tax_status,
+        "tax_cert_period_ym": inv.tax_cert_period_ym,
+        "tax_cert_note": inv.tax_cert_note,
+    }
+    after: dict[str, object] = dict(before)
+
+    party_action = "unchanged"
+    party_mutated = False
+    norm_tax_id = normalize_tax_id(counterparty_tax_id)
+    role = "supplier" if direction == "input" else "customer"
+
+    if not norm_tax_id:
+        party_action = "no_tax_id"
+    elif inv.party_id is not None:
+        current_party = db.get(Party, inv.party_id)
+        if current_party is None:
+            conflicts.append(f"发票已关联不存在的往来单位 ID={inv.party_id}")
+        elif current_party.normalized_tax_id == norm_tax_id:
+            if _ensure_party_role(current_party, role, dry_run=dry_run):
+                party_mutated = True
+            party_action = "unchanged"
+        elif not current_party.normalized_tax_id:
+            other_owner = db.scalar(
+                select(Party.id).where(
+                    Party.normalized_tax_id == norm_tax_id,
+                    or_(Party.entity_id == entity_id, Party.entity_id.is_(None)),
+                    Party.id != current_party.id,
+                )
+            )
+            if other_owner is not None:
+                conflicts.append(
+                    f"税号 {norm_tax_id} 已归属其他往来单位 ID={other_owner}，与当前发票关联单位 ID={current_party.id} 冲突"
+                )
+            else:
+                if not dry_run:
+                    current_party.tax_id = norm_tax_id
+                    current_party.normalized_tax_id = norm_tax_id
+                    _ensure_party_role(current_party, role, dry_run=False)
+                    write_audit_log(
+                        db,
+                        actor_user_id=getattr(actor, "id", None),
+                        actor_username=getattr(actor, "username", "system"),
+                        action="party.cloud_tax_id_backfill",
+                        resource_type="party",
+                        resource_id=current_party.id,
+                        before_snapshot={"tax_id": None, "normalized_tax_id": None},
+                        after_snapshot={"tax_id": norm_tax_id, "normalized_tax_id": norm_tax_id, "name": current_party.name},
+                        ip_address=getattr(actor, "ip_address", None),
+                        flush=False,
+                    )
+                party_action = "backfilled_party_tax_id"
+                party_mutated = True
+        else:
+            conflicts.append(
+                f"往来单位税号冲突（本地 {current_party.normalized_tax_id} / 云端 {norm_tax_id}），禁止静默覆盖"
+            )
+    else:
+        resolved_party, resolve_action = resolve_or_create_party_for_tax_id(
+            db,
+            entity_id=entity_id,
+            direction=direction,
+            counterparty_name=counterparty_name or inv.counterparty_name,
+            tax_id=norm_tax_id,
+            actor=actor,
+            dry_run=dry_run,
+            party_cache=party_cache,
+        )
+        if resolved_party is not None:
+            party_action = resolve_action
+            if resolve_action in ("created_party", "backfilled_party_tax_id"):
+                party_mutated = True
+            after["party_id"] = resolved_party.id
+            after["counterparty_tax_id"] = norm_tax_id
+            if not dry_run and resolved_party.id is not None:
+                inv.party_id = resolved_party.id
+
+    cert_action = "unchanged"
+    cross_period = False
+    if direction == "input" and inv.tax_status != "void":
+        cloud_status = cert.get("tax_status")
+        cloud_period = cert.get("tax_cert_period_ym")
+        cloud_note = str(cert.get("tax_cert_note") or "")
+        if cloud_status is not None or cloud_period is not None:
+            if inv.tax_status == "pending":
+                changed_cert = False
+                if cloud_status is not None and inv.tax_status != cloud_status:
+                    after["tax_status"] = cloud_status
+                    if not dry_run:
+                        inv.tax_status = cloud_status
+                    changed_cert = True
+                if cloud_period is not None and inv.tax_cert_period_ym != cloud_period:
+                    after["tax_cert_period_ym"] = cloud_period
+                    if not dry_run:
+                        inv.tax_cert_period_ym = cloud_period
+                    changed_cert = True
+                if cloud_note and not (inv.tax_cert_note or "").strip():
+                    after["tax_cert_note"] = cloud_note
+                    if not dry_run:
+                        inv.tax_cert_note = cloud_note
+                    changed_cert = True
+                if changed_cert:
+                    cert_action = "updated"
+            elif cloud_status in (None, inv.tax_status):
+                if cloud_period is not None:
+                    if not inv.tax_cert_period_ym:
+                        after["tax_cert_period_ym"] = cloud_period
+                        if not dry_run:
+                            inv.tax_cert_period_ym = cloud_period
+                        if cloud_note and not (inv.tax_cert_note or "").strip():
+                            after["tax_cert_note"] = cloud_note
+                            if not dry_run:
+                                inv.tax_cert_note = cloud_note
+                        cert_action = "updated_period"
+                    elif inv.tax_cert_period_ym != cloud_period:
+                        conflicts.append(
+                            f"进项认证所属期冲突（本地 {inv.tax_cert_period_ym} / 云端 {cloud_period}），禁止静默覆盖"
+                        )
+            else:
+                conflicts.append(
+                    f"进项认证状态冲突（本地 {inv.tax_status} / 云端 {cloud_status}），禁止静默覆盖"
+                )
+            eff_period = after.get("tax_cert_period_ym")
+            if eff_period and inv.period_ym and str(eff_period) != str(inv.period_ym):
+                cross_period = True
+
+    inv_changed = (
+        party_action in ("matched_tax_id", "backfilled_party_tax_id", "created_party")
+        and before["party_id"] is None
+    ) or cert_action in ("updated", "updated_period") or (
+        party_action == "backfilled_party_tax_id" and before["party_id"] is not None
+    )
+
+    if inv_changed and write_audit and not dry_run:
+        write_audit_log(
+            db,
+            actor_user_id=getattr(actor, "id", None),
+            actor_username=getattr(actor, "username", "system"),
+            action="invoice.cloud_metadata_backfill",
+            resource_type="invoice",
+            resource_id=inv.id,
+            before_snapshot=before,
+            after_snapshot=after,
+            ip_address=getattr(actor, "ip_address", None),
+            flush=False,
+        )
+
+    return {
+        "changed": inv_changed,
+        "party_action": party_action,
+        "party_mutated": party_mutated,
+        "cert_action": cert_action,
+        "cross_period": cross_period,
+        "conflicts": conflicts,
+        "before": before,
+        "after": after,
+    }
 
 
 def invalid(message):
@@ -114,6 +586,20 @@ def normalize(entity_id, direction, period_id, number, header, entries):
             "period_id": period_id, "invoice_no": number, "invoice_code": str(header.get("发票代码") or ""),
             "invoice_type": str(header["发票种类"]), "issue_date": issued,
             "counterparty_name": str(partner), "is_red": is_red, "lines": lines, "total": str(net + tax)}
+    counterparty_tax_id = extract_counterparty_tax_id(header)
+    if counterparty_tax_id:
+        snapshot["counterparty_tax_id"] = counterparty_tax_id
+    tax_cert = extract_input_tax_cert(header, direction, tax_amount=tax)
+    if tax_cert["tax_status"]:
+        snapshot["tax_status"] = tax_cert["tax_status"]
+    if tax_cert["tax_cert_period_ym"]:
+        snapshot["tax_cert_period_ym"] = tax_cert["tax_cert_period_ym"]
+    if tax_cert["tax_cert_date"]:
+        snapshot["tax_cert_date"] = tax_cert["tax_cert_date"]
+    if tax_cert["deduction_tax_amount"] is not None:
+        snapshot["deduction_tax_amount"] = tax_cert["deduction_tax_amount"]
+    if tax_cert["tax_cert_note"]:
+        snapshot["tax_cert_note"] = tax_cert["tax_cert_note"]
     # Keep the provider's unmodified note as source evidence, including any
     # explicitly stated blue-invoice reference. Never infer a link from amount.
     if header.get("备注"):
@@ -256,10 +742,31 @@ def confirm(db, storage, entity, direction, period_id, number, digest, actor):
         remark=invoice_remark(snapshot, ""))
     invoice = treasury.create_invoice(db, direction=direction, payload=payload, actor=actor, commit=False)
     invoice.source_system = "ningmengyun_acc"
+    party_mutated = False
+    if snapshot.get("counterparty_tax_id") or snapshot.get("tax_status") or snapshot.get("tax_cert_period_ym"):
+        meta_res = apply_cloud_invoice_metadata(
+            db,
+            invoice,
+            entity_id=entity.id,
+            direction=direction,
+            counterparty_name=snapshot["counterparty_name"],
+            counterparty_tax_id=snapshot.get("counterparty_tax_id"),
+            tax_cert={
+                "tax_status": snapshot.get("tax_status"),
+                "tax_cert_period_ym": snapshot.get("tax_cert_period_ym"),
+                "tax_cert_note": snapshot.get("tax_cert_note") or "",
+            },
+            actor=actor,
+            dry_run=False,
+            write_audit=False,
+        )
+        party_mutated = bool(meta_res["party_mutated"])
     db.add(EvidenceLink(evidence_file_id=ef.id, target_type="invoice", target_id=str(invoice.id),
                         relation_role="cloud_snapshot", created_by=actor.id))
     restore_cloud_offsets(db, entity.id, direction, actor)
     db.commit()
+    if party_mutated:
+        invalidate_cache("foundation:parties")
     return {"invoice_id": invoice.id, "snapshot_id": ef.id, "original_pending": True}
 
 
@@ -385,10 +892,13 @@ def classify_raw_invoices(db, entity, direction, period_id, headers, all_entries
             same_red = bool(existing.is_red) == bool(snapshot["is_red"])
             if same_total and same_date and same_lines and same_partner and same_red:
                 counts["duplicate"] += 1
-                items.append({
+                dup_item = {
                     "invoice_no": no,
                     "issue_date": snapshot["issue_date"],
                     "counterparty_name": snapshot["counterparty_name"],
+                    "counterparty_tax_id": snapshot.get("counterparty_tax_id"),
+                    "tax_status": snapshot.get("tax_status"),
+                    "tax_cert_period_ym": snapshot.get("tax_cert_period_ym"),
                     "cloud_total": snapshot["total"],
                     "local_total": str(existing.total_amount),
                     "cloud_status": raw_status,
@@ -396,7 +906,19 @@ def classify_raw_invoices(db, entity, direction, period_id, headers, all_entries
                     "reason": "本地已存在且金额、日期、对方及明细一致，自动跳过",
                     "existing_id": existing.id,
                     "digest": digest,
-                })
+                }
+                if snapshot.get("counterparty_tax_id") or snapshot.get("tax_status") or snapshot.get("tax_cert_period_ym"):
+                    dup_item["_metadata_patch"] = {
+                        "existing_id": existing.id,
+                        "counterparty_name": snapshot["counterparty_name"],
+                        "counterparty_tax_id": snapshot.get("counterparty_tax_id"),
+                        "tax_cert": {
+                            "tax_status": snapshot.get("tax_status"),
+                            "tax_cert_period_ym": snapshot.get("tax_cert_period_ym"),
+                            "tax_cert_note": snapshot.get("tax_cert_note") or "",
+                        },
+                    }
+                items.append(dup_item)
             else:
                 diffs = []
                 if not same_total:
@@ -527,6 +1049,8 @@ def confirm_batch(
     imported: list[dict] = []
     skipped_duplicate: list[str] = []
     failed: list[dict] = []
+    party_cache: dict = {}
+    any_party_mutated = False
 
     for req in requested_items:
         no = req["number"]
@@ -573,6 +1097,25 @@ def confirm_batch(
         import_ctx = (entity, 2, {"CNY": 2})
         inv = treasury.create_invoice(db, direction=direction, payload=payload, actor=actor, commit=False, import_context=import_ctx)
         inv.source_system = "ningmengyun_acc"
+        if snapshot.get("counterparty_tax_id") or snapshot.get("tax_status") or snapshot.get("tax_cert_period_ym"):
+            meta_res = apply_cloud_invoice_metadata(
+                db,
+                inv,
+                entity_id=entity.id,
+                direction=direction,
+                counterparty_name=snapshot["counterparty_name"],
+                counterparty_tax_id=snapshot.get("counterparty_tax_id"),
+                tax_cert={
+                    "tax_status": snapshot.get("tax_status"),
+                    "tax_cert_period_ym": snapshot.get("tax_cert_period_ym"),
+                    "tax_cert_note": snapshot.get("tax_cert_note") or "",
+                },
+                actor=actor,
+                dry_run=False,
+                write_audit=False,
+                party_cache=party_cache,
+            )
+            any_party_mutated = any_party_mutated or bool(meta_res["party_mutated"])
         db.add(EvidenceLink(
             evidence_file_id=ef.id, target_type="invoice", target_id=str(inv.id),
             relation_role="cloud_snapshot", created_by=actor.id,
@@ -582,6 +1125,8 @@ def confirm_batch(
     if imported:
         restore_cloud_offsets(db, entity.id, direction, actor)
     db.commit()
+    if any_party_mutated:
+        invalidate_cache("foundation:parties")
     return {
         "imported_count": len(imported),
         "skipped_duplicate_count": len(skipped_duplicate),
