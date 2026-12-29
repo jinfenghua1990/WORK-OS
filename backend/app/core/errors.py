@@ -4,9 +4,18 @@ import logging
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.exc import (
+    DisconnectionError,
+    IntegrityError,
+    InterfaceError,
+    OperationalError,
+    SQLAlchemyError,
+    TimeoutError as SATimeoutError,
+)
 
 logger = logging.getLogger(__name__)
+
+_TRANSIENT_DB_ERRORS = (OperationalError, InterfaceError, DisconnectionError, SATimeoutError)
 
 
 class AppError(Exception):
@@ -58,10 +67,20 @@ def register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(SQLAlchemyError)
     async def handle_database_error(request: Request, exc: SQLAlchemyError) -> JSONResponse:
         # Never leak SQL text, parameters or connection details to a public client.
-        logger.exception("Database error on %s %s", request.method, request.url.path)
+        # Only transient connection/pool failures warrant 503 (which triggers client GET retry).
+        # SQL/schema/data bugs (ProgrammingError, DataError, etc.) must return 500 so clients
+        # do not blindly retry broken queries and operators immediately see the real failure class.
+        if isinstance(exc, _TRANSIENT_DB_ERRORS):
+            logger.exception("Database unavailable on %s %s", request.method, request.url.path)
+            return JSONResponse(
+                status_code=503,
+                content={"code": "DATABASE_UNAVAILABLE", "message": "数据库连接异常，请稍后重试", "detail": None,
+                         "request_id": _request_id(request)},
+            )
+        logger.exception("Database query error on %s %s", request.method, request.url.path)
         return JSONResponse(
-            status_code=503,
-            content={"code": "DATABASE_UNAVAILABLE", "message": "数据库操作失败，请稍后重试", "detail": None,
+            status_code=500,
+            content={"code": "INTERNAL_ERROR", "message": "服务内部查询异常，请稍后重试或联系管理员", "detail": None,
                      "request_id": _request_id(request)},
         )
 

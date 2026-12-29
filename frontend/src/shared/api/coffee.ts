@@ -347,8 +347,13 @@ export const coffeeApi = {
       body: JSON.stringify({ packaging_warehouse_id: packagingWarehouseId }),
     }),
 
-  stockSummary: (entityId?: number) =>
-    req<StockSummaryRowDTO[]>(entityId ? `/api/v1/coffee/stock-summary?entity_id=${entityId}` : "/api/v1/coffee/stock-summary"),
+  stockSummary: (entityId?: number, asOfDate?: string) => {
+    const qs = new URLSearchParams();
+    if (entityId !== undefined) qs.set("entity_id", String(entityId));
+    if (asOfDate) qs.set("as_of_date", asOfDate);
+    const q = qs.toString();
+    return req<StockSummaryRowDTO[]>(q ? `/api/v1/coffee/stock-summary?${q}` : "/api/v1/coffee/stock-summary");
+  },
   lots: (entityId?: number) =>
     req<InventoryLotDTO[]>(entityId ? `/api/v1/coffee/lots?entity_id=${entityId}` : "/api/v1/coffee/lots"),
   movements: (entityId?: number) =>

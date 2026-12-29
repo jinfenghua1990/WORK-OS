@@ -6,6 +6,14 @@ import PurchaseInvoiceClaimModal from "./PurchaseInvoiceClaimModal";
 import { BalanceStatusBadge } from "../../shared/components/BalanceStatusBadge";
 import { centsOf } from "./purchaseInvoiceAllocation";
 import { receivingId } from "./logicalWarehouse";
+import {
+  defaultSelectedInvoiceLinkIds,
+  getReversibleInvoiceLinks,
+  getReverseActionAvailability,
+  summarizeInvoiceReleaseResults,
+  type InvoiceReleaseFailure,
+  type ReceiptReverseMode,
+} from "./receiptReverseChoice";
 import { FileDropZone, FileUploadButton } from "../../shared/components/FileUpload";
 import {
   Alert,
@@ -13,11 +21,13 @@ import {
   Checkbox,
   DatePicker,
   Descriptions,
+  Dropdown,
   Empty,
   Input,
   Modal,
   Pagination,
   Popconfirm,
+  Radio,
   Select,
   Space,
   Table,
@@ -25,7 +35,7 @@ import {
   Tag,
   Tooltip,
 } from "antd";
-import { PlusOutlined, ReloadOutlined, UploadOutlined } from "@ant-design/icons";
+import { ContainerOutlined, DownOutlined, HistoryOutlined, PlusOutlined, ReloadOutlined, UploadOutlined } from "@ant-design/icons";
 import dayjs from "dayjs";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { COFFEE_INVOICE_LINKS_CHANGED, notifyIfSessionExpired } from "../../shared/api/client";
@@ -44,14 +54,21 @@ import {
   type ErpReceiptImportResultDTO,
   type FinanceCandidateDTO,
   type FinanceCheckSummaryDTO,
+  type FinanceLinkRecordDTO,
   type FinanceReconciliationDetailDTO,
   type InventoryBalanceRowDTO,
   type InventoryIssueDTO,
   type InventoryMovementDTO,
   type PlatformOptionDTO,
   type PurchaseSourceDTO,
+  type StockSummaryRowDTO,
   type WarehouseDTO,
 } from "../../shared/api/coffee";
+import {
+  QuickStocktakeModal,
+  StocktakeHistoryModal,
+  type SingleStocktakeTarget,
+} from "./StocktakePage";
 
 const writeRoles = ["owner", "finance_approver", "finance_clerk", "ops_clerk"];
 const financeWriteRoles = ["owner", "finance_approver", "finance_clerk"];
@@ -354,7 +371,71 @@ export function CoffeePurchaseReceiptsPage({
 
   // Reverse Modal
   const [revTarget, setRevTarget] = useState<DirectGoodsReceiptDTO | null>(null);
+  const [revMode, setRevMode] = useState<ReceiptReverseMode>("stock");
   const [revReason, setRevReason] = useState("");
+  const [revInvoiceLinks, setRevInvoiceLinks] = useState<FinanceLinkRecordDTO[]>([]);
+  const [revInvoiceLoading, setRevInvoiceLoading] = useState(false);
+  const [revInvoiceError, setRevInvoiceError] = useState("");
+  const [selectedInvoiceLinkIds, setSelectedInvoiceLinkIds] = useState<number[]>([]);
+  const [revReleaseFailures, setRevReleaseFailures] = useState<InvoiceReleaseFailure[]>([]);
+  const [revInvoiceReloadTick, setRevInvoiceReloadTick] = useState(0);
+  const revInvoiceReqRef = useRef(0);
+  const openReverseModal = (row: DirectGoodsReceiptDTO, mode: ReceiptReverseMode) => {
+    ++revInvoiceReqRef.current;
+    setRevTarget(row);
+    setRevMode(row.status === "reversed" ? "stock" : mode);
+    setRevReason("");
+    setRevInvoiceLinks([]);
+    setSelectedInvoiceLinkIds([]);
+    setRevInvoiceError("");
+    setRevInvoiceLoading(false);
+    setRevReleaseFailures([]);
+  };
+  const closeReverseModal = () => {
+    ++revInvoiceReqRef.current;
+    setRevTarget(null);
+    setRevReason("");
+    setRevInvoiceLinks([]);
+    setSelectedInvoiceLinkIds([]);
+    setRevInvoiceError("");
+    setRevInvoiceLoading(false);
+    setRevReleaseFailures([]);
+  };
+  const changeRevMode = (mode: ReceiptReverseMode) => {
+    setRevMode(mode);
+    setRevReleaseFailures([]);
+  };
+  useEffect(() => {
+    if (!revTarget || revTarget.status !== "posted" || revMode !== "invoice") return;
+    const sourceId = revTarget.purchase_source_id;
+    const reqId = ++revInvoiceReqRef.current;
+    if (!sourceId) {
+      setRevInvoiceLinks([]);
+      setSelectedInvoiceLinkIds([]);
+      setRevInvoiceError("");
+      setRevInvoiceLoading(false);
+      return;
+    }
+    setRevInvoiceLoading(true);
+    setRevInvoiceError("");
+    coffeeReceiptApi.getFinanceReconciliation(sourceId)
+      .then((recon) => {
+        if (reqId !== revInvoiceReqRef.current) return;
+        const links = getReversibleInvoiceLinks(recon.links);
+        setRevInvoiceLinks(links);
+        setSelectedInvoiceLinkIds(defaultSelectedInvoiceLinkIds(links));
+      })
+      .catch((e) => {
+        if (reqId !== revInvoiceReqRef.current) return;
+        setRevInvoiceLinks([]);
+        setSelectedInvoiceLinkIds([]);
+        setRevInvoiceError(e instanceof Error ? e.message : "加载发票关联失败");
+      })
+      .finally(() => {
+        if (reqId === revInvoiceReqRef.current) setRevInvoiceLoading(false);
+      });
+    return () => { ++revInvoiceReqRef.current; };
+  }, [revTarget, revMode, revInvoiceReloadTick]);
   const [postedEdit, setPostedEdit] = useState<DirectGoodsReceiptDTO | null>(null);
   const [postedNote, setPostedNote] = useState("");
   const [postedOrderDate, setPostedOrderDate] = useState("");
@@ -731,8 +812,7 @@ export function CoffeePurchaseReceiptsPage({
     try {
       const res = await coffeeReceiptApi.reverseDirectReceipt(revTarget.id, revReason.trim() || (revTarget.status === "reversed" ? "手动恢复入库草稿" : "手动冲销采购入库"));
       onNotify(`入库单 ${res.receipt_no} 已退回草稿`);
-      setRevTarget(null);
-      setRevReason("");
+      closeReverseModal();
       // The returned receipt is a draft. Clear unrelated filters and locate it directly.
       setStatusFilter("draft");
       setPlatformCode(undefined);
@@ -749,6 +829,45 @@ export function CoffeePurchaseReceiptsPage({
       actionBusyRef.current = false;
       setActionBusy(false);
     }
+  };
+
+  const handleReverseInvoice = async () => {
+    if (actionBusyRef.current || !revTarget?.purchase_source_id) return;
+    if (!canFinance || selectedInvoiceLinkIds.length === 0) return;
+    actionBusyRef.current = true;
+    setActionBusy(true);
+    setRevReleaseFailures([]);
+    const sourceId = revTarget.purchase_source_id;
+    const targetId = revTarget.id;
+    const reason = revReason.trim() || "采购入库冲销发票关联";
+    const selected = revInvoiceLinks.filter((link) => selectedInvoiceLinkIds.includes(link.id));
+    const outcomes: { linkId: number; docNo: string; ok: boolean; error?: string }[] = [];
+    for (const link of selected) {
+      try {
+        await coffeeReceiptApi.releaseFinanceLink(sourceId, link.id, reason);
+        outcomes.push({ linkId: link.id, docNo: link.doc_no, ok: true });
+      } catch (e) {
+        outcomes.push({
+          linkId: link.id,
+          docNo: link.doc_no,
+          ok: false,
+          error: e instanceof Error ? e.message : "解除关联失败",
+        });
+      }
+    }
+    const summary = summarizeInvoiceReleaseResults(outcomes);
+    actionBusyRef.current = false;
+    setActionBusy(false);
+    if (summary.allSucceeded) {
+      onNotify(`已解除 ${summary.successCount} 张发票与本采购单的关联`);
+      closeReverseModal();
+      await loadList();
+      if (detailRow?.id === targetId) void openDetail(detailRow);
+      return;
+    }
+    setRevReleaseFailures(summary.failures);
+    if (summary.partialSuccess) await loadList();
+    setRevInvoiceReloadTick((tick) => tick + 1);
   };
 
   const refreshRecon = async () => {
@@ -1058,7 +1177,7 @@ export function CoffeePurchaseReceiptsPage({
               width: 245,
               fixed: "right",
               render: (_, r) => (
-                <Space size={0} onClick={e=>e.stopPropagation()}>
+                <Space size={0} onClick={e=>e.stopPropagation()} style={{ whiteSpace: "nowrap", flexWrap: "nowrap" }}>
                   <Button size="small" type="link" onClick={() => void openDetail(r)}>详情</Button>
                   {canClaimInvoice && (r.status==="draft" || r.status==="posted") && r.purchase_source_id && <Button size="small" type="link" onClick={e=>{e.stopPropagation();setClaimReceipts([r]);}}>关联发票</Button>}
                   {canWrite && r.status === "draft" && (
@@ -1074,13 +1193,58 @@ export function CoffeePurchaseReceiptsPage({
                       </Popconfirm>
                     </>
                   )}
-                  {canWrite && r.status === "reversed" && <Button size="small" type="link" onClick={() => { setRevTarget(r); setRevReason(""); }}>恢复草稿</Button>}
-                  {canWrite && r.status === "posted" && (
-                    <>
-                      <Button size="small" type="link" onClick={()=>editReceipt(r)}>编辑</Button>
-                      <Button size="small" type="link" danger onClick={() => { setRevTarget(r); setRevReason(""); }}>冲销</Button>
-                    </>
-                  )}
+                  {canWrite && r.status === "reversed" && <Button size="small" type="link" onClick={() => openReverseModal(r, "stock")}>恢复草稿</Button>}
+                  {r.status === "posted" && (() => {
+                    const availability = getReverseActionAvailability({
+                      canWrite,
+                      canFinance,
+                      hasPurchaseSource: !!r.purchase_source_id,
+                      status: r.status,
+                    });
+                    return (
+                      <>
+                        {canWrite && <Button size="small" type="link" onClick={()=>editReceipt(r)}>编辑</Button>}
+                        {availability.showReverse && (
+                          <Dropdown
+                            trigger={["click"]}
+                            menu={{
+                              items: [
+                                {
+                                  key: "invoice",
+                                  disabled: !availability.canReverseInvoice,
+                                  label: (
+                                    <span title={availability.invoiceDisabledReason || undefined} style={{ whiteSpace: "nowrap" }}>
+                                      冲销发票
+                                    </span>
+                                  ),
+                                },
+                                {
+                                  key: "stock",
+                                  disabled: !availability.canReverseStock,
+                                  label: (
+                                    <span title={availability.stockDisabledReason || undefined} style={{ whiteSpace: "nowrap" }}>
+                                      冲销库存
+                                    </span>
+                                  ),
+                                },
+                              ],
+                              onClick: ({ key }) => openReverseModal(r, key === "invoice" ? "invoice" : "stock"),
+                            }}
+                          >
+                            <Button
+                              size="small"
+                              type="link"
+                              danger
+                              style={{ paddingInline: 4, whiteSpace: "nowrap" }}
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              冲销 <DownOutlined style={{ fontSize: 10 }} />
+                            </Button>
+                          </Dropdown>
+                        )}
+                      </>
+                    );
+                  })()}
                 </Space>
               ),
             },
@@ -1130,6 +1294,24 @@ export function CoffeePurchaseReceiptsPage({
       setActionBusy(false);
     }
   };
+
+  const revAvailability = getReverseActionAvailability({
+    canWrite,
+    canFinance,
+    hasPurchaseSource: !!revTarget?.purchase_source_id,
+    status: revTarget?.status ?? "",
+  });
+  const revIsReversed = revTarget?.status === "reversed";
+  const revIsInvoice = !revIsReversed && revMode === "invoice";
+  const revTitle = revTarget
+    ? revIsReversed
+      ? `恢复草稿 · ${revTarget.receipt_no}`
+      : revIsInvoice
+        ? `冲销发票 · ${revTarget.receipt_no}`
+        : `冲销库存 · ${revTarget.receipt_no}`
+    : "";
+  const revInvoiceConfirmDisabled =
+    !canFinance || revInvoiceLoading || selectedInvoiceLinkIds.length === 0 || actionBusy;
 
   return (
     <div ref={wrapRef} style={{ height: modH, display: "flex", flexDirection: "column", overflow: "hidden" }}>
@@ -2113,14 +2295,137 @@ export function CoffeePurchaseReceiptsPage({
       {/* 冲销弹窗 */}
       <Modal
         open={!!revTarget}
-        title={`${revTarget?.status === "reversed" ? "恢复草稿" : "冲销入库单"} · ${revTarget?.receipt_no}`}
-        onCancel={() => !actionBusy && setRevTarget(null)}
-        onOk={() => void handleReverse()}
+        title={revTitle}
+        width={revIsInvoice ? 760 : 520}
+        onCancel={() => { if (!actionBusy) closeReverseModal(); }}
+        onOk={() => void (revIsInvoice ? handleReverseInvoice() : handleReverse())}
         confirmLoading={actionBusy}
-        okButtonProps={{ danger: true }}
+        okText={revIsReversed ? undefined : revIsInvoice ? "确认冲销发票" : "确认冲销库存"}
+        okButtonProps={{
+          danger: true,
+          disabled: revIsInvoice
+            ? revInvoiceConfirmDisabled
+            : !revAvailability.canReverseStock || actionBusy,
+        }}
       >
-        <Alert type="warning" showIcon message={revTarget?.status === "reversed" ? "仅恢复草稿，不重复冲销或增加库存。核对后可重新确认入库。" : "冲销后采购入库单退回草稿，保留单据和关联耗材出库历史，并生成反向库存流水。原批次已被领用时会阻止冲销。"} style={{ marginBottom: 10 }} />
-        <Input.TextArea rows={3} placeholder="操作原因（选填）" value={revReason} onChange={(e) => setRevReason(e.target.value)} />
+        {revTarget?.status === "posted" && (
+          <div style={{ marginBottom: 12 }}>
+            <Radio.Group
+              optionType="button"
+              buttonStyle="solid"
+              value={revMode}
+              onChange={(e) => changeRevMode(e.target.value as ReceiptReverseMode)}
+              options={[
+                {
+                  value: "invoice",
+                  label: "冲销发票",
+                  disabled: !revAvailability.canReverseInvoice,
+                  title: revAvailability.invoiceDisabledReason || undefined,
+                },
+                {
+                  value: "stock",
+                  label: "冲销库存",
+                  disabled: !revAvailability.canReverseStock,
+                  title: revAvailability.stockDisabledReason || undefined,
+                },
+              ]}
+            />
+          </div>
+        )}
+        {revIsInvoice ? (
+          <>
+            <Alert
+              type="info"
+              showIcon
+              message="仅解除所选发票与本采购单的关联，保留发票原件，不影响已入库库存与成本。已关联过账凭证的发票无法直接冲销。"
+              style={{ marginBottom: 10 }}
+            />
+            {revInvoiceError && (
+              <Alert
+                type="error"
+                showIcon
+                message="加载发票关联失败"
+                description={revInvoiceError}
+                style={{ marginBottom: 10 }}
+                action={<Button size="small" onClick={() => setRevInvoiceReloadTick((tick) => tick + 1)}>重试</Button>}
+              />
+            )}
+            {revReleaseFailures.length > 0 && (
+              <Alert
+                type="error"
+                showIcon
+                message="部分发票冲销失败，弹窗已保留"
+                description={(
+                  <ul style={{ margin: 0, paddingInlineStart: 18 }}>
+                    {revReleaseFailures.map((failure) => (
+                      <li key={failure.linkId}>{failure.docNo}：{failure.message}</li>
+                    ))}
+                  </ul>
+                )}
+                style={{ marginBottom: 10 }}
+              />
+            )}
+            {!revInvoiceLoading && !revInvoiceError && revInvoiceLinks.length === 0 && (
+              <Alert
+                type="warning"
+                showIcon
+                message="当前采购单暂无已关联或待确认的发票关联。"
+                style={{ marginBottom: 10 }}
+              />
+            )}
+            <Table<FinanceLinkRecordDTO>
+              size="small"
+              rowKey="id"
+              loading={revInvoiceLoading}
+              dataSource={revInvoiceLinks}
+              pagination={false}
+              scroll={{ y: 260 }}
+              rowSelection={{
+                selectedRowKeys: selectedInvoiceLinkIds,
+                onChange: (keys) => setSelectedInvoiceLinkIds(keys.map(Number)),
+              }}
+              columns={[
+                {
+                  title: "发票号",
+                  dataIndex: "doc_no",
+                  width: 220,
+                  render: (_, link) => (
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "nowrap", whiteSpace: "nowrap" }}>
+                      <span className="mono">{link.doc_no}</span>
+                      <Tag
+                        color={link.status === "active" ? "green" : "gold"}
+                        style={{ marginInlineEnd: 0, flexShrink: 0 }}
+                      >
+                        {link.status === "active" ? "已关联" : "待确认"}
+                      </Tag>
+                    </span>
+                  ),
+                },
+                { title: "开票日期", dataIndex: "doc_date", width: 100, render: (value) => value || "—" },
+                { title: "销方/对方", dataIndex: "party_name", width: 150, ellipsis: true, render: (value) => value || "—" },
+                {
+                  title: "本单关联金额",
+                  width: 115,
+                  align: "right",
+                  render: (_, link) => `¥${Number(link.linked_amount ?? link.amount ?? 0).toFixed(2)}`,
+                },
+                { title: "实时状态", dataIndex: "live_status_label", width: 100, render: (value) => value || "—" },
+              ]}
+            />
+            <Input.TextArea
+              rows={3}
+              style={{ marginTop: 10 }}
+              placeholder="冲销原因（选填，默认：采购入库冲销发票关联）"
+              value={revReason}
+              onChange={(e) => setRevReason(e.target.value)}
+            />
+          </>
+        ) : (
+          <>
+            <Alert type="warning" showIcon message={revTarget?.status === "reversed" ? "仅恢复草稿，不重复冲销或增加库存。核对后可重新确认入库。" : "冲销后采购入库单退回草稿，保留单据和关联耗材出库历史，并生成反向库存流水。原批次已被领用时会阻止冲销。"} style={{ marginBottom: 10 }} />
+            <Input.TextArea rows={3} placeholder="操作原因（选填）" value={revReason} onChange={(e) => setRevReason(e.target.value)} />
+          </>
+        )}
       </Modal>
 
       {/* 关联现有财务记录 Modal */}
@@ -2208,16 +2513,19 @@ export function CoffeeSimpleInventoryPage({
   mode,
   currentUser,
   onNotify,
+  onNavigate,
 }: {
   mode: "finished" | "consumable" | "movements";
   currentUser: UserProfile;
   onNotify: (msg: string) => void;
+  onNavigate?: (path: string) => void;
 }) {
   const canWrite = currentUser.roles.some((r) => writeRoles.includes(r));
   const [, setEntities] = useState<EntityItem[]>([]);
   const [entityId, setEntityId] = useState<number>();
   const [warehouses, setWarehouses] = useState<WarehouseDTO[]>([]);
   const [items, setItems] = useState<CoffeeItemDTO[]>([]);
+  const [stockSummary, setStockSummary] = useState<StockSummaryRowDTO[]>([]);
   const [warehouseId, setWarehouseId] = useState<number>();
   const [search, setSearch] = useState("");
   const [balances, setBalances] = useState<InventoryBalanceRowDTO[]>([]);
@@ -2227,6 +2535,9 @@ export function CoffeeSimpleInventoryPage({
   const [mvTypeFilter, setMvTypeFilter] = useState<string>();
   const [mvInvTypeFilter, setMvInvTypeFilter] = useState<string>();
   const [loading, setLoading] = useState(true);
+  const [singleStocktakeTarget, setSingleStocktakeTarget] = useState<SingleStocktakeTarget | null>(null);
+  const [batchStocktakeOpen, setBatchStocktakeOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
 
   const [issueOpen, setIssueOpen] = useState(false);
   const [issWh, setIssWh] = useState<number>();
@@ -2275,7 +2586,31 @@ export function CoffeeSimpleInventoryPage({
       },
     },
     { title: "安全库存", dataIndex: "safety_stock_qty", align: "right", width: 100 },
-  ], [uomNames, maxOnHand]);
+    ...(canWrite ? [{
+      title: "操作",
+      fixed: "right" as const,
+      width: 110,
+      render: (_: unknown, r: InventoryBalanceRowDTO) => (
+        <Button
+          size="small"
+          type="primary"
+          ghost
+          onClick={() => setSingleStocktakeTarget({
+            warehouseId: r.warehouse_id,
+            warehouseName: r.warehouse_name,
+            itemId: r.item_id,
+            skuCode: r.sku_code,
+            itemName: r.item_name,
+            itemType: r.inventory_type,
+            uomCode: r.uom_code,
+            bookQty: r.on_hand_qty,
+          })}
+        >
+          盘点校正
+        </Button>
+      ),
+    }] : []),
+  ], [uomNames, maxOnHand, canWrite]);
 
   const balanceSummary = () => (
     <Table.Summary fixed>
@@ -2285,6 +2620,7 @@ export function CoffeeSimpleInventoryPage({
         <Table.Summary.Cell index={5} align="right">{sumInventoryQty(balances, "out_qty")}</Table.Summary.Cell>
         <Table.Summary.Cell index={6} align="right"><strong>{sumInventoryQty(balances, "on_hand_qty")}</strong></Table.Summary.Cell>
         <Table.Summary.Cell index={7} align="right">{sumInventoryQty(balances, "safety_stock_qty")}</Table.Summary.Cell>
+        {canWrite && <Table.Summary.Cell index={8} />}
       </Table.Summary.Row>
     </Table.Summary>
   );
@@ -2311,13 +2647,21 @@ export function CoffeeSimpleInventoryPage({
 
   useEffect(() => {
     if (!entityId) return;
-    Promise.all([coffeeApi.warehouses(entityId), coffeeApi.items(entityId)])
-      .then(([whs, its]) => {
+    let cancelled = false;
+    Promise.all([coffeeApi.warehouses(entityId), coffeeApi.items(entityId), coffeeApi.stockSummary(entityId)])
+      .then(([whs, its, summary]) => {
+        if (cancelled) return;
         setWarehouses(whs);
         setItems(its);
+        setStockSummary(summary);
       })
-      .catch(() => {});
-  }, [entityId]);
+      .catch((e) => {
+        if (!cancelled) onNotify(e instanceof Error ? e.message : "加载仓库与货品失败");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [entityId, onNotify]);
 
   const loadData = useCallback(async () => {
     if (!entityId) return;
@@ -2355,6 +2699,15 @@ export function CoffeeSimpleInventoryPage({
     void loadData();
   }, [loadData]);
 
+  const refreshAfterStocktake = useCallback(() => {
+    void loadData();
+    if (entityId) {
+      coffeeApi.stockSummary(entityId).then(setStockSummary).catch((e) => {
+        onNotify(e instanceof Error ? e.message : "刷新库存汇总失败");
+      });
+    }
+  }, [loadData, entityId, onNotify]);
+
   const submitIssue = async () => {
     if (!entityId || !issWh || !issItem) {
       onNotify("请选择仓库和货品");
@@ -2391,6 +2744,17 @@ export function CoffeeSimpleInventoryPage({
         </div>
         <div className="wos-header-actions">
           <Button icon={<ReloadOutlined />} onClick={() => void loadData()}>刷新</Button>
+          {mode !== "movements" && (
+            <>
+              <Button icon={<HistoryOutlined />} onClick={() => setHistoryOpen(true)}>盘点记录</Button>
+              {canWrite && (
+                <Button icon={<ContainerOutlined />} onClick={() => setBatchStocktakeOpen(true)}>批量盘点</Button>
+              )}
+              <Button icon={<ContainerOutlined />} onClick={() => onNavigate?.("/coffee/inventory/stocktakes")}>
+                完整盘点页
+              </Button>
+            </>
+          )}
           {canWrite && mode !== "movements" && (
             <Button
               type="primary"
@@ -2601,6 +2965,52 @@ export function CoffeeSimpleInventoryPage({
           <Input.TextArea rows={3} placeholder="备注（可选）" value={issNote} onChange={(e) => setIssNote(e.target.value)} />
         </Space>
       </Modal>
+
+      {mode !== "movements" && entityId && (
+        <>
+          <QuickStocktakeModal
+            open={!!singleStocktakeTarget}
+            entityId={entityId}
+            warehouses={warehouses}
+            items={items}
+            stockSummary={stockSummary}
+            defaultItemType={mode === "finished" ? "finished" : "consumable"}
+            single={singleStocktakeTarget}
+            currentUser={currentUser}
+            onNotify={onNotify}
+            onClose={() => setSingleStocktakeTarget(null)}
+            onCompleted={refreshAfterStocktake}
+          />
+          <QuickStocktakeModal
+            open={batchStocktakeOpen}
+            entityId={entityId}
+            warehouses={warehouses}
+            items={items}
+            stockSummary={stockSummary}
+            defaultItemType={mode === "finished" ? "finished" : "consumable"}
+            currentUser={currentUser}
+            onNotify={onNotify}
+            onClose={() => setBatchStocktakeOpen(false)}
+            onCompleted={refreshAfterStocktake}
+          />
+          <StocktakeHistoryModal
+            open={historyOpen}
+            entityId={entityId}
+            currentUser={currentUser}
+            onNotify={onNotify}
+            onClose={() => setHistoryOpen(false)}
+            onCompleted={refreshAfterStocktake}
+            onOpenFullPage={
+              onNavigate
+                ? () => {
+                    setHistoryOpen(false);
+                    onNavigate("/coffee/inventory/stocktakes");
+                  }
+                : undefined
+            }
+          />
+        </>
+      )}
     </div>
   );
 }

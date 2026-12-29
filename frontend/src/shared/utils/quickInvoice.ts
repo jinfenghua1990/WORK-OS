@@ -3,6 +3,7 @@ export type QuickInvoiceParams = {
   buyer?: string | null;
   taxId?: string | null;
   total?: string | number | null;
+  qty?: string | number | null;
   source?: string | null;
   receiverName?: string | null;
   email?: string | null;
@@ -26,9 +27,41 @@ export function buildQuickInvoiceUrl(params: QuickInvoiceParams = {}): string {
       qs.set("total", n.toFixed(2));
     }
   }
+  if (params.qty !== undefined && params.qty !== null && String(params.qty).trim()) {
+    const n = Number(params.qty);
+    if (Number.isFinite(n) && n > 0) {
+      qs.set("qty", String(n));
+    }
+  }
   if (params.source && String(params.source).trim()) qs.set("source", String(params.source).trim());
   const query = qs.toString();
   return query ? `/lemon/invoice/issue?${query}` : "/lemon/invoice/issue";
+}
+
+export function resolveCoffeeInvoiceLine(
+  amount: number | null,
+  rawQty: string | number | null | undefined,
+): { qty: number; inputAmount: number | null; unitPrice: number | null } {
+  const parsed = Number(String(rawQty ?? "").trim());
+  const qty = Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
+  return {
+    qty,
+    inputAmount: amount,
+    unitPrice: amount !== null ? amount / qty : null,
+  };
+}
+
+export function formatInvoicePreviewItemName(itemName: string, classificationShortName: string): string {
+  const name = itemName.trim();
+  const shortName = classificationShortName.trim().replace(/^\*+|\*+$/g, "");
+  if (!shortName) return name;
+  let productName = name;
+  while (productName.startsWith("*")) {
+    const end = productName.indexOf("*", 1);
+    if (end < 0) break;
+    productName = productName.slice(end + 1).trimStart();
+  }
+  return productName ? `*${shortName}*${productName}` : `*${shortName}*`;
 }
 
 export const LEMON_CLOUD_WEB_URL = "https://www.ningmengyun.com";

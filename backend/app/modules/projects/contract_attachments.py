@@ -1,5 +1,6 @@
 """Meeting contract attachments use the canonical immutable evidence archive."""
 from hashlib import sha256
+import logging
 from urllib.parse import quote
 
 from fastapi import Response
@@ -13,6 +14,7 @@ from .models import ExhibitionContract, ExhibitionProject
 TARGET = "conference_contract_attachment"
 CATEGORY = "conference_contract"
 MAX_BYTES = 25 * 1024 * 1024
+logger = logging.getLogger(__name__)
 
 
 def fail(code, message, status=422):
@@ -110,7 +112,7 @@ def upload(db, storage, user, contract_id, data, filename):
             try:
                 storage.delete_object(row.object_key)
             except Exception:
-                pass
+                logger.warning("Failed to delete orphaned contract attachment object %s after rollback", row.object_key, exc_info=True)
         raise
     return list_files(db, user, contract_id)
 

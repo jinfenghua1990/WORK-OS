@@ -2,7 +2,7 @@
 from __future__ import annotations
 from collections import defaultdict
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from io import BytesIO
 import re
 from openpyxl import load_workbook
@@ -50,7 +50,7 @@ def optional_decimal(value, scale="0.000001"):
     s=txt(value).replace(",","")
     if not s or s in PLACEHOLDERS: return None
     try: n=Decimal(s)
-    except Exception: return None
+    except (InvalidOperation, ValueError, TypeError): return None
     if not n.is_finite() or abs(n)>=Decimal("10000000000000000"): return None
     return n.quantize(Decimal(scale))
 

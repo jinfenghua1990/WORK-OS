@@ -14,7 +14,7 @@ from app.core.database import get_db
 from app.core.errors import AppError
 from app.modules.foundation.deps import CurrentUser, get_current_user, require_roles
 from app.modules.foundation.models import Entity, Party
-from app.modules.coffee.models import B2BQuotation, GoodsReceipt, InventoryLot, Item, SalesDispatch
+from app.modules.coffee.models import B2BQuotation, GoodsReceipt, InventoryLot, Item, SalesDispatch, Warehouse
 from app.modules.coffee.schemas import SalesOrderCreateRequest, SalesOrderLineIn, SalesDispatchBatchRequest
 from app.modules.coffee import service
 
@@ -166,23 +166,50 @@ def update_quote(quote_id: int, payload: QuoteInput, db: Session = Depends(get_d
     return serialize(q)
 
 
-def _available_stock(db: Session, entity_id: int, item_id: int) -> Decimal:
-    """转单前校验用：该主体下各仓未冲销入库批次的剩余量合计（与出库 FIFO 可用量同口径）。"""
-    stmt = (
-        select(func.coalesce(func.sum(InventoryLot.remaining_qty), 0))
+def _sellable_warehouse_stock_map(
+    db: Session,
+    entity_id: int,
+    item_ids: set[int],
+) -> tuple[list[Warehouse], dict[tuple[int, int], Decimal]]:
+    """按单个已启用且可销售仓库统计未冲销批次剩余库存，确保转单后至少有一个可发货仓能整单出库。"""
+    sellable_whs = list(
+        db.scalars(
+            select(Warehouse)
+            .where(
+                Warehouse.entity_id == entity_id,
+                Warehouse.is_active.is_(True),
+                Warehouse.is_sellable.is_(True),
+            )
+            .order_by(Warehouse.id.asc())
+        )
+    )
+    if not sellable_whs or not item_ids:
+        return sellable_whs, {}
+    wh_ids = [w.id for w in sellable_whs]
+    rows = db.execute(
+        select(
+            InventoryLot.warehouse_id,
+            InventoryLot.item_id,
+            func.coalesce(func.sum(InventoryLot.remaining_qty), 0),
+        )
         .where(
             InventoryLot.entity_id == entity_id,
-            InventoryLot.item_id == item_id,
+            InventoryLot.warehouse_id.in_(wh_ids),
+            InventoryLot.item_id.in_(item_ids),
             InventoryLot.remaining_qty > 0,
-            ~select(GoodsReceipt.id).where(
+            ~select(GoodsReceipt.id)
+            .where(
                 InventoryLot.source_type == "goods_receipt",
                 GoodsReceipt.id.cast(InventoryLot.source_id.type) == InventoryLot.source_id,
                 GoodsReceipt.entity_id == entity_id,
                 GoodsReceipt.status == "reversed",
-            ).exists(),
+            )
+            .exists(),
         )
-    )
-    return db.scalar(stmt) or Decimal("0")
+        .group_by(InventoryLot.warehouse_id, InventoryLot.item_id)
+    ).all()
+    stock_map = {(int(wid), int(iid)): Decimal(str(qty)) for wid, iid, qty in rows}
+    return sellable_whs, stock_map
 
 
 @router.post("/{quote_id}/convert")
@@ -195,14 +222,33 @@ def convert_quote(quote_id: int, db: Session = Depends(get_db), actor: CurrentUs
         item = db.get(Item, line["item_id"])
         if not item or not item.is_active or item.entity_id != q.entity_id or item.sku_code != line["sku_code"]:
             raise AppError("QUOTE_ITEM_CHANGED", "货品档案已变更，请重新编辑报价后转单", status_code=409)
-    shortages = []
-    for line in data["lines"]:
-        need = Decimal(str(line["boxes"])) * Decimal(str(line["units_per_box"]))
-        available = _available_stock(db, q.entity_id, line["item_id"])
-        if need > available:
-            shortages.append(f'{line["sku_code"]} 需 {need}，可用 {available}')
-    if shortages:
-        raise AppError("INSUFFICIENT_STOCK", "库存不足，无法转销售订单：" + "；".join(shortages), status_code=409)
+    needs = [
+        (line, Decimal(str(line["boxes"])) * Decimal(str(line["units_per_box"])))
+        for line in data["lines"]
+    ]
+    sellable_whs, stock_map = _sellable_warehouse_stock_map(
+        db, q.entity_id, {int(line["item_id"]) for line, _ in needs}
+    )
+    if not sellable_whs:
+        raise AppError("INSUFFICIENT_STOCK", "当前主体暂无已启用的可销售发货仓库，无法转销售订单", status_code=409)
+    can_fulfill_in_one_wh = any(
+        all(stock_map.get((wh.id, int(line["item_id"])), Decimal("0")) >= need for line, need in needs)
+        for wh in sellable_whs
+    )
+    if not can_fulfill_in_one_wh:
+        best_wh = min(
+            sellable_whs,
+            key=lambda wh: sum(
+                (max(Decimal("0"), need - stock_map.get((wh.id, int(line["item_id"])), Decimal("0"))) for line, need in needs),
+                Decimal("0"),
+            ),
+        )
+        shortages = []
+        for line, need in needs:
+            avail = stock_map.get((best_wh.id, int(line["item_id"])), Decimal("0"))
+            if need > avail:
+                shortages.append(f'{line["sku_code"]} 需 {need}，单仓可用 {avail}（{best_wh.name}）')
+        raise AppError("INSUFFICIENT_STOCK", "单仓可售库存不足，无法转销售订单：" + "；".join(shortages), status_code=409)
     lines = [SalesOrderLineIn(sku_code=r["sku_code"], goods_name=r["name"],
                               qty=r["boxes"] * r["units_per_box"],
                               actual_outbound_qty=r["boxes"] * r["units_per_box"],

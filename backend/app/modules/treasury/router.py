@@ -4,7 +4,7 @@ from decimal import Decimal
 from typing import Literal
 from .account_choices import choices, save_choices, ACTION as ACCOUNT_CHOICE_ACTION
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
 from pydantic import BaseModel
 from sqlalchemy import String, and_, cast, func, or_, select, text
 from sqlalchemy.orm import Session
@@ -390,10 +390,75 @@ def _snapshot_linked_journal_ids(db: Session, candidates: list[Invoice]) -> set[
     return linked
 
 
+def _business_line_invoice_match(alloc_table, business_line_id: int):
+    """Match invoices belonging to a business line via active allocation, red-invoice blue inheritance, or unmigrated legacy tag."""
+    alloc_on_line = select(alloc_table.c.invoice_id).where(
+        alloc_table.c.active.is_(True),
+        alloc_table.c.business_line_id == business_line_id,
+    )
+    any_active_alloc = (
+        select(alloc_table.c.id)
+        .where(alloc_table.c.invoice_id == Invoice.id, alloc_table.c.active.is_(True))
+        .exists()
+    )
+    return or_(
+        Invoice.id.in_(alloc_on_line),
+        and_(Invoice.is_red.is_(True), Invoice.original_invoice_id.in_(alloc_on_line)),
+        and_(~any_active_alloc, Invoice.business_line_id == business_line_id),
+    )
+
+
+def _private_exhibition_invoice_exclusion(alloc_table, user_id: int):
+    from app.modules.business_bridge.models import classify as classify_table
+    from app.modules.projects.models import ExhibitionCostTarget
+
+    return ~select(classify_table.c.id).select_from(classify_table).join(
+        alloc_table, alloc_table.c.id == classify_table.c.allocation_id
+    ).join(
+        ExhibitionCostTarget, ExhibitionCostTarget.target_id == classify_table.c.target_id
+    ).where(
+        alloc_table.c.invoice_id == Invoice.id,
+        alloc_table.c.active.is_(True),
+        classify_table.c.active.is_(True),
+        ExhibitionCostTarget.kind == "personal",
+        ExhibitionCostTarget.person_user_id != user_id,
+    ).exists()
+
+
+def _authorize_scoped_invoice_read(
+    db: Session,
+    actor: CurrentUser,
+    *,
+    entity_id: int | None = None,
+    business_line_id: int | None = None,
+) -> tuple[bool, list]:
+    """Allow FINANCE_READ_ROLES unconditionally, or ops_clerk within their DataScope memberships."""
+    if set(actor.roles) & set(FINANCE_READ_ROLES):
+        return True, []
+    if "ops_clerk" not in actor.roles:
+        raise AppError("FORBIDDEN", "当前账号无权读取发票台账", status_code=403)
+    from app.modules.business_bridge.models import alloc as alloc_table, scope as scope_table
+
+    q = select(scope_table.c.entity_id, scope_table.c.business_line_id).where(scope_table.c.user_id == actor.id)
+    if entity_id is not None:
+        q = q.where(scope_table.c.entity_id == entity_id)
+    if business_line_id is not None:
+        q = q.where(scope_table.c.business_line_id == business_line_id)
+    pairs = [(int(eid), int(lid)) for eid, lid in db.execute(q).all()]
+    if not pairs:
+        raise AppError("FORBIDDEN", "无该经营主体和业务线发票查看权限", status_code=403)
+    pair_conds = [
+        and_(Invoice.entity_id == eid, _business_line_invoice_match(alloc_table, lid))
+        for eid, lid in pairs
+    ]
+    return False, [or_(*pair_conds), _private_exhibition_invoice_exclusion(alloc_table, actor.id)]
+
+
 @router.get("/invoice-register/{direction}")
 def invoice_register(
     direction: Literal["input", "output"],
     entity_id: int | None = None,
+    business_line_id: int | None = None,
     year: int | None = Query(default=None, ge=1900, le=9999),
     month: int | None = Query(default=None, ge=1, le=12),
     is_red: bool | None = None,
@@ -404,10 +469,13 @@ def invoice_register(
     page_size: int = Query(default=50, ge=1, le=200),
     db: Session = Depends(get_db),
     storage: StorageBackend = Depends(get_storage),
-    _: CurrentUser = Depends(require_roles(*FINANCE_READ_ROLES)),
+    actor: CurrentUser = Depends(get_current_user),
 ) -> dict[str, object]:
+    is_finance_reader, scoped_extra_filters = _authorize_scoped_invoice_read(
+        db, actor, entity_id=entity_id, business_line_id=business_line_id
+    )
     # A populated legacy dimension is NOT equivalent to a confirmed allocation.
-    filters = [Invoice.direction == direction]
+    filters = [Invoice.direction == direction, *scoped_extra_filters]
     if entity_id is not None:
         filters.append(Invoice.entity_id == entity_id)
     if is_red is not None:
@@ -522,22 +590,58 @@ def invoice_register(
             "自动" if i.id in historical_auto or suggest_invoice_account(direction,names.get(i.id,[]),i.invoice_type or "").get("matched_rule") else "待确认") == subject_state]
         filters.append(Invoice.id.in_(matched))
     active = select(alloc.c.id).where(alloc.c.invoice_id==Invoice.id,alloc.c.active.is_(True)).exists()
-    scope_total, allocated_total = db.execute(
-        select(
-            func.count(func.distinct(Invoice.id)),
-            func.count(func.distinct(alloc.c.invoice_id)),
+    if business_line_id is not None and is_finance_reader:
+        line_match = _business_line_invoice_match(alloc, business_line_id)
+        alloc_on_line = select(alloc.c.invoice_id).where(
+            alloc.c.active.is_(True),
+            alloc.c.business_line_id == business_line_id,
         )
-        .select_from(Invoice)
-        .outerjoin(alloc, and_(alloc.c.invoice_id == Invoice.id, alloc.c.active.is_(True)))
-        .where(*filters)
-    ).one()
-    scope_total = int(scope_total or 0)
-    unassigned = scope_total - int(allocated_total or 0)
-    total = unassigned if assignment == "unassigned" else scope_total - unassigned if assignment == "recorded" else scope_total
-    if assignment == "unassigned":
-        filters.append(~active)
-    elif assignment == "recorded":
-        filters.append(active)
+        truly_unassigned = and_(~active, Invoice.business_line_id.is_(None))
+        line_total = int(
+            db.scalar(select(func.count(func.distinct(Invoice.id))).select_from(Invoice).where(*filters, line_match))
+            or 0
+        )
+        recorded_line_total = int(
+            db.scalar(
+                select(func.count(func.distinct(Invoice.id)))
+                .select_from(Invoice)
+                .where(*filters, Invoice.id.in_(alloc_on_line))
+            )
+            or 0
+        )
+        unassigned = int(
+            db.scalar(
+                select(func.count(func.distinct(Invoice.id))).select_from(Invoice).where(*filters, truly_unassigned)
+            )
+            or 0
+        )
+        scope_total = line_total + unassigned
+        if assignment == "unassigned":
+            total = unassigned
+            filters.append(truly_unassigned)
+        elif assignment == "recorded":
+            total = recorded_line_total
+            filters.append(Invoice.id.in_(alloc_on_line))
+        else:
+            total = line_total
+            filters.append(line_match)
+    else:
+        scope_total, allocated_total = db.execute(
+            select(
+                func.count(func.distinct(Invoice.id)),
+                func.count(func.distinct(alloc.c.invoice_id)),
+            )
+            .select_from(Invoice)
+            .outerjoin(alloc, and_(alloc.c.invoice_id == Invoice.id, alloc.c.active.is_(True)))
+            .where(*filters)
+        ).one()
+        scope_total = int(scope_total or 0)
+        unassigned = scope_total - int(allocated_total or 0)
+        total = unassigned if assignment == "unassigned" else scope_total - unassigned if assignment == "recorded" else scope_total
+        if assignment == "unassigned":
+            filters.append(~active)
+        elif assignment == "recorded":
+            filters.append(active)
     display_col = (
         select(ImportStagedRow.normalized_data[DISPLAY_KEY])
         .where(
@@ -820,12 +924,19 @@ def invoice_face_preview(
     invoice_id: int,
     db: Session = Depends(get_db),
     storage: StorageBackend = Depends(get_storage),
-    _: CurrentUser = Depends(require_roles(*FINANCE_READ_ROLES)),
+    actor: CurrentUser = Depends(get_current_user),
 ) -> dict[str, object]:
     """Simulated invoice face rebuilt from the archived Excel original. Read-only."""
+    if not (set(actor.roles) & set(FINANCE_READ_ROLES)) and "ops_clerk" not in actor.roles:
+        raise AppError("FORBIDDEN", "当前账号无权预览发票票面", status_code=403)
     invoice = db.get(Invoice, invoice_id)
     if invoice is None:
-        raise HTTPException(status_code=404, detail="发票不存在")
+        raise AppError("INVOICE_NOT_FOUND", "发票不存在", status_code=404)
+    if not (set(actor.roles) & set(FINANCE_READ_ROLES)):
+        _, scoped_conds = _authorize_scoped_invoice_read(db, actor, entity_id=invoice.entity_id)
+        allowed = db.scalar(select(Invoice.id).where(Invoice.id == invoice.id, *scoped_conds))
+        if not allowed:
+            raise AppError("FORBIDDEN", "无该经营主体和业务线发票查看权限", status_code=403)
     entity = db.get(Entity, invoice.entity_id)
     return invoice_preview.build(db, storage, invoice, entity)
 

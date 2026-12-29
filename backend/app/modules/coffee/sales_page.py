@@ -13,6 +13,7 @@ from app.modules.coffee.models import SalesOrderLedger, Warehouse
 _SCOPE = """
 WITH orders AS (
     SELECT id, order_no, order_date, platform, shop_name, total_sales_amount,
+           raw_31_json ->> '网店订单号' AS platform_order_no,
            dispatch_status = 'skipped_cancelled' AS cancelled,
            raw_31_json ->> '销售渠道' AS channel, raw_31_json ->> '发货仓库' AS warehouse,
            raw_31_json ?| ARRAY['实际出库数量','实际发货数量','出库数量','发货数量'] AS explicit_qty
@@ -103,7 +104,9 @@ SELECT o.*, coalesce(t.nlines,0) AS nlines, coalesce(t.qty,0) AS qty,
             WHEN coalesce(t.moved_total,0)=0 THEN 'pending'
             WHEN t.outbound=t.qty AND t.qty>0 THEN 'dispatched'
             WHEN t.outbound>0 THEN 'partial' ELSE 'pending' END AS status,
-       (strpos(lower(o.order_no), :search)>0 OR t.line_match) AS matched
+       (strpos(lower(o.order_no), :search)>0
+        OR strpos(lower(coalesce(o.platform_order_no, '')), :search)>0
+        OR t.line_match) AS matched
 FROM orders o LEFT JOIN totals t ON o.id=t.sales_order_id
 """
 

@@ -48,6 +48,7 @@ const CoffeeSalesPage = lazy(() => import("../modules/coffee/CoffeeViews").then(
 const CoffeeWarehouseArchivePage = lazy(() => import("../modules/coffee/CoffeeViews").then(m => ({ default: m.CoffeeWarehouseArchivePage })));
 const CoffeePurchaseReceiptsPage = lazy(() => import("../modules/coffee/DirectProcurementPages").then(m => ({ default: m.CoffeePurchaseReceiptsPage })));
 const CoffeeSimpleInventoryPage = lazy(() => import("../modules/coffee/DirectProcurementPages").then(m => ({ default: m.CoffeeSimpleInventoryPage })));
+const StocktakePage = lazy(() => import("../modules/coffee/StocktakePage").then(m => ({ default: m.StocktakePage })));
 const CoffeeConsumableOutboundPage = lazy(() => import("../modules/coffee/DirectProcurementPages").then(m => ({ default: m.CoffeeConsumableOutboundPage })));
 const CoffeeTurnoverAnalyticsPage = lazy(() => import("../modules/coffee/CoffeeAnalyticsPages").then(m => ({ default: m.CoffeeTurnoverAnalyticsPage })));
 const ProjectProfitPage = lazy(() => import("../modules/overview/ProjectProfitPage"));
@@ -421,9 +422,8 @@ function AuthenticatedWorkbench({
       case "/projects/exhibitions/team":
         return <ExhibitionWorkspace key="team" currentUser={user} team />;
       case "/projects/exhibitions/invoices":
-        return <ProjectInvoiceInbox businessCode="exhibition" initialDirection="input" />;
       case "/projects/exhibitions/invoices-in":
-        return <ProjectInvoiceInbox key="exhibition-input" businessCode="exhibition" initialDirection="input" />;
+        return <InvoiceRegisterPage key="exhibition-input" direction="input" businessLineCode="exhibition" currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       case "/projects/exhibitions/invoices-out":
         return <ProjectInvoiceInbox key="exhibition-output" businessCode="exhibition" initialDirection="output" />;
       case "/projects/alsvid/invoices":
@@ -439,13 +439,15 @@ function AuthenticatedWorkbench({
       case "/coffee/purchase/records":
         return <CoffeePurchaseReceiptsPage key="records" mode="records" currentUser={user} onNotify={showToast} />;
       case "/coffee/inventory/finished":
-        return <CoffeeSimpleInventoryPage key="inv-fin" mode="finished" currentUser={user} onNotify={showToast} />;
+        return <CoffeeSimpleInventoryPage key="inv-fin" mode="finished" currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       case "/coffee/inventory/consumable":
-        return <CoffeeSimpleInventoryPage key="inv-cons" mode="consumable" currentUser={user} onNotify={showToast} />;
+        return <CoffeeSimpleInventoryPage key="inv-cons" mode="consumable" currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       case "/coffee/inventory/consumable-outbounds":
         return <CoffeeConsumableOutboundPage onNotify={showToast} />;
       case "/coffee/inventory/movements":
-        return <CoffeeSimpleInventoryPage key="inv-mov" mode="movements" currentUser={user} onNotify={showToast} />;
+        return <CoffeeSimpleInventoryPage key="inv-mov" mode="movements" currentUser={user} onNotify={showToast} onNavigate={goPath} />;
+      case "/coffee/inventory/stocktakes":
+        return <StocktakePage currentUser={user} onNotify={showToast} />;
       case "/coffee/sales":
         return <CoffeeSalesPage key="sales-orders" currentUser={user} onNotify={showToast} onNavigate={goPath} />;
       case "/coffee/sales/details":

@@ -1,6 +1,7 @@
 """Sales invoice planning and append-only order links."""
 from collections import defaultdict
 from decimal import Decimal
+import re
 
 from sqlalchemy import func, or_, select
 
@@ -21,19 +22,29 @@ def number(row):
     return str(row.raw_31_json.get("网店订单号") or "").strip() or row.order_no
 
 
+def _check_order_eligibility(row):
+    if (row.currency_code != "CNY" or row.total_sales_amount <= 0
+            or row.dispatch_status == "skipped_cancelled"
+            or any(s in row.order_status for s in ("取消", "关闭", "退款成功", "已退货"))):
+        return None, None, f"{row.order_no} 状态或金额不适合全额开票，请单独核对"
+    amount = row.total_sales_amount
+    if amount != amount.quantize(Decimal("0.01")):
+        return None, None, f"{row.order_no} 金额含不足一分的小数，请核对"
+    channel = str(row.raw_31_json.get("销售渠道") or "").strip()
+    platforms = {v for v in (row.platform.strip(), _infer_platform("", channel),
+                              _infer_platform("", row.shop_name)) if v}
+    if len(platforms) != 1 or platforms.intersection({"未知", "其他", "-"}):
+        return None, None, f"{row.order_no} 平台不明或不一致，请核对销售渠道"
+    return platforms.pop(), channel or row.shop_name, None
+
+
 def plan(rows, extra="", separate=False, duplicates=()):
     grouped = defaultdict(list)
     for row in rows:
-        if (row.currency_code != "CNY" or row.total_sales_amount <= 0
-                or row.dispatch_status == "skipped_cancelled"
-                or any(s in row.order_status for s in ("取消", "关闭", "退款成功", "已退货"))):
-            reject(f"{row.order_no} 状态或金额不适合全额开票，请单独核对")
-        channel = str(row.raw_31_json.get("销售渠道") or "").strip()
-        platforms = {v for v in (row.platform.strip(), _infer_platform("", channel),
-                                  _infer_platform("", row.shop_name)) if v}
-        if len(platforms) != 1 or platforms.intersection({"未知", "其他", "-"}):
-            reject(f"{row.order_no} 平台不明或不一致，请核对销售渠道")
-        grouped[(platforms.pop(), channel or row.shop_name)].append(row)
+        platform, channel, err = _check_order_eligibility(row)
+        if err:
+            reject(err)
+        grouped[(platform, channel)].append(row)
     result = []
     for (platform, channel), orders in grouped.items():
         current = None
@@ -56,6 +67,128 @@ def plan(rows, extra="", separate=False, duplicates=()):
             current["amount"] = f"{Decimal(current['amount']) + amount:.2f}"
             current["used"] = len(current["remark"].encode())
     return result
+
+
+_ORDER_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{4,}")
+_PURE_ORDER_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{4,}$")
+
+
+def _index_invoice_remarks(notes):
+    """Map exact order-reference tokens to their earliest (index, invoice_no) in notes."""
+    token_index: dict[str, tuple[int, str]] = {}
+    for idx, (code, note) in enumerate(notes):
+        if not note:
+            continue
+        for token in _ORDER_TOKEN_RE.findall(note):
+            if token not in token_index:
+                token_index[token] = (idx, code)
+    return token_index
+
+
+def _find_remark_hit(refs, notes, token_index):
+    if not refs or not notes:
+        return None
+    if all(_PURE_ORDER_TOKEN_RE.match(ref) for ref in refs):
+        best = None
+        for ref_idx, ref in enumerate(refs):
+            hit = token_index.get(ref)
+            if hit is not None:
+                cand = (hit[0], ref_idx, hit[1], ref)
+                if best is None or cand < best:
+                    best = cand
+        return (best[2], best[3]) if best is not None else None
+    for code, note in notes:
+        for ref in refs:
+            if ref in note and contains_order_reference(note, ref):
+                return (code, ref)
+    return None
+
+
+def match_numbers(db, entity, numbers):
+    cleaned = [str(n).strip() for n in (numbers or [])]
+    cleaned = [n for n in cleaned if n]
+    input_count = len(cleaned)
+    unique_nos = list(dict.fromkeys(cleaned))
+    duplicate_input_count = input_count - len(unique_nos)
+    if not unique_nos or len(unique_nos) > 1000:
+        reject("请粘贴 1 至 1000 个订单号")
+    rows = list(db.scalars(select(Order).where(
+        Order.entity_id == entity,
+        or_(Order.order_no.in_(unique_nos),
+            Order.raw_31_json["网店订单号"].astext.in_(unique_nos))).order_by(Order.id)))
+    rows_by_no: dict[str, list[Order]] = defaultdict(list)
+    for r in rows:
+        rows_by_no[r.order_no].append(r)
+        web_no = number(r)
+        if web_no != r.order_no:
+            rows_by_no[web_no].append(r)
+    found_ids = [r.id for r in rows]
+    link_map = links(db, entity, found_ids)
+    notes = []
+    if found_ids:
+        notes = list(db.execute(select(Invoice.invoice_no, Invoice.remark).where(
+            Invoice.entity_id == entity, Invoice.direction == "output", Invoice.is_red.is_(False),
+            Invoice.tax_status != "void", Invoice.remark != "")))
+    token_index = _index_invoice_remarks(notes)
+    matched = []
+    skipped = []
+    matched_row_ids = set()
+    total_amount = Decimal("0")
+    for no in unique_nos:
+        matches = rows_by_no.get(no, [])
+        if not matches:
+            skipped.append({"input_no": no, "code": "not_found",
+                            "reason": f"未找到订单 {no}，请核对完整单号"})
+            continue
+        if len(matches) > 1:
+            skipped.append({"input_no": no, "code": "ambiguous",
+                            "reason": f"{no} 对应多张销售单（{', '.join(r.order_no for r in matches[:5])}），请改用 ERP 单号粘贴"})
+            continue
+        row = matches[0]
+        if row.id in matched_row_ids:
+            duplicate_input_count += 1
+            continue
+        link = link_map.get(row.id)
+        if link and link["state"] != "failed":
+            skipped.append({"input_no": no, "code": "already_billed", "order_id": row.id,
+                            "erp_no": row.order_no,
+                            "reason": f"{row.order_no} 已开票或正在开票，请勿重复提交"})
+            continue
+        refs = list(dict.fromkeys(v for v in (row.order_no.strip(), number(row).strip()) if len(v) >= 4))
+        remark_hit = _find_remark_hit(refs, notes, token_index)
+        if remark_hit:
+            code, ref = remark_hit
+            skipped.append({"input_no": no, "code": "remark_exists", "order_id": row.id,
+                            "erp_no": row.order_no,
+                            "reason": f"销项发票 {code} 已备注订单 {ref}，请核对，避免重复开票"})
+            continue
+        platform, channel, err = _check_order_eligibility(row)
+        if err:
+            skipped.append({"input_no": no, "code": "ineligible", "order_id": row.id,
+                            "erp_no": row.order_no, "reason": err})
+            continue
+        matched_row_ids.add(row.id)
+        total_amount += row.total_sales_amount
+        matched.append({
+            "input_no": no,
+            "id": row.id,
+            "erp_no": row.order_no,
+            "web_no": number(row),
+            "platform": platform,
+            "channel": channel,
+            "amount": f"{row.total_sales_amount:.2f}",
+            "order_date": row.order_date.isoformat() if row.order_date else "",
+        })
+    return {
+        "matched": matched,
+        "skipped": skipped,
+        "matched_ids": [m["id"] for m in matched],
+        "matched_count": len(matched),
+        "matched_amount": f"{total_amount:.2f}",
+        "input_count": input_count,
+        "unique_count": len(unique_nos),
+        "duplicate_input_count": duplicate_input_count,
+    }
 
 
 def links(db, entity, ids):

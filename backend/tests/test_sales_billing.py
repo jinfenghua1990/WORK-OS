@@ -1,10 +1,11 @@
 from decimal import Decimal
+from datetime import date
 from types import SimpleNamespace
 
 import pytest
 
 from app.core.errors import AppError
-from app.modules.coffee.billing import plan
+from app.modules.coffee.billing import plan, match_numbers
 from test_coffee_purchase_receipts import _login, _setup_entity_wh_items, pg_client as pg_client
 
 
@@ -37,6 +38,69 @@ def test_channel_isolation():
     orders[0].platform = "淘宝"
     with pytest.raises(AppError):
         plan(orders)
+
+
+def test_match_numbers_categorizes_results():
+    def mrow(i, order_no=None, web=None, **overrides):
+        values = dict(
+            id=i, order_no=order_no or f"ERP-{i}",
+            raw_31_json={"网店订单号": web or f"{i:019d}", "销售渠道": "得物-店一"},
+            platform="", shop_name="得物-店一", total_sales_amount=Decimal("12.34"),
+            currency_code="CNY", dispatch_status="dispatched", order_status="已完成",
+            order_date=date(2026, 1, 2),
+        )
+        values.update(overrides)
+        return SimpleNamespace(**values)
+
+    rows = [
+        mrow(1),
+        mrow(2),
+        mrow(3),
+        mrow(4, order_status="取消"),
+        mrow(5, order_no="ERP-5A", web="AMBIG-0001"),
+        mrow(6, order_no="ERP-5B", web="AMBIG-0001"),
+    ]
+    link_log = SimpleNamespace(after_snapshot={"order_id": 2, "state": "issued"})
+    notes = [("INV-3", f"得物：{3:019d}")]
+
+    class FakeScalars:
+        def __init__(self, items): self.items = items
+        def __iter__(self): return iter(self.items)
+
+    class FakeDb:
+        def __init__(self):
+            self.scalar_calls = 0
+        def scalars(self, stmt):
+            self.scalar_calls += 1
+            return FakeScalars(rows if self.scalar_calls == 1 else [link_log])
+        def execute(self, stmt):
+            return iter(notes)
+
+    result = match_numbers(FakeDb(), 1, [
+        "  ERP-1 ", "", "ERP-1", f"{1:019d}", "ERP-2", "ERP-3", "ERP-4",
+        "AMBIG-0001", "MISSING-1",
+    ])
+    assert result["matched_count"] == 1
+    assert result["matched_ids"] == [1]
+    assert result["matched_amount"] == "12.34"
+    assert result["matched"][0]["input_no"] == "ERP-1"
+    assert result["matched"][0]["erp_no"] == "ERP-1"
+    assert result["matched"][0]["web_no"] == f"{1:019d}"
+    assert result["matched"][0]["amount"] == "12.34"
+    assert result["matched"][0]["order_date"] == "2026-01-02"
+    codes = {(s["input_no"], s["code"]) for s in result["skipped"]}
+    assert ("ERP-2", "already_billed") in codes
+    assert ("ERP-3", "remark_exists") in codes
+    assert ("ERP-4", "ineligible") in codes
+    assert ("AMBIG-0001", "ambiguous") in codes
+    assert ("MISSING-1", "not_found") in codes
+    assert result["input_count"] == 8
+    assert result["unique_count"] == 7
+    # one exact duplicate input + the same order matched by both ERP and web no
+    assert result["duplicate_input_count"] == 2
+
+    with pytest.raises(AppError):
+        match_numbers(FakeDb(), 1, ["  ", ""])
 
 
 def test_billing_selection(pg_client):

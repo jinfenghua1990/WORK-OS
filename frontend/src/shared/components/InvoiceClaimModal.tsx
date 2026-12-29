@@ -318,6 +318,17 @@ export function InvoiceClaimModal({
           if (payerType === "employee") setPayerUserId(undefined);
         }}
         options={meetings.map((t) => ({ value: t.id, label: meetingLabel(t) }))}
+        notFoundContent={
+          targetsLoading ? (
+            "加载中..."
+          ) : businessCode === "exhibition" && meetings.length === 0 ? (
+            <span>
+              暂无会议项目，请先前往会务项目新建 <a href="/projects/exhibitions">去新建会议</a>
+            </span>
+          ) : (
+            "暂无匹配的会议 / 项目"
+          )
+        }
       />
       {businessCode === "exhibition" && (
         <>

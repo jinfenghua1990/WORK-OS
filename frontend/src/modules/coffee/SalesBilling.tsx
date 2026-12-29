@@ -1,6 +1,36 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Alert, Button, Input, Modal, Radio, Select, Space, Tag } from "antd";
 import { apiFetch } from "../../shared/api/client";
+import { mergeSelectedOrderIds, parsePastedOrderNumbers } from "./salesBillingPaste";
+
+type MatchSkipped = { input_no:string; code:string; reason:string; order_id?:number; erp_no?:string };
+type MatchResult = {
+  matched_ids:number[]; matched_count:number; matched_amount:string;
+  duplicate_input_count:number; skipped:MatchSkipped[];
+};
+type MatchSummary = {
+  matchedCount:number; addedCount:number; totalSelected:number; matchedAmount:string;
+  duplicateCount:number; skippedHeaders:number; skipped:MatchSkipped[];
+};
+
+function MatchSummaryAlert({summary,onClose}:{summary:MatchSummary;onClose:()=>void}) {
+  const type = summary.skipped.length === 0 ? "success" : summary.matchedCount === 0 ? "error" : "warning";
+  const head = summary.matchedCount === 0
+    ? `未匹配到可开票订单，跳过 ${summary.skipped.length} 项`
+    : `已匹配 ${summary.matchedCount} 单 · 新增选中 ${summary.addedCount} 单 · 当前共选 ${summary.totalSelected} 单 · 匹配金额 ¥${summary.matchedAmount}`;
+  const extra = [
+    summary.skipped.length ? `跳过 ${summary.skipped.length} 项` : "",
+    summary.duplicateCount ? `重复 ${summary.duplicateCount} 个` : "",
+    summary.skippedHeaders ? `忽略表头 ${summary.skippedHeaders} 行` : "",
+  ].filter(Boolean).join(" · ");
+  return <Alert type={type} showIcon closable onClose={onClose}
+    message={head + (extra ? `（${extra}）` : "")}
+    description={summary.skipped.length ? (
+      <div style={{maxHeight:140,overflow:"auto",fontSize:"var(--wos-size-body)"}}>
+        {summary.skipped.map((s,i)=><div key={i}>{s.input_no}：{s.reason}</div>)}
+      </div>
+    ) : undefined}/>;
+}
 
 type Part = {
   platform:string; channel:string; ids:number[]; amount:string; used:number; remark:string;
@@ -10,18 +40,18 @@ type Part = {
 type Batch = {buyer:string; taxId:string; note:string; parts:Part[]; token:string};
 type Link = {state:string; code?:string; buyer:string; invoice_id?:string};
 type Customer = {customerName?:string;name?:string;taxNo?:string;uscic?:string};
-const key=(user:string)=>"coffee.billing.1."+user;
-export function readBatch(user:string):Batch|undefined {
-  try {return JSON.parse(sessionStorage.getItem(key(user)) || "null") || undefined;} catch {return undefined;}
+const key=(user:string,entityId=1)=>"coffee.billing."+entityId+"."+user;
+export function readBatch(user:string,entityId=1):Batch|undefined {
+  try {return JSON.parse(sessionStorage.getItem(key(user,entityId)) || "null") || undefined;} catch {return undefined;}
 }
-export function batchItem(user:string) {
-  const batch=readBatch(user);
+export function batchItem(user:string,entityId=1) {
+  const batch=readBatch(user,entityId);
   const qs=new URLSearchParams(window.location.search);
   const index=Number(qs.get("part"));
   if(!batch || batch.token!==qs.get("salesBatch") || !batch.parts[index])return;
   return {...batch,part:batch.parts[index],index};
 }
-export function useBillingLinksState(ids:string,refresh=0) {
+export function useBillingLinksState(ids:string,refresh=0,entityId=1) {
   const [links,setLinks]=useState<Record<number,Link>>({});
   const [loading,setLoading]=useState(false);
   const [error,setError]=useState("");
@@ -36,7 +66,7 @@ export function useBillingLinksState(ids:string,refresh=0) {
     setLoading(true);
     setError("");
     void apiFetch<Record<number,Link>>("/api/v1/coffee/sales-orders/invoice-links",{
-      method:"POST",signal:controller.signal,body:JSON.stringify({entity_id:1,ids:ids.split(",").map(Number)})
+      method:"POST",signal:controller.signal,body:JSON.stringify({entity_id:entityId,ids:ids.split(",").map(Number)})
     }).then(res=>{
       if(!controller.signal.aborted){
         setLinks(res);
@@ -49,22 +79,22 @@ export function useBillingLinksState(ids:string,refresh=0) {
       }
     });
     return ()=>controller.abort();
-  },[ids,refresh]);
+  },[ids,refresh,entityId]);
   return {links,loading,error};
 }
-export function useBillingLinks(ids:string,refresh=0) {
-  return useBillingLinksState(ids,refresh).links;
+export function useBillingLinks(ids:string,refresh=0,entityId=1) {
+  return useBillingLinksState(ids,refresh,entityId).links;
 }
 export function linkText(link?:Link){
   if(!link)return "—";
   return link.state==="issued"?"已开票 "+(link.code||link.invoice_id):link.state==="failed"?"开票失败":"开票待核对";
 }
 
-export function SalesBilling({user,ids,setIds,navigate,all,selecting,setSelecting}:{
-  user:string;ids:number[];setIds:(v:number[])=>void;navigate:(url:string)=>void;
-  all:()=>Promise<number[]>;selecting:boolean;setSelecting:(v:boolean)=>void;
+export function SalesBilling({user,entityId=1,ids,setIds,navigate,all,selecting,setSelecting,openRequest}:{
+  user:string;entityId?:number;ids:number[];setIds:(v:number[])=>void;navigate:(url:string)=>void;
+  all:()=>Promise<number[]>;selecting:boolean;setSelecting:(v:boolean)=>void;openRequest?:number;
 }){
-  const [saved,setSaved]=useState(()=>readBatch(user));
+  const [saved,setSaved]=useState(()=>readBatch(user,entityId));
   const [open,setOpen]=useState(!!saved && new URLSearchParams(location.search).has("billing"));
   const [buyer,setBuyer]=useState(saved?.buyer||"");
   const [tax,setTax]=useState(saved?.taxId||"");
@@ -75,20 +105,46 @@ export function SalesBilling({user,ids,setIds,navigate,all,selecting,setSelectin
   const [error,setError]=useState("");
   const [busy,setBusy]=useState(false);
   const [refresh,setRefresh]=useState(0);
-  const {links,loading:linksLoading,error:linksError}=useBillingLinksState(open && saved?saved.parts.flatMap(p=>p.ids).join(","):"",refresh);
+  const [matchSummary,setMatchSummary]=useState<MatchSummary>();
+  const pasteRef=useRef<HTMLTextAreaElement|null>(null);
+  const parsed=useMemo(()=>parsePastedOrderNumbers(numbers),[numbers]);
+  const {links,loading:linksLoading,error:linksError}=useBillingLinksState(open && saved?saved.parts.flatMap(p=>p.ids).join(","):"",refresh,entityId);
+  useEffect(()=>{
+    if(!openRequest)return;
+    setOpen(true);
+    if(ids.length===0)setTimeout(()=>pasteRef.current?.focus(),0);
+  },[openRequest]);
   async function run(fn:()=>Promise<void>){
     setBusy(true);setError("");
     try{await fn()}catch(e){setError(e instanceof Error?e.message:String(e))}finally{setBusy(false)}
   }
+  async function matchNumbers(){
+    if(!parsed.numbers.length)return;
+    await run(async()=>{
+      const res=await apiFetch<MatchResult>("/api/v1/coffee/sales-orders/invoice-match",{
+        method:"POST",body:JSON.stringify({entity_id:entityId,numbers:parsed.numbers})
+      });
+      const merged=mergeSelectedOrderIds(ids,res.matched_ids);
+      setIds(merged.nextIds);
+      if(res.matched_count>0)setSelecting(true);
+      setMatchSummary({
+        matchedCount:res.matched_count,addedCount:merged.addedCount,totalSelected:merged.nextIds.length,
+        matchedAmount:res.matched_amount,
+        duplicateCount:res.duplicate_input_count+parsed.duplicateCount,
+        skippedHeaders:parsed.skippedHeaders,skipped:res.skipped,
+      });
+      if(res.matched_count>0)setNumbers("");
+    });
+  }
   async function generate(){
     if(!buyer.trim())throw Error("请填写统一购方抬头");
-    const nos=numbers.split(/[\s,，;；、]+/).filter(Boolean);
+    const nos=parsed.numbers;
     if(!nos.length&&!ids.length)throw Error("请勾选销售单或粘贴订单号");
     const parts=await apiFetch<Part[]>("/api/v1/coffee/sales-orders/invoice-plan",{
-      method:"POST",body:JSON.stringify({entity_id:1,ids,numbers:[...new Set(nos)],extra:note.trim(),separate})
+      method:"POST",body:JSON.stringify({entity_id:entityId,ids,numbers:nos,extra:note.trim(),separate})
     });
     const batch={parts,buyer:buyer.trim(),taxId:tax.trim(),note:note.trim(),token:crypto.randomUUID()};
-    sessionStorage.setItem(key(user),JSON.stringify(batch));
+    sessionStorage.setItem(key(user,entityId),JSON.stringify(batch));
     setSaved(batch);setIds(parts.flatMap(p=>p.ids));setNumbers("");
   }
   const count=saved?.parts.reduce((n,p)=>n+p.ids.length,0);
@@ -111,7 +167,7 @@ export function SalesBilling({user,ids,setIds,navigate,all,selecting,setSelectin
                 <span>备注 {p.used}/200，剩余 {200-p.used}</span>
                 <Button loading={linksLoading} disabled={!!linked || linksLoading || !!linksError} onClick={()=>navigate("/lemon/invoice/issue?salesBatch="+saved.token+"&part="+i)}>{linked?linkText(linked):linksError?"待重新核验":"核对并开票"}</Button></Space>
                 {linked?.state==="pending" && linked.invoice_id && <Button loading={busy} size="small" onClick={()=>run(async()=>{
-                  const r=await apiFetch<{ok:boolean;message?:string}>("/api/v1/tax-integration/cloud-invoice/issue-result?entity_id=1&invoice_id="+encodeURIComponent(linked.invoice_id||""));
+                  const r=await apiFetch<{ok:boolean;message?:string}>(`/api/v1/tax-integration/cloud-invoice/issue-result?entity_id=${entityId}&invoice_id=`+encodeURIComponent(linked.invoice_id||""));
                   if(!r.ok)throw Error(r.message||"暂时无法获取开票结果");
                   setRefresh(n=>n+1)
                 })}>查询开票结果</Button>}
@@ -124,21 +180,29 @@ export function SalesBilling({user,ids,setIds,navigate,all,selecting,setSelectin
           </div>
           <Space><Button onClick={()=>{
             setIds(saved.parts.flatMap(p=>p.ids).filter(id=>!links[id]||links[id].state==="failed"));
-            setSelecting(true);sessionStorage.removeItem(key(user));setSaved(undefined)
+            setSelecting(true);sessionStorage.removeItem(key(user,entityId));setSaved(undefined)
           }}>调整未开票订单及备注</Button>
-          <Button onClick={()=>{sessionStorage.removeItem(key(user));setSaved(undefined);setIds([]);setSelecting(false);setBuyer("");setTax("");setNote("")}}>清空本页方案</Button></Space>
+          <Button onClick={()=>{sessionStorage.removeItem(key(user,entityId));setSaved(undefined);setIds([]);setSelecting(false);setBuyer("");setTax("");setNote("")}}>清空本页方案</Button></Space>
           <small>方案暂存在当前浏览器标签页。清空方案不撤销已提交的发票。</small>
         </>:<>
           <Space wrap>
             <Button onClick={()=>{setSelecting(true);setOpen(false)}}>返回列表跨页勾选（已选 {ids.length} 单）</Button>
             <Button loading={busy} onClick={()=>run(async()=>{setIds(await all());setSelecting(true)})}>选择全部筛选结果</Button>
-            <Button onClick={()=>setIds([])}>清空勾选</Button>
+            <Button onClick={()=>{setIds([]);setMatchSummary(undefined)}}>清空勾选</Button>
           </Space>
-          <Input.TextArea rows={4} value={numbers} onChange={e=>setNumbers(e.target.value)} placeholder="可追加粘贴网店订单号或 ERP 单号，用换行、空格或逗号分隔，重复订单自动去重"/>
+          <Input.TextArea ref={pasteRef} rows={4} value={numbers} onChange={e=>setNumbers(e.target.value)} placeholder="可追加粘贴网店订单号或 ERP 单号，支持 Excel 多列粘贴（自动取首列订单号）并忽略表头，重复订单自动去重"/>
+          <Space wrap>
+            <Button disabled={!parsed.numbers.length||busy} loading={busy} onClick={matchNumbers}>
+              匹配并选中订单{parsed.numbers.length?` (${parsed.numbers.length})`:""}
+            </Button>
+            {parsed.skippedHeaders>0&&<span style={{color:"var(--text-muted)"}}>已忽略表头 {parsed.skippedHeaders} 行</span>}
+            {parsed.duplicateCount>0&&<span style={{color:"var(--text-muted)"}}>已去重 {parsed.duplicateCount} 个</span>}
+          </Space>
+          {matchSummary&&<MatchSummaryAlert summary={matchSummary} onClose={()=>setMatchSummary(undefined)}/>}
           <Space wrap>
             <Input style={{width:280}} value={buyer} maxLength={150} placeholder="统一购方抬头" onChange={e=>{setBuyer(e.target.value);setTax("");setCustomers([])}}/>
             <Button disabled={!buyer.trim()} loading={busy} onClick={()=>run(async()=>{
-              const r=await apiFetch<{items:Customer[]}>("/api/v1/tax-integration/cloud-invoice/customers?entity_id=1&keyword="+encodeURIComponent(buyer.trim()));
+              const r=await apiFetch<{items:Customer[]}>(`/api/v1/tax-integration/cloud-invoice/customers?entity_id=${entityId}&keyword=`+encodeURIComponent(buyer.trim()));
               if(!r.items.length)throw Error("未找到客户，可手动填写抬头及税号");
               setCustomers(r.items)
             })}>查询客户</Button>
@@ -152,6 +216,67 @@ export function SalesBilling({user,ids,setIds,navigate,all,selecting,setSelectin
       </Space>
     </Modal>
   </>
+}
+
+export function SalesBillingBatchBar({entityId=1,ids,setIds,setBillingMode,onOpenBilling}:{
+  entityId?:number;ids:number[];setIds:(v:number[])=>void;setBillingMode:(v:boolean)=>void;onOpenBilling:()=>void;
+}){
+  const [pasteOpen,setPasteOpen]=useState(false);
+  const [numbers,setNumbers]=useState("");
+  const [busy,setBusy]=useState(false);
+  const [error,setError]=useState("");
+  const [summary,setSummary]=useState<MatchSummary>();
+  const parsed=useMemo(()=>parsePastedOrderNumbers(numbers),[numbers]);
+  async function match(){
+    if(!parsed.numbers.length)return;
+    setBusy(true);setError("");
+    try{
+      const res=await apiFetch<MatchResult>("/api/v1/coffee/sales-orders/invoice-match",{
+        method:"POST",body:JSON.stringify({entity_id:entityId,numbers:parsed.numbers})
+      });
+      const merged=mergeSelectedOrderIds(ids,res.matched_ids);
+      setIds(merged.nextIds);
+      setSummary({
+        matchedCount:res.matched_count,addedCount:merged.addedCount,totalSelected:merged.nextIds.length,
+        matchedAmount:res.matched_amount,
+        duplicateCount:res.duplicate_input_count+parsed.duplicateCount,
+        skippedHeaders:parsed.skippedHeaders,skipped:res.skipped,
+      });
+      if(res.matched_count>0)setNumbers("");
+    }catch(e){setError(e instanceof Error?e.message:String(e))}
+    finally{setBusy(false)}
+  }
+  return <div style={{
+    padding:"6px 14px",background:"#eff6ff",borderBottom:"1px solid var(--border-hairline)",
+    fontSize:"var(--wos-size-body)",display:"flex",flexDirection:"column",gap:8,
+  }}>
+    <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:12,flexWrap:"wrap"}}>
+      <div style={{display:"flex",alignItems:"center",gap:12,flexWrap:"wrap"}}>
+        <span>批量开票已选 <b>{ids.length}</b> 单</span>
+        <Button size="small" type="link" style={{padding:0}} onClick={()=>setPasteOpen(v=>!v)}>
+          {pasteOpen?"收起粘贴单号":"粘贴单号选中"}
+        </Button>
+        {ids.length>0&&<Button size="small" type="link" style={{padding:0}} onClick={()=>{setIds([]);setSummary(undefined)}}>清空勾选</Button>}
+      </div>
+      <Space wrap>
+        <Button type="primary" size="small" onClick={onOpenBilling}>去生成开票预览 ({ids.length} 单)</Button>
+        <Button size="small" onClick={()=>{setIds([]);setBillingMode(false)}}>退出开票勾选</Button>
+      </Space>
+    </div>
+    {pasteOpen&&<>
+      <Input.TextArea rows={3} value={numbers} onChange={e=>setNumbers(e.target.value)}
+        placeholder="粘贴网店订单号或 ERP 单号，支持 Excel 多列粘贴（自动取首列）并忽略表头，换行/空格/逗号分隔"/>
+      <Space wrap>
+        <Button size="small" type="primary" disabled={!parsed.numbers.length||busy} loading={busy} onClick={match}>
+          匹配并选中{parsed.numbers.length?` (${parsed.numbers.length})`:""}
+        </Button>
+        {parsed.skippedHeaders>0&&<span style={{color:"var(--text-muted)"}}>已忽略表头 {parsed.skippedHeaders} 行</span>}
+        {parsed.duplicateCount>0&&<span style={{color:"var(--text-muted)"}}>已去重 {parsed.duplicateCount} 个</span>}
+      </Space>
+    </>}
+    {error&&<Alert type="error" showIcon closable message={error} onClose={()=>setError("")}/>}
+    {summary&&<MatchSummaryAlert summary={summary} onClose={()=>setSummary(undefined)}/>}
+  </div>;
 }
 
 export function InvoiceOrders({entity,code}:{entity:number;code:string}){

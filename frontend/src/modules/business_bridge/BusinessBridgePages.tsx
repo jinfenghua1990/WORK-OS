@@ -415,8 +415,6 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
         <Space className="wos-invoice-claim-toolbar" style={{marginBottom:6}} wrap>
           {!salesReadOnly&&<><Select value={claimFilter} style={{width:170}} onChange={v=>{setClaimFilter(v);setCursor(0)}}
             options={[{value:"unclaimed",label:"待领取"},{value:"claimed",label:"已领取"},{value:"blocked_red",label:"待关联原蓝票"},{value:"all",label:"全部"}]}/>
-          <Tag color="orange">待领取 {items.filter(r=>r.claim_status==="unclaimed").length}</Tag>
-          <Tag color="green">已领取 {items.filter(r=>r.claim_status==="claimed").length}</Tag>
           {!coffeeInput&&<>
             <Button disabled={!items.some(r=>r.claim_status==="unclaimed")} onClick={()=>setPick(prev=>Array.from(new Set([...prev,...items.filter(r=>r.claim_status==="unclaimed").map(r=>r.id)])))}>全选本页</Button>
             {pick.length>0&&<Button onClick={()=>setPick([])}>取消选择</Button>}
@@ -424,8 +422,10 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
           {!coffeeInput&&claimFilter==="claimed"&&<span className="muted">已领取未税合计 {claimedNet.toFixed(2)}</span>}
           {claimFilter==="blocked_red"&&<span className="muted">红票需先关联原蓝票才能领取</span>}
           {coffeeInput?<span className="muted">仅接收会计已分配的取得发票；点击领取选择实际采购订单，可分次核对，红票跟随原蓝票冲减。</span>:<>
-          <Select style={{width:280}} placeholder="选择领取到的会议 / 项目" value={targetId} onChange={setTargetId}
-            options={meetings.map(t=>({value:t.id,label:meetingLabel(t)}))}/>
+          <Select showSearch optionFilterProp="label" style={{width:280}} placeholder="选择领取到的会议 / 项目" value={targetId} onChange={setTargetId}
+            options={meetings.map(t=>({value:t.id,label:meetingLabel(t)}))}
+            notFoundContent={businessCode==="exhibition"&&meetings.length===0?<span>暂无会议项目，请先新建会议 <a href="/projects/exhibitions">去新建会议</a></span>:"暂无匹配的会议 / 项目"}/>
+          {!busy&&businessCode==="exhibition"&&meetings.length===0&&<span className="muted">暂无会议项目，<a href="/projects/exhibitions">去新建会议</a></span>}
           <Button type="primary" disabled={!targetId||!pick.length} onClick={()=>{setEditingClaim(null);setFailure("");setClaimOpen(true)}}>领取选中到项目</Button>
           {!!pick.length&&<span className="muted">已选 {pick.length} 张，未税 {picked.reduce((s,r)=>s+Number(r.net),0).toFixed(2)}</span>}
           <span className="muted">来源：发票税务的业务归属状态；项目领取只建立业务归属，不生成会计凭证</span></>}</>}
@@ -490,9 +490,9 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
           <h1 className="wos-page-title" style={{margin:0}}>{businessCode==="coffee"?(direction==="input"?"取得发票（采购进项）":"开具发票（销售销项）"):businessCode==="exhibition"?(direction==="input"?"取得发票":"开具发票"):"发票池"}</h1>
           <Space size={4} wrap>
             <Tag color="default" style={{marginInlineEnd:0}}>{businessCode==="coffee"?"咖啡发票收件箱":businessCode==="exhibition"?"会务项目发票池":"自行车项目发票池"}</Tag>
-            <Tag color="blue" style={{marginInlineEnd:0}}>共 {items.length}</Tag>
-            {!salesReadOnly&&<><Tag color="orange" style={{marginInlineEnd:0}}>待领取 {items.filter(r=>r.claim_status==="unclaimed").length}</Tag>
-            <Tag color="green" style={{marginInlineEnd:0}}>已领取 {items.filter(r=>r.claim_status==="claimed").length}</Tag>
+            <Tooltip title={cursor>0||items.length===100?"统计范围为当前批次（最多 100 张）":undefined}><Tag color="blue" style={{marginInlineEnd:0}}>共 {items.length}</Tag></Tooltip>
+            {!salesReadOnly&&<><Tooltip title={cursor>0||items.length===100?"统计范围为当前批次（最多 100 张）":undefined}><Tag color="orange" style={{marginInlineEnd:0}}>待领取 {items.filter(r=>r.claim_status==="unclaimed").length}</Tag></Tooltip>
+            <Tooltip title={cursor>0||items.length===100?"统计范围为当前批次（最多 100 张）":undefined}><Tag color="green" style={{marginInlineEnd:0}}>已领取 {items.filter(r=>r.claim_status==="claimed").length}</Tag></Tooltip>
             {!coffeeInput&&<Tag color={pick.length?"blue":"default"} style={{marginInlineEnd:0}}>选 {pick.length}</Tag>}</>}
             {scopes.length>1&&selected&&<Tag color="blue" style={{marginInlineEnd:0}}>{selected.entity_name}</Tag>}
           </Space>

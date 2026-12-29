@@ -23,7 +23,7 @@ router = APIRouter(prefix="/api/v1/business-bridge", tags=["business-bridge"])
 from .coffee_invoice_receipt import router as coffee_invoice_receipt_router
 router.include_router(coffee_invoice_receipt_router)
 FINANCE = ("owner","finance_approver","finance_clerk")
-READ = (*FINANCE,"viewer")
+READ = (*FINANCE,"auditor","viewer")
 CODES = {"coffee","exhibition","alsvid","shared"}
 
 class SignedMoney(BaseModel):
@@ -548,8 +548,15 @@ def finance_page(direction:str=Query(pattern="^(input|output)$"),entity_id:int|N
         "page":page,"page_size":page_size}
 
 @router.get("/finance/invoices/{invoice_id}")
-def finance_detail(invoice_id:int,db:Session=Depends(get_db),u:CurrentUser=Depends(require_roles(*READ))):
+def finance_detail(invoice_id:int,db:Session=Depends(get_db),u:CurrentUser=Depends(get_current_user)):
+    if not (set(u.roles) & set(READ)) and "ops_clerk" not in u.roles:
+        fail("FORBIDDEN", "当前账号无权查看发票详情", 403)
     inv=invoice(db,invoice_id)
+    if not (set(u.roles) & set(READ)):
+        from app.modules.treasury.router import _authorize_scoped_invoice_read
+        _, scoped_conds = _authorize_scoped_invoice_read(db, u, entity_id=inv.entity_id)
+        if not db.scalar(select(Invoice.id).where(Invoice.id == inv.id, *scoped_conds)):
+            fail("FORBIDDEN", "无该经营主体和业务线发票查看权限", 403)
     categories=historical_categories_for(db,[inv])
     register=_finance_register(db,[inv])
     result = finance_view(db,inv,categories.get(inv.id),register=register)
@@ -1534,6 +1541,9 @@ class DeskAssignment(BaseModel):
     business_line_id: int = Field(gt=0)
     account_id: int = Field(gt=0)
     target_id: int | None = Field(default=None, gt=0)
+    payer_type: Literal["company", "employee"] = "company"
+    payer_user_id: int | None = Field(default=None, gt=0)
+    reimbursement_intent: Literal["none", "pending", "self_paid"] = "none"
 
 
 @router.get("/finance/invoices/{invoice_id}/meetings")
@@ -1616,8 +1626,18 @@ def save_desk_assignment(invoice_id: int, p: DeskAssignment, db: Session = Depen
                 fail("STALE_VERSION", "认领已变化，请刷新")
             claim_id = result["invoices"][0]["claim_id"]
             link = None
-        link_project_invoice_impl(project.id, claim_id, InvoiceLinkIn(account_id=p.account_id,
-            note=link.note if link else "发票处理认领会议"), db, u, commit=False)
+        payer_supplied = bool({"payer_type", "payer_user_id", "reimbursement_intent"} & p.model_fields_set)
+        link_payload = InvoiceLinkIn(account_id=p.account_id,
+            note=link.note if link else "发票处理认领会议")
+        if payer_supplied or p.payer_type != "company" or p.payer_user_id is not None or p.reimbursement_intent != "none":
+            from app.modules.projects.router import expense_payment_intent, ensure_edit
+            ensure_edit(db, u, project, "expense")
+            intent = expense_payment_intent(db, u, project.entity_id, project.business_line_id, project.id,
+                p.payer_type, p.payer_user_id, p.reimbursement_intent)
+            link_payload = InvoiceLinkIn(account_id=p.account_id,
+                note=link.note if link else "发票处理认领会议",
+                payer_type=p.payer_type, payer_user_id=p.payer_user_id, reimbursement_intent=intent)
+        link_project_invoice_impl(project.id, claim_id, link_payload, db, u, commit=False)
     if version(db, inv.id) == p.version:
         bump(db, inv.id, p.version)
     # save_choices performs the only commit, including the claim and both audit records.

@@ -545,8 +545,13 @@ class SalesDispatchBatchRequest(StrictDecimalModel):
     sales_order_ids: list[int] = Field(default_factory=list)
     allow_negative: bool = False
     use_order_quantity: bool = False
+    dispatch_mode: Literal["order_date", "ship_time", "random"] = "order_date"
+    random_seed: int | None = None
+    exclude_order_ids: list[int] = Field(default_factory=list)
+    target_dispatch_count: int | None = Field(default=None, ge=1, le=10000)
     max_orders: int | None = Field(default=None, ge=1, le=5000)
     after_order_date: date | None = None
+    after_ship_time: str | None = None
     after_order_id: int | None = None
     note: str = Field(default="", max_length=500)
 
@@ -560,9 +565,24 @@ class SalesSyncResultOut(StrictDecimalModel):
     unmatched_skus: list[str] = Field(default_factory=list)
 
 
+class SalesDispatchShortageSummaryOut(StrictDecimalModel):
+    sku_code: str
+    item_name: str
+    skipped_order_count: int
+    needed_qty: str
+    available_qty: str
+    short_qty: str
+    has_date_mismatch: bool = False
+
+
 class SalesDispatchBatchResultOut(StrictDecimalModel):
     dispatched_count: int
     skipped_count: int
+    skipped_insufficient_count: int = 0
+    skipped_order_ids: list[int] = Field(default_factory=list)
+    shortage_summary: list[SalesDispatchShortageSummaryOut] = Field(default_factory=list)
+    dispatch_mode: str = "order_date"
+    random_seed_used: int | None = None
     total_cogs_cost: str
     negative_stock_orders: int
     # Orders dispatched without a cost entry because every outbound line cost 0.
@@ -571,6 +591,7 @@ class SalesDispatchBatchResultOut(StrictDecimalModel):
     gl_skipped_closed_orders: int = 0
     remaining_pending_count: int = 0
     next_cursor_date: date | None = None
+    next_cursor_ship_time: str | None = None
     next_cursor_id: int | None = None
     dispatches: list[SalesDispatchOut] = Field(default_factory=list)
 

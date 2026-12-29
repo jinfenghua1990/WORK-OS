@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import random
 import secrets
 from collections import Counter
 from datetime import date, datetime, timezone
@@ -52,6 +53,7 @@ from app.modules.coffee.schemas import (
     SalesDispatchBatchResultOut,
     SalesDispatchOut,
     SalesDispatchReverseResultOut,
+    SalesDispatchShortageSummaryOut,
     SalesOrderCreateRequest,
     SalesOrderLedgerOut,
     SalesOrderLineOut,
@@ -1176,8 +1178,8 @@ def confirm_goods_receipt(
 def create_stocktake(db: Session, payload: StocktakeCreateRequest, actor: CurrentUser) -> Stocktake:
     entity, base_minor = _get_entity_and_minor(db, payload.entity_id)
     wh = db.execute(select(Warehouse).where(Warehouse.id == payload.warehouse_id)).scalar_one_or_none()
-    if not wh or wh.entity_id != entity.id:
-        raise AppError("WAREHOUSE_NOT_FOUND", "仓库不存在或不属于当前主体", status_code=404)
+    if not wh or wh.entity_id != entity.id or not wh.is_active:
+        raise AppError("WAREHOUSE_NOT_FOUND", "仓库不存在、已停用或不属于当前主体", status_code=404)
 
     uom_map = _get_uom_map(db)
     item_ids = {ln.item_id for ln in payload.lines}
@@ -1219,8 +1221,13 @@ def create_stocktake(db: Session, payload: StocktakeCreateRequest, actor: Curren
         if actual_qty < 0 or actual_qty != ln.actual_qty:
             raise AppError("INVALID_QTY", "实盘数量不得为负或超过计量精度", status_code=400)
         diff_qty = quantize_qty(actual_qty - book_qty, decimal_places=dec_p)
-        unit_cost = it.latest_purchase_unit_cost
-        diff_cost = quantize_money(diff_qty * unit_cost, minor_unit=base_minor)
+        if diff_qty > Decimal("0"):
+            # 盘盈仅校正库存数量：零成本入账，不影响库存科目与管理费用
+            unit_cost = Decimal("0")
+            diff_cost = Decimal("0")
+        else:
+            unit_cost = it.latest_purchase_unit_cost
+            diff_cost = quantize_money(diff_qty * unit_cost, minor_unit=base_minor)
         db.add(
             StocktakeLine(
                 stocktake_id=st.id,
@@ -1247,6 +1254,9 @@ def confirm_stocktake(db: Session, stocktake_id: int, actor: CurrentUser) -> Sto
         raise AppError("STOCKTAKE_ALREADY_CONFIRMED", "盘点单已确认", status_code=409)
 
     entity, base_minor = _get_entity_and_minor(db, st.entity_id)
+    wh = db.execute(select(Warehouse).where(Warehouse.id == st.warehouse_id)).scalar_one_or_none()
+    if not wh or wh.entity_id != entity.id or not wh.is_active:
+        raise AppError("WAREHOUSE_NOT_FOUND", "仓库不存在、已停用或不属于当前主体", status_code=404)
     ledger_service.ensure_period_open(db, entity.id, st.stocktake_date)
 
     lines = db.execute(select(StocktakeLine).where(StocktakeLine.stocktake_id == st.id)).scalars().all()
@@ -1264,19 +1274,36 @@ def confirm_stocktake(db: Session, stocktake_id: int, actor: CurrentUser) -> Sto
             InventoryMovement.movement_date <= st.stocktake_date,
         )
         .group_by(InventoryMovement.item_id)).all())
+    changed_after_draft_items: set[int] = set()
+    if st.created_at is not None and items:
+        changed_after_draft_items = set(
+            db.scalars(
+                select(InventoryMovement.item_id)
+                .where(
+                    InventoryMovement.entity_id == entity.id,
+                    InventoryMovement.warehouse_id == st.warehouse_id,
+                    InventoryMovement.item_id.in_(items.keys()),
+                    InventoryMovement.created_at > st.created_at,
+                )
+                .distinct()
+            ).all()
+        )
     seen = set()
     for ln in lines:
         if ln.item_id in seen or items[ln.item_id].entity_id != entity.id or not items[ln.item_id].is_active:
             raise AppError("INVALID_STOCKTAKE_ITEM", "盘点货品无效或重复", status_code=409)
         seen.add(ln.item_id)
-        if balances.get(ln.item_id, 0) != ln.book_qty:
+        if balances.get(ln.item_id, 0) != ln.book_qty or ln.item_id in changed_after_draft_items:
             raise AppError("STALE_STOCKTAKE", "盘点后库存发生变化，请重新盘点", status_code=409)
         if ln.diff_qty == Decimal("0"):
             continue
         it = items[ln.item_id]
         inv_acc = ledger_service.get_account_by_code(db, "1405" if it.item_type == "finished" else "1403")
         if ln.diff_qty > Decimal("0"):
-            cost_val = quantize_money(ln.diff_qty * ln.unit_cost, minor_unit=base_minor)
+            # 盘盈统一为仅校正数量、零成本、不生成总账凭证（兼容历史草稿强制清零）
+            zero_cost = Decimal("0")
+            ln.unit_cost = zero_cost
+            ln.diff_cost = zero_cost
             db.add(
                 InventoryLot(
                     lot_no=_gen_no("LOT", st.stocktake_date),
@@ -1287,7 +1314,7 @@ def confirm_stocktake(db: Session, stocktake_id: int, actor: CurrentUser) -> Sto
                     receipt_date=st.stocktake_date,
                     source_type="stocktake_gain",
                     source_id=str(st.id),
-                    unit_cost=ln.unit_cost,
+                    unit_cost=zero_cost,
                     original_qty=ln.diff_qty,
                     remaining_qty=ln.diff_qty,
                     created_by=actor.id,
@@ -1303,35 +1330,14 @@ def confirm_stocktake(db: Session, stocktake_id: int, actor: CurrentUser) -> Sto
                     movement_date=st.stocktake_date,
                     movement_type="stocktake_gain",
                     qty_delta=ln.diff_qty,
-                    unit_cost=ln.unit_cost,
-                    total_cost=cost_val,
+                    unit_cost=zero_cost,
+                    total_cost=zero_cost,
                     source_type="stocktake",
                     source_id=str(st.id),
-                    note=f"盘盈入库 {st.stocktake_no}",
+                    note=f"盘盈数量校正（零成本） {st.stocktake_no}",
                     created_by=actor.id,
                 )
             )
-            if cost_val > Decimal("0"):
-                je_lines.append(
-                    JournalLineIn(
-                        account_id=inv_acc.id,
-                        memo=f"盘盈 {it.sku_code}",
-                        currency_code=entity.base_currency,
-                        orig_debit=cost_val,
-                        orig_credit=Decimal("0"),
-                        exchange_rate=Decimal("1.00000000"),
-                    )
-                )
-                je_lines.append(
-                    JournalLineIn(
-                        account_id=mgmt_acc.id,
-                        memo=f"盘盈冲减管理费 {it.sku_code}",
-                        currency_code=entity.base_currency,
-                        orig_debit=Decimal("0"),
-                        orig_credit=cost_val,
-                        exchange_rate=Decimal("1.00000000"),
-                    )
-                )
         else:
             loss_qty = abs(ln.diff_qty)
             _, loss_cost = _execute_outbound_fifo(
@@ -1402,7 +1408,12 @@ def confirm_stocktake(db: Session, stocktake_id: int, actor: CurrentUser) -> Sto
 # Stock Summary & Serializers
 # ---------------------------------------------------------------------------
 
-def get_stock_summary(db: Session, entity_id: int | None = None) -> list[StockSummaryRowOut]:
+def get_stock_summary(
+    db: Session,
+    entity_id: int | None = None,
+    *,
+    as_of_date: date | None = None,
+) -> list[StockSummaryRowOut]:
     uom_map = _get_uom_map(db)
     stmt = (
         select(
@@ -1437,6 +1448,8 @@ def get_stock_summary(db: Session, entity_id: int | None = None) -> list[StockSu
     )
     if entity_id is not None:
         stmt = stmt.where(Warehouse.entity_id == entity_id)
+    if as_of_date is not None:
+        stmt = stmt.where(InventoryMovement.movement_date <= as_of_date)
     rows = db.execute(stmt).all()
     out: list[StockSummaryRowOut] = []
     for eid, wid, wname, iid, sku, iname, itype, ucode, cost, safety, on_hand in rows:
@@ -2390,6 +2403,178 @@ def sync_sales_ledger_from_imports(
     )
 
 
+SHIP_TIME_RAW_KEYS = (
+    "货品级发货时间",
+    "发货时间",
+    "实际出库时间",
+    "出库时间",
+    "发货日期",
+    "实际出库日期",
+    "出库日期",
+)
+
+
+def _parse_iso_datetime(val: Any) -> datetime | None:
+    if val is None or val == "":
+        return None
+    if isinstance(val, datetime):
+        return val.replace(tzinfo=None)
+    if isinstance(val, date):
+        return datetime(val.year, val.month, val.day)
+    s = str(val).strip()
+    if not s:
+        return None
+    if s.endswith(("Z", "z")):
+        s = s[:-1].strip()
+    parts = s.replace("T", " ").split()
+    date_part = parts[0].replace("/", "-").replace(".", "-")
+    date_segs = date_part.split("-")
+    if len(date_segs) != 3:
+        return None
+    try:
+        d = date(int(date_segs[0]), int(date_segs[1]), int(date_segs[2]))
+    except ValueError:
+        return None
+    if len(parts) < 2:
+        return datetime(d.year, d.month, d.day, 0, 0, 0)
+    time_part = parts[1]
+    for sep in ("+", "-"):
+        idx = time_part.find(sep)
+        if idx > 0:
+            time_part = time_part[:idx]
+    if "." in time_part:
+        time_part = time_part.split(".", 1)[0]
+    time_segs = time_part.split(":")
+    try:
+        hh = int(time_segs[0]) if len(time_segs) >= 1 and time_segs[0] else 0
+        mm = int(time_segs[1]) if len(time_segs) >= 2 and time_segs[1] else 0
+        ss = int(time_segs[2]) if len(time_segs) >= 3 and time_segs[2] else 0
+        return datetime(d.year, d.month, d.day, hh, mm, ss)
+    except ValueError:
+        return datetime(d.year, d.month, d.day, 0, 0, 0)
+
+
+def _compute_ship_sort_key(
+    *,
+    order_id: int,
+    ship_date: date | None,
+    order_date: date,
+    ship_time_values: tuple[Any, ...],
+    order_time_value: Any,
+) -> tuple[date, str, int]:
+    """Build deterministic (effective_date, normalized_iso_ts, order_id) sort key for ship_time mode."""
+    raw_ship_dt: datetime | None = None
+    for val in ship_time_values:
+        parsed = _parse_iso_datetime(val)
+        if parsed is None:
+            continue
+        if ship_date is not None and parsed.date() != ship_date:
+            continue
+        has_time = bool(parsed.hour or parsed.minute or parsed.second)
+        if raw_ship_dt is None:
+            raw_ship_dt = parsed
+        elif not (raw_ship_dt.hour or raw_ship_dt.minute or raw_ship_dt.second) and has_time:
+            raw_ship_dt = parsed
+        if raw_ship_dt.hour or raw_ship_dt.minute or raw_ship_dt.second:
+            break
+
+    if ship_date is not None:
+        eff_dt = (
+            raw_ship_dt
+            if raw_ship_dt is not None
+            else datetime(ship_date.year, ship_date.month, ship_date.day, 0, 0, 0)
+        )
+        return (ship_date, eff_dt.strftime("%Y-%m-%dT%H:%M:%S"), order_id)
+
+    if raw_ship_dt is not None:
+        return (raw_ship_dt.date(), raw_ship_dt.strftime("%Y-%m-%dT%H:%M:%S"), order_id)
+
+    order_dt = _parse_iso_datetime(order_time_value)
+    if order_dt is not None and order_dt.date() == order_date:
+        return (order_date, order_dt.strftime("%Y-%m-%dT%H:%M:%S"), order_id)
+    return (order_date, f"{order_date.isoformat()}T00:00:00", order_id)
+
+
+def _load_ship_time_sort_keys(
+    db: Session,
+    *,
+    entity_id: int,
+    sales_order_ids: list[int],
+) -> list[tuple[date, str, int]]:
+    is_pg = bool(db.bind is not None and db.bind.dialect.name == "postgresql")
+    base_conds = [SalesOrderLedger.entity_id == entity_id]
+    if sales_order_ids:
+        base_conds.append(SalesOrderLedger.id.in_(sales_order_ids))
+    else:
+        base_conds.append(SalesOrderLedger.dispatch_status == "pending")
+
+    keys: list[tuple[date, str, int]] = []
+    if is_pg:
+        ship_cols = [SalesOrderLedger.raw_31_json[k].astext for k in SHIP_TIME_RAW_KEYS]
+        order_time_col = SalesOrderLedger.raw_31_json["下单时间"].astext
+        rows = db.execute(
+            select(
+                SalesOrderLedger.id,
+                SalesOrderLedger.ship_date,
+                SalesOrderLedger.order_date,
+                *ship_cols,
+                order_time_col,
+            ).where(*base_conds)
+        ).all()
+        n_ship = len(SHIP_TIME_RAW_KEYS)
+        for row in rows:
+            keys.append(
+                _compute_ship_sort_key(
+                    order_id=int(row[0]),
+                    ship_date=row[1],
+                    order_date=row[2],
+                    ship_time_values=tuple(row[3 : 3 + n_ship]),
+                    order_time_value=row[3 + n_ship],
+                )
+            )
+    else:
+        rows = db.execute(
+            select(
+                SalesOrderLedger.id,
+                SalesOrderLedger.ship_date,
+                SalesOrderLedger.order_date,
+                SalesOrderLedger.raw_31_json,
+            ).where(*base_conds)
+        ).all()
+        for oid, sdate, odate, raw_json in rows:
+            raw = raw_json or {}
+            keys.append(
+                _compute_ship_sort_key(
+                    order_id=int(oid),
+                    ship_date=sdate,
+                    order_date=odate,
+                    ship_time_values=tuple(raw.get(k) for k in SHIP_TIME_RAW_KEYS),
+                    order_time_value=raw.get("下单时间"),
+                )
+            )
+    keys.sort(key=lambda item: (item[1], item[2]))
+    return keys
+
+
+def _load_orders_by_ids_ordered(
+    db: Session,
+    order_ids: list[int],
+    *,
+    for_update: bool = False,
+) -> list[SalesOrderLedger]:
+    if not order_ids:
+        return []
+    by_id: dict[int, SalesOrderLedger] = {}
+    for start in range(0, len(order_ids), 900):
+        chunk = order_ids[start : start + 900]
+        q = select(SalesOrderLedger).where(SalesOrderLedger.id.in_(chunk))
+        if for_update:
+            q = q.order_by(SalesOrderLedger.id.asc()).with_for_update().execution_options(populate_existing=True)
+        for row in db.execute(q).scalars().all():
+            by_id[row.id] = row
+    return [by_id[oid] for oid in order_ids if oid in by_id]
+
+
 def dispatch_sales_orders(
     db: Session,
     payload: SalesDispatchBatchRequest,
@@ -2406,63 +2591,131 @@ def dispatch_sales_orders(
         raise AppError("WAREHOUSE_NOT_FOUND", "出库仓库不存在、已停用或不属于当前主体", status_code=404)
     lock_stock(db, entity.id, wh.id)
 
-    stmt = select(SalesOrderLedger).where(SalesOrderLedger.entity_id == entity.id)
-    if payload.sales_order_ids:
-        stmt = stmt.where(SalesOrderLedger.id.in_(payload.sales_order_ids))
-    else:
-        stmt = stmt.where(SalesOrderLedger.dispatch_status == "pending")
-    if payload.after_order_date is not None and payload.after_order_id is not None:
-        stmt = stmt.where(
-            or_(
-                SalesOrderLedger.order_date > payload.after_order_date,
-                and_(
-                    SalesOrderLedger.order_date == payload.after_order_date,
-                    SalesOrderLedger.id > payload.after_order_id,
-                ),
-            )
-        )
-    ordered_stmt = stmt.order_by(SalesOrderLedger.order_date.asc(), SalesOrderLedger.id.asc())
-
+    dispatch_mode = payload.dispatch_mode
+    skip_on_shortage = dispatch_mode in ("ship_time", "random") and not payload.sales_order_ids
     remaining_pending_count = 0
-    if payload.max_orders:
-        if payload.after_order_id is None:
-            precheck_orders = list(db.execute(ordered_stmt).scalars().all())
-            remaining_pending_count = max(0, len(precheck_orders) - payload.max_orders)
-            target_ids = [o.id for o in precheck_orders[: payload.max_orders]]
-            orders = (
-                list(
+    next_cursor_date: date | None = None
+    next_cursor_ship_time: str | None = None
+    next_cursor_id: int | None = None
+    random_seed_used: int | None = None
+    total_random_candidates = 0
+
+    if dispatch_mode == "ship_time":
+        ship_keys = _load_ship_time_sort_keys(
+            db,
+            entity_id=entity.id,
+            sales_order_ids=payload.sales_order_ids,
+        )
+        has_cursor = payload.after_order_id is not None and (
+            bool(payload.after_ship_time) or payload.after_order_date is not None
+        )
+        if has_cursor:
+            if payload.after_ship_time:
+                parsed_cursor = _parse_iso_datetime(payload.after_ship_time)
+                cursor_ts = parsed_cursor.strftime("%Y-%m-%dT%H:%M:%S") if parsed_cursor else payload.after_ship_time
+                ship_keys = [k for k in ship_keys if (k[1], k[2]) > (cursor_ts, payload.after_order_id)]
+            elif payload.after_order_date is not None:
+                ship_keys = [k for k in ship_keys if (k[0], k[2]) > (payload.after_order_date, payload.after_order_id)]
+
+        if payload.max_orders:
+            batch_keys = ship_keys[: payload.max_orders]
+            remaining_pending_count = max(0, len(ship_keys) - len(batch_keys))
+            target_ids = [k[2] for k in batch_keys]
+            orders = _load_orders_by_ids_ordered(db, target_ids, for_update=True)
+            if not has_cursor and not skip_on_shortage:
+                all_ids = [k[2] for k in ship_keys]
+                if len(all_ids) == len(target_ids):
+                    precheck_orders = orders
+                else:
+                    rest_orders = _load_orders_by_ids_ordered(db, all_ids[len(target_ids) :], for_update=False)
+                    precheck_orders = orders + rest_orders
+            else:
+                precheck_orders = orders
+        else:
+            batch_keys = ship_keys
+            orders = _load_orders_by_ids_ordered(db, [k[2] for k in batch_keys], for_update=True)
+            precheck_orders = orders
+
+        if batch_keys:
+            next_cursor_date = batch_keys[-1][0]
+            next_cursor_ship_time = batch_keys[-1][1]
+            next_cursor_id = batch_keys[-1][2]
+
+    elif dispatch_mode == "random":
+        id_stmt = select(SalesOrderLedger.id).where(SalesOrderLedger.entity_id == entity.id)
+        if payload.sales_order_ids:
+            id_stmt = id_stmt.where(SalesOrderLedger.id.in_(payload.sales_order_ids))
+        else:
+            id_stmt = id_stmt.where(SalesOrderLedger.dispatch_status == "pending")
+        all_ids = list(db.scalars(id_stmt.order_by(SalesOrderLedger.id.asc())).all())
+        exclude_set = set(payload.exclude_order_ids or [])
+        candidate_ids = [int(oid) for oid in all_ids if int(oid) not in exclude_set]
+        random_seed_used = payload.random_seed if payload.random_seed is not None else (secrets.randbits(31) or 1)
+        rng = random.Random(random_seed_used)
+        rng.shuffle(candidate_ids)
+        total_random_candidates = len(candidate_ids)
+        batch_ids = candidate_ids[: payload.max_orders] if payload.max_orders else candidate_ids
+        orders = _load_orders_by_ids_ordered(db, batch_ids, for_update=True)
+        precheck_orders = orders
+        remaining_pending_count = max(0, total_random_candidates - len(orders))
+
+    else:
+        stmt = select(SalesOrderLedger).where(SalesOrderLedger.entity_id == entity.id)
+        if payload.sales_order_ids:
+            stmt = stmt.where(SalesOrderLedger.id.in_(payload.sales_order_ids))
+        else:
+            stmt = stmt.where(SalesOrderLedger.dispatch_status == "pending")
+        if payload.after_order_date is not None and payload.after_order_id is not None:
+            stmt = stmt.where(
+                or_(
+                    SalesOrderLedger.order_date > payload.after_order_date,
+                    and_(
+                        SalesOrderLedger.order_date == payload.after_order_date,
+                        SalesOrderLedger.id > payload.after_order_id,
+                    ),
+                )
+            )
+        ordered_stmt = stmt.order_by(SalesOrderLedger.order_date.asc(), SalesOrderLedger.id.asc())
+
+        if payload.max_orders:
+            if payload.after_order_id is None:
+                precheck_orders = list(db.execute(ordered_stmt).scalars().all())
+                remaining_pending_count = max(0, len(precheck_orders) - payload.max_orders)
+                target_ids = [o.id for o in precheck_orders[: payload.max_orders]]
+                orders = (
+                    list(
+                        db.execute(
+                            select(SalesOrderLedger)
+                            .where(SalesOrderLedger.id.in_(target_ids))
+                            .order_by(SalesOrderLedger.order_date.asc(), SalesOrderLedger.id.asc())
+                            .with_for_update()
+                            .execution_options(populate_existing=True)
+                        )
+                        .scalars()
+                        .all()
+                    )
+                    if target_ids
+                    else []
+                )
+            else:
+                total_after = int(db.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
+                orders = list(
                     db.execute(
-                        select(SalesOrderLedger)
-                        .where(SalesOrderLedger.id.in_(target_ids))
-                        .order_by(SalesOrderLedger.order_date.asc(), SalesOrderLedger.id.asc())
+                        ordered_stmt.limit(payload.max_orders)
                         .with_for_update()
                         .execution_options(populate_existing=True)
                     )
                     .scalars()
                     .all()
                 )
-                if target_ids
-                else []
-            )
+                precheck_orders = orders
+                remaining_pending_count = max(0, total_after - len(orders))
         else:
-            total_after = int(db.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
-            orders = list(
-                db.execute(
-                    ordered_stmt.limit(payload.max_orders)
-                    .with_for_update()
-                    .execution_options(populate_existing=True)
-                )
-                .scalars()
-                .all()
-            )
+            orders = list(db.execute(ordered_stmt.with_for_update().execution_options(populate_existing=True)).scalars().all())
             precheck_orders = orders
-            remaining_pending_count = max(0, total_after - len(orders))
-    else:
-        orders = list(db.execute(ordered_stmt.with_for_update().execution_options(populate_existing=True)).scalars().all())
-        precheck_orders = orders
 
-    next_cursor_date = orders[-1].order_date if orders else None
-    next_cursor_id = orders[-1].id if orders else None
+        next_cursor_date = orders[-1].order_date if orders else None
+        next_cursor_id = orders[-1].id if orders else None
 
     inspect_ids = [str(order.id) for order in precheck_orders]
     existing: set[str] = set()
@@ -2530,7 +2783,9 @@ def dispatch_sales_orders(
 
     # Pre-check: simulate date-aware FIFO across the entire batch before mutating inventory,
     # so every shortage (including receipt_date > dispatch_date mismatches) is reported at once.
-    if not payload.allow_negative and pending_for_preload:
+    # Auto-dispatch modes (ship_time / random without explicit sales_order_ids) skip individual
+    # short orders atomically instead of blocking the entire batch.
+    if not skip_on_shortage and not payload.allow_negative and pending_for_preload:
         demands: list[tuple[int, date, Decimal]] = []
         total_need: dict[int, Decimal] = {}
 
@@ -2557,7 +2812,17 @@ def dispatch_sales_orders(
                     if it:
                         item_cache[it.id] = it
                 if not it:
-                    continue
+                    raise AppError(
+                        "UNMATCHED_SALES_SKU",
+                        f"销售单 {so.order_no} 中 SKU '{ln.sku_code}' 尚未在咖啡货品档案或外部映射中登记",
+                        status_code=409,
+                    )
+                if not it.is_active:
+                    raise AppError(
+                        "INACTIVE_SALES_ITEM",
+                        f"销售单 {so.order_no} 中 SKU '{it.sku_code}'（{it.name}）已停用，请先启用货品或修正映射后再出库",
+                        status_code=409,
+                    )
                 demands.append((it.id, disp_date, q))
                 total_need[it.id] = total_need.get(it.id, Decimal("0")) + q
 
@@ -2694,44 +2959,180 @@ def dispatch_sales_orders(
     pending_consumptions: list[tuple[InventoryMovement, list[tuple[InventoryLot, Decimal, Decimal]]]] = []
     pending_dispatches: list[tuple[SalesOrderLedger, date, Decimal, Decimal, bool, JournalEntryCreateRequest | None]] = []
     skipped_cnt = 0
+    skipped_insufficient_count = 0
+    skipped_order_ids: list[int] = []
+    shortage_stats: dict[str, dict[str, Any]] = {}
+    scanned_orders = 0
     neg_orders = 0
     cost_incomplete_orders = 0
     gl_skipped_closed_orders = 0
     grand_cogs = quantize_money("0", minor_unit=base_minor)
 
     for so in orders:
+        if dispatch_mode == "random" and payload.target_dispatch_count is not None and len(pending_dispatches) >= payload.target_dispatch_count:
+            break
+        scanned_orders += 1
+
         if so.dispatch_status != "pending" or str(so.id) in existing:
             skipped_cnt += 1
+            if skip_on_shortage:
+                skipped_order_ids.append(so.id)
             continue
 
         lines = lines_by_order.get(so.id, [])
-        if _can_use_order_qty(so, payload.use_order_quantity):
+        if skip_on_shortage:
+            if so.order_status and "取消" in so.order_status:
+                skipped_cnt += 1
+                skipped_order_ids.append(so.id)
+                continue
+            can_use_order = _can_use_order_qty(so, payload.use_order_quantity)
+            planned_quantities: list[tuple[SalesOrderLedgerLine, Decimal]] = []
+            invalid_qty = False
             for line in lines:
-                if not line.actual_outbound_qty:
-                    line.actual_outbound_qty = line.qty
-        quantities = [(line, sales_dispatch_qty(so, line)) for line in lines]
-        if not any(q for _, q in quantities):
-            if payload.sales_order_ids:
-                raise AppError("SALES_OUTBOUND_QTY_REQUIRED",
-                               f"销售单 {so.order_no} 的实际出库数量为零，请先核对并填写实际发货数量",
-                               status_code=409)
-            skipped_cnt += 1
-            continue
-        # Keep ERP FIFO and sales reporting in the same order period.
-        disp_date = sales_dispatch_date(so, payload.dispatch_date, bool(payload.sales_order_ids or payload.use_order_quantity))
-        if not disp_date:
-            if payload.sales_order_ids:
-                raise AppError("SALES_DISPATCH_DATE_REQUIRED", f"销售单 {so.order_no} 缺少实际出库日期", status_code=409)
-            skipped_cnt += 1
-            continue
-        period_ym = disp_date.strftime("%Y-%m")
-        period = periods_by_ym.get(period_ym)
-        if period is not None and period.status == "closing_pending":
-            raise AppError(
-                "PERIOD_CLOSING_PENDING",
-                f"会计期间 {period.period_ym} 正在关账审批中，禁止库存变动；如需修改请先驳回关账申请",
-                status_code=409,
-            )
+                try:
+                    q = sales_dispatch_qty(so, line)
+                except AppError:
+                    invalid_qty = True
+                    break
+                if not q and can_use_order:
+                    q = line.qty
+                planned_quantities.append((line, q))
+            if invalid_qty or not any(q for _, q in planned_quantities):
+                skipped_cnt += 1
+                if invalid_qty:
+                    skipped_insufficient_count += 1
+                skipped_order_ids.append(so.id)
+                continue
+            disp_date = sales_dispatch_date(so, payload.dispatch_date, bool(payload.sales_order_ids or payload.use_order_quantity))
+            if not disp_date:
+                skipped_cnt += 1
+                skipped_insufficient_count += 1
+                skipped_order_ids.append(so.id)
+                continue
+            period_ym = disp_date.strftime("%Y-%m")
+            period = periods_by_ym.get(period_ym)
+            if period is not None and period.status == "closing_pending":
+                skipped_cnt += 1
+                skipped_insufficient_count += 1
+                skipped_order_ids.append(so.id)
+                continue
+            resolved_lines: list[tuple[SalesOrderLedgerLine, Decimal, Item]] = []
+            order_demand_by_item: dict[int, Decimal] = {}
+            missing_sku_demands: dict[str, tuple[str, Decimal]] = {}
+            for ln, shipped_qty in planned_quantities:
+                if not shipped_qty:
+                    continue
+                it = item_cache.get(ln.item_id) if ln.item_id else sku_cache.get(ln.sku_code)
+                if it is None and not ln.item_id and ln.sku_code not in sku_cache:
+                    sku_cache[ln.sku_code] = _resolve_item_by_sku(db, entity.id, ln.sku_code)
+                    it = sku_cache[ln.sku_code]
+                    if it is not None:
+                        item_cache[it.id] = it
+                if not it or not it.is_active:
+                    sku_key = (it.sku_code if it else (ln.sku_code or "UNKNOWN")).strip() or "UNKNOWN"
+                    if it and not it.is_active:
+                        default_label = f"{it.name}（货品已停用）"
+                    else:
+                        default_label = f"{ln.goods_name}（未建档SKU）" if ln.goods_name else "未建档/未映射SKU"
+                    prev_name, prev_qty = missing_sku_demands.get(sku_key, (default_label, Decimal("0")))
+                    missing_sku_demands[sku_key] = (prev_name, prev_qty + shipped_qty)
+                    continue
+                resolved_lines.append((ln, shipped_qty, it))
+                order_demand_by_item[it.id] = order_demand_by_item.get(it.id, Decimal("0")) + shipped_qty
+            if missing_sku_demands:
+                for sku_key, (miss_name, miss_qty) in missing_sku_demands.items():
+                    entry = shortage_stats.setdefault(
+                        sku_key,
+                        {
+                            "item_id": None,
+                            "sku_code": sku_key,
+                            "item_name": miss_name,
+                            "skipped_order_count": 0,
+                            "needed_qty": Decimal("0"),
+                            "has_date_mismatch": False,
+                            "max_skipped_disp_date": None,
+                        },
+                    )
+                    entry["skipped_order_count"] += 1
+                    entry["needed_qty"] += miss_qty
+                skipped_cnt += 1
+                skipped_insufficient_count += 1
+                skipped_order_ids.append(so.id)
+                continue
+            short_items: list[tuple[int, Decimal, bool]] = []
+            for req_item_id, req_qty in order_demand_by_item.items():
+                lots_for_item = locked_lots_by_item.get(req_item_id, [])
+                avail_qty = sum(
+                    (
+                        lt.remaining_qty
+                        for lt in lots_for_item
+                        if lt.remaining_qty > 0 and lt.receipt_date <= disp_date
+                    ),
+                    Decimal("0"),
+                )
+                if avail_qty < req_qty:
+                    has_future_lot = any(
+                        lt.remaining_qty > 0 and lt.receipt_date > disp_date for lt in lots_for_item
+                    )
+                    short_items.append((req_item_id, req_qty, has_future_lot))
+            if short_items:
+                for req_item_id, req_qty, has_future_lot in short_items:
+                    it_obj = item_cache[req_item_id]
+                    entry = shortage_stats.setdefault(
+                        it_obj.sku_code,
+                        {
+                            "item_id": req_item_id,
+                            "sku_code": it_obj.sku_code,
+                            "item_name": it_obj.name,
+                            "skipped_order_count": 0,
+                            "needed_qty": Decimal("0"),
+                            "has_date_mismatch": False,
+                            "max_skipped_disp_date": None,
+                        },
+                    )
+                    entry["skipped_order_count"] += 1
+                    entry["needed_qty"] += req_qty
+                    if has_future_lot:
+                        entry["has_date_mismatch"] = True
+                    if entry["max_skipped_disp_date"] is None or disp_date > entry["max_skipped_disp_date"]:
+                        entry["max_skipped_disp_date"] = disp_date
+                skipped_cnt += 1
+                skipped_insufficient_count += 1
+                skipped_order_ids.append(so.id)
+                continue
+            if can_use_order:
+                for line in lines:
+                    if not line.actual_outbound_qty:
+                        line.actual_outbound_qty = line.qty
+            quantities = planned_quantities
+        else:
+            if _can_use_order_qty(so, payload.use_order_quantity):
+                for line in lines:
+                    if not line.actual_outbound_qty:
+                        line.actual_outbound_qty = line.qty
+            quantities = [(line, sales_dispatch_qty(so, line)) for line in lines]
+            if not any(q for _, q in quantities):
+                if payload.sales_order_ids:
+                    raise AppError("SALES_OUTBOUND_QTY_REQUIRED",
+                                   f"销售单 {so.order_no} 的实际出库数量为零，请先核对并填写实际发货数量",
+                                   status_code=409)
+                skipped_cnt += 1
+                continue
+            # Keep ERP FIFO and sales reporting in the same order period.
+            disp_date = sales_dispatch_date(so, payload.dispatch_date, bool(payload.sales_order_ids or payload.use_order_quantity))
+            if not disp_date:
+                if payload.sales_order_ids:
+                    raise AppError("SALES_DISPATCH_DATE_REQUIRED", f"销售单 {so.order_no} 缺少实际出库日期", status_code=409)
+                skipped_cnt += 1
+                continue
+            period_ym = disp_date.strftime("%Y-%m")
+            period = periods_by_ym.get(period_ym)
+            if period is not None and period.status == "closing_pending":
+                raise AppError(
+                    "PERIOD_CLOSING_PENDING",
+                    f"会计期间 {period.period_ym} 正在关账审批中，禁止库存变动；如需修改请先驳回关账申请",
+                    status_code=409,
+                )
         # Allow supply-chain FIFO inventory deduction for historical closed periods without writing GL into closed periods.
         post_gl_for_order = True
         if inventory_only:
@@ -2771,6 +3172,12 @@ def dispatch_sales_orders(
                 raise AppError(
                     "UNMATCHED_SALES_SKU",
                     f"销售单 {so.order_no} 中 SKU '{ln.sku_code}' 尚未在咖啡货品档案或外部映射中登记",
+                    status_code=409,
+                )
+            if not it.is_active:
+                raise AppError(
+                    "INACTIVE_SALES_ITEM",
+                    f"销售单 {so.order_no} 中 SKU '{it.sku_code}'（{it.name}）已停用，请先启用货品或修正映射后再出库",
                     status_code=409,
                 )
             ln.item_id = it.id
@@ -2874,6 +3281,52 @@ def dispatch_sales_orders(
         if has_neg:
             neg_orders += 1
 
+    if dispatch_mode == "random":
+        remaining_pending_count = max(0, total_random_candidates - scanned_orders)
+
+    def _fmt_shortage_qty(val: Decimal) -> str:
+        clamped = val if val > Decimal("0") else Decimal("0")
+        return f"{clamped.normalize():f}"
+
+    shortage_summary_rows: list[tuple[Decimal, int, str, SalesDispatchShortageSummaryOut]] = []
+    for sku_code, st in shortage_stats.items():
+        item_id = st["item_id"]
+        needed = st["needed_qty"]
+        has_mismatch = bool(st["has_date_mismatch"])
+        if item_id is not None:
+            lots_for_item = locked_lots_by_item.get(item_id, [])
+            total_avail = sum((lt.remaining_qty for lt in lots_for_item if lt.remaining_qty > 0), Decimal("0"))
+            max_d = st["max_skipped_disp_date"]
+            if has_mismatch and max_d is not None:
+                eligible_avail = sum(
+                    (lt.remaining_qty for lt in lots_for_item if lt.remaining_qty > 0 and lt.receipt_date <= max_d),
+                    Decimal("0"),
+                )
+                short_val = max(Decimal("0"), needed - eligible_avail)
+            else:
+                short_val = max(Decimal("0"), needed - total_avail)
+        else:
+            total_avail = Decimal("0")
+            short_val = needed
+        shortage_summary_rows.append(
+            (
+                short_val,
+                st["skipped_order_count"],
+                sku_code,
+                SalesDispatchShortageSummaryOut(
+                    sku_code=sku_code,
+                    item_name=st["item_name"],
+                    skipped_order_count=st["skipped_order_count"],
+                    needed_qty=_fmt_shortage_qty(needed),
+                    available_qty=_fmt_shortage_qty(total_avail),
+                    short_qty=_fmt_shortage_qty(short_val),
+                    has_date_mismatch=has_mismatch,
+                ),
+            )
+        )
+    shortage_summary_rows.sort(key=lambda item: (-item[0], -item[1], item[2]))
+    shortage_summary = [item[3] for item in shortage_summary_rows]
+
     # Flush all InventoryMovement rows in one batch, then attach FifoConsumption rows.
     if pending_consumptions:
         db.flush()
@@ -2947,13 +3400,17 @@ def dispatch_sales_orders(
         resource_type="sales_dispatch",
         resource_id=entity.id,
         after_snapshot={
+            "dispatch_mode": dispatch_mode,
             "dispatched_count": len(dispatched),
             "skipped_count": skipped_cnt,
+            "skipped_insufficient_count": skipped_insufficient_count,
+            "shortage_sku_count": len(shortage_summary),
             "remaining_pending_count": remaining_pending_count,
             "total_cogs_cost": str(grand_cogs),
             "negative_stock_orders": neg_orders,
             "cost_incomplete_orders": cost_incomplete_orders,
             "gl_skipped_closed_orders": gl_skipped_closed_orders,
+            **({"random_seed_used": random_seed_used} if random_seed_used is not None else {}),
         },
         ip_address=actor.ip_address,
     )
@@ -2973,12 +3430,18 @@ def dispatch_sales_orders(
     return SalesDispatchBatchResultOut(
         dispatched_count=len(refreshed_dispatches),
         skipped_count=skipped_cnt,
+        skipped_insufficient_count=skipped_insufficient_count,
+        skipped_order_ids=skipped_order_ids,
+        shortage_summary=shortage_summary,
+        dispatch_mode=dispatch_mode,
+        random_seed_used=random_seed_used,
         total_cogs_cost=str(quantize_money(grand_cogs, minor_unit=base_minor)),
         negative_stock_orders=neg_orders,
         cost_incomplete_orders=cost_incomplete_orders,
         gl_skipped_closed_orders=gl_skipped_closed_orders,
         remaining_pending_count=remaining_pending_count,
         next_cursor_date=next_cursor_date,
+        next_cursor_ship_time=next_cursor_ship_time,
         next_cursor_id=next_cursor_id,
         dispatches=serialize_sales_dispatches(
             db,

@@ -12,7 +12,7 @@ type Detail={id:number;entity_id:number;invoice_no:string;direction:string;versi
   archive_readonly?:boolean;can_add_owner?:boolean;original_lines?:number[];original_invoice_id?:number;original_invoice_no?:string;blue_candidates?:string[];is_red:boolean;journal_entry_id?:number;party_id?:number;counterparty_name:string;net:string;tax:string;
   voucher_ap_enabled?:boolean;voucher_batch_enabled?:boolean;business_line_name?:string;total:string;item_summary:string;issue_date:string;assignment_status:string;
   claimed_project_code?:string;claimed_project_name?:string;
-  allocations:{id:number;claim_targets?:{target_id:number;account_id?:number|null;name?:string;code?:string}[];coffee_available_amount?:string;business_line_id:number;net:string;tax:string;business_line_code:string}[]};
+  allocations:{id:number;claim_targets?:{target_id:number;account_id?:number|null;name?:string;code?:string;payer_type?:string;payer_user_id?:number|null;payer_user_name?:string|null;reimbursement_intent?:string}[];coffee_available_amount?:string;business_line_id:number;net:string;tax:string;business_line_code:string}[]};
 type Preview={description:string;entry_date:string;lines:{account_id:number;orig_debit:string;orig_credit:string}[]};
 const base="/api/v1/business-bridge/finance/invoices/";
 const errorText=(e:unknown)=>e instanceof Error?e.message:"操作失败";
@@ -33,6 +33,12 @@ export function InvoiceProcessingPanel({direction="input",unified=false,initialR
   const [meetings,setMeetings]=useState<{value:number;label:string}[]>([]);
   const [meetingError,setMeetingError]=useState("");
   const [loadingMeetings,setLoadingMeetings]=useState(false);
+  const [payerType,setPayerType]=useState<"company"|"employee">("company");
+  const [payerUserId,setPayerUserId]=useState<number>();
+  const [reimbursementIntent,setReimbursementIntent]=useState<"pending"|"self_paid">("pending");
+  const [payers,setPayers]=useState<{id:number;name:string}[]>([]);
+  const [payersLoading,setPayersLoading]=useState(false);
+  const [payersError,setPayersError]=useState("");
   const [account,setAccount]=useState<number>();
   const [party,setParty]=useState<number>();
   const [creatingParty,setCreatingParty]=useState(false);
@@ -77,6 +83,9 @@ export function InvoiceProcessingPanel({direction="input",unified=false,initialR
       const part=d.allocations.length===1?d.allocations[0]:undefined;
       const existing=unified&&input&&part?.business_line_code==="exhibition"&&part.claim_targets?.length===1?part.claim_targets[0]:undefined;
       setTarget(existing?.target_id);
+      setPayerType(existing?.payer_type==="employee"?"employee":"company");
+      setPayerUserId(existing?.payer_user_id??undefined);
+      setReimbursementIntent(existing?.reimbursement_intent==="self_paid"?"self_paid":"pending");
       setAccount((d.archive_readonly?undefined:existing?.account_id)??reg.accounting_account_id??undefined);
       if(!edited.current)setSummary(d.item_summary==="—"?"":[...new Set((d.item_summary||"").split(/[;；]/).map(x=>x.trim()).filter(Boolean))].join("；").slice(0,255));
     }).catch(e=>{if(active)setError(errorText(e))});
@@ -96,6 +105,8 @@ export function InvoiceProcessingPanel({direction="input",unified=false,initialR
   const current=claims.length===1?claims[0]:undefined;
   const needsMeeting=meeting&&claims.length===0;
   const targetChanged=meeting&&(target!==current?.target_id||(!locked&&!!current&&!current.account_id&&!!account));
+  const payerChanged=meeting&&(payerType!==(current?.payer_type==="employee"?"employee":"company")||
+    (payerType==="employee"&&(payerUserId!==(current?.payer_user_id??undefined)||reimbursementIntent!==(current?.reimbursement_intent==="self_paid"?"self_paid":"pending"))));
   useEffect(()=>{
     if(!needsMeeting||locked||!line)return;
     let active=true;
@@ -106,6 +117,21 @@ export function InvoiceProcessingPanel({direction="input",unified=false,initialR
       .finally(()=>{if(active)setLoadingMeetings(false)});
     return ()=>{active=false};
   },[id,line,needsMeeting,locked]);
+  useEffect(()=>{
+    setPayers([]);setPayersError("");
+    if(!meeting||locked||!target||!line){setPayersLoading(false);return;}
+    let active=true;
+    setPayersLoading(true);
+    apiFetch<{id:number;name:string}[]>(`/api/v1/business-bridge/project/targets/${target}/expense-payers?entity_id=${entityId}&business_line_id=${line}`)
+      .then(rows=>{if(active)setPayers(rows)})
+      .catch(e=>{if(active)setPayersError(errorText(e))})
+      .finally(()=>{if(active)setPayersLoading(false)});
+    return ()=>{active=false};
+  },[meeting,locked,target,line,entityId]);
+  useEffect(()=>{
+    if(payerType!=="employee"||payerUserId||payersLoading||payers.length!==1)return;
+    setPayerUserId(payers[0].id);
+  },[payerType,payerUserId,payers,payersLoading]);
   const [adjustParty,setAdjustParty]=useState(false);
   const normParty=(v?:string|null)=>(v||"").replace(/\s/g,"").toUpperCase();
   const seller=detail?.counterparty_name?.trim()||"";
@@ -152,9 +178,14 @@ export function InvoiceProcessingPanel({direction="input",unified=false,initialR
       if(!locked&&unified&&input&&!shares&&!split&&line&&(meeting?target:account)){
         if(meeting&&(!target||claims.length>1||!account||!selectable.some(a=>a.id===account)))
           throw Error("请选择具体会议和有效的成本或费用明细科目");
-        await apiFetch(base+id+"/assignment",{method:"PUT",body:JSON.stringify({
-          version:detail.version,business_line_id:line,target_id:meeting?target:undefined,account_id:account
-        })});
+        const body:Record<string,unknown>={version:detail.version,business_line_id:line,target_id:meeting?target:undefined,account_id:account};
+        if(meeting){
+          if(payerType==="employee"&&!payerUserId)throw Error("请选择报销人");
+          body.payer_type=payerType;
+          body.payer_user_id=payerType==="employee"?payerUserId:null;
+          body.reimbursement_intent=payerType==="employee"?reimbursementIntent:"none";
+        }
+        await apiFetch(base+id+"/assignment",{method:"PUT",body:JSON.stringify(body)});
       }else{
       if(shares||(changed&&line)){
         await apiFetch(base+id+"/allocations",{method:"PUT",body:JSON.stringify({version:detail.version,
@@ -192,7 +223,7 @@ export function InvoiceProcessingPanel({direction="input",unified=false,initialR
       if(result.entry){edited.current=false;setDetail(undefined);setNotice("已生成凭证草稿 "+result.entry);setPreview(undefined);setRevision(x=>x+1);onChanged()}
     }catch(e){setError(errorText(e));setPreview(undefined)}finally{setBusy(false)}
   }
-  const unsaved=!!detail&&(!!draftMode||(ownerOnly&&(!!shares||(line!==undefined&&line!==detail.allocations[0]?.business_line_id)||(archiveEdit&&(account??null)!==(register?.accounting_account_id??null))))||(!locked&&(targetChanged||!!shares||(line!==undefined&&line!==detail.allocations[0]?.business_line_id)||(account??null)!==(register?.accounting_account_id??null)||!!preview||receipt||edited.current)));
+  const unsaved=!!detail&&(!!draftMode||(ownerOnly&&(!!shares||(line!==undefined&&line!==detail.allocations[0]?.business_line_id)||(archiveEdit&&(account??null)!==(register?.accounting_account_id??null))))||(!locked&&(targetChanged||payerChanged||!!shares||(line!==undefined&&line!==detail.allocations[0]?.business_line_id)||(account??null)!==(register?.accounting_account_id??null)||!!preview||receipt||edited.current)));
   useEffect(()=>{onGuard?.(busy||childBusy||creatingParty,unsaved)},[busy,childBusy,creatingParty,unsaved,onGuard]);
   if(!detail)return <div>{error?<Alert type="error" message={error} action={<Button onClick={()=>{setError("");setRetry(v=>v+1)}}>重试</Button>}/>:"正在读取财务处理信息…"}</div>;
   const cloud=register?.cloud_subject_snapshot;
@@ -204,7 +235,7 @@ export function InvoiceProcessingPanel({direction="input",unified=false,initialR
   const purchase=input&&selectedLine?.code==="coffee"&&!!selectedAccount&&/^140[1356]/.test(selectedAccount.code);
   const allocation=detail.allocations[0];
   const allowPurchase=purchase&&!shares&&!locked&&!changed&&!accountChanged&&!hasHistory&&!split&&Number(allocation?.coffee_available_amount)>0;
-  const dirty=changed||accountChanged||targetChanged||!!shares;
+  const dirty=changed||accountChanged||targetChanged||payerChanged||!!shares;
   const taxPending=detail.tax_status==="pending"&&Number(detail.tax)>0;
   const certPeriod=detail.tax_cert_period_ym||register?.tax_cert_period_ym||null;
   const isCrossPeriodCert=Boolean(certPeriod&&detail.issue_date&&certPeriod!==detail.issue_date.slice(0,7));
@@ -287,6 +318,21 @@ export function InvoiceProcessingPanel({direction="input",unified=false,initialR
             disabled={busy||pendingChild} options={meetings} value={target} onChange={v=>{setTarget(v);reset()}}/>}
         {needsMeeting&&!locked&&!loadingMeetings&&!meetings.length&&<span role="alert">{meetingError||"没有可认领的会议，请核对主体、项目状态和权限"}</span>}
         {current?.account_id&&current.account_id!==register?.accounting_account_id&&!locked&&<span>已带出会议认领科目，保存后同步到发票台账。</span>}
+      </div>}
+      {meeting&&!shares&&<div className="desk-field desk-wide">付款 / 报销人
+        {locked?<span>{current?.payer_type==="employee"?`${current.payer_user_name||"未指定人员"} · ${current.reimbursement_intent==="self_paid"?"个人承担":"待报销"}`:"公司付款"}</span>:<>
+          <Select style={{width:220}} value={payerType==="employee"&&payerUserId?`employee:${payerUserId}`:"company"} loading={payersLoading}
+            disabled={busy||pendingChild} onChange={v=>{
+              if(v==="company"){setPayerType("company");setPayerUserId(undefined)}else{setPayerType("employee");setPayerUserId(Number(String(v).slice("employee:".length)))}
+              reset();
+            }}
+            options={[{value:"company",label:"公司付款（无需个人报销）"},...payers.map(p=>({value:`employee:${p.id}`,label:p.name}))]}/>
+          {payerType==="employee"&&<Select style={{width:140}} value={reimbursementIntent} disabled={busy||pendingChild}
+            onChange={v=>{setReimbursementIntent(v);reset()}}
+            options={[{value:"pending",label:"需要报销"},{value:"self_paid",label:"个人承担"}]}/>}
+          {payersError&&<span role="alert">{payersError}</span>}
+          {payerType==="employee"&&!payersLoading&&!payers.length&&!payersError&&<span role="alert">暂无可选报销人</span>}
+        </>}
       </div>}
       {draftMode==="tax"&&<div className="desk-wide"><InvoiceDraft row={detail} reload={refresh} inline onBusy={setChildBusy} onDismiss={()=>setDraftMode(undefined)}/></div>}
       {!meeting&&register?.project_claims?.length?<div className="desk-wide">已认领项目　{register.project_claims.map(c=>c.name||c.code).join("、")}</div>:null}

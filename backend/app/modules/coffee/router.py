@@ -437,10 +437,11 @@ def confirm_goods_receipt(
 @router.get("/stock-summary", response_model=list[StockSummaryRowOut])
 def stock_summary(
     entity_id: int | None = None,
+    as_of_date: date | None = None,
     db: Session = Depends(get_db),
     _: CurrentUser = Depends(get_current_user),
 ) -> list[StockSummaryRowOut]:
-    return service.get_stock_summary(db, entity_id=entity_id)
+    return service.get_stock_summary(db, entity_id=entity_id, as_of_date=as_of_date)
 
 
 @router.get("/lots", response_model=list[InventoryLotOut])
@@ -541,6 +542,13 @@ def sales_invoice_plan(payload: BillingSelection, db: Session = Depends(get_db),
     from . import billing
     rows = billing.resolve(db, payload.entity_id, payload.ids, payload.numbers)
     return billing.preview(db, payload.entity_id, rows, payload.extra, payload.separate)
+
+
+@router.post("/sales-orders/invoice-match")
+def sales_invoice_match(payload: BillingSelection, db: Session = Depends(get_db),
+                        _: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES))):
+    from . import billing
+    return billing.match_numbers(db, payload.entity_id, payload.numbers)
 
 
 @router.post("/sales-orders/invoice-links")

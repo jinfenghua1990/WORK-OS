@@ -642,6 +642,13 @@ def build_lemon_invoice_payload(
 
     for idx, line in enumerate(raw_lines):
         item_name = str(line.get("item_name") or "").strip()
+        # Tax-classification prefixes are UI decoration; the API itemName is
+        # the pure product name. Preserve any stars inside the actual name.
+        while item_name.startswith("*"):
+            prefix_end = item_name.find("*", 1)
+            if prefix_end < 0:
+                break
+            item_name = item_name[prefix_end + 1 :].lstrip()
         tax_code = str(line.get("item_tax_classification_code") or "").strip()
         tax_short = str(line.get("item_tax_classification_short_name") or "").strip()
         if not item_name or not tax_code or not tax_short:

@@ -1,4 +1,4 @@
-import { SalesBilling, linkText, useBillingLinks } from "./SalesBilling";
+import { SalesBilling, SalesBillingBatchBar, linkText, useBillingLinks } from "./SalesBilling";
 /// <reference types="vite/client" />
 ﻿import {
   CloudSyncOutlined,
@@ -7,14 +7,16 @@ import { SalesBilling, linkText, useBillingLinks } from "./SalesBilling";
   PlusOutlined,
   ReloadOutlined,
   ShopOutlined,
+  ThunderboltOutlined,
   UploadOutlined,
 } from "@ant-design/icons";
-import { Modal, Alert, Button, Input, Pagination, Progress, Select, Table, Tabs } from "antd";
+import { Modal, Alert, Button, Input, InputNumber, Pagination, Progress, Radio, Select, Table, Tabs } from "antd";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { notifyIfSessionExpired } from "../../shared/api/client";
 import { apiFetch } from "../../shared/api/client";
 import { l1Api, type EntityItem, type UomItem, type UserProfile } from "../../shared/api/l1";
 import { buildQuickInvoiceUrl } from "../../shared/utils/quickInvoice";
+import { salesInvoiceContract } from "./salesInvoiceContract";
 import {
   coffeeApi,
   coffeeReceiptApi,
@@ -25,6 +27,18 @@ import {
   type SalesOrderLineDTO,
 } from "../../shared/api/coffee";
 import { receivingId } from "./logicalWarehouse";
+import {
+  AUTO_DISPATCH_BATCH_SIZE,
+  AUTO_DISPATCH_MAX_BATCHES,
+  buildAutoDispatchPayload,
+  formatAutoDispatchEmptyError,
+  formatAutoDispatchSummary,
+  mergeShortageSummaries,
+  normalizeRandomOrderLimit,
+  type AutoDispatchStrategy,
+  type SalesDispatchBatchResultDTO,
+  type SalesDispatchShortageSummaryDTO,
+} from "./autoDispatch";
 import { emptyWarehouseProfile, readWarehouseProfile, writeWarehouseProfile } from "./warehouseProfile";
 import { ConfigurableTable } from "../../shared/components/ConfigurableTable";
 import { FileDropZone, FileUploadButton } from "../../shared/components/FileUpload";
@@ -740,7 +754,19 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
   const canDispatch = currentUser.roles.some(r => ["owner", "finance_approver", "finance_clerk", "ops_clerk"].includes(r));
   const [entities, setEntities] = useState<EntityItem[]>([]);
   const [entityId, setEntityId] = useState<number | undefined>(undefined);
-  const [dispatchModalMode, setDispatchModalMode] = useState<"single" | "batch" | "auto_oldest" | null>(null);
+  const [dispatchModalMode, setDispatchModalMode] = useState<"single" | "batch" | "auto" | null>(null);
+  const [autoDispatchStrategy, setAutoDispatchStrategy] = useState<AutoDispatchStrategy>("ship_time");
+  const [randomMaxOrders, setRandomMaxOrders] = useState<number | null>(null);
+  const [dispatchShortages, setDispatchShortages] = useState<SalesDispatchShortageSummaryDTO[]>([]);
+  const [autoDispatchReport, setAutoDispatchReport] = useState<{
+    strategy: AutoDispatchStrategy;
+    dispatched: number;
+    skipped: number;
+    skippedInsufficient: number;
+    glSkippedClosed: number;
+    stoppedEarly: boolean;
+    shortages: SalesDispatchShortageSummaryDTO[];
+  } | null>(null);
   const [dispatchTargetOrders, setDispatchTargetOrders] = useState<DispatchTarget[]>([]);
   const [dispatchEntityId, setDispatchEntityId] = useState<number | undefined>(undefined);
   const [dispatchWarehouses,setDispatchWarehouses]=useState<WarehouseDTO[]>([]);
@@ -867,7 +893,8 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
   const pageOrders=orders;
   const [billingMode,setBillingMode]=useState(false);
   const [billingIds,setBillingIds]=useState<number[]>([]);
-  const billingLinks=useBillingLinks(!detailMode && entityId===1 ? orders.map(o=>o.id).join(",") : "");
+  const [billingOpenRequest,setBillingOpenRequest]=useState(0);
+  const billingLinks=useBillingLinks(!detailMode && entityId===1 ? orders.map(o=>o.id).join(",") : "", 0, entityId ?? 1);
 
   const totalOrders=report?.total??0;
   const ready=scopeReady && query===search.trim() && pageUrl===lastScope.current;
@@ -957,6 +984,7 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
     dispatchStopRef.current = false;
     setDispatchProgressPct(0);
     setDispatchProgressText("");
+    setDispatchShortages([]);
     setDispatchModalMode("single");
     setDispatchTargetOrders([order]);
     setDispatchEntityId(order.entity_id);
@@ -971,6 +999,7 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
     dispatchStopRef.current = false;
     setDispatchProgressPct(0);
     setDispatchProgressText("");
+    setDispatchShortages([]);
     setDispatchModalMode("batch");
     setDispatchTargetOrders(pending);
     setDispatchEntityId(pending[0].entity_id);
@@ -980,11 +1009,14 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
     if (ids.size === 1 && pending[0].dispatch_warehouse_id) setDispatchWarehouse(pending[0].dispatch_warehouse_id);
   };
 
-  const openDispatchAutoOldest = async (targetEntityId: number) => {
+  const openDispatchAuto = async (targetEntityId: number) => {
     dispatchStopRef.current = false;
     setDispatchProgressPct(0);
     setDispatchProgressText("");
-    setDispatchModalMode("auto_oldest");
+    setDispatchShortages([]);
+    setAutoDispatchStrategy("ship_time");
+    setRandomMaxOrders(null);
+    setDispatchModalMode("auto");
     setDispatchTargetOrders([]);
     setDispatchEntityId(targetEntityId);
     setDispatchDate("");
@@ -996,84 +1028,173 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
     dispatchStopRef.current = false;
     setDispatchBusy(true);
     setDispatchError("");
-    setDispatchProgressPct(dispatchModalMode === "auto_oldest" ? 5 : 0);
-    setDispatchProgressText(dispatchModalMode === "auto_oldest" ? "正在做全量先进先出库存预检并出库首批订单..." : "");
+    setDispatchShortages([]);
+    const isAuto = dispatchModalMode === "auto";
+    setDispatchProgressPct(isAuto ? 5 : 0);
+    setDispatchProgressText(
+      isAuto
+        ? autoDispatchStrategy === "random"
+          ? normalizeRandomOrderLimit(randomMaxOrders)
+            ? `正在随机抽取待出库订单（目标最多 ${normalizeRandomOrderLimit(randomMaxOrders)} 单）...`
+            : "正在随机抽取待出库订单并执行先进先出出库..."
+          : "正在按系统发货时间从早到晚分批执行先进先出出库..."
+        : "",
+    );
     let totalDispatched = 0;
     let totalSkipped = 0;
+    let totalSkippedInsufficient = 0;
     let totalGlSkippedClosed = 0;
+    let mergedShortages: SalesDispatchShortageSummaryDTO[] = [];
     try {
-      if (dispatchModalMode === "auto_oldest") {
-        let cursorDate: string | null = null;
-        let cursorId: number | null = null;
+      if (dispatchModalMode === "auto") {
         let totalPlanned = 0;
         let batchNo = 0;
-        const maxBatches = 50; // 50 × 200 = 10,000 单防死循环上限
 
-        while (!dispatchStopRef.current && batchNo < maxBatches) {
-          batchNo += 1;
-          const result: {
-            dispatched_count: number;
-            skipped_count: number;
-            gl_skipped_closed_orders?: number;
-            remaining_pending_count?: number;
-            next_cursor_date?: string | null;
-            next_cursor_id?: number | null;
-          } = await apiFetch("/api/v1/coffee/sales-orders/dispatch", {
-            method: "POST",
-            body: JSON.stringify({
-              entity_id: dispatchEntityId,
-              warehouse_id: dispatchWarehouse,
-              sales_order_ids: [],
-              allow_negative: false,
-              use_order_quantity: true,
-              max_orders: 200,
-              ...(cursorDate && cursorId !== null
-                ? { after_order_date: cursorDate, after_order_id: cursorId }
-                : {}),
-            }),
-          });
-          totalDispatched += result.dispatched_count;
-          totalSkipped += result.skipped_count;
-          totalGlSkippedClosed += result.gl_skipped_closed_orders ?? 0;
-          const processedThisBatch = result.dispatched_count + result.skipped_count;
-          const rem = result.remaining_pending_count ?? 0;
-          if (batchNo === 1) {
-            totalPlanned = processedThisBatch + rem;
-          }
-          const doneSoFar = totalDispatched + totalSkipped;
-          const pct = totalPlanned > 0 ? Math.min(100, Math.round((doneSoFar / totalPlanned) * 100)) : 100;
-          setDispatchProgressPct(pct);
+        if (autoDispatchStrategy === "ship_time") {
+          let cursorDate: string | null = null;
+          let cursorShipTime: string | null = null;
+          let cursorId: number | null = null;
 
-          if (
-            rem <= 0 ||
-            !result.next_cursor_date ||
-            result.next_cursor_id === undefined ||
-            result.next_cursor_id === null ||
-            result.next_cursor_id === cursorId
-          ) {
-            break;
+          while (!dispatchStopRef.current && batchNo < AUTO_DISPATCH_MAX_BATCHES) {
+            batchNo += 1;
+            const result: SalesDispatchBatchResultDTO = await apiFetch<SalesDispatchBatchResultDTO>("/api/v1/coffee/sales-orders/dispatch", {
+              method: "POST",
+              body: JSON.stringify(
+                buildAutoDispatchPayload({
+                  entityId: dispatchEntityId,
+                  warehouseId: dispatchWarehouse,
+                  strategy: "ship_time",
+                  batchSize: AUTO_DISPATCH_BATCH_SIZE,
+                  cursorDate,
+                  cursorShipTime,
+                  cursorId,
+                }),
+              ),
+            });
+            totalDispatched += result.dispatched_count;
+            totalSkipped += result.skipped_count;
+            totalSkippedInsufficient += result.skipped_insufficient_count ?? 0;
+            totalGlSkippedClosed += result.gl_skipped_closed_orders ?? 0;
+            mergedShortages = mergeShortageSummaries(mergedShortages, result.shortage_summary);
+            const processedThisBatch = result.dispatched_count + result.skipped_count;
+            const rem = result.remaining_pending_count ?? 0;
+            if (batchNo === 1) {
+              totalPlanned = processedThisBatch + rem;
+            }
+            const doneSoFar = totalDispatched + totalSkipped;
+            const pct = totalPlanned > 0 ? Math.min(100, Math.round((doneSoFar / totalPlanned) * 100)) : 100;
+            setDispatchProgressPct(pct);
+
+            const nextCursorShipTime = result.next_cursor_ship_time;
+            const nextCursorId = result.next_cursor_id;
+            if (
+              rem <= 0 ||
+              processedThisBatch <= 0 ||
+              !nextCursorShipTime ||
+              nextCursorId === undefined ||
+              nextCursorId === null ||
+              (nextCursorShipTime === cursorShipTime && nextCursorId === cursorId)
+            ) {
+              break;
+            }
+            cursorDate = result.next_cursor_date ?? null;
+            cursorShipTime = nextCursorShipTime;
+            cursorId = nextCursorId;
+            setDispatchProgressText(
+              `已按发货时间出库 ${totalDispatched} 单${totalSkipped > 0 ? `，跳过缺货/不可出库 ${totalSkipped} 单` : ""}（进度 ${doneSoFar}/${totalPlanned}，至 ${nextCursorShipTime.replace("T", " ")}），正在继续处理剩余 ${rem} 单...`,
+            );
           }
-          cursorDate = result.next_cursor_date;
-          cursorId = result.next_cursor_id;
-          setDispatchProgressText(
-            `已出库 ${totalDispatched} 单（进度 ${doneSoFar}/${totalPlanned}，至 ${cursorDate}），正在继续处理剩余 ${rem} 单...`,
-          );
+        } else {
+          const targetLimit = normalizeRandomOrderLimit(randomMaxOrders);
+          const randomSeed = Math.floor(Math.random() * 2147483647) + 1;
+          const excludedIds = new Set<number>();
+
+          while (!dispatchStopRef.current && batchNo < AUTO_DISPATCH_MAX_BATCHES) {
+            if (targetLimit !== null && totalDispatched >= targetLimit) break;
+            batchNo += 1;
+            const remainingQuota = targetLimit !== null ? Math.max(1, targetLimit - totalDispatched) : null;
+            const result: SalesDispatchBatchResultDTO = await apiFetch<SalesDispatchBatchResultDTO>("/api/v1/coffee/sales-orders/dispatch", {
+              method: "POST",
+              body: JSON.stringify(
+                buildAutoDispatchPayload({
+                  entityId: dispatchEntityId,
+                  warehouseId: dispatchWarehouse,
+                  strategy: "random",
+                  batchSize: AUTO_DISPATCH_BATCH_SIZE,
+                  randomSeed,
+                  excludeOrderIds: Array.from(excludedIds),
+                  remainingQuota,
+                }),
+              ),
+            });
+            totalDispatched += result.dispatched_count;
+            totalSkipped += result.skipped_count;
+            totalSkippedInsufficient += result.skipped_insufficient_count ?? 0;
+            totalGlSkippedClosed += result.gl_skipped_closed_orders ?? 0;
+            mergedShortages = mergeShortageSummaries(mergedShortages, result.shortage_summary);
+            for (const sid of result.skipped_order_ids ?? []) {
+              excludedIds.add(sid);
+            }
+            const processedThisBatch = result.dispatched_count + result.skipped_count;
+            const rem = result.remaining_pending_count ?? 0;
+            if (batchNo === 1) {
+              totalPlanned = processedThisBatch + rem;
+            }
+            const doneSoFar = totalDispatched + totalSkipped;
+            const pct =
+              targetLimit !== null
+                ? Math.min(100, Math.round((totalDispatched / targetLimit) * 100))
+                : totalPlanned > 0
+                  ? Math.min(100, Math.round((doneSoFar / totalPlanned) * 100))
+                  : 100;
+            setDispatchProgressPct(pct);
+
+            if (
+              rem <= 0 ||
+              processedThisBatch <= 0 ||
+              (targetLimit !== null && totalDispatched >= targetLimit)
+            ) {
+              break;
+            }
+            setDispatchProgressText(
+              `随机出库已成功 ${totalDispatched} 单${targetLimit !== null ? ` / 上限 ${targetLimit} 单` : ""}，跳过 ${totalSkipped} 单（库存不足/不可出库 ${totalSkippedInsufficient} 单），剩余待扫描 ${rem} 单...`,
+            );
+          }
         }
 
         if (!totalDispatched) {
-          setDispatchError("未扣减库存。请核对订单出库状态、实际出库数量及已有出库记录。");
+          setDispatchShortages(mergedShortages);
+          setDispatchError(
+            formatAutoDispatchEmptyError({
+              strategy: autoDispatchStrategy,
+              skipped: totalSkipped,
+              skippedInsufficient: totalSkippedInsufficient,
+            }),
+          );
           return;
         }
-        const stoppedEarly = dispatchStopRef.current;
-        const closedHint =
-          totalGlSkippedClosed > 0
-            ? `（其中 ${totalGlSkippedClosed} 单归属已关账期间，仅扣减库存未自动制证，请在财务模块复核差额）`
-            : "";
         onNotify(
-          stoppedEarly
-            ? `已停止后续批次：本次已完成出库 ${totalDispatched} 单，跳过 ${totalSkipped} 单${closedHint}`
-            : `已出库 ${totalDispatched} 单，跳过 ${totalSkipped} 单${closedHint}`,
+          formatAutoDispatchSummary({
+            strategy: autoDispatchStrategy,
+            dispatched: totalDispatched,
+            skipped: totalSkipped,
+            skippedInsufficient: totalSkippedInsufficient,
+            glSkippedClosed: totalGlSkippedClosed,
+            stoppedEarly: dispatchStopRef.current,
+            shortageSkuCount: mergedShortages.length,
+          }),
         );
+        if (mergedShortages.length > 0) {
+          setAutoDispatchReport({
+            strategy: autoDispatchStrategy,
+            dispatched: totalDispatched,
+            skipped: totalSkipped,
+            skippedInsufficient: totalSkippedInsufficient,
+            glSkippedClosed: totalGlSkippedClosed,
+            stoppedEarly: dispatchStopRef.current,
+            shortages: mergedShortages,
+          });
+        }
       } else {
         const result = await apiFetch<{
           dispatched_count: number;
@@ -1141,11 +1262,11 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
   };
 
   const renderStatus = (order: SalesOrderLedgerDTO) => {
-    if (order.dispatch_status === "skipped_cancelled") return <span className="pill pill-neutral">已取消</span>;
-    if (order.dispatch_status === "dispatched") return <span className="pill pill-success">出库完成</span>;
-    if (order.dispatch_status === "error") return <span className="pill pill-warning">成本 / 出库异常</span>;
-    if (order.dispatch_status === "partial") return <span className="pill pill-warning">部分出库</span>;
-    return <span className="pill pill-warning">{order.order_status === "已发货" ? "已发货 · 待库存出库" : "待出库"}</span>;
+    if (order.dispatch_status === "skipped_cancelled") return <span className="pill pill-neutral" style={{ whiteSpace: "nowrap" }}>已取消</span>;
+    if (order.dispatch_status === "dispatched") return <span className="pill pill-success" style={{ whiteSpace: "nowrap" }}>出库完成</span>;
+    if (order.dispatch_status === "error") return <span className="pill pill-warning" style={{ whiteSpace: "nowrap" }}>成本 / 出库异常</span>;
+    if (order.dispatch_status === "partial") return <span className="pill pill-warning" style={{ whiteSpace: "nowrap" }}>部分出库</span>;
+    return <span className="pill pill-warning" style={{ whiteSpace: "nowrap" }}>{order.order_status === "已发货" ? "已发货 · 待库存出库" : "待出库"}</span>;
   };
 
   return (
@@ -1187,8 +1308,9 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
           </button>}
           <button className="btn" onClick={() => void loadAll()}><ReloadOutlined /> 刷新</button>
           {!detailMode && canDispatch && entityId===1 && onNavigate &&
-            <SalesBilling user={currentUser.username} ids={billingIds} setIds={setBillingIds}
+            <SalesBilling user={currentUser.username} entityId={entityId} ids={billingIds} setIds={setBillingIds}
               selecting={billingMode} setSelecting={setBillingMode} navigate={onNavigate}
+              openRequest={billingOpenRequest}
               all={async()=>{
                 if(!ready || !totalOrders || totalOrders>1000)throw Error("请先筛选 1 至 1000 张销售单");
                 const result=await apiFetch<SalesPage>(pageUrl+"&limit="+totalOrders+"&offset=0");
@@ -1205,10 +1327,16 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
             </Button>
           )}
           {!detailMode && canDispatch && !billingMode && (
-            <Button disabled={(!selectedOrder && entityId === undefined) || busy} onClick={() => {
-              const targetEntityId = selectedOrder?.entity_id ?? entityId;
-              if (targetEntityId !== undefined) void openDispatchAutoOldest(targetEntityId);
-            }}>按最早订单自动出库</Button>
+            <Button
+              icon={<ThunderboltOutlined />}
+              disabled={(!selectedOrder && entityId === undefined) || busy}
+              onClick={() => {
+                const targetEntityId = selectedOrder?.entity_id ?? entityId;
+                if (targetEntityId !== undefined) void openDispatchAuto(targetEntityId);
+              }}
+            >
+              自动出库
+            </Button>
           )}
           <button className="btn btn-export" disabled={!ready||exporting} onClick={exportOrders}>{exporting?"导出中…":"导出"}</button>
         </div>
@@ -1247,6 +1375,10 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
         </div>
           <div ref={setSettingsHost} />
         </div>
+        {!detailMode && billingMode && canDispatch && entityId === 1 && (
+          <SalesBillingBatchBar entityId={entityId} ids={billingIds} setIds={setBillingIds}
+            setBillingMode={setBillingMode} onOpenBilling={()=>setBillingOpenRequest(n=>n+1)}/>
+        )}
         {!detailMode && !billingMode && canDispatch && activeSelectedOrders.length > 0 && (
           <div
             style={{
@@ -1376,9 +1508,10 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
                 <Button disabled={["issued","pending"].includes(billingLinks[order.id]?.state)} size="small" type="link" onClick={(e) => {
                   e.stopPropagation();
                   onNavigate(buildQuickInvoiceUrl({
-                    contract: order.order_no,
+                    contract: salesInvoiceContract(order),
                     buyer: order.shop_name || order.platform || "",
                     total: order.total_sales_amount,
+                    qty: order.total_qty,
                     source: "咖啡销售单",
                   }));
                 }}>快速开票</Button>
@@ -1402,7 +1535,7 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
           {selectedOrder?.dispatch_status==="dispatched"&&canDispatch&&
             <Button danger size="small" onClick={()=>openReverseDispatch(selectedOrder)}>冲销出库</Button>}
           {selectedOrder&&onNavigate&&
-            <Button disabled={["issued","pending"].includes(billingLinks[selectedOrder.id]?.state)} size="small" onClick={()=>onNavigate(buildQuickInvoiceUrl({contract:selectedOrder.order_no,buyer:selectedOrder.shop_name||selectedOrder.platform||"",total:selectedOrder.total_sales_amount,source:"咖啡销售单"}))}>快速开票</Button>}
+            <Button disabled={["issued","pending"].includes(billingLinks[selectedOrder.id]?.state)} size="small" onClick={()=>onNavigate(buildQuickInvoiceUrl({contract:salesInvoiceContract(selectedOrder),buyer:selectedOrder.shop_name||selectedOrder.platform||"",total:selectedOrder.total_sales_amount,qty:selectedOrder.total_qty,source:"咖啡销售单"}))}>快速开票</Button>}
           <div ref={setLineSettings} />
         </div>
         <div className="coffee-sales-scroll" ref={lineScroll}>
@@ -1436,22 +1569,64 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
       {detailMode && pageLines.filter(({line})=>line.id===expandedLine).map(({line})=><section className="card" key={line.id}><SalesStockBreakdown line={line}/></section>)}
       <Modal
         title={
-          dispatchModalMode === "auto_oldest"
-            ? "按最早订单自动出库"
+          dispatchModalMode === "auto"
+            ? "自动出库"
             : dispatchModalMode === "batch"
               ? `批量销售出库（已选 ${dispatchTargetOrders.length} 单）`
-              : `销售出库 · ${dispatchTargetOrders[0]?.order_no ?? ""}`
+              : <span style={{ whiteSpace: "nowrap" }}>销售出库 · {dispatchTargetOrders[0]?.order_no ?? ""}</span>
         }
         open={dispatchModalMode !== null}
         onCancel={() => { if (!dispatchBusy) setDispatchModalMode(null); }}
         onOk={() => void confirmDispatch()}
-        okText={dispatchModalMode === "batch" ? `确认批量出库 (${dispatchTargetOrders.length} 单)` : "确认出库并扣减库存"}
+        okText={
+          dispatchModalMode === "auto"
+            ? autoDispatchStrategy === "random"
+              ? normalizeRandomOrderLimit(randomMaxOrders)
+                ? `开始随机出库（最多 ${normalizeRandomOrderLimit(randomMaxOrders)} 单）`
+                : "开始随机出库"
+              : "按系统发货时间自动出库"
+            : dispatchModalMode === "batch"
+              ? `确认批量出库 (${dispatchTargetOrders.length} 单)`
+              : "确认出库并扣减库存"
+        }
         cancelText="取消"
         confirmLoading={dispatchBusy}
         okButtonProps={{ disabled: !dispatchWarehouse }}
+        width={dispatchModalMode === "auto" ? (dispatchShortages.length > 0 ? 680 : 560) : 520}
       >
         {dispatchError && <Alert type="error" showIcon message={dispatchError} style={{ marginBottom: 12 }} />}
-        {dispatchBusy && dispatchModalMode === "auto_oldest" && (
+        {!dispatchBusy && dispatchModalMode === "auto" && dispatchShortages.length > 0 && (
+          <div style={{ marginBottom: 12 }}>
+            <div style={{ fontWeight: 600, marginBottom: 6 }}>
+              缺货 SKU 汇总（共 {dispatchShortages.length} 个 SKU，请核对采购入库或库存盘点补齐）
+            </div>
+            <Table<SalesDispatchShortageSummaryDTO>
+              size="small"
+              rowKey="sku_code"
+              dataSource={dispatchShortages}
+              pagination={dispatchShortages.length > 6 ? { pageSize: 6, size: "small" } : false}
+              scroll={{ x: "max-content" }}
+              columns={[
+                { title: "SKU 编码", dataIndex: "sku_code", render: (v: string) => <span className="mono" style={{ whiteSpace: "nowrap" }}>{v}</span> },
+                { title: "商品名称", dataIndex: "item_name" },
+                { title: "跳过单数", dataIndex: "skipped_order_count", align: "right", render: (v: number) => <span className="mono-num">{v}</span> },
+                { title: "缺货订单需求", dataIndex: "needed_qty", align: "right", render: (v: string) => <span className="mono-num">{v}</span> },
+                { title: "当前仓余量", dataIndex: "available_qty", align: "right", render: (v: string) => <span className="mono-num">{v}</span> },
+                { title: "缺口数量", dataIndex: "short_qty", align: "right", render: (v: string) => <span className="mono-num wos-value-negative">{v}</span> },
+                {
+                  title: "原因",
+                  dataIndex: "has_date_mismatch",
+                  render: (mismatch: boolean) => (
+                    <span className="pill pill-warning" style={{ whiteSpace: "nowrap" }}>
+                      {mismatch ? "含晚于出库日批次" : "库存不足"}
+                    </span>
+                  ),
+                },
+              ]}
+            />
+          </div>
+        )}
+        {dispatchBusy && dispatchModalMode === "auto" && (
           <div style={{ marginBottom: 12 }}>
             <Progress percent={dispatchProgressPct} status="active" size="small" />
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginTop: 4 }}>
@@ -1463,8 +1638,87 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
           </div>
         )}
         <div style={{ display: "grid", gap: 12 }}>
-          {dispatchModalMode === "auto_oldest" && (
-            <Alert type="warning" showIcon message="将按订单日期从早到晚处理该主体全部待出库订单。未填写实际出库数量的明细按销售数量扣减，库存不足时停止。请确认这些订单已实际发货。" />
+          {dispatchModalMode === "auto" && (
+            <div>
+              <div style={{ fontWeight: 500, marginBottom: 6 }}>出库策略</div>
+              <Radio.Group
+                value={autoDispatchStrategy}
+                disabled={dispatchBusy}
+                onChange={(e) => {
+                  setAutoDispatchStrategy(e.target.value as AutoDispatchStrategy);
+                  setDispatchError("");
+                  setDispatchShortages([]);
+                }}
+                style={{ display: "grid", gap: 8, width: "100%" }}
+              >
+                <div
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => { if (!dispatchBusy) { setAutoDispatchStrategy("ship_time"); setDispatchError(""); setDispatchShortages([]); } }}
+                  onKeyDown={(e) => { if (!dispatchBusy && (e.key === "Enter" || e.key === " ")) { setAutoDispatchStrategy("ship_time"); setDispatchError(""); setDispatchShortages([]); } }}
+                  style={{
+                    border: `1px solid ${autoDispatchStrategy === "ship_time" ? "var(--brand-primary)" : "var(--border-hairline)"}`,
+                    background: autoDispatchStrategy === "ship_time" ? "#eff6ff" : "transparent",
+                    borderRadius: 6,
+                    padding: "10px 12px",
+                    cursor: dispatchBusy ? "not-allowed" : "pointer",
+                  }}
+                >
+                  <Radio value="ship_time" style={{ fontWeight: 600 }}>
+                    按系统发货时间先后顺序出库
+                  </Radio>
+                  <div style={{ color: "var(--text-muted)", fontSize: 12, marginTop: 4, paddingLeft: 24 }}>
+                    按系统发货时间（精确到发货时间戳/发货日期，缺失时回退至下单日期）从早到晚依次出库；遇个别 SKU 库存不足或入库日晚于出库日时，自动跳过该缺货订单（保留待出库）并继续出完其余有货订单，完成后汇总缺货 SKU 清单，绝不产生负库存。
+                  </div>
+                </div>
+                <div
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => { if (!dispatchBusy) { setAutoDispatchStrategy("random"); setDispatchError(""); setDispatchShortages([]); } }}
+                  onKeyDown={(e) => { if (!dispatchBusy && (e.key === "Enter" || e.key === " ")) { setAutoDispatchStrategy("random"); setDispatchError(""); setDispatchShortages([]); } }}
+                  style={{
+                    border: `1px solid ${autoDispatchStrategy === "random" ? "var(--brand-primary)" : "var(--border-hairline)"}`,
+                    background: autoDispatchStrategy === "random" ? "#eff6ff" : "transparent",
+                    borderRadius: 6,
+                    padding: "10px 12px",
+                    cursor: dispatchBusy ? "not-allowed" : "pointer",
+                  }}
+                >
+                  <Radio value="random" style={{ fontWeight: 600 }}>
+                    随机出库
+                  </Radio>
+                  <div style={{ color: "var(--text-muted)", fontSize: 12, marginTop: 4, paddingLeft: 24 }}>
+                    从当前主体待出库订单中随机抽取顺序执行 FIFO 出库；遇到库存不足或入库日期晚于出库日的订单将自动跳过并继续尝试后续随机订单，完成后汇总缺货 SKU 清单，绝不产生负库存。
+                  </div>
+                </div>
+              </Radio.Group>
+            </div>
+          )}
+          {dispatchModalMode === "auto" && autoDispatchStrategy === "random" && (
+            <label>
+              随机出库单数上限（选填）
+              <InputNumber
+                min={1}
+                max={10000}
+                precision={0}
+                disabled={dispatchBusy}
+                style={{ width: "100%", marginTop: 4 }}
+                placeholder="留空表示不限制单数，尽量出完所有可出库待出库订单（如填写 50 表示本次最多成功出库 50 单）"
+                value={randomMaxOrders}
+                onChange={(v) => setRandomMaxOrders(normalizeRandomOrderLimit(typeof v === "number" ? v : null))}
+              />
+            </label>
+          )}
+          {dispatchModalMode === "auto" && (
+            <Alert
+              type="info"
+              showIcon
+              message={
+                autoDispatchStrategy === "ship_time"
+                  ? "未填写实际出库数量的明细将按销售数量扣减；早发货订单优先消耗库存，遇缺货或入库日晚于出库日的订单将保留「待出库」并自动跳过，其余有货订单继续出库并在完成后汇总缺货 SKU 清单。"
+                  : "未填写实际出库数量的明细将按销售数量扣减；库存不足或入库日期晚于出库日的订单将保留「待出库」并自动跳过，完成后汇总缺货 SKU 清单。"
+              }
+            />
           )}
           {dispatchModalMode === "batch" && (
             <Alert
@@ -1483,6 +1737,7 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
             />
           )}
           <label>发货仓库<Select style={{ width: "100%", marginTop: 4 }} placeholder="选择发货仓库"
+            disabled={dispatchBusy}
             value={dispatchWarehouse} onChange={setDispatchWarehouse}
             options={dispatchWarehouses.map(w => ({ value: w.id, label: w.name }))} /></label>
           <Alert
@@ -1497,6 +1752,64 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
           />
           <span>确认后扣减库存并按先进先出核算成本。</span>
         </div>
+      </Modal>
+      <Modal
+        title={
+          autoDispatchReport?.strategy === "random"
+            ? "随机出库完成 · 缺货 SKU 汇总"
+            : "按系统发货时间自动出库完成 · 缺货 SKU 汇总"
+        }
+        open={autoDispatchReport !== null}
+        onCancel={() => setAutoDispatchReport(null)}
+        footer={[
+          <Button key="close" type="primary" onClick={() => setAutoDispatchReport(null)}>
+            关闭
+          </Button>,
+        ]}
+        width={700}
+      >
+        {autoDispatchReport && (
+          <div style={{ display: "grid", gap: 12 }}>
+            <Alert
+              type="warning"
+              showIcon
+              message={formatAutoDispatchSummary({
+                strategy: autoDispatchReport.strategy,
+                dispatched: autoDispatchReport.dispatched,
+                skipped: autoDispatchReport.skipped,
+                skippedInsufficient: autoDispatchReport.skippedInsufficient,
+                glSkippedClosed: autoDispatchReport.glSkippedClosed,
+                stoppedEarly: autoDispatchReport.stoppedEarly,
+                shortageSkuCount: autoDispatchReport.shortages.length,
+              })}
+              description="以下 SKU 因库存不足或部分入库批次晚于销售出库日导致相关订单被跳过（已保留为「待出库」状态，未产生负库存）。请在采购入库或库存盘点补齐库存后再次执行自动出库。"
+            />
+            <Table<SalesDispatchShortageSummaryDTO>
+              size="small"
+              rowKey="sku_code"
+              dataSource={autoDispatchReport.shortages}
+              pagination={autoDispatchReport.shortages.length > 8 ? { pageSize: 8, size: "small" } : false}
+              scroll={{ x: "max-content" }}
+              columns={[
+                { title: "SKU 编码", dataIndex: "sku_code", render: (v: string) => <span className="mono" style={{ whiteSpace: "nowrap" }}>{v}</span> },
+                { title: "商品名称", dataIndex: "item_name" },
+                { title: "跳过单数", dataIndex: "skipped_order_count", align: "right", render: (v: number) => <span className="mono-num">{v}</span> },
+                { title: "缺货订单需求", dataIndex: "needed_qty", align: "right", render: (v: string) => <span className="mono-num">{v}</span> },
+                { title: "当前仓余量", dataIndex: "available_qty", align: "right", render: (v: string) => <span className="mono-num">{v}</span> },
+                { title: "缺口数量", dataIndex: "short_qty", align: "right", render: (v: string) => <span className="mono-num wos-value-negative">{v}</span> },
+                {
+                  title: "原因",
+                  dataIndex: "has_date_mismatch",
+                  render: (mismatch: boolean) => (
+                    <span className="pill pill-warning" style={{ whiteSpace: "nowrap" }}>
+                      {mismatch ? "含晚于出库日批次" : "库存不足"}
+                    </span>
+                  ),
+                },
+              ]}
+            />
+          </div>
+        )}
       </Modal>
       <Modal
         title={`冲销销售出库 · ${reverseTargetOrder?.order_no ?? ""}`}

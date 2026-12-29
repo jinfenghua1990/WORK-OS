@@ -1,6 +1,7 @@
 """Explainable invoice account suggestions from confirmed choices."""
 from collections import Counter, defaultdict
 from sqlalchemy import select
+from app.core.errors import AppError
 from app.modules.foundation.models import AuditLog
 from app.modules.ledger.models import Account
 from .models import Invoice, InvoiceLine
@@ -68,7 +69,7 @@ def recommendations(db, invoices, names_by_id):
             from .account_choices import validate_invoice_account
             try:
                 validate_invoice_account(inv.direction, acc.code, acc.category)
-            except Exception:
+            except AppError:
                 continue
             result[inv.id] = dict(code=acc.code, name=acc.name, reason="同供应商同品名已确认科目",
                                   samples=min(w[0][1] for w in winners))

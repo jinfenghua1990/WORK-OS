@@ -2,6 +2,7 @@
 from io import BytesIO
 import csv
 from io import StringIO
+import logging
 from sqlalchemy import select, func
 from openpyxl import load_workbook
 from app.core.errors import AppError
@@ -12,6 +13,8 @@ from app.modules.coffee.models import Item
 from app.modules.coffee.schemas import ItemCreateRequest
 from app.modules.evidence import service as evidence
 from app.modules.evidence.models import EvidenceLink
+
+logger = logging.getLogger(__name__)
 
 BARCODE = ("条形码", "条码", "barcode", "商品条码", "货品条码")
 NAME = ("货品名称", "名称", "商品名称", "耗材名称", "name")
@@ -165,6 +168,6 @@ def import_archive(db, actor, data, filename, entity_id, item_type, uom_code, co
             try:
                 storage.delete_object(original.object_key)
             except Exception:
-                pass
+                logger.warning("Failed to delete orphaned item-import object %s after rollback", original.object_key, exc_info=True)
         raise
     return {**result,"imported":counts["new"],"evidence_file_id":original.id}

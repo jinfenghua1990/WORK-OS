@@ -344,7 +344,7 @@ def update_direct_goods_receipt(
     if gr.status in ("posted", "reversed") and payload.model_fields_set <= {"note", "order_date"}:
         src = db.get(PurchaseSource, gr.purchase_source_id) if gr.purchase_source_id else None
         if "order_date" in payload.model_fields_set and src is None:
-            raise AppError("SOURCE_NOT_FOUND", "采购来源不存在，无法修改下单日期", status_code=409)
+            raise AppError("SOURCE_NOT_FOUND", "采购来源不存在，无法修改下单日期", status_code=404)
         before = {"note": gr.note, "order_date": src.order_date if src else None, "paid_at": src.paid_at if src else None}
         if "note" in payload.model_fields_set and payload.note is not None:
             gr.note = payload.note.strip()

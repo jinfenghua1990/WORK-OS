@@ -509,6 +509,92 @@ def money(value):
         invalid("云端金额格式异常，请人工核对")
 
 
+LINE_DIMENSION_SPEC_KEYS = ("model", "规格型号", "spec", "specification")
+LINE_DIMENSION_UNIT_KEYS = ("unit", "单位")
+LINE_DIMENSION_QTY_KEYS = ("quality", "quantity", "数量", "qty")
+LINE_DIMENSION_PRICE_KEYS = ("price", "unitPrice", "unit_price", "单价")
+DATE_LIKE_MIN = Decimal("19000101")
+DATE_LIKE_MAX = Decimal("21001231")
+
+
+def _first_dimension_value(row: dict, keys: tuple[str, ...]) -> object:
+    if not isinstance(row, dict):
+        return None
+    for key in keys:
+        if key in row and not _is_placeholder(row.get(key)):
+            return row.get(key)
+    return None
+
+
+def _dimension_text(row: dict, keys: tuple[str, ...], max_length: int) -> str | None:
+    raw = _first_dimension_value(row, keys)
+    if raw is None:
+        return None
+    text = _clean_text(raw)
+    if not text or text.lower() in METADATA_PLACEHOLDERS:
+        return None
+    return text[:max_length]
+
+
+def _dimension_decimal(raw: object) -> tuple[Decimal | None, str | None]:
+    if raw is None:
+        return None, None
+    if isinstance(raw, bool):
+        return None, "non_numeric"
+    text = str(raw).strip() if isinstance(raw, (int, float, Decimal)) else _clean_text(raw).replace(",", "")
+    if not text or text.lower() in METADATA_PLACEHOLDERS:
+        return None, None
+    try:
+        dec = Decimal(text)
+    except (InvalidOperation, ValueError):
+        return None, "non_numeric"
+    if not dec.is_finite():
+        return None, "non_finite"
+    # Some ACC input entries (e.g. toll invoices) carry dates in quality/price.
+    if dec == dec.to_integral_value() and DATE_LIKE_MIN <= abs(dec) <= DATE_LIKE_MAX:
+        return None, "date_like_value"
+    return dec, None
+
+
+def _decimal_text(value: Decimal) -> str:
+    if value == 0:
+        return "0"
+    return format(value.normalize(), "f")
+
+
+def extract_line_dimensions(row: dict, *, amount_excl_tax: Decimal, tax_amount: Decimal) -> tuple[dict, list[str]]:
+    """Extract and validate spec/unit/quantity/unit_price from one ACC entry row.
+
+    Returns (dimensions, reasons). Invalid or inconsistent values become None so a
+    wrong number is never written; reasons are stable tokens for statistics.
+    """
+    reasons: list[str] = []
+    spec = _dimension_text(row, LINE_DIMENSION_SPEC_KEYS, 120)
+    unit = _dimension_text(row, LINE_DIMENSION_UNIT_KEYS, 30)
+    quantity, qty_reason = _dimension_decimal(_first_dimension_value(row, LINE_DIMENSION_QTY_KEYS))
+    if qty_reason:
+        reasons.append(f"quantity_{qty_reason}")
+    unit_price, price_reason = _dimension_decimal(_first_dimension_value(row, LINE_DIMENSION_PRICE_KEYS))
+    if price_reason:
+        reasons.append(f"unit_price_{price_reason}")
+    if quantity is not None and unit_price is not None:
+        product = quantity * unit_price
+        net = Decimal(str(amount_excl_tax))
+        gross = net + Decimal(str(tax_amount))
+        tolerance = max(Decimal("0.05"), abs(net) * Decimal("0.001"))
+        if not any(abs(abs(product) - abs(target)) <= tolerance for target in (net, gross)):
+            reasons.append("qty_price_amount_mismatch")
+            quantity = None
+            unit_price = None
+    dims = {
+        "spec": spec,
+        "unit": unit,
+        "quantity": _decimal_text(quantity) if quantity is not None else None,
+        "unit_price": _decimal_text(unit_price) if unit_price is not None else None,
+    }
+    return dims, reasons
+
+
 def normalize(entity_id, direction, period_id, number, header, entries):
     raw_status = str(header.get("发票状态") or "").strip()
     if raw_status not in NORMAL_CLOUD_STATUSES and raw_status not in RED_FLUSHED_BLUE_STATUSES:
@@ -544,8 +630,11 @@ def normalize(entity_id, direction, period_id, number, header, entries):
                 invalid("不征税/免税/零税率明细税额必须为 0，请人工核对")
         elif (net > 0 and tax < 0) or (net < 0 and tax > 0):
             invalid("红字或异常金额需人工处理")
-        lines.append({"item_name": name, "tax_rate": str(tax_rate), "tax_treatment": treatment,
-                      "amount_excl_tax": str(net), "tax_amount": str(tax)})
+        dims, _dimension_reasons = extract_line_dimensions(row, amount_excl_tax=net, tax_amount=tax)
+        line = {"item_name": name, "tax_rate": str(tax_rate), "tax_treatment": treatment,
+                "amount_excl_tax": str(net), "tax_amount": str(tax)}
+        line.update({key: value for key, value in dims.items() if value is not None})
+        lines.append(line)
     net = sum((Decimal(x["amount_excl_tax"]) for x in lines), Decimal(0))
     tax = sum((Decimal(x["tax_amount"]) for x in lines), Decimal(0))
     if net != money(header.get("合计金额")) or tax != money(header.get("合计税额")) or net + tax != money(header.get("价税合计")):

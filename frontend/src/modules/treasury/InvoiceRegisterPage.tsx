@@ -31,10 +31,12 @@ type Props = {
   onNotify: (message: string) => void;
   onNavigate: (path: string) => void;
   showRedRushAction?: boolean;
+  /** 嵌入业务项目入口时固定展示该业务线的发票（如会务项目取得发票）。 */
+  businessLineCode?: "exhibition" | "coffee" | "alsvid" | "shared";
 };
 type ImportEntry = { key:string; name:string; preview?:InvoiceImportPreview; error?:string; loading?:boolean; posted?:boolean };
 
-const readRoles = ["owner","finance_approver","finance_clerk","viewer"];
+const financeReadRoles = ["owner","finance_approver","finance_clerk","auditor","viewer"];
 type AdjustableColumn = "ownership" | "claim" | "business" | "account";
 const defaultInvoiceWidths: Record<AdjustableColumn,number> = {ownership:165,claim:220,business:180,account:236};
 function ResizeInvoiceHeading({label,width,onWidth,onMove}:{label:string;width:number;onWidth:(width:number)=>void;onMove:(from:string)=>void}) {
@@ -88,7 +90,7 @@ const rateText=(value:string)=>{
   return n<=1?`${Number((n*100).toFixed(4))}%`:`${n}%`;
 };
 
-export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,showRedRushAction=false}: Props) {
+export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,showRedRushAction=false,businessLineCode}: Props) {
   const tabActive = useTabActive();
   const widthKey="wos.invoice.column-widths."+direction;
   const [columnWidths,setColumnWidths]=useState<Record<string,number>>(()=>{
@@ -120,7 +122,8 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
     });
   }
   const title = direction === "input" ? "取得发票" : "开具发票";
-  const canRead = currentUser.roles.some(r=>readRoles.includes(r));
+  const isFinanceRead = currentUser.roles.some(r=>financeReadRoles.includes(r));
+  const canRead = isFinanceRead || (!!businessLineCode && currentUser.roles.includes("ops_clerk"));
   const canWrite = currentUser.roles.some(r=>writeRoles.includes(r));
   const [entities,setEntities] = useState<EntityItem[]>([]);
   const [lines,setLines] = useState<BusinessLineItem[]>([]);
@@ -204,6 +207,12 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
   },[rawColumnStorageKey,rawColumns]);
 
   const activeLines=lines.filter(l=>l.is_active&&["coffee","exhibition","alsvid","shared"].includes(l.code));
+  const scopedLine=businessLineCode?activeLines.find(l=>l.code===businessLineCode):undefined;
+  const scopedLineId=scopedLine?.id;
+  const [linesReady,setLinesReady]=useState(false);
+  useEffect(()=>{
+    if(scopedLineId&&!batchClear)setBatchLineId(prev=>prev??scopedLineId);
+  },[scopedLineId,batchClear]);
 
   const [ownerRevision,setOwnerRevision]=useState(0);
   const [savingRow,setSavingRow]=useState<number>();
@@ -235,7 +244,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
       setOwnerRevision(n=>n+1);
       setBatchResult({updated:result.updated_count,skipped:result.skipped});
       onNotify(`批量归属完成：成功 ${result.updated_count} 张${result.skipped.length?`，跳过 ${result.skipped.length} 张`:""}`);
-      setBatchOpen(false);setSelectedIds([]);setBatchLineId(undefined);setBatchClear(false);
+      setBatchOpen(false);setSelectedIds([]);setBatchLineId(scopedLineId);setBatchClear(false);
       setReload(n=>n+1);
     }catch(e){
       setBatchError(e instanceof Error?e.message:"批量调整归属失败");
@@ -377,7 +386,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
     let active=true;
     Promise.all([l1Api.entities(),l1Api.businessLines(),l2Api.accounts()]).then(([e,b,a])=>{
       if(active){setEntities(e);setLines(b);setAccounts(a)}
-    }).catch(e=>{if(active)onNotify(e instanceof Error?e.message:"档案读取失败")});
+    }).catch(e=>{if(active)onNotify(e instanceof Error?e.message:"档案读取失败")}).finally(()=>{if(active)setLinesReady(true)});
     return ()=>{active=false};
   },[canRead,onNotify,reload]);
 
@@ -396,17 +405,18 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
 
   useEffect(()=>{
     if(!canRead){setLoading(false);return;}
+    if(businessLineCode&&!scopedLineId){setLoading(!linesReady);return;}
     let active=true;
-    const scope=JSON.stringify([direction,entityId,year,month,subjectState,assignment,search,page,pageSize]);
+    const scope=JSON.stringify([direction,entityId,scopedLineId,year,month,subjectState,assignment,search,page,pageSize]);
     setLoading(true);setFailure("");
     if(lastListScope.current!==scope)setData(empty);
     lastListScope.current=scope;
-    l3Api.invoiceRegister(direction,{entity_id:entityId,year,month,subject_state:subjectState,assignment,search,page,page_size:pageSize})
+    l3Api.invoiceRegister(direction,{entity_id:entityId,business_line_id:scopedLineId,year,month,subject_state:subjectState,assignment,search,page,page_size:pageSize})
       .then(result=>{if(active)setData(result)})
       .catch(e=>{if(active)setFailure(e instanceof Error?e.message:"发票加载失败")})
       .finally(()=>{if(active)setLoading(false)});
     return ()=>{active=false};
-  },[canRead,direction,entityId,year,month,subjectState,assignment,search,page,pageSize,reload,coffeeLinksVersion]);
+  },[canRead,direction,entityId,scopedLineId,businessLineCode,linesReady,year,month,subjectState,assignment,search,page,pageSize,reload,coffeeLinksVersion]);
   // A selection made under one filter must not silently survive a different scope.
   useEffect(()=>{setSelectedIds([])},[direction,entityId,year,month,subjectState,assignment,search]);
   // 按屏幕剩余高度设置每页行数；表格按实际列宽显示，列多时使用横向滚动条。
@@ -506,6 +516,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
     <div className="wos-page-header">
       <div className="wos-page-title-row" style={{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap"}}>
         <h1 className="wos-page-title" style={{margin:0}}>{title}</h1>
+        {businessLineCode==="exhibition"&&<Tag color="blue" style={{marginInlineEnd:0}}>会务项目</Tag>}
         {!loading&&!failure&&<Space size={4} wrap>
           <Tag color="blue" style={{marginInlineEnd:0}}>共 {data.scope_total}</Tag>
           <Tag color={data.unassigned?"red":"green"} style={{marginInlineEnd:0}}>未 {data.unassigned}</Tag>
@@ -518,7 +529,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
         <RegisterColumnSettings columns={rawColumns} onChange={v=>{setRawColumns(v);setColumnOrder(old=>{const raw=new Set(RAW_INVOICE_COLUMNS.map(([,name])=>String(name)));const next=v.map(rawColLabel);let i=0;return old.flatMap(x=>raw.has(x)?(i<next.length?[next[i++]]:[]):[x])})}}
           options={RAW_INVOICE_COLUMNS.map(([value,label])=>({value,label}))} onReset={()=>{setRawColumns(defaults);setColumnOrder([]);setColumnWidths(defaultInvoiceWidths)}}/>
         <Button onClick={()=>{if(clearInvoice())setReload(n=>n+1)}}>刷新</Button>
-        <Button onClick={()=>void history()}>导入批次</Button><Button onClick={()=>onNavigate(`/evidence/files?category=${direction}`)}>原件中心</Button>
+        {isFinanceRead&&<Button onClick={()=>void history()}>导入批次</Button>}<Button onClick={()=>onNavigate(`/evidence/files?category=${direction}`)}>原件中心</Button>
         {direction==="output"&&<Button onClick={()=>onNavigate(buildQuickInvoiceUrl({source:"销项发票台账"}))}>快速开票</Button>}
         {canWrite&&<LemonInvoiceSync entity={entityId} entities={entities} userId={currentUser.id} direction={direction} onNotify={onNotify} onDone={()=>setReload(n=>n+1)}/>}
 
@@ -526,6 +537,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
     </div>
     <div className="card wos-locked-card" style={{padding:"8px 12px", marginTop:10, flex:"none",overflow:"visible"}}>
       <Space size={[6,6]} wrap align="center">
+        {businessLineCode==="exhibition"&&<Tag color="blue" style={{marginInlineEnd:0}}>仅会务业务发票</Tag>}
         <Select placeholder="全部主体" allowClear style={{width:155}} value={entityId} options={entities.map(e=>({value:e.id,label:e.name}))} onChange={v=>{if(!clearInvoice())return;setEntityId(v);setPage(1)}}/>
         <Select placeholder="年份" allowClear style={{width:95}} value={year} options={Array.from({length:30},(_,i)=>new Date().getFullYear()+1-i).map(y=>({value:y,label:`${y} 年`}))} onChange={v=>{if(!clearInvoice())return;setYear(v);setPage(1)}}/>
         <Select placeholder="月份" allowClear style={{width:85}} value={month} options={Array.from({length:12},(_,i)=>({value:i+1,label:`${i+1} 月`}))} onChange={v=>{if(!clearInvoice())return;setMonth(v);setPage(1)}}/>
@@ -598,6 +610,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
         }}
       />
       {failure&&<Alert style={{marginTop:10}} showIcon type="error" message="发票加载失败" description={failure} action={<Button size="small" onClick={()=>setReload(n=>n+1)}>重试</Button>}/>}
+      {businessLineCode&&linesReady&&!scopedLineId&&<Alert style={{marginTop:10}} showIcon type="warning" message="未找到对应的业务线档案，无法加载业务发票范围"/>}
       {batchError&&!batchOpen&&<Alert type="error" message={batchError} closable onClose={()=>setBatchError("")}/>}
       {batchResult&&(batchResult.skipped.length>0)&&<Alert style={{marginTop:10}} closable onClose={()=>setBatchResult(null)} showIcon type="warning" message={`批量归属完成：成功 ${batchResult.updated} 张，跳过 ${batchResult.skipped.length} 张`} description={<div style={{maxHeight:120,overflow:"auto"}}>{batchResult.skipped.map(s=><div key={s.id}>发票 {s.invoice_no}：{s.reason}</div>)}</div>}/>}
       {loading&&data.items.length===0&&<div role="status" aria-live="polite" style={{display:"grid",placeContent:"center",justifyItems:"center",gap:12,minHeight:180,flex:1,color:"var(--text-secondary)"}}><Spin size="large"/><span>正在加载发票数据，请稍候…</span></div>}

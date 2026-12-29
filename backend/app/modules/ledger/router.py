@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
+from app.core.errors import AppError
 from app.modules.foundation.deps import CurrentUser, get_current_user, require_roles
 from app.modules.ledger import service, monthly_bookkeeper, payroll_assets
 from app.modules.ledger.models import (
@@ -336,10 +337,10 @@ def get_journal_entry(
             rows = archived_journals(db, voucher_id=-entry_id)
             if rows:
                 return rows[0]
-        raise HTTPException(status_code=404, detail="归档凭证不存在")
+        raise AppError("JOURNAL_NOT_FOUND", "归档凭证不存在", status_code=404)
     entry = db.get(JournalEntry, entry_id)
     if entry is None or (entity_id is not None and entry.entity_id != entity_id):
-        raise HTTPException(status_code=404, detail="凭证不存在")
+        raise AppError("JOURNAL_NOT_FOUND", "凭证不存在", status_code=404)
     return service.serialize_journal_entries(db, [entry])[0]
 
 
@@ -350,7 +351,6 @@ def create_journal_entry(
     db: Session = Depends(get_db),
 ) -> JournalEntryOut:
     if payload.source_type == "input_expense" or (payload.idempotency_key or "").startswith("input_expense:"):
-        from app.core.errors import AppError
         raise AppError("RESERVED_SOURCE", "请通过发票制单入口生成凭证", status_code=409)
     entry = service.create_journal_entry(db, payload, actor, auto_post=False)
     return service.serialize_journal_entries(db, [entry])[0]

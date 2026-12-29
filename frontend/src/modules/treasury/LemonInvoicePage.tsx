@@ -1,4 +1,6 @@
 import { batchItem } from "../coffee/SalesBilling";
+import { coffeeSalesInvoiceRemark } from "../coffee/salesInvoiceContract";
+import { formatInvoicePreviewItemName, resolveCoffeeInvoiceLine } from "../../shared/utils/quickInvoice";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   DownOutlined,
@@ -34,6 +36,23 @@ import { apiFetch } from "../../shared/api/client";
 import type { UserProfile } from "../../shared/api/l1";
 import { LemonInvoiceDashboard } from "./LemonInvoiceDashboard";
 import { CustomerInfoPanel, ExtraTemplatesPanel, ItemCatalogPanel, RedInvoicePanel } from "./LemonInvoiceSubViews";
+import {
+  applyTaxResolveResults,
+  collectTaxResolveTargets,
+  listLinesMissingTaxFields,
+  type TaxResolveResultItem,
+} from "./lemonInvoiceResolve";
+import {
+  ISSUE_UNKNOWN_OUTCOME_HINT,
+  PREVIEW_SAVED_DRAFT_REJECTION_HINT,
+  REMOTE_DRAFT_SAVED_NOTICE,
+  createInvoicePreviewSession,
+  type BoundInvoicePreview,
+  type RemotePreviewLike,
+  isPreviewSavedDraftRejection,
+  remotePreviewForFormalIssue,
+  resolvePreviewAfterDraftSave,
+} from "./lemonInvoiceDraftFlow";
 
 export type LemonInvoiceSection = "home" | "issue" | "red" | "customers" | "items" | "extras" | "drafts" | "connection";
 
@@ -180,13 +199,7 @@ type InvoiceDraftRecord = {
   totalGross: number;
 };
 
-type RemotePreviewState = {
-  eiscid: string;
-  flowId: string;
-  batchId: string;
-  previewUrl: string;
-  markdown?: string;
-};
+const STALE_PREVIEW_HINT = "开票内容已变更，请核对后重新预览。";
 
 type IssueOutcomeState = {
   outcome: "submitted" | "auth_required" | "quota_exceeded" | "failed";
@@ -254,7 +267,6 @@ const QUICK_ITEM_PRESETS = [
   "*会议展览服务*会议服务费",
   "*现代服务*服务费",
   "*饮料*咖啡",
-  "*软饮料*速溶咖啡",
   "*企业管理服务*咨询服务费",
 ];
 
@@ -351,7 +363,7 @@ function defaultItemBySource(source: string): { itemName: string; taxRateType: n
     return { itemName: "*会议展览服务*会议服务费", taxRateType: 3 };
   }
   if (source.includes("咖啡")) {
-    return { itemName: "*饮料*咖啡", taxRateType: 1 };
+    return { itemName: "咖啡", taxRateType: 1 };
   }
   return { itemName: "*现代服务*服务费", taxRateType: 3 };
 }
@@ -487,20 +499,26 @@ export default function LemonInvoicePage({
   const [notice, setNotice] = useState<string>("");
   const [previewOpen, setPreviewOpen] = useState(false);
   const [localPreview, setLocalPreview] = useState<InvoiceDraftRecord | null>(null);
-  const [remotePreview, setRemotePreview] = useState<RemotePreviewState | null>(null);
-  const [flowId, setFlowId] = useState<string>("");
+  const [previewSession] = useState(createInvoicePreviewSession);
+  const [remotePreview, setRemotePreview] = useState<BoundInvoicePreview | null>(null);
   const [savedDrafts, setSavedDrafts] = useState<InvoiceDraftRecord[]>(() => loadSavedDrafts(currentUser.id));
 
-  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [confirmPreview, setConfirmPreview] = useState<BoundInvoicePreview | null>(null);
   const [confirmInput, setConfirmInput] = useState("");
-  const [issueOutcome, setIssueOutcome] = useState<IssueOutcomeState | null>(null);
+  const [issueOutcome, setIssueOutcome] = useState<(IssueOutcomeState & { preview: BoundInvoicePreview }) | null>(null);
   const [issueResult, setIssueResult] = useState<IssueResultState | null>(null);
   const pollTimerRef = useRef<number | null>(null);
+  const busyRef = useRef({ preview: false, draft: false, issue: false, resolve: false });
+  const anyBusy = () => Object.values(busyRef.current).some(Boolean);
 
   const invalidatePreview = useCallback(() => {
+    previewSession.invalidate();
+    setConfirmPreview(null);
+    setConfirmInput("");
+    setPreviewOpen(false);
     setLocalPreview(null);
     setRemotePreview(null);
-  }, []);
+  }, [previewSession]);
 
   const loadStatus = useCallback(async () => {
     setStatusLoading(true);
@@ -538,6 +556,7 @@ export default function LemonInvoicePage({
     const qBuyer = batch?.buyer || qs.get("buyer")?.trim() || "";
     const qTaxId = batch?.taxId || qs.get("taxId")?.trim() || "";
     const qTotal = batch?.part.amount || qs.get("total")?.trim() || "";
+    const qQty = qs.get("qty")?.trim() || "";
     const qSource = batch ? "咖啡销售单批量开票" : qs.get("source")?.trim() || "";
     const qInvoiceType = qs.get("invoiceType")?.trim();
     const qItemName = qs.get("itemName")?.trim() || "";
@@ -569,7 +588,8 @@ export default function LemonInvoicePage({
       setRemark(qRemark);
       setBottomOpen(true);
     } else if (qContract) {
-      setRemark(`业务单号：${qContract}${qSource ? `（${qSource}）` : ""}`);
+      const coffeeRemark = qSource === "咖啡销售单" ? coffeeSalesInvoiceRemark(qBuyer, qContract) : "";
+      setRemark(coffeeRemark || `业务单号：${qContract}${qSource ? `（${qSource}）` : ""}`);
     }
     const preset = defaultItemBySource(qSource);
     const rateMatch = qRate ? TAX_RATE_OPTIONS.find((o) => o.text === qRate) : undefined;
@@ -577,6 +597,7 @@ export default function LemonInvoicePage({
     const parsedTotal = Number(qTotal);
     const amount = Number.isFinite(parsedTotal) && parsedTotal > 0 ? round2(parsedTotal) : null;
     const goods=batch?.part.items||[];
+    const coffeeLine = qSource === "咖啡销售单" ? resolveCoffeeInvoiceLine(amount, qQty) : null;
     if (batch && goods.length && goods.length<=100 && goods.every(g=>g.name && Number(g.amount)>0 && Number(g.amount)===round2(Number(g.amount))) &&
         round2(goods.reduce((sum,g)=>sum+Number(g.amount),0))===amount) {
       setTaxIncluded(true);
@@ -591,8 +612,8 @@ export default function LemonInvoicePage({
           taxClassificationShortName: "",
           spec: "",
           unit: "项",
-          qty: amount ? 1 : null,
-          unitPrice: amount,
+          qty: coffeeLine ? coffeeLine.qty : amount ? 1 : null,
+          unitPrice: coffeeLine ? coffeeLine.unitPrice : amount,
           inputAmount: amount,
           taxRateType: rateType,
         },
@@ -700,13 +721,12 @@ export default function LemonInvoicePage({
     setPrefillSource("");
     setFormError("");
     setNotice("");
-    setFlowId("");
     setIssueOutcome(null);
     setIssueResult(null);
     invalidatePreview();
   };
 
-  const buildPayloadBody = () => ({
+  const buildPayloadBody = (computed: ComputedLine[] = activeComputedLines) => ({
     sales_order_ids:batch?.part.ids||[],
     sales_note:batch?.note||"",
     sales_channel:batch?.part.channel||"",
@@ -724,9 +744,10 @@ export default function LemonInvoicePage({
     payee: payee.trim(),
     reviewer: reviewer.trim(),
     issuer: issuer.trim() || defaultIssuer,
-    giving_up_reason: needsSmallScaleReason ? givingUpReason ?? null : null,
-    flow_id: flowId,
-    lines: activeComputedLines.map((c) => ({
+    giving_up_reason:
+      seller?.taxpayerType === 1 && computed.some((l) => l.taxRateType === 5) ? givingUpReason ?? null : null,
+    flow_id: remotePreview?.flowId ?? "",
+    lines: computed.map((c) => ({
       item_name: c.itemName.trim(),
       item_tax_classification_code: c.taxClassificationCode.trim(),
       item_tax_classification_short_name: c.taxClassificationShortName.trim(),
@@ -741,11 +762,11 @@ export default function LemonInvoicePage({
     })),
   });
 
-  const buildLocalSnapshot = (requireValid: boolean): InvoiceDraftRecord | null => {
+  const buildLocalSnapshot = (requireValid: boolean, sourceLines: InvoiceLineItem[] = lines): InvoiceDraftRecord | null => {
     setFormError("");
     const cleanBuyer = buyer.trim();
     const cleanTaxId = taxId.trim();
-    const nonEmpty = lines.filter((l) => !isLineEmpty(l));
+    const nonEmpty = sourceLines.filter((l) => !isLineEmpty(l));
     if (requireValid && !cleanBuyer) {
       setFormError("请填写购买方名称（抬头）");
       return null;
@@ -762,7 +783,13 @@ export default function LemonInvoicePage({
       setFormError("请补齐已填金额行的项目名称");
       return null;
     }
-    if (requireValid && totals.totalGross <= 0) {
+    const snapshotComputed = nonEmpty.map((l) => computeLine(l, taxIncluded));
+    const snapshotTotals = {
+      totalNet: round2(snapshotComputed.reduce((sum, l) => sum + l.netAmount, 0)),
+      totalTax: round2(snapshotComputed.reduce((sum, l) => sum + l.taxAmount, 0)),
+      totalGross: round2(snapshotComputed.reduce((sum, l) => sum + l.grossAmount, 0)),
+    };
+    if (requireValid && snapshotTotals.totalGross <= 0) {
       setFormError("价税合计金额必须大于 0");
       return null;
     }
@@ -783,9 +810,9 @@ export default function LemonInvoicePage({
       reviewer: reviewer.trim(),
       issuer: issuer.trim() || defaultIssuer,
       lines: nonEmpty.map((l) => ({ ...l, itemName: l.itemName.trim(), spec: l.spec.trim(), unit: l.unit.trim() })),
-      totalNet: totals.totalNet,
-      totalTax: totals.totalTax,
-      totalGross: totals.totalGross,
+      totalNet: snapshotTotals.totalNet,
+      totalTax: snapshotTotals.totalTax,
+      totalGross: snapshotTotals.totalGross,
     };
   };
 
@@ -842,70 +869,82 @@ export default function LemonInvoicePage({
     }
   };
 
+  const resolveMissingTaxItems = async (
+    currentLines: InvoiceLineItem[],
+    onlyMissing: boolean,
+  ): Promise<{ lines: InvoiceLineItem[]; ok: boolean; error?: string; failed?: number }> => {
+    const targets = collectTaxResolveTargets(currentLines, onlyMissing);
+    if (!targets.length) {
+      return { lines: currentLines, ok: true, failed: 0 };
+    }
+    setResolvingCodes(true);
+    try {
+      const res = await apiFetch<{ items: TaxResolveResultItem[] }>(
+        "/api/v1/tax-integration/cloud-invoice/tax-items/resolve",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            entity_id: ENTITY_ID,
+            rows: targets.map((t) => ({
+              item_name: t.itemName,
+              spec: t.spec,
+              unit: t.unit,
+              tax_rate_text: TAX_RATE_BY_TYPE.get(t.taxRateType)?.text ?? "",
+            })),
+          }),
+        },
+      );
+      const items = res.items || [];
+      const resolvedLines = applyTaxResolveResults(currentLines, targets, items);
+      const failed = items.filter((x) => !x.ok).length;
+      return { lines: resolvedLines, ok: true, failed };
+    } catch (e) {
+      return {
+        lines: currentLines,
+        ok: false,
+        error: e instanceof Error ? e.message : "商品批量赋码失败",
+      };
+    } finally {
+      setResolvingCodes(false);
+    }
+  };
+
   const handleResolveTaxItems = async () => {
-    const targets = lines.map((l, idx) => ({ line: l, idx })).filter((x) => x.line.itemName.trim() !== "");
+    if (anyBusy()) return;
+    const targets = collectTaxResolveTargets(lines, false);
     if (!targets.length) {
       setFormError("请先至少填写一行项目名称再赋码");
       return;
     }
-    setResolvingCodes(true);
     setFormError("");
-    try {
-      const res = await apiFetch<{
-        items: {
-          index: number;
-          tax_classification_code: string;
-          tax_classification_short_name: string;
-          tax_rate_type: number | null;
-          messages: string[];
-          ok: boolean;
-        }[];
-      }>("/api/v1/tax-integration/cloud-invoice/tax-items/resolve", {
-        method: "POST",
-        body: JSON.stringify({
-          entity_id: ENTITY_ID,
-          rows: targets.map((t) => ({
-            item_name: t.line.itemName.trim(),
-            spec: t.line.spec.trim(),
-            unit: t.line.unit.trim(),
-            tax_rate_text: TAX_RATE_BY_TYPE.get(t.line.taxRateType)?.text ?? "",
-          })),
-        }),
-      });
-      setLines((prev) =>
-        prev.map((line, idx) => {
-          const targetPos = targets.findIndex((t) => t.idx === idx);
-          if (targetPos === -1) return line;
-          const hit = res.items.find((x) => x.index === targetPos);
-          if (!hit) return line;
-          return {
-            ...line,
-            taxClassificationCode: hit.tax_classification_code,
-            taxClassificationShortName: hit.tax_classification_short_name,
-            taxRateType: hit.tax_rate_type ?? line.taxRateType,
-            resolveMessages: hit.messages,
-          };
-        }),
-      );
-      invalidatePreview();
-      const failed = res.items.filter((x) => !x.ok).length;
-      setNotice(
-        failed === 0
-          ? "已赋码成功，请核对后点击「发票预览」或「发票开具」。"
-          : `赋码完成，其中 ${failed} 行有提示，请检查项目名称下方的说明。`,
-      );
-    } catch (e) {
-      setFormError(e instanceof Error ? e.message : "商品批量赋码失败");
-    } finally {
-      setResolvingCodes(false);
+    const request = previewSession.begin();
+    busyRef.current.resolve = true;
+    const result = await resolveMissingTaxItems(lines, false).finally(() => {
+      busyRef.current.resolve = false;
+    });
+    if (!request.isCurrent()) {
+      setFormError("赋码期间开票内容已变更，请核对后重新赋码。");
+      return;
     }
+    if (!result.ok) {
+      setFormError(result.error || "商品批量赋码失败");
+      return;
+    }
+    setLines(result.lines);
+    invalidatePreview();
+    const failed = result.failed ?? 0;
+    setNotice(
+      failed === 0
+        ? "已赋码成功，请核对后点击「发票预览」或「发票开具」。"
+        : `赋码完成，其中 ${failed} 行有提示，请检查项目名称下方的说明。`,
+    );
   };
 
   const batchError = missingBatch ? "开票方案已失效，请返回销售单重新选择" :
     batch && (remark.trim()!==batch.part.remark || buyer.trim()!==batch.buyer ||
     (batch.taxId && taxId.trim()!==batch.taxId) || totals.totalGross.toFixed(2)!==batch.part.amount)
       ? "购方、备注或价税合计与批量开票方案不符，请核对或返回销售单调整" : "";
-  const handleGeneratePreview = async (openModal = true): Promise<RemotePreviewState | null> => {
+  const generatePreviewCore = async (openModal = true): Promise<BoundInvoicePreview | null> => {
     if(batchError){setFormError(batchError);return null;}
     const snap = buildLocalSnapshot(true);
     if (!snap) return null;
@@ -916,6 +955,8 @@ export default function LemonInvoicePage({
       email: snap.deliveryEmail,
       phone: snap.deliveryPhone,
     });
+    invalidatePreview();
+    setNotice("");
     setLocalPreview(snap);
 
     if (!status?.ready) {
@@ -924,32 +965,101 @@ export default function LemonInvoicePage({
       return null;
     }
 
-    if (activeComputedLines.some((l) => !l.taxClassificationCode.trim() || !l.taxClassificationShortName.trim())) {
-      setFormError("请先点击「赋码」补齐所有已填明细的税收分类编码和简称。");
+    const request = previewSession.begin();
+    let workingLines = lines;
+    let autoResolved = false;
+    if (listLinesMissingTaxFields(workingLines).length > 0) {
+      const resolved = await resolveMissingTaxItems(workingLines, true);
+      if (!request.isCurrent()) {
+        setFormError(STALE_PREVIEW_HINT);
+        return null;
+      }
+      if (!resolved.ok) {
+        setFormError(`自动赋码失败，已停止生成预览：${resolved.error || "请稍后重试"}`);
+        return null;
+      }
+      workingLines = resolved.lines;
+      autoResolved = true;
+      setLines(workingLines);
+      const resolvedSnap = buildLocalSnapshot(true, workingLines);
+      if (!resolvedSnap) return null;
+      setLocalPreview(resolvedSnap);
+    }
+
+    const resolvedComputedLines = workingLines
+      .filter((l) => !isLineEmpty(l))
+      .map((l) => computeLine(l, taxIncluded));
+    const stillMissing = listLinesMissingTaxFields(workingLines);
+    if (stillMissing.length > 0) {
+      setFormError(
+        `自动赋码后仍有 ${stillMissing.length} 行缺少税收分类编码或简称，请检查项目名称下方的赋码提示或手动点「赋码」后重试。`,
+      );
       return null;
+    }
+
+    if (batch) {
+      const nextTotalGross = round2(resolvedComputedLines.reduce((sum, l) => sum + l.grossAmount, 0));
+      if (
+        remark.trim() !== batch.part.remark ||
+        buyer.trim() !== batch.buyer ||
+        (batch.taxId && taxId.trim() !== batch.taxId) ||
+        nextTotalGross.toFixed(2) !== batch.part.amount
+      ) {
+        setFormError("自动赋码后购方、备注或价税合计与批量开票方案不符，请核对或返回销售单调整");
+        return null;
+      }
     }
 
     setPreviewBusy(true);
     setFormError("");
     try {
-      const res = await apiFetch<RemotePreviewState>("/api/v1/tax-integration/cloud-invoice/preview", {
+      const payload = buildPayloadBody(resolvedComputedLines);
+      const res = await apiFetch<RemotePreviewLike>("/api/v1/tax-integration/cloud-invoice/preview", {
         method: "POST",
-        body: JSON.stringify(buildPayloadBody()),
+        body: JSON.stringify(payload),
       });
-      setFlowId(res.flowId);
-      setRemotePreview(res);
+      const accepted = request.accept(res, payload);
+      if (!accepted) {
+        setFormError(request.isCurrent() ? "未取得有效的云端预览批次，请重新预览。" : STALE_PREVIEW_HINT);
+        return null;
+      }
+      setRemotePreview(accepted);
       if (openModal) setPreviewOpen(true);
-      setNotice("柠檬云预览批次已生成，核对无误后可点击「发票开具」或推送草稿。");
-      return res;
+      setNotice(
+        autoResolved
+          ? "已自动补齐税收分类编码并生成柠檬云预览批次，核对无误后可点击「发票开具」或推送草稿。"
+          : "柠檬云预览批次已生成，核对无误后可点击「发票开具」或推送草稿。",
+      );
+      return accepted;
     } catch (e) {
-      setFormError(e instanceof Error ? e.message : "生成柠檬云预览失败");
+      setFormError(!request.isCurrent() ? STALE_PREVIEW_HINT : e instanceof Error ? e.message : "生成柠檬云预览失败");
       return null;
     } finally {
       setPreviewBusy(false);
     }
   };
 
+  const handleGeneratePreview = async (openModal = true): Promise<BoundInvoicePreview | null> => {
+    if (anyBusy()) return null;
+    busyRef.current.preview = true;
+    try {
+      return await generatePreviewCore(openModal);
+    } finally {
+      busyRef.current.preview = false;
+    }
+  };
+
+  const checkedPreview = () => {
+    if (remotePreview && remotePreview === previewSession.current && previewSession.matches(buildPayloadBody())) {
+      return remotePreview;
+    }
+    invalidatePreview();
+    setFormError(STALE_PREVIEW_HINT);
+    return null;
+  };
+
   const handleClickIssueButton = async () => {
+    if (anyBusy()) return;
     if(batchError){setFormError(batchError);return;}
     if (!status?.ready) {
       setFormError("正式开票通道尚未开启：请先配置 LEMONCLAW_INVOICE_LIVE_ENABLED=true 与 LEMONCLAW_API_KEY。");
@@ -959,18 +1069,30 @@ export default function LemonInvoicePage({
       setFormError("仅 owner 或 finance_approver 角色可执行正式开票。");
       return;
     }
-    const currentPreview = remotePreview ?? (await handleGeneratePreview(false));
-    if (!currentPreview) return;
-    setConfirmInput("");
-    setConfirmOpen(true);
+    busyRef.current.issue = true;
+    try {
+      if (remotePreview && !checkedPreview()) return;
+      const currentPreview = await remotePreviewForFormalIssue(remotePreview, () =>
+        generatePreviewCore(false),
+      );
+      if (!currentPreview || currentPreview !== previewSession.current) return;
+      setConfirmInput("");
+      setConfirmPreview(currentPreview);
+    } finally {
+      busyRef.current.issue = false;
+    }
   };
 
   const handleSaveRemoteDraft = async () => {
+    if (anyBusy()) return;
     if(batch||missingBatch){setFormError("请通过销售单批量开票方案继续处理，普通草稿不会保留订单关联");return;}
     if (!remotePreview) {
       setFormError("请先点击「发票预览」生成柠檬云预览批次，再推送草稿。");
       return;
     }
+    const startedPreview = checkedPreview();
+    if (!startedPreview) return;
+    busyRef.current.draft = true;
     setDraftBusy(true);
     setFormError("");
     try {
@@ -978,14 +1100,17 @@ export default function LemonInvoicePage({
         method: "POST",
         body: JSON.stringify({
           ...buildPayloadBody(),
-          batch_id: remotePreview.batchId,
+          batch_id: startedPreview.batchId,
           retry: false,
         }),
       });
-      setNotice("已推送到柠檬云「立即开票草稿列表」。");
+      const next = resolvePreviewAfterDraftSave(previewSession.current, startedPreview, true);
+      if (next.clearLocalPreview) invalidatePreview();
+      setNotice(REMOTE_DRAFT_SAVED_NOTICE);
     } catch (e) {
       setFormError(e instanceof Error ? e.message : "推送柠檬云草稿失败");
     } finally {
+      busyRef.current.draft = false;
       setDraftBusy(false);
     }
   };
@@ -1004,7 +1129,7 @@ export default function LemonInvoicePage({
       } else if (
         res.ok &&
         !res.shouldContinuePolling &&
-        (res.invoiceState === 1 || !!res.digitalInvoiceCode || (res.invoiceStateText && res.invoiceStateText.includes("成功")))
+        res.invoiceState === 30
       ) {
         const picked = selectedContractRef.current;
         const syncKey = `${picked?.id || ""}:${res.digitalInvoiceCode || res.invoiceId}`;
@@ -1046,9 +1171,20 @@ export default function LemonInvoicePage({
     }
   }, []);
 
+  const clearStalePreviewAfterIssueRejection = (startedPreview: BoundInvoicePreview) => {
+    if (previewSession.current === startedPreview) invalidatePreview();
+  };
+
   const submitFormalIssue = async (confirmationText: string, reuseIdempotencyKey = "") => {
-    if (!remotePreview) return;
+    if (anyBusy()) return;
+    const startedPreview = checkedPreview();
+    if (!startedPreview) return;
+    if (startedPreview !== (reuseIdempotencyKey ? issueOutcome?.preview : confirmPreview)) {
+      setFormError(STALE_PREVIEW_HINT);
+      return;
+    }
     if(batchError){setFormError(batchError);return;}
+    busyRef.current.issue = true;
     setIssueBusy(true);
     setFormError("");
     setIssueResult(null);
@@ -1057,21 +1193,33 @@ export default function LemonInvoicePage({
         method: "POST",
         body: JSON.stringify({
           ...buildPayloadBody(),
-          batch_id: remotePreview.batchId,
+          batch_id: startedPreview.batchId,
           confirmation_text: confirmationText,
           idempotency_key: reuseIdempotencyKey,
         }),
       });
-      setIssueOutcome(res);
-      setConfirmOpen(false);
+      setIssueOutcome({ ...res, preview: startedPreview });
+      setConfirmPreview(null);
       setPreviewOpen(false);
       setConfirmInput("");
+      if (res.outcome === "failed" && isPreviewSavedDraftRejection(res.message)) {
+        clearStalePreviewAfterIssueRejection(startedPreview);
+        setFormError(PREVIEW_SAVED_DRAFT_REJECTION_HINT);
+        return;
+      }
       if (res.outcome === "submitted" && res.invoiceId && res.eiscid) {
         void pollIssueResult(res.eiscid, res.invoiceId);
       }
     } catch (e) {
-      setFormError(e instanceof Error ? e.message : "正式开票提交失败");
+      const message = e instanceof Error ? e.message : "正式开票提交失败";
+      if (isPreviewSavedDraftRejection(message)) {
+        clearStalePreviewAfterIssueRejection(startedPreview);
+        setFormError(PREVIEW_SAVED_DRAFT_REJECTION_HINT);
+        return;
+      }
+      setFormError(`${message}。${ISSUE_UNKNOWN_OUTCOME_HINT}`);
     } finally {
+      busyRef.current.issue = false;
       setIssueBusy(false);
     }
   };
@@ -1128,11 +1276,13 @@ export default function LemonInvoicePage({
     persistDrafts(currentUser.id, next);
   };
 
+  const anyBusyState = previewBusy || draftBusy || issueBusy || resolvingCodes;
+
   const moreMenuItems: MenuProps["items"] = [
     {
       key: "save-remote-draft",
       label: "推送柠檬云草稿",
-      disabled: !status?.ready || !remotePreview || draftBusy,
+      disabled: !status?.ready || !remotePreview || anyBusyState,
       onClick: () => void handleSaveRemoteDraft(),
     },
     {
@@ -1143,7 +1293,7 @@ export default function LemonInvoicePage({
     {
       key: "resolve",
       label: "一键赋码（柠檬云）",
-      disabled: !status?.ready || resolvingCodes,
+      disabled: !status?.ready || anyBusyState,
       onClick: () => void handleResolveTaxItems(),
     },
     { type: "divider" },
@@ -1298,7 +1448,7 @@ export default function LemonInvoicePage({
                             前往数电认证
                           </Button>
                         )}
-                        {issueOutcome.idempotencyKey && (issueOutcome.outcome === "auth_required" || issueOutcome.outcome === "quota_exceeded") && (
+                        {issueOutcome.preview === remotePreview && issueOutcome.idempotencyKey && (issueOutcome.outcome === "auth_required" || issueOutcome.outcome === "quota_exceeded") && (
                           <Button
                             size="small"
                             loading={issueBusy}
@@ -1405,7 +1555,12 @@ export default function LemonInvoicePage({
                   </Space>
 
                   <Space size={8}>
-                    <Button size="small" loading={previewBusy} onClick={() => void handleGeneratePreview(true)}>
+                    <Button
+                      size="small"
+                      loading={previewBusy}
+                      disabled={draftBusy || issueBusy || resolvingCodes}
+                      onClick={() => void handleGeneratePreview(true)}
+                    >
                       发票预览
                     </Button>
                     <Button size="small" onClick={() => setActiveTab("drafts")}>
@@ -1414,7 +1569,8 @@ export default function LemonInvoicePage({
                     <Button
                       size="small"
                       type="primary"
-                      loading={issueBusy || previewBusy}
+                      loading={issueBusy || previewBusy || draftBusy}
+                      disabled={draftBusy || previewBusy || resolvingCodes}
                       onClick={() => void handleClickIssueButton()}
                     >
                       发票开具
@@ -1679,12 +1835,12 @@ export default function LemonInvoicePage({
                       <Radio value={true}>含税</Radio>
                       <Radio value={false}>不含税</Radio>
                     </Radio.Group>
-                    <Tooltip title={status?.ready ? "调用柠檬云批量赋码接口补齐税编与简称" : "正式通道未开启，接通后可一键赋码"}>
+                    <Tooltip title={status?.ready ? "点击预览或开具时会自动补齐缺失的税收分类编码，也可手动点此重新赋码刷新" : "正式通道未开启，接通后可一键赋码"}>
                       <Button
                         size="small"
                         icon={<TagsOutlined />}
                         loading={resolvingCodes}
-                        disabled={!status?.ready}
+                        disabled={!status?.ready || anyBusyState}
                         onClick={() => void handleResolveTaxItems()}
                         style={status?.ready ? { color: "#15803d", borderColor: "#86efac", background: "#f0fdf4" } : undefined}
                       >
@@ -1903,7 +2059,7 @@ export default function LemonInvoicePage({
                 >
                   <span style={{ color: "#6b7280" }}>
                     <ExclamationCircleFilled style={{ color: "#f59e0b", marginRight: 6 }} />
-                    提示：0%、免税、不征税开票请先核对税收分类编码与政策；正式开票前需先完成赋码与预览。
+                    提示：0%、免税、不征税开票请先核对税收分类编码与政策；点击「发票预览」或「发票开具」时会自动补齐缺失的税收分类编码，也可随时手动点「赋码」刷新。
                   </span>
                   <Button
                     type="link"
@@ -2247,7 +2403,9 @@ export default function LemonInvoicePage({
         open={previewOpen}
         width={960}
         title={remotePreview ? "发票预览（已生成柠檬云预览批次）" : "发票模拟预览（非税务原件）"}
-        onCancel={() => setPreviewOpen(false)}
+        onCancel={() => {
+          if (!anyBusyState) setPreviewOpen(false);
+        }}
         footer={
           <Space>
             {remotePreview?.previewUrl && (
@@ -2257,7 +2415,9 @@ export default function LemonInvoicePage({
             )}
             <Button
               loading={draftBusy}
+              disabled={previewBusy || issueBusy}
               onClick={() => {
+                if (anyBusyState) return;
                 if (!status?.ready || !remotePreview) {
                   setPreviewOpen(false);
                   setFormError("正式开票通道尚未接通柠檬云远程草稿，已支持点击「保存本地草稿」或前往「设置」查看接入诊断。");
@@ -2268,23 +2428,19 @@ export default function LemonInvoicePage({
             >
               推送柠檬云草稿
             </Button>
-            <Button onClick={handleSaveLocalDraft}>保存本地草稿</Button>
+            <Button disabled={anyBusyState} onClick={handleSaveLocalDraft}>保存本地草稿</Button>
             <Button
               type="primary"
+              disabled={anyBusyState}
               onClick={() => {
-                if (!status?.ready || !canFormalIssue || !remotePreview) {
-                  setPreviewOpen(false);
-                  void handleClickIssueButton();
-                  return;
-                }
+                if (anyBusyState) return;
                 setPreviewOpen(false);
-                setConfirmInput("");
-                setConfirmOpen(true);
+                void handleClickIssueButton();
               }}
             >
               发票开具
             </Button>
-            <Button onClick={() => setPreviewOpen(false)}>关闭</Button>
+            <Button disabled={anyBusyState} onClick={() => setPreviewOpen(false)}>关闭</Button>
           </Space>
         }
       >
@@ -2345,7 +2501,7 @@ export default function LemonInvoicePage({
                   const label = TAX_RATE_BY_TYPE.get(c.taxRateType)?.text ?? "";
                   return (
                     <tr key={line.id} style={{ borderBottom: "1px solid #e4cdc4" }}>
-                      <td style={{ padding: 6, borderRight: "1px solid #9e5b47" }}>{c.itemName || "—"}</td>
+                      <td style={{ padding: 6, borderRight: "1px solid #9e5b47" }}>{formatInvoicePreviewItemName(c.itemName, c.taxClassificationShortName) || "—"}</td>
                       <td style={{ padding: 6, borderRight: "1px solid #9e5b47", textAlign: "center" }}>{c.spec || "—"}</td>
                       <td style={{ padding: 6, borderRight: "1px solid #9e5b47", textAlign: "center" }}>{c.unit || "—"}</td>
                       <td style={{ padding: 6, borderRight: "1px solid #9e5b47", textAlign: "right" }}>{c.qty ?? "—"}</td>
@@ -2386,19 +2542,21 @@ export default function LemonInvoicePage({
 
       {/* Formal Issue Confirmation Modal */}
       <Modal
-        open={confirmOpen}
+        open={confirmPreview !== null}
         title="正式开票二次确认"
         okText="确认正式开票"
         okButtonProps={{
           danger: true,
           loading: issueBusy,
-          disabled: confirmInput.trim() !== "确认开票",
+          disabled: anyBusyState || confirmInput.trim() !== "确认开票",
         }}
         cancelText="取消"
         onCancel={() => {
-          if (!issueBusy) setConfirmOpen(false);
+          if (!anyBusyState) setConfirmPreview(null);
         }}
-        onOk={() => void submitFormalIssue("确认开票")}
+        onOk={() => {
+          if (!anyBusyState) void submitFormalIssue("确认开票");
+        }}
         destroyOnClose
       >
         <Alert
@@ -2431,3 +2589,4 @@ export default function LemonInvoicePage({
     </div>
   );
 }
+
