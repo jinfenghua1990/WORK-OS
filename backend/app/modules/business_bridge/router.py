@@ -548,15 +548,8 @@ def finance_page(direction:str=Query(pattern="^(input|output)$"),entity_id:int|N
         "page":page,"page_size":page_size}
 
 @router.get("/finance/invoices/{invoice_id}")
-def finance_detail(invoice_id:int,db:Session=Depends(get_db),u:CurrentUser=Depends(get_current_user)):
-    if not (set(u.roles) & set(READ)) and "ops_clerk" not in u.roles:
-        fail("FORBIDDEN", "当前账号无权查看发票详情", 403)
+def finance_detail(invoice_id:int,db:Session=Depends(get_db),u:CurrentUser=Depends(require_roles(*READ))):
     inv=invoice(db,invoice_id)
-    if not (set(u.roles) & set(READ)):
-        from app.modules.treasury.router import _authorize_scoped_invoice_read
-        _, scoped_conds = _authorize_scoped_invoice_read(db, u, entity_id=inv.entity_id)
-        if not db.scalar(select(Invoice.id).where(Invoice.id == inv.id, *scoped_conds)):
-            fail("FORBIDDEN", "无该经营主体和业务线发票查看权限", 403)
     categories=historical_categories_for(db,[inv])
     register=_finance_register(db,[inv])
     result = finance_view(db,inv,categories.get(inv.id),register=register)

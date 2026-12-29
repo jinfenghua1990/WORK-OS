@@ -431,19 +431,22 @@ def _authorize_scoped_invoice_read(
     *,
     entity_id: int | None = None,
     business_line_id: int | None = None,
+    allow_any_scoped_line: bool = False,
 ) -> tuple[bool, list]:
-    """Allow FINANCE_READ_ROLES unconditionally, or ops_clerk within their DataScope memberships."""
+    """Allow FINANCE_READ_ROLES unconditionally, or ops_clerk within their scoped business_line DataScope memberships."""
     if set(actor.roles) & set(FINANCE_READ_ROLES):
         return True, []
-    if "ops_clerk" not in actor.roles:
+    if "ops_clerk" not in actor.roles or (business_line_id is None and not allow_any_scoped_line):
         raise AppError("FORBIDDEN", "当前账号无权读取发票台账", status_code=403)
     from app.modules.business_bridge.models import alloc as alloc_table, scope as scope_table
 
-    q = select(scope_table.c.entity_id, scope_table.c.business_line_id).where(scope_table.c.user_id == actor.id)
-    if entity_id is not None:
-        q = q.where(scope_table.c.entity_id == entity_id)
+    q = select(scope_table.c.entity_id, scope_table.c.business_line_id).where(
+        scope_table.c.user_id == actor.id,
+    )
     if business_line_id is not None:
         q = q.where(scope_table.c.business_line_id == business_line_id)
+    if entity_id is not None:
+        q = q.where(scope_table.c.entity_id == entity_id)
     pairs = [(int(eid), int(lid)) for eid, lid in db.execute(q).all()]
     if not pairs:
         raise AppError("FORBIDDEN", "无该经营主体和业务线发票查看权限", status_code=403)
@@ -933,7 +936,9 @@ def invoice_face_preview(
     if invoice is None:
         raise AppError("INVOICE_NOT_FOUND", "发票不存在", status_code=404)
     if not (set(actor.roles) & set(FINANCE_READ_ROLES)):
-        _, scoped_conds = _authorize_scoped_invoice_read(db, actor, entity_id=invoice.entity_id)
+        _, scoped_conds = _authorize_scoped_invoice_read(
+            db, actor, entity_id=invoice.entity_id, allow_any_scoped_line=True
+        )
         allowed = db.scalar(select(Invoice.id).where(Invoice.id == invoice.id, *scoped_conds))
         if not allowed:
             raise AppError("FORBIDDEN", "无该经营主体和业务线发票查看权限", status_code=403)
