@@ -710,16 +710,16 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved, 
             }}
             columns={[
               {
-                title: "采购单号", dataIndex: "orderNo", width: 185,
+                title: "采购单号", dataIndex: "orderNo", width: 270,
                 render: (v: string, o) => (
-                  <Space size={4} wrap>
-                    <span className="mono">{v}</span>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexWrap: "nowrap", whiteSpace: "nowrap" }}>
+                    <span className="mono" style={{ whiteSpace: "nowrap" }}>{v}</span>
                     {o.statuses.map((st) => (
-                      <Tag key={st} color={st === "posted" ? "green" : "default"} style={{ marginInlineEnd: 0 }}>
+                      <Tag key={st} color={st === "posted" ? "green" : "default"} style={{ marginInlineEnd: 0, flexShrink: 0 }}>
                         {st === "posted" ? "已入库" : "草稿"}
                       </Tag>
                     ))}
-                  </Space>
+                  </div>
                 ),
               },
               { title: "供应商", dataIndex: "supplier", ellipsis: true, render: (v: string) => v || "—" },
