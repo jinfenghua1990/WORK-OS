@@ -280,3 +280,27 @@ def test_restore_cloud_offsets_links_unique_six_month_match_and_skips_ambiguous(
     assert red.original_invoice_id == 608
     assert red.original_invoice_no == "09866134"
     assert len(audits) == 1 and audits[0]["after_snapshot"]["reason"] == "同抬头同额6个月内唯一蓝票自动关联"
+
+@pytest.mark.parametrize("remark,stored", [
+    ("原蓝字发票号码：09866134", None),
+    ("对应正数发票代码：1100232130，发票号码：09866134", None),
+    ("", "09866134"),
+])
+def test_explicit_reference_precedes_earlier_same_amount_red(monkeypatch, remark, stored):
+    from datetime import date
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    common = dict(issue_date=date(2026, 12, 15), counterparty_name="酒店", currency_code="CNY")
+    blue = SimpleNamespace(**common, id=1, invoice_no="09866134", invoice_code="1100232130", total_amount=100)
+    loose = SimpleNamespace(**common, id=2, original_invoice_id=None, original_invoice_no=None,
+                            total_amount=-100, tax_amount=-6, amount_excl_tax=-94, remark="")
+    exact = SimpleNamespace(**{**vars(loose), "id": 3, "remark": remark, "original_invoice_no": stored})
+    db = MagicMock()
+    db.scalars.side_effect = [MagicMock(all=lambda: [loose, exact]), MagicMock(all=lambda: [blue])]
+    db.scalar.side_effect = [blue, None, exact.id]
+    monkeypatch.setattr("app.modules.foundation.service.write_audit_log", MagicMock())
+    actor = SimpleNamespace(id=1, username="owner", ip_address="127.0.0.1")
+    assert importer.restore_cloud_offsets(db, 1, "input", actor) == 1
+    assert exact.original_invoice_id == blue.id
+    assert loose.original_invoice_id is None
