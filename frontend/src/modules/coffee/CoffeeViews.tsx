@@ -1123,11 +1123,7 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
 
   const confirmReverseDispatch = async () => {
     if (!reverseTargetOrder) return;
-    const reason = reverseReason.trim();
-    if (!reason) {
-      setReverseError("请填写冲销原因");
-      return;
-    }
+    const reason = reverseReason.trim() || "销售单手动冲销出库";
     setReverseBusy(true);
     setReverseError("");
     try {
@@ -1508,7 +1504,7 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
         onCancel={() => { if (!reverseBusy) setReverseTargetOrder(null); }}
         onOk={() => void confirmReverseDispatch()}
         okText="确认冲销出库"
-        okButtonProps={{ danger: true, disabled: !reverseReason.trim() }}
+        okButtonProps={{ danger: true }}
         cancelText="取消"
         confirmLoading={reverseBusy}
       >
@@ -1525,7 +1521,7 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
             }
           />
           <label>
-            冲销原因（必填）
+            冲销原因（选填）
             <Input.TextArea
               rows={3}
               maxLength={300}

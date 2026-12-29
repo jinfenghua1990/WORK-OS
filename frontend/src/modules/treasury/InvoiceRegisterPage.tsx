@@ -173,7 +173,8 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
   const historicalSelectedCount=selectedInvoices.filter(row=>row.archive_readonly).length;
   const [releaseInvoices,setReleaseInvoices]=useState<InvoiceDTO[]|null>(null);
   const editableIds=eligibleInvoiceIds(selectedIds,[],selectedInvoices);
-  const assignableIds=selectedInvoices.filter(r=>r.tax_status!=="void"&&(!r.journal_entry_id||r.archive_readonly)).map(r=>r.id);
+  const assignableIds=selectedInvoices.map(r=>r.id);
+  const labelOnlyCount=selectedInvoices.filter(r=>r.tax_status==="void"||r.journal_entry_id).length;
   function setSelectedIds(ids:number[]){
     if(ids.length>500){onNotify("每次最多选择 500 张发票，请先减少勾选");return;}
     setPriorRows(selectedRows(ids,priorRows,data.items));
@@ -233,7 +234,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
       const result=await l3Api.batchUpdateInvoiceBusinessLine(targetIds,batchClear?null:(batchLineId??null));
       setOwnerRevision(n=>n+1);
       setBatchResult({updated:result.updated_count,skipped:result.skipped});
-      onNotify(`批量归属完成：成功 ${result.updated_count} 张${result.skipped.length?`，跳过 ${result.skipped.length} 张（作废票）`:""}`);
+      onNotify(`批量归属完成：成功 ${result.updated_count} 张${result.skipped.length?`，跳过 ${result.skipped.length} 张`:""}`);
       setBatchOpen(false);setSelectedIds([]);setBatchLineId(undefined);setBatchClear(false);
       setReload(n=>n+1);
     }catch(e){
@@ -244,7 +245,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
   }
 
   function selectPageRows(){
-    const pageIds=data.items.filter(r=>(!r.journal_entry_id||r.archive_readonly)&&r.tax_status!=="void").map(r=>r.id);
+    const pageIds=data.items.map(r=>r.id);
     setSelectedIds(Array.from(new Set([...selectedIds,...pageIds])));
   }
 
@@ -550,7 +551,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
           <Button type="primary" loading={batchBusy&&!batchClear} disabled={!!savingRow||assignableIds.length===0||batchClear||!batchLineId} onClick={()=>void submitBatch()}>批量归属{assignableIds.length>0?"（"+assignableIds.length+"）":""}</Button>
           <Button danger disabled={assignableIds.length===0||batchBusy||!!savingRow} onClick={()=>{setBatchClear(true);setBatchLineId(undefined);setBatchError("");setBatchOpen(true)}}>清除</Button>
           {direction==="input" && currentUser.roles.some(role=>["owner","finance_approver","finance_clerk"].includes(role)) && <Button danger disabled={!selectedInvoices.some(row=>row.coffee_order_links?.length)} onClick={()=>setReleaseInvoices(selectedInvoices.filter(row=>row.coffee_order_links?.length))}>批量取消订单关联</Button>}
-          <Button onClick={selectPageRows} disabled={!data.items.some(r=>(!r.journal_entry_id||r.archive_readonly)&&r.tax_status!=="void")}>全选本页</Button>
+          <Button onClick={selectPageRows} disabled={!data.items.length}>全选本页</Button>
           {selectedIds.length>0&&<Button onClick={()=>setSelectedIds([])}>取消</Button>}
           <Tooltip title="可按发票号码、往来单位、开票内容或已指定及历史科目编码、名称筛选，再点「全选本页」批量归属；勾选跨页保留，单次最多 500 张。">
             <InfoCircleOutlined style={{color:"#8c8c8c"}}/>
@@ -595,7 +596,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
       />
       {failure&&<Alert style={{marginTop:10}} showIcon type="error" message="发票加载失败" description={failure} action={<Button size="small" onClick={()=>setReload(n=>n+1)}>重试</Button>}/>}
       {batchError&&!batchOpen&&<Alert type="error" message={batchError} closable onClose={()=>setBatchError("")}/>}
-      {batchResult&&(batchResult.skipped.length>0)&&<Alert style={{marginTop:10}} closable onClose={()=>setBatchResult(null)} showIcon type="warning" message={`批量归属完成：成功 ${batchResult.updated} 张，跳过 ${batchResult.skipped.length} 张`} description={<div style={{maxHeight:120,overflow:"auto"}}>{batchResult.skipped.map(s=><div key={s.id}>发票 {s.invoice_no}：{s.reason==="VOID_INVOICE"?"作废发票不可调整归属":s.reason}</div>)}</div>}/>}
+      {batchResult&&(batchResult.skipped.length>0)&&<Alert style={{marginTop:10}} closable onClose={()=>setBatchResult(null)} showIcon type="warning" message={`批量归属完成：成功 ${batchResult.updated} 张，跳过 ${batchResult.skipped.length} 张`} description={<div style={{maxHeight:120,overflow:"auto"}}>{batchResult.skipped.map(s=><div key={s.id}>发票 {s.invoice_no}：{s.reason}</div>)}</div>}/>}
       {loading&&data.items.length===0&&<div role="status" aria-live="polite" style={{display:"grid",placeContent:"center",justifyItems:"center",gap:12,minHeight:180,flex:1,color:"var(--text-secondary)"}}><Spin size="large"/><span>正在加载发票数据，请稍候…</span></div>}
       {selectedIds.length>0&&(()=>{
         const pageSelected=data.items.filter(r=>selectedIds.includes(r.id));
@@ -605,6 +606,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
           <span style={{fontWeight:600,color:"var(--brand-primary)"}}>
             已选 {selectedIds.length} 张{pageSelected.length!==selectedIds.length?`（本页匹配 ${pageSelected.length} 张）`:""}
           </span>
+          {labelOnlyCount>0&&<span>其中 {labelOnlyCount} 张已制证或作废，仅调整业务归属</span>}
           {selectedInvoices.length!==selectedIds.length ? <span>选中数据不完整，请重新选择</span> :
             totals.map(({currency,values:[net,tax,gross]})=><span key={currency}>
               <Tag>{currency==="CNY"?"¥":currency} 未税 {fmt(net)}</Tag>
@@ -656,7 +658,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
           selectedRowKeys:selectedIds,
           preserveSelectedRowKeys:true,
           onChange:keys=>setSelectedIds(keys as number[]),
-          getCheckboxProps:r=>({disabled:(!!r.journal_entry_id&&!r.archive_readonly)||r.tax_status==="void",name:r.invoice_no}),
+          getCheckboxProps:r=>({name:r.invoice_no}),
         }:undefined}
         pagination={{current:page,pageSize,total:data.total,showSizeChanger:true,pageSizeOptions:pageSizeOptions,showTotal:n=>`共 ${n} 张`}}
         onChange={p=>{
@@ -706,17 +708,17 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
             }}]:[]),
           {key:"business",title:"所属业务",width:columnWidths.business,ellipsis:true,render:(_,r)=>{
             if((r.allocation_count??0)>1)return `已拆分 ${r.allocation_count} 项`;
-            if(!canWrite||r.tax_status==="void"||r.allocation_status==="partial"||r.allocation_status==="invalid"||(!r.archive_readonly&&r.journal_entry_id))return businessName(r.business_line_id);
+            if(!canWrite||r.allocation_status==="partial"||r.allocation_status==="invalid")return businessName(r.business_line_id);
             const differs=!!r.original_lines?.length&&!!r.business_line_id&&!r.original_lines.includes(r.business_line_id);
             return <div onClick={e=>e.stopPropagation()} onDoubleClick={e=>e.stopPropagation()}>
               <Select size="small" style={{width:"100%"}} aria-label={"业务归属 "+r.invoice_no} placeholder="选择业务" value={r.business_line_id??undefined}
-                status={differs?"warning":undefined} title={differs?"与原蓝票归属不同":undefined}
+                status={differs?"warning":undefined} title={differs?"与原蓝票归属不同":r.journal_entry_id||r.tax_status==="void"?"仅调整业务归属，凭证和发票状态不变":undefined}
                 loading={savingRow===r.id} disabled={batchBusy||!!savingRow}
                 options={activeLines.map(l=>({value:l.id,label:l.name}))} onChange={v=>void quickOwner(r,v)}/>
             </div>
           }},
           {title:"操作",width:direction==="output"&&showRedRushAction?155:92,render:(_,r)=><Space size={0}>
-            <Button size="small" type="link" onClick={()=>selectInvoice(r,true)}>{(r.journal_entry_id&&!r.archive_readonly)||!canWrite||r.tax_status==="void"?"查看":r.is_red?((r.allocation_status==="unassigned"||r.business_line_id===null)?"补归属":"调整"):"处理"}</Button>
+            <Button size="small" type="link" onClick={()=>selectInvoice(r,true)}>{!canWrite?"查看":r.journal_entry_id||r.tax_status==="void"?"调归属":r.is_red?((r.allocation_status==="unassigned"||r.business_line_id===null)?"补归属":"调整"):"处理"}</Button>
             {direction==="output"&&showRedRushAction&&!r.is_red&&r.tax_status!=="void"&&(
               <Tooltip title="复制原发票号码并打开柠檬云去红冲（Skill 暂未开放红冲接口）">
                 <Button size="small" type="link" danger onClick={()=>void copyAndOpenLemonRedRush(r.invoice_no,onNotify)}>去红冲</Button>

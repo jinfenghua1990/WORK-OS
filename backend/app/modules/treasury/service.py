@@ -1809,8 +1809,7 @@ def batch_update_invoice_business_line(
 ) -> dict[str, Any]:
     """Assign one business line to many invoices in a single transaction.
 
-    Void invoices are skipped and reported instead of aborting the whole batch,
-    because a mixed selection is normal when a clerk sweeps a whole page.
+    Posted and void invoices accept manual ownership labels without changing their accounting status.
     Unknown ids are a hard error: silently dropping them would hide a real
     mismatch between what the UI showed and what the server holds.
     """
@@ -1847,9 +1846,6 @@ def batch_update_invoice_business_line(
     updated: list[Invoice] = []
     skipped: list[dict[str, Any]] = []
     for inv in sorted(rows, key=lambda r: (bool(r.is_red), r.id)):
-        if inv.tax_status == "void":
-            skipped.append({"id": inv.id, "invoice_no": inv.invoice_no, "reason": "VOID_INVOICE"})
-            continue
         assign_whole_invoice(db,inv,business_line_id,actor,manual=True)
         updated.append(inv)
 

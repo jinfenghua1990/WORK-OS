@@ -5,7 +5,7 @@ Run against a disposable PostgreSQL workos_v2_test DB migrated to the latest hea
 Covered rules:
 1. batch assign    -> all selected invoices updated in one transaction
 2. clear assign    -> business_line_id = null is allowed (un-assign)
-3. void invoice    -> skipped and reported, the rest still updated
+3. void invoice    -> manual ownership label, still void
 4. unknown id      -> hard 404, nothing is written
 5. invalid line    -> hard 400, nothing is written
 6. empty selection -> 400
@@ -126,7 +126,7 @@ def test_batch_clear_assignment(stage2_client) -> None:  # noqa: F811
     assert res.json()["updated"][0]["business_line_id"] is None
 
 
-def test_batch_skips_void_invoice_and_reports_it(stage2_client) -> None:  # noqa: F811
+def test_batch_labels_void_invoice_without_reactivating_it(stage2_client) -> None:  # noqa: F811
     client, session_factory = stage2_client
     suffix = secrets.token_hex(3).upper()
     entity_id = _setup(client, suffix)
@@ -143,14 +143,16 @@ def test_batch_skips_void_invoice_and_reports_it(stage2_client) -> None:  # noqa
     )
     assert res.status_code == 200, res.text
     body = res.json()
-    assert body["updated_count"] == 1 and body["updated"][0]["id"] == ok_id
-    assert body["skipped"] == [{"id": void_id, "invoice_no": rows[0]["invoice_no"], "reason": "VOID_INVOICE"}]
+    assert body["updated_count"] == 2
+    assert body["skipped"] == []
 
     listing = client.get(
         "/api/v1/treasury/invoice-register/output", params={"entity_id": entity_id, "page_size": 100}
     ).json()
     by_id = {i["id"]: i for i in listing["items"]}
-    assert by_id[void_id]["business_line_id"] is None
+    assert by_id[void_id]["business_line_id"] == lines["alsvid"]
+    assert by_id[void_id]["tax_status"] == "void"
+    assert by_id[void_id]["journal_entry_id"] is None
     assert by_id[ok_id]["business_line_id"] == lines["alsvid"]
 
 

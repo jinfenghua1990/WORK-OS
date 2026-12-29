@@ -193,3 +193,29 @@ def test_blue_invoice_attribution_propagates_to_linked_unassigned_red(monkeypatc
 
     assert [row[0] for row in audited] == [155, 154]
     assert audited[1][2]["reason"] == "红票自动跟随原蓝票归属"
+
+
+@pytest.mark.parametrize("status,journal_id", [("void", None), ("pending", 42)])
+def test_manual_label_on_inactive_or_posted_invoice_never_auto_claims(status, journal_id):
+    inv = _invoice(period_ym="2026-12", issue_date=date(2026, 12, 1), tax_status=status, journal_entry_id=journal_id)
+    db = MagicMock()
+    db.scalars.return_value.all.return_value = []
+    with (
+        patch.object(bridge, "_is_archived_invoice", return_value=False),
+        patch.object(bridge, "version", return_value=0),
+        patch.object(bridge, "active_line", return_value=SimpleNamespace(id=4, code="coffee")),
+        patch.object(bridge, "allocations", return_value=[]),
+        patch.object(bridge, "guard_reimbursement"),
+        patch.object(bridge, "inherit_red_claims") as inherit,
+        patch.object(bridge, "bump"),
+        patch.object(bridge, "audit") as audit,
+        patch("app.core.finance_hooks.emit_finance_evidence") as emit,
+    ):
+        bridge.assign_whole_invoice(db, inv, 4, _actor(), manual=True)
+        assert inv.business_line_id == 4
+        assert inv.tax_status == status and inv.journal_entry_id == journal_id
+        assert audit.call_args.args[5]["owner_label_only"]
+        inherit.assert_not_called()
+        emit.assert_not_called()
+        with pytest.raises(AppError):
+            bridge.guard(db, inv, 0, check_period_open=False)

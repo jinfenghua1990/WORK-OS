@@ -133,8 +133,10 @@ export default function InvoiceAnomaliesPanel({ canWrite }: { canWrite: boolean 
     const number = candidate?.invoice_no ?? window.prompt("请输入原蓝票号码", row.original_invoice_no ?? "")?.trim();
     if (!number) return;
     const preview = `红票 ${row.invoice_no}，将冲减蓝票 ${number} 金额 ¥${Math.abs(Number(row.total_amount)).toFixed(2)}`;
-    const reason = candidate ? "" : window.prompt(`${preview}。原关联 ${row.original_invoice_no || "无"}。请填写核对原因`)?.trim();
-    if (candidate ? !window.confirm(preview) : !reason) return;
+    const previous = row.original_invoice_no;
+    const changing = previous && previous !== number;
+    if (!window.confirm(changing ? `${preview}。将替换原蓝票 ${previous}，确认更改？` : preview)) return;
+    const reason = changing ? `手动更改原蓝票 ${previous} → ${number}` : "手动关联原蓝票";
     setLinkingId(redId);
     try {
       await apiFetch(`/api/v1/treasury/invoices/${redId}/link-original`, {
