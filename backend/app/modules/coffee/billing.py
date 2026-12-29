@@ -201,6 +201,123 @@ def links(db, entity, ids):
     return {log.after_snapshot["order_id"]: log.after_snapshot for log in logs}
 
 
+def links_with_invoices(db, entity, ids):
+    """Return invoice link status per order ID, combining batch links, synced output invoices, and live quick-issue logs."""
+    result = links(db, entity, ids)
+    if not ids:
+        return result
+    missing_ids = [
+        oid for oid in dict.fromkeys(ids)
+        if result.get(oid, {}).get("state") not in ("issued", "pending")
+    ]
+    if not missing_ids:
+        return result
+
+    rows = list(db.scalars(select(Order).where(Order.entity_id == entity, Order.id.in_(missing_ids))))
+    if not rows:
+        return result
+
+    inv_rows = list(db.execute(
+        select(
+            Invoice.id,
+            Invoice.invoice_no,
+            Invoice.counterparty_name,
+            Invoice.remark,
+            Invoice.source_order_refs,
+        ).where(
+            Invoice.entity_id == entity,
+            Invoice.direction == "output",
+            Invoice.is_red.is_(False),
+            Invoice.tax_status != "void",
+        ).order_by(Invoice.id.desc())
+    ))
+
+    ref_to_inv: dict[str, tuple[int, str, str]] = {}
+    notes: list[tuple[str, str]] = []
+    inv_by_no: dict[str, tuple[int, str, str]] = {}
+    for inv_id, inv_no, buyer, remark, source_refs in inv_rows:
+        code = str(inv_no or "").strip()
+        buyer_name = str(buyer or "").strip()
+        if code and code not in inv_by_no:
+            inv_by_no[code] = (int(inv_id), code, buyer_name)
+        if isinstance(source_refs, list):
+            for sref in source_refs:
+                clean_ref = str(sref or "").strip()
+                if len(clean_ref) >= 4 and clean_ref not in ref_to_inv:
+                    ref_to_inv[clean_ref] = (int(inv_id), code, buyer_name)
+        if remark and code:
+            notes.append((code, str(remark)))
+
+    token_index = _index_invoice_remarks(notes)
+    still_missing: list[Order] = []
+    for row in rows:
+        refs = list(dict.fromkeys(v for v in (row.order_no.strip(), number(row).strip()) if len(v) >= 4))
+        matched_inv = None
+        for ref in refs:
+            if ref in ref_to_inv:
+                matched_inv = ref_to_inv[ref]
+                break
+        if matched_inv is None:
+            hit = _find_remark_hit(refs, notes, token_index)
+            if hit is not None:
+                matched_inv = inv_by_no.get(hit[0])
+        if matched_inv is not None:
+            inv_id, inv_no, buyer_name = matched_inv
+            result[row.id] = {
+                "entity": entity,
+                "order_id": row.id,
+                "erp": row.order_no,
+                "no": number(row),
+                "buyer": buyer_name,
+                "state": "issued",
+                "code": inv_no,
+                "invoice_id": str(inv_id),
+                "source": "invoice_remark",
+            }
+        else:
+            still_missing.append(row)
+
+    if still_missing:
+        issue_logs = list(db.scalars(
+            select(AuditLog).where(
+                AuditLog.action == "lemon_invoice_issue",
+                AuditLog.resource_type == "lemon_invoice",
+            ).order_by(AuditLog.id.desc()).limit(200)
+        ))
+        live_notes: list[tuple[str, str]] = []
+        live_by_id: dict[str, dict] = {}
+        for log in issue_logs:
+            snap = log.after_snapshot or {}
+            if int(snap.get("entity_id") or 0) != int(entity):
+                continue
+            if snap.get("outcome") != "submitted":
+                continue
+            rem = str(snap.get("remark") or "").strip()
+            inv_id = str(snap.get("invoice_id") or log.resource_id or "").strip()
+            if rem and inv_id and inv_id not in live_by_id:
+                live_by_id[inv_id] = snap
+                live_notes.append((inv_id, rem))
+        if live_notes:
+            live_index = _index_invoice_remarks(live_notes)
+            for row in still_missing:
+                refs = list(dict.fromkeys(v for v in (row.order_no.strip(), number(row).strip()) if len(v) >= 4))
+                hit = _find_remark_hit(refs, live_notes, live_index)
+                if hit is not None:
+                    snap = live_by_id[hit[0]]
+                    result[row.id] = {
+                        "entity": entity,
+                        "order_id": row.id,
+                        "erp": row.order_no,
+                        "no": number(row),
+                        "buyer": str(snap.get("buyer") or ""),
+                        "state": "pending",
+                        "code": "",
+                        "invoice_id": hit[0],
+                        "source": "lemon_issue_log",
+                    }
+    return result
+
+
 def resolve(db, entity, ids, numbers=(), lock=False, retry=""):
     stmt = select(Order).where(Order.entity_id == entity, or_(
         Order.id.in_(ids), Order.order_no.in_(numbers),

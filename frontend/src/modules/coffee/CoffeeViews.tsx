@@ -10,7 +10,7 @@ import { SalesBilling, SalesBillingBatchBar, linkText, useBillingLinks } from ".
   ThunderboltOutlined,
   UploadOutlined,
 } from "@ant-design/icons";
-import { Modal, Alert, Button, Input, InputNumber, Pagination, Progress, Radio, Select, Table, Tabs } from "antd";
+import { Modal, Alert, Button, Input, InputNumber, Pagination, Progress, Radio, Select, Table, Tabs, Tag } from "antd";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { notifyIfSessionExpired } from "../../shared/api/client";
 import { apiFetch } from "../../shared/api/client";
@@ -854,6 +854,7 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
         return !current ? [row] : current.dispatch_status==="pending" ? [current] : [];
       }));
       setScopeReady(true);
+      setBillingRefresh((n) => n + 1);
     } catch(err) {
       if (!signal.aborted) onNotify(err instanceof Error ? err.message : "读取销售单失败");
     } finally {
@@ -894,7 +895,8 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
   const [billingMode,setBillingMode]=useState(false);
   const [billingIds,setBillingIds]=useState<number[]>([]);
   const [billingOpenRequest,setBillingOpenRequest]=useState(0);
-  const billingLinks=useBillingLinks(!detailMode && entityId===1 ? orders.map(o=>o.id).join(",") : "", 0, entityId ?? 1);
+  const [billingRefresh,setBillingRefresh]=useState(0);
+  const billingLinks=useBillingLinks(!detailMode && entityId ? orders.map(o=>o.id).join(",") : "", billingRefresh, entityId ?? 1);
 
   const totalOrders=report?.total??0;
   const ready=scopeReady && query===search.trim() && pageUrl===lastScope.current;
@@ -1504,18 +1506,28 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
             ...(onNavigate ? [{
               key: "quick_invoice",
               label: "开票",
-              render: (order: SalesOrderLedgerDTO) => (
-                <Button disabled={["issued","pending"].includes(billingLinks[order.id]?.state)} size="small" type="link" onClick={(e) => {
-                  e.stopPropagation();
-                  onNavigate(buildQuickInvoiceUrl({
-                    contract: salesInvoiceContract(order),
-                    buyer: order.shop_name || order.platform || "",
-                    total: order.total_sales_amount,
-                    qty: order.total_qty,
-                    source: "咖啡销售单",
-                  }));
-                }}>快速开票</Button>
-              ),
+              render: (order: SalesOrderLedgerDTO) => {
+                const link = billingLinks[order.id];
+                if (link?.state === "issued") {
+                  const tip = [link.code ? `发票号：${link.code}` : "", link.buyer ? `购方：${link.buyer}` : ""].filter(Boolean).join(" · ");
+                  return <Tag color="green" title={tip || "已开票"} style={{ marginInlineEnd: 0 }}>已开票</Tag>;
+                }
+                if (link?.state === "pending") {
+                  return <Tag color="processing" title={link.buyer ? `购方：${link.buyer}` : "开票处理中"} style={{ marginInlineEnd: 0 }}>开票中</Tag>;
+                }
+                return (
+                  <Button size="small" type="link" onClick={(e) => {
+                    e.stopPropagation();
+                    onNavigate(buildQuickInvoiceUrl({
+                      contract: salesInvoiceContract(order),
+                      buyer: order.shop_name || order.platform || "",
+                      total: order.total_sales_amount,
+                      qty: order.total_qty,
+                      source: "咖啡销售单",
+                    }));
+                  }}>快速开票</Button>
+                );
+              },
             }] : []),
           ]}
         />}
@@ -1534,8 +1546,17 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
             <Button type="primary" size="small" onClick={()=>void openDispatchSingle(selectedOrder)}>销售出库</Button>}
           {selectedOrder?.dispatch_status==="dispatched"&&canDispatch&&
             <Button danger size="small" onClick={()=>openReverseDispatch(selectedOrder)}>冲销出库</Button>}
-          {selectedOrder&&onNavigate&&
-            <Button disabled={["issued","pending"].includes(billingLinks[selectedOrder.id]?.state)} size="small" onClick={()=>onNavigate(buildQuickInvoiceUrl({contract:salesInvoiceContract(selectedOrder),buyer:selectedOrder.shop_name||selectedOrder.platform||"",total:selectedOrder.total_sales_amount,qty:selectedOrder.total_qty,source:"咖啡销售单"}))}>快速开票</Button>}
+          {selectedOrder&&onNavigate&&(
+            billingLinks[selectedOrder.id]?.state==="issued" ? (
+              <Tag color="green" title={billingLinks[selectedOrder.id]?.buyer || undefined} style={{ marginInlineEnd: 0 }}>
+                已开票{billingLinks[selectedOrder.id]?.code ? ` · ${billingLinks[selectedOrder.id].code}` : ""}
+              </Tag>
+            ) : billingLinks[selectedOrder.id]?.state==="pending" ? (
+              <Tag color="processing" style={{ marginInlineEnd: 0 }}>开票中</Tag>
+            ) : (
+              <Button size="small" onClick={()=>onNavigate(buildQuickInvoiceUrl({contract:salesInvoiceContract(selectedOrder),buyer:selectedOrder.shop_name||selectedOrder.platform||"",total:selectedOrder.total_sales_amount,qty:selectedOrder.total_qty,source:"咖啡销售单"}))}>快速开票</Button>
+            )
+          )}
           <div ref={setLineSettings} />
         </div>
         <div className="coffee-sales-scroll" ref={lineScroll}>

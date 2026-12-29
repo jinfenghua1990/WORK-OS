@@ -103,6 +103,53 @@ def test_match_numbers_categorizes_results():
         match_numbers(FakeDb(), 1, ["  ", ""])
 
 
+def test_links_with_invoices_detects_remark_refs_and_live_issue_logs():
+    from app.modules.coffee.billing import links_with_invoices
+
+    r1 = row(1)
+    r2 = row(2)
+    r3 = row(3)
+    r4 = row(4)
+    r2.raw_31_json = {"网店订单号": "5127895692145020338", "销售渠道": "天猫-旗舰店"}
+    r3.raw_31_json = {"网店订单号": "5127895692145020339", "销售渠道": "天猫-旗舰店"}
+
+    batch_log = SimpleNamespace(after_snapshot={"order_id": 1, "state": "issued", "code": "INV-BATCH-1", "buyer": "批量客户"})
+    live_log = SimpleNamespace(
+        resource_id="LIVE-INV-99",
+        after_snapshot={
+            "entity_id": 1,
+            "outcome": "submitted",
+            "invoice_id": "LIVE-INV-99",
+            "buyer": "快速开票客户",
+            "remark": "天猫-旗舰店-单号：5127895692145020339",
+        },
+    )
+    inv_rows = [
+        (501, "26332000009999999999", "个人", "天猫-旗舰店-单号：5127895692145020338", []),
+    ]
+
+    class FakeDb:
+        def __init__(self):
+            self.scalar_calls = 0
+
+        def scalars(self, stmt):
+            self.scalar_calls += 1
+            if self.scalar_calls == 1:
+                return iter([batch_log])
+            if self.scalar_calls == 2:
+                return iter([r2, r3, r4])
+            return iter([live_log])
+
+        def execute(self, stmt):
+            return iter(inv_rows)
+
+    out = links_with_invoices(FakeDb(), 1, [1, 2, 3, 4])
+    assert out[1]["state"] == "issued" and out[1]["code"] == "INV-BATCH-1"
+    assert out[2]["state"] == "issued" and out[2]["code"] == "26332000009999999999" and out[2]["buyer"] == "个人"
+    assert out[3]["state"] == "pending" and out[3]["invoice_id"] == "LIVE-INV-99"
+    assert 4 not in out
+
+
 def test_billing_selection(pg_client):
     from secrets import token_hex
     c = pg_client

@@ -555,7 +555,7 @@ def sales_invoice_match(payload: BillingSelection, db: Session = Depends(get_db)
 def sales_invoice_links(payload: BillingSelection, db: Session = Depends(get_db),
                         _: CurrentUser = Depends(get_current_user)):
     from . import billing
-    return billing.links(db, payload.entity_id, payload.ids)
+    return billing.links_with_invoices(db, payload.entity_id, payload.ids)
 
 
 @router.get("/sales-orders/by-invoice")
