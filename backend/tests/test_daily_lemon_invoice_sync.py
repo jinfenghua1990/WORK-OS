@@ -700,3 +700,234 @@ def test_router_recent_sync_payload_defaults_and_explicit_force_all(monkeypatch)
     assert captured[2]["entry_lookback_days"] == 0
     assert captured[2]["trigger"] == "manual_all"
     assert captured[2]["directions"] == ("input",)
+
+
+def test_review_or_mismatch_period_marked_needs_review_and_rechecked_incrementally(monkeypatch):
+    monkeypatch.setattr(
+        mod.lemon_read,
+        "read_finance",
+        lambda ent: [
+            {"id": 57, "year": 2026, "month": 9},
+            {"id": 58, "year": 2026, "month": 10},
+            {"id": 59, "year": 2026, "month": 11},
+            {"id": 60, "year": 2026, "month": 12},
+        ],
+    )
+    monkeypatch.setattr(mod, "_truncated_attempts", lambda db, entity_id, ym, direction: 0)
+    monkeypatch.setattr(mod, "write_audit_log", lambda *a, **k: None)
+
+    phase = {"resolved": False}
+    scanned_runs = []
+
+    def fake_bulk(db, entity, direction, span):
+        yms = [mod._period_ym(p) for p in span]
+        scanned_runs.append(yms)
+        out = {}
+        for ym in yms:
+            has_review = ym == "2026-09" and not phase["resolved"]
+            out[ym] = {
+                "summary": {
+                    "total": 1 if has_review else 0,
+                    "new": 0,
+                    "duplicate": 0,
+                    "mismatch": 0,
+                    "review": 1 if has_review else 0,
+                },
+                "items": (
+                    [
+                        {
+                            "invoice_no": "REV-SEP-1",
+                            "issue_date": "2026-09-12",
+                            "counterparty_name": "测试供应商",
+                            "cloud_total": "100.00",
+                            "cloud_status": "作废",
+                            "classification": "review",
+                            "reason": "作废需人工核对",
+                            "existing_id": None,
+                            "digest": None,
+                        }
+                    ]
+                    if has_review
+                    else []
+                ),
+                "truncated": False,
+            }
+        return out
+
+    monkeypatch.setattr(mod.cloud_invoice_import, "preview_periods_bulk", fake_bulk)
+
+    class StatefulJobDB:
+        def __init__(self):
+            # 2026-09 was previously completed, then got a newer needs_review on run 1;
+            # 2026-10..12 are completed.
+            self.rows = [
+                ("2026-09", "input", "completed"),
+                ("2026-09", "input", "needs_review"),
+                ("2026-10", "input", "completed"),
+                ("2026-11", "input", "completed"),
+                ("2026-12", "input", "completed"),
+            ]
+
+        def execute(self, stmt):
+            rows = list(self.rows)
+
+            class _Res:
+                def all(self):
+                    return rows
+
+            return _Res()
+
+        def scalar(self, stmt):
+            return 50
+
+        def add(self, row):
+            self.rows.append((row.period_ym, row.direction, row.status))
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+    db = StatefulJobDB()
+    ent = SimpleNamespace(id=1, name="测试主体")
+    actor = SimpleNamespace(id=2, username="tester", ip_address="127.0.0.1")
+
+    # Run 1: 2026-09 is >2 months old, yet its latest status is needs_review -> must still be rechecked!
+    res1 = mod.sync_recent_periods(
+        db=db,
+        storage=None,
+        entity=ent,
+        actor=actor,
+        months=0,
+        skip_synced=True,
+        recheck_recent=2,
+        directions=("input",),
+        delay_seconds=0,
+        dry_run=False,
+        trigger="scheduled_cli",
+        include_unopened_months=False,
+        use_bulk_range_read=True,
+        entry_lookback_days=0,
+    )
+    assert scanned_runs == [["2026-09"], ["2026-11", "2026-12"]]
+    assert res1["needs_review_periods"] == 1
+    assert any(d["period_ym"] == "2026-09" and d["status"] == "needs_review" for d in res1["details"])
+    assert db.rows[-3] == ("2026-09", "input", "needs_review")
+
+    # Run 2: once 2026-09 review is resolved, it is rechecked one more time and promoted to completed.
+    scanned_runs.clear()
+    phase["resolved"] = True
+    res2 = mod.sync_recent_periods(
+        db=db,
+        storage=None,
+        entity=ent,
+        actor=actor,
+        months=0,
+        skip_synced=True,
+        recheck_recent=2,
+        directions=("input",),
+        delay_seconds=0,
+        dry_run=False,
+        trigger="scheduled_cli",
+        include_unopened_months=False,
+        use_bulk_range_read=True,
+        entry_lookback_days=0,
+    )
+    assert scanned_runs == [["2026-09"], ["2026-11", "2026-12"]]
+    assert res2["needs_review_periods"] == 0
+    assert any(d["period_ym"] == "2026-09" and d["status"] == "completed" for d in res2["details"])
+
+    # Run 3: now 2026-09's latest status is completed, so incremental skips it cleanly.
+    scanned_runs.clear()
+    mod.sync_recent_periods(
+        db=db,
+        storage=None,
+        entity=ent,
+        actor=actor,
+        months=0,
+        skip_synced=True,
+        recheck_recent=2,
+        directions=("input",),
+        delay_seconds=0,
+        dry_run=False,
+        trigger="scheduled_cli",
+        include_unopened_months=False,
+        use_bulk_range_read=True,
+        entry_lookback_days=0,
+    )
+    assert scanned_runs == [["2026-11", "2026-12"]]
+
+
+def test_late_entry_lookback_truncation_is_preserved_in_summary_and_audit(monkeypatch):
+    monkeypatch.setattr(
+        mod.lemon_read,
+        "read_finance",
+        lambda ent: [{"id": 60, "year": 2026, "month": 12}],
+    )
+    monkeypatch.setattr(
+        mod.lemon_read,
+        "read_recently_entered_invoice_headers",
+        lambda ent, d, es, ee, **kw: (
+            [{"发票号码": "DEC-1", "开票日期": "2026-12-18", "录入日期": "2026-12-20"}],
+            d == "input",
+        ),
+    )
+    monkeypatch.setattr(mod, "_truncated_attempts", lambda db, entity_id, ym, direction: 0)
+    monkeypatch.setattr(
+        mod.cloud_invoice_import,
+        "preview_periods_bulk",
+        lambda db, entity, direction, span: {
+            mod._period_ym(p): {
+                "summary": {"total": 0, "new": 0, "duplicate": 0, "mismatch": 0, "review": 0},
+                "items": [],
+                "truncated": False,
+            }
+            for p in span
+        },
+    )
+    audit_snapshots = []
+    monkeypatch.setattr(
+        mod,
+        "write_audit_log",
+        lambda db, **kwargs: audit_snapshots.append(kwargs.get("after_snapshot")),
+    )
+
+    class FakeDB:
+        def execute(self, stmt):
+            class _Res:
+                def all(self):
+                    return []
+
+            return _Res()
+
+        def add(self, row):
+            pass
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+    out = mod.sync_recent_periods(
+        db=FakeDB(),
+        storage=None,
+        entity=SimpleNamespace(id=1, name="测试主体"),
+        actor=SimpleNamespace(id=2, username="tester", ip_address="127.0.0.1"),
+        months=0,
+        skip_synced=True,
+        recheck_recent=2,
+        directions=("input", "output"),
+        delay_seconds=0,
+        dry_run=False,
+        trigger="scheduled_cli",
+        include_unopened_months=False,
+        use_bulk_range_read=True,
+        entry_lookback_days=30,
+    )
+    assert out["late_entry_truncated"] is True
+    assert out["late_entry_truncated_directions"] == ["input"]
+    assert len(audit_snapshots) == 1
+    assert audit_snapshots[0]["late_entry_truncated"] is True
+    assert audit_snapshots[0]["late_entry_truncated_directions"] == ["input"]

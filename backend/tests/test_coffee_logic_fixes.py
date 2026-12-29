@@ -17,6 +17,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app.core.errors import AppError
 from app.modules.coffee.finance_recon_service import build_reconciliation_detail
+from app.modules.coffee.inventory_summary import inventory_activity, get_inventory_summary
 from app.modules.coffee.models import (
     CoffeePurchaseFinanceLink,
     FifoConsumption,
@@ -272,6 +273,13 @@ def test_sales_dispatch_reverse_and_redispatch_and_closed_period_notice():
     assert db.get(JournalEntry, rev.reversed_journal_entry_id).status == "posted"
     assert db.scalar(select(SalesDispatch).where(SalesDispatch.sales_order_id == 1)) is None
 
+    from app.modules.tax_integration.parallel_test import _active_outbound
+    august = (date(2026, 8, 1), date(2026, 8, 31))
+    assert _active_outbound(db, 1, *august) == (0, Decimal("0.00"))
+    # Only the other sale (two pieces) remains. A reversal is not an inbound purchase.
+    assert sum(Decimal(r["out_qty"]) for r in inventory_activity(db, 1)) == 2
+    assert get_inventory_summary(db, 1)["kpi"]["outbound_cost_amt"] == "30.00"
+
     # Serialized order after reversal is cleanly 'pending', not 'error'
     so_open_refreshed = db.get(SalesOrderLedger, 1)
     assert serialize_sales_orders(db, [so_open_refreshed])[0].dispatch_status == "pending"
@@ -283,6 +291,7 @@ def test_sales_dispatch_reverse_and_redispatch_and_closed_period_notice():
         actor,
     )
     assert res_again.dispatched_count == 1
+    assert _active_outbound(db, 1, *august) == (1, Decimal("60.00"))
     assert res_again.dispatches[0].journal_entry_id is not None
     assert res_again.dispatches[0].journal_entry_id != orig_je_id
     assert db.get(InventoryLot, 1).remaining_qty == Decimal("4.0000")
@@ -352,6 +361,24 @@ def _packaged_receipts(monkeypatch):
     return db, actor, gr_con, gr_fin
 
 
+def test_inventory_activity_includes_older_packaging_beyond_movement_page(monkeypatch):
+    db, actor, _, _ = _packaged_receipts(monkeypatch)
+    db.add_all([
+        InventoryMovement(
+            movement_no=f"EXTRA-{i}", entity_id=1, warehouse_id=1, item_id=202,
+            inventory_type="finished", movement_type="purchase_in", movement_date=date(2026, 9, 1),
+            qty_delta=Decimal("1"), total_cost=Decimal("20"), created_by=actor.id,
+        )
+        for i in range(501)
+    ])
+    db.flush()
+    activity = inventory_activity(db, 1)
+    assert sum(Decimal(row["packaging_cost"]) for row in activity) == 25
+    assert sum(Decimal(row["in_qty"]) for row in activity if row["item_id"] == 202) == 511
+    assert sum(Decimal(row["out_qty"]) for row in activity if row["item_id"] == 201) == 10
+    assert inventory_activity(db, 2) == []
+
+
 def test_correct_finished_quantity_and_packaging(monkeypatch):
     from app.modules.coffee.cost_correction import correct_purchase_cost
     from app.modules.coffee.schemas import ReceiptQuantityCorrection
@@ -406,6 +433,11 @@ def test_packaging_cost_tracking_and_consumable_correction_ignores_reversed_pack
     # 3. Return finished receipt to draft (creates pkg_rev:<id> reversal movement)
     return_direct_goods_receipt_to_draft(db, gr_fin.id, "先退回草稿以便修正耗材入库单", actor)
     assert get_direct_receipt_packaging(db, gr_fin.id).total_packaging_cost == "0.00"
+
+    activity = inventory_activity(db, 1)
+    assert sum(Decimal(r["packaging_cost"]) for r in activity) == 0
+    assert all(Decimal(r["out_qty"]) == 0 for r in activity if r["item_id"] == 201)
+    assert get_inventory_summary(db, 1)["kpi"]["outbound_cost_amt"] == "0.00"
 
     # Fix #4: Now consumable correction MUST succeed because the only later packaging_use was reversed!
     corrected = correct_posted_consumable_receipt(

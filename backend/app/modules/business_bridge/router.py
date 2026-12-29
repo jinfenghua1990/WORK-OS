@@ -117,8 +117,10 @@ def invoice(db, id, lock=False, *, check_archive=True):
 def version(db,id):
     return db.execute(select(revisions.c.version).where(revisions.c.invoice_id==id)).scalar_one_or_none() or 0
 
-def guard(db,inv,expected,*,allow_unopened=False,check_period_open=True,manual_metadata=False):
+def guard(db,inv,expected,*,allow_unopened=False,check_period_open=True,manual_metadata=False,owner_label_only=False):
     if version(db,inv.id)!=expected:fail("STALE_VERSION","数据已经更新，请刷新后重试")
+    if owner_label_only:
+        return  # Manual business attribution only. No automatic claims or changes to vouchers.
     if inv.tax_status=="void":fail("VOID","作废发票不能归属")
     if check_period_open:
         # Lock the period row before changing classification, and respect the original ledger guard.
@@ -573,7 +575,8 @@ def assign(invoice_id:int,p:Assign,db:Session=Depends(get_db),u:CurrentUser=Depe
 def replace_allocations(db, inv, p, u, *, match_purchase=True, manual=False):
     """All finance ownership entrypoints call this in their ONE transaction."""
     archived = _is_archived_invoice(db, inv)
-    guard(db,inv,p.version,check_period_open=not archived,manual_metadata=manual)
+    label_only = manual and (inv.tax_status == "void" or inv.journal_entry_id is not None)
+    guard(db,inv,p.version,check_period_open=not archived,manual_metadata=manual,owner_label_only=label_only)
     if not p.reason.strip():fail("REASON","请填写变更原因",422)
     data=[x.model_dump() for x in p.splits]
     if len({x.business_line_id for x in p.splits})!=len(p.splits):fail("DUPLICATE","每个业务线只能有一条分配",422)
@@ -615,14 +618,18 @@ def replace_allocations(db, inv, p, u, *, match_purchase=True, manual=False):
     if not archived:
         inv.business_line_id=mirror
     db.flush()
-    inherited=inherit_red_claims(db,inv,u)
+    inherited=[] if label_only else inherit_red_claims(db,inv,u)
     bump(db,inv.id,p.version)
     after_snapshot={"allocations":data,"reason":p.reason,"red_inherited_claims":inherited}
+    if label_only:
+        after_snapshot["owner_label_only"] = True
     if different_origin:
         after_snapshot["manual_red_override"] = True
     if archived:
         after_snapshot["archived_supplementary"]=True
     audit(db,u,"invoice.allocate",inv.id,{"allocations":old},after_snapshot)
+    if label_only:
+        return
     if match_purchase and not archived and new_coffee and inv.direction == "input" and not inv.is_red and inv.tax_status != "void":
         from app.core.finance_hooks import emit_finance_evidence
         emit_finance_evidence(

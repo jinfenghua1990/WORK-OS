@@ -74,41 +74,30 @@ export function RedInvoicePanel({ onNavigate }: { onNavigate: (path: string) => 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [rows, setRows] = useState<RedInvoiceRow[]>([]);
+  const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(15);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (targetPage = page, targetPageSize = pageSize) => {
     setLoading(true);
     setError("");
     try {
-      const pageSize = 100;
-      const first = await apiFetch<{ items?: RedInvoiceRow[]; total?: number }>(
-        `/api/v1/treasury/invoice-register/output?assignment=all&page=1&page_size=${pageSize}`,
+      const res = await apiFetch<{ items?: RedInvoiceRow[]; total?: number }>(
+        `/api/v1/treasury/invoice-register/output?assignment=all&is_red=true&page=${targetPage}&page_size=${targetPageSize}`,
       );
-      let allItems = first.items || [];
-      const total = first.total ?? allItems.length;
-      if (total > allItems.length) {
-        const totalPages = Math.min(10, Math.ceil(total / pageSize));
-        const extra = await Promise.all(
-          Array.from({ length: totalPages - 1 }, (_, i) =>
-            apiFetch<{ items?: RedInvoiceRow[] }>(
-              `/api/v1/treasury/invoice-register/output?assignment=all&page=${i + 2}&page_size=${pageSize}`,
-            ),
-          ),
-        );
-        for (const res of extra) {
-          allItems = allItems.concat(res.items || []);
-        }
-      }
-      setRows(allItems.filter((r) => r.is_red || Number(r.total_amount) < 0));
+      const items = res.items || [];
+      setRows(items);
+      setTotal(res.total ?? items.length);
     } catch (e) {
       setError(e instanceof Error ? e.message : "读取红字发票记录失败");
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [page, pageSize]);
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    void load(page, pageSize);
+  }, [load, page, pageSize]);
 
   return (
     <Card
@@ -116,7 +105,7 @@ export function RedInvoicePanel({ onNavigate }: { onNavigate: (path: string) => 
       title="红票管理（销项红字发票）"
       extra={
         <Space>
-          <Button size="small" onClick={() => void load()}>刷新</Button>
+          <Button size="small" onClick={() => void load(page, pageSize)}>刷新</Button>
           <Button
             size="small"
             danger
@@ -142,7 +131,22 @@ export function RedInvoicePanel({ onNavigate }: { onNavigate: (path: string) => 
         size="small"
         loading={loading}
         dataSource={rows}
-        pagination={{ pageSize: 15 }}
+        pagination={{
+          current: page,
+          pageSize,
+          total,
+          showSizeChanger: true,
+          pageSizeOptions: ["15", "30", "50", "100"],
+          showTotal: (n) => `共 ${n} 张`,
+          onChange: (nextPage, nextPageSize) => {
+            if (nextPageSize !== pageSize) {
+              setPageSize(nextPageSize);
+              setPage(1);
+            } else {
+              setPage(nextPage);
+            }
+          },
+        }}
         locale={{ emptyText: "当前销项台账暂无红字发票" }}
         columns={[
           { title: "开票日期", dataIndex: "issue_date", width: 110 },

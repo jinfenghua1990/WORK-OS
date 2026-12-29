@@ -113,3 +113,57 @@ def test_archived_invoice_rejects_cross_direction_processing():
             batch_type="invoice_output",actor=actor)
     assert exc.value.code=="EVIDENCE_DIRECTION_CONFLICT"
     db.execute.assert_not_called()
+
+
+def test_register_is_red_filter_applied():
+    db = Mock()
+    db.execute.side_effect = [
+        mock_result(one=(6, 5)),
+        mock_result(rows=[]),
+    ]
+    with client_for(["finance_clerk"], db) as c:
+        res = c.get("/api/v1/treasury/invoice-register/output", params={"is_red": "true", "page": 1, "page_size": 15})
+    assert res.status_code == 200, res.text
+    assert res.json() == {"items": [], "total": 6, "scope_total": 6, "unassigned": 1, "page": 1, "page_size": 15}
+    for call in db.execute.call_args_list:
+        sql = str(call.args[0].compile(dialect=postgresql.dialect()))
+        assert "invoices.is_red IS true" in sql
+
+
+def test_register_subject_state_linked_voucher_includes_snapshot_backfill(monkeypatch):
+    import importlib
+    from types import SimpleNamespace
+
+    treasury_router = importlib.import_module("app.modules.treasury.router")
+    db = Mock()
+    fake_unlinked = SimpleNamespace(id=77, entity_id=1, period_ym="2025-10", journal_entry_id=None)
+    db.scalars.return_value.all.return_value = [fake_unlinked]
+    monkeypatch.setattr(treasury_router, "_snapshot_linked_journal_ids", lambda _db, cands: {77} if cands else set())
+    db.execute.side_effect = [
+        mock_result(one=(2, 2)),
+        mock_result(rows=[]),
+    ]
+    with client_for(["finance_clerk"], db) as c:
+        res = c.get("/api/v1/treasury/invoice-register/input", params={"subject_state": "关联凭证"})
+    assert res.status_code == 200, res.text
+    compiled = db.execute.call_args_list[0].args[0].compile(dialect=postgresql.dialect())
+    sql = str(compiled)
+    assert "invoices.journal_entry_id IS NOT NULL OR invoices.id IN" in sql
+    assert any(v == 77 or v == [77] or v == (77,) for v in compiled.params.values())
+
+
+@pytest.mark.parametrize("direction", ["input", "output"])
+def test_list_invoices_supports_offset(direction, monkeypatch):
+    from app.modules.treasury import service
+
+    db = Mock()
+    db.execute.return_value = mock_result(rows=[])
+    monkeypatch.setattr(service, "serialize_invoices", lambda _db, rows: [])
+    with client_for(["finance_clerk"], db) as c:
+        res = c.get(f"/api/v1/treasury/invoices/{direction}", params={"entity_id": 1, "limit": 50, "offset": 100})
+    assert res.status_code == 200, res.text
+    assert res.json() == []
+    compiled = db.execute.call_args_list[0].args[0].compile(dialect=postgresql.dialect())
+    sql = str(compiled)
+    assert "LIMIT" in sql and "OFFSET" in sql
+    assert 50 in compiled.params.values() and 100 in compiled.params.values()

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from io import BytesIO
+from types import SimpleNamespace
 import secrets
 
 from openpyxl import load_workbook
@@ -51,6 +52,11 @@ def test_accountant_pack_overview_export_and_mail(stage2_client, tmp_path, monke
     assert fail_send.status_code == 400
     assert fail_send.json()["code"] == "SMTP_NOT_CONFIGURED"
 
+    # Keep the fake SMTP test independent of local DNS and proxy settings.
+    monkeypatch.setattr(pack_service, "socket", SimpleNamespace(
+        IPPROTO_TCP=pack_service.socket.IPPROTO_TCP,
+        getaddrinfo=lambda host, port, proto: [(None, None, proto, "", ("1.1.1.1", 0))],
+    ))
     # Save SMTP config and verify masked response
     cfg_res = client.put(
         "/api/v1/accountant-pack/mail-config",

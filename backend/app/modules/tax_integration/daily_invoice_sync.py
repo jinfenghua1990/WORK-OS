@@ -298,21 +298,45 @@ def sync_recent_periods(
     latest_cloud_issue_date: str | None = None
     latest_cloud_entry_date: str | None = None
     late_entry_backfill_yms: list[str] = []
+    late_entry_truncated = False
+    late_entry_truncated_directions: list[str] = []
     uncredited_input_count: int | None = None
 
     synced_yms: set[str] | None = None
     if (((eff_end_ym and not eff_start_ym and not has_exact_dates) or (months <= 0 and skip_synced)) and db is not None):
-        # Consider a period already synced only when every requested direction completed in full.
-        done_rows = db.execute(
-            select(TaxSyncJob.period_ym, TaxSyncJob.direction).where(
+        # Consider a period already synced only when every requested direction's latest
+        # effective job status is "completed". Any newer needs_review / partial /
+        # truncated / failed / manual_required status supersedes an earlier completion
+        # so unresolved items keep being re-checked automatically.
+        job_rows = db.execute(
+            select(TaxSyncJob.period_ym, TaxSyncJob.direction, TaxSyncJob.status)
+            .where(
                 TaxSyncJob.entity_id == entity.id,
-                TaxSyncJob.status == "completed",
                 TaxSyncJob.direction.in_(directions),
+                TaxSyncJob.status.notin_(("dry_run", "mock_completed")),
             )
+            .order_by(TaxSyncJob.id.asc())
         ).all()
+        latest_status: dict[tuple[str, str], str] = {}
+        ever_completed: set[tuple[str, str]] = set()
+        for row in job_rows:
+            if len(row) >= 3:
+                ym_val, dir_val, st_val = row[0], row[1], row[2]
+            else:
+                # Backward compatibility for lightweight test stubs returning (period_ym, direction).
+                ym_val, dir_val, st_val = row[0], row[1], "completed"
+            if st_val == "completed":
+                ever_completed.add((ym_val, dir_val))
+                latest_status[(ym_val, dir_val)] = st_val
+            elif st_val == "range_completed":
+                if (ym_val, dir_val) not in ever_completed:
+                    latest_status[(ym_val, dir_val)] = st_val
+            else:
+                latest_status[(ym_val, dir_val)] = st_val
         by_ym: dict[str, set[str]] = {}
-        for ym_val, dir_val in done_rows:
-            by_ym.setdefault(ym_val, set()).add(dir_val)
+        for (ym_val, dir_val), st_val in latest_status.items():
+            if st_val == "completed":
+                by_ym.setdefault(ym_val, set()).add(dir_val)
         needed = set(directions)
         synced_yms = {ym_val for ym_val, dirs in by_ym.items() if needed.issubset(dirs)}
 
@@ -333,7 +357,7 @@ def sync_recent_periods(
                     )
                     or 0
                 )
-                if local_cnt == 0 and any(dir_val == d for _, dir_val in done_rows):
+                if local_cnt == 0 and any(dir_val == d for _, dir_val in ever_completed):
                     logger.info(
                         "Entity %s has 0 local ningmengyun_acc %s invoices despite prior sync marks; forcing full baseline backfill",
                         entity.id,
@@ -361,7 +385,7 @@ def sync_recent_periods(
         discovered_yms: set[str] = set()
         for d in directions:
             try:
-                recent_headers, _ = _call_with_backoff(
+                recent_headers, recent_truncated = _call_with_backoff(
                     lambda d=d: lemon_read.read_recently_entered_invoice_headers(
                         entity,
                         d,
@@ -373,6 +397,15 @@ def sync_recent_periods(
             except Exception as exc:
                 logger.warning("Late-entry lookback scan failed for %s (%s); continuing with standard periods", d, exc)
                 continue
+            if recent_truncated:
+                late_entry_truncated = True
+                late_entry_truncated_directions.append(d)
+                logger.warning(
+                    "Late-entry lookback scan truncated for %s (%s..%s); older late-collected invoices may require range or force_all sync",
+                    d,
+                    entry_start,
+                    entry_end,
+                )
             for h in recent_headers:
                 if not isinstance(h, dict):
                     continue
@@ -448,6 +481,8 @@ def sync_recent_periods(
         "latest_cloud_issue_date": latest_cloud_issue_date,
         "latest_cloud_entry_date": latest_cloud_entry_date,
         "late_entry_backfill_yms": late_entry_backfill_yms,
+        "late_entry_truncated": late_entry_truncated,
+        "late_entry_truncated_directions": late_entry_truncated_directions,
         "uncredited_input_count": uncredited_input_count,
         "total_cloud_periods": len(ordered_all),
         "next_after_ym": next_after_ym,
@@ -461,6 +496,7 @@ def sync_recent_periods(
         "failed_periods": 0,
         "truncated_periods": 0,
         "manual_periods": 0,
+        "needs_review_periods": 0,
         "attention_total": 0,
         "attention_truncated": False,
         "attention_items": attention_items,
@@ -590,11 +626,19 @@ def sync_recent_periods(
                 elif dry_run:
                     imported_n = len(new_items)
 
+                review_n = int(counts.get("review", 0))
+                mismatch_n = int(counts.get("mismatch", 0))
                 clipped = _is_period_clipped_by_dates(ym, start_date, end_date)
                 if dry_run:
                     status = "dry_run"
                 elif failed_n > 0:
                     status = "partial"
+                elif review_n > 0 or mismatch_n > 0:
+                    # Keep periods with unresolved review/mismatch items out of
+                    # "completed" so incremental sync keeps re-checking them
+                    # even after they age past `recheck_recent` months.
+                    status = "needs_review"
+                    summary["needs_review_periods"] += 1
                 elif clipped:
                     # Do not mark a date-clipped month as full "completed", so future
                     # incremental runs still sweep the remaining days of this month.
@@ -606,6 +650,8 @@ def sync_recent_periods(
                     # The provider page cap was hit, so part of the period was
                     # never read. Never record it as completed: the next run
                     # must retry it instead of treating it as already synced.
+                    if status == "needs_review":
+                        summary["needs_review_periods"] -= 1
                     status = "dry_run" if dry_run else "truncated"
                     summary["truncated_periods"] += 1
                     logger.warning(
@@ -693,10 +739,13 @@ def sync_recent_periods(
                 "failed_periods": summary["failed_periods"],
                 "truncated_periods": summary["truncated_periods"],
                 "manual_periods": summary["manual_periods"],
+                "needs_review_periods": summary["needs_review_periods"],
                 "latest_cloud_period_ym": summary["latest_cloud_period_ym"],
                 "latest_cloud_issue_date": summary["latest_cloud_issue_date"],
                 "latest_cloud_entry_date": summary["latest_cloud_entry_date"],
                 "late_entry_backfill_yms": summary["late_entry_backfill_yms"],
+                "late_entry_truncated": summary["late_entry_truncated"],
+                "late_entry_truncated_directions": summary["late_entry_truncated_directions"],
                 "uncredited_input_count": summary["uncredited_input_count"],
                 "attention_total": summary["attention_total"],
                 "attention_truncated": summary["attention_truncated"],
@@ -804,7 +853,11 @@ def main() -> int:
         # period that raised needs a human, not a silent green run. A period
         # already escalated to `manual_required` has been handed over, so it no
         # longer keeps every subsequent run red.
-        incomplete = result["failed_periods"] > 0 or result["truncated_periods"] > 0
+        incomplete = (
+            result["failed_periods"] > 0
+            or result["truncated_periods"] > 0
+            or bool(result.get("late_entry_truncated"))
+        )
         if result["manual_periods"] > 0:
             logger.error(
                 "Lemon sync escalated %s period(s) for manual completion; "

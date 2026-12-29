@@ -9,8 +9,8 @@ from app.core.errors import AppError
 from app.modules.foundation.service import write_audit_log
 from .models import Invoice
 
-_RE_CODE_NO = re.compile(r"对应正数发票代码\s*[:：]\s*(\d+)\s*号码\s*[:：]\s*(\d+)")
-_RE_DIGITAL_NO = re.compile(r"(?:被红冲蓝字(?:数电)?发?票号码|对应蓝字发票号码)\s*[:：]\s*(\d+)")
+_RE_CODE_NO = re.compile(r"对应正数发票代码\s*[:：]\s*(\d+)\s*[,，;；]?\s*(?:发票)?号码\s*[:：]\s*(\d+)")
+_RE_DIGITAL_NO = re.compile(r"(?:(?:被红冲|对应|原)蓝字(?:数电)?发?票号码|原蓝票号码)\s*[:：]\s*(\d+)")
 
 
 def extract_original_ref(remark: str | None) -> tuple[str | None, str | None]:

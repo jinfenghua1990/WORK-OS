@@ -5,7 +5,7 @@ import calendar
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, case, func, select
 from sqlalchemy.orm import Session
 
 from app.core.errors import AppError
@@ -48,6 +48,34 @@ def _period_bounds(period_ym: str | None) -> tuple[date | None, date | None]:
     return date(y, m, 1), date(y, m, calendar.monthrange(y, m)[1])
 
 
+def inbound_activity():
+    """A reversal reduces its original column, including returns of consumed packaging."""
+    return (InventoryMovement.qty_delta >= 0) != (InventoryMovement.movement_type == "reversal")
+
+
+def inventory_activity(db: Session, entity_id: int) -> list[dict]:
+    """Daily net quantities and packaging cost, independent of the movement list page size."""
+    mv = InventoryMovement
+    packaging_return = and_(mv.movement_type == "reversal", mv.source_type == "goods_receipt_reversal",
+                            mv.inventory_type == "consumable", mv.qty_delta > 0)
+    stmt = (
+        select(
+            mv.movement_date, mv.item_id,
+            func.sum(case((inbound_activity(), mv.qty_delta), else_=0)),
+            func.sum(case((inbound_activity(), 0), else_=-mv.qty_delta)),
+            func.sum(case(((mv.movement_type == "packaging_use") | packaging_return, mv.total_cost), else_=0)),
+        )
+        .where(mv.entity_id == entity_id)
+        .group_by(mv.movement_date, mv.item_id)
+        .order_by(mv.movement_date, mv.item_id)
+    )
+    return [
+        dict(movement_date=day.isoformat(), item_id=item, in_qty=str(in_qty),
+             out_qty=str(out_qty), packaging_cost=str(pkg))
+        for day, item, in_qty, out_qty, pkg in db.execute(stmt)
+    ]
+
+
 def get_inventory_summary(
     db: Session,
     entity_id: int | None = None,
@@ -55,12 +83,11 @@ def get_inventory_summary(
 ) -> dict:
     start, end = _period_bounds(period_ym)
 
-    stmt = select(InventoryMovement)
+    stmt = select(InventoryMovement, inbound_activity())
     if entity_id is not None:
         stmt = stmt.where(InventoryMovement.entity_id == entity_id)
     if end is not None:
         stmt = stmt.where(InventoryMovement.movement_date <= end)
-    movements = list(db.scalars(stmt))
 
     buckets: dict[str, dict[str, Decimal]] = {
         c: {
@@ -74,7 +101,7 @@ def get_inventory_summary(
         for c in CAT_ORDER
     }
 
-    for mv in movements:
+    for mv, is_inbound in db.execute(stmt):
         cat = mv.inventory_type if mv.inventory_type in buckets else "finished"
         b = buckets[cat]
         qty = mv.qty_delta or ZERO
@@ -85,13 +112,12 @@ def get_inventory_summary(
         if start is not None and mv.movement_date < start:
             b["open_qty"] += qty
             b["open_amt"] += signed_cost
+        elif is_inbound:
+            b["in_qty"] += qty
+            b["in_amt"] += signed_cost
         else:
-            if qty >= 0:
-                b["in_qty"] += qty
-                b["in_amt"] += cost_abs
-            else:
-                b["out_qty"] += abs(qty)
-                b["out_amt"] += cost_abs
+            b["out_qty"] -= qty
+            b["out_amt"] -= signed_cost
 
     rows = []
     tot = {k: ZERO for k in ("open_qty", "open_amt", "in_qty", "in_amt", "out_qty", "out_amt", "end_qty", "end_amt")}

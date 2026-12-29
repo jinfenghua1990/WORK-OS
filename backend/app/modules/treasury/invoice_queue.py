@@ -120,6 +120,8 @@ def process(job):
             extras: list[str] = []
             if res.get("late_entry_backfill_yms"):
                 extras.append("跨期补扫 " + ",".join(res["late_entry_backfill_yms"]))
+            if res.get("late_entry_truncated"):
+                extras.append("近30天跨期补扫超页截断，请按范围或全量补查")
             if res.get("uncredited_input_count"):
                 extras.append(f"云端暂不入账 {res['uncredited_input_count']} 张")
             if res.get("latest_cloud_issue_date"):

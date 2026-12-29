@@ -393,6 +393,13 @@ def cloud_invoice_sync_latest_report(
         "latest_cloud_issue_date": snap.get("latest_cloud_issue_date"),
         "latest_cloud_entry_date": snap.get("latest_cloud_entry_date"),
         "late_entry_backfill_yms": snap.get("late_entry_backfill_yms") if isinstance(snap.get("late_entry_backfill_yms"), list) else [],
+        "late_entry_truncated": bool(snap.get("late_entry_truncated")),
+        "late_entry_truncated_directions": (
+            snap.get("late_entry_truncated_directions")
+            if isinstance(snap.get("late_entry_truncated_directions"), list)
+            else []
+        ),
+        "needs_review_periods": int(snap.get("needs_review_periods") or 0),
         "uncredited_input_count": snap.get("uncredited_input_count"),
         "attention_total": attention_total,
         "attention_truncated": bool(snap.get("attention_truncated")),

@@ -71,7 +71,6 @@ export default function FinancialReconciliationPage({ path, onNavigate, embedded
     const needInvoices = view === root || view === root + "/invoices" || view === root + "/business";
     const needItems = view === root || view === root + "/receivables";
     const needTax = view === root || view === root + "/monthly";
-    const query = new URLSearchParams({ entity_id: String(entity), period_ym: month });
     async function load() {
       const [banks, input, output, items, tax] = await Promise.all([
         needBanks ? (async () => {
@@ -85,8 +84,8 @@ export default function FinancialReconciliationPage({ path, onNavigate, embedded
             summary: await l3Api.bankTxSummary({ entity_id: entity, bank_account_id: account.id, period_ym: month }),
           })));
         })() : Promise.resolve([] as BankCheck[]),
-        needInvoices ? read<InvoiceDTO[]>("/api/v1/treasury/invoices/input?" + query + "&limit=1000") : Promise.resolve([] as InvoiceDTO[]),
-        needInvoices ? read<InvoiceDTO[]>("/api/v1/treasury/invoices/output?" + query + "&limit=1000") : Promise.resolve([] as InvoiceDTO[]),
+        needInvoices ? l3Api.allInvoices("input", { entity_id: entity, period_ym: month }) : Promise.resolve([] as InvoiceDTO[]),
+        needInvoices ? l3Api.allInvoices("output", { entity_id: entity, period_ym: month }) : Promise.resolve([] as InvoiceDTO[]),
         needItems ? l2Api.subledgerItems({ entity_id: entity }) : Promise.resolve([] as SubledgerItemDTO[]),
         needTax ? l3Api.taxReconciliations(entity) : Promise.resolve([] as TaxReconPeriodDTO[]),
       ]);

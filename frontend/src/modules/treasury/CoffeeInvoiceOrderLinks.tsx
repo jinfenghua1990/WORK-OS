@@ -22,10 +22,10 @@ export function CoffeeInvoiceOrderLinks({ invoice, onClose, canRelease, onReleas
   const [releasing, setReleasing] = useState(false);
   const [releaseError, setReleaseError] = useState("");
   const release = async () => {
-    if (!releaseOrder || !reason.trim() || releasing) return;
+    if (!releaseOrder || releasing) return;
     setReleasing(true); setReleaseError("");
     try {
-      await coffeeReceiptApi.releaseFinanceLink(releaseOrder.source_id, releaseOrder.link_id, reason.trim());
+      await coffeeReceiptApi.releaseFinanceLink(releaseOrder.source_id, releaseOrder.link_id, reason.trim() || "手动取消发票与采购订单关联");
       setReleaseOrder(null); setReason(""); onReleased(); onClose();
     } catch (error) { setReleaseError(error instanceof Error ? error.message : "取消关联失败"); }
     finally { setReleasing(false); }
@@ -54,10 +54,10 @@ export function CoffeeInvoiceOrderLinks({ invoice, onClose, canRelease, onReleas
       { title: "关联状态", dataIndex: "status", width: 100, render: (v: string) => <Tag color={v === "active" ? "green" : "orange"}>{v === "active" ? "已关联" : "待确认"}</Tag> },
       ...(canRelease ? [{ title: "操作", width: 100, render: (_: unknown, row: OrderLink) => <Button type="link" danger size="small" onClick={() => { setReleaseOrder(row); setReason(""); setReleaseError(""); }}>取消关联</Button> }] : []),
     ]} />
-    <Modal open={!!releaseOrder} title="取消发票与采购订单关联" onCancel={() => !releasing && setReleaseOrder(null)} onOk={() => void release()} confirmLoading={releasing} okText="确认取消关联" cancelText="返回" okButtonProps={{ danger: true, disabled: !reason.trim() }}>
+    <Modal open={!!releaseOrder} title="取消发票与采购订单关联" onCancel={() => !releasing && setReleaseOrder(null)} onOk={() => void release()} confirmLoading={releasing} okText="确认取消关联" cancelText="返回" okButtonProps={{ danger: true }}>
       <p>仅解除此发票与所选订单的关联，保留发票原件。已关联过账凭证的发票须先按财务流程处理。</p>
       {releaseError && <Alert type="error" showIcon message={releaseError} />}
-      <Input.TextArea rows={3} value={reason} onChange={e => setReason(e.target.value)} placeholder="填写取消原因（记录审计日志）" />
+      <Input.TextArea rows={3} value={reason} onChange={e => setReason(e.target.value)} placeholder="取消原因（选填）" />
     </Modal>
     {orders.length > 0 && <div style={{ marginTop: 14 }}>
       <strong>订单付款及垫付记录</strong>

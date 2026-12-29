@@ -650,48 +650,81 @@ def _filter_red_blue_pairs(
     skipped_invoices: list[dict[str, Any]],
     warnings: list[str],
 ) -> list[dict[str, Any]]:
-    """Net off same-period blue+red invoice pairs with identical counterparty and opposite total."""
+    """Resolve the register's original invoice first, even when a replacement has the same price."""
+    from app.modules.treasury.invoice_anomalies import extract_original_ref
+
     netted_ids: set[int] = set()
     reds = [r for r in rows if r["is_red"] or _dec(r["total_amount"]) < ZERO]
-    blues = [r for r in rows if not r["is_red"] and _dec(r["total_amount"]) > ZERO]
+    blues = {r["id"]: r for r in rows if not r["is_red"] and _dec(r["total_amount"]) > ZERO}
+    by_number = {b["invoice_no"]: b for b in blues.values()}
+    groups = defaultdict(list)
+    unreferenced = []
+
+    def party(row):
+        return str(row["counterparty_name"] or "").strip()
+
+    def offsets(blue, group):
+        return all(_dec(blue[k]) + sum((_dec(r[k]) for r in group), ZERO) == ZERO
+                   for k in ("total_amount", "amount_excl_tax", "tax_amount"))
+
     for red in reds:
-        red_tot = _dec(red["total_amount"])
-        red_cp = str(red["counterparty_name"] or "").strip()
-        match_blue = None
-        for b in blues:
-            if int(b["id"]) in netted_ids:
-                continue
-            if str(b["counterparty_name"] or "").strip() == red_cp and (_dec(b["total_amount"]) + red_tot) == ZERO:
-                match_blue = b
-                break
-        if match_blue:
-            netted_ids.add(int(red["id"]))
-            netted_ids.add(int(match_blue["id"]))
-            skipped_invoices.append(
-                {
-                    "reason": "same_period_red_blue_offset",
-                    "direction": direction_label,
-                    "invoice_ids": [int(match_blue["id"]), int(red["id"])],
-                    "counterparty": red_cp,
-                    "amount": _fmt(red_tot),
-                    "note": f"同月{direction_label}蓝红全额对冲，自动抵销不入账",
-                }
-            )
+        if red.get("original_invoice_id") is not None:
+            blue = blues.get(red["original_invoice_id"])
         else:
-            netted_ids.add(int(red["id"]))
-            skipped_invoices.append(
-                {
-                    "reason": "cross_period_red_unmatched",
-                    "direction": direction_label,
-                    "invoice_ids": [int(red["id"])],
-                    "counterparty": red_cp,
-                    "amount": _fmt(red_tot),
-                    "note": f"跨期{direction_label}红冲票（{red['invoice_no']}），备注：{str(red.get('remark') or '')[:60]}",
-                }
-            )
-            warnings.append(
-                f"发现跨期未匹配红字{direction_label}票 #{red['id']}（{red_cp}，{_fmt(red_tot)}），暂跳过当月入账，请人工核对原蓝票。"
-            )
+            code, number = extract_original_ref(red.get("remark"))
+            number = red.get("original_invoice_no") or number
+            if not number:
+                unreferenced.append(red)
+                continue
+            blue = by_number.get(number)
+            if blue and code and blue.get("invoice_code") != code:
+                continue
+        # An explicit original outside this preview must never consume a replacement.
+        if blue:
+            groups[blue["id"]].append(red)
+
+    # For older unlinked invoices, keep only unambiguous one-to-one matches.
+    candidates = defaultdict(list)
+    for red in unreferenced:
+        matches = [b for b in blues.values() if b["id"] not in groups
+                   and party(red) and party(b) == party(red)
+                   and b["currency_code"] == red["currency_code"]
+                   and b["issue_date"] <= red["issue_date"] and offsets(b, [red])]
+        if len(matches) == 1:
+            candidates[matches[0]["id"]].append(red)
+    for bid, group in candidates.items():
+        if len(group) == 1:
+            groups[bid] = group
+
+    for bid, group in groups.items():
+        blue = blues[bid]
+        if not offsets(blue, group) or any(r["currency_code"] != blue["currency_code"] for r in group):
+            continue
+        ids = [bid, *(r["id"] for r in group)]
+        netted_ids.update(ids)
+        skipped_invoices.append({
+            "reason": "same_period_red_blue_offset", "direction": direction_label,
+            "invoice_ids": ids, "counterparty": party(blue), "amount": _fmt(-_dec(blue["total_amount"])),
+            "note": f"同月{direction_label}蓝红全额对冲，自动抵销不入账",
+        })
+
+    for red in reds:
+        if red["id"] in netted_ids:
+            continue
+        netted_ids.add(red["id"])
+        label = f"{direction_label}红票 {red['invoice_no']}（{_fmt(_dec(red['total_amount']))} 元）"
+        if red.get("linked_blue_no") and red["linked_blue_date"].strftime("%Y-%m") != red["issue_date"].strftime("%Y-%m"):
+            note = f"{label} 已关联 {red['linked_blue_date']} 蓝票 {red['linked_blue_no']}，请核对跨期冲销。"
+        elif red.get("original_invoice_id"):
+            note = f"{label} 已关联原蓝票，请核对本月冲销金额和入账状态。"
+        else:
+            note = f"{label} 未能在本月全额对冲，请核对原蓝票。"
+        skipped_invoices.append({
+            "reason": "cross_period_red_unmatched", "direction": direction_label,
+            "invoice_ids": [red["id"]], "counterparty": party(red),
+            "amount": _fmt(_dec(red["total_amount"])), "note": note,
+        })
+        warnings.append(note)
     return [r for r in rows if int(r["id"]) not in netted_ids]
 
 
@@ -868,10 +901,12 @@ def _posted_pnl(db, entity_id, period, prefix):
     return db.execute(text("""
         SELECT a.code, l.business_line_id, l.project_id,
                SUM(l.base_debit - l.base_credit) AS net,
-               SUM(CASE WHEN j.source_type='sales_dispatch' AND a.code='5401'
+               SUM(CASE WHEN a.code='5401' AND
+                        (j.source_type='sales_dispatch' OR original.source_type='sales_dispatch')
                         THEN l.base_debit-l.base_credit ELSE 0 END) AS dispatched
         FROM journal_entries j JOIN journal_lines l ON l.entry_id=j.id
         JOIN accounts a ON a.id=l.account_id
+        LEFT JOIN journal_entries original ON original.id=j.reverses_entry_id AND original.entity_id=j.entity_id
         WHERE j.entity_id=:entity AND j.period_ym=:period
           AND j.status IN ('posted','reversed')
           AND NOT (j.status='posted' AND starts_with(COALESCE(j.idempotency_key,''),:prefix))
@@ -1023,6 +1058,8 @@ def preview_monthly_bookkeep(
         text(
             f"""
             SELECT i.id, i.direction, i.invoice_no, i.invoice_type, i.is_red, i.issue_date,
+                   i.original_invoice_id, i.original_invoice_no, i.invoice_code, i.currency_code,
+                   blue.invoice_no AS linked_blue_no, blue.issue_date AS linked_blue_date,
                    i.counterparty_name, i.amount_excl_tax, i.tax_amount, i.total_amount, i.remark,
                    i.tax_status,
                    {acc_select}
@@ -1044,6 +1081,7 @@ def preview_monthly_bookkeep(
                        WHERE a.invoice_id=i.id AND a.active
                    ), '[]'::jsonb) AS allocation_rows
             FROM invoices i
+            LEFT JOIN invoices blue ON blue.id = i.original_invoice_id AND blue.entity_id = i.entity_id
             WHERE i.entity_id = :entity_id
               AND i.tax_status IS DISTINCT FROM 'void'
               AND NOT EXISTS (
@@ -1197,10 +1235,10 @@ def preview_monthly_bookkeep(
         _add_issue(
             "cross_period_red",
             "blocker",
-            "进项发票",
-            f"存在 {len(cross_reds)} 张跨期红字发票待人工核销",
+            "红字发票",
+            f"存在 {len(cross_reds)} 张红票未能在本月全额对冲",
             len(cross_reds),
-            "；".join(f"{x['counterparty']}（{x['amount']}）" for x in cross_reds[:3]),
+            "；".join(red_warnings[:3]),
             "/yct/invoices?tab=anomalies",
             "前往核销",
             amount=sum((abs(_dec(x["amount"])) for x in cross_reds), ZERO),

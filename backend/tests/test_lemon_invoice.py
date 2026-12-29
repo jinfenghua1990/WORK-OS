@@ -425,6 +425,24 @@ class LemonInvoiceTests(unittest.TestCase):
             with patch.object(lemon_invoice, "os", SimpleNamespace(name="nt")), patch.object(lemon_invoice.sys, "executable", str(pyw)):
                 self.assertEqual(lemon_invoice._cli_python_executable(), str(py))
 
+    def test_dashboard_summary_defaults_to_asia_shanghai_today(self):
+        from datetime import datetime, timezone
+
+        # 2026-12-31 18:00 UTC == 2027-01-01 02:00 Asia/Shanghai
+        class FakeDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                base = datetime(2026, 12, 31, 18, 0, 0, tzinfo=timezone.utc)
+                return base.astimezone(tz) if tz is not None else base.replace(tzinfo=None)
+
+        db = MagicMock()
+        db.execute.return_value.scalars.return_value.all.return_value = []
+        with patch.object(lemon_invoice, "datetime", FakeDatetime):
+            res = lemon_invoice.get_dashboard_summary(db, entity_id=1, scope="month")
+        self.assertEqual(res["date_from"], "2027-01-01")
+        self.assertEqual(res["date_to"], "2027-01-31")
+        self.assertEqual(res["trend"][-1]["period_ym"], "2027-01")
+
 
 if __name__ == "__main__":
     unittest.main()

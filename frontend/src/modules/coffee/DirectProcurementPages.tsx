@@ -729,11 +729,11 @@ export function CoffeePurchaseReceiptsPage({
   };
 
   const handleReverse = async () => {
-    if (actionBusyRef.current || !revTarget || !revReason.trim()) return;
+    if (actionBusyRef.current || !revTarget) return;
     actionBusyRef.current = true;
     setActionBusy(true);
     try {
-      const res = await coffeeReceiptApi.reverseDirectReceipt(revTarget.id, revReason.trim());
+      const res = await coffeeReceiptApi.reverseDirectReceipt(revTarget.id, revReason.trim() || (revTarget.status === "reversed" ? "手动恢复入库草稿" : "手动冲销采购入库"));
       onNotify(`入库单 ${res.receipt_no} 已退回草稿`);
       setRevTarget(null);
       setRevReason("");
@@ -850,16 +850,16 @@ export function CoffeePurchaseReceiptsPage({
   };
 
   const submitReleaseLink = async () => {
-    if (actionBusyRef.current || !detailRow?.purchase_source_id || !relLinkId || !relReason.trim()) return;
+    if (actionBusyRef.current || !detailRow?.purchase_source_id || !relLinkId) return;
     actionBusyRef.current = true;
     setActionBusy(true);
     try {
-      await coffeeReceiptApi.releaseFinanceLink(detailRow.purchase_source_id, relLinkId, relReason.trim());
+      await coffeeReceiptApi.releaseFinanceLink(detailRow.purchase_source_id, relLinkId, relReason.trim() || "采购单手动解除财务关联");
       setRelLinkId(null);
       setRelReason("");
       await openDetail(detailRow);
       await loadList();
-      onNotify("已解除关联并记录审计原因");
+      onNotify("已解除关联");
     } catch (e) {
       onNotify(e instanceof Error ? e.message : "解除关联失败");
     } finally {
@@ -2090,10 +2090,10 @@ export function CoffeePurchaseReceiptsPage({
         onCancel={() => !actionBusy && setRevTarget(null)}
         onOk={() => void handleReverse()}
         confirmLoading={actionBusy}
-        okButtonProps={{ danger: true, disabled: !revReason.trim() }}
+        okButtonProps={{ danger: true }}
       >
         <Alert type="warning" showIcon message={revTarget?.status === "reversed" ? "仅恢复草稿，不重复冲销或增加库存。核对后可重新确认入库。" : "冲销后采购入库单退回草稿，保留单据和关联耗材出库历史，并生成反向库存流水。原批次已被领用时会阻止冲销。"} style={{ marginBottom: 10 }} />
-        <Input.TextArea rows={3} placeholder="请输入操作原因（必填）" value={revReason} onChange={(e) => setRevReason(e.target.value)} />
+        <Input.TextArea rows={3} placeholder="操作原因（选填）" value={revReason} onChange={(e) => setRevReason(e.target.value)} />
       </Modal>
 
       {/* 关联现有财务记录 Modal */}
@@ -2150,17 +2150,17 @@ export function CoffeePurchaseReceiptsPage({
       </Modal>
 
       <Modal open={!!reviewLink} title="核对异常单据" okText="确认关联留档"
-        okButtonProps={{ disabled: !reviewReason.trim() }} confirmLoading={actionBusy}
+        confirmLoading={actionBusy}
         onCancel={() => setReviewLink(null)}
-        onOk={() => reviewLink && void linkCandidate(reviewLink, reviewReason.trim())}>
+        onOk={() => reviewLink && void linkCandidate(reviewLink, reviewReason.trim() || "异常单据手动关联留档")}>
         {reviewLink && <Alert type="warning" showIcon message={warningFor(reviewLink)}
           description={`${reviewLink.doc_no} · 单据金额 ¥${reviewLink.amount} · 本次核销 ¥0.00。保留关联记录，不改变付款、库存和凭证。`} />}
         {reviewLink?.link_kind === "bank_tx" && reviewLink.live_status === "ignored" &&
-          <Button disabled={!reviewReason.trim() || actionBusy} onClick={() => void linkCandidate(reviewLink, reviewReason.trim(), true)}>
+          <Button disabled={actionBusy} onClick={() => void linkCandidate(reviewLink, reviewReason.trim() || "手动取消忽略并关联留档", true)}>
             取消忽略并留档，流水退回待认领
           </Button>}
         <Input.TextArea maxLength={350} value={reviewReason} onChange={e => setReviewReason(e.target.value)}
-          placeholder="请填写保留关联的原因" style={{ marginTop: 12 }} />
+          placeholder="关联原因（选填）" style={{ marginTop: 12 }} />
       </Modal>
       {/* 解除关联原因 Modal */}
       <Modal
@@ -2169,9 +2169,9 @@ export function CoffeePurchaseReceiptsPage({
         onCancel={() => !actionBusy && setRelLinkId(null)}
         onOk={() => void submitReleaseLink()}
         confirmLoading={actionBusy}
-        okButtonProps={{ danger: true, disabled: !relReason.trim() }}
+        okButtonProps={{ danger: true }}
       >
-        <Input.TextArea rows={3} placeholder="请输入解除关联原因（必填，将记录审计日志）" value={relReason} onChange={(e) => setRelReason(e.target.value)} />
+        <Input.TextArea rows={3} placeholder="解除关联原因（选填）" value={relReason} onChange={(e) => setRelReason(e.target.value)} />
       </Modal>
     </div>
   );

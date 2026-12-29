@@ -230,6 +230,17 @@ def get_monthly_overview(db: Session, entity_id: int, year: int, month: int) -> 
     ).mappings().all()
 
     # 3. 销售出库按实际流水及对应出库单归月；不把孤立流水作为报税依据。
+    # A new dispatch may reuse the order, warehouse and date. Exclude the
+    # cancelled movement itself before checking for a matching dispatch.
+    active_outbound_sql = """
+        im.movement_type <> 'reversal'
+        AND NOT EXISTS (
+            SELECT 1 FROM inventory_movements rev
+            WHERE rev.entity_id = im.entity_id AND rev.movement_type = 'reversal'
+              AND rev.idempotency_key IN ('sd_rev:' || CAST(im.id AS text),
+                                          'pkg_rev:' || CAST(im.id AS text))
+        )
+    """
     verified_dispatch_sql = """
         EXISTS (SELECT 1 FROM sales_dispatches sd
                 WHERE sd.entity_id = im.entity_id
@@ -242,6 +253,7 @@ def get_monthly_overview(db: Session, entity_id: int, year: int, month: int) -> 
         WHERE im.entity_id = :eid AND im.movement_date >= :start_date
           AND im.movement_date < :end_date AND im.movement_type = 'outbound'
           AND im.source_type = 'sales_order' AND im.qty_delta < 0
+          AND {active_outbound_sql}
           AND NOT {verified_dispatch_sql}
     """), {"eid": entity_id, "start_date": start_date, "end_date": end_date}).scalar_one()
     sku_outbound_rows = db.execute(
@@ -263,6 +275,7 @@ def get_monthly_overview(db: Session, entity_id: int, year: int, month: int) -> 
               AND im.source_type = 'sales_order'
               AND im.source_id IS NOT NULL
               AND im.qty_delta < 0
+              AND {active_outbound_sql}
               AND {verified_dispatch_sql}
             GROUP BY 1
             ORDER BY sum(-im.qty_delta) DESC, 1
@@ -316,6 +329,7 @@ def get_monthly_overview(db: Session, entity_id: int, year: int, month: int) -> 
               AND im.movement_date >= :start_date
               AND im.movement_date < :end_date
               AND im.qty_delta < 0
+              AND {active_outbound_sql}
               AND (im.source_type IS DISTINCT FROM 'sales_order' OR {verified_dispatch_sql})
             ORDER BY im.movement_date ASC, im.id ASC
             """

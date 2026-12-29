@@ -9,8 +9,8 @@ import calendar
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
 
-from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy import String, cast, func, select
+from sqlalchemy.orm import Session, aliased
 
 from app.core.errors import AppError
 from app.modules.coffee.models import GoodsReceipt, GoodsReceiptLine, InventoryMovement, SalesOrderLedger
@@ -97,6 +97,29 @@ def _try_lemon_snapshot(entity, period_ym: str) -> dict:
         return {"status": "unavailable", "message": "柠檬云只读对照暂不可用（本机未登录或网络受限）"}
 
 
+def _active_outbound(db: Session, eid: int, start: date, end: date) -> tuple[int, Decimal]:
+    reversal = aliased(InventoryMovement)
+    outbound_row = db.execute(
+        select(
+            func.count(InventoryMovement.id),
+            func.coalesce(func.sum(func.abs(InventoryMovement.total_cost)), 0),
+        ).where(
+            InventoryMovement.entity_id == eid,
+            InventoryMovement.movement_date >= start,
+            InventoryMovement.movement_date <= end,
+            InventoryMovement.movement_type == "outbound",
+            ~select(reversal.id).where(
+                reversal.entity_id == InventoryMovement.entity_id,
+                reversal.movement_type == "reversal",
+                reversal.idempotency_key == "sd_rev:" + cast(InventoryMovement.id, String),
+            ).exists(),
+        )
+    ).one()
+    outbound_count = int(outbound_row[0] or 0)
+    outbound_cost = _q2(Decimal(str(outbound_row[1] or 0)))
+    return outbound_count, outbound_cost
+
+
 def run_parallel_test(db: Session, entity, period_ym: str) -> dict:
     period = period_ym.strip()
     start, end = _period_bounds(period)
@@ -118,19 +141,7 @@ def run_parallel_test(db: Session, entity, period_ym: str) -> dict:
     sales_total = _q2(Decimal(str(sales_row[1] or 0)))
 
     # 2. Actual outbound COGS (FIFO InventoryMovement.movement_type == 'outbound') + purchase receipt reference
-    outbound_row = db.execute(
-        select(
-            func.count(InventoryMovement.id),
-            func.coalesce(func.sum(func.abs(InventoryMovement.total_cost)), 0),
-        ).where(
-            InventoryMovement.entity_id == eid,
-            InventoryMovement.movement_date >= start,
-            InventoryMovement.movement_date <= end,
-            InventoryMovement.movement_type == "outbound",
-        )
-    ).one()
-    outbound_count = int(outbound_row[0] or 0)
-    outbound_cost = _q2(Decimal(str(outbound_row[1] or 0)))
+    outbound_count, outbound_cost = _active_outbound(db, eid, start, end)
 
     receipt_row = db.execute(
         select(

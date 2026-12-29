@@ -24,6 +24,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -37,6 +38,14 @@ from app.modules.treasury.models import Invoice
 from . import lemon_cloud_bootstrap, lemon_read
 
 CENT = Decimal("0.01")
+try:
+    _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+except ZoneInfoNotFoundError:
+    _SHANGHAI_TZ = timezone(timedelta(hours=8))
+
+
+def _shanghai_today() -> date:
+    return datetime.now(_SHANGHAI_TZ).date()
 
 # Official LemonCloud taxRateType enum (invoice-issue/input.md).
 # Type 12 is unknown/reserved and must never be used.
@@ -101,7 +110,7 @@ def _date_range_for_scope(
 ) -> tuple[date, date]:
     if date_from and date_to:
         return date.fromisoformat(date_from), date.fromisoformat(date_to)
-    ref = today or date.today()
+    ref = today or _shanghai_today()
     if scope == "year":
         return date(ref.year, 1, 1), date(ref.year, 12, 31)
     if scope == "quarter":
@@ -145,7 +154,7 @@ def get_dashboard_summary(
     date_to: str | None = None,
     today: date | None = None,
 ) -> dict[str, Any]:
-    ref = today or date.today()
+    ref = today or _shanghai_today()
     start, end = _date_range_for_scope(scope, date_from, date_to, ref)
 
     rows = db.execute(

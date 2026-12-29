@@ -16,6 +16,7 @@ from app.modules.foundation.models import Party, Uom
 from app.modules.foundation.service import write_audit_log
 
 from . import service as inventory
+from .inventory_summary import inbound_activity
 from .finance_recon_service import (
     build_reconciliation_detail,
     build_reconciliation_summaries_batch,
@@ -1723,10 +1724,10 @@ def get_inventory_balances(
             Item.uom_code,
             Item.safety_stock_qty,
             func.coalesce(
-                func.sum(case((InventoryMovement.qty_delta > 0, InventoryMovement.qty_delta), else_=0)), 0
+                func.sum(case((inbound_activity(), InventoryMovement.qty_delta), else_=0)), 0
             ).label("in_qty"),
             func.coalesce(
-                func.sum(case((InventoryMovement.qty_delta < 0, -InventoryMovement.qty_delta), else_=0)), 0
+                func.sum(case((inbound_activity(), 0), else_=-InventoryMovement.qty_delta)), 0
             ).label("out_qty"),
             func.coalesce(func.sum(InventoryMovement.qty_delta), 0).label("on_hand"),
         )

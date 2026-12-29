@@ -143,8 +143,11 @@ def restore_cloud_offsets(db, entity_id, direction, actor):
         Invoice.source_system == "ningmengyun_acc", Invoice.original_invoice_id.is_(None),
         Invoice.tax_status != "void").order_by(Invoice.id).with_for_update()).all()
     count = 0
-    for red in reds:
-        code, number = extract_original_ref(red.remark)
+    # Resolve explicit references before any same-amount heuristic, regardless of import order.
+    refs = [(red, *extract_original_ref(red.remark)) for red in reds]
+    refs.sort(key=lambda row: not (row[2] or row[0].original_invoice_no))
+    for red, code, parsed_number in refs:
+        number = parsed_number or red.original_invoice_no
         party = (red.counterparty_name or "").strip()
         if not party:
             continue
@@ -159,8 +162,8 @@ def restore_cloud_offsets(db, entity_id, direction, actor):
             if cand and (not code or code == cand.invoice_code) and cand.issue_date <= red.issue_date:
                 if (cand.counterparty_name or "").strip() == party and red.currency_code == cand.currency_code:
                     blue = cand
-                    reason = "柠檬云原备注明确指定原蓝票"
-        elif not red.original_invoice_no:
+                    reason = "柠檬云原备注明确指定原蓝票" if parsed_number else "按已记录的原蓝票号码关联"
+        else:
             earliest = red.issue_date - timedelta(days=183)
             candidates = db.scalars(
                 select(Invoice)

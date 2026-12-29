@@ -87,7 +87,7 @@ export function InvoiceProcessingPanel({direction="input",unified=false,initialR
   const selectedLine=lines.find(l=>l.id===line);
   const locked=!canWrite||!detail||!!register?.journal_entry_id||!!detail.journal_entry_id||detail.tax_status==="void"||detail.is_red||!!detail.archive_readonly;
   const archiveEdit=!!(canWrite&&detail?.archive_readonly&&detail.tax_status!=="void");
-  const ownerOnly=archiveEdit||!!(canWrite&&detail?.is_red&&detail.tax_status!=="void"&&!register?.journal_entry_id&&!detail.journal_entry_id);
+  const ownerOnly=!!(canWrite&&detail&&locked);
   const subjectLocked=locked&&!archiveEdit;
   const split=(detail?.allocations.length??0)>1;
   const suggestions=[detail?.item_summary, input?"采购包装材料":"商品销售",...(input?["ERP 软件服务费","平台服务费","会务项目差旅费","采购商品"]:["会务服务收入","平台合作收入"])].filter((s):s is string=>!!s);
@@ -143,8 +143,8 @@ export function InvoiceProcessingPanel({direction="input",unified=false,initialR
   async function save(next=false){
     if(!detail||busy||(locked&&!ownerOnly)||childBusy||creatingParty||draftMode||receipt)return;
     if(next&&edited.current){setError("供应商和摘要需随凭证草稿保存，请先完成制单或恢复原值");return;}
-    if(shares && (!reason.trim()||shares.some(x=>!x.business_line_id||!x.net.trim()||!x.tax.trim()))){
-      setError("请填写业务、未税金额、税额和调整原因");return;
+    if(shares && shares.some(x=>!x.business_line_id||!x.net.trim()||!x.tax.trim())){
+      setError("请填写业务、未税金额和税额");return;
     }
     setBusy(true);reset();
     let savedLine=false;
@@ -158,7 +158,7 @@ export function InvoiceProcessingPanel({direction="input",unified=false,initialR
       }else{
       if(shares||(changed&&line)){
         await apiFetch(base+id+"/allocations",{method:"PUT",body:JSON.stringify({version:detail.version,
-          reason:shares?reason.trim():"发票处理调整业务归属",splits:shares??[{business_line_id:line,net:detail.net,tax:detail.tax}]})});
+          reason:shares?(reason.trim()||(shares.length?"手动拆分业务归属":"手动撤回业务归属")):"发票处理调整业务归属",splits:shares??[{business_line_id:line,net:detail.net,tax:detail.tax}]})});
         savedLine=true;setShares(undefined);setReason("");
       }
       if(accountChanged&&!subjectLocked){
@@ -211,7 +211,7 @@ export function InvoiceProcessingPanel({direction="input",unified=false,initialR
   const actual=register?.booked_account_code?[register.booked_account_code,register.booked_account_name].join(" "):"";
   const linked=register?.journal_entry_id??detail.journal_entry_id;
   const posted=register?.journal_entry_status==="posted";
-  const status=linked?(posted?"已过账 · 只读":register?.journal_entry_status==="reversed"?"已冲销":"已关联凭证 · 只读"):hasHistory?"历史凭证待核对":detail.tax_status==="void"?"已作废":"未关联凭证";
+  const status=linked?(posted?"凭证已过账":register?.journal_entry_status==="reversed"?"已冲销":"已关联凭证"):hasHistory?"历史凭证待核对":detail.tax_status==="void"?"已作废":"未关联凭证";
   const choices=lines.filter(l=>l.is_active&&["coffee","exhibition","alsvid","shared"].includes(l.code)).map(l=>({value:l.id,label:l.name}));
   const selectable=accounts.filter(a=>a.is_active&&!parents.has(a.code)&&(!meeting||["expense","cost"].includes(a.category))&&(input?["expense","asset","cost"]:["revenue"]).includes(a.category)&&!/^100[12]/.test(a.code));
   const suggested=selectable.find(a=>a.code===register?.suggested_account_code);
@@ -230,18 +230,19 @@ export function InvoiceProcessingPanel({direction="input",unified=false,initialR
     </div>
     {unified&&<div className="desk-actions"><Tag color={detail.assignment_status==="assigned"?"green":"orange"}>{detail.assignment_status==="assigned"?"已归属":detail.allocations.length?"部分归属":"待归属"}</Tag>
       {meeting&&!posted&&<Tag color={current?.account_id?"green":"orange"}>{current?.account_id?"会议已认领":"会议待确认"}</Tag>}
-      {posted?<Tag color="green">科目见已过账凭证</Tag>:subjectLocked?<Tag>{detail.is_red?"红票科目只读":detail.tax_status==="void"?"作废发票 · 只读":"科目只读"}</Tag>:<Tag color={!account?"orange":accountChanged?"blue":"green"}>{!account?"科目待选择":accountChanged?"科目待保存":"科目已保存"}</Tag>}
+      {posted?<Tag color="green">科目见已过账凭证</Tag>:subjectLocked?<Tag>{detail.is_red?"红票科目只读":detail.tax_status==="void"?"作废票科目只读":"科目只读"}</Tag>:<Tag color={!account?"orange":accountChanged?"blue":"green"}>{!account?"科目待选择":accountChanged?"科目待保存":"科目已保存"}</Tag>}
       <Tag color={taxPending?"orange":"green"}>{taxPending?(posted?"抵扣认证待核实":"税务待确认"):detail.tax_status==="void"?"已作废":detail.tax_status==="verified_deductible"?"已确认可抵扣":detail.tax_status==="non_deductible"?"不可抵扣":"无需确认税额"}</Tag>
       {!linked&&<Tag>{hasHistory?"历史凭证待核对":"未关联凭证"}</Tag>}</div>}
     {error&&<Alert type="error" message={error} showIcon/>}{notice&&<Alert type="success" message={notice}/>}
-    {detail.archive_readonly&&<Alert type="info" message={archiveEdit?"柠檬云历史票 · 可调整业务归属和本系统科目标记，原账不变":"柠檬云历史票 · 只读"}/>}
+    {ownerOnly&&!archiveEdit&&(linked||detail.tax_status==="void")&&<Alert type="info" message="可调整业务归属，原凭证、税务状态和核销金额不变。"/>}
+    {detail.archive_readonly&&detail.tax_status!=="void"&&<Alert type="info" message={archiveEdit?"柠檬云历史票 · 可调整业务归属和本系统科目标记，原账不变":"柠檬云历史票 · 只读"}/>}
     {input&&locked&&<div className="desk-field">票面供应商　{detail.counterparty_name||"未提供"}</div>}
     {!!detail.original_lines?.length&&line&&!detail.original_lines.includes(line)&&<Alert type="warning" message={"原蓝票归属"+detail.original_lines.map(id=>lines.find(l=>l.id===id)?.name??id).join("、")+"，红票将按你的选择保存"}/>}
     {detail.is_red&&<Alert type="info" message={detail.original_invoice_no?(detail.original_invoice_id?"已关联原蓝票 ":"原备注指定蓝票，尚未关联 ")+detail.original_invoice_no:
       "待关联原蓝票"+(detail.blue_candidates?.length?" · 同销购方同额候选（待核实） "+detail.blue_candidates.join("、"):" · 暂无同额候选")}
       description={ownerOnly&&!detail.original_invoice_id?"可单独补录业务归属，保存不会改变红冲关系。":undefined}/>}
     <div className="desk-actions desk-section desk-section-business"><strong>业务归属与核算</strong>
-      {unified&&(!locked||archiveEdit)&&!shares&&!claims.length&&<Button size="small" disabled={busy||pendingChild} onClick={()=>{
+      {unified&&(!locked||ownerOnly)&&!shares&&!claims.length&&<Button size="small" disabled={busy||pendingChild} onClick={()=>{
         setReason("");reset();setShares(detail.allocations.length?detail.allocations.map(a=>({business_line_id:a.business_line_id,net:a.net,tax:a.tax})):[{business_line_id:line,net:detail.net,tax:detail.tax}]);
       }}>拆分 / 撤回归属</Button>}
       {allowPurchase&&!pendingChild&&<Button disabled={busy} size="small" onClick={onPurchase??(()=>setReceipt(true))}>匹配 / 新建入库单</Button>}
@@ -264,7 +265,7 @@ export function InvoiceProcessingPanel({direction="input",unified=false,initialR
         <div className="desk-actions"><Button size="small" onClick={()=>setShares([...shares,{net:"",tax:"0"}])}>新增分配行</Button>
           <Button size="small" danger onClick={()=>setShares([])}>撤回全部</Button>
           <Button size="small" onClick={()=>{setShares(undefined);reset()}}>取消拆分</Button></div>
-        <Input value={reason} onChange={e=>setReason(e.target.value)} placeholder="请填写分配或撤回原因"/>
+        <Input value={reason} onChange={e=>setReason(e.target.value)} placeholder="分配或撤回原因（选填）"/>
       </div>:<div className="desk-field">所属业务
         {(split||(locked&&!ownerOnly))?<strong>{detail.allocations.map(a=>(lines.find(l=>l.id===a.business_line_id)?.name||a.business_line_code)+(split?" ¥"+money(String(Number(a.net)+Number(a.tax))):"")).join("、")||detail.business_line_name||"未归属"}</strong>:<Select value={line} placeholder={detail.business_line_name||"选择所属业务"} disabled={(locked&&!ownerOnly)||busy||pendingChild||!!claims.length} onChange={v=>{
           setLine(v);setTarget(undefined);reset();
