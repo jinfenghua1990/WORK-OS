@@ -1,16 +1,72 @@
 import { useCallback, useEffect, useState } from "react";
 import { DeleteOutlined, PlusOutlined, SearchOutlined, TagsOutlined } from "@ant-design/icons";
-import { Alert, Button, Card, Input, message, Popconfirm, Select, Space, Table, Tag } from "antd";
+import { Alert, Button, Card, Empty, Input, message, Popconfirm, Select, Space, Table, Tag } from "antd";
 import { apiFetch } from "../../shared/api/client";
-import { l1Api } from "../../shared/api/l1";
+import { l1Api, type EntityItem } from "../../shared/api/l1";
 import { copyAndOpenLemonRedRush } from "../../shared/utils/quickInvoice";
 
-const ENTITY_ID = 1;
 const EXTRAS_STORAGE_KEY_PREFIX = "workos_lemon_invoice_extras_v2:";
 const LEGACY_EXTRAS_STORAGE_KEY = "workos_lemon_invoice_extras_v1";
 
 function extrasStorageKey(userId: number | string): string {
   return `${EXTRAS_STORAGE_KEY_PREFIX}${userId}`;
+}
+
+function useActiveEntity(preferredEntityId?: number) {
+  const [entities, setEntities] = useState<EntityItem[]>([]);
+  const [selectedEntityId, setSelectedEntityId] = useState<number | undefined>(
+    preferredEntityId && preferredEntityId > 0 ? preferredEntityId : undefined,
+  );
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [reloadNonce, setReloadNonce] = useState(0);
+
+  const reload = useCallback(() => {
+    setReloadNonce((n) => n + 1);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    setError("");
+    l1Api
+      .entities()
+      .then((rows) => {
+        if (!active) return;
+        const enabled = rows.filter((item) => item.is_active);
+        setEntities(enabled);
+        setSelectedEntityId((prev) => {
+          if (preferredEntityId && enabled.some((e) => e.id === preferredEntityId)) {
+            return preferredEntityId;
+          }
+          if (prev && enabled.some((e) => e.id === prev)) {
+            return prev;
+          }
+          return enabled[0]?.id;
+        });
+      })
+      .catch((e) => {
+        if (!active) return;
+        setEntities([]);
+        setSelectedEntityId(preferredEntityId && preferredEntityId > 0 ? preferredEntityId : undefined);
+        setError(e instanceof Error ? e.message : "读取启用经营主体失败");
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [preferredEntityId, reloadNonce]);
+
+  return {
+    entities,
+    entityId: selectedEntityId,
+    setEntityId: setSelectedEntityId,
+    loading,
+    error,
+    reload,
+  };
 }
 
 type RedInvoiceRow = {
@@ -62,13 +118,7 @@ type ExtraTemplate = {
   content: string;
 };
 
-const PRESET_ITEMS = [
-  { key: "1", itemName: "*会议展览服务*会议服务费", defaultRate: "6%", usage: "会务项目服务收入" },
-  { key: "2", itemName: "*现代服务*服务费", defaultRate: "6%", usage: "通用现代服务收入" },
-  { key: "3", itemName: "*饮料*咖啡", defaultRate: "13%", usage: "咖啡商品销售收入" },
-  { key: "4", itemName: "*软饮料*速溶咖啡", defaultRate: "13%", usage: "咖啡零售/电商销售" },
-  { key: "5", itemName: "*企业管理服务*咨询服务费", defaultRate: "6%", usage: "咨询与运营服务收入" },
-];
+type CatalogItem = { id: number; source_key: string; item_name: string; default_rate: string; tax_classification_code: string; tax_classification_short_name: string; usage: string };
 
 export function RedInvoicePanel({ onNavigate }: { onNavigate: (path: string) => void }) {
   const [loading, setLoading] = useState(false);
@@ -188,10 +238,12 @@ export function RedInvoicePanel({ onNavigate }: { onNavigate: (path: string) => 
 }
 
 export function CustomerInfoPanel({
+  entityId: preferredEntityId,
   liveReady,
   onUseCustomer,
   onNavigate,
 }: {
+  entityId?: number;
   liveReady: boolean;
   onUseCustomer: (
     name: string,
@@ -202,6 +254,7 @@ export function CustomerInfoPanel({
   ) => void;
   onNavigate: (path: string) => void;
 }) {
+  const { entityId } = useActiveEntity(preferredEntityId);
   const [keyword, setKeyword] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -234,9 +287,9 @@ export function CustomerInfoPanel({
     setLoading(true);
     setError("");
     try {
-      if (liveReady && kw) {
+      if (liveReady && kw && entityId) {
         const res = await apiFetch<{ items: BuyerCandidate[] }>(
-          `/api/v1/tax-integration/cloud-invoice/customers?entity_id=${ENTITY_ID}&keyword=${encodeURIComponent(kw)}`,
+          `/api/v1/tax-integration/cloud-invoice/customers?entity_id=${entityId}&keyword=${encodeURIComponent(kw)}`,
         );
         setItems(res.items || []);
       } else {
@@ -335,36 +388,85 @@ export function CustomerInfoPanel({
 }
 
 export function ItemCatalogPanel({
+  entityId: preferredEntityId,
   liveReady,
   onUseItem,
 }: {
+  entityId?: number;
   liveReady: boolean;
   onUseItem: (itemName: string, rateText: string) => void;
 }) {
+  const {
+    entities: activeEntities,
+    entityId,
+    setEntityId,
+    loading: entitiesLoading,
+    error: entitiesError,
+    reload: reloadEntities,
+  } = useActiveEntity(preferredEntityId);
   const [testName, setTestName] = useState("*会议展览服务*会议服务费");
   const [testRate, setTestRate] = useState("6%");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [result, setResult] = useState<TaxItemResult[]>([]);
+  const [catalog, setCatalog] = useState<CatalogItem[]>([]);
+  const [catalogLoading, setCatalogLoading] = useState(false);
+  const [catalogError, setCatalogError] = useState("");
+  const [catalogSyncNote, setCatalogSyncNote] = useState("");
 
-  const [catalog, setCatalog] = useState<string[][]>([]);
-  const [keyword, setKeyword] = useState("");
-  const fields = ["项目名称", "税率/征收率", "含税标志", "商品和服务分类简称", "商品和服务税收分类编码"];
-  const readCatalog = (text: string) => {
+  const [pastedCatalog, setPastedCatalog] = useState<string[][]>([]);
+  const [pasteKeyword, setPasteKeyword] = useState("");
+  const pasteFields = ["项目名称", "税率/征收率", "含税标志", "商品和服务分类简称", "商品和服务税收分类编码"];
+  const readPastedCatalog = (text: string) => {
     const [header, ...rows] = text.trimEnd().split(/\r?\n/).map(line => line.split("\t").map(cell => cell.trim()));
-    const indices = fields.map(field => header.indexOf(field));
+    const indices = pasteFields.map(field => header.indexOf(field));
     const items = rows.filter(row => row.some(Boolean)).map(row => indices.map(index => row[index] || ""));
     if (indices.includes(-1) || !items.length || items.some(([name, rate, included, , code]) =>
       !name || !rate || !["是", "否"].includes(included) || (code && !/^\d{19}$/.test(code)))) {
       message.error("请复制含表头的项目表，19 位税收分类编码请保留原始文本。");
       return;
     }
-    setCatalog(items);
-    setKeyword("");
+    setPastedCatalog(items);
+    setPasteKeyword("");
   };
+
+  const loadCatalog = useCallback(async () => {
+    if (entitiesLoading) return;
+    if (!entityId) {
+      setCatalog([]);
+      setCatalogSyncNote("");
+      setCatalogError(entitiesError || "当前没有可用的启用经营主体，请先在主数据中启用主体。");
+      return;
+    }
+    setCatalogLoading(true);
+    setCatalogError("");
+    setCatalogSyncNote("");
+    try {
+      const response = await apiFetch<{ items: CatalogItem[]; sync_note?: string }>(
+        `/api/v1/tax-integration/cloud-invoice/items?entity_id=${entityId}`,
+      );
+      setCatalog(response.items || []);
+      setCatalogSyncNote(response.sync_note || "");
+    } catch (e) {
+      setCatalog([]);
+      setCatalogSyncNote("");
+      setCatalogError(e instanceof Error ? e.message : "读取开票项目目录失败");
+    } finally {
+      setCatalogLoading(false);
+    }
+  }, [entitiesLoading, entitiesError, entityId]);
+
+  useEffect(() => {
+    void loadCatalog();
+  }, [loadCatalog]);
 
   const handleResolve = async () => {
     if (!testName.trim()) return;
+    if (!entityId) {
+      setResult([]);
+      setError(entitiesError || "当前没有可用的启用经营主体，无法验证税码。");
+      return;
+    }
     setLoading(true);
     setError("");
     try {
@@ -374,7 +476,7 @@ export function ItemCatalogPanel({
           {
             method: "POST",
             body: JSON.stringify({
-              entity_id: ENTITY_ID,
+              entity_id: entityId,
               rows: [{ item_name: testName.trim(), tax_rate_text: testRate }],
             }),
           },
@@ -392,42 +494,89 @@ export function ItemCatalogPanel({
     }
   };
 
+  const activeEntityName = activeEntities.find((e) => e.id === entityId)?.name;
+
   return (
     <Space direction="vertical" size="middle" style={{ display: "flex" }}>
-      <Card size="small" title={`云发票项目核对（${catalog.length} 条）`}>
-        <Space direction="vertical" style={{ display: "flex" }}>
-          <Alert type="info" showIcon message="尚未直连项目目录。从云发票导出后，复制含表头的 Excel 区域并粘贴到下方，仅供本页核对，刷新后清空。" />
-          <Input readOnly placeholder="在这里粘贴项目表" onPaste={event => {
-            event.preventDefault();
-            readCatalog(event.clipboardData.getData("text/plain"));
-          }} />
-          <Input allowClear placeholder="搜索项目、税率或编码" value={keyword} onChange={e => setKeyword(e.target.value)} />
-          <Table size="small" rowKey="id" pagination={{ pageSize: 20 }}
-            dataSource={catalog.map((cells, id) => ({ id, cells })).filter(row => row.cells.some(value => value.includes(keyword.trim())))}
-            columns={fields.map((title, index) => ({ title, dataIndex: ["cells", index] }))} />
-        </Space>
-      </Card>
-      <Card size="small" title="本地开票示例（非云端项目）">
-        <Table
-          rowKey="key"
+      <Card
+        size="small"
+        title={activeEntityName ? `开票项目目录（${activeEntityName}）` : "开票项目目录"}
+        extra={
+          <Space size={8}>
+            {activeEntities.length > 1 && (
+              <Select
+                size="small"
+                style={{ minWidth: 200 }}
+                value={entityId}
+                options={activeEntities.map((e) => ({ value: e.id, label: e.name }))}
+                onChange={setEntityId}
+              />
+            )}
+            <Button
+              size="small"
+              loading={catalogLoading || entitiesLoading}
+              onClick={() => {
+                if (!entityId) {
+                  reloadEntities();
+                } else {
+                  void loadCatalog();
+                }
+              }}
+            >
+              刷新
+            </Button>
+          </Space>
+        }
+      >
+        {catalogError && <Alert type="error" showIcon message={catalogError} style={{ marginBottom: 10 }} />}
+        {!catalogError && catalogSyncNote && (
+          <Alert type="info" showIcon message={catalogSyncNote} style={{ marginBottom: 10 }} />
+        )}
+        <Table<CatalogItem>
+          rowKey="id"
           size="small"
-          pagination={false}
-          dataSource={PRESET_ITEMS}
+          pagination={catalog.length > 20 ? { pageSize: 20 } : false}
+          loading={catalogLoading || entitiesLoading}
+          dataSource={catalog}
+          locale={{
+            emptyText: catalogError ? (
+              <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="开票项目目录加载失败，请检查后点击刷新重试" />
+            ) : (
+              <Empty
+                image={Empty.PRESENTED_IMAGE_SIMPLE}
+                description="当前主体尚未同步云端开票项目目录。请通过获授权客户端提交首批开票项目（POST /api/v1/tax-integration/cloud-invoice/items/sync）后点击刷新查看。"
+              />
+            ),
+          }}
           columns={[
-            { title: "项目名称（含税收分类简称）", dataIndex: "itemName" },
-            { title: "常用税率", dataIndex: "defaultRate", width: 100 },
+            { title: "项目名称（含税收分类简称）", dataIndex: "item_name" },
+            { title: "常用税率", dataIndex: "default_rate", width: 100 },
+            { title: "税收分类编码", dataIndex: "tax_classification_code", width: 180 },
             { title: "适用业务", dataIndex: "usage", width: 200 },
             {
               title: "操作",
               width: 110,
               render: (_, r) => (
-                <Button size="small" type="link" onClick={() => onUseItem(r.itemName, r.defaultRate)}>
+                <Button size="small" type="link" onClick={() => onUseItem(r.item_name, r.default_rate)}>
                   带入立即开票
                 </Button>
               ),
             },
           ]}
         />
+      </Card>
+      <Card size="small" title={`云发票项目核对（${pastedCatalog.length} 条）`}>
+        <Space direction="vertical" style={{ display: "flex" }}>
+          <Alert type="info" showIcon message="如需临时核对导出的项目清单，可从云发票导出后复制含表头的 Excel 区域并粘贴到下方，仅供本页临时核对，刷新后清空。" />
+          <Input readOnly placeholder="在这里粘贴项目表" onPaste={event => {
+            event.preventDefault();
+            readPastedCatalog(event.clipboardData.getData("text/plain"));
+          }} />
+          <Input allowClear placeholder="搜索项目、税率或编码" value={pasteKeyword} onChange={e => setPasteKeyword(e.target.value)} />
+          <Table size="small" rowKey="id" pagination={{ pageSize: 20 }}
+            dataSource={pastedCatalog.map((cells, id) => ({ id, cells })).filter(row => row.cells.some(value => value.includes(pasteKeyword.trim())))}
+            columns={pasteFields.map((title, index) => ({ title, dataIndex: ["cells", index] }))} />
+        </Space>
       </Card>
       <Card size="small" title="柠檬云税收分类编码实时赋码验证">
         <Space wrap style={{ marginBottom: 10 }}>
