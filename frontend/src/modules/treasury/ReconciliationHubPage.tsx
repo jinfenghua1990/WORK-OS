@@ -35,6 +35,8 @@ import {
   type FinanceReconciliationDetailDTO,
 } from "../../shared/api/coffee";
 import PurchaseInvoiceClaimModal from "../coffee/PurchaseInvoiceClaimModal";
+import { BalanceStatusBadge } from "../../shared/components/BalanceStatusBadge";
+import { centsOf } from "../coffee/purchaseInvoiceAllocation";
 
 type QueueKey =
   | "missing_invoice"
@@ -583,16 +585,29 @@ export default function ReconciliationHubPage({ currentUser, onNotify, onNavigat
     },
     {
       title: "发票状态",
-      width: 140,
+      width: 170,
       render: (_: unknown, r: DirectGoodsReceiptDTO) => {
-        const st = r.finance_summary?.invoice_status;
-        const redExceeded = Boolean(r.finance_summary?.red_offset_exceeded);
-        const overAmt = r.finance_summary?.red_offset_over_amount;
+        const fs = r.finance_summary;
+        const st = fs?.invoice_status;
+        const redExceeded = Boolean(fs?.red_offset_exceeded);
+        const overAmt = fs?.red_offset_over_amount;
+        const costCents = centsOf(Number(fs?.purchase_cost_amount ?? receiptAmount(r)));
+        const invCents = centsOf(Number(fs?.invoice_amount ?? 0));
+        const diffCents = invCents - costCents;
+        const isZero = !redExceeded && st === "linked" && diffCents === 0;
         return (
           <Space direction="vertical" size={2}>
-            <Tag color={redExceeded ? "red" : st === "linked" ? "green" : st === "unobtained" ? "red" : "orange"}>
-              {st ? invStatusText[st] ?? st : "未到票"}
-            </Tag>
+            <BalanceStatusBadge
+              size="compact"
+              isZero={isZero}
+              label={
+                isZero
+                  ? "¥0.00 已到票"
+                  : st === "unobtained" || !st
+                    ? `缺票 ¥${(costCents / 100).toFixed(2)}`
+                    : `${invStatusText[st] ?? st} ${diffCents > 0 ? "+" : ""}¥${(diffCents / 100).toFixed(2)}`
+              }
+            />
             {redExceeded && (
               <Tooltip title="已关联的蓝票在关联后发生了红冲，导致当前关联金额超过该蓝票红冲后的净剩余额度，请点击「核对详情」解除或重配关联。">
                 <Tag color="red" style={{ margin: 0 }}>
@@ -600,7 +615,7 @@ export default function ReconciliationHubPage({ currentUser, onNotify, onNavigat
                 </Tag>
               </Tooltip>
             )}
-            {r.finance_summary?.invoice_amount && <small>¥{r.finance_summary.invoice_amount}</small>}
+            {fs?.invoice_amount && <small className="mono-num">已关联 ¥{fs.invoice_amount}</small>}
           </Space>
         );
       },
@@ -1068,10 +1083,24 @@ export default function ReconciliationHubPage({ currentUser, onNotify, onNavigat
         {drawerLoading && <Alert type="info" message="正在加载财务核对记录…" showIcon />}
         {!drawerLoading && drawerRecon && (
           <Space direction="vertical" size={16} style={{ width: "100%" }}>
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-              <Tag color={drawerRecon.summary.invoice_status === "linked" ? "green" : "orange"}>
-                发票：{invStatusText[drawerRecon.summary.invoice_status] ?? drawerRecon.summary.invoice_status}
-              </Tag>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+              {(() => {
+                const costCents = centsOf(Number(drawerRecon.summary.purchase_cost_amount ?? (drawerReceipt ? receiptAmount(drawerReceipt) : 0)));
+                const invCents = centsOf(Number(drawerRecon.summary.invoice_amount ?? 0));
+                const diffCents = invCents - costCents;
+                const matched = drawerRecon.summary.invoice_status === "linked" && diffCents === 0 && !drawerRecon.summary.red_offset_exceeded;
+                return (
+                  <BalanceStatusBadge
+                    size="large"
+                    isZero={matched}
+                    label={
+                      matched
+                        ? "发票差额 ¥0.00（已匹配）"
+                        : `发票差额 ${diffCents > 0 ? "+" : ""}¥${(diffCents / 100).toFixed(2)}（${invStatusText[drawerRecon.summary.invoice_status] ?? drawerRecon.summary.invoice_status}）`
+                    }
+                  />
+                );
+              })()}
               <Tag color={drawerRecon.summary.payment_status === "paid" ? "green" : "orange"}>
                 公户付款：{payStatusText[drawerRecon.summary.payment_status] ?? drawerRecon.summary.payment_status}
               </Tag>

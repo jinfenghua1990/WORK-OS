@@ -1014,7 +1014,7 @@ def correct_purchase_cost(
     source_id: int,
     payload: PurchaseCostCorrectionRequest,
     db: Session = Depends(get_db),
-    actor: CurrentUser = Depends(require_roles("owner")),
+    actor: CurrentUser = Depends(require_roles(*OPS_WRITE_ROLES)),
 ) -> FinanceReconciliationDetailOut:
     return cost_correction.correct_purchase_cost(db, source_id, payload, actor)
 

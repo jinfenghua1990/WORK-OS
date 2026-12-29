@@ -781,9 +781,19 @@ export const coffeeReceiptApi = {
     req<DirectGoodsReceiptDTO>(`/api/v1/coffee/purchase-sources/${sourceId}/correct-quantity`, {
       method: "POST", body: JSON.stringify({ receipt_id: receiptId, line_id: line.id, expected_qty: line.qty_received, expected_amount: line.line_cost_total, qty }),
     }),
-  correctPurchaseCost: (sourceId: number, expectedPurchaseAmount: string, expectedInvoiceAmount: string) =>
+  correctPurchaseCost: (
+    sourceId: number,
+    expectedPurchaseAmount: string,
+    expectedInvoiceAmount: string,
+    lineOverrides?: { line_id: number; amount: string }[],
+  ) =>
     req<FinanceReconciliationDetailDTO>(`/api/v1/coffee/purchase-sources/${sourceId}/correct-cost`, {
-      method: "POST", body: JSON.stringify({ expected_purchase_amount: expectedPurchaseAmount, expected_invoice_amount: expectedInvoiceAmount }),
+      method: "POST",
+      body: JSON.stringify({
+        expected_purchase_amount: expectedPurchaseAmount,
+        expected_invoice_amount: expectedInvoiceAmount,
+        ...(lineOverrides ? { line_overrides: lineOverrides } : {}),
+      }),
     }),
   getFinanceReconciliation: (sourceId: number) =>
     req<FinanceReconciliationDetailDTO>(`/api/v1/coffee/purchase-sources/${sourceId}/finance-reconciliation`),

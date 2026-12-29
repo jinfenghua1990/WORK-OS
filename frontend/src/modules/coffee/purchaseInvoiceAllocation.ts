@@ -26,6 +26,11 @@ export type ClaimPair<
   amount: string;
 };
 
+export type RepriceableLine = {
+  id: number;
+  amountCents: number;
+};
+
 export function centsOf(n: number): number {
   return Math.round(n * 100);
 }
@@ -44,6 +49,24 @@ export function distributeInvoiceBudget(
     const give = Math.min(remain, left);
     nextAmounts[order.sourceId] = (give / 100).toFixed(2);
     left -= give;
+  }
+  return nextAmounts;
+}
+
+/** 按所选发票可关联余额全额分配（如采购150、发票155，自动将155全额填入使发票余额归零）。 */
+export function distributeFullInvoiceBudget(
+  invoices: AllocatableInvoice[],
+  orders: AllocatableOrder[],
+): Record<number, string> {
+  const totalBudget = invoices.reduce((sum, inv) => sum + Math.max(0, centsOf(Number(inv.coffee_available_amount ?? 0))), 0);
+  if (totalBudget <= 0 || orders.length === 0) return {};
+  const nextAmounts = distributeInvoiceBudget(invoices, orders);
+  const allocated = Object.values(nextAmounts).reduce((sum, v) => sum + centsOf(Number(v)), 0);
+  const leftover = totalBudget - allocated;
+  if (leftover > 0) {
+    const targetOrder = orders[orders.length - 1];
+    const prev = centsOf(Number(nextAmounts[targetOrder.sourceId] ?? 0));
+    nextAmounts[targetOrder.sourceId] = ((prev + leftover) / 100).toFixed(2);
   }
   return nextAmounts;
 }
@@ -85,4 +108,71 @@ export function buildInvoiceClaimPairs<O extends AllocatableOrder, I extends All
     }
   }
   return pairs;
+}
+
+/** 采购成本同步修正默认勾选策略：发票总额 > 原采购额默认勾选；发票总额 < 原采购额默认不勾选（防误把部分到票当降价）。 */
+export function defaultRepriceChecked(oldCostCents: number, afterLinkedCents: number): boolean {
+  return afterLinkedCents > oldCostCents;
+}
+
+/** 多明细行按原金额比例精确分摊至分（零成本行保持 0，合计严格等于 targetCents）。 */
+export function allocateProportionalLineCents(
+  lines: RepriceableLine[],
+  targetCents: number,
+): Record<number, number> {
+  const out: Record<number, number> = {};
+  if (lines.length === 0 || targetCents <= 0) return out;
+  const total = lines.reduce((sum, ln) => sum + Math.max(0, ln.amountCents), 0);
+  if (total <= 0) {
+    // Fallback if all lines are 0: assign to first line so user can still adjust manually.
+    lines.forEach((ln, idx) => {
+      out[ln.id] = idx === 0 ? targetCents : 0;
+    });
+    return out;
+  }
+  let cumulative = 0;
+  let previous = 0;
+  for (const ln of lines) {
+    cumulative += Math.max(0, ln.amountCents);
+    const allocated = Math.round((targetCents * cumulative) / total);
+    out[ln.id] = allocated - previous;
+    previous = allocated;
+  }
+  return out;
+}
+
+/** 校验多明细行手工分摊金额：每行非负且精确到分，合计必须精确等于 targetCents。 */
+export function validateManualLineOverrides(
+  lines: { id: number }[],
+  rawMap: Record<number, string>,
+  targetCents: number,
+): { valid: boolean; sumCents: number; diffCents: number; error: string; parsed: { line_id: number; amount: string }[] } {
+  const parsed: { line_id: number; amount: string }[] = [];
+  let sumCents = 0;
+  for (const ln of lines) {
+    const raw = (rawMap[ln.id] ?? "").trim();
+    if (!raw || !/^\d+(\.\d{1,2})?$/.test(raw)) {
+      return { valid: false, sumCents, diffCents: targetCents - sumCents, error: "每行分摊金额须为非负数并精确到分", parsed: [] };
+    }
+    const cents = centsOf(Number(raw));
+    sumCents += cents;
+    parsed.push({ line_id: ln.id, amount: (cents / 100).toFixed(2) });
+  }
+  const diffCents = targetCents - sumCents;
+  if (diffCents !== 0) {
+    const absText = (Math.abs(diffCents) / 100).toFixed(2);
+    return {
+      valid: false,
+      sumCents,
+      diffCents,
+      error: diffCents > 0 ? `明细手工分摊合计尚差 ¥${absText}` : `明细手工分摊合计超出 ¥${absText}`,
+      parsed: [],
+    };
+  }
+  return { valid: true, sumCents, diffCents: 0, error: "", parsed };
+}
+
+/** 统一余额视觉状态判断：等于 0 返回 "zero"（大绿），不等于 0 返回 "nonzero"（标红）。 */
+export function balanceVisualState(balanceCents: number): "zero" | "nonzero" {
+  return balanceCents === 0 ? "zero" : "nonzero";
 }
