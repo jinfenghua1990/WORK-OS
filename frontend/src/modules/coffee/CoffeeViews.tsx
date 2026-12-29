@@ -1524,6 +1524,7 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
                       total: order.total_sales_amount,
                       qty: order.total_qty,
                       source: "咖啡销售单",
+                      salesOrderId: order.id,
                     }));
                   }}>快速开票</Button>
                 );
@@ -1554,7 +1555,7 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
             ) : billingLinks[selectedOrder.id]?.state==="pending" ? (
               <Tag color="processing" style={{ marginInlineEnd: 0 }}>开票中</Tag>
             ) : (
-              <Button size="small" onClick={()=>onNavigate(buildQuickInvoiceUrl({contract:salesInvoiceContract(selectedOrder),buyer:selectedOrder.shop_name||selectedOrder.platform||"",total:selectedOrder.total_sales_amount,qty:selectedOrder.total_qty,source:"咖啡销售单"}))}>快速开票</Button>
+              <Button size="small" onClick={()=>onNavigate(buildQuickInvoiceUrl({contract:salesInvoiceContract(selectedOrder),buyer:selectedOrder.shop_name||selectedOrder.platform||"",total:selectedOrder.total_sales_amount,qty:selectedOrder.total_qty,source:"咖啡销售单",salesOrderId:selectedOrder.id}))}>快速开票</Button>
             )
           )}
           <div ref={setLineSettings} />

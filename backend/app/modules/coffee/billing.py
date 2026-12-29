@@ -391,6 +391,27 @@ def record(db, user, data):
                     ip_address=user.ip_address, flush=False)
 
 
+def record_quick(db, user, entity, order_id, invoice, attempt, state, invoice_id=""):
+    """Link a single sales order opened via 快速开票 without imposing batch remark formatting."""
+    if not order_id:
+        return
+    row = db.scalar(select(Order).where(Order.entity_id == entity, Order.id == int(order_id)))
+    if not row:
+        return
+    record(db, user, dict(
+        entity=entity,
+        order_id=row.id,
+        erp=row.order_no,
+        no=number(row),
+        amount=str(row.total_sales_amount),
+        buyer=(invoice.get("buyer") or {}).get("name", ""),
+        state=state,
+        attempt=attempt,
+        invoice_id=invoice_id,
+        code="",
+    ))
+
+
 def update(db, user, entity, ids, attempt, state, invoice_id="", code=""):
     if not ids:
         return
@@ -408,8 +429,11 @@ def finish(db, user, entity, result):
         AuditLog.action == "lemon_invoice_issue", AuditLog.resource_id == result["invoiceId"]
     ).order_by(AuditLog.id.desc()))
     snap = log.after_snapshot if log else {}
-    if snap and snap.get("entity_id") == entity and snap.get("sales_order_ids"):
-        update(db, user, entity, snap["sales_order_ids"], snap["sales_attempt"],
+    target_ids = list(snap.get("sales_order_ids") or [])
+    if not target_ids and snap.get("quick_sales_order_id"):
+        target_ids = [int(snap["quick_sales_order_id"])]
+    if snap and snap.get("entity_id") == entity and target_ids:
+        update(db, user, entity, target_ids, snap["sales_attempt"],
                "issued" if result["invoiceState"] == 30 else "failed",
                result["invoiceId"], result.get("digitalInvoiceCode", ""))
         db.commit()

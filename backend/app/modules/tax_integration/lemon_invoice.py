@@ -1268,8 +1268,13 @@ def issue_formal_invoice(entity, req: dict[str, Any], user, db: Session) -> dict
                 message = _extract_msg(resp, "开票请求提交失败")
                 auth_link = None
 
-            billing.update(db, user, entity.id, ids, attempt_resource_id,
-                           "pending" if outcome == "submitted" else "failed", invoice_id or "")
+            quick_order_id = req.get("quick_sales_order_id")
+            if ids:
+                billing.update(db, user, entity.id, ids, attempt_resource_id,
+                               "pending" if outcome == "submitted" else "failed", invoice_id or "")
+            elif quick_order_id:
+                billing.record_quick(db, user, entity.id, quick_order_id, invoice_obj, attempt_resource_id,
+                                     "pending" if outcome == "submitted" else "failed", invoice_id or "")
             write_audit_log(
                 db,
                 actor_user_id=user.id,
@@ -1282,6 +1287,7 @@ def issue_formal_invoice(entity, req: dict[str, Any], user, db: Session) -> dict
                     "batch_id": batch_id,
                     "invoice_id": invoice_id,
                     "sales_order_ids": ids,
+                    "quick_sales_order_id": quick_order_id,
                     "sales_attempt": attempt_resource_id,
                     "outcome": outcome,
                     "failure_type": failure_type or None,

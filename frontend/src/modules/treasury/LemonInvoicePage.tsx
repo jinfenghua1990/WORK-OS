@@ -487,6 +487,7 @@ export default function LemonInvoicePage({
   const [sellerMoreOpen, setSellerMoreOpen] = useState(false);
   const [bottomOpen, setBottomOpen] = useState(true);
   const [prefillSource, setPrefillSource] = useState<string>("");
+  const [quickSalesOrderId, setQuickSalesOrderId] = useState<number | null>(null);
 
   const [buyerCandidates, setBuyerCandidates] = useState<BuyerCandidate[]>([]);
   const [searchingBuyer, setSearchingBuyer] = useState(false);
@@ -565,7 +566,9 @@ export default function LemonInvoicePage({
     const qReceiverName = qs.get("receiverName")?.trim() || "";
     const qEmail = qs.get("email")?.trim() || "";
     const qPhone = qs.get("phone")?.trim() || "";
+    const qSalesOrderId = Number(qs.get("salesOrderId") || 0) || null;
     if (!qContract && !qBuyer && !qTaxId && !qTotal && !qSource && !qItemName && !qRemark && !qInvoiceType && !qReceiverName && !qEmail && !qPhone) return;
+    if (qSalesOrderId && !batch) setQuickSalesOrderId(qSalesOrderId);
 
     const savedContact = qBuyer ? loadBuyerContacts(currentUser.id)[qBuyer] : undefined;
     if (qInvoiceType === "0" || qInvoiceType === "1") {
@@ -719,6 +722,7 @@ export default function LemonInvoicePage({
     setCheckedIds([]);
     setBuyerCandidates([]);
     setPrefillSource("");
+    setQuickSalesOrderId(null);
     setFormError("");
     setNotice("");
     setIssueOutcome(null);
@@ -728,6 +732,7 @@ export default function LemonInvoicePage({
 
   const buildPayloadBody = (computed: ComputedLine[] = activeComputedLines) => ({
     sales_order_ids:batch?.part.ids||[],
+    quick_sales_order_id:batch ? null : quickSalesOrderId,
     sales_note:batch?.note||"",
     sales_channel:batch?.part.channel||"",
     entity_id: ENTITY_ID,

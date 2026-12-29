@@ -8,6 +8,7 @@ export type QuickInvoiceParams = {
   receiverName?: string | null;
   email?: string | null;
   phone?: string | null;
+  salesOrderId?: number | null;
 };
 
 /**
@@ -34,6 +35,9 @@ export function buildQuickInvoiceUrl(params: QuickInvoiceParams = {}): string {
     }
   }
   if (params.source && String(params.source).trim()) qs.set("source", String(params.source).trim());
+  if (params.salesOrderId && Number.isInteger(params.salesOrderId) && params.salesOrderId > 0) {
+    qs.set("salesOrderId", String(params.salesOrderId));
+  }
   const query = qs.toString();
   return query ? `/lemon/invoice/issue?${query}` : "/lemon/invoice/issue";
 }

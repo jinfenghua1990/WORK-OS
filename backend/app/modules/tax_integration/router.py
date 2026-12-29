@@ -963,6 +963,7 @@ class CloudInvoiceLineIn(BaseModel):
 
 class CloudInvoicePayloadIn(BaseModel):
     sales_order_ids: list[int] = Field(default_factory=list, max_length=200)
+    quick_sales_order_id: int | None = Field(default=None, gt=0)
     sales_note: str = Field(default="", max_length=200)
     sales_channel: str = Field(default="", max_length=255)
     entity_id: int = Field(default=1, gt=0)
