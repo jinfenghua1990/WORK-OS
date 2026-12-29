@@ -3,6 +3,8 @@ import { ConfigurableTable } from "../../shared/components/ConfigurableTable";
 import { useTabActive } from "../../shared/components/TabActivity";
 import type { ColumnsType } from "antd/es/table";
 import PurchaseInvoiceClaimModal from "./PurchaseInvoiceClaimModal";
+import { BalanceStatusBadge } from "../../shared/components/BalanceStatusBadge";
+import { centsOf } from "./purchaseInvoiceAllocation";
 import { receivingId } from "./logicalWarehouse";
 import { FileDropZone, FileUploadButton } from "../../shared/components/FileUpload";
 import {
@@ -254,7 +256,7 @@ export function CoffeePurchaseReceiptsPage({
   const tabActive = useTabActive();
   const canWrite = currentUser.roles.some((r) => writeRoles.includes(r));
   const canFinance = currentUser.roles.some((r) => financeWriteRoles.includes(r));
-  const canClaimInvoice = currentUser.roles.includes("owner") || currentUser.roles.includes("ops_clerk");
+  const canClaimInvoice = currentUser.roles.some((r) => writeRoles.includes(r));
   const [claimReceipts,setClaimReceipts] = useState<DirectGoodsReceiptDTO[]|null>(null);
   const [selectedReceiptIds,setSelectedReceiptIds] = useState<number[]>([]);
   const [returnDraftOpen, setReturnDraftOpen] = useState(false);
@@ -287,12 +289,6 @@ export function CoffeePurchaseReceiptsPage({
   };
   const [receiptSettingsHost, setReceiptSettingsHost] = useState<HTMLDivElement | null>(null);
   const canBatchSelect = canWrite || canClaimInvoice;
-  const invoiceRemaining = (r: DirectGoodsReceiptDTO) => {
-    const lineTotal = r.lines.reduce((total, line) => total + Number(line.line_cost_total || 0), 0);
-    const cost = Number(r.finance_summary?.purchase_cost_amount ?? lineTotal);
-    const linked = Number(r.finance_summary?.invoice_amount ?? 0);
-    return Math.max(0, Math.round((cost - linked) * 100) / 100);
-  };
 
   const [, setEntities] = useState<EntityItem[]>([]);
   const [entityId, setEntityId] = useState<number>();
@@ -1015,13 +1011,32 @@ export function CoffeePurchaseReceiptsPage({
             },
             {
               title: "取得发票",
-              width: 115,
+              width: 145,
               render: (_, r) => {
                 if (r.status === "reversed") return "—";
-                const status = r.finance_summary?.invoice_status;
-                return <Space direction="vertical" size={0}><Tag color={status === "linked" ? "green" : !status ? "default" : status === "unobtained" ? "red" : "orange"}>
-                  {status ? invStatusText[status] ?? status : "待核实"}
-                </Tag>{r.finance_summary?.invoice_amount && <small>¥{r.finance_summary.invoice_amount}</small>}</Space>;
+                const fs = r.finance_summary;
+                const status = fs?.invoice_status;
+                const lineTotal = r.lines.reduce((total, line) => total + Number(line.line_cost_total || 0), 0);
+                const costCents = centsOf(Number(fs?.purchase_cost_amount ?? lineTotal));
+                const invCents = centsOf(Number(fs?.invoice_amount ?? 0));
+                const diffCents = invCents - costCents;
+                const isBalanced = status === "linked" && diffCents === 0 && !fs?.red_offset_exceeded;
+                return (
+                  <Space direction="vertical" size={2}>
+                    <BalanceStatusBadge
+                      size="compact"
+                      isZero={isBalanced}
+                      label={
+                        isBalanced
+                          ? `¥0.00 已到票`
+                          : status === "unobtained" || !status
+                            ? `缺票 ¥${(costCents / 100).toFixed(2)}`
+                            : `${invStatusText[status] ?? status} ${diffCents > 0 ? "+" : ""}¥${(diffCents / 100).toFixed(2)}`
+                      }
+                    />
+                    {fs?.invoice_amount && <small className="mono-num">已关联 ¥{fs.invoice_amount}</small>}
+                  </Space>
+                );
               },
             },
             {
@@ -1090,7 +1105,7 @@ export function CoffeePurchaseReceiptsPage({
     }
     return { amount: cents / 100, quantities };
   }, [summaryRows]);
-  const selectedLinkable = selectedRows.filter(r => (r.status === "draft" || r.status === "posted") && r.purchase_source_id && invoiceRemaining(r) > 0);
+  const selectedLinkable = selectedRows.filter(r => (r.status === "draft" || r.status === "posted") && r.purchase_source_id);
   const selectedDrafts = selectedRows.filter(r => r.status === "draft");
   const canReturnSelected = currentUser.roles.includes("owner") && selectedRows.length > 0
     && selectedRows.length === selectedReceiptIds.length
@@ -1933,16 +1948,28 @@ export function CoffeePurchaseReceiptsPage({
                   label: "财务核对",
                   children: detailRecon ? (
                     <div>
-                      <Space wrap style={{ marginBottom: 8 }}>
-                        <span>采购金额 <strong>¥{detailRecon.summary.purchase_cost_amount ?? "—"}</strong></span>
-                        <span>已关联发票 <strong>¥{detailRecon.summary.invoice_amount ?? "—"}</strong></span>
-                        {detailRecon.summary.purchase_cost_amount && detailRecon.summary.invoice_amount &&
-                          Number(detailRecon.summary.purchase_cost_amount) !== Number(detailRecon.summary.invoice_amount) && (
-                          <Tag color="orange">发票与采购差额 ¥{(Number(detailRecon.summary.invoice_amount) - Number(detailRecon.summary.purchase_cost_amount)).toFixed(2)}</Tag>
-                        )}
-                        <Tag color={detailRecon.summary.invoice_status === "linked" ? "green" : "orange"}>{invStatusText[detailRecon.summary.invoice_status]}</Tag>
-                        {currentUser.roles.includes("owner") && (detailRow.status === "posted" || detailRow.status === "draft") && detailRecon.summary.purchase_cost_amount && detailRecon.summary.invoice_amount && Number(detailRecon.summary.purchase_cost_amount) !== Number(detailRecon.summary.invoice_amount) && (
-                          <Popconfirm title="确认按已到票金额修正采购成本？" description="请确认已全部到票且差额属于采购成本。草稿将按原明细金额比例分摊，已入库单据将重算关联批次与出库成本。实际付款和原始凭证不变。" onConfirm={async () => {
+                      <Space wrap size={10} align="center" style={{ marginBottom: 8 }}>
+                        <span>采购金额 <strong className="mono-num">¥{detailRecon.summary.purchase_cost_amount ?? "—"}</strong></span>
+                        <span>已关联发票 <strong className="mono-num">¥{detailRecon.summary.invoice_amount ?? "—"}</strong></span>
+                        {(() => {
+                          const costCents = centsOf(Number(detailRecon.summary.purchase_cost_amount ?? 0));
+                          const invCents = centsOf(Number(detailRecon.summary.invoice_amount ?? 0));
+                          const diffCents = invCents - costCents;
+                          const matched = detailRecon.summary.invoice_status === "linked" && diffCents === 0 && !detailRecon.summary.red_offset_exceeded;
+                          return (
+                            <BalanceStatusBadge
+                              size="large"
+                              isZero={matched}
+                              label={
+                                matched
+                                  ? "发票差额 ¥0.00（已全额匹配）"
+                                  : `发票与采购差额 ${diffCents > 0 ? "+" : ""}¥${(diffCents / 100).toFixed(2)}（${invStatusText[detailRecon.summary.invoice_status] ?? detailRecon.summary.invoice_status}）`
+                              }
+                            />
+                          );
+                        })()}
+                        {canClaimInvoice && (detailRow.status === "posted" || detailRow.status === "draft") && detailRecon.summary.purchase_cost_amount && detailRecon.summary.invoice_amount && Number(detailRecon.summary.purchase_cost_amount) !== Number(detailRecon.summary.invoice_amount) && (
+                          <Popconfirm title="确认按已到票金额修正采购成本？" description="请确认已全部到票且差额属于采购成本。草稿将按原明细金额比例分摊，已入库单据将重算关联批次与出库成本。归档期(<2026-10)总账保持只读。实际付款和原始凭证不变。" onConfirm={async () => {
                             if (correctingCost || !detailRow.purchase_source_id) return;
                             setCorrectingCost(true);
                             try {

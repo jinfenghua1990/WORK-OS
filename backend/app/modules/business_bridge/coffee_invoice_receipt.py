@@ -25,10 +25,8 @@ def product_text(value):
 
 
 def checked_invoice(db, u, entity_id, line_id, allocation_id, lock=False):
-    from .router import check_scope, active_line, invoice
-    check_scope(db, u, entity_id, line_id, True)
-    if active_line(db, line_id).code != "coffee":
-        raise AppError("SCOPE_MISMATCH", "仅咖啡业务支持此操作", status_code=403)
+    from .router import check_coffee_claim_scope, invoice
+    check_coffee_claim_scope(db, u, entity_id, line_id, True)
     a = db.execute(select(alloc).where(alloc.c.id == allocation_id, alloc.c.active.is_(True))).mappings().first()
     if not a or a["business_line_id"] != line_id:
         raise AppError("SCOPE_MISMATCH", "发票归属已变化", status_code=409)

@@ -1,9 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  allocateProportionalLineCents,
+  balanceVisualState,
   buildInvoiceClaimPairs,
   centsOf,
+  defaultRepriceChecked,
+  distributeFullInvoiceBudget,
   distributeInvoiceBudget,
+  validateManualLineOverrides,
 } from "../src/modules/coffee/purchaseInvoiceAllocation.ts";
 
 test("多采购单对多张发票（金额相等）按顺序跨单自动分摊精确到分", () => {
@@ -91,4 +96,57 @@ test("多张发票合计小于采购总额时优先填满最早采购单并保�
       ["PO-2", "INV-2", "800.00"],
     ],
   );
+});
+
+test("按发票全额分配支持超原采购额（如采购150、发票155）直接清零发票余额", () => {
+  const orders = [{ sourceId: 301, orderNo: "PO-150", remaining: 150 }];
+  const invoices = [{ id: 31, invoice_no: "INV-155", coffee_available_amount: "155.00" }];
+
+  const amounts = distributeFullInvoiceBudget(invoices, orders);
+  assert.deepEqual(amounts, { 301: "155.00" });
+
+  // Reopening an already-matched order (remaining=0) with a 5.00 invoice residual
+  const matchedOrders = [{ sourceId: 301, orderNo: "PO-150", remaining: 0 }];
+  const residualInvoices = [{ id: 31, invoice_no: "INV-155", coffee_available_amount: "5.00" }];
+  assert.deepEqual(distributeFullInvoiceBudget(residualInvoices, matchedOrders), { 301: "5.00" });
+});
+
+test("成本同步修正默认勾选规则：发票大于采购默认勾选，小于采购默认不勾选", () => {
+  assert.equal(defaultRepriceChecked(15000, 15500), true);
+  assert.equal(defaultRepriceChecked(15500, 15000), false);
+  assert.equal(defaultRepriceChecked(15000, 15000), false);
+});
+
+test("多明细行比例分摊精确到分并保留零成本行，且支持手工微调校验", () => {
+  const lines = [
+    { id: 1, amountCents: 10000 },
+    { id: 2, amountCents: 5000 },
+    { id: 3, amountCents: 0 },
+  ];
+  const prop = allocateProportionalLineCents(lines, 15500);
+  assert.deepEqual(prop, { 1: 10333, 2: 5167, 3: 0 });
+  assert.equal(prop[1] + prop[2] + prop[3], 15500);
+
+  const ok = validateManualLineOverrides(lines, { 1: "100.00", 2: "55.00", 3: "0.00" }, 15500);
+  assert.equal(ok.valid, true);
+  assert.equal(ok.diffCents, 0);
+  assert.deepEqual(ok.parsed, [
+    { line_id: 1, amount: "100.00" },
+    { line_id: 2, amount: "55.00" },
+    { line_id: 3, amount: "0.00" },
+  ]);
+
+  const short = validateManualLineOverrides(lines, { 1: "100.00", 2: "54.00", 3: "0.00" }, 15500);
+  assert.equal(short.valid, false);
+  assert.equal(short.diffCents, 100);
+
+  const over = validateManualLineOverrides(lines, { 1: "100.00", 2: "56.00", 3: "0.00" }, 15500);
+  assert.equal(over.valid, false);
+  assert.equal(over.diffCents, -100);
+});
+
+test("余额视觉标识规则：等于 0 为 zero（大绿），不等于 0 为 nonzero（标红）", () => {
+  assert.equal(balanceVisualState(0), "zero");
+  assert.equal(balanceVisualState(500), "nonzero");
+  assert.equal(balanceVisualState(-500), "nonzero");
 });

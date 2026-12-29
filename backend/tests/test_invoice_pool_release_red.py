@@ -538,7 +538,8 @@ def test_assign_and_claim_from_receipt(pool_client, monkeypatch, archived):
     endpoint = BASE + "/project/coffee-purchase-claims"
     data = {**q, "allocation_id": 0, "assign_invoice_id": iid, "assignment_version": 0,
             "purchase_source_id": source, "amount": "40.00", "reason": "入库时确认归属"}
-    failed = client.post(endpoint, json={**data, "amount": "41.00"})
+    # Exceeding the invoice's own total (113.00) must fail and roll back auto-assignment.
+    failed = client.post(endpoint, json={**data, "amount": "114.00"})
     assert failed.status_code == 409, failed.text
     assert _pool(client, q) == []
     saved = client.post(endpoint, json=data)

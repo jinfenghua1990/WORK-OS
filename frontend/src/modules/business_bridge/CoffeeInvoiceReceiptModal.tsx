@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { Alert, Button, Input, Modal, Select, Space, Table, Tabs } from "antd";
 import { apiFetch, notifyCoffeeInvoiceLinksChanged } from "../../shared/api/client";
+import { BalanceStatusBadge } from "../../shared/components/BalanceStatusBadge";
+import { centsOf } from "../coffee/purchaseInvoiceAllocation";
 
 const base="/api/v1/business-bridge/project";
 type Line={line_no:number;name:string;spec:string|null;unit:string|null;quantity:string|null;net:string;suggested_item_id:number|null};
@@ -78,12 +80,29 @@ export function CoffeeInvoiceReceiptModal({entityId,lineId,allocationId,availabl
     }catch(e){setError(message(e))}finally{setBusy(false)}
   }
   const selected=data?.receipts.find(r=>r.id===receiptId);
+  const availCents=centsOf(Number(available||0));
+  const inputCents=/^\d+(\.\d{1,2})?$/.test(amount.trim())?centsOf(Number(amount.trim())):0;
+  const remainingInvoiceCents=availCents-inputCents;
   const disabled=loading||!data||(tab==="match"?!source:!warehouse||!date||!order||!platform);
   const content=<>
     {error&&<Alert type="error" showIcon message={error} style={{marginBottom:10}}/>}
     {data&&<>
       <div>发票 {data.invoice.number} · {data.invoice.supplier} · 价税合计 ¥{data.invoice.total}</div>
-      <div style={{margin:"10px 0"}}>本次关联含税金额 <Input style={{width:160}} value={amount} onChange={e=>setAmount(e.target.value)}/></div>
+      <Space wrap align="center" style={{margin:"10px 0"}}>
+        <span>本次关联含税金额</span>
+        <Input style={{width:160}} value={amount} onChange={e=>setAmount(e.target.value)}/>
+        <BalanceStatusBadge
+          size="large"
+          isZero={remainingInvoiceCents===0&&inputCents>0}
+          label={
+            remainingInvoiceCents===0&&inputCents>0
+              ? "关联后发票余额 ¥0.00"
+              : remainingInvoiceCents>0
+                ? `关联后发票余额 ¥${(remainingInvoiceCents/100).toFixed(2)}`
+                : `超出发票可用余额 ¥${(Math.abs(remainingInvoiceCents)/100).toFixed(2)}`
+          }
+        />
+      </Space>
       <Tabs activeKey={tab} onChange={setTab} items={[
         {key:"match",label:"匹配已有入库单",children:<>
           <Input.Search value={search} onChange={e=>setSearch(e.target.value)} onSearch={setQuery}

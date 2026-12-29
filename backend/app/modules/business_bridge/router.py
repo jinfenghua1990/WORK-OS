@@ -88,6 +88,14 @@ def check_scope(db,u,entity,line,write=False):
     if not membership or (write and (not membership["can_classify"] or "ops_clerk" not in u.roles)):
         fail("FORBIDDEN","无该经营主体和业务线权限",403)
 
+
+def check_coffee_claim_scope(db,u,entity,line,write=True):
+    if active_line(db,line).code!="coffee":
+        fail("LINE_INVALID","仅咖啡业务可领取到采购订单",422)
+    if set(u.roles)&set(FINANCE):
+        return
+    check_scope(db,u,entity,line,write)
+
 def lock_invoice_families(db, ids):
     # PostgreSQL advisory locks serialize blue/red operations for the same family,
     # without locking unrelated invoice rows. Always acquire families in ID order.
@@ -687,9 +695,10 @@ def assign_whole_invoice(db, inv, line_id, u, *, manual=False):
 def inbox(entity_id:int,business_line_id:int,claim:str=Query("all",pattern="^(all|claimed|unclaimed|blocked_red)$"),
         counterparty:str=Query("",max_length=120),
         after_id:int=0,limit:int=Query(100,ge=1,le=200),direction:str=Query("input",pattern="^(input|output)$"),db:Session=Depends(get_db),u:CurrentUser=Depends(get_current_user)):
-    check_scope(db,u,entity_id,business_line_id)
     # 公共分摊由财务直接归属，不进入任何项目的发票池。
     line_code=active_line(db,business_line_id).code
+    if not (line_code=="coffee" and set(u.roles)&set(FINANCE)):
+        check_scope(db,u,entity_id,business_line_id)
     if line_code=="shared":return []
     coffee_sales_read_only = direction == "output" and line_code == "coffee" and claim == "all"
     if direction=="output" and line_code!="exhibition" and not coffee_sales_read_only:fail("OUTPUT_CLAIM_SCOPE","咖啡销项仅支持全部归属发票只读查看，其他业务仅会务开放销项领取",422)
@@ -969,13 +978,58 @@ class CoffeePurchaseClaim(BaseModel):
     goods_receipt_id:int|None=None
     amount:str=Field(min_length=1,max_length=40)
     reason:str=Field(min_length=1,max_length=500)
+    amount_mode: Literal["set", "add"] = "set"
+
+
+class CoffeePurchaseClaimBatchItem(BaseModel):
+    assign_invoice_id: int | None = Field(default=None, gt=0)
+    assignment_version: int | None = Field(default=None, ge=0)
+    allocation_id: int = Field(ge=0)
+    purchase_source_id: int = Field(gt=0)
+    goods_receipt_id: int | None = None
+    amount: str = Field(min_length=1, max_length=40)
+    reason: str = Field(min_length=1, max_length=500)
+    amount_mode: Literal["set", "add"] = "add"
+
+
+class CoffeePurchaseRepriceLineOverride(BaseModel):
+    line_id: int = Field(gt=0)
+    amount: Decimal = Field(ge=0, max_digits=18, decimal_places=2)
+
+    @field_validator("amount", mode="before")
+    @classmethod
+    def strict_override_amount(cls, v):
+        from .rules import amount
+        if isinstance(v, (float, bool)):
+            raise ValueError("金额必须以十进制字符串传输")
+        return amount(v)
+
+
+class CoffeePurchaseRepriceBatchItem(BaseModel):
+    purchase_source_id: int = Field(gt=0)
+    expected_purchase_amount: Decimal = Field(gt=0, max_digits=18, decimal_places=2)
+    expected_invoice_amount: Decimal = Field(gt=0, max_digits=18, decimal_places=2)
+    line_overrides: list[CoffeePurchaseRepriceLineOverride] | None = None
+
+    @field_validator("expected_purchase_amount", "expected_invoice_amount", mode="before")
+    @classmethod
+    def strict_reprice_amount(cls, v):
+        from .rules import amount
+        if isinstance(v, (float, bool)):
+            raise ValueError("金额必须以十进制字符串传输")
+        return amount(v)
+
+
+class CoffeePurchaseClaimBatchRequest(BaseModel):
+    entity_id: int = Field(gt=0)
+    business_line_id: int = Field(gt=0)
+    claims: list[CoffeePurchaseClaimBatchItem] = Field(min_length=1, max_length=200)
+    reprices: list[CoffeePurchaseRepriceBatchItem] = Field(default_factory=list, max_length=100)
 
 
 @router.post("/project/coffee-purchase-claims")
 def claim_coffee_purchase(p:CoffeePurchaseClaim,db:Session=Depends(get_db),u:CurrentUser=Depends(get_current_user)):
-    check_scope(db,u,p.entity_id,p.business_line_id,True)
-    if active_line(db,p.business_line_id).code!="coffee":
-        fail("LINE_INVALID","仅咖啡业务可领取到采购订单",422)
+    check_coffee_claim_scope(db,u,p.entity_id,p.business_line_id,True)
     if not p.reason.strip():fail("REASON","请填写领取原因",422)
     if p.assign_invoice_id:
         if not u.roles.intersection(FINANCE) or p.assignment_version is None or p.allocation_id != 0:
@@ -1025,8 +1079,6 @@ def claim_coffee_purchase(p:CoffeePurchaseClaim,db:Session=Depends(get_db),u:Cur
     )
     if not source:
         fail("PURCHASE_SOURCE_INVALID","请选择当前主体草稿或已入库的直接采购订单",422)
-    # Amount is the absolute total for this order-invoice pair, not an additive request.
-    # The same submission is therefore idempotent.
     try:
         req=FinanceLinkCreateRequest(link_kind="invoice",target_id=inv.id,goods_receipt_id=p.goods_receipt_id,linked_amount=p.amount,
                                      match_basis=p.reason.strip())
@@ -1035,9 +1087,204 @@ def claim_coffee_purchase(p:CoffeePurchaseClaim,db:Session=Depends(get_db),u:Cur
     source_id = source.id
     order_no = source.platform_order_no
     rec=create_manual_finance_link(db,source,req,u,project_claim=True,scope_verified=True,locked_invoice=inv,
-                                   source_locked=True)
+                                   source_locked=True,amount_mode=p.amount_mode)
     return {"ok":True,"link_id":rec.id,"allocation_id":allocation_id,"source_id":source_id,
             "order_no":order_no,"amount":rec.linked_amount}
+
+
+@router.post("/project/coffee-purchase-claims/batch")
+def claim_coffee_purchase_batch(
+    p: CoffeePurchaseClaimBatchRequest,
+    db: Session = Depends(get_db),
+    u: CurrentUser = Depends(get_current_user),
+):
+    """Atomically assign invoices, link claims to purchase sources, and optionally reprice costs in one transaction."""
+    check_coffee_claim_scope(db, u, p.entity_id, p.business_line_id, True)
+    from app.modules.coffee import cost_correction
+    from app.modules.coffee.finance_recon_service import create_manual_finance_link
+    from app.modules.coffee.models import GoodsReceipt, PurchaseSource
+    from app.modules.coffee.schemas import (
+        FinanceLinkCreateRequest,
+        PurchaseCostCorrectionRequest,
+        PurchaseCostLineOverride,
+    )
+
+    try:
+        resolved_iids: list[int] = []
+        alloc_ids_to_lookup = sorted({item.allocation_id for item in p.claims if not item.assign_invoice_id})
+        alloc_to_inv: dict[int, int] = {}
+        if alloc_ids_to_lookup:
+            for aid, iid in db.execute(
+                select(alloc.c.id, alloc.c.invoice_id).where(alloc.c.id.in_(alloc_ids_to_lookup))
+            ).all():
+                alloc_to_inv[int(aid)] = int(iid)
+
+        for item in p.claims:
+            if not item.reason.strip():
+                fail("REASON", "请填写领取原因", 422)
+            if item.assign_invoice_id:
+                if not u.roles.intersection(FINANCE) or item.assignment_version is None or item.allocation_id != 0:
+                    fail("FORBIDDEN", "请由财务确认整票归属", 403)
+                resolved_iids.append(item.assign_invoice_id)
+            else:
+                iid = alloc_to_inv.get(item.allocation_id)
+                if not iid:
+                    fail("ALLOC_NOT_FOUND", "分配不存在", 404)
+                resolved_iids.append(iid)
+
+        unique_iids = sorted(set(resolved_iids))
+        # Global lock order: invoice families -> invoices -> purchase sources -> receipts/warehouses.
+        lock_invoice_families(db, unique_iids)
+        inv_map = {
+            inv_obj.id: inv_obj
+            for inv_obj in db.scalars(
+                select(Invoice)
+                .where(Invoice.id.in_(unique_iids))
+                .order_by(Invoice.id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            ).all()
+        }
+        for iid in unique_iids:
+            inv_obj = inv_map.get(iid)
+            if not inv_obj or inv_obj.entity_id != p.entity_id or inv_obj.direction != "input":
+                fail("SCOPE_MISMATCH", "请核对采购主体和发票方向", 409)
+
+        assigned_allocs: dict[int, int] = {}
+        for item in p.claims:
+            if not item.assign_invoice_id or item.assign_invoice_id in assigned_allocs:
+                continue
+            iid = item.assign_invoice_id
+            inv_obj = inv_map[iid]
+            if inv_obj.is_red or inv_obj.tax_status == "void" or inv_obj.currency_code != "CNY":
+                fail("INVALID_INVOICE", "仅有效人民币蓝票可分配到采购单")
+            if version(db, iid) != item.assignment_version:
+                fail("STALE_VERSION", "归属已变化，请刷新核对")
+            old = allocations(db, iid)
+            if len(old) > 1 or any(x["business_line_id"] == p.business_line_id for x in old):
+                fail("ALREADY_ALLOCATED", "已归属咖啡或存在多项目分摊，请刷新核对")
+            replace_allocations(
+                db,
+                inv_obj,
+                Assign(
+                    version=item.assignment_version,
+                    reason=item.reason,
+                    splits=[Split(business_line_id=p.business_line_id, net=inv_obj.amount_excl_tax, tax=inv_obj.tax_amount)],
+                ),
+                u,
+                match_purchase=False,
+                manual=True,
+            )
+            new_aid = db.scalar(
+                select(alloc.c.id).where(
+                    alloc.c.invoice_id == iid,
+                    alloc.c.business_line_id == p.business_line_id,
+                    alloc.c.active.is_(True),
+                )
+            )
+            if not new_aid:
+                fail("ALLOC_NOT_FOUND", "分配创建失败", 409)
+            assigned_allocs[iid] = int(new_aid)
+
+        all_source_ids = sorted(
+            {item.purchase_source_id for item in p.claims} | {r.purchase_source_id for r in p.reprices}
+        )
+        has_receipt = select(GoodsReceipt.id).where(
+            GoodsReceipt.purchase_source_id == PurchaseSource.id,
+            GoodsReceipt.entity_id == p.entity_id,
+            GoodsReceipt.po_id.is_(None),
+            GoodsReceipt.status.in_(("draft", "posted")),
+        ).exists()
+        source_map = {
+            src_obj.id: src_obj
+            for src_obj in db.scalars(
+                select(PurchaseSource)
+                .where(
+                    PurchaseSource.id.in_(all_source_ids),
+                    PurchaseSource.entity_id == p.entity_id,
+                    has_receipt,
+                )
+                .order_by(PurchaseSource.id)
+                .with_for_update()
+            ).all()
+        }
+        if len(source_map) != len(all_source_ids):
+            fail("PURCHASE_SOURCE_INVALID", "请选择当前主体草稿或已入库的直接采购订单", 422)
+
+        claim_results = []
+        for item, iid in zip(p.claims, resolved_iids):
+            inv_obj = inv_map[iid]
+            allocation_id = assigned_allocs[iid] if item.assign_invoice_id else item.allocation_id
+            a_row = db.execute(
+                select(alloc).where(alloc.c.id == allocation_id, alloc.c.active.is_(True)).with_for_update()
+            ).mappings().first()
+            if not a_row or a_row["business_line_id"] != p.business_line_id or a_row["invoice_id"] != iid:
+                fail("SCOPE_MISMATCH", "取得发票未分配到该咖啡经营主体", 409)
+            try:
+                req = FinanceLinkCreateRequest(
+                    link_kind="invoice",
+                    target_id=inv_obj.id,
+                    goods_receipt_id=item.goods_receipt_id,
+                    linked_amount=item.amount,
+                    match_basis=item.reason.strip(),
+                )
+            except (ValueError, AppError):
+                fail("INVALID_AMOUNT", "请输入有效的正数含税领取金额，精确到分", 422)
+            src_obj = source_map[item.purchase_source_id]
+            rec = create_manual_finance_link(
+                db,
+                src_obj,
+                req,
+                u,
+                project_claim=True,
+                commit=False,
+                scope_verified=True,
+                locked_invoice=inv_obj,
+                source_locked=True,
+                amount_mode=item.amount_mode,
+            )
+            claim_results.append({
+                "link_id": rec.id,
+                "allocation_id": allocation_id,
+                "invoice_id": inv_obj.id,
+                "invoice_no": inv_obj.invoice_no,
+                "source_id": src_obj.id,
+                "order_no": src_obj.platform_order_no,
+                "amount": rec.linked_amount,
+            })
+
+        reprice_results = []
+        seen_reprice_sources: set[int] = set()
+        for rp in sorted(p.reprices, key=lambda x: x.purchase_source_id):
+            if rp.purchase_source_id in seen_reprice_sources:
+                fail("DUPLICATE_REPRICE_SOURCE", "同一采购订单不能重复提交成本修正", 422)
+            seen_reprice_sources.add(rp.purchase_source_id)
+            overrides = (
+                [PurchaseCostLineOverride(line_id=ov.line_id, amount=ov.amount) for ov in rp.line_overrides]
+                if rp.line_overrides is not None
+                else None
+            )
+            corr_payload = PurchaseCostCorrectionRequest(
+                expected_purchase_amount=rp.expected_purchase_amount,
+                expected_invoice_amount=rp.expected_invoice_amount,
+                line_overrides=overrides,
+            )
+            _, meta = cost_correction.correct_purchase_cost(
+                db,
+                rp.purchase_source_id,
+                corr_payload,
+                u,
+                commit=False,
+                scope_verified=True,
+                return_meta=True,
+            )
+            reprice_results.append(meta)
+
+        db.commit()
+        return {"ok": True, "claims": claim_results, "repriced": reprice_results}
+    except Exception:
+        db.rollback()
+        raise
 
 
 @router.get("/project/targets")
@@ -1676,9 +1923,16 @@ def my_scopes(db:Session=Depends(get_db),u:CurrentUser=Depends(get_current_user)
         if "owner" in u.roles:
             from sqlalchemy import true
             q=q.select_from(Entity).join(BusinessLine,true()).add_columns(literal(True).label("can_classify"))
-        else:
-            q=q.select_from(scope).join(Entity,Entity.id==scope.c.entity_id).join(BusinessLine,BusinessLine.id==scope.c.business_line_id).where(scope.c.user_id==u.id).add_columns(scope.c.can_classify)
-        return rows(db,q.where(Entity.is_active.is_(True),BusinessLine.is_active.is_(True),BusinessLine.code.in_(CODES)))
+            return rows(db,q.where(Entity.is_active.is_(True),BusinessLine.is_active.is_(True),BusinessLine.code.in_(CODES)))
+        base_rows = rows(db, q.select_from(scope).join(Entity,Entity.id==scope.c.entity_id).join(BusinessLine,BusinessLine.id==scope.c.business_line_id).where(scope.c.user_id==u.id,Entity.is_active.is_(True),BusinessLine.is_active.is_(True),BusinessLine.code.in_(CODES)).add_columns(scope.c.can_classify))
+        if set(u.roles)&set(FINANCE):
+            from sqlalchemy import true
+            coffee_rows = rows(db, select(Entity.id.label("entity_id"),Entity.name.label("entity_name"),BusinessLine.id.label("business_line_id"),BusinessLine.code.label("business_line_code"),BusinessLine.name.label("business_line_name"),literal(True).label("can_classify")).select_from(Entity).join(BusinessLine,true()).where(Entity.is_active.is_(True),BusinessLine.is_active.is_(True),BusinessLine.code=="coffee"))
+            by_key = {(r["entity_id"], r["business_line_id"]): r for r in base_rows}
+            for cr in coffee_rows:
+                by_key[(cr["entity_id"], cr["business_line_id"])] = cr
+            return list(by_key.values())
+        return base_rows
     return get_or_set(f"scopes:{u.id}:{','.join(sorted(u.roles))}", SCOPES_CACHE_TTL_SECONDS, load)
 
 @router.get("/capabilities")

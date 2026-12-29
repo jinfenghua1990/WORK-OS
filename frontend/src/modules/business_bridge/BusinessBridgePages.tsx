@@ -14,6 +14,8 @@ import { InvoiceClaimModal } from "../../shared/components/InvoiceClaimModal";
 import { SharedInvoiceTable } from "../../shared/components/SharedInvoiceTable";
 import { useLockedTableHeight } from "../../shared/hooks/useLockedTableHeight";
 import { CoffeeInvoiceReceiptModal } from "./CoffeeInvoiceReceiptModal";
+import { BalanceStatusBadge } from "../../shared/components/BalanceStatusBadge";
+import { centsOf } from "../coffee/purchaseInvoiceAllocation";
 
 const base="/api/v1/business-bridge";
 const get=<T,>(path:string)=>apiFetch<T>(base+path);
@@ -316,6 +318,10 @@ function CoffeePurchaseClaimModal({row,query,entityId,lineId,onClose,onSaved,emb
       }catch(e){setFailure(err(e))}
       finally{setBusy(false)}
     }
+    const availCents=centsOf(Number(row.coffee_available_amount??0));
+    const existingPairCents=centsOf(Number(known?.amount??0));
+    const inputCents=/^\d+(\.\d{1,2})?$/.test(amount.trim())?centsOf(Number(amount.trim())):0;
+    const afterInvoiceBalanceCents=availCents+existingPairCents-inputCents;
     const content=<>
       <Space direction="vertical" style={{width:"100%"}} size={10}>
         <div>发票：{row.invoice_no} · {row.counterparty_name}</div>
@@ -325,7 +331,20 @@ function CoffeePurchaseClaimModal({row,query,entityId,lineId,onClose,onSaved,emb
           value={sourceId} options={sources.map(x=>({value:x.id,label:[x.platform_code,x.order_no,x.supplier_name,x.paid_amount!=null?"采购金额 ¥"+x.paid_amount:""].filter(Boolean).join(" · ")}))}
           onChange={id=>{setSourceId(id);setAmount(row.coffee_purchase_links?.find(x=>x.source_id===id)?.amount??row.coffee_available_amount??"")}}/>
         <div>本订单关联含税金额{known?"（修改已有领取金额，不重复累计）":""}</div>
-        <Input value={amount} onChange={e=>setAmount(e.target.value)} placeholder="金额，精确至分"/>
+        <Space wrap align="center">
+          <Input style={{width:180}} value={amount} onChange={e=>setAmount(e.target.value)} placeholder="金额，精确至分"/>
+          <BalanceStatusBadge
+            size="large"
+            isZero={afterInvoiceBalanceCents===0&&inputCents>0}
+            label={
+              afterInvoiceBalanceCents===0&&inputCents>0
+                ? "关联后发票余额 ¥0.00"
+                : afterInvoiceBalanceCents>0
+                  ? `关联后发票余额 ¥${(afterInvoiceBalanceCents/100).toFixed(2)}`
+                  : `超出发票可用余额 ¥${(Math.abs(afterInvoiceBalanceCents)/100).toFixed(2)}`
+            }
+          />
+        </Space>
         <Input.TextArea value={reason} onChange={e=>setReason(e.target.value)} placeholder="核对依据（必填）" rows={2}/>
         <span className="muted">仅建立采购单与原发票的核对关系，不新增发票、银行付款或会计凭证。个人报销仍以实际付款为准。</span>
       </Space>
@@ -425,7 +444,11 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
           leadingColumns={salesReadOnly?[]:coffeeInput?[
             {title:"领取状态",width:110,fixed:"left",render:(_,r)=>r.claim_status==="blocked_red"?<Tag color="volcano">待关联蓝票</Tag>:r.claim_status==="not_required"?<Tag color="default">{r.is_red?"随蓝票冲减":"无需领取"}</Tag>:r.claim_status==="claimed"?<Tag color="green">已领取</Tag>:Number(r.coffee_linked_amount??0)>0?<Tag color="orange">部分领取</Tag>:<Tag color="orange">待领取</Tag>},
             {title:"已领取含税",width:108,align:"right",render:(_,r)=>r.coffee_linked_amount??"—"},
-            {title:"待领取含税",width:108,align:"right",render:(_,r)=>r.coffee_available_amount??"—"},
+            {title:"待领取含税",width:132,align:"right",render:(_,r)=>{
+              if(r.coffee_available_amount==null||r.claim_status==="not_required"||r.claim_status==="blocked_red")return r.coffee_available_amount??"—";
+              const c=centsOf(Number(r.coffee_available_amount));
+              return <BalanceStatusBadge size="compact" isZero={c===0} label={c===0?"¥0.00 已领清":`¥${(c/100).toFixed(2)}`}/>;
+            }},
             {title:"采购订单",width:180,render:(_,r)=><Space wrap size={[2,2]}>{(r.coffee_purchase_links??[]).map(p=><Tooltip key={p.link_id} title={p.platform_code+" "+p.order_no+" · ¥"+p.amount}><Tag color="blue">{p.order_no}</Tag></Tooltip>)}{!r.coffee_purchase_links?.length&&<span className="muted">—</span>}</Space>},
             {title:"会计科目 / 凭证",width:210,ellipsis:{showTitle:false},render:(_,r)=>{
               if(r.journal_entry_id&&r.journal_entry_no){

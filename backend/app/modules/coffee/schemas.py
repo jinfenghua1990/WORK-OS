@@ -704,9 +704,15 @@ class DirectGoodsReceiptLineOut(StrictDecimalModel):
     note: str
 
 
+class PurchaseCostLineOverride(StrictDecimalModel):
+    line_id: int = Field(gt=0)
+    amount: Decimal = Field(ge=0, max_digits=18, decimal_places=2)
+
+
 class PurchaseCostCorrectionRequest(StrictDecimalModel):
     expected_purchase_amount: Decimal = Field(gt=0, max_digits=18, decimal_places=2)
     expected_invoice_amount: Decimal = Field(gt=0, max_digits=18, decimal_places=2)
+    line_overrides: list[PurchaseCostLineOverride] | None = None
 
 
 class FinanceCheckSummaryOut(StrictDecimalModel):

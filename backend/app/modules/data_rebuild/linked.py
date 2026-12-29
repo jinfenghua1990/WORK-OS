@@ -85,15 +85,17 @@ def invoice_patches(db: Session, old, children, records):
     return patches, errors, dependencies
 
 
-def _journal_ok(db, order, dispatch, cost, dependencies):
+def _journal_ok(db, order, dispatch, cost, dependencies, *, allow_unposted: bool = False):
     journals = db.scalars(select(JournalEntry).where(
         JournalEntry.source_type.in_(("sales_dispatch", "sales_cost_correction")),
         JournalEntry.source_id == str(order.id)).order_by(JournalEntry.id)).all()
     dependencies.extend(rows_snapshot(journals))
     originals = [j for j in journals if j.source_type == "sales_dispatch"]
     if dispatch.journal_entry_id is None:
-        if originals:
+        if journals:
             return False
+        if allow_unposted:
+            return True
     elif len(originals) != 1 or dispatch.journal_entry_id != originals[0].id:
         return False
     signed = ZERO

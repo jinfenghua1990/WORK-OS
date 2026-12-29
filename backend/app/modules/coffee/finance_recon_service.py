@@ -1454,11 +1454,12 @@ def create_manual_finance_link(
     scope_verified: bool = False,
     locked_invoice: Invoice | None = None,
     source_locked: bool = False,
+    amount_mode: str = "set",
 ) -> FinanceLinkRecordOut:
     if project_claim:
         if payload.link_kind != "invoice":
             raise AppError("FORBIDDEN", "仅咖啡项目取得发票可通过收件箱领取", status_code=403)
-        if not scope_verified:
+        if not scope_verified and not (actor.roles & FINANCE_WRITE_ROLES):
             from app.modules.business_bridge.router import check_scope
             from .invoice_pool import coffee_lines
             line_id = db.scalar(coffee_lines())
@@ -1531,6 +1532,10 @@ def create_manual_finance_link(
                 linked_amt = existing.linked_amount
             else:
                 linked_amt = precomputed_available
+        elif amount_mode == "add" and not reference and existing is not None and existing.status == "active" and existing.linked_amount is not None:
+            if linked_amt <= 0 or linked_amt != quantize_money(linked_amt):
+                raise AppError("INVOICE_AMOUNT_EXCEEDED", f"关联金额须为正数且精确到分，可用余额为 {precomputed_available} 元", status_code=409)
+            linked_amt = quantize_money(existing.linked_amount + linked_amt)
     elif kind == "bank_tx":
         target = db.get(BankTransaction, tid, with_for_update=True, populate_existing=True)
         if not target or target.entity_id != eid or target.direction != "out" or (not reference and target.claim_status in {"ignored", "claimed_transfer"}):
@@ -1560,11 +1565,6 @@ def create_manual_finance_link(
                 CoffeePurchaseFinanceLink.status != "released",
             )
         ).scalar_one_or_none()
-    if project_claim and kind == "invoice":
-        remaining = quantize_money(purchase_total - source_used)
-        if linked_amt > remaining:
-            raise AppError("PURCHASE_INVOICE_LIMIT",
-                f"采购金额可继续关联余额为 {max(Decimal('0'), remaining)} 元，请核对金额", status_code=409)
     if reference and existing and existing.status == "active":
         raise AppError("LINK_ALREADY_ACTIVE", "已有有效关联，请先解除后再留档", status_code=409)
     if payload.restore_ignored:
