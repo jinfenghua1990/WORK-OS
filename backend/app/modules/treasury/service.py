@@ -3629,6 +3629,12 @@ def serialize_invoices(db: Session, rows: list[Invoice]) -> list[InvoiceOut]:
             if len(parts) == 1 and parts[0][1] == inv.amount_excl_tax and parts[0][2] == inv.tax_amount:
                 alloc_line_map[iid] = parts[0][0]
 
+    party_ids = {r.party_id for r in rows if r.party_id is not None}
+    party_tax_map: dict[int, str | None] = {}
+    if party_ids:
+        for pid, tax_id in db.execute(select(Party.id, Party.tax_id).where(Party.id.in_(party_ids))).all():
+            party_tax_map[int(pid)] = tax_id
+
     out: list[InvoiceOut] = []
     for r in rows:
         m = inv_curr.get(r.id, 2)
@@ -3660,6 +3666,7 @@ def serialize_invoices(db: Session, rows: list[Invoice]) -> list[InvoiceOut]:
                 period_ym=r.period_ym,
                 party_id=r.party_id,
                 counterparty_name=r.counterparty_name,
+                counterparty_tax_id=party_tax_map.get(r.party_id) if r.party_id is not None else None,
                 currency_code=r.currency_code,
                 exchange_rate=str(quantize_rate(r.exchange_rate)),
                 amount_excl_tax=str(quantize_money(r.amount_excl_tax, minor_unit=m)),

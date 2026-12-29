@@ -490,6 +490,7 @@ def sync_recent_periods(
         "remaining_periods": remaining_periods,
         "imported_count": 0,
         "duplicate_count": 0,
+        "metadata_updated_count": 0,
         "mismatch_count": 0,
         "review_count": 0,
         "failed_count": 0,
@@ -607,6 +608,7 @@ def sync_recent_periods(
                 imported_n = 0
                 skipped_n = int(counts.get("duplicate", 0))
                 failed_n = 0
+                metadata_updated_n = 0
                 if not dry_run and new_items:
                     for offset in range(0, len(new_items), 200):
                         chunk = new_items[offset : offset + 200]
@@ -625,6 +627,43 @@ def sync_recent_periods(
                         failed_n += int(res["failed_count"])
                 elif dry_run:
                     imported_n = len(new_items)
+
+                dup_patches = [
+                    it["_metadata_patch"]
+                    for it in preview.get("items", [])
+                    if it.get("classification") == "duplicate" and isinstance(it.get("_metadata_patch"), dict)
+                ]
+                if dup_patches and db is not None and hasattr(db, "get"):
+                    from app.core.cache import invalidate as invalidate_cache
+                    from app.modules.treasury.models import Invoice
+
+                    party_cache: dict = {}
+                    any_party_mutated = False
+                    for patch in dup_patches:
+                        existing_inv = db.get(Invoice, patch["existing_id"])
+                        if existing_inv is None:
+                            continue
+                        meta_res = cloud_invoice_import.apply_cloud_invoice_metadata(
+                            db,
+                            existing_inv,
+                            entity_id=entity.id,
+                            direction=direction,
+                            counterparty_name=patch["counterparty_name"],
+                            counterparty_tax_id=patch.get("counterparty_tax_id"),
+                            tax_cert=patch.get("tax_cert"),
+                            actor=actor,
+                            dry_run=dry_run,
+                            write_audit=True,
+                            party_cache=party_cache,
+                        )
+                        if meta_res["changed"]:
+                            metadata_updated_n += 1
+                        if meta_res["party_mutated"]:
+                            any_party_mutated = True
+                    if not dry_run and (metadata_updated_n > 0 or any_party_mutated):
+                        db.commit()
+                        if any_party_mutated:
+                            invalidate_cache("foundation:parties")
 
                 review_n = int(counts.get("review", 0))
                 mismatch_n = int(counts.get("mismatch", 0))
@@ -671,6 +710,7 @@ def sync_recent_periods(
 
                 summary["imported_count"] += imported_n
                 summary["duplicate_count"] += skipped_n
+                summary["metadata_updated_count"] += metadata_updated_n
                 summary["mismatch_count"] += int(counts.get("mismatch", 0))
                 summary["review_count"] += int(counts.get("review", 0))
                 summary["failed_count"] += failed_n
@@ -684,6 +724,7 @@ def sync_recent_periods(
                         "new_candidates": len(new_items),
                         "imported": imported_n,
                         "duplicate": skipped_n,
+                        "metadata_updated": metadata_updated_n,
                         "mismatch": int(counts.get("mismatch", 0)),
                         "review": int(counts.get("review", 0)),
                         "failed": failed_n,
@@ -715,6 +756,49 @@ def sync_recent_periods(
                     }
                 )
 
+    # Cross-period certification sweep: discover input invoices issued in older months
+    # that were recently certified in a later tax period (taxStartDate..taxEndDate).
+    if (
+        "input" in directions
+        and entry_lookback_days > 0
+        and skip_synced
+        and not has_exact_dates
+        and not eff_start_ym
+        and not eff_end_ym
+        and ordered_all
+        and db is not None
+        and hasattr(db, "scalars")
+        and hasattr(lemon_read, "read_purchase_headers_by_tax_period")
+    ):
+        sweep_window = ordered_all[-max(1, recheck_recent):]
+        tax_start_ym = _period_ym(sweep_window[0])
+        tax_end_ym = _period_ym(sweep_window[-1])
+        try:
+            cert_headers, _ = _call_with_backoff(
+                lambda: lemon_read.read_purchase_headers_by_tax_period(entity, tax_start_ym, tax_end_ym)
+            )
+            if cert_headers:
+                from app.core.cache import invalidate as invalidate_cache
+                from .cloud_invoice_metadata_backfill import enrich_invoices_from_cloud_headers
+
+                sweep_res = enrich_invoices_from_cloud_headers(
+                    db,
+                    entity,
+                    "input",
+                    cert_headers,
+                    actor,
+                    dry_run=dry_run,
+                    write_audit=True,
+                )
+                summary["metadata_updated_count"] += int(sweep_res["updated_invoices"])
+                if not dry_run and (sweep_res["updated_invoices"] > 0 or sweep_res["any_party_mutated"]):
+                    db.commit()
+                    if sweep_res["any_party_mutated"]:
+                        invalidate_cache("foundation:parties")
+        except Exception as exc:
+            db.rollback()
+            logger.warning("Cross-period tax cert sweep failed (%s); continuing", exc)
+
     summary["latest_cloud_issue_date"] = latest_cloud_issue_date
     summary["latest_cloud_entry_date"] = latest_cloud_entry_date
     summary["attention_total"] = attention_total
@@ -733,6 +817,7 @@ def sync_recent_periods(
                 "months": months,
                 "imported_count": summary["imported_count"],
                 "duplicate_count": summary["duplicate_count"],
+                "metadata_updated_count": summary["metadata_updated_count"],
                 "mismatch_count": summary["mismatch_count"],
                 "review_count": summary["review_count"],
                 "failed_count": summary["failed_count"],

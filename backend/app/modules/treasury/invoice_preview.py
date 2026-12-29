@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 
 from app.core.storage import StorageBackend
 from app.modules.evidence import service as evidence_service
-from app.modules.foundation.models import Entity
+from app.modules.foundation.models import Entity, Party
 from app.modules.treasury.invoice_workbook import pick, txt
 from app.modules.treasury.models import Invoice, InvoiceLine
 
@@ -119,6 +119,9 @@ def build(db: Session, storage: StorageBackend, invoice: Invoice, entity: Entity
     lines = (restored or {}).get("lines", []) or []
     is_input = invoice.direction == "input"
     entity_name = entity.name if entity else ""
+    entity_tax_id = (entity.tax_id or "").strip() if entity else ""
+    party = db.get(Party, invoice.party_id) if invoice.party_id is not None else None
+    party_tax_id = (party.tax_id or "").strip() if party else ""
 
     buyer = pick(base, "购买方名称") or pick(base, "购方名称")
     seller = pick(base, "销方名称") or pick(base, "销售方名称")
@@ -167,8 +170,16 @@ def build(db: Session, storage: StorageBackend, invoice: Invoice, entity: Entity
         "source": source,
         "restored": restored is not None,
         "extra": {
-            "buyer_tax_id": pick(base, "购方识别号") or pick(base, "购买方识别号"),
-            "seller_tax_id": pick(base, "销方识别号") or pick(base, "销售方识别号"),
+            "buyer_tax_id": (
+                pick(base, "购方识别号")
+                or pick(base, "购买方识别号")
+                or (entity_tax_id if is_input else party_tax_id)
+            ),
+            "seller_tax_id": (
+                pick(base, "销方识别号")
+                or pick(base, "销售方识别号")
+                or (party_tax_id if is_input else entity_tax_id)
+            ),
             "issuer": pick(base, "开票人"),
             "remark": pick(base, "备注") or invoice.remark,
         },

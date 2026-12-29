@@ -309,6 +309,7 @@ class InvoiceOut(StrictDecimalModel):
     period_ym: str
     party_id: int | None
     counterparty_name: str
+    counterparty_tax_id: str | None = None
     currency_code: str
     exchange_rate: str
     amount_excl_tax: str

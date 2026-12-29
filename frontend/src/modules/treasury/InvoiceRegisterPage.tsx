@@ -428,6 +428,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
   },[autoRows,sizePinned,!!selectedInvoiceId]);
 
   const entityName=(id:number)=>entities.find(e=>e.id===id)?.name??`主体 #${id}`;
+  const entityTaxId=(id:number)=>entities.find(e=>e.id===id)?.tax_id??"";
   const businessName=(id:number|null)=>id===null?"—":lines.find(b=>b.id===id)?.name??`业务 #${id}`;
   const isOffsetRow=(r:InvoiceDTO)=>r.red_offset_status==="full"||(r.red_offset_status==="red"&&!!r.original_invoice_id);
   const ownership=(r:InvoiceDTO)=>{
@@ -454,6 +455,8 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
       case "开票日期":return r.issue_date;
       case "销方名称":return rawText(r,"销售方名称")||(input?r.counterparty_name:entityName(r.entity_id));
       case "购买方名称":return rawText(r,"购方名称")||(input?entityName(r.entity_id):r.counterparty_name);
+      case "销方识别号":return input?(r.counterparty_tax_id||""):entityTaxId(r.entity_id);
+      case "购方识别号":return input?entityTaxId(r.entity_id):(r.counterparty_tax_id||"");
       case "货物或应税劳务名称":return rawText(r,"项目名称")||r.lines.map(l=>l.item_name).filter(Boolean).join(" / ");
       case "金额":return r.amount_excl_tax;
       case "税额":return r.tax_amount;

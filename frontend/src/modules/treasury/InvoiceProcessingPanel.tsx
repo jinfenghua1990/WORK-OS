@@ -8,7 +8,7 @@ import {l1Api,type BusinessLineItem,type PartyItem} from "../../shared/api/l1";
 import {l2Api,type AccountItem} from "../../shared/api/l2";
 import {l3Api,type InvoiceDTO} from "../../shared/api/l3";
 
-type Detail={id:number;entity_id:number;invoice_no:string;direction:string;version:number;tax_status:string;
+type Detail={id:number;entity_id:number;invoice_no:string;direction:string;version:number;tax_status:string;tax_cert_period_ym?:string|null;tax_cert_note?:string;
   archive_readonly?:boolean;can_add_owner?:boolean;original_lines?:number[];original_invoice_id?:number;original_invoice_no?:string;blue_candidates?:string[];is_red:boolean;journal_entry_id?:number;party_id?:number;counterparty_name:string;net:string;tax:string;
   voucher_ap_enabled?:boolean;voucher_batch_enabled?:boolean;business_line_name?:string;total:string;item_summary:string;issue_date:string;assignment_status:string;
   claimed_project_code?:string;claimed_project_name?:string;
@@ -206,6 +206,8 @@ export function InvoiceProcessingPanel({direction="input",unified=false,initialR
   const allowPurchase=purchase&&!shares&&!locked&&!changed&&!accountChanged&&!hasHistory&&!split&&Number(allocation?.coffee_available_amount)>0;
   const dirty=changed||accountChanged||targetChanged||!!shares;
   const taxPending=detail.tax_status==="pending"&&Number(detail.tax)>0;
+  const certPeriod=detail.tax_cert_period_ym||register?.tax_cert_period_ym||null;
+  const isCrossPeriodCert=Boolean(certPeriod&&detail.issue_date&&certPeriod!==detail.issue_date.slice(0,7));
   const refresh=async()=>{setDraftMode(undefined);setChildBusy(false);edited.current=false;setDetail(undefined);setRevision(x=>x+1);onChanged()};
   const historical=cloud?.subjects??[];
   const actual=register?.booked_account_code?[register.booked_account_code,register.booked_account_name].join(" "):"";
@@ -231,7 +233,7 @@ export function InvoiceProcessingPanel({direction="input",unified=false,initialR
     {unified&&<div className="desk-actions"><Tag color={detail.assignment_status==="assigned"?"green":"orange"}>{detail.assignment_status==="assigned"?"已归属":detail.allocations.length?"部分归属":"待归属"}</Tag>
       {meeting&&!posted&&<Tag color={current?.account_id?"green":"orange"}>{current?.account_id?"会议已认领":"会议待确认"}</Tag>}
       {posted?<Tag color="green">科目见已过账凭证</Tag>:subjectLocked?<Tag>{detail.is_red?"红票科目只读":detail.tax_status==="void"?"作废票科目只读":"科目只读"}</Tag>:<Tag color={!account?"orange":accountChanged?"blue":"green"}>{!account?"科目待选择":accountChanged?"科目待保存":"科目已保存"}</Tag>}
-      <Tag color={taxPending?"orange":"green"}>{taxPending?(posted?"抵扣认证待核实":"税务待确认"):detail.tax_status==="void"?"已作废":detail.tax_status==="verified_deductible"?"已确认可抵扣":detail.tax_status==="non_deductible"?"不可抵扣":"无需确认税额"}</Tag>
+      <Tag color={taxPending?"orange":"green"}>{taxPending?(posted?"抵扣认证待核实":"税务待确认"):detail.tax_status==="void"?"已作废":detail.tax_status==="verified_deductible"?"已确认可抵扣":detail.tax_status==="non_deductible"?"不可抵扣":"无需确认税额"}{input&&certPeriod?(isCrossPeriodCert?` · 跨期 ${certPeriod}`:` · ${certPeriod}`):""}</Tag>
       {!linked&&<Tag>{hasHistory?"历史凭证待核对":"未关联凭证"}</Tag>}</div>}
     {error&&<Alert type="error" message={error} showIcon/>}{notice&&<Alert type="success" message={notice}/>}
     {ownerOnly&&!archiveEdit&&(linked||detail.tax_status==="void")&&<Alert type="info" message="可调整业务归属，原凭证、税务状态和核销金额不变。"/>}
@@ -275,6 +277,7 @@ export function InvoiceProcessingPanel({direction="input",unified=false,initialR
       </div>}
       <div className="desk-field">税务状态
         <span>{taxPending&&posted?"抵扣认证待核实":({verified_deductible:"已确认可抵扣",non_deductible:"不可抵扣",pending:"待确认",void:"已作废"} as Record<string,string>)[detail.tax_status]||detail.tax_status}
+          {input&&certPeriod&&<span>{isCrossPeriodCert?` · 跨期认证 ${certPeriod}`:` · 所属期 ${certPeriod}`}</span>}
           {input&&taxPending&&!locked&&!hasHistory&&!dirty&&detail.allocations.length>0&&!pendingChild&&!busy&&<Button type="link" size="small" onClick={()=>setDraftMode("tax")}>确认税务</Button>}
         </span>
       </div>
