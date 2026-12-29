@@ -88,7 +88,7 @@ def test_stage5_31col_sales_ledger_dedup_status_filter_and_po_cost_dispatch(stag
         },
     ).json()
 
-    # Purchase 10 units @ 30.000000 -> receive into warehouse
+    # Purchase 12 units @ 30.000000 -> receive into warehouse
     po = client.post(
         "/api/v1/coffee/purchase-orders",
         json={
@@ -96,7 +96,7 @@ def test_stage5_31col_sales_ledger_dedup_status_filter_and_po_cost_dispatch(stag
             "supplier_party_id": supp["id"],
             "order_date": "2026-02-01",
             "currency_code": "CNY",
-            "lines": [{"item_id": item["id"], "qty_ordered": "10", "unit_price_excl_tax": "30.000000", "tax_rate": "0.130000"}],
+            "lines": [{"item_id": item["id"], "qty_ordered": "12", "unit_price_excl_tax": "30.000000", "tax_rate": "0.130000"}],
         },
     ).json()
     draft = client.post(
@@ -106,7 +106,7 @@ def test_stage5_31col_sales_ledger_dedup_status_filter_and_po_cost_dispatch(stag
             "po_id": po["id"],
             "warehouse_id": wh["id"],
             "receipt_date": "2026-02-02",
-            "lines": [{"po_line_id": po["lines"][0]["id"], "qty_received": "10"}],
+            "lines": [{"po_line_id": po["lines"][0]["id"], "qty_received": "12"}],
         },
     )
     assert draft.status_code == 200, draft.text
@@ -114,7 +114,7 @@ def test_stage5_31col_sales_ledger_dedup_status_filter_and_po_cost_dispatch(stag
     assert posted.status_code == 200, posted.text
 
     # 1. Import 31-col Sales Ledger CSV with bogus external '货品成本=999.00' (MUST BE IGNORED!)
-    # Includes: 已完成 (6), 发货在途 (6 -> triggers -2 negative stock), 已取消 (50 -> MUST BE SKIPPED)
+    # Includes: 已完成 (6), 发货在途 (6), 已取消 (50 -> MUST BE SKIPPED)
     sales_csv = (
         "订单号,下单时间,平台,店铺,订单状态,货品编码,货品名称,数量,实付金额,货品成本,实际出库数量,实际出库日期\n"
         f"SO-{suffix}-01,2026-02-10,天猫,咖啡旗舰店,已完成,{sku_code},意式浓缩豆,6,300.00,999.00,6,2026-02-10\n"
@@ -161,18 +161,26 @@ def test_stage5_31col_sales_ledger_dedup_status_filter_and_po_cost_dispatch(stag
     )
     assert dup_so.status_code == 409
 
-    # 2. Dispatch valid orders -> ONLY 2 orders (6 + 6 = 12 pcs) dispatch; cancelled order (50 pcs) skipped!
-    # Cost MUST be 12 * 30.00 = 360.00 (NOT 999 / 888 from CSV!), and stock becomes -2 (negative outbound allowed)
-    disp = client.post(
+    # 2. Negative stock dispatch must be rejected without deducting inventory.
+    disp_neg = client.post(
         "/api/v1/coffee/sales-orders/dispatch",
         json={"entity_id": entity_id, "warehouse_id": wh["id"], "allow_negative": True},
+    )
+    assert disp_neg.status_code == 422, disp_neg.text
+    assert disp_neg.json()["code"] == "NEGATIVE_STOCK_DISABLED"
+
+    # Dispatch valid orders -> ONLY 2 orders (6 + 6 = 12 pcs) dispatch; cancelled order (50 pcs) skipped!
+    # Cost MUST be 12 * 30.00 = 360.00 (NOT 999 / 888 from CSV!), and stock becomes 0.
+    disp = client.post(
+        "/api/v1/coffee/sales-orders/dispatch",
+        json={"entity_id": entity_id, "warehouse_id": wh["id"], "allow_negative": False},
     )
     assert disp.status_code == 200, disp.text
     d_data = disp.json()
     assert d_data["dispatched_count"] == 2
     assert d_data["skipped_count"] == 0
     assert d_data["total_cogs_cost"] == "360.00"
-    assert d_data["negative_stock_orders"] == 1
+    assert d_data["negative_stock_orders"] == 0
 
     # Explicitly attempting to dispatch the cancelled order MUST skip it (0 dispatched, 1 skipped)
     all_orders = client.get(f"/api/v1/coffee/sales-orders?entity_id={entity_id}").json()
@@ -185,11 +193,11 @@ def test_stage5_31col_sales_ledger_dedup_status_filter_and_po_cost_dispatch(stag
     assert disp_cancel.json()["dispatched_count"] == 0
     assert disp_cancel.json()["skipped_count"] == 1
 
-    # Verify stock summary is -2 (10 - 12 = -2; cancelled 50 NOT deducted)
+    # Verify stock summary is 0 (12 - 12 = 0; cancelled 50 NOT deducted)
     summary = client.get(f"/api/v1/coffee/stock-summary?entity_id={entity_id}").json()
     row = next(s for s in summary if s["item_id"] == item["id"])
-    assert row["on_hand_qty"] == "-2"
-    assert row["is_negative"] is True
+    assert row["on_hand_qty"] == "0"
+    assert row["is_negative"] is False
 
     def posted_dispatch_cost():
         with contextmanager(client.app.dependency_overrides[get_db])() as db:

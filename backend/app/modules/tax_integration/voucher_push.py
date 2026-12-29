@@ -3,7 +3,7 @@
 Does NOT execute any LemonCloud write action (no voucher-draft-create / submit / post).
 """
 from datetime import date
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 
 from sqlalchemy import func, select
 from app.modules.treasury.models import Invoice
@@ -16,7 +16,7 @@ from .models import TaxSubjectMapping
 
 
 def _money(val: Decimal | None) -> str:
-    return f"{(val or Decimal('0')).quantize(Decimal('0.01'))}"
+    return f"{(val or Decimal('0')).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)}"
 
 
 def preview_voucher_push(db: Session, entity_id: int, period_ym: str) -> dict:

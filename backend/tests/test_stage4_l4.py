@@ -49,7 +49,7 @@ def _login(client: TestClient, username: str, password: str = "WorkOS2026!") -> 
     return res.json()
 
 
-def test_stage4_l4_coffee_po_cost_fifo_negative_outbound_and_stocktake(stage4_client: TestClient) -> None:
+def test_stage4_l4_coffee_po_cost_fifo_rejected_negative_outbound_and_stocktake(stage4_client: TestClient) -> None:
     client = stage4_client
     suffix = secrets.token_hex(3).upper()
 
@@ -272,7 +272,7 @@ def test_stage4_l4_coffee_po_cost_fifo_negative_outbound_and_stocktake(stage4_cl
     assert gr_bean.status_code == 200, gr_bean.text
     assert gr_bean.json()["packaging_journal_entry_id"] is not None
 
-    # 3. Negative Stock Outbound (-库存出库): bean has 50, outbound 70 -> shortage 20!
+    # 3. Negative Stock Outbound is disabled: allow_negative=true must be rejected and stock unchanged.
     out_res = client.post(
         "/api/v1/coffee/outbound",
         json={
@@ -286,18 +286,14 @@ def test_stage4_l4_coffee_po_cost_fifo_negative_outbound_and_stocktake(stage4_cl
             "note": "允许负库存出库测试",
         },
     )
-    assert out_res.status_code == 200, out_res.text
-    out_data = out_res.json()
-    assert out_data["is_negative_stock"] is True
-    assert out_data["shortage_qty"] == "20"
-    assert out_data["total_cost"] == "1540.00"  # 70 * 22.000000
+    assert out_res.status_code == 422, out_res.text
+    assert out_res.json()["code"] == "NEGATIVE_STOCK_DISABLED"
 
-    # Verify Stock Summary shows -20 on hand for bean, 50 for bag
     summary = client.get(f"/api/v1/coffee/stock-summary?entity_id={entity_id}").json()
     bean_sum = next(s for s in summary if s["item_id"] == bean["id"])
     bag_sum = next(s for s in summary if s["item_id"] == bag["id"])
-    assert bean_sum["on_hand_qty"] == "-20"
-    assert bean_sum["is_negative"] is True
+    assert bean_sum["on_hand_qty"] == "50"
+    assert bean_sum["is_negative"] is False
     assert bag_sum["on_hand_qty"] == "50"
 
     # 4. Stocktake (bag book=50, actual=48 -> diff=-2) -> Confirm & post L2 JE
