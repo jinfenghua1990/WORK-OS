@@ -1,0 +1,143 @@
+name: Backfill Invoice Metadata (Tax ID & Input Cert)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "执行模式：默认 dry_run 只读预演，不写入数据库"
+        required: true
+        default: "dry_run"
+        type: choice
+        options:
+          - dry_run
+          - apply
+      confirm_apply:
+        description: "仅当 mode=apply 时必填 APPLY_METADATA_BACKFILL 以防误操作"
+        required: false
+        default: ""
+        type: string
+      direction:
+        description: "发票方向"
+        required: false
+        default: "both"
+        type: choice
+        options:
+          - both
+          - input
+          - output
+      start_date:
+        description: "开票起始日期 (YYYY-MM-DD)"
+        required: false
+        default: "2020-01-01"
+        type: string
+      end_date:
+        description: "开票截止日期 (YYYY-MM-DD，留空表示至今日)"
+        required: false
+        default: ""
+        type: string
+
+concurrency:
+  group: work-os-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  backfill-metadata:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: production
+    timeout-minutes: 30
+    steps:
+      - name: Validate confirmation gate
+        env:
+          BACKFILL_MODE: ${{ inputs.mode }}
+          CONFIRM_APPLY: ${{ inputs.confirm_apply }}
+        run: |
+          if [ "$BACKFILL_MODE" = "apply" ] && [ "$CONFIRM_APPLY" != "APPLY_METADATA_BACKFILL" ]; then
+            echo "Refusing to run apply mode without exact confirmation token APPLY_METADATA_BACKFILL"
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install backend dependencies
+        run: pip install --no-cache-dir -r backend/requirements.txt
+
+      - name: Authenticate to Google Cloud via WIF
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Prepare verified LemonClaw Linux runtime
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/lemonclaw/runtimes/20261218.1/linux-x64 vendor/lemonclaw/runtime
+          gcloud storage cp gs://work-os-production-lemonclaw/lemonclaw-runtime-20261218.1-linux-x64.tar.gz vendor/lemonclaw/runtime/
+          echo "d6346bb8812545cf885905eb4f4a5548e989636fe168335dc6fa5d3012536b2a  vendor/lemonclaw/runtime/lemonclaw-runtime-20261218.1-linux-x64.tar.gz" | sha256sum -c -
+          tar -xzf vendor/lemonclaw/runtime/lemonclaw-runtime-20261218.1-linux-x64.tar.gz --strip-components=1 -C /tmp/lemonclaw/runtimes/20261218.1/linux-x64
+          cp vendor/lemonclaw/runtime-pin/sitecustomize.py /tmp/lemonclaw/runtimes/20261218.1/linux-x64/app/sitecustomize.py
+          LEMONCLAW_CLI_HOME=/tmp/lemonclaw LEMONCLAW_NO_AUTO_UPDATE=1 LEMONCLAW_NO_SKILL_UPDATE_CHECK=1 \
+            python vendor/lemonclaw/launcher/lemonclaw_launcher.py runtime install
+          test -s /tmp/lemonclaw/current.json
+
+      - name: Run invoice metadata backfill
+        working-directory: backend
+        env:
+          APP_ENV: production
+          STORAGE_BACKEND: r2
+          R2_ENDPOINT_URL: ${{ vars.R2_ENDPOINT_URL }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_REGION: auto
+          DATABASE_URL: ${{ secrets.SUPABASE_DATABASE_URL }}
+          DB_PROVIDER: supabase
+          SUPABASE_SINGLE_DATABASE: "true"
+          RAW_DB_ENABLED: "false"
+          AUTH_SECRET_KEY: ${{ secrets.AUTH_SECRET_KEY }}
+          LEMONCLAW_CLI_HOME: /tmp/lemonclaw
+          LEMONCLAW_NO_AUTO_UPDATE: "1"
+          LEMONCLAW_NO_SKILL_UPDATE_CHECK: "1"
+          LEMONCLAW_READ_ENABLED: "true"
+          LEMONCLAW_ALLOW_PRODUCTION_READ: "true"
+          LEMONCLAW_CLOUD_BOOTSTRAP: "true"
+          LEMONCLAW_INVOICE_LIVE_ENABLED: "true"
+          LEMONCLAW_LAUNCHER_PATH: ${{ github.workspace }}/vendor/lemonclaw/launcher/lemonclaw_launcher.py
+          LEMONCLAW_API_KEY: ${{ secrets.LEMONCLAW_API_KEY }}
+          LEMONCLAW_EXPECTED_ASID: ${{ secrets.LEMONCLAW_EXPECTED_ASID }}
+          LEMONCLAW_EXPECTED_SERVICEID: ${{ secrets.LEMONCLAW_EXPECTED_SERVICEID }}
+          LEMONCLAW_ENTITY_ID: "1"
+          BACKFILL_MODE: ${{ inputs.mode }}
+          BACKFILL_DIRECTION: ${{ inputs.direction }}
+          BACKFILL_START_DATE: ${{ inputs.start_date }}
+          BACKFILL_END_DATE: ${{ inputs.end_date }}
+        run: |
+          set -euo pipefail
+          MODE_FLAG="--dry-run"
+          if [ "$BACKFILL_MODE" = "apply" ]; then
+            MODE_FLAG="--apply"
+          fi
+          END_ARGS=()
+          if [ -n "$BACKFILL_END_DATE" ]; then
+            END_ARGS=(--end-date "$BACKFILL_END_DATE")
+          fi
+          python -m app.modules.tax_integration.cloud_invoice_metadata_backfill \
+            --entity-id 1 \
+            --start-date "$BACKFILL_START_DATE" \
+            --direction "$BACKFILL_DIRECTION" \
+            "$MODE_FLAG" \
+            --summary-only \
+            "${END_ARGS[@]}"

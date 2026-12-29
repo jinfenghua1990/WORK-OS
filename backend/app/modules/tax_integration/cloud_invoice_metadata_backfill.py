@@ -23,7 +23,7 @@ import logging
 from pathlib import Path
 from typing import Literal
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.core.cache import invalidate as invalidate_cache
@@ -387,6 +387,11 @@ def main() -> int:
         default=None,
         help="Optional local read-only snapshot JSON file instead of querying LemonCloud live",
     )
+    parser.add_argument(
+        "--summary-only",
+        action="store_true",
+        help="Output only aggregate counts without per-invoice names, numbers, or tax IDs (safe for CI logs)",
+    )
     parser.add_argument("--actor-username", type=str, default=None)
     args = parser.parse_args()
 
@@ -400,6 +405,8 @@ def main() -> int:
 
     db = SessionLocal()
     try:
+        if dry_run:
+            db.execute(text("SET TRANSACTION READ ONLY"))
         entity = db.get(Entity, args.entity_id)
         if not entity:
             raise RuntimeError(f"Entity {args.entity_id} not found")
@@ -414,7 +421,15 @@ def main() -> int:
             dry_run=dry_run,
             headers_by_direction=headers_override,
         )
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        if args.summary_only:
+            output = {
+                k: v
+                for k, v in result.items()
+                if k not in ("entity_name", "conflicts", "sample_changes")
+            }
+        else:
+            output = result
+        print(json.dumps(output, ensure_ascii=False, indent=2))
         return 1 if result["truncated"] and not dry_run else 0
     finally:
         db.close()
