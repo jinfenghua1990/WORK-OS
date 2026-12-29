@@ -13,6 +13,7 @@ import {
   defaultRepriceChecked,
   distributeFullInvoiceBudget,
   distributeInvoiceBudget,
+  summarizeClaimBalance,
   validateManualLineOverrides,
 } from "./purchaseInvoiceAllocation";
 
@@ -399,7 +400,7 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved, 
     }
   };
 
-  const { entries, validationError, totalCents, pairs, repricePlans } = useMemo(() => {
+  const { entries, validationError, totalCents, pairs, repricePlans, balanceSummary } = useMemo(() => {
     const list: { order: PurchaseOrder; amount: string; cents: number }[] = [];
     let firstError = "";
     for (const order of orders) {
@@ -458,10 +459,31 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved, 
     const computedPairs = !firstError && selectedInvoices.length > 0 && list.length > 0
       ? buildInvoiceClaimPairs(list, selectedInvoices)
       : [];
-    return { entries: list, validationError: firstError, totalCents: total, pairs: computedPairs, repricePlans: plans };
+    const allocatedBySource = new Map(list.map((item) => [item.order.sourceId, item.cents]));
+    const repricedIds = new Set(plans.map((plan) => plan.order.sourceId));
+    const balanceSummary = summarizeClaimBalance(
+      orders.map((order) => ({
+        purchaseCostCents: centsOf(order.purchaseCost),
+        linkedInvoiceCents: centsOf(order.linkedInvoice),
+        allocatedCents: allocatedBySource.get(order.sourceId) ?? 0,
+        repriced: repricedIds.has(order.sourceId),
+      })),
+      availableCents,
+      total,
+    );
+    return {
+      entries: list,
+      validationError: firstError,
+      totalCents: total,
+      pairs: computedPairs,
+      repricePlans: plans,
+      balanceSummary,
+    };
   }, [orders, amounts, selectedInvoices, availableCents, isRepriceChecked, manualSplitOrders, manualLineAmounts]);
 
-  const remainingInvoiceCents = availableCents - totalCents;
+  const remainingInvoiceCents = balanceSummary.remainingInvoiceCents;
+  const orderDiffCents = balanceSummary.orderDiffCents;
+  const isFullyMatched = balanceSummary.isFullyMatched;
 
   async function submit() {
     if (!line || !selectedInvoices.length || !pairs.length || validationError || savingRef.current) return;
@@ -710,16 +732,16 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved, 
             }}
             columns={[
               {
-                title: "采购单号", dataIndex: "orderNo", width: 185,
+                title: "采购单号", dataIndex: "orderNo", width: 270,
                 render: (v: string, o) => (
-                  <Space size={4} wrap>
-                    <span className="mono">{v}</span>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexWrap: "nowrap", whiteSpace: "nowrap" }}>
+                    <span className="mono" style={{ whiteSpace: "nowrap" }}>{v}</span>
                     {o.statuses.map((st) => (
-                      <Tag key={st} color={st === "posted" ? "green" : "default"} style={{ marginInlineEnd: 0 }}>
+                      <Tag key={st} color={st === "posted" ? "green" : "default"} style={{ marginInlineEnd: 0, flexShrink: 0 }}>
                         {st === "posted" ? "已入库" : "草稿"}
                       </Tag>
                     ))}
-                  </Space>
+                  </div>
                 ),
               },
               { title: "供应商", dataIndex: "supplier", ellipsis: true, render: (v: string) => v || "—" },
@@ -870,17 +892,36 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved, 
             {selectedInvoices.length > 0
               ? <>
                   <span>已选 <strong>{selectedInvoices.length}</strong> 张发票 · 可关联余额合计 <strong className="mono-num">¥{money(availableCents / 100)}</strong></span>
-                  <BalanceStatusBadge
-                    size="large"
-                    isZero={remainingInvoiceCents === 0 && totalCents > 0}
-                    label={
-                      remainingInvoiceCents === 0 && totalCents > 0
-                        ? "关联后发票余额 ¥0.00（已全额匹配）"
-                        : remainingInvoiceCents > 0
-                          ? `关联后发票余额 ¥${money(remainingInvoiceCents / 100)}`
-                          : `超出发票可用余额 ¥${money(Math.abs(remainingInvoiceCents) / 100)}`
-                    }
-                  />
+                  {isFullyMatched ? (
+                    <BalanceStatusBadge size="large" isZero label="关联后发票余额 ¥0.00（已全额匹配）" />
+                  ) : (
+                    <>
+                      {orderDiffCents !== 0 && (
+                        <BalanceStatusBadge
+                          size="large"
+                          isZero={false}
+                          label={
+                            orderDiffCents < 0
+                              ? `采购单尚差 ¥${money(Math.abs(orderDiffCents) / 100)} 未对齐，请增选发票或勾选按发票修正`
+                              : `采购单超出 ¥${money(orderDiffCents / 100)} 未对齐，请调整关联金额或勾选按发票修正`
+                          }
+                        />
+                      )}
+                      {remainingInvoiceCents !== 0 ? (
+                        <BalanceStatusBadge
+                          size="large"
+                          isZero={false}
+                          label={
+                            remainingInvoiceCents > 0
+                              ? `关联后发票余额 ¥${money(remainingInvoiceCents / 100)}`
+                              : `超出发票可用余额 ¥${money(Math.abs(remainingInvoiceCents) / 100)}`
+                          }
+                        />
+                      ) : (
+                        orderDiffCents !== 0 && <span className="muted">发票余额 ¥0.00</span>
+                      )}
+                    </>
+                  )}
                 </>
               : <span className="muted">请在下表勾选一张或多张取得发票，支持手动调整金额（可超过原采购金额并同步修正入库成本）</span>}
           </Space>

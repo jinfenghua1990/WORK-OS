@@ -90,3 +90,21 @@ class TaxSubjectMapping(Base):
     account_id: Mapped[int] = mapped_column(ForeignKey("accounts.id"))
     updated_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+class CloudInvoiceItem(Base):
+    """Locally persisted snapshot of an invoice item supplied by an authorized client."""
+    __tablename__ = "cloud_invoice_items"
+    __table_args__ = (UniqueConstraint("entity_id", "source_key", name="uq_cloud_invoice_item_source"),)
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    entity_id: Mapped[int] = mapped_column(ForeignKey("entities.id"), nullable=False, index=True)
+    source_key: Mapped[str] = mapped_column(String(200), nullable=False)
+    item_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    default_rate: Mapped[str] = mapped_column(String(20), default="", nullable=False)
+    tax_classification_code: Mapped[str] = mapped_column(String(40), default="", nullable=False)
+    tax_classification_short_name: Mapped[str] = mapped_column(String(100), default="", nullable=False)
+    spec: Mapped[str] = mapped_column(String(100), default="", nullable=False)
+    unit: Mapped[str] = mapped_column(String(40), default="", nullable=False)
+    usage: Mapped[str] = mapped_column(String(200), default="", nullable=False)
+    source: Mapped[str] = mapped_column(String(32), default="authorized_client", nullable=False)
+    synced_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)

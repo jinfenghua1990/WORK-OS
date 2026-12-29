@@ -621,7 +621,17 @@ def _execute_outbound_fifo(
     return mv, quantize_money(total_cost, minor_unit=base_minor)
 
 
+def _reject_negative_stock_request(allow_negative: bool) -> None:
+    if allow_negative:
+        raise AppError(
+            "NEGATIVE_STOCK_DISABLED",
+            "禁止负库存出库：已停用 allow_negative=true，请先补足库存或通过盘点流程处理库存差异",
+            status_code=422,
+        )
+
+
 def outbound_inventory(db: Session, payload: InventoryOutboundRequest, actor: CurrentUser) -> InventoryMovement:
+    _reject_negative_stock_request(payload.allow_negative)
     entity, base_minor = _get_entity_and_minor(db, payload.entity_id)
     _check_inventory_period(db, entity.id, payload.movement_date)
     if payload.post_gl_cogs:
@@ -1332,7 +1342,7 @@ def confirm_stocktake(db: Session, stocktake_id: int, actor: CurrentUser) -> Sto
                 movement_date=st.stocktake_date,
                 qty=loss_qty,
                 movement_type="stocktake_loss",
-                allow_negative=True,
+                allow_negative=False,
                 source_type="stocktake",
                 source_id=str(st.id),
                 note=f"盘亏出库 {st.stocktake_no}",
@@ -2388,7 +2398,8 @@ def dispatch_sales_orders(
     inventory_only: bool = False,
     commit: bool = True,
 ) -> SalesDispatchBatchResultOut:
-    """Execute FIFO/PO-cost outbound for valid sales orders (supports negative stock outbound; skips cancelled)."""
+    """Execute FIFO/PO-cost outbound for valid sales orders (blocks negative stock; skips cancelled)."""
+    _reject_negative_stock_request(payload.allow_negative)
     entity, base_minor = _get_entity_and_minor(db, payload.entity_id)
     wh = db.execute(select(Warehouse).where(Warehouse.id == payload.warehouse_id)).scalar_one_or_none()
     if not wh or wh.entity_id != entity.id or not wh.is_active:

@@ -22,6 +22,8 @@ def test_tax_integration_production_routes_exposed():
         "/api/v1/tax-integration/cloud-finance/bank-mappings": {"get", "post"},
         "/api/v1/tax-integration/cloud-finance/bank-reconciliation": {"get"},
         "/api/v1/tax-integration/cloud-finance/voucher-push-preview": {"get"},
+        "/api/v1/tax-integration/cloud-invoice/items": {"get"},
+        "/api/v1/tax-integration/cloud-invoice/items/sync": {"post"},
     }
 
     missing = []

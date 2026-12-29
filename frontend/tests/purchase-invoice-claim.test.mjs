@@ -8,6 +8,7 @@ import {
   defaultRepriceChecked,
   distributeFullInvoiceBudget,
   distributeInvoiceBudget,
+  summarizeClaimBalance,
   validateManualLineOverrides,
 } from "../src/modules/coffee/purchaseInvoiceAllocation.ts";
 
@@ -149,4 +150,61 @@ test("余额视觉标识规则：等于 0 为 zero（大绿），不等于 0 为
   assert.equal(balanceVisualState(0), "zero");
   assert.equal(balanceVisualState(500), "nonzero");
   assert.equal(balanceVisualState(-500), "nonzero");
+});
+
+test("汇总栏状态：发票少于采购且未勾选按发票修正时必须标红", () => {
+  // 采购 1200 + 1800 = 3000，发票 2970，PO2 未勾选修正（差 -30.00）
+  const summary = summarizeClaimBalance(
+    [
+      { purchaseCostCents: 120000, linkedInvoiceCents: 0, allocatedCents: 120000, repriced: false },
+      { purchaseCostCents: 180000, linkedInvoiceCents: 0, allocatedCents: 177000, repriced: false },
+    ],
+    297000,
+    297000,
+  );
+  assert.equal(summary.remainingInvoiceCents, 0);
+  assert.equal(summary.orderDiffCents, -3000);
+  assert.equal(summary.isFullyMatched, false);
+});
+
+test("汇总栏状态：发票少于采购但已勾选按发票修正时可显示大绿已全额匹配", () => {
+  const summary = summarizeClaimBalance(
+    [
+      { purchaseCostCents: 120000, linkedInvoiceCents: 0, allocatedCents: 120000, repriced: false },
+      { purchaseCostCents: 180000, linkedInvoiceCents: 0, allocatedCents: 177000, repriced: true },
+    ],
+    297000,
+    297000,
+  );
+  assert.equal(summary.remainingInvoiceCents, 0);
+  assert.equal(summary.orderDiffCents, 0);
+  assert.equal(summary.isFullyMatched, true);
+});
+
+test("汇总栏状态：发票等于采购时显示大绿已全额匹配", () => {
+  const summary = summarizeClaimBalance(
+    [
+      { purchaseCostCents: 120000, linkedInvoiceCents: 0, allocatedCents: 120000, repriced: false },
+      { purchaseCostCents: 180000, linkedInvoiceCents: 0, allocatedCents: 180000, repriced: false },
+    ],
+    300000,
+    300000,
+  );
+  assert.equal(summary.remainingInvoiceCents, 0);
+  assert.equal(summary.orderDiffCents, 0);
+  assert.equal(summary.isFullyMatched, true);
+});
+
+test("汇总栏状态：发票大于采购且未分完时必须标红", () => {
+  const summary = summarizeClaimBalance(
+    [
+      { purchaseCostCents: 120000, linkedInvoiceCents: 0, allocatedCents: 120000, repriced: false },
+      { purchaseCostCents: 180000, linkedInvoiceCents: 0, allocatedCents: 180000, repriced: false },
+    ],
+    350000,
+    300000,
+  );
+  assert.equal(summary.remainingInvoiceCents, 50000);
+  assert.equal(summary.orderDiffCents, 0);
+  assert.equal(summary.isFullyMatched, false);
 });

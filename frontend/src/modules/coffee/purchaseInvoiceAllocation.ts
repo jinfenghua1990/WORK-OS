@@ -176,3 +176,37 @@ export function validateManualLineOverrides(
 export function balanceVisualState(balanceCents: number): "zero" | "nonzero" {
   return balanceCents === 0 ? "zero" : "nonzero";
 }
+
+export type ClaimBalanceOrder = {
+  purchaseCostCents: number;
+  linkedInvoiceCents: number;
+  allocatedCents: number;
+  repriced: boolean;
+};
+
+export type ClaimBalanceSummary = {
+  remainingInvoiceCents: number;
+  /** 所有采购单关联后差额合计（已勾选按发票修正的单据差额视为 0）。 */
+  orderDiffCents: number;
+  /** 仅当发票余额为 0 且所有采购单关联后差额均为 0 时，才允许显示大绿“已全额匹配”。 */
+  isFullyMatched: boolean;
+};
+
+/** 汇总本次关联后的发票余额与采购单未对齐差额，避免仅凭发票余额为 0 误报“已全额匹配”。 */
+export function summarizeClaimBalance(
+  orders: ClaimBalanceOrder[],
+  availableCents: number,
+  totalCents: number,
+): ClaimBalanceSummary {
+  const remainingInvoiceCents = availableCents - totalCents;
+  let orderDiffCents = 0;
+  for (const order of orders) {
+    if (order.repriced) continue;
+    orderDiffCents += order.linkedInvoiceCents + order.allocatedCents - order.purchaseCostCents;
+  }
+  return {
+    remainingInvoiceCents,
+    orderDiffCents,
+    isFullyMatched: remainingInvoiceCents === 0 && orderDiffCents === 0 && totalCents > 0,
+  };
+}

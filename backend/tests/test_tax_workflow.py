@@ -10,9 +10,22 @@ from sqlalchemy.orm import Session
 
 from app.core.errors import AppError
 from app.modules.foundation.deps import CurrentUser
-from app.modules.foundation.models import User, Entity, BusinessLine
+from app.modules.foundation.models import AuditLog, User, Entity, BusinessLine
 from app.modules.projects.models import ExhibitionProject, ExhibitionContract
-from app.modules.tax_integration.router import IssueIn, Line, Confirm, calculated, draft, simulate, verify_local, VerifyIn, SyncIn
+from app.modules.tax_integration.router import (
+    IssueIn,
+    Line,
+    Confirm,
+    calculated,
+    draft,
+    simulate,
+    verify_local,
+    VerifyIn,
+    SyncIn,
+    CloudInvoiceCatalogSyncIn,
+    cloud_invoice_items,
+    cloud_invoice_items_sync,
+)
 
 
 def test_decimal_and_validation():
@@ -26,6 +39,13 @@ def test_decimal_and_validation():
     with pytest.raises(ValidationError):
         SyncIn(entity_id=1, period_ym="2026-13", direction="all")
     assert SyncIn(entity_id=1, period_ym="2026-12", direction="all").period_ym == "2026-12"
+
+
+def test_cloud_invoice_catalog_sync_payload_validation():
+    payload = CloudInvoiceCatalogSyncIn(items=[{"source_key": "remote-1", "item_name": "服务费", "default_rate": "6%"}])
+    assert payload.items[0].source_key == "remote-1"
+    with pytest.raises(ValidationError):
+        CloudInvoiceCatalogSyncIn(items=[])
 
 
 @pytest.fixture
@@ -82,3 +102,32 @@ def test_mock_request_idempotency_and_limit(isolated_db):
         draft(excessive, db, actor)
     result = verify_local(VerifyIn(entity_id=entity_id, invoice_no="not-real"), db, actor)
     assert result["verify_status"] == "not_verified"
+
+
+def test_cloud_invoice_items_postgres_upsert_dedup_and_audit(isolated_db):
+    from sqlalchemy import select
+
+    db, actor, entity_id, _ = isolated_db
+    assert cloud_invoice_items(entity_id=entity_id, db=db, _=actor)["items"] == []
+
+    payload = CloudInvoiceCatalogSyncIn(
+        entity_id=entity_id,
+        items=[
+            {"source_key": "dup-1", "item_name": "旧名称", "default_rate": "6%"},
+            {"source_key": " dup-1 ", "item_name": "新名称", "default_rate": "6%", "usage": "更新后"},
+            {"source_key": "k-a", "item_name": "A项目", "default_rate": "13%"},
+        ],
+    )
+    res = cloud_invoice_items_sync(payload, db, actor)
+    assert res == {"ok": True, "upserted": 2, "source": "authorized_client"}
+
+    listed = cloud_invoice_items(entity_id=entity_id, db=db, _=actor)["items"]
+    assert [row["item_name"] for row in listed] == ["A项目", "新名称"]
+
+    audit = db.scalar(
+        select(AuditLog)
+        .where(AuditLog.action == "tax.cloud_invoice_items.sync", AuditLog.resource_id == str(entity_id))
+        .order_by(AuditLog.id.desc())
+    )
+    assert audit is not None
+    assert audit.after_snapshot["deduplicated"] == 1

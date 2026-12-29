@@ -400,6 +400,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                          "/api/v1/tax-integration/cloud-invoice/dashboard-summary",
                          "/api/v1/tax-integration/cloud-invoice/company",
                          "/api/v1/tax-integration/cloud-invoice/customers",
+                         "/api/v1/tax-integration/cloud-invoice/items",
                          "/api/v1/tax-integration/cloud-invoice/contracts",
                          "/api/v1/tax-integration/cloud-invoice/issue-result"}
     tax_read_router.routes.extend(route for route in tax_integration_source_router.routes
@@ -413,6 +414,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                                                       "/api/v1/tax-integration/cloud-finance/subject-mapping",
                                                       "/api/v1/tax-integration/historical-backfill/apply",
                                                       "/api/v1/tax-integration/cloud-invoice/tax-items/resolve",
+                                                      "/api/v1/tax-integration/cloud-invoice/items/sync",
                                                       "/api/v1/tax-integration/cloud-invoice/preview",
                                                       "/api/v1/tax-integration/cloud-invoice/save-draft",
                                                       "/api/v1/tax-integration/cloud-invoice/issue",

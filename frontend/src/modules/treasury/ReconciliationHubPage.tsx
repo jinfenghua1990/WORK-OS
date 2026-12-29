@@ -585,7 +585,7 @@ export default function ReconciliationHubPage({ currentUser, onNotify, onNavigat
     },
     {
       title: "发票状态",
-      width: 170,
+      width: 260,
       render: (_: unknown, r: DirectGoodsReceiptDTO) => {
         const fs = r.finance_summary;
         const st = fs?.invoice_status;
@@ -596,18 +596,21 @@ export default function ReconciliationHubPage({ currentUser, onNotify, onNavigat
         const diffCents = invCents - costCents;
         const isZero = !redExceeded && st === "linked" && diffCents === 0;
         return (
-          <Space direction="vertical" size={2}>
-            <BalanceStatusBadge
-              size="compact"
-              isZero={isZero}
-              label={
-                isZero
-                  ? "¥0.00 已到票"
-                  : st === "unobtained" || !st
-                    ? `缺票 ¥${(costCents / 100).toFixed(2)}`
-                    : `${invStatusText[st] ?? st} ${diffCents > 0 ? "+" : ""}¥${(diffCents / 100).toFixed(2)}`
-              }
-            />
+          <div style={{ display: "inline-flex", flexDirection: "column", gap: 2 }}>
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "nowrap", whiteSpace: "nowrap" }}>
+              <BalanceStatusBadge
+                size="compact"
+                isZero={isZero}
+                label={
+                  isZero
+                    ? "¥0.00 已到票"
+                    : st === "unobtained" || !st
+                      ? `缺票 ¥${(costCents / 100).toFixed(2)}`
+                      : `${invStatusText[st] ?? st} ${diffCents > 0 ? "+" : ""}¥${(diffCents / 100).toFixed(2)}`
+                }
+              />
+              {fs?.invoice_amount && <small className="mono-num" style={{ whiteSpace: "nowrap", flexShrink: 0 }}>已关联 ¥{fs.invoice_amount}</small>}
+            </div>
             {redExceeded && (
               <Tooltip title="已关联的蓝票在关联后发生了红冲，导致当前关联金额超过该蓝票红冲后的净剩余额度，请点击「核对详情」解除或重配关联。">
                 <Tag color="red" style={{ margin: 0 }}>
@@ -615,8 +618,7 @@ export default function ReconciliationHubPage({ currentUser, onNotify, onNavigat
                 </Tag>
               </Tooltip>
             )}
-            {fs?.invoice_amount && <small className="mono-num">已关联 ¥{fs.invoice_amount}</small>}
-          </Space>
+          </div>
         );
       },
     },

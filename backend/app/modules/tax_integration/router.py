@@ -6,6 +6,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -18,7 +19,7 @@ from app.modules.projects.models import ExhibitionContract, ExhibitionProject, E
 from app.modules.coffee.models import SalesOrderLedger
 from app.modules.business_bridge.models import alloc, classify
 from app.modules.treasury.models import Invoice
-from .models import TaxIssueRequest, TaxSyncJob, TaxVerification, TaxBankAccountMapping, TaxSubjectMapping
+from .models import TaxIssueRequest, TaxSyncJob, TaxVerification, TaxBankAccountMapping, TaxSubjectMapping, CloudInvoiceItem
 from app.modules.treasury.models import BankAccount
 from . import lemon_read, lemon_invoice, bank_reconciliation as bank_reconciliation_service, historical_backfill
 from .lemon_read import read_finance, read_report, read_voucher_detail
@@ -930,6 +931,22 @@ class CloudInvoiceTaxResolveIn(BaseModel):
     rows: list[CloudInvoiceTaxResolveRowIn] = Field(min_length=1, max_length=100)
 
 
+class CloudInvoiceCatalogItemIn(BaseModel):
+    source_key: str = Field(min_length=1, max_length=200)
+    item_name: str = Field(min_length=1, max_length=200)
+    default_rate: str = Field(default="", max_length=20)
+    tax_classification_code: str = Field(default="", max_length=40)
+    tax_classification_short_name: str = Field(default="", max_length=100)
+    spec: str = Field(default="", max_length=100)
+    unit: str = Field(default="", max_length=40)
+    usage: str = Field(default="", max_length=200)
+
+
+class CloudInvoiceCatalogSyncIn(BaseModel):
+    entity_id: int = Field(default=1, gt=0)
+    items: list[CloudInvoiceCatalogItemIn] = Field(min_length=1, max_length=1000)
+
+
 class CloudInvoiceLineIn(BaseModel):
     item_name: str = Field(min_length=1, max_length=200)
     item_tax_classification_code: str = Field(min_length=1, max_length=40)
@@ -1033,6 +1050,92 @@ def cloud_invoice_resolve_tax_items(
 ):
     entity = entity_check(db, payload.entity_id)
     return lemon_invoice.resolve_tax_items(entity, [r.model_dump() for r in payload.rows])
+
+
+@router.get("/cloud-invoice/items")
+def cloud_invoice_items(
+    entity_id: int = Query(default=1, gt=0),
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(require_roles(*READ)),
+):
+    entity_check(db, entity_id)
+    rows = db.scalars(select(CloudInvoiceItem).where(CloudInvoiceItem.entity_id == entity_id).order_by(CloudInvoiceItem.item_name, CloudInvoiceItem.id)).all()
+    return {"items": [{"id": r.id, "source_key": r.source_key, "item_name": r.item_name,
+        "default_rate": r.default_rate, "tax_classification_code": r.tax_classification_code,
+        "tax_classification_short_name": r.tax_classification_short_name, "spec": r.spec,
+        "unit": r.unit, "usage": r.usage} for r in rows], "sync_available": False,
+        "sync_note": "当前已注册的柠檬云接口未提供项目目录读取能力；可由获授权客户端提交项目行同步。"}
+
+
+@router.post("/cloud-invoice/items/sync")
+def cloud_invoice_items_sync(
+    payload: CloudInvoiceCatalogSyncIn,
+    db: Session = Depends(get_db),
+    actor: CurrentUser = Depends(require_roles(*WRITE)),
+):
+    entity_check(db, payload.entity_id)
+    deduped: dict[str, dict] = {}
+    for item in payload.items:
+        clean = item.model_dump()
+        clean["source_key"] = clean["source_key"].strip()
+        clean["item_name"] = clean["item_name"].strip()
+        for field in (
+            "default_rate",
+            "tax_classification_code",
+            "tax_classification_short_name",
+            "spec",
+            "unit",
+            "usage",
+        ):
+            clean[field] = clean[field].strip()
+        if not clean["source_key"] or not clean["item_name"]:
+            raise AppError("INVOICE_ITEM_REQUIRED", "项目来源标识和名称不能为空", status_code=422)
+        deduped[clean["source_key"]] = {
+            "entity_id": payload.entity_id,
+            **clean,
+            "source": "authorized_client",
+        }
+    rows = list(deduped.values())
+    statement = pg_insert(CloudInvoiceItem).values(rows)
+    statement = statement.on_conflict_do_update(
+        constraint="uq_cloud_invoice_item_source",
+        set_={
+            **{
+                key: getattr(statement.excluded, key)
+                for key in (
+                    "item_name",
+                    "default_rate",
+                    "tax_classification_code",
+                    "tax_classification_short_name",
+                    "spec",
+                    "unit",
+                    "usage",
+                    "source",
+                )
+            },
+            "synced_at": func.now(),
+        },
+    )
+    db.execute(statement)
+    write_audit_log(
+        db,
+        actor_user_id=actor.id,
+        actor_username=actor.username,
+        action="tax.cloud_invoice_items.sync",
+        resource_type="entity",
+        resource_id=payload.entity_id,
+        after_snapshot={
+            "entity_id": payload.entity_id,
+            "submitted": len(payload.items),
+            "upserted": len(rows),
+            "deduplicated": len(payload.items) - len(rows),
+            "source": "authorized_client",
+            "source_keys_sample": [row["source_key"] for row in rows[:20]],
+        },
+        ip_address=actor.ip_address,
+    )
+    db.commit()
+    return {"ok": True, "upserted": len(rows), "source": "authorized_client"}
 
 
 @router.post("/cloud-invoice/preview")
