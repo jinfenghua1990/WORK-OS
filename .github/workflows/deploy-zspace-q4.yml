@@ -6,6 +6,7 @@ on:
     paths:
       - "backend/**"
       - "frontend/**"
+      - "scripts/**"
       - "vendor/lemonclaw/launcher/**"
       - "vendor/lemonclaw/runtime-pin/**"
       - "Dockerfile"
@@ -29,7 +30,8 @@ concurrency:
 
 jobs:
   deploy:
-    if: github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    environment: production
     runs-on: [self-hosted, linux, x64, zspace-q4]
     timeout-minutes: 30
     env:
@@ -80,24 +82,47 @@ jobs:
 
           OLD_SHA="${{ steps.preflight.outputs.old_sha }}"
 
-          # Fetch latest main without touching untracked files (e.g. vendor/lemonclaw/runtime/) or .env
-          git -C "$SRC_DIR" fetch --no-tags origin main
+          # Never touch untracked runtime assets (e.g. vendor/lemonclaw/runtime/) or .env.
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            REF_NAME="${{ github.ref_name }}"
+            git -C "$SRC_DIR" fetch --no-tags origin "$REF_NAME"
+            TARGET_SHA="$(git -C "$SRC_DIR" rev-parse FETCH_HEAD)"
+            echo "target_sha=$TARGET_SHA" >> "$GITHUB_OUTPUT"
 
-          TARGET_SHA="$(git -C "$SRC_DIR" rev-parse origin/main)"
-          echo "target_sha=$TARGET_SHA" >> "$GITHUB_OUTPUT"
+            if [ "$OLD_SHA" = "$TARGET_SHA" ] && [ "$FORCE_REBUILD" != "true" ]; then
+              echo "No new commits on origin/$REF_NAME (HEAD=$OLD_SHA). Skipping build."
+              echo "should_deploy=false" >> "$GITHUB_OUTPUT"
+              echo "scope=none (up-to-date)" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
 
-          if [ "$OLD_SHA" = "$TARGET_SHA" ] && [ "$FORCE_REBUILD" != "true" ]; then
-            echo "No new commits on origin/main (HEAD=$OLD_SHA). Skipping build."
-            echo "should_deploy=false" >> "$GITHUB_OUTPUT"
-            echo "scope=none (up-to-date)" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
+            CHANGED_FILES=""
+            if [ "$OLD_SHA" != "$TARGET_SHA" ]; then
+              CHANGED_FILES="$(git -C "$SRC_DIR" diff --name-only "$OLD_SHA" "$TARGET_SHA")"
+              # Detached checkout to the dispatched commit; --force only discards tracked
+              # changes and never deletes untracked files such as runtime/ or .env.
+              git -C "$SRC_DIR" checkout --force --detach "$TARGET_SHA"
+            fi
+          else
+            # Fetch latest main without touching untracked files (e.g. vendor/lemonclaw/runtime/) or .env
+            git -C "$SRC_DIR" fetch --no-tags origin main
 
-          CHANGED_FILES=""
-          if [ "$OLD_SHA" != "$TARGET_SHA" ]; then
-            CHANGED_FILES="$(git -C "$SRC_DIR" diff --name-only "$OLD_SHA" "$TARGET_SHA")"
-            # Fast-forward only so local uncommitted/untracked runtime assets are never destroyed
-            git -C "$SRC_DIR" merge --ff-only "$TARGET_SHA"
+            TARGET_SHA="$(git -C "$SRC_DIR" rev-parse origin/main)"
+            echo "target_sha=$TARGET_SHA" >> "$GITHUB_OUTPUT"
+
+            if [ "$OLD_SHA" = "$TARGET_SHA" ] && [ "$FORCE_REBUILD" != "true" ]; then
+              echo "No new commits on origin/main (HEAD=$OLD_SHA). Skipping build."
+              echo "should_deploy=false" >> "$GITHUB_OUTPUT"
+              echo "scope=none (up-to-date)" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            CHANGED_FILES=""
+            if [ "$OLD_SHA" != "$TARGET_SHA" ]; then
+              CHANGED_FILES="$(git -C "$SRC_DIR" diff --name-only "$OLD_SHA" "$TARGET_SHA")"
+              # Fast-forward only so local uncommitted/untracked runtime assets are never destroyed
+              git -C "$SRC_DIR" merge --ff-only "$TARGET_SHA"
+            fi
           fi
 
           HAS_FRONTEND=false
@@ -106,6 +131,7 @@ jobs:
           HAS_BACKEND_DEPS=false
           HAS_VENDOR=false
           HAS_DOCKER=false
+          HAS_SCRIPTS=false
 
           while IFS= read -r file; do
             [ -z "$file" ] && continue
@@ -130,6 +156,9 @@ jobs:
               Dockerfile|docker/*|.dockerignore)
                 HAS_DOCKER=true
                 ;;
+              scripts/*)
+                HAS_SCRIPTS=true
+                ;;
             esac
           done <<< "$CHANGED_FILES"
 
@@ -141,6 +170,7 @@ jobs:
           [ "$HAS_BACKEND_DEPS" = "true" ] && SCOPES+=("backend-deps")
           [ "$HAS_VENDOR" = "true" ] && SCOPES+=("lemonclaw") && SHOULD_DEPLOY=true
           [ "$HAS_DOCKER" = "true" ] && SCOPES+=("docker") && SHOULD_DEPLOY=true
+          [ "$HAS_SCRIPTS" = "true" ] && SCOPES+=("scripts") && SHOULD_DEPLOY=true
 
           if [ "$FORCE_REBUILD" = "true" ]; then
             SHOULD_DEPLOY=true
@@ -160,6 +190,101 @@ jobs:
           echo "has_backend=$HAS_BACKEND" >> "$GITHUB_OUTPUT"
           echo "has_backend_deps=$HAS_BACKEND_DEPS" >> "$GITHUB_OUTPUT"
           echo "Classified scope: $SCOPE_STR (should_deploy=$SHOULD_DEPLOY)"
+
+      - name: Update database center environment (idempotent, no secret output)
+        if: steps.sync.outputs.should_deploy == 'true'
+        shell: bash
+        env:
+          NEON_DATABASE_URL_VALUE: ${{ secrets.NEON_DATABASE_URL }}
+          R2_ENDPOINT_URL_VALUE: ${{ vars.R2_ENDPOINT_URL || secrets.R2_ENDPOINT_URL }}
+          R2_BUCKET_VALUE: ${{ vars.R2_BUCKET || secrets.R2_BUCKET }}
+          R2_ACCESS_KEY_ID_VALUE: ${{ secrets.R2_ACCESS_KEY_ID || vars.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY_VALUE: ${{ secrets.R2_SECRET_ACCESS_KEY || vars.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          ENV_FILE="$DEPLOY_DIR/.env"
+
+          python3 - "$ENV_FILE" <<'PY'
+          import os
+          import sys
+          import tempfile
+
+          path = sys.argv[1]
+          with open(path, "r", encoding="utf-8") as fh:
+              lines = fh.read().splitlines()
+
+          def split_entry(line):
+              stripped = line.strip()
+              if not stripped or stripped.startswith("#") or "=" not in stripped:
+                  return None, None
+              key, raw = stripped.split("=", 1)
+              return key.strip(), raw.strip()
+
+          def unquote(raw):
+              if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"'):
+                  return raw[1:-1]
+              return raw
+
+          existing = {}
+          for line in lines:
+              key, raw = split_entry(line)
+              if key and key not in existing:
+                  existing[key] = raw
+
+          updates = {}
+          neon = os.environ.get("NEON_DATABASE_URL_VALUE", "").strip()
+          if neon:
+              updates["WORKOS_DB_NEON_URL"] = neon
+          q4_raw = existing.get("DATABASE_URL", "").strip()
+          if q4_raw:
+              updates["WORKOS_DB_Q4_URL"] = q4_raw
+          updates["WORKOS_DB_SUPABASE_ENABLED"] = "false"
+          updates["WORKOS_DB_CENTER_STATE_DIR"] = "/data/uploads/db-center"
+          for env_name, key in (
+              ("R2_ENDPOINT_URL_VALUE", "R2_ENDPOINT_URL"),
+              ("R2_BUCKET_VALUE", "R2_BUCKET"),
+              ("R2_ACCESS_KEY_ID_VALUE", "R2_ACCESS_KEY_ID"),
+              ("R2_SECRET_ACCESS_KEY_VALUE", "R2_SECRET_ACCESS_KEY"),
+          ):
+              value = os.environ.get(env_name, "").strip()
+              if value:
+                  updates[key] = value
+
+          # Never touch STORAGE_BACKEND or any unrelated key.
+          seen = set()
+          new_lines = []
+          changed = []
+          for line in lines:
+              key, raw = split_entry(line)
+              if key in updates:
+                  seen.add(key)
+                  new_value = updates[key]
+                  if unquote(raw) != new_value:
+                      changed.append(key)
+                  new_lines.append(f"{key}={new_value}")
+              else:
+                  new_lines.append(line)
+          for key, value in updates.items():
+              if key not in seen:
+                  new_lines.append(f"{key}={value}")
+                  changed.append(key)
+
+          directory = os.path.dirname(path) or "."
+          fd, tmp_path = tempfile.mkstemp(prefix=".env.", dir=directory)
+          try:
+              with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                  fh.write("\n".join(new_lines) + "\n")
+              os.chmod(tmp_path, 0o600)
+              os.replace(tmp_path, path)
+          except Exception:
+              try:
+                  os.unlink(tmp_path)
+              except OSError:
+                  pass
+              raise
+          os.chmod(path, 0o600)
+          print("Updated keys: " + (", ".join(sorted(changed)) if changed else "none (already up to date)"))
+          PY
 
       - name: Incremental build and restart app container only
         if: steps.sync.outputs.should_deploy == 'true'

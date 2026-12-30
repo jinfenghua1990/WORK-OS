@@ -18,6 +18,7 @@ const CockpitPage = lazy(() => import("../modules/overview/OverviewAndPlannedVie
 const PlannedStagePage = lazy(() => import("../modules/overview/OverviewAndPlannedViews").then(m => ({ default: m.PlannedStagePage })));
 const DataRebuildPage = lazy(() => import("../modules/foundation/DataRebuildPage"));
 const StorageArchitecturePage = lazy(() => import("../modules/foundation/StorageArchitecturePage"));
+const DatabaseManagementPage = lazy(() => import("../modules/foundation/DatabaseManagementPage"));
 const OriginalsArchitecturePage = lazy(() => import("../modules/foundation/OriginalsArchitecturePage"));
 const AuditLogPage = lazy(() => import("../modules/foundation/FoundationViews").then(m => ({ default: m.AuditLogPage })));
 const DictionariesPage = lazy(() => import("../modules/foundation/FoundationViews").then(m => ({ default: m.DictionariesPage })));
@@ -375,6 +376,8 @@ function AuthenticatedWorkbench({
         return <DictionariesPage onNotify={showToast} />;
       case "/foundation/storage-architecture":
         return <StorageArchitecturePage />;
+      case "/foundation/database-center":
+        return <DatabaseManagementPage />;
       case "/foundation/data-rebuild":
         return <DataRebuildPage isOwner={user.roles.includes("owner")} />;
       case "/foundation/audit":

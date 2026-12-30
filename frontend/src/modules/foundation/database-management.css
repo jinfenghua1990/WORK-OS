@@ -1,0 +1,62 @@
+/* Database Management Center — node cards, schedule and history. */
+.wos-db-center {
+  background: #f1f5f9;
+  padding: 8px;
+  border-radius: 10px;
+  box-sizing: border-box;
+}
+.wos-db-center .db-center-panel.ant-card {
+  border: 1px solid #dfe6ef;
+  border-radius: 8px;
+  box-shadow: 0 2px 6px #243a5610;
+}
+.wos-db-center .db-center-panel > .ant-card-head {
+  background: #f6f8fc;
+  border-bottom: 1px solid #e1e8f0;
+  border-radius: 8px 8px 0 0;
+}
+.wos-db-center .db-node-card.ant-card {
+  height: 100%;
+  border: 1px solid #dfe6ef;
+  border-radius: 8px;
+  box-shadow: 0 2px 6px #243a5610;
+}
+.wos-db-center .db-node-card.is-primary.ant-card {
+  border-color: #86efac;
+  background: linear-gradient(160deg, #f0fdf4 0%, #ffffff 55%);
+}
+.wos-db-center .db-node-card.is-locked.ant-card {
+  border-color: #e2e8f0;
+  background: #f8fafc;
+}
+.wos-db-center .db-kv {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 0;
+  border-bottom: 1px dashed #e8eef5;
+}
+.wos-db-center .db-kv:last-child {
+  border-bottom: none;
+}
+.wos-db-center .db-kv-label {
+  color: var(--text-muted, #64748b);
+  flex-shrink: 0;
+}
+.wos-db-center .db-kv-value {
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+.wos-db-center .db-logs {
+  margin: 0;
+  padding: 8px 10px;
+  background: #0f172a;
+  color: #e2e8f0;
+  border-radius: 6px;
+  font-size: 12px;
+  line-height: 1.6;
+  max-height: 220px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}

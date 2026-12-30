@@ -754,6 +754,14 @@ export const NAV_DOMAINS: NavDomain[] = [
         items: [
           { path: "/foundation/skill-status", label: "柠檬云接入状态", subtitle: "Skill 实测记录", icon: ic(SwapOutlined), domainKey: "system", domainLabel: "系统" },
           {
+            path: "/foundation/database-center",
+            label: "数据库管理中心",
+            subtitle: "极空间 Q4 主库、Neon 第一备用库与 Supabase 锁定占位；自动同步、一致性校验与主库切换",
+            icon: ic(DatabaseOutlined),
+            domainKey: "system",
+            domainLabel: "系统",
+          },
+          {
             path: "/foundation/storage-architecture",
             label: "系统架构",
             subtitle: "Cloud Run 运行拓扑、Supabase 双库、R2 数据流向、开发备份及容量预警规划",

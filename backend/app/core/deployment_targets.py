@@ -49,14 +49,22 @@ def same_database(a, b):
 
 
 def single_database_runtime(settings) -> bool:
-    """True when original rows are stored inline in the approved single database."""
+    """True when original rows are stored inline in the approved single database.
+
+    Supports the approved Supabase single database as well as self-hosted Q4 and
+    Neon single-database deployments (``RAW_DB_ENABLED=false``). Legacy dual
+    Supabase mode remains false because it stores originals separately.
+    """
     if getattr(settings, "raw_db_enabled", False):
         return False
-    if getattr(settings, "db_provider", "supabase") != "supabase":
-        return False
+    provider = getattr(settings, "db_provider", "supabase")
     try:
         url = checked_url(settings.database_url)
     except ValueError:
+        return False
+    if provider in ("self_hosted", "neon"):
+        return True
+    if provider != "supabase":
         return False
     return supabase_project(url) == WORKOS_SUPABASE_SINGLE_REF
 
@@ -98,6 +106,11 @@ def validate_live_runtime(settings):
             raise ValueError("Live application requires the shared production R2 bucket")
         return
     if single_database_runtime(settings):
+        provider = getattr(settings, "db_provider", "supabase")
+        if provider == "self_hosted":
+            # Self-hosted Q4 single-database mode may use local or R2 storage.
+            checked_url(settings.database_url)
+            return
         supabase_url(settings.database_url, WORKOS_SUPABASE_SINGLE_REF)
         if (settings.storage_backend != "r2" or settings.r2_bucket != "work-os-production"
                 or (settings.r2_endpoint_url or "").rstrip("/") !=
@@ -153,6 +166,20 @@ def production_targets(env):
     flag = (env.get("RAW_DB_ENABLED") or "false").strip().lower()
     if flag not in ("true", "false"):
         raise ValueError("RAW_DB_ENABLED must be explicitly true or false")
+    if provider == "self_hosted":
+        business = checked_url(env.get("DATABASE_URL"))
+        migration = checked_url(env.get("DATABASE_MIGRATION_URL") or env.get("DATABASE_URL"))
+        if not same_database(business, migration):
+            raise ValueError("Migration target does not match application database")
+        result = {"provider": "self_hosted", "raw_enabled": flag == "true", "business": business,
+                  "business_migration": migration.set(drivername="postgresql+psycopg")}
+        if flag == "true":
+            raw = checked_url(env.get("RAW_DATABASE_URL"))
+            raw_migration = checked_url(env.get("RAW_MIGRATION_DATABASE_URL") or env.get("RAW_DATABASE_URL"))
+            if same_database(business, raw) or not same_database(raw, raw_migration):
+                raise ValueError("Self-hosted dual mode requires distinct matching business and raw databases")
+            result.update(raw=raw, raw_migration=raw_migration.set(drivername="postgresql+psycopg"))
+        return result
     if provider == "neon":
         url = checked_url(env.get("DATABASE_URL"))
         if flag != "false" or url.host != NEON_HOST or url.host != env.get("EXPECTED_NEON_HOST") or url.database != "neondb":

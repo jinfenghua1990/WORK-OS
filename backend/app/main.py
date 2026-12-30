@@ -39,6 +39,7 @@ from app.modules.ledger.historical_workflow import router as historical_workflow
 from app.modules.ledger.historical_operational_drafts import router as historical_operational_drafts_router
 from app.modules import accountant_pack, analytics, coffee, evidence, foundation, ledger, projects, treasury
 from app.modules.business_bridge.router import router as business_bridge_router
+from app.modules.database_center.router import router as database_center_router
 from app.modules.data_rebuild.router import router as data_rebuild_router
 from app.modules.tax_integration.router import router as tax_integration_source_router
 from fastapi import APIRouter
@@ -443,6 +444,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         analytics.router,
         accountant_pack.router,
         business_bridge_router,
+        database_center_router,
         data_rebuild_router,
     ):
         app.include_router(module_router)

@@ -1,0 +1,13 @@
+[Unit]
+Description=WORK-OS database sync (Q4 primary -> Neon standby)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/work-os
+EnvironmentFile=/opt/work-os/.env
+Environment=WORKOS_DB_SYNC_ACTOR=systemd
+ExecStart=/usr/bin/env python3 /opt/work-os/scripts/sync_db_to_neon.py --trigger schedule --direction auto
+# PostgreSQL client binaries (pg_dump/pg_restore) must be on PATH or configured
+# with PG_DUMP_BIN / PG_RESTORE_BIN in the environment file.
