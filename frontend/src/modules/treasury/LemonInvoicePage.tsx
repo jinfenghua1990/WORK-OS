@@ -81,6 +81,55 @@ type SellerCompany = {
   taxBureauLoginType?: number | null;
 };
 
+// Scoped to the logged-in profile. Backend checks the live seller before issuing.
+type InvoiceContext = { status: CloudInvoiceStatus; seller: SellerCompany | null };
+const contexts = new WeakMap<UserProfile, Promise<InvoiceContext>>();
+const sellerStorage = "workos.invoice.seller.v1";
+
+function clearStoredSeller() {
+  try { sessionStorage.removeItem(sellerStorage); } catch { /* storage disabled */ }
+}
+
+function invoiceContext(user: UserProfile, force: boolean): Promise<InvoiceContext> {
+  const cached = contexts.get(user);
+  if (!force && cached) return cached;
+  if (force) clearStoredSeller();
+  const request = (async (): Promise<InvoiceContext> => {
+    const status = await apiFetch<CloudInvoiceStatus>(
+      `/api/v1/tax-integration/cloud-invoice/status?entity_id=${ENTITY_ID}`,
+    );
+    if (!status.ready) return { status, seller: null };
+    const key = JSON.stringify([user.id, user.username, status.entity_id, status.entity_name, status.bound_eiscid]);
+    if (!force) {
+      try {
+        const saved = JSON.parse(sessionStorage.getItem(sellerStorage) || "null");
+        if (saved?.key === key && saved.value?.uscic && saved.value?.name &&
+            (!status.bound_eiscid || saved.value.eiscid === status.bound_eiscid)) {
+          return { status, seller: saved.value };
+        }
+      } catch { /* fetch a fresh company */ }
+    }
+    try {
+      const seller = await apiFetch<SellerCompany>(
+        `/api/v1/tax-integration/cloud-invoice/company?entity_id=${ENTITY_ID}`,
+      );
+      try { sessionStorage.setItem(sellerStorage, JSON.stringify({ key, value: seller })); } catch { /* memory only */ }
+      return { status, seller };
+    } catch {
+      return { status, seller: null };
+    }
+  })();
+  contexts.set(user, request);
+  const discard = () => {
+    if (contexts.get(user) === request) {
+      contexts.delete(user);
+      clearStoredSeller();
+    }
+  };
+  void request.then(result => { if (!result.seller) discard(); }, discard);
+  return request;
+}
+
 type BuyerCandidate = {
   id?: string;
   customerId?: string;
@@ -521,35 +570,29 @@ export default function LemonInvoicePage({
     setRemotePreview(null);
   }, [previewSession]);
 
-  const loadStatus = useCallback(async () => {
+  const statusVersion = useRef(0);
+  const loadStatus = useCallback(async (force = true) => {
+    const version = ++statusVersion.current;
     setStatusLoading(true);
     try {
-      const st = await apiFetch<CloudInvoiceStatus>(
-        `/api/v1/tax-integration/cloud-invoice/status?entity_id=${ENTITY_ID}`,
-      );
-      setStatus(st);
-      if (st.ready) {
-        try {
-          const comp = await apiFetch<SellerCompany>(
-            `/api/v1/tax-integration/cloud-invoice/company?entity_id=${ENTITY_ID}`,
-          );
-          setSeller(comp);
-        } catch {
-          setSeller(null);
-        }
-      } else {
-        setSeller(null);
-      }
+      const result = await invoiceContext(currentUser, force);
+      if (version !== statusVersion.current) return;
+      setStatus(result.status);
+      setSeller(result.seller);
     } catch {
+      if (version !== statusVersion.current) return;
+      setSeller(null);
       setStatus(null);
     } finally {
-      setStatusLoading(false);
+      if (version === statusVersion.current) setStatusLoading(false);
     }
-  }, []);
+  }, [currentUser]);
 
   useEffect(() => {
-    void loadStatus();
-  }, [loadStatus]);
+    if (!["connection", "customers", "items"].includes(activeTab)) return;
+    void loadStatus(false);
+    return () => { statusVersion.current++; };
+  }, [loadStatus, activeTab]);
 
   useEffect(() => {
     const qs = new URLSearchParams(window.location.search);
@@ -653,7 +696,7 @@ export default function LemonInvoicePage({
     return { totalDisplay, totalNet, totalTax, totalGross };
   }, [activeComputedLines]);
 
-  const needsSmallScaleReason = seller?.taxpayerType === 1 && activeComputedLines.some((l) => l.taxRateType === 5);
+  const needsSmallScaleReason = (!seller || seller.taxpayerType === 1) && activeComputedLines.some((l) => l.taxRateType === 5);
 
   const updateLine = <K extends keyof InvoiceLineItem>(id: string, key: K, value: InvoiceLineItem[K]) => {
     setLines((prev) =>
@@ -750,7 +793,7 @@ export default function LemonInvoicePage({
     reviewer: reviewer.trim(),
     issuer: issuer.trim() || defaultIssuer,
     giving_up_reason:
-      seller?.taxpayerType === 1 && computed.some((l) => l.taxRateType === 5) ? givingUpReason ?? null : null,
+      (!seller || seller.taxpayerType === 1) && computed.some((l) => l.taxRateType === 5) ? givingUpReason ?? null : null,
     flow_id: remotePreview?.flowId ?? "",
     lines: computed.map((c) => ({
       item_name: c.itemName.trim(),
@@ -822,7 +865,7 @@ export default function LemonInvoicePage({
   };
 
   const handleSearchBuyer = async () => {
-    if (!status?.ready) {
+    if (status && !status.ready) {
       setFormError("正式开票通道尚未开启，无法检索柠檬云客户库；可直接手工填写购方抬头与税号。");
       return;
     }
@@ -964,7 +1007,7 @@ export default function LemonInvoicePage({
     setNotice("");
     setLocalPreview(snap);
 
-    if (!status?.ready) {
+    if (status && !status.ready) {
       if (openModal) setPreviewOpen(true);
       setNotice("已生成模拟票面预览（正式开票通道尚未开启）。");
       return null;
@@ -1066,7 +1109,7 @@ export default function LemonInvoicePage({
   const handleClickIssueButton = async () => {
     if (anyBusy()) return;
     if(batchError){setFormError(batchError);return;}
-    if (!status?.ready) {
+    if (status && !status.ready) {
       setFormError("正式开票通道尚未开启：请先配置 LEMONCLAW_INVOICE_LIVE_ENABLED=true 与 LEMONCLAW_API_KEY。");
       return;
     }
@@ -1287,7 +1330,7 @@ export default function LemonInvoicePage({
     {
       key: "save-remote-draft",
       label: "推送柠檬云草稿",
-      disabled: !status?.ready || !remotePreview || anyBusyState,
+      disabled: status?.ready === false || !remotePreview || anyBusyState,
       onClick: () => void handleSaveRemoteDraft(),
     },
     {
@@ -1298,7 +1341,7 @@ export default function LemonInvoicePage({
     {
       key: "resolve",
       label: "一键赋码（柠檬云）",
-      disabled: !status?.ready || anyBusyState,
+      disabled: status?.ready === false || anyBusyState,
       onClick: () => void handleResolveTaxItems(),
     },
     { type: "divider" },
@@ -1320,12 +1363,12 @@ export default function LemonInvoicePage({
   const statusBar = (
     <Space size="small" wrap>
       <Tag color="blue" style={{ marginInlineEnd: 0 }}>{sellerName}</Tag>
-      {status?.ready ? (
+      {!status ? <Tag>开票时核验</Tag> : status.ready ? (
         <Tag color="success" style={{ marginInlineEnd: 0 }}>正式通道已就绪</Tag>
       ) : (
         <Tag color="orange" style={{ marginInlineEnd: 0 }}>未接通 · 预览模式</Tag>
       )}
-      <Button size="small" icon={<SyncOutlined spin={statusLoading} />} onClick={() => void loadStatus()} />
+      <Button size="small" title="重新核对柠檬云登录状态和销方资料" disabled={statusLoading} icon={<SyncOutlined spin={statusLoading} />} onClick={() => void loadStatus()} />
       <Button size="small" onClick={() => onNavigate("/treasury/invoices-out")}>开具发票台账</Button>
     </Space>
   );
@@ -1560,13 +1603,27 @@ export default function LemonInvoicePage({
                   </Space>
 
                   <Space size={8}>
+                    {!remotePreview && (
+                      <Button size="small" disabled={anyBusyState} onClick={() => {
+                        if (batchError) { setFormError(batchError); return; }
+                        const snap = buildLocalSnapshot(true);
+                        if (!snap) return;
+                        setLocalPreview(snap);
+                        setPreviewOpen(true);
+                      }}>本地预览</Button>
+                    )}
+                    {remotePreview && localPreview && (
+                      <Button size="small" disabled={anyBusyState} onClick={() => {
+                        if (checkedPreview()) setPreviewOpen(true);
+                      }}>查看已有预览</Button>
+                    )}
                     <Button
                       size="small"
                       loading={previewBusy}
                       disabled={draftBusy || issueBusy || resolvingCodes}
                       onClick={() => void handleGeneratePreview(true)}
                     >
-                      发票预览
+                      {remotePreview ? "重新生成预览" : "云端预览"}
                     </Button>
                     <Button size="small" onClick={() => setActiveTab("drafts")}>
                       复制开票
@@ -1647,7 +1704,7 @@ export default function LemonInvoicePage({
                           invalidatePreview();
                         }}
                         suffix={
-                          <Tooltip title={status?.ready ? "检索柠檬云购方客户" : "正式通道未开启，可手工填写"}>
+                          <Tooltip title={status?.ready !== false ? "检索柠檬云购方客户" : "正式通道未开启，可手工填写"}>
                             <span
                               style={{ cursor: searchingBuyer ? "wait" : "pointer", color: "#6b7280", padding: "0 2px" }}
                               onClick={() => void handleSearchBuyer()}
@@ -1757,7 +1814,7 @@ export default function LemonInvoicePage({
                         <span style={{ fontSize: 12, color: "#6b7280" }}>
                           可用发票额度：{" "}
                           <strong style={{ color: "#111827", fontSize: 14 }}>
-                            {status?.ready ? "按税局实时核验" : "待接通同步"}
+                            开票时由税局核验
                           </strong>
                         </span>
                         <SyncOutlined
@@ -1799,7 +1856,7 @@ export default function LemonInvoicePage({
                       <div style={{ display: "grid", gridTemplateColumns: "96px 1fr", alignItems: "center", gap: 8 }}>
                         <label style={{ fontSize: 12, textAlign: "right", color: "#374151" }}>纳税人类型：</label>
                         <div style={{ fontSize: 12, color: "#4b5563" }}>
-                          {seller ? (seller.taxpayerType === 1 ? "小规模纳税人" : "一般纳税人") : "待接通云发票同步"}
+                          {seller ? (seller.taxpayerType === 1 ? "小规模纳税人" : "一般纳税人") : "按需刷新销方资料"}
                           {seller?.eiscid ? ` · ${seller.eiscid}` : ""}
                         </div>
                       </div>
@@ -1840,14 +1897,14 @@ export default function LemonInvoicePage({
                       <Radio value={true}>含税</Radio>
                       <Radio value={false}>不含税</Radio>
                     </Radio.Group>
-                    <Tooltip title={status?.ready ? "点击预览或开具时会自动补齐缺失的税收分类编码，也可手动点此重新赋码刷新" : "正式通道未开启，接通后可一键赋码"}>
+                    <Tooltip title={status?.ready !== false ? "点击云端预览或开具时会自动补齐缺失的税收分类编码，也可手动点此重新赋码刷新" : "正式通道未开启，接通后可一键赋码"}>
                       <Button
                         size="small"
                         icon={<TagsOutlined />}
                         loading={resolvingCodes}
-                        disabled={!status?.ready || anyBusyState}
+                        disabled={status?.ready === false || anyBusyState}
                         onClick={() => void handleResolveTaxItems()}
-                        style={status?.ready ? { color: "#15803d", borderColor: "#86efac", background: "#f0fdf4" } : undefined}
+                        style={status?.ready !== false ? { color: "#15803d", borderColor: "#86efac", background: "#f0fdf4" } : undefined}
                       >
                         赋码
                       </Button>
@@ -2082,7 +2139,7 @@ export default function LemonInvoicePage({
                     style={{ marginBottom: 12 }}
                     type="warning"
                     showIcon
-                    message="小规模纳税人开具 3% 征收率发票，须先确认放弃减按 1% 优惠原因"
+                    message="仅小规模纳税人开具 3% 征收率发票需填写以下原因，其他企业请跳过"
                     description={
                       <Radio.Group
                         value={givingUpReason}
@@ -2420,10 +2477,11 @@ export default function LemonInvoicePage({
             )}
             <Button
               loading={draftBusy}
-              disabled={previewBusy || issueBusy}
+              disabled={previewBusy || issueBusy || !remotePreview}
+              title={!remotePreview ? "请先生成云端预览" : undefined}
               onClick={() => {
                 if (anyBusyState) return;
-                if (!status?.ready || !remotePreview) {
+                if (status?.ready === false || !remotePreview) {
                   setPreviewOpen(false);
                   setFormError("正式开票通道尚未接通柠檬云远程草稿，已支持点击「保存本地草稿」或前往「设置」查看接入诊断。");
                   return;

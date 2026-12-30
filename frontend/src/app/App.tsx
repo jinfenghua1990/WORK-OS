@@ -758,6 +758,7 @@ export default function App({ initialUser }: { initialUser: UserProfile | null }
 
   function changeUser(next: UserProfile | null) {
     if (!next) {
+      try { sessionStorage.removeItem("workos.invoice.seller.v1"); } catch { /* storage disabled */ }
       try {
         const prevId = user?.id;
         const keysToRemove: string[] = [

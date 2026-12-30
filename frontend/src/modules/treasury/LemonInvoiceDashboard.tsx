@@ -476,7 +476,7 @@ export function LemonInvoiceDashboard({
                 {liveReady ? (
                   <Tag color="success">正式开票通道已就绪</Tag>
                 ) : (
-                  <Tag color="warning">可用额度待接通后同步</Tag>
+                  <Tag color="warning">开票时核验可用额度</Tag>
                 )}
               </div>
             </Col>
