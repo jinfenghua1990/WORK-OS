@@ -1,0 +1,214 @@
+name: Deploy WORK-OS to ZSpace Q4 (Incremental)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "backend/**"
+      - "frontend/**"
+      - "vendor/lemonclaw/launcher/**"
+      - "vendor/lemonclaw/runtime-pin/**"
+      - "Dockerfile"
+      - "docker/**"
+      - ".dockerignore"
+      - ".github/workflows/deploy-zspace-q4.yml"
+  workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: "Force rebuild workos-q4-app even if no app files changed (still uses Docker layer cache)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: work-os-zspace-q4
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, linux, x64, zspace-q4]
+    timeout-minutes: 30
+    env:
+      DEPLOY_DIR: /data_n005/workos/isolated
+      SRC_DIR: /data_n005/workos/isolated/src
+      COMPOSE_FILE: /data_n005/workos/isolated/compose.yaml
+      APP_SERVICE: workos-q4-app
+      DB_CONTAINER: workos-q4-db
+      HEALTH_URL: http://127.0.0.1:8086/api/v1/health
+      DOCKER_BUILDKIT: "1"
+      COMPOSE_DOCKER_CLI_BUILD: "1"
+      FORCE_REBUILD: ${{ inputs.force_rebuild == true && 'true' || 'false' }}
+
+    steps:
+      - name: Preflight check deployment directory and database
+        id: preflight
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for path in "$DEPLOY_DIR" "$COMPOSE_FILE" "$DEPLOY_DIR/Dockerfile.q4" "$DEPLOY_DIR/.env" "$SRC_DIR/.git"; do
+            if [ ! -e "$path" ]; then
+              echo "::error::Missing required deployment path: $path"
+              exit 1
+            fi
+          done
+
+          if ! docker info >/dev/null 2>&1; then
+            echo "::error::Docker daemon is not accessible for runner user."
+            exit 1
+          fi
+
+          DB_RUNNING="$(docker inspect -f '{{.State.Running}}' "$DB_CONTAINER" 2>/dev/null || echo 'missing')"
+          if [ "$DB_RUNNING" != "true" ]; then
+            echo "::error::Database container '$DB_CONTAINER' is not running (state: $DB_RUNNING). Refusing to start or alter database automatically."
+            exit 1
+          fi
+
+          OLD_SHA="$(git -C "$SRC_DIR" rev-parse HEAD)"
+          echo "old_sha=$OLD_SHA" >> "$GITHUB_OUTPUT"
+          echo "Preflight passed. Current SHA: $OLD_SHA"
+
+      - name: Sync source code and classify incremental changes
+        id: sync
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          OLD_SHA="${{ steps.preflight.outputs.old_sha }}"
+
+          # Fetch latest main without touching untracked files (e.g. vendor/lemonclaw/runtime/) or .env
+          git -C "$SRC_DIR" fetch --no-tags origin main
+
+          TARGET_SHA="$(git -C "$SRC_DIR" rev-parse origin/main)"
+          echo "target_sha=$TARGET_SHA" >> "$GITHUB_OUTPUT"
+
+          if [ "$OLD_SHA" = "$TARGET_SHA" ] && [ "$FORCE_REBUILD" != "true" ]; then
+            echo "No new commits on origin/main (HEAD=$OLD_SHA). Skipping build."
+            echo "should_deploy=false" >> "$GITHUB_OUTPUT"
+            echo "scope=none (up-to-date)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          CHANGED_FILES=""
+          if [ "$OLD_SHA" != "$TARGET_SHA" ]; then
+            CHANGED_FILES="$(git -C "$SRC_DIR" diff --name-only "$OLD_SHA" "$TARGET_SHA")"
+            # Fast-forward only so local uncommitted/untracked runtime assets are never destroyed
+            git -C "$SRC_DIR" merge --ff-only "$TARGET_SHA"
+          fi
+
+          HAS_FRONTEND=false
+          HAS_BACKEND=false
+          HAS_FRONTEND_DEPS=false
+          HAS_BACKEND_DEPS=false
+          HAS_VENDOR=false
+          HAS_DOCKER=false
+
+          while IFS= read -r file; do
+            [ -z "$file" ] && continue
+            case "$file" in
+              frontend/package.json|frontend/package-lock.json)
+                HAS_FRONTEND=true
+                HAS_FRONTEND_DEPS=true
+                ;;
+              frontend/*)
+                HAS_FRONTEND=true
+                ;;
+              backend/requirements.txt)
+                HAS_BACKEND=true
+                HAS_BACKEND_DEPS=true
+                ;;
+              backend/*)
+                HAS_BACKEND=true
+                ;;
+              vendor/lemonclaw/launcher/*|vendor/lemonclaw/runtime-pin/*)
+                HAS_VENDOR=true
+                ;;
+              Dockerfile|docker/*|.dockerignore)
+                HAS_DOCKER=true
+                ;;
+            esac
+          done <<< "$CHANGED_FILES"
+
+          SHOULD_DEPLOY=false
+          SCOPES=()
+          [ "$HAS_FRONTEND" = "true" ] && SCOPES+=("frontend") && SHOULD_DEPLOY=true
+          [ "$HAS_FRONTEND_DEPS" = "true" ] && SCOPES+=("frontend-deps")
+          [ "$HAS_BACKEND" = "true" ] && SCOPES+=("backend") && SHOULD_DEPLOY=true
+          [ "$HAS_BACKEND_DEPS" = "true" ] && SCOPES+=("backend-deps")
+          [ "$HAS_VENDOR" = "true" ] && SCOPES+=("lemonclaw") && SHOULD_DEPLOY=true
+          [ "$HAS_DOCKER" = "true" ] && SCOPES+=("docker") && SHOULD_DEPLOY=true
+
+          if [ "$FORCE_REBUILD" = "true" ]; then
+            SHOULD_DEPLOY=true
+            SCOPES+=("force-rebuild")
+          fi
+
+          if [ "$SHOULD_DEPLOY" = "false" ]; then
+            SCOPE_STR="none (docs/unrelated changes only)"
+          else
+            SCOPE_STR="$(IFS=,; echo "${SCOPES[*]}")"
+          fi
+
+          echo "should_deploy=$SHOULD_DEPLOY" >> "$GITHUB_OUTPUT"
+          echo "scope=$SCOPE_STR" >> "$GITHUB_OUTPUT"
+          echo "has_frontend=$HAS_FRONTEND" >> "$GITHUB_OUTPUT"
+          echo "has_frontend_deps=$HAS_FRONTEND_DEPS" >> "$GITHUB_OUTPUT"
+          echo "has_backend=$HAS_BACKEND" >> "$GITHUB_OUTPUT"
+          echo "has_backend_deps=$HAS_BACKEND_DEPS" >> "$GITHUB_OUTPUT"
+          echo "Classified scope: $SCOPE_STR (should_deploy=$SHOULD_DEPLOY)"
+
+      - name: Incremental build and restart app container only
+        if: steps.sync.outputs.should_deploy == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Building $APP_SERVICE with Docker layer cache enabled (no --no-cache)."
+          echo "Scope: ${{ steps.sync.outputs.scope }}"
+          echo "Database container '$DB_CONTAINER', data volumes, and .env will not be touched."
+
+          # Reuse Docker BuildKit layer cache; rebuild only the app service.
+          docker compose -f "$COMPOSE_FILE" build "$APP_SERVICE"
+
+          # Restart only the app container without touching dependencies (DB) or volumes.
+          docker compose -f "$COMPOSE_FILE" up -d --no-deps "$APP_SERVICE"
+
+      - name: Wait for health check
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          MAX_ATTEMPTS=36
+          SLEEP_SECONDS=5
+
+          for i in $(seq 1 "$MAX_ATTEMPTS"); do
+            HTTP_CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$HEALTH_URL" || true)"
+            if [ "$HTTP_CODE" = "200" ]; then
+              echo "Health check passed on attempt $i ($HEALTH_URL -> HTTP 200)."
+              exit 0
+            fi
+            echo "Attempt $i/$MAX_ATTEMPTS: HTTP $HTTP_CODE, retrying in ${SLEEP_SECONDS}s..."
+            sleep "$SLEEP_SECONDS"
+          done
+
+          echo "::error::Health check failed after $((MAX_ATTEMPTS * SLEEP_SECONDS))s ($HEALTH_URL)."
+          docker compose -f "$COMPOSE_FILE" logs --tail=60 "$APP_SERVICE" || true
+          exit 1
+
+      - name: Write deployment summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### ZSpace Q4 Incremental Deploy"
+            echo ""
+            echo "- Previous SHA: \`${{ steps.preflight.outputs.old_sha || 'unknown' }}\`"
+            echo "- Target SHA: \`${{ steps.sync.outputs.target_sha || 'unknown' }}\`"
+            echo "- Change scope: \`${{ steps.sync.outputs.scope || 'unknown' }}\`"
+            echo "- Rebuilt app: \`${{ steps.sync.outputs.should_deploy || 'false' }}\`"
+            echo "- Database touched: \`false\`"
+          } >> "$GITHUB_STEP_SUMMARY"
