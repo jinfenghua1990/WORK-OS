@@ -1,0 +1,105 @@
+name: Read-only CX23 runtime audit
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: work-os-cx23-readonly-audit
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    environment: production
+    runs-on: [self-hosted, linux, x64, zspace-q4]
+    timeout-minutes: 5
+    env:
+      CX23_SSH_KEY: ${{ secrets.CX23_SSH_KEY }}
+
+    steps:
+      - name: Inspect CX23 through its Tailscale address
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$CX23_SSH_KEY" || { echo "CX23_SSH_KEY is unavailable in production environment"; exit 1; }
+
+          CX23_TAILSCALE_IP="$(tailscale status --json | python3 -c '
+          import json, sys
+          status = json.load(sys.stdin)
+          matches = [p for p in status.get("Peer", {}).values()
+                     if p.get("HostName", "").lower() == "alsvid-cx23" and p.get("Online")]
+          if len(matches) != 1 or not matches[0].get("TailscaleIPs"):
+              raise SystemExit("Expected exactly one online alsvid-cx23 Tailscale peer")
+          print(matches[0]["TailscaleIPs"][0])
+          ')"
+
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          chmod 700 "$TMP_DIR"
+          KEY_FILE="$TMP_DIR/cx23_key"
+          KNOWN_HOSTS="$TMP_DIR/known_hosts"
+          printf '%s\n' "$CX23_SSH_KEY" > "$KEY_FILE"
+          chmod 600 "$KEY_FILE"
+
+          ssh-keyscan -T 5 -t ed25519 "$CX23_TAILSCALE_IP" > "$KNOWN_HOSTS" 2>/dev/null
+          test -s "$KNOWN_HOSTS" || { echo "Could not obtain CX23 SSH host key over Tailscale"; exit 1; }
+
+          ssh -i "$KEY_FILE" \
+            -o BatchMode=yes \
+            -o IdentitiesOnly=yes \
+            -o ConnectTimeout=5 \
+            -o UserKnownHostsFile="$KNOWN_HOSTS" \
+            -o StrictHostKeyChecking=yes \
+            "root@$CX23_TAILSCALE_IP" 'bash -s' <<'REMOTE'
+          set -eu
+          printf 'CX23_HOSTNAME='
+          hostname
+          for unit in tailscaled postgresql workos-monitor workos-db-sync workos-backup; do
+            if systemctl list-unit-files "$unit.service" --no-legend 2>/dev/null | grep -q "$unit.service"; then
+              printf 'UNIT_%s=' "$unit"
+              systemctl is-active "$unit" 2>/dev/null || true
+            fi
+          done
+          if command -v pg_isready >/dev/null 2>&1; then
+            if pg_isready -h 127.0.0.1 -p 5432 -t 3 >/dev/null 2>&1; then
+              echo 'LOCAL_POSTGRES_READY=true'
+            else
+              echo 'LOCAL_POSTGRES_READY=false'
+            fi
+          fi
+          python3 - <<'PY'
+          import os
+          from urllib.parse import urlsplit
+
+          for path in ("/etc/work-os/ops.env", "/opt/work-os/.env"):
+              if not os.path.isfile(path):
+                  print(f"CONFIG_FILE_{path.replace('/', '_')}=missing")
+                  continue
+              values = {}
+              with open(path, encoding="utf-8") as handle:
+                  for line in handle:
+                      line = line.strip()
+                      if not line or line.startswith("#") or "=" not in line:
+                          continue
+                      key, value = line.split("=", 1)
+                      values[key.strip()] = value.strip().strip("\"'")
+              prefix = "OPS" if path.endswith("ops.env") else "APP"
+              print(f"CONFIG_FILE_{prefix}=present")
+              for key in ("DB_PROVIDER", "STORAGE_BACKEND", "WORKOS_DB_Q4_URL",
+                          "WORKOS_DB_NEON_URL", "WORKOS_DB_SUPABASE_ENABLED",
+                          "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"):
+                  print(f"{prefix}_{key}_CONFIGURED={str(bool(values.get(key))).lower()}")
+              for key in ("DATABASE_URL", "WORKOS_DB_Q4_URL", "WORKOS_DB_NEON_URL"):
+                  value = values.get(key, "")
+                  if value:
+                      parsed = urlsplit(value.replace("postgresql+psycopg://", "postgresql://", 1))
+                      print(f"{prefix}_{key}_HOST={parsed.hostname or ''}")
+              if values.get("R2_BUCKET"):
+                  print(f"{prefix}_R2_BUCKET={values['R2_BUCKET']}")
+              if values.get("R2_ENDPOINT_URL"):
+                  endpoint = urlsplit(values["R2_ENDPOINT_URL"])
+                  print(f"{prefix}_R2_ENDPOINT_HOST={endpoint.hostname or ''}")
+          PY
+          REMOTE
