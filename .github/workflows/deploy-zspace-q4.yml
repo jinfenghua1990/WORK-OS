@@ -71,7 +71,9 @@ jobs:
           fi
 
           OLD_SHA="$(git -C "$SRC_DIR" rev-parse HEAD)"
+          DB_ID="$(docker inspect -f '{{.Id}}' "$DB_CONTAINER")"
           echo "old_sha=$OLD_SHA" >> "$GITHUB_OUTPUT"
+          echo "db_id=$DB_ID" >> "$GITHUB_OUTPUT"
           echo "Preflight passed. Current SHA: $OLD_SHA"
 
       - name: Sync source code and classify incremental changes
@@ -323,6 +325,40 @@ jobs:
           echo "::error::Health check failed after $((MAX_ATTEMPTS * SLEEP_SECONDS))s ($HEALTH_URL)."
           docker compose -f "$COMPOSE_FILE" logs --tail=60 "$APP_SERVICE" || true
           exit 1
+
+      - name: Ensure tailnet-only Q4 PostgreSQL entry
+        if: steps.sync.outputs.should_deploy == 'true'
+        shell: bash
+        env:
+          Q4_RUNTIME_DATABASE_URL: ${{ secrets.Q4_RUNTIME_DATABASE_URL }}
+        run: |
+          set -euo pipefail
+          test -n "$Q4_RUNTIME_DATABASE_URL" || { echo "Q4_RUNTIME_DATABASE_URL is missing"; exit 1; }
+          docker compose -f "$COMPOSE_FILE" -f "$SRC_DIR/docker/q4-db-proxy.compose.yaml" up -d --no-deps q4-db-tailnet-proxy
+          test "$(docker inspect -f '{{.State.Running}}' workos-q4-db-tailnet-proxy)" = "true"
+          test "$(docker inspect -f '{{.Id}}' "$DB_CONTAINER")" = "${{ steps.preflight.outputs.db_id }}"
+          python3 - <<'PY'
+          import json
+          import subprocess
+          import socket
+
+          bindings = json.loads(subprocess.check_output([
+              "docker", "inspect", "--format", "{{json .HostConfig.PortBindings}}",
+              "workos-q4-db-tailnet-proxy",
+          ], text=True))
+          expected = [{"HostIp": "100.75.210.38", "HostPort": "15432"}]
+          if bindings != {"15432/tcp": expected}:
+              raise SystemExit("Q4 PostgreSQL proxy is not bound only to the Q4 Tailscale IP")
+          with socket.create_connection(("100.75.210.38", 15432), timeout=5):
+              pass
+          print("Q4_TAILNET_LISTENER=100.75.210.38:15432")
+          PY
+
+          printf '%s\n' "$Q4_RUNTIME_DATABASE_URL" | docker exec -i "$APP_SERVICE" sh -c '
+            IFS= read -r Q4_RUNTIME_DATABASE_URL
+            export Q4_RUNTIME_DATABASE_URL
+            python -m app.ops.q4_db_proxy --check-database
+          '
 
       - name: Write deployment summary
         if: always()
