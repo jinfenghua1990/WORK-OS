@@ -127,6 +127,7 @@ jobs:
             R2_BUCKET=${{ vars.R2_BUCKET }}
             DATABASE_URL=${{ secrets.SUPABASE_DATABASE_URL }}
             DB_PROVIDER=supabase
+            SUPABASE_SINGLE_DATABASE=true
             RAW_DB_ENABLED=false
             DB_POOL_SIZE=2
             DB_MAX_OVERFLOW=1
