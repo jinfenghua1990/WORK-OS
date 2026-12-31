@@ -60,6 +60,14 @@ jobs:
             | grep -Ei 'workos|tailscale|postgres|docker' || true
           if command -v docker >/dev/null 2>&1; then
             docker ps --format 'DOCKER_CONTAINER={{.Names}}|{{.Status}}|{{.Ports}}' || true
+            if docker inspect workos-postgres >/dev/null 2>&1; then
+              CX23_PG_IMAGE="$(docker inspect --format '{{.Config.Image}}' workos-postgres)"
+              CX23_PG_VERSION="$(docker exec workos-postgres postgres --version 2>/dev/null | sed -n 's/.*PostgreSQL) //p')"
+              printf 'CX23_POSTGRES_IMAGE=%s\n' "$CX23_PG_IMAGE"
+              printf 'CX23_POSTGRES_VERSION=%s\n' "$CX23_PG_VERSION"
+            else
+              echo 'CX23_POSTGRES_CONTAINER=missing'
+            fi
             python3 - <<'PY'
           import json
           import subprocess
