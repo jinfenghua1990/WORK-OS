@@ -1,0 +1,18 @@
+services:
+  q4-db-tailnet-proxy:
+    image: workos-q4-isolated:latest
+    container_name: workos-q4-db-tailnet-proxy
+    restart: unless-stopped
+    entrypoint: ["python", "-m", "app.ops.q4_db_proxy"]
+    command: ["--listen", "0.0.0.0", "--port", "15432", "--target", "workos-q4-db", "--target-port", "5432"]
+    ports:
+      - "100.75.210.38:15432:15432"
+    depends_on:
+      workos-q4-db:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    networks:
+      - default
