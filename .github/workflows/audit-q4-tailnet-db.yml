@@ -1,0 +1,58 @@
+name: Verify Q4 PostgreSQL over Tailscale
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: work-os-q4-tailnet-database-audit
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 5
+    env:
+      Q4_RUNTIME_DATABASE_URL: ${{ secrets.Q4_RUNTIME_DATABASE_URL }}
+
+    steps:
+      - name: Join the tailnet with GitHub workload identity
+        uses: tailscale/github-action@v4
+        with:
+          oauth-client-id: ${{ vars.TS_CLIENT_ID }}
+          audience: ${{ vars.TS_AUDIENCE }}
+          tags: tag:github-actions
+          version: stable
+
+      - name: Verify Q4 PostgreSQL read and write access
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$Q4_RUNTIME_DATABASE_URL" || { echo "Q4_RUNTIME_DATABASE_URL is missing"; exit 1; }
+          python -m pip install --disable-pip-version-check 'psycopg[binary]'
+          python - <<'PY'
+          import os
+          import psycopg
+
+          with psycopg.connect(os.environ["Q4_RUNTIME_DATABASE_URL"], connect_timeout=8) as conn:
+              conn.execute("begin")
+              version = conn.execute("select current_setting('server_version')").fetchone()[0]
+              role = conn.execute(
+                  "select current_user, rolsuper from pg_roles where rolname=current_user"
+              ).fetchone()
+              conn.execute("create temp table q4_tailnet_probe(id integer primary key, value integer)")
+              conn.execute("insert into q4_tailnet_probe values (1,10)")
+              conn.execute("update q4_tailnet_probe set value=11 where id=1")
+              values = conn.execute(
+                  "select count(*), max(value) from q4_tailnet_probe"
+              ).fetchone()
+              conn.rollback()
+
+          if not version.startswith("18.") or role != ("workos_app", False) or values != (1, 11):
+              raise SystemExit("Q4 PostgreSQL over Tailscale failed the expected runtime-role check")
+          print(f"Q4_TAILNET_POSTGRES={version}; ROLE=workos_app; READ_WRITE=verified")
+          PY
