@@ -25,7 +25,6 @@ from sqlalchemy.pool import NullPool
 from app.modules.database_center import config_store
 from app.modules.database_center.markers import (
     SyncBlocked,
-    ensure_marker_table,
     evaluate_sync_guard,
     post_sync_markers,
     promotion_markers,

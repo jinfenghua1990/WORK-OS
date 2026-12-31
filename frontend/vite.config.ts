@@ -7,17 +7,19 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 function frontendVersion() {
   const digest = createHash("sha256");
   function add(name: string) {
+    // Generated fonts and their download manifest vary by build environment.
+    if (name === "src/styles/generated-fonts") return;
     const file = path.resolve(__dirname, name);
     if (statSync(file).isDirectory()) {
       for (const child of readdirSync(file).sort()) add(name + "/" + child);
       return;
     }
     const bytes = readFileSync(file);
-    const content = /\.(tsx?|jsx?|json|css|html|svg|mjs|cjs)$/i.test(name)
+    const content = /\.(tsx?|jsx?|json|css|py|html|svg|mjs|cjs)$/i.test(name)
       ? bytes.toString("utf8").replace(/\r\n/g, "\n") : bytes;
     digest.update(name + "\0").update(createHash("sha256").update(content).digest());
   }
-  for (const file of ["src", "index.html", "package.json", "package-lock.json", "tsconfig.json", "vite.config.ts"]) add(file);
+  for (const file of ["src", "scripts/prepare_fonts.py", "index.html", "package.json", "package-lock.json", "tsconfig.json", "vite.config.ts"]) add(file);
   if (existsSync(path.resolve(__dirname, "public"))) add("public");
   return "web-" + digest.digest("hex").slice(0, 12);
 }
