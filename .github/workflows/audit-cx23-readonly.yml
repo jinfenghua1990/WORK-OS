@@ -25,7 +25,7 @@ jobs:
           set -euo pipefail
           test -n "$CX23_SSH_KEY" || { echo "CX23_SSH_KEY is unavailable in production environment"; exit 1; }
 
-          CX23_TAILSCALE_IP="$(tailscale status --json | python3 -c '
+          CX23_TAILSCALE_IP="$(docker exec tailscale tailscale status --json | python3 -c '
           import json, sys
           status = json.load(sys.stdin)
           matches = [p for p in status.get("Peer", {}).values()
