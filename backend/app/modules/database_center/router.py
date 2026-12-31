@@ -1,6 +1,8 @@
 """Admin/owner API for the Database Management Center."""
 from __future__ import annotations
 
+import os
+
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 
@@ -9,7 +11,13 @@ from app.modules.database_center import config_store, sync_service
 from app.modules.database_center.markers import SyncBlocked
 from app.modules.foundation.deps import CurrentUser, require_roles
 
-router = APIRouter(prefix="/api/v1/system/database-center", tags=["database-center"])
+def require_q4_environment():
+    if os.getenv("K_SERVICE") or os.getenv("APP_ENV") == "production":
+        raise AppError("Q4_ONLY", "请在 Q4 管理数据库同步", status_code=403)
+
+
+router = APIRouter(prefix="/api/v1/system/database-center", tags=["database-center"],
+                   dependencies=[Depends(require_q4_environment)])
 
 
 class ScheduleConfigRequest(BaseModel):

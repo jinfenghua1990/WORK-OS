@@ -4,7 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { apiFetch } from "../../shared/api/client";
 import "./storage-architecture.css";
 
-declare const __WORKOS_BUILD_VERSION__: string | null;
+declare const __WORKOS_SOURCE_VERSION__: string | null;
 const { Text, Title } = Typography;
 type Status = "ok" | "error" | "unconfigured" | "unverified" | "mismatch";
 type ServiceKey = "run" | "business" | "originals" | "r2";
@@ -122,7 +122,7 @@ export default function StorageArchitecturePage() {
       return { ...def, ...item };
     });
   const top = [
-    ["当前前端版本", __WORKOS_BUILD_VERSION__ || unknown],
+    ["当前前端版本", __WORKOS_SOURCE_VERSION__ || unknown],
     ["后端部署提交", snapshot?.backend_version || unknown],
     ["构建时间（北京时间）", chinaTime(snapshot?.build.built_at)],
     ["最近成功发布时间", chinaTime(snapshot?.published_at)],

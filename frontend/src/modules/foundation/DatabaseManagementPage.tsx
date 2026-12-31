@@ -25,6 +25,7 @@ import {
   message,
 } from "antd";
 import dayjs from "dayjs";
+import StorageArchitecturePage from "./StorageArchitecturePage";
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { ApiError } from "../../shared/api/client";
 import {
@@ -117,6 +118,16 @@ function KvRow({ label, children }: { label: string; children: ReactNode }) {
 }
 
 export default function DatabaseManagementPage() {
+  if (document.getElementById("root")?.dataset.environment === "production") {
+    return <>
+      <Alert type="info" showIcon message="当前环境使用 Supabase 单库和 R2。请在 Q4 管理同步任务。" />
+      <StorageArchitecturePage />
+    </>;
+  }
+  return <Q4DatabaseManagement />;
+}
+
+function Q4DatabaseManagement() {
   const [status, setStatus] = useState<DatabaseCenterStatus | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
