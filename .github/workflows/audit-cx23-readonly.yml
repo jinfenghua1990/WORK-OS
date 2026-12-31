@@ -56,18 +56,53 @@ jobs:
           set -eu
           printf 'CX23_HOSTNAME='
           hostname
-          for unit in tailscaled postgresql workos-monitor workos-db-sync workos-backup; do
-            if systemctl list-unit-files "$unit.service" --no-legend 2>/dev/null | grep -q "$unit.service"; then
-              printf 'UNIT_%s=' "$unit"
-              systemctl is-active "$unit" 2>/dev/null || true
-            fi
-          done
-          if command -v pg_isready >/dev/null 2>&1; then
-            if pg_isready -h 127.0.0.1 -p 5432 -t 3 >/dev/null 2>&1; then
-              echo 'LOCAL_POSTGRES_READY=true'
-            else
-              echo 'LOCAL_POSTGRES_READY=false'
-            fi
+          systemctl list-units --type=service --all --no-legend 2>/dev/null \
+            | grep -Ei 'workos|tailscale|postgres|docker' || true
+          if command -v docker >/dev/null 2>&1; then
+            docker ps --format 'DOCKER_CONTAINER={{.Names}}|{{.Status}}|{{.Ports}}' || true
+            python3 - <<'PY'
+          import json
+          import subprocess
+          from urllib.parse import urlsplit
+
+          names = subprocess.run(
+              ["docker", "ps", "--format", "{{.Names}}"],
+              check=False, capture_output=True, text=True,
+          ).stdout.splitlines()
+          for name in names:
+              result = subprocess.run(
+                  ["docker", "inspect", "--format", "{{json .Config.Env}}", name],
+                  check=False, capture_output=True, text=True,
+              )
+              if result.returncode:
+                  continue
+              values = {}
+              for entry in json.loads(result.stdout or "[]"):
+                  key, sep, value = entry.partition("=")
+                  if sep:
+                      values[key] = value
+              relevant = ("DATABASE_URL", "DB_PROVIDER", "R2_BUCKET", "R2_ENDPOINT_URL",
+                          "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "STORAGE_BACKEND")
+              if not any(key in values for key in relevant):
+                  continue
+              print(f"CONTAINER_CONFIG={name}")
+              for key in ("DB_PROVIDER", "STORAGE_BACKEND"):
+                  if key in values:
+                      print(f"CONTAINER_{name}_{key}={values[key]}")
+              if values.get("DATABASE_URL"):
+                  parsed = urlsplit(values["DATABASE_URL"].replace(
+                      "postgresql+psycopg://", "postgresql://", 1))
+                  print(f"CONTAINER_{name}_DATABASE_HOST={parsed.hostname or ''}")
+              if values.get("R2_BUCKET"):
+                  print(f"CONTAINER_{name}_R2_BUCKET={values['R2_BUCKET']}")
+              if values.get("R2_ENDPOINT_URL"):
+                  endpoint = urlsplit(values["R2_ENDPOINT_URL"])
+                  print(f"CONTAINER_{name}_R2_ENDPOINT_HOST={endpoint.hostname or ''}")
+              for key in ("R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"):
+                  print(f"CONTAINER_{name}_{key}_CONFIGURED={str(bool(values.get(key))).lower()}")
+          PY
+          else
+            echo 'DOCKER_CLI=missing'
           fi
           python3 - <<'PY'
           import os
