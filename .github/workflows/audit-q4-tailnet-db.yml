@@ -26,7 +26,7 @@ jobs:
           oauth-client-id: ${{ vars.TS_CLIENT_ID }}
           audience: ${{ vars.TS_AUDIENCE }}
           tags: tag:github-actions
-          version: stable
+          version: latest
 
       - name: Verify Q4 PostgreSQL read and write access
         shell: bash
