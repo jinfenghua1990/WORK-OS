@@ -36,7 +36,108 @@ jobs:
         working-directory: backend
         run: python -m pip install --disable-pip-version-check -r requirements.txt
 
+      - name: Validate Cloud Run Q4 Tailscale configuration
+        if: vars.CLOUD_RUN_DB_TARGET == 'q4'
+        env:
+          Q4_RUNTIME_DATABASE_URL: ${{ secrets.Q4_RUNTIME_DATABASE_URL }}
+          TS_CLOUDRUN_CLIENT_ID: ${{ vars.TS_CLOUDRUN_CLIENT_ID }}
+          TS_CLOUDRUN_AUTHKEY: ${{ secrets.TS_CLOUDRUN_AUTHKEY }}
+        run: |
+          set -euo pipefail
+          test -n "$Q4_RUNTIME_DATABASE_URL" || { echo "::error::Q4_RUNTIME_DATABASE_URL secret is required when CLOUD_RUN_DB_TARGET=q4"; exit 1; }
+          if [ -z "$TS_CLOUDRUN_CLIENT_ID" ] && [ -z "$TS_CLOUDRUN_AUTHKEY" ]; then
+            echo "::error::Set vars.TS_CLOUDRUN_CLIENT_ID (GCP WIF) or secrets.TS_CLOUDRUN_AUTHKEY (Tailscale OAuth/auth key) before switching CLOUD_RUN_DB_TARGET=q4"
+            exit 1
+          fi
+
+      - name: Join Tailscale tailnet via Workload Identity (Q4 cutover)
+        if: vars.CLOUD_RUN_DB_TARGET == 'q4' && vars.TS_GH_AUTH_MODE != 'authkey'
+        uses: tailscale/github-action@v4
+        with:
+          oauth-client-id: ${{ vars.TS_CLIENT_ID }}
+          audience: ${{ vars.TS_AUDIENCE }}
+          tags: tag:github-actions
+          version: latest
+
+      - name: Join Tailscale tailnet via auth key (Q4 cutover)
+        if: vars.CLOUD_RUN_DB_TARGET == 'q4' && vars.TS_GH_AUTH_MODE == 'authkey'
+        uses: tailscale/github-action@v4
+        with:
+          authkey: ${{ secrets.TS_GH_AUTHKEY }}
+          tags: tag:github-actions
+          version: latest
+
+      - name: Verify Q4 PostgreSQL 18 target, schema head, and R2
+        if: vars.CLOUD_RUN_DB_TARGET == 'q4'
+        working-directory: backend
+        env:
+          APP_ENV: production
+          DB_PROVIDER: self_hosted
+          DATABASE_URL: ${{ secrets.Q4_RUNTIME_DATABASE_URL }}
+          DATABASE_MIGRATION_URL: ${{ secrets.Q4_MIGRATION_DATABASE_URL }}
+          RAW_DB_ENABLED: "false"
+          AUTH_SECRET_KEY: ${{ secrets.AUTH_SECRET_KEY }}
+          BUCKET: ${{ vars.R2_BUCKET }}
+          PROJECT: ${{ vars.GCP_PROJECT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          ENDPOINT: ${{ vars.R2_ENDPOINT_URL }}
+        run: |
+          python - <<'PY'
+          import os
+          import boto3
+          from alembic import command
+          from alembic.config import Config
+          from alembic.script import ScriptDirectory
+          from sqlalchemy import create_engine, text
+          from app.core.deployment_targets import check_business_runtime_permissions, production_targets
+          from app.ops.cloudrun_tailnet import rewrite_database_url_for_local_proxy
+
+          if os.environ["PROJECT"] != "work-os-production" or os.environ["BUCKET"] != "work-os-production":
+              raise SystemExit("Unexpected production project or bucket")
+          if os.environ["ENDPOINT"].rstrip("/") != "https://6023c5c1a7870ab69144389d71bca0a8.r2.cloudflarestorage.com":
+              raise SystemExit("Unexpected R2 account")
+
+          # Validate Q4 URL targets a Tailscale address and passes production target checks.
+          route = rewrite_database_url_for_local_proxy(os.environ["DATABASE_URL"])
+          targets = production_targets(os.environ)
+
+          s3 = boto3.client("s3", region_name="auto", endpoint_url=os.environ["ENDPOINT"],
+              aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"], aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"])
+          s3.list_objects_v2(Bucket=os.environ["BUCKET"], MaxKeys=1)
+
+          cfg = Config("alembic.ini")
+          expected_head = ScriptDirectory.from_config(cfg).get_current_head()
+
+          engine = create_engine(targets["business"], hide_parameters=True, connect_args={"connect_timeout": 10})
+          try:
+              with engine.connect() as conn:
+                  version = conn.execute(text("SELECT current_setting('server_version')")).scalar_one()
+                  if not str(version).startswith("18."):
+                      raise SystemExit(f"Expected Q4 PostgreSQL 18.x, got {version}")
+                  check_business_runtime_permissions(conn)
+                  has_version = conn.execute(text("SELECT to_regclass('public.alembic_version') IS NOT NULL")).scalar_one()
+                  if not has_version:
+                      raise SystemExit("Q4 database is missing alembic_version table")
+                  current_rev = conn.execute(text("SELECT version_num FROM public.alembic_version")).scalar_one()
+          finally:
+              engine.dispose()
+
+          if current_rev != expected_head:
+              if os.environ.get("DATABASE_MIGRATION_URL"):
+                  os.environ["ALEMBIC_DATABASE_URL"] = targets["business_migration"].render_as_string(hide_password=False)
+                  command.upgrade(cfg, "head")
+                  current_rev = expected_head
+              else:
+                  raise SystemExit(
+                      f"Q4 schema revision ({current_rev}) is behind expected head ({expected_head}); "
+                      "run migration on Q4 or configure Q4_MIGRATION_DATABASE_URL first"
+                  )
+          print(f"Q4_TARGET_VERIFIED=postgresql-{version}; TARGET={route.target_host}:{route.target_port}; REVISION={current_rev}")
+          PY
+
       - name: Initialize designated Supabase database and check R2
+        if: vars.CLOUD_RUN_DB_TARGET != 'q4'
         working-directory: backend
         env:
           APP_ENV: production
@@ -106,7 +207,55 @@ jobs:
           gcloud storage cp gs://work-os-production-lemonclaw/lemonclaw-runtime-20261218.1-linux-x64.tar.gz vendor/lemonclaw/runtime/
           echo "d6346bb8812545cf885905eb4f4a5548e989636fe168335dc6fa5d3012536b2a  vendor/lemonclaw/runtime/lemonclaw-runtime-20261218.1-linux-x64.tar.gz" | sha256sum -c -
 
+      - name: Deploy to Cloud Run (Q4 PostgreSQL over Tailscale)
+        if: vars.CLOUD_RUN_DB_TARGET == 'q4'
+        uses: google-github-actions/deploy-cloudrun@v2
+        with:
+          service: work-os-production
+          region: ${{ vars.GCP_REGION }}
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+          source: .
+          flags: >-
+            --service-account=work-os-production@work-os-production.iam.gserviceaccount.com
+            --min=0 --max=3 --memory=1Gi --timeout=900 --no-cpu-throttling --cpu-boost --allow-unauthenticated
+          env_vars: |
+            APP_ENV=production
+            APP_RELEASE_SHA=${{ github.sha }}
+            DEPLOY_REGION=${{ vars.GCP_REGION }}
+            APP_NAME=work-os-production
+            APP_HOST=0.0.0.0
+            STORAGE_BACKEND=r2
+            R2_ENDPOINT_URL=${{ vars.R2_ENDPOINT_URL }}
+            R2_BUCKET=${{ vars.R2_BUCKET }}
+            DATABASE_URL=${{ secrets.Q4_RUNTIME_DATABASE_URL }}
+            DB_PROVIDER=self_hosted
+            RAW_DB_ENABLED=false
+            TAILSCALE_DB_PROXY_ENABLED=true
+            TAILSCALE_DB_LOCAL_PORT=15432
+            TS_CLIENT_ID=${{ vars.TS_CLOUDRUN_CLIENT_ID }}
+            TS_AUDIENCE=${{ vars.TS_CLOUDRUN_AUDIENCE }}
+            TS_TAGS=${{ vars.TS_CLOUDRUN_TAGS || 'tag:cloud-run' }}
+            TS_AUTHKEY=${{ secrets.TS_CLOUDRUN_AUTHKEY }}
+            DB_POOL_SIZE=2
+            DB_MAX_OVERFLOW=1
+            DB_POOL_RECYCLE=300
+            DB_POOL_USE_LIFO=true
+            AUTH_SECRET_KEY=${{ secrets.AUTH_SECRET_KEY }}
+            R2_ACCESS_KEY_ID=${{ secrets.R2_ACCESS_KEY_ID }}
+            R2_SECRET_ACCESS_KEY=${{ secrets.R2_SECRET_ACCESS_KEY }}
+            R2_REGION=auto
+            LEMONCLAW_READ_ENABLED=true
+            LEMONCLAW_ALLOW_PRODUCTION_READ=true
+            LEMONCLAW_CLOUD_BOOTSTRAP=true
+            LEMONCLAW_INVOICE_LIVE_ENABLED=true
+            LEMONCLAW_LAUNCHER_PATH=/app/vendor/lemonclaw/launcher/lemonclaw_launcher.py
+            LEMONCLAW_API_KEY=${{ secrets.LEMONCLAW_API_KEY }}
+            LEMONCLAW_EXPECTED_ASID=${{ secrets.LEMONCLAW_EXPECTED_ASID }}
+            LEMONCLAW_EXPECTED_SERVICEID=${{ secrets.LEMONCLAW_EXPECTED_SERVICEID }}
+            LEMONCLAW_ENTITY_ID=1
+
       - name: Deploy to Cloud Run
+        if: vars.CLOUD_RUN_DB_TARGET != 'q4'
         uses: google-github-actions/deploy-cloudrun@v2
         with:
           service: work-os-production
@@ -129,6 +278,7 @@ jobs:
             DB_PROVIDER=supabase
             SUPABASE_SINGLE_DATABASE=true
             RAW_DB_ENABLED=false
+            TAILSCALE_DB_PROXY_ENABLED=false
             DB_POOL_SIZE=2
             DB_MAX_OVERFLOW=1
             DB_POOL_RECYCLE=300

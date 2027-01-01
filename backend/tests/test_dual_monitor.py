@@ -24,3 +24,26 @@ def test_originals_probe(monkeypatch):
     conn.execute.side_effect = RuntimeError("sensitive")
     result = monitor.probe_originals(settings)
     assert result["status"] == "error" and "sensitive" not in str(result)
+
+
+def test_q4_self_hosted_single_database_probes(monkeypatch):
+    monkeypatch.setenv("TAILSCALE_DB_TARGET_HOST", "100.75.210.38")
+    settings = SimpleNamespace(
+        db_provider="self_hosted",
+        raw_db_enabled=False,
+        database_url="postgresql+psycopg://workos_app:secret@127.0.0.1:15432/workos",
+    )
+    originals = monitor.probe_originals(settings)
+    assert originals["status"] == "ok"
+    assert originals["name"] == "业务库内原始解析行"
+
+    db = MagicMock()
+    db.get_bind.return_value = SimpleNamespace(
+        url=make_url("postgresql+psycopg://workos_app:secret@127.0.0.1:15432/workos")
+    )
+    db.execute.return_value.one.return_value = ("18.7", 67108864)
+    business = monitor.probe_business(db, settings)
+    assert business["status"] == "ok"
+    assert business["region"] == "zspace-q4-tailnet"
+    assert business["version"] == "PostgreSQL 18.7"
+    assert "secret" not in str(business)

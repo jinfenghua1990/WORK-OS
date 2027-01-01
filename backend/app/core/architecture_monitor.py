@@ -78,8 +78,13 @@ def probe_business(db: Session, settings: Settings | None = None) -> dict:
             WORKOS_NEON_HOST, WORKOS_NEON_HOST.replace("biic3rj8.", "biic3rj8-pooler.")))
         single_supabase = bool(settings and settings.db_provider == "supabase" and not settings.raw_db_enabled
                                and matches_project(url, WORKOS_SUPABASE_SINGLE_REF))
-        matched = neon or single_supabase or matches_project(url, BUSINESS_REF)
-        if neon:
+        self_hosted_q4 = bool(settings and getattr(settings, "db_provider", None) == "self_hosted"
+                              and not settings.raw_db_enabled)
+        tailnet_target = (os.environ.get("TAILSCALE_DB_TARGET_HOST") or "").strip() if self_hosted_q4 else ""
+        matched = neon or single_supabase or self_hosted_q4 or matches_project(url, BUSINESS_REF)
+        if self_hosted_q4:
+            provider = "ZSpace Q4 PostgreSQL（Tailscale 尾网）" if tailnet_target else "ZSpace Q4 PostgreSQL"
+        elif neon:
             provider = "Neon PostgreSQL"
         elif single_supabase:
             provider = "Supabase WORK-OS-Production"
@@ -99,13 +104,33 @@ def probe_business(db: Session, settings: Settings | None = None) -> dict:
             version, size = db.execute(text(
                 "SELECT current_setting('server_version'), pg_database_size(current_database())"
             )).one()
+        target_name = (
+            "WORK-OS Q4 主库" if self_hosted_q4
+            else "WORK-OS-Production" if single_supabase
+            else "WORK-OS Neon 单库" if neon
+            else BUSINESS_NAME
+        )
+        target_region = (
+            "ZSpace Q4（Tailscale 尾网）" if tailnet_target
+            else "ZSpace Q4 本地" if self_hosted_q4
+            else "新加坡 ap-southeast-1" if neon
+            else "东京 ap-northeast-1"
+        )
+        region_code = (
+            "zspace-q4-tailnet" if tailnet_target
+            else "zspace-q4" if self_hosted_q4
+            else "ap-southeast-1" if neon
+            else "ap-northeast-1" if matched
+            else None
+        )
         result.update(status="ok" if matched else "mismatch",
-                      name=provider if neon or single_supabase else BUSINESS_NAME if matched else provider,
-                      region="ap-southeast-1" if neon else "ap-northeast-1" if matched else None,
+                      name=provider if (neon or single_supabase or self_hosted_q4) else BUSINESS_NAME if matched else provider,
+                      region=region_code,
                       version=f"PostgreSQL {version}", used_bytes=int(size),
                       quota_bytes=quota("BUSINESS_DB_QUOTA_BYTES") if matched else None,
-                      details={"当前连接": provider, "目标项目": "WORK-OS-Production" if single_supabase else "WORK-OS Neon 单库" if neon else BUSINESS_NAME, "目标区域": "新加坡 ap-southeast-1" if neon else "东京 ap-northeast-1", "连接校验": "目标匹配" if matched else "当前连接未匹配冻结的 Business 项目",
-                               "目标项目 ref": WORKOS_SUPABASE_SINGLE_REF if single_supabase else None if neon else BUSINESS_REF,
+                      details={"当前连接": provider, "目标项目": target_name, "目标区域": target_region,
+                               "连接校验": "目标匹配" if matched else "当前连接未匹配冻结的 Business 项目",
+                               "目标项目 ref": WORKOS_SUPABASE_SINGLE_REF if single_supabase else None if (neon or self_hosted_q4) else BUSINESS_REF,
                                "连接说明": "应用数据库 SQL 只读检测成功"})
     except Exception:
         # Never return exception text: driver errors can contain connection credentials.
@@ -116,7 +141,7 @@ def probe_business(db: Session, settings: Settings | None = None) -> dict:
 
 
 def probe_originals(settings: Settings) -> dict:
-    if (getattr(settings, "db_provider", None) == "neon" or
+    if (getattr(settings, "db_provider", None) in ("neon", "self_hosted") or
             (getattr(settings, "db_provider", None) == "supabase" and
              supabase_project(make_url(settings.database_url)) == WORKOS_SUPABASE_SINGLE_REF)) and not settings.raw_db_enabled:
         return row("originals", "ok", name="业务库内原始解析行", details={"连接说明": "原始解析行与业务数据存于同一数据库"})
