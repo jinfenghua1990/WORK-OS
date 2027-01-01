@@ -60,6 +60,35 @@ jobs:
             | grep -Ei 'workos|tailscale|postgres|docker' || true
           if command -v docker >/dev/null 2>&1; then
             docker ps --format 'DOCKER_CONTAINER={{.Names}}|{{.Status}}|{{.Ports}}' || true
+            if docker inspect work-os-production-candidate >/dev/null 2>&1; then
+              docker inspect work-os-production-candidate --format 'CANDIDATE_IMAGE={{.Config.Image}}'
+              docker inspect work-os-production-candidate --format 'CANDIDATE_NETWORK_MODE={{.HostConfig.NetworkMode}}'
+              docker inspect work-os-production-candidate --format 'CANDIDATE_NETWORKS={{range $k, $v := .NetworkSettings.Networks}}{{$k}},{{end}}'
+              docker inspect work-os-production-candidate --format 'CANDIDATE_COMPOSE_DIR={{index .Config.Labels "com.docker.compose.project.working_dir"}}'
+              docker inspect work-os-production-candidate --format 'CANDIDATE_COMPOSE_FILE={{index .Config.Labels "com.docker.compose.project.config_files"}}'
+              docker inspect work-os-production-candidate --format 'CANDIDATE_PORTS={{json .HostConfig.PortBindings}}'
+              docker inspect work-os-production-candidate --format 'CANDIDATE_MOUNTS={{range .Mounts}}{{.Source}}->{{.Destination}},{{end}}'
+            fi
+            if docker inspect workos-tailscale >/dev/null 2>&1; then
+              docker inspect workos-tailscale --format 'TS_NETWORK_MODE={{.HostConfig.NetworkMode}}'
+              docker inspect workos-tailscale --format 'TS_NETWORKS={{range $k, $v := .NetworkSettings.Networks}}{{$k}},{{end}}'
+            fi
+            if docker inspect work-os-production-tunnel >/dev/null 2>&1; then
+              docker inspect work-os-production-tunnel --format 'TUNNEL_NETWORK_MODE={{.HostConfig.NetworkMode}}'
+              docker inspect work-os-production-tunnel --format 'TUNNEL_NETWORKS={{range $k, $v := .NetworkSettings.Networks}}{{$k}},{{end}}'
+            fi
+            df -h / | awk 'NR==2{print "CX23_DISK=" $2 "|" $3 "|" $4 "|" $5}'
+            printf 'CX23_GIT=%s\n' "$(command -v git >/dev/null 2>&1 && git --version || echo missing)"
+            printf 'CX23_COMPOSE=%s\n' "$(docker compose version 2>/dev/null || echo missing)"
+            python3 - <<'PY'
+          import socket
+          for host, port in (("100.75.210.38", 15432), ("127.0.0.1", 18380)):
+              try:
+                  with socket.create_connection((host, port), timeout=5):
+                      print(f"CX23_TCP_{host}_{port}=reachable")
+              except OSError as exc:
+                  print(f"CX23_TCP_{host}_{port}=unreachable:{type(exc).__name__}")
+          PY
             if docker inspect workos-postgres >/dev/null 2>&1; then
               CX23_PG_IMAGE="$(docker inspect --format '{{.Config.Image}}' workos-postgres)"
               CX23_PG_VERSION="$(docker exec workos-postgres postgres --version 2>/dev/null | sed -n 's/.*PostgreSQL) //p')"
