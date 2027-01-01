@@ -290,6 +290,29 @@ jobs:
             python -m app.ops.q4_db_proxy --check-database
           '
 
+      - name: Safe post-deploy 5-version image retention and cache cleanup
+        if: steps.sync.outputs.should_deploy == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Tag this verified release so Q4 keeps the 5 most recent rollback versions
+          # and automatically removes any older release tags + dangling layers.
+          # Never touches running containers, database images, or data volumes.
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          REV_TAG="workos-q4-isolated:rev-$(date -u +%Y%m%d%H%M%S)-${SHORT_SHA}"
+          if docker image inspect workos-q4-isolated:latest >/dev/null 2>&1; then
+            docker tag workos-q4-isolated:latest "$REV_TAG" || true
+          fi
+          OLD_TAGS="$(docker images --format '{{.Repository}}:{{.Tag}}' workos-q4-isolated | grep '^workos-q4-isolated:rev-' | sort -r | tail -n +6 || true)"
+          if [ -n "$OLD_TAGS" ]; then
+            echo "Removing release images beyond 5 most recent versions:"
+            echo "$OLD_TAGS"
+            echo "$OLD_TAGS" | xargs -r docker rmi || true
+          fi
+          docker image prune -f || true
+          docker builder prune -f --keep-storage 4gb || docker builder prune -f --filter "until=168h" || true
+          docker system df || true
+
       - name: Write deployment summary
         if: always()
         shell: bash
