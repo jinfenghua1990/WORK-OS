@@ -72,7 +72,15 @@ jobs:
             if docker inspect workos-tailscale >/dev/null 2>&1; then
               docker inspect workos-tailscale --format 'TS_NETWORK_MODE={{.HostConfig.NetworkMode}}'
               docker inspect workos-tailscale --format 'TS_NETWORKS={{range $k, $v := .NetworkSettings.Networks}}{{$k}},{{end}}'
+              docker inspect workos-tailscale --format 'TS_CMD={{json .Config.Cmd}}'
+              docker inspect workos-tailscale --format 'TS_ENV_KEYS={{range .Config.Env}}{{println .}}{{end}}' | cut -d= -f1 | grep -E '^(TS_|TAILSCALE_)' | tr '\n' ',' | sed 's/^/TS_ENV_PREFIXES=/;s/$/\n/'
+              ip -o addr show tailscale0 2>/dev/null | sed 's/^/TS_IFACE=/' || echo 'TS_IFACE=missing'
+              docker exec workos-tailscale tailscale ping --timeout 5s -c 2 100.75.210.38 2>&1 | sed 's/^/TS_PING_Q4=/' || true
+              docker inspect workos-tailscale --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -E '^(TS_USERSPACE|TS_SOCKS5_SERVER|TS_OUTBOUND_HTTP_PROXY_LISTEN|TS_EXTRA_ARGS)=' | sed 's/^/TS_MODE_ENV=/' || true
+              ip route show table 52 2>/dev/null | head -n 5 | sed 's/^/TS_ROUTE=/' || true
+              python3 -c 'import socket; s=socket.create_connection(("100.75.210.38",8086),timeout=5); print("CX23_TCP_Q4_8086=reachable"); s.close()' 2>&1 || echo 'CX23_TCP_Q4_8086=unreachable'
             fi
+            ls -la /opt/work-os-production 2>/dev/null | awk '{print "OPT_WORKOS=" $9}' | head -n 20 || echo 'OPT_WORKOS=missing'
             if docker inspect work-os-production-tunnel >/dev/null 2>&1; then
               docker inspect work-os-production-tunnel --format 'TUNNEL_NETWORK_MODE={{.HostConfig.NetworkMode}}'
               docker inspect work-os-production-tunnel --format 'TUNNEL_NETWORKS={{range $k, $v := .NetworkSettings.Networks}}{{$k}},{{end}}'
