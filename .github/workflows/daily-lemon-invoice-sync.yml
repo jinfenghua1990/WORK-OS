@@ -83,7 +83,73 @@ jobs:
             python vendor/lemonclaw/launcher/lemonclaw_launcher.py runtime install
           test -s /tmp/lemonclaw/current.json
 
+      - name: Join Tailscale tailnet via Workload Identity (Q4 target)
+        if: vars.CLOUD_RUN_DB_TARGET == 'q4' && vars.TS_GH_AUTH_MODE != 'authkey'
+        uses: tailscale/github-action@v4
+        with:
+          oauth-client-id: ${{ vars.TS_CLIENT_ID }}
+          audience: ${{ vars.TS_AUDIENCE }}
+          tags: tag:github-actions
+          version: latest
+
+      - name: Join Tailscale tailnet via auth key (Q4 target)
+        if: vars.CLOUD_RUN_DB_TARGET == 'q4' && vars.TS_GH_AUTH_MODE == 'authkey'
+        uses: tailscale/github-action@v4
+        with:
+          authkey: ${{ secrets.TS_GH_AUTHKEY }}
+          tags: tag:github-actions
+          version: latest
+
+      - name: Run read-only Lemon Cloud batch invoice sync (Q4 PostgreSQL)
+        if: vars.CLOUD_RUN_DB_TARGET == 'q4'
+        working-directory: backend
+        env:
+          APP_ENV: production
+          STORAGE_BACKEND: r2
+          R2_ENDPOINT_URL: ${{ vars.R2_ENDPOINT_URL }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_REGION: auto
+          DATABASE_URL: ${{ secrets.Q4_RUNTIME_DATABASE_URL }}
+          DB_PROVIDER: self_hosted
+          RAW_DB_ENABLED: "false"
+          AUTH_SECRET_KEY: ${{ secrets.AUTH_SECRET_KEY }}
+          LEMONCLAW_CLI_HOME: /tmp/lemonclaw
+          LEMONCLAW_NO_AUTO_UPDATE: "1"
+          LEMONCLAW_NO_SKILL_UPDATE_CHECK: "1"
+          LEMONCLAW_READ_ENABLED: "true"
+          LEMONCLAW_ALLOW_PRODUCTION_READ: "true"
+          LEMONCLAW_CLOUD_BOOTSTRAP: "true"
+          LEMONCLAW_INVOICE_LIVE_ENABLED: "true"
+          LEMONCLAW_LAUNCHER_PATH: ${{ github.workspace }}/vendor/lemonclaw/launcher/lemonclaw_launcher.py
+          LEMONCLAW_API_KEY: ${{ secrets.LEMONCLAW_API_KEY }}
+          LEMONCLAW_EXPECTED_ASID: ${{ secrets.LEMONCLAW_EXPECTED_ASID }}
+          LEMONCLAW_EXPECTED_SERVICEID: ${{ secrets.LEMONCLAW_EXPECTED_SERVICEID }}
+          LEMONCLAW_ENTITY_ID: "1"
+          SYNC_MONTHS: ${{ inputs.months || '0' }}
+          SYNC_FORCE_ALL: ${{ inputs.force_all || false }}
+          SYNC_DIRECTION: ${{ inputs.direction || 'both' }}
+          SYNC_DRY_RUN: ${{ inputs.dry_run || false }}
+        run: |
+          set -euo pipefail
+          test -n "$DATABASE_URL" || { echo "::error::Q4_RUNTIME_DATABASE_URL secret is required"; exit 1; }
+          EXTRA_ARGS=""
+          if [ "$SYNC_DRY_RUN" = "true" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS --dry-run"
+          fi
+          if [ "$SYNC_FORCE_ALL" = "true" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS --force-all"
+          fi
+          python -m app.modules.tax_integration.daily_invoice_sync \
+            --entity-id 1 \
+            --months "$SYNC_MONTHS" \
+            --direction "$SYNC_DIRECTION" \
+            --delay-seconds 0.4 \
+            $EXTRA_ARGS
+
       - name: Run read-only Lemon Cloud batch invoice sync
+        if: vars.CLOUD_RUN_DB_TARGET != 'q4'
         working-directory: backend
         env:
           APP_ENV: production

@@ -9,6 +9,9 @@ RUN npm ci
 COPY frontend/ ./
 RUN npm run build
 
+# Stage 1b: Official Tailscale userspace binaries for private tailnet DB bridging on Cloud Run
+FROM docker.io/tailscale/tailscale:stable AS tailscale-bin
+
 # Stage 2: Production runtime (Python 3.12 + FastAPI + static dist)
 FROM python:3.12-slim AS runtime
 WORKDIR /app
@@ -22,8 +25,10 @@ COPY backend/requirements.txt ./backend/requirements.txt
 RUN pip install --no-cache-dir -r ./backend/requirements.txt
 # LemonAuth helper (bundled with the runtime) exchanges the API Key via curl.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl \
+    && apt-get install -y --no-install-recommends curl ca-certificates \
     && rm -rf /var/lib/apt/lists/*
+COPY --from=tailscale-bin /usr/local/bin/tailscaled /usr/local/bin/tailscaled
+COPY --from=tailscale-bin /usr/local/bin/tailscale /usr/local/bin/tailscale
 
 RUN addgroup --system appuser && adduser --system --ingroup appuser --home /home/appuser appuser
 
@@ -47,4 +52,4 @@ RUN test -w "$HOME" && python /app/vendor/lemonclaw/launcher/lemonclaw_launcher.
 EXPOSE 8086
 
 WORKDIR /app/backend
-CMD ["sh", "-c", "exec uvicorn app.main:app --host ${APP_HOST:-0.0.0.0} --port ${PORT:-${APP_PORT:-8080}}"]
+CMD ["python", "-m", "app.ops.cloudrun_tailnet"]
