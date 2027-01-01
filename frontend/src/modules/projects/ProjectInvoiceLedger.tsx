@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { Button, Select, Space, Tag, Tooltip } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import { SharedInvoiceTable, type SharedInvoiceRecord } from "../../shared/components/SharedInvoiceTable";
+import { formatInvoiceSummaryText, summarizeProjectInvoices } from "./projectInvoiceUtils";
 
 type Row = Record<string, unknown> & SharedInvoiceRecord;
 
@@ -49,10 +50,8 @@ export function ProjectInvoiceLedger({
 
   const inputCount = useMemo(() => rows.filter((r) => r.direction === "input").length, [rows]);
   const outputCount = useMemo(() => rows.filter((r) => r.direction === "output").length, [rows]);
-  const netSum = useMemo(() => filtered.reduce((s, r) => s + Number(r.net ?? 0), 0), [filtered]);
-  const taxSum = useMemo(() => filtered.reduce((s, r) => s + Number(r.tax ?? 0), 0), [filtered]);
-  const totalSum = useMemo(
-    () => filtered.reduce((s, r) => s + Number(r.total ?? Number(r.net ?? 0) + Number(r.tax ?? 0)), 0),
+  const summaryText = useMemo(
+    () => formatInvoiceSummaryText(summarizeProjectInvoices(filtered)),
     [filtered],
   );
 
@@ -177,8 +176,8 @@ export function ProjectInvoiceLedger({
             <Tag color="blue" style={{ marginInlineEnd: 0 }}>共 {filtered.length}</Tag>
             <Tag color="cyan" style={{ marginInlineEnd: 0 }}>取得 {inputCount}</Tag>
             <Tag color="purple" style={{ marginInlineEnd: 0 }}>开具 {outputCount}</Tag>
-            <span className="muted">
-              未税 {netSum.toFixed(2)} · 税额 {taxSum.toFixed(2)} · 价税合计 {totalSum.toFixed(2)}
+            <span className="muted" style={{ fontVariantNumeric: "tabular-nums" }}>
+              {summaryText}
             </span>
           </Space>
           <Space>

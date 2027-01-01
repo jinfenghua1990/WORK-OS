@@ -78,6 +78,16 @@ def _reported_port(settings: Settings) -> int:
 def runtime_details(settings: Settings) -> dict[str, str | None]:
     host = (make_url(settings.database_url).host or "").lower().rstrip(".")
     cloud_run = cloud_run_runtime()
+    self_hosted_q4 = settings.db_provider == "self_hosted" and not settings.raw_db_enabled
+    tailnet_target = (os.environ.get("TAILSCALE_DB_TARGET_HOST") or "").strip() if self_hosted_q4 else ""
+    if self_hosted_q4:
+        database = "ZSpace Q4 PostgreSQL（Tailscale 尾网）" if tailnet_target else "ZSpace Q4 PostgreSQL"
+    elif host.endswith(".neon.tech"):
+        database = "Neon PostgreSQL"
+    elif host.endswith((".supabase.co", ".pooler.supabase.com")):
+        database = "Supabase PostgreSQL"
+    else:
+        database = "PostgreSQL"
     return {
         "environment": settings.app_env,
         "service": os.environ.get("K_SERVICE") or settings.app_name,
@@ -86,8 +96,7 @@ def runtime_details(settings: Settings) -> dict[str, str | None]:
         "revision": os.environ.get("K_REVISION") if cloud_run else None,
         "release": os.environ.get("APP_RELEASE_SHA") or None,
         "runtime": f"Python {platform.python_version()} · FastAPI {_FASTAPI_VERSION} · Uvicorn {_UVICORN_VERSION}",
-        "database": ("Neon PostgreSQL" if host.endswith(".neon.tech") else
-                     "Supabase PostgreSQL" if host.endswith((".supabase.co", ".pooler.supabase.com")) else "PostgreSQL"),
+        "database": database,
         "storage": "Cloudflare R2" if settings.storage_backend == "r2" else "本地文件系统",
         "storage_protocol": "S3-compatible API" if settings.storage_backend == "r2" else None,
     }

@@ -480,3 +480,40 @@ def test_self_hosted_single_database_targets_and_runtime_validation():
         production_targets({**env, "DATABASE_URL": "sqlite:///local.db"})
     with pytest.raises(ValueError):
         production_targets({"DB_PROVIDER": "self_hosted", "RAW_DB_ENABLED": "true", "DATABASE_URL": url})
+
+
+def test_snapshot_pruning_keeps_latest_five_versions_locally_and_in_r2(tmp_path):
+    snap_dir = tmp_path / "snapshots"
+    snap_dir.mkdir()
+    names = [f"2027010{i}-030000-job{i}.dump.gz" for i in range(1, 8)]
+    for name in names:
+        (snap_dir / name).write_bytes(b"gz")
+    # Non-snapshot files must never be touched.
+    (snap_dir / "keep.txt").write_text("ok", encoding="utf-8")
+
+    removed = sync_service._prune_local_snapshots(snap_dir, keep=5)
+    assert removed == 2
+    remaining = sorted(p.name for p in snap_dir.iterdir())
+    assert remaining == names[2:] + ["keep.txt"]
+
+    deleted_keys: list[str] = []
+
+    class FakeR2Client:
+        def list_objects_v2(self, Bucket, Prefix, ContinuationToken=None):
+            if ContinuationToken is None:
+                return {
+                    "Contents": [{"Key": f"{Prefix}{n}"} for n in names[:4]],
+                    "IsTruncated": True,
+                    "NextContinuationToken": "page2",
+                }
+            return {
+                "Contents": [{"Key": f"{Prefix}{n}"} for n in names[4:]] + [{"Key": f"{Prefix}readme.txt"}],
+                "IsTruncated": False,
+            }
+
+        def delete_object(self, Bucket, Key):
+            deleted_keys.append(Key)
+
+    pruned_r2 = sync_service._prune_r2_snapshots(FakeR2Client(), "work-os-production", "db-snapshots/q4/", keep=5)
+    assert pruned_r2 == 2
+    assert deleted_keys == [f"db-snapshots/q4/{names[0]}", f"db-snapshots/q4/{names[1]}"]

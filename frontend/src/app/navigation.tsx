@@ -764,7 +764,7 @@ export const NAV_DOMAINS: NavDomain[] = [
           {
             path: "/foundation/storage-architecture",
             label: "系统架构",
-            subtitle: "Cloud Run 运行拓扑、Supabase 双库、R2 数据流向、开发备份及容量预警规划",
+            subtitle: "Cloud Run 与 Q4 运行拓扑、主库与 R2 数据流向、备份策略及容量预警",
             icon: ic(ApartmentOutlined),
             domainKey: "system",
             domainLabel: "系统",

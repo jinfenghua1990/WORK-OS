@@ -377,7 +377,7 @@ function AuthenticatedWorkbench({
       case "/foundation/storage-architecture":
         return <StorageArchitecturePage onNavigate={goPath} />;
       case "/foundation/database-center":
-        return <DatabaseManagementPage />;
+        return <DatabaseManagementPage onNavigate={goPath} />;
       case "/foundation/data-rebuild":
         return <DataRebuildPage isOwner={user.roles.includes("owner")} />;
       case "/foundation/audit":

@@ -57,22 +57,31 @@ export function DatabaseCapacityPanel({ report, stale }: { report?: DatabaseCapa
     const timer = window.setInterval(() => void refresh(), 900_000);
     return () => { active = false; window.clearInterval(timer); };
   }, []);
+  const dualMode = Boolean(report && (report.raw.configured || report.raw.enabled));
+  const hasCapacityAlert = Boolean(
+    report && (levels[report.business.level].rank > 0 || (dualMode && levels[report.raw.level].rank > 0)),
+  );
   return (
     <div style={{ padding: "12px 16px" }}>
-      <div className="section-card-title">双数据库容量预警</div>
+      <div className="section-card-title">{dualMode ? "双数据库容量预警" : "数据库容量预警（单库模式）"}</div>
       {stale ? <p role="alert">容量监控更新失败，以下如有数据仅为上次测量。</p> : null}
       {report ? <>
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(260px,100%),1fr))", gap: 12, marginTop: 10 }}>
-          <Gauge title="01 · 业务数据库" value={report.business} trend={trends?.business} />
-          <Gauge title="02 · 原始凭证数据库" value={report.raw} raw trend={trends?.raw} />
+          <Gauge
+            title={dualMode ? "01 · 业务数据库" : "01 · 主数据库（业务与原始解析行）"}
+            value={report.business}
+            trend={trends?.business}
+          />
+          {dualMode && <Gauge title="02 · 原始凭证数据库" value={report.raw} raw trend={trends?.raw} />}
         </div>
         <p style={{ margin: "10px 0 0", color: "var(--text-muted)", fontSize: 12 }}>
           测量时间 {new Date(report.checked_at).toLocaleString("zh-CN")} · 70% 提醒 / 80% 预警 / 90% 紧急告警。
+          {!dualMode ? " 当前为单库模式，业务表与原始解析行共用主库，原始附件存放于对象存储。" : ""}
           容量为 PostgreSQL 实测估算，预算可配置，不等同供应商计费额度。预测基于过去30天有效日样本，并非保证。
         </p>
         {(!trends || trends.status !== "ok") && <small>容量趋势尚未读取，请确认后台采样任务。</small>}
-        {(levels[report.business.level].rank > 0 || levels[report.raw.level].rank > 0) && <div role="status" style={{ marginTop: 8 }}>
-          空间不足时：先检查业务库重复字段、索引及可重建缓存；原始库按批准后的历史批次规划归档或扩容。
+        {hasCapacityAlert && <div role="status" style={{ marginTop: 8 }}>
+          空间不足时：先检查业务库重复字段、索引及可重建缓存；原始数据按批准后的历史批次规划归档或扩容。
           保留原始凭证，不自动删除业务数据。
         </div>}
       </> : <p>容量尚未确认，请刷新监控。</p>}
@@ -117,9 +126,13 @@ export function DatabaseCapacityNotice({ onNavigate }: { onNavigate: () => void 
   }, []);
   if (failed) return <button type="button" className="pill pill-warning" onClick={onNavigate} title="容量数据更新失败">容量未确认</button>;
   if (!report) return null;
-  const alerts = [report.business, report.raw].filter(v => levels[v.level].rank > 0);
+  const dualMode = Boolean(report.raw.configured || report.raw.enabled);
+  const targets = dualMode ? [report.business, report.raw] : [report.business];
+  const alerts = targets.filter(v => levels[v.level].rank > 0);
   if (!alerts.length) return null;
   const highest = alerts.reduce((a, b) => levels[a.level].rank >= levels[b.level].rank ? a : b);
   return <button type="button" className={`pill ${levels[highest.level].pill}`} onClick={onNavigate}
-    title="查看经营驾驶舱双数据库容量">{levels[highest.level].label} · {alerts.length} 库</button>;
+    title={dualMode ? "查看经营驾驶舱双数据库容量" : "查看经营驾驶舱数据库容量"}>
+    {levels[highest.level].label}{dualMode ? ` · ${alerts.length} 库` : ""}
+  </button>;
 }

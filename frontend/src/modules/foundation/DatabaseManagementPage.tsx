@@ -117,11 +117,16 @@ function KvRow({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
-export default function DatabaseManagementPage() {
+export default function DatabaseManagementPage({ onNavigate }: { onNavigate?: (path: string) => void } = {}) {
   if (document.getElementById("root")?.dataset.environment === "production") {
     return <>
-      <Alert type="info" showIcon message="当前环境使用 Supabase 单库和 R2。请在 Q4 管理同步任务。" />
-      <StorageArchitecturePage />
+      <Alert
+        type="info"
+        showIcon
+        style={{ marginBottom: 12 }}
+        message="当前为云端正式运行环境；数据库主备同步与切换请在极空间 Q4 实例的「数据库管理中心」执行，下方展示本实例实时连接架构。"
+      />
+      <StorageArchitecturePage onNavigate={onNavigate} />
     </>;
   }
   return <Q4DatabaseManagement />;

@@ -339,14 +339,63 @@ def _release_lock() -> None:
         pass
 
 
+MAX_SNAPSHOT_VERSIONS = 5
+
+
+def _prune_local_snapshots(local_dir: Path, keep: int = MAX_SNAPSHOT_VERSIONS) -> int:
+    """Keep only the newest `keep` compressed dumps in local snapshot storage."""
+    if keep <= 0 or not local_dir.exists():
+        return 0
+    files = sorted((p for p in local_dir.iterdir() if p.is_file() and p.name.endswith(".dump.gz")), key=lambda p: p.name)
+    stale = files[:-keep] if len(files) > keep else []
+    removed = 0
+    for path in stale:
+        try:
+            path.unlink()
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+def _prune_r2_snapshots(client: Any, bucket: str, prefix: str, keep: int = MAX_SNAPSHOT_VERSIONS) -> int:
+    """Keep only the newest `keep` compressed dumps under `prefix` in R2."""
+    if keep <= 0:
+        return 0
+    keys: list[str] = []
+    token: str | None = None
+    while True:
+        params: dict[str, Any] = {"Bucket": bucket, "Prefix": prefix}
+        if token:
+            params["ContinuationToken"] = token
+        resp = client.list_objects_v2(**params)
+        for item in resp.get("Contents") or []:
+            key = item.get("Key")
+            if isinstance(key, str) and key.endswith(".dump.gz"):
+                keys.append(key)
+        if not resp.get("IsTruncated"):
+            break
+        token = resp.get("NextContinuationToken")
+        if not token:
+            break
+    keys.sort()
+    stale = keys[:-keep] if len(keys) > keep else []
+    removed = 0
+    for key in stale:
+        client.delete_object(Bucket=bucket, Key=key)
+        removed += 1
+    return removed
+
+
 def _archive_snapshot(dump_path: Path, source_node: str, sync_id: str) -> dict[str, Any]:
-    """Compress the custom-format dump and archive it (R2 when configured)."""
+    """Compress the custom-format dump and archive it (R2 when configured), retaining latest 5 versions."""
     compressed_path = dump_path.with_suffix(dump_path.suffix + ".gz")
     with open(dump_path, "rb") as source, gzip.open(compressed_path, "wb", compresslevel=6) as target:
         shutil.copyfileobj(source, target)
     data = compressed_path.read_bytes()
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    object_key = f"db-snapshots/{source_node}/{stamp}-{sync_id}.dump.gz"
+    prefix = f"db-snapshots/{source_node}/"
+    object_key = f"{prefix}{stamp}-{sync_id}.dump.gz"
     try:
         from app.core.config import get_settings
         from app.core.storage import R2StorageBackend
@@ -367,24 +416,44 @@ def _archive_snapshot(dump_path: Path, source_node: str, sync_id: str) -> dict[s
                 ContentType="application/gzip",
                 Metadata={"source_node": source_node, "sync_id": sync_id},
             )
-            return {"backend": "r2", "object_key": object_key, "byte_size": len(data)}
+            result: dict[str, Any] = {
+                "backend": "r2",
+                "object_key": object_key,
+                "byte_size": len(data),
+                "retained_versions": MAX_SNAPSHOT_VERSIONS,
+            }
+            try:
+                result["pruned_count"] = _prune_r2_snapshots(storage.client, settings.r2_bucket, prefix)
+            except Exception as prune_exc:
+                result["warning"] = sanitize(f"旧快照清理失败: {type(prune_exc).__name__}")
+            return result
     except Exception as exc:
         # Fall back to a local snapshot copy if R2 is unavailable, and record why.
         local_dir = config_store.state_dir() / "snapshots"
         local_dir.mkdir(parents=True, exist_ok=True)
         local_path = local_dir / Path(object_key).name
         local_path.write_bytes(data)
+        pruned = _prune_local_snapshots(local_dir)
         return {
             "backend": "local",
             "object_key": str(local_path),
             "byte_size": len(data),
+            "retained_versions": MAX_SNAPSHOT_VERSIONS,
+            "pruned_count": pruned,
             "warning": sanitize(f"R2 上传失败，已保存本地快照: {type(exc).__name__}"),
         }
     local_dir = config_store.state_dir() / "snapshots"
     local_dir.mkdir(parents=True, exist_ok=True)
     local_path = local_dir / Path(object_key).name
     local_path.write_bytes(data)
-    return {"backend": "local", "object_key": str(local_path), "byte_size": len(data)}
+    pruned = _prune_local_snapshots(local_dir)
+    return {
+        "backend": "local",
+        "object_key": str(local_path),
+        "byte_size": len(data),
+        "retained_versions": MAX_SNAPSHOT_VERSIONS,
+        "pruned_count": pruned,
+    }
 
 
 def _new_entry(source: str, target: str, trigger: str, actor: str | None, sync_id: str) -> dict[str, Any]:

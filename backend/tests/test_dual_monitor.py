@@ -47,3 +47,21 @@ def test_q4_self_hosted_single_database_probes(monkeypatch):
     assert business["region"] == "zspace-q4-tailnet"
     assert business["version"] == "PostgreSQL 18.7"
     assert "secret" not in str(business)
+
+
+def test_runtime_details_reports_q4_local_and_tailnet(monkeypatch):
+    from app.main import runtime_details
+
+    base = dict(
+        app_env="production",
+        app_name="work-os",
+        db_provider="self_hosted",
+        raw_db_enabled=False,
+        database_url="postgresql+psycopg://workos_app:secret@127.0.0.1:15432/workos",
+        storage_backend="r2",
+    )
+    monkeypatch.delenv("TAILSCALE_DB_TARGET_HOST", raising=False)
+    assert runtime_details(SimpleNamespace(**base))["database"] == "ZSpace Q4 PostgreSQL"
+
+    monkeypatch.setenv("TAILSCALE_DB_TARGET_HOST", "100.75.210.38")
+    assert runtime_details(SimpleNamespace(**base))["database"] == "ZSpace Q4 PostgreSQL（Tailscale 尾网）"

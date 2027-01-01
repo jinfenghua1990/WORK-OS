@@ -21,7 +21,7 @@ const names: Record<string, string> = {
 type Source = { id: number; filename: string; period: string | null; active_batches: number };
 type SourcePage = { items: Source[]; next_after_id: number | null };
 type Layer = "business" | "originals" | "r2";
-const layerNames: Record<Layer,string> = {business:"Supabase Business（业务数据）",originals:"Supabase Originals（原始数据）",r2:"Cloudflare R2（原始文件）"};
+const layerNames: Record<Layer,string> = {business:"业务数据层（主库业务表）",originals:"原始解析层（原始行与批次）",r2:"Cloudflare R2（原始文件）"};
 type Plan = {
   layers: Layer[]; raw_rows_to_delete: number; raw_batches_to_delete:number; raw_chunks_to_delete:number; r2_objects_to_delete:number;
   ok?:boolean; layer_status?:Record<Layer,string>; message?:string;
@@ -144,7 +144,7 @@ export default function DataCleanupPanel({ entities, inspect, rebuild }: { entit
     {plan && <Modal open={!open} title="清理影响预览" width={800} footer={null} onCancel={()=>setPlan(undefined)}>
       <Typography.Paragraph>{plan.files.map(f=>f.filename).join("、")}</Typography.Paragraph>
       <Typography.Paragraph>所选 {plan.files.length} 份 · {plan.layers.map(x=>layerNames[x]).join(" / ")}</Typography.Paragraph>
-      <Typography.Paragraph>R2 待删除对象 {plan.r2_objects_to_delete} 个 · Originals 待删除分块 {plan.raw_chunks_to_delete} 个 / 原始行 {plan.raw_rows_to_delete} 条 / 批次 {plan.raw_batches_to_delete} 个 · Business 重置加工批次 {plan.batches_reset} 个</Typography.Paragraph>
+      <Typography.Paragraph>R2 待删除对象 {plan.r2_objects_to_delete} 个 · 原始解析层待删除分块 {plan.raw_chunks_to_delete} 个 / 原始行 {plan.raw_rows_to_delete} 条 / 批次 {plan.raw_batches_to_delete} 个 · 业务数据层重置加工批次 {plan.batches_reset} 个</Typography.Paragraph>
       <Table size="small" pagination={false} rowKey="key" columns={[
         { title: "待清理内容", dataIndex: "label" }, { title: "行数", dataIndex: "count", align: "right" },
       ]} dataSource={Object.entries(plan.deleted).map(([key, count]) => ({ key, label: names[key] || key, count }))} />
