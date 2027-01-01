@@ -1,13 +1,16 @@
-import { Alert, Button, Card, Col, Empty, Input, Modal, Popconfirm, Row, Select, Space, Table, Tag } from "antd";
+import { Alert, Button, Card, Col, Empty, Input, Modal, Popconfirm, Progress, Row, Select, Space, Table, Tabs, Tag } from "antd";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { apiFetch } from "../../shared/api/client";
 import { JournalVoucherPreviewModal } from "../treasury/JournalVoucherPreviewModal";
 import { detailRow, projectBase, ScopedBankPreview, type DetailRow } from "./DetailPreviews";
 import { FundingSettlement } from "./FundingSettlement";
+import { categoryName, cats } from "./projectMeta";
 import {
   buildInvestorCashflowCsv,
   buildInvestorSummaryCsv,
+  buildPooledExpenseCsv,
   filterCashflowEntries,
+  filterPooledExpenses,
   formatMoney2,
   formatUnits2,
   summarizeFilteredEntries,
@@ -16,6 +19,9 @@ import {
   type InvestorCashflowEntry,
   type InvestorCashflowResponse,
   type InvestorSummaryRow,
+  type PooledExpenseCategoryRow,
+  type PooledExpenseFilter,
+  type PooledExpenseItem,
 } from "./investorCashflowUtils";
 
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -37,13 +43,38 @@ const ENTRY_STATE_TAG: Record<string, { label: string; color: string }> = {
   cancelled: { label: "已取消", color: "default" },
 };
 
+const EXPENSE_PAYER_TAG: Record<string, { label: string; color: string }> = {
+  project_fund: { label: "项目资金支付", color: "purple" },
+  company: { label: "公司支付", color: "blue" },
+  employee: { label: "个人垫付", color: "orange" },
+  mixed: { label: "混合分摊", color: "cyan" },
+  other: { label: "其他", color: "default" },
+};
+
+const EXPENSE_FIN_STATE: Record<string, { label: string; color: string }> = {
+  verified: { label: "已核对付款", color: "green" },
+  reimbursed: { label: "已核销报销", color: "green" },
+  partial_payment: { label: "部分付款", color: "orange" },
+  partial_settlement: { label: "部分核销", color: "orange" },
+  self_paid: { label: "个人承担", color: "default" },
+  needs_review: { label: "需复核", color: "red" },
+  invalid: { label: "来源失效", color: "red" },
+  pending_approval: { label: "待审核", color: "orange" },
+  awaiting_payment: { label: "待支付", color: "orange" },
+  awaiting_submission: { label: "待提交报销", color: "orange" },
+  unmatched: { label: "待核对", color: "default" },
+};
+
 export function InvestorCashflowPanel({
   projectId,
   entityId,
   revision,
   canEditFunding,
+  canEditExpense = false,
   canFinance,
   onCreateFunding,
+  onCreateProjectFundExpense,
+  onOpenExpenseDetail,
   onEditFunding,
   onOpenFundingDetail,
   onMutated,
@@ -52,8 +83,11 @@ export function InvestorCashflowPanel({
   entityId: number;
   revision: number;
   canEditFunding: boolean;
+  canEditExpense?: boolean;
   canFinance: boolean;
   onCreateFunding: () => void;
+  onCreateProjectFundExpense?: () => void;
+  onOpenExpenseDetail?: (expenseId: number) => void;
   onEditFunding: (funding: DetailRow) => void;
   onOpenFundingDetail: (funding: DetailRow) => void;
   onMutated: () => void;
@@ -76,6 +110,14 @@ export function InvestorCashflowPanel({
   // Previews
   const [bankPreviewPath, setBankPreviewPath] = useState<string | null>(null);
   const [voucherPreview, setVoucherPreview] = useState<{ id: number; period: string | null } | null>(null);
+
+  // Pooled expense usage filters
+  const [expenseViewTab, setExpenseViewTab] = useState<"by-category" | "items">("by-category");
+  const [expensePayerFilter, setExpensePayerFilter] = useState<NonNullable<PooledExpenseFilter["payerType"]>>("all");
+  const [expenseCategoryFilter, setExpenseCategoryFilter] = useState<string | null>(null);
+  const [expenseDateFrom, setExpenseDateFrom] = useState("");
+  const [expenseDateTo, setExpenseDateTo] = useState("");
+  const [expenseKeyword, setExpenseKeyword] = useState("");
 
   const load = useCallback(() => {
     const controller = new AbortController();
@@ -132,6 +174,30 @@ export function InvestorCashflowPanel({
 
   const entrySummary = useMemo(() => summarizeFilteredEntries(filteredEntries), [filteredEntries]);
 
+  const expenseUsage = data?.expense_usage;
+  const filteredExpenses = useMemo(
+    () =>
+      filterPooledExpenses(expenseUsage?.items ?? [], {
+        payerType: expensePayerFilter,
+        category: expenseCategoryFilter,
+        dateFrom: expenseDateFrom,
+        dateTo: expenseDateTo,
+        keyword: expenseKeyword,
+      }),
+    [expenseUsage?.items, expensePayerFilter, expenseCategoryFilter, expenseDateFrom, expenseDateTo, expenseKeyword],
+  );
+
+  const filteredExpenseSums = useMemo(() => {
+    const sum = (field: keyof PooledExpenseItem) =>
+      formatUnits2(filteredExpenses.reduce((acc, row) => acc + toUnits4(row[field]), 0n));
+    return {
+      amount: sum("amount"),
+      projectFund: sum("project_fund_amount"),
+      paid: sum("paid_amount"),
+      unpaid: sum("unpaid_amount"),
+    };
+  }, [filteredExpenses]);
+
   const investorSums = useMemo(() => {
     const list = data?.investors ?? [];
     const sum = (field: keyof InvestorSummaryRow) =>
@@ -145,6 +211,9 @@ export function InvestorCashflowPanel({
       pdVerified: sum("profit_distribution_verified"),
       verifiedOut: sum("verified_outflow"),
       netCash: sum("verified_net_cash"),
+      refExpense: list.some((r) => r.reference_expense_share != null)
+        ? sum("reference_expense_share")
+        : "—",
       pendingCount: list.reduce((acc, row) => acc + Number(row.payout_pending_count ?? 0), 0),
     };
   }, [data?.investors]);
@@ -174,6 +243,24 @@ export function InvestorCashflowPanel({
     const a = document.createElement("a");
     a.href = url;
     a.download = `${data.project.project_no}-投资人资金汇总.csv`;
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function exportExpenseCsv() {
+    if (!data) return;
+    const csv = buildPooledExpenseCsv(
+      data.project.project_no,
+      data.project.name,
+      currency,
+      filteredExpenses,
+      (code) => categoryName(code),
+    );
+    const blob = new Blob(["\ufeff" + csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${data.project.project_no}-投资资金投入费用明细.csv`;
     a.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
@@ -345,7 +432,7 @@ export function InvestorCashflowPanel({
           loading={loading}
           dataSource={data?.investors ?? []}
           pagination={false}
-          scroll={{ x: 1480 }}
+          scroll={{ x: 1740 }}
           locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="本项目暂无投资人合作资金记录" /> }}
           rowClassName={(r) => (r.funding_id === selectedInvestorId ? "ant-table-row-selected" : "")}
           onRow={(r) => ({
@@ -418,6 +505,31 @@ export function InvestorCashflowPanel({
               render: (v: string) => (
                 <span className="mono-num wos-value-income">{formatUnits2(toUnits4(v))}</span>
               ),
+            },
+            {
+              title: "实到出资占比",
+              dataIndex: "verified_share_pct",
+              width: 110,
+              align: "right",
+              render: (v: string | null | undefined) =>
+                v != null ? <Tag color="purple" className="mono-num">{v}%</Tag> : <span className="muted">—</span>,
+            },
+            {
+              title: "按占比参考投入费用",
+              dataIndex: "reference_expense_share",
+              width: 145,
+              align: "right",
+              render: (v: string | null | undefined, r) =>
+                v != null ? (
+                  <span
+                    className="mono-num wos-value-cost"
+                    title={`按实到出资占比 ${r.verified_share_pct ?? "0"}% 测算的参考已发生费用（已付参考：${formatUnits2(toUnits4(r.reference_verified_paid_share ?? "0"))}），仅作对账参考，不构成自动分配依据`}
+                  >
+                    {formatUnits2(toUnits4(v))}
+                  </span>
+                ) : (
+                  <span className="muted">—</span>
+                ),
             },
             {
               title: "未到账认缴",
@@ -544,33 +656,601 @@ export function InvestorCashflowPanel({
                     <span className="mono-num wos-value-income">{investorSums.verifiedIn}</span>
                   </Table.Summary.Cell>
                   <Table.Summary.Cell index={5} align="right">
-                    <span className="mono-num">{investorSums.outstanding}</span>
+                    <span className="mono-num">
+                      {toUnits4(totals?.verified_inflow ?? "0") > 0n ? "100.00%" : "—"}
+                    </span>
                   </Table.Summary.Cell>
                   <Table.Summary.Cell index={6} align="right">
-                    <span className="mono-num">{investorSums.prVerified}</span>
+                    <span className="mono-num wos-value-cost">{investorSums.refExpense}</span>
                   </Table.Summary.Cell>
                   <Table.Summary.Cell index={7} align="right">
-                    <span className="mono-num">{investorSums.remainingPrincipal}</span>
+                    <span className="mono-num">{investorSums.outstanding}</span>
                   </Table.Summary.Cell>
                   <Table.Summary.Cell index={8} align="right">
-                    <span className="mono-num">{investorSums.pdVerified}</span>
+                    <span className="mono-num">{investorSums.prVerified}</span>
                   </Table.Summary.Cell>
                   <Table.Summary.Cell index={9} align="right">
-                    <span className="mono-num wos-value-cost">{investorSums.verifiedOut}</span>
+                    <span className="mono-num">{investorSums.remainingPrincipal}</span>
                   </Table.Summary.Cell>
                   <Table.Summary.Cell index={10} align="right">
+                    <span className="mono-num">{investorSums.pdVerified}</span>
+                  </Table.Summary.Cell>
+                  <Table.Summary.Cell index={11} align="right">
+                    <span className="mono-num wos-value-cost">{investorSums.verifiedOut}</span>
+                  </Table.Summary.Cell>
+                  <Table.Summary.Cell index={12} align="right">
                     <span className="mono-num wos-value-positive">{investorSums.netCash}</span>
                   </Table.Summary.Cell>
-                  <Table.Summary.Cell index={11} align="center">
+                  <Table.Summary.Cell index={13} align="center">
                     {investorSums.pendingCount > 0 ? `${investorSums.pendingCount} 笔` : "0"}
                   </Table.Summary.Cell>
-                  <Table.Summary.Cell index={12} />
+                  <Table.Summary.Cell index={14} />
                 </Table.Summary.Row>
               </Table.Summary>
             ) : null
           }
         />
       </Card>
+
+      {/* Section 1.5: Multi-Investor Pooled Funds — Exhibition Expense Spending & Breakdown */}
+      {expenseUsage && (
+        <Card
+          size="small"
+          title={
+            <Space size={8} wrap>
+              <span>多投资人资金池 · 投入费用使用情况</span>
+              <Tag color="purple">
+                项目资金承担 {formatMoney2(expenseUsage.summary.project_fund_expense_total, currency)}
+              </Tag>
+              {expenseUsage.summary.expense_to_funding_ratio_pct != null && (
+                <Tag color={Number(expenseUsage.summary.expense_to_funding_ratio_pct) > 100 ? "red" : "blue"}>
+                  已登记费用占总投入 {expenseUsage.summary.expense_to_funding_ratio_pct}%
+                </Tag>
+              )}
+            </Space>
+          }
+          extra={
+            <Space wrap>
+              {canEditExpense && onCreateProjectFundExpense && (
+                <Button type="primary" onClick={onCreateProjectFundExpense}>
+                  登记项目资金支出
+                </Button>
+              )}
+              <Button
+                className="btn-export"
+                disabled={!filteredExpenses.length}
+                onClick={exportExpenseCsv}
+              >
+                导出投入费用 CSV
+              </Button>
+            </Space>
+          }
+        >
+          <Row gutter={[12, 12]} style={{ marginBottom: 12 }}>
+            <Col xs={24} sm={12} lg={6}>
+              <div className="card kpi-card" style={{ height: "100%", borderTopColor: "var(--wos-orange)" }}>
+                <div style={{ fontSize: "var(--wos-size-caption)", color: "var(--text-muted)" }}>
+                  项目已登记投入费用总额（{expenseUsage.summary.expense_count} 笔）
+                </div>
+                <div className="kpi-value mono-num" style={{ marginTop: 4, color: "var(--wos-cost-text)" }}>
+                  {formatMoney2(expenseUsage.summary.expense_total, currency)}
+                </div>
+                <div style={{ fontSize: "var(--wos-size-caption)", color: "var(--text-muted)", marginTop: 4 }}>
+                  项目资金 {formatUnits2(toUnits4(expenseUsage.summary.project_fund_expense_total))} · 公司{" "}
+                  {formatUnits2(toUnits4(expenseUsage.summary.company_expense_total))} · 个人垫付{" "}
+                  {formatUnits2(toUnits4(expenseUsage.summary.employee_expense_total))}
+                </div>
+              </div>
+            </Col>
+            <Col xs={24} sm={12} lg={6}>
+              <div className="card kpi-card" style={{ height: "100%", borderTopColor: "var(--wos-cyan)" }}>
+                <div style={{ fontSize: "var(--wos-size-caption)", color: "var(--text-muted)" }}>
+                  已核对实际费用支出（银行付款 + 已报销）
+                </div>
+                <div className="kpi-value mono-num" style={{ marginTop: 4, color: "var(--wos-stock-text)" }}>
+                  {formatMoney2(expenseUsage.summary.total_verified_spend, currency)}
+                </div>
+                <div style={{ fontSize: "var(--wos-size-caption)", color: "var(--text-muted)", marginTop: 4 }}>
+                  尚待付/待报销 {formatMoney2(expenseUsage.summary.unpaid_total, currency)}
+                  {toUnits4(expenseUsage.summary.unlinked_outflow_payments) > 0n
+                    ? `（含未挂费用单付款 ${formatUnits2(toUnits4(expenseUsage.summary.unlinked_outflow_payments))}）`
+                    : ""}
+                </div>
+              </div>
+            </Col>
+            <Col xs={24} sm={12} lg={6}>
+              <div
+                className="card kpi-card"
+                style={{
+                  height: "100%",
+                  borderTopColor:
+                    toUnits4(expenseUsage.summary.pool_remaining_after_all_verified_expenses) < 0n
+                      ? "var(--wos-red)"
+                      : "var(--wos-green)",
+                }}
+              >
+                <div style={{ fontSize: "var(--wos-size-caption)", color: "var(--text-muted)" }}>
+                  投资资金池扣已付费用后结余（不含客户回款）
+                </div>
+                <div
+                  className="kpi-value mono-num"
+                  style={{
+                    marginTop: 4,
+                    color:
+                      toUnits4(expenseUsage.summary.pool_remaining_after_all_verified_expenses) < 0n
+                        ? "var(--wos-loss-text)"
+                        : "var(--wos-profit-text)",
+                  }}
+                >
+                  {formatMoney2(expenseUsage.summary.pool_remaining_after_all_verified_expenses, currency)}
+                </div>
+                <div style={{ fontSize: "var(--wos-size-caption)", color: "var(--text-muted)", marginTop: 4 }}>
+                  仅扣「项目资金」已付余量：
+                  {formatMoney2(expenseUsage.summary.pool_remaining_after_project_fund_expenses, currency)}
+                </div>
+              </div>
+            </Col>
+            <Col xs={24} sm={12} lg={6}>
+              <div
+                className="card kpi-card"
+                style={{
+                  height: "100%",
+                  borderTopColor:
+                    toUnits4(expenseUsage.summary.project_total_cash_balance) < 0n
+                      ? "var(--wos-red)"
+                      : "var(--wos-blue)",
+                }}
+              >
+                <div style={{ fontSize: "var(--wos-size-caption)", color: "var(--text-muted)" }}>
+                  全项目实时现金结余（资金池 + 客户回款 − 已付支出）
+                </div>
+                <div
+                  className="kpi-value mono-num"
+                  style={{
+                    marginTop: 4,
+                    color:
+                      toUnits4(expenseUsage.summary.project_total_cash_balance) < 0n
+                        ? "var(--wos-loss-text)"
+                        : "var(--wos-income-text)",
+                  }}
+                >
+                  {formatMoney2(expenseUsage.summary.project_total_cash_balance, currency)}
+                </div>
+                <div style={{ fontSize: "var(--wos-size-caption)", color: "var(--text-muted)", marginTop: 4 }}>
+                  客户已核验收款：{formatMoney2(expenseUsage.summary.verified_operating_inflow, currency)}
+                </div>
+              </div>
+            </Col>
+          </Row>
+
+          {expenseUsage.summary.expense_to_funding_ratio_pct != null && (
+            <div style={{ marginBottom: 12 }}>
+              <Space style={{ width: "100%", justifyContent: "space-between", marginBottom: 4 }}>
+                <span style={{ fontSize: "var(--wos-size-caption)", color: "var(--text-muted)" }}>
+                  投入费用消耗进度（已登记费用 {expenseUsage.summary.expense_to_funding_ratio_pct}% / 已核对实付{" "}
+                  {expenseUsage.summary.paid_to_funding_ratio_pct ?? "0.00"}%）
+                </span>
+                <span style={{ fontSize: "var(--wos-size-caption)", color: "var(--text-muted)" }}>
+                  资金池实到总额 {formatMoney2(expenseUsage.summary.total_pool_verified_inflow, currency)}
+                </span>
+              </Space>
+              <Progress
+                percent={Math.min(Number(expenseUsage.summary.expense_to_funding_ratio_pct), 100)}
+                success={{
+                  percent: Math.min(Number(expenseUsage.summary.paid_to_funding_ratio_pct ?? 0), 100),
+                }}
+                status={Number(expenseUsage.summary.expense_to_funding_ratio_pct) > 100 ? "exception" : "active"}
+                showInfo={false}
+                size="small"
+              />
+            </div>
+          )}
+
+          <Alert
+            type="info"
+            showIcon
+            style={{ marginBottom: 10 }}
+            message="本区只读汇总本项目全部已发生费用与财务已核对支出，便于多位投资人共同透明核查投入资金花在了哪些费用科目与明细上；按实到出资占比显示的参考费用不替代合作协议约定的最终结算与分红。"
+          />
+
+          <Tabs
+            size="small"
+            activeKey={expenseViewTab}
+            onChange={(key) => setExpenseViewTab(key as "by-category" | "items")}
+            items={[
+              {
+                key: "by-category",
+                label: `按费用类别汇总（${expenseUsage.by_category.length} 类）`,
+                children: (
+                  <Table<PooledExpenseCategoryRow>
+                    size="small"
+                    rowKey="category"
+                    pagination={false}
+                    loading={loading}
+                    scroll={{ x: 1180 }}
+                    dataSource={expenseUsage.by_category}
+                    locale={{
+                      emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="本项目暂无投入费用支出记录" />,
+                    }}
+                    onRow={(r) => ({
+                      style: { cursor: "pointer" },
+                      onClick: () => {
+                        setExpenseCategoryFilter(r.category);
+                        setExpenseViewTab("items");
+                      },
+                    })}
+                    columns={[
+                      {
+                        title: "费用类别",
+                        dataIndex: "category",
+                        fixed: "left",
+                        width: 170,
+                        render: (v: string) => <strong>{categoryName(v)}</strong>,
+                      },
+                      { title: "笔数", dataIndex: "count", width: 70, align: "center" },
+                      {
+                        title: `费用总额 (${currency})`,
+                        dataIndex: "total_amount",
+                        width: 135,
+                        align: "right",
+                        render: (v: string) => <strong className="mono-num wos-value-cost">{formatUnits2(toUnits4(v))}</strong>,
+                      },
+                      {
+                        title: "项目资金承担",
+                        dataIndex: "project_fund_amount",
+                        width: 130,
+                        align: "right",
+                        render: (v: string) => <span className="mono-num">{formatUnits2(toUnits4(v))}</span>,
+                      },
+                      {
+                        title: "公司支付",
+                        dataIndex: "company_amount",
+                        width: 120,
+                        align: "right",
+                        render: (v: string) => <span className="mono-num">{formatUnits2(toUnits4(v))}</span>,
+                      },
+                      {
+                        title: "个人垫付",
+                        dataIndex: "employee_amount",
+                        width: 120,
+                        align: "right",
+                        render: (v: string) => <span className="mono-num">{formatUnits2(toUnits4(v))}</span>,
+                      },
+                      {
+                        title: "已核对付款/报销",
+                        dataIndex: "verified_paid_amount",
+                        width: 140,
+                        align: "right",
+                        render: (v: string) => <span className="mono-num wos-value-positive">{formatUnits2(toUnits4(v))}</span>,
+                      },
+                      {
+                        title: "尚待付/待报销",
+                        dataIndex: "unpaid_amount",
+                        width: 130,
+                        align: "right",
+                        render: (v: string) => {
+                          const u = toUnits4(v);
+                          return (
+                            <span className={u > 0n ? "mono-num wos-value-review" : "mono-num"}>
+                              {formatUnits2(u)}
+                            </span>
+                          );
+                        },
+                      },
+                      {
+                        title: "占总费用",
+                        dataIndex: "share_of_expense_pct",
+                        width: 95,
+                        align: "right",
+                        render: (v: string | null) => (v != null ? <span className="mono-num">{v}%</span> : "—"),
+                      },
+                      {
+                        title: "占投资池",
+                        dataIndex: "share_of_funding_pct",
+                        width: 95,
+                        align: "right",
+                        render: (v: string | null) => (v != null ? <span className="mono-num">{v}%</span> : "—"),
+                      },
+                      {
+                        title: "操作",
+                        fixed: "right",
+                        width: 95,
+                        render: (_, r) => (
+                          <Button
+                            size="small"
+                            type="link"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setExpenseCategoryFilter(r.category);
+                              setExpenseViewTab("items");
+                            }}
+                          >
+                            看明细
+                          </Button>
+                        ),
+                      },
+                    ]}
+                    summary={() =>
+                      expenseUsage.by_category.length > 0 ? (
+                        <Table.Summary fixed>
+                          <Table.Summary.Row>
+                            <Table.Summary.Cell index={0}>合计</Table.Summary.Cell>
+                            <Table.Summary.Cell index={1} align="center">
+                              {expenseUsage.summary.expense_count}
+                            </Table.Summary.Cell>
+                            <Table.Summary.Cell index={2} align="right">
+                              <span className="mono-num wos-value-cost">
+                                {formatUnits2(toUnits4(expenseUsage.summary.expense_total))}
+                              </span>
+                            </Table.Summary.Cell>
+                            <Table.Summary.Cell index={3} align="right">
+                              <span className="mono-num">
+                                {formatUnits2(toUnits4(expenseUsage.summary.project_fund_expense_total))}
+                              </span>
+                            </Table.Summary.Cell>
+                            <Table.Summary.Cell index={4} align="right">
+                              <span className="mono-num">
+                                {formatUnits2(toUnits4(expenseUsage.summary.company_expense_total))}
+                              </span>
+                            </Table.Summary.Cell>
+                            <Table.Summary.Cell index={5} align="right">
+                              <span className="mono-num">
+                                {formatUnits2(toUnits4(expenseUsage.summary.employee_expense_total))}
+                              </span>
+                            </Table.Summary.Cell>
+                            <Table.Summary.Cell index={6} align="right">
+                              <span className="mono-num wos-value-positive">
+                                {formatUnits2(toUnits4(expenseUsage.summary.verified_cash_paid_total))}
+                              </span>
+                            </Table.Summary.Cell>
+                            <Table.Summary.Cell index={7} align="right">
+                              <span className="mono-num">
+                                {formatUnits2(toUnits4(expenseUsage.summary.unpaid_total))}
+                              </span>
+                            </Table.Summary.Cell>
+                            <Table.Summary.Cell index={8} align="right">
+                              100.00%
+                            </Table.Summary.Cell>
+                            <Table.Summary.Cell index={9} align="right">
+                              {expenseUsage.summary.expense_to_funding_ratio_pct != null
+                                ? `${expenseUsage.summary.expense_to_funding_ratio_pct}%`
+                                : "—"}
+                            </Table.Summary.Cell>
+                            <Table.Summary.Cell index={10} />
+                          </Table.Summary.Row>
+                        </Table.Summary>
+                      ) : null
+                    }
+                  />
+                ),
+              },
+              {
+                key: "items",
+                label: `投入费用逐笔明细（${filteredExpenses.length} / ${expenseUsage.summary.expense_count}）`,
+                children: (
+                  <>
+                    <Space className="wos-compact-filters" wrap style={{ marginBottom: 10 }}>
+                      <Select
+                        value={expensePayerFilter}
+                        onChange={setExpensePayerFilter}
+                        style={{ width: 165 }}
+                        options={[
+                          { value: "all", label: "全部资金来源" },
+                          { value: "project_fund", label: "仅项目资金支付" },
+                          { value: "company", label: "公司支付" },
+                          { value: "employee", label: "个人垫付" },
+                          { value: "mixed", label: "混合分摊" },
+                          { value: "other", label: "其他" },
+                        ]}
+                      />
+                      <Select
+                        allowClear
+                        placeholder="全部费用类别"
+                        style={{ width: 175 }}
+                        value={expenseCategoryFilter ?? undefined}
+                        onChange={(v) => setExpenseCategoryFilter(v ?? null)}
+                        options={cats}
+                      />
+                      <span>日期</span>
+                      <Input
+                        type="date"
+                        value={expenseDateFrom}
+                        onChange={(e) => setExpenseDateFrom(e.target.value)}
+                        style={{ width: 142 }}
+                      />
+                      <span>~</span>
+                      <Input
+                        type="date"
+                        value={expenseDateTo}
+                        onChange={(e) => setExpenseDateTo(e.target.value)}
+                        style={{ width: 142 }}
+                      />
+                      <Input.Search
+                        allowClear
+                        value={expenseKeyword}
+                        onChange={(e) => setExpenseKeyword(e.target.value)}
+                        placeholder="费用用途 / 合同 / 发票号 / 银行流水号"
+                        style={{ width: 250 }}
+                      />
+                      <Button
+                        onClick={() => {
+                          setExpensePayerFilter("all");
+                          setExpenseCategoryFilter(null);
+                          setExpenseDateFrom("");
+                          setExpenseDateTo("");
+                          setExpenseKeyword("");
+                        }}
+                      >
+                        重置筛选
+                      </Button>
+                    </Space>
+                    <Table<PooledExpenseItem>
+                      size="small"
+                      rowKey="expense_id"
+                      loading={loading}
+                      dataSource={filteredExpenses}
+                      pagination={{ pageSize: 15, showSizeChanger: true, showTotal: (t) => `共 ${t} 笔费用` }}
+                      scroll={{ x: 1540 }}
+                      locale={{
+                        emptyText: (
+                          <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="当前筛选条件下暂无费用支出明细" />
+                        ),
+                      }}
+                      onRow={(item) =>
+                        onOpenExpenseDetail ? detailRow(() => onOpenExpenseDetail(item.expense_id)) : {}
+                      }
+                      columns={[
+                        {
+                          title: "发生日期",
+                          dataIndex: "incurred_on",
+                          fixed: "left",
+                          width: 110,
+                          render: (v: string) => <span className="mono-num">{v || "—"}</span>,
+                        },
+                        {
+                          title: "费用类别",
+                          dataIndex: "category",
+                          fixed: "left",
+                          width: 140,
+                          render: (v: string) => categoryName(v),
+                        },
+                        {
+                          title: "费用用途说明",
+                          dataIndex: "description",
+                          width: 240,
+                          ellipsis: true,
+                          render: (v: string) => <span title={v}>{v || "—"}</span>,
+                        },
+                        {
+                          title: "资金来源",
+                          dataIndex: "payer_type",
+                          width: 135,
+                          render: (v: string, item) => {
+                            const meta = EXPENSE_PAYER_TAG[v] ?? { label: v, color: "default" };
+                            return (
+                              <Space size={4} wrap>
+                                <Tag color={meta.color}>{meta.label}</Tag>
+                                {item.payer_user_name && (
+                                  <span style={{ fontSize: "var(--wos-size-caption)", color: "var(--text-muted)" }}>
+                                    {item.payer_user_name}
+                                  </span>
+                                )}
+                              </Space>
+                            );
+                          },
+                        },
+                        {
+                          title: `费用金额 (${currency})`,
+                          dataIndex: "amount",
+                          width: 125,
+                          align: "right",
+                          render: (v: string) => <strong className="mono-num wos-value-cost">{formatUnits2(toUnits4(v))}</strong>,
+                        },
+                        {
+                          title: "项目资金承担",
+                          dataIndex: "project_fund_amount",
+                          width: 125,
+                          align: "right",
+                          render: (v: string) => {
+                            const u = toUnits4(v);
+                            return u > 0n ? (
+                              <span className="mono-num" style={{ color: "var(--wos-domain-ink)" }}>
+                                {formatUnits2(u)}
+                              </span>
+                            ) : (
+                              <span className="muted">—</span>
+                            );
+                          },
+                        },
+                        {
+                          title: "已核对付款/报销",
+                          dataIndex: "paid_amount",
+                          width: 135,
+                          align: "right",
+                          render: (v: string) => <span className="mono-num wos-value-positive">{formatUnits2(toUnits4(v))}</span>,
+                        },
+                        {
+                          title: "待付/待报销",
+                          dataIndex: "unpaid_amount",
+                          width: 120,
+                          align: "right",
+                          render: (v: string) => {
+                            const u = toUnits4(v);
+                            return (
+                              <span className={u > 0n ? "mono-num wos-value-review" : "mono-num"}>
+                                {formatUnits2(u)}
+                              </span>
+                            );
+                          },
+                        },
+                        {
+                          title: "核对状态",
+                          dataIndex: "finance_state",
+                          width: 115,
+                          render: (v: string) => {
+                            const meta = EXPENSE_FIN_STATE[v] ?? { label: v, color: "default" };
+                            return <Tag color={meta.color}>{meta.label}</Tag>;
+                          },
+                        },
+                        {
+                          title: "关联合同 / 发票 / 流水",
+                          width: 220,
+                          ellipsis: true,
+                          render: (_, item) => {
+                            const parts = [
+                              item.contract_no ? `合同 ${item.contract_no}` : "",
+                              item.invoice_nos?.length ? `发票 ${item.invoice_nos.join("、")}` : "",
+                              item.bank_references?.length ? `流水 ${item.bank_references.join("、")}` : "",
+                            ].filter(Boolean);
+                            return parts.length ? <span title={parts.join(" | ")}>{parts.join(" · ")}</span> : <span className="muted">待补充凭据</span>;
+                          },
+                        },
+                        {
+                          title: "操作",
+                          fixed: "right",
+                          width: 95,
+                          render: (_, item) =>
+                            onOpenExpenseDetail ? (
+                              <Button size="small" type="link" onClick={() => onOpenExpenseDetail(item.expense_id)}>
+                                详情 / 凭据
+                              </Button>
+                            ) : (
+                              "—"
+                            ),
+                        },
+                      ]}
+                      summary={() =>
+                        filteredExpenses.length > 0 ? (
+                          <Table.Summary fixed>
+                            <Table.Summary.Row>
+                              <Table.Summary.Cell index={0} colSpan={4}>
+                                筛选合计（{filteredExpenses.length} 笔 · {currency}）
+                              </Table.Summary.Cell>
+                              <Table.Summary.Cell index={4} align="right">
+                                <span className="mono-num wos-value-cost">{filteredExpenseSums.amount}</span>
+                              </Table.Summary.Cell>
+                              <Table.Summary.Cell index={5} align="right">
+                                <span className="mono-num">{filteredExpenseSums.projectFund}</span>
+                              </Table.Summary.Cell>
+                              <Table.Summary.Cell index={6} align="right">
+                                <span className="mono-num wos-value-positive">{filteredExpenseSums.paid}</span>
+                              </Table.Summary.Cell>
+                              <Table.Summary.Cell index={7} align="right">
+                                <span className="mono-num">{filteredExpenseSums.unpaid}</span>
+                              </Table.Summary.Cell>
+                              <Table.Summary.Cell index={8} colSpan={3} />
+                            </Table.Summary.Row>
+                          </Table.Summary>
+                        ) : null
+                      }
+                    />
+                  </>
+                ),
+              },
+            ]}
+          />
+        </Card>
+      )}
 
       {/* Section 2: Chronological Investor Funding Cashflow Detail Ledger */}
       <Card

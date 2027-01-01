@@ -3,7 +3,9 @@ import test from "node:test";
 import {
   buildInvestorCashflowCsv,
   buildInvestorSummaryCsv,
+  buildPooledExpenseCsv,
   filterCashflowEntries,
+  filterPooledExpenses,
   formatMoney2,
   formatUnits2,
   summarizeFilteredEntries,
@@ -276,7 +278,95 @@ test("buildInvestorSummaryCsv formats per-investor totals and arrival labels saf
       editable: false,
     },
   ]);
-  assert.match(csv, /"部分到账","200000\.00","150000\.00","50000\.00"/);
+  assert.match(csv, /"部分到账","200000\.00","150000\.00","","","50000\.00"/);
   assert.match(csv, /"90000\.00","10000\.00","10000\.00","70000\.00","80000\.00"/);
   assert.match(csv, /"'\+按协议优先退本"/);
+});
+
+test("filterPooledExpenses matches pure and mixed project_fund expenses and exports safe CSV", () => {
+  const expenses = [
+    {
+      expense_id: 1,
+      incurred_on: "2027-04-10",
+      category: "booth",
+      description: "=特装展位搭建",
+      payer_type: "project_fund",
+      payer_user_name: null,
+      contract_id: 10,
+      contract_no: "EXP-001",
+      contract_name: "搭建合同",
+      session_id: null,
+      amount: "80000.0000",
+      project_fund_amount: "80000.0000",
+      paid_amount: "60000.0000",
+      self_paid_amount: "0",
+      unpaid_amount: "20000.0000",
+      finance_state: "partial_payment",
+      reference_state: "pending",
+      invoice_nos: ["INV-8001"],
+      bank_references: ["BNK-801"],
+      note: "",
+    },
+    {
+      expense_id: 2,
+      incurred_on: "2027-04-12",
+      category: "venue",
+      description: "展馆场地费",
+      payer_type: "mixed",
+      payer_user_name: null,
+      contract_id: null,
+      contract_no: null,
+      contract_name: null,
+      session_id: null,
+      amount: "20000.0000",
+      project_fund_amount: "15000.0000",
+      paid_amount: "15000.0000",
+      self_paid_amount: "0",
+      unpaid_amount: "5000.0000",
+      finance_state: "partial_payment",
+      reference_state: "pending",
+      invoice_nos: [],
+      bank_references: [],
+      note: "",
+    },
+    {
+      expense_id: 3,
+      incurred_on: "2027-04-15",
+      category: "travel",
+      description: "差旅机票",
+      payer_type: "employee",
+      payer_user_name: "张三",
+      contract_id: null,
+      contract_no: null,
+      contract_name: null,
+      session_id: null,
+      amount: "3000.0000",
+      project_fund_amount: "0",
+      paid_amount: "0",
+      self_paid_amount: "0",
+      unpaid_amount: "3000.0000",
+      finance_state: "awaiting_submission",
+      reference_state: "pending",
+      invoice_nos: [],
+      bank_references: [],
+      note: "",
+    },
+  ];
+
+  const pfOnly = filterPooledExpenses(expenses, { payerType: "project_fund" });
+  assert.deepEqual(
+    pfOnly.map((item) => item.expense_id),
+    [1, 2],
+  );
+
+  const byInvoice = filterPooledExpenses(expenses, { keyword: "INV-8001" });
+  assert.deepEqual(
+    byInvoice.map((item) => item.expense_id),
+    [1],
+  );
+
+  const csv = buildPooledExpenseCsv("ZH-20270501", "国际咖啡展", "CNY", pfOnly, (c) => c);
+  assert.match(csv, /"'=特装展位搭建"/);
+  assert.match(csv, /"80000\.00","80000\.00","60000\.00","0\.00","20000\.00"/);
+  assert.match(csv, /"20000\.00","15000\.00","15000\.00","0\.00","5000\.00"/);
 });

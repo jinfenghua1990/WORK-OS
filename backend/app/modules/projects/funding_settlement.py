@@ -1,6 +1,6 @@
 """Cooperation cash settlement: business plans and immutable source references, never GL posting."""
 from datetime import date, datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -384,6 +384,194 @@ def cashflow(db, project: ExhibitionProject, funding_id: int | None = None) -> d
     verified_out_total = pr_verified_total + pd_verified_total
     pending_out_total = max(pr_planned_total - pr_verified_total, ZERO) + max(pd_planned_total - pd_verified_total, ZERO)
 
+    # Project-wide pooled funding totals (always across all investors so each investor's
+    # contribution ratio and pooled expense usage remain accurate even when filtering).
+    all_committed_total = sum((Decimal(i["committed_amount"]) for i in investors), ZERO)
+    all_verified_in_total = sum((Decimal(i["verified_inflow"]) for i in investors), ZERO)
+    all_verified_out_total = sum((Decimal(i["verified_outflow"]) for i in investors), ZERO)
+    all_pool_net_cash = all_verified_in_total - all_verified_out_total
+
+    # Read-only project expense & verified operating cash usage so multiple investors can
+    # inspect how the pooled funds are being spent across categories and individual expenses.
+    from .router import expense_rows, payment_rows
+
+    project_expenses = expense_rows(db, project.id) if db is not None else []
+    project_payments = payment_rows(db, project.id) if db is not None else []
+    referenced_payment_ids: set[int] = set()
+    for exp in project_expenses:
+        for pid_ref in exp.get("payment_ids") or []:
+            referenced_payment_ids.add(int(pid_ref))
+        if exp.get("payment_id") is not None:
+            referenced_payment_ids.add(int(exp["payment_id"]))
+
+    verified_operating_inflow = ZERO
+    unlinked_outflow_payments = ZERO
+    for pay in project_payments:
+        if pay.get("finance_state") != "verified":
+            continue
+        amt = Decimal(str(pay.get("verified_amount") or "0"))
+        if pay.get("direction") == "in":
+            verified_operating_inflow += amt
+        elif pay.get("direction") == "out" and int(pay["id"]) not in referenced_payment_ids:
+            unlinked_outflow_payments += amt
+
+    exp_total = ZERO
+    pf_exp_total = ZERO
+    comp_exp_total = ZERO
+    emp_exp_total = ZERO
+    other_exp_total = ZERO
+    verified_cash_paid_total = ZERO
+    pf_verified_paid = ZERO
+    self_paid_total = ZERO
+    unpaid_total = ZERO
+    cat_map: dict[str, dict] = {}
+    expense_items: list[dict] = []
+
+    def _pct(num: Decimal, denom: Decimal) -> str | None:
+        if denom <= ZERO:
+            return None
+        return str((num * Decimal("100") / denom).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+    for exp in project_expenses:
+        amt = Decimal(str(exp.get("amount") or "0"))
+        paid_cash = Decimal(str(exp.get("paid_amount") or "0"))
+        self_paid = Decimal(str(exp.get("self_paid_amount") or "0"))
+        unpaid = Decimal(str(exp.get("unpaid_amount") or "0"))
+        payer_type = str(exp.get("payer_type") or "other")
+
+        exp_pf = ZERO
+        exp_comp = ZERO
+        exp_emp = ZERO
+        exp_other = ZERO
+        exp_pf_paid = ZERO
+
+        if payer_type == "mixed":
+            for split in exp.get("payer_splits") or []:
+                s_amt = Decimal(str(split.get("amount") or "0"))
+                s_type = str(split.get("payer_type") or "other")
+                if s_type == "project_fund":
+                    exp_pf += s_amt
+                    exp_pf_paid += sum(
+                        (Decimal(str(l.get("amount") or "0")) for l in (split.get("finance_links") or []) if l.get("state") == "verified"),
+                        ZERO,
+                    )
+                elif s_type == "company":
+                    exp_comp += s_amt
+                elif s_type == "employee":
+                    exp_emp += s_amt
+                else:
+                    exp_other += s_amt
+        elif payer_type == "project_fund":
+            exp_pf = amt
+            exp_pf_paid = paid_cash
+        elif payer_type == "company":
+            exp_comp = amt
+        elif payer_type == "employee":
+            exp_emp = amt
+        else:
+            exp_other = amt
+
+        exp_total += amt
+        pf_exp_total += exp_pf
+        comp_exp_total += exp_comp
+        emp_exp_total += exp_emp
+        other_exp_total += exp_other
+        verified_cash_paid_total += paid_cash
+        pf_verified_paid += exp_pf_paid
+        self_paid_total += self_paid
+        unpaid_total += unpaid
+
+        cat_key = str(exp.get("category") or "other")
+        c_row = cat_map.setdefault(cat_key, {
+            "category": cat_key,
+            "count": 0,
+            "total_amount": ZERO,
+            "project_fund_amount": ZERO,
+            "company_amount": ZERO,
+            "employee_amount": ZERO,
+            "other_amount": ZERO,
+            "verified_paid_amount": ZERO,
+            "self_paid_amount": ZERO,
+            "unpaid_amount": ZERO,
+        })
+        c_row["count"] += 1
+        c_row["total_amount"] += amt
+        c_row["project_fund_amount"] += exp_pf
+        c_row["company_amount"] += exp_comp
+        c_row["employee_amount"] += exp_emp
+        c_row["other_amount"] += exp_other
+        c_row["verified_paid_amount"] += paid_cash
+        c_row["self_paid_amount"] += self_paid
+        c_row["unpaid_amount"] += unpaid
+
+        inv_nos = [str(ref.get("invoice_no")) for ref in (exp.get("invoice_references") or []) if ref.get("invoice_no")]
+        bank_refs: list[str] = []
+        for link in exp.get("finance_links") or []:
+            ref_code = link.get("bank_reference") or link.get("reference")
+            if ref_code and str(ref_code) not in bank_refs:
+                bank_refs.append(str(ref_code))
+
+        expense_items.append({
+            "expense_id": int(exp["id"]),
+            "incurred_on": str(exp.get("incurred_on") or "")[:10],
+            "category": cat_key,
+            "description": exp.get("description") or "",
+            "payer_type": payer_type,
+            "payer_user_name": exp.get("payer_user_name"),
+            "contract_id": exp.get("contract_id"),
+            "contract_no": exp.get("contract_no"),
+            "contract_name": exp.get("contract_name"),
+            "session_id": exp.get("session_id"),
+            "amount": str(amt),
+            "project_fund_amount": str(exp_pf),
+            "paid_amount": str(paid_cash),
+            "self_paid_amount": str(self_paid),
+            "unpaid_amount": str(unpaid),
+            "finance_state": exp.get("finance_state") or "unmatched",
+            "reference_state": exp.get("reference_state") or "pending",
+            "invoice_nos": inv_nos,
+            "bank_references": bank_refs,
+            "note": exp.get("note") or "",
+        })
+
+    # Attach informational contribution ratio & pro-rata reference expense share per investor.
+    # Explicitly informational only: does NOT replace protocol-based settlement or GL profit.
+    for inv in investors:
+        inv_committed = Decimal(inv["committed_amount"])
+        inv_verified = Decimal(inv["verified_inflow"])
+        inv["committed_share_pct"] = _pct(inv_committed, all_committed_total)
+        inv["verified_share_pct"] = _pct(inv_verified, all_verified_in_total)
+        if all_verified_in_total > ZERO:
+            ratio = inv_verified / all_verified_in_total
+            inv["reference_expense_share"] = str((exp_total * ratio).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP))
+            inv["reference_verified_paid_share"] = str(((verified_cash_paid_total + unlinked_outflow_payments) * ratio).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP))
+            inv["reference_project_fund_expense_share"] = str((pf_exp_total * ratio).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP))
+        else:
+            inv["reference_expense_share"] = None
+            inv["reference_verified_paid_share"] = None
+            inv["reference_project_fund_expense_share"] = None
+
+    by_category = sorted(cat_map.values(), key=lambda row: (-row["total_amount"], row["category"]))
+    by_category_out = [
+        {
+            "category": row["category"],
+            "count": row["count"],
+            "total_amount": str(row["total_amount"]),
+            "project_fund_amount": str(row["project_fund_amount"]),
+            "company_amount": str(row["company_amount"]),
+            "employee_amount": str(row["employee_amount"]),
+            "other_amount": str(row["other_amount"]),
+            "verified_paid_amount": str(row["verified_paid_amount"]),
+            "self_paid_amount": str(row["self_paid_amount"]),
+            "unpaid_amount": str(row["unpaid_amount"]),
+            "share_of_expense_pct": _pct(row["total_amount"], exp_total),
+            "share_of_funding_pct": _pct(row["total_amount"], all_verified_in_total),
+        }
+        for row in by_category
+    ]
+
+    total_verified_out_spend = verified_cash_paid_total + unlinked_outflow_payments
+
     return {
         "project": {
             "id": project.id,
@@ -417,6 +605,33 @@ def cashflow(db, project: ExhibitionProject, funding_id: int | None = None) -> d
             "pending_entry_count": sum(1 for e in entries if e["state"] == "unmatched"),
             "review_entry_count": sum(1 for e in entries if e["state"] == "invalid"),
             "manual_entry_count": sum(1 for e in entries if e["state"] == "manual_unverified"),
+        },
+        "expense_usage": {
+            "summary": {
+                "currency": project.budget_currency,
+                "expense_count": len(expense_items),
+                "expense_total": str(exp_total),
+                "project_fund_expense_total": str(pf_exp_total),
+                "company_expense_total": str(comp_exp_total),
+                "employee_expense_total": str(emp_exp_total),
+                "other_expense_total": str(other_exp_total),
+                "verified_cash_paid_total": str(verified_cash_paid_total),
+                "project_fund_verified_paid": str(pf_verified_paid),
+                "self_paid_total": str(self_paid_total),
+                "unpaid_total": str(unpaid_total),
+                "unlinked_outflow_payments": str(unlinked_outflow_payments),
+                "total_verified_spend": str(total_verified_out_spend),
+                "verified_operating_inflow": str(verified_operating_inflow),
+                "total_pool_verified_inflow": str(all_verified_in_total),
+                "total_pool_net_cash": str(all_pool_net_cash),
+                "pool_remaining_after_project_fund_expenses": str(all_pool_net_cash - pf_verified_paid),
+                "pool_remaining_after_all_verified_expenses": str(all_pool_net_cash - total_verified_out_spend),
+                "project_total_cash_balance": str(all_pool_net_cash + verified_operating_inflow - total_verified_out_spend),
+                "expense_to_funding_ratio_pct": _pct(exp_total, all_verified_in_total),
+                "paid_to_funding_ratio_pct": _pct(total_verified_out_spend, all_verified_in_total),
+            },
+            "by_category": by_category_out,
+            "items": expense_items,
         },
         "issues": base_summary["issues"],
         "investors": investors,

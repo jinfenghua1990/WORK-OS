@@ -31,6 +31,73 @@ export type InvestorSummaryRow = {
   manual_receipt_count: number;
   outflow_count: number;
   editable: boolean;
+  committed_share_pct?: string | null;
+  verified_share_pct?: string | null;
+  reference_expense_share?: string | null;
+  reference_verified_paid_share?: string | null;
+  reference_project_fund_expense_share?: string | null;
+};
+
+export type PooledExpenseSummary = {
+  currency: string;
+  expense_count: number;
+  expense_total: string;
+  project_fund_expense_total: string;
+  company_expense_total: string;
+  employee_expense_total: string;
+  other_expense_total: string;
+  verified_cash_paid_total: string;
+  project_fund_verified_paid: string;
+  self_paid_total: string;
+  unpaid_total: string;
+  unlinked_outflow_payments: string;
+  total_verified_spend: string;
+  verified_operating_inflow: string;
+  total_pool_verified_inflow: string;
+  total_pool_net_cash: string;
+  pool_remaining_after_project_fund_expenses: string;
+  pool_remaining_after_all_verified_expenses: string;
+  project_total_cash_balance: string;
+  expense_to_funding_ratio_pct: string | null;
+  paid_to_funding_ratio_pct: string | null;
+};
+
+export type PooledExpenseCategoryRow = {
+  category: string;
+  count: number;
+  total_amount: string;
+  project_fund_amount: string;
+  company_amount: string;
+  employee_amount: string;
+  other_amount: string;
+  verified_paid_amount: string;
+  self_paid_amount: string;
+  unpaid_amount: string;
+  share_of_expense_pct: string | null;
+  share_of_funding_pct: string | null;
+};
+
+export type PooledExpenseItem = {
+  expense_id: number;
+  incurred_on: string;
+  category: string;
+  description: string;
+  payer_type: string;
+  payer_user_name: string | null;
+  contract_id: number | null;
+  contract_no: string | null;
+  contract_name: string | null;
+  session_id: number | null;
+  amount: string;
+  project_fund_amount: string;
+  paid_amount: string;
+  self_paid_amount: string;
+  unpaid_amount: string;
+  finance_state: string;
+  reference_state: string;
+  invoice_nos: string[];
+  bank_references: string[];
+  note: string;
 };
 
 export type InvestorCashflowEntry = {
@@ -109,6 +176,11 @@ export type InvestorCashflowResponse = {
   issues: string[];
   investors: InvestorSummaryRow[];
   entries: InvestorCashflowEntry[];
+  expense_usage?: {
+    summary: PooledExpenseSummary;
+    by_category: PooledExpenseCategoryRow[];
+    items: PooledExpenseItem[];
+  };
 };
 
 export type CashflowFilter = {
@@ -311,6 +383,8 @@ export function buildInvestorSummaryCsv(
     "到账状态",
     "认缴金额",
     "银行已核对流入",
+    "实到出资占比(%)",
+    "按占比参考对应费用(仅参考)",
     "未到账认缴",
     "历史手工到账（非核对）",
     "计划退回本金",
@@ -334,6 +408,8 @@ export function buildInvestorSummaryCsv(
     ARRIVAL_LABELS[r.arrival_status] ?? r.arrival_status,
     plain(r.committed_amount),
     plain(r.verified_inflow),
+    r.verified_share_pct ?? "",
+    r.reference_expense_share != null ? plain(r.reference_expense_share) : "",
     plain(r.verified_outstanding),
     plain(r.manual_receipt_amount),
     plain(r.principal_return_planned),
@@ -346,6 +422,106 @@ export function buildInvestorSummaryCsv(
     r.payout_pending_count,
     r.share_note ?? "",
     r.note ?? "",
+  ]);
+  return [header, ...rows].map((r) => r.map(escapeCsvCell).join(",")).join("\r\n");
+}
+
+export type PooledExpenseFilter = {
+  payerType?: "all" | "project_fund" | "company" | "employee" | "mixed" | "other";
+  category?: string | null;
+  dateFrom?: string;
+  dateTo?: string;
+  keyword?: string;
+};
+
+export function filterPooledExpenses(
+  items: PooledExpenseItem[],
+  filter: PooledExpenseFilter,
+): PooledExpenseItem[] {
+  const q = (filter.keyword ?? "").trim().toLowerCase();
+  return items.filter((item) => {
+    if (filter.payerType && filter.payerType !== "all") {
+      if (filter.payerType === "project_fund") {
+        if (item.payer_type !== "project_fund" && toUnits4(item.project_fund_amount) <= 0n) return false;
+      } else if (item.payer_type !== filter.payerType) {
+        return false;
+      }
+    }
+    if (filter.category && item.category !== filter.category) return false;
+    if (filter.dateFrom && (!item.incurred_on || item.incurred_on < filter.dateFrom)) return false;
+    if (filter.dateTo && (!item.incurred_on || item.incurred_on > filter.dateTo)) return false;
+    if (q) {
+      const hay = [
+        item.description,
+        item.category,
+        item.contract_no ?? "",
+        item.contract_name ?? "",
+        item.payer_user_name ?? "",
+        item.note ?? "",
+        ...(item.invoice_nos ?? []),
+        ...(item.bank_references ?? []),
+      ]
+        .join(" ")
+        .toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+}
+
+const PAYER_TYPE_LABELS: Record<string, string> = {
+  project_fund: "项目资金支付",
+  company: "公司支付",
+  employee: "个人垫付",
+  mixed: "混合分摊",
+  other: "其他",
+};
+
+export function buildPooledExpenseCsv(
+  projectNo: string,
+  projectName: string,
+  currency: string,
+  items: PooledExpenseItem[],
+  categoryLabelOf: (code: string) => string,
+): string {
+  const header = [
+    "项目编号",
+    "项目名称",
+    "币种",
+    "发生日期",
+    "费用类别",
+    "费用用途说明",
+    "资金来源",
+    "垫付人",
+    "关联合同",
+    "登记费用总额",
+    "其中项目资金承担",
+    "已核对支付/报销",
+    "个人承担(不报销)",
+    "待付/待报销",
+    "关联发票号",
+    "银行/报销流水号",
+    "备注",
+  ];
+  const plain = (v: unknown) => formatUnits2(toUnits4(v)).replace(/,/g, "");
+  const rows = items.map((item) => [
+    projectNo,
+    projectName,
+    currency,
+    item.incurred_on,
+    categoryLabelOf(item.category),
+    item.description,
+    PAYER_TYPE_LABELS[item.payer_type] ?? item.payer_type,
+    item.payer_user_name ?? "",
+    item.contract_no ?? "",
+    plain(item.amount),
+    plain(item.project_fund_amount),
+    plain(item.paid_amount),
+    plain(item.self_paid_amount),
+    plain(item.unpaid_amount),
+    (item.invoice_nos ?? []).join(" / "),
+    (item.bank_references ?? []).join(" / "),
+    item.note ?? "",
   ]);
   return [header, ...rows].map((r) => r.map(escapeCsvCell).join(",")).join("\r\n");
 }

@@ -284,3 +284,219 @@ def test_register_invoice_expense_uses_check_session_int_without_attr_error():
     source = inspect.getsource(register_invoice_expense)
     assert "session.id if session else None" not in source
     assert "session_id = check_session(" in source
+
+
+def test_multi_investor_pooled_expense_usage_and_reference_shares(monkeypatch):
+    import importlib
+
+    project = SimpleNamespace(
+        id=202,
+        project_no="ZH-20270501",
+        name="2027 国际咖啡展",
+        entity_id=1,
+        status="executing",
+        budget_currency="CNY",
+    )
+
+    sample_fundings = [
+        {
+            "id": 21,
+            "project_id": 202,
+            "investor_name": "投资人A",
+            "investor_party_id": 601,
+            "investor_party_name": "A投资合伙",
+            "committed_amount": "150000.0000",
+            "received_amount": "0",
+            "verified_amount": "150000.0000",
+            "verified_outstanding": "0.0000",
+            "arrival_status": "full",
+            "finance_state": "verified",
+            "share_note": "",
+            "note": "",
+            "principal_return_planned": "0",
+            "principal_return_verified": "0",
+            "remaining_principal": "150000.0000",
+            "profit_distribution_planned": "0",
+            "profit_distribution_verified": "0",
+            "payout_pending_count": 0,
+            "receipts": [],
+            "finance_links": [
+                {
+                    "id": 401,
+                    "state": "verified",
+                    "amount": "150000.0000",
+                    "currency": "CNY",
+                    "date": "2027-04-01",
+                    "bank_tx_id": 9101,
+                    "reference": "BNK-A1",
+                    "bank_account_name": "招行基本户",
+                    "counterparty": "A投资合伙",
+                    "accounts": [{"code": "2241", "name": "其他应付款"}],
+                    "journal_entry_id": 8101,
+                    "journal_entry_no": "记-202704-001",
+                    "journal_period_ym": "2027-04",
+                    "reason": "出资到账",
+                }
+            ],
+            "payouts": [],
+        },
+        {
+            "id": 22,
+            "project_id": 202,
+            "investor_name": "投资人B",
+            "investor_party_id": 602,
+            "investor_party_name": "B创投",
+            "committed_amount": "100000.0000",
+            "received_amount": "0",
+            "verified_amount": "100000.0000",
+            "verified_outstanding": "0.0000",
+            "arrival_status": "full",
+            "finance_state": "verified",
+            "share_note": "",
+            "note": "",
+            "principal_return_planned": "0",
+            "principal_return_verified": "0",
+            "remaining_principal": "100000.0000",
+            "profit_distribution_planned": "0",
+            "profit_distribution_verified": "0",
+            "payout_pending_count": 0,
+            "receipts": [],
+            "finance_links": [
+                {
+                    "id": 402,
+                    "state": "verified",
+                    "amount": "100000.0000",
+                    "currency": "CNY",
+                    "date": "2027-04-02",
+                    "bank_tx_id": 9102,
+                    "reference": "BNK-B1",
+                    "bank_account_name": "招行基本户",
+                    "counterparty": "B创投",
+                    "accounts": [{"code": "2241", "name": "其他应付款"}],
+                    "journal_entry_id": 8102,
+                    "journal_entry_no": "记-202704-002",
+                    "journal_period_ym": "2027-04",
+                    "reason": "出资到账",
+                }
+            ],
+            "payouts": [],
+        },
+    ]
+
+    sample_expenses = [
+        {
+            "id": 501,
+            "incurred_on": "2027-04-10",
+            "category": "booth",
+            "description": "特装展位搭建",
+            "payer_type": "project_fund",
+            "payer_user_name": None,
+            "contract_id": 11,
+            "contract_no": "EXP-001",
+            "contract_name": "展位搭建合同",
+            "session_id": None,
+            "amount": "80000.0000",
+            "paid_amount": "60000.0000",
+            "self_paid_amount": "0",
+            "unpaid_amount": "20000.0000",
+            "finance_state": "partial_payment",
+            "reference_state": "pending",
+            "payment_id": None,
+            "payment_ids": [901],
+            "invoice_references": [{"invoice_no": "INV-8001"}],
+            "finance_links": [{"reference": "BNK-OUT-801"}],
+            "note": "首付款已付",
+        },
+        {
+            "id": 502,
+            "incurred_on": "2027-04-12",
+            "category": "venue",
+            "description": "主展馆场地费（混合承担）",
+            "payer_type": "mixed",
+            "payer_user_name": None,
+            "contract_id": None,
+            "contract_no": None,
+            "contract_name": None,
+            "session_id": None,
+            "amount": "20000.0000",
+            "paid_amount": "15000.0000",
+            "self_paid_amount": "0",
+            "unpaid_amount": "5000.0000",
+            "finance_state": "partial_payment",
+            "reference_state": "pending",
+            "payment_id": None,
+            "payment_ids": [],
+            "payer_splits": [
+                {
+                    "payer_type": "project_fund",
+                    "amount": "15000.0000",
+                    "finance_links": [{"state": "verified", "amount": "15000.0000"}],
+                },
+                {
+                    "payer_type": "employee",
+                    "amount": "5000.0000",
+                    "finance_links": [],
+                },
+            ],
+            "invoice_references": [],
+            "finance_links": [],
+            "note": "",
+        },
+    ]
+
+    sample_payments = [
+        # Already referenced by expense 501 — must NOT be double-counted
+        {"id": 901, "direction": "out", "finance_state": "verified", "verified_amount": "60000.0000"},
+        # Unlinked verified outbound payment (deposit) — counted in unlinked_outflow_payments
+        {"id": 902, "direction": "out", "finance_state": "verified", "verified_amount": "5000.0000"},
+        # Verified customer collection — included in project_total_cash_balance only
+        {"id": 903, "direction": "in", "finance_state": "verified", "verified_amount": "40000.0000"},
+    ]
+
+    projects_router = importlib.import_module("app.modules.projects.router")
+    monkeypatch.setattr(projects_router, "funding_rows", lambda db, pid: sample_fundings)
+    monkeypatch.setattr(projects_router, "expense_rows", lambda db, pid: sample_expenses)
+    monkeypatch.setattr(projects_router, "payment_rows", lambda db, pid: sample_payments)
+    monkeypatch.setattr(
+        funding_settlement,
+        "summary",
+        lambda db, proj, fundings=None: {
+            "accounting_currency": "CNY",
+            "accounting_profit": None,
+            "profit_limit": None,
+            "unallocated_profit_limit": None,
+            "issues": [],
+        },
+    )
+
+    res = funding_settlement.cashflow(object(), project)
+    usage = res["expense_usage"]["summary"]
+    assert Decimal(usage["expense_total"]) == Decimal("100000")
+    assert Decimal(usage["project_fund_expense_total"]) == Decimal("95000")  # 80k + 15k split
+    assert Decimal(usage["employee_expense_total"]) == Decimal("5000")
+    assert Decimal(usage["verified_cash_paid_total"]) == Decimal("75000")  # 60k + 15k
+    assert Decimal(usage["project_fund_verified_paid"]) == Decimal("75000")
+    assert Decimal(usage["unpaid_total"]) == Decimal("25000")
+    assert Decimal(usage["unlinked_outflow_payments"]) == Decimal("5000")
+    assert Decimal(usage["total_verified_spend"]) == Decimal("80000")
+    assert Decimal(usage["verified_operating_inflow"]) == Decimal("40000")
+    assert Decimal(usage["pool_remaining_after_project_fund_expenses"]) == Decimal("175000")  # 250k - 75k
+    assert Decimal(usage["pool_remaining_after_all_verified_expenses"]) == Decimal("170000")  # 250k - 80k
+    assert Decimal(usage["project_total_cash_balance"]) == Decimal("210000")  # 250k + 40k - 80k
+    assert usage["expense_to_funding_ratio_pct"] == "40.00"  # 100k / 250k
+    assert usage["paid_to_funding_ratio_pct"] == "32.00"  # 80k / 250k
+
+    # Per-investor contribution shares (60% / 40%) and reference expense shares
+    inv_a, inv_b = res["investors"]
+    assert inv_a["verified_share_pct"] == "60.00"
+    assert inv_b["verified_share_pct"] == "40.00"
+    assert Decimal(inv_a["reference_expense_share"]) == Decimal("60000")
+    assert Decimal(inv_b["reference_expense_share"]) == Decimal("40000")
+    assert Decimal(inv_a["reference_project_fund_expense_share"]) == Decimal("57000")
+    assert Decimal(inv_b["reference_project_fund_expense_share"]) == Decimal("38000")
+
+    # Category summary sorted descending by amount
+    cats = res["expense_usage"]["by_category"]
+    assert [c["category"] for c in cats] == ["booth", "venue"]
+    assert cats[0]["share_of_expense_pct"] == "80.00"
+    assert cats[0]["share_of_funding_pct"] == "32.00"
