@@ -147,7 +147,7 @@ function CommandPalette({
                 <span style={{ fontSize: 15, opacity: 0.85 }}>{item.icon}</span>
                 <div>
                   <div style={{ fontWeight: 600 }}>{item.label}</div>
-                  <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>{item.subtitle}</div>
+                  <div style={{ fontSize: 12, color: "var(--text-muted)" }}>{item.subtitle}</div>
                 </div>
               </div>
               <span className="pill pill-neutral">{item.domainLabel}</span>

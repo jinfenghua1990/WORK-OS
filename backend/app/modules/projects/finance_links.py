@@ -15,7 +15,7 @@ from app.modules.foundation.deps import CurrentUser
 from app.modules.foundation.models import Party
 from app.modules.ledger.models import Account, AccountingPeriod, JournalEntry, SubledgerItem, SubledgerSettlement
 from app.modules.ledger.service import ensure_period_open
-from app.modules.treasury.models import BankTransaction, BankTxAllocation, Invoice, PersonalAdvance, PersonalAdvanceItem
+from app.modules.treasury.models import BankAccount, BankTransaction, BankTxAllocation, Invoice, PersonalAdvance, PersonalAdvanceItem
 from app.modules.business_bridge.models import alloc, classify
 from .models import (ExhibitionFinanceLink as Link, ExhibitionFunding, ExhibitionPayment,
                      ExhibitionExpense, ExhibitionProject, ExhibitionTargetLink, ExhibitionFundingPayout, ExhibitionExpensePaymentRef)
@@ -283,7 +283,21 @@ def link_view(db, link, kind, target, project):
     try:
         if link.bank_tx_id is not None:
             tx=db.get(BankTransaction,link.bank_tx_id)
-            out.update(bank_tx_id=tx.id,reference=tx.source_key,amount=str(tx.amount),currency=tx.currency_code,date=tx.tx_date.isoformat(),counterparty=tx.counterparty_raw)
+            if tx is not None:
+                bank_acct=db.get(BankAccount,tx.bank_account_id) if tx.bank_account_id else None
+                je=db.get(JournalEntry,tx.journal_entry_id) if tx.journal_entry_id else None
+                out.update(
+                    bank_tx_id=tx.id,
+                    reference=tx.source_key,
+                    amount=str(tx.amount),
+                    currency=tx.currency_code,
+                    date=tx.tx_date.isoformat(),
+                    counterparty=tx.counterparty_raw,
+                    bank_account_name=bank_acct.account_name if bank_acct else None,
+                    journal_entry_id=je.id if je else tx.journal_entry_id,
+                    journal_entry_no=je.entry_no if je else None,
+                    journal_period_ym=je.period_ym if je else tx.period_ym,
+                )
             accounts=bank_check(db,kind,finance_target,project,tx)
             out.update(accounts=accounts,state="verified")
         else:
@@ -335,7 +349,18 @@ def enrich(db, kind, target, project, data):
         elif not links:
             data["finance_state"]="self_paid" if target.reimbursement_status=="self_paid" else "awaiting_submission"
     if kind=="funding":
-        data["verified_outstanding"]=str(target.committed_amount-verified)
+        outstanding=target.committed_amount-verified
+        data["verified_outstanding"]=str(outstanding)
+        if any(x["state"]!="verified" for x in links):
+            data["arrival_status"]="needs_review"
+        elif verified<=ZERO:
+            data["arrival_status"]="unmatched"
+        elif outstanding>ZERO:
+            data["arrival_status"]="partial"
+        elif outstanding<ZERO:
+            data["arrival_status"]="excess"
+        else:
+            data["arrival_status"]="full"
     return data
 
 

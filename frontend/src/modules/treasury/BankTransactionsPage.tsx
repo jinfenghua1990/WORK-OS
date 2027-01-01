@@ -873,7 +873,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
         minWidth: 170,
         render: (tx) => (
           <div>
-            <div style={{ fontSize: 12.5 }} title={tx.counterparty_raw}>
+            <div style={{ fontSize: 12 }} title={tx.counterparty_raw}>
               {tx.counterparty_raw || "—"}
             </div>
             {tx.party_name && (
@@ -892,7 +892,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
         render: (tx) => {
           if (tx.journal_entry_id || tx.claim_status !== "unclaimed" || !canWrite) {
             return (
-              <span style={{ fontSize: 12.5 }}>
+              <span style={{ fontSize: 12 }}>
                 {tx.business_line_id ? blMap[tx.business_line_id] ?? `#${tx.business_line_id}` : "—"}
               </span>
             );
@@ -925,7 +925,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
           const modeLabel = tx.accounting_mode ? ACCOUNTING_MODE_LABELS[tx.accounting_mode] : "历史核算";
           return (
             <div>
-              <div style={{ fontSize: 12.5, fontWeight: 600 }}>{modeLabel}</div>
+              <div style={{ fontSize: 12, fontWeight: 600 }}>{modeLabel}</div>
               {tx.allocations.length > 0 ? (
                 tx.allocations.map((a) => (
                   <div key={a.id} className="cell-sub mono">
@@ -1254,7 +1254,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
             padding: "8px 16px",
             borderBottom: "1px solid var(--border-hairline)",
             background: "#fafbfd",
-            fontSize: 12.5,
+            fontSize: 12,
             color: "var(--text-secondary)",
           }}
         >
@@ -1306,7 +1306,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
               borderBottom: "1px solid #bfdbfe",
             }}
           >
-            <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--brand-primary)" }}>
+            <span style={{ fontSize: 12, fontWeight: 600, color: "var(--brand-primary)" }}>
               已选 {selectedIds.length} 条待核算流水
             </span>
             {(() => {
@@ -1546,7 +1546,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
                 background: "#f8fafc",
                 border: "1px solid var(--border-hairline)",
                 borderRadius: 8,
-                fontSize: 12.5,
+                fontSize: 12,
                 color: "var(--text-secondary)",
               }}
             >
@@ -1785,7 +1785,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
                     className="mono"
                     style={{
                       marginLeft: "auto",
-                      fontSize: 12.5,
+                      fontSize: 12,
                       color:
                         Math.abs(allocationRemaining) > 0.005 ? "var(--rose-text)" : "var(--emerald-text)",
                     }}
@@ -1852,7 +1852,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
           detailTx ? (
             <Space size={8} wrap>
               <span>流水详情</span>
-              <span className="mono" style={{ fontSize: 12.5, color: "var(--text-muted)" }}>
+              <span className="mono" style={{ fontSize: 12, color: "var(--text-muted)" }}>
                 {detailTx.source_key}
               </span>
             </Space>
@@ -1980,7 +1980,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
                         border: "1px solid var(--border-hairline)",
                         borderRadius: 8,
                         padding: "8px 10px",
-                        fontSize: 12.5,
+                        fontSize: 12,
                       }}
                     >
                       <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>

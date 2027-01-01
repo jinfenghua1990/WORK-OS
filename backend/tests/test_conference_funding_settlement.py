@@ -90,6 +90,17 @@ def test_cooperation_payout_and_settle(bank_client):
     assert Decimal(s["remaining_principal"])==100000
     assert Decimal(s["profit_distribution_verified"])==5000
     assert Decimal(s["accounting_profit"])==10000
+    cf=c.get(BASE+f"/projects/{pid}/funding-cashflow")
+    assert cf.status_code==200,cf.text
+    cf_body=cf.json()
+    assert cf_body["totals"]["investor_count"]==1
+    assert Decimal(cf_body["totals"]["verified_inflow"])==200000
+    assert Decimal(cf_body["totals"]["verified_outflow"])==105000
+    assert Decimal(cf_body["totals"]["verified_net_cash"])==95000
+    assert Decimal(cf_body["totals"]["remaining_principal"])==100000
+    assert len(cf_body["entries"])==4 # 1 inflow + 2 verified payouts + 1 cancelled payout
+    assert any(e["state"]=="cancelled" and not e["counts_in_balance"] for e in cf_body["entries"])
+    assert all(e["journal_entry_no"] for e in cf_body["entries"] if e["state"]=="verified")
     overview=c.get(BASE+"/cooperation-overview")
     assert overview.status_code==200,overview.text
     summary_row=next(x for x in overview.json()["projects"] if x["id"]==pid)

@@ -406,7 +406,7 @@ export function ApprovalsAndClosePage({ currentUser, onNotify }: LedgerPageProps
             </div>
 
             {!closeCheck ? (
-              <div style={{ padding: 20, textAlign: "center", color: "var(--text-muted)", fontSize: 12.5 }}>
+              <div style={{ padding: 20, textAlign: "center", color: "var(--text-muted)", fontSize: 12 }}>
                 请先在「科目体系与期间」为当前主体开启会计期间
               </div>
             ) : (
@@ -1335,7 +1335,7 @@ export function SubledgerPage({ onNotify }: LedgerPageProps) {
               onChange={(e) => setMemo(e.target.value)}
             />
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <label style={{ fontSize: 12.5, display: "flex", alignItems: "center", gap: 5 }}>
+              <label style={{ fontSize: 12, display: "flex", alignItems: "center", gap: 5 }}>
                 <input type="checkbox" checked={autoPostJe} onChange={(e) => setAutoPostJe(e.target.checked)} />
                 联动建账凭证
               </label>
@@ -1678,7 +1678,7 @@ export function AccountsAndPeriodsPage({ onNotify, onNavigate }: LedgerPageProps
               onChange={(e) => setNewYm(e.target.value)}
               required
             />
-            <label style={{ fontSize: 12.5, display: "flex", alignItems: "center", gap: 4 }}>
+            <label style={{ fontSize: 12, display: "flex", alignItems: "center", gap: 4 }}>
               <input type="checkbox" checked={isOpening} onChange={(e) => setIsOpening(e.target.checked)} />
               起账期初期间
             </label>

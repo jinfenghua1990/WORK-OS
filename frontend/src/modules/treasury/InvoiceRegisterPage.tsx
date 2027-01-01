@@ -618,7 +618,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
         const pageSelected=data.items.filter(r=>selectedIds.includes(r.id));
         const totals=invoiceTotals(selectedInvoices);
         const fmt=(n:number)=>n.toLocaleString("zh-CN",{minimumFractionDigits:2,maximumFractionDigits:2});
-        return <div style={{marginTop:8,padding:"6px 12px",background:"#eff6ff",border:"1px solid #bfdbfe",borderRadius:6,display:"flex",alignItems:"center",gap:8,flexWrap:"wrap",fontSize:12.5}}>
+        return <div style={{marginTop:8,padding:"6px 12px",background:"#eff6ff",border:"1px solid #bfdbfe",borderRadius:6,display:"flex",alignItems:"center",gap:8,flexWrap:"wrap",fontSize:12}}>
           <span style={{fontWeight:600,color:"var(--brand-primary)"}}>
             已选 {selectedIds.length} 张{pageSelected.length!==selectedIds.length?`（本页匹配 ${pageSelected.length} 张）`:""}
           </span>

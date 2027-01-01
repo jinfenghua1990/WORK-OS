@@ -41,14 +41,14 @@ export function FinanceLinkCell({kind,id,links,state,canWrite,onUpdated,bankExpe
   return <>
     <Space direction="vertical" size={2}>
       <Tag color={color(state)}>{label[state]??state}</Tag>
-      {kind==="expense"&&bankExpense?<Table<Link> size="small" rowKey="id" pagination={false} dataSource={links} locale={{emptyText:"尚未匹配银行付款"}} onRow={l=>l.bank_tx_id&&l.state==="verified"?detailRow(()=>setBank(l.bank_tx_id!)):{}}
-        columns={[{title:"付款日期",dataIndex:"date"},{title:"银行流水",dataIndex:"reference"},{title:"往来方",dataIndex:"counterparty"},{title:"付款金额",render:(_,l)=>l.amount+" "+(l.currency??"")},{title:"核对状态",render:(_,l)=><><Tag color={color(l.state)}>{label[l.state]??l.state}</Tag>{l.inherited_payment&&<Tag>复用项目付款</Tag>}</>},{title:"操作",render:(_,l)=><Space>{l.bank_tx_id&&l.state==="verified"&&<Button type="link" size="small" onClick={()=>setBank(l.bank_tx_id!)}>预览</Button>}{canWrite&&!l.inherited_payment&&<Button type="link" size="small" onClick={()=>{setRelease(l);setReason("");setError("");setOpen(true)}}>解除关联</Button>}</Space>}]}/>:links.map(l=><div key={l.id} {...(l.bank_tx_id&&["verified","reimbursed"].includes(l.state)?detailRow(()=>setBank(l.bank_tx_id!)):{})}>
+      {kind==="expense"&&bankExpense?<Table<Link> size="small" rowKey="id" pagination={false} dataSource={links} locale={{emptyText:"尚未匹配银行付款"}} onRow={l=>l.bank_tx_id&&(l.state==="verified"||!l.inherited_payment)?detailRow(()=>setBank(l.bank_tx_id!)):{}}
+        columns={[{title:"付款日期",dataIndex:"date"},{title:"银行流水",dataIndex:"reference"},{title:"往来方",dataIndex:"counterparty"},{title:"付款金额",render:(_,l)=>l.amount+" "+(l.currency??"")},{title:"核对状态",render:(_,l)=><><Tag color={color(l.state)}>{label[l.state]??l.state}</Tag>{l.inherited_payment&&<Tag>复用项目付款</Tag>}</>},{title:"操作",render:(_,l)=><Space>{l.bank_tx_id&&(l.state==="verified"||!l.inherited_payment)&&<Button type="link" size="small" onClick={()=>setBank(l.bank_tx_id!)}>预览</Button>}{canWrite&&!l.inherited_payment&&<Button type="link" size="small" onClick={()=>{setRelease(l);setReason("");setError("");setOpen(true)}}>解除关联</Button>}</Space>}]}/>:links.map(l=><div key={l.id} {...(l.bank_tx_id&&(["verified","reimbursed"].includes(l.state)||!l.inherited_payment)?detailRow(()=>setBank(l.bank_tx_id!)):{})}>
         <span>{l.reference??"来源 #"+l.source_id} · {l.amount} {l.currency}</span>
         <Tag color={color(l.state)}>{label[l.state]??l.state}</Tag>
         {l.accounts?.length?<div>{accounts(l.accounts)}</div>:null}
         {l.invoice_no&&<div>取得发票 {l.invoice_no} · {l.employee_name}</div>}
         {l.bank_reference&&<div>付款流水 {l.bank_reference}</div>}{l.bank_batch&&<Tag>批量或分次报销</Tag>}{l.inherited_payment&&<Tag>复用项目付款</Tag>}
-        {l.bank_tx_id&&["verified","reimbursed"].includes(l.state)&&<Button type="link" size="small" onClick={()=>setBank(l.bank_tx_id!)}>查看流水</Button>}
+        {l.bank_tx_id&&(["verified","reimbursed"].includes(l.state)||!l.inherited_payment)&&<Button type="link" size="small" onClick={()=>setBank(l.bank_tx_id!)}>查看流水</Button>}
       {canWrite&&!l.inherited_payment&&<Button type="link" size="small" onClick={()=>{setRelease(l);setReason("");setError("");setOpen(true)}}>解除关联</Button>}
       </div>)}
       {canWrite&&canMatch&&(kind==="funding"||kind==="expense"&&bankExpense||!links.length)&&<Button size="small" onClick={()=>{setRelease(null);setReason("");setOpen(true);void load()}}>匹配{expenseAdvance?"财务报销明细":"银行流水"}</Button>}

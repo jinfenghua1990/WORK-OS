@@ -2804,10 +2804,10 @@ def register_invoice_expense(project_id: int, claim_id: int, payload: InvoiceExp
         link.payer_type, link.payer_user_id, link.reimbursement_intent)
     amount = to_money(claim["net"] + claim["tax"], "发票含税金额")
     description = (f"发票 {invoice.invoice_no} · {invoice.counterparty_name or '往来单位未填写'}")[:300]
-    session = check_session(db, project.id, payload.session_id)
+    session_id = check_session(db, project.id, payload.session_id)
     expense = ExhibitionExpense(project_id=project.id, entity_id=project.entity_id,
         business_line_id=project.business_line_id, contract_id=contract_id, category=payload.category,
-        session_id=session.id if session else None, amount=amount, incurred_on=invoice.issue_date, description=description,
+        session_id=session_id, amount=amount, incurred_on=invoice.issue_date, description=description,
         payer_type=link.payer_type, payer_user_id=link.payer_user_id, reimbursement_status=payer_status,
         note=f"由已领取发票 {invoice.invoice_no} 登记；未生成凭证或银行流水", created_by=user.id)
     db.add(expense)
@@ -3277,6 +3277,14 @@ def cooperation_summary(project_id:int,db:Session=Depends(get_db),user:CurrentUs
     project=get_project(db,project_id)
     ensure_view(db,user,project)
     return funding_close.summary(db,project)
+
+
+@router.get("/projects/{project_id}/funding-cashflow")
+def cooperation_cashflow(project_id:int,funding_id:int|None=Query(default=None,gt=0),
+        db:Session=Depends(get_db),user:CurrentUser=Depends(get_current_user)):
+    project=get_project(db,project_id)
+    ensure_view(db,user,project)
+    return funding_close.cashflow(db,project,funding_id=funding_id)
 
 
 @router.post("/fundings/{funding_id}/bind-party")

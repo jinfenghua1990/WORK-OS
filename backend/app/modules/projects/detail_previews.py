@@ -85,10 +85,18 @@ def bank(db,user,kind,target_id,bank_id,storage=None):
         from .router import ensure_view
         target,project=fin.target_record(db,kind,target_id)
         ensure_view(db,user,project)
-    # Include only an effective whole bank reference, not a guessed batch refund.
+    # Include direct bank links (even if flagged invalid for finance review) and
+    # verified 1:1 reimbursement bank links, never a guessed batch refund.
     data=fin.enrich(db,kind,target,project,{})
     links=data["finance_links"]
-    if not any(link.get("bank_tx_id")==bank_id and link["state"] in {"verified","reimbursed"} for link in links):
+    if not any(
+        link.get("bank_tx_id")==bank_id
+        and (
+            link["state"] in {"verified","reimbursed"}
+            or (not link.get("inherited_payment") and link.get("source_id")==bank_id)
+        )
+        for link in links
+    ):
         fail()
     tx=db.get(BankTransaction,bank_id)
     entity_id=target.entity_id if kind=="expense" else project.entity_id

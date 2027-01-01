@@ -132,6 +132,298 @@ def summary(db,project, fundings=None):
         "issues":issues,"fundings":records}
 
 
+CATEGORY_LABELS = {
+    "funding_inflow": "出资到账（银行核对）",
+    "manual_receipt": "历史手工到账（非核对）",
+    "principal_return": "投入本金退回",
+    "profit_distribution": "利润分配支出",
+}
+
+STATE_LABELS = {
+    "verified": "银行已核对",
+    "unmatched": "待核对付款",
+    "invalid": "来源需复核",
+    "cancelled": "已取消",
+    "manual_unverified": "手工登记（非核对）",
+}
+
+
+def cashflow(db, project: ExhibitionProject, funding_id: int | None = None) -> dict:
+    """Read-only chronological investor funding inflow/outflow ledger for one project.
+
+    Never creates or modifies accounting entries or bank transactions. Only verified
+    bank links affect running principal and net cash balances; manual receipts,
+    pending payout plans, cancelled plans, and invalid links are explicitly separated.
+    """
+    from .router import funding_rows
+
+    all_records = funding_rows(db, project.id)
+    if funding_id is not None and not any(r["id"] == funding_id for r in all_records):
+        fin.fail("FUNDING_NOT_FOUND", "投入资金记录不存在", 404)
+
+    base_summary = summary(db, project, fundings=all_records)
+    investors: list[dict] = []
+    raw_entries: list[dict] = []
+
+    for r in all_records:
+        fid = r["id"]
+        inv_name = r["investor_name"]
+        party_id = r.get("investor_party_id")
+        party_name = r.get("investor_party_name")
+        committed = Decimal(r["committed_amount"])
+        verified_in = Decimal(r["verified_amount"])
+        manual_in = Decimal(r.get("received_amount") or "0")
+        pr_planned = Decimal(r["principal_return_planned"])
+        pr_verified = Decimal(r["principal_return_verified"])
+        pd_planned = Decimal(r["profit_distribution_planned"])
+        pd_verified = Decimal(r["profit_distribution_verified"])
+        verified_out = pr_verified + pd_verified
+        net_cash = verified_in - verified_out
+
+        inflow_links = r.get("finance_links") or []
+        payouts = r.get("payouts") or []
+        manual_receipts = r.get("receipts") or []
+
+        investors.append({
+            "funding_id": fid,
+            "investor_name": inv_name,
+            "investor_party_id": party_id,
+            "investor_party_name": party_name,
+            "share_note": r.get("share_note") or "",
+            "note": r.get("note") or "",
+            "committed_amount": str(committed),
+            "arrival_status": r.get("arrival_status") or ("verified" if verified_in >= committed and committed > ZERO else "unmatched"),
+            "finance_state": r.get("finance_state") or "unmatched",
+            "verified_inflow": str(verified_in),
+            "verified_outstanding": str(r["verified_outstanding"]),
+            "manual_receipt_amount": str(manual_in),
+            "principal_return_planned": str(pr_planned),
+            "principal_return_verified": str(pr_verified),
+            "remaining_principal": str(r["remaining_principal"]),
+            "profit_distribution_planned": str(pd_planned),
+            "profit_distribution_verified": str(pd_verified),
+            "verified_outflow": str(verified_out),
+            "verified_net_cash": str(net_cash),
+            "payout_pending_count": r["payout_pending_count"],
+            "inflow_count": len(inflow_links),
+            "manual_receipt_count": len(manual_receipts),
+            "outflow_count": sum(1 for p in payouts if not p.get("cancelled_at")),
+            "editable": len(inflow_links) == 0 and len(payouts) == 0,
+        })
+
+        for link in inflow_links:
+            amt = Decimal(link.get("amount") or "0")
+            state = link.get("state") or "invalid"
+            is_verified = state == "verified"
+            tx_date = link.get("date") or ""
+            raw_entries.append({
+                "entry_key": f"inflow-link-{link['id']}",
+                "_sort": (tx_date or "9999-12-31", 0, int(link["id"])),
+                "funding_id": fid,
+                "investor_name": inv_name,
+                "investor_party_id": party_id,
+                "investor_party_name": party_name,
+                "payout_id": None,
+                "finance_link_id": link["id"],
+                "direction": "in",
+                "category": "funding_inflow",
+                "category_label": CATEGORY_LABELS["funding_inflow"],
+                "occurred_on": tx_date or None,
+                "planned_on": None,
+                "tx_date": tx_date or None,
+                "currency": link.get("currency") or project.budget_currency,
+                "inflow_amount": str(amt),
+                "outflow_amount": "0.0000",
+                "_verified_in": amt if is_verified else ZERO,
+                "_verified_pr_out": ZERO,
+                "_verified_pd_out": ZERO,
+                "state": state if state in STATE_LABELS else "invalid",
+                "state_label": STATE_LABELS.get(state, STATE_LABELS["invalid"]),
+                "counts_in_balance": is_verified,
+                "bank_tx_id": link.get("bank_tx_id"),
+                "bank_reference": link.get("reference"),
+                "bank_account_name": link.get("bank_account_name"),
+                "counterparty": link.get("counterparty"),
+                "accounts": link.get("accounts") or [],
+                "journal_entry_id": link.get("journal_entry_id"),
+                "journal_entry_no": link.get("journal_entry_no"),
+                "journal_period_ym": link.get("journal_period_ym"),
+                "preview_kind": "funding" if link.get("bank_tx_id") else None,
+                "preview_target_id": fid if link.get("bank_tx_id") else None,
+                "note": link.get("reason") or "",
+            })
+
+        for rec in manual_receipts:
+            amt = Decimal(str(rec.get("amount") or "0"))
+            rec_date = str(rec.get("received_on") or "")[:10]
+            raw_entries.append({
+                "entry_key": f"manual-receipt-{rec['id']}",
+                "_sort": (rec_date or "9999-12-31", 1, int(rec["id"])),
+                "funding_id": fid,
+                "investor_name": inv_name,
+                "investor_party_id": party_id,
+                "investor_party_name": party_name,
+                "payout_id": None,
+                "finance_link_id": None,
+                "direction": "in",
+                "category": "manual_receipt",
+                "category_label": CATEGORY_LABELS["manual_receipt"],
+                "occurred_on": rec_date or None,
+                "planned_on": None,
+                "tx_date": None,
+                "currency": project.budget_currency,
+                "inflow_amount": str(amt),
+                "outflow_amount": "0.0000",
+                "_verified_in": ZERO,
+                "_verified_pr_out": ZERO,
+                "_verified_pd_out": ZERO,
+                "state": "manual_unverified",
+                "state_label": STATE_LABELS["manual_unverified"],
+                "counts_in_balance": False,
+                "bank_tx_id": None,
+                "bank_reference": None,
+                "bank_account_name": rec.get("account_name") or None,
+                "counterparty": inv_name,
+                "accounts": [],
+                "journal_entry_id": None,
+                "journal_entry_no": None,
+                "journal_period_ym": None,
+                "preview_kind": None,
+                "preview_target_id": None,
+                "note": rec.get("note") or "历史手工到账登记，不计入财务已核对资金",
+            })
+
+        for p in payouts:
+            pid_out = int(p["id"])
+            kind = str(p["kind"])
+            planned_amt = Decimal(str(p["amount"]))
+            planned_date = str(p.get("planned_on") or "")[:10]
+            p_links = p.get("finance_links") or []
+            primary_link = p_links[0] if p_links else None
+            state = "cancelled" if p.get("cancelled_at") else str(p.get("finance_state") or "unmatched")
+            if state not in STATE_LABELS:
+                state = "invalid"
+            is_verified = state == "verified"
+            tx_date = (primary_link.get("date") if primary_link else None) or None
+            effective_date = tx_date or planned_date
+            verified_amt = Decimal(str(p.get("verified_amount") or "0")) if is_verified else ZERO
+            display_out = verified_amt if is_verified else planned_amt
+            note_text = p.get("reason") or ""
+            if p.get("cancel_reason"):
+                note_text = f"{note_text}（取消原因：{p['cancel_reason']}）" if note_text else f"取消原因：{p['cancel_reason']}"
+            raw_entries.append({
+                "entry_key": f"payout-{pid_out}",
+                "_sort": (effective_date or "9999-12-31", 2, pid_out),
+                "funding_id": fid,
+                "investor_name": inv_name,
+                "investor_party_id": party_id,
+                "investor_party_name": party_name,
+                "payout_id": pid_out,
+                "finance_link_id": primary_link["id"] if primary_link else None,
+                "direction": "out",
+                "category": kind,
+                "category_label": CATEGORY_LABELS.get(kind, kind),
+                "occurred_on": effective_date or None,
+                "planned_on": planned_date or None,
+                "tx_date": tx_date,
+                "currency": (primary_link.get("currency") if primary_link else None) or project.budget_currency,
+                "inflow_amount": "0.0000",
+                "outflow_amount": str(display_out),
+                "planned_amount": str(planned_amt),
+                "_verified_in": ZERO,
+                "_verified_pr_out": verified_amt if (is_verified and kind == "principal_return") else ZERO,
+                "_verified_pd_out": verified_amt if (is_verified and kind == "profit_distribution") else ZERO,
+                "state": state,
+                "state_label": STATE_LABELS[state],
+                "counts_in_balance": is_verified,
+                "bank_tx_id": primary_link.get("bank_tx_id") if primary_link else None,
+                "bank_reference": primary_link.get("reference") if primary_link else None,
+                "bank_account_name": primary_link.get("bank_account_name") if primary_link else None,
+                "counterparty": primary_link.get("counterparty") if primary_link else party_name,
+                "accounts": (primary_link.get("accounts") if primary_link else None) or [],
+                "journal_entry_id": primary_link.get("journal_entry_id") if primary_link else None,
+                "journal_entry_no": primary_link.get("journal_entry_no") if primary_link else None,
+                "journal_period_ym": primary_link.get("journal_period_ym") if primary_link else None,
+                "preview_kind": "payout" if (primary_link and primary_link.get("bank_tx_id")) else None,
+                "preview_target_id": pid_out if (primary_link and primary_link.get("bank_tx_id")) else None,
+                "note": note_text,
+            })
+
+    # Sort chronologically across the entire project so both per-investor and
+    # project-wide running verified balances are exact and reproducible.
+    raw_entries.sort(key=lambda item: item["_sort"])
+    running_project_net = ZERO
+    inv_principal: dict[int, Decimal] = {}
+    inv_net: dict[int, Decimal] = {}
+    entries: list[dict] = []
+
+    for item in raw_entries:
+        fid = item["funding_id"]
+        v_in = item.pop("_verified_in")
+        v_pr = item.pop("_verified_pr_out")
+        v_pd = item.pop("_verified_pd_out")
+        item.pop("_sort")
+        inv_principal[fid] = inv_principal.get(fid, ZERO) + v_in - v_pr
+        inv_net[fid] = inv_net.get(fid, ZERO) + v_in - v_pr - v_pd
+        running_project_net += v_in - v_pr - v_pd
+        item["verified_inflow_delta"] = str(v_in)
+        item["verified_outflow_delta"] = str(v_pr + v_pd)
+        item["investor_running_principal"] = str(inv_principal[fid])
+        item["investor_running_net_cash"] = str(inv_net[fid])
+        item["project_running_net_cash"] = str(running_project_net)
+        if funding_id is None or fid == funding_id:
+            entries.append(item)
+
+    scoped_investors = [i for i in investors if funding_id is None or i["funding_id"] == funding_id]
+    sum_dec = lambda key: sum((Decimal(i[key]) for i in scoped_investors), ZERO)
+    verified_in_total = sum_dec("verified_inflow")
+    pr_verified_total = sum_dec("principal_return_verified")
+    pd_verified_total = sum_dec("profit_distribution_verified")
+    pr_planned_total = sum_dec("principal_return_planned")
+    pd_planned_total = sum_dec("profit_distribution_planned")
+    verified_out_total = pr_verified_total + pd_verified_total
+    pending_out_total = max(pr_planned_total - pr_verified_total, ZERO) + max(pd_planned_total - pd_verified_total, ZERO)
+
+    return {
+        "project": {
+            "id": project.id,
+            "project_no": project.project_no,
+            "name": project.name,
+            "entity_id": project.entity_id,
+            "status": project.status,
+            "currency": project.budget_currency,
+        },
+        "filter_funding_id": funding_id,
+        "totals": {
+            "investor_count": len(scoped_investors),
+            "committed_amount": str(sum_dec("committed_amount")),
+            "verified_inflow": str(verified_in_total),
+            "verified_outstanding": str(sum_dec("verified_outstanding")),
+            "manual_receipt_amount": str(sum_dec("manual_receipt_amount")),
+            "principal_return_planned": str(pr_planned_total),
+            "principal_return_verified": str(pr_verified_total),
+            "remaining_principal": str(sum_dec("remaining_principal")),
+            "profit_distribution_planned": str(pd_planned_total),
+            "profit_distribution_verified": str(pd_verified_total),
+            "verified_outflow": str(verified_out_total),
+            "planned_pending_outflow": str(pending_out_total),
+            "verified_net_cash": str(verified_in_total - verified_out_total),
+            "accounting_currency": base_summary["accounting_currency"],
+            "accounting_profit": base_summary["accounting_profit"],
+            "profit_limit": base_summary["profit_limit"],
+            "unallocated_profit_limit": base_summary["unallocated_profit_limit"],
+            "entry_count": len(entries),
+            "verified_entry_count": sum(1 for e in entries if e["state"] == "verified"),
+            "pending_entry_count": sum(1 for e in entries if e["state"] == "unmatched"),
+            "review_entry_count": sum(1 for e in entries if e["state"] == "invalid"),
+            "manual_entry_count": sum(1 for e in entries if e["state"] == "manual_unverified"),
+        },
+        "issues": base_summary["issues"],
+        "investors": investors,
+        "entries": entries,
+    }
+
+
 def bind_party(db,user,funding_id,payload):
     from .router import audit, as_dict
     fin.require_finance(user)

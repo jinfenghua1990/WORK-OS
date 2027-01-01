@@ -279,7 +279,7 @@ export function BatchDetail({id,canReview,canProcess,onNotify,onChange}: {
                 }}
               >
                 <div>
-                  <div style={{ fontWeight: 600, fontSize: 13.5, color: "var(--text-primary)" }}>
+                  <div style={{ fontWeight: 600, fontSize: 13, color: "var(--text-primary)" }}>
                     {!isBusiness ? "原件解析记录" :
                      currentBatch.status === "rejected" ? "已驳回 · " + (currentBatch.rejected_reason || "请核对原件") :
                      ["uploaded","mapped","confirmed"].includes(currentBatch.status) ? statusLabels[currentBatch.status] :
@@ -293,7 +293,7 @@ export function BatchDetail({id,canReview,canProcess,onNotify,onChange}: {
                             ? `自动加工完成：有效新增 ${effectiveNew} 条，另有 ${unackedWarnings} 条财务预警待复核`
                             : `自动加工通过：有效新增 ${effectiveNew} 条（自动去重跳过 ${dedupSkipped} 条），可一键确认入库`}
                   </div>
-                  <div style={{ fontSize: 12.5, color: "var(--text-secondary)", marginTop: 3 }}>
+                  <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 3 }}>
                     {outcomeNote ||
                       `原件：${detail.evidence_file.original_filename} · 共 ${currentBatch.total_rows} 行 · 有效金额 ${String(summary.total_amount ?? "0")}`}
                   </div>
@@ -419,7 +419,7 @@ export function BatchDetail({id,canReview,canProcess,onNotify,onChange}: {
                           <td className="mono" style={{ color: "var(--text-muted)" }}>
                             待映射
                           </td>
-                          <td className="mono" colSpan={3} style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                          <td className="mono" colSpan={3} style={{ fontSize: 12, color: "var(--text-secondary)" }}>
                             尚未映射；请查看原件核对内容
                           </td>
                         </tr>
@@ -431,7 +431,7 @@ export function BatchDetail({id,canReview,canProcess,onNotify,onChange}: {
                           <tr key={sr.id} style={isDedup ? { opacity: 0.72 } : undefined}>
                             <td className="mono">#{sr.row_number}</td>
                             <td className="mono">{sr.source_key || "—"}</td>
-                            <td className="mono" style={{ fontSize: 11.5, maxWidth: 420, wordBreak: "break-all" }}>
+                            <td className="mono" style={{ fontSize: 12, maxWidth: 420, wordBreak: "break-all" }}>
                               {[sr.normalized_data?.biz_date, sr.normalized_data?.direction, sr.normalized_data?.amount_normalized ?? sr.normalized_data?.amount, sr.normalized_data?.currency, sr.normalized_data?.counterparty].filter(v => v !== undefined && v !== null && v !== "").map(String).join(" · ") || "—"}
                             </td>
                             <td>
