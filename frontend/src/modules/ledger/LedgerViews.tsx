@@ -11,7 +11,7 @@ import {
   SafetyCertificateOutlined,
   SwapOutlined,
 } from "@ant-design/icons";
-import { Button, Descriptions, Modal, Space, Table, Tag } from "antd";
+import { Button, Descriptions, Input, Modal, Space, Table, Tag } from "antd";
 import { SplitDetailLayout } from "../../shared/components/SplitDetailLayout";
 import { FilterPresetsBar } from "../../shared/components/FilterPresetsBar";
 import { useRowArrowNav } from "../../shared/hooks/useRowArrowNav";
@@ -1081,19 +1081,41 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
                           <button
                             className="btn btn-sm"
                             disabled={busy}
-                            onClick={async () => {
-                              setBusy(true);
-                              try {
-                                const reason = window.prompt(`确认冲销凭证 ${je.entry_no}？关联核销将同步撤回。请输入冲销原因`)?.trim();
-                                if (!reason) return;
-                                const rev = await l2Api.reverseJournal(je.id, je.entry_date, reason);
-                                onNotify(`已生成红冲凭证 ${rev.entry_no}，原凭证已标记为已红冲`);
-                                if (entityId) await loadLedger(entityId, periodFilter);
-                              } catch (err) {
-                                onNotify(err instanceof Error ? err.message : "红冲失败");
-                              } finally {
-                                setBusy(false);
-                              }
+                            onClick={() => {
+                              let draftReason = "";
+                              Modal.confirm({
+                                title: `确认红字冲销凭证 ${je.entry_no}？`,
+                                okText: "确认冲销",
+                                cancelText: "取消",
+                                okButtonProps: { danger: true },
+                                content: (
+                                  <div style={{ marginTop: 8 }}>
+                                    <p style={{ marginBottom: 8 }}>关联核销将同步撤回，请填写冲销原因：</p>
+                                    <Input
+                                      autoFocus
+                                      placeholder="请输入冲销原因"
+                                      onChange={(e) => { draftReason = e.target.value; }}
+                                    />
+                                  </div>
+                                ),
+                                onOk: async () => {
+                                  const reason = draftReason.trim();
+                                  if (!reason) {
+                                    onNotify("请填写红字冲销原因");
+                                    return Promise.reject();
+                                  }
+                                  setBusy(true);
+                                  try {
+                                    const rev = await l2Api.reverseJournal(je.id, je.entry_date, reason);
+                                    onNotify(`已生成红冲凭证 ${rev.entry_no}，原凭证已标记为已红冲`);
+                                    if (entityId) await loadLedger(entityId, periodFilter);
+                                  } catch (err) {
+                                    onNotify(err instanceof Error ? err.message : "红冲失败");
+                                  } finally {
+                                    setBusy(false);
+                                  }
+                                },
+                              });
                             }}
                           >
                             <RollbackOutlined /> 红字冲销

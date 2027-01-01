@@ -1,4 +1,5 @@
 import {cashFlowTotals,ledgerStatus,uniqueHistoricalAccount} from "./simpleLedger";
+import { formatCents, sumCents } from "../../shared/utils/money";
 import {AccountChoice} from "./AccountChoice";
 import { FileUploadButton } from "../../shared/components/FileUpload";
 import { SplitDetailLayout } from "../../shared/components/SplitDetailLayout";
@@ -1311,14 +1312,33 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
             </span>
             {(() => {
               const sel = txs.filter((t) => selectedIds.includes(t.id));
-              const sumIn = sel.filter((t) => t.direction === "in").reduce((acc, t) => acc + Number(t.amount || 0), 0);
-              const sumOut = sel.filter((t) => t.direction === "out").reduce((acc, t) => acc + Number(t.amount || 0), 0);
-              const net = sumIn - sumOut;
+              const currencies = Array.from(new Set(sel.map((t) => (t.currency_code || "CNY").toUpperCase())));
+              if (currencies.length > 1) {
+                return (
+                  <Space size={6} wrap>
+                    {currencies.map((ccy) => {
+                      const rows = sel.filter((t) => (t.currency_code || "CNY").toUpperCase() === ccy);
+                      const inCents = sumCents(rows.filter((t) => t.direction === "in").map((t) => t.amount));
+                      const outCents = sumCents(rows.filter((t) => t.direction === "out").map((t) => t.amount));
+                      const netCents = inCents - outCents;
+                      return (
+                        <Tag key={ccy} color={netCents >= 0n ? "blue" : "orange"} style={{ marginInlineEnd: 0, fontVariantNumeric: "tabular-nums" }}>
+                          {ccy} 净额 {netCents >= 0n ? "+" : ""}{formatCents(netCents)}
+                        </Tag>
+                      );
+                    })}
+                  </Space>
+                );
+              }
+              const ccySymbol = (currencies[0] || "CNY") === "CNY" ? "¥" : `${currencies[0]} `;
+              const sumInCents = sumCents(sel.filter((t) => t.direction === "in").map((t) => t.amount));
+              const sumOutCents = sumCents(sel.filter((t) => t.direction === "out").map((t) => t.amount));
+              const netCents = sumInCents - sumOutCents;
               return (
-                <Space size={6} wrap>
-                  <Tag color="green" style={{ marginInlineEnd: 0 }}>转入 +¥{formatAmount(sumIn.toFixed(2))}</Tag>
-                  <Tag color="red" style={{ marginInlineEnd: 0 }}>转出 -¥{formatAmount(sumOut.toFixed(2))}</Tag>
-                  <Tag color={net >= 0 ? "blue" : "orange"} style={{ marginInlineEnd: 0 }}>净额 {net >= 0 ? "+" : ""}¥{formatAmount(net.toFixed(2))}</Tag>
+                <Space size={6} wrap style={{ fontVariantNumeric: "tabular-nums" }}>
+                  <Tag color="green" style={{ marginInlineEnd: 0 }}>转入 +{ccySymbol}{formatCents(sumInCents)}</Tag>
+                  <Tag color="red" style={{ marginInlineEnd: 0 }}>转出 -{ccySymbol}{formatCents(sumOutCents)}</Tag>
+                  <Tag color={netCents >= 0n ? "blue" : "orange"} style={{ marginInlineEnd: 0 }}>净额 {netCents >= 0n ? "+" : ""}{ccySymbol}{formatCents(netCents)}</Tag>
                 </Space>
               );
             })()}

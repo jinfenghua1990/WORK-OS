@@ -16,6 +16,7 @@ import {
 import { Modal } from "antd";
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { localTodayISO } from "../../shared/utils/date";
+import { formatCents, sumCents } from "../../shared/utils/money";
 import {
   l1Api,
   type BusinessLineItem,
@@ -1008,7 +1009,7 @@ export function TaxReconciliationPage({ onNotify, onNavigate }: TreasuryPageProp
   };
 
   const totalOpenPool = useMemo(
-    () => cohorts.reduce((acc, c) => acc + Number(c.remaining_amount || 0), 0).toFixed(2),
+    () => formatCents(sumCents(cohorts.map((c) => c.remaining_amount)), { grouped: false }),
     [cohorts],
   );
 

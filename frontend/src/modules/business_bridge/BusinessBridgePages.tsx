@@ -16,6 +16,7 @@ import { useLockedTableHeight } from "../../shared/hooks/useLockedTableHeight";
 import { CoffeeInvoiceReceiptModal } from "./CoffeeInvoiceReceiptModal";
 import { BalanceStatusBadge } from "../../shared/components/BalanceStatusBadge";
 import { centsOf } from "../coffee/purchaseInvoiceAllocation";
+import { centsToNumber, formatCents, sumCents } from "../../shared/utils/money";
 
 const base="/api/v1/business-bridge";
 const get=<T,>(path:string)=>apiFetch<T>(base+path);
@@ -410,7 +411,8 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
         try{setFace({row,data:await l3Api.invoiceFacePreview(row.invoice_id),loading:false,error:""})}
         catch(e){setFace({row,data:null,loading:false,error:e instanceof Error?e.message:"无法读取发票原件"})}
     }
-    const claimedNet=items.filter(r=>r.claim_status==="claimed").reduce((s,r)=>s+Number(r.net),0);
+    const claimedNetCents=sumCents(items.filter(r=>r.claim_status==="claimed").map(r=>r.net));
+    const pickedNetCents=sumCents(picked.map(r=>r.net));
     const pool=<>
         <Space className="wos-invoice-claim-toolbar" style={{marginBottom:6}} wrap>
           {!salesReadOnly&&<><Select value={claimFilter} style={{width:170}} onChange={v=>{setClaimFilter(v);setCursor(0)}}
@@ -419,7 +421,7 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
             <Button disabled={!items.some(r=>r.claim_status==="unclaimed")} onClick={()=>setPick(prev=>Array.from(new Set([...prev,...items.filter(r=>r.claim_status==="unclaimed").map(r=>r.id)])))}>全选本页</Button>
             {pick.length>0&&<Button onClick={()=>setPick([])}>取消选择</Button>}
           </>}
-          {!coffeeInput&&claimFilter==="claimed"&&<span className="muted">已领取未税合计 {claimedNet.toFixed(2)}</span>}
+          {!coffeeInput&&claimFilter==="claimed"&&<span className="muted" style={{fontVariantNumeric:"tabular-nums"}}>已领取未税合计 {formatCents(claimedNetCents)}</span>}
           {claimFilter==="blocked_red"&&<span className="muted">红票需先关联原蓝票才能领取</span>}
           {coffeeInput?<span className="muted">仅接收会计已分配的取得发票；点击领取选择实际采购订单，可分次核对，红票跟随原蓝票冲减。</span>:<>
           <Select showSearch optionFilterProp="label" style={{width:280}} placeholder="选择领取到的会议 / 项目" value={targetId} onChange={setTargetId}
@@ -427,7 +429,7 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
             notFoundContent={businessCode==="exhibition"&&meetings.length===0?<span>暂无会议项目，请先新建会议 <a href="/projects/exhibitions">去新建会议</a></span>:"暂无匹配的会议 / 项目"}/>
           {!busy&&businessCode==="exhibition"&&meetings.length===0&&<span className="muted">暂无会议项目，<a href="/projects/exhibitions">去新建会议</a></span>}
           <Button type="primary" disabled={!targetId||!pick.length} onClick={()=>{setEditingClaim(null);setFailure("");setClaimOpen(true)}}>领取选中到项目</Button>
-          {!!pick.length&&<span className="muted">已选 {pick.length} 张，未税 {picked.reduce((s,r)=>s+Number(r.net),0).toFixed(2)}</span>}
+          {!!pick.length&&<span className="muted" style={{fontVariantNumeric:"tabular-nums"}}>已选 {pick.length} 张，未税 {formatCents(pickedNetCents)}</span>}
           <span className="muted">来源：发票税务的业务归属状态；项目领取只建立业务归属，不生成会计凭证</span></>}</>}
           {salesReadOnly&&<span className="muted">仅查看财务已归属咖啡业务的销项发票（归属金额）；无需领取，不关联或修改销售出库单。</span>}
         </Space>
@@ -525,7 +527,7 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
         }:null}
         allocationIds={pick}
         selectedCount={pick.length}
-        selectedNetSum={picked.reduce((s,r)=>s+Number(r.net),0)}
+        selectedNetSum={centsToNumber(pickedNetCents)}
         onCancel={()=>{setClaimOpen(false);setEditingClaim(null)}}
         onSuccess={async(msg,usedTargetId)=>{
           setClaimOpen(false);setEditingClaim(null);

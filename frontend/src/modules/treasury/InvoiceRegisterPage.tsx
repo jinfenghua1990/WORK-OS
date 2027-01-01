@@ -155,8 +155,16 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
   const [expanded,setExpanded]=useState(false);
   const [fullScreen,setFullScreen]=useState(false);
   const deskGuard=useRef({busy:false,dirty:false});
-  function leaveDesk(){
-    return !deskGuard.current.busy&&(!deskGuard.current.dirty||window.confirm("当前有未保存的选择或预览，确定离开这张发票？"));
+  function guardLeaveDesk(action: () => void){
+    if(deskGuard.current.busy)return;
+    if(!deskGuard.current.dirty){action();return;}
+    Modal.confirm({
+      title:"确认离开当前发票",
+      content:"当前有未保存的选择或预览，确定离开这张发票？",
+      okText:"确认离开",
+      cancelText:"继续编辑",
+      onOk:()=>action(),
+    });
   }
   const [face,setFace] = useState<{row:InvoiceDTO;data:InvoicePreviewDTO|null;loading:boolean;error:string}|null>(null);
   const [traceInvoice,setTraceInvoice] = useState<InvoiceDTO | null>(null);
@@ -216,9 +224,30 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
 
   const [ownerRevision,setOwnerRevision]=useState(0);
   const [savingRow,setSavingRow]=useState<number>();
+  async function confirmClearInvoice(): Promise<boolean> {
+    if (deskGuard.current.busy) return false;
+    if (deskGuard.current.dirty) {
+      const ok = await new Promise<boolean>((resolve) => {
+        Modal.confirm({
+          title: "确认离开当前发票",
+          content: "当前有未保存的选择或预览，确定离开这张发票？",
+          okText: "确认离开",
+          cancelText: "继续编辑",
+          onOk: () => resolve(true),
+          onCancel: () => resolve(false),
+        });
+      });
+      if (!ok) return false;
+    }
+    deskGuard.current = { busy: false, dirty: false };
+    setFullScreen(false);
+    setExpanded(false);
+    setFace(null);
+    return true;
+  }
   async function quickOwner(row:InvoiceDTO,value:number){
     if(batchBusy||savingRow||!canWrite||(!row.legacy_only&&row.business_line_id===value))return;
-    if(face&&(deskGuard.current.busy||deskGuard.current.dirty)&&!clearInvoice())return;
+    if(face&&(deskGuard.current.busy||deskGuard.current.dirty)&&!(await confirmClearInvoice()))return;
     setSavingRow(row.id);
     try{
       await l3Api.updateInvoiceBusinessLine(row.id,value);
@@ -231,7 +260,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
   }
   async function submitBatch(){
     if(!canWrite||batchBusy||savingRow||selectedIds.length===0)return;
-    if(face&&(deskGuard.current.busy||deskGuard.current.dirty)&&!clearInvoice())return;
+    if(face&&(deskGuard.current.busy||deskGuard.current.dirty)&&!(await confirmClearInvoice()))return;
     if(!batchClear&&!batchLineId){
       setBatchError("请选择要批量设置的归属业务线，或改用「批量清除归属」");
       return;
@@ -321,26 +350,33 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
 
   const [focusRequest,setFocusRequest]=useState(0);
   function selectInvoice(row:InvoiceDTO, enlarge=false){
+    const finish=()=>{
+      setFocusRequest(n=>n+1);
+      if(enlarge)setExpanded(true);
+    };
     if(splitRow?.id!==row.id){
-      if(!leaveDesk())return;
-      deskGuard.current={busy:false,dirty:false};
-      setFace({row,data:null,loading:true,error:""});
+      guardLeaveDesk(()=>{
+        deskGuard.current={busy:false,dirty:false};
+        setFace({row,data:null,loading:true,error:""});
+        finish();
+      });
+      return;
     }
-    setFocusRequest(n=>n+1);
-    if(enlarge)setExpanded(true);
+    finish();
   }
   function closeDesk(){
     if(fullScreen){setFullScreen(false);return}
     if(expanded){setExpanded(false);return}
     clearInvoice();
   }
-  function clearInvoice(){
-    if(!leaveDesk())return false;
-    deskGuard.current={busy:false,dirty:false};
-    setFullScreen(false);
-    setExpanded(false);
-    setFace(null);
-    return true;
+  function clearInvoice(onCleared?: () => void){
+    guardLeaveDesk(()=>{
+      deskGuard.current={busy:false,dirty:false};
+      setFullScreen(false);
+      setExpanded(false);
+      setFace(null);
+      onCleared?.();
+    });
   }
 
   // A bank-to-invoice lookup can target an already open tab. Apply that new
@@ -349,12 +385,14 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
     const next = lookup ? JSON.stringify(lookup) : null;
     if (next === previousLookup.current) return;
     previousLookup.current = next;
-    if (!lookup || !clearInvoice()) return;
-    const nextKeyword = typeof lookup.keyword === "string" ? lookup.keyword : "";
-    if (typeof lookup.entityId === "number") setEntityId(lookup.entityId);
-    setKeyword(nextKeyword);
-    setSearch(nextKeyword);
-    setPage(1);
+    if (!lookup) return;
+    clearInvoice(() => {
+      const nextKeyword = typeof lookup.keyword === "string" ? lookup.keyword : "";
+      if (typeof lookup.entityId === "number") setEntityId(lookup.entityId);
+      setKeyword(nextKeyword);
+      setSearch(nextKeyword);
+      setPage(1);
+    });
   }, [lookup?.entityId, lookup?.keyword]);
   const selectedInvoiceId=splitRow?.id;
   useEffect(()=>{
@@ -528,7 +566,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
         <Button onClick={()=>{localStorage.setItem(widthKey+".subject",showSubject?"hide":"show");setShowSubject(!showSubject)}}>{showSubject?"隐藏":"显示"}科目</Button>
         <RegisterColumnSettings columns={rawColumns} onChange={v=>{setRawColumns(v);setColumnOrder(old=>{const raw=new Set(RAW_INVOICE_COLUMNS.map(([,name])=>String(name)));const next=v.map(rawColLabel);let i=0;return old.flatMap(x=>raw.has(x)?(i<next.length?[next[i++]]:[]):[x])})}}
           options={RAW_INVOICE_COLUMNS.map(([value,label])=>({value,label}))} onReset={()=>{setRawColumns(defaults);setColumnOrder([]);setColumnWidths(defaultInvoiceWidths)}}/>
-        <Button onClick={()=>{if(clearInvoice())setReload(n=>n+1)}}>刷新</Button>
+        <Button onClick={()=>clearInvoice(()=>setReload(n=>n+1))}>刷新</Button>
         {isFinanceRead&&<Button onClick={()=>void history()}>导入批次</Button>}<Button onClick={()=>onNavigate(`/evidence/files?category=${direction}`)}>原件中心</Button>
         {direction==="output"&&<Button onClick={()=>onNavigate(buildQuickInvoiceUrl({source:"销项发票台账"}))}>快速开票</Button>}
         {canWrite&&<LemonInvoiceSync entity={entityId} entities={entities} userId={currentUser.id} direction={direction} onNotify={onNotify} onDone={()=>setReload(n=>n+1)}/>}
@@ -538,20 +576,20 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
     <div className="card wos-locked-card" style={{padding:"8px 12px", marginTop:10, flex:"none",overflow:"visible"}}>
       <Space size={[6,6]} wrap align="center">
         {businessLineCode==="exhibition"&&<Tag color="blue" style={{marginInlineEnd:0}}>仅会务业务发票</Tag>}
-        <Select placeholder="全部主体" allowClear style={{width:155}} value={entityId} options={entities.map(e=>({value:e.id,label:e.name}))} onChange={v=>{if(!clearInvoice())return;setEntityId(v);setPage(1)}}/>
-        <Select placeholder="年份" allowClear style={{width:95}} value={year} options={Array.from({length:30},(_,i)=>new Date().getFullYear()+1-i).map(y=>({value:y,label:`${y} 年`}))} onChange={v=>{if(!clearInvoice())return;setYear(v);setPage(1)}}/>
-        <Select placeholder="月份" allowClear style={{width:85}} value={month} options={Array.from({length:12},(_,i)=>({value:i+1,label:`${i+1} 月`}))} onChange={v=>{if(!clearInvoice())return;setMonth(v);setPage(1)}}/>
-        <Select style={{width:110}} value={assignment} options={[{value:"all",label:"全部归属"},{value:"unassigned",label:"未归属"},{value:"recorded",label:"已归属"}]} onChange={v=>{if(!clearInvoice())return;setAssignment(v);setPage(1)}}/>
+        <Select placeholder="全部主体" allowClear style={{width:155}} value={entityId} options={entities.map(e=>({value:e.id,label:e.name}))} onChange={v=>clearInvoice(()=>{setEntityId(v);setPage(1)})}/>
+        <Select placeholder="年份" allowClear style={{width:95}} value={year} options={Array.from({length:30},(_,i)=>new Date().getFullYear()+1-i).map(y=>({value:y,label:`${y} 年`}))} onChange={v=>clearInvoice(()=>{setYear(v);setPage(1)})}/>
+        <Select placeholder="月份" allowClear style={{width:85}} value={month} options={Array.from({length:12},(_,i)=>({value:i+1,label:`${i+1} 月`}))} onChange={v=>clearInvoice(()=>{setMonth(v);setPage(1)})}/>
+        <Select style={{width:110}} value={assignment} options={[{value:"all",label:"全部归属"},{value:"unassigned",label:"未归属"},{value:"recorded",label:"已归属"}]} onChange={v=>clearInvoice(()=>{setAssignment(v);setPage(1)})}/>
         <Input.Search
           allowClear
           value={keyword}
           placeholder="关键词：号码/单位/内容/科目"
           style={{width:220}}
-          onChange={e=>{const v=e.target.value;if(!v&&search&&!clearInvoice())return;setKeyword(v);if(!v){setSearch("");setPage(1)}}}
-          onSearch={v=>{if(!clearInvoice())return;setSearch(v.trim());setPage(1)}}
+          onChange={e=>{const v=e.target.value;if(!v&&search){clearInvoice(()=>{setKeyword(v);setSearch("");setPage(1)});return;}setKeyword(v);if(!v){setSearch("");setPage(1)}}}
+          onSearch={v=>clearInvoice(()=>{setSearch(v.trim());setPage(1)})}
         />
         <Select allowClear placeholder="科目状态" style={{width:125}} value={subjectState}
-          onChange={v=>{if(!clearInvoice())return;setSubjectState(v);setPage(1);setSelectedIds([])}} options={["自动","指定","待确认","关联凭证"].map(value=>({value,label:value}))}/>
+          onChange={v=>clearInvoice(()=>{setSubjectState(v);setPage(1);setSelectedIds([])})} options={["自动","指定","待确认","关联凭证"].map(value=>({value,label:value}))}/>
         {canWrite&&<>
           <Select
             style={{width:150}}
@@ -596,17 +634,18 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
           ];
         })()}
         onApply={(v) => {
-          if(!clearInvoice())return;
-          setEntityId(typeof v.entityId === "number" ? v.entityId : undefined);
-          setYear(typeof v.year === "number" ? v.year : undefined);
-          setMonth(typeof v.month === "number" ? v.month : undefined);
-          setAssignment(typeof v.assignment === "string" && v.assignment ? v.assignment : "all");
-          const kw = typeof v.keyword === "string" ? v.keyword : "";
-          setKeyword(kw);
-          setSearch(kw);
-          setSubjectState(typeof v.subjectState === "string" && v.subjectState ? v.subjectState : undefined);
-          setPage(1);
-          setSelectedIds([]);
+          clearInvoice(() => {
+            setEntityId(typeof v.entityId === "number" ? v.entityId : undefined);
+            setYear(typeof v.year === "number" ? v.year : undefined);
+            setMonth(typeof v.month === "number" ? v.month : undefined);
+            setAssignment(typeof v.assignment === "string" && v.assignment ? v.assignment : "all");
+            const kw = typeof v.keyword === "string" ? v.keyword : "";
+            setKeyword(kw);
+            setSearch(kw);
+            setSubjectState(typeof v.subjectState === "string" && v.subjectState ? v.subjectState : undefined);
+            setPage(1);
+            setSelectedIds([]);
+          });
         }}
       />
       {failure&&<Alert style={{marginTop:10}} showIcon type="error" message="发票加载失败" description={failure} action={<Button size="small" onClick={()=>setReload(n=>n+1)}>重试</Button>}/>}
@@ -647,7 +686,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
           <Tag color={face.row.is_red?"red":"blue"}>{face.row.is_red?"红字发票":"财务加工"}</Tag>
           {direction==="output"&&<InvoiceOrders key={face.row.id} entity={face.row.entity_id} code={face.row.invoice_no}/>}
           {face.row.evidence_file_id&&<a href={`/api/v1/evidence/files/${face.row.evidence_file_id}/download`} target="_blank" rel="noreferrer">下载归档原件</a>}
-            {face.row.import_batch_id&&<Button size="small" onClick={()=>{if(leaveDesk())onNavigate(`/evidence/imports?batch=${face.row.import_batch_id}`)}}>导入批次</Button>}
+            {face.row.import_batch_id&&<Button size="small" onClick={()=>guardLeaveDesk(()=>onNavigate(`/evidence/imports?batch=${face.row.import_batch_id}`))}>导入批次</Button>}
           {([-1,1] as const).map(step=>{
             const pos=data.items.findIndex(x=>x.id===face.row.id);
             const next=pos<0?undefined:data.items[pos+step];
@@ -655,7 +694,7 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
           })}
           {expanded&&<Button size="small" onClick={()=>setFullScreen(v=>!v)}>{fullScreen?"退出全屏":"全屏"}</Button>}
           <Button size="small" type="primary" onClick={()=>{setFullScreen(false);setExpanded(v=>!v)}}>{expanded?"还原分屏":"放大处理"}</Button>
-          <Button size="small" onClick={clearInvoice}>关闭</Button>
+          <Button size="small" onClick={()=>clearInvoice()}>关闭</Button>
         </>}
         detail={face&&<InvoicePreview embedded key={face.row.id} data={face.data} loading={face.loading} error={face.error} close={closeDesk} project=""
           processing={<InvoiceProcessingPanel key={face.row.id+"-"+ownerRevision} unified sellerTaxId={face.data?.extra.seller_tax_id} onNext={(()=>{
@@ -678,11 +717,12 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
         }:undefined}
         pagination={{current:page,pageSize,total:data.total,showSizeChanger:true,pageSizeOptions:pageSizeOptions,showTotal:n=>`共 ${n} 张`}}
         onChange={p=>{
-          if(!clearInvoice())return;
-          const nextSize=p.pageSize??pageSize;
-          if(nextSize!==pageSize)setSizePinned(true);
-          setPage(nextSize!==pageSize?1:p.current??1);
-          setPageSize(nextSize);
+          clearInvoice(()=>{
+            const nextSize=p.pageSize??pageSize;
+            if(nextSize!==pageSize)setSizePinned(true);
+            setPage(nextSize!==pageSize?1:p.current??1);
+            setPageSize(nextSize);
+          });
         }}
         locale={{emptyText:failure?"读取失败":loading?"正在读取":"当前范围暂无发票台账数据"}}
         onRow={r=>({

@@ -488,8 +488,33 @@ export default function PurchaseInvoiceClaimModal({ receipts, onClose, onSaved, 
   async function submit() {
     if (!line || !selectedInvoices.length || !pairs.length || validationError || savingRef.current) return;
     const changes = selectedInvoices.filter(i => i.assignment && pairs.some(p => p.invoice.id === i.id));
-    if (changes.length && !window.confirm("以下发票将整票归属咖啡项目，本次仅按所填金额关联采购单。历史票只补业务关联，原凭证不变。\n" +
-      changes.map(i => i.invoice_no + " · " + i.origin + " → 咖啡项目 ¥" + i.assignment?.total).join("\n"))) return;
+    if (changes.length) {
+      const confirmed = await new Promise<boolean>((resolve) => {
+        Modal.confirm({
+          title: "确认整票归属咖啡项目并关联采购单",
+          width: 560,
+          okText: "确认提交",
+          cancelText: "取消",
+          content: (
+            <div>
+              <p style={{ marginBottom: 8 }}>
+                以下发票将整票归属咖啡项目，本次仅按所填金额关联采购单。历史票只补业务关联，原凭证不变：
+              </p>
+              <ul style={{ margin: 0, paddingLeft: 18, maxHeight: 220, overflowY: "auto" }}>
+                {changes.map((i) => (
+                  <li key={i.id} style={{ fontVariantNumeric: "tabular-nums" }}>
+                    {i.invoice_no} · {i.origin} → 咖啡项目 ¥{i.assignment?.total}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ),
+          onOk: () => resolve(true),
+          onCancel: () => resolve(false),
+        });
+      });
+      if (!confirmed) return;
+    }
     savingRef.current = true;
     setSaving(true);
     setError("");

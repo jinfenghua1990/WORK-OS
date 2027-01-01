@@ -22,6 +22,7 @@ import {
   UserSwitchOutlined,
 } from "@ant-design/icons";
 import { l1Api, type EntityItem, type PartyItem, type UserProfile } from "../../shared/api/l1";
+import { centsToNumber, formatCents, sumCents } from "../../shared/utils/money";
 import { l2Api, type AccountItem } from "../../shared/api/l2";
 import {
   l3Api,
@@ -94,8 +95,12 @@ const linkKindLabel: Record<string, string> = {
   operating_expense: "报销/费用单",
 };
 
+function receiptAmountCents(r: DirectGoodsReceiptDTO): bigint {
+  return sumCents(r.lines.map((l) => l.line_cost_total));
+}
+
 function receiptAmount(r: DirectGoodsReceiptDTO): number {
-  return r.lines.reduce((acc, l) => acc + Number(l.line_cost_total || 0), 0);
+  return centsToNumber(receiptAmountCents(r));
 }
 
 function fmtMoney(n: number): string {
@@ -523,7 +528,7 @@ export default function ReconciliationHubPage({ currentUser, onNotify, onNavigat
       title: "3. 待报销",
       desc: "已到票且公户无直付，归入报销池",
       count: pendingReimburseRows.length,
-      amount: pendingReimburseRows.reduce((s, r) => s + receiptAmount(r), 0),
+      amount: centsToNumber(pendingReimburseRows.reduce((s, r) => s + receiptAmountCents(r), 0n)),
       color: "#2563eb",
       icon: <UserSwitchOutlined />,
     },
@@ -532,7 +537,7 @@ export default function ReconciliationHubPage({ currentUser, onNotify, onNavigat
       title: "4. 报销待打款",
       desc: "个人垫付报销单待审批/公户打款",
       count: reimbursePayingRows.length,
-      amount: reimbursePayingRows.reduce((s, a) => s + Number(a.total_amount || 0), 0),
+      amount: centsToNumber(sumCents(reimbursePayingRows.map((a) => a.total_amount))),
       color: "#7c3aed",
       icon: <AuditOutlined />,
     },
@@ -541,7 +546,7 @@ export default function ReconciliationHubPage({ currentUser, onNotify, onNavigat
       title: "5. 未认领公户支出",
       desc: "公户已付出但尚未分配核销",
       count: unclaimedBankOutRows.length,
-      amount: unclaimedBankOutRows.reduce((s, tx) => s + Number(tx.amount || 0), 0),
+      amount: centsToNumber(sumCents(unclaimedBankOutRows.map((tx) => tx.amount))),
       color: "#0f766e",
       icon: <CheckCircleOutlined />,
     },
@@ -1026,7 +1031,7 @@ export default function ReconciliationHubPage({ currentUser, onNotify, onNavigat
         </div>
         <div style={{ marginBottom: 8, fontWeight: 600 }}>
           自动带入的已关联发票（{reimburseInvoices.length} 张，合计 ¥
-          {fmtMoney(reimburseInvoices.reduce((s, i) => s + Number(i.amount || 0), 0))}）
+          {formatCents(sumCents(reimburseInvoices.map((i) => i.amount)))}）
         </div>
         <Table
           size="small"

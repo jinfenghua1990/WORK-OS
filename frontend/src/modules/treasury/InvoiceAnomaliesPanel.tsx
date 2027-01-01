@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Alert, Button, Card, Col, Input, Row, Select, Space, Statistic, Table, Tabs, Tag, message } from "antd";
+import { Alert, Button, Card, Col, Input, Modal, Row, Select, Space, Statistic, Table, Tabs, Tag, message } from "antd";
 import { apiFetch } from "../../shared/api/client";
 import { l1Api, type EntityItem } from "../../shared/api/l1";
 
@@ -128,14 +128,24 @@ export default function InvoiceAnomaliesPanel({ canWrite }: { canWrite: boolean 
     load();
   }, [load]);
 
-  async function handleLink(row: RedInvoiceRow, candidate?: RedCandidate) {
+  const [manualModal, setManualModal] = useState<{ row: RedInvoiceRow; value: string } | null>(null);
+
+  async function executeLink(row: RedInvoiceRow, number: string, candidate?: RedCandidate) {
     const redId = row.id;
-    const number = candidate?.invoice_no ?? window.prompt("请输入原蓝票号码", row.original_invoice_no ?? "")?.trim();
-    if (!number) return;
     const preview = `红票 ${row.invoice_no}，将冲减蓝票 ${number} 金额 ¥${Math.abs(Number(row.total_amount)).toFixed(2)}`;
     const previous = row.original_invoice_no;
-    const changing = previous && previous !== number;
-    if (!window.confirm(changing ? `${preview}。将替换原蓝票 ${previous}，确认更改？` : preview)) return;
+    const changing = Boolean(previous && previous !== number);
+    const confirmed = await new Promise<boolean>((resolve) => {
+      Modal.confirm({
+        title: changing ? "确认更改关联的原蓝字发票" : "确认关联原蓝字发票",
+        okText: "确认关联",
+        cancelText: "取消",
+        content: changing ? `${preview}。将替换原蓝票 ${previous}，确认更改？` : preview,
+        onOk: () => resolve(true),
+        onCancel: () => resolve(false),
+      });
+    });
+    if (!confirmed) return;
     const reason = changing ? `手动更改原蓝票 ${previous} → ${number}` : "手动关联原蓝票";
     setLinkingId(redId);
     try {
@@ -150,6 +160,14 @@ export default function InvoiceAnomaliesPanel({ canWrite }: { canWrite: boolean 
     } finally {
       setLinkingId(undefined);
     }
+  }
+
+  async function handleLink(row: RedInvoiceRow, candidate?: RedCandidate) {
+    if (candidate?.invoice_no) {
+      await executeLink(row, candidate.invoice_no, candidate);
+      return;
+    }
+    setManualModal({ row, value: row.original_invoice_no ?? "" });
   }
 
   return (
@@ -345,6 +363,42 @@ export default function InvoiceAnomaliesPanel({ canWrite }: { canWrite: boolean 
           />
         </>
       )}
+      <Modal
+        open={Boolean(manualModal)}
+        title="手动输入原蓝字发票号码"
+        okText="下一步"
+        cancelText="取消"
+        onCancel={() => setManualModal(null)}
+        onOk={() => {
+          if (!manualModal) return;
+          const trimmed = manualModal.value.trim();
+          if (!trimmed) {
+            message.warning("请输入原蓝票号码");
+            return;
+          }
+          const targetRow = manualModal.row;
+          setManualModal(null);
+          void executeLink(targetRow, trimmed);
+        }}
+      >
+        <div style={{ marginBottom: 8 }}>
+          红字发票：{manualModal?.row.invoice_no}（价税合计 ¥{manualModal ? Math.abs(Number(manualModal.row.total_amount)).toFixed(2) : "0.00"}）
+        </div>
+        <Input
+          autoFocus
+          placeholder="请输入原蓝字发票号码"
+          value={manualModal?.value ?? ""}
+          onChange={(e) => setManualModal((prev) => (prev ? { ...prev, value: e.target.value } : null))}
+          onPressEnter={() => {
+            if (!manualModal) return;
+            const trimmed = manualModal.value.trim();
+            if (!trimmed) return;
+            const targetRow = manualModal.row;
+            setManualModal(null);
+            void executeLink(targetRow, trimmed);
+          }}
+        />
+      </Modal>
     </Space>
   );
 }

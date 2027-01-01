@@ -1,3 +1,6 @@
+import { formatCents, toCents } from "../../shared/utils/money.ts";
+export { formatCents, toCents };
+
 export interface InvoiceSummaryInput {
   direction?: unknown;
   currency_code?: unknown;
@@ -19,30 +22,6 @@ export interface ProjectInvoiceSummary {
   output: InvoiceCurrencyTotal[];
   allCurrencies: string[];
   hasBothDirections: boolean;
-}
-
-export function toCents(value: unknown): bigint {
-  if (value === null || value === undefined || value === "") return 0n;
-  const raw = String(value).trim().replace(/,/g, "");
-  if (!raw) return 0n;
-  const match = /^([+-]?)(\d+)(?:\.(\d+))?$/.exec(raw);
-  if (!match) return 0n;
-  const sign = match[1] === "-" ? -1n : 1n;
-  const whole = BigInt(match[2]);
-  const fracRaw = match[3] ?? "";
-  const padded = fracRaw.padEnd(3, "0");
-  const cents = BigInt(padded.slice(0, 2));
-  const roundDigit = Number(padded[2] ?? "0");
-  const extra = roundDigit >= 5 ? 1n : 0n;
-  return sign * (whole * 100n + cents + extra);
-}
-
-export function formatCents(cents: bigint): string {
-  const negative = cents < 0n;
-  const abs = negative ? -cents : cents;
-  const whole = (abs / 100n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
-  const frac = (abs % 100n).toString().padStart(2, "0");
-  return `${negative ? "-" : ""}${whole}.${frac}`;
 }
 
 function summarizeBucket(rows: InvoiceSummaryInput[]): InvoiceCurrencyTotal[] {
