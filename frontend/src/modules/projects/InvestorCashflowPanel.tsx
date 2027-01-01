@@ -6,6 +6,7 @@ import { detailRow, projectBase, ScopedBankPreview, type DetailRow } from "./Det
 import { FundingSettlement } from "./FundingSettlement";
 import {
   buildInvestorCashflowCsv,
+  buildInvestorSummaryCsv,
   filterCashflowEntries,
   formatMoney2,
   formatUnits2,
@@ -165,6 +166,18 @@ export function InvestorCashflowPanel({
     }
   }
 
+  function exportSummaryCsv() {
+    if (!data) return;
+    const csv = buildInvestorSummaryCsv(data.project.project_no, data.project.name, currency, data.investors);
+    const blob = new Blob(["\ufeff" + csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${data.project.project_no}-投资人资金汇总.csv`;
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
   function exportCsv() {
     if (!data) return;
     const csv = buildInvestorCashflowCsv(data.project.project_no, data.project.name, filteredEntries);
@@ -304,6 +317,13 @@ export function InvestorCashflowPanel({
               }}
             >
               刷新
+            </Button>
+            <Button
+              className="btn-export"
+              disabled={!data?.investors.length}
+              onClick={exportSummaryCsv}
+            >
+              导出投资人汇总 CSV
             </Button>
             {canEditFunding && (
               <Button type="primary" onClick={onCreateFunding}>
@@ -874,6 +894,37 @@ export function InvestorCashflowPanel({
               ellipsis: true,
               render: (v: string) => (v ? <span title={v}>{v}</span> : <span className="muted">—</span>),
             },
+            {
+              title: "操作",
+              fixed: "right",
+              width: 115,
+              render: (_, e) => (
+                <Space size={4}>
+                  {e.bank_tx_id && e.preview_kind && e.preview_target_id ? (
+                    <Button
+                      size="small"
+                      type="link"
+                      onClick={() =>
+                        setBankPreviewPath(
+                          `${projectBase}/details/${e.preview_kind}/${e.preview_target_id}/bank-preview/${e.bank_tx_id}`,
+                        )
+                      }
+                    >
+                      看流水
+                    </Button>
+                  ) : null}
+                  {e.state === "unmatched" || e.state === "invalid" ? (
+                    <Button size="small" type="link" onClick={() => openFundingModal(e.funding_id)}>
+                      去处理
+                    </Button>
+                  ) : (
+                    <Button size="small" type="link" onClick={() => openFundingModal(e.funding_id)}>
+                      详情
+                    </Button>
+                  )}
+                </Space>
+              ),
+            },
           ]}
           summary={() =>
             filteredEntries.length > 0 ? (
@@ -903,7 +954,7 @@ export function InvestorCashflowPanel({
                       净额 {currency} {entrySummary.verifiedNet}
                     </span>
                   </Table.Summary.Cell>
-                  <Table.Summary.Cell index={8} colSpan={4}>
+                  <Table.Summary.Cell index={8} colSpan={5}>
                     {entrySummary.pendingPlannedOutUnits > 0n && (
                       <Tag color="orange">待核对付款计划 {currency} {entrySummary.pendingPlannedOut}</Tag>
                     )}

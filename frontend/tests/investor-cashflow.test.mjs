@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   buildInvestorCashflowCsv,
+  buildInvestorSummaryCsv,
   filterCashflowEntries,
   formatMoney2,
   formatUnits2,
@@ -244,4 +245,38 @@ test("buildInvestorCashflowCsv escapes formula injection and preserves direction
   assert.match(csv, /"'=SUM\(A1:A2\)首期出资"/);
   assert.match(csv, /"流入","出资到账（银行核对）","100000\.01","0\.00","是"/);
   assert.match(csv, /"流出","投入本金退回","0\.00","40000\.00","是"/);
+});
+
+test("buildInvestorSummaryCsv formats per-investor totals and arrival labels safely", () => {
+  const csv = buildInvestorSummaryCsv("ZH-20270101", "学术年会", "CNY", [
+    {
+      funding_id: 1,
+      investor_name: "投资人甲",
+      investor_party_id: 10,
+      investor_party_name: "甲投资公司",
+      share_note: "+按协议优先退本",
+      note: "",
+      committed_amount: "200000.0000",
+      arrival_status: "partial",
+      finance_state: "verified",
+      verified_inflow: "150000.0000",
+      verified_outstanding: "50000.0000",
+      manual_receipt_amount: "0",
+      principal_return_planned: "60000.0000",
+      principal_return_verified: "60000.0000",
+      remaining_principal: "90000.0000",
+      profit_distribution_planned: "10000.0000",
+      profit_distribution_verified: "10000.0000",
+      verified_outflow: "70000.0000",
+      verified_net_cash: "80000.0000",
+      payout_pending_count: 0,
+      inflow_count: 1,
+      manual_receipt_count: 0,
+      outflow_count: 2,
+      editable: false,
+    },
+  ]);
+  assert.match(csv, /"部分到账","200000\.00","150000\.00","50000\.00"/);
+  assert.match(csv, /"90000\.00","10000\.00","10000\.00","70000\.00","80000\.00"/);
+  assert.match(csv, /"'\+按协议优先退本"/);
 });

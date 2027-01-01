@@ -286,3 +286,66 @@ export function buildInvestorCashflowCsv(
   ]);
   return [header, ...rows].map((r) => r.map(escapeCsvCell).join(",")).join("\r\n");
 }
+
+const ARRIVAL_LABELS: Record<string, string> = {
+  full: "足额到账",
+  partial: "部分到账",
+  unmatched: "待核对到账",
+  excess: "超认缴到账",
+  needs_review: "来源需复核",
+  verified: "银行已核对",
+};
+
+export function buildInvestorSummaryCsv(
+  projectNo: string,
+  projectName: string,
+  currency: string,
+  investors: InvestorSummaryRow[],
+): string {
+  const header = [
+    "项目编号",
+    "项目名称",
+    "币种",
+    "投资人",
+    "绑定往来单位",
+    "到账状态",
+    "认缴金额",
+    "银行已核对流入",
+    "未到账认缴",
+    "历史手工到账（非核对）",
+    "计划退回本金",
+    "已核对退回本金",
+    "尚未退回本金余额",
+    "约定利润分配",
+    "已核对利润分配",
+    "已核对总流出",
+    "净留存资金",
+    "待核对付款计划数",
+    "协议及分配约定",
+    "备注",
+  ];
+  const plain = (v: unknown) => formatUnits2(toUnits4(v)).replace(/,/g, "");
+  const rows = investors.map((r) => [
+    projectNo,
+    projectName,
+    currency,
+    r.investor_name,
+    r.investor_party_name ?? "",
+    ARRIVAL_LABELS[r.arrival_status] ?? r.arrival_status,
+    plain(r.committed_amount),
+    plain(r.verified_inflow),
+    plain(r.verified_outstanding),
+    plain(r.manual_receipt_amount),
+    plain(r.principal_return_planned),
+    plain(r.principal_return_verified),
+    plain(r.remaining_principal),
+    plain(r.profit_distribution_planned),
+    plain(r.profit_distribution_verified),
+    plain(r.verified_outflow),
+    plain(r.verified_net_cash),
+    r.payout_pending_count,
+    r.share_note ?? "",
+    r.note ?? "",
+  ]);
+  return [header, ...rows].map((r) => r.map(escapeCsvCell).join(",")).join("\r\n");
+}
