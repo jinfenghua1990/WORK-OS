@@ -338,7 +338,14 @@ def test_date_range_sync_filters_items_marks_partial_month_and_reuses_preview(mo
 
 
 def test_extend_unopened_calendar_months_and_bulk_range_read(monkeypatch):
-    from datetime import date
+    from datetime import date, datetime
+
+    class _FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 26, 12, 0, tzinfo=tz)
+
+    monkeypatch.setattr(mod, "datetime", _FixedDateTime)
 
     # Cloud ledger periods stop at 2026-10, while today is 2026-12-26:
     # 2026-11 (202611) and 2026-12 (202612) must be appended automatically.

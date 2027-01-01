@@ -1,4 +1,4 @@
-"""Local-only scheduler for the read-only Lemon subject evidence refresh."""
+"""Local scheduler for publishing read-only Lemon evidence to the shared register."""
 import logging
 import os
 import subprocess
@@ -27,10 +27,12 @@ def refresh_worker(stop: threading.Event, settings):
     while not stop.wait(delay):
         try:
             subprocess.run([sys.executable, str(ROOT/'backend/scripts/refresh_lemon_subjects.py'),
-                            '--entity-id', str(settings.lemonclaw_entity_id)],
+                            '--entity-id', str(settings.lemonclaw_entity_id), '--publish-snapshot'],
                            cwd=ROOT/'backend', check=True, timeout=1900,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            log.info('Local Lemon subject evidence refreshed')
+            from .historical_subject_snapshot import invalidate_db_cache
+            invalidate_db_cache()
+            log.info('Shared Lemon subject evidence refreshed')
         except (OSError, subprocess.SubprocessError):
             log.warning('Local Lemon subject refresh failed; previous snapshot retained')
         delay = interval

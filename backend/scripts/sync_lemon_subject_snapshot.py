@@ -10,6 +10,7 @@ import argparse
 import hashlib
 import json
 import re
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -24,9 +25,10 @@ BIZ_RE = re.compile(r"^(140[35]|1601|5001|5051|5301|540[12]|560[123]|5711)")
 REGISTER = Path(__file__).resolve().parents[2] / ".local" / "lemon-subject-register.json"
 
 
-def load_verified_register() -> tuple[dict, str]:
-    raw = REGISTER.read_bytes()
-    sha_file = REGISTER.with_suffix(REGISTER.suffix + ".sha256")
+def load_verified_register(path=None) -> tuple[dict, str]:
+    path = path or REGISTER
+    raw = path.read_bytes()
+    sha_file = path.with_suffix(path.suffix + ".sha256")
     expected = sha_file.read_text(encoding="ascii").strip()
     actual = hashlib.sha256(raw).hexdigest()
     if actual != expected:
@@ -34,11 +36,19 @@ def load_verified_register() -> tuple[dict, str]:
     return json.loads(raw), actual
 
 
-def upsert_snapshot(db) -> dict:
-    data, sha = load_verified_register()
+def upsert_snapshot(db, *, path=None, expected_entity=None) -> dict:
+    data, sha = load_verified_register(path)
     eid = int(data["entity_id"])
     acc_name = str(data["account"])
-    db.execute(
+    if expected_entity is not None and eid != expected_entity:
+        raise ValueError("台账主体与本次任务不匹配")
+    if db.scalar(text("SELECT name FROM entities WHERE id=:eid"), {"eid": eid}) != acc_name:
+        raise ValueError("台账主体名称不匹配")
+    if data.get("posting_allowed") is not False or not datetime.fromisoformat(data["generated_at"]).tzinfo:
+        raise ValueError("需要带生成时间的只读台账")
+    if not isinstance(data.get("invoices"), list) or not isinstance(data.get("bank_transactions"), list):
+        raise ValueError("台账缺少发票或银行流水")
+    result = db.execute(
         text(
             """
             INSERT INTO historical_subject_snapshots (entity_id, account_name, payload, source_sha256, updated_at)
@@ -48,6 +58,12 @@ def upsert_snapshot(db) -> dict:
                 payload = EXCLUDED.payload,
                 source_sha256 = EXCLUDED.source_sha256,
                 updated_at = now()
+            WHERE historical_subject_snapshots.account_name = EXCLUDED.account_name
+              AND COALESCE((historical_subject_snapshots.payload->>'generated_at')::timestamptz,
+                           '-infinity'::timestamptz) <= (EXCLUDED.payload->>'generated_at')::timestamptz
+              AND (jsonb_array_length(EXCLUDED.payload->'invoices') > 0 OR
+                   COALESCE(jsonb_array_length(historical_subject_snapshots.payload->'invoices'), 0) = 0)
+            RETURNING entity_id
             """
         ),
         {
@@ -57,6 +73,8 @@ def upsert_snapshot(db) -> dict:
             "sha": sha,
         },
     )
+    if result.scalar_one_or_none() is None:
+        raise ValueError("未覆盖共享台账，请检查主体、生成时间和发票数量")
     db.commit()
     return {"entity_id": eid, "account_name": acc_name, "invoices": len(data.get("invoices", [])), "sha256": sha}
 

@@ -256,6 +256,7 @@ jobs:
           import json
           import subprocess
           import socket
+          import time
 
           bindings = json.loads(subprocess.check_output([
               "docker", "inspect", "--format", "{{json .HostConfig.PortBindings}}",
@@ -264,8 +265,17 @@ jobs:
           expected = [{"HostIp": "100.75.210.38", "HostPort": "15432"}]
           if bindings != {"15432/tcp": expected}:
               raise SystemExit("Q4 PostgreSQL proxy is not bound only to the Q4 Tailscale IP")
-          with socket.create_connection(("100.75.210.38", 15432), timeout=5):
-              pass
+          last_err = None
+          for _ in range(30):
+              try:
+                  with socket.create_connection(("100.75.210.38", 15432), timeout=3):
+                      last_err = None
+                      break
+              except OSError as exc:
+                  last_err = exc
+                  time.sleep(0.5)
+          if last_err is not None:
+              raise SystemExit(f"Q4 PostgreSQL proxy did not accept connections on 100.75.210.38:15432: {last_err}")
           print("Q4_TAILNET_LISTENER=100.75.210.38:15432")
           PY
 

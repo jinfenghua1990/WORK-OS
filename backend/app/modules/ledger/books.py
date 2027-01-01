@@ -5,14 +5,14 @@ from datetime import date
 from decimal import Decimal
 import calendar
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.errors import AppError
 from app.modules.ledger.models import Account, JournalEntry, JournalLine
 from app.modules.ledger.service import REPORTABLE_JOURNAL_STATUSES
 
-from .archive_cutover import START, archive_rows
+from .archive_cutover import START, archive_rows, enabled
 
 ZERO = Decimal("0.00")
 
@@ -53,14 +53,15 @@ def full_account_balance_sheet(db: Session, entity_id: int, period_ym: str, *, c
         a.id: a
         for a in db.scalars(select(Account).order_by(Account.code)).all()
     }
-    rows_raw = db.execute(
+    archived = enabled(db, entity_id)
+    rows_query = (
         select(
             JournalLine.account_id,
             JournalEntry.entry_date,
             JournalEntry.period_ym,
             JournalEntry.source_type,
-            JournalLine.base_debit,
-            JournalLine.base_credit,
+            func.sum(JournalLine.base_debit),
+            func.sum(JournalLine.base_credit),
         )
         .join(JournalEntry, JournalEntry.id == JournalLine.entry_id)
         .where(
@@ -68,7 +69,12 @@ def full_account_balance_sheet(db: Session, entity_id: int, period_ym: str, *, c
             JournalEntry.status.in_(REPORTABLE_JOURNAL_STATUSES),
             JournalEntry.entry_date <= period_end,
         )
-    ).all()
+        .group_by(JournalLine.account_id, JournalEntry.entry_date,
+                  JournalEntry.period_ym, JournalEntry.source_type)
+    )
+    if archived:
+        rows_query = rows_query.where(JournalEntry.period_ym >= START)
+    rows_raw = db.execute(rows_query).all()
 
     history = archive_rows(db, entity_id, period_ym)
     if history is not None:

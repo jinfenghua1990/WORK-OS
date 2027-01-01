@@ -1,4 +1,5 @@
-"""Read the checksummed Lemon subject register from DB (with local file fallback)."""
+"""Read the latest matching Lemon subject register from DB or local refresh."""
+from datetime import datetime
 import hashlib
 import json
 import time
@@ -66,16 +67,26 @@ def invalidate_db_cache() -> None:
 
 
 def read_subject_snapshot(entity_id: int, account_name: str, db=None):
-    if db is not None:
-        db_data = _read_from_db(db, entity_id, account_name)
+    db_data = _read_from_db(db, entity_id, account_name) if db is not None else None
+    sha = REGISTER.with_suffix(REGISTER.suffix + '.sha256')
+    if not REGISTER.is_file() or not sha.is_file():
+        return db_data
+    try:
+        checksum = sha.read_text(encoding='ascii').strip()
+        data = _read(str(REGISTER), REGISTER.stat().st_mtime_ns, checksum)
+    except (OSError, ValueError):
+        # The worker replaces the register and checksum in separate operations.
         if db_data is not None:
             return db_data
-    if not REGISTER.is_file() or not REGISTER.with_suffix(REGISTER.suffix + '.sha256').is_file():
-        return None
-    checksum = REGISTER.with_suffix(REGISTER.suffix + '.sha256').read_text(encoding='ascii').strip()
-    data = _read(str(REGISTER), REGISTER.stat().st_mtime_ns, checksum)
+        raise
     if data.get('entity_id') != entity_id or data.get('account') != account_name:
-        return None
+        return db_data
+    if db_data is not None:
+        try:
+            if datetime.fromisoformat(data['generated_at']) <= datetime.fromisoformat(db_data['generated_at']):
+                return db_data
+        except (KeyError, TypeError, ValueError):
+            return db_data
     return data
 
 

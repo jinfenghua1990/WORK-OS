@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = ROOT / 'backend' / 'scripts'
 
 
-def refresh(entity_id, destination):
+def refresh(entity_id, destination, *, publish_snapshot=False):
     destination.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='lemon-refresh-', dir=destination) as temp:
         stage = Path(temp)
@@ -29,7 +29,13 @@ def refresh(entity_id, destination):
             subprocess.run([sys.executable, *command], cwd=ROOT/'backend', check=True,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=600,
                            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
-        # Publish only after both read-only stages have completed successfully.
+        if publish_snapshot:
+            # Publish the exact staged file, never a concurrent task's local copy.
+            sys.path.insert(0, str(ROOT / 'backend'))
+            from app.core.database import SessionLocal
+            from scripts.sync_lemon_subject_snapshot import upsert_snapshot
+            with SessionLocal() as db:
+                upsert_snapshot(db, path=register, expected_entity=entity_id)
         for file in (source, vouchers, register):
             os.replace(file, destination/file.name)
             checksum = file.with_suffix(file.suffix+'.sha256')
@@ -39,6 +45,7 @@ def refresh(entity_id, destination):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--entity-id', type=int, required=True)
+    parser.add_argument('--publish-snapshot', action='store_true')
     parser.add_argument('--destination', type=Path, default=ROOT/'.local')
     args = parser.parse_args()
-    refresh(args.entity_id, args.destination)
+    refresh(args.entity_id, args.destination, publish_snapshot=args.publish_snapshot)
