@@ -208,3 +208,29 @@ test("汇总栏状态：发票大于采购且未分完时必须标红", () => {
   assert.equal(summary.orderDiffCents, 0);
   assert.equal(summary.isFullyMatched, false);
 });
+
+test("混合正负订单差额不可互相抵消为全额匹配", () => {
+  const summary = summarizeClaimBalance(
+    [
+      { purchaseCostCents: 10000, linkedInvoiceCents: 0, allocatedCents: 13000, repriced: false },
+      { purchaseCostCents: 10000, linkedInvoiceCents: 0, allocatedCents: 7000, repriced: false },
+    ],
+    20000,
+    20000,
+  );
+  assert.equal(summary.orderDiffCents, 0);
+  assert.equal(summary.isFullyMatched, false);
+});
+
+test("混合差额含部分修正订单时只忽略已修正订单", () => {
+  const summary = summarizeClaimBalance(
+    [
+      { purchaseCostCents: 10000, linkedInvoiceCents: 0, allocatedCents: 13000, repriced: false },
+      { purchaseCostCents: 10000, linkedInvoiceCents: 0, allocatedCents: 7000, repriced: true },
+    ],
+    20000,
+    20000,
+  );
+  assert.equal(summary.orderDiffCents, 3000);
+  assert.equal(summary.isFullyMatched, false);
+});

@@ -200,13 +200,16 @@ export function summarizeClaimBalance(
 ): ClaimBalanceSummary {
   const remainingInvoiceCents = availableCents - totalCents;
   let orderDiffCents = 0;
+  let hasUnmatchedOrder = false;
   for (const order of orders) {
     if (order.repriced) continue;
-    orderDiffCents += order.linkedInvoiceCents + order.allocatedCents - order.purchaseCostCents;
+    const orderDiff = order.linkedInvoiceCents + order.allocatedCents - order.purchaseCostCents;
+    orderDiffCents += orderDiff;
+    if (orderDiff !== 0) hasUnmatchedOrder = true;
   }
   return {
     remainingInvoiceCents,
     orderDiffCents,
-    isFullyMatched: remainingInvoiceCents === 0 && orderDiffCents === 0 && totalCents > 0,
+    isFullyMatched: remainingInvoiceCents === 0 && !hasUnmatchedOrder && totalCents > 0,
   };
 }
