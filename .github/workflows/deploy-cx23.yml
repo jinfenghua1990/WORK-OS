@@ -1,0 +1,252 @@
+name: Deploy WORK-OS Standby to CX23 (Q4 DB + Shared R2)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: work-os-cx23-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    environment: production
+    runs-on: [self-hosted, linux, x64, zspace-q4]
+    timeout-minutes: 30
+    env:
+      CX23_SSH_KEY: ${{ secrets.CX23_SSH_KEY }}
+      Q4_RUNTIME_DATABASE_URL: ${{ secrets.Q4_RUNTIME_DATABASE_URL }}
+      AUTH_SECRET_KEY: ${{ secrets.AUTH_SECRET_KEY }}
+      R2_BUCKET: ${{ vars.R2_BUCKET || secrets.R2_BUCKET }}
+      R2_ENDPOINT_URL: ${{ vars.R2_ENDPOINT_URL || secrets.R2_ENDPOINT_URL }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      TARGET_SHA: ${{ github.sha }}
+
+    steps:
+      - name: Deploy WORK-OS standby container on CX23 over Tailscale SSH
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for req in CX23_SSH_KEY Q4_RUNTIME_DATABASE_URL AUTH_SECRET_KEY R2_BUCKET R2_ENDPOINT_URL R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY; do
+            if [ -z "${!req:-}" ]; then
+              echo "::error::Missing required production secret/variable: $req"
+              exit 1
+            fi
+          done
+
+          CX23_TAILSCALE_IP="$(docker exec tailscale tailscale status --json | python3 -c '
+          import json, sys
+          status = json.load(sys.stdin)
+          matches = [p for p in status.get("Peer", {}).values()
+                     if p.get("HostName", "").lower() == "alsvid-cx23" and p.get("Online")]
+          if len(matches) != 1 or not matches[0].get("TailscaleIPs"):
+              raise SystemExit("Expected exactly one online alsvid-cx23 Tailscale peer")
+          print(matches[0]["TailscaleIPs"][0])
+          ')"
+
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          chmod 700 "$TMP_DIR"
+          KEY_FILE="$TMP_DIR/cx23_key"
+          KNOWN_HOSTS="$TMP_DIR/known_hosts"
+          ENV_FILE="$TMP_DIR/q4-standby.env"
+
+          printf '%s\n' "$CX23_SSH_KEY" > "$KEY_FILE"
+          chmod 600 "$KEY_FILE"
+
+          python3 - "$ENV_FILE" <<'PY'
+          import os
+          import sys
+
+          path = sys.argv[1]
+          entries = [
+              ("APP_ENV", "production"),
+              ("APP_HOST", "127.0.0.1"),
+              ("PORT", "18380"),
+              ("APP_PORT", "18380"),
+              ("DB_PROVIDER", "self_hosted"),
+              ("RAW_DB_ENABLED", "false"),
+              ("DATABASE_URL", os.environ["Q4_RUNTIME_DATABASE_URL"].strip()),
+              ("TAILSCALE_DB_PROXY_ENABLED", "true"),
+              ("TAILSCALE_EXISTING_SOCKS5_PROXY", "127.0.0.1:11055"),
+              ("TAILSCALE_DB_LOCAL_PORT", "15432"),
+              ("WORKOS_DISABLE_LOCAL_WORKERS", "true"),
+              ("STORAGE_BACKEND", "r2"),
+              ("R2_BUCKET", os.environ["R2_BUCKET"].strip()),
+              ("R2_ENDPOINT_URL", os.environ["R2_ENDPOINT_URL"].strip()),
+              ("R2_ACCESS_KEY_ID", os.environ["R2_ACCESS_KEY_ID"].strip()),
+              ("R2_SECRET_ACCESS_KEY", os.environ["R2_SECRET_ACCESS_KEY"].strip()),
+              ("AUTH_SECRET_KEY", os.environ["AUTH_SECRET_KEY"].strip()),
+              ("APP_RELEASE_SHA", os.environ["TARGET_SHA"].strip()),
+          ]
+          with open(path, "w", encoding="utf-8") as fh:
+              for key, value in entries:
+                  fh.write(f"{key}={value}\n")
+          PY
+          chmod 600 "$ENV_FILE"
+
+          ssh-keyscan -T 5 -t ed25519 "$CX23_TAILSCALE_IP" > "$KNOWN_HOSTS" 2>/dev/null
+          test -s "$KNOWN_HOSTS" || { echo "Could not obtain CX23 SSH host key over Tailscale"; exit 1; }
+
+          SSH_OPTS=(
+            -i "$KEY_FILE"
+            -o BatchMode=yes
+            -o IdentitiesOnly=yes
+            -o ConnectTimeout=10
+            -o UserKnownHostsFile="$KNOWN_HOSTS"
+            -o StrictHostKeyChecking=yes
+          )
+
+          scp "${SSH_OPTS[@]}" "$ENV_FILE" "root@$CX23_TAILSCALE_IP:/opt/work-os-production/q4-standby.env"
+
+          ssh "${SSH_OPTS[@]}" "root@$CX23_TAILSCALE_IP" "TARGET_SHA='$TARGET_SHA' bash -s" <<'REMOTE'
+          set -euo pipefail
+
+          DEPLOY_ROOT="/opt/work-os-production"
+          SRC_DIR="$DEPLOY_ROOT/src"
+          ENV_PATH="$DEPLOY_ROOT/q4-standby.env"
+          CONTAINER="work-os-production-candidate"
+          PREV_CONTAINER="work-os-production-candidate-prev"
+          LEGACY_DB="workos-postgres"
+          IMAGE_REPO="work-os-cx23"
+          SHORT_SHA="${TARGET_SHA:0:7}"
+          REV_TAG="${IMAGE_REPO}:rev-$(date -u +%Y%m%d%H%M%S)-${SHORT_SHA}"
+
+          chmod 600 "$ENV_PATH"
+
+          # 1) Preflight: preserve legacy DB untouched, verify workos-tailscale SOCKS5 is alive
+          LEGACY_DB_ID_BEFORE="$(docker inspect -f '{{.Id}}' "$LEGACY_DB" 2>/dev/null || echo missing)"
+          TS_RUNNING="$(docker inspect -f '{{.State.Running}}' workos-tailscale 2>/dev/null || echo false)"
+          if [ "$TS_RUNNING" != "true" ]; then
+            echo "workos-tailscale is not running on CX23"
+            exit 1
+          fi
+          python3 - <<'PY'
+          import socket
+          with socket.create_connection(("127.0.0.1", 11055), timeout=5):
+              print("CX23_SOCKS5_11055=reachable")
+          PY
+
+          # 2) Sync source repo cleanly at TARGET_SHA
+          mkdir -p "$DEPLOY_ROOT"
+          if [ ! -d "$SRC_DIR/.git" ]; then
+            rm -rf "$SRC_DIR"
+            git clone https://github.com/jinfenghua1990/WORK-OS.git "$SRC_DIR"
+          fi
+          git -C "$SRC_DIR" remote set-url origin https://github.com/jinfenghua1990/WORK-OS.git
+          git -C "$SRC_DIR" fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          git -C "$SRC_DIR" checkout --detach "$TARGET_SHA"
+          test "$(git -C "$SRC_DIR" rev-parse HEAD)" = "$TARGET_SHA"
+
+          # 3) Build image using unified repo Dockerfile (cached with BuildKit)
+          DOCKER_BUILDKIT=1 docker build \
+            -f "$SRC_DIR/Dockerfile" \
+            -t "${IMAGE_REPO}:latest" \
+            -t "$REV_TAG" \
+            "$SRC_DIR"
+
+          # 4) Atomic swap with automatic rollback if health or Q4/R2 checks fail
+          docker rm -f "$PREV_CONTAINER" >/dev/null 2>&1 || true
+          HAD_PREV=false
+          if docker inspect "$CONTAINER" >/dev/null 2>&1; then
+            docker stop "$CONTAINER" >/dev/null 2>&1 || true
+            docker rename "$CONTAINER" "$PREV_CONTAINER"
+            HAD_PREV=true
+          fi
+
+          rollback() {
+            echo "Rolling back CX23 container..."
+            docker logs --tail 40 "$CONTAINER" 2>&1 | sed -E 's#(postgres(ql)?(\+[a-z0-9_]+)?://[^:@/\s]+:)[^@\s]+#\1***#gi' || true
+            docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+            if [ "$HAD_PREV" = true ]; then
+              docker rename "$PREV_CONTAINER" "$CONTAINER"
+              docker start "$CONTAINER" >/dev/null
+            fi
+          }
+
+          docker run -d \
+            --name "$CONTAINER" \
+            --network host \
+            --restart unless-stopped \
+            --env-file "$ENV_PATH" \
+            --security-opt no-new-privileges:true \
+            "${IMAGE_REPO}:latest" >/dev/null
+
+          HEALTHY=false
+          HEALTH_BODY=""
+          for i in $(seq 1 45); do
+            if HEALTH_BODY="$(curl -fsS --max-time 3 http://127.0.0.1:18380/api/v1/health 2>/dev/null)"; then
+              if printf '%s' "$HEALTH_BODY" | python3 -c '
+          import json, sys
+          d = json.load(sys.stdin)
+          assert d.get("status") == "ok"
+          assert d.get("db_ok") is True
+          assert d.get("storage_backend") == "r2"
+          assert bool(d.get("alembic_revision"))
+          '; then
+                HEALTHY=true
+                break
+              fi
+            fi
+            sleep 1
+          done
+
+          if [ "$HEALTHY" != true ]; then
+            echo "CX23 health check failed against Q4 DB + R2"
+            rollback
+            exit 1
+          fi
+
+          # 5) Verify live R2 read access from inside the new container
+          if ! docker exec -i "$CONTAINER" python - <<'PY'
+          import os, boto3
+          from botocore.config import Config
+          client = boto3.client(
+              "s3",
+              endpoint_url=os.environ["R2_ENDPOINT_URL"],
+              aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"],
+              aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"],
+              region_name="auto",
+              config=Config(connect_timeout=5, read_timeout=8, retries={"max_attempts": 1}),
+          )
+          client.head_bucket(Bucket=os.environ["R2_BUCKET"])
+          print("CX23_R2_HEAD_BUCKET=ok")
+          PY
+          then
+            echo "CX23 R2 verification failed"
+            rollback
+            exit 1
+          fi
+
+          # 6) Cleanup previous container, confirm legacy DB untouched, enforce 5-version image retention
+          docker rm -f "$PREV_CONTAINER" >/dev/null 2>&1 || true
+
+          LEGACY_DB_ID_AFTER="$(docker inspect -f '{{.Id}}' "$LEGACY_DB" 2>/dev/null || echo missing)"
+          if [ "$LEGACY_DB_ID_BEFORE" != "$LEGACY_DB_ID_AFTER" ]; then
+            echo "Unexpected change to legacy workos-postgres container"
+            exit 1
+          fi
+
+          KEEP_VERSIONS=5
+          mapfile -t REV_TAGS < <(
+            docker images "${IMAGE_REPO}" --format '{{.Repository}}:{{.Tag}}' \
+              | grep -E "^${IMAGE_REPO}:rev-" \
+              | sort -r
+          )
+          if [ "${#REV_TAGS[@]}" -gt "$KEEP_VERSIONS" ]; then
+            for stale_tag in "${REV_TAGS[@]:$KEEP_VERSIONS}"; do
+              docker rmi "$stale_tag" >/dev/null 2>&1 || true
+            done
+          fi
+          docker image prune -f >/dev/null 2>&1 || true
+          docker builder prune -f --keep-storage 3gb >/dev/null 2>&1 || true
+
+          echo "CX23_HEALTH=$HEALTH_BODY"
+          echo "CX23_LEGACY_POSTGRES_UNCHANGED=true"
+          echo "CX23_RETAINED_REVS=$(docker images "${IMAGE_REPO}" --format '{{.Tag}}' | grep -c '^rev-' || true)"
+          df -h / | awk 'NR==2{print "CX23_DISK_AFTER=" $2 "|" $3 "|" $4 "|" $5}'
+          REMOTE

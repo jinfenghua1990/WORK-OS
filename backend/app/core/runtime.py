@@ -9,6 +9,8 @@ from app.core.config import Settings, get_settings
 def local_queue_runtime(settings: Settings | None = None) -> bool:
     """Return True only when the local queue workers can actually run."""
     cfg = settings or get_settings()
+    if (os.environ.get("WORKOS_DISABLE_LOCAL_WORKERS") or "").strip().lower() == "true":
+        return False
     return cfg.app_env != "test" and not os.environ.get("K_SERVICE")
 
 

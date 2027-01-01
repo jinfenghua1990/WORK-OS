@@ -432,6 +432,25 @@ def _probe_local_bridge_to_target(
     ) from last_exc
 
 
+def parse_socks5_proxy(value: str, *, default_port: int = DEFAULT_SOCKS_PORT) -> tuple[str, int]:
+    """Parse an existing host:port SOCKS5 proxy address (e.g. '127.0.0.1:11055')."""
+    raw = (value or "").strip()
+    if raw.startswith("socks5://"):
+        raw = raw[len("socks5://"):]
+    if not raw:
+        raise ValueError("TAILSCALE_EXISTING_SOCKS5_PROXY must not be empty")
+    if ":" in raw:
+        host, port_text = raw.rsplit(":", 1)
+        host = host.strip().strip("[]")
+        port = int(port_text.strip())
+    else:
+        host = raw
+        port = default_port
+    if not host or not (1 <= port <= 65535):
+        raise ValueError(f"Invalid SOCKS5 proxy address: {value!r}")
+    return host, port
+
+
 def _uvicorn_command(env: dict[str, str]) -> list[str]:
     host = env.get("APP_HOST") or "0.0.0.0"
     port = env.get("PORT") or env.get("APP_PORT") or "8080"
@@ -460,48 +479,64 @@ def main() -> int:
     local_port = int(env.get("TAILSCALE_DB_LOCAL_PORT") or DEFAULT_LOCAL_PORT)
     socks_port = int(env.get("TAILSCALE_SOCKS_PORT") or DEFAULT_SOCKS_PORT)
     socket_path = env.get("TAILSCALE_SOCKET") or DEFAULT_SOCKET_PATH
+    existing_socks = (env.get("TAILSCALE_EXISTING_SOCKS5_PROXY") or "").strip()
 
     route = rewrite_database_url_for_local_proxy(
         env.get("DATABASE_URL", ""),
         local_port=local_port,
     )
-    logging.info(
-        "Configured Cloud Run Tailscale DB bridge 127.0.0.1:%s -> %s:%s",
-        route.local_port,
-        route.target_host,
-        route.target_port,
-    )
 
-    tailscaled = subprocess.Popen(
-        [
-            "tailscaled",
-            "--tun=userspace-networking",
-            "--statedir=mem:",
-            f"--socket={socket_path}",
-            f"--socks5-server=127.0.0.1:{socks_port}",
-        ],
-        stdout=sys.stdout,
-        stderr=sys.stderr,
-    )
+    tailscaled: subprocess.Popen[bytes] | None = None
+    if existing_socks:
+        socks_host, socks_port = parse_socks5_proxy(existing_socks, default_port=socks_port)
+        logging.info(
+            "Configured Tailscale DB bridge 127.0.0.1:%s -> %s:%s via existing SOCKS5 proxy %s:%s",
+            route.local_port,
+            route.target_host,
+            route.target_port,
+            socks_host,
+            socks_port,
+        )
+    else:
+        socks_host = "127.0.0.1"
+        logging.info(
+            "Configured Cloud Run Tailscale DB bridge 127.0.0.1:%s -> %s:%s",
+            route.local_port,
+            route.target_host,
+            route.target_port,
+        )
+        tailscaled = subprocess.Popen(
+            [
+                "tailscaled",
+                "--tun=userspace-networking",
+                "--statedir=mem:",
+                f"--socket={socket_path}",
+                f"--socks5-server=127.0.0.1:{socks_port}",
+            ],
+            stdout=sys.stdout,
+            stderr=sys.stderr,
+        )
+
     bridge: BackgroundSocks5Bridge | None = None
     uvicorn_proc: subprocess.Popen[bytes] | None = None
     shutting_down = threading.Event()
 
     def _handle_signal(signum: int, _frame: object) -> None:
-        logging.info("Received signal %s; shutting down Cloud Run Tailscale supervisor", signum)
+        logging.info("Received signal %s; shutting down Tailscale DB bridge supervisor", signum)
         shutting_down.set()
 
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
 
     try:
-        _wait_for_tailscaled_socket(socket_path, tailscaled)
-        _bring_up_tailscale(env, socket_path=socket_path)
-        _probe_local_bridge_to_target("127.0.0.1", socks_port, route.target_host, route.target_port)
+        if tailscaled is not None:
+            _wait_for_tailscaled_socket(socket_path, tailscaled)
+            _bring_up_tailscale(env, socket_path=socket_path)
+        _probe_local_bridge_to_target(socks_host, socks_port, route.target_host, route.target_port)
 
         bridge = BackgroundSocks5Bridge(
             local_port=route.local_port,
-            socks_host="127.0.0.1",
+            socks_host=socks_host,
             socks_port=socks_port,
             target_host=route.target_host,
             target_port=route.target_port,
@@ -521,25 +556,27 @@ def main() -> int:
             app_rc = uvicorn_proc.poll()
             if app_rc is not None:
                 return app_rc
-            ts_rc = tailscaled.poll()
-            if ts_rc is not None:
-                logging.error("tailscaled exited unexpectedly with code %s", ts_rc)
-                return 1
+            if tailscaled is not None:
+                ts_rc = tailscaled.poll()
+                if ts_rc is not None:
+                    logging.error("tailscaled exited unexpectedly with code %s", ts_rc)
+                    return 1
             time.sleep(0.5)
         return 0
     finally:
         _stop_process(uvicorn_proc, timeout=8.0)
         if bridge is not None:
             bridge.stop()
-        try:
-            subprocess.run(
-                ["tailscale", f"--socket={socket_path}", "logout"],
-                capture_output=True,
-                timeout=3,
-            )
-        except Exception:
-            pass
-        _stop_process(tailscaled, timeout=5.0)
+        if tailscaled is not None:
+            try:
+                subprocess.run(
+                    ["tailscale", f"--socket={socket_path}", "logout"],
+                    capture_output=True,
+                    timeout=3,
+                )
+            except Exception:
+                pass
+            _stop_process(tailscaled, timeout=5.0)
 
 
 if __name__ == "__main__":

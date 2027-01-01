@@ -152,3 +152,23 @@ def test_background_bridge_starts_and_stops_cleanly():
     )
     bridge.start()
     bridge.stop()
+
+
+def test_parse_socks5_proxy_and_local_worker_opt_out(monkeypatch):
+    from app.core.runtime import local_queue_runtime
+    from app.ops.cloudrun_tailnet import parse_socks5_proxy
+
+    assert parse_socks5_proxy("127.0.0.1:11055") == ("127.0.0.1", 11055)
+    assert parse_socks5_proxy("socks5://127.0.0.1:11055") == ("127.0.0.1", 11055)
+    assert parse_socks5_proxy("127.0.0.1", default_port=1055) == ("127.0.0.1", 1055)
+    with pytest.raises(ValueError):
+        parse_socks5_proxy("")
+    with pytest.raises(ValueError):
+        parse_socks5_proxy("127.0.0.1:70000")
+
+    fake_cfg = type("Cfg", (), {"app_env": "production"})()
+    monkeypatch.delenv("K_SERVICE", raising=False)
+    monkeypatch.setenv("WORKOS_DISABLE_LOCAL_WORKERS", "true")
+    assert local_queue_runtime(fake_cfg) is False
+    monkeypatch.delenv("WORKOS_DISABLE_LOCAL_WORKERS", raising=False)
+    assert local_queue_runtime(fake_cfg) is True
