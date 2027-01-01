@@ -142,9 +142,9 @@ jobs:
           git -C "$SRC_DIR" checkout --detach "$TARGET_SHA"
           test "$(git -C "$SRC_DIR" rev-parse HEAD)" = "$TARGET_SHA"
 
-          # 3) Build image using unified repo Dockerfile (cached with BuildKit)
+          # 3) Build image using docker/Dockerfile (cached with BuildKit, no untracked vendor tarballs)
           DOCKER_BUILDKIT=1 docker build \
-            -f "$SRC_DIR/Dockerfile" \
+            -f "$SRC_DIR/docker/Dockerfile" \
             -t "${IMAGE_REPO}:latest" \
             -t "$REV_TAG" \
             "$SRC_DIR"
@@ -174,7 +174,8 @@ jobs:
             --restart unless-stopped \
             --env-file "$ENV_PATH" \
             --security-opt no-new-privileges:true \
-            "${IMAGE_REPO}:latest" >/dev/null
+            "${IMAGE_REPO}:latest" \
+            python -m app.ops.cloudrun_tailnet >/dev/null
 
           HEALTHY=false
           HEALTH_BODY=""
