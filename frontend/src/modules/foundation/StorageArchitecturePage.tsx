@@ -86,7 +86,7 @@ function blank(key: ServiceKey): Service {
     quota_bytes: null, checked_at: null, latency_ms: null, details: {} };
 }
 
-export default function StorageArchitecturePage() {
+export default function StorageArchitecturePage({ onNavigate }: { onNavigate?: (path: string) => void }) {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(false);
@@ -108,18 +108,43 @@ export default function StorageArchitecturePage() {
     return () => { controller.abort(); window.clearInterval(timer); window.removeEventListener("focus", tick); };
   }, [refresh]);
   const originals = snapshot?.services.find(item => item.key === "originals");
+  const businessItem = snapshot?.services.find(item => item.key === "business");
   const singleDatabase = originals?.name === "业务库内原始解析行";
+  const isQ4Db = Boolean(
+    businessItem &&
+      ((businessItem.region || "").startsWith("zspace-q4") ||
+        (businessItem.name || "").includes("ZSpace Q4")),
+  );
+  const isNeonDb = Boolean(businessItem && (businessItem.name || "").includes("Neon"));
+  const singleDbLabel = isQ4Db
+    ? businessItem?.region === "zspace-q4-tailnet"
+      ? "ZSpace Q4 数据库（尾网）"
+      : "ZSpace Q4 数据库"
+    : isNeonDb
+      ? "Neon 数据库"
+      : "Supabase 数据库";
   const rows = definitions
     .filter(def => !(singleDatabase && def.key === "originals"))
     .map(def => {
       const item = snapshot?.services.find(service => service.key === def.key) || blank(def.key);
       if (singleDatabase && def.key === "business") {
-        return { ...def, ...item, label: "Supabase 数据库", role: "业务数据和原始解析行", link: "https://supabase.com/dashboard/project/wmfdbjlugftvftketftp" };
+        return {
+          ...def,
+          ...item,
+          label: singleDbLabel,
+          role: isQ4Db ? "业务数据和原始解析行（Q4 自建单库）" : "业务数据和原始解析行",
+          link: isQ4Db
+            ? ""
+            : isNeonDb
+              ? "https://console.neon.tech/"
+              : "https://supabase.com/dashboard/project/wmfdbjlugftvftketftp",
+          internalLink: isQ4Db ? "/foundation/database-center" : undefined,
+        };
       }
       if (def.key === "run" && item.status === "unconfigured" && item.details["运行说明"] === "当前进程不在已识别的 Cloud Run 环境") {
-        return { ...def, ...item, status: "unverified" as Status, details: { "运行说明": "当前页面由本机服务提供，云端运行状态未检测" } };
+        return { ...def, ...item, status: "unverified" as Status, details: { "运行说明": "当前页面由本机服务提供，云端运行状态未检测" }, internalLink: undefined as string | undefined };
       }
-      return { ...def, ...item };
+      return { ...def, ...item, internalLink: undefined as string | undefined };
     });
   const top = [
     ["当前前端版本", __WORKOS_SOURCE_VERSION__ || unknown],
@@ -143,7 +168,7 @@ export default function StorageArchitecturePage() {
         </Row>
       </Card>
       {error && <Alert showIcon type="warning" message="无法读取当前架构状态，请检查管理员权限或接口连通性。所有运行状态均已标为未检测。" />}
-      <Alert showIcon type="info" message={singleDatabase ? "业务数据和原始解析行存于同一个 Supabase 数据库，原始文件存于 Cloudflare R2。状态来自当前应用的只读检测。" : "运行状态来自当前应用的只读检测。未知容量、区域和发布时间不填入推测值。"} />
+      <Alert showIcon type="info" message={singleDatabase ? `当前业务数据和原始解析行存于同一个 ${singleDbLabel}，原始文件存于 Cloudflare R2。状态来自当前应用的只读检测。` : "运行状态来自当前应用的只读检测。未知容量、区域和发布时间不填入推测值。"} />
       <Card className="arch-panel arch-runtime" size="small" title="基础设施运行明细" extra={<Text type="secondary">最后检测：{chinaTime(snapshot?.checked_at)}（北京时间）</Text>}>
         <Table rowKey="key" size="small" pagination={false} dataSource={rows} scroll={{ x: 1080 }}
           rowClassName={record => `arch-row-${record.key}`}
@@ -245,12 +270,19 @@ export default function StorageArchitecturePage() {
             {
               title: "操作",
               key: "action",
-              width: 78,
-              render: (_, item) => (
-                <a href={item.link} target="_blank" rel="noreferrer" aria-label={item.label + " 管理"}>
-                  控制台 <ExportOutlined />
-                </a>
-              ),
+              width: 90,
+              render: (_, item) =>
+                item.internalLink && onNavigate ? (
+                  <Button type="link" size="small" style={{ padding: 0 }} onClick={() => onNavigate(item.internalLink!)}>
+                    管理中心
+                  </Button>
+                ) : item.link ? (
+                  <a href={item.link} target="_blank" rel="noreferrer" aria-label={item.label + " 管理"}>
+                    控制台 <ExportOutlined />
+                  </a>
+                ) : (
+                  <Text type="secondary">—</Text>
+                ),
             },
           ]} />
         <Text type="secondary" style={{ fontSize: 12 }}>每项服务占一行，运行与环境明细全部直接展示并预留右侧备份目标列；容量预警：70% 黄色、90% 红色。仅在额度和用量均已获取时计算。</Text>

@@ -375,7 +375,7 @@ function AuthenticatedWorkbench({
       case "/foundation/dictionaries":
         return <DictionariesPage onNotify={showToast} />;
       case "/foundation/storage-architecture":
-        return <StorageArchitecturePage />;
+        return <StorageArchitecturePage onNavigate={goPath} />;
       case "/foundation/database-center":
         return <DatabaseManagementPage />;
       case "/foundation/data-rebuild":
@@ -466,7 +466,7 @@ function AuthenticatedWorkbench({
       case "/analytics/statements":
         return <Navigate replace to="/yct/accounting?tab=books&book=statements" />;
       case "/analytics/project-profit":
-        return <ProjectProfitPage />;
+        return <ProjectProfitPage onNavigate={goPath} />;
       case "/analytics/inventory":
         return <CoffeeTurnoverAnalyticsPage currentUser={user} onNotify={showToast} />;
       case "/projects/alsvid":
