@@ -1,22 +1,12 @@
-name: Deploy WORK-OS to ZSpace Q4 (Incremental)
+name: Deploy WORK-OS to ZSpace Q4 (Automatic)
 
 on:
   push:
     branches: [main]
-    paths:
-      - "backend/**"
-      - "frontend/**"
-      - "scripts/**"
-      - "vendor/lemonclaw/launcher/**"
-      - "vendor/lemonclaw/runtime-pin/**"
-      - "Dockerfile"
-      - "docker/**"
-      - ".dockerignore"
-      - ".github/workflows/deploy-zspace-q4.yml"
   workflow_dispatch:
     inputs:
       force_rebuild:
-        description: "Force rebuild workos-q4-app even if no app files changed (still uses Docker layer cache)"
+        description: "Compatibility option; every current main run rebuilds with Docker layer cache"
         required: false
         type: boolean
         default: false
@@ -30,7 +20,7 @@ concurrency:
 
 jobs:
   deploy:
-    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main'
     environment: production
     runs-on: [self-hosted, linux, x64, zspace-q4]
     timeout-minutes: 30
@@ -76,122 +66,46 @@ jobs:
           echo "db_id=$DB_ID" >> "$GITHUB_OUTPUT"
           echo "Preflight passed. Current SHA: $OLD_SHA"
 
-      - name: Sync source code and classify incremental changes
+      - name: Sync the triggering commit and rebuild on every run
         id: sync
         shell: bash
         run: |
           set -euo pipefail
-
-          OLD_SHA="${{ steps.preflight.outputs.old_sha }}"
-
-          # Never touch untracked runtime assets (e.g. vendor/lemonclaw/runtime/) or .env.
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            REF_NAME="${{ github.ref_name }}"
-            git -C "$SRC_DIR" fetch --no-tags origin "$REF_NAME"
-            TARGET_SHA="$(git -C "$SRC_DIR" rev-parse FETCH_HEAD)"
-            echo "target_sha=$TARGET_SHA" >> "$GITHUB_OUTPUT"
-
-            if [ "$OLD_SHA" = "$TARGET_SHA" ] && [ "$FORCE_REBUILD" != "true" ]; then
-              echo "No new commits on origin/$REF_NAME (HEAD=$OLD_SHA). Skipping build."
-              echo "should_deploy=false" >> "$GITHUB_OUTPUT"
-              echo "scope=none (up-to-date)" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-
-            CHANGED_FILES=""
-            if [ "$OLD_SHA" != "$TARGET_SHA" ]; then
-              CHANGED_FILES="$(git -C "$SRC_DIR" diff --name-only "$OLD_SHA" "$TARGET_SHA")"
-              # Detached checkout to the dispatched commit; --force only discards tracked
-              # changes and never deletes untracked files such as runtime/ or .env.
-              git -C "$SRC_DIR" checkout --force --detach "$TARGET_SHA"
-            fi
-          else
-            # Fetch latest main without touching untracked files (e.g. vendor/lemonclaw/runtime/) or .env
-            git -C "$SRC_DIR" fetch --no-tags origin main
-
-            TARGET_SHA="$(git -C "$SRC_DIR" rev-parse origin/main)"
-            echo "target_sha=$TARGET_SHA" >> "$GITHUB_OUTPUT"
-
-            if [ "$OLD_SHA" = "$TARGET_SHA" ] && [ "$FORCE_REBUILD" != "true" ]; then
-              echo "No new commits on origin/main (HEAD=$OLD_SHA). Skipping build."
-              echo "should_deploy=false" >> "$GITHUB_OUTPUT"
-              echo "scope=none (up-to-date)" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-
-            CHANGED_FILES=""
-            if [ "$OLD_SHA" != "$TARGET_SHA" ]; then
-              CHANGED_FILES="$(git -C "$SRC_DIR" diff --name-only "$OLD_SHA" "$TARGET_SHA")"
-              # Fast-forward only so local uncommitted/untracked runtime assets are never destroyed
-              git -C "$SRC_DIR" merge --ff-only "$TARGET_SHA"
-            fi
+          # Refuse to discard operator edits. Git checkout also protects untracked assets.
+          if [ -n "$(git -C "$SRC_DIR" status --porcelain --untracked-files=no)" ]; then
+            echo "::error::Q4 source has tracked local edits; preserve and reconcile them before deployment."
+            exit 1
           fi
 
-          HAS_FRONTEND=false
-          HAS_BACKEND=false
-          HAS_FRONTEND_DEPS=false
-          HAS_BACKEND_DEPS=false
-          HAS_VENDOR=false
-          HAS_DOCKER=false
-          HAS_SCRIPTS=false
-
-          while IFS= read -r file; do
-            [ -z "$file" ] && continue
-            case "$file" in
-              frontend/package.json|frontend/package-lock.json)
-                HAS_FRONTEND=true
-                HAS_FRONTEND_DEPS=true
-                ;;
-              frontend/*)
-                HAS_FRONTEND=true
-                ;;
-              backend/requirements.txt)
-                HAS_BACKEND=true
-                HAS_BACKEND_DEPS=true
-                ;;
-              backend/*)
-                HAS_BACKEND=true
-                ;;
-              vendor/lemonclaw/launcher/*|vendor/lemonclaw/runtime-pin/*)
-                HAS_VENDOR=true
-                ;;
-              Dockerfile|docker/*|.dockerignore)
-                HAS_DOCKER=true
-                ;;
-              scripts/*)
-                HAS_SCRIPTS=true
-                ;;
-            esac
-          done <<< "$CHANGED_FILES"
-
-          SHOULD_DEPLOY=false
-          SCOPES=()
-          [ "$HAS_FRONTEND" = "true" ] && SCOPES+=("frontend") && SHOULD_DEPLOY=true
-          [ "$HAS_FRONTEND_DEPS" = "true" ] && SCOPES+=("frontend-deps")
-          [ "$HAS_BACKEND" = "true" ] && SCOPES+=("backend") && SHOULD_DEPLOY=true
-          [ "$HAS_BACKEND_DEPS" = "true" ] && SCOPES+=("backend-deps")
-          [ "$HAS_VENDOR" = "true" ] && SCOPES+=("lemonclaw") && SHOULD_DEPLOY=true
-          [ "$HAS_DOCKER" = "true" ] && SCOPES+=("docker") && SHOULD_DEPLOY=true
-          [ "$HAS_SCRIPTS" = "true" ] && SCOPES+=("scripts") && SHOULD_DEPLOY=true
-
-          if [ "$FORCE_REBUILD" = "true" ]; then
-            SHOULD_DEPLOY=true
-            SCOPES+=("force-rebuild")
+          FETCHED=false
+          for attempt in 1 2 3; do
+            if timeout 120 git -C "$SRC_DIR" -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main; then
+              FETCHED=true
+              break
+            fi
+            echo "::warning::GitHub fetch attempt $attempt failed."
+            if [ "$attempt" -lt 3 ]; then sleep "$((attempt * 10))"; fi
+          done
+          if [ "$FETCHED" != true ]; then
+            echo "::error::GitHub fetch failed after three attempts; running application was not changed."
+            exit 1
           fi
 
-          if [ "$SHOULD_DEPLOY" = "false" ]; then
-            SCOPE_STR="none (docs/unrelated changes only)"
-          else
-            SCOPE_STR="$(IFS=,; echo "${SCOPES[*]}")"
+          TARGET_SHA="$GITHUB_SHA"
+          LATEST_SHA="$(git -C "$SRC_DIR" rev-parse refs/remotes/origin/main)"
+          echo "target_sha=$TARGET_SHA" >> "$GITHUB_OUTPUT"
+          if [ "$TARGET_SHA" != "$LATEST_SHA" ]; then
+            echo "::notice::A newer main commit exists. Skipping this superseded run."
+            echo "should_deploy=false" >> "$GITHUB_OUTPUT"
+            echo "scope=superseded" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
 
-          echo "should_deploy=$SHOULD_DEPLOY" >> "$GITHUB_OUTPUT"
-          echo "scope=$SCOPE_STR" >> "$GITHUB_OUTPUT"
-          echo "has_frontend=$HAS_FRONTEND" >> "$GITHUB_OUTPUT"
-          echo "has_frontend_deps=$HAS_FRONTEND_DEPS" >> "$GITHUB_OUTPUT"
-          echo "has_backend=$HAS_BACKEND" >> "$GITHUB_OUTPUT"
-          echo "has_backend_deps=$HAS_BACKEND_DEPS" >> "$GITHUB_OUTPUT"
-          echo "Classified scope: $SCOPE_STR (should_deploy=$SHOULD_DEPLOY)"
+          git -C "$SRC_DIR" checkout --detach "$TARGET_SHA"
+          test "$(git -C "$SRC_DIR" rev-parse HEAD)" = "$TARGET_SHA"
+          # Always rebuild, including documentation-only commits and retries after failed builds.
+          echo "should_deploy=true" >> "$GITHUB_OUTPUT"
+          echo "scope=all main changes (cached build)" >> "$GITHUB_OUTPUT"
 
       - name: Update database center environment (idempotent, no secret output)
         if: steps.sync.outputs.should_deploy == 'true'
@@ -296,7 +210,7 @@ jobs:
 
           echo "Building $APP_SERVICE with Docker layer cache enabled (no --no-cache)."
           echo "Scope: ${{ steps.sync.outputs.scope }}"
-          echo "Database container '$DB_CONTAINER', data volumes, and .env will not be touched."
+          echo "Rebuilding the app with the environment prepared in the previous step."
 
           # Reuse Docker BuildKit layer cache; rebuild only the app service.
           docker compose -f "$COMPOSE_FILE" build "$APP_SERVICE"
@@ -305,6 +219,7 @@ jobs:
           docker compose -f "$COMPOSE_FILE" up -d --no-deps "$APP_SERVICE"
 
       - name: Wait for health check
+        if: steps.sync.outputs.should_deploy == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -314,7 +229,7 @@ jobs:
 
           for i in $(seq 1 "$MAX_ATTEMPTS"); do
             HTTP_CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$HEALTH_URL" || true)"
-            if [ "$HTTP_CODE" = "200" ]; then
+            if [ "$HTTP_CODE" = "200" ] && curl -fsS --max-time 5 "$HEALTH_URL" | python3 -c 'import json,sys; h=json.load(sys.stdin); sys.exit(0 if h.get("status") == "ok" and h.get("db_ok") is True else 1)'; then
               echo "Health check passed on attempt $i ($HEALTH_URL -> HTTP 200)."
               exit 0
             fi
@@ -365,11 +280,12 @@ jobs:
         shell: bash
         run: |
           {
-            echo "### ZSpace Q4 Incremental Deploy"
+            echo "### ZSpace Q4 Automatic Deploy"
             echo ""
             echo "- Previous SHA: \`${{ steps.preflight.outputs.old_sha || 'unknown' }}\`"
             echo "- Target SHA: \`${{ steps.sync.outputs.target_sha || 'unknown' }}\`"
             echo "- Change scope: \`${{ steps.sync.outputs.scope || 'unknown' }}\`"
-            echo "- Rebuilt app: \`${{ steps.sync.outputs.should_deploy || 'false' }}\`"
+            echo "- Rebuild requested: \`${{ steps.sync.outputs.should_deploy || 'false' }}\`"
+            echo "- Job result: \`${{ job.status }}\`"
             echo "- Database touched: \`false\`"
           } >> "$GITHUB_STEP_SUMMARY"
