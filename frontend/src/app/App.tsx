@@ -94,8 +94,14 @@ function CommandPalette({
 }) {
   const [query, setQuery] = useState("");
   useEffect(() => {
-    if (open) setQuery("");
-  }, [open]);
+    if (!open) return;
+    setQuery("");
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
 
   const matches = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -129,9 +135,14 @@ function CommandPalette({
               }
             }}
           />
-          <span className="wos-kbd" style={{ background: "#f1f5f9", color: "#475569" }}>
+          <button
+            type="button"
+            className="wos-kbd"
+            onClick={onClose}
+            style={{ background: "#f1f5f9", color: "#475569", border: "none", cursor: "pointer" }}
+          >
             ESC
-          </span>
+          </button>
         </div>
         <div className="cmd-list">
           {matches.map((item) => (

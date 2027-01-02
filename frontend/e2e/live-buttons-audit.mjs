@@ -113,7 +113,15 @@ async function closeOverlays() {
     for (const sel of closeSelectors) {
       const loc = page.locator(sel);
       if (await loc.count()) {
-        await loc.first().click({ force: true, timeout: 1500 }).catch(() => {});
+        if (sel === ".cmd-backdrop") {
+          await page.keyboard.press("Escape").catch(() => {});
+          await page.waitForTimeout(120);
+          if (await loc.count()) {
+            await loc.first().click({ position: { x: 8, y: 8 }, force: true, timeout: 1500 }).catch(() => {});
+          }
+        } else {
+          await loc.first().click({ force: true, timeout: 1500 }).catch(() => {});
+        }
         await page.waitForTimeout(150);
         closed = true;
       }
