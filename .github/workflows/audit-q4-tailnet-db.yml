@@ -21,11 +21,20 @@ jobs:
 
     steps:
       - name: Join the tailnet with GitHub workload identity
-        if: vars.TS_GH_AUTH_MODE != 'authkey'
+        if: vars.TS_GH_AUTH_MODE != 'authkey' && vars.TS_GH_AUTH_MODE != 'oauth'
         uses: tailscale/github-action@v4
         with:
           oauth-client-id: ${{ vars.TS_CLIENT_ID }}
           audience: ${{ vars.TS_AUDIENCE }}
+          tags: tag:github-actions
+          version: latest
+
+      - name: Join the tailnet with OAuth client
+        if: vars.TS_GH_AUTH_MODE == 'oauth'
+        uses: tailscale/github-action@v4
+        with:
+          oauth-client-id: ${{ vars.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_GH_AUTHKEY }}
           tags: tag:github-actions
           version: latest
 
