@@ -14,6 +14,7 @@ import {
   type SalesOrderLedgerDTO,
 } from "../../shared/api/coffee";
 import { l1Api, type UserProfile } from "../../shared/api/l1";
+import { downloadCsv } from "../../shared/utils/csv";
 
 const { Text } = Typography;
 
@@ -87,6 +88,7 @@ export function CoffeeTurnoverAnalyticsPage({ onNotify }: AnalyticsPageProps) {
   const [tab, setTab] = useState<"finished" | "consumable">("finished");
   const [windowDays, setWindowDays] = useState<number>(30);
   const [search, setSearch] = useState("");
+  const [statusFilter, setStatusFilter] = useState<"all" | "below_safety" | "slow_moving" | "zero_stock">("all");
   const [loading, setLoading] = useState(true);
   const [balances, setBalances] = useState<InventoryBalanceRowDTO[]>([]);
   const [movements, setMovements] = useState<InventoryActivityDTO[]>([]);
@@ -201,14 +203,23 @@ export function CoffeeTurnoverAnalyticsPage({ onNotify }: AnalyticsPageProps) {
     const totalOnHand = rows.reduce((sum, row) => sum + row.on_hand, 0);
     const totalConsumed = rows.reduce((sum, row) => sum + row.consumed_qty, 0);
     const alertCount = rows.filter((row) => row.below_safety).length;
+    const slowMovingCount = rows.filter((row) => row.on_hand > 0 && row.consumed_qty <= 0).length;
     return {
       skuCount: rows.length,
       totalOnHand,
       totalConsumed,
       dailyAvg: totalConsumed / windowDays,
       alertCount,
+      slowMovingCount,
     };
   }, [rows, windowDays]);
+
+  const visibleRows = useMemo(() => {
+    if (statusFilter === "below_safety") return rows.filter((r) => r.below_safety);
+    if (statusFilter === "slow_moving") return rows.filter((r) => r.on_hand > 0 && r.consumed_qty <= 0);
+    if (statusFilter === "zero_stock") return rows.filter((r) => r.on_hand <= 0);
+    return rows;
+  }, [rows, statusFilter]);
 
   return (
     <div>
@@ -218,7 +229,7 @@ export function CoffeeTurnoverAnalyticsPage({ onNotify }: AnalyticsPageProps) {
             <BarChartOutlined style={{ fontSize: 18, color: "var(--brand-primary)" }} />
             <h1 className="wos-page-title">库存周转</h1>
           </div>
-          <p className="wos-page-subtitle">按统计窗口自动核算正品与耗材消耗速度及预计可用天数</p>
+          <p className="wos-page-subtitle">按统计窗口自动核算正品与耗材消耗速度、滞销无动销及预计可用天数</p>
         </div>
         <div className="wos-header-actions">
           <Select
@@ -231,6 +242,17 @@ export function CoffeeTurnoverAnalyticsPage({ onNotify }: AnalyticsPageProps) {
               { value: 90, label: "近 90 天" },
             ]}
           />
+          <Select
+            style={{ width: 165 }}
+            value={statusFilter}
+            onChange={setStatusFilter}
+            options={[
+              { value: "all", label: `全部 SKU (${rows.length})` },
+              { value: "below_safety", label: `低于安全库存 (${summary.alertCount})` },
+              { value: "slow_moving", label: `近${windowDays}天滞销无动销 (${summary.slowMovingCount})` },
+              { value: "zero_stock", label: "零库存" },
+            ]}
+          />
           <Input.Search
             allowClear
             placeholder="搜索 SKU / 名称"
@@ -238,6 +260,31 @@ export function CoffeeTurnoverAnalyticsPage({ onNotify }: AnalyticsPageProps) {
             value={search}
             onChange={(e) => setSearch(e.target.value)}
           />
+          <Button
+            className="btn-export"
+            disabled={loading || visibleRows.length === 0}
+            onClick={() => {
+              const label = tab === "finished" ? "正品" : "耗材";
+              downloadCsv(
+                `咖啡库存周转-${label}-近${windowDays}天.csv`,
+                ["SKU 编码", "商品名称", "单位", "实时结存", "安全库存", `近${windowDays}天入库`, `近${windowDays}天消耗`, "日均消耗", "预计可用天数", "库存状态"],
+                visibleRows.map((r) => [
+                  r.sku_code,
+                  r.item_name,
+                  r.uom_code,
+                  fmtQty(r.on_hand),
+                  fmtQty(r.safety_stock),
+                  fmtQty(r.in_qty),
+                  fmtQty(r.consumed_qty),
+                  r.daily_usage > 0 ? r.daily_usage.toFixed(2) : "0",
+                  r.coverage_days !== null ? (Math.round(r.coverage_days * 10) / 10).toString() : "",
+                  r.on_hand <= 0 ? "无库存" : r.below_safety ? "低于安全库存" : r.consumed_qty <= 0 ? `近${windowDays}天滞销` : "正常",
+                ]),
+              );
+            }}
+          >
+            导出 CSV ({visibleRows.length})
+          </Button>
           <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void loadData()}>
             刷新
           </Button>
@@ -291,7 +338,7 @@ export function CoffeeTurnoverAnalyticsPage({ onNotify }: AnalyticsPageProps) {
           size="small"
           rowKey="item_id"
           loading={loading}
-          dataSource={rows}
+          dataSource={visibleRows}
           pagination={{ pageSize: 20, showSizeChanger: true }}
           scroll={{ x: 960 }}
           columns={[
@@ -328,6 +375,7 @@ export function CoffeeTurnoverAnalyticsPage({ onNotify }: AnalyticsPageProps) {
               render: (_, row) => {
                 if (row.on_hand <= 0) return <Tag color="red">无库存</Tag>;
                 if (row.below_safety) return <Tag color="orange">低于安全库存</Tag>;
+                if (row.consumed_qty <= 0) return <Tag color="gold">近{windowDays}天滞销</Tag>;
                 return <Tag color="green">正常</Tag>;
               },
             },
@@ -602,6 +650,61 @@ export function CoffeeCostProfitAnalyticsPage({ onNotify }: AnalyticsPageProps) 
             value={search}
             onChange={(e) => setSearch(e.target.value)}
           />
+          <Button
+            className="btn-export"
+            disabled={loading}
+            onClick={() => {
+              if (tab === "purchase") {
+                downloadCsv(
+                  "咖啡采购分析.csv",
+                  ["SKU 编码", "商品名称", "类型", "入库单数", "累计入库数量", "采购总金额", "平均单价", "最近入库日期"],
+                  purchaseStats.rows.map((r) => [
+                    r.sku_code,
+                    r.item_name,
+                    invTypeMeta[r.inventory_type]?.text ?? r.inventory_type,
+                    r.receipt_count,
+                    fmtQty(r.total_qty),
+                    r.total_amount.toFixed(2),
+                    r.avg_unit_cost !== null ? r.avg_unit_cost.toFixed(4) : "",
+                    r.latest_date,
+                  ]),
+                );
+              } else if (tab === "cost") {
+                downloadCsv(
+                  "咖啡商品成本核算.csv",
+                  ["SKU 编码", "商品名称", "类型", "包装模式", "档案参考成本", "实际采购均价", "最近入库单价", "安全库存"],
+                  costRows.map((r) => [
+                    r.sku_code,
+                    r.name,
+                    invTypeMeta[r.item_type]?.text ?? r.item_type,
+                    r.packaging_mode === "bom" ? "按配方扣耗材" : "不自动扣减",
+                    r.ref_cost > 0 ? r.ref_cost.toFixed(4) : "",
+                    r.avg_unit_cost !== null ? r.avg_unit_cost.toFixed(4) : "",
+                    r.latest_unit_cost !== null ? r.latest_unit_cost.toFixed(4) : "",
+                    fmtQty(r.safety_stock),
+                  ]),
+                );
+              } else {
+                downloadCsv(
+                  "咖啡销售毛利分析.csv",
+                  ["SKU 编码", "商品名称", "销售数量", "实际出库", "销售额", "正品FIFO成本", "耗材成本", "含耗材毛利", "毛利率(%)"],
+                  salesStats.rows.map((r) => [
+                    r.sku_code,
+                    r.goods_name,
+                    fmtQty(r.qty),
+                    fmtQty(r.outbound_qty),
+                    r.sales_amount.toFixed(2),
+                    r.has_cost ? r.fifo_cost.toFixed(2) : "",
+                    r.has_cost ? r.packaging_cost.toFixed(2) : "",
+                    r.gross_profit !== null ? r.gross_profit.toFixed(2) : "",
+                    r.gross_margin !== null ? r.gross_margin.toFixed(1) : "",
+                  ]),
+                );
+              }
+            }}
+          >
+            导出当前表 CSV
+          </Button>
           <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void loadData()}>
             刷新
           </Button>

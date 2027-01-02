@@ -24,6 +24,7 @@ import { l1Api, type PartyItem, type UserProfile } from "../../shared/api/l1";
 import { InvoiceClaimModal } from "../../shared/components/InvoiceClaimModal";
 import { extractContractFields } from "./contractPdfRecognition";
 import { extractMeetingFields } from "./meetingRecognition";
+import { toCents } from "../../shared/utils/money";
 
 const base="/api/v1/projects/exhibitions";
 const bridge="/api/v1/business-bridge";
@@ -629,7 +630,7 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
       <Table<Project> className="wos-ledger-table" size="small" rowKey="id" dataSource={visibleProjects}
         rowSelection={{selectedRowKeys:ledgerPick,onChange:keys=>setLedgerPick(keys.map(Number))}}
         pagination={{pageSize:20,showSizeChanger:true,showTotal:total=>"共 "+total+" 条"}}
-        scroll={{x:2160}}
+        scroll={{x:2330}}
         onRow={r=>({...detailRow(()=>openProject(r.id)),className:`wos-ledger-row wos-ledger-row-${projectStatusView(r).key}`})}
         columns={[
           {title:"项目状态",dataIndex:"status",fixed:"left",width:120,render:(_:unknown,r:Project)=>{const state=projectStatusView(r);return <Tag title={state.hint} color={state.color}>{state.label}</Tag>}},
@@ -645,6 +646,23 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
           {title:"会议形式",width:110,render:(_:unknown,r:Project)=><Tag color={r.project_type==="meeting"?(r.meeting_mode==="online"?"cyan":"blue"):"purple"}>{projectTypeLabel(r.project_type,r.meeting_mode)}</Tag>},
           {title:"合同金额",dataIndex:"contract_income",width:150,align:"right",render:(v:string|null,r:Project)=>money(v,r.budget_currency)},
           {title:"已支出金额",dataIndex:"actual_expense",width:150,align:"right",render:(v:string|null,r:Project)=>money(v,r.budget_currency)},
+          {title:"预算执行",width:170,render:(_:unknown,r:Project)=>{
+            const budgetCents=toCents(r.budget_total);
+            if(budgetCents<=0n)return <span className="muted">未设预算</span>;
+            const actualCents=toCents(r.actual_expense);
+            const pct=Number((actualCents*1000n)/budgetCents)/10;
+            const over=actualCents>budgetCents;
+            const warn=!over&&pct>=85;
+            const barColor=over?"#cf1322":warn?"#d97706":"#16a34a";
+            return <div title={`已支出 ${money(r.actual_expense,r.budget_currency)} / 预算 ${money(r.budget_total,r.budget_currency)}`} style={{display:"flex",alignItems:"center",gap:6}}>
+              <div style={{flex:1,minWidth:46,height:7,background:"#f1f5f9",borderRadius:4,overflow:"hidden"}}>
+                <div style={{width:`${Math.min(100,Math.max(0,pct))}%`,height:"100%",background:barColor}}/>
+              </div>
+              <Tag color={over?"red":warn?"orange":"green"} style={{marginInlineEnd:0,fontVariantNumeric:"tabular-nums"}}>
+                {over?`超支 ${pct.toFixed(1)}%`:`${pct.toFixed(1)}%`}
+              </Tag>
+            </div>;
+          }},
           {title:"合同情况",dataIndex:"contract_count",width:120,render:(v:number)=>Number(v??0)>0?`${v} 份合同`:"暂无合同"},
           {title:"发票情况",dataIndex:"invoice_count",width:120,render:(v:number)=>Number(v??0)>0?`${v} 张已关联`:"暂无关联发票"},
           {title:"操作",fixed:"right",width:90,render:(_:unknown,r:Project)=><Button size="small" type="primary" ghost onClick={()=>openProject(r.id)}>打开</Button>}
@@ -659,7 +677,8 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
               <Table.Summary.Cell index={13} align="right">{ledgerTotals.actual}</Table.Summary.Cell>
               <Table.Summary.Cell index={14} align="right">—</Table.Summary.Cell>
               <Table.Summary.Cell index={15} align="right">—</Table.Summary.Cell>
-              <Table.Summary.Cell index={16}/>
+              <Table.Summary.Cell index={16} align="right">—</Table.Summary.Cell>
+              <Table.Summary.Cell index={17}/>
             </Table.Summary.Row>
           </Table.Summary>
         )}/>
