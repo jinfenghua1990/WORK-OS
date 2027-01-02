@@ -35,21 +35,42 @@ jobs:
       - name: Set up gcloud
         uses: google-github-actions/setup-gcloud@v2
 
-      - name: Download and verify LemonClaw Linux runtime
+      - name: Mirror verified LemonClaw Linux runtime to shared R2 (idempotent)
+        env:
+          R2_ENDPOINT_URL: ${{ vars.R2_ENDPOINT_URL || secrets.R2_ENDPOINT_URL }}
+          R2_BUCKET: ${{ vars.R2_BUCKET || secrets.R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID || vars.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY || vars.R2_SECRET_ACCESS_KEY }}
         run: |
           set -euo pipefail
+          python3 -m pip install --quiet --disable-pip-version-check boto3
+          KEY="ops/runtime/lemonclaw-runtime-20261218.1-linux-x64.tar.gz"
+          EXPECTED_SHA="d6346bb8812545cf885905eb4f4a5548e989636fe168335dc6fa5d3012536b2a"
+          if python3 - "$KEY" <<'PY'
+          import os, sys, boto3
+          from botocore.exceptions import ClientError
+          s3 = boto3.client("s3", region_name="auto", endpoint_url=os.environ["R2_ENDPOINT_URL"],
+              aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"], aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"])
+          try:
+              s3.head_object(Bucket=os.environ["R2_BUCKET"], Key=sys.argv[1])
+              sys.exit(0)
+          except ClientError:
+              sys.exit(1)
+          PY
+          then
+            echo "LemonClaw runtime already mirrored in R2 ($KEY)."
+            exit 0
+          fi
           mkdir -p runtime-bundle
-          gcloud storage cp \
-            gs://work-os-production-lemonclaw/lemonclaw-runtime-20261218.1-linux-x64.tar.gz \
-            runtime-bundle/
-          echo "d6346bb8812545cf885905eb4f4a5548e989636fe168335dc6fa5d3012536b2a  runtime-bundle/lemonclaw-runtime-20261218.1-linux-x64.tar.gz" | sha256sum -c -
-
-      - name: Upload verified LemonClaw runtime bundle
-        uses: actions/upload-artifact@v4
-        with:
-          name: lemonclaw-runtime-q4
-          path: runtime-bundle/lemonclaw-runtime-20261218.1-linux-x64.tar.gz
-          retention-days: 1
+          gcloud storage cp "gs://work-os-production-lemonclaw/lemonclaw-runtime-20261218.1-linux-x64.tar.gz" runtime-bundle/
+          echo "${EXPECTED_SHA}  runtime-bundle/lemonclaw-runtime-20261218.1-linux-x64.tar.gz" | sha256sum -c -
+          python3 - "$KEY" "runtime-bundle/lemonclaw-runtime-20261218.1-linux-x64.tar.gz" <<'PY'
+          import os, sys, boto3
+          s3 = boto3.client("s3", region_name="auto", endpoint_url=os.environ["R2_ENDPOINT_URL"],
+              aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"], aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"])
+          s3.upload_file(sys.argv[2], os.environ["R2_BUCKET"], sys.argv[1])
+          print("Uploaded verified LemonClaw runtime to R2:", sys.argv[1])
+          PY
 
   deploy:
     needs: [prepare-lemonclaw]
@@ -309,31 +330,55 @@ jobs:
           docker compose -f "$COMPOSE_FILE" logs --tail=60 "$APP_SERVICE" || true
           exit 1
 
-      - name: Download verified LemonClaw runtime bundle on Q4
-        if: steps.sync.outputs.should_deploy == 'true'
-        uses: actions/download-artifact@v4
-        with:
-          name: lemonclaw-runtime-q4
-          path: /tmp/lemonclaw-q4-bundle
-
-      - name: Install verified LemonClaw read-only runtime into Q4 persistent volume
+      - name: Install verified LemonClaw read-only runtime into Q4 persistent volume (via R2)
         if: steps.sync.outputs.should_deploy == 'true'
         shell: bash
         run: |
           set -euo pipefail
-          TARBALL="/tmp/lemonclaw-q4-bundle/lemonclaw-runtime-20261218.1-linux-x64.tar.gz"
-          echo "d6346bb8812545cf885905eb4f4a5548e989636fe168335dc6fa5d3012536b2a  $TARBALL" | sha256sum -c -
           docker exec "$APP_SERVICE" sh -c "mkdir -p /data/uploads/lemonclaw/cli/runtimes/20261218.1/linux-x64 /data/uploads/lemonclaw/vendor"
-          docker exec -i "$APP_SERVICE" tar -xzf - --strip-components=1 -C /data/uploads/lemonclaw/cli/runtimes/20261218.1/linux-x64 < "$TARBALL"
           tar -cf - -C "$SRC_DIR/vendor/lemonclaw" . | docker exec -i "$APP_SERVICE" tar -xf - -C /data/uploads/lemonclaw/vendor
-          docker exec "$APP_SERVICE" sh -c "
-            set -euo pipefail
-            cp /data/uploads/lemonclaw/vendor/runtime-pin/sitecustomize.py /data/uploads/lemonclaw/cli/runtimes/20261218.1/linux-x64/app/sitecustomize.py
-            python /data/uploads/lemonclaw/vendor/launcher/lemonclaw_launcher.py runtime install
-            test -s /data/uploads/lemonclaw/cli/current.json
-          "
-          rm -rf /tmp/lemonclaw-q4-bundle
-          echo "Q4_LEMONCLAW_RUNTIME_READY=true"
+          docker exec "$APP_SERVICE" python - <<'PY'
+          import hashlib, os, shutil, subprocess, tempfile
+          from pathlib import Path
+          import boto3
+
+          runtime_dir = Path("/data/uploads/lemonclaw/cli/runtimes/20261218.1/linux-x64")
+          current_json = Path("/data/uploads/lemonclaw/cli/current.json")
+          expected_sha = "d6346bb8812545cf885905eb4f4a5548e989636fe168335dc6fa5d3012536b2a"
+          if not (runtime_dir / "app").is_dir() or not current_json.is_file():
+              s3 = boto3.client(
+                  "s3",
+                  region_name=os.environ.get("R2_REGION") or "auto",
+                  endpoint_url=os.environ["R2_ENDPOINT_URL"],
+                  aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"],
+                  aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"],
+              )
+              with tempfile.TemporaryDirectory(prefix="lemonclaw-r2-") as tmp:
+                  tar_path = Path(tmp) / "lemonclaw.tar.gz"
+                  s3.download_file(
+                      os.environ["R2_BUCKET"],
+                      "ops/runtime/lemonclaw-runtime-20261218.1-linux-x64.tar.gz",
+                      str(tar_path),
+                  )
+                  digest = hashlib.sha256(tar_path.read_bytes()).hexdigest()
+                  if digest != expected_sha:
+                      raise SystemExit(f"SHA256 mismatch: {digest}")
+                  subprocess.run(
+                      ["tar", "-xzf", str(tar_path), "--strip-components=1", "-C", str(runtime_dir)],
+                      check=True,
+                  )
+          shutil.copyfile(
+              "/data/uploads/lemonclaw/vendor/runtime-pin/sitecustomize.py",
+              runtime_dir / "app" / "sitecustomize.py",
+          )
+          subprocess.run(
+              ["python", "/data/uploads/lemonclaw/vendor/launcher/lemonclaw_launcher.py", "runtime", "install"],
+              check=True,
+          )
+          if not current_json.is_file() or current_json.stat().st_size == 0:
+              raise SystemExit("current.json missing after runtime install")
+          print("Q4_LEMONCLAW_RUNTIME_READY=true")
+          PY
 
       - name: Ensure tailnet-only Q4 PostgreSQL entry
         if: steps.sync.outputs.should_deploy == 'true'
