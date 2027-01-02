@@ -25,17 +25,76 @@ jobs:
     runs-on: ubuntu-24.04
     environment: production
     timeout-minutes: 10
+    outputs:
+      is_latest: ${{ steps.bundle.outputs.is_latest }}
+      bundle_key: ${{ steps.bundle.outputs.bundle_key }}
     steps:
+      - name: Checkout full history for R2 release bundle
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build and upload verified Git release bundle to R2 (keep latest 3)
+        id: bundle
+        env:
+          R2_ENDPOINT_URL: ${{ vars.R2_ENDPOINT_URL || secrets.R2_ENDPOINT_URL }}
+          R2_BUCKET: ${{ vars.R2_BUCKET || secrets.R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID || vars.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY || vars.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          LATEST_SHA="$(git ls-remote origin refs/heads/main | awk '{print $1}')"
+          if [ "$GITHUB_SHA" != "$LATEST_SHA" ]; then
+            echo "::notice::A newer main commit ($LATEST_SHA) exists. Marking this run superseded."
+            echo "is_latest=false" >> "$GITHUB_OUTPUT"
+            echo "bundle_key=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python3 -m pip install --quiet --disable-pip-version-check boto3
+          BUNDLE_KEY="ops/releases/workos-${GITHUB_SHA}.bundle"
+          BUNDLE_FILE="/tmp/workos-${GITHUB_SHA}.bundle"
+          git bundle create "$BUNDLE_FILE" HEAD
+          python3 - "$BUNDLE_KEY" "$BUNDLE_FILE" <<'PY'
+          import os, sys, boto3
+          s3 = boto3.client("s3", region_name="auto", endpoint_url=os.environ["R2_ENDPOINT_URL"],
+              aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"], aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"])
+          bucket = os.environ["R2_BUCKET"]
+          s3.upload_file(sys.argv[2], bucket, sys.argv[1])
+          print("Uploaded release bundle to R2:", sys.argv[1])
+          # Keep only the 3 most recent release bundles in R2.
+          objs = []
+          token = None
+          while True:
+              kw = {"Bucket": bucket, "Prefix": "ops/releases/workos-"}
+              if token:
+                  kw["ContinuationToken"] = token
+              resp = s3.list_objects_v2(**kw)
+              objs.extend(resp.get("Contents") or [])
+              if not resp.get("IsTruncated"):
+                  break
+              token = resp.get("NextContinuationToken")
+          objs.sort(key=lambda o: o["LastModified"], reverse=True)
+          for stale in objs[3:]:
+              s3.delete_object(Bucket=bucket, Key=stale["Key"])
+              print("Pruned old release bundle:", stale["Key"])
+          PY
+          rm -f "$BUNDLE_FILE"
+          echo "is_latest=true" >> "$GITHUB_OUTPUT"
+          echo "bundle_key=$BUNDLE_KEY" >> "$GITHUB_OUTPUT"
+
       - name: Authenticate to Google Cloud via WIF
+        if: steps.bundle.outputs.is_latest == 'true'
         uses: google-github-actions/auth@v2
         with:
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
           service_account: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
 
       - name: Set up gcloud
+        if: steps.bundle.outputs.is_latest == 'true'
         uses: google-github-actions/setup-gcloud@v2
 
       - name: Mirror verified LemonClaw Linux runtime to shared R2 (idempotent)
+        if: steps.bundle.outputs.is_latest == 'true'
         env:
           R2_ENDPOINT_URL: ${{ vars.R2_ENDPOINT_URL || secrets.R2_ENDPOINT_URL }}
           R2_BUCKET: ${{ vars.R2_BUCKET || secrets.R2_BUCKET }}
@@ -123,6 +182,9 @@ jobs:
       - name: Sync the triggering commit and rebuild on every run
         id: sync
         shell: bash
+        env:
+          IS_LATEST: ${{ needs.prepare-lemonclaw.outputs.is_latest }}
+          BUNDLE_KEY: ${{ needs.prepare-lemonclaw.outputs.bundle_key }}
         run: |
           set -euo pipefail
           # Refuse to discard operator edits. Git checkout also protects untracked assets.
@@ -131,33 +193,61 @@ jobs:
             exit 1
           fi
 
-          FETCHED=false
-          for attempt in 1 2 3 4 5; do
-            if timeout 180 git -C "$SRC_DIR" \
-              -c http.version=HTTP/1.1 \
-              -c http.postBuffer=524288000 \
-              -c http.lowSpeedLimit=1 \
-              -c http.lowSpeedTime=60 \
-              fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main; then
-              FETCHED=true
-              break
-            fi
-            echo "::warning::GitHub fetch attempt $attempt failed."
-            if [ "$attempt" -lt 5 ]; then sleep "$((attempt * 8))"; fi
-          done
-          if [ "$FETCHED" != true ]; then
-            echo "::error::GitHub fetch failed after five attempts; running application was not changed."
-            exit 1
-          fi
-
           TARGET_SHA="$GITHUB_SHA"
-          LATEST_SHA="$(git -C "$SRC_DIR" rev-parse refs/remotes/origin/main)"
           echo "target_sha=$TARGET_SHA" >> "$GITHUB_OUTPUT"
-          if [ "$TARGET_SHA" != "$LATEST_SHA" ]; then
+          if [ "$IS_LATEST" != "true" ]; then
             echo "::notice::A newer main commit exists. Skipping this superseded run."
             echo "should_deploy=false" >> "$GITHUB_OUTPUT"
             echo "scope=superseded" >> "$GITHUB_OUTPUT"
             exit 0
+          fi
+
+          FETCHED=false
+          BUNDLE_FILE="/tmp/workos-release-${GITHUB_RUN_ID}.bundle"
+          trap 'rm -f "$BUNDLE_FILE"' EXIT
+          if [ -n "$BUNDLE_KEY" ] && [ "$(docker inspect -f '{{.State.Running}}' "$APP_SERVICE" 2>/dev/null || echo false)" = "true" ]; then
+            if docker exec -i -e BUNDLE_KEY="$BUNDLE_KEY" "$APP_SERVICE" python - <<'PY' > "$BUNDLE_FILE"
+          import os, sys, boto3
+          s3 = boto3.client(
+              "s3",
+              region_name=os.environ.get("R2_REGION") or "auto",
+              endpoint_url=os.environ["R2_ENDPOINT_URL"],
+              aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"],
+              aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"],
+          )
+          obj = s3.get_object(Bucket=os.environ["R2_BUCKET"], Key=os.environ["BUNDLE_KEY"])
+          for chunk in obj["Body"].iter_chunks(chunk_size=1024 * 1024):
+              sys.stdout.buffer.write(chunk)
+          PY
+            then
+              if [ -s "$BUNDLE_FILE" ] && git -C "$SRC_DIR" fetch --no-tags "$BUNDLE_FILE" "+HEAD:refs/remotes/origin/main"; then
+                FETCHED=true
+                echo "Synced commit $TARGET_SHA via Cloudflare R2 release bundle."
+              fi
+            else
+              echo "::warning::R2 release bundle download failed; falling back to direct GitHub fetch."
+            fi
+          fi
+
+          if [ "$FETCHED" != true ]; then
+            for attempt in 1 2 3; do
+              if timeout 60 git -C "$SRC_DIR" \
+                -c http.version=HTTP/1.1 \
+                -c http.postBuffer=524288000 \
+                -c http.lowSpeedLimit=1 \
+                -c http.lowSpeedTime=30 \
+                fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main; then
+                FETCHED=true
+                break
+              fi
+              echo "::warning::GitHub fetch attempt $attempt failed."
+              if [ "$attempt" -lt 3 ]; then sleep "$((attempt * 5))"; fi
+            done
+          fi
+
+          if [ "$FETCHED" != true ]; then
+            echo "::error::Failed to sync triggering commit from both R2 bundle and GitHub; running application was not changed."
+            exit 1
           fi
 
           git -C "$SRC_DIR" checkout --detach "$TARGET_SHA"
