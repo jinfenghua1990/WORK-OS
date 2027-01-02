@@ -1,5 +1,6 @@
 import { InvoiceDraft, BatchDraft } from "./InvoiceDraft";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import { Alert, Button, Input, Modal, Select, Space, Table, Tag, Tooltip } from "antd";
 import { apiFetch, notifyCoffeeInvoiceLinksChanged } from "../../shared/api/client";
 import { l1Api, type UserProfile } from "../../shared/api/l1";
@@ -360,6 +361,7 @@ function CoffeePurchaseClaimModal({row,query,entityId,lineId,onClose,onSaved,emb
 }
 
 export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCode:"coffee"|"exhibition"|"alsvid";initialDirection?:"input"|"output"}){
+    const navigate = useNavigate();
     const [scopes,setScopes]=useState<Scope[]>([]);
     const [entity,setEntity]=useState<number>();
     const direction:"input"|"output"=businessCode==="alsvid"?"input":(initialDirection??"input");
@@ -426,8 +428,8 @@ export function ProjectInvoiceInbox({businessCode,initialDirection}:{businessCod
           {coffeeInput?<span className="muted">仅接收会计已分配的取得发票；点击领取选择实际采购订单，可分次核对，红票跟随原蓝票冲减。</span>:<>
           <Select showSearch optionFilterProp="label" style={{width:280}} placeholder="选择领取到的会议 / 项目" value={targetId} onChange={setTargetId}
             options={meetings.map(t=>({value:t.id,label:meetingLabel(t)}))}
-            notFoundContent={businessCode==="exhibition"&&meetings.length===0?<span>暂无会议项目，请先新建会议 <a href="/projects/exhibitions">去新建会议</a></span>:"暂无匹配的会议 / 项目"}/>
-          {!busy&&businessCode==="exhibition"&&meetings.length===0&&<span className="muted">暂无会议项目，<a href="/projects/exhibitions">去新建会议</a></span>}
+            notFoundContent={businessCode==="exhibition"&&meetings.length===0?<span>暂无会议项目，请先新建会议 <Button type="link" size="small" style={{padding:0}} onClick={()=>navigate("/projects/exhibitions")}>去新建会议</Button></span>:"暂无匹配的会议 / 项目"}/>
+          {!busy&&businessCode==="exhibition"&&meetings.length===0&&<span className="muted">暂无会议项目，<Button type="link" size="small" style={{padding:0}} onClick={()=>navigate("/projects/exhibitions")}>去新建会议</Button></span>}
           <Button type="primary" disabled={!targetId||!pick.length} onClick={()=>{setEditingClaim(null);setFailure("");setClaimOpen(true)}}>领取选中到项目</Button>
           {!!pick.length&&<span className="muted" style={{fontVariantNumeric:"tabular-nums"}}>已选 {pick.length} 张，未税 {formatCents(pickedNetCents)}</span>}
           <span className="muted">来源：发票税务的业务归属状态；项目领取只建立业务归属，不生成会计凭证</span></>}</>}

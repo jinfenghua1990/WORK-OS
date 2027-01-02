@@ -17,6 +17,7 @@ import { FilterPresetsBar } from "../../shared/components/FilterPresetsBar";
 import { useRowArrowNav } from "../../shared/hooks/useRowArrowNav";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { localTodayISO } from "../../shared/utils/date";
+import { baseCentsToOrigCents, formatCents, lineBaseCents } from "../../shared/utils/money";
 import {
   l1Api,
   type EntityItem,
@@ -514,17 +515,24 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
 
   const autoBalanceLine = (idx: number) => {
     setLines((prev) => {
-      const otherDebit = prev.reduce((s, x, i) => (i === idx ? s : s + (Number(x.orig_debit) || 0) * (Number(x.exchange_rate) || 1)), 0);
-      const otherCredit = prev.reduce((s, x, i) => (i === idx ? s : s + (Number(x.orig_credit) || 0) * (Number(x.exchange_rate) || 1)), 0);
-      const diff = Number((otherCredit - otherDebit).toFixed(2));
-      const rate = Number(prev[idx]?.exchange_rate) || 1;
-      if (diff === 0) return prev;
+      let otherDebitCents = 0n;
+      let otherCreditCents = 0n;
+      for (let i = 0; i < prev.length; i++) {
+        if (i === idx) continue;
+        otherDebitCents += lineBaseCents(prev[i].orig_debit, prev[i].exchange_rate);
+        otherCreditCents += lineBaseCents(prev[i].orig_credit, prev[i].exchange_rate);
+      }
+      const diffCents = otherCreditCents - otherDebitCents;
+      if (diffCents === 0n) return prev;
+      const rate = prev[idx]?.exchange_rate || "1";
       return prev.map((x, i) => {
         if (i !== idx) return x;
-        if (diff > 0) {
-          return { ...x, orig_debit: (diff / rate).toFixed(2), orig_credit: "0" };
+        if (diffCents > 0n) {
+          const origCents = baseCentsToOrigCents(diffCents, rate);
+          return { ...x, orig_debit: formatCents(origCents, { grouped: false }), orig_credit: "0" };
         }
-        return { ...x, orig_debit: "0", orig_credit: (Math.abs(diff) / rate).toFixed(2) };
+        const origCents = baseCentsToOrigCents(-diffCents, rate);
+        return { ...x, orig_debit: "0", orig_credit: formatCents(origCents, { grouped: false }) };
       });
     });
   };
@@ -595,14 +603,19 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
   }, [entityId, periodFilter, loadLedger]);
 
   const draftTotals = useMemo(() => {
-    let d = 0;
-    let c = 0;
+    let dCents = 0n;
+    let cCents = 0n;
     for (const ln of lines) {
-      const rate = Number(ln.exchange_rate || "1") || 1;
-      d += (Number(ln.orig_debit || "0") || 0) * rate;
-      c += (Number(ln.orig_credit || "0") || 0) * rate;
+      dCents += lineBaseCents(ln.orig_debit, ln.exchange_rate);
+      cCents += lineBaseCents(ln.orig_credit, ln.exchange_rate);
     }
-    return { debit: d.toFixed(2), credit: c.toFixed(2), diff: (d - c).toFixed(2), balanced: Math.abs(d - c) < 0.0001 && d > 0 };
+    const diffCents = dCents - cCents;
+    return {
+      debit: formatCents(dCents, { grouped: false }),
+      credit: formatCents(cCents, { grouped: false }),
+      diff: formatCents(diffCents, { grouped: false }),
+      balanced: diffCents === 0n && dCents > 0n,
+    };
   }, [lines]);
 
   const handleCreateSubmit = async (e: FormEvent) => {

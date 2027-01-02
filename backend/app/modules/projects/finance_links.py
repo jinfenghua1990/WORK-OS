@@ -106,12 +106,22 @@ def payment_used(db,payment_id,exclude_expense_id=None):
     return bool(db.execute(q.limit(1)).first() or db.execute(legacy.limit(1)).first())
 
 
+def _bank_tx_amount(db, tx_id):
+    tx = db.get(BankTransaction, tx_id) if tx_id is not None else None
+    return tx.amount if tx is not None else ZERO
+
+
+def _payment_amount(db, payment_id):
+    payment = db.get(ExhibitionPayment, payment_id) if payment_id is not None else None
+    return payment.amount if payment is not None else ZERO
+
+
 def reserved_expense(db,expense,payment_ids=None):
     """Include invalid-but-active references until an explicit finance correction."""
-    directly=sum((db.get(BankTransaction,x.bank_tx_id).amount for x in active_links(db,"expense",expense.id)
+    directly=sum((_bank_tx_amount(db,x.bank_tx_id) for x in active_links(db,"expense",expense.id)
                   if x.bank_tx_id is not None),ZERO)
     ids=expense_payment_ids(db,expense) if payment_ids is None else payment_ids
-    return directly+sum((db.get(ExhibitionPayment,i).amount for i in ids),ZERO)
+    return directly+sum((_payment_amount(db,i) for i in ids),ZERO)
 
 
 def split_record(db, split_id, expense_id=None, lock=False):
@@ -130,7 +140,7 @@ def split_proxy(expense,split):
 
 
 def split_reserved(db,split):
-    return sum((db.get(BankTransaction,x.bank_tx_id).amount for x in db.execute(select(Link).where(
+    return sum((_bank_tx_amount(db,x.bank_tx_id) for x in db.execute(select(Link).where(
         Link.expense_split_id==split.id,Link.released_at.is_(None),Link.bank_tx_id.is_not(None))).scalars()),ZERO)
 
 
@@ -453,7 +463,7 @@ def create_link(db, p, u):
             if used+tx.amount>limit:
                 fail("EXPENSE_PAYMENT_OVERFLOW","关联付款累计超过该付款份额，不能重复或超额核对")
         if p.kind=="funding":
-            total=sum((db.get(BankTransaction,x.bank_tx_id).amount for x in existing),ZERO)
+            total=sum((_bank_tx_amount(db,x.bank_tx_id) for x in existing),ZERO)
             if total+tx.amount>target.committed_amount:
                 fail("FUNDING_OVERFLOW","已关联流水合计超过约定投入")
         kwargs["bank_tx_id"]=tx.id
@@ -478,9 +488,16 @@ def release_link(db, link_id, p, u):
     link=db.execute(select(Link).where(Link.id==link_id).with_for_update()).scalar_one()
     if link.released_at:return {"released":True}
     entity,_,_,_=scope_values(target,project)
-    date=(db.get(BankTransaction,link.bank_tx_id).tx_date if link.bank_tx_id else
-        db.get(PersonalAdvance,db.get(PersonalAdvanceItem,link.advance_item_id).advance_id).claim_date)
-    guard_period(db,entity,date)
+    date=None
+    if link.bank_tx_id is not None:
+        tx=db.get(BankTransaction,link.bank_tx_id)
+        date=tx.tx_date if tx is not None else None
+    elif link.advance_item_id is not None:
+        adv_item=db.get(PersonalAdvanceItem,link.advance_item_id)
+        adv=db.get(PersonalAdvance,adv_item.advance_id) if adv_item is not None else None
+        date=adv.claim_date if adv is not None else None
+    if date is not None:
+        guard_period(db,entity,date)
     if kind=="funding":
         from . import funding_settlement
         funding_settlement.guard_receipt_release(db,target,project,link)

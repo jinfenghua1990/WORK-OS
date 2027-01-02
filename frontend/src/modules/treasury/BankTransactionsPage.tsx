@@ -1,5 +1,5 @@
 import {cashFlowTotals,ledgerStatus,uniqueHistoricalAccount} from "./simpleLedger";
-import { formatCents, sumCents } from "../../shared/utils/money";
+import { formatCents, sumCents, toCents } from "../../shared/utils/money";
 import {AccountChoice} from "./AccountChoice";
 import { FileUploadButton } from "../../shared/components/FileUpload";
 import { SplitDetailLayout } from "../../shared/components/SplitDetailLayout";
@@ -552,23 +552,23 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
     });
   };
 
-  const allocationTotal = useMemo(() => {
-    if (!dialog) return 0;
-    return dialog.allocations.reduce((sum, a) => sum + (Number(a.amount) || 0), 0);
+  const allocationTotalCents = useMemo(() => {
+    if (!dialog) return 0n;
+    return sumCents(dialog.allocations.map((a) => a.amount));
   }, [dialog]);
 
-  const allocationRemaining = dialog ? Number(dialog.tx.amount) - allocationTotal : 0;
+  const allocationRemainingCents = dialog ? toCents(dialog.tx.amount) - allocationTotalCents : 0n;
 
   const addAllocation = () => {
     setDialog((prev) => {
       if (!prev) return prev;
-      const total = prev.allocations.reduce((sum, a) => sum + (Number(a.amount) || 0), 0);
-      const remaining = Number(prev.tx.amount) - total;
+      const totalCents = sumCents(prev.allocations.map((a) => a.amount));
+      const remainingCents = toCents(prev.tx.amount) - totalCents;
       return {
         ...prev,
         allocations: [
           ...prev.allocations,
-          newAllocation(remaining > 0 ? remaining.toFixed(2) : "0.00", prev.tx.business_line_id),
+          newAllocation(remainingCents > 0n ? formatCents(remainingCents, { grouped: false }) : "0.00", prev.tx.business_line_id),
         ],
       };
     });
@@ -584,16 +584,16 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
   const autoBalanceAllocation = () => {
     setDialog((prev) => {
       if (!prev) return prev;
-      const total = prev.allocations.reduce((sum, a) => sum + (Number(a.amount) || 0), 0);
-      const diff = Number(prev.tx.amount) - total;
-      if (Math.abs(diff) < 0.005) return prev;
+      const totalCents = sumCents(prev.allocations.map((a) => a.amount));
+      const diffCents = toCents(prev.tx.amount) - totalCents;
+      if (diffCents === 0n) return prev;
       const allocations = prev.allocations.map((a) => ({ ...a }));
       const last = allocations[allocations.length - 1];
-      const next = Number(last.amount) + diff;
-      if (next < 0) {
+      const nextCents = toCents(last.amount) + diffCents;
+      if (nextCents < 0n) {
         return { ...prev, error: "当前分摊已超出流水金额，请先下调其他行金额" };
       }
-      last.amount = next.toFixed(2);
+      last.amount = formatCents(nextCents, { grouped: false });
       return { ...prev, allocations, error: "" };
     });
   };
@@ -620,12 +620,12 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
         setDialogError("每一条分摊都必须选择会计科目");
         return;
       }
-      if (allocations.some((a) => !(Number(a.amount) > 0))) {
+      if (allocations.some((a) => toCents(a.amount) <= 0n)) {
         setDialogError("分摊金额必须大于 0");
         return;
       }
-      if (Math.abs(allocationTotal - Number(tx.amount)) > 0.005) {
-        setDialogError(`分摊合计 ${allocationTotal.toFixed(2)} 与流水原始金额 ${tx.amount} 不一致，禁止记账`);
+      if (allocationTotalCents !== toCents(tx.amount)) {
+        setDialogError(`分摊合计 ${formatCents(allocationTotalCents, { grouped: false })} 与流水原始金额 ${tx.amount} 不一致，禁止记账`);
         return;
       }
     }
@@ -790,12 +790,15 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
 
   const directionTotals = useMemo(() => {
     const result: Record<string, string[]> = { in: [], out: [] };
-    const sums=new Map<string,number>();
-    for(const t of txs){
-      const k=t.direction+" "+t.currency_code;
-      sums.set(k,(sums.get(k)??0)+Number(t.amount));
+    const sums = new Map<string, bigint>();
+    for (const t of txs) {
+      const k = t.direction + " " + t.currency_code;
+      sums.set(k, (sums.get(k) ?? 0n) + toCents(t.amount));
     }
-    sums.forEach((v,k)=>{const [dir,currency]=k.split(" ");result[dir].push(currency+" "+formatAmount(v.toFixed(2)))});
+    sums.forEach((v, k) => {
+      const [dir, currency] = k.split(" ");
+      result[dir].push(currency + " " + formatCents(v));
+    });
     return result;
   }, [txs]);
   const localSummaryFilter = !!(year || month || owner || receipt || business || subjectState);
@@ -1807,12 +1810,12 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
                       marginLeft: "auto",
                       fontSize: 12,
                       color:
-                        Math.abs(allocationRemaining) > 0.005 ? "var(--rose-text)" : "var(--emerald-text)",
+                        allocationRemainingCents !== 0n ? "var(--rose-text)" : "var(--emerald-text)",
                     }}
                   >
-                    合计 {allocationTotal.toFixed(2)} / 原始 {formatAmount(dialog.tx.amount)}
-                    {Math.abs(allocationRemaining) > 0.005
-                      ? ` · 差额 ${allocationRemaining.toFixed(2)}`
+                    合计 {formatCents(allocationTotalCents)} / 原始 {formatAmount(dialog.tx.amount)}
+                    {allocationRemainingCents !== 0n
+                      ? ` · 差额 ${formatCents(allocationRemainingCents)}`
                       : " · 已平衡"}
                   </span>
                 </div>

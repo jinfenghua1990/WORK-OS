@@ -95,7 +95,8 @@ def split_projects(db, inv, doc, shares, actor):
             result.append(line)
             continue
         check(line.project_id in ids, "拆分须包含原领取项目")
-        is_tax = db.get(Account,line.account_id).code == VAT_INPUT
+        acc = db.get(Account, line.account_id) if line.account_id else None
+        is_tax = bool(acc and acc.code == VAT_INPUT)
         for share in shares:
             value = Decimal(share.tax) if is_tax else Decimal(share.net)
             if not is_tax and inv.tax_status != "verified_deductible":
@@ -176,14 +177,15 @@ def prepare(db, rows, entry=None, actor=None):
             credit.account_id, credit.party_id = matches[0].id, party.id
         elif row.mode == "bank":
             tx = db.get(BankTransaction, row.tx_id, with_for_update=True) if row.tx_id else None
+            credit_party = db.get(Party, credit.party_id) if credit.party_id else None
             check(tx and tx.entity_id == inv.entity_id and tx.period_ym == inv.period_ym and
                   tx.direction == "out" and tx.currency_code == "CNY" and tx.tx_date >= inv.issue_date and
                   tx.project_id in (None, payment_project) and tx.business_line_id in (None, payment_business)
                   and not tx.claimed_subledger_item_id and not tx.subledger_settlement_id and
                   tx.claim_status == ("pending_approval" if entry else "unclaimed") and
                   tx.journal_entry_id == (entry.id if entry else None) and 0 < tx.amount <= inv.total_amount and
-                  (tx.party_id == credit.party_id or (not tx.party_id and
-                   tx.counterparty_raw == db.get(Party, credit.party_id).name)), "付款流水与原票不匹配")
+                  (tx.party_id == credit.party_id or (not tx.party_id and credit_party is not None and
+                   tx.counterparty_raw == credit_party.name)), "付款流水与原票不匹配")
             check(tx.id not in [t.id for t in receipts], "同一笔流水不能重复使用")
             receipts.append(tx)
             check(not db.scalar(select(JournalEntry.id).where(JournalEntry.entity_id == inv.entity_id,

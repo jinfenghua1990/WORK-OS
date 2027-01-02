@@ -500,3 +500,25 @@ def test_multi_investor_pooled_expense_usage_and_reference_shares(monkeypatch):
     assert [c["category"] for c in cats] == ["booth", "venue"]
     assert cats[0]["share_of_expense_pct"] == "80.00"
     assert cats[0]["share_of_funding_pct"] == "32.00"
+
+
+def test_finance_links_helpers_survive_missing_referenced_records():
+    from types import SimpleNamespace
+    from app.modules.projects import finance_links
+
+    class MissingDB:
+        def get(self, _model, _pk):
+            return None
+
+    db = MissingDB()
+    assert finance_links._bank_tx_amount(db, 999) == Decimal("0")
+    assert finance_links._bank_tx_amount(db, None) == Decimal("0")
+    assert finance_links._payment_amount(db, 888) == Decimal("0")
+    assert finance_links._payment_amount(db, None) == Decimal("0")
+
+    class PresentDB:
+        def get(self, _model, pk):
+            return SimpleNamespace(amount=Decimal("123.45")) if pk == 1 else None
+
+    assert finance_links._bank_tx_amount(PresentDB(), 1) == Decimal("123.45")
+    assert finance_links._payment_amount(PresentDB(), 1) == Decimal("123.45")
