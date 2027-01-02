@@ -6,6 +6,7 @@ import PurchaseInvoiceClaimModal from "./PurchaseInvoiceClaimModal";
 import { BalanceStatusBadge } from "../../shared/components/BalanceStatusBadge";
 import { centsOf } from "./purchaseInvoiceAllocation";
 import { formatCents, sumCents } from "../../shared/utils/money";
+import { downloadCsv } from "../../shared/utils/csv";
 import { receivingId } from "./logicalWarehouse";
 import {
   defaultSelectedInvoiceLinkIds,
@@ -1344,6 +1345,34 @@ export function CoffeePurchaseReceiptsPage({
           </Space>
         </div>
         <div className="wos-header-actions">
+          <Button
+            className="btn-export"
+            disabled={loading || listData.items.length === 0}
+            onClick={() => {
+              downloadCsv(
+                `咖啡采购入库单-第${page}页.csv`,
+                ["入库单号", "类型", "入库日期", "采购平台", "平台订单号", "供应商", "商品摘要", "采购金额", "实收数量", "仓库", "入库状态", "发票状态", "付款状态", "备注"],
+                listData.items.map((r) => [
+                  r.receipt_no,
+                  (r.inventory_types ?? []).map((t) => invTypeLabel[t]?.text ?? t).join(" / "),
+                  r.receipt_date,
+                  r.platform_code ?? "",
+                  r.platform_order_no ?? "",
+                  r.supplier_name ?? "",
+                  r.item_summary ?? "",
+                  formatCents(sumCents(r.lines.map((l) => l.line_cost_total)), { grouped: false }),
+                  r.total_qty,
+                  r.warehouse_name ?? "",
+                  receiptStatusLabel[r.status]?.text ?? r.status,
+                  r.finance_summary?.invoice_status ?? "",
+                  r.finance_summary?.payment_status ?? "",
+                  r.note ?? "",
+                ]),
+              );
+            }}
+          >
+            导出本页 CSV ({listData.items.length})
+          </Button>
           <Button icon={<ReloadOutlined />} onClick={() => void loadList()}>刷新</Button>
 
           {canWrite && (
@@ -2531,6 +2560,7 @@ export function CoffeeSimpleInventoryPage({
   const [stockSummary, setStockSummary] = useState<StockSummaryRowDTO[]>([]);
   const [warehouseId, setWarehouseId] = useState<number>();
   const [search, setSearch] = useState("");
+  const [onlyBelowSafety, setOnlyBelowSafety] = useState(false);
   const [balances, setBalances] = useState<InventoryBalanceRowDTO[]>([]);
   const [uomNames, setUomNames] = useState<Record<string, string>>({});
   const [issues, setIssues] = useState<InventoryIssueDTO[]>([]);
@@ -2615,14 +2645,23 @@ export function CoffeeSimpleInventoryPage({
     }] : []),
   ], [uomNames, maxOnHand, canWrite]);
 
+  const belowSafetyCount = useMemo(
+    () => balances.filter((b) => b.below_safety).length,
+    [balances],
+  );
+  const visibleBalances = useMemo(
+    () => (onlyBelowSafety ? balances.filter((b) => b.below_safety) : balances),
+    [balances, onlyBelowSafety],
+  );
+
   const balanceSummary = () => (
     <Table.Summary fixed>
       <Table.Summary.Row>
-        <Table.Summary.Cell index={0} colSpan={4}>合计（共 {balances.length} 条）</Table.Summary.Cell>
-        <Table.Summary.Cell index={4} align="right">{sumInventoryQty(balances, "in_qty")}</Table.Summary.Cell>
-        <Table.Summary.Cell index={5} align="right">{sumInventoryQty(balances, "out_qty")}</Table.Summary.Cell>
-        <Table.Summary.Cell index={6} align="right"><strong>{sumInventoryQty(balances, "on_hand_qty")}</strong></Table.Summary.Cell>
-        <Table.Summary.Cell index={7} align="right">{sumInventoryQty(balances, "safety_stock_qty")}</Table.Summary.Cell>
+        <Table.Summary.Cell index={0} colSpan={4}>合计（共 {visibleBalances.length} 条）</Table.Summary.Cell>
+        <Table.Summary.Cell index={4} align="right">{sumInventoryQty(visibleBalances, "in_qty")}</Table.Summary.Cell>
+        <Table.Summary.Cell index={5} align="right">{sumInventoryQty(visibleBalances, "out_qty")}</Table.Summary.Cell>
+        <Table.Summary.Cell index={6} align="right"><strong>{sumInventoryQty(visibleBalances, "on_hand_qty")}</strong></Table.Summary.Cell>
+        <Table.Summary.Cell index={7} align="right">{sumInventoryQty(visibleBalances, "safety_stock_qty")}</Table.Summary.Cell>
         {canWrite && <Table.Summary.Cell index={8} />}
       </Table.Summary.Row>
     </Table.Summary>
@@ -2746,6 +2785,52 @@ export function CoffeeSimpleInventoryPage({
           <h1 className="wos-page-title">{pageTitle}</h1>
         </div>
         <div className="wos-header-actions">
+          <Button
+            className="btn-export"
+            disabled={loading || (mode === "movements" ? movements.length === 0 : visibleBalances.length === 0)}
+            onClick={() => {
+              if (mode === "movements") {
+                downloadCsv(
+                  "咖啡库存流水.csv",
+                  ["流水号", "业务日期", "仓库", "SKU", "商品名称", "流水类型", "数量变动", "单位成本", "成本金额", "来源类型", "来源单据", "关联凭证", "备注"],
+                  movements.map((m) => [
+                    m.movement_no,
+                    m.movement_date,
+                    m.warehouse_name ?? "",
+                    m.sku_code ?? "",
+                    m.item_name ?? "",
+                    movementTypeText[m.movement_type] ?? m.movement_type,
+                    m.qty_delta,
+                    m.unit_cost,
+                    m.total_cost,
+                    m.source_type ?? "",
+                    m.source_id ?? "",
+                    m.journal_entry_id ? `#${m.journal_entry_id}` : "",
+                    m.note ?? "",
+                  ]),
+                );
+              } else {
+                downloadCsv(
+                  `${pageTitle}${onlyBelowSafety ? "-低库存预警" : ""}.csv`,
+                  ["仓库", "SKU", "商品名称", "类型", "单位", "累计入库", "累计出库", "当前结存", "安全库存", "低库存预警"],
+                  visibleBalances.map((b) => [
+                    b.warehouse_name,
+                    b.sku_code,
+                    b.item_name,
+                    b.inventory_type === "consumable" ? "耗材" : "正品",
+                    uomNames[b.uom_code.toLowerCase()] ?? b.uom_code,
+                    b.in_qty,
+                    b.out_qty,
+                    b.on_hand_qty,
+                    b.safety_stock_qty,
+                    b.below_safety ? "低于安全库存" : "正常",
+                  ]),
+                );
+              }
+            }}
+          >
+            导出 CSV ({mode === "movements" ? movements.length : visibleBalances.length})
+          </Button>
           <Button icon={<ReloadOutlined />} onClick={() => void loadData()}>刷新</Button>
           {mode !== "movements" && (
             <>
@@ -2809,7 +2894,16 @@ export function CoffeeSimpleInventoryPage({
               />
             </>
           ) : (
-            <Input.Search allowClear style={{ width: 220 }} placeholder="SKU / 商品名称" onSearch={setSearch} />
+            <>
+              <Input.Search allowClear style={{ width: 220 }} placeholder="SKU / 商品名称" onSearch={setSearch} />
+              <Button
+                danger={belowSafetyCount > 0}
+                type={onlyBelowSafety ? "primary" : "default"}
+                onClick={() => setOnlyBelowSafety((v) => !v)}
+              >
+                {onlyBelowSafety ? `已筛选低库存 (${belowSafetyCount})` : `仅看低库存预警 (${belowSafetyCount})`}
+              </Button>
+            </>
           )}
         </Space>
       </div>
@@ -2861,7 +2955,7 @@ export function CoffeeSimpleInventoryPage({
                       size="small"
                       rowKey={(r) => `${r.warehouse_id}-${r.item_id}-${r.inventory_type}`}
                       loading={loading}
-                      dataSource={balances}
+                      dataSource={visibleBalances}
                       scroll={{ x: 980, y: tableBodyH }}
                       pagination={{ pageSize: 50, showTotal: (t) => `共 ${t} 条` }}
                       rowClassName={(r) => r.below_safety ? "wos-row-red-partial" : ""}
@@ -2914,7 +3008,7 @@ export function CoffeeSimpleInventoryPage({
             size="small"
             rowKey={(r) => `${r.warehouse_id}-${r.item_id}-${r.inventory_type}`}
             loading={loading}
-            dataSource={balances}
+            dataSource={visibleBalances}
             scroll={{ x: 980, y: tableBodyH }}
             pagination={{ pageSize: 50, showTotal: (t) => `共 ${t} 条` }}
             rowClassName={(r) => r.below_safety ? "wos-row-red-partial" : ""}

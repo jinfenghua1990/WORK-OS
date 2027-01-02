@@ -1,21 +1,29 @@
 import {
   ArrowRightOutlined,
-  CheckCircleOutlined,
+  AuditOutlined,
+  BankOutlined,
+  BarChartOutlined,
   CloudUploadOutlined,
+  CoffeeOutlined,
+  FileDoneOutlined,
   MonitorOutlined,
+  ProjectOutlined,
   ReloadOutlined,
-  SafetyCertificateOutlined,
+  ReconciliationOutlined,
 } from "@ant-design/icons";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import type { NavItem } from "../../app/navigation";
+import { apiFetch } from "../../shared/api/client";
 import { DatabaseCapacityPanel } from "./DatabaseCapacity";
 import {
   l1Api,
   type HealthResponse,
-  type RoadmapStage,
   type SummaryCounts,
   type SystemMonitorResponse,
 } from "../../shared/api/l1";
+import { l3Api, type BankTxSummaryDTO } from "../../shared/api/l3";
+import { formatCents, toCents } from "../../shared/utils/money";
+import { summarizeProjectProfits, type ProjectProfitRow } from "./projectProfitUtils";
 
 function formatUptime(seconds: number): string {
   const h = Math.floor(seconds / 3600);
@@ -29,8 +37,9 @@ function formatUptime(seconds: number): string {
 export function CockpitPage({ onNavigate }: { onNavigate: (path: string) => void }) {
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [summary, setSummary] = useState<SummaryCounts | null>(null);
-  const [stages, setStages] = useState<RoadmapStage[]>([]);
   const [monitor, setMonitor] = useState<SystemMonitorResponse | null>(null);
+  const [bankSummary, setBankSummary] = useState<BankTxSummaryDTO | null>(null);
+  const [projectRows, setProjectRows] = useState<ProjectProfitRow[] | null>(null);
   const [monitorRefreshing, setMonitorRefreshing] = useState(false);
 
   const [dataError, setDataError] = useState(false);
@@ -50,10 +59,14 @@ export function CockpitPage({ onNavigate }: { onNavigate: (path: string) => void
   }, []);
 
   useEffect(() => {
-    const reportError = () => setDataError(true);
-    void l1Api.health().then(setHealth, reportError);
-    void l1Api.summary().then(setSummary, reportError);
-    void l1Api.roadmap().then(r => setStages(r.stages), reportError);
+    let active = true;
+    const reportError = () => { if (active) setDataError(true); };
+    void l1Api.health().then((h) => { if (active) setHealth(h); }, reportError);
+    void l1Api.summary().then((s) => { if (active) setSummary(s); }, reportError);
+    void l3Api.bankTxSummary().then((b) => { if (active) setBankSummary(b); }).catch(() => { if (active) setBankSummary(null); });
+    void apiFetch<ProjectProfitRow[]>("/api/v1/projects/exhibitions/projects")
+      .then((rows) => { if (active) setProjectRows(rows); })
+      .catch(() => { if (active) setProjectRows(null); });
     void loadMonitor();
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") void loadMonitor();
@@ -63,10 +76,43 @@ export function CockpitPage({ onNavigate }: { onNavigate: (path: string) => void
     };
     document.addEventListener("visibilitychange", onVisible);
     return () => {
+      active = false;
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisible);
     };
   }, [loadMonitor]);
+
+  const bankCashByCurrency = useMemo(() => {
+    if (!bankSummary) return [];
+    const map = new Map<string, { inCents: bigint; outCents: bigint }>();
+    for (const row of bankSummary.by_direction ?? []) {
+      const ccy = (row.currency_code || "CNY").toUpperCase();
+      const cur = map.get(ccy) ?? { inCents: 0n, outCents: 0n };
+      if (row.direction === "in") cur.inCents += toCents(row.total_amount);
+      else cur.outCents += toCents(row.total_amount);
+      map.set(ccy, cur);
+    }
+    return Array.from(map.entries())
+      .sort(([a], [b]) => (a === "CNY" ? -1 : b === "CNY" ? 1 : a.localeCompare(b)))
+      .map(([currency, { inCents, outCents }]) => ({
+        currency,
+        inCents,
+        outCents,
+        netCents: inCents - outCents,
+      }));
+  }, [bankSummary]);
+
+  const projectSummary = useMemo(() => {
+    if (!projectRows) return null;
+    const activeCount = projectRows.filter((p) => !["archived", "cancelled", "settled"].includes(p.status ?? "")).length;
+    const summaryData = summarizeProjectProfits(projectRows);
+    return { total: projectRows.length, activeCount, byCurrency: summaryData.byCurrency };
+  }, [projectRows]);
+
+  const unclaimedBankCount = bankSummary?.by_status?.unclaimed ?? null;
+  const pendingApprovalCount = monitor?.operations?.pending_approvals ?? null;
+  const primaryCash = bankCashByCurrency[0] ?? null;
+  const primaryProjectProfit = projectSummary?.byCurrency[0] ?? null;
 
   const runtime = monitor?.runtime;
   const env = runtime?.environment ?? health?.app_env;
@@ -107,7 +153,147 @@ export function CockpitPage({ onNavigate }: { onNavigate: (path: string) => void
       </div>
 
       {dataError && <p role="alert">部分数据获取失败，请刷新页面重试。</p>}
-      <div className="kpi-grid-4">
+
+      {/* 老板核心经营与今日待办 KPI */}
+      <div className="kpi-grid-4" style={{ marginBottom: 14 }}>
+        <div className="card kpi-card clickable" onClick={() => onNavigate("/treasury/bank")}>
+          <div className="kpi-top">
+            <span>待认领银行流水</span>
+            <span className={`pill ${unclaimedBankCount && unclaimedBankCount > 0 ? "pill-warning" : "pill-success"}`}>
+              {unclaimedBankCount === null ? "加载中" : unclaimedBankCount > 0 ? "待处理" : "已清零"}
+            </span>
+          </div>
+          <div className="kpi-value" style={{ fontVariantNumeric: "tabular-nums" }}>
+            {unclaimedBankCount !== null ? unclaimedBankCount : "—"}
+          </div>
+          <div className="kpi-foot">
+            <span>
+              累计流水 {bankSummary ? bankSummary.total : "—"} 笔
+              {bankSummary?.latest_date ? ` · 最新 ${bankSummary.latest_date}` : ""}
+            </span>
+            <ArrowRightOutlined />
+          </div>
+        </div>
+
+        <div className="card kpi-card clickable" onClick={() => onNavigate("/treasury/bank")}>
+          <div className="kpi-top">
+            <span>银行流水净现金流{primaryCash ? ` (${primaryCash.currency})` : ""}</span>
+            <span className={`pill ${primaryCash && primaryCash.netCents < 0n ? "pill-danger" : "pill-info"}`}>
+              {bankCashByCurrency.length > 1 ? `共 ${bankCashByCurrency.length} 币种` : "累计口径"}
+            </span>
+          </div>
+          <div
+            className="kpi-value"
+            style={{
+              fontVariantNumeric: "tabular-nums",
+              color: primaryCash ? (primaryCash.netCents >= 0n ? "var(--wos-income-text, #047857)" : "var(--wos-cost-text, #b91c1c)") : undefined,
+            }}
+          >
+            {primaryCash ? `${primaryCash.netCents >= 0n ? "+" : ""}${formatCents(primaryCash.netCents)}` : "—"}
+          </div>
+          <div className="kpi-foot">
+            <span style={{ fontVariantNumeric: "tabular-nums" }}>
+              {primaryCash ? `流入 ${formatCents(primaryCash.inCents)} · 流出 ${formatCents(primaryCash.outCents)}` : "进入银行流水核对"}
+            </span>
+            <ArrowRightOutlined />
+          </div>
+        </div>
+
+        <div className="card kpi-card clickable" onClick={() => onNavigate("/analytics/project-profit")}>
+          <div className="kpi-top">
+            <span>会务项目累计已入账利润</span>
+            <span className="pill pill-info">
+              {projectSummary ? `进行中 ${projectSummary.activeCount} / 共 ${projectSummary.total}` : "加载中"}
+            </span>
+          </div>
+          <div
+            className="kpi-value"
+            style={{
+              fontVariantNumeric: "tabular-nums",
+              color: primaryProjectProfit
+                ? primaryProjectProfit.profitUnits >= 0n
+                  ? "var(--wos-profit-text, #047857)"
+                  : "var(--wos-cost-text, #b91c1c)"
+                : undefined,
+            }}
+          >
+            {primaryProjectProfit
+              ? `${primaryProjectProfit.currency === "CNY" ? "¥" : `${primaryProjectProfit.currency} `}${primaryProjectProfit.profit}`
+              : projectSummary
+                ? "暂无已入账"
+                : "—"}
+          </div>
+          <div className="kpi-foot">
+            <span style={{ fontVariantNumeric: "tabular-nums" }}>
+              {primaryProjectProfit
+                ? `已入账 ${primaryProjectProfit.bookedCount} 项 · 收入 ${primaryProjectProfit.revenue}`
+                : "点击进入会务项目利润核算"}
+            </span>
+            <ArrowRightOutlined />
+          </div>
+        </div>
+
+        <div className="card kpi-card clickable" onClick={() => onNavigate("/ledger/approvals")}>
+          <div className="kpi-top">
+            <span>待审批凭证与异常批次</span>
+            <span className={`pill ${pendingApprovalCount && pendingApprovalCount > 0 ? "pill-warning" : "pill-success"}`}>
+              {pendingApprovalCount === null ? "检测中" : pendingApprovalCount > 0 ? "待复核" : "无积压"}
+            </span>
+          </div>
+          <div className="kpi-value" style={{ fontVariantNumeric: "tabular-nums" }}>
+            {pendingApprovalCount !== null ? pendingApprovalCount : "—"}
+          </div>
+          <div className="kpi-foot">
+            <span>
+              待处理导入批次 {monitor?.operations?.import_batches_attention ?? "—"} · 原件 {summary?.evidence_files ?? "—"}
+            </span>
+            <ArrowRightOutlined />
+          </div>
+        </div>
+      </div>
+
+      {/* 高频业务快捷直达 */}
+      <div className="card" style={{ marginBottom: 14, padding: "12px 16px" }}>
+        <div className="section-card-head" style={{ padding: 0, marginBottom: 10, borderBottom: "none" }}>
+          <div className="section-card-title">高频业务工作台直达</div>
+          <span style={{ fontSize: 12, color: "var(--text-muted)" }}>一键进入核心业务与财务核对</span>
+        </div>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))", gap: 8 }}>
+          {[
+            { path: "/treasury/reconcile-hub", label: "业财闭环待办", desc: "缺票 / 待配流水 / 待打款", icon: <ReconciliationOutlined /> },
+            { path: "/projects/exhibitions", label: "会务与投资人资金", desc: "项目费用池 / 对账单打印", icon: <ProjectOutlined /> },
+            { path: "/coffee/sales", label: "咖啡销售与毛利", desc: "订单明细 / FIFO 出库成本", icon: <CoffeeOutlined /> },
+            { path: "/coffee/inventory/finished", label: "咖啡库存与预警", desc: "低库存筛选 / 盘点与导出", icon: <BarChartOutlined /> },
+            { path: "/treasury/invoices-in", label: "进项发票台账", desc: "认证归属 / 一键导出", icon: <FileDoneOutlined /> },
+            { path: "/yct/accounting?tab=books&book=statements", label: "三大财务报表", desc: "余额表 / 资产负债 / 利润表", icon: <AuditOutlined /> },
+            { path: "/treasury/bank", label: "银行流水分配", desc: "智能认领 / 精确拆单", icon: <BankOutlined /> },
+            { path: "/evidence/files", label: "原始凭证中心", desc: "原件归档 / 六段式导入", icon: <CloudUploadOutlined /> },
+          ].map((item) => (
+            <button
+              key={item.path}
+              type="button"
+              className="card clickable"
+              onClick={() => onNavigate(item.path)}
+              style={{
+                textAlign: "left",
+                padding: "10px 12px",
+                display: "flex",
+                flexDirection: "column",
+                gap: 4,
+                cursor: "pointer",
+                background: "var(--bg-surface, #fff)",
+              }}
+            >
+              <span style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600, fontSize: 13, color: "var(--wos-ink, #0f172a)" }}>
+                {item.icon} {item.label}
+              </span>
+              <span style={{ fontSize: 12, color: "var(--text-muted)" }}>{item.desc}</span>
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="kpi-grid-4" style={{ marginBottom: 14 }}>
         <div className="card kpi-card clickable" onClick={() => onNavigate("/evidence/files")}>
           <div className="kpi-top">
             <span>不可变原件归档数</span>
@@ -333,66 +519,6 @@ export function CockpitPage({ onNavigate }: { onNavigate: (path: string) => void
             </div>
           </div>
         )}
-      </div>
-
-      <div className="card">
-        <div className="section-card-head">
-          <div className="section-card-title">
-            <SafetyCertificateOutlined style={{ color: "#10b981" }} />
-            work-os 分阶段实施与验收路线（0～8）
-          </div>
-          <span className="pill pill-info">逐阶段验收门禁</span>
-        </div>
-        <div className="wos-table-wrap">
-          <table className="wos-table">
-            <thead>
-              <tr>
-                <th>阶段</th>
-                <th>架构层级</th>
-                <th>核心交付内容</th>
-                <th>独立验收门禁</th>
-                <th>当前状态</th>
-              </tr>
-            </thead>
-            <tbody>
-              {stages.map((s) => {
-                const stagePath: Record<number, string> = {
-                  0: "/foundation/storage-architecture",
-                  1: "/evidence/files",
-                  2: "/ledger/journals",
-                  3: "/treasury/bank",
-                  4: "/coffee/sales",
-                  5: "/projects/exhibitions",
-                  6: "/yct/accounting?tab=monthly-bookkeep",
-                  7: "/yct/accounting?tab=books&book=statements",
-                  8: "/lemon/invoice",
-                };
-                const target = stagePath[s.stage] ?? "/";
-                return (
-                  <tr
-                    key={s.stage}
-                    style={{ cursor: "pointer" }}
-                    onClick={() => onNavigate(target)}
-                    title={`点击进入 Stage ${s.stage} 对应功能模块`}
-                  >
-                    <td className="mono cell-primary">Stage {s.stage}</td>
-                    <td>
-                      <span className="pill pill-neutral">{s.layer}</span>
-                    </td>
-                    <td className="cell-primary">{s.title}</td>
-                    <td style={{ color: "var(--text-secondary)" }}>{s.acceptance}</td>
-                    <td>
-                      <span className="pill pill-success" style={{ marginRight: 8 }}>
-                        <CheckCircleOutlined /> 已就绪可打开
-                      </span>
-                      <span style={{ color: "var(--brand-primary)", fontSize: 12 }}>进入 →</span>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
       </div>
     </div>
   );

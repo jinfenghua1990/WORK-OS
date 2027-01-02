@@ -11,6 +11,7 @@ import {
   type WarehouseDTO,
 } from "../../shared/api/coffee";
 import { l1Api, type EntityItem, type UserProfile } from "../../shared/api/l1";
+import { downloadCsv } from "../../shared/utils/csv";
 import { useLockedTableHeight } from "../../shared/hooks/useLockedTableHeight";
 import {
   buildStocktakePayload,
@@ -666,6 +667,41 @@ export function StocktakePage({
           <h1 className="wos-page-title">库存盘点</h1>
         </div>
         <div className="wos-header-actions">
+          <Button
+            className="btn-export"
+            disabled={loading || visibleStocktakes.length === 0}
+            onClick={() => {
+              const rows: unknown[][] = [];
+              for (const st of visibleStocktakes) {
+                const wh = warehouseName(st);
+                const statusText = st.status === "confirmed" ? "已确认" : st.status === "draft" ? "草稿" : st.status;
+                for (const ln of st.lines) {
+                  rows.push([
+                    st.stocktake_no,
+                    st.stocktake_date,
+                    wh,
+                    statusText,
+                    ln.sku_code ?? "",
+                    ln.item_name ?? "",
+                    ln.book_qty,
+                    ln.actual_qty,
+                    ln.diff_qty,
+                    ln.unit_cost ?? "",
+                    ln.diff_cost ?? "",
+                    st.journal_entry_id ? `#${st.journal_entry_id}` : "",
+                    ln.reason || st.note || "",
+                  ]);
+                }
+              }
+              downloadCsv(
+                "咖啡库存盘点明细.csv",
+                ["盘点单号", "盘点日期", "仓库", "状态", "SKU", "商品名称", "账面结存", "实盘数量", "盈亏差异", "单位成本", "差异成本", "关联凭证", "备注"],
+                rows,
+              );
+            }}
+          >
+            导出盘点明细 CSV ({visibleStocktakes.length} 单)
+          </Button>
           <Button icon={<ReloadOutlined />} onClick={() => void loadStocktakes()}>刷新</Button>
           {canWrite && (
             <Button type="primary" icon={<PlusOutlined />} onClick={openCreateModal}>新建盘点单</Button>
