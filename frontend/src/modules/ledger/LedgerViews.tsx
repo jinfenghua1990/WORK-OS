@@ -9,7 +9,6 @@ import {
   ReloadOutlined,
   RollbackOutlined,
   SafetyCertificateOutlined,
-  SwapOutlined,
 } from "@ant-design/icons";
 import { Button, Descriptions, Input, Modal, Space, Table, Tag } from "antd";
 import { SplitDetailLayout } from "../../shared/components/SplitDetailLayout";
@@ -17,7 +16,7 @@ import { FilterPresetsBar } from "../../shared/components/FilterPresetsBar";
 import { useRowArrowNav } from "../../shared/hooks/useRowArrowNav";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { localTodayISO } from "../../shared/utils/date";
-import { baseCentsToOrigCents, formatCents, lineBaseCents } from "../../shared/utils/money";
+import { baseCentsToOrigCents, formatCents, lineBaseCents, sumCents } from "../../shared/utils/money";
 import { downloadCsv } from "../../shared/utils/csv";
 import {
   l1Api,
@@ -222,17 +221,11 @@ export function ApprovalsAndClosePage({ currentUser, onNotify }: LedgerPageProps
       <div className="wos-page-header">
         <div>
           <div className="wos-page-title-row">
-            <h1 className="wos-page-title">{soloOwner ? "审批确认与月结关账" : "双人复核审批与硬关账控制"}</h1>
+            <h1 className="wos-page-title">{soloOwner ? "审批与月结" : "审批确认与关账"}</h1>
             <span className="pill pill-info">
-              <SafetyCertificateOutlined />{" "}
-              {soloOwner ? "单人管理模式 · 老板可直接确认并全链路审计留痕" : "数据库强约束：approved_by <> requested_by"}
+              <SafetyCertificateOutlined /> {soloOwner ? "单人直通 · 自动审计留痕" : "双人复核"}
             </span>
           </div>
-          <p className="wos-page-subtitle">
-            {soloOwner
-              ? "单人老板管理模式下，凭证过账、银行流水核算、报销与月结关账均可一键直通确认；存在借贷不平或未决异常时仍按规则拦截。"
-              : "手工凭证、规范期初单据与会计期间关账强制制单/复核岗位分离，存在未过账草稿或未决异常时系统硬阻断关账"}
-          </p>
         </div>
         <div className="wos-header-actions">
           <button className="btn" onClick={() => void loadAll()}>
@@ -241,32 +234,28 @@ export function ApprovalsAndClosePage({ currentUser, onNotify }: LedgerPageProps
         </div>
       </div>
 
-      <div className="kpi-grid" style={{ marginBottom: 16 }}>
+      <div className="kpi-grid" style={{ marginBottom: 14 }}>
         <div className="kpi-card">
-          <div className="kpi-label">待复核审批</div>
+          <div className="kpi-label">待确认</div>
           <div className="kpi-value mono-num" style={{ color: stats.pending > 0 ? "#d97706" : "#059669" }}>
             {stats.pending}
           </div>
-          <div className="kpi-sub">须由非提交人的财务复核人/老板批准</div>
         </div>
         <div className="kpi-card">
-          <div className="kpi-label">累计已批准</div>
+          <div className="kpi-label">已批准</div>
           <div className="kpi-value mono-num" style={{ color: "#059669" }}>
             {stats.approved}
           </div>
-          <div className="kpi-sub">已原子过账或硬关账锁定</div>
         </div>
         <div className="kpi-card">
           <div className="kpi-label">已驳回</div>
           <div className="kpi-value mono-num">{stats.rejected}</div>
-          <div className="kpi-sub">均已记入不可变审计日志</div>
         </div>
         <div className="kpi-card">
-          <div className="kpi-label">已硬关账期间</div>
+          <div className="kpi-label">已关账期间</div>
           <div className="kpi-value mono-num" style={{ color: "#2563eb" }}>
             {stats.closedPeriods}
           </div>
-          <div className="kpi-sub">关账后只读锁定，严禁写入</div>
         </div>
       </div>
 
@@ -550,10 +539,19 @@ export function JournalsPage({ currentUser, onNotify }: LedgerPageProps) {
   const [trialBalance, setTrialBalance] = useState<TrialBalanceDTO | null>(null);
   const [periodFilter, setPeriodFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState<string>("all");
-  const filteredJournals = useMemo(
-    () => (statusFilter === "all" ? journals : journals.filter((j) => j.status === statusFilter)),
-    [journals, statusFilter],
-  );
+  const [journalSearch, setJournalSearch] = useState("");
+  const filteredJournals = useMemo(() => {
+    const q = journalSearch.trim().toLowerCase();
+    return journals.filter((j) => {
+      if (statusFilter !== "all" && j.status !== statusFilter) return false;
+      if (!q) return true;
+      return (
+        j.entry_no.toLowerCase().includes(q) ||
+        (j.description || "").toLowerCase().includes(q) ||
+        j.lines.some((ln) => `${ln.account_code ?? ""} ${ln.account_name ?? ""} ${ln.memo ?? ""}`.toLowerCase().includes(q))
+      );
+    });
+  }, [journals, statusFilter, journalSearch]);
   const [params, setParams] = useSearchParams();
   const navigate = useNavigate();
   const [localCreate, setLocalCreate] = useState(false);
@@ -721,17 +719,21 @@ export function JournalsPage({ currentUser, onNotify }: LedgerPageProps) {
             <h1 className="wos-page-title">记账凭证</h1>
             {showAccountingDetail && trialBalance && (
               <span className={`pill ${trialBalance.balanced ? "pill-success" : "pill-danger"}`}>
-                试算平衡：借 ¥{trialBalance.total_debit} / 贷 ¥{trialBalance.total_credit}
+                借 ¥{trialBalance.total_debit} / 贷 ¥{trialBalance.total_credit}
               </span>
             )}
           </div>
-          <p className="wos-page-subtitle">
-            查看系统和财务生成的记账记录。日常收支请查看银行流水账，已过账记录不可直接修改。
-          </p>
         </div>
         <div className="wos-header-actions">
-          <button className="btn" onClick={() => navigate("/treasury/bank")}>查看银行流水账</button>
-          <button className="btn" onClick={() => setShowAccountingDetail(v => !v)}>{showAccountingDetail ? "收起专业信息" : "显示专业信息"}</button>
+          <input
+            className="wos-input"
+            style={{ width: 175 }}
+            placeholder="搜索凭证号 / 摘要 / 科目"
+            value={journalSearch}
+            onChange={(e) => setJournalSearch(e.target.value)}
+          />
+          <button className="btn" onClick={() => navigate("/treasury/bank")}>银行流水</button>
+          <button className="btn" onClick={() => setShowAccountingDetail(v => !v)}>{showAccountingDetail ? "简明视图" : "专业视图"}</button>
           <select
             className="wos-input"
             value={entityId ?? ""}
@@ -754,7 +756,7 @@ export function JournalsPage({ currentUser, onNotify }: LedgerPageProps) {
             <PlusOutlined /> 新建凭证（手工/期初）
           </button>}
           <button
-            className="btn"
+            className="btn btn-export"
             disabled={filteredJournals.length === 0}
             onClick={() => {
               const entName = entities.find((e) => e.id === entityId)?.name ?? "全部主体";
@@ -1341,10 +1343,32 @@ export function SubledgerPage({ onNotify }: LedgerPageProps) {
     if (!validParties.some(p => p.id === partyId)) setPartyId(validParties[0]?.id ?? 0);
   }, [validParties, partyId]);
 
-  const filteredItems = useMemo(
-    () => (typeFilter === "all" ? items : items.filter((i) => i.item_type === typeFilter)),
-    [items, typeFilter],
-  );
+  const [subSearch, setSubSearch] = useState("");
+  const [onlyOpenSub, setOnlyOpenSub] = useState(false);
+
+  const filteredItems = useMemo(() => {
+    const q = subSearch.trim().toLowerCase();
+    return items.filter((i) => {
+      if (typeFilter !== "all" && i.item_type !== typeFilter) return false;
+      if (onlyOpenSub && i.status !== "open" && i.status !== "partial") return false;
+      if (!q) return true;
+      return (
+        i.item_no.toLowerCase().includes(q) ||
+        (i.party_name || "").toLowerCase().includes(q) ||
+        (i.memo || "").toLowerCase().includes(q)
+      );
+    });
+  }, [items, typeFilter, onlyOpenSub, subSearch]);
+
+  const subledgerKpis = useMemo(() => {
+    const openRows = items.filter((i) => i.status === "open" || i.status === "partial");
+    return {
+      arOpen: formatCents(sumCents(openRows.filter((i) => i.item_type === "ar").map((i) => i.remaining_base_amount))),
+      apOpen: formatCents(sumCents(openRows.filter((i) => i.item_type === "ap").map((i) => i.remaining_base_amount))),
+      empOpen: formatCents(sumCents(openRows.filter((i) => i.item_type === "employee_ap").map((i) => i.remaining_base_amount))),
+      openCount: openRows.length,
+    };
+  }, [items]);
 
   const handleCreateItem = async (e: FormEvent) => {
     e.preventDefault();
@@ -1403,13 +1427,7 @@ export function SubledgerPage({ onNotify }: LedgerPageProps) {
         <div>
           <div className="wos-page-title-row">
             <h1 className="wos-page-title">应收应付与核销</h1>
-            <span className="pill pill-info">
-              <SwapOutlined /> 人民币核销，自动生成凭证
-            </span>
           </div>
-          <p className="wos-page-subtitle">
-            支持客户 AR、供应商 AP、员工个人垫付应付及预收预付部分/全额核销，超额核销与已关账期间强制拦截
-          </p>
         </div>
         <div className="wos-header-actions">
           <select className="wos-input" value={entityId ?? ""} onChange={(e) => setEntityId(Number(e.target.value))}>
@@ -1420,7 +1438,7 @@ export function SubledgerPage({ onNotify }: LedgerPageProps) {
             ))}
           </select>
           <button
-            className="btn"
+            className="btn btn-export"
             disabled={filteredItems.length === 0}
             onClick={() => {
               const entName = entities.find((e) => e.id === entityId)?.name ?? "全部主体";
@@ -1568,15 +1586,47 @@ export function SubledgerPage({ onNotify }: LedgerPageProps) {
         )}
       </Modal>
 
+      <div className="kpi-grid-4" style={{ marginBottom: 14 }}>
+        <div className="card kpi-card">
+          <div className="kpi-top"><span>未核销应收 AR</span></div>
+          <div className="kpi-value mono-num" style={{ color: "var(--wos-income-text)" }}>¥ {subledgerKpis.arOpen}</div>
+        </div>
+        <div className="card kpi-card">
+          <div className="kpi-top"><span>未核销应付 AP</span></div>
+          <div className="kpi-value mono-num" style={{ color: "var(--wos-cost-text)" }}>¥ {subledgerKpis.apOpen}</div>
+        </div>
+        <div className="card kpi-card">
+          <div className="kpi-top"><span>待付员工报销</span></div>
+          <div className="kpi-value mono-num">¥ {subledgerKpis.empOpen}</div>
+        </div>
+        <div className="card kpi-card">
+          <div className="kpi-top"><span>未结清笔数</span></div>
+          <div className="kpi-value mono-num">{subledgerKpis.openCount}</div>
+        </div>
+      </div>
+
       <div className="card" style={{ marginBottom: 16 }}>
-        <div className="section-card-head">
-          <div className="section-card-title">往来子账台账 ({filteredItems.length})</div>
-          <div style={{ display: "flex", gap: 6 }}>
+        <div className="section-card-head" style={{ flexWrap: "wrap", gap: 8 }}>
+          <div className="section-card-title">往来子账 ({filteredItems.length})</div>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+            <input
+              className="wos-input"
+              style={{ width: 175 }}
+              placeholder="搜索单号 / 单位 / 备注"
+              value={subSearch}
+              onChange={(e) => setSubSearch(e.target.value)}
+            />
+            <button
+              className={`btn btn-sm ${onlyOpenSub ? "btn-primary" : ""}`}
+              onClick={() => setOnlyOpenSub((v) => !v)}
+            >
+              仅看未结清
+            </button>
             {[
               ["all", "全部"],
-              ["ar", "应收 AR"],
-              ["ap", "应付 AP"],
-              ["employee_ap", "个人垫付"],
+              ["ar", "应收"],
+              ["ap", "应付"],
+              ["employee_ap", "垫付"],
               ["advance_in", "预收"],
               ["advance_out", "预付"],
             ].map(([k, label]) => (

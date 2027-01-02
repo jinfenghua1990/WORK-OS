@@ -660,9 +660,6 @@ export default function ReconciliationHubPage({ currentUser, onNotify, onNavigat
             <LinkOutlined style={{ fontSize: 18, color: "var(--brand-primary)" }} />
             <h1 className="wos-page-title">业财闭环待办</h1>
           </div>
-          <p className="wos-page-subtitle">
-            默认优先匹配公户流水；公户无对应直付流水的已到票采购单自动归入「待报销」，统一在一个工作台处理发票、公户流水与报销闭环。
-          </p>
         </div>
         <div className="wos-header-actions">
           <Select

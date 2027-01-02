@@ -1,4 +1,4 @@
-import { Alert, Button, Card, Select, Space, Table, Tag } from "antd";
+import { Button, Card, Input, Select, Space, Table, Tag } from "antd";
 import { useState } from "react";
 import { VerificationTag } from "./VerificationTag";
 import { detailRow } from "./DetailPreviews";
@@ -21,15 +21,24 @@ function counterparty(r:Row){const names=[...((r.invoice_references??[]) as Row[
 const filters=[["all","全部"],["invoice","待到票"],["unpaid","待付款"],["partial","部分付款"],["complete","已核对"],["review","需复核"],["self_paid","个人承担"]];
 export function ExpenseTable({rows,loading,categories,onOpen}:{rows:Row[];loading:boolean;categories:{value:string;label:string}[];onOpen:(row:Row)=>void}){
   const [filter,setFilter]=useState("all");
-  const filtered=rows.filter(r=>filter==="all"||filter==="invoice"&&r.invoice_state==="missing"||filter==="unpaid"&&r.payment_state==="unpaid"||filter==="partial"&&r.payment_state==="partial"||filter==="complete"&&r.followup_state==="complete"||filter==="review"&&["review","batch_review"].includes(String(r.followup_state))||filter==="self_paid"&&r.payment_state==="self_paid");
+  const [keyword,setKeyword]=useState("");
+  const q = keyword.trim().toLowerCase();
+  const filtered=rows.filter(r=>{
+    const statusOk = filter==="all"||filter==="invoice"&&r.invoice_state==="missing"||filter==="unpaid"&&r.payment_state==="unpaid"||filter==="partial"&&r.payment_state==="partial"||filter==="complete"&&r.followup_state==="complete"||filter==="review"&&["review","batch_review"].includes(String(r.followup_state))||filter==="self_paid"&&r.payment_state==="self_paid";
+    if (!statusOk) return false;
+    if (!q) return true;
+    const hay = [r.description, counterparty(r), r.contract_no, r.incurred_on, categories.find(c=>c.value===r.category)?.label].filter(Boolean).join(" ").toLowerCase();
+    return hay.includes(q);
+  });
   const currencies=[...new Set(rows.map(r=>String(r.payment_currency??"CNY")))];
   return <>
-    {currencies.map(currency=>{const group=rows.filter(r=>String(r.payment_currency??"CNY")===currency);const cards=[["amount","支出登记总额"],["paid_amount","已核对付款"],["unpaid_amount","待付款金额"],["missing_invoice_amount","待到票金额"],["self_paid_amount","个人承担"]];return <Space key={currency} wrap style={{margin:"12px 0"}}>{cards.filter(([key])=>key!=="self_paid_amount"||group.some(r=>units(r[key])!==0n)).map(([key,label])=><Card size="small" key={key} style={{minWidth:155}}><div>{label}</div><strong style={{fontSize:18}}>{currency} {sum(group,key)}</strong></Card>)}</Space>})}
-    <Alert type="info" showIcon message="发票和付款分别跟踪；先款后票、先票后款均可。待到票金额仅统计无发票关联，异常及批量报销另行复核。双击整行查看明细。" />
-    <Space style={{margin:"12px 0"}} wrap>
-      <Select value={filter} onChange={setFilter} style={{width:160}} options={filters.map(([value,label])=>({value,label}))}/>
-      <span>{filtered.length} / {rows.length} 条</span>
+    {currencies.map(currency=>{const group=rows.filter(r=>String(r.payment_currency??"CNY")===currency);const cards=[["amount","支出登记总额"],["paid_amount","已核对付款"],["unpaid_amount","待付款金额"],["missing_invoice_amount","待到票金额"],["self_paid_amount","个人承担"]];return <Space key={currency} wrap style={{margin:"10px 0"}}>{cards.filter(([key])=>key!=="self_paid_amount"||group.some(r=>units(r[key])!==0n)).map(([key,label])=><Card size="small" key={key} style={{minWidth:155}}><div style={{fontSize:12,color:"var(--text-muted)"}}>{label}</div><strong className="mono-num" style={{fontSize:18}}>{currency} {sum(group,key)}</strong></Card>)}</Space>})}
+    <Space style={{margin:"8px 0 12px"}} wrap>
+      <Select value={filter} onChange={setFilter} style={{width:140}} options={filters.map(([value,label])=>({value,label}))}/>
+      <Input allowClear placeholder="搜索用途 / 单位 / 合同号" value={keyword} onChange={e=>setKeyword(e.target.value)} style={{width:210}}/>
+      <span style={{fontSize:12,color:"var(--text-muted)"}}>{filtered.length} / {rows.length} 条</span>
       <Button
+        className="btn-export"
         size="small"
         disabled={filtered.length === 0}
         onClick={() => {

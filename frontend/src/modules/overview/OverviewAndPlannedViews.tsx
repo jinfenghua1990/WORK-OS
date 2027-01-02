@@ -136,19 +136,25 @@ export function CockpitPage({ onNavigate }: { onNavigate: (path: string) => void
       <div className="wos-page-header">
         <div>
           <div className="wos-page-title-row">
-            <h1 className="wos-page-title">work-os 经营驾驶舱</h1>
+            <h1 className="wos-page-title">经营驾驶舱</h1>
             <span className="pill pill-success">
               <span className="pill-dot" />
-              {health?.db_ok ? "数据库已连接" : "数据库状态未确认"}
+              {health?.db_ok ? `${environment} · 在线` : "数据库未连接"}
             </span>
           </div>
-          <p className="wos-page-subtitle">
-            {environment} · {runtime?.database ?? "PostgreSQL"} · {storage}
-          </p>
         </div>
         <div className="wos-header-actions">
+          <button className="btn" onClick={() => onNavigate("/treasury/bank")}>
+            <BankOutlined /> 银行流水
+          </button>
+          <button className="btn" onClick={() => onNavigate("/treasury/invoices-in")}>
+            <FileDoneOutlined /> 进项发票
+          </button>
+          <button className="btn" onClick={() => onNavigate("/projects/exhibitions")}>
+            <ProjectOutlined /> 会务项目
+          </button>
           <button className="btn btn-primary" onClick={() => onNavigate("/evidence/files")}>
-            <CloudUploadOutlined /> 上传原始凭证 / 流水
+            <CloudUploadOutlined /> 上传原件
           </button>
         </div>
       </div>
@@ -253,22 +259,21 @@ export function CockpitPage({ onNavigate }: { onNavigate: (path: string) => void
         </div>
       </div>
 
-      {/* 高频业务快捷直达 */}
+      {/* 高频工作台直达 */}
       <div className="card" style={{ marginBottom: 14, padding: "12px 16px" }}>
         <div className="section-card-head" style={{ padding: 0, marginBottom: 10, borderBottom: "none" }}>
-          <div className="section-card-title">高频业务工作台直达</div>
-          <span style={{ fontSize: 12, color: "var(--text-muted)" }}>一键进入核心业务与财务核对</span>
+          <div className="section-card-title">高频入口</div>
         </div>
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))", gap: 8 }}>
           {[
-            { path: "/treasury/reconcile-hub", label: "业财闭环待办", desc: "缺票 / 待配流水 / 待打款", icon: <ReconciliationOutlined /> },
-            { path: "/projects/exhibitions", label: "会务与投资人资金", desc: "项目费用池 / 对账单打印", icon: <ProjectOutlined /> },
-            { path: "/coffee/sales", label: "咖啡销售与毛利", desc: "订单明细 / FIFO 出库成本", icon: <CoffeeOutlined /> },
-            { path: "/coffee/inventory/finished", label: "咖啡库存与预警", desc: "低库存筛选 / 盘点与导出", icon: <BarChartOutlined /> },
-            { path: "/treasury/invoices-in", label: "进项发票台账", desc: "认证归属 / 一键导出", icon: <FileDoneOutlined /> },
-            { path: "/yct/accounting?tab=books&book=statements", label: "三大财务报表", desc: "余额表 / 资产负债 / 利润表", icon: <AuditOutlined /> },
-            { path: "/treasury/bank", label: "银行流水分配", desc: "智能认领 / 精确拆单", icon: <BankOutlined /> },
-            { path: "/evidence/files", label: "原始凭证中心", desc: "原件归档 / 六段式导入", icon: <CloudUploadOutlined /> },
+            { path: "/treasury/reconcile-hub", label: "业财待办", desc: "缺票 · 配流水 · 报销", icon: <ReconciliationOutlined /> },
+            { path: "/projects/exhibitions", label: "会务与投资人", desc: "费用池 · 对账单", icon: <ProjectOutlined /> },
+            { path: "/coffee/sales", label: "咖啡销售", desc: "订单 · FIFO 毛利", icon: <CoffeeOutlined /> },
+            { path: "/coffee/inventory/finished", label: "咖啡库存", desc: "低库存预警 · 盘点", icon: <BarChartOutlined /> },
+            { path: "/treasury/invoices-in", label: "进项发票", desc: "归属 · 认证 · 导出", icon: <FileDoneOutlined /> },
+            { path: "/yct/accounting?tab=books&book=statements", label: "财务报表", desc: "余额表 · 利润表", icon: <AuditOutlined /> },
+            { path: "/treasury/bank", label: "银行流水", desc: "认领 · 拆单 · 导出", icon: <BankOutlined /> },
+            { path: "/evidence/files", label: "原始凭证", desc: "上传 · 归档", icon: <CloudUploadOutlined /> },
           ].map((item) => (
             <button
               key={item.path}

@@ -157,6 +157,7 @@ export function PayrollOverviewPage({ onNavigate }: { onNavigate?: (path: string
             />
             <Button loading={loading} onClick={() => load()}>刷新</Button>
             <Button
+              className="btn-export"
               disabled={!data || data.monthly.length === 0}
               onClick={() => {
                 if (!data) return;
@@ -339,6 +340,7 @@ export function FixedAssetsOverviewPage({onNavigate}: {onNavigate?: (path:string
         <Select value={entityId} style={{minWidth:220}} options={entities.map(e=>({value:e.id,label:e.name}))} onChange={setEntityId}/>
         <Button loading={loading} onClick={()=>setRevision(n=>n+1)}>刷新</Button>
         <Button
+          className="btn-export"
           disabled={!data || data.monthly.length === 0}
           onClick={() => {
             if (!data) return;
@@ -370,7 +372,6 @@ export function FixedAssetsOverviewPage({onNavigate}: {onNavigate?: (path:string
           <Statistic title={label} value={value} prefix="¥"/><Typography.Text type="secondary">{note}</Typography.Text>
         </Card></Col>)}
       </Row>
-      <Alert type="info" showIcon message="本页依据已过账及冲销分录计算。资产卡片的启用日期、使用年限和残值需另行核实。"/>
       {!!data.summary.missing_open_periods.length&&<Alert type="warning" showIcon
         message={"以下未结期间未见折旧净变动，需核对："+data.summary.missing_open_periods.join("、")}
         description="是否需要计提以资产启用、处置及折旧政策为准。"/>}

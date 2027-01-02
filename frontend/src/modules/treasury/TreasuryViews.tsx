@@ -466,6 +466,26 @@ export function OperatingExpensesPage({ onNotify }: TreasuryPageProps) {
   const [targetBlId, setTargetBlId] = useState("");
   const [allocAmt, setAllocAmt] = useState("");
   const [createOpen, setCreateOpen] = useState(false);
+  const [expSearch, setExpSearch] = useState("");
+  const [expStatusFilter, setExpStatusFilter] = useState<string>("all");
+
+  const filteredExpenses = useMemo(() => {
+    const q = expSearch.trim().toLowerCase();
+    return expenses.filter((ex) => {
+      if (expStatusFilter !== "all" && ex.allocation_status !== expStatusFilter) return false;
+      if (!q) return true;
+      return `${ex.expense_no} ${ex.account_code ?? ""} ${ex.account_name ?? ""} ${ex.description}`.toLowerCase().includes(q);
+    });
+  }, [expenses, expSearch, expStatusFilter]);
+
+  const expKpis = useMemo(
+    () => ({
+      total: formatCents(sumCents(filteredExpenses.map((e) => e.amount))),
+      allocated: formatCents(sumCents(filteredExpenses.map((e) => e.allocated_amount))),
+      remaining: formatCents(sumCents(filteredExpenses.map((e) => e.remaining_amount))),
+    }),
+    [filteredExpenses],
+  );
 
   const loadAll = useCallback(async () => {
     try {
@@ -552,21 +572,31 @@ export function OperatingExpensesPage({ onNotify }: TreasuryPageProps) {
         <div>
           <div className="wos-page-title-row">
             <WalletOutlined style={{ fontSize: 18, color: "var(--brand-primary)" }} />
-            <h1 className="wos-page-title">经营费用归集与分摊</h1>
+            <h1 className="wos-page-title">经营费用管理</h1>
           </div>
-          <p className="wos-page-subtitle">
-            公共房租、物流、推广费在未关账期间按业务线/项目分批分摊或撤回，调用 L2 生成维度重分类凭证，公司合并费用总额严格守恒。
-          </p>
         </div>
         <div className="wos-header-actions">
+          <input
+            className="wos-input"
+            style={{ width: 175 }}
+            placeholder="搜索单号 / 科目 / 摘要"
+            value={expSearch}
+            onChange={(e) => setExpSearch(e.target.value)}
+          />
+          <select className="wos-input" value={expStatusFilter} onChange={(e) => setExpStatusFilter(e.target.value)}>
+            <option value="all">全部状态</option>
+            <option value="unallocated">待分摊</option>
+            <option value="partial">部分分摊</option>
+            <option value="allocated">已分摊</option>
+          </select>
           <button
-            className="btn"
-            disabled={expenses.length === 0}
+            className="btn btn-export"
+            disabled={filteredExpenses.length === 0}
             onClick={() => {
               downloadCsv(
                 `经营费用台账-${localTodayISO()}.csv`,
                 ["费用单号", "日期", "科目编码", "科目名称", "摘要", "币种", "总额", "已分摊", "剩余未分摊", "分摊状态", "分摊明细"],
-                expenses.map((ex) => [
+                filteredExpenses.map((ex) => [
                   ex.expense_no,
                   ex.expense_date,
                   ex.account_code ?? "",
@@ -583,24 +613,39 @@ export function OperatingExpensesPage({ onNotify }: TreasuryPageProps) {
                     .join(" ; "),
                 ]),
               );
-              onNotify(`已导出 ${expenses.length} 条经营费用 CSV`);
+              onNotify(`已导出 ${filteredExpenses.length} 条经营费用 CSV`);
             }}
           >
-            导出 CSV ({expenses.length})
+            导出 CSV ({filteredExpenses.length})
           </button>
           <button className="btn" onClick={() => void loadAll()}>
             <ReloadOutlined /> 刷新
           </button>
           <button className="btn btn-primary" onClick={() => setCreateOpen(true)}>
-            <PlusOutlined /> 登记经营费用
+            <PlusOutlined /> 登记费用
           </button>
+        </div>
+      </div>
+
+      <div className="kpi-grid-3" style={{ marginBottom: 14 }}>
+        <div className="card kpi-card">
+          <div className="kpi-top"><span>费用总额</span></div>
+          <div className="kpi-value mono-num">¥ {expKpis.total}</div>
+        </div>
+        <div className="card kpi-card">
+          <div className="kpi-top"><span>已分摊</span></div>
+          <div className="kpi-value mono-num" style={{ color: "var(--wos-profit-text)" }}>¥ {expKpis.allocated}</div>
+        </div>
+        <div className="card kpi-card">
+          <div className="kpi-top"><span>待分摊余额</span></div>
+          <div className="kpi-value mono-num" style={{ color: "var(--wos-cost-text)" }}>¥ {expKpis.remaining}</div>
         </div>
       </div>
 
       <div className="card">
         <ConfigurableTable
           tableKey="treasury_operating_expenses"
-          rows={expenses}
+          rows={filteredExpenses}
           rowKey={(ex) => ex.id}
           emptyText="暂无经营费用记录"
           columns={[
@@ -740,6 +785,26 @@ export function PersonalAdvancesPage({ currentUser, onNotify, onNavigate }: Trea
   const [memo, setMemo] = useState("");
   const [createOpen, setCreateOpen] = useState(false);
   const [invoiceReloadTick, setInvoiceReloadTick] = useState(0);
+  const [advSearch, setAdvSearch] = useState("");
+  const [advStatusFilter, setAdvStatusFilter] = useState<string>("all");
+
+  const filteredAdvances = useMemo(() => {
+    const q = advSearch.trim().toLowerCase();
+    return advances.filter((a) => {
+      if (advStatusFilter !== "all" && a.status !== advStatusFilter) return false;
+      if (!q) return true;
+      return `${a.advance_no} ${a.employee_name ?? ""} ${a.memo} ${a.items.map((i) => i.invoice_no).join(" ")}`.toLowerCase().includes(q);
+    });
+  }, [advances, advSearch, advStatusFilter]);
+
+  const advKpis = useMemo(
+    () => ({
+      total: formatCents(sumCents(filteredAdvances.map((a) => a.total_amount))),
+      unpaid: formatCents(sumCents(filteredAdvances.filter((a) => a.status === "posted").map((a) => a.total_amount))),
+      settled: formatCents(sumCents(filteredAdvances.filter((a) => a.status === "settled").map((a) => a.total_amount))),
+    }),
+    [filteredAdvances],
+  );
 
   const loadAll = useCallback(async () => {
     try {
@@ -835,24 +900,33 @@ export function PersonalAdvancesPage({ currentUser, onNotify, onNavigate }: Trea
         <div>
           <div className="wos-page-title-row">
             <UserSwitchOutlined style={{ fontSize: 18, color: "var(--brand-primary)" }} />
-            <h1 className="wos-page-title">个人垫付报销（见票报销 · 无票禁建）</h1>
+            <h1 className="wos-page-title">个人垫付报销</h1>
+            <StatusPill cls="pill-info" label={`可选蓝票 ${availInvoices.length}`} />
           </div>
-          <p className="wos-page-subtitle">
-            {soloOwner
-              ? "选择垫付员工并勾选进项发票建单，支持费用报销与供应商应付债权转移；老板单人模式下提交即直接过账生成员工应付。"
-              : "个人垫付不混入公户银行流水池；选择垫付员工后按发票报销，支持费用报销与供应商应付债权转移，审批通过后过账。"}
-          </p>
         </div>
         <div className="wos-header-actions">
-          <StatusPill cls="pill-info" label={`可选蓝票：${availInvoices.length} 张`} />
+          <input
+            className="wos-input"
+            style={{ width: 170 }}
+            placeholder="搜索单号 / 垫付人 / 票号"
+            value={advSearch}
+            onChange={(e) => setAdvSearch(e.target.value)}
+          />
+          <select className="wos-input" value={advStatusFilter} onChange={(e) => setAdvStatusFilter(e.target.value)}>
+            <option value="all">全部状态</option>
+            <option value="posted">待打款</option>
+            <option value="settled">已结清</option>
+            <option value="pending_approval">待确认</option>
+            <option value="rejected">已驳回</option>
+          </select>
           <button
-            className="btn"
-            disabled={advances.length === 0}
+            className="btn btn-export"
+            disabled={filteredAdvances.length === 0}
             onClick={() => {
               downloadCsv(
                 `个人垫付报销-${localTodayISO()}.csv`,
                 ["报销单号", "日期", "垫付人", "币种", "报销总额", "状态", "绑定发票明细", "关联凭证", "员工应付子账", "事由说明"],
-                advances.map((adv) => [
+                filteredAdvances.map((adv) => [
                   adv.advance_no,
                   adv.claim_date,
                   adv.employee_name ?? `#${adv.employee_party_id}`,
@@ -867,26 +941,41 @@ export function PersonalAdvancesPage({ currentUser, onNotify, onNavigate }: Trea
                   adv.memo,
                 ]),
               );
-              onNotify(`已导出 ${advances.length} 条个人垫付报销 CSV`);
+              onNotify(`已导出 ${filteredAdvances.length} 条个人垫付报销 CSV`);
             }}
           >
-            导出 CSV ({advances.length})
+            导出 CSV ({filteredAdvances.length})
           </button>
           {onNavigate && (
             <button className="btn" onClick={() => onNavigate("/ledger/approvals")}>
-              <SafetyCertificateOutlined /> 前往审批队列
+              <SafetyCertificateOutlined /> 审批队列
             </button>
           )}
           <button className="btn btn-primary" onClick={() => setCreateOpen(true)}>
-            <PlusOutlined /> 新建个人报销单
+            <PlusOutlined /> 新建报销单
           </button>
+        </div>
+      </div>
+
+      <div className="kpi-grid-3" style={{ marginBottom: 14 }}>
+        <div className="card kpi-card">
+          <div className="kpi-top"><span>报销总额</span></div>
+          <div className="kpi-value mono-num">¥ {advKpis.total}</div>
+        </div>
+        <div className="card kpi-card">
+          <div className="kpi-top"><span>已过账待打款</span></div>
+          <div className="kpi-value mono-num" style={{ color: "var(--wos-cost-text)" }}>¥ {advKpis.unpaid}</div>
+        </div>
+        <div className="card kpi-card">
+          <div className="kpi-top"><span>已付款结清</span></div>
+          <div className="kpi-value mono-num" style={{ color: "var(--wos-profit-text)" }}>¥ {advKpis.settled}</div>
         </div>
       </div>
 
       <div className="card">
         <ConfigurableTable
           tableKey="treasury_personal_advances"
-          rows={advances}
+          rows={filteredAdvances}
           rowKey={(adv) => adv.id}
           emptyText="暂无个人垫付报销单"
           columns={[
@@ -1092,15 +1181,12 @@ export function TaxReconciliationPage({ onNotify, onNavigate }: TreasuryPageProp
         <div>
           <div className="wos-page-title-row">
             <ReconciliationOutlined style={{ fontSize: 18, color: "var(--brand-primary)" }} />
-            <h1 className="wos-page-title">未开票与税务对账（一般纳税人 13% FIFO 滚存池）</h1>
+            <h1 className="wos-page-title">未开票与税务对账</h1>
           </div>
-          <p className="wos-page-subtitle">
-            公式：当期未开票调整 = 当期应税未税销售额 - (当期蓝字未税额 - 当期红字未税额)。正数入池，负数按最早批次 FIFO 冲减，超额冲减硬阻断。
-          </p>
         </div>
         <div className="wos-header-actions">
           <button
-            className="btn"
+            className="btn btn-export"
             disabled={recons.length === 0}
             onClick={() => {
               downloadCsv(
