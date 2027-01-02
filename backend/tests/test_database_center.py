@@ -517,3 +517,31 @@ def test_snapshot_pruning_keeps_latest_five_versions_locally_and_in_r2(tmp_path)
     pruned_r2 = sync_service._prune_r2_snapshots(FakeR2Client(), "work-os-production", "db-snapshots/q4/", keep=5)
     assert pruned_r2 == 2
     assert deleted_keys == [f"db-snapshots/q4/{names[0]}", f"db-snapshots/q4/{names[1]}"]
+
+
+def test_require_q4_environment_allows_q4_production_and_blocks_cloud_run(monkeypatch):
+    from app.core.errors import AppError
+    from app.modules.database_center.router import require_q4_environment
+
+    monkeypatch.delenv("K_SERVICE", raising=False)
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("DB_PROVIDER", "self_hosted")
+    require_q4_environment()
+
+    monkeypatch.setenv("DB_PROVIDER", "supabase")
+    with pytest.raises(AppError) as exc:
+        require_q4_environment()
+    assert exc.value.code == "Q4_ONLY"
+
+    monkeypatch.setenv("DB_PROVIDER", "self_hosted")
+    monkeypatch.setenv("K_SERVICE", "work-os-production")
+    with pytest.raises(AppError) as exc2:
+        require_q4_environment()
+    assert exc2.value.code == "Q4_ONLY"
+
+
+def test_state_dir_falls_back_to_workos_db_center_state_dir(tmp_path, monkeypatch):
+    monkeypatch.delenv("WORKOS_DB_CENTER_DIR", raising=False)
+    expected = tmp_path / "persisted-state"
+    monkeypatch.setenv("WORKOS_DB_CENTER_STATE_DIR", str(expected))
+    assert config_store.state_dir() == expected

@@ -816,3 +816,68 @@ def run_consistency_check() -> dict[str, Any]:
     if not standby:
         return {"status": "unavailable", "message": "当前没有可校验的备用节点", "checked_at": now_iso()}
     return live_consistency(active, standby)
+
+
+def architecture_backup_summary() -> dict[str, Any] | None:
+    """Fast, local-state backup summary for the System Architecture table."""
+    try:
+        state = config_store.load_state()
+        config = config_store.public_config(state)
+        active = config["active_primary"]
+        standby = "neon" if active == "q4" else "q4" if active == "neon" else None
+        if not standby or config_store.node_locked(standby):
+            return None
+        standby_url = config_store.resolve_connection(standby, state)
+        if not standby_url:
+            return None
+        definition = config_store.NODES[standby]
+        last = config_store.last_sync(state)
+        schedule_desc = (
+            f"每日 {config['schedule_time']} 自动同步"
+            if config.get("auto_sync_enabled")
+            else "手动同步"
+        )
+        if config.get("snapshot_enabled"):
+            schedule_desc += " + 5版本快照"
+        last_status = last.get("status") if isinstance(last, dict) else None
+        status_label = (
+            "ok" if last_status == "succeeded"
+            else "待首次同步" if not last_status
+            else str(last_status)
+        )
+        return {
+            "target": definition["name"],
+            "strategy": schedule_desc,
+            "status": status_label,
+            "last_backup_at": (last.get("finished_at") or last.get("started_at")) if isinstance(last, dict) else None,
+        }
+    except Exception:
+        return None
+
+
+def scheduler_worker(stop_event: threading.Event, poll_seconds: float = 30.0) -> None:
+    """Background daily auto-sync scheduler for Q4 primary -> Neon standby."""
+    from zoneinfo import ZoneInfo
+
+    tz = ZoneInfo(config_store.SCHEDULE_TIMEZONE)
+    last_triggered_date: str | None = None
+    while not stop_event.is_set():
+        try:
+            state = config_store.load_state()
+            config = state.get("config") or {}
+            if config.get("auto_sync_enabled") and config.get("schedule_frequency") == "daily":
+                now_cn = datetime.now(tz)
+                today_key = now_cn.strftime("%Y-%m-%d")
+                hhmm = now_cn.strftime("%H:%M")
+                if hhmm == config.get("schedule_time") and last_triggered_date != today_key:
+                    source_node, target_node = resolve_direction("auto", state)
+                    if (
+                        not lock_is_held()
+                        and config_store.resolve_connection(source_node, state)
+                        and config_store.resolve_connection(target_node, state)
+                    ):
+                        last_triggered_date = today_key
+                        execute_sync(source_node, target_node, trigger="schedule", actor="system-scheduler")
+        except Exception:
+            pass
+        stop_event.wait(poll_seconds)

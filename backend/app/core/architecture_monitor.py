@@ -213,16 +213,56 @@ class ArchitectureMonitor:
                 return self._cached
             build = build_metadata()
             cloud_run = bool(os.environ.get("K_SERVICE") and os.environ.get("K_REVISION"))
+            q4_runtime = bool(
+                not cloud_run
+                and (
+                    (os.environ.get("DEPLOY_RUNTIME") or "").strip().lower() == "zspace-q4"
+                    or (getattr(settings, "db_provider", None) == "self_hosted" and not settings.raw_db_enabled)
+                )
+            )
+            public_edge = (os.environ.get("PUBLIC_EDGE_MODE") or "").strip().lower()
+            via_cf_tunnel = public_edge == "cloudflare-tunnel" or (
+                q4_runtime and bool(getattr(settings, "trust_forwarded_for", False))
+            )
             release = os.environ.get("APP_RELEASE_SHA", "")
             sha = release[:12] if re.fullmatch(r"[0-9a-fA-F]{7,64}", release) else None
-            run = row("run", "ok" if cloud_run else "unconfigured",
-                      name=os.environ.get("K_SERVICE") if cloud_run else None,
-                      region=os.environ.get("DEPLOY_REGION") if cloud_run else None,
-                      version=build["version"] or sha,
-                      details={"运行说明": "当前请求由 Cloud Run revision 响应" if cloud_run else "当前进程不在已识别的 Cloud Run 环境",
-                               "Revision": os.environ.get("K_REVISION") if cloud_run else None,
-                               "提交": sha, "CPU / 内存": None})
+            if cloud_run:
+                run = row("run", "ok",
+                          name=os.environ.get("K_SERVICE"),
+                          region=os.environ.get("DEPLOY_REGION"),
+                          version=build["version"] or sha,
+                          details={"运行说明": "当前请求由 Cloud Run revision 响应",
+                                   "Revision": os.environ.get("K_REVISION"),
+                                   "提交": sha, "CPU / 内存": None})
+            elif q4_runtime:
+                run = row("run", "ok",
+                          name=settings.app_name or "workos-q4-app",
+                          region="zspace-q4",
+                          version=build["version"] or sha,
+                          details={
+                              "运行说明": (
+                                  "当前请求由 ZSpace Q4 应用服务响应（Cloudflare Tunnel 公网直连）"
+                                  if via_cf_tunnel
+                                  else "当前请求由 ZSpace Q4 应用服务响应"
+                              ),
+                              "公网入口": "Cloudflare Tunnel (work-os.alsvidbike.com)" if via_cf_tunnel else "内网 / Tailscale",
+                              "提交": sha,
+                          })
+            else:
+                run = row("run", "unconfigured",
+                          name=None,
+                          region=None,
+                          version=build["version"] or sha,
+                          details={"运行说明": "当前进程不在已识别的 Cloud Run 环境",
+                                   "Revision": None,
+                                   "提交": sha, "CPU / 内存": None})
             business = probe_business(db, settings)
+            if q4_runtime:
+                from app.modules.database_center.sync_service import architecture_backup_summary
+
+                backup = architecture_backup_summary()
+                if backup:
+                    business["backup_target"] = backup
             originals = probe_originals(settings)
             r2 = probe_r2(settings)
             rows = [run, business, originals, r2]

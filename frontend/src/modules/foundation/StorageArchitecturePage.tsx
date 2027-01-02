@@ -141,6 +141,17 @@ export default function StorageArchitecturePage({ onNavigate }: { onNavigate?: (
           internalLink: isQ4Db ? "/foundation/database-center" : undefined,
         };
       }
+      if (def.key === "run" && item.region === "zspace-q4") {
+        const viaTunnel = Boolean(item.details["公网入口"] && item.details["公网入口"]!.includes("Cloudflare Tunnel"));
+        return {
+          ...def,
+          ...item,
+          label: "ZSpace Q4 应用中心",
+          role: viaTunnel ? "程序运行中心（Cloudflare Tunnel 公网直连）" : "程序运行中心（ZSpace Q4）",
+          link: "https://dash.cloudflare.com/",
+          internalLink: undefined as string | undefined,
+        };
+      }
       if (def.key === "run" && item.status === "unconfigured" && item.details["运行说明"] === "当前进程不在已识别的 Cloud Run 环境") {
         return { ...def, ...item, status: "unverified" as Status, details: { "运行说明": "当前页面由本机服务提供，云端运行状态未检测" }, internalLink: undefined as string | undefined };
       }

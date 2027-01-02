@@ -12,7 +12,10 @@ from app.modules.database_center.markers import SyncBlocked
 from app.modules.foundation.deps import CurrentUser, require_roles
 
 def require_q4_environment():
-    if os.getenv("K_SERVICE") or os.getenv("APP_ENV") == "production":
+    if os.getenv("K_SERVICE"):
+        raise AppError("Q4_ONLY", "请在 Q4 管理数据库同步", status_code=403)
+    provider = (os.getenv("DB_PROVIDER") or "").strip().lower()
+    if os.getenv("APP_ENV") == "production" and provider != "self_hosted":
         raise AppError("Q4_ONLY", "请在 Q4 管理数据库同步", status_code=403)
 
 

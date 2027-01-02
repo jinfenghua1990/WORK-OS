@@ -122,6 +122,7 @@ jobs:
           R2_ACCESS_KEY_ID_VALUE: ${{ secrets.R2_ACCESS_KEY_ID || vars.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY_VALUE: ${{ secrets.R2_SECRET_ACCESS_KEY || vars.R2_SECRET_ACCESS_KEY }}
           CLOUDFLARE_TUNNEL_TOKEN_VALUE: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
+          APP_RELEASE_SHA_VALUE: ${{ github.sha }}
         run: |
           set -euo pipefail
           ENV_FILE="$DEPLOY_DIR/.env"
@@ -161,10 +162,16 @@ jobs:
           if q4_raw:
               updates["WORKOS_DB_Q4_URL"] = q4_raw
           updates["WORKOS_DB_SUPABASE_ENABLED"] = "false"
+          updates["WORKOS_DB_CENTER_DIR"] = "/data/uploads/db-center"
           updates["WORKOS_DB_CENTER_STATE_DIR"] = "/data/uploads/db-center"
+          updates["DEPLOY_RUNTIME"] = "zspace-q4"
+          release_sha = os.environ.get("APP_RELEASE_SHA_VALUE", "").strip()
+          if release_sha:
+              updates["APP_RELEASE_SHA"] = release_sha
           if os.environ.get("CLOUDFLARE_TUNNEL_TOKEN_VALUE", "").strip():
               updates["TRUST_FORWARDED_FOR"] = "true"
               updates["TRUSTED_EDGE_HOPS"] = "0"
+              updates["PUBLIC_EDGE_MODE"] = "cloudflare-tunnel"
           for env_name, key in (
               ("R2_ENDPOINT_URL_VALUE", "R2_ENDPOINT_URL"),
               ("R2_BUCKET_VALUE", "R2_BUCKET"),

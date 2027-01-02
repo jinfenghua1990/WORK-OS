@@ -1,9 +1,9 @@
-name: Live E2E Menu Acceptance (Cloud Run)
+name: Live E2E Menu Acceptance (Q4)
 
 on:
   workflow_dispatch:
   workflow_run:
-    workflows: ["Deploy WORK-OS Production to Cloud Run"]
+    workflows: ["Deploy WORK-OS to ZSpace Q4 (Automatic)"]
     types: [completed]
 
 permissions:

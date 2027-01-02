@@ -88,11 +88,15 @@ def runtime_details(settings: Settings) -> dict[str, str | None]:
         database = "Supabase PostgreSQL"
     else:
         database = "PostgreSQL"
+    q4_runtime = not cloud_run and (
+        (os.environ.get("DEPLOY_RUNTIME") or "").strip().lower() == "zspace-q4"
+        or self_hosted_q4
+    )
     return {
         "environment": settings.app_env,
         "service": os.environ.get("K_SERVICE") or settings.app_name,
-        "server": "Google Cloud Run" if cloud_run else platform.system(),
-        "region": os.environ.get("DEPLOY_REGION") if cloud_run else None,
+        "server": "Google Cloud Run" if cloud_run else ("ZSpace Q4 (Docker)" if q4_runtime else platform.system()),
+        "region": os.environ.get("DEPLOY_REGION") if cloud_run else ("zspace-q4" if q4_runtime else None),
         "revision": os.environ.get("K_REVISION") if cloud_run else None,
         "release": os.environ.get("APP_RELEASE_SHA") or None,
         "runtime": f"Python {platform.python_version()} · FastAPI {_FASTAPI_VERSION} · Uvicorn {_UVICORN_VERSION}",
@@ -137,6 +141,17 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                                      name="workos-lemon-subject-refresh")
                 register_worker("lemon-subject-refresh", t)
                 t.start()
+            if settings.db_provider == "self_hosted":
+                from app.modules.database_center.sync_service import scheduler_worker
+
+                db_sync_t = threading.Thread(
+                    target=scheduler_worker,
+                    args=(stop,),
+                    daemon=True,
+                    name="workos-db-center-scheduler",
+                )
+                register_worker("db-center-scheduler", db_sync_t)
+                db_sync_t.start()
 
             def _prewarm_database():
                 # The remote pooler is hundreds of milliseconds away and a new

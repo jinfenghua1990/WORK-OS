@@ -72,7 +72,10 @@ class ConfigError(ValueError):
 
 
 def state_dir() -> Path:
-    override = os.environ.get("WORKOS_DB_CENTER_DIR")
+    override = (
+        os.environ.get("WORKOS_DB_CENTER_DIR")
+        or os.environ.get("WORKOS_DB_CENTER_STATE_DIR")
+    )
     return Path(override) if override else DEFAULT_STATE_DIR
 
 
