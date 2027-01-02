@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Alert, Button, Input, Modal, Radio, Select, Space, Tag } from "antd";
 import { apiFetch } from "../../shared/api/client";
 import { mergeSelectedOrderIds, parsePastedOrderNumbers } from "./salesBillingPaste";
+import { formatCents, sumCents } from "../../shared/utils/money";
 
 type MatchSkipped = { input_no:string; code:string; reason:string; order_id?:number; erp_no?:string };
 type MatchResult = {
@@ -148,7 +149,7 @@ export function SalesBilling({user,entityId=1,ids,setIds,navigate,all,selecting,
     setSaved(batch);setIds(parts.flatMap(p=>p.ids));setNumbers("");
   }
   const count=saved?.parts.reduce((n,p)=>n+p.ids.length,0);
-  const total=saved?.parts.reduce((n,p)=>n+Math.round(Number(p.amount)*100),0)??0;
+  const totalCents=sumCents((saved?.parts??[]).map(p=>p.amount));
   return <>
     <Button type="primary" onClick={()=>setOpen(true)}>批量开票{selecting?" ("+ids.length+")":saved?" · 继续":""}</Button>
     {selecting&&<Button onClick={()=>{setIds([]);setSelecting(false)}}>退出开票勾选</Button>}
@@ -158,7 +159,7 @@ export function SalesBilling({user,entityId=1,ids,setIds,navigate,all,selecting,
         {error&&<Alert type="error" message={error}/>}
         {linksError&&<Alert type="error" showIcon message={`开票状态核验失败：${linksError}`} action={<Button size="small" onClick={()=>setRefresh(n=>n+1)}>重试核验</Button>}/>}
         {saved?<>
-          <strong>{saved.buyer}　{saved.taxId}　{count} 单 · {saved.parts.length} 张 · ¥{(total/100).toFixed(2)}</strong>
+          <strong>{saved.buyer}　{saved.taxId}　{count} 单 · {saved.parts.length} 张 · ¥{formatCents(totalCents, { grouped: false })}</strong>
           <div style={{maxHeight:"50vh",overflow:"auto"}}>
             {saved.parts.map((p,i)=>{
               const linked=p.ids.map(id=>links[id]).find(l=>l && l.state!=="failed");

@@ -24,7 +24,7 @@ import { l1Api, type PartyItem, type UserProfile } from "../../shared/api/l1";
 import { InvoiceClaimModal } from "../../shared/components/InvoiceClaimModal";
 import { extractContractFields } from "./contractPdfRecognition";
 import { extractMeetingFields } from "./meetingRecognition";
-import { toCents } from "../../shared/utils/money";
+import { sumCents, toCents } from "../../shared/utils/money";
 
 const base="/api/v1/projects/exhibitions";
 const bridge="/api/v1/business-bridge";
@@ -775,7 +775,7 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
                   dataSource={sessionOutflowRows.map(row=>{
                     const invoices=rowInvoices(row);
                     const invoice=invoices[0]??{};
-                    const sum=(field:string)=>invoices.reduce((total,item)=>total+Number(item[field]??0),0);
+                    const sum=(field:string)=>Number(sumCents(invoices.map(item=>String(item[field]??"0"))))/100;
                     return {
                       ...row,
                       hasInvoice:invoices.length>0,

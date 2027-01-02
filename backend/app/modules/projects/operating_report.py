@@ -57,7 +57,8 @@ def accounting(db: Session, project: ExhibitionProject, period: str | None):
     if period:
         query = query.where(JournalEntry.period_ym == period)
     result = account_summary(db.execute(query).all())
-    result.update(period=period, currency=db.get(Entity, project.entity_id).base_currency)
+    entity = db.get(Entity, project.entity_id)
+    result.update(period=period, currency=entity.base_currency if entity else "CNY")
     return result
 
 

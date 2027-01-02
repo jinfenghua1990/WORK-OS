@@ -823,9 +823,12 @@ def create_goods_receipt(db: Session, payload: GoodsReceiptCreateRequest, actor:
     db.add(gr)
     db.flush()
     for idx, (po_ln, qty) in enumerate(checked, 1):
+        item = db.get(Item, po_ln.item_id)
+        if not item:
+            raise AppError("ITEM_NOT_FOUND", f"货品 ID {po_ln.item_id} 不存在", status_code=404)
         db.add(GoodsReceiptLine(
             receipt_id=gr.id, line_no=idx, po_line_id=po_ln.id, item_id=po_ln.item_id,
-            inventory_type_snapshot=db.get(Item, po_ln.item_id).item_type,
+            inventory_type_snapshot=item.item_type,
             qty_received=qty, unit_cost=Decimal("0"), line_cost_total=Decimal("0"),
         ))
     write_audit_log(

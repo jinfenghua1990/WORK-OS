@@ -33,3 +33,20 @@ test("pending, zero-profit and loss-making sales remain distinct", () => {
   assert.equal(s.rows.length, 1);
   assert.equal(s.rows[0].gross_profit, 0);
 });
+
+test("summarizeSales avoids binary float rounding drift on half-cent strings", () => {
+  const o = {
+    total_sales_amount: "1.005",
+    fifo_cost_total: "0.335",
+    packaging_cost_total: "0.17",
+    gross_profit: "0.50",
+    lines: [{
+      sku_code: "HALF", goods_name: "半厘测试", qty: "1", actual_outbound_qty: "1",
+      line_amount: "1.005", fifo_cost_total: "0.335", packaging_cost_total: "0.17", gross_profit: "0.50",
+    }],
+  };
+  const s = summarizeSales([o], "");
+  assert.equal(s.totalSales, 1.01);
+  assert.equal(s.allInCost, 0.51);
+  assert.equal(s.allInProfit, 0.5);
+});

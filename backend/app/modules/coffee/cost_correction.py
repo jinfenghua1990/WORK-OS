@@ -565,7 +565,10 @@ def adjust_packaging(db, src, line, qty, check_period):
     changes = []
     for bom in boms:
         m = next(x for x in moves if x.item_id == bom.consumable_item_id)
-        dp = inventory._get_uom_decimals(db, db.get(Item, m.item_id).uom_code)
+        cons_item = db.get(Item, m.item_id)
+        if not cons_item:
+            reject("关联耗材货品档案不存在")
+        dp = inventory._get_uom_decimals(db, cons_item.uom_code)
         need = quantize_qty(qty * bom.qty_per_unit, decimal_places=dp)
         if need <= 0 or -m.qty_delta != quantize_qty(line.qty_received * bom.qty_per_unit, decimal_places=dp):
             reject("原耗材数量与配比不符")
@@ -574,7 +577,7 @@ def adjust_packaging(db, src, line, qty, check_period):
             reject("耗材涉及多个批次或缺少扣减记录，请先核对")
         lot = db.get(InventoryLot, parts[0].lot_id, with_for_update=True)
         shift = need + m.qty_delta
-        if (lot.entity_id != src.entity_id or lot.item_id != m.item_id or lot.warehouse_id != m.warehouse_id
+        if (not lot or lot.entity_id != src.entity_id or lot.item_id != m.item_id or lot.warehouse_id != m.warehouse_id
                 or lot.remaining_qty < shift):
             reject("当前耗材批次库存不足或仓库不一致")
         if shift and db.scalar(select(F.id).join(InventoryLot, F.lot_id == InventoryLot.id).where(
@@ -605,7 +608,9 @@ def adjust_packaging(db, src, line, qty, check_period):
             changes.append(dict(movement=out.id, lot=lot.id, old_qty=str(part.qty_consumed),
                 qty=str(used), old_cost=str(part.cost_total), cost=str(amount)))
             if out.id == m.id and shift:
-                issues[0].note = f"正品入库 {parent.receipt_no} 更正耗材出库（成品 {db.get(Item, line.item_id).sku_code} × {qty}）"
+                fg_item = db.get(Item, line.item_id)
+                fg_code = fg_item.sku_code if fg_item else f"#{line.item_id}"
+                issues[0].note = f"正品入库 {parent.receipt_no} 更正耗材出库（成品 {fg_code} × {qty}）"
             issues[0].qty = part.qty_consumed = used
             out.qty_delta = -used
             out.total_cost = part.cost_total = amount

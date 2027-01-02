@@ -6,6 +6,7 @@ import { l1Api } from "../../shared/api/l1";
 import type { DirectGoodsReceiptDTO } from "../../shared/api/coffee";
 import { l3Api, type InvoicePreviewDTO } from "../../shared/api/l3";
 import { InvoicePreview } from "../treasury/InvoicePreview";
+import { sumCents, toCents } from "../../shared/utils/money";
 import {
   allocateProportionalLineCents,
   buildInvoiceClaimPairs,
@@ -107,10 +108,11 @@ function buildOrders(receipts: DirectGoodsReceiptDTO[]): PurchaseOrder[] {
   const map = new Map<number, PurchaseOrder & { hasSummaryCost: boolean }>();
   for (const r of receipts) {
     if (!r.purchase_source_id) continue;
-    const lineTotal = r.lines.reduce((total, line) => total + Number(line.line_cost_total || 0), 0);
+    const lineTotalCents = sumCents(r.lines.map((line) => line.line_cost_total));
     const hasSummaryCost = r.finance_summary?.purchase_cost_amount != null;
-    const cost = round2(Number(hasSummaryCost ? r.finance_summary!.purchase_cost_amount : lineTotal));
-    const linked = round2(Number(r.finance_summary?.invoice_amount ?? 0));
+    const costCents = hasSummaryCost ? toCents(r.finance_summary!.purchase_cost_amount) : lineTotalCents;
+    const cost = Number(costCents) / 100;
+    const linked = Number(toCents(r.finance_summary?.invoice_amount)) / 100;
     const orderLines: OrderLine[] = r.lines.map((line) => ({
       id: line.id,
       receiptId: r.id,
@@ -121,7 +123,7 @@ function buildOrders(receipts: DirectGoodsReceiptDTO[]): PurchaseOrder[] {
       qtyReceived: line.qty_received,
       uomCode: line.uom_code,
       unitCost: line.unit_cost,
-      lineCostTotal: round2(Number(line.line_cost_total || 0)),
+      lineCostTotal: Number(toCents(line.line_cost_total)) / 100,
     }));
     const existing = map.get(r.purchase_source_id);
     if (existing) {
@@ -129,10 +131,10 @@ function buildOrders(receipts: DirectGoodsReceiptDTO[]): PurchaseOrder[] {
         existing.purchaseCost = Math.max(existing.hasSummaryCost ? existing.purchaseCost : 0, cost);
         existing.hasSummaryCost = true;
       } else if (!existing.hasSummaryCost) {
-        existing.purchaseCost = round2(existing.purchaseCost + lineTotal);
+        existing.purchaseCost = Number(toCents(existing.purchaseCost) + lineTotalCents) / 100;
       }
       existing.linkedInvoice = Math.max(existing.linkedInvoice, linked);
-      existing.remaining = Math.max(0, round2(existing.purchaseCost - existing.linkedInvoice));
+      existing.remaining = Math.max(0, Number(toCents(existing.purchaseCost) - toCents(existing.linkedInvoice)) / 100);
       if (!existing.supplier) existing.supplier = (r.supplier_name || "").trim();
       if (!existing.orderDate && r.order_date) existing.orderDate = r.order_date;
       if (!existing.statuses.includes(r.status)) existing.statuses.push(r.status);

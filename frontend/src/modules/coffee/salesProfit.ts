@@ -20,7 +20,19 @@ function complete(row: SalesOrderLedgerDTO | SalesOrderLineDTO) {
   return row.gross_profit != null && row.fifo_cost_total != null && row.packaging_cost_total != null;
 }
 
-const cents = (v: string | null | undefined) => Math.round(Number(v) * 100);
+// Exact string-to-cents parser avoiding binary float drift (e.g. 1.005 * 100 = 100.49999999999999).
+function cents(v: string | null | undefined): number {
+  const s = String(v ?? "").trim().replace(/,/g, "");
+  if (!s) return 0;
+  const m = /^([+-]?)(\d+)(?:\.(\d+))?$/.exec(s);
+  if (!m) return Math.round(Number(s) * 100) || 0;
+  const neg = m[1] === "-";
+  const whole = BigInt(m[2]);
+  const frac = m[3] ?? "";
+  let total = whole * 100n + BigInt(frac.padEnd(2, "0").slice(0, 2));
+  if (frac.length > 2 && frac[2] >= "5") total += 1n;
+  return Number(neg ? -total : total);
+}
 
 export function summarizeSales(orders: SalesOrderLedgerDTO[], search: string) {
   let sales = 0, cost = 0, packaging = 0, profit = 0, incomplete = 0;

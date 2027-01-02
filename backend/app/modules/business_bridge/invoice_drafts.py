@@ -43,7 +43,8 @@ def amounts(inv):
 def build(db, inv, options, receipts=None, *, batch=False):
     from .router import allocations, classifications, active_line, guard_reimbursement
     expense, vat = amounts(inv)
-    check(db.get(Entity, inv.entity_id).base_currency == "CNY", "仅支持人民币本位币")
+    entity = db.get(Entity, inv.entity_id)
+    check(entity and entity.base_currency == "CNY", "仅支持人民币本位币")
     guard_reimbursement(db, inv)
     for query, message in [
         (select(Invoice.id).where(Invoice.original_invoice_id == inv.id, Invoice.is_red, Invoice.tax_status != "void"), "存在红冲，请先核对原票"),

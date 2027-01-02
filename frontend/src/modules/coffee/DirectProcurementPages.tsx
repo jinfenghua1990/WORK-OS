@@ -5,7 +5,7 @@ import type { ColumnsType } from "antd/es/table";
 import PurchaseInvoiceClaimModal from "./PurchaseInvoiceClaimModal";
 import { BalanceStatusBadge } from "../../shared/components/BalanceStatusBadge";
 import { centsOf } from "./purchaseInvoiceAllocation";
-import { formatCents, sumCents } from "../../shared/utils/money";
+import { formatCents, sumCents, toCents } from "../../shared/utils/money";
 import { downloadCsv } from "../../shared/utils/csv";
 import { receivingId } from "./logicalWarehouse";
 import {
@@ -1262,16 +1262,16 @@ export function CoffeePurchaseReceiptsPage({
   const selectedRows = listData.items.filter(r => selectedReceiptIds.includes(r.id));
   const summaryRows = selectedRows.length ? selectedRows : listData.items;
   const summaryTotals = useMemo(() => {
-    let cents = 0;
+    let cents = 0n;
     const quantities: Record<string, number> = {};
     for (const receipt of summaryRows) {
       for (const line of receipt.lines) {
-        cents += Math.round(Number(line.line_cost_total || 0) * 100);
+        cents += toCents(line.line_cost_total);
         const unit = displayInventoryUnit(line.uom_code || "未标单位");
         quantities[unit] = (quantities[unit] || 0) + Number(line.qty_received || 0);
       }
     }
-    return { amount: cents / 100, quantities };
+    return { amountText: formatCents(cents), quantities };
   }, [summaryRows]);
   const selectedLinkable = selectedRows.filter(r => (r.status === "draft" || r.status === "posted") && r.purchase_source_id);
   const selectedDrafts = selectedRows.filter(r => r.status === "draft");
@@ -1560,7 +1560,7 @@ export function CoffeePurchaseReceiptsPage({
           {mode === "receipts" && canBatchSelect && (
             <Space size={[12, 4]} wrap aria-live="polite">
               <Tag color="blue">已选 {selectedRows.length} 张</Tag>
-              <span>{selectedRows.length ? "已选采购金额合计" : "当前页采购金额合计"} <strong style={{ color: selectedRows.length ? "var(--brand-primary)" : undefined }}>¥{summaryTotals.amount.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong></span>
+              <span>{selectedRows.length ? "已选采购金额合计" : "当前页采购金额合计"} <strong style={{ color: selectedRows.length ? "var(--brand-primary)" : undefined }}>¥{summaryTotals.amountText}</strong></span>
               <span>{selectedRows.length ? "已选实收数量合计" : "当前页实收数量合计"} <strong style={{ color: selectedRows.length ? "var(--brand-primary)" : undefined }}>{
                 Object.entries(summaryTotals.quantities).length
                   ? Object.entries(summaryTotals.quantities).map(([unit, qty]) =>

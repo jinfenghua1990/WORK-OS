@@ -23,3 +23,12 @@ test("历史票可批量设置本地科目标记，保留原账和作废限制",
  const rows=[{...row(1),is_red:true,archive_readonly:true},{...row(2),journal_entry_id:1,archive_readonly:true},{...row(3),tax_status:"void",archive_readonly:true}];
  assert.deepEqual(eligibleInvoiceIds([1,2,3],[],rows),[1,2]);
 });
+
+test("invoiceTotals 精确十进制累加不产生浮点尾差",()=>{
+ const rows=[
+   {currency_code:"CNY",amount_excl_tax:"0.10",tax_amount:"0.01",total_amount:"0.11"},
+   {currency_code:"CNY",amount_excl_tax:"0.20",tax_amount:"0.02",total_amount:"0.22"},
+   {currency_code:"CNY",amount_excl_tax:"19.99",tax_amount:"2.5987",total_amount:"22.5887"},
+ ];
+ assert.deepEqual(invoiceTotals(rows),[{currency:"CNY",values:[20.29,2.6287,22.9187]}]);
+});
