@@ -311,6 +311,11 @@ export const l2Api = {
       method: "POST",
       body: JSON.stringify({ note }),
     }),
+  cancelRequest: (requestId: number, note: string) =>
+    req<ApprovalRequestDTO>(`/api/v1/ledger/approvals/${requestId}/cancel`, {
+      method: "POST",
+      body: JSON.stringify({ note }),
+    }),
 
   trialBalance: (entityId: number, periodYm?: string) => {
     const qs = new URLSearchParams({ entity_id: String(entityId) });

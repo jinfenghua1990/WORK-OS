@@ -1431,6 +1431,45 @@ def reject_request(db: Session, request_id: int, note: str, actor: CurrentUser) 
     return req
 
 
+def cancel_request(db: Session, request_id: int, note: str, actor: CurrentUser) -> ApprovalRequest:
+    """Allow the original requester (or an owner) to withdraw a pending approval and release locked targets."""
+    req = db.execute(select(ApprovalRequest).where(ApprovalRequest.id == request_id).with_for_update().execution_options(populate_existing=True)).scalar_one_or_none()
+    if not req:
+        raise AppError("APPROVAL_NOT_FOUND", f"审批单 ID {request_id} 不存在", status_code=404)
+    if req.status != "pending":
+        raise AppError("APPROVAL_ALREADY_DECIDED", f"该审批单当前状态为 {req.status}，无法撤回", status_code=409)
+    if req.requested_by != actor.id and "owner" not in actor.roles:
+        raise AppError("CANCEL_FORBIDDEN", "仅原提交人或系统所有者可撤回待审申请", status_code=403)
+
+    if req.approval_type == "period_close":
+        period = db.execute(
+            select(AccountingPeriod).where(AccountingPeriod.id == int(req.target_id)).with_for_update().execution_options(populate_existing=True)
+        ).scalar_one_or_none()
+        if period and period.status == "closing_pending":
+            period.status = "open"
+    elif req.approval_type in _APPROVAL_REJECT_HANDLERS:
+        _APPROVAL_REJECT_HANDLERS[req.approval_type](db, req, actor)
+
+    req.status = "cancelled"
+    req.approved_by = None
+    req.approved_at = None
+    req.decision_note = note.strip() or "提交人自行撤回"
+    write_audit_log(
+        db,
+        actor_user_id=actor.id,
+        actor_username=actor.username,
+        action="approval.cancel",
+        resource_type="approval_request",
+        resource_id=req.id,
+        before_snapshot={"status": "pending"},
+        after_snapshot={"status": "cancelled", "cancelled_by": actor.username, "decision_note": req.decision_note},
+        ip_address=actor.ip_address,
+    )
+    db.commit()
+    db.refresh(req)
+    return req
+
+
 # ---------------------------------------------------------------------------
 # Subledger Items & Multi-Currency FX Settlements
 # ---------------------------------------------------------------------------

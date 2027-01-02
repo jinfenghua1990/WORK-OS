@@ -176,6 +176,21 @@ export function ApprovalsAndClosePage({ currentUser, onNotify }: LedgerPageProps
     }
   };
 
+  const handleCancelRequest = async (req: ApprovalRequestDTO) => {
+    setBusy(true);
+    try {
+      await l2Api.cancelRequest(req.id, "提交人自行撤回");
+      onNotify(`已撤回 ${req.request_no}，关联单据/期间状态已释放`);
+      await loadAll();
+      if (entityId !== null) await loadPeriods(entityId);
+      if (selectedPeriodId !== null) await runCloseCheck(selectedPeriodId);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "撤回申请失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleRequestClose = async () => {
     if (!selectedPeriodId) return;
     setBusy(true);
@@ -255,6 +270,7 @@ export function ApprovalsAndClosePage({ currentUser, onNotify }: LedgerPageProps
                 ["pending", "待复核"],
                 ["approved", "已批准"],
                 ["rejected", "已驳回"],
+                ["cancelled", "已撤回"],
                 ["all", "全部"],
               ].map(([k, label]) => (
                 <button
@@ -316,10 +332,18 @@ export function ApprovalsAndClosePage({ currentUser, onNotify }: LedgerPageProps
                                 ? "pill-success"
                                 : a.status === "rejected"
                                   ? "pill-danger"
-                                  : "pill-warning"
+                                  : a.status === "cancelled"
+                                    ? "pill-neutral"
+                                    : "pill-warning"
                             }`}
                           >
-                            {a.status === "pending" ? "待复核" : a.status === "approved" ? "已批准" : "已驳回"}
+                            {a.status === "pending"
+                              ? "待复核"
+                              : a.status === "approved"
+                                ? "已批准"
+                                : a.status === "cancelled"
+                                  ? "已撤回"
+                                  : "已驳回"}
                           </span>
                           {a.approved_by_name && (
                             <div className="cell-sub">
@@ -331,9 +355,18 @@ export function ApprovalsAndClosePage({ currentUser, onNotify }: LedgerPageProps
                         <td className="align-right">
                           {a.status === "pending" ? (
                             isSelf ? (
-                              <span className="pill pill-warning" title="内控硬规则：提交人与审批人必须分离">
-                                禁止自审（需他人复核）
-                              </span>
+                              <div style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>
+                                <span className="pill pill-warning" title="内控硬规则：提交人与审批人必须分离">
+                                  待他人复核
+                                </span>
+                                <button
+                                  className="btn btn-sm"
+                                  disabled={busy}
+                                  onClick={() => void handleCancelRequest(a)}
+                                >
+                                  撤回申请
+                                </button>
+                              </div>
                             ) : !canApproveRole ? (
                               <span className="pill pill-neutral">需财务复核/老板权限</span>
                             ) : (
@@ -352,10 +385,21 @@ export function ApprovalsAndClosePage({ currentUser, onNotify }: LedgerPageProps
                                 >
                                   驳回
                                 </button>
+                                {currentUser.roles.includes("owner") && (
+                                  <button
+                                    className="btn btn-sm"
+                                    disabled={busy}
+                                    onClick={() => void handleCancelRequest(a)}
+                                  >
+                                    撤回
+                                  </button>
+                                )}
                               </div>
                             )
                           ) : (
-                            <span style={{ color: "var(--text-muted)", fontSize: 12 }}>已办结</span>
+                            <span style={{ color: "var(--text-muted)", fontSize: 12 }}>
+                              {a.status === "cancelled" ? "已撤回" : "已办结"}
+                            </span>
                           )}
                         </td>
                       </tr>

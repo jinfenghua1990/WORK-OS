@@ -508,6 +508,17 @@ def reject_request(
     return service.serialize_approval_requests(db, [req])[0]
 
 
+@router.post("/approvals/{request_id}/cancel", response_model=ApprovalRequestOut)
+def cancel_request(
+    request_id: int,
+    payload: ApprovalDecisionRequest,
+    actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES)),
+    db: Session = Depends(get_db),
+) -> ApprovalRequestOut:
+    req = service.cancel_request(db, request_id, payload.note, actor)
+    return service.serialize_approval_requests(db, [req])[0]
+
+
 # ---- Trial Balance ----
 
 @router.get("/trial-balance", response_model=TrialBalanceOut)
