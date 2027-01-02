@@ -1830,10 +1830,15 @@ export function AccountsAndPeriodsPage({ onNotify, onNavigate }: LedgerPageProps
     return map;
   }, [tb]);
 
-  const filteredAccounts = useMemo(
-    () => (catFilter === "all" ? accounts : accounts.filter((a) => a.category === catFilter)),
-    [accounts, catFilter],
-  );
+  const [accSearch, setAccSearch] = useState("");
+  const filteredAccounts = useMemo(() => {
+    const q = accSearch.trim().toLowerCase();
+    return accounts.filter((a) => {
+      if (catFilter !== "all" && a.category !== catFilter) return false;
+      if (!q) return true;
+      return a.code.toLowerCase().includes(q) || a.name.toLowerCase().includes(q);
+    });
+  }, [accounts, catFilter, accSearch]);
 
   const handleOpenPeriod = async (e: FormEvent) => {
     e.preventDefault();
@@ -1878,12 +1883,9 @@ export function AccountsAndPeriodsPage({ onNotify, onNavigate }: LedgerPageProps
       <div className="wos-page-header">
         <div>
           <div className="wos-page-title-row">
-            <h1 className="wos-page-title">标准会计科目表与会计期间锁</h1>
-            <span className="pill pill-success">内置 {accounts.length} 个标准科目</span>
+            <h1 className="wos-page-title">科目与会计期间</h1>
+            <span className="pill pill-success">{accounts.length} 个科目</span>
           </div>
-          <p className="wos-page-subtitle">
-            按法人主体管理会计期间（未开启禁止入账、硬关账后只读锁定），实时汇总各科目过账发生额与余额
-          </p>
         </div>
         <div className="wos-header-actions">
           <select className="wos-input" value={entityId ?? ""} onChange={(e) => setEntityId(Number(e.target.value))}>
@@ -2009,9 +2011,41 @@ export function AccountsAndPeriodsPage({ onNotify, onNavigate }: LedgerPageProps
 
       {/* Chart of Accounts Table */}
       <div className="card">
-        <div className="section-card-head">
-          <div className="section-card-title">标准会计科目体系 ({filteredAccounts.length})</div>
-          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+        <div className="section-card-head" style={{ flexWrap: "wrap", gap: 8 }}>
+          <div className="section-card-title">会计科目 ({filteredAccounts.length})</div>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+            <input
+              className="wos-input"
+              style={{ width: 165 }}
+              placeholder="搜索科目编码 / 名称"
+              value={accSearch}
+              onChange={(e) => setAccSearch(e.target.value)}
+            />
+            <button
+              className="btn btn-sm btn-export"
+              disabled={filteredAccounts.length === 0}
+              onClick={() => {
+                downloadCsv(
+                  `会计科目表-${localTodayISO()}.csv`,
+                  ["科目编码", "科目名称", "类别", "余额方向", "借方累计", "贷方累计", "净余额"],
+                  filteredAccounts.map((a) => {
+                    const bal = tbByAcc.get(a.id);
+                    return [
+                      a.code,
+                      a.name,
+                      ACCOUNT_CAT_LABELS[a.category] || a.category,
+                      a.normal_side === "debit" ? "借" : "贷",
+                      bal ? bal.d : "0.00",
+                      bal ? bal.c : "0.00",
+                      bal ? bal.net : "0.00",
+                    ];
+                  }),
+                );
+                onNotify(`已导出 ${filteredAccounts.length} 个科目 CSV`);
+              }}
+            >
+              导出 CSV
+            </button>
             <button className={`btn btn-sm ${catFilter === "all" ? "btn-primary" : ""}`} onClick={() => setCatFilter("all")}>
               全部
             </button>

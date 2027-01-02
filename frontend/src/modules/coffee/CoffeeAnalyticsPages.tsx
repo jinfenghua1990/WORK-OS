@@ -229,7 +229,6 @@ export function CoffeeTurnoverAnalyticsPage({ onNotify }: AnalyticsPageProps) {
             <BarChartOutlined style={{ fontSize: 18, color: "var(--brand-primary)" }} />
             <h1 className="wos-page-title">库存周转</h1>
           </div>
-          <p className="wos-page-subtitle">按统计窗口自动核算正品与耗材消耗速度、滞销无动销及预计可用天数</p>
         </div>
         <div className="wos-header-actions">
           <Select
@@ -619,7 +618,6 @@ export function CoffeeCostProfitAnalyticsPage({ onNotify }: AnalyticsPageProps) 
             <PieChartOutlined style={{ fontSize: 18, color: "var(--brand-primary)" }} />
             <h1 className="wos-page-title">成本与利润</h1>
           </div>
-          <p className="wos-page-subtitle">基于实际已入库采购单与销售出库 FIFO 数据自动核算</p>
         </div>
         <div className="wos-header-actions">
           <DatePicker

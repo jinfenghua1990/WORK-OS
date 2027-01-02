@@ -1,7 +1,9 @@
 import { useSearchParams } from "react-router-dom";
 import { PlusOutlined, ReloadOutlined, SafetyCertificateOutlined } from "@ant-design/icons";
 import { Input, Modal } from "antd";
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { downloadCsv } from "../../shared/utils/csv";
+import { localTodayISO } from "../../shared/utils/date";
 import {
   l1Api,
   type AuditLogItem,
@@ -133,11 +135,7 @@ export function MasterDataPage({ onNotify }: NotifyProps) {
         <div>
           <div className="wos-page-title-row">
             <h1 className="wos-page-title">客商与主体主数据</h1>
-            <span className="pill pill-success">L1 真实 PostgreSQL</span>
           </div>
-          <p className="wos-page-subtitle">
-            统一管理法人纳税主体、多业务线与客户/供应商/平台/员工客商主档，所有写操作受 RBAC 权限保护并记入审计日志
-          </p>
         </div>
         <div className="wos-header-actions">
           <button className="btn" onClick={() => void loadAll()} disabled={loading}>
@@ -441,12 +439,8 @@ export function DictionariesPage({ onNotify }: NotifyProps) {
       <div className="wos-page-header">
         <div>
           <div className="wos-page-title-row">
-            <h1 className="wos-page-title">币种、计量单位与税率精度字典</h1>
-            <span className="pill pill-success">Decimal 强精度引擎</span>
+            <h1 className="wos-page-title">币种、单位与税率</h1>
           </div>
-          <p className="wos-page-subtitle">
-            金额 NUMERIC(20,4) 按币种 minor_unit 校验；单价 6 位、汇率 8 位；数量按 uom 整件 0 位 / 称重 2~4 位
-          </p>
         </div>
       </div>
 
@@ -561,9 +555,10 @@ export function DictionariesPage({ onNotify }: NotifyProps) {
 
 export function AuditLogPage({ onNotify }: NotifyProps) {
   const [logs, setLogs] = useState<AuditLogItem[]>([]);
+  const [logSearch, setLogSearch] = useState("");
   const reload = useCallback(async () => {
     try {
-      setLogs(await l1Api.auditLogs(80));
+      setLogs(await l1Api.auditLogs(120));
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "加载审计日志失败");
     }
@@ -571,42 +566,75 @@ export function AuditLogPage({ onNotify }: NotifyProps) {
 
   useEffect(() => { void reload(); }, [reload]);
 
+  const filteredLogs = useMemo(() => {
+    const q = logSearch.trim().toLowerCase();
+    if (!q) return logs;
+    return logs.filter((l) =>
+      `${l.id} ${l.actor_username} ${l.action} ${l.resource_type} ${l.resource_id} ${JSON.stringify(l.after_snapshot || {})}`
+        .toLowerCase()
+        .includes(q),
+    );
+  }, [logs, logSearch]);
+
   return (
     <div>
       <div className="wos-page-header">
         <div>
           <div className="wos-page-title-row">
-            <h1 className="wos-page-title">不可变审计流</h1>
-            <span className="pill pill-success">
-              <SafetyCertificateOutlined /> DB 触发器硬防篡改
-            </span>
+            <h1 className="wos-page-title">操作审计日志</h1>
+            <span className="pill pill-info">{filteredLogs.length} / {logs.length} 条</span>
           </div>
-          <p className="wos-page-subtitle">
-            PostgreSQL 层 `trg_audit_logs_immutable` 禁止对 `audit_logs` 执行任何 UPDATE / DELETE，全链路具名留痕
-          </p>
         </div>
-        <button className="btn" onClick={() => void reload()}>
-          <ReloadOutlined /> 刷新日志
-        </button>
+        <div className="wos-header-actions">
+          <input
+            className="wos-input"
+            style={{ width: 200 }}
+            placeholder="搜索操作人 / 动作 / 资源"
+            value={logSearch}
+            onChange={(e) => setLogSearch(e.target.value)}
+          />
+          <button
+            className="btn btn-export"
+            disabled={filteredLogs.length === 0}
+            onClick={() => {
+              downloadCsv(
+                `审计日志-${localTodayISO()}.csv`,
+                ["ID", "时间", "操作人", "动作", "资源类型", "资源ID", "变更快照"],
+                filteredLogs.map((l) => [
+                  l.id,
+                  new Date(l.created_at).toLocaleString("zh-CN", { hour12: false }),
+                  l.actor_username,
+                  l.action,
+                  l.resource_type,
+                  l.resource_id,
+                  JSON.stringify(l.after_snapshot || {}),
+                ]),
+              );
+              onNotify(`已导出 ${filteredLogs.length} 条审计日志 CSV`);
+            }}
+          >
+            导出 CSV ({filteredLogs.length})
+          </button>
+          <button className="btn" onClick={() => void reload()}>
+            <ReloadOutlined /> 刷新
+          </button>
+        </div>
       </div>
 
       <div className="card">
-        <div className="wos-toolbar">
-          <span className="pill pill-info">共 {logs.length} 条</span>
-        </div>
         <div className="wos-table-wrap">
           <table className="wos-table">
             <thead>
               <tr>
                 <th>ID / 时间</th>
-                <th>具名操作人</th>
+                <th>操作人</th>
                 <th>动作</th>
                 <th>目标资源</th>
-                <th>变更快照 (JSONB)</th>
+                <th>变更快照</th>
               </tr>
             </thead>
             <tbody>
-              {logs.map((log) => (
+              {filteredLogs.map((log) => (
                 <tr key={log.id}>
                   <td className="mono">
                     #{log.id} · {new Date(log.created_at).toLocaleString("zh-CN")}
@@ -797,13 +825,10 @@ export function RbacUsersPage({ onNotify }: NotifyProps) {
         <div>
           <div className="wos-page-title-row">
             <h1 className="wos-page-title">账户与权限</h1>
-            <span className="pill pill-success">
-              <SafetyCertificateOutlined /> 具名操作留痕
+            <span className="pill pill-info">
+              <SafetyCertificateOutlined /> {users.length} 账号 · {roles.length} 角色
             </span>
           </div>
-          <p className="wos-page-subtitle">
-            {users.length} 个账户 · {roles.length} 个角色 · 用户名、姓名、手机号、邮箱均可登录，所有操作保留账户审计记录
-          </p>
         </div>
         <div><button className="btn btn-primary" onClick={() => setCreating(true)}>新增账号</button>{" "}<button className="btn" onClick={() => void reload()}>
           <ReloadOutlined /> 刷新

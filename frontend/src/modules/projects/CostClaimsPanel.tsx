@@ -74,7 +74,6 @@ export function CostClaimsPanel({entity,line,canWrite,user}:{entity:number;line:
   const poolPath=(r:Pool)=>projectBase+"/invoice-pool/"+r.id+"/preview";
   const common=[{title:"发票号码",dataIndex:"invoice_no"},{title:"日期",dataIndex:"issue_date"},{title:"往来单位",dataIndex:"counterparty_name"},{title:"币种",dataIndex:"currency"},{title:"未税",dataIndex:"net"},{title:"税额",dataIndex:"tax"}];
   return <section>
-    <Alert type="info" showIcon message="会议、团队公共和个人归属共用会务发票池，同一分配只能领取一次。个人归属与付款人独立；领取仅登记业务用途，不生成会计凭证或费用账。"/>
     <Tabs activeKey={kind} onChange={k=>{setKind(k as Kind);setCursor(0);setArchiveCursor(0)}} items={[{key:"team",label:"团队公共发票"},{key:"personal",label:"个人发票档案"}]}/>
     {error&&<Alert type="error" message={error} closable onClose={()=>setError("")}/>}
     <Space style={{margin:"8px 0"}} wrap>
@@ -83,7 +82,6 @@ export function CostClaimsPanel({entity,line,canWrite,user}:{entity:number;line:
       <Button disabled={!archiveCursor||busy} onClick={()=>setArchiveCursor(0)}>档案首页</Button>
       <Button disabled={records.length<100||busy} onClick={()=>setArchiveCursor(records[records.length-1].claim_id)}>下一批档案</Button>
     </Space>
-    <Alert type="info" message="个人垫付需报销的发票，财务在资金费用中办理个人预支报销，并在团队费用登记中核对垫付人与报销明细；仅有同票报销单不自动认定该人员已报销。" style={{marginBottom:8}}/>
     <Table<Claimed> rowKey="claim_id" size="small" loading={busy} dataSource={records} onRow={r=>detailRow(()=>setPreview(archivePath(r)))} columns={[
       ...common,{title:"含税领取",dataIndex:"total"},{title:"费用用途",dataIndex:"purpose"},
       {title:"付款来源",render:(_,r)=>payerNames[r.payer_type??""]??"待核验"},{title:"付款人",dataIndex:"payer_user_name"},
@@ -97,7 +95,6 @@ export function CostClaimsPanel({entity,line,canWrite,user}:{entity:number;line:
     </>}
     {preview&&<ScopedInvoicePreview key={preview} path={preview} close={()=>setPreview(null)}/>}
     <Modal open={claimOpen} title={kind==="team"?"领取至会务团队公共费用":"领取至个人费用档案"} onCancel={()=>{if(!saving)setClaimOpen(false)}} onOk={()=>void claim()} confirmLoading={saving} destroyOnClose>
-      <Alert type="info" message="本批发票使用同一付款信息；红票继承原蓝票用途，不允许另设归属。"/>
       {error&&<Alert type="error" message={error}/>}
       <Form form={form} layout="vertical">
         <Form.Item name="purpose" label="费用用途" rules={[{required:true}]}><Input maxLength={300}/></Form.Item>

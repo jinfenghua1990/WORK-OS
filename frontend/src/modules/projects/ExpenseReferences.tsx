@@ -64,8 +64,6 @@ export function ExpenseReferences({row:initial,finance,team,canWrite,canFinance,
   }
   return <><Modal open title={"支出明细 · "+String(row.description??"")} width={1080}
     onCancel={onClose} footer={<Space><Button onClick={onClose}>关闭</Button>{canWrite&&<Button type="primary" loading={loading} disabled={!Object.keys(changed).length} onClick={()=>void save()}>保存关联</Button>}</Space>}>
-    <Alert type="info" showIcon message="一条支出关联一张有效取得发票、零至多笔真实银行付款，合同选填。发票与付款独立核对，累计付款不得超过支出金额；不生成第二笔流水。"/>
-    {row.payer_type!=="mixed"&&<Alert type="info" showIcon message="同一张发票和费用支持公司与个人共同承担：在下方设置付款份额后，逐份匹配银行流水或报销记录。"/>}
     {row.invoice_state==="review"&&<Alert type="warning" message="存在历史多票、失效或不等额关联，请人工选择一张正确发票；已核对款项需先解除财务关联。"/>}
     {error&&<Alert type="error" message={error}/>}
     <Space style={{margin:"12px 0"}}><Tag>支出金额 {expenseMoney(row.amount)}</Tag><Tag color="green">已付款 {expenseMoney(row.paid_amount)}</Tag><Tag color="orange">待付款 {expenseMoney(row.unpaid_amount)}</Tag><InvoiceStatus state={row.invoice_state}/><PaymentStatus state={row.payment_state}/>{row.payer_type!=="employee"&&<VerificationTag value={row.verification}/>}</Space>
@@ -74,7 +72,6 @@ export function ExpenseReferences({row:initial,finance,team,canWrite,canFinance,
       <Table<Invoice> size="small" rowKey="claim_id" pagination={false} dataSource={invoiceRefs} locale={{emptyText:"待关联发票"}} onRow={r=>detailRow(()=>setPreview(r.claim_id))} columns={[{title:"发票号码",dataIndex:"invoice_no"},{title:"开票日期",dataIndex:"issue_date"},{title:"往来单位",dataIndex:"counterparty_name"},{title:"含税金额",dataIndex:"total"},{title:"操作",render:(_,r)=><Button size="small" onClick={()=>setPreview(r.claim_id)}>预览</Button>}]}/>
     </Card>
     <Card size="small" title="付款承担份额" style={{marginTop:12}}>
-      <Alert type="info" message="发票仍只关联一次。公司付款份额匹配银行流水；个人垫付份额匹配对应报销明细；个人承担份额无需报销。分摊金额合计必须等于费用金额。"/>
       <Form form={splitForm} layout="vertical"><Form.List name="payer_splits">{(fields,{add,remove})=><>{fields.map(({key,name,...rest})=><Space key={key} align="start" wrap style={{display:"flex",marginTop:10}}>
         <Form.Item {...rest} name={[name,"payer_type"]} label="承担方" rules={[{required:true}]}><Select style={{width:150}} options={[{value:"company",label:"公司支付"},{value:"project_fund",label:"项目资金"},{value:"employee",label:"个人垫付"},{value:"other",label:"其他"}]}/></Form.Item>
         <Form.Item noStyle shouldUpdate>{({getFieldValue})=>getFieldValue(["payer_splits",name,"payer_type"])==="employee"?<Form.Item {...rest} name={[name,"payer_user_id"]} label="垫付人" rules={[{required:true}]}><Select showSearch optionFilterProp="label" style={{width:180}} options={payers.map(p=>({value:p.id,label:p.name}))}/></Form.Item>:null}</Form.Item>
@@ -109,7 +106,6 @@ export function ExpenseReferences({row:initial,finance,team,canWrite,canFinance,
           onChange={v=>choose("payment_ids",v)}/>
       </Form.Item>}
     </Form></Card>}
-    <Alert type="info" message={noEmployee?"尚未登记项目付款时，在支出明细的「财务核对」中直接匹配银行流水。":"个人垫付请关联财务报销明细；批量报销不能强行认定为单笔支出的独立银行流水。"} />
   </Modal>
     {preview!==null&&<ScopedInvoicePreview path={projectBase+"/expenses/"+row.id+"/invoice-preview/"+preview} close={()=>setPreview(null)}/>}
     {contractOpen&&row.contract_id!=null&&<ContractAttachments contractId={Number(row.contract_id)} name={String(row.contract_name??row.contract_no??"")} canWrite={false} onClose={()=>setContractOpen(false)}/>}

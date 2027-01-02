@@ -770,7 +770,6 @@ export function ExhibitionWorkspace({currentUser,team=false,mode="management",hi
                 <ExpenseTable rows={scopedExpenses} loading={busy} categories={cats} onOpen={r=>showFinance("expense",r)}/>
               </Card>}
               {sessionScope==="session"&&activeSession&&<Card size="small" title={`费用支出（${sessionOutflowRows.length}）`} loading={sessionBusy}>
-                <Alert type="info" showIcon style={{marginBottom:10}} message="费用支出以领取到本项目的发票为主记录；合同、银行支出和报销凭据关联到同一条费用，不重复列项。" />
                 <SharedInvoiceTable<Row & SharedInvoiceRecord>
                   rowKey={r=>String(r.kind)+"-"+String(r.id??r.claim_id)} loading={sessionBusy}
                   dataSource={sessionOutflowRows.map(row=>{

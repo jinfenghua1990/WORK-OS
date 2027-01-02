@@ -37,7 +37,6 @@ export function FundingPayoutPanel({row,entityId,canWrite,onUpdated}:{row:Detail
     }catch(e){setError(msg(e))}finally{setBusy(false)}
   }
   return <Card size="small" title="合作资金退回与分配" style={{marginTop:12}}>
-    <Alert showIcon type="info" message="本金与利润分别登记；实际付款只来自财务已审核过账银行流水。请依据真实合作协议确认金额，系统不自动按出资比例分配、不生成凭证。"/>
     <Details row={row} fields={[["principal_return_planned","计划退回本金"],["principal_return_verified","实际退回本金"],["remaining_principal","尚未退回本金"],["profit_distribution_planned","约定利润分配"],["profit_distribution_verified","已核对分配"],["payout_pending_count","待核对笔数"]]}/>
     <Space style={{margin:"12px 0"}} wrap>
       {canWrite&&!row.investor_party_id&&<Button onClick={()=>open("bind")}>绑定合作往来单位</Button>}
