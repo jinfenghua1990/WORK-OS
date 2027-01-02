@@ -24,6 +24,8 @@ import { InvoiceProcessingPanel } from "./InvoiceProcessingPanel";
 import { CoffeeInvoiceOrderLinks } from "./CoffeeInvoiceOrderLinks";
 import { BulkInvoiceOrderRelease } from "./BulkInvoiceOrderRelease";
 import { buildQuickInvoiceUrl, copyAndOpenLemonRedRush } from "../../shared/utils/quickInvoice";
+import { downloadCsv } from "../../shared/utils/csv";
+import { formatCents, toCents } from "../../shared/utils/money";
 
 type Props = {
   direction: "input" | "output";
@@ -567,6 +569,40 @@ export function InvoiceRegisterPage({direction,currentUser,onNotify,onNavigate,s
         <RegisterColumnSettings columns={rawColumns} onChange={v=>{setRawColumns(v);setColumnOrder(old=>{const raw=new Set(RAW_INVOICE_COLUMNS.map(([,name])=>String(name)));const next=v.map(rawColLabel);let i=0;return old.flatMap(x=>raw.has(x)?(i<next.length?[next[i++]]:[]):[x])})}}
           options={RAW_INVOICE_COLUMNS.map(([value,label])=>({value,label}))} onReset={()=>{setRawColumns(defaults);setColumnOrder([]);setColumnWidths(defaultInvoiceWidths)}}/>
         <Button onClick={()=>clearInvoice(()=>setReload(n=>n+1))}>刷新</Button>
+        <Button
+          className="btn-export"
+          disabled={loading || data.items.length === 0}
+          onClick={() => {
+            const label = direction === "input" ? "取得发票" : "开具发票";
+            const blName = (id: number | null) => lines.find((l) => l.id === id)?.name ?? "";
+            const entName = (id: number) => entities.find((e) => e.id === id)?.name ?? `#${id}`;
+            downloadCsv(
+              `${label}-第${page}页-${year ?? "全部"}.csv`,
+              ["经营主体", "发票号码", "发票代码", "票种", "红字", "开票日期", "期间", "往来单位", "币种", "未税金额", "税额", "价税合计", "认证状态", "所属业务线", "会计科目", "关联凭证号", "备注"],
+              data.items.map((r) => [
+                entName(r.entity_id),
+                r.invoice_no,
+                r.invoice_code,
+                r.invoice_type,
+                r.is_red ? "红字" : "蓝字",
+                r.issue_date,
+                r.period_ym,
+                r.counterparty_name,
+                r.currency_code,
+                formatCents(toCents(r.amount_excl_tax), { grouped: false }),
+                formatCents(toCents(r.tax_amount), { grouped: false }),
+                formatCents(toCents(r.total_amount), { grouped: false }),
+                r.tax_status,
+                blName(r.business_line_id),
+                r.accounting_account_code ? `${r.accounting_account_code} ${r.accounting_account_name ?? ""}`.trim() : "",
+                r.journal_entry_no ?? "",
+                r.remark,
+              ]),
+            );
+          }}
+        >
+          导出本页 CSV ({data.items.length})
+        </Button>
         {isFinanceRead&&<Button onClick={()=>void history()}>导入批次</Button>}<Button onClick={()=>onNavigate(`/evidence/files?category=${direction}`)}>原件中心</Button>
         {direction==="output"&&<Button onClick={()=>onNavigate(buildQuickInvoiceUrl({source:"销项发票台账"}))}>快速开票</Button>}
         {canWrite&&<LemonInvoiceSync entity={entityId} entities={entities} userId={currentUser.id} direction={direction} onNotify={onNotify} onDone={()=>setReload(n=>n+1)}/>}

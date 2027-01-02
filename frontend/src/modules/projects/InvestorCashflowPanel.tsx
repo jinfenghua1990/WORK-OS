@@ -7,6 +7,7 @@ import { FundingSettlement } from "./FundingSettlement";
 import { categoryName, cats } from "./projectMeta";
 import {
   buildInvestorCashflowCsv,
+  buildInvestorStatementHtml,
   buildInvestorSummaryCsv,
   buildPooledExpenseCsv,
   filterCashflowEntries,
@@ -235,6 +236,33 @@ export function InvestorCashflowPanel({
     }
   }
 
+  function exportStatement() {
+    if (!data) return;
+    const html = buildInvestorStatementHtml({
+      data,
+      selectedInvestorId,
+      categoryLabelOf: (code) => categoryName(code),
+    });
+    const suffix = selectedInvestorId
+      ? `-${data.investors.find((i) => i.funding_id === selectedInvestorId)?.investor_name ?? selectedInvestorId}`
+      : "";
+    const win = window.open("", "_blank");
+    if (win) {
+      win.document.open();
+      win.document.write(html);
+      win.document.close();
+      return;
+    }
+    // Fallback if browser blocks popups: download as standalone offline HTML statement.
+    const blob = new Blob([html], { type: "text/html;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${data.project.project_no}-投资人对账单${suffix}.html`;
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
   function exportSummaryCsv() {
     if (!data) return;
     const csv = buildInvestorSummaryCsv(data.project.project_no, data.project.name, currency, data.investors);
@@ -411,6 +439,12 @@ export function InvestorCashflowPanel({
               onClick={exportSummaryCsv}
             >
               导出投资人汇总 CSV
+            </Button>
+            <Button
+              disabled={!data?.investors.length}
+              onClick={exportStatement}
+            >
+              {selectedInvestorId !== null ? "打印该投资人对账单" : "打印多投资人对账单"}
             </Button>
             {canEditFunding && (
               <Button type="primary" onClick={onCreateFunding}>

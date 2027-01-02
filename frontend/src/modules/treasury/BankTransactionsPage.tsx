@@ -1,5 +1,6 @@
 import {cashFlowTotals,ledgerStatus,uniqueHistoricalAccount} from "./simpleLedger";
 import { formatCents, sumCents, toCents } from "../../shared/utils/money";
+import { downloadCsv } from "../../shared/utils/csv";
 import {AccountChoice} from "./AccountChoice";
 import { FileUploadButton } from "../../shared/components/FileUpload";
 import { SplitDetailLayout } from "../../shared/components/SplitDetailLayout";
@@ -1120,6 +1121,34 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
             disabled={syncing||!!bankProgress} onFiles={importStatements}>
             导入银行流水
           </FileUploadButton>}
+          <Button
+            className="btn-export"
+            disabled={loading || txs.length === 0}
+            onClick={() => {
+              const entName = entities.find((e) => e.id === entityId)?.name ?? "全部主体";
+              const blName = (id: number | null) => businessLines.find((b) => b.id === id)?.name ?? "";
+              downloadCsv(
+                `银行流水-${entName}-${periodFilter || year || "当前筛选"}.csv`,
+                ["交易日期", "期间", "银行账户", "方向", "币种", "金额", "对方户名", "原始摘要", "核算状态", "所属业务线", "来源系统", "原件批次"],
+                txs.map((t) => [
+                  t.tx_date,
+                  t.period_ym,
+                  t.bank_account_name ?? "",
+                  t.direction === "in" ? "收入" : "支出",
+                  t.currency_code,
+                  formatCents(toCents(t.amount), { grouped: false }),
+                  t.counterparty_raw,
+                  t.raw_summary,
+                  t.claim_status,
+                  blName(t.business_line_id),
+                  t.source_system,
+                  t.source_batch_code ?? "",
+                ]),
+              );
+            }}
+          >
+            导出 CSV ({txs.length})
+          </Button>
           <Button icon={<ReloadOutlined />} loading={loading} onClick={() => { setLookupTick(v => v + 1); void loadTxData(); }}>
             刷新
           </Button>

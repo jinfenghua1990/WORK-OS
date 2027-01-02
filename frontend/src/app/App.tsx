@@ -423,7 +423,7 @@ function AuthenticatedWorkbench({
       case "/projects/meetings/calendar":
         return <MeetingCalendar currentUser={user} />;
       case "/projects/exhibitions/team":
-        return <ExhibitionWorkspace key="team" currentUser={user} team />;
+        return <ExhibitionWorkspace key="team" currentUser={user} team onNavigate={goPath} />;
       case "/projects/exhibitions/invoices":
       case "/projects/exhibitions/invoices-in":
         return <InvoiceRegisterPage key="exhibition-input" direction="input" businessLineCode="exhibition" currentUser={user} onNotify={showToast} onNavigate={goPath} />;
@@ -472,7 +472,7 @@ function AuthenticatedWorkbench({
       case "/projects/alsvid":
         return <Navigate replace to="/projects/alsvid/invoices" />;
       case "/external/boundaries":
-        return <StorageArchitecturePage />;
+        return <StorageArchitecturePage onNavigate={goPath} />;
       case "/finance/reports":
         return user.roles.some(r => ["owner", "finance_approver", "finance_clerk", "auditor", "viewer"].includes(r))
           ? <TrialBalancePage /> : <p role="alert">当前账号无财务查看权限。</p>;

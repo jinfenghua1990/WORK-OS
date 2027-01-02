@@ -346,6 +346,17 @@ export function MeetingCalendar({ currentUser }: { currentUser: UserProfile }) {
               <Tag color={STATUS[detail.status]?.color}>{STATUS[detail.status]?.label ?? detail.status}</Tag>
               <Tag>{TYPE[detail.project_type] ?? detail.project_type}</Tag>
               {detail.meeting_mode && <Tag>{MODE[detail.meeting_mode] ?? detail.meeting_mode}</Tag>}
+              <Button
+                size="small"
+                type="link"
+                onClick={() => {
+                  const id = detail.id;
+                  setDetail(null);
+                  jumpToList(id);
+                }}
+              >
+                在会务工作台全屏打开 →
+              </Button>
             </Space>
           ) : ""
         }
@@ -357,6 +368,10 @@ export function MeetingCalendar({ currentUser }: { currentUser: UserProfile }) {
             hideTitle
             embedded
             initialProjectId={detail.id}
+            onNavigate={(path) => {
+              setDetail(null);
+              navigate(path);
+            }}
           />
         )}
       </Modal>

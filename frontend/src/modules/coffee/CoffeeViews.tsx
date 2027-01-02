@@ -16,6 +16,7 @@ import { notifyIfSessionExpired } from "../../shared/api/client";
 import { apiFetch } from "../../shared/api/client";
 import { l1Api, type EntityItem, type UomItem, type UserProfile } from "../../shared/api/l1";
 import { buildQuickInvoiceUrl } from "../../shared/utils/quickInvoice";
+import { formatCents, sumCents } from "../../shared/utils/money";
 import { salesInvoiceContract } from "./salesInvoiceContract";
 import {
   coffeeApi,
@@ -904,7 +905,10 @@ export function CoffeeSalesPage({ onNotify, onNavigate, currentUser, detailMode 
     order.lines.map((line, index) => ({ order, line, first: index === 0 })),
   );
   const pageLines = detailMode ? toLines(pageOrders) : [];
-  const sum = (values: string[], precision = 2) => values.reduce((n, v) => n + Number(v), 0).toFixed(precision);
+  const sum = (values: string[], precision = 2) =>
+    precision === 2
+      ? formatCents(sumCents(values), { grouped: false })
+      : values.reduce((n, v) => n + Number(v), 0).toFixed(precision);
   const exportOrders = async () => {
     if (!ready || exporting) return;
     setExporting(true);

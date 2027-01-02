@@ -5,6 +5,7 @@ import type { ColumnsType } from "antd/es/table";
 import PurchaseInvoiceClaimModal from "./PurchaseInvoiceClaimModal";
 import { BalanceStatusBadge } from "../../shared/components/BalanceStatusBadge";
 import { centsOf } from "./purchaseInvoiceAllocation";
+import { formatCents, sumCents } from "../../shared/utils/money";
 import { receivingId } from "./logicalWarehouse";
 import {
   defaultSelectedInvoiceLinkIds,
@@ -1106,7 +1107,7 @@ export function CoffeePurchaseReceiptsPage({
               },
             },
             { title: "采购金额", width: 110, align: "right", render: (_, r) =>
-              r.lines.reduce((total, line) => total + Number(line.line_cost_total || 0), 0).toLocaleString("zh-CN", {minimumFractionDigits:2,maximumFractionDigits:2}) },
+              formatCents(sumCents(r.lines.map((line) => line.line_cost_total))) },
             {
               title: "商品摘要",
               dataIndex: "item_summary",
@@ -1135,8 +1136,10 @@ export function CoffeePurchaseReceiptsPage({
                 if (r.status === "reversed") return "—";
                 const fs = r.finance_summary;
                 const status = fs?.invoice_status;
-                const lineTotal = r.lines.reduce((total, line) => total + Number(line.line_cost_total || 0), 0);
-                const costCents = centsOf(Number(fs?.purchase_cost_amount ?? lineTotal));
+                const lineTotalCents = sumCents(r.lines.map((line) => line.line_cost_total));
+                const costCents = fs?.purchase_cost_amount != null
+                  ? centsOf(Number(fs.purchase_cost_amount))
+                  : Number(lineTotalCents);
                 const invCents = centsOf(Number(fs?.invoice_amount ?? 0));
                 const diffCents = invCents - costCents;
                 const isBalanced = status === "linked" && diffCents === 0 && !fs?.red_offset_exceeded;
