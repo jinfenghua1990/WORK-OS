@@ -1,0 +1,14 @@
+services:
+  q4-cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: workos-q4-cloudflared
+    restart: unless-stopped
+    command: ["tunnel", "--no-autoupdate", "run"]
+    environment:
+      - TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN}
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    networks:
+      - default

@@ -85,12 +85,16 @@ def login(payload: LoginRequest, request: Request, response: Response, db: Sessi
         raise
     attempts.reset(attempt_key)
     settings = get_settings()
+    forwarded_https = (
+        bool(settings.trust_forwarded_for)
+        and request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower() == "https"
+    )
     response.set_cookie(
         key=session_cookie_name(request),
         value=raw_token,
         httponly=True,
         samesite="lax",
-        secure=settings.app_env == "production",
+        secure=settings.app_env == "production" or forwarded_https,
         path="/",
     )
     return UserOut(

@@ -72,6 +72,12 @@ def get_client_ip(request: Request) -> str | None:
     trusted = settings.trust_forwarded_for
     if trusted is None:
         trusted = cloud_run_runtime()
+    if trusted:
+        cf_ip = request.headers.get("cf-connecting-ip")
+        if cf_ip:
+            parsed_cf = _parse_hop(cf_ip)
+            if parsed_cf is not None:
+                return str(parsed_cf)[:64]
     forwarded = request.headers.get("x-forwarded-for") if trusted else None
     if forwarded:
         hops = [hop.strip() for hop in forwarded.split(",") if hop.strip()]
