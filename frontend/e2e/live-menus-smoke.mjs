@@ -229,7 +229,17 @@ try {
 
           // Extra check inside 发票 -> 开票管理
           if (ok && l1Domain === "tax" && l2Label === "开票管理") {
-            const hasContractLabel = mainText.includes("关联单号：");
+            try {
+              await page.waitForFunction(
+                () => (document.querySelector("main.wos-main")?.innerText || "").includes("关联单号："),
+                undefined,
+                { timeout: 10000 }
+              );
+            } catch {
+              // fall through to explicit failure report below
+            }
+            const issueText = ((await page.locator("main.wos-main").innerText()) || "").trim();
+            const hasContractLabel = issueText.includes("关联单号：");
             const disabledTopSelects = await page.locator("main.wos-main .ant-select-disabled").count();
             if (!hasContractLabel) {
               ok = false;
