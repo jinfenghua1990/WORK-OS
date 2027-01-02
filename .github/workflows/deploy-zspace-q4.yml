@@ -13,13 +13,46 @@ on:
 
 permissions:
   contents: read
+  id-token: write
 
 concurrency:
   group: work-os-zspace-q4
   cancel-in-progress: false
 
 jobs:
+  prepare-lemonclaw:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: production
+    timeout-minutes: 10
+    steps:
+      - name: Authenticate to Google Cloud via WIF
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Download and verify LemonClaw Linux runtime
+        run: |
+          set -euo pipefail
+          mkdir -p runtime-bundle
+          gcloud storage cp \
+            gs://work-os-production-lemonclaw/lemonclaw-runtime-20261218.1-linux-x64.tar.gz \
+            runtime-bundle/
+          echo "d6346bb8812545cf885905eb4f4a5548e989636fe168335dc6fa5d3012536b2a  runtime-bundle/lemonclaw-runtime-20261218.1-linux-x64.tar.gz" | sha256sum -c -
+
+      - name: Upload verified LemonClaw runtime bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: lemonclaw-runtime-q4
+          path: runtime-bundle/lemonclaw-runtime-20261218.1-linux-x64.tar.gz
+          retention-days: 1
+
   deploy:
+    needs: [prepare-lemonclaw]
     if: github.ref == 'refs/heads/main'
     environment: production
     runs-on: [self-hosted, linux, x64, zspace-q4]
@@ -123,6 +156,9 @@ jobs:
           R2_SECRET_ACCESS_KEY_VALUE: ${{ secrets.R2_SECRET_ACCESS_KEY || vars.R2_SECRET_ACCESS_KEY }}
           CLOUDFLARE_TUNNEL_TOKEN_VALUE: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
           APP_RELEASE_SHA_VALUE: ${{ github.sha }}
+          LEMONCLAW_API_KEY_VALUE: ${{ secrets.LEMONCLAW_API_KEY }}
+          LEMONCLAW_EXPECTED_ASID_VALUE: ${{ secrets.LEMONCLAW_EXPECTED_ASID }}
+          LEMONCLAW_EXPECTED_SERVICEID_VALUE: ${{ secrets.LEMONCLAW_EXPECTED_SERVICEID }}
         run: |
           set -euo pipefail
           ENV_FILE="$DEPLOY_DIR/.env"
@@ -172,6 +208,22 @@ jobs:
               updates["TRUST_FORWARDED_FOR"] = "true"
               updates["TRUSTED_EDGE_HOPS"] = "0"
               updates["PUBLIC_EDGE_MODE"] = "cloudflare-tunnel"
+          lemon_key = os.environ.get("LEMONCLAW_API_KEY_VALUE", "").strip()
+          lemon_asid = os.environ.get("LEMONCLAW_EXPECTED_ASID_VALUE", "").strip()
+          lemon_sid = os.environ.get("LEMONCLAW_EXPECTED_SERVICEID_VALUE", "").strip()
+          if lemon_key and lemon_asid and lemon_sid:
+              updates["LEMONCLAW_CLI_HOME"] = "/data/uploads/lemonclaw/cli"
+              updates["LEMONCLAW_NO_AUTO_UPDATE"] = "1"
+              updates["LEMONCLAW_NO_SKILL_UPDATE_CHECK"] = "1"
+              updates["LEMONCLAW_READ_ENABLED"] = "true"
+              updates["LEMONCLAW_ALLOW_PRODUCTION_READ"] = "true"
+              updates["LEMONCLAW_CLOUD_BOOTSTRAP"] = "true"
+              updates["LEMONCLAW_INVOICE_LIVE_ENABLED"] = "true"
+              updates["LEMONCLAW_LAUNCHER_PATH"] = "/data/uploads/lemonclaw/vendor/launcher/lemonclaw_launcher.py"
+              updates["LEMONCLAW_API_KEY"] = lemon_key
+              updates["LEMONCLAW_EXPECTED_ASID"] = lemon_asid
+              updates["LEMONCLAW_EXPECTED_SERVICEID"] = lemon_sid
+              updates["LEMONCLAW_ENTITY_ID"] = "1"
           for env_name, key in (
               ("R2_ENDPOINT_URL_VALUE", "R2_ENDPOINT_URL"),
               ("R2_BUCKET_VALUE", "R2_BUCKET"),
@@ -256,6 +308,32 @@ jobs:
           echo "::error::Health check failed after $((MAX_ATTEMPTS * SLEEP_SECONDS))s ($HEALTH_URL)."
           docker compose -f "$COMPOSE_FILE" logs --tail=60 "$APP_SERVICE" || true
           exit 1
+
+      - name: Download verified LemonClaw runtime bundle on Q4
+        if: steps.sync.outputs.should_deploy == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: lemonclaw-runtime-q4
+          path: /tmp/lemonclaw-q4-bundle
+
+      - name: Install verified LemonClaw read-only runtime into Q4 persistent volume
+        if: steps.sync.outputs.should_deploy == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TARBALL="/tmp/lemonclaw-q4-bundle/lemonclaw-runtime-20261218.1-linux-x64.tar.gz"
+          echo "d6346bb8812545cf885905eb4f4a5548e989636fe168335dc6fa5d3012536b2a  $TARBALL" | sha256sum -c -
+          docker exec "$APP_SERVICE" sh -c "mkdir -p /data/uploads/lemonclaw/cli/runtimes/20261218.1/linux-x64 /data/uploads/lemonclaw/vendor"
+          docker exec -i "$APP_SERVICE" tar -xzf - --strip-components=1 -C /data/uploads/lemonclaw/cli/runtimes/20261218.1/linux-x64 < "$TARBALL"
+          tar -cf - -C "$SRC_DIR/vendor/lemonclaw" . | docker exec -i "$APP_SERVICE" tar -xf - -C /data/uploads/lemonclaw/vendor
+          docker exec "$APP_SERVICE" sh -c "
+            set -euo pipefail
+            cp /data/uploads/lemonclaw/vendor/runtime-pin/sitecustomize.py /data/uploads/lemonclaw/cli/runtimes/20261218.1/linux-x64/app/sitecustomize.py
+            python /data/uploads/lemonclaw/vendor/launcher/lemonclaw_launcher.py runtime install
+            test -s /data/uploads/lemonclaw/cli/current.json
+          "
+          rm -rf /tmp/lemonclaw-q4-bundle
+          echo "Q4_LEMONCLAW_RUNTIME_READY=true"
 
       - name: Ensure tailnet-only Q4 PostgreSQL entry
         if: steps.sync.outputs.should_deploy == 'true'

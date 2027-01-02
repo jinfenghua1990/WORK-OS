@@ -35,90 +35,33 @@ on:
         type: boolean
 
 concurrency:
-  group: work-os-lemon-invoice-sync-q4
+  group: work-os-production
   cancel-in-progress: false
 
 permissions:
   contents: read
-  id-token: write
 
 jobs:
-  prepare-runtime:
-    if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
-    environment: production
-    timeout-minutes: 10
-    steps:
-      - name: Authenticate to Google Cloud via WIF
-        uses: google-github-actions/auth@v2
-        with:
-          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
-          service_account: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
-
-      - name: Set up gcloud
-        uses: google-github-actions/setup-gcloud@v2
-
-      - name: Download and verify LemonClaw Linux runtime
-        run: |
-          set -euo pipefail
-          mkdir -p runtime-bundle
-          gcloud storage cp \
-            gs://work-os-production-lemonclaw/lemonclaw-runtime-20261218.1-linux-x64.tar.gz \
-            runtime-bundle/
-          echo "d6346bb8812545cf885905eb4f4a5548e989636fe168335dc6fa5d3012536b2a  runtime-bundle/lemonclaw-runtime-20261218.1-linux-x64.tar.gz" | sha256sum -c -
-
-      - name: Upload verified runtime bundle for Q4 runner
-        uses: actions/upload-artifact@v4
-        with:
-          name: lemonclaw-runtime
-          path: runtime-bundle/lemonclaw-runtime-20261218.1-linux-x64.tar.gz
-          retention-days: 1
-
   sync-invoices:
-    needs: [prepare-runtime]
     if: github.ref == 'refs/heads/main'
     runs-on: [self-hosted, linux, x64, zspace-q4]
     environment: production
     timeout-minutes: 60
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Download verified LemonClaw Linux runtime
-        uses: actions/download-artifact@v4
-        with:
-          name: lemonclaw-runtime
-          path: runtime-bundle
-
       - name: Run read-only Lemon Cloud batch invoice sync on Q4
         shell: bash
         env:
           APP_CONTAINER: workos-q4-app
-          LEMONCLAW_API_KEY: ${{ secrets.LEMONCLAW_API_KEY }}
-          LEMONCLAW_EXPECTED_ASID: ${{ secrets.LEMONCLAW_EXPECTED_ASID }}
-          LEMONCLAW_EXPECTED_SERVICEID: ${{ secrets.LEMONCLAW_EXPECTED_SERVICEID }}
           SYNC_MONTHS: ${{ inputs.months || '0' }}
           SYNC_FORCE_ALL: ${{ inputs.force_all || false }}
           SYNC_DIRECTION: ${{ inputs.direction || 'both' }}
           SYNC_DRY_RUN: ${{ inputs.dry_run || false }}
         run: |
           set -euo pipefail
-          echo "d6346bb8812545cf885905eb4f4a5548e989636fe168335dc6fa5d3012536b2a  runtime-bundle/lemonclaw-runtime-20261218.1-linux-x64.tar.gz" | sha256sum -c -
-
           if [ "$(docker inspect -f '{{.State.Running}}' "$APP_CONTAINER" 2>/dev/null || echo false)" != "true" ]; then
             echo "::error::Container '$APP_CONTAINER' is not running on Q4."
             exit 1
           fi
-
-          RUN_TMP="/tmp/lemonclaw-sync-${GITHUB_RUN_ID}"
-          cleanup() {
-            docker exec "$APP_CONTAINER" rm -rf "$RUN_TMP" >/dev/null 2>&1 || true
-          }
-          trap cleanup EXIT
-
-          docker exec "$APP_CONTAINER" sh -c "rm -rf '$RUN_TMP' && mkdir -p '$RUN_TMP/cli/runtimes/20261218.1/linux-x64' '$RUN_TMP/vendor'"
-          docker exec -i "$APP_CONTAINER" tar -xzf - --strip-components=1 -C "$RUN_TMP/cli/runtimes/20261218.1/linux-x64" < runtime-bundle/lemonclaw-runtime-20261218.1-linux-x64.tar.gz
-          tar -cf - -C vendor/lemonclaw . | docker exec -i "$APP_CONTAINER" tar -xf - -C "$RUN_TMP/vendor"
 
           EXTRA_ARGS=""
           if [ "$SYNC_DRY_RUN" = "true" ]; then
@@ -128,28 +71,13 @@ jobs:
             EXTRA_ARGS="$EXTRA_ARGS --force-all"
           fi
 
-          docker exec \
-            -e LEMONCLAW_CLI_HOME="$RUN_TMP/cli" \
-            -e LEMONCLAW_NO_AUTO_UPDATE="1" \
-            -e LEMONCLAW_NO_SKILL_UPDATE_CHECK="1" \
-            -e LEMONCLAW_READ_ENABLED="true" \
-            -e LEMONCLAW_ALLOW_PRODUCTION_READ="true" \
-            -e LEMONCLAW_CLOUD_BOOTSTRAP="true" \
-            -e LEMONCLAW_INVOICE_LIVE_ENABLED="true" \
-            -e LEMONCLAW_LAUNCHER_PATH="$RUN_TMP/vendor/launcher/lemonclaw_launcher.py" \
-            -e LEMONCLAW_API_KEY="$LEMONCLAW_API_KEY" \
-            -e LEMONCLAW_EXPECTED_ASID="$LEMONCLAW_EXPECTED_ASID" \
-            -e LEMONCLAW_EXPECTED_SERVICEID="$LEMONCLAW_EXPECTED_SERVICEID" \
-            -e LEMONCLAW_ENTITY_ID="1" \
-            "$APP_CONTAINER" sh -c "
-              set -euo pipefail
-              cp '$RUN_TMP/vendor/runtime-pin/sitecustomize.py' '$RUN_TMP/cli/runtimes/20261218.1/linux-x64/app/sitecustomize.py'
-              python '$RUN_TMP/vendor/launcher/lemonclaw_launcher.py' runtime install
-              test -s '$RUN_TMP/cli/current.json'
-              python -m app.modules.tax_integration.daily_invoice_sync \
-                --entity-id 1 \
-                --months '$SYNC_MONTHS' \
-                --direction '$SYNC_DIRECTION' \
-                --delay-seconds 0.4 \
-                $EXTRA_ARGS
-            "
+          docker exec "$APP_CONTAINER" sh -c "
+            set -euo pipefail
+            test -s /data/uploads/lemonclaw/cli/current.json || { echo '::error::LemonClaw runtime not initialized on Q4; run Q4 deploy first.'; exit 1; }
+            python -m app.modules.tax_integration.daily_invoice_sync \
+              --entity-id 1 \
+              --months '$SYNC_MONTHS' \
+              --direction '$SYNC_DIRECTION' \
+              --delay-seconds 0.4 \
+              $EXTRA_ARGS
+          "
