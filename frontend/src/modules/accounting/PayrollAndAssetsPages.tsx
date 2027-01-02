@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Alert, Button, Card, Col, Drawer, Row, Select, Space, Statistic, Table, Tabs, Tag, Typography } from "antd";
 import { apiFetch } from "../../shared/api/client";
 import { l1Api, type EntityItem } from "../../shared/api/l1";
+import { downloadCsv } from "../../shared/utils/csv";
 
 type PayrollMonthlyRow = {
   period_ym: string;
@@ -155,6 +156,31 @@ export function PayrollOverviewPage({ onNavigate }: { onNavigate?: (path: string
               onChange={(value) => { setSelectedPeriod(undefined); setData(undefined); setEntityId(value); }}
             />
             <Button loading={loading} onClick={() => load()}>刷新</Button>
+            <Button
+              disabled={!data || data.monthly.length === 0}
+              onClick={() => {
+                if (!data) return;
+                const entName = entities.find((e) => e.id === entityId)?.name ?? "当前主体";
+                downloadCsv(
+                  `薪酬与五险一金-${entName}.csv`,
+                  ["期间", "计提工资(5602001)", "发放工资(2211001借)", "社保单位(5602020)", "社保个人代扣(1221005)", "社保缴纳合计", "工会经费", "估算实发", "企业用工成本", "凭证数"],
+                  data.monthly.map((m) => [
+                    m.period_ym,
+                    m.salary_accrued,
+                    m.salary_paid,
+                    m.social_unit_accrued,
+                    m.social_personal_deducted,
+                    m.social_paid_total,
+                    m.union_fee_accrued,
+                    m.net_salary_est,
+                    m.total_company_cost,
+                    m.voucher_count,
+                  ]),
+                );
+              }}
+            >
+              导出 CSV ({data?.monthly.length ?? 0})
+            </Button>
           </Space>
           <Space wrap>
             <Button type="primary" onClick={() => onNavigate?.("/yct/accounting?tab=monthly-bookkeep")}>
@@ -312,6 +338,20 @@ export function FixedAssetsOverviewPage({onNavigate}: {onNavigate?: (path:string
         </>}
         <Select value={entityId} style={{minWidth:220}} options={entities.map(e=>({value:e.id,label:e.name}))} onChange={setEntityId}/>
         <Button loading={loading} onClick={()=>setRevision(n=>n+1)}>刷新</Button>
+        <Button
+          disabled={!data || data.monthly.length === 0}
+          onClick={() => {
+            if (!data) return;
+            const entName = entities.find((e) => e.id === entityId)?.name ?? "当前主体";
+            downloadCsv(
+              `固定资产与折旧月度变动-${entName}.csv`,
+              ["期间", "原值净变动(1601)", "折旧净变动(1602)"],
+              data.monthly.map((m) => [m.period_ym, m.asset_addition, m.depr_charge]),
+            );
+          }}
+        >
+          导出月度 CSV ({data?.monthly.length ?? 0})
+        </Button>
       </Space>
       <Space wrap><Button onClick={()=>onNavigate?.("/yct/accounting?tab=monthly-bookkeep")}>智能做账</Button>
         <Button onClick={()=>onNavigate?.("/treasury/invoices-in")}>核对设备发票</Button>

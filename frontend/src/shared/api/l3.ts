@@ -456,7 +456,7 @@ export const l3Api = {
     currency_code: string;
   }) => req<BankAccountDTO>("/api/v1/treasury/bank-accounts", { method: "POST", body: JSON.stringify(payload) }),
 
-  bankTransactions: (params?: { entity_id?: number; bank_account_id?: number; claim_status?: string; direction?: string; period_ym?: string; keyword?: string; limit?: number }) => {
+  bankTransactions: (params?: { entity_id?: number; bank_account_id?: number; claim_status?: string; direction?: string; period_ym?: string; keyword?: string; limit?: number; offset?: number }) => {
     const qs = new URLSearchParams();
     if (params?.entity_id) qs.set("entity_id", String(params.entity_id));
     if (params?.bank_account_id) qs.set("bank_account_id", String(params.bank_account_id));
@@ -465,6 +465,7 @@ export const l3Api = {
     if (params?.period_ym) qs.set("period_ym", params.period_ym);
     if (params?.keyword) qs.set("keyword", params.keyword);
     if (params?.limit) qs.set("limit", String(params.limit));
+    if (params?.offset) qs.set("offset", String(params.offset));
     const q = qs.toString();
     return req<BankTransactionDTO[]>(q ? `/api/v1/treasury/bank-transactions?${q}` : "/api/v1/treasury/bank-transactions");
   },

@@ -233,6 +233,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
     } finally { setBankProgress(""); }
   }
   const [syncing, setSyncing] = useState(false);
+  const [exportingCsv, setExportingCsv] = useState(false);
   const [loadError, setLoadError] = useState("");
   const [lookupTick, setLookupTick] = useState(0);
 
@@ -474,8 +475,14 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
     return (h.posted_journal_id || legacy) && h.period===t.period_ym && Object.keys(h.subjects).length ? h : undefined;
   };
   const subjectLabel=([code,name]:[string,string])=>name.trim().startsWith(code+" ") ? name.trim() : code+" "+name;
-  const txs=loaded.filter(t=>(!subjectState||subjectState===(t.archived?"历史归档":t.journal_entry_id||lemonMatch(t)?.posted_journal_id?"关联凭证":lemonMatch(t)?"历史匹配":t.accounting_account_id?"指定":"待确认"))&&(!year||t.period_ym.startsWith(year))&&(!month||t.period_ym.endsWith("-"+month))&&
-    (!owner||ownership(t)===owner)&&(!receipt||received(t)===receipt)&&(!business||linesOf(t).includes(business)));
+  const matchesLocalFilter = (t: BankTransactionDTO) =>
+    (!subjectState || subjectState === (t.archived ? "历史归档" : t.journal_entry_id || lemonMatch(t)?.posted_journal_id ? "关联凭证" : lemonMatch(t) ? "历史匹配" : t.accounting_account_id ? "指定" : "待确认")) &&
+    (!year || t.period_ym.startsWith(year)) &&
+    (!month || t.period_ym.endsWith("-" + month)) &&
+    (!owner || ownership(t) === owner) &&
+    (!receipt || received(t) === receipt) &&
+    (!business || linesOf(t).includes(business));
+  const txs = loaded.filter(matchesLocalFilter);
   const current=Math.min(page,Math.max(1,Math.ceil(txs.length/size)));
   const visible=txs.slice((current-1)*size,current*size);
   const canSelectTx=(t:typeof visible[number])=>!t.archived&&!lemonMatch(t)&&!t.journal_entry_id&&t.claim_status==="unclaimed"&&!projectIds(t).length;
@@ -1123,31 +1130,81 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
           </FileUploadButton>}
           <Button
             className="btn-export"
-            disabled={loading || txs.length === 0}
-            onClick={() => {
-              const entName = entities.find((e) => e.id === entityId)?.name ?? "全部主体";
-              const blName = (id: number | null) => businessLines.find((b) => b.id === id)?.name ?? "";
-              downloadCsv(
-                `银行流水-${entName}-${periodFilter || year || "当前筛选"}.csv`,
-                ["交易日期", "期间", "银行账户", "方向", "币种", "金额", "对方户名", "原始摘要", "核算状态", "所属业务线", "来源系统", "原件批次"],
-                txs.map((t) => [
-                  t.tx_date,
-                  t.period_ym,
-                  t.bank_account_name ?? "",
-                  t.direction === "in" ? "收入" : "支出",
-                  t.currency_code,
-                  formatCents(toCents(t.amount), { grouped: false }),
-                  t.counterparty_raw,
-                  t.raw_summary,
-                  t.claim_status,
-                  blName(t.business_line_id),
-                  t.source_system,
-                  t.source_batch_code ?? "",
-                ]),
-              );
+            loading={exportingCsv}
+            disabled={loading || exportingCsv || txs.length === 0}
+            onClick={async () => {
+              setExportingCsv(true);
+              try {
+                let sourceRows = txs;
+                let truncated = false;
+                if (entityId !== undefined && summary.total > loaded.length) {
+                  const MAX_EXPORT = 5000;
+                  const PAGE_SIZE = 1000;
+                  const params = {
+                    entity_id: entityId,
+                    bank_account_id: accountFilter,
+                    period_ym: periodFilter,
+                    claim_status: statusFilter || undefined,
+                    direction: dirFilter || undefined,
+                    keyword: searchText || undefined,
+                  };
+                  const seen = new Set<number>();
+                  const allRows: BankTransactionDTO[] = [];
+                  for (let offset = 0; offset < MAX_EXPORT; offset += PAGE_SIZE) {
+                    const chunk = await l3Api.bankTransactions({ ...params, limit: PAGE_SIZE, offset });
+                    for (const row of chunk) {
+                      if (!seen.has(row.id)) {
+                        seen.add(row.id);
+                        allRows.push(row);
+                      }
+                    }
+                    if (chunk.length < PAGE_SIZE) break;
+                    if (offset + PAGE_SIZE >= MAX_EXPORT && summary.total > MAX_EXPORT) {
+                      truncated = true;
+                    }
+                  }
+                  sourceRows = allRows.filter(matchesLocalFilter);
+                }
+                const entName = entities.find((e) => e.id === entityId)?.name ?? "全部主体";
+                const blName = (id: number | null) => businessLines.find((b) => b.id === id)?.name ?? "";
+                const statusLabelOf = (t: BankTransactionDTO) =>
+                  t.archived
+                    ? "历史归档"
+                    : t.journal_entry_id && t.claim_status === "unclaimed"
+                      ? "已关联凭证"
+                      : CLAIM_STATUS_LABELS[t.claim_status]?.label ?? t.claim_status;
+                downloadCsv(
+                  `银行流水-${entName}-${periodFilter || year || "当前筛选"}.csv`,
+                  ["交易日期", "期间", "银行账户", "方向", "币种", "金额", "对方户名", "原始摘要", "核算状态", "所属业务线", "关联凭证ID", "来源系统", "原件批次"],
+                  sourceRows.map((t) => [
+                    t.tx_date,
+                    t.period_ym,
+                    t.bank_account_name ?? "",
+                    t.direction === "in" ? "收入" : "支出",
+                    t.currency_code,
+                    formatCents(toCents(t.amount), { grouped: false }),
+                    t.counterparty_raw,
+                    t.raw_summary,
+                    statusLabelOf(t),
+                    linesOf(t).map((id) => blName(id)).filter(Boolean).join(" / ") || blName(t.business_line_id),
+                    t.journal_entry_id ? `JE#${t.journal_entry_id}` : "",
+                    t.source_system,
+                    t.source_batch_code ?? "",
+                  ]),
+                );
+                onNotify(
+                  truncated
+                    ? `已导出前 ${sourceRows.length} 条银行流水（超出 5,000 条上限，请按期间筛选后分批导出）`
+                    : `已导出 ${sourceRows.length} 条银行流水 CSV`,
+                );
+              } catch (err) {
+                onNotify(err instanceof Error ? err.message : "导出银行流水失败");
+              } finally {
+                setExportingCsv(false);
+              }
             }}
           >
-            导出 CSV ({txs.length})
+            {summary.total > loaded.length ? `导出全部 CSV (${summary.total})` : `导出 CSV (${txs.length})`}
           </Button>
           <Button icon={<ReloadOutlined />} loading={loading} onClick={() => { setLookupTick(v => v + 1); void loadTxData(); }}>
             刷新

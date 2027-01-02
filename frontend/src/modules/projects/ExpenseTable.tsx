@@ -3,6 +3,8 @@ import { useState } from "react";
 import { VerificationTag } from "./VerificationTag";
 import { detailRow } from "./DetailPreviews";
 import { formatDecimalString } from "../../shared/utils/decimal";
+import { downloadCsv } from "../../shared/utils/csv";
+import { localTodayISO } from "../../shared/utils/date";
 
 type Row=Record<string,unknown>;
 const invoiceLabels:Record<string,string>={matched:"已到票",missing:"待到票",review:"需复核"};
@@ -24,7 +26,37 @@ export function ExpenseTable({rows,loading,categories,onOpen}:{rows:Row[];loadin
   return <>
     {currencies.map(currency=>{const group=rows.filter(r=>String(r.payment_currency??"CNY")===currency);const cards=[["amount","支出登记总额"],["paid_amount","已核对付款"],["unpaid_amount","待付款金额"],["missing_invoice_amount","待到票金额"],["self_paid_amount","个人承担"]];return <Space key={currency} wrap style={{margin:"12px 0"}}>{cards.filter(([key])=>key!=="self_paid_amount"||group.some(r=>units(r[key])!==0n)).map(([key,label])=><Card size="small" key={key} style={{minWidth:155}}><div>{label}</div><strong style={{fontSize:18}}>{currency} {sum(group,key)}</strong></Card>)}</Space>})}
     <Alert type="info" showIcon message="发票和付款分别跟踪；先款后票、先票后款均可。待到票金额仅统计无发票关联，异常及批量报销另行复核。双击整行查看明细。" />
-    <Space style={{margin:"12px 0"}}><Select value={filter} onChange={setFilter} style={{width:160}} options={filters.map(([value,label])=>({value,label}))}/><span>{filtered.length} / {rows.length} 条</span></Space>
+    <Space style={{margin:"12px 0"}} wrap>
+      <Select value={filter} onChange={setFilter} style={{width:160}} options={filters.map(([value,label])=>({value,label}))}/>
+      <span>{filtered.length} / {rows.length} 条</span>
+      <Button
+        size="small"
+        disabled={filtered.length === 0}
+        onClick={() => {
+          downloadCsv(
+            `会展费用明细-${localTodayISO()}.csv`,
+            ["发生日期", "支出用途", "费用类别", "往来单位", "付款来源", "币种", "支出金额", "发票状态", "已付款", "待付款", "付款状态", "合同编号", "跟进状态"],
+            filtered.map((r) => [
+              String(r.incurred_on ?? ""),
+              String(r.description ?? ""),
+              categories.find((c) => c.value === r.category)?.label ?? String(r.category ?? ""),
+              counterparty(r),
+              [payer[String(r.payer_type)] ?? "", r.payer_user_name ? String(r.payer_user_name) : ""].filter(Boolean).join(" / "),
+              String(r.payment_currency ?? "CNY"),
+              expenseMoney(r.amount),
+              invoiceLabels[String(r.invoice_state)] ?? "待到票",
+              expenseMoney(r.paid_amount),
+              expenseMoney(r.unpaid_amount),
+              paymentLabels[String(r.payment_state)] ?? "待付款",
+              String(r.contract_no ?? ""),
+              followLabels[String(r.followup_state)] ?? "待完善",
+            ]),
+          );
+        }}
+      >
+        导出 CSV ({filtered.length})
+      </Button>
+    </Space>
     <Table<Row> rowKey="id" size="small" loading={loading} dataSource={filtered} pagination={{pageSize:20,showSizeChanger:true}} scroll={{x:1560}} onRow={r=>detailRow(()=>onOpen(r))} columns={[
       {title:"发生日期",dataIndex:"incurred_on",width:110},{title:"支出用途",dataIndex:"description",width:180},{title:"费用类别",dataIndex:"category",width:130,render:v=>categories.find(c=>c.value===v)?.label??String(v??"—")},
       {title:"往来单位",width:150,render:(_,r)=>counterparty(r)},{title:"付款来源",width:130,render:(_,r)=><>{payer[String(r.payer_type)]??"—"}{r.payer_user_name!=null&&<div>{String(r.payer_user_name)}</div>}{r.payer_type==="employee"&&<div>{reimbursement[String(r.finance_state)]??"待核对"}</div>}</>},

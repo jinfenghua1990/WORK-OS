@@ -158,6 +158,7 @@ def list_bank_transactions(
     direction: str | None = None,
     keyword: str | None = None,
     limit: int = Query(default=200, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
     storage: StorageBackend = Depends(get_storage),
     _: CurrentUser = Depends(require_roles(*FINANCE_READ_ROLES)),
@@ -174,6 +175,7 @@ def list_bank_transactions(
         select(BankTransaction)
         .where(*conditions)
         .order_by(BankTransaction.tx_date.desc(), BankTransaction.id.desc())
+        .offset(offset)
         .limit(limit)
     )
     result = service.serialize_bank_transactions(db, list(db.execute(stmt).scalars().all()), storage)

@@ -18,6 +18,7 @@ import { useRowArrowNav } from "../../shared/hooks/useRowArrowNav";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { localTodayISO } from "../../shared/utils/date";
 import { baseCentsToOrigCents, formatCents, lineBaseCents } from "../../shared/utils/money";
+import { downloadCsv } from "../../shared/utils/csv";
 import {
   l1Api,
   type EntityItem,
@@ -690,6 +691,33 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
           {showAccountingDetail && <button className="btn" onClick={() => setShowCreate(true)}>
             <PlusOutlined /> 新建凭证（手工/期初）
           </button>}
+          <button
+            className="btn"
+            disabled={filteredJournals.length === 0}
+            onClick={() => {
+              const entName = entities.find((e) => e.id === entityId)?.name ?? "全部主体";
+              downloadCsv(
+                `记账凭证-${entName}-${periodFilter || "全部期间"}.csv`,
+                ["凭证号", "日期", "期间", "类型", "状态", "摘要", "本位币借方", "本位币贷方", "分录明细"],
+                filteredJournals.map((j) => [
+                  j.entry_no,
+                  j.entry_date,
+                  j.period_ym,
+                  j.entry_type,
+                  j.id < 0 ? "柠檬云归档" : j.status === "posted" ? "已过账" : j.status === "reversed" ? "已红冲" : "草稿待审",
+                  j.description,
+                  j.total_base_debit,
+                  j.total_base_credit,
+                  j.lines
+                    .map((ln) => `${ln.account_code ?? ""} ${ln.account_name ?? ""} ${Number(ln.base_debit) > 0 ? `借${ln.base_debit}` : `贷${ln.base_credit}`}`)
+                    .join(" ; "),
+                ]),
+              );
+              onNotify(`已导出 ${filteredJournals.length} 张凭证 CSV`);
+            }}
+          >
+            导出 CSV ({filteredJournals.length})
+          </button>
           <button className="btn" onClick={() => entityId && void loadLedger(entityId, periodFilter)}>
             <ReloadOutlined />
           </button>
@@ -1308,6 +1336,46 @@ export function SubledgerPage({ onNotify }: LedgerPageProps) {
               </option>
             ))}
           </select>
+          <button
+            className="btn"
+            disabled={filteredItems.length === 0}
+            onClick={() => {
+              const entName = entities.find((e) => e.id === entityId)?.name ?? "全部主体";
+              const typeMap: Record<string, string> = {
+                ar: "应收",
+                ap: "应付",
+                employee_ap: "员工应付",
+                advance_in: "预收",
+                advance_out: "预付",
+              };
+              const stMap: Record<string, string> = {
+                open: "未核销",
+                partial: "部分核销",
+                settled: "已结清",
+                void: "已作废",
+              };
+              downloadCsv(
+                `往来子账-${entName}-${localTodayISO()}.csv`,
+                ["子账编号", "往来类型", "往来单位", "单据日期", "币种", "原币金额", "已核销", "未核销余额", "本位币金额", "状态", "备注"],
+                filteredItems.map((it) => [
+                  it.item_no,
+                  typeMap[it.item_type] ?? it.item_type,
+                  it.party_name ?? `#${it.party_id}`,
+                  it.doc_date,
+                  it.currency_code,
+                  it.orig_amount,
+                  it.settled_orig_amount,
+                  it.remaining_orig_amount,
+                  it.base_amount,
+                  stMap[it.status] ?? it.status,
+                  it.memo,
+                ]),
+              );
+              onNotify(`已导出 ${filteredItems.length} 条往来子账 CSV`);
+            }}
+          >
+            导出 CSV ({filteredItems.length})
+          </button>
           <button className="btn btn-primary" onClick={() => setShowCreate(true)}>
             <PlusOutlined /> 登记往来子账
           </button>

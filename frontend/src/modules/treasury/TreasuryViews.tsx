@@ -17,6 +17,7 @@ import { Modal } from "antd";
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { localTodayISO } from "../../shared/utils/date";
 import { formatCents, sumCents } from "../../shared/utils/money";
+import { downloadCsv } from "../../shared/utils/csv";
 import {
   l1Api,
   type BusinessLineItem,
@@ -552,6 +553,35 @@ export function OperatingExpensesPage({ onNotify }: TreasuryPageProps) {
           </p>
         </div>
         <div className="wos-header-actions">
+          <button
+            className="btn"
+            disabled={expenses.length === 0}
+            onClick={() => {
+              downloadCsv(
+                `经营费用台账-${localTodayISO()}.csv`,
+                ["费用单号", "日期", "科目编码", "科目名称", "摘要", "币种", "总额", "已分摊", "剩余未分摊", "分摊状态", "分摊明细"],
+                expenses.map((ex) => [
+                  ex.expense_no,
+                  ex.expense_date,
+                  ex.account_code ?? "",
+                  ex.account_name ?? "",
+                  ex.description,
+                  ex.currency_code,
+                  ex.amount,
+                  ex.allocated_amount,
+                  ex.remaining_amount,
+                  ex.allocation_status,
+                  ex.allocations
+                    .filter((a) => a.status === "active")
+                    .map((a) => `${a.target_business_line_name ?? `项目#${a.target_project_id}`}:${a.allocated_amount}`)
+                    .join(" ; "),
+                ]),
+              );
+              onNotify(`已导出 ${expenses.length} 条经营费用 CSV`);
+            }}
+          >
+            导出 CSV ({expenses.length})
+          </button>
           <button className="btn" onClick={() => void loadAll()}>
             <ReloadOutlined /> 刷新
           </button>
@@ -801,6 +831,33 @@ export function PersonalAdvancesPage({ onNotify, onNavigate }: TreasuryPageProps
         </div>
         <div className="wos-header-actions">
           <StatusPill cls="pill-info" label={`可选蓝票：${availInvoices.length} 张`} />
+          <button
+            className="btn"
+            disabled={advances.length === 0}
+            onClick={() => {
+              downloadCsv(
+                `个人垫付报销-${localTodayISO()}.csv`,
+                ["报销单号", "日期", "垫付人", "币种", "报销总额", "状态", "绑定发票明细", "关联凭证", "员工应付子账", "事由说明"],
+                advances.map((adv) => [
+                  adv.advance_no,
+                  adv.claim_date,
+                  adv.employee_name ?? `#${adv.employee_party_id}`,
+                  adv.currency_code,
+                  adv.total_amount,
+                  ADVANCE_STATUS_LABELS[adv.status]?.label ?? adv.status,
+                  adv.items
+                    .map((it) => `${it.invoice_no}(${it.claim_mode === "ap_transfer" ? "债权转移" : it.expense_account_code ?? ""}:${it.amount})`)
+                    .join(" ; "),
+                  adv.journal_entry_id ? `JE#${adv.journal_entry_id}` : "",
+                  adv.employee_subledger_item_id ? `SL#${adv.employee_subledger_item_id}` : "",
+                  adv.memo,
+                ]),
+              );
+              onNotify(`已导出 ${advances.length} 条个人垫付报销 CSV`);
+            }}
+          >
+            导出 CSV ({advances.length})
+          </button>
           {onNavigate && (
             <button className="btn" onClick={() => onNavigate("/ledger/approvals")}>
               <SafetyCertificateOutlined /> 前往审批队列
@@ -1026,6 +1083,34 @@ export function TaxReconciliationPage({ onNotify, onNavigate }: TreasuryPageProp
           </p>
         </div>
         <div className="wos-header-actions">
+          <button
+            className="btn"
+            disabled={recons.length === 0}
+            onClick={() => {
+              downloadCsv(
+                `未开票与税务对账-${localTodayISO()}.csv`,
+                ["申报期间", "税率", "应税未税销售", "蓝票未税", "红票未税", "净开票未税", "本期未开票调整", "本期未开票税额变动", "期末未开票余额池", "期末未开票税额", "状态", "关联凭证", "备注"],
+                recons.map((r) => [
+                  r.period_ym,
+                  r.tax_rate,
+                  r.taxable_sales_excl_tax,
+                  r.blue_output_excl_tax,
+                  r.red_output_excl_tax,
+                  r.net_invoiced_excl_tax,
+                  r.unbilled_adjustment,
+                  r.unbilled_tax_adjustment,
+                  r.closing_unbilled_pool,
+                  r.closing_unbilled_tax,
+                  r.status === "confirmed" ? "已确认滚存" : "草稿",
+                  r.journal_entry_id ? `JE#${r.journal_entry_id}` : "",
+                  r.note,
+                ]),
+              );
+              onNotify(`已导出 ${recons.length} 期税务对账记录 CSV`);
+            }}
+          >
+            导出 CSV ({recons.length})
+          </button>
           {onNavigate && (
             <button className="btn" onClick={() => onNavigate(buildQuickInvoiceUrl({ source: "未开票与税务对账" }))}>
               快速开票

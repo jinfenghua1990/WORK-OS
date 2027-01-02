@@ -9,7 +9,7 @@ import { CheckCircleOutlined, CloseOutlined, DownOutlined, LogoutOutlined, Right
 import { Component, Fragment, lazy, type ReactNode, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { BrowserRouter, Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { TabActivity } from "../shared/components/TabActivity";
-import { ALL_NAV_ITEMS, findDomainByPath, findNavItem, NAV_DOMAINS } from "./navigation";
+import { ALL_NAV_ITEMS, canonicalPath, findDomainByPath, findNavItem, NAV_DOMAINS } from "./navigation";
 import { LoginView } from "../modules/foundation/LoginView";
 import { DatabaseCapacityNotice } from "../modules/overview/DatabaseCapacity";
 import { l1Api, type ProjectScope, type UserProfile } from "../shared/api/l1";
@@ -124,7 +124,7 @@ function CommandPalette({
           <input
             autoFocus
             className="cmd-input"
-            placeholder="快速跳转模块（原件、六段式导入、主数据、审计、币种税率...）"
+            placeholder="快速跳转模块（驾驶舱、银行流水、发票、会务、咖啡、凭证、系统架构...）"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
@@ -343,10 +343,7 @@ function AuthenticatedWorkbench({
       return <Navigate replace to={{ pathname: "/lemon/finance", search: location.search, hash: location.hash }} />;
     }
     const rawPath = location.pathname.replace(/\/+$/, "") || "/";
-    const routePath =
-      rawPath === "/treasury/invoices-assignment" || rawPath === "/projects/exhibitions/invoices"
-        ? rawPath
-        : currentItem.path;
+    const routePath = canonicalPath(rawPath);
     if (currentItem.domainKey === "integration_guide") {
       if (!canViewGuide)
         return <p role="alert">当前账号无财务访问权限。</p>;
