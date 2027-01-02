@@ -78,6 +78,7 @@ function readableJournalDescription(description: string) {
 // 1. 双人审批与关账 (/ledger/approvals)
 // ============================================================================
 export function ApprovalsAndClosePage({ currentUser, onNotify }: LedgerPageProps) {
+  const soloOwner = Boolean(currentUser.solo_owner_mode && currentUser.roles.includes("owner"));
   const [approvals, setApprovals] = useState<ApprovalRequestDTO[]>([]);
   const [entities, setEntities] = useState<EntityItem[]>([]);
   const [entityId, setEntityId] = useState<number | null>(null);
@@ -159,11 +160,12 @@ export function ApprovalsAndClosePage({ currentUser, onNotify }: LedgerPageProps
   const handleDecision = async (req: ApprovalRequestDTO, approve: boolean) => {
     setBusy(true);
     try {
+      const selfMode = soloOwner && req.requested_by === currentUser.id;
       if (approve) {
-        await l2Api.approveRequest(req.id, "双人复核通过");
-        onNotify(`已批准 ${req.request_no}，关联业务已原子执行锁定`);
+        await l2Api.approveRequest(req.id, selfMode ? "老板单人确认通过" : "双人复核通过");
+        onNotify(`已批准 ${req.request_no}，关联业务已原子执行过账`);
       } else {
-        await l2Api.rejectRequest(req.id, "双人复核驳回，请核实后重提");
+        await l2Api.rejectRequest(req.id, selfMode ? "老板单人驳回" : "双人复核驳回，请核实后重提");
         onNotify(`已驳回 ${req.request_no}`);
       }
       await loadAll();
@@ -195,8 +197,16 @@ export function ApprovalsAndClosePage({ currentUser, onNotify }: LedgerPageProps
     if (!selectedPeriodId) return;
     setBusy(true);
     try {
-      const req = await l2Api.requestClose(selectedPeriodId, "月结预检全部通过，发起双人关账锁定");
-      onNotify(`已发起关账审批 ${req.request_no}，请由另一位复核人（非提交人）批准关账`);
+      const req = await l2Api.requestClose(
+        selectedPeriodId,
+        soloOwner ? "月结预检全部通过，老板单人确认关账" : "月结预检全部通过，发起双人关账锁定",
+        soloOwner,
+      );
+      onNotify(
+        req.status === "approved"
+          ? `已完成月结关账锁定（${req.request_no}）`
+          : `已发起关账审批 ${req.request_no}，请由另一位复核人（非提交人）批准关账`,
+      );
       await loadAll();
       if (entityId !== null) await loadPeriods(entityId);
       await runCloseCheck(selectedPeriodId);
@@ -212,13 +222,16 @@ export function ApprovalsAndClosePage({ currentUser, onNotify }: LedgerPageProps
       <div className="wos-page-header">
         <div>
           <div className="wos-page-title-row">
-            <h1 className="wos-page-title">双人复核审批与硬关账控制</h1>
+            <h1 className="wos-page-title">{soloOwner ? "审批确认与月结关账" : "双人复核审批与硬关账控制"}</h1>
             <span className="pill pill-info">
-              <SafetyCertificateOutlined /> 数据库强约束：approved_by &lt;&gt; requested_by
+              <SafetyCertificateOutlined />{" "}
+              {soloOwner ? "单人管理模式 · 老板可直接确认并全链路审计留痕" : "数据库强约束：approved_by <> requested_by"}
             </span>
           </div>
           <p className="wos-page-subtitle">
-            手工凭证、规范期初单据与会计期间关账强制制单/复核岗位分离，存在未过账草稿或未决异常时系统硬阻断关账
+            {soloOwner
+              ? "单人老板管理模式下，凭证过账、银行流水核算、报销与月结关账均可一键直通确认；存在借贷不平或未决异常时仍按规则拦截。"
+              : "手工凭证、规范期初单据与会计期间关账强制制单/复核岗位分离，存在未过账草稿或未决异常时系统硬阻断关账"}
           </p>
         </div>
         <div className="wos-header-actions">
@@ -345,16 +358,16 @@ export function ApprovalsAndClosePage({ currentUser, onNotify }: LedgerPageProps
                                   ? "已撤回"
                                   : "已驳回"}
                           </span>
-                          {a.approved_by_name && (
+                          {(a.approved_by_name || a.status === "approved" || a.status === "rejected") && (
                             <div className="cell-sub">
-                              复核：{a.approved_by_name}
+                              复核：{a.approved_by_name || `${a.requested_by_name || "老板"}（单人确认）`}
                               {a.decision_note ? `（${a.decision_note}）` : ""}
                             </div>
                           )}
                         </td>
                         <td className="align-right">
                           {a.status === "pending" ? (
-                            isSelf ? (
+                            isSelf && !soloOwner ? (
                               <div style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>
                                 <span className="pill pill-warning" title="内控硬规则：提交人与审批人必须分离">
                                   待他人复核
@@ -385,7 +398,7 @@ export function ApprovalsAndClosePage({ currentUser, onNotify }: LedgerPageProps
                                 >
                                   驳回
                                 </button>
-                                {currentUser.roles.includes("owner") && (
+                                {(isSelf || currentUser.roles.includes("owner")) && (
                                   <button
                                     className="btn btn-sm"
                                     disabled={busy}
@@ -500,7 +513,7 @@ export function ApprovalsAndClosePage({ currentUser, onNotify }: LedgerPageProps
                     disabled={busy || !closeCheck.can_close || closeCheck.status !== "open"}
                     onClick={() => void handleRequestClose()}
                   >
-                    <LockOutlined /> 发起双人关账审批
+                    <LockOutlined /> {soloOwner ? "确认关账锁定" : "发起双人关账审批"}
                   </button>
                 </div>
               </>
@@ -525,7 +538,8 @@ interface DraftLineState {
   memo: string;
 }
 
-export function JournalsPage({ onNotify }: LedgerPageProps) {
+export function JournalsPage({ currentUser, onNotify }: LedgerPageProps) {
+  const soloOwner = Boolean(currentUser.solo_owner_mode && currentUser.roles.includes("owner"));
   const [showAccountingDetail, setShowAccountingDetail] = useState(false);
   const [entities, setEntities] = useState<EntityItem[]>([]);
   const [entityId, setEntityId] = useState<number | null>(null);
@@ -1124,24 +1138,45 @@ export function JournalsPage({ onNotify }: LedgerPageProps) {
                       <div style={{ display: "inline-flex", gap: 6 }} onClick={e => e.stopPropagation()}>
                         {je.status === "draft" && (
                           <>
-                            <button
-                              className="btn btn-sm btn-primary"
-                              disabled={busy}
-                              onClick={async () => {
-                                setBusy(true);
-                                try {
-                                  const req = await l2Api.submitJournalApproval(je.id, "核对借贷平衡，提交双人复核过账");
-                                  onNotify(`已提交审批 ${req.request_no}，请由另一位复核人在「双人审批与关账」批准`);
-                                  if (entityId) await loadLedger(entityId, periodFilter);
-                                } catch (err) {
-                                  onNotify(err instanceof Error ? err.message : "提交审批失败");
-                                } finally {
-                                  setBusy(false);
-                                }
-                              }}
-                            >
-                              提交双人审批
-                            </button>
+                            {soloOwner ? (
+                              <button
+                                className="btn btn-sm btn-primary"
+                                disabled={busy}
+                                onClick={async () => {
+                                  setBusy(true);
+                                  try {
+                                    const posted = await l2Api.postJournal(je.id);
+                                    onNotify(`凭证 ${posted.entry_no} 已直接过账`);
+                                    if (entityId) await loadLedger(entityId, periodFilter);
+                                  } catch (err) {
+                                    onNotify(err instanceof Error ? err.message : "直接过账失败");
+                                  } finally {
+                                    setBusy(false);
+                                  }
+                                }}
+                              >
+                                直接过账
+                              </button>
+                            ) : (
+                              <button
+                                className="btn btn-sm btn-primary"
+                                disabled={busy}
+                                onClick={async () => {
+                                  setBusy(true);
+                                  try {
+                                    const req = await l2Api.submitJournalApproval(je.id, "核对借贷平衡，提交双人复核过账");
+                                    onNotify(`已提交审批 ${req.request_no}，请由另一位复核人在「双人审批与关账」批准`);
+                                    if (entityId) await loadLedger(entityId, periodFilter);
+                                  } catch (err) {
+                                    onNotify(err instanceof Error ? err.message : "提交审批失败");
+                                  } finally {
+                                    setBusy(false);
+                                  }
+                                }}
+                              >
+                                提交双人审批
+                              </button>
+                            )}
                             <button
                               className="btn btn-sm"
                               disabled={busy}

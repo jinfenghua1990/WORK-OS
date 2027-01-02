@@ -102,6 +102,7 @@ def login(payload: LoginRequest, request: Request, response: Response, db: Sessi
         is_active=user.is_active,
         roles=roles,
         created_at=user.created_at,
+        solo_owner_mode=settings.owner_self_approval_enabled and ("owner" in roles),
     )
 
 

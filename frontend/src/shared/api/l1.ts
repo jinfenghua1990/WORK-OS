@@ -139,6 +139,7 @@ export interface UserProfile {
   is_active: boolean;
   roles: string[];
   created_at: string;
+  solo_owner_mode?: boolean;
 }
 
 export interface Membership {

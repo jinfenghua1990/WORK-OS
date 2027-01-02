@@ -45,6 +45,7 @@ class UserOut(BaseModel):
     is_active: bool
     roles: list[str]
     created_at: datetime
+    solo_owner_mode: bool = False
 
 
 class RoleOut(BaseModel):

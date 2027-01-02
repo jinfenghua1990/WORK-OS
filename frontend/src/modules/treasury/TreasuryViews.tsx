@@ -715,7 +715,8 @@ export function OperatingExpensesPage({ onNotify }: TreasuryPageProps) {
 // ============================================================================
 // 5. 个人垫付报销 (/treasury/advances) — 强内控「见票报销，无票禁建」
 // ============================================================================
-export function PersonalAdvancesPage({ onNotify, onNavigate }: TreasuryPageProps) {
+export function PersonalAdvancesPage({ currentUser, onNotify, onNavigate }: TreasuryPageProps) {
+  const soloOwner = Boolean(currentUser.solo_owner_mode && currentUser.roles.includes("owner"));
   const [entityId, setEntityId] = useState<number | undefined>(undefined);
   const [parties, setParties] = useState<PartyItem[]>([]);
   const [availInvoices, setAvailInvoices] = useState<InvoiceDTO[]>([]);
@@ -791,6 +792,7 @@ export function PersonalAdvancesPage({ onNotify, onNavigate }: TreasuryPageProps
         claim_date: claimDate,
         currency_code: selectedInvoice.currency_code,
         memo,
+        auto_approve: soloOwner,
         items: [
           {
             invoice_id: selectedInvoice.id,
@@ -804,7 +806,11 @@ export function PersonalAdvancesPage({ onNotify, onNavigate }: TreasuryPageProps
           },
         ],
       });
-      onNotify(`已创建报销单 ${res.advance.advance_no} 并提交双人审批（${res.approval_request.request_no}）`);
+      onNotify(
+        res.advance.status === "posted"
+          ? `已创建报销单 ${res.advance.advance_no} 并直接过账生成员工应付`
+          : `已创建报销单 ${res.advance.advance_no} 并提交双人审批（${res.approval_request.request_no}）`,
+      );
       setSelectedInvId("");
       setMemo("");
       setCreateOpen(false);
@@ -976,7 +982,9 @@ export function PersonalAdvancesPage({ onNotify, onNavigate }: TreasuryPageProps
           <input className="wos-input" placeholder="报销事由说明" value={memo} onChange={(e) => setMemo(e.target.value)} />
           <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 6 }}>
             <button type="button" className="btn" onClick={() => setCreateOpen(false)}>取消</button>
-            <button type="submit" className="btn btn-primary" disabled={busy || !selectedInvId}><PlusOutlined /> 提交双人审批</button>
+            <button type="submit" className="btn btn-primary" disabled={busy || !selectedInvId}>
+              <PlusOutlined /> {soloOwner ? "确认入账" : "提交双人审批"}
+            </button>
           </div>
         </form>
       </Modal>

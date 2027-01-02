@@ -492,13 +492,14 @@ export const l3Api = {
       project_id?: number | null;
       party_id?: number | null;
       note?: string;
+      auto_approve?: boolean;
     },
   ) =>
     req<Record<string, unknown>>(`/api/v1/treasury/bank-transactions/${txId}/claim`, {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  reclassifyBankTx: (txId: number, payload: { allocations: BankTxAllocationInput[]; note?: string }) =>
+  reclassifyBankTx: (txId: number, payload: { allocations: BankTxAllocationInput[]; note?: string; auto_approve?: boolean }) =>
     req<Record<string, unknown>>(`/api/v1/treasury/bank-transactions/${txId}/reclassify`, {
       method: "POST",
       body: JSON.stringify(payload),
@@ -629,6 +630,7 @@ export const l3Api = {
     claim_date: string;
     currency_code: string;
     memo?: string;
+    auto_approve?: boolean;
     items: Array<{
       invoice_id: number;
       project_id?: number | null;

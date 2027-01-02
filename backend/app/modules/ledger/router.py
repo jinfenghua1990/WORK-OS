@@ -291,7 +291,7 @@ def request_period_close(
     actor: CurrentUser = Depends(require_roles(*FINANCE_WRITE_ROLES)),
     db: Session = Depends(get_db),
 ) -> ApprovalRequestOut:
-    req = service.request_period_close(db, period_id, payload.note, actor)
+    req = service.request_period_close(db, period_id, payload.note, actor, auto_approve=payload.auto_approve)
     return service.serialize_approval_requests(db, [req])[0]
 
 

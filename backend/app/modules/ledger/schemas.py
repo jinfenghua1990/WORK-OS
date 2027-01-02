@@ -73,7 +73,8 @@ class PeriodCloseCheckOut(BaseModel):
 
 
 class PeriodCloseRequestIn(BaseModel):
-    note: str = Field(default="月结核对无误，申请双人审批关账", max_length=500)
+    note: str = Field(default="月结核对无误，申请关账锁定", max_length=500)
+    auto_approve: bool = False
 
 
 class JournalLineIn(BaseModel):

@@ -109,6 +109,7 @@ def get_session_profile(request: Request, db: Session = Depends(get_db)) -> User
         user = rows[0]
         if not user.is_active:
             raise AppError("UNAUTHORIZED", "账号不可用或已被停用", status_code=401)
+        roles = sorted(row.code for row in rows if row.code is not None)
         return UserOut(
             id=user.id,
             username=user.username,
@@ -117,7 +118,8 @@ def get_session_profile(request: Request, db: Session = Depends(get_db)) -> User
             phone=user.phone,
             is_active=user.is_active,
             created_at=user.created_at,
-            roles=sorted(row.code for row in rows if row.code is not None),
+            roles=roles,
+            solo_owner_mode=get_settings().owner_self_approval_enabled and ("owner" in roles),
         )
 
     return get_or_set(f"session:{token_hash}", SESSION_PROFILE_TTL_SECONDS, load_profile)

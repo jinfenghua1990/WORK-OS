@@ -224,10 +224,10 @@ export const l2Api = {
   createPeriod: (payload: { entity_id: number; period_ym: string; is_opening: boolean }) =>
     req<AccountingPeriodItem>("/api/v1/ledger/periods", { method: "POST", body: JSON.stringify(payload) }),
   closeCheck: (periodId: number) => req<PeriodCloseCheck>(`/api/v1/ledger/periods/${periodId}/close-check`),
-  requestClose: (periodId: number, note: string) =>
+  requestClose: (periodId: number, note: string, autoApprove = false) =>
     req<ApprovalRequestDTO>(`/api/v1/ledger/periods/${periodId}/request-close`, {
       method: "POST",
-      body: JSON.stringify({ note }),
+      body: JSON.stringify({ note, auto_approve: autoApprove }),
     }),
 
   journals: (params?: { entity_id?: number; period_ym?: string; status?: string }) => {
@@ -261,6 +261,10 @@ export const l2Api = {
     req<ApprovalRequestDTO>(`/api/v1/ledger/journals/${entryId}/submit-approval`, {
       method: "POST",
       body: JSON.stringify({ note }),
+    }),
+  postJournal: (entryId: number) =>
+    req<JournalEntryItem>(`/api/v1/ledger/journals/${entryId}/post`, {
+      method: "POST",
     }),
   reverseJournal: (entryId: number, reversal_date: string, reason: string) =>
     req<JournalEntryItem>(`/api/v1/ledger/journals/${entryId}/reverse`, {

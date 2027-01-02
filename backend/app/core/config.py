@@ -95,6 +95,17 @@ class Settings(BaseSettings):
 
     base_currency: str = "CNY"
     auth_secret_key: str = Field(min_length=16)
+    # Solo-owner mode: when enabled, users holding the `owner` role can directly
+    # approve/reject/post their own ledger & treasury actions without switching to
+    # a second account (every action remains fully audited in audit_logs).
+    # Defaults to True outside `test` env so a solo manager is never locked out.
+    allow_owner_self_approval: bool | None = None
+
+    @property
+    def owner_self_approval_enabled(self) -> bool:
+        if self.allow_owner_self_approval is not None:
+            return self.allow_owner_self_approval
+        return self.app_env != "test"
 
     @field_validator("database_url", "test_database_url", "raw_database_url", "raw_test_database_url", "raw_cleanup_database_url")
     @classmethod

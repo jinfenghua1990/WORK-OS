@@ -189,6 +189,7 @@ function newAllocation(amount: string, businessLineId?: number | null): Allocati
 export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: BankTransactionsPageProps) {
   const tabActive = useTabActive();
   const canWrite = currentUser.roles.some((role) => WRITE_ROLES.includes(role));
+  const soloOwner = Boolean(currentUser.solo_owner_mode && currentUser.roles.includes("owner"));
 
   const [simpleLedger,setSimpleLedger]=useState(true);
   const [entities, setEntities] = useState<EntityItem[]>([]);
@@ -656,7 +657,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
     setBatchBusy(true);
     try {
       const res = reclassify
-        ? await l3Api.reclassifyBankTx(tx.id, { allocations, note: dialog.note.trim() })
+        ? await l3Api.reclassifyBankTx(tx.id, { allocations, note: dialog.note.trim(), auto_approve: soloOwner })
         : await l3Api.claimBankTx(tx.id, {
             accounting_mode: mode,
             subledger_item_id: mode === "subledger" ? dialog.subledger_item_id : null,
@@ -666,15 +667,23 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
             settlement_rate: dialog.settlement_rate.trim() || "1",
             business_line_id: tx.business_line_id,
             note: dialog.note.trim(),
+            auto_approve: soloOwner,
           });
 
       const requestNo = String(res.approval_request_no ?? "");
+      const resStatus = String(res.status ?? "");
       if (reclassify) {
-        onNotify(`已提交重分类审批单 ${requestNo}，复核通过后自动过账`);
+        onNotify(
+          resStatus !== "pending_approval"
+            ? `重分类已确认并直接过账（凭证 ${String(res.journal_entry_no ?? "")}）`
+            : `已提交重分类审批单 ${requestNo}，复核通过后自动过账`,
+        );
       } else if (mode === "suspense") {
         onNotify(
           `流水 ${tx.source_key} 已暂挂待分类（凭证 #${String(res.journal_entry_id ?? "")}），可稍后重分类`,
         );
+      } else if (resStatus !== "pending_approval") {
+        onNotify(`银行流水核算已完成并直接过账（${requestNo}）`);
       } else {
         onNotify(`已提交双人审批单 ${requestNo}，请另一位复核人批准后过账`);
       }
@@ -737,6 +746,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
               },
             ],
             note: batchNote || "表头批量直接科目记账",
+            auto_approve: soloOwner,
           });
         }
         ok += 1;

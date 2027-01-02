@@ -12,6 +12,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from app.modules.ledger.account_codes import is_forbidden, FX_DIFFERENCE
+from app.core.config import get_settings
 from app.core.errors import AppError
 from app.core.precision import assert_balanced, quantize_money, quantize_rate
 from app.modules.evidence.models import EvidenceFile, EvidenceLink, ImportBatch
@@ -59,6 +60,11 @@ DEBIT_NORMAL_SUBLEDGER = {"ar", "advance_out"}
 ApprovalHook = Callable[[Session, ApprovalRequest, CurrentUser], None]
 _APPROVAL_APPROVE_HANDLERS: dict[str, ApprovalHook] = {}
 _APPROVAL_REJECT_HANDLERS: dict[str, ApprovalHook] = {}
+
+
+def can_owner_self_approve(actor: CurrentUser) -> bool:
+    roles = getattr(actor, "roles", ()) or ()
+    return "owner" in roles and get_settings().owner_self_approval_enabled
 
 
 def register_approval_handler(
@@ -411,7 +417,14 @@ def evaluate_period_close_checks(
     )
 
 
-def request_period_close(db: Session, period_id: int, note: str, actor: CurrentUser) -> ApprovalRequest:
+def request_period_close(
+    db: Session,
+    period_id: int,
+    note: str,
+    actor: CurrentUser,
+    *,
+    auto_approve: bool = False,
+) -> ApprovalRequest:
     period = db.execute(
         select(AccountingPeriod).where(AccountingPeriod.id == period_id).with_for_update().execution_options(populate_existing=True)
     ).scalar_one_or_none()
@@ -457,6 +470,8 @@ def request_period_close(db: Session, period_id: int, note: str, actor: CurrentU
     )
     db.commit()
     db.refresh(req)
+    if auto_approve and can_owner_self_approve(actor):
+        req = approve_request(db, req.id, note.strip() or "老板单人直通确认关账", actor)
     return req
 
 
@@ -1091,7 +1106,10 @@ def post_journal_entry_direct(
     entry = db.execute(select(JournalEntry).where(JournalEntry.id == entry_id).with_for_update().execution_options(populate_existing=True)).scalar_one_or_none()
     if not entry:
         raise AppError("JOURNAL_NOT_FOUND", f"凭证 ID {entry_id} 不存在", status_code=404)
-    if entry.entry_type in {"manual", "opening"} or entry.source_type in {"smart_sales", "smart_purchase", "smart_bank", "input_expense"}:
+    if (
+        entry.entry_type in {"manual", "opening"}
+        or entry.source_type in {"smart_sales", "smart_purchase", "smart_bank", "input_expense"}
+    ) and not can_owner_self_approve(actor):
         raise AppError(
             "DUAL_APPROVAL_REQUIRED",
             "手工调整凭证与规范期初凭证必须通过「提交双人审批」由另一位复核人批准过账，禁止单人直接过账",
@@ -1320,7 +1338,8 @@ def approve_request(db: Session, request_id: int, note: str, actor: CurrentUser)
         raise AppError("APPROVAL_NOT_FOUND", f"审批单 ID {request_id} 不存在", status_code=404)
     if req.status != "pending":
         raise AppError("APPROVAL_ALREADY_DECIDED", f"该审批单当前状态为 {req.status}，不可重复审批", status_code=409)
-    if req.requested_by == actor.id:
+    is_self = req.requested_by == actor.id
+    if is_self and not can_owner_self_approve(actor):
         raise AppError(
             "SELF_APPROVAL_FORBIDDEN",
             "内控硬拦截：严禁自审！提交人与复核审批人必须为不同具名账号",
@@ -1334,7 +1353,7 @@ def approve_request(db: Session, request_id: int, note: str, actor: CurrentUser)
         ).scalar_one_or_none()
         if not entry:
             raise AppError("JOURNAL_NOT_FOUND", "关联凭证不存在", status_code=404)
-        if entry.created_by == actor.id:
+        if entry.created_by == actor.id and not can_owner_self_approve(actor):
             raise AppError("SELF_APPROVAL_FORBIDDEN", "制单人不能复核自己制作的凭证", status_code=403)
         _post_journal_entry_internal(db, entry, actor)
     elif req.approval_type == "period_close":
@@ -1367,9 +1386,12 @@ def approve_request(db: Session, request_id: int, note: str, actor: CurrentUser)
         _APPROVAL_APPROVE_HANDLERS[req.approval_type](db, req, actor)
 
     req.status = "approved"
-    req.approved_by = actor.id
+    # In solo-owner mode, leave approved_by=NULL when actor == requested_by so
+    # existing PostgreSQL CHECK (approved_by IS NULL OR approved_by <> requested_by)
+    # remains valid with zero schema migration while audit_logs records full attribution.
+    req.approved_by = None if is_self else actor.id
     req.approved_at = datetime.now(timezone.utc)
-    req.decision_note = note.strip() or "复核通过"
+    req.decision_note = note.strip() or ("老板单人确认通过" if is_self else "复核通过")
     write_audit_log(
         db,
         actor_user_id=actor.id,
@@ -1384,6 +1406,7 @@ def approve_request(db: Session, request_id: int, note: str, actor: CurrentUser)
             "target_type": req.target_type,
             "target_id": req.target_id,
             "approved_by": actor.username,
+            "self_approved": is_self,
             "decision_note": req.decision_note,
         },
         ip_address=actor.ip_address,
@@ -1399,7 +1422,8 @@ def reject_request(db: Session, request_id: int, note: str, actor: CurrentUser) 
         raise AppError("APPROVAL_NOT_FOUND", f"审批单 ID {request_id} 不存在", status_code=404)
     if req.status != "pending":
         raise AppError("APPROVAL_ALREADY_DECIDED", f"该审批单当前状态为 {req.status}", status_code=409)
-    if req.requested_by == actor.id:
+    is_self = req.requested_by == actor.id
+    if is_self and not can_owner_self_approve(actor):
         raise AppError("SELF_APPROVAL_FORBIDDEN", "内控硬拦截：严禁自审或自驳回自己提交的审批单", status_code=403)
 
     if req.approval_type == "period_close":
@@ -1412,9 +1436,9 @@ def reject_request(db: Session, request_id: int, note: str, actor: CurrentUser) 
         _APPROVAL_REJECT_HANDLERS[req.approval_type](db, req, actor)
 
     req.status = "rejected"
-    req.approved_by = actor.id
+    req.approved_by = None if is_self else actor.id
     req.approved_at = datetime.now(timezone.utc)
-    req.decision_note = note.strip() or "复核驳回"
+    req.decision_note = note.strip() or ("老板单人驳回" if is_self else "复核驳回")
     write_audit_log(
         db,
         actor_user_id=actor.id,
@@ -1423,7 +1447,12 @@ def reject_request(db: Session, request_id: int, note: str, actor: CurrentUser) 
         resource_type="approval_request",
         resource_id=req.id,
         before_snapshot={"status": "pending"},
-        after_snapshot={"status": "rejected", "approved_by": actor.username, "decision_note": req.decision_note},
+        after_snapshot={
+            "status": "rejected",
+            "approved_by": actor.username,
+            "self_rejected": is_self,
+            "decision_note": req.decision_note,
+        },
         ip_address=actor.ip_address,
     )
     db.commit()

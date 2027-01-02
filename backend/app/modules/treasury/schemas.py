@@ -110,6 +110,7 @@ class BankTxClaimRequest(StrictDecimalModel):
     project_id: int | None = None
     party_id: int | None = None
     note: str = Field(default="", max_length=500)
+    auto_approve: bool = False
 
     @field_validator("settlement_rate", mode="before")
     @classmethod
@@ -128,6 +129,7 @@ class BankTxReclassifyRequest(StrictDecimalModel):
 
     allocations: list[BankTxAllocationIn] = Field(min_length=1)
     note: str = Field(default="", max_length=500)
+    auto_approve: bool = False
 
 
 class BankTxAllocationOut(BaseModel):
@@ -460,6 +462,7 @@ class PersonalAdvanceCreateRequest(StrictDecimalModel):
     currency_code: str = Field(default="CNY", min_length=3, max_length=3)
     memo: str = Field(default="", max_length=500)
     items: list[PersonalAdvanceItemIn] = Field(default_factory=list)
+    auto_approve: bool = False
 
 
 class PersonalAdvanceItemOut(StrictDecimalModel):

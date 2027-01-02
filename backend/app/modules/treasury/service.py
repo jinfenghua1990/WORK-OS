@@ -752,8 +752,11 @@ def claim_bank_transaction(
         )
         db.commit()
         db.refresh(req)
+        if payload.auto_approve and ledger_service.can_owner_self_approve(actor):
+            req = ledger_service.approve_request(db, req.id, "老板单人直通自动确认", actor)
+            db.refresh(tx)
         return {
-            "status": "pending_approval",
+            "status": tx.claim_status,
             "accounting_mode": mode,
             "bank_transaction_id": tx.id,
             "journal_entry_id": je.id,
@@ -870,8 +873,11 @@ def claim_bank_transaction(
         )
         db.commit()
         db.refresh(req)
+        if payload.auto_approve and ledger_service.can_owner_self_approve(actor):
+            req = ledger_service.approve_request(db, req.id, "老板单人直通自动确认", actor)
+            db.refresh(tx)
         return {
-            "status": "pending_approval",
+            "status": tx.claim_status,
             "accounting_mode": mode,
             "bank_transaction_id": tx.id,
             "journal_entry_id": je.id,
@@ -1018,8 +1024,11 @@ def claim_bank_transaction(
     )
     db.commit()
     db.refresh(req)
+    if payload.auto_approve and ledger_service.can_owner_self_approve(actor):
+        req = ledger_service.approve_request(db, req.id, "老板单人直通自动确认", actor)
+        db.refresh(tx)
     return {
-        "status": "pending_approval",
+        "status": tx.claim_status,
         "accounting_mode": mode,
         "bank_transaction_id": tx.id,
         "approval_request_id": req.id,
@@ -1169,8 +1178,11 @@ def reclassify_bank_transaction(
     )
     db.commit()
     db.refresh(req)
+    if payload.auto_approve and ledger_service.can_owner_self_approve(actor):
+        req = ledger_service.approve_request(db, req.id, "老板单人直通自动确认", actor)
+        db.refresh(tx)
     return {
-        "status": "pending_approval",
+        "status": tx.claim_status,
         "accounting_mode": "direct",
         "bank_transaction_id": tx.id,
         "journal_entry_id": je.id,
@@ -2544,6 +2556,9 @@ def create_personal_advance(
     db.commit()
     db.refresh(adv)
     db.refresh(req)
+    if payload.auto_approve and ledger_service.can_owner_self_approve(actor):
+        req = ledger_service.approve_request(db, req.id, "老板单人直通自动确认", actor)
+        db.refresh(adv)
     return adv, req
 
 
