@@ -337,7 +337,7 @@ jobs:
           set -euo pipefail
           docker exec "$APP_SERVICE" sh -c "mkdir -p /data/uploads/lemonclaw/cli/runtimes/20261218.1/linux-x64 /data/uploads/lemonclaw/vendor"
           tar -cf - -C "$SRC_DIR/vendor/lemonclaw" . | docker exec -i "$APP_SERVICE" tar -xf - -C /data/uploads/lemonclaw/vendor
-          docker exec "$APP_SERVICE" python - <<'PY'
+          docker exec -i "$APP_SERVICE" python - <<'PY'
           import hashlib, os, shutil, subprocess, tempfile
           from pathlib import Path
           import boto3
