@@ -545,3 +545,18 @@ def test_state_dir_falls_back_to_workos_db_center_state_dir(tmp_path, monkeypatc
     expected = tmp_path / "persisted-state"
     monkeypatch.setenv("WORKOS_DB_CENTER_STATE_DIR", str(expected))
     assert config_store.state_dir() == expected
+
+
+def test_scheduler_dedup_checks_persisted_history():
+    from zoneinfo import ZoneInfo
+
+    tz = ZoneInfo("Asia/Shanghai")
+    state = {
+        "history": [
+            {"trigger": "manual", "started_at": "2027-01-02T19:00:00+00:00"},
+            {"trigger": "schedule", "started_at": "2027-01-02T19:00:05+00:00"},
+        ]
+    }
+    # 2027-01-02T19:00:05Z is 2027-01-03 03:00:05 Asia/Shanghai
+    assert sync_service._already_scheduled_today(state, "2027-01-03", tz) is True
+    assert sync_service._already_scheduled_today(state, "2027-01-04", tz) is False

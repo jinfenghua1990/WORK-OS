@@ -440,6 +440,7 @@ jobs:
           test "$(docker inspect -f '{{.State.Running}}' workos-q4-cloudflared)" = "true"
           test "$(docker inspect -f '{{.Id}}' "$DB_CONTAINER")" = "${{ steps.preflight.outputs.db_id }}"
           echo "Q4_CLOUDFLARED_RUNNING=true"
+          echo "Q4_PG_DUMP_VERSION=$(docker exec "$APP_SERVICE" sh -c 'pg_dump --version 2>/dev/null || echo MISSING')"
 
       - name: Safe post-deploy 5-version image retention and cache cleanup
         if: steps.sync.outputs.should_deploy == 'true'

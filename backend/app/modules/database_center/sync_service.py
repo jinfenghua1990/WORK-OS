@@ -855,6 +855,22 @@ def architecture_backup_summary() -> dict[str, Any] | None:
         return None
 
 
+def _already_scheduled_today(state: dict[str, Any], today_key: str, tz) -> bool:
+    for entry in reversed(state.get("history") or []):
+        if entry.get("trigger") != "schedule":
+            continue
+        raw_ts = entry.get("started_at")
+        if not isinstance(raw_ts, str):
+            continue
+        try:
+            dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if dt.astimezone(tz).strftime("%Y-%m-%d") == today_key:
+            return True
+    return False
+
+
 def scheduler_worker(stop_event: threading.Event, poll_seconds: float = 30.0) -> None:
     """Background daily auto-sync scheduler for Q4 primary -> Neon standby."""
     from zoneinfo import ZoneInfo
@@ -869,7 +885,11 @@ def scheduler_worker(stop_event: threading.Event, poll_seconds: float = 30.0) ->
                 now_cn = datetime.now(tz)
                 today_key = now_cn.strftime("%Y-%m-%d")
                 hhmm = now_cn.strftime("%H:%M")
-                if hhmm == config.get("schedule_time") and last_triggered_date != today_key:
+                if (
+                    hhmm == config.get("schedule_time")
+                    and last_triggered_date != today_key
+                    and not _already_scheduled_today(state, today_key, tz)
+                ):
                     source_node, target_node = resolve_direction("auto", state)
                     if (
                         not lock_is_held()
