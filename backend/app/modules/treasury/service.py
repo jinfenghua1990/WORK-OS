@@ -1602,6 +1602,8 @@ def submit_invoice_tax_cert_change(
         actor=actor,
         commit=True,
     )
+    if payload.auto_approve and ledger_service.can_owner_self_approve(actor):
+        req = ledger_service.approve_request(db, req.id, "老板单人直通确认税务认证状态", actor)
     return req
 
 

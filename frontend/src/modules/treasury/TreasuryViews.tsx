@@ -51,7 +51,7 @@ const TAX_STATUS_LABELS: Record<string, { label: string; cls: string }> = {
 
 const ADVANCE_STATUS_LABELS: Record<string, { label: string; cls: string }> = {
   draft: { label: "草稿", cls: "pill-neutral" },
-  pending_approval: { label: "待双人审批", cls: "pill-info" },
+  pending_approval: { label: "待确认审批", cls: "pill-info" },
   posted: { label: "已过账(生成员工应付)", cls: "pill-success" },
   settled: { label: "已付款结清", cls: "pill-success" },
   rejected: { label: "已驳回(已释放发票)", cls: "pill-danger" },
@@ -166,8 +166,14 @@ export function InvoicePoolBase({
         event_date: localTodayISO(),
         tax_period_ym: inv.period_ym,
         note: `申请变更税务状态 -> ${toStatus}`,
+        auto_approve: true,
       });
-      onNotify(`已提交双人审批单 ${req.request_no}（发票 ${inv.invoice_no}），请另一位复核人批准`);
+      if (req.status === "approved") {
+        onNotify(`发票 ${inv.invoice_no} 税务状态已直接确认生效`);
+        await loadAll();
+      } else {
+        onNotify(`已提交审批单 ${req.request_no}（发票 ${inv.invoice_no}），请复核确认`);
+      }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "提交认证变更失败");
     } finally {
@@ -832,7 +838,9 @@ export function PersonalAdvancesPage({ currentUser, onNotify, onNavigate }: Trea
             <h1 className="wos-page-title">个人垫付报销（见票报销 · 无票禁建）</h1>
           </div>
           <p className="wos-page-subtitle">
-            强内控红线：个人垫付严禁混入公户银行流水池；选择垫付员工后，按发票净额或已登记的个人份额报销，支持费用报销与供应商应付债权转移，并强制双人审批过账。
+            {soloOwner
+              ? "选择垫付员工并勾选进项发票建单，支持费用报销与供应商应付债权转移；老板单人模式下提交即直接过账生成员工应付。"
+              : "个人垫付不混入公户银行流水池；选择垫付员工后按发票报销，支持费用报销与供应商应付债权转移，审批通过后过账。"}
           </p>
         </div>
         <div className="wos-header-actions">

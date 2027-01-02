@@ -276,7 +276,7 @@ export function ApprovalsAndClosePage({ currentUser, onNotify }: LedgerPageProps
           <div className="section-card-head">
             <div className="section-card-title">
               <AuditOutlined style={{ marginRight: 6 }} />
-              双人复核队列 ({filteredApprovals.length})
+              {soloOwner ? "审批确认队列" : "双人复核队列"} ({filteredApprovals.length})
             </div>
             <div style={{ display: "flex", gap: 6 }}>
               {[
@@ -698,7 +698,11 @@ export function JournalsPage({ currentUser, onNotify }: LedgerPageProps) {
           memo: ln.memo,
         })),
       });
-      onNotify(`已创建草稿凭证 ${created.entry_no}，请核对后点击「提交双人审批」`);
+      onNotify(
+        soloOwner
+          ? `已创建草稿凭证 ${created.entry_no}，核对无误后可直接点击「直接过账」`
+          : `已创建草稿凭证 ${created.entry_no}，请核对后点击「提交双人审批」`,
+      );
       setDescription("");
       setShowCreate(false);
       await loadLedger(entityId, periodFilter);

@@ -582,7 +582,7 @@ export const l3Api = {
 
   submitInvoiceTaxCertChange: (
     invoiceId: number,
-    payload: { to_status: InvoiceDTO["tax_status"]; event_date: string; tax_period_ym: string; note?: string },
+    payload: { to_status: InvoiceDTO["tax_status"]; event_date: string; tax_period_ym: string; note?: string; auto_approve?: boolean },
   ) =>
     req<ApprovalRequestDTO>(`/api/v1/treasury/invoices/${invoiceId}/tax-cert-change`, {
       method: "POST",

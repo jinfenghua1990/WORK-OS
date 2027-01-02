@@ -284,6 +284,7 @@ class InvoiceTaxCertChangeRequest(StrictDecimalModel):
     tax_period_ym: str = Field(pattern=r"^\d{4}-(0[1-9]|1[0-2])$")
     evidence_file_id: int | None = None
     note: str = Field(default="", max_length=500)
+    auto_approve: bool = False
 
 
 class InvoiceSubledgerLinkRequest(StrictDecimalModel):

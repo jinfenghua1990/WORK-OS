@@ -5,7 +5,7 @@ export const accountingTabs = [
   { key: "trial", label: "科目发生额试算表" },
   { key: "subledger", label: "应收应付核销" },
   { key: "accounts", label: "科目体系与期间" },
-  { key: "approvals", label: "双人审批与关账" },
+  { key: "approvals", label: "审批确认与关账" },
 ] as const;
 
 export function accountingTab(search: string) {

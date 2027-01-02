@@ -41,6 +41,7 @@ export function CockpitPage({ onNavigate }: { onNavigate: (path: string) => void
   const [bankSummary, setBankSummary] = useState<BankTxSummaryDTO | null>(null);
   const [projectRows, setProjectRows] = useState<ProjectProfitRow[] | null>(null);
   const [monitorRefreshing, setMonitorRefreshing] = useState(false);
+  const [monitorExpanded, setMonitorExpanded] = useState(false);
 
   const [dataError, setDataError] = useState(false);
   const [monitorError, setMonitorError] = useState(false);
@@ -147,7 +148,7 @@ export function CockpitPage({ onNavigate }: { onNavigate: (path: string) => void
         </div>
         <div className="wos-header-actions">
           <button className="btn btn-primary" onClick={() => onNavigate("/evidence/files")}>
-            <CloudUploadOutlined /> 进入六段式导入管道
+            <CloudUploadOutlined /> 上传原始凭证 / 流水
           </button>
         </div>
       </div>
@@ -293,60 +294,33 @@ export function CockpitPage({ onNavigate }: { onNavigate: (path: string) => void
         </div>
       </div>
 
-      <div className="kpi-grid-4" style={{ marginBottom: 14 }}>
-        <div className="card kpi-card clickable" onClick={() => onNavigate("/evidence/files")}>
-          <div className="kpi-top">
-            <span>不可变原件归档数</span>
-            <span className="pill pill-success">SHA-256</span>
-          </div>
-          <div className="kpi-value">{summary ? summary.evidence_files : "—"}</div>
-          <div className="kpi-foot">
-            <span>支持本地镜像与 Cloudflare R2 零改切换</span>
-            <ArrowRightOutlined />
-          </div>
-        </div>
-
-        <div className="card kpi-card clickable" onClick={() => onNavigate("/evidence/files")}>
-          <div className="kpi-top">
-            <span>六段式导入批次</span>
-            <span className="pill pill-info">人工确认门禁</span>
-          </div>
-          <div className="kpi-value">{summary ? summary.import_batches : "—"}</div>
-          <div className="kpi-foot">
-            <span>兼容桌面\数据标准 CSV / XLSX 实测</span>
-            <ArrowRightOutlined />
-          </div>
-        </div>
-
-        <div className="card kpi-card clickable" onClick={() => onNavigate("/foundation/audit")}>
-          <div className="kpi-top">
-            <span>不可篡改审计日志</span>
-            <span className="pill pill-success">DB 触发器锁</span>
-          </div>
-          <div className="kpi-value">{summary ? summary.audit_logs : "—"}</div>
-          <div className="kpi-foot">
-            <span>具名账号 {summary?.users ?? "—"} 名 · 严禁删改</span>
-            <ArrowRightOutlined />
-          </div>
-        </div>
-      </div>
-
       <div className="card" style={{ marginBottom: 16 }}>
         <div className="section-card-head">
           <div className="section-card-title">
             <MonitorOutlined style={{ color: "#2563eb" }} />
-            系统运行监控状态
+            系统运行与数据库健康
+            {monitor && (
+              <span style={{ fontSize: 12, fontWeight: 400, color: "var(--text-muted)", marginLeft: 8 }}>
+                {monitor.db.size} · {monitor.db.latency_ms} ms · 磁盘剩 {monitor.disk.free_gb} GB · 原件 {summary?.evidence_files ?? "—"} · 审计 {summary?.audit_logs ?? "—"}
+              </span>
+            )}
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <span className={`pill ${!monitorError && monitor?.status === "ok" ? "pill-success" : "pill-warning"}`}>
               <span className="pill-dot" />
               {monitorError ? "监控更新失败" : monitor ? (monitor.status === "ok" ? "服务在线" : "服务降级") : "检测中"}
             </span>
-            <button className="btn" onClick={() => void loadMonitor()} disabled={monitorRefreshing}>
-              <ReloadOutlined spin={monitorRefreshing} /> 刷新监控
+            <button className="btn btn-sm" onClick={() => setMonitorExpanded((v) => !v)}>
+              {monitorExpanded ? "收起详细监控" : "展开详细监控"}
+            </button>
+            <button className="btn btn-sm" onClick={() => void loadMonitor()} disabled={monitorRefreshing}>
+              <ReloadOutlined spin={monitorRefreshing} /> 刷新
             </button>
           </div>
         </div>
+        <DatabaseCapacityPanel report={monitor?.capacity} stale={monitorError} />
+        {monitorExpanded && (
+        <>
         <dl style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(230px, 100%), 1fr))", gap: 12, padding: "4px 16px 12px", margin: 0 }}>
           {runtimeFields.map(([label, value]) => (
             <div key={label}>
@@ -355,7 +329,6 @@ export function CockpitPage({ onNavigate }: { onNavigate: (path: string) => void
             </div>
           ))}
         </dl>
-        <DatabaseCapacityPanel report={monitor?.capacity} stale={monitorError} />
         <div className="kpi-grid-4">
           <div className="card kpi-card">
             <div className="kpi-top">
@@ -518,6 +491,8 @@ export function CockpitPage({ onNavigate }: { onNavigate: (path: string) => void
               </div>
             </div>
           </div>
+        )}
+        </>
         )}
       </div>
     </div>

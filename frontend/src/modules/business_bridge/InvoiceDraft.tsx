@@ -38,14 +38,15 @@ export function InvoiceDraft({row, reload, ...frame}:InlineProps & {row:Row;relo
   const [result,setResult]=useState<Result>({});
   const [tax,setTax]=useState<"verified_deductible"|"non_deductible">();
   const [date,setDate]=useState("");
-  const [submitted,setSubmitted]=useState(false);
+  const [submitted,setSubmitted]=useState<"approved"|"pending"|false>(false);
   const pending=row.tax_status==="pending"&&Number(row.tax)>0;
   async function submitTax(){
     if(!tax||!date)return;
     setBusy(true);setError("");
     try{
-      await l3Api.submitInvoiceTaxCertChange(row.id,{to_status:tax,event_date:date,tax_period_ym:date.slice(0,7)});
-      setSubmitted(true);
+      const req = await l3Api.submitInvoiceTaxCertChange(row.id,{to_status:tax,event_date:date,tax_period_ym:date.slice(0,7),auto_approve:true});
+      setSubmitted(req.status==="approved"?"approved":"pending");
+      if(req.status==="approved") await reload();
     }catch(e){setError(e instanceof Error?e.message:"送审失败")}
     finally{setBusy(false)}
   }
@@ -59,14 +60,16 @@ export function InvoiceDraft({row, reload, ...frame}:InlineProps & {row:Row;relo
     finally{setBusy(false)}
   }
   const [txId,setTxId]=useState<number>();
-  const [sent,setSent]=useState(false);
+  const [sent,setSent]=useState<"settled"|"pending"|false>(false);
   const ap=result.payable;
   async function settle(){
     if(!txId||!ap)return;
     setBusy(true);setError("");
     try{
-      await apiFetch("/api/v1/business-bridge/finance/invoices/"+row.id+"/settlement/"+txId,{method:"POST"});
-      setSent(true);setTxId(undefined);
+      const res = await apiFetch<{status?:string}>("/api/v1/business-bridge/finance/invoices/"+row.id+"/settlement/"+txId+"?auto_approve=true",{method:"POST"});
+      const directDone = res?.status !== undefined && res.status !== "pending_approval";
+      setSent(directDone?"settled":"pending");setTxId(undefined);
+      if(directDone) await reload();
     }catch(e){setError(e instanceof Error?e.message:"提交失败")}
     finally{setBusy(false)}
   }
@@ -115,27 +118,27 @@ export function InvoiceDraft({row, reload, ...frame}:InlineProps & {row:Row;relo
         {ap&&<Space direction="vertical" style={{width:"100%"}}>
           <strong>应付单 {ap.number} · 未付 ¥{ap.remaining}</strong>
           {ap.pending>0&&<div>待审批流水 {ap.pending} 笔，已从匹配额度扣除。</div>}
-          {sent?<Alert type="success" message="已送双人审批，通过后核销应付。"/>:
+          {sent?<Alert type="success" message={sent==="settled"?"应付已直接核销并过账。":"已送审批，通过后核销应付。"}/>:
             ap.status==="settled"?<Alert type="success" message="应付已核销"/>:
             ap.candidates.length?<><Select style={{width:"100%"}} placeholder="核对并选择付款流水" value={txId}
               onChange={setTxId} options={ap.candidates.map(t=>({value:t.id,label:t.date+" · ¥"+t.amount+" · "+t.name+" · "+t.ref}))}/>
-              <Button loading={busy} disabled={!txId} onClick={settle}>提交付款核销审批</Button></>:
+              <Button loading={busy} disabled={!txId} onClick={settle}>确认付款核销</Button></>:
             <Alert type="info" message="没有匹配的未认领付款，请到银行流水认领核对。"/>}
         </Space>}
         {result.entry?<Alert type="success" message={result.entry+" · "+(labels[result.status??""]??result.status)}
-          description={result.status==="draft"?"请到凭证与总分类账提交双人复核。":undefined}/>:
+          description={result.status==="draft"?"请到「凭证与总分类账」核对并过账。":undefined}/>:
         result.coffee?<><Alert type="info" message="采购入库凭证" description={result.coffee.join("，")||"未找到已有凭证。请先完成采购领取并核对入库成本。"}/>
           {row.voucher_ap_enabled&&!result.coffee.length&&!row.is_red&&row.tax_status!=="void"&&<Button onClick={()=>run(true,false,true)}>核对入库并制单</Button>}</>:
         (!coffee||pending||accounts.length>0)&&!row.journal_entry_id&&<>
           {!(frame.inline&&pending)&&<>
           <Alert type="info" message={row.voucher_ap_enabled?"复核过账后自动登记应付账款并关联此发票。已付款、已入账或个人垫付请勿重复制单。":"当前后端版本制单不会自动建立应付，请先更新后端。"}/>
           <div>票面往来单位 · {row.counterparty_name}</div></>}
-          {pending&&(submitted?<Alert type="success" message="税务状态已送审，复核通过后请刷新发票列表。"/>:<>
-            <div>抵扣状态待确认 · 选择处理方式与确认日期后送审</div>
+          {pending&&(submitted?<Alert type="success" message={submitted==="approved"?"税务认证状态已直接确认生效。":"税务状态已送审，复核通过后请刷新发票列表。"}/>:<>
+            <div>抵扣状态待确认 · 选择处理方式与确认日期</div>
             <Select style={{width:"100%"}} placeholder="请选择抵扣状态" value={tax} onChange={setTax}
               options={[{value:"non_deductible",label:"不可抵扣"},{value:"verified_deductible",label:"已确认可抵扣"}]}/>
             <Space><Input type="date" min={row.issue_date} value={date} onChange={e=>setDate(e.target.value)}/>
-              <Button disabled={!date||!tax||busy||date<row.issue_date} onClick={submitTax}>提交税务复核</Button></Space>
+              <Button disabled={!date||!tax||busy||date<row.issue_date} onClick={submitTax}>确认税务状态</Button></Space>
           </>)}
           {!(frame.inline&&pending)&&<>
           {!row.party_id&&row.counterparty_name&&!parties.some(p=>p.name===row.counterparty_name)&&
@@ -209,7 +212,7 @@ export function BatchDraft({rows,reload,single,...frame}:InlineProps & {single?:
   async function save(){
     const res=await apiFetch<{entry?:string;preview?:Preview}>(route+"input-batch",{method:"POST",body:JSON.stringify({rows:choices,preview})});
     setPreview(res.preview);
-    if(res.entry){setOpen(false);if(!frame.inline)Modal.success({title:"已生成草稿 "+res.entry,content:"请到凭证与总分类账提交双人复核。"});await reload()}
+    if(res.entry){setOpen(false);if(!frame.inline)Modal.success({title:"已生成草稿 "+res.entry,content:"请到「凭证与总分类账」核对并过账。"});await reload()}
   }
   const begin=()=>run(async()=>{
       setOpen(true);setPreview(undefined);setChoices([]);setInfo({});setAccounts([]);setParties([]);

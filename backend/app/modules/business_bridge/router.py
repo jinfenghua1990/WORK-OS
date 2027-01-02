@@ -1997,7 +1997,7 @@ def invoice_expense_draft(invoice_id: int, options: invoice_drafts.DraftOptions,
 
 
 @router.post("/finance/invoices/{invoice_id}/settlement/{tx_id}")
-def request_invoice_settlement(invoice_id: int, tx_id: int, db: Session = Depends(get_db),
+def request_invoice_settlement(invoice_id: int, tx_id: int, auto_approve: bool = Query(default=False), db: Session = Depends(get_db),
                                u: CurrentUser = Depends(require_roles(*FINANCE))):
     from app.modules.ledger.models import JournalEntry, SubledgerItem
     from app.modules.treasury.models import BankTransaction
@@ -2022,7 +2022,7 @@ def request_invoice_settlement(invoice_id: int, tx_id: int, db: Session = Depend
                          "流水已被处理或不再匹配，请刷新后重试")
     return claim_bank_transaction(db, tx.id, BankTxClaimRequest(
         accounting_mode="subledger", subledger_item_id=item.id, business_line_id=item.business_line_id,
-        note=f"发票 {inv.invoice_no} 核销应付 {item.item_no}"), u)
+        note=f"发票 {inv.invoice_no} 核销应付 {item.item_no}", auto_approve=auto_approve), u)
 
 
 @router.post("/finance/input-batch")

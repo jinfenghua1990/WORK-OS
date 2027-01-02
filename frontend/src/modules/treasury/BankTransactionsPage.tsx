@@ -71,7 +71,7 @@ function ResizeInvoiceHeading({label,width,onWidth}:{label:string;width:number;o
 }
 const CLAIM_STATUS_LABELS: Record<string, { label: string; cls: string }> = {
   unclaimed: { label: "待核算", cls: "pill-warning" },
-  pending_approval: { label: "双人审批中", cls: "pill-info" },
+  pending_approval: { label: "待确认审批", cls: "pill-info" },
   claimed_subledger: { label: "已核销往来", cls: "pill-success" },
   claimed_suspense: { label: "已暂挂待分类", cls: "pill-neutral" },
   claimed_direct: { label: "已直接记账", cls: "pill-success" },
@@ -1100,7 +1100,9 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
                   <br />
                   四种核算方式：核销子账、直接科目记账（可拆分）、内部转账、暂挂待分类。
                   <br />
-                  除暂挂外均生成草稿凭证并进入双人审批，复核通过后才过账。
+                  {soloOwner
+                    ? "单人老板模式下，提交核算后直接自动确认并过账。"
+                    : "除暂挂外均生成草稿凭证并进入审批队列，复核通过后才过账。"}
                 </div>
               }
             >
@@ -1121,7 +1123,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
             onReset={()=>{setOrder([]);setHidden([]);setWidths({});try{localStorage.removeItem("bank.columnWidths")}catch{}}}/>}
           {!simpleLedger && onNavigate && (
             <Button icon={<SafetyCertificateOutlined />} onClick={() => onNavigate("/ledger/approvals")}>
-              双人审批
+              审批队列
             </Button>
           )}
           {!simpleLedger && canWrite && (
@@ -1312,7 +1314,7 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
               { id: "unclaimed", label: "待核算", builtin: true, values: { year, month, owner: undefined, receipt: undefined, subjectState: undefined, business: undefined, dirFilter: "", keyword: "", accountFilter, statusFilter: "unclaimed" } },
               { id: "unassigned", label: "未归属", builtin: true, values: { year, month, owner: "未归属", receipt: undefined, subjectState: undefined, business: undefined, dirFilter: "", keyword: "", accountFilter, statusFilter: "" } },
               { id: "subject-pending", label: "科目待确认", builtin: true, values: { year, month, owner: undefined, receipt: undefined, subjectState: "待确认", business: undefined, dirFilter: "", keyword: "", accountFilter, statusFilter: "" } },
-              { id: "pending-approval", label: "双人审批中", builtin: true, values: { year, month, owner: undefined, receipt: undefined, subjectState: undefined, business: undefined, dirFilter: "", keyword: "", accountFilter, statusFilter: "pending_approval" } },
+              { id: "pending-approval", label: "待确认", builtin: true, values: { year, month, owner: undefined, receipt: undefined, subjectState: undefined, business: undefined, dirFilter: "", keyword: "", accountFilter, statusFilter: "pending_approval" } },
               { id: "dir-in", label: "仅收入(+)", builtin: true, values: { year, month, owner: undefined, receipt: undefined, subjectState: undefined, business: undefined, dirFilter: "in", keyword: "", accountFilter, statusFilter: "" } },
               { id: "dir-out", label: "仅支出(-)", builtin: true, values: { year, month, owner: undefined, receipt: undefined, subjectState: undefined, business: undefined, dirFilter: "out", keyword: "", accountFilter, statusFilter: "" } },
             ]}
@@ -1630,7 +1632,11 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
             {postable.find((a) => a.id === batchAccountId)?.name}
           </div>
           <div>
-            会生成 <b>{selectedIds.length}</b> 张草稿凭证并全部进入双人审批队列，复核通过后才过账。
+            {soloOwner ? (
+              <>将直接生成 <b>{selectedIds.length}</b> 张凭证并按老板单人模式自动确认过账。</>
+            ) : (
+              <>会生成 <b>{selectedIds.length}</b> 张草稿凭证并全部进入审批队列，复核通过后才过账。</>
+            )}
           </div>
           <div style={{ color: "var(--rose-text)", marginTop: 6 }}>该操作不可批量撤销，请确认科目无误。</div>
         </div>
@@ -1647,7 +1653,15 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
           if (!batchBusy) setDialog(null);
         }}
         onOk={() => void submitDialog()}
-        okText={dialog?.reclassify ? "提交重分类审批" : "确认并提交凭证审批"}
+        okText={
+          soloOwner
+            ? dialog?.reclassify
+              ? "确认重分类并过账"
+              : "确认记账并过账"
+            : dialog?.reclassify
+              ? "提交重分类审批"
+              : "确认并提交凭证审批"
+        }
         cancelText="取消"
         confirmLoading={batchBusy}
         width={860}
@@ -1685,7 +1699,11 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
               <Alert
                 type="warning"
                 showIcon
-                message="该流水当前暂挂在待分类科目：本次选择真实科目后生成冲销暂挂的草稿凭证，需双人审批后过账。"
+                message={
+                  soloOwner
+                    ? "该流水当前暂挂在待分类科目：选择真实科目后将冲销暂挂并直接确认过账。"
+                    : "该流水当前暂挂在待分类科目：本次选择真实科目后生成冲销暂挂的草稿凭证，需审批后过账。"
+                }
               />
             ) : simpleLedger ? (
               <div>
@@ -1716,8 +1734,8 @@ export function BankTransactionsPage({ currentUser, onNotify, onNavigate }: Bank
                             即时生效
                           </Tag>
                         ) : (
-                          <Tag color="blue" style={{ marginInlineEnd: 0 }}>
-                            双人审批
+                          <Tag color={soloOwner ? "green" : "blue"} style={{ marginInlineEnd: 0 }}>
+                            {soloOwner ? "老板直通" : "待审批"}
                           </Tag>
                         )}
                       </div>
